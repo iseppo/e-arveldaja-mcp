@@ -1003,7 +1003,10 @@ class ReadingDocumentOperations {
               supplierKnownIbans: supplierClient.bank_account_no ? [supplierClient.bank_account_no] : [],
               supplierCandidateIds: candidates.candidates.map((candidate) => candidate.id!),
             });
-            holds.push(...binding.holds.map(holdOf));
+            // A number lost from the text layer is typed on the card (§5.3), so verify cannot bind it yet; create binds
+            // the booking again on the owner's number and runs every duplicate scan on it.
+            const numberTyped = values.invoice_number === null && packet.holds.some((hold) => hold.code === "text_layer_value_lost");
+            holds.push(...binding.holds.filter((hold) => !(numberTyped && hold.code === "booking_field_mismatch" && hold.field === "number")).map(holdOf));
           }
         }
       }

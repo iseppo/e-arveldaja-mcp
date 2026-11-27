@@ -480,6 +480,20 @@ describe("Step 0: a date lost under a leader is typed and re-checked at create (
     }));
   });
 
+  it("a number lost with the date printed gets the typed number row (not blocked) and creates on the owner's number", async () => {
+    const w = world();
+    const lines = LOST_LINES.map((line, i) => (i === 0 ? "Näidis OÜ    Arve nr ...................." : line.startsWith("Kuupäev") ? "Kuupäev 15.03.2026" : line));
+    mockedParse.mockResolvedValue(readingParse(lines));
+    const file = writePdf("%PDF lost number");
+    const lostNumber: ReadingCaseInput = { values: { invoice_number: null }, evidence: { invoice_number: undefined }, labels: { invoice_number: null } };
+    const verify = await verified(w, file, lostNumber, lines);
+    expect(verify.status).toBe("ready");
+    expect(verify.card!.rows.map((row) => row.id)).toContain("t:invoice_number");
+    const outcome = await create(w, file, verify.planHandle!, { "t:invoice_date": { value: "2026-03-15" }, "t:invoice_number": { value: "A-17" } });
+    expect(outcome).toMatchObject({ ok: true, value: { status: "created" } });
+    expect(w.createAndSetTotals.mock.calls[0]![0]).toMatchObject({ number: "A-17", create_date: "2026-03-15" });
+  });
+
   it("a typed date on which the read VAT does not snap to a rate in force holds at create, 0 writes", async () => {
     const w = world();
     const { file, verify } = await lostVerified(w, "lost date wrong rate");

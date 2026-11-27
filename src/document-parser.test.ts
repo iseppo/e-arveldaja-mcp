@@ -346,7 +346,7 @@ describe("document parser", () => {
     const { analyzeDocumentComplexity } = await import("./document-parser.js");
 
     await expect(analyzeDocumentComplexity("/tmp/invoice.pdf")).rejects.toThrow(
-      /missing isComplex.*@llamaindex\/liteparse >= 2\.9\.0/s,
+      /missing isComplex.*@llamaindex\/liteparse \^2\.21\.3/s,
     );
   });
 

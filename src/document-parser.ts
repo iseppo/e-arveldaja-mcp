@@ -179,7 +179,7 @@ function assertParserApi(candidate: LiteParse): LiteParse {
   if (missing.length > 0) {
     throw new Error(
       `The installed @llamaindex/liteparse is missing ${missing.join(", ")}. ` +
-      "This build needs @llamaindex/liteparse >= 2.9.0. Reinstall the server so the " +
+      "This build needs @llamaindex/liteparse ^2.21.3. Reinstall the server so the " +
       "dependency resolves to a supported version (for an npx install, clear its cache first).",
     );
   }

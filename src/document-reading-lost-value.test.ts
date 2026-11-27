@@ -60,6 +60,7 @@ describe("pdfPageBoxRefusal", () => {
   it.each([
     ["a CropBox equal to the MediaBox", "/MediaBox [0 0 595 842] /CropBox [0 0 595.0 842]", null],
     ["a CropBox that differs", "/MediaBox [0 0 595 842] /CropBox [10 10 585 832]", "crop_box_differs"],
+    ["a CropBox in a PDF with two page sizes", "/MediaBox [0 0 595 842] /CropBox [0 0 612 792] /MediaBox [0 0 612 792]", "crop_box_ambiguous"],
     ["an indirect CropBox", "/MediaBox [0 0 595 842] /CropBox 7 0 R", "crop_box_unreadable"],
     ["an indirect MediaBox", "/MediaBox 7 0 R", "media_box_unreadable"],
     ["no MediaBox", "/Contents 5 0 R", "media_box_unreadable"],
@@ -141,9 +142,11 @@ describe("pdfPageBoxRefusal", () => {
 
   it("compares many CropBoxes with many MediaBoxes in linear time", async () => {
     const n = 20_000;
-    const boxes = Array.from({ length: n }, (_, i) => `/MediaBox [0 0 ${i + 1} 842]`).join("\n") + "\n" + `/CropBox [0 0 ${n} 842]\n`.repeat(n);
+    const same = `/MediaBox [0 0 595 842]\n`.repeat(n) + `/CropBox [0 0 595 842]\n`.repeat(n);
+    const mixed = Array.from({ length: n }, (_, i) => `/MediaBox [0 0 ${i + 1} 842]`).join("\n") + "\n" + `/CropBox [0 0 ${n} 842]\n`.repeat(n);
     const started = Date.now();
-    expect(await pdfPageBoxRefusal(Buffer.from(`%PDF-1.4\n${boxes}`, "latin1"))).toBeNull();
+    expect(await pdfPageBoxRefusal(Buffer.from(`%PDF-1.4\n${same}`, "latin1"))).toBeNull();
+    expect(await pdfPageBoxRefusal(Buffer.from(`%PDF-1.4\n${mixed}`, "latin1"))).toBe("crop_box_ambiguous");
     expect(Date.now() - started).toBeLessThan(2500);
   });
 });

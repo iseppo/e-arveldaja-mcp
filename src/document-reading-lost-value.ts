@@ -74,7 +74,6 @@ export interface LostValuePage {
 
 /** A crop rectangle in page points. */
 export interface LostValueRect {
-  line: string;
   page: number;
   x: number;
   y: number;
@@ -419,7 +418,10 @@ export async function pdfPageBoxRefusal(pdf: Buffer): Promise<string | null> {
   // Boxes compared on a 0.001 pt grid through a Set (linear); a value straddling a grid line refuses, never passes.
   const boxKey = (box: number[]) => box.map((value) => Math.round(value * 1000)).join(" ");
   const mediaKeys = new Set(media.map((box) => boxKey(box!)));
-  for (const crop of boxesAt(text, "CropBox")) {
+  const crops = boxesAt(text, "CropBox");
+  // Boxes are not tied to their page here: with several page sizes a CropBox could match another page's MediaBox.
+  if (crops.length > 0 && mediaKeys.size > 1) return "crop_box_ambiguous";
+  for (const crop of crops) {
     if (crop === null) return "crop_box_unreadable";
     if (!mediaKeys.has(boxKey(crop))) return "crop_box_differs";
   }

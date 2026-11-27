@@ -128,7 +128,7 @@ export async function blankLeaderLines(
     for (const lineId of ids) {
       const band = leaderRowBand(packet, lineId, page);
       if (!band) continue;
-      const rect: LostValueRect = { line: lineId, page: pageNum, x: 0, y: band.y0, width: page.width, height: band.y1 - band.y0 };
+      const rect: LostValueRect = { page: pageNum, x: 0, y: band.y0, width: page.width, height: band.y1 - band.y0 };
       let crop: Awaited<ReturnType<typeof cropWithRect>>;
       try {
         crop = await cropWithRect(filePath, parsed, rect, seam, rendered);
