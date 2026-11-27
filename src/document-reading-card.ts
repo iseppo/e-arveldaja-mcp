@@ -113,15 +113,6 @@ export interface ReadingCard {
   minor_notes: number;
 }
 
-/** A lost-leader value the client read from the crop image and server OCR agreed with (lost-value plan Step 4). */
-export interface ImageAgreedField {
-  field: "invoice_date" | "invoice_number";
-  /** The packet line whose crop showed it. */
-  line: string;
-  /** The value as the client transcribed it from the image. */
-  printed: string;
-}
-
 export interface CardInput {
   packet: ReadingPacket;
   values: AcceptedValues;
@@ -131,8 +122,6 @@ export interface CardInput {
   heuristic: Pick<HeuristicView, "labelled">;
   supplier: { clientId: number; name: string };
   company: { name: string | null; reg: string | null; vat: string | null };
-  /** Image-agreed fields: a mandatory confirm row each, instead of the typed row of a lost text layer. */
-  imageAgreed?: readonly ImageAgreedField[];
 }
 
 export type CardOutcome = { blocked: true; blockHolds: CardHold[] } | { blocked: false; card: ReadingCard };
@@ -228,14 +217,12 @@ export function buildReadingCard(input: CardInput): CardOutcome {
     const field = hold.field as PayloadField | "currency";
     byField.set(field, [...(byField.get(field) ?? []), hold]);
   }
-  const agreed = new Map((input.imageAgreed ?? []).map((entry) => [entry.field, entry]));
   let numberKept = false;
   if (textLayerLost) {
     // §5.3: on a lost text layer the owner types the date and the number (the true value is not in the text),
-    // unless server OCR agreed with the client's reading of the crop image, or the text layer prints the read number
-    // under the lost cell's own label on another line: then the owner confirms it.
+    // unless the text layer prints the read number under the lost cell's own label on another line: then the owner
+    // confirms it.
     for (const field of ["invoice_date", "invoice_number"] as const) {
-      if (agreed.has(field)) continue;
       const value = input.values.invoice_number;
       const line = lineText(input.packet, input.evidence.invoice_number?.line);
       if (field === "invoice_number" && !byField.has(field) && typeof value === "string" && line &&
@@ -246,15 +233,6 @@ export function buildReadingCard(input: CardInput): CardOutcome {
       byField.set(field, [...(byField.get(field) ?? []), { code: "text_layer_value_lost", field }]);
     }
   }
-  // An image-agreed field gets only its confirm row. Verify drops the agreement when anything else holds on it;
-  // should a hold still remain here, the agreement is not shown and the owner types the value instead.
-  for (const field of [...agreed.keys()]) {
-    const remaining = byField.get(field);
-    if (remaining === undefined) continue;
-    agreed.delete(field);
-    byField.set(field, [...remaining, { code: "text_layer_value_lost", field }]);
-  }
-
   const rows: CardRow[] = [];
   for (const [field, holds] of byField) {
     const codes = holds.map((hold) => hold.code);
@@ -285,14 +263,6 @@ export function buildReadingCard(input: CardInput): CardOutcome {
     rows.push(token === undefined || !line || value === null || value === undefined
       ? { id: `t:${field}`, kind: "typed", field, reason: "no_printed_token" }
       : { id: `r:${field}`, kind: "field_review", field, codes: [...new Set(reviewCodes)], value, printed_token: token, line: line.text });
-  }
-  for (const entry of agreed.values()) {
-    // Every image-agreed value is shown with its cited row: which label it sits on is the owner's to confirm.
-    const value = input.values[entry.field];
-    const line = lineText(input.packet, entry.line);
-    rows.push(value === null || value === undefined || !line
-      ? { id: `t:${entry.field}`, kind: "typed", field: entry.field, reason: "text_layer_value_lost" }
-      : { id: `r:${entry.field}`, kind: "field_review", field: entry.field, codes: ["text_layer_value_lost"], value, printed_token: entry.printed, line: line.text });
   }
   if (numberKept) {
     const line = lineText(input.packet, input.evidence.invoice_number!.line)!;
@@ -410,7 +380,7 @@ export const RECHECK_EVIDENCE_PROOF_CODES = [
 ] as const satisfies readonly HoldCode[];
 
 /** Where a final value came from when it is not the reading's own. */
-export type RecheckFieldSource = "owner_supplied" | "image_agreed";
+export type RecheckFieldSource = "owner_supplied";
 
 /**
  * The create-time re-run's per-field allow-lists (pinned by a test). Only a hold on a field of that source is
@@ -425,9 +395,6 @@ export const RECHECK_ALLOWED_CODES: { readonly [Source in RecheckFieldSource]: r
     "competitor_omitted", "competitor_limit_exceeded", "competitor_not_printed", "competitor_ambiguous",
     "reading_heuristic_conflict",
   ],
-  // Image-agreed (the client's crop reading = server OCR): the value has no packet evidence or proof answer. Nothing
-  // else is waived: a heuristic conflict, a date outside the window or a number that is an identifier still holds.
-  image_agreed: [...RECHECK_EVIDENCE_PROOF_CODES],
 };
 
 /** True when `hold` is on a field of a listed source whose allow-list names its code. */

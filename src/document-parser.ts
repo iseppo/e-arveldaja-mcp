@@ -275,7 +275,7 @@ export async function parseDocument(filePath: string): Promise<ParsedDocument> {
 }
 
 // ---------------------------------------------------------------------------
-// Lost-value image path (plan lost-value-image-ocr): page render + crop OCR.
+// Blank-leader proof: page render + band OCR.
 // ---------------------------------------------------------------------------
 
 export const LOST_VALUE_OCR_TIMEOUT_MS = 30_000;
@@ -293,7 +293,7 @@ export interface OcrTextItem {
 /** `size` is the extent of the items' coordinate space (the whole crop), when the OCR reports it. */
 export type OcrPngResult = { ok: true; items: OcrTextItem[]; size?: { width: number; height: number } } | { ok: false };
 
-/** False when OCR is disabled or the kill switch EARVELDAJA_READING_LOST_VALUE_IMAGES=0 is set. */
+/** The blank-leader proof's render/OCR: false when OCR is disabled or its switch EARVELDAJA_READING_LOST_VALUE_IMAGES=0 is set. */
 export function lostValueImagesAvailable(): boolean {
   if (!readBooleanEnv("EARVELDAJA_READING_LOST_VALUE_IMAGES", true)) return false;
   try {

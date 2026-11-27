@@ -167,21 +167,6 @@ describe("buildReadingCard", () => {
     expect(applyOwnerAnswers(card, VALUES, { "r:invoice_number": { confirm: true }, "t:invoice_date": { value: "2026-03-15" } }))
       .toMatchObject({ ok: true, correctedFields: ["invoice_date"], textLayerTyped: true });
   });
-
-  // Review MINOR-b: every hold on an image-agreed field was deleted silently.
-  it("an image-agreed field gets its confirm row only when nothing else holds on it; otherwise it is typed", () => {
-    const imageAgreed = [{ field: "invoice_number" as const, line: "p1:001", printed: "A-17" }];
-    expect(cardOf([{ code: "text_layer_value_lost" }], { imageAgreed }).rows).toEqual([
-      { id: "r:invoice_number", kind: "field_review", field: "invoice_number", codes: ["text_layer_value_lost"], value: "A-17", printed_token: "A-17", line: "Näidis OÜ ¦ Arve nr A-17" },
-      { id: "t:invoice_date", kind: "typed", field: "invoice_date", reason: "text_layer_value_lost" },
-    ]);
-    for (const hold of [{ code: "missing_evidence", field: "invoice_number" }, { code: "reading_heuristic_conflict", field: "invoice_number" }] as const) {
-      expect(cardOf([{ code: "text_layer_value_lost" }, hold], { imageAgreed }).rows).toEqual([
-        { id: "t:invoice_date", kind: "typed", field: "invoice_date", reason: "text_layer_value_lost" },
-        { id: "t:invoice_number", kind: "typed", field: "invoice_number", reason: "text_layer_value_lost" },
-      ]);
-    }
-  });
 });
 
 describe("applyOwnerAnswers", () => {
@@ -271,15 +256,7 @@ describe("recheckReading (lost-value plan Step 0: the create-time re-run)", () =
       "label_quote_missing", "label_quote_no_letter", "label_quote_not_printed", "label_quote_overlaps_value",
       "missing_evidence", "proof_problem", "quote_not_printed", "reading_heuristic_conflict", "value_not_complete_token",
     ]);
-    expect(Object.keys(RECHECK_ALLOWED_CODES)).toEqual(["owner_supplied", "image_agreed"]);
-  });
-
-  it("pins the image-agreed allow-list: evidence/proof codes only (a heuristic conflict stays a hold)", () => {
-    expect([...RECHECK_ALLOWED_CODES.image_agreed].sort()).toEqual([
-      "label_quote_missing", "label_quote_no_letter", "label_quote_not_printed", "label_quote_overlaps_value",
-      "missing_evidence", "proof_problem", "quote_not_printed",
-    ]);
-    expect(RECHECK_ALLOWED_CODES.image_agreed).not.toContain("reading_heuristic_conflict");
+    expect(Object.keys(RECHECK_ALLOWED_CODES)).toEqual(["owner_supplied"]);
   });
 
   it("a re-run that cannot be performed holds: no bound reading, no bound proof, or unparseable JSON", () => {
@@ -301,14 +278,6 @@ describe("recheckReading (lost-value plan Step 0: the create-time re-run)", () =
       { code: "value_not_complete_token", field: "invoice_date" },
       { code: "reading_heuristic_conflict", field: "invoice_date" },
     ]));
-  });
-
-  it("an image-agreed date the heuristic reads differently still holds; its missing evidence does not", () => {
-    const caseInput: CaseInput = { ctx: { heuristic: { signals: [], confidence: "high", labelled: { invoice_date: "2026-03-15" } } } };
-    expect(rerun(caseInput, { invoice_date: "2026-03-14" }, { invoice_date: "image_agreed" })).toEqual([
-      { code: "reading_heuristic_conflict", field: "invoice_date" },
-    ]);
-    expect(rerun(caseInput, { invoice_date: "2026-03-15" }, { invoice_date: "image_agreed" })).toEqual([]);
   });
 
   it("the allow-list is per field: an owner-supplied date does not release a heuristic conflict on the gross", () => {

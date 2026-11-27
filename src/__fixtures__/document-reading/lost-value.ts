@@ -1,25 +1,19 @@
-// Synthetic fixtures for the lost-value image path (no corpus text): a parse whose
+// Synthetic fixtures for the blank-leader proof (no corpus text): a parse whose
 // lost rows carry liteparse-like geometry (a label item and a surviving leader
-// tail on one row), PNG pages for a mocked render, and a mocked render/OCR seam.
-import { randomBytes } from "node:crypto";
+// tail on one row), a PNG page for a mocked render, and a mocked render/OCR seam.
 import { deflateSync } from "node:zlib";
 import { vi } from "vitest";
-import type { OcrPngResult, OcrTextItem, ParsedDocument } from "../../document-parser.js";
+import type { OcrPngResult, ParsedDocument } from "../../document-parser.js";
 import type { LostValueSeam } from "../../documents/lost-value-ocr.js";
 import { crc32, pngSize } from "../../png-crop.js";
 
-export const LOST_DOTS = "....................";
+const LOST_DOTS = "....................";
 
 /** A row whose value the text layer lost: the label, then the surviving leader tail. */
 export interface LostRow { label: string }
 
 const PAGE_W = 595;
 const PAGE_H = 842;
-
-/** The page text lines of `lostValueParse(rows)` (for packetFor / readingFor). */
-export function lostValueLines(rows: ReadonlyArray<string | LostRow>): string[] {
-  return rows.map((row) => (typeof row === "string" ? row : `${row.label}     ${LOST_DOTS}`));
-}
 
 /**
  * A one-page parse: a plain string is one text item on its own row; a LostRow is
@@ -64,10 +58,10 @@ function chunk(type: string, data: Buffer): Buffer {
   return out;
 }
 
-/** An 8-bit RGBA PNG: white, or random pixels (incompressible, to breach the size caps). */
-export function pagePng(width = PAGE_W, height = PAGE_H, fill: "white" | "noise" = "white"): Buffer {
+/** A white 8-bit RGBA PNG. */
+function pagePng(width = PAGE_W, height = PAGE_H): Buffer {
   const stride = width * 4;
-  const raw = fill === "white" ? Buffer.alloc(height * (stride + 1), 0xff) : randomBytes(height * (stride + 1));
+  const raw = Buffer.alloc(height * (stride + 1), 0xff);
   for (let y = 0; y < height; y++) raw[y * (stride + 1)] = 0;
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
@@ -84,16 +78,6 @@ export function pagePng(width = PAGE_W, height = PAGE_H, fill: "white" | "noise"
 
 /** Minimal PDF bytes whose page boxes pass pdfPageBoxRefusal. */
 export const PLAIN_PDF = "%PDF-1.4\n1 0 obj\n<< /Type /Page /MediaBox [0 0 595 842] >>\nendobj\n%%EOF\n";
-
-/** OCR items as liteparse returns them for a one-row crop: left to right on one line. */
-export function ocrRow(...parts: Array<[string, number?]>): OcrTextItem[] {
-  let x = 4;
-  return parts.map(([text, confidence = 0.95]) => {
-    const item = { text, x, y: 12, width: text.length * 7, height: 13, confidence };
-    x += item.width + 10;
-    return item;
-  });
-}
 
 /** The row top of `lostValueParse` row `index`, and the top of its blank-proof band (two leader heights above). */
 export const rowY = (index: number) => 40 + 14 * index;

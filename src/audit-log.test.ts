@@ -419,10 +419,10 @@ describe("audit log Markdown rendering", () => {
     auditLog.logAudit({
       tool: "process_accounting_document", action: "CREATED", entity_type: "purchase_invoice", entity_id: 7,
       summary: "Created purchase invoice from a verified reading",
-      details: { image_ocr_agreed_fields: ["invoice_date"], corrected_fields: [], nested: [{ a: 1 }] },
+      details: { blank_leader_lines: ["p1:004"], corrected_fields: [], nested: [{ a: 1 }] },
     });
     const log = auditLog.getAuditLog();
-    expect(log).toContain("| Image Ocr Agreed Fields | invoice\\_date |");
+    expect(log).toContain("| Blank Leader Lines | p1:004 |");
     expect(log).not.toMatch(/Corrected Fields|Nested/);
   });
 

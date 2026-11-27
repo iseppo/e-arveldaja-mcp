@@ -1,57 +1,62 @@
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, beforeAll } from "vitest";
-import { LiteParse, type ParsedPage, type TextItem } from "@llamaindex/liteparse";
+import { LiteParse, type ParsedPage } from "@llamaindex/liteparse";
 import {
   buildLeaderOverlayPdf,
   LEADER_ROWS,
   type LeaderOverlayOptions,
 } from "../__fixtures__/document-reading/leader-overlay-pdf.js";
 import { cropPng } from "../png-crop.js";
+import { parseDocument } from "../document-parser.js";
+import { buildReadingPacket } from "../document-reading-packet.js";
+import { packetInputFromParse } from "../tools/document-text-hazards.js";
 
-// Real liteparse + Tesseract on generated PDFs (F-LITEPARSE-LEADER-OVERLAY,
-// plan lost-value-image-ocr Step 1). First use downloads the eng+est
-// traineddata (~31 MB); CI caches it. A download failure fails the suite —
-// nothing here is skipped.
+// Real liteparse on generated dot-leader PDFs (F-LITEPARSE-LEADER-OVERLAY):
+// the tripwire for the upstream leader bug, and the page geometry the
+// blank-leader proof's band crops rely on. Nothing here is skipped.
 const SLOW = 180_000;
 const DPI = 300;
-/** Crop geometry fixed by Step 1: label left − 10 pt, leader band ± 0.4·h. */
-const LABEL_PAD_PT = 10;
-const BAND_PAD = 0.4;
-const LEADER_TAIL = /^\.{4,}$/;
-
 const textParser = new LiteParse({ ocrEnabled: false, outputFormat: "text", preserveVerySmallText: true, quiet: true });
 const renderer = new LiteParse({ ocrEnabled: false, dpi: DPI, quiet: true });
-const ocrParser = new LiteParse({ ocrEnabled: true, ocrLanguage: "eng+est", dpi: DPI, quiet: true, ocrFailureFatal: true });
 
 async function firstPage(options: LeaderOverlayOptions): Promise<ParsedPage> {
   const result = await textParser.parse(buildLeaderOverlayPdf(options));
   return result.pages[0]!;
 }
 
-function rowItems(page: ParsedPage, label: string): { label: TextItem; leader: TextItem } {
-  const labelItem = page.textItems.find(item => item.text === label);
-  if (!labelItem) throw new Error(`no label item ${label}`);
-  const leader = page.textItems.find(item => LEADER_TAIL.test(item.text) && Math.abs(item.y - labelItem.y) < 0.5);
-  if (!leader) throw new Error(`no leader item on ${label}`);
-  return { label: labelItem, leader };
-}
-
-describe("lost-value image path: liteparse tripwire and crop OCR", () => {
+describe("dot-leader rows: liteparse tripwire and page geometry", () => {
   let full: ParsedPage;
 
   beforeAll(async () => {
     full = await firstPage({ variant: "full" });
   }, SLOW);
 
-  it("drops every leader-row value in full and no_label, keeps them in short_leader", async () => {
-    const noLabel = await firstPage({ variant: "no_label" });
-    const short = await firstPage({ variant: "short_leader" });
+  // Tripwire: liteparse < 2.21.2 dropped the value after a dot leader (Google Cloud invoices; upstream #622,
+  // fixed in #623). The image-crop transcription path that worked around it was removed in 0.43.0; the
+  // text_layer_value_lost hold still catches a lost value. If this fails, liteparse lost values again: the
+  // documents are held and the owner types them, so check the dependency before anything else.
+  it("keeps every leader-row value in full, no_label, label_first and short_leader", async () => {
+    const others = await Promise.all((["no_label", "label_first", "short_leader"] as const).map((variant) => firstPage({ variant })));
     for (const row of LEADER_ROWS) {
-      expect(full.text).not.toContain(row.value);
-      expect(noLabel.text).not.toContain(row.value);
-      expect(short.text).toContain(row.value);
+      for (const page of [full, ...others]) expect(page.text).toContain(row.value);
     }
-    // The surviving leader tail sits on the label's row (the hold's source).
-    for (const row of LEADER_ROWS) expect(() => rowItems(full, row.label)).not.toThrow();
+  }, SLOW);
+
+  // The packet-level tripwire: the labelled variants (Google's pattern is `full`) raise no hold. `no_label` (no
+  // label ever drawn) is left out: its values come back glued to the dots ("....example.org"), and the packet
+  // conservatively holds a glued cell without a digit; that is the detector's choice, not a lost value.
+  it("raises no text_layer_value_lost hold on the production parse of the labelled variants", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "leader-tripwire-")));
+    for (const variant of ["full", "label_first", "short_leader"] as const) {
+      const path = join(dir, `${variant}.pdf`);
+      writeFileSync(path, buildLeaderOverlayPdf({ variant }));
+      const parsed = await parseDocument(path);
+      const packet = buildReadingPacket(packetInputFromParse(parsed, "a".repeat(64), "tripwire"));
+      expect({ variant, holds: packet.holds.map((hold) => hold.code) }).toEqual({ variant, holds: expect.not.arrayContaining(["text_layer_value_lost"]) });
+      for (const row of LEADER_ROWS) expect(packet.lines.map((line) => line.text).join("\n")).toContain(row.value);
+    }
   }, SLOW);
 
   it("places items and pixels the same on a page whose MediaBox origin is not zero", async () => {
@@ -65,31 +70,5 @@ describe("lost-value image path: liteparse tripwire and crop OCR", () => {
     const [b] = await renderer.screenshot(buildLeaderOverlayPdf(offsetOptions), [1]);
     const band = { x: 0, y: 1000, width: a!.width, height: 400 };
     expect((await cropPng(b!.imageBuffer, band)).equals(await cropPng(a!.imageBuffer, band))).toBe(true);
-  }, SLOW);
-
-  it("recovers the lost date and number from a 300-dpi row crop OCR'd from a Buffer", async () => {
-    const [shot] = await renderer.screenshot(buildLeaderOverlayPdf({ variant: "full" }), [1]);
-    expect(shot!.width / full.width).toBeCloseTo(DPI / 72, 2);
-    expect(shot!.height / full.height).toBeCloseTo(DPI / 72, 2);
-    const scale = shot!.width / full.width;
-    const expected: Array<[string, string]> = [["Invoice number", "1234567890"], ["Invoice date", "31. juuli 2026"]];
-    for (const [label, value] of expected) {
-      const { label: labelItem, leader } = rowItems(full, label);
-      const pad = BAND_PAD * leader.height;
-      const x0 = labelItem.x - LABEL_PAD_PT;
-      const crop = await cropPng(shot!.imageBuffer, {
-        x: x0 * scale,
-        y: (leader.y - pad) * scale,
-        width: (full.width - x0) * scale,
-        height: (leader.height + 2 * pad) * scale,
-      });
-      const result = await ocrParser.parse(crop);
-      const items = result.pages[0]?.textItems ?? [];
-      const text = items.map(item => item.text).join(" ");
-      expect(text).toContain(value);
-      expect(text.replace(/\.{2,}/g, " ").replace(/\s+/g, "")).toContain(label.replace(/\s+/g, ""));
-      const valueItem = items.find(item => item.text.includes(value));
-      expect(valueItem?.confidence ?? 0).toBeGreaterThanOrEqual(0.6);
-    }
   }, SLOW);
 });

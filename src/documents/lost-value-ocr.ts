@@ -1,7 +1,7 @@
-// IO seam of the lost-value image path: renders the pages of a held document,
-// crops the rows whose value the text layer lost, and OCRs a crop at verify.
-// Every failure is an absent crop or an unavailable OCR; the caller holds.
-// Plan: .omc/plans/lost-value-image-ocr.md Step 3.
+// IO seam of the blank-leader proof: renders the page of a lost-leader row,
+// crops its band and OCRs it, so a signature or receipt line drawn as an empty
+// dot leader is not held as a lost value. Every failure proves nothing; the
+// caller keeps the hold.
 
 import { readFile } from "node:fs/promises";
 import {
@@ -16,19 +16,16 @@ import {
   LOST_VALUE_RENDER_DPI,
   leaderRowBand,
   leaderRowIsBlank,
-  locateLostValueRects,
   ocrItemsOnPage,
   pdfPageBoxRefusal,
   rectToPixels,
   type LostValuePage,
   type LostValueRect,
-  type OcrItem,
 } from "../document-reading-lost-value.js";
 import { croppedPixels, cropPng, PNG_CROP_MAX_INPUT_PIXELS, PngCropError } from "../png-crop.js";
 
 export const LOST_VALUE_MAX_CROPS = 6;
-export const LOST_VALUE_MAX_TOTAL_BYTES = 256 * 1024;
-/** Distinct pages rendered per read: lost rows on more pages send none (`over_budget`). */
+/** Distinct pages rendered per proof: lost rows on more pages prove nothing. */
 export const LOST_VALUE_MAX_PAGES = 2;
 
 /** Injectable render/OCR (tests); the default goes to liteparse. Calls resolve lazily so a mocked parser module stays inert. */
@@ -52,17 +49,6 @@ function pagesOf(parsed: ParsedDocument): LostValuePage[] {
     items: (page.textItems ?? []).map(({ text, x, y, width, height, rotation, confidence }) =>
       ({ text, x, y, width, height, ...(rotation !== undefined ? { rotation } : {}), ...(confidence !== undefined ? { ocr: true } : {}) })),
   }));
-}
-
-/** The crop rectangle of every locatable lost line; none for a non-PDF or a PDF whose page boxes are refused. */
-export async function lostValueRects(
-  filePath: string,
-  parsed: ParsedDocument,
-  packet: Pick<ReadingPacket, "lines" | "blank_leader_lines">,
-): Promise<Map<string, LostValueRect>> {
-  const bytes = await readFile(filePath);
-  if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") return new Map();
-  return locateLostValueRects(packet, pagesOf(parsed), await pdfPageBoxRefusal(bytes));
 }
 
 async function cropOf(
@@ -104,86 +90,6 @@ async function cropWithRect(
   return { png, covered: { x: cut.x / sx, y: cut.y / sy, width: cut.width / sx, height: cut.height / sy } };
 }
 
-export type LostValueCrops =
-  | { images: Array<{ line: string; png: Buffer }> }
-  | { omitted: "over_budget" };
-
-/**
- * mode='read': one PNG crop per locatable lost line, in packet order. More than
- * six lines or two pages, a crop over 64 KB or more than 256 KB in all sends none
- * (`over_budget`). A line whose page cannot be rendered or cropped gets no image.
- * Pages are cropped one at a time; a page's render is dropped before the next.
- */
-export async function buildLostValueCrops(
-  filePath: string,
-  parsed: ParsedDocument,
-  packet: Pick<ReadingPacket, "lines" | "blank_leader_lines">,
-  seam: LostValueSeam = defaultLostValueSeam,
-): Promise<LostValueCrops> {
-  if (!seam.available()) return { images: [] };
-  const rects = await lostValueRects(filePath, parsed, packet);
-  if (rects.size > LOST_VALUE_MAX_CROPS) return { omitted: "over_budget" };
-  const byPage = new Map<number, Array<{ index: number; rect: LostValueRect }>>();
-  packet.lines.forEach((line, index) => {
-    const rect = rects.get(line.id);
-    if (rect) byPage.set(rect.page, [...(byPage.get(rect.page) ?? []), { index, rect }]);
-  });
-  if (byPage.size > LOST_VALUE_MAX_PAGES) return { omitted: "over_budget" };
-  const images: Array<{ index: number; line: string; png: Buffer }> = [];
-  let total = 0;
-  for (const entries of byPage.values()) {
-    // Scoped to this page, so its full 300-dpi render is released before the next page renders.
-    const rendered = new Map<number, Promise<{ png: Buffer; width: number; height: number }>>();
-    for (const { index, rect } of entries) {
-      let png: Buffer;
-      try {
-        png = await cropOf(filePath, parsed, rect, seam, rendered);
-      } catch (error) {
-        if (error instanceof PngCropError && error.message === "crop too large") return { omitted: "over_budget" };
-        continue;
-      }
-      total += png.length;
-      if (total > LOST_VALUE_MAX_TOTAL_BYTES) return { omitted: "over_budget" };
-      images.push({ index, line: rect.line, png });
-    }
-  }
-  return { images: images.sort((a, b) => a.index - b.index).map(({ line, png }) => ({ line, png })) };
-}
-
-export type LostValueOcr =
-  | { ok: true; items: OcrItem[]; anchor: string }
-  | { ok: false; reason: "crop_unavailable" | "ocr_unavailable" };
-
-/**
- * mode='verify': re-renders and re-crops the cited line exactly as read did,
- * then OCRs the crop. The OCR items go only to the matcher, never to the client.
- */
-export async function ocrLostValueLine(
-  filePath: string,
-  parsed: ParsedDocument,
-  rects: Map<string, LostValueRect>,
-  line: string,
-  seam: LostValueSeam = defaultLostValueSeam,
-  rendered = new Map<number, Promise<{ png: Buffer; width: number; height: number }>>(),
-): Promise<LostValueOcr> {
-  const rect = rects.get(line);
-  if (!rect) return { ok: false, reason: "crop_unavailable" };
-  let png: Buffer;
-  try {
-    png = await cropOf(filePath, parsed, rect, seam, rendered);
-  } catch {
-    return { ok: false, reason: "crop_unavailable" };
-  }
-  let result: OcrPngResult;
-  try {
-    result = await seam.ocr(png);
-  } catch {
-    return { ok: false, reason: "ocr_unavailable" };
-  }
-  if (!result.ok) return { ok: false, reason: "ocr_unavailable" };
-  return { ok: true, items: result.items, anchor: rect.anchor };
-}
-
 /** Proves lost-leader lines blank from the page image; `blankLeaderLines` on a seam, or a stub in tests. */
 export type BlankLeaderProof = (
   filePath: string, parsed: ParsedDocument, packet: Pick<ReadingPacket, "lines" | "blank_leader_lines">,
@@ -222,7 +128,7 @@ export async function blankLeaderLines(
     for (const lineId of ids) {
       const band = leaderRowBand(packet, lineId, page);
       if (!band) continue;
-      const rect: LostValueRect = { line: lineId, page: pageNum, x: 0, y: band.y0, width: page.width, height: band.y1 - band.y0, anchor: "" };
+      const rect: LostValueRect = { line: lineId, page: pageNum, x: 0, y: band.y0, width: page.width, height: band.y1 - band.y0 };
       let crop: Awaited<ReturnType<typeof cropWithRect>>;
       try {
         crop = await cropWithRect(filePath, parsed, rect, seam, rendered);
