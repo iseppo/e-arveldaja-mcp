@@ -195,6 +195,14 @@ export const SUGGEST_DEFAULT_MIN_CONFIDENCE = 50;
 const DOCUMENT_REFERENCE_POINTS = 30;
 const DOCUMENT_REFERENCE_CONFIDENCE_CAP = 85;
 
+/** Days from an invoice date to the payment date (positive when the invoice is earlier); undefined if unreadable. */
+function signedDayGap(invoiceDate: string | undefined, paymentDate: string): number | undefined {
+  const parse = (value: string | undefined) => (value && /^\d{4}-\d{2}-\d{2}/.test(value) ? Date.parse(`${value.slice(0, 10)}T00:00:00Z`) : NaN);
+  const a = parse(invoiceDate);
+  const b = parse(paymentDate);
+  return Number.isNaN(a) || Number.isNaN(b) ? undefined : Math.round((b - a) / 86_400_000);
+}
+
 export async function runSuggestMatches(
   api: ApiContext,
   input: SuggestMatchesInput,
@@ -244,6 +252,8 @@ export async function runSuggestMatches(
 
   for (const tx of unconfirmed) {
     const candidates: MatchCandidate[] = [];
+    // Invoice date per candidate, for the tie-break below (not part of the payload).
+    const invoiceDateOf = new Map<string, string | undefined>();
     const documentReferenceByInvoiceId = new Map<number, { inv: PurchaseInvoice; matchedReference: string }>();
     const { allowSaleInvoices, allowPurchaseInvoices } = getInvoiceMatchEligibility(tx);
 
@@ -251,6 +261,7 @@ export async function runSuggestMatches(
       for (const inv of getIndexedCandidates(saleIndex, tx.ref_number, tx.amount, tx.base_amount)) {
         const { confidence, reasons, partiallyPaidWarning } = matchScore(tx, inv, tx.amount);
         if (confidence >= threshold) {
+          invoiceDateOf.set(`sale_invoice:${inv.id}`, inv.create_date ?? undefined);
           candidates.push({
             type: "sale_invoice",
             id: inv.id!,
@@ -282,6 +293,7 @@ export async function runSuggestMatches(
         }
         if (confidence >= threshold) {
           if (matchedReference !== undefined) documentReferenceByInvoiceId.set(inv.id!, { inv, matchedReference });
+          invoiceDateOf.set(`purchase_invoice:${inv.id}`, inv.create_date ?? undefined);
           candidates.push({
             type: "purchase_invoice",
             id: inv.id!,
@@ -300,8 +312,20 @@ export async function runSuggestMatches(
     }
 
     if (candidates.length > 0) {
-      candidates.sort((a, b) => b.confidence - a.confidence);
+      // Equal scores (e.g. a monthly subscription of one amount) are ordered by the invoice date: one dated on or
+      // before the payment beats a later one, then the nearest date wins. The tie is still reported for review.
+      const dateRank = (candidate: MatchCandidate): [number, number] => {
+        const days = tx.date ? signedDayGap(invoiceDateOf.get(`${candidate.type}:${candidate.id}`), tx.date) : undefined;
+        return days === undefined ? [2, 0] : [days >= 0 ? 0 : 1, Math.abs(days)];
+      };
+      candidates.sort((a, b) => {
+        if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+        const [ra, da] = dateRank(a);
+        const [rb, db] = dateRank(b);
+        return ra - rb || da - db;
+      });
       const bestMatch = candidates[0]!;
+      const tiedWithBest = candidates.filter((candidate) => candidate.confidence === bestMatch.confidence).length;
       // A document-reference invoice that did not win this row is listed
       // separately so it is not hidden behind the chosen best match.
       for (const candidate of candidates.slice(1)) {
@@ -373,6 +397,11 @@ export async function runSuggestMatches(
       }
       if (bestMatch.partially_paid_warning) {
         manualReviewNotes.push("Invoice is PARTIALLY_PAID; verify the remaining open balance before confirming.");
+      }
+      if (tiedWithBest > 1) {
+        manualReviewNotes.push(
+          `${tiedWithBest} invoices score equally; the one dated nearest on or before the payment is suggested. `
+          + "Check the invoice number or period before confirming.");
       }
       if (ambiguousForeignBase) {
         manualReviewNotes.push(

@@ -645,6 +645,20 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
     expect(result.documentReferenceCandidates).toBeUndefined();
   });
 
+  it("orders equally scored invoices by date: the nearest dated on or before the payment wins, and the tie is flagged", async () => {
+    // Live 2026-11-27: two 13.60 Google Workspace invoices (30.09 and 31.10), paid 01.10 and 01.11.
+    const sep = { ...ticketInvoice(801, null, "5708719788"), create_date: "2026-09-30" };
+    const oct = { ...ticketInvoice(802, null, "5731690150"), create_date: "2026-10-31" };
+    const paid = (id: number, date: string) => ({ ...cardTx(id, "Google Workspace"), date });
+    for (const purchases of [[sep, oct], [oct, sep]]) {
+      const result = await suggest([paid(1, "2026-10-01"), paid(2, "2026-11-01")], purchases, 30);
+      const byTx = Object.fromEntries(result.matches.map((match) => [match.transaction_id, match]));
+      expect(byTx[1]!.best_match.id).toBe(801);
+      expect(byTx[2]!.best_match.id).toBe(802);
+      expect(byTx[1]!.manual_review_required).toContain("2 invoices score equally");
+    }
+  });
+
   it("also matches the invoice number itself as a whole token", async () => {
     const result = await suggest([cardTx(7, "Payment INV-2026-000431 card")], [ticketInvoice(701, null, "INV-2026-000431")]);
     expect(result.matches[0]!.best_match.match_reasons).toEqual(["exact_amount", "document_reference"]);
