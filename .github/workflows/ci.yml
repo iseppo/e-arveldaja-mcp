@@ -41,7 +41,8 @@ jobs:
       - name: Unit tests
         run: npm test
 
-      # The lost-value image test OCRs with liteparse's Tesseract, which reads
+      # The dot-leader tripwire parses through parseDocument, and liteparse OCRs the
+      # synthetic page (as it does Google invoices) with Tesseract, which reads
       # eng+est traineddata (~31 MB) from TESSDATA_PREFIX.
       - name: Cache Tesseract traineddata
         uses: actions/cache@v6

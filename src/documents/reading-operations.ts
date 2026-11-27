@@ -15,7 +15,7 @@ import type { ApiContext } from "../tools/crud-tools.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { FileInputSnapshot, FileInputSource } from "../file-input-snapshot.js";
 import { parseDocument, type ParsedDocument } from "../document-parser.js";
-import { blankLeaderLines, defaultLostValueSeam, type BlankLeaderProof, type LostValueSeam } from "./lost-value-ocr.js";
+import { blankLeaderLines, type BlankLeaderProof } from "./lost-value-ocr.js";
 import { normalizeForMatch, renderPacketLine, type PacketHoldCode, type ReadingPacket } from "../document-reading-packet.js";
 import { printedPaymentReference } from "../document-reading-reference.js";
 import {
@@ -837,9 +837,8 @@ class ReadingDocumentOperations {
   constructor(
     private readonly api: ApiContext,
     private readonly runtimeSafetyContext: RuntimeSafetyContext,
-    lostValueSeam: LostValueSeam = defaultLostValueSeam,
-    /** Signature-line proof run on every packet build; default on the render/OCR seam. */
-    private readonly proveBlank: BlankLeaderProof = (path, parsed, packet) => blankLeaderLines(path, parsed, packet, lostValueSeam),
+    /** Signature-line proof run on every packet build; default `blankLeaderLines` on liteparse. */
+    private readonly proveBlank: BlankLeaderProof = (path, parsed, packet) => blankLeaderLines(path, parsed, packet),
   ) {}
 
   /** True for a reading-domain create or confirm handle this instance issued and has not yet seen consumed. */
@@ -1418,8 +1417,7 @@ export type ReadingOperations = ReadingDocumentOperations;
 export function createReadingDocumentOperations(
   api: ApiContext,
   runtimeSafetyContext: RuntimeSafetyContext,
-  lostValueSeam?: LostValueSeam,
   proveBlank?: BlankLeaderProof,
 ): ReadingOperations {
-  return new ReadingDocumentOperations(api, runtimeSafetyContext, lostValueSeam, proveBlank);
+  return new ReadingDocumentOperations(api, runtimeSafetyContext, proveBlank);
 }

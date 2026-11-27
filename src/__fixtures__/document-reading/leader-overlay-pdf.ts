@@ -13,7 +13,7 @@
  * upstream #622, fixed in 2.21.2): the tripwire test now asserts it is kept.
  *
  * Variants:
- *  - full          the pattern above (value lost)
+ *  - full          the pattern above (value lost before liteparse 2.21.2)
  *  - no_label      the label is never drawn
  *  - label_first   the label is drawn BEFORE the leader
  *  - short_leader  the leader stops before the value column (value kept)

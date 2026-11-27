@@ -27,7 +27,7 @@ import { documentReadingEnabled } from "../config.js";
 import { jsonObjectInput } from "../tools/crud/shared.js";
 import { JSON_OUTPUT_FORMAT, PROOF_QUESTIONS, READING_INSTRUCTIONS } from "../document-reading-check.js";
 import { createReadingDocumentOperations, type VerifyDocumentResult } from "../documents/reading-operations.js";
-import type { BlankLeaderProof, LostValueSeam } from "../documents/lost-value-ocr.js";
+import type { BlankLeaderProof } from "../documents/lost-value-ocr.js";
 import type { ReadingCard } from "../document-reading-card.js";
 import { desandboxText } from "../external-text-renderer.js";
 
@@ -250,9 +250,7 @@ export interface ProcessAccountingDocumentDeps {
   elicit?: Elicitor;
   /** P2 D: the verified-draft reading modes; default EARVELDAJA_DOCUMENT_READING. */
   documentReading?: boolean;
-  /** Lost-value image path: injectable page render + crop OCR (tests); default liteparse. */
-  lostValueSeam?: LostValueSeam;
-  /** Signature-line proof on the packet build (tests); default `blankLeaderLines` on the lost-value seam. */
+  /** Signature-line proof on the packet build (tests); default `blankLeaderLines` on liteparse. */
   blankLeaderProof?: BlankLeaderProof;
 }
 
@@ -400,7 +398,7 @@ export function registerProcessAccountingDocumentTool(
   const { elicit } = deps;
   const operations = createAccountingDocumentOperations(api, runtimeSafetyContext);
   const reading = deps.documentReading ?? documentReadingEnabled();
-  const readingOperations = reading ? createReadingDocumentOperations(api, runtimeSafetyContext, deps.lostValueSeam, deps.blankLeaderProof) : undefined;
+  const readingOperations = reading ? createReadingDocumentOperations(api, runtimeSafetyContext, deps.blankLeaderProof) : undefined;
   const readingShape: Record<string, z.ZodTypeAny> = reading
     ? {
         document_reading: jsonObjectInput.optional().describe("mode='verify': the document_reading JSON object from your reading of the mode='read' packet."),

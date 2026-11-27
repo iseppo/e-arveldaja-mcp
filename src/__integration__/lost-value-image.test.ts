@@ -54,7 +54,7 @@ describe("dot-leader rows: liteparse tripwire and page geometry", () => {
       writeFileSync(path, buildLeaderOverlayPdf({ variant }));
       const parsed = await parseDocument(path);
       const packet = buildReadingPacket(packetInputFromParse(parsed, "a".repeat(64), "tripwire"));
-      expect({ variant, holds: packet.holds.map((hold) => hold.code) }).toEqual({ variant, holds: expect.not.arrayContaining(["text_layer_value_lost"]) });
+      expect({ variant, holds: packet.holds.map((hold) => hold.code) }).toEqual({ variant, holds: expect.not.arrayContaining(["text_layer_value_lost", "ocr_document"]) });
       for (const row of LEADER_ROWS) expect(packet.lines.map((line) => line.text).join("\n")).toContain(row.value);
     }
   }, SLOW);

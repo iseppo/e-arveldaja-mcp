@@ -358,14 +358,15 @@ describe("document parser", () => {
     const range = manifest.dependencies["@llamaindex/liteparse"]!;
 
     // Pinning the floor, not the range syntax: anything below 2.2.0 lacks
-    // isComplex, and 2.9.0 is the version the suite is exercised against.
-    const [, major, minor] = /^\^(\d+)\.(\d+)\./.exec(range) ?? [];
+    // isComplex, and below 2.21.2 a value after a dot leader is dropped
+    // (Google Cloud invoices; the image workaround was removed in 0.43.0).
+    const [, major, minor, patch] = /^\^(\d+)\.(\d+)\.(\d+)/.exec(range) ?? [];
     expect(Number(major)).toBe(2);
-    expect(Number(minor)).toBeGreaterThanOrEqual(9);
+    expect(Number(minor) * 1000 + Number(patch)).toBeGreaterThanOrEqual(21_002);
   });
 });
 
-describe("lost-value render/OCR seam", () => {
+describe("blank-leader proof render/OCR seam", () => {
   beforeEach(() => {
     vi.resetModules();
     parseMock.mockReset();

@@ -332,7 +332,7 @@ let stuckRenders = 0;
 
 /**
  * One page rendered to an RGBA PNG at 300 dpi (full page; liteparse ignores cropBox for screenshots). A render past
- * the timeout rejects (the caller sends no crop or holds); its native work is not cancelled, so until it settles every
+ * the timeout rejects (the blank-leader proof proves nothing, so the row stays held); its native work is not cancelled, so until it settles every
  * new render is refused at once instead of piling up more native work.
  */
 export async function renderPagePng(

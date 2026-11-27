@@ -374,7 +374,7 @@ export function applyOwnerAnswers(card: ReadingCard, values: AcceptedValues, ans
  * the reading's own has its evidence and proof answer removed before the create-time re-run, so these codes say
  * nothing about it.
  */
-export const RECHECK_EVIDENCE_PROOF_CODES = [
+const RECHECK_EVIDENCE_PROOF_CODES = [
   "missing_evidence", "quote_not_printed", "proof_problem",
   "label_quote_missing", "label_quote_not_printed", "label_quote_no_letter", "label_quote_overlaps_value",
 ] as const satisfies readonly HoldCode[];
@@ -398,7 +398,7 @@ export const RECHECK_ALLOWED_CODES: { readonly [Source in RecheckFieldSource]: r
 };
 
 /** True when `hold` is on a field of a listed source whose allow-list names its code. */
-export function allowedForSource(hold: { code: HoldCode; field?: string }, sources: Partial<Record<ReadingField, RecheckFieldSource>>): boolean {
+function allowedForSource(hold: { code: HoldCode; field?: string }, sources: Partial<Record<ReadingField, RecheckFieldSource>>): boolean {
   const source = hold.field === undefined ? undefined : sources[hold.field as ReadingField];
   return source !== undefined && RECHECK_ALLOWED_CODES[source].includes(hold.code);
 }
@@ -408,7 +408,7 @@ export function allowedForSource(hold: { code: HoldCode; field?: string }, sourc
  * evidence and gets a neutral proof answer (its value is not the reading's own). Undefined when the reading or
  * proof has no evidence/answers object.
  */
-export function checkSubstituted(
+function checkSubstituted(
   packet: ReadingPacket,
   reading: Record<string, unknown>,
   proof: Record<string, unknown>,

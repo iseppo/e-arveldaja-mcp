@@ -10,7 +10,7 @@ import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.j
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { bookingDrift, createReadingDocumentOperations, deferredBookingDrift, draftReadbackMismatches, historyTitleNotPrinted, itemTitleHasDate, READING_CONFIRM_DOMAIN, READING_PLAN_DOMAIN, resolveItemsSource, titleWordsMatch } from "./reading-operations.js";
 import { WRONG_COMPANY_SIGNALS } from "./operations.js";
-import type { BlankLeaderProof, LostValueSeam } from "./lost-value-ocr.js";
+import type { BlankLeaderProof } from "./lost-value-ocr.js";
 import {
   BASE_LINES, FIXTURE_NOW, HISTORY_DETAIL, HISTORY_INVOICE, packetFor, readingApi, readingFor, readingParse, SUPPLIER_ID, type ReadingCaseInput,
   served, ownClient, supplierClient,
@@ -35,7 +35,7 @@ function writePdf(contents: string): { path: string; sha256: string } {
 }
 
 /** A small in-memory e-arveldaja: creates become live drafts that the uncached scans see. */
-function world(lostValueSeam?: LostValueSeam, proveBlank: BlankLeaderProof = async () => []) {
+function world(proveBlank: BlankLeaderProof = async () => []) {
   const rows: Array<Record<string, unknown>> = [HISTORY_INVOICE];
   const details: Record<number, Record<string, unknown>> = { [HISTORY_INVOICE.id]: HISTORY_DETAIL };
   let nextId = 900;
@@ -64,7 +64,7 @@ function world(lostValueSeam?: LostValueSeam, proveBlank: BlankLeaderProof = asy
   const confirm = vi.fn(async (id: number) => { details[id]!.status = "CONFIRMED"; return {}; });
   (api.purchaseInvoices as unknown as Record<string, unknown>).confirm = confirm;
   const runtime = createTestRuntimeSafetyContext();
-  const ops = createReadingDocumentOperations(api, runtime, lostValueSeam, proveBlank);
+  const ops = createReadingDocumentOperations(api, runtime, proveBlank);
   return { api, runtime, ops, rows, details, commit, createAndSetTotals, confirm };
 }
 
@@ -504,7 +504,7 @@ describe("Step 0: a date lost under a leader is typed and re-checked at create (
     // At create the proof fails, or proves a different line (the card was built on the other line being lost).
     for (const atCreate of [[allkiri, vastu], [allkiri], [vastu], []]) {
       let proven = [allkiri, vastu];
-      const w = world(undefined, async () => proven);
+      const w = world(async () => proven);
       mockedParse.mockResolvedValue(readingParse(lines));
       const file = writePdf(`%PDF signature ${atCreate.join(",")}`);
       const verify = await verified(w, file, {}, lines);

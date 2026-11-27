@@ -178,7 +178,7 @@ export function leaderRowBand(
   const sameText = packet.lines.filter((other) => other.page === line.page && compactNfc(other.text.split(COLUMN_MARK).join(" ")) === signature);
   if (sameText.length !== 1) return undefined;
   const leaderRun = (text: string) => new RegExp(LEADER_RUN_RE.source, "u").exec(text);
-  // The row is the items around a leader-bearing item whose joined text is exactly the line (as for the crops).
+  // The row is the items around a leader-bearing item whose joined text is exactly the line.
   const rows = page.items
     .filter((item) => !item.ocr && leaderRun(item.text))
     .map((item) => rowOf(page, item).filter((member) => !member.ocr))
