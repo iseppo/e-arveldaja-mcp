@@ -52,7 +52,7 @@ import {
   type ReconciliationExecutionCommand,
 } from "../../tools/bank-reconciliation-plan.js";
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
-import { documentReferenceOnTransaction } from "./document-reference.js";
+import { documentReferenceOnTransaction, otherInvoiceNamedInText, saleInvoiceNumber } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, type MatchCandidate } from "./match-score.js";
 import { hasMeaningfulComparableAmount, resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
@@ -238,6 +238,11 @@ export async function runSuggestMatches(
 
   const saleIndex = buildInvoiceIndex(openSales);
   const purchaseIndex = buildInvoiceIndex(openPurchases);
+  // Every invoice a payment text may name ("Arve nr 128"); paid ones too, as in the exact-confirm veto.
+  const namedInvoicePool = [
+    ...openSales.map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
+    ...allPurchases.map(inv => ({ type: "purchase_invoice" as const, id: inv.id!, number: inv.number ?? "", clients_id: inv.clients_id })),
+  ];
   // Cross-mechanism duplicate guard (Task 3): resolve bank dimensions once so
   // each matched row can be checked against already-booked cash movements.
   const suggestBankDimsResult = await resolveBankDimensionsSafe(api);
@@ -265,7 +270,7 @@ export async function runSuggestMatches(
           candidates.push({
             type: "sale_invoice",
             id: inv.id!,
-            number: inv.number ?? `${inv.number_prefix ?? ""}${inv.number_suffix}`,
+            number: saleInvoiceNumber(inv),
             client_name: inv.client_name ?? "",
             clients_id: inv.clients_id,
             gross_price: inv.gross_price ?? 0,
@@ -397,6 +402,19 @@ export async function runSuggestMatches(
       }
       if (bestMatch.partially_paid_warning) {
         manualReviewNotes.push("Invoice is PARTIALLY_PAID; verify the remaining open balance before confirming.");
+      }
+      const namedOther = otherInvoiceNamedInText(
+        tx.description,
+        bestMatch.number,
+        namedInvoicePool.filter(other =>
+          other.type === bestMatch.type && other.id !== bestMatch.id && other.clients_id === bestMatch.clients_id),
+      );
+      if (namedOther !== undefined) {
+        // Kept below the 90 auto-confirm threshold: the text contradicts the reference or amount behind this match.
+        bestMatch.confidence = Math.min(bestMatch.confidence, DOCUMENT_REFERENCE_CONFIDENCE_CAP);
+        manualReviewNotes.push(
+          `The payment text names invoice number ${namedOther.number} (${namedOther.type} #${namedOther.id}), not this invoice's `
+          + `number ${bestMatch.number}; check which invoice was paid before confirming.`);
       }
       if (tiedWithBest > 1) {
         manualReviewNotes.push(

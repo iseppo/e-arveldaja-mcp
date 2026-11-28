@@ -3695,7 +3695,9 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
       /(?<![A-Za-zÀ-ž])(?:invoice|arve):[ \t]*#?((?=(?:[A-Z0-9/_-]*?\d){5})[A-Z0-9][A-Z0-9/_-]*)/i,
     ],
     [
-      /(?:tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\t .-]*([A-Z0-9/_-]{3,})/i,
+      // An order number may start with a letters-only prefix and a dot (Google Play "SOP.3356-6044-2412-51952"); a dot
+      // after a digit still reads as a cut-short value (ORD1.55).
+      /(?:tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\t .-]*((?:(?!(?:no|nr|ref)\.)[A-Z]{2,}\.(?=[A-Z0-9]))?[A-Z0-9/_-]{3,})/i,
     ],
   ];
 
@@ -3910,7 +3912,7 @@ function supplierNameSource(text: string, fileName: string, supplierName: string
 function invoiceNumberSource(text: string, invoiceNumber: string): { source: FieldProvenance["source"]; rationale?: string } {
   if (invoiceNumber.startsWith("AUTO-")) return { source: "fallback", rationale: "filename_token" };
   const labelPatterns = [
-    /(?:arve(?:\/tehingu)?(?:-saateleht)?\s*(?:nr|number|no\.?)|invoice\s*(?:nr|number|no\.?)|dokumendi\s*nr|receipt\s*(?:nr|number|no\.?)|tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\s.-]*([A-Z0-9/_-]{3,})/i,
+    /(?:arve(?:\/tehingu)?(?:-saateleht)?\s*(?:nr|number|no\.?)|invoice\s*(?:nr|number|no\.?)|dokumendi\s*nr|receipt\s*(?:nr|number|no\.?)|tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\s.-]*((?:(?!(?:no|nr|ref)\.)[A-Z]{2,}\.(?=[A-Z0-9]))?[A-Z0-9/_-]{3,})/i,
     /(?:number|nr|no\.?)[:#\s-]*([A-Z0-9/_-]{3,})/i,
   ];
   for (const pattern of labelPatterns) {
@@ -4271,7 +4273,7 @@ export function looksLikeOfferDocument(text: string): boolean {
   return invoiceIndex < 0 || offerIndex < invoiceIndex;
 }
 
-export function classifyReceiptDocument(text: string, fileName: string): ReceiptClassification {
+export function classifyReceiptDocument(text: string, fileName: string, ownCompanyName?: string): ReceiptClassification {
   const combined = `${text}\n${fileName}`;
   const hasSalesInvoiceKeywords = /\b(müügiarve|sale invoice)\b/i.test(combined);
   const hasInvoiceKeywords = /\b(arve|invoice|ostuarve|bill to)\b/i.test(combined);
@@ -4282,6 +4284,15 @@ export function classifyReceiptDocument(text: string, fileName: string): Receipt
   const hasNonInvoiceConfirmationKeywords =
     /\b(see ei ole arve|this is not an invoice|tehingu kinnitus|order summary|sinu tellimuse kokkuvõte)\b/i.test(combined);
   const hasCardTerminalReceiptKeywords = /\b(kaarditerminal|card terminal|maksemeetod|makseviis)\b/i.test(combined);
+  // "Makseviis: Seppo oü kaart": paid with the active company's own card, so a purchase to book, not an owner's
+  // expense to reimburse. The value before the card word must be exactly this company's name (a bank's "Swedbank AS
+  // kaart", a seller's name or another company of the owner never counts).
+  const paidWithOwnCompanyCard = ownCompanyName !== undefined && normalizeCompanyNameShared(ownCompanyName) !== "" &&
+    text.split(/\r?\n/).some((line) => {
+      const value = /\b(?:makseviis|maksemeetod|payment method)\b[ \t:]*(.*)$/iu.exec(line)?.[1];
+      const holder = value === undefined ? undefined : /^(.+?)[ \t]+(?:kaart|card)\b/iu.exec(value.trim())?.[1];
+      return holder !== undefined && normalizeCompanyNameShared(holder) === normalizeCompanyNameShared(ownCompanyName);
+    });
 
   if (hasSalesInvoiceKeywords || looksLikeOfferDocument(text)) {
     return "unclassifiable";
@@ -4311,7 +4322,7 @@ export function classifyReceiptDocument(text: string, fileName: string): Receipt
   }
 
   if (hasReceiptKeywords || hasExpenseKeywords || hasTravelTicketKeywords || hasOrderReceiptKeywords) {
-    return "owner_paid_expense_reimbursement";
+    return paidWithOwnCompanyCard ? "purchase_invoice" : "owner_paid_expense_reimbursement";
   }
 
   return "unclassifiable";

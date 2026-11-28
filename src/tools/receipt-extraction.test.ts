@@ -3104,6 +3104,10 @@ describe("extractInvoiceNumber", () => {
   it("does not treat section labels as invoice numbers", () => {
     expect(extractInvoiceNumber("Arve Saatja nimi\nArve/Tehingu nr UPMPCA26F6IB", "delfi.pdf")).toBe("UPMPCA26F6IB");
     expect(extractInvoiceNumber("Arve aadress:\nTellimuse number: E-H9J241K2", "ikea.pdf")).toBe("E-H9J241K2");
+    // A label abbreviation is not a prefix of the number.
+    expect(extractInvoiceNumber("Tellimuse number: No.12345", "x.pdf")).toBe("12345");
+    // Live 2026-11-28: a Google Play receipt's order number with a letters-only prefix and a dot.
+    expect(extractInvoiceNumber("Tellimuse number: SOP.3356-6044-2412-51952\nTellimuse kuupäev: 20. nov 2026", "gp.pdf")).toBe("SOP.3356-6044-2412-51952");
   });
 
   it("does not confuse registry-code labels with invoice numbers", () => {
@@ -3190,6 +3194,17 @@ describe("classifyReceiptDocument", () => {
   it("classifies travel tickets and order confirmations as reimbursement-style receipts", () => {
     expect(classifyReceiptDocument("Pileti nr 241028846820\nLux Express Estonia AS", "ticket.pdf")).toBe("owner_paid_expense_reimbursement");
     expect(classifyReceiptDocument("Order details\nPayment method: Pay with bank", "beep.png")).toBe("owner_paid_expense_reimbursement");
+    // Live 2026-11-28: paid with the active company's own card, so a purchase to book, not an owner's expense.
+    const gp = "Teie Google Play tellimuse kviitung\nKokku: 109,99 €\nMakseviis: Seppo oü kaart";
+    expect(classifyReceiptDocument(gp, "gp.pdf", "Seppo OÜ")).toBe("purchase_invoice");
+    expect(classifyReceiptDocument("Receipt\nPayment method: Acme Ltd card ending 1234", "r.pdf", "Acme Ltd")).toBe("purchase_invoice");
+    // Another company of the owner, a bank, a seller, an English "as", or no known company name: still held.
+    expect(classifyReceiptDocument(gp, "gp.pdf", "Seppo AI OÜ")).toBe("owner_paid_expense_reimbursement");
+    expect(classifyReceiptDocument(gp, "gp.pdf")).toBe("owner_paid_expense_reimbursement");
+    for (const line of ["Makseviis: Swedbank AS kaart", "Payment method: Paid as Visa card ending 1234",
+      "Maksemeetod: kaart; Müüja: Seppo OÜ; kaart ****1234", "Payment method Visa 1234   Seppo OÜ   Card"]) {
+      expect(classifyReceiptDocument(`Kviitung\n${line}`, "k.pdf", "Seppo OÜ"), line).toBe("owner_paid_expense_reimbursement");
+    }
   });
 
   it("classifies non-invoice confirmations as reimbursement-style review items", () => {

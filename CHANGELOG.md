@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A bank payment whose text names a different invoice is no longer confirmed automatically.** Before, a payment described as "Arve nr 128" but carrying invoice 127's reference number scored 127 at the auto-confirm level with no warning, so the exact-match confirm would have settled the wrong invoice (found replaying real 2026 payments: 0.43.1 confirmed 127). Now the row goes to review, and the suggestion says which invoice the text names. Details: a new veto reads invoice numbers behind an invoice-number label in the visible payment text (`arve`, `invoice`, `inv`, `arv` with optional `nr`/`no`/`number`; short numbers included) and, when the text names the number of another invoice of the same kind and client and not the matched one's, `execute_auto_confirm` skips the row (`payment_text_names_other_invoice`) and `suggest` caps the confidence at 85 with a `manual_review_required` note. It never selects an invoice; the strong document-reference rule is unchanged. On the same replay (41 real repeating-supplier payments) every other suggestion is unchanged.
+- **Google Play receipts: the order number is read, and a receipt paid with the company's card is a purchase, not an owner's expense.** "Tellimuse number: SOP.3356-6044-2412-51952" fell back to an `AUTO-…` number because of the dot after the letters prefix; a receipt printing "Makseviis: Seppo oü kaart" was classified `owner_paid_expense_reimbursement`. Details: an order/booking/ticket number may start with a letters-only prefix and a dot (a dot after a digit still reads as cut short, `ORD1.55`); a payment-method line whose card holder is exactly the active company's name ("Makseviis: Seppo oü kaart") classifies a receipt as `purchase_invoice`; a bank's, a seller's or another company's name never does, and `No.`/`Nr.`/`Ref.` are never a number prefix. On the 75-document owner corpus only this receipt changes.
+
 ## [0.43.1] - 2026-11-28
 
 ### Changed

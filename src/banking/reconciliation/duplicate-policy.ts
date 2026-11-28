@@ -14,7 +14,7 @@ import {
 import { transactionCurrency } from "./amount-resolution.js";
 import { normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
-import { documentReferenceOnTransaction } from "./document-reference.js";
+import { documentReferenceOnTransaction, otherInvoiceNamedInText, saleInvoiceNumber } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
@@ -241,7 +241,7 @@ export function collectExactMatchCandidates(
         isRefNumberExactMatch(tx, inv, "sale_invoice", reasons, saleIndex, purchaseIndex, unverifiedMarkerMatches);
       if (confidence >= threshold || byRule) {
         candidates.push({
-          type: "sale_invoice", id: inv.id!, number: inv.number ?? "",
+          type: "sale_invoice", id: inv.id!, number: saleInvoiceNumber(inv),
           client_name: inv.client_name ?? "", clients_id: inv.clients_id,
           gross_price: inv.gross_price ?? 0, payment_status: inv.payment_status ?? "NOT_PAID",
           partially_paid_warning: false, confidence, match_reasons: reasons,
@@ -296,6 +296,11 @@ export function computeExactMatchProjection(
   // An explicit min_confidence above the default opts out of the document rule
   // (admission and veto alike), as it does of the ref-number rule.
   const documentRuleApplies = threshold <= EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE;
+  // Every invoice a payment text may name ("Arve nr 128"): open sales, and every purchase the document rule searches.
+  const namedInvoicePool = [
+    ...openSales.map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
+    ...referencePurchases.map(inv => ({ type: "purchase_invoice" as const, id: inv.id!, number: inv.number ?? "", clients_id: inv.clients_id })),
+  ];
 
   for (const tx of unconfirmed) {
     // Raw hits before any score or consumed-key filtering, so a filtered
@@ -377,6 +382,20 @@ export function computeExactMatchProjection(
     }
     if (candidates.length !== 1) continue;
     const match = candidates[0]!;
+
+    // The payment text names another invoice's number and not this one's: the reference or amount that chose this
+    // invoice is contradicted, so it is never confirmed automatically.
+    const namedOther = match.auto_confirm_rule === "document_reference_exact"
+      ? undefined
+      : otherInvoiceNamedInText(tx.description, match.number, namedInvoicePool.filter(other =>
+        other.type === match.type && other.id !== match.id && other.clients_id === match.clients_id));
+    if (namedOther !== undefined) {
+      skipped.push({
+        transaction_id: tx.id,
+        reason: `payment_text_names_other_invoice: ${match.type} #${match.id} (number ${match.number}) matches, but the payment text names invoice number ${namedOther.number} (${namedOther.type} #${namedOther.id}); check which invoice was paid before confirming.`,
+      });
+      continue;
+    }
 
     const crossCurrency =
       (match.match_reasons.includes("exact_base_amount") ||

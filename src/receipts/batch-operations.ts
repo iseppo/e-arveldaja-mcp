@@ -514,7 +514,7 @@ async function processSingleReceipt(
       options.ownIbans,
       options.ownCompanyName,
     );
-    const classification = classifyReceiptDocument(extracted.raw_text ?? file.name, file.name);
+    const classification = classifyReceiptDocument(extracted.raw_text ?? file.name, file.name, options.ownCompanyName);
     const signals = buildExtractionConfidenceSignals(extracted, {
       partialOcrFailure: extracted.partial_ocr_failure,
       minOcrConfidence: extracted.min_ocr_confidence,

@@ -659,6 +659,19 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
     }
   });
 
+  it("keeps a reference-number match below auto-confirm when the payment text names another invoice's number", async () => {
+    // Live 2026-11-28 (Meening): "Arve nr 128" was paid with invoice 127's reference; 127 scored 90 with no warning.
+    const inv127 = { ...ticketInvoice(127, null, "127"), bank_ref_number: "58118229" };
+    const inv128 = { ...ticketInvoice(128, null, "128"), bank_ref_number: "58707481" };
+    const paying = (description: string) => [{ ...cardTx(7, description), ref_number: "58118229", clients_id: 77 }];
+    const named128 = await suggest(paying("Arve nr 128"), [inv127, inv128]);
+    expect(named128.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127, confidence: 85 }));
+    expect(named128.matches[0]!.manual_review_required).toContain("names invoice number 128");
+    const named127 = await suggest(paying("Arve nr 127"), [inv127, inv128]);
+    expect(named127.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127, confidence: 95 }));
+    expect(named127.matches[0]!.manual_review_required).toBeUndefined();
+  });
+
   it("also matches the invoice number itself as a whole token", async () => {
     const result = await suggest([cardTx(7, "Payment INV-2026-000431 card")], [ticketInvoice(701, null, "INV-2026-000431")]);
     expect(result.matches[0]!.best_match.match_reasons).toEqual(["exact_amount", "document_reference"]);

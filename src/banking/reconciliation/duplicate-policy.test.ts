@@ -869,3 +869,37 @@ describe("computeExactMatchProjection Wise card with a client resolved from hist
     expect(projection.skipped).toEqual([{ transaction_id: 14400001, reason: expect.stringMatching(/^direction_unproven: purchase_invoice #5600001/) }]);
   });
 });
+
+describe("computeExactMatchProjection payment text naming another invoice", () => {
+  // Live 2026-11-28 (Meening): "Arve nr 128" paid with invoice 127's reference scored 127 at 90+.
+  const purchase = (id: number, number: string, ref: string): PurchaseInvoice => ({
+    id, number, clients_id: 77, client_name: "Meening OÜ", gross_price: 240, base_gross_price: 240,
+    bank_ref_number: ref, payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR",
+  } as PurchaseInvoice);
+  const payment = (description: string): Transaction => withSignedCamtMarker({
+    id: 14379256, status: "PROJECT", is_deleted: false, type: "C", amount: 240, base_amount: 240,
+    ref_number: "58118229", clients_id: 77, date: "2026-10-26", accounts_dimensions_id: 9, accounts_id: 1020,
+    cl_currencies_id: "EUR", description, bank_account_name: "Meening OÜ",
+  } as Transaction, "DBIT");
+  const purchases = [purchase(127, "127", "58118229"), purchase(128, "128", "58707481")];
+
+  it("sends the row to review instead of confirming the reference's invoice", () => {
+    const projection = computeExactMatchProjection([payment("Arve nr 128")], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: 14379256, reason: expect.stringContaining("payment_text_names_other_invoice") }]);
+    expect(projection.skipped[0]!.reason).toContain("purchase_invoice #128");
+  });
+
+  it("ignores another supplier's invoice of the same number", () => {
+    const otherSupplier = { ...purchase(990, "128", "11111111"), clients_id: 99, payment_status: "PAID" } as PurchaseInvoice;
+    const projection = computeExactMatchProjection([payment("Arve nr 128")], [], [purchases[0]!, otherSupplier], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
+  });
+
+  it("confirms when the text names the matched invoice itself, or no invoice", () => {
+    for (const description of ["Arve nr 127", "Meening oktoober"]) {
+      const projection = computeExactMatchProjection([payment(description)], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+      expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
+    }
+  });
+});
