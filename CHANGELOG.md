@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.43.1] - 2026-11-28
+
+### Changed
+
+- **PDF reader updated to liteparse 2.21.4; nothing you see changes.** This version fixes a crash on some ruled-table cells and repairs PDFs whose text layer is in the wrong code page or in visual order, and adds a second OCR pass for pages of small print. On the 75-document owner corpus, compared with 2.21.3, every extracted field, every hold and the reading-packet text are identical. Details: @llamaindex/liteparse 2.21.4 (floor `^2.21.4`, upstream #649/#650/#652/#654/#661/#664); the liteparse version diagnostic names `^2.21.4`.
+
 ## [0.43.0] - 2026-11-27
 
 ### Changed

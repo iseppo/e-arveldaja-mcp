@@ -1,6 +1,6 @@
 {
   "name": "e-arveldaja-mcp",
-  "version": "0.43.0",
+  "version": "0.43.1",
   "description": "MCP server for Estonian e-arveldaja (e-Financials) API",
   "mcpName": "io.github.iseppo/e-arveldaja-mcp",
   "type": "module",
@@ -60,7 +60,7 @@
     "test:integration": "npm run build && vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
-    "@llamaindex/liteparse": "^2.21.3",
+    "@llamaindex/liteparse": "^2.21.4",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@toon-format/toon": "^4.4.0",
     "dotenv": "^18.0.10",
