@@ -335,6 +335,19 @@ describe("renderExactMatchCompact", () => {
     expect(summary.details?.args.operation_handle).toBe("op-ok");
   });
 
+  it("a row the plan left for review is not a confirm that did not complete (Neon #12b)", () => {
+    const projection = makeExactProjection(2, {
+      skipped: [{ transaction_id: 900, reason: "payment_text_names_other_invoice: the payment text names 127 → purchase_invoice #127, open." }],
+    });
+    const { summary } = renderExactMatchCompact({ mode: "EXECUTED", projection, executionReport: executionReport([0, 1]), operationHandle: "op-rev" });
+    expect(summary.counts?.confirmed).toBe(2);
+    expect(summary.counts?.skipped).toBe(1);
+    expect(summary.counts?.errors).toBe(0);
+    expect(summary.status).toBe("needs_review");
+    expect(summary.blockers?.some(b => b.code === "confirm_incomplete")).toBe(false);
+    expect(summary.message).toContain("left 1 for review");
+  });
+
   it("counts blocked-duplicate suspects and surfaces them as warnings", () => {
     const projection = makeExactProjection(0, {
       blockedDuplicateSuspects: [{ transaction_id: 42, reason: "Possible cross-mechanism duplicate", conflicting_journal_ids: [555], suspects: [suspect] }],

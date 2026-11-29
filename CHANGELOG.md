@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Automatic bank confirmation no longer reports "did not complete" when it only left some payments for you to review.** Before, a run that confirmed every planned payment but held others for review (for example a payment naming another invoice) ended as "partial" with a blocker saying confirms did not complete. Now it ends as "needs review", with no error. Details: in the compact `execute_auto_confirm` answer, `projection.skipped` rows no longer count toward `errors` or the `confirm_incomplete` blocker; with every planned confirm completed and rows skipped the status is `needs_review`; the message says "left N for review" (Neon review of 9e9318d3, #12b).
+
 ## [0.45.0] - 2026-11-29
 
 ### Changed

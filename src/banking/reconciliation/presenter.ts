@@ -765,8 +765,9 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   const notCompleted = dryRun ? 0 : projection.confirms.length - confirmedCount;
   const ledgerFailures = input.ledgerChecks?.failures ?? [];
   // Confirms that never ran, versus confirms that ran and left a wrong ledger:
-  // both are errors, but only the former means "did not complete".
-  const incompleteCount = projection.skipped.length + notCompleted;
+  // both are errors, but only the former means "did not complete". A row the plan skipped was never a
+  // confirm: it is left for review, not an error (Neon 9e9318d3 #12b).
+  const incompleteCount = notCompleted;
   const errorCount = incompleteCount + ledgerFailures.length;
   const duplicateCount =
     projection.confirms.filter(descriptor => (descriptor.possibleDuplicatePostings?.length ?? 0) > 0).length
@@ -940,12 +941,14 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   });
 
   const message = dryRun
-    ? `Exact-match dry run would confirm ${confirmedCount} transaction(s), skip ${projection.skipped.length}, and report ${errorCount} error(s).`
-    : `Exact-match confirm completed ${confirmedCount} transaction(s), skipped ${projection.skipped.length}, and reported ${errorCount} error(s).`;
+    ? `Exact-match dry run would confirm ${confirmedCount} transaction(s), leave ${projection.skipped.length} for review, and report ${errorCount} error(s).`
+    : `Exact-match confirm completed ${confirmedCount} transaction(s), left ${projection.skipped.length} for review, and reported ${errorCount} error(s).`;
 
   const status = dryRun
     ? "ready_for_approval" as const
-    : (errorCount > 0 ? "partial" as const : (input.ledgerChecks?.unverified?.length || input.ledgerChecks?.warnings?.length) ? "needs_review" as const : "completed" as const);
+    : (errorCount > 0 ? "partial" as const
+      : (projection.skipped.length > 0 || input.ledgerChecks?.unverified?.length || input.ledgerChecks?.warnings?.length) ? "needs_review" as const
+      : "completed" as const);
 
   const details = !dryRun && input.operationHandle !== undefined
     ? {
