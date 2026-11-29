@@ -313,3 +313,34 @@ describe("matchSupplier — deactivated clients (#12)", () => {
     expect(matchSupplier([client], { supplier_reg_code: "16800003" })).toMatchObject({ kind: "matched", client: { id: 503 } });
   });
 });
+
+describe("matchSupplier: an existing supplier's full name on a line of its own", () => {
+  // Live 2026-11-28: a Google Play receipt; the extracted name was the receipt's opening sentence.
+  const google = makeClient({ id: 600, name: "Google Commerce Limited", cl_code_country: "IRL" });
+  const own = makeClient({ id: 601, name: "Seppo OÜ", code: "12345678" });
+  const text = "Teie Google Play tellimuse kviitung\nGoogle Commerce Limited\nGordon House, Barrow Street\nSeppo OÜ\nKokku: 109,99 €";
+  const fields = { supplier_name: "Teie Google Play tellimuse kviitung", raw_text: text };
+
+  it("matches the one supplier whose legal name is a whole line", () => {
+    expect(matchSupplier([google, own], fields, { ownCompanyName: "Seppo OÜ" }))
+      .toMatchObject({ kind: "matched", match_type: "name_document_line", client: { id: 600 } });
+  });
+
+  it("never matches the active company, a name inside a longer line, a one-word name, a non-supplier or two suppliers", () => {
+    expect(matchSupplier([own], fields, { ownCompanyName: "Seppo OÜ" }).kind).toBe("no_match");
+    expect(matchSupplier([google], { ...fields, raw_text: "Ostetud Google Commerce Limited kaudu" }).kind).toBe("no_match");
+    expect(matchSupplier([makeClient({ id: 602, name: "Google" })], { ...fields, raw_text: "Google\nKokku 1" }).kind).toBe("no_match");
+    expect(matchSupplier([{ ...google, is_supplier: false }], fields).kind).toBe("no_match");
+    const other = makeClient({ id: 603, name: "Gordon House Limited" });
+    expect(matchSupplier([google, other], { ...fields, raw_text: `${text}\nGordon House Limited` }).kind).toBe("no_match");
+  });
+
+  it("never runs when the document carries a registry code or VAT number (another company's or our own)", () => {
+    const telia = makeClient({ id: 604, name: "Telia Eesti AS" });
+    const text2 = "Arve\nUus Firma OÜ\nTelia Eesti AS\nKokku 10";
+    for (const ids of [{ supplier_reg_code: "10000000" }, { supplier_vat_no: "EE100000000" }, { supplier_reg_code: "12345678" }]) {
+      expect(matchSupplier([telia, own], { supplier_name: "Arve", raw_text: text2, ...ids },
+        { ownCompanyName: "Seppo OÜ", ownCompanyRegistryCode: "12345678" }).kind, JSON.stringify(ids)).not.toBe("matched");
+    }
+  });
+});

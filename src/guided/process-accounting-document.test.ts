@@ -678,6 +678,16 @@ describe("process_accounting_document", () => {
     expect(confirmed.mutation_occurred).toBe(true);
   });
 
+  it("confirms with the confirm_plan handle alone: the handle names the invoice", async () => {
+    const { path, sha256 } = writeTempPdf();
+    const { handler, api } = confirmCapableSetup();
+    const created = await createDraft(handler, path, sha256);
+    const invoiceId = created.confirm_plan.invoice_id as number;
+    const confirmed = parse(await handler({ mode: "confirm", plan_handle: created.confirm_plan.plan_handle }));
+    expect(api.purchaseInvoices.confirm).toHaveBeenCalledWith(invoiceId);
+    expect(confirmed.result.confirmed_invoice_id).toBe(invoiceId);
+  });
+
   it("rejects a replayed confirm handle (consume-once)", async () => {
     const { path, sha256 } = writeTempPdf();
     const { handler, api } = confirmCapableSetup();

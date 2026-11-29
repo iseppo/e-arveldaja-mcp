@@ -2,12 +2,12 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 35591,
-    "descriptionsBytes": 5094,
-    "inputSchemasBytes": 25865,
+    "toolsListBytes": 35615,
+    "descriptionsBytes": 5079,
+    "inputSchemasBytes": 25904,
     "largestTool": {
       "name": "process_accounting_document",
-      "bytes": 5425
+      "bytes": 5449
     },
     "serverInstructionsBytes": 1045,
     "promptMetadataBytes": 7936,
@@ -626,7 +626,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Unified single-document purchase-invoice entry point. Give it one supplier invoice (PDF/JPG/PNG) and it extracts the data, validates totals, safely resolves the supplier, checks duplicate risk, and proposes a booking. Flow: (1) mode='prepare' with only the file → extraction preview (NO plan handle — an OCR preview is never create approval); (2) after the operator reviews the values, mode='prepare' again with the file PLUS the final booking fields (supplier_client_id, invoice_number, dates, term_days, items, totals, ref_number, bank_account_no, notes) → the server binds the exact write model and returns the plan_handle; (3) after explicit approval, mode='create' with that plan_handle, source_sha256 and the SAME booking fields — any changed field is rejected as plan_drift; (4) mode='confirm' with the returned confirm_plan handle and invoice_id registers the draft; the create approval covers it unless create reports changed effects or new warnings/duplicate signals.",
+      "description": "Unified single-document purchase-invoice entry point. Give it one supplier invoice (PDF/JPG/PNG) and it extracts the data, validates totals, safely resolves the supplier, checks duplicate risk, and proposes a booking. Flow: (1) mode='prepare' with only the file → extraction preview (NO plan handle — an OCR preview is never create approval); (2) after the operator reviews the values, mode='prepare' again with the file PLUS the final booking fields (supplier_client_id, invoice_number, dates, term_days, items, totals, ref_number, bank_account_no, notes) → the server binds the exact write model and returns the plan_handle; (3) after explicit approval, mode='create' with that plan_handle, source_sha256 and the SAME booking fields — any changed field is rejected as plan_drift; (4) mode='confirm' with the returned confirm_plan handle registers the draft; the create approval covers it unless create reports changed effects or new warnings/duplicate signals.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -684,7 +684,7 @@
             "type": "string"
           },
           "invoice_id": {
-            "description": "mode='confirm': the invoice id from the create step's confirm_plan.",
+            "description": "mode='confirm': optional; the confirm_plan handle already names the invoice, and a given id must match it.",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"

@@ -52,7 +52,8 @@ import {
   type ReconciliationExecutionCommand,
 } from "../../tools/bank-reconciliation-plan.js";
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
-import { documentReferenceOnTransaction, otherInvoiceNamedInText, saleInvoiceNumber } from "./document-reference.js";
+import { journalReferenceKey } from "../../journal-reference-scan.js";
+import { documentReferenceOnTransaction, invoiceNumbersNamedInText, otherInvoiceNamedInText, saleInvoiceNumber } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, type MatchCandidate } from "./match-score.js";
 import { hasMeaningfulComparableAmount, resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
@@ -194,6 +195,13 @@ export const SUGGEST_DEFAULT_MIN_CONFIDENCE = 50;
  */
 const DOCUMENT_REFERENCE_POINTS = 30;
 const DOCUMENT_REFERENCE_CONFIDENCE_CAP = 85;
+/**
+ * A candidate the payment text contradicts (it names another invoice of the same client and kind, and not this
+ * one) is capped here: below the 70 an exact amount plus a labelled number reaches, so the named invoice ranks first.
+ */
+const CONTRADICTED_CONFIDENCE_CAP = 65;
+/** Live 2026-11-28 (NYT): the card is charged 1-4 days before the subscription invoice's date. Tie-break only. */
+const CARD_PREPAYMENT_DAYS = 5;
 
 /** Days from an invoice date to the payment date (positive when the invoice is earlier); undefined if unreadable. */
 function signedDayGap(invoiceDate: string | undefined, paymentDate: string): number | undefined {
@@ -260,6 +268,7 @@ export async function runSuggestMatches(
     // Invoice date per candidate, for the tie-break below (not part of the payload).
     const invoiceDateOf = new Map<string, string | undefined>();
     const documentReferenceByInvoiceId = new Map<number, { inv: PurchaseInvoice; matchedReference: string }>();
+    const namedNumberKeys = invoiceNumbersNamedInText(tx.description);
     const { allowSaleInvoices, allowPurchaseInvoices } = getInvoiceMatchEligibility(tx);
 
     if (allowSaleInvoices) {
@@ -292,7 +301,14 @@ export async function runSuggestMatches(
         const matchedReference = reasons.includes("exact_amount")
           ? documentReferenceOnTransaction(tx.description, inv)
           : undefined;
-        if (matchedReference !== undefined) {
+        // A short labelled number ("Arve nr 128") counts like a document reference for the same counterparty only:
+        // a suggestion ranking, never confirmation authority (the cap stays 85).
+        const labelledNumber = matchedReference === undefined && reasons.includes("exact_amount") &&
+          (reasons.includes("client_id") || (reasons.includes("client_name_partial") && tx.clients_id == null)) &&
+          namedNumberKeys.has(journalReferenceKey(inv.number))
+          ? inv.number
+          : undefined;
+        if (matchedReference !== undefined || labelledNumber !== undefined) {
           reasons.push("document_reference");
           confidence = Math.max(confidence, Math.min(confidence + DOCUMENT_REFERENCE_POINTS, DOCUMENT_REFERENCE_CONFIDENCE_CAP));
         }
@@ -316,12 +332,26 @@ export async function runSuggestMatches(
       }
     }
 
+    // Before ranking: a candidate the payment text contradicts drops below the invoice the text names.
+    const contradictedBy = new Map<string, { type: MatchCandidate["type"]; id: number; number: string }>();
+    if (candidates.length > 0) {
+      for (const candidate of candidates) {
+        const named = otherInvoiceNamedInText(tx.description, candidate.number, namedInvoicePool.filter(other =>
+          other.type === candidate.type && other.id !== candidate.id && other.clients_id === candidate.clients_id));
+        if (named === undefined) continue;
+        contradictedBy.set(`${candidate.type}:${candidate.id}`, named);
+        candidate.confidence = Math.min(candidate.confidence, CONTRADICTED_CONFIDENCE_CAP);
+      }
+      // A capped candidate below the caller's threshold is not suggested at all.
+      for (let i = candidates.length - 1; i >= 0; i--) if (candidates[i]!.confidence < threshold) candidates.splice(i, 1);
+    }
     if (candidates.length > 0) {
       // Equal scores (e.g. a monthly subscription of one amount) are ordered by the invoice date: one dated on or
-      // before the payment beats a later one, then the nearest date wins. The tie is still reported for review.
+      // before the payment, or at most CARD_PREPAYMENT_DAYS after it (a subscription card charge precedes its
+      // invoice by a few days), beats a later one; then the nearest date wins. Ranking only: the tie is reported.
       const dateRank = (candidate: MatchCandidate): [number, number] => {
         const days = tx.date ? signedDayGap(invoiceDateOf.get(`${candidate.type}:${candidate.id}`), tx.date) : undefined;
-        return days === undefined ? [2, 0] : [days >= 0 ? 0 : 1, Math.abs(days)];
+        return days === undefined ? [2, 0] : [days >= -CARD_PREPAYMENT_DAYS ? 0 : 1, Math.abs(days)];
       };
       candidates.sort((a, b) => {
         if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -403,22 +433,15 @@ export async function runSuggestMatches(
       if (bestMatch.partially_paid_warning) {
         manualReviewNotes.push("Invoice is PARTIALLY_PAID; verify the remaining open balance before confirming.");
       }
-      const namedOther = otherInvoiceNamedInText(
-        tx.description,
-        bestMatch.number,
-        namedInvoicePool.filter(other =>
-          other.type === bestMatch.type && other.id !== bestMatch.id && other.clients_id === bestMatch.clients_id),
-      );
+      const namedOther = contradictedBy.get(`${bestMatch.type}:${bestMatch.id}`);
       if (namedOther !== undefined) {
-        // Kept below the 90 auto-confirm threshold: the text contradicts the reference or amount behind this match.
-        bestMatch.confidence = Math.min(bestMatch.confidence, DOCUMENT_REFERENCE_CONFIDENCE_CAP);
         manualReviewNotes.push(
           `The payment text names invoice number ${namedOther.number} (${namedOther.type} #${namedOther.id}), not this invoice's `
           + `number ${bestMatch.number}; check which invoice was paid before confirming.`);
       }
       if (tiedWithBest > 1) {
         manualReviewNotes.push(
-          `${tiedWithBest} invoices score equally; the one dated nearest on or before the payment is suggested. `
+          `${tiedWithBest} invoices score equally; the one dated nearest on or before the payment (or up to 5 days after a card charge) is suggested. `
           + "Check the invoice number or period before confirming.");
       }
       if (ambiguousForeignBase) {

@@ -1052,7 +1052,11 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     }
 
     const planned = storedPlan.normalizedArgs;
-    if (planned.invoice_id !== input.invoiceId || typeof planned.draft_fingerprint !== "string") {
+    if (typeof planned.invoice_id !== "number" || typeof planned.draft_fingerprint !== "string") {
+      return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
+    }
+    const invoiceId = input.invoiceId ?? planned.invoice_id;
+    if (planned.invoice_id !== invoiceId) {
       return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
     }
 
@@ -1060,8 +1064,8 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     const readReviewedDraft = async (): Promise<PurchaseInvoice | undefined> => {
       this.api.purchaseInvoices.invalidateListCache();
       try {
-        const draft = await this.api.purchaseInvoices.get(input.invoiceId);
-        return draft.id === input.invoiceId && draft.status === "PROJECT" && draftFingerprint(draft) === planned.draft_fingerprint ? draft : undefined;
+        const draft = await this.api.purchaseInvoices.get(invoiceId);
+        return draft.id === invoiceId && draft.status === "PROJECT" && draftFingerprint(draft) === planned.draft_fingerprint ? draft : undefined;
       } catch { return undefined; }
     };
     const draft = await readReviewedDraft();
@@ -1073,14 +1077,14 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     const reverseChargeRefusal = reverseChargeRegisterRefusal(draft, confirmVatReg);
     if (reverseChargeRefusal !== undefined) {
       return fail("reverse_charge_register_refused",
-        `Purchase invoice ${input.invoiceId} is not registered: ${reverseChargeRefusal}. Fix the rows in e-arveldaja or recreate the draft.`, "never");
+        `Purchase invoice ${invoiceId} is not registered: ${reverseChargeRefusal}. Fix the rows in e-arveldaja or recreate the draft.`, "never");
     }
     if (!confirmVatReg) {
       if ((draft.items ?? []).some(hasVatAccountFields)) {
         const refusal = nonVatRegisterRefusal(draft, await this.api.readonly.getAccounts({ fresh: true }));
         if (refusal !== undefined) {
           return fail("nonvat_form_unproven",
-            `Purchase invoice ${input.invoiceId} is not registered: its VAT-account rows are not a proven non-deductible form (${refusal}). Fix it in e-arveldaja or recreate it.`,
+            `Purchase invoice ${invoiceId} is not registered: its VAT-account rows are not a proven non-deductible form (${refusal}). Fix it in e-arveldaja or recreate it.`,
             "never");
         }
       }
@@ -1089,11 +1093,11 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     // Prerequisite lookups may await: compare once more at the register boundary.
     if (!(await readReviewedDraft())) return fail("draft_changed", "The draft changed after the confirmation review or could not be read; review the existing draft again before confirming it.", "never");
     // Register via the same API confirm_purchase_invoice uses (PATCH .../register).
-    const result = await this.api.purchaseInvoices.confirm(input.invoiceId);
+    const result = await this.api.purchaseInvoices.confirm(invoiceId);
     logAudit({
       tool: "process_accounting_document", action: "CONFIRMED", entity_type: "purchase_invoice",
-      entity_id: input.invoiceId,
-      summary: `Confirmed purchase invoice ${input.invoiceId} from document`,
+      entity_id: invoiceId,
+      summary: `Confirmed purchase invoice ${invoiceId} from document`,
       details: {},
     });
 
@@ -1107,7 +1111,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     let echoedCurrency: string | undefined;
     let echoedBaseGross: number | undefined;
     try {
-      const registered = await this.api.purchaseInvoices.get(input.invoiceId);
+      const registered = await this.api.purchaseInvoices.get(invoiceId);
       echoedSupplierName = registered.client_name !== undefined ? desandboxText(registered.client_name) : undefined;
       echoedGross = registered.gross_price;
       echoedCurrency = registered.cl_currencies_id;
@@ -1119,7 +1123,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       echoedBaseGross = undefined;
     }
     return ok({
-      confirmedInvoiceId: input.invoiceId,
+      confirmedInvoiceId: invoiceId,
       status: "CONFIRMED",
       mutationOccurred: true,
       result,

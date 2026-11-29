@@ -3606,12 +3606,12 @@ export function extractPaymentReferences(text: string): string[] {
 }
 
 // Okt 2026 finding 5: an order / shopping-cart number ("Ostukorvi nr:
-// 100000000002") is what a card payment's bank description names. The FIRST
+// 100000000002", "E-poe tellimuse number: VT-26227153") is what a card payment's bank description names. The FIRST
 // unspaced value after the label on its line: a right-hand column may follow
 // on the same line ("Ostukorvi nr:   <nr>   KM (24%):   4,88 EUR"). The
 // reading packet's column mark `¦` counts as a gap.
 const ORDER_REFERENCE_RE =
-  /(?<![\p{L}\d])(?:ostukorvi\s*nr|tellimuse\s*nr|order\s*(?:no|number))\.?[:#\t ¦.-]*([A-Z0-9][A-Z0-9/_-]*\d[A-Z0-9/_-]*)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:ostukorvi\s*nr|tellimuse\s*(?:nr|number)|order\s*(?:no|number))\.?[:#\t ¦.-]*([A-Z0-9][A-Z0-9/_-]*\d[A-Z0-9/_-]*)(?![\p{L}\d])/giu;
 
 /** The label-anchored order / shopping-cart references in `text`, distinct (never an amount, date or IBAN). */
 export function extractOrderReferences(text: string): string[] {

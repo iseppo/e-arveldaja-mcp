@@ -38,7 +38,7 @@ export type SupplierIdentityFields = Pick<ExtractedReceiptFields, "supplier_name
 export interface SupplierResolution {
   found: boolean;
   created: boolean;
-  match_type?: "registry_code" | "vat_no" | "name_normalized" | "name_fuzzy" | "created" | "client_id" | "strong_identifier_conflict";
+  match_type?: "registry_code" | "vat_no" | "name_normalized" | "name_fuzzy" | "name_document_line" | "created" | "client_id" | "strong_identifier_conflict";
   client?: Client;
   preview_client?: Partial<Client>;
   registry_data?: Record<string, string> | null;

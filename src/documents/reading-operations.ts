@@ -821,7 +821,7 @@ export type CreateReadingResult =
       bookingComputedAtCreate?: PlanRecord;
     };
 
-export interface ConfirmReadingInput { planHandle: string; invoiceId: number; clientName?: string }
+export interface ConfirmReadingInput { planHandle: string; invoiceId?: number; clientName?: string }
 export type ConfirmReadingResult =
   | { status: "held"; holds: ReadingHold[] }
   | { status: "confirmed"; confirmedInvoiceId: number; supplierName: string; gross: number | null; currency: string };
@@ -1364,23 +1364,25 @@ class ReadingDocumentOperations {
       return fail((error as { code?: string }).code ?? "plan_handle_invalid", "The reviewed confirm plan could not be consumed.", "never");
     }
     const plan = stored.normalizedArgs as { invoice_id: number; draft_fingerprint: string; connection_fingerprint: string | null; heuristic_keys: ReadingPlan["heuristic_keys"] };
-    if (plan.invoice_id !== input.invoiceId) return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
+    if (typeof plan.invoice_id !== "number") return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
+    const invoiceId = input.invoiceId ?? plan.invoice_id;
+    if (plan.invoice_id !== invoiceId) return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
     if ((this.runtimeSafetyContext.getActiveScope().connectionFingerprint ?? null) !== plan.connection_fingerprint) {
       return fail("plan_scope_mismatch", "The active connection is not the one the draft was created on.", "never");
     }
     return withPurchaseInvoiceLock(this.api, async () => {
       this.api.purchaseInvoices.invalidateListCache();
-      const draft = await this.api.purchaseInvoices.get(input.invoiceId);
+      const draft = await this.api.purchaseInvoices.get(invoiceId);
       if (draft.status !== "PROJECT" || draftFingerprint(draft) !== plan.draft_fingerprint) {
         return fail<ConfirmReadingResult>("draft_changed", "The draft changed after it was created and reviewed; it is not registered. Review it in e-arveldaja.", "never");
       }
       const holds = await readingDuplicateHolds(this.api, {
         invoice_number: draft.number, gross: draft.gross_price ?? null, invoice_date: draft.create_date, currency: draft.cl_currencies_id,
-      }, draft.clients_id, plan.heuristic_keys, { uncached: true, excludeInvoiceId: input.invoiceId });
+      }, draft.clients_id, plan.heuristic_keys, { uncached: true, excludeInvoiceId: invoiceId });
       if (holds.length > 0) return ok<ConfirmReadingResult>({ status: "held", holds: holds.map(holdOf) });
       // The scans take time: read the draft once more right before registering it.
       this.api.purchaseInvoices.invalidateListCache();
-      const latest = await this.api.purchaseInvoices.get(input.invoiceId);
+      const latest = await this.api.purchaseInvoices.get(invoiceId);
       if (latest.status !== "PROJECT" || draftFingerprint(latest) !== plan.draft_fingerprint) {
         return fail<ConfirmReadingResult>("draft_changed", "The draft changed after it was created and reviewed; it is not registered. Review it in e-arveldaja.", "never");
       }
@@ -1398,15 +1400,15 @@ class ReadingDocumentOperations {
         }
       }
 
-      await this.api.purchaseInvoices.confirm(input.invoiceId);
+      await this.api.purchaseInvoices.confirm(invoiceId);
       logAudit({
-        tool: "process_accounting_document", action: "CONFIRMED", entity_type: "purchase_invoice", entity_id: input.invoiceId,
-        summary: `Confirmed purchase invoice ${input.invoiceId} from a verified reading`,
+        tool: "process_accounting_document", action: "CONFIRMED", entity_type: "purchase_invoice", entity_id: invoiceId,
+        summary: `Confirmed purchase invoice ${invoiceId} from a verified reading`,
         details: { reading_path: true, draft_fingerprint_verified: true, client_name: input.clientName ?? null },
       });
       return ok<ConfirmReadingResult>({
         status: "confirmed",
-        confirmedInvoiceId: input.invoiceId,
+        confirmedInvoiceId: invoiceId,
         supplierName: desandboxText(draft.client_name),
         gross: draft.gross_price ?? null,
         currency: draft.cl_currencies_id,

@@ -83,7 +83,7 @@ export async function findAttachedInvoice(
   purchaseInvoices: readonly PurchaseInvoice[],
   sha256: string,
   invoiceNumber: string | undefined,
-  options: { backfill: boolean; budget: AttachmentCheckBudget },
+  options: { backfill: boolean; budget: AttachmentCheckBudget; grossAndDate?: { gross: number; date: string } },
 ): Promise<AttachedInvoice | undefined> {
   let records: ReceiptAttachmentDigestRecord[] | null;
   try {
@@ -104,12 +104,18 @@ export async function findAttachedInvoice(
   if (stale.length > 0) {
     try { receiptAttachmentDigestStore.remove(stale); } catch { /* a hint store; next run retries */ }
   }
-  if (hit || !options.backfill || !invoiceNumber) return hit;
+  if (hit || !options.backfill) return hit;
 
   const recorded = new Set(records.map(record => record.entity_id));
   const byId = new Map(purchaseInvoices.map(invoice => [invoice.id, invoice]));
   const fresh: ReceiptAttachmentDigestRecord[] = [];
-  for (const candidate of findInvoiceNumberMatchesAnySupplier([...purchaseInvoices], invoiceNumber)) {
+  // Candidates: invoices under the receipt's number, then (live 2026-11-28: invoices booked under a made-up number
+  // such as "delfi_10_2026") a few of the same gross dated within a week. Only the byte hash decides.
+  const candidateIds = [...new Set([
+    ...(invoiceNumber ? findInvoiceNumberMatchesAnySupplier([...purchaseInvoices], invoiceNumber).map(candidate => candidate.invoice_id) : []),
+    ...sameGrossNearDate(purchaseInvoices, options.grossAndDate),
+  ])];
+  for (const candidate of candidateIds.map(invoice_id => ({ invoice_id }))) {
     const invoice = byId.get(candidate.invoice_id);
     if (!invoice || typeof invoice.base_document_files_id !== "number" || recorded.has(candidate.invoice_id)) continue;
     if (!take(options.budget)) break;
@@ -144,4 +150,19 @@ export async function findAttachedInvoice(
     try { receiptAttachmentDigestStore.upsert(fresh); } catch { /* backfill is best effort */ }
   }
   return hit;
+}
+
+const SAME_GROSS_CANDIDATES = 3;
+
+/** Up to three invoices with an attachment, the same gross and a date within 7 days, nearest first. */
+function sameGrossNearDate(purchaseInvoices: readonly PurchaseInvoice[], hint: { gross: number; date: string } | undefined): number[] {
+  if (hint === undefined || !Number.isFinite(hint.gross) || !/^\d{4}-\d{2}-\d{2}$/.test(hint.date)) return [];
+  const day = (value: string) => Date.parse(`${value.slice(0, 10)}T00:00:00Z`) / 86_400_000;
+  const target = day(hint.date);
+  return purchaseInvoices
+    .filter(invoice => typeof invoice.base_document_files_id === "number" && invoice.create_date &&
+      Math.abs((invoice.gross_price ?? Number.NaN) - hint.gross) < 0.005 && Math.abs(day(invoice.create_date) - target) <= 7)
+    .sort((a, b) => Math.abs(day(a.create_date!) - target) - Math.abs(day(b.create_date!) - target))
+    .slice(0, SAME_GROSS_CANDIDATES)
+    .map(invoice => invoice.id!);
 }

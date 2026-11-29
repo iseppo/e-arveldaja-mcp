@@ -2646,6 +2646,23 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     expect((receiptAttachmentDigestStore.read() ?? []).some(record => record.entity_id === 801)).toBe(false);
   });
 
+  it("backfill also checks an invoice of the same gross and near date booked under a made-up number", async () => {
+    // Live 2026-11-28: Delfi receipts booked as "delfi_10_2026" with these exact files attached.
+    primeFolder(["a.pdf"]);
+    const madeUp = { ...invoice801(), number: "delfi_10_2026", create_date: "2026-03-23" };
+    const { api, getDocument } = apiWith([madeUp], () => bytesOf("a.pdf"));
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error("dry run failed");
+    expect(dry.value.results[0]!.status).toBe("already_attached");
+    expect(getDocument).toHaveBeenCalledTimes(1);
+    // Other bytes on that invoice: processed normally (the hash alone decides).
+    receiptAttachmentDigestStore.remove([`${sha(bytesOf("a.pdf"))}:801`]);
+    const other = apiWith([madeUp], () => "other bytes");
+    const again = await makeOperations(other.api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!again.ok) throw new Error("dry run failed");
+    expect(again.value.results[0]!.status).not.toBe("already_attached");
+  });
+
   it("a recorded digest is used after a fresh check of the invoice and its current bytes", async () => {
     primeFolder(["a.pdf"]);
     seedRecord();

@@ -659,14 +659,36 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
     }
   });
 
-  it("keeps a reference-number match below auto-confirm when the payment text names another invoice's number", async () => {
+  it("ties: a card charge a few days before an invoice date picks that invoice, not last month's", async () => {
+    // Live 2026-11-28 (NYT): charged 28.10 for the invoice dated 30.10; 30.09's invoice is the other tie.
+    const sep = { ...ticketInvoice(811, null, "NYT-09"), create_date: "2026-09-30" };
+    const oct = { ...ticketInvoice(812, null, "NYT-10"), create_date: "2026-10-30" };
+    const charged = (date: string) => ({ ...cardTx(1, "NYTimes"), date });
+    for (const purchases of [[sep, oct], [oct, sep]]) {
+      const early = await suggest([charged("2026-10-28")], purchases, 30);
+      expect(early.matches[0]!.best_match.id).toBe(812);
+      expect(early.matches[0]!.manual_review_required).toContain("2 invoices score equally");
+      // A week early is not a prepayment: the earlier invoice stays first.
+      const weekEarly = await suggest([charged("2026-10-23")], purchases, 30);
+      expect(weekEarly.matches[0]!.best_match.id).toBe(811);
+    }
+  });
+
+  it("ranks the invoice the payment text names above the one its reference number matches, below auto-confirm", async () => {
     // Live 2026-11-28 (Meening): "Arve nr 128" was paid with invoice 127's reference; 127 scored 90 with no warning.
     const inv127 = { ...ticketInvoice(127, null, "127"), bank_ref_number: "58118229" };
     const inv128 = { ...ticketInvoice(128, null, "128"), bank_ref_number: "58707481" };
     const paying = (description: string) => [{ ...cardTx(7, description), ref_number: "58118229", clients_id: 77 }];
     const named128 = await suggest(paying("Arve nr 128"), [inv127, inv128]);
-    expect(named128.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127, confidence: 85 }));
-    expect(named128.matches[0]!.manual_review_required).toContain("names invoice number 128");
+    expect(named128.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 128, confidence: 85 }));
+    expect(named128.matches[0]!.best_match.match_reasons).toContain("document_reference");
+    // 127 (reference 90, contradicted) is capped at 65 and listed as the other candidate.
+    expect(named128.matches[0]!.other_candidate_count).toBe(1);
+    // Another client's invoice 128 is never boosted by the bare number.
+    const foreign128 = { ...inv128, clients_id: 99, client_name: "Muu OÜ" };
+    const vetoOnly = await suggest(paying("Arve nr 128"), [inv127, foreign128]);
+    expect(vetoOnly.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127 }));
+    expect(vetoOnly.matches[0]!.manual_review_required ?? "").not.toContain("names invoice number 128");
     const named127 = await suggest(paying("Arve nr 127"), [inv127, inv128]);
     expect(named127.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127, confidence: 95 }));
     expect(named127.matches[0]!.manual_review_required).toBeUndefined();

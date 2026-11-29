@@ -5222,6 +5222,8 @@ describe("extractOrderReferences (okt 2026 finding 5)", () => {
 
   it.each([
     ["Tellimuse nr: TL-2026-0042", ["TL-2026-0042"]],
+    // Live 2026-11-28 (Arvutitark): the bank payment's description is this order number.
+    ["E-poe tellimuse number: VT-26227153", ["VT-26227153"]],
     ["Order number 7001234", ["7001234"]],
     ["Order no. A1234567", ["A1234567"]],
     ["Ostukorvi nr: ¦ 100000000002 ¦ KM (24%): ¦ 4,88 EUR", ["100000000002"]],

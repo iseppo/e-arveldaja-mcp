@@ -254,7 +254,7 @@ export interface ProcessAccountingDocumentDeps {
   blankLeaderProof?: BlankLeaderProof;
 }
 
-const LEGACY_DESCRIPTION = "Unified single-document purchase-invoice entry point. Give it one supplier invoice (PDF/JPG/PNG) and it extracts the data, validates totals, safely resolves the supplier, checks duplicate risk, and proposes a booking. Flow: (1) mode='prepare' with only the file → extraction preview (NO plan handle — an OCR preview is never create approval); (2) after the operator reviews the values, mode='prepare' again with the file PLUS the final booking fields (supplier_client_id, invoice_number, dates, term_days, items, totals, ref_number, bank_account_no, notes) → the server binds the exact write model and returns the plan_handle; (3) after explicit approval, mode='create' with that plan_handle, source_sha256 and the SAME booking fields — any changed field is rejected as plan_drift; (4) mode='confirm' with the returned confirm_plan handle and invoice_id registers the draft; the create approval covers it unless create reports changed effects or new warnings/duplicate signals.";
+const LEGACY_DESCRIPTION = "Unified single-document purchase-invoice entry point. Give it one supplier invoice (PDF/JPG/PNG) and it extracts the data, validates totals, safely resolves the supplier, checks duplicate risk, and proposes a booking. Flow: (1) mode='prepare' with only the file → extraction preview (NO plan handle — an OCR preview is never create approval); (2) after the operator reviews the values, mode='prepare' again with the file PLUS the final booking fields (supplier_client_id, invoice_number, dates, term_days, items, totals, ref_number, bank_account_no, notes) → the server binds the exact write model and returns the plan_handle; (3) after explicit approval, mode='create' with that plan_handle, source_sha256 and the SAME booking fields — any changed field is rejected as plan_drift; (4) mode='confirm' with the returned confirm_plan handle registers the draft; the create approval covers it unless create reports changed effects or new warnings/duplicate signals.";
 
 const READING_DESCRIPTION = " Verified reading (you read the document yourself): (a) mode='read' with the file → the text packet, reading instructions and proof questions; (b) mode='verify' with the file, document_reading and proof → the server checks every value against the printed text and returns a review card and, when nothing blocks, the create plan_handle; (c) after the owner's approval, mode='create' with that plan_handle, the same file and owner_answers (one answer per card row) → a DRAFT and a confirm_plan; (d) mode='confirm' with confirm_plan registers the draft only if it is unchanged since create.";
 
@@ -418,7 +418,7 @@ export function registerProcessAccountingDocumentTool(
       file_path: z.string().optional().describe("Advanced: absolute path / base64 input to the invoice document. Provide exactly one of file_ref or file_path."),
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed booking-binding mode='prepare' (the prepare that included the final booking fields). REQUIRED for mode='create': the handle binds the full canonical write model — consume-once, scope-bound, and drift-checked field by field at create. (For mode='confirm', pass the confirm_plan handle returned by create.)"),
       source_sha256: z.string().optional().describe("mode='create': the source_sha256 from the reviewed preview; binds the booking to the reviewed bytes."),
-      invoice_id: coerceId.optional().describe("mode='confirm': the invoice id from the create step's confirm_plan."),
+      invoice_id: coerceId.optional().describe("mode='confirm': optional; the confirm_plan handle already names the invoice, and a given id must match it."),
       supplier_client_id: coerceId.optional().describe("Booking-binding prepare + mode='create': the resolved supplier client ID. (In an extraction-only prepare it acts as a supplier-resolution override.)"),
       invoice_number: z.string().optional().describe("Booking-binding prepare + mode='create': invoice number."),
       invoice_date: z.string().optional().describe("Booking-binding prepare + mode='create': invoice date (YYYY-MM-DD)."),
@@ -457,10 +457,7 @@ export function registerProcessAccountingDocumentTool(
       // invoice — it operates purely on the reviewed invoice id and needs NO
       // document, so it routes BEFORE any source capture / snapshot read.
       if (mode === "confirm" && readingOperations?.ownsHandle(args.plan_handle)) {
-        if (args.invoice_id === undefined) {
-          return textResult({ error: "Missing required fields for mode='confirm': invoice_id", category: "missing_required_fields", retry: "never", mutation_occurred: false }, true);
-        }
-        const outcome = await readingOperations.confirm({ planHandle: args.plan_handle!, invoiceId: args.invoice_id, ...clientNameOf(server) });
+        const outcome = await readingOperations.confirm({ planHandle: args.plan_handle!, ...(args.invoice_id !== undefined ? { invoiceId: args.invoice_id } : {}), ...clientNameOf(server) });
         if (!outcome.ok) return textResult(failureResponsePayload(outcome.error), true);
         if (outcome.value.status === "held") {
           return textResult({ status: "held", category: "reading_confirm_held", holds: outcome.value.holds, next_step: "The draft is not registered: review it and the holds in e-arveldaja.", mutation_occurred: false }, true);
@@ -480,12 +477,11 @@ export function registerProcessAccountingDocumentTool(
 
       if (mode === "confirm") {
         const missing: string[] = [];
-        if (args.invoice_id === undefined) missing.push("invoice_id");
         if (args.plan_handle === undefined) missing.push("plan_handle");
         if (missing.length > 0) {
           return textResult({ error: `Missing required fields for mode='confirm': ${missing.join(", ")}`, category: "missing_required_fields", retry: "never", mutation_occurred: false }, true);
         }
-        const outcome = await operations.confirmDraft({ planHandle: args.plan_handle, invoiceId: args.invoice_id! });
+        const outcome = await operations.confirmDraft({ planHandle: args.plan_handle, invoiceId: args.invoice_id });
         if (!outcome.ok) {
           return textResult(failureResponsePayload(outcome.error), true);
         }

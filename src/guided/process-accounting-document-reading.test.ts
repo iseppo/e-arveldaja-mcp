@@ -182,6 +182,24 @@ describe("process_accounting_document reading modes: create and confirm", () => 
     expect(vi.mocked(logAudit).mock.calls.filter(([entry]) => (entry.details as Record<string, unknown>).client_name === "test-client")).toHaveLength(2);
   });
 
+  it("confirm on a reading handle needs no invoice_id, and a different one is plan_drift", async () => {
+    for (const invoiceId of [undefined, 901]) {
+      const { handler, confirm } = setupWrites("test-client");
+      const file = writePdf();
+      const { reading, proof } = readingFor(packetFor(file.sha256));
+      const verify = parse(await handler({ mode: "verify", file_path: file.path, document_reading: reading, proof }));
+      const created = parse(await handler({ mode: "create", file_path: file.path, plan_handle: verify.plan_handle, owner_answers: {} }));
+      const result = await handler({ mode: "confirm", plan_handle: created.confirm_plan.plan_handle, ...(invoiceId !== undefined ? { invoice_id: invoiceId } : {}) });
+      if (invoiceId === undefined) {
+        expect(parse(result).result).toMatchObject({ confirmed_invoice_id: 900, status: "CONFIRMED" });
+        expect(confirm).toHaveBeenCalledTimes(1);
+      } else {
+        expect(parse(result).category ?? parse(result).code ?? JSON.stringify(parse(result))).toMatch(/plan_drift/);
+        expect(confirm).not.toHaveBeenCalled();
+      }
+    }
+  });
+
   it("create on a reading handle refuses booking arguments, 0 writes", async () => {
     const { handler, createAndSetTotals } = setupWrites();
     const file = writePdf();

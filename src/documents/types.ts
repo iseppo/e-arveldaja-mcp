@@ -172,7 +172,8 @@ export interface AccountingDocumentExecution {
 export interface ConfirmAccountingDocumentInput {
   /** The confirm plan handle minted at create time. Consume-once; NOT approval. */
   readonly planHandle: string | undefined;
-  readonly invoiceId: number;
+  /** Optional: the handle binds the invoice; a given id must equal it. */
+  readonly invoiceId: number | undefined;
 }
 
 export interface AccountingDocumentConfirmation {

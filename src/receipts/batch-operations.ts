@@ -371,7 +371,7 @@ interface ProcessSingleReceiptOptions {
   consumedTransactionIds: Set<number>;
   previousResults: ReceiptBatchFileResult[];
   /** #4(b): the invoice whose current attachment is exactly this file, if proven fresh. */
-  findAttached?: (snapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined) => Promise<AttachedInvoice | undefined>;
+  findAttached?: (snapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined, gross?: number, date?: string) => Promise<AttachedInvoice | undefined>;
   /** Mutation pass: the create command the reviewed plan approved for this file. */
   approvedCreate?: ApprovedCreateCommand;
   /** Mutation pass: the prepared rows + totals the reviewed plan approved for this file (preparedBookingOf). */
@@ -548,7 +548,7 @@ async function processSingleReceipt(
     // #4(b): a file whose exact bytes are an existing invoice's current
     // attachment is already booked: decided before supplier resolution and
     // before any write, in every mode.
-    const attached = options.findAttached ? await options.findAttached(snapshot, extracted.invoice_number) : undefined;
+    const attached = options.findAttached ? await options.findAttached(snapshot, extracted.invoice_number, extracted.total_gross, extracted.invoice_date) : undefined;
     if (attached) {
       return {
         file,
@@ -1130,9 +1130,11 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         const createdSupplierClientIds = new Map<string, number>();
         const results: ReceiptBatchFileResult[] = [];
         const attachmentBudget = newAttachmentCheckBudget();
-        const findAttached = (fileSnapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined) =>
-          findAttachedInvoice(this.api, context.purchaseInvoices, fileSnapshot.sha256, invoiceNumber,
-            { backfill: loopOptions.backfill, budget: attachmentBudget });
+        const findAttached = (fileSnapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined, gross?: number, date?: string) =>
+          findAttachedInvoice(this.api, context.purchaseInvoices, fileSnapshot.sha256, invoiceNumber, {
+            backfill: loopOptions.backfill, budget: attachmentBudget,
+            ...(gross !== undefined && date !== undefined ? { grossAndDate: { gross, date } } : {}),
+          });
         for (let index = 0; index < snapshot.files.length; index++) {
           const fileSnapshot = snapshot.files[index]!;
           await reportProgress(index, snapshot.files.length);

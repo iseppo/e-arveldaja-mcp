@@ -36,9 +36,11 @@ export interface SupplierMatchOptions {
   ownCompanyVat?: string;
   /** Registry code of the active company — matches against it are refused (#22). */
   ownCompanyRegistryCode?: string;
+  /** Name of the active company — never matched from a document line. */
+  ownCompanyName?: string;
 }
 
-export type SupplierMatchType = "registry_code" | "vat_no" | "name_normalized" | "name_fuzzy";
+export type SupplierMatchType = "registry_code" | "vat_no" | "name_normalized" | "name_fuzzy" | "name_document_line";
 
 export type SupplierMatchOutcome =
   | { kind: "matched"; match_type: SupplierMatchType; client: Client }
@@ -262,7 +264,36 @@ export function matchSupplier(
     if (deactivatedByName) return deactivatedReview(deactivatedByName, "name");
   }
 
+  // Last tier (live 2026-11-28, Google Play): the extracted name was another line, but the document prints an
+  // existing supplier's full legal name on a line of its own. Anchored to the owner's own suppliers, never to the
+  // page layout: exactly one live supplier, the same legal person by name and form (or the exact full name), not the active company.
+  // Never when the document carries a registry code or VAT number (foreign or our own read as the supplier's):
+  // that identifier, not a name elsewhere on the page, says who the supplier is.
+  const lineMatch = !foreignRegCode && !foreignVat && !selfMatchBlocked && !suppliedRegCode && !suppliedVat
+    ? supplierNamedOnOwnLine(clients, fields.raw_text, isSelfClient, options?.ownCompanyName)
+    : undefined;
+  if (lineMatch !== undefined) {
+    const conflict = strongIdentifierConflict(lineMatch);
+    if (conflict) return { kind: "conflict", reason: conflict };
+    return { kind: "matched", match_type: "name_document_line", client: lineMatch };
+  }
+
   return noMatch();
+}
+
+function supplierNamedOnOwnLine(
+  clients: Client[], rawText: string | undefined, isSelfClient: (client: Client) => boolean, ownCompanyName: string | undefined,
+): Client | undefined {
+  if (!rawText) return undefined;
+  const lines = [...new Set(rawText.split(/\r?\n/).map(line => line.replace(/[ \t]+/g, " ").trim())
+    .filter(line => line.length >= 6 && line.length <= 80 && !/\d/.test(line)))];
+  if (lines.length === 0) return undefined;
+  const ownKey = normalizeCompanyName(ownCompanyName);
+  const named = clients.filter(client => isLiveClient(client) && client.is_supplier === true && !isSelfClient(client) &&
+    /\s/.test(client.name.trim()) && (ownKey === "" || normalizeCompanyName(client.name) !== ownKey) &&
+    lines.some(line => sameCompanyIdentity(line, client.name) ||
+      line.toLowerCase() === client.name.replace(/[ \t]+/g, " ").trim().toLowerCase()));
+  return named.length === 1 ? named[0] : undefined;
 }
 
 export interface SupplierRef {
