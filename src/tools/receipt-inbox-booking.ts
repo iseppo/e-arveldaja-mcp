@@ -770,7 +770,10 @@ export async function createAndMaybeMatchPurchaseInvoice(
       }
       const document = await api.purchaseInvoices.getDocument(createdInvoice.id);
       const encodedLimit = Math.ceil(snapshot.bytes.length / 3) * 4;
-      if (typeof document?.contents !== "string" || document.contents.length > encodedLimit + 1024) return heldCreated(["source_document_readback_mismatch"]);
+      // The API wraps base64 in lines (live 2026-11-29: 76 characters + newline, so a 93 KB receipt came back with
+      // ~1 600 extra characters): allow a line break pair per 64 characters before the exact byte comparison below.
+      const wrappedLimit = encodedLimit + Math.ceil(encodedLimit / 64) * 2 + 1024;
+      if (typeof document?.contents !== "string" || document.contents.length > wrappedLimit) return heldCreated(["source_document_readback_mismatch"]);
       const encoded = document.contents.replace(/\s/g, "");
       if (encoded.length !== encodedLimit) return heldCreated(["source_document_readback_mismatch"]);
       const bytes = Buffer.from(encoded, "base64");

@@ -21,14 +21,14 @@ const amounts = [[11.92, 1.07, 12.99], [23.84, 2.15, 25.99]] as const;
 // The null VAT/article/rate and gross-zero first GET reproduce recorded live
 // 5555767/68. The PATCH arithmetic check is a strict local regression rule,
 // NOT a recovered upstream validation message. Error detail below is synthetic.
-function transport(gross: number, options: { clearGrossOverride?: boolean; rejectPatch?: boolean; rejectInvalidate?: boolean | "unknown" } = {}) {
+function transport(gross: number, options: { clearGrossOverride?: boolean; rejectPatch?: boolean; rejectInvalidate?: boolean | "unknown"; documentContents?: string } = {}) {
   let stored: any; const writes: Array<{ path: string; body: any }> = []; const reads: any[] = [];
   const followUp = new HttpError("Synthetic totals rejection", 409, "PATCH", "/purchase_invoices/5555767", { upstream_detail: wrapUntrustedOcr("synthetic server detail") });
   const cleanup = new HttpError("Synthetic invalidation rejection", options.rejectInvalidate === "unknown" ? "network" : 409, "PATCH", "/purchase_invoices/5555767/invalidate");
   const normalize = (row: any) => ({ ...row, id: 10908706, total_net_price: row.total_net_price, base_total_net_price: row.total_net_price, unit_net_price: null, project_no_vat_gross_price: options.clearGrossOverride ? null : gross, cl_vat_articles_id: null, vat_accounts_id: null, vat_accounts_dimensions_id: null, vat_rate_dropdown: "-", vat_rate: null, vat_amount: null });
   const client: any = { cacheNamespace: `receipt-live-${Math.random()}`, connectionFingerprint: "receipt-live", apiBaseUrl: "https://fake.invalid",
     post: vi.fn(async (path: string, body: any) => { writes.push({ path, body: structuredClone(body) }); stored = { ...body, id: 5555767, status: "PROJECT", base_document_files_id: null, net_price: body.items[0].total_net_price, vat_price: 0, gross_price: 0, base_net_price: 0, base_vat_price: 0, base_gross_price: 0, currency_rate: 1, items: body.items.map(normalize), transactions: [], journals: [], settlements: [] }; return { created_object_id: 5555767 }; }),
-    get: vi.fn(async (path: string) => { if (path.endsWith("/document_user")) return { name: "receipt.pdf", contents: snapshot.bytes.toString("base64") }; if (path === "/purchase_invoices") return { current_page: 1, total_pages: 1, items: [] }; const value = structuredClone(stored); reads.push(value); return value; }),
+    get: vi.fn(async (path: string) => { if (path.endsWith("/document_user")) return { name: "receipt.pdf", contents: options.documentContents ?? snapshot.bytes.toString("base64") }; if (path === "/purchase_invoices") return { current_page: 1, total_pages: 1, items: [] }; const value = structuredClone(stored); reads.push(value); return value; }),
     request: vi.fn(async (path: string, init: any) => { writes.push({ path, body: structuredClone(init.body) }); stored.base_document_files_id = 9705134; return {}; }),
     patch: vi.fn(async (path: string, body: any) => {
       writes.push({ path, body: structuredClone(body) });
@@ -99,6 +99,27 @@ describe("recorded folded receipt representation", () => {
   it("keeps registered VAT source net and rate", () => {
     const prepared = prepareReceiptInvoiceItem({ ...context, isVatRegistered: true }, source(), suggestion, "Expense");
     expect(prepared.ok).toBe(true); if (prepared.ok) expect(prepared.item).toMatchObject({ total_net_price: 11.92, vat_rate_dropdown: "9" });
+  });
+});
+
+describe("source document readback", () => {
+  // Live 2026-11-29 (Google Play, 92 864 bytes): the API returned the base64 wrapped in 76-character lines,
+  // ~1 600 characters over the old 1 024-character allowance, so a correct upload was held.
+  const big = Buffer.alloc(92_864, 7);
+  const bigSnapshot = { ...snapshot, bytes: big, sha256: sha256Hex(big) };
+  const wrap = (bytes: Buffer, eol: string) => bytes.toString("base64").replace(/.{76}/g, `$&${eol}`);
+  it.each(["\n", "\r\n"])("accepts a large document returned in wrapped lines (%j)", async eol => {
+    const fake = transport(12.99, { documentContents: wrap(big, eol) });
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, bigSnapshot, source(), supplier, suggestion, [], "create_and_confirm", false, new Set());
+    expect(result.created_invoice?.confirmed).toBe(true);
+    expect(result.notes.join("\n")).not.toContain("source_document_readback_mismatch");
+  });
+  it("still holds a document whose bytes differ", async () => {
+    const other = Buffer.from(big); other[100] = 8;
+    const fake = transport(12.99, { documentContents: wrap(other, "\n") });
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, bigSnapshot, source(), supplier, suggestion, [], "create_and_confirm", false, new Set());
+    expect(result.created_invoice?.confirmed).toBe(false);
+    expect(result.notes.join("\n")).toContain("source_document_readback_mismatch");
   });
 });
 

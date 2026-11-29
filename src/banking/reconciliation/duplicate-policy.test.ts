@@ -946,9 +946,9 @@ describe("computeExactMatchProjection payment text naming another invoice", () =
   it("tells the owner what each number refers to and which invoices to choose from", () => {
     const projection = computeExactMatchProjection([payment("Arve nr 128")], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
     const reason = projection.skipped[0]!.reason;
-    expect(reason).toContain("the bank reference and amount point to purchase_invoice #127, 240.00");
+    expect(reason).toContain("the bank reference and amount point to purchase_invoice #127 (nr 127), 240.00");
     expect(reason).toContain("128 → purchase_invoice #128, open, 240.00 EUR");
-    expect(reason).toContain("Ask which invoice this payment settles: purchase_invoice #127 (bank reference and amount) or purchase_invoice #128 (named in the text)");
+    expect(reason).toContain("Ask which invoice this payment settles: purchase_invoice #127 (nr 127, bank reference and amount) or purchase_invoice #128 (nr 128, named in the text)");
   });
 
   it("shows a number that is no invoice as such, so a misread detail is easy to dismiss", () => {
@@ -981,7 +981,7 @@ describe("computeExactMatchProjection payment text naming another invoice", () =
       [payment("Arve nr 128")], [], [purchases[0]!], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, [purchases[0]!, voided]);
     expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
     expect(projection.paymentTextNotes).toEqual([{ transaction_id: 14379256,
-      message: "The payment text names 128, which is voided; the payment is matched to purchase_invoice #127 by its bank reference and amount." }]);
+      message: "The payment text names 128, which is voided; the payment is matched to purchase_invoice #127 (nr 127) by its bank reference and amount." }]);
   });
 
   it("still holds a voided number beside an unknown one, and a period-shaped number that is in the ledger", () => {
@@ -1000,7 +1000,7 @@ describe("computeExactMatchProjection payment text naming another invoice", () =
     const several = computeExactMatchProjection([payment("Arve nr 128, 129")], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
     expect(several.skipped[0]!.reason).toContain("Ask how the payment is allocated");
     expect(several.skipped[0]!.reason).not.toContain("Ask which invoice");
-    expect(several.skipped[0]!.reason).toContain("the bank reference and amount point to purchase_invoice #127");
+    expect(several.skipped[0]!.reason).toContain("the bank reference and amount point to purchase_invoice #127 (nr 127)");
   });
 
   it("lets a voided long invoice number pass and proposes a split of long numbers", () => {

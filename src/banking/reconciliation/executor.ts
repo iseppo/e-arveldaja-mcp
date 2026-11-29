@@ -54,7 +54,7 @@ import {
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
-import { countedNamedNumbers, describeInvoiceState, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
+import { countedNamedNumbers, describeInvoiceState, invoiceLabel, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, type MatchCandidate } from "./match-score.js";
 import { hasMeaningfulComparableAmount, resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
@@ -438,7 +438,10 @@ export async function runSuggestMatches(
         : [];
       // A number carried only by a voided invoice of the client does not make this a multi-invoice payment.
       const namesMultiple = countedNamedNumbers(namedNumberKeys, bestMatch.clients_id, bestMatch.type, readingPool, bestMatch.number).size > 1;
-      const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || referencedOthers.length > 0
+      // The bank reference's invoices all being paid already leaves the invoice the text names as the payment's
+      // likely target: its distribution is offered, the row still needs review.
+      const referencedAllPaid = referencedOthers.length > 0 && referencedOthers.every(invoice => invoice.payment_status === "PAID");
+      const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || (referencedOthers.length > 0 && !referencedAllPaid)
         ? undefined
         : buildSuggestedDistribution(
             bestMatch.type,
@@ -484,10 +487,19 @@ export async function runSuggestMatches(
           const entry = readingPool.find(candidate => candidate.type === bestMatch.type && candidate.id === invoice.id);
           return entry ? describeInvoiceState(entry) : `${(invoice.gross_price ?? 0).toFixed(2)}`;
         };
-        const options = referencedOthers.map(invoice => `${bestMatch.type} #${invoice.id} (bank reference, ${stateText(invoice)})`);
-        manualReviewNotes.push(`The payment text names ${bestMatch.type} #${bestMatch.id} (${bestMatch.gross_price.toFixed(2)}), but the structured bank reference identifies `
-          + `${referencedOthers.map(invoice => `#${invoice.id}`).join(", ")}. Ask which invoice this payment settles: `
-          + `${[`${bestMatch.type} #${bestMatch.id} (named in the text)`, ...options].join(" or ")}; nothing is confirmed until then.`);
+        const numberOf = (invoice: SaleInvoice | PurchaseInvoice) => bestMatch.type === "sale_invoice" ? saleInvoiceNumber(invoice as SaleInvoice) : (invoice as PurchaseInvoice).number;
+        const best = invoiceLabel(bestMatch.type, bestMatch.id, bestMatch.number);
+        const referenced = referencedOthers.map(invoice => invoiceLabel(bestMatch.type, invoice.id!, numberOf(invoice)));
+        if (referencedAllPaid) {
+          manualReviewNotes.push(`The payment text names ${best} (${bestMatch.gross_price.toFixed(2)}), but the structured bank reference identifies `
+            + `${referenced.join(", ")}, ${referenced.length === 1 ? "which is" : "which are"} already paid. The payment most likely settles ${best}: the distribution is proposed; `
+            + "confirm it if the owner agrees.");
+        } else {
+          const options = referencedOthers.map(invoice => invoiceLabel(bestMatch.type, invoice.id!, numberOf(invoice), `bank reference, ${stateText(invoice)}`));
+          manualReviewNotes.push(`The payment text names ${best} (${bestMatch.gross_price.toFixed(2)}), but the structured bank reference identifies `
+            + `${referenced.join(", ")}. Ask which invoice this payment settles: `
+            + `${[invoiceLabel(bestMatch.type, bestMatch.id, bestMatch.number, "named in the text"), ...options].join(" or ")}; nothing is confirmed until then.`);
+        }
       }
       let splitDistribution: SplitDistributionRow[] | undefined;
       if (splitOnly !== undefined) {

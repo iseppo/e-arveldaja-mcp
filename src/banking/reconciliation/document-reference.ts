@@ -207,6 +207,12 @@ function displayNumber(value: string): string {
   return value.length <= 32 && SAFE_DISPLAY_NUMBER.test(value) ? value : "(unprintable number)";
 }
 
+/** "purchase_invoice #5577961 (nr 128)": the id the tools take, and the number the owner knows. */
+export function invoiceLabel(type: NamedInvoicePoolEntry["type"], id: number, number?: string | null, note?: string): string {
+  const parts = [...(number ? [`nr ${displayNumber(number)}`] : []), ...(note ? [note] : [])];
+  return parts.length > 0 ? `${type} #${id} (${parts.join(", ")})` : `${type} #${id}`;
+}
+
 /** Pool entries of a raw sale or purchase invoice list, voided ones included (readings report them). */
 export function namedInvoicePoolEntries(
   sales: readonly SaleInvoice[],
@@ -392,7 +398,7 @@ export function paymentTextHoldReason(
   const readings = readNamedNumbers(namedNumbers, match.clients_id, match.type, pool);
   const { text: basis, plural } = matchBasis(match);
   const matchAmount = typeof match.gross_price === "number" ? `, ${match.gross_price.toFixed(2)}` : "";
-  const head = `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: the ${basis} ${plural ? "point" : "points"} to ${match.type} #${match.id}${matchAmount}, `
+  const head = `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: the ${basis} ${plural ? "point" : "points"} to ${invoiceLabel(match.type, match.id, match.number)}${matchAmount}, `
     + `but the payment text names ${readings.length > 1 ? "several invoice numbers" : "another invoice"}: ${describeNamedNumbers(readings)}.`;
   const split = exactSplitDistribution(readings, payment.amount, payment.currency);
   if (split !== undefined) {
@@ -405,7 +411,8 @@ export function paymentTextHoldReason(
   const otherOpen = readings.filter(reading => reading.state === "open" && reading.invoice !== undefined && reading.invoice.id !== match.id);
   // A choice between two invoices only when the text names one number; several numbers are an allocation question.
   if (!namesMatch && otherOpen.length > 0 && readings.length === 1) {
-    const options = [`${match.type} #${match.id} (${basis})`, ...otherOpen.map(reading => `${reading.invoice!.type} #${reading.invoice!.id} (named in the text)`)];
+    const options = [invoiceLabel(match.type, match.id, match.number, basis),
+      ...otherOpen.map(reading => invoiceLabel(reading.invoice!.type, reading.invoice!.id, reading.number, "named in the text"))];
     return `${head} Ask which invoice this payment settles: ${options.join(" or ")}; nothing is confirmed until then.`;
   }
   return `${head} Ask how the payment is allocated before confirming; nothing is confirmed until then.`;
@@ -495,7 +502,7 @@ export function voidedNamedInvoiceNote(
   if (voided.length === 0) return undefined;
   const basis = `its ${matchBasis(match).text}`;
   return `The payment text names ${voided.map(reading => displayNumber(reading.number)).join(", ")}, which ${voided.length > 1 ? "are" : "is"} voided; `
-    + `the payment is matched to ${match.type} #${match.id} by ${basis}.`;
+    + `the payment is matched to ${invoiceLabel(match.type, match.id, match.number)} by ${basis}.`;
 }
 
 /**

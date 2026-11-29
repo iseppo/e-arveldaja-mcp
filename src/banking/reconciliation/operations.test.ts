@@ -732,6 +732,11 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
     expect(named128.matches[0]!.other_candidate_count).toBe(1);
     expect(named128.matches[0]!.manual_review_required).toMatch(/#128.*structured bank reference.*#127/);
     expect(named128.matches[0]!.distribution).toBeUndefined();
+    // Live 2026-11-29: invoice 127 is already paid in the books; the text's 128 gets its distribution, still for review.
+    const paid127 = await suggest(paying("Arve nr 128"), [{ ...inv127, payment_status: "PAID" }, inv128]);
+    expect(paid127.matches[0]!.best_match.id).toBe(128);
+    expect(paid127.matches[0]!.distribution).toEqual({ related_table: "purchase_invoices", related_id: 128, amount: 25.2 });
+    expect(paid127.matches[0]!.manual_review_required).toContain("identifies purchase_invoice #127 (nr 127), which is already paid");
     const aboveCap = await suggest(paying("Arve nr 128"), [inv127, inv128], 80);
     expect(aboveCap.matches[0]!.manual_review_required).toContain("#127");
     // Another client's invoice 128 is never boosted by the bare number.
@@ -799,7 +804,7 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
     expect(noted.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 201 }));
     expect(noted.matches[0]!.manual_review_required).toBeUndefined();
     expect(noted.matches[0]!.distribution).toEqual({ related_table: "purchase_invoices", related_id: 201, amount: 25.2 });
-    expect(noted.matches[0]!.notes).toEqual(["The payment text names 203, which is voided; the payment is matched to purchase_invoice #201 by its amount."]);
+    expect(noted.matches[0]!.notes).toEqual(["The payment text names 203, which is voided; the payment is matched to purchase_invoice #201 (nr 201) by its amount."]);
     // A voided number beside an unknown one still holds the suggestion.
     const unknownToo = await suggest([withSignedCamtMarker({ ...cardTx(9, "Arve nr 203, 999"), clients_id: 77 }, "DBIT")], [inv201, voided]);
     expect(unknownToo.matches[0]!.manual_review_required).toContain("203 → purchase_invoice #203, voided; 999 → no such invoice");
