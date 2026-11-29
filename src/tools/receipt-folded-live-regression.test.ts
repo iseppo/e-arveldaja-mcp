@@ -126,6 +126,31 @@ describe("receipt bank-link invoice number conflict", () => {
     expect(fake.api.transactions.confirm).not.toHaveBeenCalled();
   });
 
+  it("lists what the named numbers are, and does not hold for a voided invoice", async () => {
+    const numberedReceipt = { ...receipt, invoice_number: "127" };
+    const run = async (description: string, existing: unknown[]) => {
+      const fake = transport(gross);
+      const tx = bank(fake, gross, undefined, description);
+      return createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: existing as never[] }, snapshot, numberedReceipt, supplier, suggestion, tx, "dry_run", false, new Set());
+    };
+    const held = await run("Arve nr 127, 128", [otherInvoice]);
+    expect(held.notes.join("\n")).toContain("128 → purchase_invoice #323, already paid (besides this receipt's own number)");
+    const voided = await run("Arve nr 127, 128", [{ ...otherInvoice, status: "VOID", payment_status: "NOT_PAID" }]);
+    expect(voided).toMatchObject({ status: "dry_run_preview", bank_match: { candidate: { reasons: expect.not.arrayContaining(["payment_text_names_other_invoice"]) } } });
+    expect(voided.notes.join("\n")).toContain("also names 128 → purchase_invoice #323, voided; a voided invoice does not hold the link.");
+    // A voided number beside an unknown one, or a re-issue of the voided invoice's own number with an unknown one, still holds.
+    for (const [description, existing] of [
+      ["Arve nr 128, 999", [{ ...otherInvoice, status: "VOID", payment_status: "NOT_PAID" }]],
+      ["Arve nr 127, 999", [{ ...otherInvoice, number: "127", status: "VOID", payment_status: "NOT_PAID" }]],
+    ] as const) {
+      const held = await run(description, [...existing]);
+      expect(held).toMatchObject({ bank_match: { candidate: { reasons: expect.arrayContaining(["payment_text_names_other_invoice"]) } } });
+    }
+    // An earlier invoice under the receipt's own number is not "another invoice named".
+    const ownNumber = await run("Arve nr 127", [{ ...otherInvoice, number: "127" }]);
+    expect(ownNumber.notes.join("\n")).not.toContain("payment_text_names_other_invoice");
+  });
+
   it("keeps a reviewed bank link from registering when a named invoice appears after the invoice was confirmed", async () => {
     const fake = transport(gross);
     const list = vi.spyOn(fake.purchaseInvoices, "listAll").mockResolvedValue([]);

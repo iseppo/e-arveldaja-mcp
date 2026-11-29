@@ -425,7 +425,7 @@ export function registerProcessAccountingDocumentTool(
       journal_date: z.string().optional().describe("Booking-binding prepare + mode='create': turnover/booking date (YYYY-MM-DD)."),
       term_days: z.number().optional().describe("Booking-binding prepare + mode='create': payment term days."),
       items: jsonObjectArrayInput.optional().describe("Reviewed invoice items. In mode='prepare' their presence switches to booking-binding prepare (binds the exact write model and returns the create plan_handle); REQUIRED again unchanged in mode='create'."),
-      vat_price: z.number().optional().describe("mode='create': EXACT total VAT from the invoice; never recalculate."),
+      vat_price: z.number().optional().describe("mode='create': EXACT total VAT from the invoice; never recalculate. Folded VAT or entertainment booked at gross cost (no input-VAT account): 0."),
       gross_price: z.number().optional().describe("mode='create': EXACT total gross from the invoice; never recalculate."),
       liability_accounts_id: z.number().optional().describe("mode='create': liability account (default 2310)."),
       notes: z.string().optional().describe("Booking-binding prepare + mode='create': optional notes. Do NOT use the source document filename."),

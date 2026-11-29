@@ -73,6 +73,12 @@ If no `distribution` key is present or there is a partially paid warning, say cl
 
 **Manual review.** Read the reason in `manual_review_required` before proposing an action. A tie, a partially paid invoice, a currency mismatch, or a conflict in the payment text needs its own check. If the payment text names another invoice, compare both invoice IDs and the original payment text with the owner before offering any confirmation. The other invoice may already be paid. Until resolved, leave the row out of direct confirmation, Step 5, and Classify Unmatched on every profile and in every mode.
 
+**Payment text naming invoices.** The reason lists every number read from the payment text as `number → invoice, state, amount` (open, already paid, voided, not confirmed yet, or "no such invoice of this client", which may be a date or other detail). Show it to the owner as that list plus the proposed action, not as the reason code:
+- A `split_distribution` (suggest) or a reason ending "These invoices add up exactly to the payment" (Auto mode) is a ready split: show each invoice and amount and ask one yes/no. If approved, confirm the transaction with exactly those distributions.
+- "Ask which invoice this payment settles" lists the options (the bank reference's invoice and the one named in the text, each with its amount): ask the owner to pick one, then confirm against that invoice only.
+- A number shown as "no such invoice" that is clearly a date or other detail can be dismissed: confirm the matched invoice after the owner agrees.
+- A voided invoice named in the text never holds a row; it is reported as a note (`notes` in suggest, a `payment_text_names_voided_invoice` warning in Auto mode). Mention it, nothing else is needed.
+
 **Third-party payer.** When the transaction and invoice have different client IDs, show both clients and ask whether this payment settles the invoice. A plain confirmation would book under the payer's client. The exact-confirm plan withholds these matches under `third_party_payer_reviews`, which also includes cases when the invoice lacks a client. Resolve a missing invoice client before confirming. Use reassignment only for a verified different payer when the owner approves the reassignment.
 
 **Document-reference candidates** (<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
@@ -119,7 +125,7 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 
 Call `reconcile_bank_transactions` with `mode: "dry_run_auto_confirm"`, `min_confidence: 90` and `block_on_duplicate: true`. Every row with a possible-duplicate suspect (including `distinct_source_reference` ones) is then held as `blocked_duplicate_suspect`: it is not in the plan and is never confirmed by execute. Present those rows as in Review mode once the owner has checked the suspect journal.
 
-A `payment_text_names_other_invoice` skip means the payment text names another invoice of the same client. Apply the manual review instructions in Step 2.
+A `payment_text_names_other_invoice` skip means the payment text names another invoice of the same client, or names several invoice numbers (one payment for several invoices), or no single invoice matches but the invoices the text names add up exactly to the payment (a proposed split). Present it as described under "Payment text naming invoices" in Step 2.
 
 The dry run returns a `plan_handle` (<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.

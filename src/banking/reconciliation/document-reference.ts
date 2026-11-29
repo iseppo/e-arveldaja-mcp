@@ -3,8 +3,11 @@ import { sameCompanyIdentity } from "../../company-name.js";
 import { journalReferenceKey, textCarriesStrongReference } from "../../journal-reference-scan.js";
 import { orderReferencesFromNotes } from "../../order-reference-note.js";
 import { stripCamtDescriptionMetadata } from "../../camt/duplicate-identity.js";
+import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 
 export const PAYMENT_TEXT_NAMES_OTHER_INVOICE = "payment_text_names_other_invoice";
+/** Informational: the text also names a voided invoice; the row is still matched. */
+export const PAYMENT_TEXT_NAMES_VOIDED_INVOICE = "payment_text_names_voided_invoice";
 
 /**
  * The strong document reference (invoice number, then the notes' order / cart
@@ -33,23 +36,94 @@ const LABELLED_INVOICE_NUMBER_RE =
 // adjacent list entries with a digit, so unrelated prose does not become a reference.
 const NEXT_INVOICE_IN_LIST = /^(?:[ \t]*[,;][ \t]*|[ \t]+(?:ja|and|&)[ \t]+)([\p{L}\d][\p{L}\d/_-]*(?:\.[\p{L}\d/_-]+)*)/iu;
 
+// A date, period, amount or percentage after the number ("Arve nr 127, 15.03.2026", "Arve 127, 150.00 EUR",
+// "Arve 127, 150,00") is payment detail, not a second invoice number: it is skipped and the list goes on, so a
+// number after it is still read. Only a purely numeric entry can be an amount ("INV-128 EUR" stays an invoice
+// number), and a comma decimal needs a spaced list separator, so a compact list ("10,11,12") stays a list. A bare
+// 4-digit number stays an invoice number ("Arve nr 2001, 2002"), and so does a dashed year-month ("2026-11").
+// A skipped detail that is a live invoice's number in the ledger still counts (`withLedgerNumbers`).
+const DAY = "(?:0?[1-9]|[12]\\d|3[01])";
+const MONTH = "(?:0?[1-9]|1[0-2])";
+const LIST_DATE_OR_PERIOD = new RegExp(`^(?:${DAY}[./-]${MONTH}[./-](?:\\d{2}|\\d{4})|\\d{4}[./-]${MONTH}[./-]${DAY}|${MONTH}[./]\\d{4}|\\d{4}[./]${MONTH})$`, "u");
+const LIST_DECIMAL_AMOUNT = /^\d+[.]\d{1,2}$/u;
+const NUMERIC_ENTRY = /^\d+(?:[.]\d{1,2})?$/u;
+const CURRENCY_OR_PERCENT_FOLLOWS = /^(?:,\d{1,2}(?![\d,]))?[ \t]*(?:%|€|eur(?!\p{L})|usd(?!\p{L})|gbp(?!\p{L}))/iu;
+const COMMA_DECIMAL_FOLLOWS = /^,\d{2}(?![\d,])/u;
+
+/** Characters after the token that belong to the detail (a currency or comma decimal), or undefined when the token is no detail. */
+function paymentDetailTail(token: string, separator: string, after: string): number | undefined {
+  if (LIST_DATE_OR_PERIOD.test(token) || LIST_DECIMAL_AMOUNT.test(token)) return 0;
+  if (!NUMERIC_ENTRY.test(token)) return undefined;
+  const currency = CURRENCY_OR_PERCENT_FOLLOWS.exec(after);
+  if (currency) return currency[0].length;
+  const decimal = /[ \t]/u.test(separator) ? COMMA_DECIMAL_FOLLOWS.exec(after) : null;
+  return decimal ? decimal[0].length : undefined;
+}
+
+// How each key was written in the payment text (first spelling), and the skipped detail tokens, kept beside the
+// returned set.
+const SPELLINGS = new WeakMap<ReadonlySet<string>, Map<string, string>>();
+const DETAILS = new WeakMap<ReadonlySet<string>, Map<string, string>>();
+
 /** Comparison keys of the invoice numbers the visible payment text names behind an invoice-number label. */
 export function invoiceNumbersNamedInText(description: string | null | undefined): Set<string> {
   const visibleText = stripCamtDescriptionMetadata(description ?? undefined) ?? "";
   const keys = new Set<string>();
+  const spellings = new Map<string, string>();
+  const details = new Map<string, string>();
+  const add = (key: string, raw: string) => {
+    keys.add(key);
+    if (!spellings.has(key)) spellings.set(key, raw);
+  };
   for (const match of visibleText.matchAll(LABELLED_INVOICE_NUMBER_RE)) {
     const key = journalReferenceKey(match[1]);
     if (!/\d/.test(key)) continue;
-    keys.add(key);
+    add(key, match[1]!);
     let tail = visibleText.slice(match.index! + match[0].length);
     for (let next = NEXT_INVOICE_IN_LIST.exec(tail); next; next = NEXT_INVOICE_IN_LIST.exec(tail)) {
-      const nextKey = journalReferenceKey(next[1]);
+      const token = next[1]!;
+      const nextKey = journalReferenceKey(token);
       if (!/\d/.test(nextKey)) break;
-      keys.add(nextKey);
-      tail = tail.slice(next[0].length);
+      const after = tail.slice(next[0].length);
+      const detailTail = paymentDetailTail(token, next[0].slice(0, next[0].length - token.length), after);
+      if (detailTail === undefined) add(nextKey, token);
+      else if (!details.has(nextKey)) details.set(nextKey, token);
+      tail = after.slice(detailTail ?? 0);
     }
   }
+  for (const key of keys) details.delete(key);
+  SPELLINGS.set(keys, spellings);
+  DETAILS.set(keys, details);
   return keys;
+}
+
+/**
+ * `namedNumbers` plus every skipped payment detail ("2026/01", "14.03") that is a live invoice's number in `pool`:
+ * a number in the ledger is an invoice number even when it looks like a period or amount.
+ */
+export function withLedgerNumbers(
+  namedNumbers: ReadonlySet<string>,
+  pool: readonly { number?: string | null; status?: string | null; is_deleted?: boolean | null }[],
+): Set<string> {
+  const out = new Set(namedNumbers);
+  const spellings = new Map(SPELLINGS.get(namedNumbers) ?? []);
+  const details = DETAILS.get(namedNumbers);
+  if (details !== undefined && details.size > 0) {
+    const live = new Set(pool.filter(invoice => !isInvalidatedPurchaseInvoice(invoice)).map(invoice => journalReferenceKey(invoice.number)));
+    for (const [key, raw] of details) {
+      if (!live.has(key)) continue;
+      out.add(key);
+      spellings.set(key, raw);
+    }
+  }
+  SPELLINGS.set(out, spellings);
+  if (details !== undefined) DETAILS.set(out, details);
+  return out;
+}
+
+/** The number as the payment text wrote it, when `namedNumbers` came from `invoiceNumbersNamedInText`. */
+function spellingOf(namedNumbers: ReadonlySet<string>, key: string): string {
+  return SPELLINGS.get(namedNumbers)?.get(key) ?? key;
 }
 
 /** A short number is common across clients. Require the client ID or the same full name. */
@@ -71,20 +145,375 @@ interface NamedInvoiceCandidate {
   type: "sale_invoice" | "purchase_invoice";
   id: number;
   clients_id?: number | null;
+  /** The candidate's own number: another invoice carrying the same number is not "another invoice named". */
+  number?: string | null;
 }
 
-/** A short labelled number can block automatic confirmation, including when the text names both invoices. */
-export function otherNamedInvoice<T extends NamedInvoiceCandidate & { number?: string | null }>(
+/**
+ * A short labelled number can block automatic confirmation, including when the text names both invoices.
+ * Invalidated or deleted invoices never count, and neither does an invoice with the candidate's own number
+ * (a re-issued invoice under the voided one's number, or a supplier repeating a number).
+ */
+export function otherNamedInvoice<T extends NamedInvoiceCandidate & { status?: string | null; is_deleted?: boolean | null }>(
   namedNumbers: ReadonlySet<string>,
   candidate: NamedInvoiceCandidate,
   invoices: readonly T[],
 ): T | undefined {
   if (namedNumbers.size === 0 || candidate.clients_id == null) return undefined;
-  return invoices.find(invoice => invoice.type === candidate.type && invoice.id !== candidate.id
-    && invoice.clients_id === candidate.clients_id && namedNumbers.has(journalReferenceKey(invoice.number)));
+  const own = journalReferenceKey(candidate.number);
+  return invoices.find(invoice => {
+    if (invoice.type !== candidate.type || invoice.id === candidate.id || invoice.clients_id !== candidate.clients_id) return false;
+    if (isInvalidatedPurchaseInvoice(invoice)) return false;
+    const key = journalReferenceKey(invoice.number);
+    return key !== "" && key !== own && namedNumbers.has(key);
+  });
 }
 
 /** A sale invoice's printed number: `number`, else prefix + suffix. One helper so a match and the veto pool agree. */
 export function saleInvoiceNumber(inv: Pick<SaleInvoice, "number" | "number_prefix" | "number_suffix">): string {
   return inv.number ?? `${inv.number_prefix ?? ""}${inv.number_suffix ?? ""}`;
+}
+
+/** An invoice a payment text may name, with what the owner needs to see about it. */
+export interface NamedInvoicePoolEntry {
+  type: "sale_invoice" | "purchase_invoice";
+  id: number;
+  number: string;
+  clients_id?: number | null;
+  client_name?: string | null;
+  status?: string | null;
+  is_deleted?: boolean | null;
+  payment_status?: string | null;
+  gross_price?: number | null;
+  /** Upper-case 3-letter ISO code when the invoice states one, else null (unknown, never assumed EUR). */
+  currency?: string | null;
+}
+
+export type NamedNumberState = "open" | "partially_paid" | "paid" | "unclear" | "draft" | "voided" | "several" | "not_found";
+
+/** One number read from the payment text and what it refers to among the client's invoices of one kind. */
+export interface NamedNumberReading {
+  /** The invoice's printed number when found, else the number as the payment text wrote it. */
+  number: string;
+  state: NamedNumberState;
+  invoice?: { type: NamedInvoicePoolEntry["type"]; id: number; gross_price: number; currency: string | null };
+}
+
+// Letters (diacritics too), digits, single spaces and / _ . - only: no control, format or bidi characters.
+const SAFE_DISPLAY_NUMBER = /^[\p{L}\p{N}](?:[\p{L}\p{N}/_.-]| (?! ))*$/u;
+
+/** The number as it may appear in a plain reason string: payment text is untrusted, so only a short plain token. */
+function displayNumber(value: string): string {
+  return value.length <= 32 && SAFE_DISPLAY_NUMBER.test(value) ? value : "(unprintable number)";
+}
+
+/** Pool entries of a raw sale or purchase invoice list, voided ones included (readings report them). */
+export function namedInvoicePoolEntries(
+  sales: readonly SaleInvoice[],
+  purchases: readonly PurchaseInvoice[],
+): NamedInvoicePoolEntry[] {
+  const currencyOf = (raw: unknown) => {
+    const code = typeof raw === "string" ? raw.trim().toUpperCase() : "";
+    return /^[A-Z]{3}$/u.test(code) ? code : null;
+  };
+  return [
+    ...sales.flatMap(inv => inv.id === undefined ? [] : [{
+      type: "sale_invoice" as const, id: inv.id, number: saleInvoiceNumber(inv), clients_id: inv.clients_id,
+      client_name: inv.client_name ?? null, status: inv.status ?? null, is_deleted: (inv as { is_deleted?: boolean | null }).is_deleted ?? null,
+      payment_status: inv.payment_status ?? null, gross_price: inv.gross_price ?? null,
+      currency: currencyOf((inv as { cl_currencies_id?: unknown }).cl_currencies_id),
+    }]),
+    ...purchases.flatMap(inv => inv.id === undefined ? [] : [{
+      type: "purchase_invoice" as const, id: inv.id, number: inv.number ?? "", clients_id: inv.clients_id,
+      client_name: inv.client_name ?? null, status: inv.status ?? null, is_deleted: (inv as { is_deleted?: boolean | null }).is_deleted ?? null,
+      payment_status: inv.payment_status ?? null, gross_price: inv.gross_price ?? null,
+      currency: currencyOf((inv as { cl_currencies_id?: unknown }).cl_currencies_id),
+    }]),
+  ];
+}
+
+function stateOf(invoice: NamedInvoicePoolEntry): NamedNumberState {
+  if (isInvalidatedPurchaseInvoice(invoice)) return "voided";
+  if ((invoice.status ?? "").toUpperCase() !== "CONFIRMED") return "draft";
+  // As isUnpaidPaymentStatus: the live API reports an unpaid invoice as null or "" (or NOT_PAID).
+  const payment = invoice.payment_status;
+  if (payment === null || payment === undefined || payment === "" || payment === "NOT_PAID") return "open";
+  if (payment === "PAID") return "paid";
+  if (payment === "PARTIALLY_PAID") return "partially_paid";
+  return "unclear";
+}
+
+/**
+ * What each number the payment text names refers to among one client's invoices of one kind. A number carried by
+ * several live invoices is `several`; voided invoices count only when no live invoice carries the number.
+ * Readings follow the text's order of first appearance (Set insertion order).
+ */
+export function readNamedNumbers(
+  namedNumbers: ReadonlySet<string>,
+  clientsId: number | null | undefined,
+  type: NamedInvoicePoolEntry["type"],
+  pool: readonly NamedInvoicePoolEntry[],
+): NamedNumberReading[] {
+  return [...namedNumbers].map(key => {
+    // Sorted by id, so the reading (and a plan's skip reason) does not depend on the API's list order.
+    const hits = clientsId == null ? [] : pool.filter(invoice =>
+      invoice.type === type && invoice.clients_id === clientsId && journalReferenceKey(invoice.number) === key)
+      .sort((a, b) => a.id - b.id);
+    const live = hits.filter(invoice => !isInvalidatedPurchaseInvoice(invoice));
+    const chosen = live.length > 0 ? live : hits;
+    if (chosen.length === 0) return { number: spellingOf(namedNumbers, key), state: "not_found" as const };
+    if (chosen.length > 1) return { number: chosen[0]!.number || key, state: live.length > 0 ? "several" as const : "voided" as const };
+    const invoice = chosen[0]!;
+    return {
+      number: invoice.number || key,
+      state: stateOf(invoice),
+      invoice: { type: invoice.type, id: invoice.id, gross_price: invoice.gross_price ?? 0, currency: invoice.currency ?? null },
+    };
+  });
+}
+
+const STATE_TEXT: Record<NamedNumberState, string> = {
+  open: "open",
+  partially_paid: "partially paid",
+  paid: "already paid",
+  unclear: "payment status unclear",
+  draft: "not confirmed yet",
+  voided: "voided",
+  several: "several invoices carry this number",
+  not_found: "no such invoice of this client (may be a date or other detail)",
+};
+
+/** "open, 150.00 EUR" or "already paid": one invoice's state as the readings print it. */
+export function describeInvoiceState(invoice: NamedInvoicePoolEntry): string {
+  const state = stateOf(invoice);
+  const amount = state === "open" || state === "draft"
+    ? `, ${(invoice.gross_price ?? 0).toFixed(2)}${invoice.currency ? ` ${invoice.currency}` : ""}` : "";
+  return `${STATE_TEXT[state]}${amount}`;
+}
+
+/** "127 → sale_invoice #5, open, 150.00 EUR; 2026-11 → no such invoice of this client …" for a reason string. */
+export function describeNamedNumbers(readings: readonly NamedNumberReading[]): string {
+  return readings.map(reading => {
+    const target = reading.invoice ? `${reading.invoice.type} #${reading.invoice.id}, ` : "";
+    const amount = reading.invoice && (reading.state === "open" || reading.state === "draft")
+      ? `, ${reading.invoice.gross_price.toFixed(2)}${reading.invoice.currency ? ` ${reading.invoice.currency}` : ""}` : "";
+    return `${displayNumber(reading.number)} → ${target}${STATE_TEXT[reading.state]}${amount}`;
+  }).join("; ");
+}
+
+export interface SplitDistributionRow { related_table: "sale_invoices" | "purchase_invoices"; related_id: number; amount: number }
+
+/**
+ * The split a multi-invoice payment most likely means: every number read is an open (not partially paid) invoice
+ * of the client or a voided one, at least two are open, all in EUR like the payment, and their gross amounts add up
+ * to the payment to the cent. Anything else (an unknown number, a paid or partially paid invoice, another currency,
+ * a cent off) gives no split. A proposal only: the owner approves it before anything is confirmed.
+ */
+export function exactSplitDistribution(
+  readings: readonly NamedNumberReading[],
+  paymentAmount: number,
+  paymentCurrency: string,
+): SplitDistributionRow[] | undefined {
+  if (paymentCurrency !== "EUR" || !Number.isFinite(paymentAmount) || paymentAmount <= 0) return undefined;
+  if (readings.some(reading => reading.state !== "open" && reading.state !== "voided")) return undefined;
+  const open = readings.filter(reading => reading.state === "open" && reading.invoice !== undefined);
+  if (open.length < 2 || open.some(reading => reading.invoice!.currency !== "EUR"
+    || !Number.isFinite(reading.invoice!.gross_price) || reading.invoice!.gross_price <= 0)) return undefined;
+  const cents = (value: number) => Math.round(value * 100);
+  // Whole cents only: a sub-cent amount is no proof of an exact split.
+  if ([paymentAmount, ...open.map(reading => reading.invoice!.gross_price)].some(value => Math.abs(value * 100 - cents(value)) > 1e-6)) return undefined;
+  const total = open.reduce((sum, reading) => sum + cents(reading.invoice!.gross_price), 0);
+  if (total !== cents(paymentAmount)) return undefined;
+  return open.map(reading => ({
+    related_table: reading.invoice!.type === "sale_invoice" ? "sale_invoices" as const : "purchase_invoices" as const,
+    related_id: reading.invoice!.id,
+    amount: reading.invoice!.gross_price,
+  }));
+}
+
+/** "sale_invoices #5 150.00 + sale_invoices #6 80.00" */
+export function describeSplit(split: readonly SplitDistributionRow[]): string {
+  return split.map(row => `${row.related_table === "sale_invoices" ? "sale_invoice" : "purchase_invoice"} #${row.related_id} ${row.amount.toFixed(2)}`).join(" + ");
+}
+
+interface PaymentTextPayment {
+  amount: number;
+  /** The payment's explicit upper-case currency, or "" when unproven (no split is proposed then). */
+  currency: string;
+  /** The payer's client, to warn when the split invoices belong to another client. */
+  clientsId?: number | null;
+}
+
+/**
+ * The payment as a split may use it: its currency only when stated explicitly, and only when a stated EUR base
+ * amount agrees with the amount to the cent (otherwise "", which never splits).
+ */
+export function splitPaymentOf(tx: Pick<Transaction, "amount" | "base_amount" | "clients_id">): PaymentTextPayment {
+  const raw = (tx as { cl_currencies_id?: unknown }).cl_currencies_id;
+  const code = typeof raw === "string" ? raw.trim().toUpperCase() : "";
+  const baseAgrees = tx.base_amount == null || Math.round(tx.base_amount * 100) === Math.round(tx.amount * 100);
+  return { amount: tx.amount, currency: /^[A-Z]{3}$/u.test(code) && baseAgrees ? code : "", clientsId: tx.clients_id ?? null };
+}
+
+/** "bank reference and amount", "bank reference" or "amount": only what actually matched. */
+function matchBasis(match: PaymentTextMatch): { text: string; plural: boolean } {
+  const reasons = match.match_reasons ?? [];
+  const byReference = reasons.includes("ref_number");
+  const byAmount = reasons.includes("exact_amount") || reasons.includes("exact_base_amount");
+  if (byReference && byAmount) return { text: "bank reference and amount", plural: true };
+  if (byReference) return { text: "bank reference", plural: false };
+  return { text: byAmount ? "amount" : "best score", plural: false };
+}
+
+interface PaymentTextMatch {
+  type: NamedInvoicePoolEntry["type"];
+  id: number;
+  number?: string | null;
+  clients_id?: number | null;
+  gross_price?: number | null;
+  match_reasons?: readonly string[];
+}
+
+function splitInstruction(split: readonly SplitDistributionRow[]): string {
+  return `These invoices add up exactly to the payment: ${describeSplit(split)}. If that is right, confirm the transaction `
+    + `with this split (distributions ${JSON.stringify(split)}).`;
+}
+
+/**
+ * The review reason for a matched payment whose text names another invoice or several: what each number refers to,
+ * then the next step (a ready split when the named invoices add up exactly, else which invoice to choose).
+ */
+export function paymentTextHoldReason(
+  payment: PaymentTextPayment,
+  match: PaymentTextMatch,
+  namedNumbers: ReadonlySet<string>,
+  pool: readonly NamedInvoicePoolEntry[],
+): string {
+  const readings = readNamedNumbers(namedNumbers, match.clients_id, match.type, pool);
+  const { text: basis, plural } = matchBasis(match);
+  const matchAmount = typeof match.gross_price === "number" ? `, ${match.gross_price.toFixed(2)}` : "";
+  const head = `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: the ${basis} ${plural ? "point" : "points"} to ${match.type} #${match.id}${matchAmount}, `
+    + `but the payment text names ${readings.length > 1 ? "several invoice numbers" : "another invoice"}: ${describeNamedNumbers(readings)}.`;
+  const split = exactSplitDistribution(readings, payment.amount, payment.currency);
+  if (split !== undefined) {
+    const payer = payment.clientsId != null && payment.clientsId !== match.clients_id
+      ? " The payer is another client than the invoices': confirm with client reassignment only if the owner approves that too."
+      : "";
+    return `${head} ${splitInstruction(split)}${payer}`;
+  }
+  const namesMatch = readings.some(reading => reading.invoice?.type === match.type && reading.invoice.id === match.id);
+  const otherOpen = readings.filter(reading => reading.state === "open" && reading.invoice !== undefined && reading.invoice.id !== match.id);
+  // A choice between two invoices only when the text names one number; several numbers are an allocation question.
+  if (!namesMatch && otherOpen.length > 0 && readings.length === 1) {
+    const options = [`${match.type} #${match.id} (${basis})`, ...otherOpen.map(reading => `${reading.invoice!.type} #${reading.invoice!.id} (named in the text)`)];
+    return `${head} Ask which invoice this payment settles: ${options.join(" or ")}; nothing is confirmed until then.`;
+  }
+  return `${head} Ask how the payment is allocated before confirming; nothing is confirmed until then.`;
+}
+
+/**
+ * A payment no single invoice matches whose text names invoices of one client that add up to it exactly: the review
+ * reason proposing that split, else undefined. The client comes from the transaction's client, or the same full
+ * name, as for a labelled number; several possible clients or kinds give no proposal.
+ */
+export interface PaymentTextSplit {
+  type: NamedInvoicePoolEntry["type"];
+  clientsId: number;
+  readings: NamedNumberReading[];
+  split: SplitDistributionRow[];
+}
+
+/**
+ * For a payment no single invoice matches: the named invoices of one client that add up to it exactly, else
+ * undefined. The client comes from the transaction's client, or the same full name, as for a labelled number;
+ * several possible clients or kinds give no proposal.
+ */
+export function findSplitWithoutMatch(
+  tx: Pick<Transaction, "clients_id" | "bank_account_name">,
+  payment: PaymentTextPayment,
+  namedNumbers: ReadonlySet<string>,
+  pool: readonly NamedInvoicePoolEntry[],
+  allowed: { sale: boolean; purchase: boolean },
+  /** "sale:<id>" / "purchase:<id>" of invoices already matched to another payment in the same run. */
+  consumed: ReadonlySet<string> = new Set(),
+): PaymentTextSplit | undefined {
+  if (namedNumbers.size < 2) return undefined;
+  const owners = new Map<string, { type: NamedInvoicePoolEntry["type"]; clientsId: number }>();
+  for (const invoice of pool) {
+    if (invoice.clients_id == null || isInvalidatedPurchaseInvoice(invoice)) continue;
+    if (invoice.type === "sale_invoice" ? !allowed.sale : !allowed.purchase) continue;
+    if (labelledNumberOnInvoice(namedNumbers, tx, invoice) === undefined) continue;
+    owners.set(`${invoice.type}:${invoice.clients_id}`, { type: invoice.type, clientsId: invoice.clients_id });
+  }
+  if (owners.size !== 1) return undefined;
+  const { type, clientsId } = [...owners.values()][0]!;
+  const readings = readNamedNumbers(namedNumbers, clientsId, type, pool);
+  const split = exactSplitDistribution(readings, payment.amount, payment.currency);
+  if (split === undefined) return undefined;
+  if (split.some(row => consumed.has(`${row.related_table === "sale_invoices" ? "sale" : "purchase"}:${row.related_id}`))) return undefined;
+  return { type, clientsId, readings, split };
+}
+
+/** The review reason proposing the split of a payment no single invoice matches, else undefined. */
+export function paymentTextSplitWithoutMatch(
+  tx: Pick<Transaction, "clients_id" | "bank_account_name">,
+  payment: PaymentTextPayment,
+  namedNumbers: ReadonlySet<string>,
+  pool: readonly NamedInvoicePoolEntry[],
+  allowed: { sale: boolean; purchase: boolean },
+  consumed: ReadonlySet<string> = new Set(),
+): string | undefined {
+  const found = findSplitWithoutMatch(tx, payment, namedNumbers, pool, allowed, consumed);
+  if (found === undefined) return undefined;
+  return `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: no single invoice matches the payment, but its text names ${describeNamedNumbers(found.readings)}. `
+    + splitInstruction(found.split);
+}
+
+/** What the owner is told about the numbers of a matched suggestion whose text names another invoice or several. */
+export function paymentTextSuggestionNote(
+  payment: PaymentTextPayment,
+  match: PaymentTextMatch,
+  namedNumbers: ReadonlySet<string>,
+  pool: readonly NamedInvoicePoolEntry[],
+): { note: string; split?: SplitDistributionRow[] } {
+  const reason = paymentTextHoldReason(payment, match, namedNumbers, pool);
+  const readings = readNamedNumbers(namedNumbers, match.clients_id, match.type, pool);
+  const split = exactSplitDistribution(readings, payment.amount, payment.currency);
+  const text = reason.slice(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: `.length);
+  return { note: text.charAt(0).toUpperCase() + text.slice(1), ...(split ? { split } : {}) };
+}
+
+/** A note (never a hold) when the payment text also names a voided invoice of the matched invoice's client. */
+export function voidedNamedInvoiceNote(
+  match: PaymentTextMatch,
+  namedNumbers: ReadonlySet<string>,
+  pool: readonly NamedInvoicePoolEntry[],
+): string | undefined {
+  if (namedNumbers.size === 0) return undefined;
+  const voided = readNamedNumbers(namedNumbers, match.clients_id, match.type, pool)
+    .filter(reading => reading.state === "voided");
+  if (voided.length === 0) return undefined;
+  const basis = `its ${matchBasis(match).text}`;
+  return `The payment text names ${voided.map(reading => displayNumber(reading.number)).join(", ")}, which ${voided.length > 1 ? "are" : "is"} voided; `
+    + `the payment is matched to ${match.type} #${match.id} by ${basis}.`;
+}
+
+/**
+ * The named numbers that count toward "names several invoices". A number carried only by voided invoices of the
+ * client is left out only when every other number is the matched invoice's own (`ownNumber`): "Arve 127, 128" with
+ * 128 voided pays 127. Otherwise every number counts, so an unknown number beside a voided one still holds the row.
+ */
+export function countedNamedNumbers(
+  namedNumbers: ReadonlySet<string>,
+  clientsId: number | null | undefined,
+  type: NamedInvoicePoolEntry["type"],
+  pool: readonly NamedInvoicePoolEntry[],
+  ownNumber: string | null | undefined,
+): Set<string> {
+  const all = new Set(namedNumbers);
+  if (namedNumbers.size === 0) return all;
+  const own = journalReferenceKey(ownNumber);
+  const readings = readNamedNumbers(namedNumbers, clientsId, type, pool);
+  const live = [...namedNumbers].filter((_key, index) => readings[index]!.state !== "voided");
+  return own !== "" && live.every(key => key === own) ? new Set(live) : all;
 }

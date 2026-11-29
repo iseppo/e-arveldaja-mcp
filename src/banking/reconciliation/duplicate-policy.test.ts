@@ -804,9 +804,10 @@ describe("computeExactMatchProjection document_reference_exact rule (Lux, live-s
     }]);
   });
 
-  it("preserves document-reference conflicts above the default admission threshold", () => {
+  it("keeps a named invoice from being replaced above the default threshold (via the structured-reference conflict)", () => {
     expect(computeExactMatchProjection([firstTx()], [], [invoiceA()], 91).confirms).toEqual([]);
-    // B meets the higher score but A is named in the payment text.
+    // B meets the higher score only through its ref_number; A is named in the payment text, so the
+    // structured-reference conflict holds the row.
     const row = firstTx({ clients_id: LUX_CLIENT, ref_number: "RF-B" } as Partial<Transaction>);
     const projection = computeExactMatchProjection(
       [row], [], [invoiceA({ payment_status: "PARTIALLY_PAID" }), invoiceB({ bank_ref_number: "RF-B" } as Partial<PurchaseInvoice>)], 95,
@@ -933,6 +934,116 @@ describe("computeExactMatchProjection payment text naming another invoice", () =
   it("confirms when the text names the matched invoice itself, or no invoice", () => {
     for (const description of ["Arve nr 127", "Meening oktoober"]) {
       const projection = computeExactMatchProjection([payment(description)], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+      expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
+    }
+  });
+  it.each(["Arve nr 127, 26.10.2026", "Arve nr 127; 2026-10-26", "Arve nr 127, 240.00 EUR", "Arve nr 127, 240,00"])(
+    "confirms when only payment detail follows the number: %s", description => {
+      const projection = computeExactMatchProjection([payment(description)], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+      expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
+    });
+
+  it("tells the owner what each number refers to and which invoices to choose from", () => {
+    const projection = computeExactMatchProjection([payment("Arve nr 128")], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    const reason = projection.skipped[0]!.reason;
+    expect(reason).toContain("the bank reference and amount point to purchase_invoice #127, 240.00");
+    expect(reason).toContain("128 → purchase_invoice #128, open, 240.00 EUR");
+    expect(reason).toContain("Ask which invoice this payment settles: purchase_invoice #127 (bank reference and amount) or purchase_invoice #128 (named in the text)");
+  });
+
+  it("shows a number that is no invoice as such, so a misread detail is easy to dismiss", () => {
+    const projection = computeExactMatchProjection([payment("Arve nr 127, 2026-11")], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped[0]!.reason).toContain("127 → purchase_invoice #127, open, 240.00 EUR; 2026-11 → no such invoice of this client");
+  });
+
+  it("proposes the split when no single invoice matches but the named invoices add up to the payment", () => {
+    const small = { ...purchase(129, "129", "58707482"), gross_price: 100, base_gross_price: 100 } as PurchaseInvoice;
+    const invoices = [purchases[0]!, small];
+    const row = withSignedCamtMarker({ ...payment("Arve nr 127, 129"), amount: 340, base_amount: 340, ref_number: null }, "DBIT");
+    const projection = computeExactMatchProjection([row], [], invoices, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: row.id, reason: expect.stringMatching(/^payment_text_names_other_invoice: no single invoice matches/) }]);
+    expect(projection.skipped[0]!.reason).toContain(JSON.stringify([
+      { related_table: "purchase_invoices", related_id: 127, amount: 240 },
+      { related_table: "purchase_invoices", related_id: 129, amount: 100 },
+    ]));
+    // A cent off, a paid invoice, or another client's numbers: no proposal, the row stays unmatched as before.
+    for (const [amount, list, clientsId] of [[340.01, invoices, 77], [340, [purchases[0]!, { ...small, payment_status: "PAID" }], 77], [340, invoices, 99]] as const) {
+      const other = withSignedCamtMarker({ ...row, amount, base_amount: amount, clients_id: clientsId, bank_account_name: "Muu OÜ" }, "DBIT");
+      expect(computeExactMatchProjection([other], [], [...list], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE).skipped).toEqual([]);
+    }
+  });
+
+  it("confirms despite a voided invoice named in the text, and says so", () => {
+    const voided = { ...purchase(126, "128", "00000000"), status: "VOID" } as PurchaseInvoice;
+    const projection = computeExactMatchProjection(
+      [payment("Arve nr 128")], [], [purchases[0]!], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, [purchases[0]!, voided]);
+    expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
+    expect(projection.paymentTextNotes).toEqual([{ transaction_id: 14379256,
+      message: "The payment text names 128, which is voided; the payment is matched to purchase_invoice #127 by its bank reference and amount." }]);
+  });
+
+  it("still holds a voided number beside an unknown one, and a period-shaped number that is in the ledger", () => {
+    const voided = { ...purchase(126, "128", "00000000"), status: "VOID" } as PurchaseInvoice;
+    const held = computeExactMatchProjection(
+      [payment("Arve nr 128, 999")], [], [purchases[0]!], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, [purchases[0]!, voided]);
+    expect(held.confirms).toEqual([]);
+    expect(held.skipped[0]!.reason).toContain("128 → purchase_invoice #126, voided; 999 → no such invoice");
+    const slash = [purchase(127, "2026/01", "58118229"), purchase(128, "2026/02", "58707481")];
+    const both = computeExactMatchProjection([payment("Arve nr 2026/01, 2026/02")], [], slash, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(both.confirms).toEqual([]);
+    expect(both.skipped[0]!.reason).toContain("2026/02 → purchase_invoice #128, open");
+  });
+
+  it("asks which invoice only for one named number, and names only what matched", () => {
+    const several = computeExactMatchProjection([payment("Arve nr 128, 129")], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(several.skipped[0]!.reason).toContain("Ask how the payment is allocated");
+    expect(several.skipped[0]!.reason).not.toContain("Ask which invoice");
+    expect(several.skipped[0]!.reason).toContain("the bank reference and amount point to purchase_invoice #127");
+  });
+
+  it("lets a voided long invoice number pass and proposes a split of long numbers", () => {
+    const long = (id: number, number: string, ref: string, gross: number, extra: Partial<PurchaseInvoice> = {}) =>
+      ({ ...purchase(id, number, ref), gross_price: gross, base_gross_price: gross, ...extra }) as PurchaseInvoice;
+    const open1 = long(1, "INV-2026-01", "58118229", 240);
+    const void2 = long(2, "INV-2026-02", "58707481", 240, { status: "VOID" });
+    const voidedNamed = computeExactMatchProjection([payment("Arve nr INV-2026-02")], [], [open1], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, [open1, void2]);
+    expect(voidedNamed.confirms.map(confirm => confirm.invoiceId)).toEqual([1]);
+    const a = long(3, "INV-2026-03", "11111116", 140);
+    const b = long(4, "INV-2026-04", "22222222", 100);
+    const row = withSignedCamtMarker({ ...payment("Arve nr INV-2026-03, INV-2026-04"), ref_number: null }, "DBIT");
+    const split = computeExactMatchProjection([row], [], [a, b], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(split.confirms).toEqual([]);
+    expect(split.skipped[0]!.reason).toMatch(/^payment_text_names_other_invoice: no single invoice matches/);
+  });
+
+  it("does not count a voided invoice toward a multi-invoice payment", () => {
+    const voided = { ...purchase(126, "128", "00000000"), status: "VOID" } as PurchaseInvoice;
+    const projection = computeExactMatchProjection(
+      [payment("Arve nr 127, 128")], [], [purchases[0]!], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, [purchases[0]!, voided]);
+    expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
+    expect(projection.paymentTextNotes?.[0]?.message).toContain("128, which is voided");
+  });
+
+  it("ignores a voided or deleted invoice the text names under another number", () => {
+    const dead = [
+      { ...purchase(126, "128", "00000000"), status: "VOID" },
+      { ...purchase(126, "128", "00000000"), is_deleted: true },
+    ] as PurchaseInvoice[];
+    for (const extra of dead) {
+      const projection = computeExactMatchProjection(
+        [payment("Arve nr 128")], [], [purchases[0]!], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, [purchases[0]!, extra]);
+      expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
+    }
+  });
+
+  it("confirms despite a voided invoice or a supplier repeat carrying the same number", () => {
+    const voided = { ...purchase(126, "127", "00000000"), status: "VOID", payment_status: "NOT_PAID" } as PurchaseInvoice;
+    const lastYear = { ...purchase(90, "127", "58118229"), payment_status: "PAID" } as PurchaseInvoice;
+    for (const extra of [voided, lastYear]) {
+      const projection = computeExactMatchProjection(
+        [payment("Arve nr 127")], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, [...purchases, extra]);
       expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
     }
   });

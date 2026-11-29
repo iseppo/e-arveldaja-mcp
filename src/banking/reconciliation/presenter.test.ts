@@ -519,6 +519,17 @@ describe("renderExactMatchCompact document_reference_exact and ambiguous_invoice
     expect(summary.warnings).toContainEqual({ item_id: "42", code: "payment_text_names_other_invoice", message: reason });
   });
 
+  it("tells about a voided invoice named in the text only for rows still in the confirm set", () => {
+    const projection = makeExactProjection(2, { paymentTextNotes: [
+      { transaction_id: 0, message: "The payment text names 128, which is voided; the payment is matched to purchase_invoice #900 by its amount." },
+      { transaction_id: 999, message: "not in the confirm set" },
+    ] });
+    const { summary } = renderExactMatchCompact({ mode: "DRY_RUN", projection, planHandle: "PLAN" });
+    expect(summary.warnings?.filter(w => w.code === "payment_text_names_voided_invoice").map(w => w.item_id)).toEqual(["0"]);
+    const payload = renderExactMatchPayload({ mode: "DRY_RUN", projection, planHandle: "PLAN" });
+    expect(payload.warnings).toEqual(["payment_text_names_voided_invoice: transaction 0: The payment text names 128, which is voided; the payment is matched to purchase_invoice #900 by its amount."]);
+  });
+
   it("renders the rule and the wrapped matched reference in full results and plan errors", () => {
     const payload = renderExactMatchPayload({ mode: "DRY_RUN", projection, planHandle: "PLAN-D" });
     const row = payload.results[0]!;

@@ -12,9 +12,10 @@ import {
   type MatchCandidate,
 } from "./match-score.js";
 import { transactionCurrency } from "./amount-resolution.js";
+import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
-import { documentReferenceOnTransaction, invoiceNumbersNamedInText, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, saleInvoiceNumber } from "./document-reference.js";
+import { countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, voidedNamedInvoiceNote } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
@@ -192,7 +193,9 @@ function documentReferenceHits(
   tx: Transaction,
   openPurchases: readonly PurchaseInvoice[],
 ): Array<{ inv: PurchaseInvoice; matchedReference: string }> {
+  // A voided or deleted invoice never holds a payment (owner decision 2026-11-29); paid and draft ones still compete.
   return openPurchases
+    .filter(inv => !isInvalidatedPurchaseInvoice(inv))
     .map(inv => ({ inv, matchedReference: documentReferenceOnTransaction(tx.description, inv) }))
     .filter((hit): hit is { inv: PurchaseInvoice; matchedReference: string } => hit.matchedReference !== undefined)
     .sort((a, b) => a.inv.id! - b.inv.id!);
@@ -289,6 +292,7 @@ export function computeExactMatchProjection(
   const purchaseIndex = buildInvoiceIndex(openPurchases);
   const confirms: ExactConfirmDescriptor[] = [];
   const skipped: Array<{ transaction_id?: number; reason: string }> = [];
+  const paymentTextNotes: Array<{ transaction_id: number; message: string }> = [];
   const thirdPartyPayerReviews: ThirdPartyPayerReview[] = [];
   const consumedInvoiceKeys = new Set<string>();
   const salesById = new Map(openSales.map(inv => [inv.id, inv]));
@@ -298,20 +302,34 @@ export function computeExactMatchProjection(
   const documentRuleApplies = threshold <= EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE;
   // The payment may name an invoice outside the open set, such as one already paid.
   const namedInvoicePool = [
-    ...referenceSales.map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
-    ...referencePurchases.map(inv => ({ type: "purchase_invoice" as const, id: inv.id!, number: inv.number ?? "", clients_id: inv.clients_id })),
+    ...referenceSales.filter(inv => !isInvalidatedPurchaseInvoice(inv)).map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
+    ...referencePurchases.filter(inv => !isInvalidatedPurchaseInvoice(inv)).map(inv => ({ type: "purchase_invoice" as const, id: inv.id!, number: inv.number ?? "", clients_id: inv.clients_id })),
   ];
+  // The same invoices with status and amount (voided ones too), for what the owner is shown about a named number.
+  const readingPool = namedInvoicePoolEntries(referenceSales, referencePurchases);
 
   for (const tx of unconfirmed) {
+    const eligibility = getInvoiceMatchEligibility(tx);
+    const payment = splitPaymentOf(tx);
+    // Labelled numbers, plus a period- or amount-shaped one that is a live invoice's number.
+    const namedNumbers = withLedgerNumbers(invoiceNumbersNamedInText(tx.description), readingPool);
+    const splitWithoutMatch = () => paymentTextSplitWithoutMatch(tx, payment, namedNumbers, readingPool,
+      { sale: eligibility.allowSaleInvoices, purchase: eligibility.allowPurchaseInvoices }, consumedInvoiceKeys);
     // Raw hits before any score or consumed-key filtering, so a filtered
     // competitor cannot manufacture uniqueness.
-    const documentHits = getInvoiceMatchEligibility(tx).allowPurchaseInvoices
+    const documentHits = eligibility.allowPurchaseInvoices
       ? documentReferenceHits(tx, referencePurchases)
       : [];
     if (documentHits.length > 1) {
+      // Several named invoices: a split when they add up to the payment, else the ambiguity with what each one is.
+      const clients = new Set(documentHits.map(hit => hit.inv.clients_id));
+      const readings = clients.size === 1 && namedNumbers.size > 0
+        ? ` The payment text names ${describeNamedNumbers(readNamedNumbers(namedNumbers, documentHits[0]!.inv.clients_id, "purchase_invoice", readingPool))}.`
+        : "";
       skipped.push({
         transaction_id: tx.id,
-        reason: ambiguousInvoiceCandidatesReason(documentHits.map(hit => ({ type: "purchase_invoice" as const, id: hit.inv.id! }))),
+        reason: splitWithoutMatch()
+          ?? `${ambiguousInvoiceCandidatesReason(documentHits.map(hit => ({ type: "purchase_invoice" as const, id: hit.inv.id! })))}${readings}`,
       });
       continue;
     }
@@ -350,13 +368,8 @@ export function computeExactMatchProjection(
       }
       const scored = candidates.find(c => c.type === "purchase_invoice" && c.id === inv.id);
       const gap = documentReferenceRuleGap(tx, inv, consumedInvoiceKeys);
-      if (!documentRuleApplies && scored === undefined && candidates.length > 0) {
-        skipped.push({
-          transaction_id: tx.id,
-          reason: `document_reference_review: purchase_invoice #${inv.id} is named in the payment text but a different invoice meets the confidence threshold. Review before confirming.`,
-        });
-        continue;
-      }
+      // Above the default threshold only a ref_number match reaches the score (amount + client is 55), so a
+      // different invoice qualifying there is already in refTargets above: it can never replace the named one.
       if (gap === undefined && documentRuleApplies) {
         // Needed for admission (below the threshold) or to choose among
         // contenders (counted before consumed-key filtering, so the outcome
@@ -387,18 +400,20 @@ export function computeExactMatchProjection(
       skipped.push({ transaction_id: tx.id, reason: ambiguousInvoiceCandidatesReason(candidates) });
       continue;
     }
+    if (candidates.length === 0 && namedNumbers.size > 1) {
+      // No single invoice matches, but the text may list invoices that together make up the payment: propose that
+      // split for the owner to approve. Never confirmed here.
+      const splitReason = splitWithoutMatch();
+      if (splitReason !== undefined) skipped.push({ transaction_id: tx.id, reason: splitReason });
+      continue;
+    }
     if (candidates.length !== 1) continue;
     const match = candidates[0]!;
 
     // A known reference conflict or explicit list needs review before allocating the whole payment.
-    const namedNumbers = invoiceNumbersNamedInText(tx.description);
     const namedOther = otherNamedInvoice(namedNumbers, match, namedInvoicePool);
-    if (namedOther !== undefined || namedNumbers.size > 1) {
-      const conflict = namedOther ? `names ${namedOther.type} #${namedOther.id}` : "names multiple invoice numbers";
-      skipped.push({
-        transaction_id: tx.id,
-        reason: `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: ${match.type} #${match.id} matches, but the payment text ${conflict}; review the payment before confirming.`,
-      });
+    if (namedOther !== undefined || countedNamedNumbers(namedNumbers, match.clients_id, match.type, readingPool, match.number).size > 1) {
+      skipped.push({ transaction_id: tx.id, reason: paymentTextHoldReason(payment, match, namedNumbers, readingPool) });
       continue;
     }
 
@@ -471,6 +486,8 @@ export function computeExactMatchProjection(
       continue;
     }
 
+    const voidedNote = voidedNamedInvoiceNote(match, namedNumbers, readingPool);
+    if (voidedNote !== undefined) paymentTextNotes.push({ transaction_id: tx.id!, message: voidedNote });
     const clientResolution: ExactConfirmClientResolution = clientsId == null ? "set_missing" : "unchanged";
     confirms.push({
       transactionMaterial: snapshotBankTransaction(tx),
@@ -502,5 +519,6 @@ export function computeExactMatchProjection(
     skipped,
     thirdPartyPayerReviews,
     blockedDuplicateSuspects: [],
+    ...(paymentTextNotes.length > 0 ? { paymentTextNotes } : {}),
   };
 }

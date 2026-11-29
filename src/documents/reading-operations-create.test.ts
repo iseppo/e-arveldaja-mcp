@@ -1031,6 +1031,19 @@ describe("reading confirm (§5.5)", () => {
     expect(w.confirm).not.toHaveBeenCalled();
   });
 
+  it.each([1, 2])("a failed draft read (read %i) is a structured draft_changed refusal, 0 registers", async failingRead => {
+    const w = world();
+    const plan = await createdDraft(w);
+    const original = w.api.purchaseInvoices.get.getMockImplementation() as (id: number) => Promise<unknown>;
+    let reads = 0;
+    w.api.purchaseInvoices.get.mockImplementation(async (id: number) => {
+      if (id === plan.invoiceId && ++reads === failingRead) throw new Error("503 Service Unavailable");
+      return original(id);
+    });
+    expect(await w.ops.confirm({ planHandle: plan.planHandle })).toMatchObject({ ok: false, error: { code: "draft_changed" } });
+    expect(w.confirm).not.toHaveBeenCalled();
+  });
+
   it("an intervening duplicate invoice, a journal-reference hit or an unavailable scan refuses, 0 registers", async () => {
     for (const intervene of [
       (w: World) => { w.rows.push({ id: 611, clients_id: SUPPLIER_ID, client_name: "Näidis OÜ", number: "INV-202617", create_date: "2026-03-15", gross_price: 124, status: "PROJECT" }); },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { invoiceNumbersNamedInText, otherNamedInvoice } from "./document-reference.js";
+import { countedNamedNumbers, describeNamedNumbers, exactSplitDistribution, invoiceNumbersNamedInText, otherNamedInvoice, readNamedNumbers, splitPaymentOf, withLedgerNumbers, type NamedInvoicePoolEntry } from "./document-reference.js";
 
 describe("invoiceNumbersNamedInText", () => {
   it("reads the token behind an invoice-number label", () => {
@@ -16,6 +16,28 @@ describe("invoiceNumbersNamedInText", () => {
     expect(invoiceNumbersNamedInText("Kaardimakse 128").size).toBe(0);
     expect(invoiceNumbersNamedInText(null).size).toBe(0);
   });
+
+  it("reads a list of invoice numbers but not a date, period, year, amount or percentage after the number", () => {
+    expect([...invoiceNumbersNamedInText("arve 127 ja 128")]).toEqual(["127", "128"]);
+    expect([...invoiceNumbersNamedInText("Arved nr 127, 128; 129")].length).toBe(0); // "Arved" is not a label
+    expect([...invoiceNumbersNamedInText("Arve nr 127, 128; 129")]).toEqual(["127", "128", "129"]);
+    expect([...invoiceNumbersNamedInText("Arve nr SOP.3356, SOP.3357")]).toEqual(["sop3356", "sop3357"]);
+    for (const text of [
+      "Arve nr 127, 15.03.2026", "Arve nr 127, 1.3.26", "Arve 127; 2026-03-15", "Arve nr 127, 03/2026", "Arve nr 127, 2026.03",
+      "Arve nr 127, 150.00 EUR", "Arve nr 127, 150.00", "Arve nr 127, 150,00", "Arve nr 127, 150 EUR",
+      "Arve nr 127, 150€", "Arve nr 127, 24%", "Invoice 127, 99 usd",
+    ]) {
+      expect([...invoiceNumbersNamedInText(text)], text).toEqual(["127"]);
+    }
+    // A dashed year-month is a common invoice number ("2026-11"): still read, so the row is reviewed.
+    expect([...invoiceNumbersNamedInText("Arve nr 2026-10, 2026-11")]).toEqual(["202610", "202611"]);
+    // Fail closed: a non-numeric entry before a currency, a compact list and 4-digit numbers stay invoice numbers.
+    expect([...invoiceNumbersNamedInText("Arve nr INV-127, INV-128 EUR 240.00")]).toEqual(["inv127", "inv128"]);
+    expect([...invoiceNumbersNamedInText("Arve nr 2026-10, 2026-11 EUR")]).toEqual(["202610", "202611"]);
+    expect([...invoiceNumbersNamedInText("Arve nr 10,11,12")]).toEqual(["10", "11", "12"]);
+    expect([...invoiceNumbersNamedInText("Arve nr 100,101,99")]).toEqual(["100", "101", "99"]);
+    expect([...invoiceNumbersNamedInText("Arve nr 2001, 2002")]).toEqual(["2001", "2002"]);
+  });
 });
 
 describe("otherNamedInvoice", () => {
@@ -29,5 +51,112 @@ describe("otherNamedInvoice", () => {
     expect(find("Arve nr 127")).toBeUndefined();
     expect(find("Arve nr 130")).toBeUndefined();
     expect(find("Meening")).toBeUndefined();
+  });
+
+  it("never counts an invoice carrying the candidate's own number, or an invalidated or deleted one", () => {
+    const reissued = { ...chosen, id: 126 }; // e.g. the voided original of a re-issued "127"
+    expect(otherNamedInvoice(invoiceNumbersNamedInText("Arve nr 127"), chosen, [reissued, chosen])).toBeUndefined();
+    for (const dead of [{ ...other, status: "VOID" }, { ...other, status: "INVALIDATED" }, { ...other, is_deleted: true }]) {
+      expect(otherNamedInvoice(invoiceNumbersNamedInText("Arve nr 128"), chosen, [dead])).toBeUndefined();
+    }
+    expect(otherNamedInvoice(invoiceNumbersNamedInText("Arve nr 128"), chosen, [{ ...other, status: "PROJECT" }]))
+      .toEqual({ ...other, status: "PROJECT" });
+  });
+});
+
+describe("readNamedNumbers / exactSplitDistribution", () => {
+  const inv = (id: number, number: string, extra: Partial<NamedInvoicePoolEntry> = {}): NamedInvoicePoolEntry => ({
+    type: "sale_invoice", id, number, clients_id: 5, status: "CONFIRMED", payment_status: "NOT_PAID", gross_price: 100, currency: "EUR", ...extra,
+  });
+  const pool = [
+    inv(1, "A-1"), inv(2, "A-2", { gross_price: 50 }), inv(3, "A-3", { payment_status: "PAID" }),
+    inv(4, "A-4", { status: "VOID" }), inv(5, "A-5", { status: "PROJECT" }), inv(6, "A-6", { payment_status: "PARTIALLY_PAID" }),
+    inv(7, "A-7"), inv(8, "A-7"), inv(9, "A-9", { clients_id: 6 }), inv(10, "A-1", { status: "VOID" }),
+  ];
+  const read = (text: string) => readNamedNumbers(invoiceNumbersNamedInText(text), 5, "sale_invoice", pool);
+
+  it("tells each number's state among the client's invoices, keeping the text's spelling of an unknown one", () => {
+    expect(read("Arve nr A-1, A-3, A-4, A-5, A-6, A-7, A-9, 2026-11").map(r => [r.number, r.state, r.invoice?.id])).toEqual([
+      ["A-1", "open", 1], ["A-3", "paid", 3], ["A-4", "voided", 4], ["A-5", "draft", 5], ["A-6", "partially_paid", 6],
+      ["A-7", "several", undefined], ["A-9", "not_found", undefined], ["2026-11", "not_found", undefined],
+    ]);
+  });
+
+  it("prints only a plain short token from the payment text", () => {
+    const readings = readNamedNumbers(new Set(["x\u202e1"]), 5, "sale_invoice", pool);
+    expect(describeNamedNumbers(readings)).toBe("(unprintable number) → no such invoice of this client (may be a date or other detail)");
+  });
+
+  it("splits only open EUR invoices that add up to the payment to the cent", () => {
+    expect(exactSplitDistribution(read("Arve nr A-1, A-2"), 150, "EUR")).toEqual([
+      { related_table: "sale_invoices", related_id: 1, amount: 100 }, { related_table: "sale_invoices", related_id: 2, amount: 50 },
+    ]);
+    // A voided invoice named too is left out of the split.
+    expect(exactSplitDistribution(read("Arve nr A-1, A-2, A-4"), 150, "EUR")).toHaveLength(2);
+    expect(exactSplitDistribution(read("Arve nr A-1, A-2"), 150.01, "EUR")).toBeUndefined();
+    expect(exactSplitDistribution(read("Arve nr A-1, A-2"), 150, "USD")).toBeUndefined();
+    for (const text of ["Arve nr A-1, A-3", "Arve nr A-1, A-5", "Arve nr A-1, A-6", "Arve nr A-1, A-7", "Arve nr A-1, A-9", "Arve nr A-1"]) {
+      expect(exactSplitDistribution(read(text), 200, "EUR")).toBeUndefined();
+    }
+  });
+});
+
+describe("payment text review hardening (Neon round 3)", () => {
+  const inv = (id: number, number: string, extra: Partial<NamedInvoicePoolEntry> = {}): NamedInvoicePoolEntry => ({
+    type: "purchase_invoice", id, number, clients_id: 5, status: "CONFIRMED", payment_status: null, gross_price: 100, currency: "EUR", ...extra,
+  });
+
+  it("reads past a date to a later number, and does not take a non-month for a period", () => {
+    expect([...invoiceNumbersNamedInText("Arve nr 127, 15.03.2026, 128")]).toEqual(["127", "128"]);
+    expect([...invoiceNumbersNamedInText("Arve nr 2026/44, 2026/45")]).toEqual(["2026/44", "2026/45"].map(n => n.replace("/", "")));
+    expect([...invoiceNumbersNamedInText("Arve nr 13/2026, 14/2026")]).toEqual(["132026", "142026"]);
+    expect([...invoiceNumbersNamedInText("Arve nr 127, 150,00")]).toEqual(["127"]);
+    expect([...invoiceNumbersNamedInText("Arve nr 127, 150,00 EUR, 128")]).toEqual(["127", "128"]);
+  });
+
+  it("counts a period- or amount-shaped entry that is a live invoice's number", () => {
+    const named = invoiceNumbersNamedInText("Arve nr 2026/01, 2026/02");
+    expect([...named]).toEqual(["202601"]);
+    expect([...withLedgerNumbers(named, [inv(1, "2026/01"), inv(2, "2026/02")])]).toEqual(["202601", "202602"]);
+    expect([...withLedgerNumbers(named, [inv(1, "2026/01"), inv(2, "2026/02", { status: "VOID" })])]).toEqual(["202601"]);
+    // The text's spelling survives for display.
+    const readings = readNamedNumbers(withLedgerNumbers(invoiceNumbersNamedInText("Arve nr 9, 2026/02"), [inv(2, "2026/02", { clients_id: 6 })]), 5, "purchase_invoice", []);
+    expect(readings.map(r => r.number)).toEqual(["9", "2026/02"]);
+  });
+
+  it("drops a voided number only when the rest is the matched invoice's own number", () => {
+    const pool = [inv(127, "127"), inv(126, "128", { status: "VOID" })];
+    expect(countedNamedNumbers(invoiceNumbersNamedInText("Arve nr 127, 128"), 5, "purchase_invoice", pool, "127").size).toBe(1);
+    expect(countedNamedNumbers(invoiceNumbersNamedInText("Arve nr 128"), 5, "purchase_invoice", pool, "127").size).toBe(0);
+    expect(countedNamedNumbers(invoiceNumbersNamedInText("Arve nr 128, 999"), 5, "purchase_invoice", pool, "127").size).toBe(2);
+  });
+
+  it("reads null, empty and NOT_PAID as open and any other payment status as unclear; orders several hits by id", () => {
+    const readings = readNamedNumbers(invoiceNumbersNamedInText("Arve nr 1, 2, 3, 4"), 5, "purchase_invoice",
+      [inv(1, "1"), inv(2, "2", { payment_status: "" }), inv(3, "3", { payment_status: "NOT_PAID" }), inv(4, "4", { payment_status: "WEIRD" })]);
+    expect(readings.map(r => r.state)).toEqual(["open", "open", "open", "unclear"]);
+    const a = readNamedNumbers(new Set(["inv128"]), 5, "purchase_invoice", [inv(11, "inv 128"), inv(10, "INV-128")]);
+    const b = readNamedNumbers(new Set(["inv128"]), 5, "purchase_invoice", [inv(10, "INV-128"), inv(11, "inv 128")]);
+    expect(describeNamedNumbers(a)).toBe(describeNamedNumbers(b));
+  });
+
+  it("proposes no split for a negative, sub-cent, unstated-currency or base-mismatched payment, or an invoice without a currency", () => {
+    const readings = readNamedNumbers(invoiceNumbersNamedInText("Arve nr 1, 2"), 5, "purchase_invoice", [inv(1, "1"), inv(2, "2", { gross_price: 50 })]);
+    expect(exactSplitDistribution(readings, 150, "EUR")).toHaveLength(2);
+    expect(exactSplitDistribution(readings, -150, "EUR")).toBeUndefined();
+    expect(exactSplitDistribution(readings, 150.004, "EUR")).toBeUndefined();
+    expect(splitPaymentOf({ amount: 150, base_amount: 150, clients_id: 5 }).currency).toBe("");
+    expect(splitPaymentOf({ amount: 150, base_amount: 135, clients_id: 5, cl_currencies_id: "EUR" } as never).currency).toBe("");
+    expect(splitPaymentOf({ amount: 150, base_amount: 150, clients_id: 5, cl_currencies_id: "eur" } as never).currency).toBe("EUR");
+    const noCurrency = readNamedNumbers(invoiceNumbersNamedInText("Arve nr 1, 2"), 5, "purchase_invoice", [inv(1, "1", { currency: null }), inv(2, "2", { gross_price: 50 })]);
+    expect(exactSplitDistribution(noCurrency, 150, "EUR")).toBeUndefined();
+  });
+
+  it("prints Estonian letters and single spaces in a number, never control or bidi characters", () => {
+    const pool = [inv(1, "Ä-128"), inv(2, "Arve 129")];
+    expect(describeNamedNumbers(readNamedNumbers(new Set(["ä128", "arve129"]), 5, "purchase_invoice", pool)))
+      .toBe("Ä-128 → purchase_invoice #1, open, 100.00 EUR; Arve 129 → purchase_invoice #2, open, 100.00 EUR");
+    expect(describeNamedNumbers(readNamedNumbers(new Set(["12\u202e8"]), 5, "purchase_invoice", [inv(3, "12\u202e8")])))
+      .toBe("(unprintable number) → purchase_invoice #3, open, 100.00 EUR");
   });
 });

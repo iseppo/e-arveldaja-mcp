@@ -53,7 +53,8 @@ import {
 } from "../../tools/bank-reconciliation-plan.js";
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
-import { documentReferenceOnTransaction, invoiceNumbersNamedInText, labelledNumberOnInvoice, otherNamedInvoice, saleInvoiceNumber } from "./document-reference.js";
+import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
+import { countedNamedNumbers, describeInvoiceState, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, type MatchCandidate } from "./match-score.js";
 import { hasMeaningfulComparableAmount, resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
@@ -181,6 +182,8 @@ function validateInterAccountDateGap(maxDateGap: number | undefined): number {
 
 /** The suggestion path's default minimum confidence. */
 export const SUGGEST_DEFAULT_MIN_CONFIDENCE = 50;
+/** A split the payment text lists and the amounts prove; ranks as a suggestion only (never confirms by itself). */
+const SPLIT_SUGGESTION_CONFIDENCE = 60;
 
 /**
  * Suggest-only bonus for an exact-amount purchase invoice whose number or notes
@@ -248,9 +251,11 @@ export async function runSuggestMatches(
   const purchaseIndex = buildInvoiceIndex(openPurchases);
   // Every invoice a payment text may name ("Arve nr 128"); paid ones too, as in the exact-confirm veto.
   const namedInvoicePool = [
-    ...allSales.map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
-    ...allPurchases.map(inv => ({ type: "purchase_invoice" as const, id: inv.id!, number: inv.number ?? "", clients_id: inv.clients_id })),
+    ...allSales.filter(inv => !isInvalidatedPurchaseInvoice(inv)).map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
+    ...allPurchases.filter(inv => !isInvalidatedPurchaseInvoice(inv)).map(inv => ({ type: "purchase_invoice" as const, id: inv.id!, number: inv.number ?? "", clients_id: inv.clients_id })),
   ];
+  // The same invoices with status and amount (voided ones too), for what the owner is told about a named number.
+  const readingPool = namedInvoicePoolEntries(allSales, allPurchases);
   // Cross-mechanism duplicate guard (Task 3): resolve bank dimensions once so
   // each matched row can be checked against already-booked cash movements.
   const suggestBankDimsResult = await resolveBankDimensionsSafe(api);
@@ -268,7 +273,8 @@ export async function runSuggestMatches(
     // Invoice date per candidate, for the tie-break below (not part of the payload).
     const invoiceDateOf = new Map<string, string | undefined>();
     const documentReferenceByInvoiceId = new Map<number, { inv: PurchaseInvoice; matchedReference: string }>();
-    const namedNumberKeys = invoiceNumbersNamedInText(tx.description);
+    // Labelled numbers, plus a period- or amount-shaped one that is a live invoice's number.
+    const namedNumberKeys = withLedgerNumbers(invoiceNumbersNamedInText(tx.description), readingPool);
     const { allowSaleInvoices, allowPurchaseInvoices } = getInvoiceMatchEligibility(tx);
 
     if (allowSaleInvoices) {
@@ -344,6 +350,33 @@ export async function runSuggestMatches(
       // A capped candidate below the caller's threshold is not suggested at all.
       for (let i = candidates.length - 1; i >= 0; i--) if (candidates[i]!.confidence < threshold) candidates.splice(i, 1);
     }
+    // No single invoice matches, but the text lists invoices of one client that add up to the payment exactly:
+    // suggest that split (the first listed invoice stands as best_match; the split is in split_distribution).
+    let splitOnly: PaymentTextSplit | undefined;
+    if (candidates.length === 0 && namedNumberKeys.size > 1 && SPLIT_SUGGESTION_CONFIDENCE >= threshold) {
+      splitOnly = findSplitWithoutMatch(tx, splitPaymentOf(tx), namedNumberKeys, readingPool,
+        { sale: allowSaleInvoices, purchase: allowPurchaseInvoices });
+      const first = splitOnly?.split[0];
+      const inv = first === undefined ? undefined
+        : (first.related_table === "sale_invoices" ? allSales : allPurchases).find(invoice => invoice.id === first.related_id);
+      if (splitOnly !== undefined && inv !== undefined) {
+        candidates.push({
+          type: splitOnly.type,
+          id: inv.id!,
+          number: splitOnly.type === "sale_invoice" ? saleInvoiceNumber(inv as SaleInvoice) : (inv as PurchaseInvoice).number ?? "",
+          client_name: inv.client_name ?? "",
+          clients_id: inv.clients_id,
+          gross_price: inv.gross_price ?? 0,
+          payment_status: inv.payment_status ?? "NOT_PAID",
+          partially_paid_warning: false,
+          ref_number: inv.bank_ref_number,
+          confidence: SPLIT_SUGGESTION_CONFIDENCE,
+          match_reasons: ["payment_text_split"],
+        });
+      } else {
+        splitOnly = undefined;
+      }
+    }
     if (candidates.length > 0) {
       // Equal scores (e.g. a monthly subscription of one amount) are ordered by the invoice date: one dated on or
       // before the payment, or a purchase invoice within the prepayment window, beats a later one.
@@ -395,11 +428,16 @@ export async function runSuggestMatches(
       const namedOther = otherNamedByCandidate.get(`${bestMatch.type}:${bestMatch.id}`);
       // A labelled-number winner may have displaced the invoice identified by
       // the structured bank reference. Preserve that evidence even after ranking.
-      const referencedOthers = tx.ref_number && namedNumberKeys.has(journalReferenceKey(bestMatch.number))
+      // A reference the winner carries too (one viitenumber per customer) contradicts nothing.
+      const inSplit = new Set(splitOnly?.split.map(row => row.related_id) ?? []);
+      const referencedOthers = tx.ref_number && bestMatch.ref_number !== tx.ref_number
+        && namedNumberKeys.has(journalReferenceKey(bestMatch.number))
         ? (bestMatch.type === "purchase_invoice" ? allPurchases : allSales).filter(invoice =>
-          invoice.id !== bestMatch.id && invoice.clients_id === bestMatch.clients_id && invoice.bank_ref_number === tx.ref_number)
+          invoice.id !== bestMatch.id && invoice.clients_id === bestMatch.clients_id && invoice.bank_ref_number === tx.ref_number
+          && !isInvalidatedPurchaseInvoice(invoice) && !inSplit.has(invoice.id!))
         : [];
-      const namesMultiple = namedNumberKeys.size > 1;
+      // A number carried only by a voided invoice of the client does not make this a multi-invoice payment.
+      const namesMultiple = countedNamedNumbers(namedNumberKeys, bestMatch.clients_id, bestMatch.type, readingPool, bestMatch.number).size > 1;
       const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || referencedOthers.length > 0
         ? undefined
         : buildSuggestedDistribution(
@@ -442,15 +480,28 @@ export async function runSuggestMatches(
         manualReviewNotes.push("Invoice is PARTIALLY_PAID; verify the remaining open balance before confirming.");
       }
       if (referencedOthers.length > 0) {
-        const ids = referencedOthers.map(invoice => `#${invoice.id}`).join(", ");
-        manualReviewNotes.push(`The payment text names ${bestMatch.type} #${bestMatch.id}, but the structured bank reference identifies ${bestMatch.type} ${ids}. Review before confirming.`);
+        const stateText = (invoice: SaleInvoice | PurchaseInvoice) => {
+          const entry = readingPool.find(candidate => candidate.type === bestMatch.type && candidate.id === invoice.id);
+          return entry ? describeInvoiceState(entry) : `${(invoice.gross_price ?? 0).toFixed(2)}`;
+        };
+        const options = referencedOthers.map(invoice => `${bestMatch.type} #${invoice.id} (bank reference, ${stateText(invoice)})`);
+        manualReviewNotes.push(`The payment text names ${bestMatch.type} #${bestMatch.id} (${bestMatch.gross_price.toFixed(2)}), but the structured bank reference identifies `
+          + `${referencedOthers.map(invoice => `#${invoice.id}`).join(", ")}. Ask which invoice this payment settles: `
+          + `${[`${bestMatch.type} #${bestMatch.id} (named in the text)`, ...options].join(" or ")}; nothing is confirmed until then.`);
       }
-      if (namedOther !== undefined) {
-        manualReviewNotes.push(
-          `The payment text names another invoice (${namedOther.type} #${namedOther.id}); review the payment before confirming.`);
-      } else if (namesMultiple) {
-        manualReviewNotes.push("The payment text names multiple invoice numbers; review how the payment should be allocated.");
+      let splitDistribution: SplitDistributionRow[] | undefined;
+      if (splitOnly !== undefined) {
+        splitDistribution = splitOnly.split;
+        manualReviewNotes.push(`No single invoice matches the payment, but its text names ${describeNamedNumbers(splitOnly.readings)}. `
+          + `These invoices add up exactly to the payment: ${describeSplit(splitOnly.split)}. If that is right, confirm the transaction `
+          + `with this split (split_distribution: ${JSON.stringify(splitOnly.split)}).`);
+      } else if (namedOther !== undefined || namesMultiple) {
+        const { note, split } = paymentTextSuggestionNote(splitPaymentOf(tx), bestMatch, namedNumberKeys, readingPool);
+        splitDistribution = split;
+        manualReviewNotes.push(note.replace(/\(distributions (\[.*?\])\)/u, "(split_distribution: $1)"));
       }
+      const voidedNote = namedOther === undefined && !namesMultiple && referencedOthers.length === 0
+        ? voidedNamedInvoiceNote(bestMatch, namedNumberKeys, readingPool) : undefined;
       if (tiedWithBest > 1) {
         manualReviewNotes.push(
           `${tiedWithBest} invoices score equally; the date breaks the tie and a purchase invoice can be dated up to ${PURCHASE_PREPAYMENT_DAYS} days after the payment. `
@@ -490,6 +541,8 @@ export async function runSuggestMatches(
         },
         other_candidate_count: candidates.length - 1,
         ...(distribution ? { distribution } : {}),
+        ...(splitDistribution ? { split_distribution: splitDistribution } : {}),
+        ...(voidedNote ? { notes: [voidedNote] } : {}),
         ...(possibleDuplicatePostings
           ? { possible_duplicate_postings: possibleDuplicatePostings }
           : {}),

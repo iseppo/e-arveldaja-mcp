@@ -447,6 +447,8 @@ interface MonthBuild {
   state: LimitedVatMonthState;
   postings: LimitedVatPosting[];
   notes: string[];
+  /** The resolved limited registration start: a change between dry run and execute is plan drift. */
+  effectiveFrom: string | null;
 }
 
 async function loadMonthInputs(api: ApiContext, month: string, fresh: boolean): Promise<{ inputs: LimitedVatInvoiceInput[]; clients: Client[]; unread: PurchaseInvoice[] } | { error: CallToolResult }> {
@@ -569,7 +571,7 @@ async function buildMonth(
   if (effectiveFrom && from < effectiveFrom) {
     notes.push(`The resolved limited registration starts ${effectiveFrom}. Review the part of ${month} before that date separately.`);
   }
-  return { month, liabilityAccount: liability, inputs: loaded.inputs, classifications, proposed, records, fx, computation, state, postings, notes };
+  return { month, liabilityAccount: liability, inputs: loaded.inputs, classifications, proposed, records, fx, computation, state, postings, notes, effectiveFrom: effectiveFrom ?? null };
 }
 
 function monthFingerprint(build: MonthBuild): string {
@@ -600,6 +602,7 @@ function monthFingerprint(build: MonthBuild): string {
     kmd: kmdFigures(computation.included) as unknown as PlanData,
     review_details: computation.reviews.map(review => `${review.code}:${review.invoice_id}:${review.clients_id}:${review.service_date}`),
     month: build.month,
+    effective_from: build.effectiveFrom,
     liability_account: build.liabilityAccount,
     state: state.kind,
     document_number: state.kind === "new" || state.kind === "delta" ? state.document_number : null,

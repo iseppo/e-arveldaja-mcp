@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 161896,
+    "toolsListBytes": 162104,
     "descriptionsBytes": 25954,
-    "inputSchemasBytes": 103869,
+    "inputSchemasBytes": 104077,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5734
@@ -3808,7 +3808,7 @@
             "type": "number"
           },
           "vat_price": {
-            "description": "EXACT total VAT from the original invoice; never recalculate. Omit only if truly absent from the document.",
+            "description": "EXACT total VAT from the original invoice; never recalculate. Folded VAT or entertainment booked at gross cost (no input-VAT account): 0. Omit only if truly absent from the document.",
             "type": "number"
           }
         },
@@ -4109,7 +4109,7 @@
             "type": "integer"
           },
           "min_confidence": {
-            "description": "Minimum confidence threshold for invoice matching modes (auto-confirm default 90). Above 90 also disables ref_number_exact and document_reference_exact.",
+            "description": "Minimum confidence threshold for invoice matching modes (auto-confirm default 90). Above 90, ref_number_exact and document_reference_exact no longer admit rows; the conflict checks (a structured reference or payment text naming another invoice, or several) still hold rows for review.",
             "maximum": 100,
             "minimum": 0,
             "type": "number"

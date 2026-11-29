@@ -2586,6 +2586,8 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     "c.pdf": { invoice_number: "INV-C", total_gross: 65, description: "C-service" },
     "c (1).pdf": { invoice_number: "INV-C", total_gross: 65, description: "C-service" },
     "d.pdf": { invoice_number: "INV-D", total_gross: 70, description: "D-service" },
+    "e.pdf": { invoice_number: "INV-E", total_gross: 50, description: "A-service" },
+    "f.pdf": { invoice_number: "INV-F", total_gross: 50, description: "A-service" },
   };
   type Existing = { id: number; clients_id: number; number: string; create_date: string; gross_price: number; status: string; is_deleted: boolean; base_document_files_id: number | null };
   const invoice801 = (): Existing => ({ id: 801, clients_id: 7, number: "INV-A", create_date: "2026-03-20", gross_price: 50, status: "CONFIRMED", is_deleted: false, base_document_files_id: 9801 });
@@ -2712,6 +2714,18 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     const again = await makeOperations(other.api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!again.ok) throw new Error("dry run failed");
     expect(again.value.results[0]!.status).not.toBe("already_attached");
+  });
+
+  it("backfill downloads each same-gross invoice once per run, so later receipts keep the budget", async () => {
+    // Three receipts of the same gross and week; three made-up-number invoices of that gross, one carrying f.pdf.
+    primeFolder(["a.pdf", "e.pdf", "f.pdf"]);
+    const madeUp = (id: number) => ({ ...invoice801(), id, number: `made_up_${id}`, base_document_files_id: 9000 + id });
+    const { api, getDocument } = apiWith([madeUp(801), madeUp(803), madeUp(804)], id => id === 801 ? bytesOf("f.pdf") : `other ${id}`);
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error("dry run failed");
+    expect(statusByFile(dry.value.results)).toMatchObject({ "f.pdf": "already_attached" });
+    // a.pdf hashes the three invoices; e.pdf and f.pdf reuse those hashes (f.pdf through its recorded digest too).
+    expect(getDocument.mock.calls).toEqual([[801], [803], [804]]);
   });
 
   it("backfill counts only distinct live invoices towards the gross-and-date limit", async () => {

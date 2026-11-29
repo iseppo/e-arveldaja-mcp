@@ -117,6 +117,8 @@ export interface ExactMatchProjection {
    * not the invoice client (or the invoice has no client). The invoice key is
    * still consumed, so no second transaction can claim the same invoice. */
   thirdPartyPayerReviews: ThirdPartyPayerReview[];
+  /** Confirmed rows whose payment text also names a voided invoice: told to the owner, never held. Not in the digest. */
+  paymentTextNotes?: Array<{ transaction_id: number; message: string }>;
   // Populated by enrichExactMatchProjectionWithDuplicateGuard (Task 3).
   blockedDuplicateSuspects: BlockedDuplicateSuspect[];
   duplicateScanNote?: string;
@@ -156,6 +158,10 @@ export interface SuggestMatchRow {
   best_match: SuggestBestMatch;
   other_candidate_count: number;
   distribution?: { related_table: string; related_id: number; amount: number };
+  /** Several invoices the payment text names that add up to the payment exactly: a proposal for the owner to approve. */
+  split_distribution?: Array<{ related_table: "sale_invoices" | "purchase_invoices"; related_id: number; amount: number }>;
+  /** Informational notes that do not hold the row (a voided invoice also named in the text). */
+  notes?: string[];
   possible_duplicate_postings?: DuplicatePostingSuspect[];
   duplicate_blocked?: true;
   manual_review_required?: string;

@@ -14,10 +14,15 @@ export const MAX_ATTACHMENT_CHECKS = 20;
 export interface AttachmentCheckBudget {
   remaining: number;
   exhausted: boolean;
+  /**
+   * Backfill hashes taken in this run, by invoice id (null = not hashable). The dry run never uploads, so one
+   * fresh download per invoice serves every later receipt of the run without spending the budget again.
+   */
+  hashed: Map<number, ReceiptAttachmentDigestRecord | null>;
 }
 
 export function newAttachmentCheckBudget(): AttachmentCheckBudget {
-  return { remaining: MAX_ATTACHMENT_CHECKS, exhausted: false };
+  return { remaining: MAX_ATTACHMENT_CHECKS, exhausted: false, hashed: new Map() };
 }
 
 export interface AttachedInvoice {
@@ -94,6 +99,15 @@ export async function findAttachedInvoice(
   const stale: string[] = [];
   let hit: AttachedInvoice | undefined;
   for (const record of records.filter(candidate => candidate.sha256 === sha256)) {
+    // Hashed fresh earlier in this run (the dry run never uploads): no second download, no budget.
+    const earlier = options.budget.hashed.get(record.entity_id);
+    if (earlier !== undefined) {
+      if (earlier !== null && earlier.sha256 === sha256 && earlier.base_document_files_id !== null) {
+        hit = { invoice_id: record.entity_id, base_document_files_id: earlier.base_document_files_id };
+        break;
+      }
+      continue;
+    }
     if (!take(options.budget)) break;
     hit = await verifyCurrentAttachment(api, record.entity_id, sha256, record);
     if (hit) break;
@@ -120,12 +134,21 @@ export async function findAttachedInvoice(
   for (const invoiceId of candidateIds) {
     const invoice = byId.get(invoiceId);
     if (!invoice) continue;
+    const earlier = options.budget.hashed.get(invoiceId);
+    if (earlier !== undefined) {
+      if (earlier !== null && earlier.sha256 === sha256 && earlier.base_document_files_id !== null) {
+        hit = { invoice_id: invoiceId, base_document_files_id: earlier.base_document_files_id };
+        break;
+      }
+      continue;
+    }
     if (!take(options.budget)) break;
     // The listed invoice is a cached hint: re-read it past the cache, and only
     // a live invoice still carrying an attachment under the matched number is
     // recorded or excludes the receipt (one voided in the UI keeps its file).
     let current: PurchaseInvoice;
     let documentSha: string;
+    options.budget.hashed.set(invoiceId, null);
     try {
       api.purchaseInvoices.invalidateListCache();
       current = await api.purchaseInvoices.get(invoiceId);
@@ -137,12 +160,14 @@ export async function findAttachedInvoice(
     } catch {
       continue;
     }
-    fresh.push({
+    const record: ReceiptAttachmentDigestRecord = {
       sha256: documentSha, entity: "purchase_invoice", entity_id: invoiceId,
       base_document_files_id: current.base_document_files_id, number: current.number ?? null,
       clients_id: current.clients_id ?? null, gross_price: current.gross_price ?? null,
       recorded_at: new Date().toISOString(),
-    });
+    };
+    options.budget.hashed.set(invoiceId, record);
+    fresh.push(record);
     if (documentSha === sha256) {
       hit = { invoice_id: invoiceId, base_document_files_id: current.base_document_files_id };
       break;

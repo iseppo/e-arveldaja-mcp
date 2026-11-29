@@ -266,6 +266,19 @@ describe("limited_vat mode month", () => {
     expect(state.writes).toEqual([]);
   });
 
+  it("a registration start that moves between dry run and execute is plan_drift, even with the same invoices", async () => {
+    const state = baseState({ invoices: [invoice(1, 10, "2026-03-15", 50)] });
+    const { call } = setup(state);
+    const args = { mode: "month", month: "2026-03", supplier_classifications: [{ clients_id: 10, classification: "counts" }] };
+    await setLimited(call, "2026-03-05");
+    const preview = parseToolPayload<LimitedVatMonthPayload>((await call(args)).text);
+    expect(preview).toMatchObject({ status: "ready_for_approval", included_invoices: [{ invoice_id: 1 }] });
+    await setLimited(call, "2026-03-01");
+    const drift = await call({ ...args, execute: true, plan_handle: preview.plan_handle });
+    expect(drift.text).toContain("plan_drift");
+    expect(state.writes).toEqual([]);
+  });
+
   it("refuses with a request for liability_account when no VAT liability account resolves", async () => {
     const state = baseState({ accounts: [makeAccount(5000, "D", "Kulud", "Tarkvara")] });
     const { call } = setup(state);

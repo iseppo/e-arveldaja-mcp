@@ -741,12 +741,69 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
     expect(vetoOnly.matches[0]!.manual_review_required).toBeUndefined();
     for (const description of ["Arve nr 127, 128", "Arve nr 128, 129"]) {
       const notYetEntered = await suggest(paying(description), [inv127]);
-      expect(notYetEntered.matches[0]!.manual_review_required).toContain("multiple invoice numbers");
+      expect(notYetEntered.matches[0]!.manual_review_required).toContain("128 → no such invoice of this client");
       expect(notYetEntered.matches[0]!.distribution).toBeUndefined();
     }
     const named127 = await suggest(paying("Arve nr 127"), [inv127, inv128]);
     expect(named127.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127, confidence: 95 }));
     expect(named127.matches[0]!.manual_review_required).toBeUndefined();
+  });
+
+  it("keeps the suggestion when the named invoice shares the customer-level reference, and ignores dates and voided invoices", async () => {
+    // One viitenumber per customer (telecoms, utilities): every invoice of the supplier carries it.
+    const paid101 = { ...ticketInvoice(101, null, "101"), bank_ref_number: "58118229", payment_status: "PAID" };
+    const open102 = { ...ticketInvoice(102, null, "102"), bank_ref_number: "58118229" };
+    const paying = (description: string) => [{ ...cardTx(7, description), ref_number: "58118229", clients_id: 77 }];
+    const shared = await suggest(paying("Arve nr 102"), [paid101, open102]);
+    expect(shared.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 102 }));
+    expect(shared.matches[0]!.manual_review_required).toBeUndefined();
+    expect(shared.matches[0]!.distribution).toBeDefined();
+    // A date after the number is not a second invoice number.
+    const dated = await suggest(paying("Arve nr 102, 15.03.2026"), [paid101, open102]);
+    expect(dated.matches[0]!.manual_review_required).toBeUndefined();
+    expect(dated.matches[0]!.distribution).toBeDefined();
+    // A voided original under the same number is not "another invoice named".
+    const voided = { ...ticketInvoice(100, null, "102"), status: "VOID", bank_ref_number: null };
+    const reissued = await suggest(paying("Arve nr 102"), [voided, open102]);
+    expect(reissued.matches[0]!.manual_review_required).toBeUndefined();
+    expect(reissued.matches[0]!.distribution).toBeDefined();
+    // A voided invoice carrying the payment's reference under another number does not contradict the winner.
+    const voidedRef = { ...ticketInvoice(99, null, "99"), status: "VOID", bank_ref_number: "58118229" };
+    const open103 = { ...ticketInvoice(103, null, "103"), bank_ref_number: "58707481" };
+    const voidedReference = await suggest(paying("Arve nr 103"), [voidedRef, open103]);
+    expect(voidedReference.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 103 }));
+    expect(voidedReference.matches[0]!.manual_review_required).toBeUndefined();
+  });
+
+  it("suggests the split when the named invoices add up to the payment, and notes a voided invoice without holding", async () => {
+    const inv201 = ticketInvoice(201, null, "201");
+    const inv202 = { ...ticketInvoice(202, null, "202"), gross_price: 10, base_gross_price: 10 };
+    const both = withSignedCamtMarker({ ...cardTx(7, "Arve nr 201, 202"), amount: 35.2, base_amount: 35.2, clients_id: 77 }, "DBIT");
+    const split = await suggest([both], [inv201, inv202]);
+    expect(split.matches).toHaveLength(1);
+    expect(split.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 201, confidence: 60, match_reasons: ["payment_text_split"] }));
+    expect(split.matches[0]!.distribution).toBeUndefined();
+    expect(split.matches[0]!.split_distribution).toEqual([
+      { related_table: "purchase_invoices", related_id: 201, amount: 25.2 },
+      { related_table: "purchase_invoices", related_id: 202, amount: 10 },
+    ]);
+    expect(split.matches[0]!.manual_review_required).toContain("201 → purchase_invoice #201, open, 25.20 EUR; 202 → purchase_invoice #202, open, 10.00 EUR");
+    // Above the split's rank, or a cent off: no row.
+    expect((await suggest([both], [inv201, inv202], 70)).matches).toEqual([]);
+    const centOff = withSignedCamtMarker({ ...both, amount: 35.21, base_amount: 35.21 }, "DBIT");
+    expect((await suggest([centOff], [inv201, inv202])).matches).toEqual([]);
+
+    const voided = { ...ticketInvoice(203, null, "203"), status: "VOID" };
+    const paying = withSignedCamtMarker({ ...cardTx(8, "Arve nr 201, 203"), clients_id: 77 }, "DBIT");
+    const noted = await suggest([paying], [inv201, voided]);
+    expect(noted.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 201 }));
+    expect(noted.matches[0]!.manual_review_required).toBeUndefined();
+    expect(noted.matches[0]!.distribution).toEqual({ related_table: "purchase_invoices", related_id: 201, amount: 25.2 });
+    expect(noted.matches[0]!.notes).toEqual(["The payment text names 203, which is voided; the payment is matched to purchase_invoice #201 by its amount."]);
+    // A voided number beside an unknown one still holds the suggestion.
+    const unknownToo = await suggest([withSignedCamtMarker({ ...cardTx(9, "Arve nr 203, 999"), clients_id: 77 }, "DBIT")], [inv201, voided]);
+    expect(unknownToo.matches[0]!.manual_review_required).toContain("203 → purchase_invoice #203, voided; 999 → no such invoice");
+    expect(unknownToo.matches[0]!.distribution).toBeUndefined();
   });
 
   it("does not use a name substring as same-client evidence for a short invoice number", async () => {

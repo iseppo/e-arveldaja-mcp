@@ -40,7 +40,7 @@ import type {
   ThirdPartyPayerReview,
 } from "./types.js";
 import type { ReconFailure } from "./executor.js";
-import { PAYMENT_TEXT_NAMES_OTHER_INVOICE } from "./document-reference.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, PAYMENT_TEXT_NAMES_VOIDED_INVOICE } from "./document-reference.js";
 
 // --- Wire payload types ------------------------------------------------------
 //
@@ -433,9 +433,13 @@ export function renderExactMatchPayload(input: {
     third_party_payer_reviews: thirdPartyPayerReviews.length,
     error_count: errors.length,
   };
+  const confirmedTransactionIds = new Set(projection.confirms.map(descriptor => descriptor.transactionId));
   const duplicateWarnings = [
     ...reconDuplicateWarnings(projection),
     ...(input.ledgerChecks?.warnings ?? []),
+    // Server text only (ids and a plain number token): a voided invoice named in the text did not hold the row.
+    ...(projection.paymentTextNotes ?? []).filter(note => confirmedTransactionIds.has(note.transaction_id))
+      .map(note => `${PAYMENT_TEXT_NAMES_VOIDED_INVOICE}: transaction ${note.transaction_id}: ${note.message}`),
   ];
 
   return {
@@ -612,6 +616,12 @@ export function renderSuggestCompact(
   if (data.duplicateScanNote !== undefined) {
     warnings.push({ code: "duplicate_scan_unavailable", message: data.duplicateScanNote });
   }
+  // Server text only (ids and a plain number token): a voided invoice named in the text did not hold the row.
+  warnings.push(...cappedWarnings(PAYMENT_TEXT_NAMES_VOIDED_INVOICE, matches.flatMap(row => (row.notes ?? []).map(note => ({
+    item_id: String(row.transaction_id ?? ""),
+    code: PAYMENT_TEXT_NAMES_VOIDED_INVOICE,
+    message: note,
+  }))), moreSuggestions));
   // Server-authored text only: ids and amounts, no document strings.
   warnings.push(...cappedWarnings("document_reference_candidate", (data.documentReferenceCandidates ?? []).map(row => ({
     item_id: String(row.transaction_id ?? ""),
@@ -669,7 +679,7 @@ export function renderSuggestCompact(
   }, {
     budget: "batch",
     measureEnvelope: "summary",
-    warningHints: { manual_review_required: moreSuggestions, document_reference_candidate: moreSuggestions },
+    warningHints: { manual_review_required: moreSuggestions, document_reference_candidate: moreSuggestions, [PAYMENT_TEXT_NAMES_VOIDED_INVOICE]: moreSuggestions },
   });
 
   return { summary };
@@ -825,6 +835,11 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       message: row.reason,
     })), moreHint));
   }
+  // A voided invoice named in the text does not hold the row; the owner is told why it was matched anyway.
+  const confirmedIds = new Set(projection.confirms.map(descriptor => descriptor.transactionId));
+  warnings.push(...cappedWarnings(PAYMENT_TEXT_NAMES_VOIDED_INVOICE, (projection.paymentTextNotes ?? [])
+    .filter(note => confirmedIds.has(note.transaction_id))
+    .map(note => ({ item_id: String(note.transaction_id), code: PAYMENT_TEXT_NAMES_VOIDED_INVOICE, message: note.message })), moreHint));
   // Blocked suspects are in neither plan section (removed from the confirms,
   // not plan exclusions): only the full dry-run output lists every one.
   const blockedHint = "they are not in the plan; the standard or full profile (EARVELDAJA_PROFILE) lists every one as a "
@@ -970,6 +985,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       ambiguous_invoice_candidates: moreHint,
       document_reference_review: moreHint,
       [PAYMENT_TEXT_NAMES_OTHER_INVOICE]: moreHint,
+      [PAYMENT_TEXT_NAMES_VOIDED_INVOICE]: moreHint,
       possible_duplicate: duplicateHint,
       blocked_duplicate_suspect: blockedHint,
       ...Object.fromEntries(projection.thirdPartyPayerReviews.map(review => [review.reason, thirdPartyPayerHint])),

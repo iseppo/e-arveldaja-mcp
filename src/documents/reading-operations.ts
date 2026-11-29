@@ -1375,11 +1375,18 @@ class ReadingDocumentOperations {
       return fail("plan_scope_mismatch", "The active connection is not the one the draft was created on.", "never");
     }
     return withPurchaseInvoiceLock(this.api, async () => {
-      this.api.purchaseInvoices.invalidateListCache();
-      const draft = await this.api.purchaseInvoices.get(invoiceId);
-      if (draft.id !== invoiceId || draft.status !== "PROJECT" || draftFingerprint(draft) !== plan.draft_fingerprint) {
-        return fail<ConfirmReadingResult>("draft_changed", "The draft changed after it was created and reviewed; it is not registered. Review it in e-arveldaja.", "never");
-      }
+      // A failed read is "not the reviewed draft" too: never registered, answered as a structured refusal.
+      const readReviewedDraft = async (): Promise<PurchaseInvoice | undefined> => {
+        this.api.purchaseInvoices.invalidateListCache();
+        try {
+          const read = await this.api.purchaseInvoices.get(invoiceId);
+          return read.id === invoiceId && read.status === "PROJECT" && draftFingerprint(read) === plan.draft_fingerprint ? read : undefined;
+        } catch { return undefined; }
+      };
+      const draftChanged = () => fail<ConfirmReadingResult>("draft_changed",
+        "The draft changed after it was created and reviewed, or could not be read; it is not registered. Review it in e-arveldaja.", "never");
+      const draft = await readReviewedDraft();
+      if (!draft) return draftChanged();
       const holds = await readingDuplicateHolds(this.api, {
         invoice_number: draft.number, gross: draft.gross_price ?? null, invoice_date: draft.create_date, currency: draft.cl_currencies_id,
       }, draft.clients_id, plan.heuristic_keys, { uncached: true, excludeInvoiceId: invoiceId });
@@ -1399,11 +1406,8 @@ class ReadingDocumentOperations {
       }
 
       // Duplicate, VAT and chart lookups may await. Read once more at the register boundary.
-      this.api.purchaseInvoices.invalidateListCache();
-      const latest = await this.api.purchaseInvoices.get(invoiceId);
-      if (latest.id !== invoiceId || latest.status !== "PROJECT" || draftFingerprint(latest) !== plan.draft_fingerprint) {
-        return fail<ConfirmReadingResult>("draft_changed", "The draft changed after it was created and reviewed; it is not registered. Review it in e-arveldaja.", "never");
-      }
+      const latest = await readReviewedDraft();
+      if (!latest) return draftChanged();
       await this.api.purchaseInvoices.confirm(invoiceId);
       logAudit({
         tool: "process_accounting_document", action: "CONFIRMED", entity_type: "purchase_invoice", entity_id: invoiceId,
@@ -1413,9 +1417,9 @@ class ReadingDocumentOperations {
       return ok<ConfirmReadingResult>({
         status: "confirmed",
         confirmedInvoiceId: invoiceId,
-        supplierName: desandboxText(draft.client_name),
-        gross: draft.gross_price ?? null,
-        currency: draft.cl_currencies_id,
+        supplierName: desandboxText(latest.client_name),
+        gross: latest.gross_price ?? null,
+        currency: latest.cl_currencies_id,
       });
     });
   }
