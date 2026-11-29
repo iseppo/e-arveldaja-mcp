@@ -14,7 +14,7 @@ import {
 import { transactionCurrency } from "./amount-resolution.js";
 import { normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
-import { documentReferenceOnTransaction, otherInvoiceNamedInText, saleInvoiceNumber } from "./document-reference.js";
+import { documentReferenceOnTransaction, invoiceNumbersNamedInText, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, saleInvoiceNumber } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
@@ -283,6 +283,7 @@ export function computeExactMatchProjection(
    * open invoice would look like the only one named. Defaults to `openPurchases`.
    */
   referencePurchases: readonly PurchaseInvoice[] = openPurchases,
+  referenceSales: readonly SaleInvoice[] = openSales,
 ): ExactMatchProjection {
   const saleIndex = buildInvoiceIndex(openSales);
   const purchaseIndex = buildInvoiceIndex(openPurchases);
@@ -293,19 +294,18 @@ export function computeExactMatchProjection(
   const salesById = new Map(openSales.map(inv => [inv.id, inv]));
   const purchasesById = new Map(openPurchases.map(inv => [inv.id, inv]));
 
-  // An explicit min_confidence above the default opts out of the document rule
-  // (admission and veto alike), as it does of the ref-number rule.
+  // A higher threshold disables rule-based admission. Contradictions still require review.
   const documentRuleApplies = threshold <= EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE;
-  // Every invoice a payment text may name ("Arve nr 128"): open sales, and every purchase the document rule searches.
+  // The payment may name an invoice outside the open set, such as one already paid.
   const namedInvoicePool = [
-    ...openSales.map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
+    ...referenceSales.map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
     ...referencePurchases.map(inv => ({ type: "purchase_invoice" as const, id: inv.id!, number: inv.number ?? "", clients_id: inv.clients_id })),
   ];
 
   for (const tx of unconfirmed) {
     // Raw hits before any score or consumed-key filtering, so a filtered
     // competitor cannot manufacture uniqueness.
-    const documentHits = documentRuleApplies && getInvoiceMatchEligibility(tx).allowPurchaseInvoices
+    const documentHits = getInvoiceMatchEligibility(tx).allowPurchaseInvoices
       ? documentReferenceHits(tx, referencePurchases)
       : [];
     if (documentHits.length > 1) {
@@ -350,7 +350,14 @@ export function computeExactMatchProjection(
       }
       const scored = candidates.find(c => c.type === "purchase_invoice" && c.id === inv.id);
       const gap = documentReferenceRuleGap(tx, inv, consumedInvoiceKeys);
-      if (gap === undefined) {
+      if (!documentRuleApplies && scored === undefined && candidates.length > 0) {
+        skipped.push({
+          transaction_id: tx.id,
+          reason: `document_reference_review: purchase_invoice #${inv.id} is named in the payment text but a different invoice meets the confidence threshold. Review before confirming.`,
+        });
+        continue;
+      }
+      if (gap === undefined && documentRuleApplies) {
         // Needed for admission (below the threshold) or to choose among
         // contenders (counted before consumed-key filtering, so the outcome
         // does not depend on row order); a sole score-qualified match stays.
@@ -365,7 +372,7 @@ export function computeExactMatchProjection(
             auto_confirm_rule: "document_reference_exact", matched_document_reference: matchedReference,
           }];
         }
-      } else if (scored === undefined || candidates.length > 1) {
+      } else if (gap !== undefined && (scored === undefined || candidates.length > 1)) {
         // The named invoice cannot be confirmed here: never redirect the row
         // to another invoice. (A sole score-qualified match of the named
         // invoice continues through the usual gates below.)
@@ -383,16 +390,14 @@ export function computeExactMatchProjection(
     if (candidates.length !== 1) continue;
     const match = candidates[0]!;
 
-    // The payment text names another invoice's number and not this one's: the reference or amount that chose this
-    // invoice is contradicted, so it is never confirmed automatically.
-    const namedOther = match.auto_confirm_rule === "document_reference_exact"
-      ? undefined
-      : otherInvoiceNamedInText(tx.description, match.number, namedInvoicePool.filter(other =>
-        other.type === match.type && other.id !== match.id && other.clients_id === match.clients_id));
-    if (namedOther !== undefined) {
+    // A known reference conflict or explicit list needs review before allocating the whole payment.
+    const namedNumbers = invoiceNumbersNamedInText(tx.description);
+    const namedOther = otherNamedInvoice(namedNumbers, match, namedInvoicePool);
+    if (namedOther !== undefined || namedNumbers.size > 1) {
+      const conflict = namedOther ? `names ${namedOther.type} #${namedOther.id}` : "names multiple invoice numbers";
       skipped.push({
         transaction_id: tx.id,
-        reason: `payment_text_names_other_invoice: ${match.type} #${match.id} (number ${match.number}) matches, but the payment text names invoice number ${namedOther.number} (${namedOther.type} #${namedOther.id}); check which invoice was paid before confirming.`,
+        reason: `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: ${match.type} #${match.id} matches, but the payment text ${conflict}; review the payment before confirming.`,
       });
       continue;
     }

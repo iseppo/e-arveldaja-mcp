@@ -123,8 +123,9 @@ export function draftReadbackMismatches(
   const items = draftItems ?? [];
   if (items.length !== expectedItems.length) return [...fields, "items"];
   const rate = model.currency_rate ?? 1;
-  // Observed live folded EUR rows clear these three VAT fields to null.
-  // This is one exact single-cost-row equivalence, not null == zero generally.
+  // Live folded EUR rows clear the three VAT fields and may also clear the
+  // redundant gross override. The header and cost row must still prove the
+  // full gross was booked as expense.
   const foldedNulls = !isVatRegistered && expectedItems.length === 1
     && (model.cl_currencies_id ?? "EUR") === "EUR" && (draft.cl_currencies_id ?? "EUR") === "EUR"
     && expectedItems[0]!.vat_rate_dropdown === "-" && items[0]!.vat_rate_dropdown === "-"
@@ -135,8 +136,10 @@ export function draftReadbackMismatches(
     && preview.ok && preview.vat === 0 && draft.vat_price === 0
     && sameValue("gross_price", preview.gross, draft.gross_price)
     && sameValue("net_price", preview.gross, draft.net_price)
-    && [expectedItems[0]!, items[0]!].every(row => sameValue("total_net_price", preview.gross, row.total_net_price)
-      && sameValue("project_no_vat_gross_price", preview.gross, row.project_no_vat_gross_price))
+    && [expectedItems[0]!, items[0]!].every(row => sameValue("total_net_price", preview.gross, row.total_net_price))
+    && sameValue("project_no_vat_gross_price", preview.gross, expectedItems[0]!.project_no_vat_gross_price)
+    && (items[0]!.project_no_vat_gross_price === null
+      || sameValue("project_no_vat_gross_price", preview.gross, items[0]!.project_no_vat_gross_price))
     && items[0]!.vat_amount === null && items[0]!.vat_rate === null && items[0]!.cl_vat_articles_id === null;
   expectedItems.map(applyPurchaseItemStructuralDefaults).forEach((item, index) => {
     const { net, vat } = amounts[index]!;
@@ -159,6 +162,7 @@ export function draftReadbackMismatches(
       vat_rate: item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown),
       base_total_net_price: item.base_total_net_price ?? roundMoney(net / rate),
       ...(foldedNulls ? { vat_amount: null, vat_rate: null, cl_vat_articles_id: null } : {}),
+      ...(foldedNulls && actual.project_no_vat_gross_price === null ? { project_no_vat_gross_price: null } : {}),
       ...(zeroRateNulls ? { vat_accounts_id: null, cl_vat_articles_id: null, vat_accounts_dimensions_id: null } : {}),
     };
     // Not sent: the API leaves it empty or echoes the predicted value (live 2026-10-18: unit_net_price reads back null).

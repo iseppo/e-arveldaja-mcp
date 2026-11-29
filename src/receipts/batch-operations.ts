@@ -376,6 +376,8 @@ interface ProcessSingleReceiptOptions {
   approvedCreate?: ApprovedCreateCommand;
   /** Mutation pass: the prepared rows + totals the reviewed plan approved for this file (preparedBookingOf). */
   approvedPreparedBooking?: PlanData;
+  /** Mutation pass: the reviewed bank link for this file, or null when none was approved. */
+  approvedBankTransactionId?: number | null;
   /** Mutation pass: the approved legal identity of a prospective (not yet existing) supplier. */
   approvedSupplierIdentity?: string;
   /** Mutation pass: supplier clients this execution created, by approved legal identity. */
@@ -981,6 +983,7 @@ async function processSingleReceipt(
       options.executionMode,
       options.legacyExecuteCreate,
       options.consumedTransactionIds,
+      options.approvedBankTransactionId,
     );
 
     return {
@@ -1124,7 +1127,11 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         legacyExecuteCreate: boolean,
         // #4: `backfill` only in the reviewed dry run; `approved` (mutation pass)
         // = the execute projection's per-file results, which equal the plan.
-        loopOptions: { backfill: boolean; approved?: ReadonlyMap<string, ReceiptBatchFileResult> },
+        loopOptions: {
+          backfill: boolean;
+          approved?: ReadonlyMap<string, ReceiptBatchFileResult>;
+          approvedBankTransactionIds?: ReadonlyMap<number, number>;
+        },
       ): Promise<ReceiptBatchFileResult[]> => {
         const consumedTransactionIds = new Set<number>();
         const createdSupplierClientIds = new Map<string, number>();
@@ -1196,7 +1203,8 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
             previousResults: results,
             findAttached,
             ...(approved !== undefined && approved.status === "dry_run_preview"
-              ? { approvedCreate: createCommandOf(approved), approvedPreparedBooking: preparedBookingOf(approved, context) }
+              ? { approvedCreate: createCommandOf(approved), approvedPreparedBooking: preparedBookingOf(approved, context),
+                approvedBankTransactionId: loopOptions.approvedBankTransactionIds?.get(index) ?? null }
               : {}),
             ...(approvedSupplierIdentity !== undefined ? { approvedSupplierIdentity, createdSupplierClientIds } : {}),
           }));
@@ -1299,7 +1307,11 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
       // the accounting effect.
       const approved = new Map(projection.map((result, index) =>
         [`${snapshot.files[index]!.relative_path}\n${snapshot.files[index]!.sha256}`, result]));
-      const results = await runLoop(input.executionMode, false, input.legacyExecuteCreate, { backfill: false, approved });
+      const approvedBankTransactionIds = new Map(receiptEffectReviews(freshFingerprint).flatMap(review =>
+        typeof review.file_index === "number" && review.bank_confirmation !== null
+          ? [[review.file_index, review.bank_confirmation.transaction_id] as const]
+          : []));
+      const results = await runLoop(input.executionMode, false, input.legacyExecuteCreate, { backfill: false, approved, approvedBankTransactionIds });
       return finish(results, false);
     } finally {
       await snapshot.cleanup();
@@ -1433,15 +1445,19 @@ function computeBatchFingerprint(
 }
 
 /** Public approval rows use ONLY the exact values bound into the plan. */
-function receiptEffectReviews(fingerprint: PlanRecord): PlanData[] {
+function receiptEffectReviews(fingerprint: PlanRecord) {
   const confirm = fingerprint.execution_effect === "create_and_confirm";
   const banks = fingerprint.bank_transactions as PlanRecord[];
-  return (fingerprint.files as PlanRecord[]).filter(file => file.status === "dry_run_preview").map((file): PlanData => {
+  return (fingerprint.files as PlanRecord[]).filter(file => file.status === "dry_run_preview").map(file => {
     const invoiceReference = `receipt:${file.file_index}:future_purchase_invoice`;
     const supplierReference = file.supplier_client_id === null ? `receipt:${file.file_index}:future_supplier` : null;
     const match = file.bank_match as PlanRecord | null;
     const bank = match ? banks.find(tx => tx.id === match.transaction_id) : undefined;
-    const eligible = confirm && match && match.ambiguous === false && typeof match.confidence === "number" && match.confidence >= 90 && !match.cross_currency && bank?.status === "PROJECT" && bank.is_deleted === false && bank.trusted_direction === "outgoing" && Array.isArray(bank.invalid) && bank.invalid.length === 0;
+    const bankId = bank?.id;
+    const eligible = confirm && match && match.ambiguous === false && typeof match.confidence === "number" && match.confidence >= 90 && !match.cross_currency && typeof bankId === "number" && bank?.status === "PROJECT" && bank.is_deleted === false && bank.trusted_direction === "outgoing" && Array.isArray(bank.invalid) && bank.invalid.length === 0;
+    const clientTransition: PlanData = !eligible ? null : supplierReference !== null
+      ? { from: bank.clients_id!, to_supplier_reference: supplierReference }
+      : bank.clients_id === file.supplier_client_id ? null : { from: bank.clients_id!, to: file.supplier_client_id! };
     return {
       kind: "planned_receipt_effect", file_index: file.file_index!, relative_path: file.relative_path!, source_sha256: file.source_sha256!,
       invoice_reference: invoiceReference, invoice_number: file.invoice_number!,
@@ -1449,9 +1465,8 @@ function receiptEffectReviews(fingerprint: PlanRecord): PlanData[] {
       create_supplier: supplierReference !== null, supplier_reference: supplierReference,
       gross_amount: file.gross_amount!, currency: file.currency!, create_invoice: true, upload_document: true, confirm_invoice: confirm,
       bank_confirmation: eligible ? {
-        transaction_id: bank.id!, distribution: { related_table: "purchase_invoices", invoice_reference: invoiceReference, amount: file.gross_amount! },
-        client_transition: supplierReference !== null ? { from: bank.clients_id!, to_supplier_reference: supplierReference }
-          : bank.clients_id === file.supplier_client_id ? null : { from: bank.clients_id!, to: file.supplier_client_id! },
+        transaction_id: bankId, distribution: { related_table: "purchase_invoices", invoice_reference: invoiceReference, amount: file.gross_amount! },
+        client_transition: clientTransition,
       } : null,
     };
   });

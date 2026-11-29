@@ -309,6 +309,7 @@ describe("classification apply compact", () => {
     expect(compact.summary.blockers!.length).toBeGreaterThanOrEqual(2);
     expect(compact.summary.blockers![0]!.severity).toBe("blocker");
     expect(compact.summary.counts!.partial_mutations).toBe(1);
+    expect(compact.summary.next_action).toBeUndefined();
   });
   it("preserves drift fields, held status and exact client write in full/compact output",()=>{
     const result=baseApply();

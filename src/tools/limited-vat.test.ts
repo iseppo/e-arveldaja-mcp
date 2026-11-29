@@ -141,9 +141,10 @@ function baseState(extra: Partial<FakeState> = {}): FakeState {
   };
 }
 
-async function setLimited(call: ReturnType<typeof setup>["call"]) {
-  const preview = parseToolPayload<LimitedVatSetStatusPreviewPayload>((await call({ mode: "set_status", status: "limited", effective_from: "2026-01-01" })).text);
-  await call({ mode: "set_status", status: "limited", effective_from: "2026-01-01", execute: true, plan_handle: preview.plan_handle });
+async function setLimited(call: ReturnType<typeof setup>["call"], effectiveFrom = "2026-01-01") {
+  const args = { mode: "set_status", status: "limited", effective_from: effectiveFrom };
+  const preview = parseToolPayload<LimitedVatSetStatusPreviewPayload>((await call(args)).text);
+  await call({ ...args, execute: true, plan_handle: preview.plan_handle });
 }
 
 describe("company VAT status", () => {
@@ -235,6 +236,33 @@ describe("limited_vat mode month", () => {
     const { call } = setup(state);
     const refused = await call({ mode: "month", month: "2026-03" });
     expect(refused.text).toContain("limited_vat_status_not_limited");
+    expect(state.writes).toEqual([]);
+  });
+
+  it.each(["preview", "execute"])("holds a pre-registration service date found during %s", async phase => {
+    const state = baseState({
+      invoices: [invoice(1, 10, "2026-03-15", 50, { transactions: [7] })],
+      transactions: [prepayment(7, "2026-03-09", 50)],
+    });
+    const { call } = setup(state);
+    const args = { mode: "month", month: "2026-03", supplier_classifications: [{ clients_id: 10, classification: "counts" }] };
+    let planHandle: string | undefined;
+    if (phase === "execute") {
+      await setLimited(call, "2026-03-09");
+      const preview = parseToolPayload<LimitedVatMonthPayload>((await call(args)).text);
+      expect(preview).toMatchObject({ status: "ready_for_approval", included_invoices: [{ invoice_id: 1, service_date: "2026-03-09" }] });
+      planHandle = preview.plan_handle;
+    }
+    await setLimited(call, "2026-03-10");
+    const refused = await call(phase === "execute" ? { ...args, execute: true, plan_handle: planHandle } : args);
+    const payload = parseToolPayload<{ error_code: string; effective_from: string; candidate_service_dates: { invoice_id: number; service_date: string }[]; plan_handle?: string }>(refused.text);
+    expect(payload).toMatchObject({
+      error_code: "limited_vat_service_before_effective_from",
+      effective_from: "2026-03-10",
+      candidate_service_dates: [{ invoice_id: 1, service_date: "2026-03-09" }],
+    });
+    expect(payload.plan_handle).toBeUndefined();
+    expect(refused.result.isError).toBe(true);
     expect(state.writes).toEqual([]);
   });
 

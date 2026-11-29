@@ -19,8 +19,9 @@ import { closest, distance } from "fastest-levenshtein";
 import type { Client } from "../types/api.js";
 import { isLiveClient } from "../api/clients.api.js";
 import { normalizeCompanyName, sameCompanyIdentity, stripSocialHandles } from "../company-name.js";
-import { normalizeVatValue } from "../document-identifiers.js";
+import { extractIdentifiers, FOREIGN_VAT_PREFIXES, isForeignVatShape, normalizeVatValue, type RejectedCandidate } from "../document-identifiers.js";
 import { desandboxText } from "../external-text-renderer.js";
+import type { FieldProvenance } from "../tools/receipt-extraction.js";
 import { ambiguous, notFound, resolved, type Resolution } from "./types.js";
 
 export interface SupplierMatchFields {
@@ -29,6 +30,10 @@ export interface SupplierMatchFields {
   supplier_vat_no?: string;
   supplier_iban?: string;
   raw_text?: string;
+  all_reg_code_candidates?: string[];
+  all_vat_candidates?: string[];
+  rejected_candidates?: RejectedCandidate[];
+  field_provenance?: FieldProvenance[];
 }
 
 export interface SupplierMatchOptions {
@@ -164,6 +169,22 @@ export function matchSupplier(
     }
   }
 
+  // Registry/VAT matches above are authoritative. An OCR name from the page
+  // header may instead be the platform that issued the merchant's receipt.
+  const matchByName = (candidate: Client, match_type: "name_normalized" | "name_fuzzy"): SupplierMatchOutcome => {
+    const conflict = strongIdentifierConflict(candidate);
+    if (conflict) return { kind: "conflict", reason: conflict };
+    const lines = (fields.raw_text ?? "").split(/\r?\n/).map(line => line.replace(/[ \t]+/g, " ").trim());
+    const contradictsMerchant = lines.some(line => {
+      const merchant = orderMerchant(line);
+      // An explicit different merchant vetoes a header match even if OCR lost
+      // its standalone name. Selecting a merchant below still requires both.
+      return merchant !== undefined && !matchesPrintedName(merchant, candidate.name);
+    });
+    if (contradictsMerchant) return { kind: "ambiguous", reason: "The supplier name and the merchant explicitly named on the receipt disagree. Review the supplier before booking." };
+    return { kind: "matched", match_type, client: candidate };
+  };
+
   if (fields.supplier_name) {
     const activeClients = clients.filter(client => isLiveClient(client) && !isSelfClient(client));
 
@@ -178,9 +199,7 @@ export function matchSupplier(
     const identityMatches = activeClients.filter(client => sameCompanyIdentity(supplierName, client.name));
     if (identityMatches.length === 1) {
       const candidate = identityMatches[0]!;
-      const conflict = strongIdentifierConflict(candidate);
-      if (conflict) return { kind: "conflict", reason: conflict };
-      return { kind: "matched", match_type: "name_normalized", client: candidate };
+      return matchByName(candidate, "name_normalized");
     }
     if (identityMatches.length > 1) {
       return {
@@ -202,9 +221,7 @@ export function matchSupplier(
       );
       if (normalizedExactMatches.length === 1) {
         const candidate = normalizedExactMatches[0]!;
-        const conflict = strongIdentifierConflict(candidate);
-        if (conflict) return { kind: "conflict", reason: conflict };
-        return { kind: "matched", match_type: "name_normalized", client: candidate };
+        return matchByName(candidate, "name_normalized");
       }
       // Several clients normalize to the same name: only a single LITERAL name
       // match may break the tie (the fuzzy tier below then picks it at edit
@@ -247,9 +264,7 @@ export function matchSupplier(
             reason: `${tied.length} active clients match the supplier name equally well — resolve the supplier manually (by registry code or VAT number).`,
           };
         }
-        const conflict = strongIdentifierConflict(matchedClient);
-        if (conflict) return { kind: "conflict", reason: conflict };
-        return { kind: "matched", match_type: "name_fuzzy", client: matchedClient };
+        return matchByName(matchedClient, "name_fuzzy");
       }
     }
 
@@ -264,36 +279,61 @@ export function matchSupplier(
     if (deactivatedByName) return deactivatedReview(deactivatedByName, "name");
   }
 
-  // Last tier (live 2026-11-28, Google Play): the extracted name was another line, but the document prints an
-  // existing supplier's full legal name on a line of its own. Anchored to the owner's own suppliers, never to the
-  // page layout: exactly one live supplier, the same legal person by name and form (or the exact full name), not the active company.
-  // Never when the document carries a registry code or VAT number (foreign or our own read as the supplier's):
-  // that identifier, not a name elsewhere on the page, says who the supplier is.
-  const lineMatch = !foreignRegCode && !foreignVat && !selfMatchBlocked && !suppliedRegCode && !suppliedVat
-    ? supplierNamedOnOwnLine(clients, fields.raw_text, isSelfClient, options?.ownCompanyName)
+  // Google Play prints the merchant in the order sentence and repeats its full
+  // legal name on a separate line. A name in isolation can belong to another party.
+  const lineMatch = !selfMatchBlocked && !suppliedRegCode && !suppliedVat
+    ? supplierNamedOnOwnLine(clients, fields, isSelfClient, options?.ownCompanyName)
     : undefined;
-  if (lineMatch !== undefined) {
-    const conflict = strongIdentifierConflict(lineMatch);
-    if (conflict) return { kind: "conflict", reason: conflict };
+  if (lineMatch !== undefined && !hasDocumentIdentifiers(fields)) {
     return { kind: "matched", match_type: "name_document_line", client: lineMatch };
   }
 
   return noMatch();
 }
 
+function hasDocumentIdentifiers(fields: SupplierMatchFields): boolean {
+  if (fields.all_reg_code_candidates?.length || fields.all_vat_candidates?.length || fields.rejected_candidates?.length) return true;
+  if (!fields.raw_text) return false;
+  const ids = extractIdentifiers(fields.raw_text);
+  if (ids.all_reg_code_candidates.length || ids.all_vat_candidates.length || ids.rejected_candidates.length) return true;
+  if (/\b(?:company[ \t]+(?:registration[ \t]+)?(?:no\.?|number)|registration[ \t]+(?:no\.?|number)|VAT[ \t]+ID)\b[ \t.:#]*[A-Z0-9./-]*\d/iu.test(fields.raw_text)) return true;
+  // The shared extractor only recovers bare VAT tokens for Estonia.
+  return (fields.raw_text.match(/\b[A-Z]{2}[A-Z0-9.-]{6,}\b/g) ?? [])
+    .some(token => FOREIGN_VAT_PREFIXES.includes(token.slice(0, 2)) && isForeignVatShape(token));
+}
+
+function orderMerchant(line: string): string | undefined {
+  return /^ostsite .{1,80}? kaupmehelt (.{1,80}?) tellimuse(?:[.!?]|$)/iu.exec(line)?.[1];
+}
+
+function matchesPrintedName(printed: string, stored: string): boolean {
+  return sameCompanyIdentity(printed, stored) || printed.toLowerCase() === stored.replace(/[ \t]+/g, " ").trim().toLowerCase();
+}
+
 function supplierNamedOnOwnLine(
-  clients: Client[], rawText: string | undefined, isSelfClient: (client: Client) => boolean, ownCompanyName: string | undefined,
+  clients: Client[], fields: SupplierMatchFields, isSelfClient: (client: Client) => boolean, ownCompanyName: string | undefined,
 ): Client | undefined {
-  if (!rawText) return undefined;
-  const lines = [...new Set(rawText.split(/\r?\n/).map(line => line.replace(/[ \t]+/g, " ").trim())
-    .filter(line => line.length >= 6 && line.length <= 80 && !/\d/.test(line)))];
-  if (lines.length === 0) return undefined;
+  if (!fields.raw_text) return undefined;
+  const lines = fields.raw_text.split(/\r?\n/).map(line => line.replace(/[ \t]+/g, " ").trim());
+  const merchantNames = lines.flatMap(line => {
+    const merchant = orderMerchant(line);
+    return merchant ? [merchant] : [];
+  });
+  if (merchantNames.length === 0) return undefined;
+  for (const line of lines) {
+    const labelledName = /^(?:müüja|tarnija|seller|supplier|vendor|merchant) *: *(.+)$/iu.exec(line)?.[1];
+    if (labelledName) merchantNames.push(labelledName);
+  }
+  if (fields.supplier_name && fields.field_provenance?.some(entry => entry.field === "supplier_name" && entry.source === "label")) {
+    merchantNames.push(fields.supplier_name);
+  }
+  const companyLines = [...new Set(lines.filter(line => line.length >= 6 && line.length <= 80 && !/\d/.test(line)))];
   const ownKey = normalizeCompanyName(ownCompanyName);
   const named = clients.filter(client => isLiveClient(client) && client.is_supplier === true && !isSelfClient(client) &&
     /\s/.test(client.name.trim()) && (ownKey === "" || normalizeCompanyName(client.name) !== ownKey) &&
-    lines.some(line => sameCompanyIdentity(line, client.name) ||
-      line.toLowerCase() === client.name.replace(/[ \t]+/g, " ").trim().toLowerCase()));
-  return named.length === 1 ? named[0] : undefined;
+    companyLines.some(line => matchesPrintedName(line, client.name)));
+  const candidate = named.length === 1 ? named[0] : undefined;
+  return candidate && merchantNames.every(name => matchesPrintedName(name, candidate.name)) ? candidate : undefined;
 }
 
 export interface SupplierRef {

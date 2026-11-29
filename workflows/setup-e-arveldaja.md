@@ -18,7 +18,7 @@ Follow these steps:
    - a `.env` file in the working directory (local) or in the global config directory (`global_env_file`)
    - importing a secure `apikey*.txt` file
 <!-- E_ARVELDAJA_FEATURE_START:credential-tools -->
-4. `import_apikey_credentials` is preview-first: the default call verifies and projects the target without writing and returns a `plan_handle`; persist by calling it again with `execute: true` and that `plan_handle`. Use it only after the user identifies the file or confirms the detected single candidate. Prefer the `setup-credentials` workflow, which covers the full preview→execute flow, storage scope, and removal.
+4. `import_apikey_credentials` is preview-first. Start the preview after the user identifies the file or confirms the detected single candidate. Show the verified company and projected storage effects. After explicit approval, pass the complete `suggested_execute_args` from that preview unchanged. Prefer the `setup-credentials` workflow for the full review, storage scope and removal steps.
 <!-- E_ARVELDAJA_FEATURE_END:credential-tools -->
 <!-- E_ARVELDAJA_FEATURE_START:no-credential-tools -->
 4. The credential-import tool is not registered on this tool surface. Follow the `next_steps` from `get_setup_instructions`, which name the right way to add credentials for the running profile. On `guided` / `guided-sales`, never suggest `EARVELDAJA_EXPOSE_SETUP_TOOLS`: it switches the profile to `custom` and replaces the guided tool surface.

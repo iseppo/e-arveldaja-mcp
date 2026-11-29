@@ -25,7 +25,7 @@ describe("month-end close safety (core prompt review 2026-10-30)", () => {
   it("runs the duplicate check before any purchase-invoice action, across the month boundary", () => {
     expect(standard.indexOf("detect_duplicate_purchase_invoice")).toBeLessThan(standard.indexOf("confirm_purchase_invoice"));
     expect(standard).toContain("the first day of the PREVIOUS month");
-    expect(standard).toContain("route it back to the **Book Invoice** workflow");
+    expect(standard).toContain("Route these cases to **Book Invoice**");
   });
 
   it("never batch-confirms purchase invoices or journals and shows journal postings first", () => {
@@ -35,9 +35,9 @@ describe("month-end close safety (core prompt review 2026-10-30)", () => {
     expect(standard).toContain("`DIV-…` (dividend) or `YEC-…` (year-end close): do not confirm them here");
   });
 
-  it("routes inter-account rows away from confirm_transaction and blocks duplicates", () => {
+  it("routes transfers and other bank rows to their appropriate review", () => {
     expect(standard).toContain("use `reconcile_inter_account_transfers`, never `confirm_transaction`");
-    expect(standard).toContain("`confirm_transaction` with `block_on_duplicate: true`");
+    expect(standard).toContain("Check the proposed invoice or account distribution and any duplicate warnings");
   });
 
   it("derives HAS BLOCKERS from imbalance and exact duplicates, and leaves KMD/1516 to e-arveldaja", () => {
@@ -56,8 +56,8 @@ describe("month-end close safety (core prompt review 2026-10-30)", () => {
 describe("VAT threshold exclusions (core prompt review 2026-10-30)", () => {
   it("asks about excluded turnover and re-runs with taxable_turnover_adjustment", () => {
     const body = render("vat-registration-threshold", "standard");
-    expect(body).toContain("Before concluding `exceeded`, `needs_manual_review` or `approaching`, also ask whether any sale invoices are fixed-asset disposals or have a non-Estonian place of supply");
-    expect(body).toContain("re-run with `taxable_turnover_adjustment` (negative to exclude, positive to add), conclude from the re-run's `status`, and report both runs");
+    expect(body).toContain("ask which sale invoices are fixed-asset disposals or have a non-Estonian place of supply");
+    expect(body).toContain("Re-run with `taxable_turnover_adjustment` when the answer changes the amounts");
     expect(body).toContain("at least 80% of the threshold");
   });
 });
@@ -65,14 +65,15 @@ describe("VAT threshold exclusions (core prompt review 2026-10-30)", () => {
 describe("control prompt review 2026-10-31", () => {
   it("asks about turnover outside confirmed sale invoices before concluding ok too (VAT threshold)", () => {
     const body = render("vat-registration-threshold", "standard");
-    expect(body).toContain("Before concluding ANY status other than `already_registered` (`ok` included), ask whether there is taxable or 0% turnover without a confirmed sale invoice");
+    expect(body).toContain("Before drawing a threshold conclusion from the turnover figures, ask whether there is taxable or 0% turnover without a confirmed sale invoice");
+    expect(body).toContain("establish the full registration's effective date separately");
   });
 
-  it("runs an undated supplier + invoice-number duplicate lookup before offering a purchase-invoice confirm (month-end)", () => {
+  it("checks exact numbers and amounts across all months before offering a purchase-invoice confirm", () => {
     const standard = render("month-end-close", "standard");
-    expect(standard).toContain("call `detect_duplicate_purchase_invoice` with that draft's `clients_id` and `invoice_number` and NO dates");
-    expect(standard).toContain("one whose undated lookup returns any other invoice id");
-    expect(standard.indexOf("NO dates")).toBeLessThan(standard.indexOf("offer `confirm_purchase_invoice`"));
+    expect(standard).toContain("call `detect_duplicate_purchase_invoice` with its `clients_id`, `invoice_number`, `gross_price` and `invoice_date`");
+    expect(standard).toContain("Read other live IDs in `candidate_same_amount_date_matches`");
+    expect(standard.indexOf("Omit `date_from` and `date_to`")).toBeLessThan(standard.indexOf("offer `confirm_purchase_invoice`"));
   });
 
   it.each(["month-end-close", "company-overview"])("%s refreshes guided reports with fresh:true after UI changes", name => {
@@ -156,7 +157,8 @@ describe("setup prompts handle secrets (core prompt review 2026-10-30)", () => {
   it("reviews the full import projection and suggests removing the apikey file only after the stored credential is proven", () => {
     const body = render("setup-credentials", "standard", NORMAL_EXPOSURE, true);
     expect(body).toContain("`masked_api_key_id`, `env_file`, `storage_scope`, `target`, any `profile`, and any `legacy_exposure_keys_removed`");
-    expect(body).toContain("Pass `profile` only when the user explicitly asks");
+    expect(body).toContain("Include `profile` in the preview only when the user explicitly asks");
+    expect(body).toContain("the complete `suggested_execute_args` from that preview, unchanged");
     expect(body).toContain("This workflow can inspect, append, replace, or remove stored `.env` credentials.");
     // An explicit key file wins over the stored .env and fails startup once it is gone,
     // and raw apikey*.txt scanning hides whether the stored credential works.
@@ -232,6 +234,16 @@ describe("astra prompt review 2026-11-04", () => {
     const standard = render("receipt-batch", "standard");
     expect(standard).toContain("`result.results[].already_attached_to.invoice_id`");
     expect(standard).toContain("`result.already_booked.ids`");
+    expect(standard).toContain("pools exact attachment hits and likely duplicates");
+    expect(standard).toContain("unresolved hold in review");
+    expect(render("receipt-batch", "guided")).toContain("If file identity is unverified");
+  });
+
+  it("holds historical and mixed-period VAT plans until the closing period is reconciled", () => {
+    const body = render("month-end-close", "full");
+    expect(body).toContain("including any earlier limited period");
+    expect(body).toContain("`included_invoices[].service_date`");
+    expect(body).toContain("leave the plan unexecuted (including adoption)");
   });
 
   it("new-supplier re-checks final identifiers and stops on review holds and deactivated clients", () => {

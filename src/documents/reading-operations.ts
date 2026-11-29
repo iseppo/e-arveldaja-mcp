@@ -1314,6 +1314,8 @@ class ReadingDocumentOperations {
           this.api.purchaseInvoices.invalidateListCache();
           const draft = await this.api.purchaseInvoices.get(created.id);
           const mismatches = draftReadbackMismatches(draft, invoiceData, booking, isVatReg, booking.effective.accounts);
+          if (draft.id !== created.id) mismatches.push("id");
+          if (draft.status !== "PROJECT") mismatches.push("status");
           if (mismatches.length > 0) {
             readbackMismatch = mismatches;
             throw new Error("draft_readback_mismatch");
@@ -1364,7 +1366,9 @@ class ReadingDocumentOperations {
       return fail((error as { code?: string }).code ?? "plan_handle_invalid", "The reviewed confirm plan could not be consumed.", "never");
     }
     const plan = stored.normalizedArgs as { invoice_id: number; draft_fingerprint: string; connection_fingerprint: string | null; heuristic_keys: ReadingPlan["heuristic_keys"] };
-    if (typeof plan.invoice_id !== "number") return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
+    if (!Number.isSafeInteger(plan.invoice_id) || plan.invoice_id <= 0 || typeof plan.draft_fingerprint !== "string") {
+      return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
+    }
     const invoiceId = input.invoiceId ?? plan.invoice_id;
     if (plan.invoice_id !== invoiceId) return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
     if ((this.runtimeSafetyContext.getActiveScope().connectionFingerprint ?? null) !== plan.connection_fingerprint) {
@@ -1373,33 +1377,33 @@ class ReadingDocumentOperations {
     return withPurchaseInvoiceLock(this.api, async () => {
       this.api.purchaseInvoices.invalidateListCache();
       const draft = await this.api.purchaseInvoices.get(invoiceId);
-      if (draft.status !== "PROJECT" || draftFingerprint(draft) !== plan.draft_fingerprint) {
+      if (draft.id !== invoiceId || draft.status !== "PROJECT" || draftFingerprint(draft) !== plan.draft_fingerprint) {
         return fail<ConfirmReadingResult>("draft_changed", "The draft changed after it was created and reviewed; it is not registered. Review it in e-arveldaja.", "never");
       }
       const holds = await readingDuplicateHolds(this.api, {
         invoice_number: draft.number, gross: draft.gross_price ?? null, invoice_date: draft.create_date, currency: draft.cl_currencies_id,
       }, draft.clients_id, plan.heuristic_keys, { uncached: true, excludeInvoiceId: invoiceId });
       if (holds.length > 0) return ok<ConfirmReadingResult>({ status: "held", holds: holds.map(holdOf) });
-      // The scans take time: read the draft once more right before registering it.
-      this.api.purchaseInvoices.invalidateListCache();
-      const latest = await this.api.purchaseInvoices.get(invoiceId);
-      if (latest.status !== "PROJECT" || draftFingerprint(latest) !== plan.draft_fingerprint) {
-        return fail<ConfirmReadingResult>("draft_changed", "The draft changed after it was created and reviewed; it is not registered. Review it in e-arveldaja.", "never");
-      }
-      const confirmVatReg = await isCompanyVatRegistered(this.api, { purchaseDate: latest.create_date });
-      const reverseChargeRefusal = reverseChargeRegisterRefusal(latest, confirmVatReg);
+      const confirmVatReg = await isCompanyVatRegistered(this.api, { purchaseDate: draft.create_date });
+      const reverseChargeRefusal = reverseChargeRegisterRefusal(draft, confirmVatReg);
       if (reverseChargeRefusal !== undefined) {
         return fail<ConfirmReadingResult>("reverse_charge_register_refused", `The draft is not registered: ${reverseChargeRefusal}. Review it in e-arveldaja.`, "never");
       }
       // GitHub #63 (P4): a non-VAT draft carrying a VAT account registers only when the proof accepts it on a fresh chart.
-      if ((latest.items ?? []).some(hasVatAccountFields) && !confirmVatReg) {
-        const refusal = nonVatRegisterRefusal(latest, await this.api.readonly.getAccounts({ fresh: true }));
+      if ((draft.items ?? []).some(hasVatAccountFields) && !confirmVatReg) {
+        const refusal = nonVatRegisterRefusal(draft, await this.api.readonly.getAccounts({ fresh: true }));
         if (refusal !== undefined) {
           return fail<ConfirmReadingResult>("nonvat_form_unproven",
             `The draft is not registered: its VAT-account rows are not a proven non-deductible form (${refusal}). Review it in e-arveldaja.`, "never");
         }
       }
 
+      // Duplicate, VAT and chart lookups may await. Read once more at the register boundary.
+      this.api.purchaseInvoices.invalidateListCache();
+      const latest = await this.api.purchaseInvoices.get(invoiceId);
+      if (latest.id !== invoiceId || latest.status !== "PROJECT" || draftFingerprint(latest) !== plan.draft_fingerprint) {
+        return fail<ConfirmReadingResult>("draft_changed", "The draft changed after it was created and reviewed; it is not registered. Review it in e-arveldaja.", "never");
+      }
       await this.api.purchaseInvoices.confirm(invoiceId);
       logAudit({
         tool: "process_accounting_document", action: "CONFIRMED", entity_type: "purchase_invoice", entity_id: invoiceId,

@@ -154,6 +154,32 @@ describe("MCP prompt protocol", () => {
       .resolves.toMatchObject({ messages: [{ role: "user", content: { type: "text" } }] });
   });
 
+  it("rejects unrecognized arguments without dropping the requested scope or echoing the key", async () => {
+    const client = await linkedPromptClient();
+    const unknown = "date_frm".repeat(100);
+    for (const key of ["date_frm", unknown]) {
+      const failure = await client.getPrompt({ name: "receipt-batch", arguments: {
+        folder_path: "/tmp/example", date_to: "2026-03-31", [key]: "2026-03-01",
+      } }).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ code: -32602, message: expect.stringContaining("unsupported argument for this prompt") });
+      const message = failure instanceof Error ? failure.message : String(failure);
+      expect(message.length).toBeLessThan(200);
+      expect(message).not.toContain("date_frm");
+    }
+    await expect(client.getPrompt({ name: "receipt-batch", arguments: {
+      folder_path: "/tmp/example", date_from: "2026-03-01", date_to: "2026-03-31",
+    } })).resolves.toMatchObject({ messages: [{ role: "user", content: { type: "text" } }] });
+  });
+
+  it("rejects supplied arguments for a prompt whose registry declares none", async () => {
+    const client = await linkedPromptClient();
+    await expect(client.getPrompt({ name: "company-overview", arguments: { month: "2026-03" } }))
+      .rejects.toMatchObject({ code: -32602, message: expect.stringContaining("unsupported argument for this prompt") });
+    const result = { messages: [{ role: "user", content: { type: "text" } }] };
+    await expect(client.getPrompt({ name: "company-overview" })).resolves.toMatchObject(result);
+    await expect(client.getPrompt({ name: "company-overview", arguments: {} })).resolves.toMatchObject(result);
+  });
+
   it("keeps unknown methods and genuine renderer exceptions distinct from invalid params", async () => {
     const client = await linkedPromptClient({ internalFailure: true });
     await expect(client.request({ method: "unknown/method" }, z.object({}).passthrough()))

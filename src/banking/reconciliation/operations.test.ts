@@ -71,6 +71,42 @@ function setup(overrides: Record<string, unknown> = {}) {
   return { api, operations, confirm, runtimeSafetyContext };
 }
 
+it("keeps the earlier sale invoice on a tie even when the future invoice is only two days away", async () => {
+  const earlier = { ...matchingSale(), create_date: "2025-12-12" };
+  const later = { ...matchingSale(), id: 502, number: "INV-2", create_date: "2026-01-12" };
+  const row = withSignedCamtMarker(matchingTx(), "CRDT");
+  const { operations } = setup({
+    transactions: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([row]), get: vi.fn().mockResolvedValue(row), update: vi.fn(), confirm: vi.fn() },
+    saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([later, earlier]) },
+  });
+  const outcome = await operations.suggestMatches({ minConfidence: undefined, blockOnDuplicate: undefined });
+  expect(outcome.ok && outcome.value.matches[0]?.best_match.id).toBe(earlier.id);
+  expect(outcome.ok && outcome.value.matches[0]?.manual_review_required).toContain("2 invoices score equally");
+});
+
+it("rechecks a paid sales invoice named by the payment before executing its earlier approval", async () => {
+  const { api, operations, confirm } = setup();
+  const row = withSignedCamtMarker({ ...matchingTx(), description: "Arve nr A-27" }, "CRDT");
+  api.transactions.listAll.mockResolvedValue([row]);
+  api.transactions.get.mockResolvedValue(row);
+  const { id, ...invoice } = matchingSale();
+  const args = { minConfidence: 90, blockOnDuplicate: undefined };
+  const preview = await operations.prepareExactConfirm(args);
+  expect(preview.ok && preview.value.projection.confirms.map(item => item.invoiceId)).toEqual([id]);
+  if (!preview.ok) throw new Error("prepare failed");
+
+  api.saleInvoices.listAll.mockResolvedValue([
+    { ...invoice, id },
+    { ...invoice, id: id + 1, number: undefined, number_prefix: "A-", number_suffix: "27", payment_status: "PAID" },
+  ]);
+  const suggest = await operations.suggestMatches(args);
+  expect(suggest.ok && suggest.value.matches).toEqual([]);
+  await expect(operations.executeExactConfirm({ ...args, planHandle: preview.value.planHandle }))
+    .rejects.toMatchObject({ failure: { category: "plan_drift" } });
+  expect(api.transactions.update).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+});
+
 // --- Third-party payer (EIS case, verified live) ------------------------------
 // Rahandusministeerium (2309260) paid an invoice that belongs to EIS (2327264).
 // exact_amount (40) + ref_number (40) = 80 and no client_id points, so 80 is the
@@ -258,6 +294,16 @@ describe("BankReconciliationOperations", () => {
     expect(outcome.ok).toBe(true);
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
     expect(mockedLogAudit).toHaveBeenCalled();
+  });
+
+  it("refuses a changed duplicate policy even when the projected commands are identical", async () => {
+    const { api, operations } = setup();
+    const dry = await operations.prepareExactConfirm({ minConfidence: 90, blockOnDuplicate: true });
+    if (!dry.ok) throw new Error("prepare failed");
+    await expect(operations.executeExactConfirm({
+      minConfidence: 90, blockOnDuplicate: false, planHandle: dry.value.planHandle,
+    })).rejects.toMatchObject({ failure: { category: "plan_drift" } });
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
 
   it("executeExactConfirm re-reads uncached before the gating projection and prepare hydrates transaction material", async () => {
@@ -684,14 +730,35 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
     expect(named128.matches[0]!.best_match.match_reasons).toContain("document_reference");
     // 127 (reference 90, contradicted) is capped at 65 and listed as the other candidate.
     expect(named128.matches[0]!.other_candidate_count).toBe(1);
+    expect(named128.matches[0]!.manual_review_required).toMatch(/#128.*structured bank reference.*#127/);
+    expect(named128.matches[0]!.distribution).toBeUndefined();
+    const aboveCap = await suggest(paying("Arve nr 128"), [inv127, inv128], 80);
+    expect(aboveCap.matches[0]!.manual_review_required).toContain("#127");
     // Another client's invoice 128 is never boosted by the bare number.
     const foreign128 = { ...inv128, clients_id: 99, client_name: "Muu OÜ" };
     const vetoOnly = await suggest(paying("Arve nr 128"), [inv127, foreign128]);
     expect(vetoOnly.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127 }));
-    expect(vetoOnly.matches[0]!.manual_review_required ?? "").not.toContain("names invoice number 128");
+    expect(vetoOnly.matches[0]!.manual_review_required).toBeUndefined();
+    for (const description of ["Arve nr 127, 128", "Arve nr 128, 129"]) {
+      const notYetEntered = await suggest(paying(description), [inv127]);
+      expect(notYetEntered.matches[0]!.manual_review_required).toContain("multiple invoice numbers");
+      expect(notYetEntered.matches[0]!.distribution).toBeUndefined();
+    }
     const named127 = await suggest(paying("Arve nr 127"), [inv127, inv128]);
     expect(named127.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127, confidence: 95 }));
     expect(named127.matches[0]!.manual_review_required).toBeUndefined();
+  });
+
+  it("does not use a name substring as same-client evidence for a short invoice number", async () => {
+    const vendor = { ...ticketInvoice(128, null, "128"), client_name: "Vendor OÜ" };
+    const paying = (bank_account_name: string) => withSignedCamtMarker({ ...cardTx(7, "Arve nr 128"), bank_account_name }, "DBIT");
+    for (const name of ["Vendor Logistics OÜ", "Vendor AS", "Vendor"]) {
+      const partialName = await suggest([paying(name)], [vendor]);
+      expect(partialName.matches[0]?.best_match).toEqual(expect.objectContaining({ id: 128, confidence: 50 }));
+      expect(partialName.matches[0]?.best_match.match_reasons).not.toContain("document_reference");
+    }
+    const exactName = await suggest([paying("OÜ Vendor")], [vendor]);
+    expect(exactName.matches[0]?.best_match).toEqual(expect.objectContaining({ id: 128, confidence: 80 }));
   });
 
   it("also matches the invoice number itself as a whole token", async () => {

@@ -6,6 +6,7 @@ import { cappedWarnings, createOperationSummary, type OperationSummaryV1 } from 
 import type { CompactReviewItem, CompactWarning } from "../operation-outcome.js";
 import { sanitizeReceiptResultForOutput } from "../tools/receipt-inbox-output.js";
 import { rawTextFallbackGuidance } from "../invoice-extraction-fallback.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE } from "../banking/reconciliation/document-reference.js";
 import {
   ALREADY_BOOKED_STATUSES,
   buildReceiptBatchExecution,
@@ -437,6 +438,15 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     row => row.bank_match?.linked === true || row.bank_match?.confirmed_transaction_id !== undefined,
   ).length;
   const ocrIssueCount = results.filter(hasOcrIssue).length;
+  const bankReferenceConflicts = results.flatMap(row => {
+    const candidate = row.bank_match?.candidate;
+    if (!candidate?.reasons.includes(PAYMENT_TEXT_NAMES_OTHER_INVOICE)) return [];
+    return [{
+      item_id: wrapUntrustedOcr(row.file.name) ?? "",
+      code: PAYMENT_TEXT_NAMES_OTHER_INVOICE,
+      message: `Payment ${candidate.transaction_id} names another invoice. The payment remains unlinked. Review the named invoices and distribution before linking; keep the payment out of expense classification.`,
+    }];
+  });
 
   // Created-but-not-confirmed is a PARTIAL MUTATION only in create_and_confirm,
   // where confirmation was attempted. In plain `create` mode leaving invoices
@@ -461,6 +471,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     ...(summary.already_attached ? { already_attached: summary.already_attached } : {}),
     ...(summary.likely_already_booked ? { likely_already_booked: summary.likely_already_booked } : {}),
     ...(partialMutations > 0 ? { partial_mutations: partialMutations } : {}),
+    ...(bankReferenceConflicts.length > 0 ? { [PAYMENT_TEXT_NAMES_OTHER_INVOICE]: bankReferenceConflicts.length } : {}),
   };
 
   // Reliable financial totals: sum only over successfully processed rows
@@ -532,6 +543,8 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     }),
     "the standard/full profile lists every receipt; or process a smaller folder to see them here.",
   );
+  warnings.push(...cappedWarnings(PAYMENT_TEXT_NAMES_OTHER_INVOICE, bankReferenceConflicts,
+    "the standard/full profile lists every receipt; or process a smaller folder to see them here."));
   if (ocrIssueCount > 0) {
     warnings.push({
       code: "low_ocr_confidence",
@@ -606,7 +619,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     ? "ready_for_approval"
     : (summary.failed > 0 || partialMutations > 0)
       ? "partial"
-      : summary.needs_review > 0
+      : summary.needs_review > 0 || bankReferenceConflicts.length > 0
         ? "needs_review"
         : "completed";
 
@@ -628,9 +641,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
   // emits) so a guided user can complete dry_run→create without a separate way to
   // obtain it (args hold only real receipt_batch inputs, so they can be resent
   // verbatim), and a manifest NEVER implies approval — it is the bytes to resend,
-  // not an approval token. A completed create/create_and_confirm points to
-  // `continue_accounting_workflow` (receipts feed the accounting inbox) and does
-  // NOT resend the manifest — post-mutation there is nothing to approve.
+  // not an approval token. Inbox continuation requires state the batch does not own.
   const next_action = dryRun
     ? {
         tool: "receipt_batch",
@@ -649,11 +660,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
         },
         approval_required: true,
       }
-    : {
-        tool: "continue_accounting_workflow",
-        args: {},
-        approval_required: false,
-      };
+    : undefined;
 
   const operationSummary = createOperationSummary({
     status,
@@ -664,7 +671,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     warnings,
     blockers,
     samples,
-    next_action,
+    ...(next_action !== undefined ? { next_action } : {}),
     // P0-3: both per-effect handles. next_action carries the `create` one; a
     // separately approved create_and_confirm resends next_action.args with
     // mode "create_and_confirm" and plan_handles.create_and_confirm instead.

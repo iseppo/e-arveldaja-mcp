@@ -1091,17 +1091,17 @@ describe("classification operations — a payment matching an open purchase invo
 // review M1). Synthetic numbers only.
 describe("classification operations — a document-reference candidate is never auto-booked", () => {
   const CART = "990011223344";
-  const cardTx = (description: string) => withSignedCamtMarker({ id: 43, status: "PROJECT", is_deleted: false, type: "C", amount: 25.2, date: "2026-03-18", accounts_dimensions_id: 100, bank_account_name: null, clients_id: null, cl_currencies_id: "EUR", description }, "DBIT");
+  const cardTx = (description: string, clientsId: number | null = null) => withSignedCamtMarker({ id: 43, status: "PROJECT", is_deleted: false, type: "C", amount: 25.2, date: "2026-03-18", accounts_dimensions_id: 100, bank_account_name: null, clients_id: clientsId, cl_currencies_id: "EUR", description }, "DBIT");
   // Issued six weeks before the payment: exact amount alone scores 50, below
   // the classification's possible-match threshold 70.
   const TICKET = { id: 701, status: "CONFIRMED", payment_status: "NOT_PAID", clients_id: 77, client_name: "Bussiliin OÜ", number: "BL-990011701", create_date: "2026-02-01", gross_price: 25.2, base_gross_price: 25.2, cl_currencies_id: "EUR", notes: `Ostukorvi/tellimuse nr: ${CART}` };
   const ARTS = [{ id: 501, name_est: "Travel", name_eng: "Travel", accounts_id: 5230, vat_accounts_id: 1510, cl_vat_articles_id: 1, is_disabled: false, priority: 1 }];
   const ACCS = [{ id: 5230, name_est: "Travel expense", name_eng: "Travel expense", account_type_est: "Kulud", account_type_eng: "Expenses" }];
 
-  function setup(tx: ReturnType<typeof cardTx>) {
+  function setup(tx: ReturnType<typeof cardTx>, invoice = TICKET) {
     return makeOperations({
       transactionRows: [tx], transactionDetails: { 43: tx }, clientRows: [],
-      purchaseArticles: ARTS, accounts: ACCS, purchaseInvoiceRows: [TICKET],
+      purchaseArticles: ARTS, accounts: ACCS, purchaseInvoiceRows: [invoice],
     } as unknown as AccountingWorkflowApiOptions);
   }
 
@@ -1169,9 +1169,17 @@ describe("classification operations — a document-reference candidate is never 
     expect(analysis.value.totalUnmatched).toBe(1);
   });
 
-  it("skips the row at apply with zero writes when a caller sends it anyway", async () => {
-    const tx = cardTx(`Kaardimakse 18.03.2026 ostukorv ${CART} Tallinn`);
-    const { api, operations } = setup(tx);
+  it.each(["cart number", "short labelled number"])("holds a payment by %s at analysis and apply with zero writes", async kind => {
+    const short = kind === "short labelled number";
+    const tx = short
+      ? cardTx("Arve nr 128", TICKET.clients_id)
+      : cardTx(`Kaardimakse 18.03.2026 ostukorv ${CART} Tallinn`);
+    const { api, operations } = setup(tx, short ? { ...TICKET, number: "128", notes: "" } : TICKET);
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok && analysis.value.totalUnmatched).toBe(0);
+    expect(analysis.ok && analysis.value.invoiceMatched).toEqual([
+      expect.objectContaining({ invoice_id: TICKET.id, matched_by: "document_reference", matched_reference: short ? "128" : CART }),
+    ]);
     const group = { category: "saas_subscriptions", apply_mode: "purchase_invoice", normalized_counterparty: "kaardimakse", display_counterparty: "Kaardimakse", recurring: false, similar_amounts: true, total_amount: 25.2, suggested_booking: { purchase_article_id: 501, purchase_account_id: 5230, liability_account_id: 2310, reason: "Ticket" }, reasons: ["keyword"], transactions: [tx] };
     const dry = await operations.applyClassifications({ classificationsJson: { groups: [group] } });
     expect(dry.ok).toBe(true);

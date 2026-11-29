@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { invoiceNumbersNamedInText, otherInvoiceNamedInText } from "./document-reference.js";
+import { invoiceNumbersNamedInText, otherNamedInvoice } from "./document-reference.js";
 
 describe("invoiceNumbersNamedInText", () => {
   it("reads the token behind an invoice-number label", () => {
@@ -18,12 +18,16 @@ describe("invoiceNumbersNamedInText", () => {
   });
 });
 
-describe("otherInvoiceNamedInText", () => {
-  const others = [{ id: 128, number: "128" }, { id: 129, number: "129" }];
-  it("returns the other invoice the text names, unless it also names the chosen one", () => {
-    expect(otherInvoiceNamedInText("Arve nr 128", "127", others)).toEqual({ id: 128, number: "128" });
-    expect(otherInvoiceNamedInText("Arve nr 127, arve nr 128", "127", others)).toBeUndefined();
-    expect(otherInvoiceNamedInText("Arve nr 130", "127", others)).toBeUndefined();
-    expect(otherInvoiceNamedInText("Meening", "127", others)).toBeUndefined();
+describe("otherNamedInvoice", () => {
+  const chosen = { type: "purchase_invoice" as const, clients_id: 77, id: 127, number: "127" };
+  const other = { ...chosen, id: 128, number: "128" };
+  const invoices = [chosen, { ...other, clients_id: 78 }, { ...other, type: "sale_invoice" as const }, other];
+  const find = (text: string) => otherNamedInvoice(invoiceNumbersNamedInText(text), chosen, invoices);
+  it("returns another named invoice of the same client and kind, including when both are named", () => {
+    expect(find("Arve nr 128")).toEqual(other);
+    expect(find("Arve nr 127, arve nr 128")).toEqual(other);
+    expect(find("Arve nr 127")).toBeUndefined();
+    expect(find("Arve nr 130")).toBeUndefined();
+    expect(find("Meening")).toBeUndefined();
   });
 });

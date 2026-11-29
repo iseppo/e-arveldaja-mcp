@@ -318,12 +318,25 @@ describe("matchSupplier: an existing supplier's full name on a line of its own",
   // Live 2026-11-28: a Google Play receipt; the extracted name was the receipt's opening sentence.
   const google = makeClient({ id: 600, name: "Google Commerce Limited", cl_code_country: "IRL" });
   const own = makeClient({ id: 601, name: "Seppo OÜ", code: "12345678" });
-  const text = "Teie Google Play tellimuse kviitung\nGoogle Commerce Limited\nGordon House, Barrow Street\nSeppo OÜ\nKokku: 109,99 €";
+  const text = "Teie Google Play tellimuse kviitung\nOstsite Google Plays kaupmehelt Google Commerce Limited tellimuse. Teilt\nGoogle Commerce Limited\nGordon House, Barrow Street\nSeppo OÜ\nKokku: 109,99 €";
   const fields = { supplier_name: "Teie Google Play tellimuse kviitung", raw_text: text };
 
-  it("matches the one supplier whose legal name is a whole line", () => {
+  it("matches the merchant named in the order sentence and on a separate legal-name line", () => {
     expect(matchSupplier([google, own], fields, { ownCompanyName: "Seppo OÜ" }))
       .toMatchObject({ kind: "matched", match_type: "name_document_line", client: { id: 600 } });
+  });
+
+  it("holds a platform header that contradicts the named merchant, while a registry match remains authoritative", () => {
+    const platform = makeClient({ id: 605, name: "App Market OÜ", code: "10345678" });
+    const receipt = { supplier_name: platform.name, raw_text: `${platform.name}\n${text}` };
+    expect(matchSupplier([platform, google], receipt)).toMatchObject({ kind: "ambiguous" });
+    const sentenceOnly = receipt.raw_text.replace("\nGoogle Commerce Limited\n", "\n");
+    expect(matchSupplier([platform, google], { ...receipt, raw_text: sentenceOnly })).toMatchObject({ kind: "ambiguous" });
+    expect(matchSupplier([google], { ...fields, raw_text: sentenceOnly })).toMatchObject({ kind: "no_match" });
+    expect(matchSupplier([platform, google], { ...receipt, supplier_reg_code: platform.code! }))
+      .toMatchObject({ kind: "matched", match_type: "registry_code", client: { id: 605 } });
+    expect(matchSupplier([platform, google], { ...receipt, raw_text: platform.name }))
+      .toMatchObject({ kind: "matched", match_type: "name_normalized", client: { id: 605 } });
   });
 
   it("never matches the active company, a name inside a longer line, a one-word name, a non-supplier or two suppliers", () => {
@@ -335,12 +348,28 @@ describe("matchSupplier: an existing supplier's full name on a line of its own",
     expect(matchSupplier([google, other], { ...fields, raw_text: `${text}\nGordon House Limited` }).kind).toBe("no_match");
   });
 
-  it("never runs when the document carries a registry code or VAT number (another company's or our own)", () => {
+  it("does not infer the seller from a standalone line or overrule a competing seller label", () => {
     const telia = makeClient({ id: 604, name: "Telia Eesti AS" });
-    const text2 = "Arve\nUus Firma OÜ\nTelia Eesti AS\nKokku 10";
+    expect(matchSupplier([telia], {
+      supplier_name: "New Vendor Limited",
+      raw_text: "Invoice\nSupplier: New Vendor Limited\nPayment processor:\nTelia Eesti AS\nTotal: 109.99 EUR",
+    }).kind).toBe("no_match");
+    expect(matchSupplier([google], { ...fields, raw_text: `${text}\nSupplier: New Vendor Limited` }).kind).toBe("no_match");
+    expect(matchSupplier([google], {
+      ...fields, supplier_name: "New Vendor Limited", field_provenance: [{ field: "supplier_name", value: "New Vendor Limited", source: "label" }],
+    }).kind).toBe("no_match");
+  });
+
+  it("never runs when the document carries a registry code or VAT number, including a dropped buyer-side code", () => {
     for (const ids of [{ supplier_reg_code: "10000000" }, { supplier_vat_no: "EE100000000" }, { supplier_reg_code: "12345678" }]) {
-      expect(matchSupplier([telia, own], { supplier_name: "Arve", raw_text: text2, ...ids },
+      expect(matchSupplier([google, own], { ...fields, ...ids },
         { ownCompanyName: "Seppo OÜ", ownCompanyRegistryCode: "12345678" }).kind, JSON.stringify(ids)).not.toBe("matched");
     }
+    for (const line of ["Buyer\nRegistry code: 10234957", "KMKR: EE100000000", "Irish Company Number: 512345", "IE9825613N"]) {
+      expect(matchSupplier([google], { ...fields, raw_text: `${text}\n${line}` },
+        { ownCompanyName: "Seppo OÜ", ownCompanyRegistryCode: "10234957" }).kind, line).toBe("no_match");
+    }
+    expect(matchSupplier([google], { ...fields, all_reg_code_candidates: ["10234957"] }).kind).toBe("no_match");
+    expect(matchSupplier([google], { ...fields, rejected_candidates: [{ kind: "reg_code", value: "12345670", reason: "checksum_failed" }] }).kind).toBe("no_match");
   });
 });

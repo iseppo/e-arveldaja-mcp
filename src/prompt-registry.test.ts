@@ -5,6 +5,7 @@ import {
   PROMPT_SLUGS,
   enabledPromptDefinitions,
 } from "./prompt-registry.js";
+import { TOOL_CATALOG } from "./tool-catalog.js";
 
 const ALL_FEATURES = {
   enableLightyear: true,
@@ -44,6 +45,17 @@ describe("canonical prompt registry", () => {
     const defaultNames = enabledPromptDefinitions().map(definition => definition.name);
     expect(defaultNames).toContain("vat-registration-threshold");
     expect(defaultNames).toContain("lightyear-booking");
+  });
+
+  it("uses only catalog tools in workflow capability conditions", () => {
+    const tools = new Set<string>(TOOL_CATALOG.map(tool => tool.name));
+    for (const definition of PROMPT_REGISTRY) {
+      const names = [
+        ...definition.requiredTools,
+        ...definition.variants.flatMap(variant => [...variant.advertisedTools, ...(variant.unlessTools ?? [])]),
+      ];
+      expect(names.filter(name => !tools.has(name)), definition.name).toEqual([]);
+    }
   });
 
   it("freezes canonical definitions and their owned metadata without freezing schemas", () => {

@@ -1052,7 +1052,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     }
 
     const planned = storedPlan.normalizedArgs;
-    if (typeof planned.invoice_id !== "number" || typeof planned.draft_fingerprint !== "string") {
+    if (typeof planned.invoice_id !== "number" || !Number.isSafeInteger(planned.invoice_id) || planned.invoice_id <= 0 || typeof planned.draft_fingerprint !== "string") {
       return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
     }
     const invoiceId = input.invoiceId ?? planned.invoice_id;

@@ -804,15 +804,15 @@ describe("computeExactMatchProjection document_reference_exact rule (Lux, live-s
     }]);
   });
 
-  it("lets min_confidence above 90 opt out of both admission and the veto", () => {
+  it("preserves document-reference conflicts above the default admission threshold", () => {
     expect(computeExactMatchProjection([firstTx()], [], [invoiceA()], 91).confirms).toEqual([]);
-    // Above 90 the referenced, partially paid A no longer withholds the row:
-    // B qualifies on its own score (amount 40 + client 15 + ref 40 = 95).
+    // B meets the higher score but A is named in the payment text.
     const row = firstTx({ clients_id: LUX_CLIENT, ref_number: "RF-B" } as Partial<Transaction>);
     const projection = computeExactMatchProjection(
       [row], [], [invoiceA({ payment_status: "PARTIALLY_PAID" }), invoiceB({ bank_ref_number: "RF-B" } as Partial<PurchaseInvoice>)], 95,
     );
-    expect(confirmRows(projection)).toEqual([[14377009, 5582125, 25.2, "C", 95, undefined]]);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped[0]?.reason).toContain("ambiguous_invoice_candidates");
   });
 
   it("leaves an incoming payment's sale-invoice match untouched by a purchase reference in its text", () => {
@@ -888,6 +888,40 @@ describe("computeExactMatchProjection payment text naming another invoice", () =
     expect(projection.confirms).toEqual([]);
     expect(projection.skipped).toEqual([{ transaction_id: 14379256, reason: expect.stringContaining("payment_text_names_other_invoice") }]);
     expect(projection.skipped[0]!.reason).toContain("purchase_invoice #128");
+  });
+
+  it("does not confirm an order-reference match contradicted by a short invoice number", () => {
+    const purchaseWithOrder = { ...purchases[0]!, notes: "Ostukorvi/tellimuse nr: ORDER-2026-117" };
+    const invoices = [purchaseWithOrder, purchases[1]!];
+    const row = withSignedCamtMarker({ ...payment("Order ORDER-2026-117"), ref_number: null }, "DBIT");
+    expect(computeExactMatchProjection([row], [], invoices, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE).confirms)
+      .toEqual([expect.objectContaining({ invoiceId: 127, autoConfirmRule: "document_reference_exact" })]);
+
+    const contradicted = withSignedCamtMarker({ ...row, description: "Order ORDER-2026-117; Arve nr 128" }, "DBIT");
+    const projection = computeExactMatchProjection([contradicted], [], invoices, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: row.id, reason: expect.stringContaining("payment_text_names_other_invoice") }]);
+  });
+
+  it.each(["Arve nr 127, arve nr 128", "Arve nr 127, 128", "Arve nr 127 ja 128"])("holds a multi-invoice payment: %s", description => {
+    const projection = computeExactMatchProjection([payment(description)], [], purchases, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: 14379256, reason: expect.stringContaining("payment_text_names_other_invoice") }]);
+  });
+
+  it.each(["Arve nr 127, 128", "Arve nr 128, 129"])("holds %s with only invoice 127 in the ledger", description => {
+    const projection = computeExactMatchProjection([payment(description)], [], [purchases[0]!], 90);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped[0]?.reason).toContain("payment_text_names_other_invoice");
+  });
+
+  it("considers a paid sale invoice with a printed prefix and suffix", () => {
+    const openSale = sale();
+    const paidSale = sale({ id: 502, number: undefined, number_prefix: "A-", number_suffix: "27", payment_status: "PAID" });
+    const incoming = withSignedCamtMarker(tx({ clients_id: INVOICE_CLIENT, description: "Arve nr A-27" }), "CRDT");
+    const projection = computeExactMatchProjection([incoming], [openSale], [], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, [], [openSale, paidSale]);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: incoming.id, reason: expect.stringContaining("sale_invoice #502") }]);
   });
 
   it("ignores another supplier's invoice of the same number", () => {

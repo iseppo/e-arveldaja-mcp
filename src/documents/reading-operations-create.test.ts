@@ -393,6 +393,21 @@ describe("reading create", () => {
     expect(outcome.value.readbackMismatch).toEqual(expect.arrayContaining(["number", "paid_in_cash", "cash_accounts_id"]));
   });
 
+  it.each([{ id: 999 }, { status: "CONFIRMED" }])("readback %j gets no confirm handle", async change => {
+    const w = world();
+    const file = writePdf("%PDF readback identity");
+    const verify = await verified(w, file);
+    w.createAndSetTotals.mockImplementationOnce(async (data: Record<string, unknown>, vat?: number, gross?: number) => {
+      const id = w.commit(data, vat, gross);
+      Object.assign(w.details[id]!, change);
+      return { id };
+    });
+    const outcome = await create(w, file, verify.planHandle!);
+    if (!outcome.ok || outcome.value.status !== "created") throw new Error(JSON.stringify(outcome));
+    expect(outcome.value.confirmPlan).toBeUndefined();
+    expect(outcome.value.readbackMismatch).toEqual(Object.keys(change));
+  });
+
   it.each([
     ["an item purchase dimension", (data: Record<string, any>) => ({ ...data, items: [{ ...data.items[0], purchase_accounts_dimensions_id: 999 }] }), "items[0].purchase_accounts_dimensions_id"],
     ["an item VAT dimension", (data: Record<string, any>) => ({ ...data, items: [{ ...data.items[0], vat_accounts_dimensions_id: 998 }] }), "items[0].vat_accounts_dimensions_id"],
@@ -1002,6 +1017,17 @@ describe("reading confirm (§5.5)", () => {
       return scan ? scan(...(args as [])) : [];
     });
     expect(await w.ops.confirm(plan)).toMatchObject({ ok: false, error: { code: "draft_changed" } });
+    expect(w.confirm).not.toHaveBeenCalled();
+  });
+
+  it("a draft edited during the final VAT lookup is held even with only the confirm handle", async () => {
+    const w = world();
+    const plan = await createdDraft(w);
+    w.api.readonly.getVatInfo.mockImplementationOnce(async () => {
+      w.details[plan.invoiceId]!.gross_price = 125;
+      return { vat_number: "EE100000007" };
+    });
+    expect(await w.ops.confirm({ planHandle: plan.planHandle })).toMatchObject({ ok: false, error: { code: "draft_changed" } });
     expect(w.confirm).not.toHaveBeenCalled();
   });
 

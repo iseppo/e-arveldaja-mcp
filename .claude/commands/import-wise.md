@@ -224,7 +224,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
 - When the invoice distribution is unambiguous, offer `confirm_transaction` directly.
 - `bank_ref_number` is read-only in the upstream API: a PATCH can report success while leaving it unchanged. Do not offer or claim to repair it with `update_transaction`. For a genuine reference correction, use the trusted statement to establish the intended value and use only a supported writable `ref_number` or description when its meaning is appropriate; preserve curated text and importer source/checksum markers. Read the transaction freshly before claiming that a change persisted, then re-run matching. Do not fabricate source metadata, edit a checksum, or automatically delete/recreate an existing transaction to bypass a missing bank reference; leave an unproved match for review.
-- For skipped duplicates the user explicitly wants to discard, offer `delete_transaction`.
+- A duplicate skip points to an existing booking. Keep that record and report its ID. If the owner suspects an existing duplicate or error, inspect the records and their registered postings against the statement. Propose a separate correction with the exact IDs, the movement that will remain booked and the evidence for removing the other record. Obtain explicit approval for each correction step before calling any mutation.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
 
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->

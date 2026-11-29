@@ -493,6 +493,57 @@ describe("P01 bound supplier identity and public pager", () => {
 
   const outgoing = { id: 42, status: "PROJECT", is_deleted: false, type: "C", amount: 124, base_amount: 124, date: "2026-03-20", accounts_dimensions_id: 100, clients_id: 9, bank_account_name: "Supplier OU", cl_currencies_id: "EUR", description: "WISE:PAY invoice INV-1 [source_direction=OUT]" };
 
+  it("carries a labelled same-supplier invoice conflict into the reviewed effect and execute", async () => {
+    const fields = extractReceiptFieldsFromText("ignored", "receipt.pdf");
+    vi.mocked(extractReceiptFieldsFromText).mockReturnValue({ ...fields, ref_number: "12345" });
+    const bank = { ...outgoing, clients_id: 7, ref_number: "12345", description: "WISE:PAY arve nr 128 [source_direction=OUT]" };
+    const { api, spies } = makeApi();
+    const typedApi: ApiContext = api;
+    vi.mocked(typedApi.purchaseInvoices.listAll).mockResolvedValue([{
+      id: 128, number: "128", clients_id: 7, client_name: "Supplier OU", create_date: "2026-03-01",
+      journal_date: "2026-03-01", cl_currencies_id: "EUR", term_days: 0, status: "CONFIRMED", payment_status: "PAID", gross_price: 250,
+    }]);
+    vi.mocked(typedApi.transactions.listAll).mockResolvedValue([bank]);
+    typedApi.transactions.get = vi.fn().mockResolvedValue(bank);
+    typedApi.transactions.confirm = vi.fn();
+    const { ops, context } = makeOperationsWithContext(api);
+    const { manifest, planHandles } = await dryRunPlan(ops);
+    expect((await reviews(context, planHandles.create_and_confirm))[0]).toMatchObject({ confirm_invoice: true, bank_confirmation: null });
+    const executed = await ops.runBatch({ ...baseRun, executionMode: "create_and_confirm", dryRun: false, approvedManifest: manifest, planHandle: planHandles.create_and_confirm });
+    if (!executed.ok) throw new Error(executed.error.code);
+    expect(executed.value.results[0]).toMatchObject({ status: "created", bank_match: { candidate: { confidence: 85 }, linked: false } });
+    expect(spies.confirmWithTotals).toHaveBeenCalledOnce();
+    expect(typedApi.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("does not move a reviewed bank link to the next receipt when the first link was held", async () => {
+    vi.mocked(readdir).mockResolvedValue([{ name: "first.pdf", isFile: () => true }, { name: "second.pdf", isFile: () => true }] as never);
+    const fields = extractReceiptFieldsFromText("ignored", "receipt.pdf");
+    vi.mocked(extractReceiptFieldsFromText).mockImplementation((_text, fileName) => fileName === "first.pdf"
+      ? { ...fields, ref_number: "12345", invoice_number: "INV-1", invoice_date: "2026-03-16", due_date: "2026-03-16" }
+      : { ...fields, ref_number: "12345", invoice_number: "INV-2", invoice_date: "2026-03-24", due_date: "2026-03-24" });
+    const bank = { ...outgoing, clients_id: 7, ref_number: "12345", description: "WISE:PAY [source_direction=OUT]" };
+    const { api, spies } = makeApi();
+    const typedApi: ApiContext = api;
+    vi.mocked(typedApi.transactions.listAll).mockResolvedValue([bank]);
+    typedApi.transactions.get = vi.fn(async () =>
+      spies.createAndSetTotals.mock.calls.length === 1 ? { ...bank, amount: 123 } : bank);
+    typedApi.transactions.confirm = vi.fn();
+    const { ops, context } = makeOperationsWithContext(api);
+    const { manifest, planHandles } = await dryRunPlan(ops);
+    expect(await reviews(context, planHandles.create_and_confirm)).toMatchObject([
+      { invoice_number: "INV-1", bank_confirmation: { transaction_id: 42 } },
+      { invoice_number: "INV-2", bank_confirmation: null },
+    ]);
+    const executed = await ops.runBatch({ ...baseRun, executionMode: "create_and_confirm", dryRun: false, approvedManifest: manifest, planHandle: planHandles.create_and_confirm });
+    if (!executed.ok) throw new Error(executed.error.code);
+    expect(executed.value.results).toMatchObject([
+      { status: "needs_review", created_invoice: { confirmed: false } },
+      { status: "created", created_invoice: { confirmed: true }, bank_match: { candidate: { transaction_id: 42 }, linked: false } },
+    ]);
+    expect(typedApi.transactions.confirm).not.toHaveBeenCalled();
+  });
+
   it("stops a same-supplier second receipt as plan_drift when the first one's booking changes its history-derived rows mid-run", async () => {
     vi.mocked(readdir).mockResolvedValue([{ name: "first.pdf", isFile: () => true }, { name: "second.pdf", isFile: () => true }] as never);
     const fields = { supplier_name: "Supplier OU", invoice_date: "2026-03-20", total_net: 100, total_vat: 24, total_gross: 124, currency: "EUR", raw_text: "ignored", description: "Service" };
@@ -2663,6 +2714,23 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     expect(again.value.results[0]!.status).not.toBe("already_attached");
   });
 
+  it("backfill counts only distinct live invoices towards the gross-and-date limit", async () => {
+    primeFolder(["a.pdf"]);
+    seedRecord({ sha256: sha("different receipt") });
+    const named = { ...invoice801(), id: 805 };
+    const voided = { ...invoice801(), id: 806, number: "VOID-INV", status: "VOID" };
+    const changed = { ...invoice801(), id: 807, number: "alternate-number", create_date: "2026-03-23", base_document_files_id: 9999 };
+    receiptAttachmentDigestStore.upsert([{
+      sha256: sha("old attachment"), entity: "purchase_invoice", entity_id: changed.id, base_document_files_id: 9807,
+      number: changed.number, clients_id: changed.clients_id, gross_price: changed.gross_price, recorded_at: "2026-10-01T00:00:00.000Z",
+    }]);
+    const { api, getDocument } = apiWith([invoice801(), named, voided, changed], id => id === changed.id ? bytesOf("a.pdf") : "other bytes");
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error("dry run failed");
+    expect(dry.value.results[0]).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: changed.id } });
+    expect(getDocument.mock.calls).toEqual([[801], [named.id], [changed.id]]);
+  });
+
   it("a recorded digest is used after a fresh check of the invoice and its current bytes", async () => {
     primeFolder(["a.pdf"]);
     seedRecord();
@@ -2673,12 +2741,20 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     expect(getDocument).toHaveBeenCalledTimes(1);
   });
 
+  it("rechecks a recorded attachment with different bytes under the same file ID", async () => {
+    primeFolder(["a.pdf"]);
+    const current = { ...invoice801(), clients_id: 9, number: "alternate-number", create_date: "2026-03-23" };
+    seedRecord({ sha256: sha("previous attachment"), number: current.number });
+    const { api, getDocument } = apiWith([current], () => bytesOf("a.pdf"));
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error("dry run failed");
+    expect(dry.value.results[0]).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: current.id, base_document_files_id: current.base_document_files_id } });
+    expect(getDocument).toHaveBeenCalledExactlyOnceWith(current.id);
+  });
+
   it.each([
-    ["attachment replaced (new file id)", { ...invoice801(), base_document_files_id: 9999 }, bytesOf("a.pdf")],
     ["attachment removed", { ...invoice801(), base_document_files_id: null }, undefined],
     ["same file id, other bytes", invoice801(), "other bytes"],
-    ["invoice number edited outside MCP", { ...invoice801(), number: "INV-A2" }, bytesOf("a.pdf")],
-    ["gross edited outside MCP", { ...invoice801(), gross_price: 51 }, bytesOf("a.pdf")],
     ["invoice invalidated", { ...invoice801(), status: "INVALIDATED" }, bytesOf("a.pdf")],
   ])("freshness: %s → the record is dropped and the file is processed normally", async (_label, current, bytes) => {
     primeFolder(["a.pdf"]);
@@ -2688,6 +2764,25 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     if (!dry.ok) throw new Error("dry run failed");
     expect(dry.value.results[0]!.status).not.toBe("already_attached");
     expect((receiptAttachmentDigestStore.read() ?? []).some(record => record.sha256 === sha(bytesOf("a.pdf")))).toBe(false);
+  });
+
+  it.each([
+    { base_document_files_id: 9999 },
+    { number: "other-number", clients_id: 9 },
+    { gross_price: 51 },
+  ])("backfill re-proves the attachment with fresh metadata after %j changes", async changes => {
+    primeFolder(["a.pdf"]);
+    seedRecord();
+    const current = { ...invoice801(), ...changes };
+    const { api, getDocument } = apiWith([current], () => bytesOf("a.pdf"));
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error("dry run failed");
+    expect(dry.value.results[0]).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: current.id, base_document_files_id: current.base_document_files_id } });
+    expect(getDocument).toHaveBeenCalledTimes(1);
+    expect(receiptAttachmentDigestStore.read()).toEqual([expect.objectContaining({
+      sha256: sha(bytesOf("a.pdf")), entity_id: current.id, base_document_files_id: current.base_document_files_id,
+      number: current.number, clients_id: current.clients_id, gross_price: current.gross_price,
+    })]);
   });
 
   it("excluded in the dry run, not at execute (attachment replaced in between) → plan_drift, zero writes", async () => {

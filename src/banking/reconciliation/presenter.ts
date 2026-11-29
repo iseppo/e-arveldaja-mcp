@@ -40,6 +40,7 @@ import type {
   ThirdPartyPayerReview,
 } from "./types.js";
 import type { ReconFailure } from "./executor.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE } from "./document-reference.js";
 
 // --- Wire payload types ------------------------------------------------------
 //
@@ -602,12 +603,12 @@ export function renderSuggestCompact(
 
   // Unresolved review items + a degraded duplicate scan surface as warnings —
   // never dropped from the lean surface.
+  const moreSuggestions = "use reconcile_bank_transactions mode=\"suggest\" on the standard/full profile with the same min_confidence to see the full suggestions. Keep unresolved rows out of expense classification.";
   const warnings: CompactWarning[] = cappedWarnings("manual_review_required", reviewRows.map(row => ({
     item_id: String(row.transaction_id ?? ""),
     code: "manual_review_required",
     message: String(row.manual_review_required),
-  })), "run reconcile_bank_transactions mode=\"dry_run_auto_confirm\" and page its plan with get_execution_plan_page: "
-    + "payer/client mismatches are in section \"reviews\", the other exact-match review reasons in \"exclusions\".");
+  })), moreSuggestions);
   if (data.duplicateScanNote !== undefined) {
     warnings.push({ code: "duplicate_scan_unavailable", message: data.duplicateScanNote });
   }
@@ -618,7 +619,7 @@ export function renderSuggestCompact(
     message: `Transaction ${row.transaction_id ?? "?"} (${row.amount}) carries the exact amount and a document reference of purchase invoice #${row.invoice.id}, `
       + "but another invoice ranked higher for it; suggestion scores only rank candidates, and with this competing evidence the "
       + "guarded document_reference_exact confirm rule does not take it either. Check it before confirming the payment against that invoice.",
-  })), "each needs the same check before confirming."));
+  })), moreSuggestions));
 
   // Suggest is read-only (no execution) — it never produces execution blockers.
   const blockers: CompactReviewItem[] = [];
@@ -664,8 +665,12 @@ export function renderSuggestCompact(
     samples,
     // Suggest has no execution plan; the exact approval action is to run the
     // dry-run confirm and review its plan_handle.
-    next_action: { tool: "reconcile_bank_transactions", args: { mode: "dry_run_auto_confirm" }, approval_required: true },
-  }, { budget: "batch", measureEnvelope: "summary" });
+    next_action: { tool: "reconcile_bank_transactions", args: { mode: "dry_run_auto_confirm", block_on_duplicate: true }, approval_required: false },
+  }, {
+    budget: "batch",
+    measureEnvelope: "summary",
+    warningHints: { manual_review_required: moreSuggestions, document_reference_candidate: moreSuggestions },
+  });
 
   return { summary };
 }
@@ -767,6 +772,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   // compete for the payment: itemised so the operator reviews them inline.
   const ambiguousCandidates = projection.skipped.filter(row => row.reason.startsWith("ambiguous_invoice_candidates:"));
   const documentReviews = projection.skipped.filter(row => row.reason.startsWith("document_reference_review:"));
+  const paymentTextConflicts = projection.skipped.filter(row => row.reason.startsWith(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}:`));
 
   const counts = {
     total_unconfirmed: projection.totalUnconfirmed,
@@ -777,6 +783,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     direction_unproven: directionUnproven.length,
     ambiguous_invoice_candidates: ambiguousCandidates.length,
     document_reference_review: documentReviews.length,
+    [PAYMENT_TEXT_NAMES_OTHER_INVOICE]: paymentTextConflicts.length,
     third_party_payer_reviews: projection.thirdPartyPayerReviews.length,
     blocked_duplicates: projection.blockedDuplicateSuspects.length,
     duplicates: duplicateCount,
@@ -797,19 +804,20 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     code: "ref_number_exact",
     message: `Transaction ${descriptor.transactionId} is in the ${dryRun ? "proposed" : "executed"} confirm set against ${descriptor.invoiceType} #${descriptor.invoiceId} `
       + `by the ref_number_exact rule (confidence ${descriptor.confidence}, below 90): the reference of exactly one open unpaid EUR invoice, the exact EUR amount `
-      + "and a direction matching the invoice kind. To leave these rows out, re-run the dry run with min_confidence above 90.",
+      + "and a direction matching the invoice kind. Approve this batch only if every proposed match is acceptable.",
   })), moreHint));
   warnings.push(...cappedWarnings("document_reference_exact", documentRuleConfirms.map(descriptor => ({
     item_id: String(descriptor.transactionId),
     code: "document_reference_exact",
     message: `Transaction ${descriptor.transactionId} is in the ${dryRun ? "proposed" : "executed"} confirm set against ${descriptor.invoiceType} #${descriptor.invoiceId} `
       + `by the document_reference_exact rule (confidence ${descriptor.confidence}): its payment text names this one open unpaid EUR purchase invoice, `
-      + "the amount is exact and the outgoing direction is checksum-verified. To leave these rows out, re-run the dry run with min_confidence above 90.",
+      + "the amount is exact and the outgoing direction is checksum-verified. Approve this batch only if every proposed match is acceptable.",
   })), moreHint));
   for (const [code, rows] of [
     ["direction_unproven", directionUnproven],
     ["ambiguous_invoice_candidates", ambiguousCandidates],
     ["document_reference_review", documentReviews],
+    [PAYMENT_TEXT_NAMES_OTHER_INVOICE, paymentTextConflicts],
   ] as const) {
     warnings.push(...cappedWarnings(code, rows.map(row => ({
       ...(row.transaction_id !== undefined ? { item_id: String(row.transaction_id) } : {}),
@@ -961,6 +969,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       direction_unproven: moreHint,
       ambiguous_invoice_candidates: moreHint,
       document_reference_review: moreHint,
+      [PAYMENT_TEXT_NAMES_OTHER_INVOICE]: moreHint,
       possible_duplicate: duplicateHint,
       blocked_duplicate_suspect: blockedHint,
       ...Object.fromEntries(projection.thirdPartyPayerReviews.map(review => [review.reason, thirdPartyPayerHint])),

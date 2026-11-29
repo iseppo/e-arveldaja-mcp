@@ -455,7 +455,7 @@ describe("registerPrompts", () => {
     const binding = text.indexOf('with `mode: "prepare"` again, the same source, AND all those booking fields');
     const approvalStop = text.indexOf("If the user has not explicitly approved, stop — the plan handle is not approval.");
     const createCall = text.indexOf('`mode: "create"`, the same source, `source_sha256`, the `plan_handle`');
-    const confirmCall = text.indexOf('`mode: "confirm"`, `invoice_id`: `confirm_plan.invoice_id`, and `plan_handle`: `confirm_plan.plan_handle`');
+    const confirmCall = text.indexOf('`mode: "confirm"` and `plan_handle` set to `confirm_plan.plan_handle`');
     expect(extraction).toBeGreaterThan(-1);
     expect(binding).toBeGreaterThan(extraction);
     expect(approvalStop).toBeGreaterThan(binding);
@@ -480,7 +480,8 @@ describe("registerPrompts", () => {
     expect(text).toContain("is not approval");
     // Owner decision: one approval card covers create AND confirm; new signals re-open it.
     expect(text).toContain("one explicit approval card covers both");
-    expect(text).toContain("that were not on the card; then show them and ask first");
+    expect(text).toContain("the create result adds warnings or duplicate signals");
+    expect(text).toContain("show them and ask for approval before confirming");
     expect(text).toContain("If the user has not explicitly approved the preview, stop here and wait.");
   });
 
@@ -494,6 +495,7 @@ describe("registerPrompts", () => {
     expect(autoText).toContain("reconcile_bank_transactions");
     expect(autoText).toContain('mode: "dry_run_auto_confirm"');
     expect(autoText).toContain('mode: "execute_auto_confirm"');
+    expect(autoText).toContain("`payment_text_names_other_invoice`");
     expect(autoText).toContain("result.execution");
     // Inter-account execution runs through the merged execute mode (M3).
     expect(autoText).toContain('call `reconcile_bank_transactions` with `mode: "execute_inter_account"` and `plan_handle`');
@@ -1023,9 +1025,11 @@ describe("registerPrompts", () => {
     expect(text).toContain("never confirm both legs of a transfer by hand");
     // Confidence guidance must match the auto-confirm bar (>= 90 + approval),
     // not label an >= 80 match "safe to auto-confirm".
-    expect(text).toContain("confidence >= 90, or a row flagged `auto_confirm_rule: \"ref_number_exact\"`");
-    expect(text).toContain("Never confirm any other 80-89 match without asking");
-    expect(text).toContain("re-run the dry run with `min_confidence` above 90");
+    expect(text).toContain("normally requires confidence >= 90");
+    expect(text).toContain("Rule-admitted rows keep their original score, which can be below 80");
+    expect(text).toContain("leave the batch unexecuted and use individually reviewed confirmations");
+    expect(text).toContain("Raising `min_confidence` above 90 disables rule admission but preserves conflict checks");
+    expect(text).toContain("Read the reason in `manual_review_required`");
     // A document reference confirms only through the guarded Auto-mode rule; the suggestion score never does.
     expect(text).toContain("`auto_confirm_rule: \"document_reference_exact\"`");
     expect(text).toContain("That suggestion score only ranks; it never confirms anything.");
@@ -1121,7 +1125,7 @@ describe("registerPrompts", () => {
     expect(text).not.toContain("resolve_accounting_review_item");
     expect(text).toContain("recommendation");
     expect(text).toContain("compliance_basis");
-    expect(text).toContain("VAT-registered company: ordinary business input VAT normally defaults to deductible");
+    expect(text).toContain("With full VAT registration applicable to the expense date");
     expect(text).toContain("unresolved_questions");
     expect(text).toContain("suggested_workflow");
     expect(text).not.toContain("suggested_rule_markdown");
@@ -1304,7 +1308,7 @@ describe("registerPrompts", () => {
     // Earlier duplicate drafts are reviewed separately, never folded into the confirm call.
     expect(text).toContain("pending_duplicate_journals");
     expect(text).toContain("never add them to the confirm call on your own");
-    expect(text).toContain("an entry with `snapshot_mismatch`");
+    expect(text).toContain("For an entry with `snapshot_mismatch`");
     expect(text).toContain("never ask approval for it as a matching draft");
     // Confirmation runs the server's <=500-id batches and inspects each result.
     expect(text).toContain("run every approved `next_actions` batch as given");

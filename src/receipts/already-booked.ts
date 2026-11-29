@@ -72,11 +72,9 @@ export async function verifyCurrentAttachment(
 
 /**
  * #4(b): the purchase invoice this receipt file is already attached to, if
- * proven fresh in this run. Stored digest records are hints: a record whose
- * fresh check fails is deleted and the file is processed normally. With
- * `backfill` (the reviewed dry run only), invoices named by the receipt's
- * invoice number that have an attachment but no record are downloaded, hashed
- * and recorded (bounded by the shared budget).
+ * proven fresh in this run. Stored digest records are hints. A record whose
+ * fresh check fails is discarded. The reviewed dry run may backfill eligible
+ * invoices by downloading and hashing their attachments within the budget.
  */
 export async function findAttachedInvoice(
   api: ApiContext,
@@ -106,18 +104,22 @@ export async function findAttachedInvoice(
   }
   if (hit || !options.backfill) return hit;
 
-  const recorded = new Set(records.map(record => record.entity_id));
-  const byId = new Map(purchaseInvoices.map(invoice => [invoice.id, invoice]));
+  // The same file ID can carry new bytes. A recorded digest can help find
+  // candidates, but only a fresh hash can rule a candidate in or out.
+  const eligible = purchaseInvoices.filter(invoice => invoice.id !== undefined
+    && !isInvalidatedPurchaseInvoice(invoice) && typeof invoice.base_document_files_id === "number");
+  const byId = new Map(eligible.map(invoice => [invoice.id, invoice]));
   const fresh: ReceiptAttachmentDigestRecord[] = [];
   // Candidates: invoices under the receipt's number, then (live 2026-11-28: invoices booked under a made-up number
   // such as "delfi_10_2026") a few of the same gross dated within a week. Only the byte hash decides.
-  const candidateIds = [...new Set([
-    ...(invoiceNumber ? findInvoiceNumberMatchesAnySupplier([...purchaseInvoices], invoiceNumber).map(candidate => candidate.invoice_id) : []),
-    ...sameGrossNearDate(purchaseInvoices, options.grossAndDate),
-  ])];
-  for (const candidate of candidateIds.map(invoice_id => ({ invoice_id }))) {
-    const invoice = byId.get(candidate.invoice_id);
-    if (!invoice || typeof invoice.base_document_files_id !== "number" || recorded.has(candidate.invoice_id)) continue;
+  const numberedIds = new Set(invoiceNumber
+    ? findInvoiceNumberMatchesAnySupplier(eligible, invoiceNumber).map(candidate => candidate.invoice_id)
+    : []);
+  const otherCandidates = eligible.filter(invoice => !numberedIds.has(invoice.id!));
+  const candidateIds = [...numberedIds, ...sameGrossNearDate(otherCandidates, options.grossAndDate)];
+  for (const invoiceId of candidateIds) {
+    const invoice = byId.get(invoiceId);
+    if (!invoice) continue;
     if (!take(options.budget)) break;
     // The listed invoice is a cached hint: re-read it past the cache, and only
     // a live invoice still carrying an attachment under the matched number is
@@ -126,23 +128,23 @@ export async function findAttachedInvoice(
     let documentSha: string;
     try {
       api.purchaseInvoices.invalidateListCache();
-      current = await api.purchaseInvoices.get(candidate.invoice_id);
+      current = await api.purchaseInvoices.get(invoiceId);
       if (isInvalidatedPurchaseInvoice(current) || typeof current.base_document_files_id !== "number" ||
         current.number !== invoice.number) continue;
-      const document = await api.purchaseInvoices.getDocument(candidate.invoice_id);
+      const document = await api.purchaseInvoices.getDocument(invoiceId);
       if (typeof document?.contents !== "string") continue;
       documentSha = sha256OfBase64(document.contents);
     } catch {
       continue;
     }
     fresh.push({
-      sha256: documentSha, entity: "purchase_invoice", entity_id: candidate.invoice_id,
+      sha256: documentSha, entity: "purchase_invoice", entity_id: invoiceId,
       base_document_files_id: current.base_document_files_id, number: current.number ?? null,
       clients_id: current.clients_id ?? null, gross_price: current.gross_price ?? null,
       recorded_at: new Date().toISOString(),
     });
     if (documentSha === sha256) {
-      hit = { invoice_id: candidate.invoice_id, base_document_files_id: current.base_document_files_id };
+      hit = { invoice_id: invoiceId, base_document_files_id: current.base_document_files_id };
       break;
     }
   }

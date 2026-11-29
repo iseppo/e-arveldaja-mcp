@@ -29,7 +29,9 @@ export {
   type SupplierRef,
 } from "../resolution/supplier-default-resolution.js";
 
-export type SupplierIdentityFields = Pick<ExtractedReceiptFields, "supplier_name" | "supplier_reg_code" | "supplier_vat_no" | "supplier_iban" | "raw_text" | "field_provenance">;
+export type SupplierIdentityFields = Pick<ExtractedReceiptFields,
+  "supplier_name" | "supplier_reg_code" | "supplier_vat_no" | "supplier_iban" | "raw_text" | "field_provenance" |
+  "all_reg_code_candidates" | "all_vat_candidates" | "rejected_candidates">;
 
 // ---------------------------------------------------------------------------
 // Types

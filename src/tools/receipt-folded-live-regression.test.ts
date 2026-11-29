@@ -21,11 +21,11 @@ const amounts = [[11.92, 1.07, 12.99], [23.84, 2.15, 25.99]] as const;
 // The null VAT/article/rate and gross-zero first GET reproduce recorded live
 // 5555767/68. The PATCH arithmetic check is a strict local regression rule,
 // NOT a recovered upstream validation message. Error detail below is synthetic.
-function transport(gross: number, options: { rejectPatch?: boolean; rejectInvalidate?: boolean | "unknown" } = {}) {
+function transport(gross: number, options: { clearGrossOverride?: boolean; rejectPatch?: boolean; rejectInvalidate?: boolean | "unknown" } = {}) {
   let stored: any; const writes: Array<{ path: string; body: any }> = []; const reads: any[] = [];
   const followUp = new HttpError("Synthetic totals rejection", 409, "PATCH", "/purchase_invoices/5555767", { upstream_detail: wrapUntrustedOcr("synthetic server detail") });
   const cleanup = new HttpError("Synthetic invalidation rejection", options.rejectInvalidate === "unknown" ? "network" : 409, "PATCH", "/purchase_invoices/5555767/invalidate");
-  const normalize = (row: any) => ({ ...row, id: 10908706, total_net_price: row.total_net_price, base_total_net_price: row.total_net_price, unit_net_price: null, project_no_vat_gross_price: gross, cl_vat_articles_id: null, vat_accounts_id: null, vat_accounts_dimensions_id: null, vat_rate_dropdown: "-", vat_rate: null, vat_amount: null });
+  const normalize = (row: any) => ({ ...row, id: 10908706, total_net_price: row.total_net_price, base_total_net_price: row.total_net_price, unit_net_price: null, project_no_vat_gross_price: options.clearGrossOverride ? null : gross, cl_vat_articles_id: null, vat_accounts_id: null, vat_accounts_dimensions_id: null, vat_rate_dropdown: "-", vat_rate: null, vat_amount: null });
   const client: any = { cacheNamespace: `receipt-live-${Math.random()}`, connectionFingerprint: "receipt-live", apiBaseUrl: "https://fake.invalid",
     post: vi.fn(async (path: string, body: any) => { writes.push({ path, body: structuredClone(body) }); stored = { ...body, id: 5555767, status: "PROJECT", base_document_files_id: null, net_price: body.items[0].total_net_price, vat_price: 0, gross_price: 0, base_net_price: 0, base_vat_price: 0, base_gross_price: 0, currency_rate: 1, items: body.items.map(normalize), transactions: [], journals: [], settlements: [] }; return { created_object_id: 5555767 }; }),
     get: vi.fn(async (path: string) => { if (path.endsWith("/document_user")) return { name: "receipt.pdf", contents: snapshot.bytes.toString("base64") }; if (path === "/purchase_invoices") return { current_page: 1, total_pages: 1, items: [] }; const value = structuredClone(stored); reads.push(value); return value; }),
@@ -43,8 +43,8 @@ function transport(gross: number, options: { rejectPatch?: boolean; rejectInvali
   const api: any = { purchaseInvoices, journals: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() } };
   return { api, client, purchaseInvoices, writes, reads, followUp, cleanup, upload, read: () => structuredClone(stored), edit: (changes: object) => Object.assign(stored, changes) };
 }
-function bank(fake: ReturnType<typeof transport>, gross: number, onRead?: (nth: number) => void) {
-  const tx = withSignedCamtMarker({ id: 14318373, status: "PROJECT", is_deleted: false, type: "C", clients_id: 1702927, accounts_dimensions_id: 942313, amount: gross, base_amount: gross, date: "2026-10-19", cl_currencies_id: "EUR", ref_number: "12345", bank_account_name: "Delfi Meedia AS" }, "DBIT");
+function bank(fake: ReturnType<typeof transport>, gross: number, onRead?: (nth: number) => void, description?: string) {
+  const tx = withSignedCamtMarker({ id: 14318373, status: "PROJECT", is_deleted: false, type: "C", clients_id: 1702927, accounts_dimensions_id: 942313, amount: gross, base_amount: gross, date: "2026-10-19", cl_currencies_id: "EUR", ref_number: "12345", bank_account_name: "Delfi Meedia AS", description }, "DBIT");
   let nth = 0;
   fake.api.transactions = { invalidateListCache: vi.fn(), get: vi.fn(async () => { onRead?.(++nth); return structuredClone(tx); }), confirm: vi.fn().mockResolvedValue({}) };
   return [tx];
@@ -75,6 +75,17 @@ describe("recorded folded receipt representation", () => {
     expect(result.status).toBe("needs_review"); expect(result.created_invoice?.confirmed).toBe(true);
     expect(fake.api.transactions.confirm).not.toHaveBeenCalled();
   });
+  it("confirms an EUR receipt when e-arveldaja also clears the folded gross override", async () => {
+    const gross = 109.99;
+    const fake = transport(gross, { clearGrossOverride: true });
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, source(88.70, 21.29, gross), supplier, suggestion, [], "create_and_confirm", false, new Set());
+    expect(result.created_invoice?.confirmed).toBe(true);
+    expect(fake.read()).toMatchObject({
+      net_price: gross, gross_price: gross, vat_price: 0,
+      items: [{ total_net_price: gross, project_no_vat_gross_price: null, vat_amount: null, vat_rate: null, cl_vat_articles_id: null }],
+    });
+    expect(fake.writes.filter(w => w.path.endsWith("/register"))).toHaveLength(1);
+  });
   it("keeps zero VAT/zero gross valid", () => {
     const net = 0, vat = 0, gross = 0;
     const prepared = prepareReceiptInvoiceItem(context, source(net, vat, gross), suggestion, "Expense");
@@ -91,6 +102,41 @@ describe("recorded folded receipt representation", () => {
   });
 });
 
+describe("receipt bank-link invoice number conflict", () => {
+  const otherInvoice = { id: 323, clients_id: 1702927, number: "128", status: "CONFIRMED", payment_status: "PAID" };
+  const receipt = source();
+  const gross = receipt.total_gross;
+
+  it.each([
+    { description: "Arve nr 128", existing: [otherInvoice] },
+    { description: "Arve nr 127, 128", existing: [] },
+    { description: "Arve nr 128, 129", existing: [] },
+  ])("leaves a payment open for $description, even if the other invoice is absent", async ({ description, existing }) => {
+    const fake = transport(gross);
+    const tx = bank(fake, gross, undefined, description);
+    const consumed = new Set<number>();
+    const pending = { ...context, purchaseInvoices: existing };
+    const numberedReceipt = { ...receipt, invoice_number: "127" };
+    const preview = await createAndMaybeMatchPurchaseInvoice(fake.api, pending, snapshot, numberedReceipt, supplier, suggestion, tx, "dry_run", false, consumed);
+    expect(preview).toMatchObject({ status: "dry_run_preview", bank_match: { linked: false, candidate: { confidence: 85, reasons: expect.arrayContaining(["payment_text_names_other_invoice"]) } } });
+    expect(consumed.size).toBe(0);
+
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, pending, snapshot, numberedReceipt, supplier, suggestion, tx, "create_and_confirm", false, consumed);
+    expect(result).toMatchObject({ status: "created", created_invoice: { confirmed: true }, bank_match: { linked: false, candidate: { confidence: 85 } } });
+    expect(fake.api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("keeps a reviewed bank link from registering when a named invoice appears after the invoice was confirmed", async () => {
+    const fake = transport(gross);
+    const list = vi.spyOn(fake.purchaseInvoices, "listAll").mockResolvedValue([]);
+    const tx = bank(fake, gross, nth => { if (nth === 3) list.mockResolvedValue([otherInvoice as never]); }, "Arve nr 128");
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, receipt, supplier, suggestion, tx, "create_and_confirm", false, new Set());
+    expect(result).toMatchObject({ status: "needs_review", created_invoice: { confirmed: true }, bank_match: { linked: false } });
+    expect(result.notes.join("\n")).toContain("payment_text_names_other_invoice");
+    expect(fake.api.transactions.confirm).not.toHaveBeenCalled();
+  });
+});
+
 describe("strict live folded null equivalence", () => {
   const model: any = { clients_id: 1702927, number: "F-1", cl_currencies_id: "EUR", items: [{ purchase_accounts_id: 7910, purchase_accounts_dimensions_id: 942283, cl_vat_articles_id: 11, total_net_price: 12.99, amount: 1, vat_rate_dropdown: "-" }] };
   const draft: any = { ...model, id: 1, status: "PROJECT", net_price: 12.99, vat_price: 0, gross_price: 12.99, base_net_price: 12.99, base_vat_price: 0, base_gross_price: 12.99, items: [{ ...model.items[0], cl_fringe_benefits_id: 1, project_no_vat_gross_price: 12.99, base_total_net_price: 12.99, vat_amount: null, vat_rate: null, cl_vat_articles_id: null }] };
@@ -98,6 +144,18 @@ describe("strict live folded null equivalence", () => {
   it("accepts the observed exact null normalization and fingerprints later edits", () => {
     expect(check(draft)).toEqual([]);
     expect(draftFingerprint(draft)).not.toBe(draftFingerprint({ ...draft, notes: "later edit" }));
+  });
+  it("requires proof of equal cost and no VAT even when the gross override is null", () => {
+    const item = { ...draft.items[0], project_no_vat_gross_price: null };
+    expect(check({ ...draft, items: [item] })).toEqual([]);
+    for (const changes of [
+      { total_net_price: 11.92 }, { base_total_net_price: 11.92 }, { vat_amount: 1.07 },
+      { vat_rate: 9 }, { vat_accounts_id: 1510 }, { reversed_vat_id: 1 },
+      { purchase_accounts_id: 6000 }, { project_no_vat_gross_price: undefined },
+    ]) {
+      expect(check({ ...draft, items: [{ ...item, ...changes }] }).length).toBeGreaterThan(0);
+    }
+    expect(check({ ...draft, base_gross_price: 13, items: [item] })).toContain("base_gross_price");
   });
   it.each(["vat_amount", "vat_rate", "cl_vat_articles_id"])("missing/empty %s is not the observed null", field => {
     for (const absent of [undefined, ""]) { const changed = structuredClone(draft); changed.items[0][field] = absent; expect(check(changed).length).toBeGreaterThan(0); }

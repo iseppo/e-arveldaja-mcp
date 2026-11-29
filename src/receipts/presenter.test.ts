@@ -22,8 +22,8 @@ import type { ReceiptBatchStatus } from "../tools/receipt-inbox-types.js";
 
 // Task 8 / PR6A (Phase B): the guided compact receipt-batch response must carry
 // EVERY approval-summary field, NEVER hide blockers/partial mutations, wrap
-// untrusted OCR free-text, and direct the exact next action (dry_run → create;
-// create/create_and_confirm → continue_accounting_workflow). It OMITS clean
+// untrusted OCR free-text, and direct the exact next action (dry_run → create).
+// It OMITS clean
 // per-file rows (samples ≤ 3) and never inlines raw OCR text. The DRY_RUN compact
 // INLINES the approved manifest (the reviewed-set bytes the guided user must
 // resend to mode=create — a self-completable flow), staying bounded under the
@@ -364,15 +364,12 @@ describe("renderReceiptBatchCompact — executed", () => {
     expect(summary.plan_handles).toBeUndefined();
   });
 
-  it("create completes and points the guided user to continue_accounting_workflow", () => {
+  it("create completes without emitting a continuation that lacks Inbox state", () => {
     const { summary } = renderReceiptBatchCompact(compactInput(makeBatch(5, { executionMode: "create", dryRun: false })));
     expect(summary.status).toBe("completed");
     expect(summary.counts?.created).toBe(5);
     expect(summary.counts?.confirmed).toBe(0);
-    expect(summary.next_action?.tool).toBe("continue_accounting_workflow");
-    expect(summary.next_action?.approval_required).toBe(false);
-    // Post-mutation: nothing to resend, so the manifest is NOT inlined here.
-    expect(summary.next_action?.args.approved_manifest).toBeUndefined();
+    expect(summary.next_action).toBeUndefined();
   });
 
   it("NEVER hides processing failures: a partial batch surfaces a blocker", () => {
@@ -397,7 +394,22 @@ describe("renderReceiptBatchCompact — executed", () => {
     expect(summary.status).toBe("partial");
     expect(summary.counts?.partial_mutations).toBe(1);
     expect(summary.blockers?.some(b => b.code === "created_not_confirmed")).toBe(true);
-    expect(summary.next_action?.tool).toBe("continue_accounting_workflow");
+    expect(summary.next_action).toBeUndefined();
+  });
+
+  it("shows an unlinked payment conflict even when the invoice was confirmed", () => {
+    const batch = makeBatch(0, { executionMode: "create_and_confirm", dryRun: false, extraRows: [
+      fileResult(1, "created", {
+        created_invoice: { id: 555, number: "INV-1", confirmed: true, uploaded_document: true },
+        bank_match: { linked: false, candidate: { transaction_id: 42, date: "2026-03-20", amount: 124, confidence: 85, reasons: ["payment_text_names_other_invoice"] } },
+      }),
+    ] });
+    const { summary } = renderReceiptBatchCompact(compactInput(batch));
+    expect(summary.status).toBe("needs_review");
+    expect(summary.counts).toMatchObject({ confirmed: 1, bank_matched: 0, payment_text_names_other_invoice: 1 });
+    expect(summary.warnings).toContainEqual({
+      code: "payment_text_names_other_invoice", item_id: expect.stringMatching(OCR), message: expect.stringContaining("Payment 42"),
+    });
   });
 });
 

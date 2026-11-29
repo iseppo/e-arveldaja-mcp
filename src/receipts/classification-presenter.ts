@@ -492,8 +492,7 @@ export function renderApplyClassificationsCompact(
   } as OperationSummaryV1["scope"];
 
   // dry_run_apply → execute_apply carries the SAME reviewed classifications_json
-  // (self-completable, approval_required). execute_apply → continue_accounting_workflow
-  // (post-mutation, nothing to resend).
+  // (self-completable, approval_required). Inbox continuation requires prior state.
   const next_action = dryRun
     ? {
         tool: "classify_bank_transactions",
@@ -506,11 +505,7 @@ export function renderApplyClassificationsCompact(
         },
         approval_required: true,
       }
-    : {
-        tool: "continue_accounting_workflow",
-        args: {},
-        approval_required: false,
-      };
+    : undefined;
 
   const summary = createOperationSummary({
     status,
@@ -520,7 +515,7 @@ export function renderApplyClassificationsCompact(
     warnings,
     blockers,
     samples,
-    next_action,
+    ...(next_action !== undefined ? { next_action } : {}),
   }, { budget: "batch", measureEnvelope: "summary" });
 
   return { summary };

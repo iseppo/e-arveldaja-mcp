@@ -76,15 +76,15 @@ Show the compact `result.summary`: `counts` (unmatched transactions, groups, aut
 
 ### Step 2: Explain what can be applied and choose the groups
 
-Rows that may pay an open invoice never reach the groups: a possible invoice match, a residual on a partially paid purchase invoice, or a document-reference candidate (exact amount plus the purchase invoice's number or `Ostukorvi/tellimuse nr:` order/cart number in the description). They are listed, never dropped: <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
+Rows that may pay an open invoice stay out of the groups. This includes possible invoice matches, residual payments on partially paid purchase invoices, and document-reference candidates with an exact amount. A document reference can be an invoice number or a stored `Ostukorvi/tellimuse nr:` order/cart number. A short number beside an invoice label also counts when the client matches. <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `list_account_dimensions`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
 `result.invoice_matched` gives each row's transaction id, amount, date, the invoice (`invoice_type`, `invoice_id`, `invoice_number`) and what matched (`matched_by`, `matched_reference` or `match_reasons`)
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard --><!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `classify_bank_transactions`, and none of these is advertised: `list_account_dimensions`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
-the `invoice_matched` count and warning in `result.summary` give the number of rows and name at most 5 of them with their invoices (`; …` marks more); to identify every row, re-run step 1 with a narrower `date_from` / `date_to` range or use the `standard` or `full` profile's full result
-<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->. The invoice already exists, so booking such a row here would double the expense: reconcile it with the **Reconcile Bank** workflow (`reconcile_bank_transactions` `mode: "suggest"` lists it), and drop any such transaction ID a user asks to add. Apply re-checks and skips it ("matches an open purchase invoice; skipped — reconcile instead").
+The `invoice_matched` count and warning in `result.summary` give the number of rows and name at most 5 of them with their invoices (`; …` marks more). To identify every row, re-run step 1 with a narrower `date_from` / `date_to` range or use the `standard` or `full` profile's full result
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->. Review these payments in **Reconcile Bank**. Also keep out any row with an unresolved payment-text conflict identified by Reconcile Bank, even if it appears in a classification group.
 
 Rows the ledger check took out of the groups are never applied here; report each with its `next_action`:
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
@@ -215,5 +215,5 @@ Report:
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `classify_bank_transactions`, and none of these is advertised: `list_account_dimensions`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
-Report the applied / skipped / failed counts and every warning or blocker from `result.summary`, and which groups still need review; continue with `continue_accounting_workflow` for the remaining items.
+Report the applied / skipped / failed counts and every warning or blocker from `result.summary`, including which effects already happened before a partial failure. If this classification came from an Accounting Inbox workflow, continue with `continue_accounting_workflow` using `action: "next"`, the saved `workflow_handle`, and the completed item's `item_id` when one is available. For a standalone classification, report the result here. Run a fresh inbox scan only if the user wants to continue across the workspace.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->

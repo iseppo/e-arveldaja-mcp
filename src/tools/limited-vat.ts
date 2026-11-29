@@ -502,7 +502,7 @@ async function buildMonth(
   const status = await resolveCompanyVatStatus(api, { freshVatInfo: options.fresh });
   if (status.status === "unknown") return { error: statusUnknownRefusal(status) };
   if (status.status !== "limited") {
-    return { error: refuse("limited_vat_status_not_limited", `The company VAT status is "${status.status}" (${status.source}); the monthly run is only for a limited taxpayer. Set it with mode "set_status" (owner approval) — see mode "guide".`) };
+    return { error: refuse("limited_vat_status_not_limited", `The current company VAT status is "${status.status}" (${status.source}); the monthly run requires current limited taxpayer status. Check historical periods separately using their documented VAT status. Use mode "set_status" only to correct the current status with the owner’s approval.`) };
   }
   const { from, to } = monthBounds(month);
   if (status.effective_from && to < status.effective_from) {
@@ -529,6 +529,17 @@ async function buildMonth(
   for (const entry of proposed) classifications.set(entry.clients_id, entry.classification);
   const fx = options.fx === "resolve" ? await resolveFrozenFxOutcomes(fxKeysFor(loaded.inputs, month), options.ecb) : options.fx;
   const computation = computeLimitedVatMonth(month, loaded.inputs, classifications, fx);
+  const effectiveFrom = status.effective_from;
+  if (effectiveFrom && from < effectiveFrom) {
+    const earlier = computation.included
+      .filter(invoice => invoice.service_date < effectiveFrom)
+      .map(({ invoice_id, service_date }) => ({ invoice_id, service_date }));
+    if (earlier.length > 0) {
+      return { error: refuse("limited_vat_service_before_effective_from",
+        "This month includes candidate services before the resolved limited registration start. Verify the obligation start and reconcile this period before booking.",
+        { month, effective_from: effectiveFrom, candidate_service_dates: earlier }) };
+    }
+  }
   if (computation.included.some(invoice => invoice.lines.some(line => line.accounts_id === liability))) {
     return { error: refuse("limited_vat_liability_account_invalid", `VAT liability account ${liability} is also an invoice cost target; choose separate liability and expense accounts.`) };
   }
@@ -555,8 +566,8 @@ async function buildMonth(
   const state = resolveLimitedVatMonthState(month, computation, family, records, liability);
   const postings = state.kind === "new" || state.kind === "delta" ? buildLimitedVatPostings(state.invoices, liability) : [];
   const notes: string[] = [];
-  if (status.effective_from && from < status.effective_from) {
-    notes.push(`The status starts ${status.effective_from}; invoices of ${month} before that day are still included — check that the effective date is right.`);
+  if (effectiveFrom && from < effectiveFrom) {
+    notes.push(`The resolved limited registration starts ${effectiveFrom}. Review the part of ${month} before that date separately.`);
   }
   return { month, liabilityAccount: liability, inputs: loaded.inputs, classifications, proposed, records, fx, computation, state, postings, notes };
 }

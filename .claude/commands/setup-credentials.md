@@ -94,12 +94,9 @@ By default, different credentials are projected as an additional stored connecti
 
 ### Review and execute
 
-Show the user the previewed `action` (`created`, `appended`, `replaced`, or `profile_updated`), `company_name`, `masked_api_key_id`, `env_file`, `storage_scope`, `target`, any `profile`, and any `legacy_exposure_keys_removed`. Pass `profile` only when the user explicitly asks to store a tool profile: it also removes legacy exposure flags (such as `EARVELDAJA_DISABLE_*`) from that `.env`. After they approve, call `import_apikey_credentials` again with:
-- the same `file_path` / `storage_scope` / `overwrite`
-- `execute: true`
-- `plan_handle`: the handle from the preview (the preview's `suggested_execute_args` already contains these)
+Show the user the previewed `action` (`created`, `appended`, `replaced`, or `profile_updated`), `company_name`, `masked_api_key_id`, `env_file`, `storage_scope`, `target`, any `profile`, and any `legacy_exposure_keys_removed`. Include `profile` in the preview only when the user explicitly asks to store a tool profile. This selection also removes legacy exposure flags (such as `EARVELDAJA_DISABLE_*`) from that `.env`. After explicit approval, call `import_apikey_credentials` with the complete `suggested_execute_args` from that preview, unchanged. They include `execute: true`, the `plan_handle`, the reviewed `storage_scope` and `overwrite`, and any supplied `file_path` and `profile`.
 
-If the execute is rejected with a `plan_drift`, `plan_handle_consumed`, or `plan_handle_expired` error, re-run the preview to get a fresh handle and try again — do not retry with the old handle.
+If execute returns `plan_drift`, `plan_handle_consumed`, or `plan_handle_expired`, obtain a fresh preview and compare its effects with the reviewed ones. Obtain approval again if any effect changed and use only the fresh preview's `suggested_execute_args`.
 
 ## Step 4: Handle stored-credential removal explicitly
 

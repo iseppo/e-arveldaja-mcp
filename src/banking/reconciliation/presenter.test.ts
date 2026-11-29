@@ -253,7 +253,8 @@ describe("renderSuggestCompact", () => {
     expect(summary.samples?.length).toBe(3);
     // the exact approval action (suggest → run the dry-run confirm)
     expect(summary.next_action?.tool).toBe("reconcile_bank_transactions");
-    expect(summary.next_action?.approval_required).toBe(true);
+    expect(summary.next_action?.approval_required).toBe(false);
+    expect(summary.next_action?.args).toMatchObject({ block_on_duplicate: true });
   });
 
   it("wraps untrusted counterparty + invoice number in samples", () => {
@@ -274,12 +275,13 @@ describe("renderSuggestCompact", () => {
     expect(summary.warnings?.some(w => w.code === "manual_review_required")).toBe(true);
   });
 
-  it("points past-the-cap payer/client mismatches at the plan reviews, other reasons at exclusions", () => {
+  it("points omitted suggestion warnings to full suggestions at the same threshold", () => {
     const data = makeSuggestions(0, Array.from({ length: 4 }, (_, index) => suggestRow(900 + index, {
       manual_review_required: `Payer client 1 differs from the matched sale_invoice's client ${index}.`,
     })));
     const more = renderSuggestCompact(data).summary.warnings?.find(w => w.code === "manual_review_required_more");
-    expect(more?.message).toMatch(/payer\/client mismatches are in section "reviews", the other exact-match review reasons in "exclusions"/);
+    expect(more?.message).toContain('mode="suggest" on the standard/full profile with the same min_confidence');
+    expect(more?.message).toContain("Keep unresolved rows out of expense classification");
   });
 });
 
@@ -466,7 +468,7 @@ describe("renderExactMatchCompact", () => {
     expect(summary.counts).toMatchObject({ would_confirm: 5, ref_number_exact: 4, skipped: 2, direction_unproven: 1 });
     const refWarnings = summary.warnings?.filter(w => w.code === "ref_number_exact") ?? [];
     expect(refWarnings.map(w => w.item_id)).toEqual(["0", "1", "2"]);
-    expect(refWarnings[0]!.message).toContain("min_confidence above 90");
+    expect(refWarnings[0]!.message).toContain("Approve this batch only if every proposed match is acceptable");
     const more = summary.warnings?.find(w => w.code === "ref_number_exact_more");
     expect(more?.message).toMatch(/^1 more ref_number_exact item\(s\) not shown; .*PLAN-R/);
     expect(summary.warnings?.filter(w => w.code === "direction_unproven").map(w => w.item_id)).toEqual(["71"]);
@@ -493,7 +495,7 @@ describe("renderExactMatchCompact document_reference_exact and ambiguous_invoice
     expect(ruleWarnings[0]!.message).toBe(
       "Transaction 0 is in the proposed confirm set against purchase_invoice #900 by the document_reference_exact rule "
       + "(confidence 50): its payment text names this one open unpaid EUR purchase invoice, the amount is exact and the "
-      + "outgoing direction is checksum-verified. To leave these rows out, re-run the dry run with min_confidence above 90.",
+      + "outgoing direction is checksum-verified. Approve this batch only if every proposed match is acceptable.",
     );
     expect(summary.warnings?.find(w => w.code === "document_reference_exact_more")?.message)
       .toMatch(/^1 more document_reference_exact item\(s\) not shown; page them with get_execution_plan_page \{ plan_handle: "PLAN-D", section: "commands" or "exclusions"/);
@@ -504,6 +506,17 @@ describe("renderExactMatchCompact document_reference_exact and ambiguous_invoice
     expect(summary.warnings?.find(w => w.code === "ambiguous_invoice_candidates_more")?.message)
       .toMatch(/^1 more ambiguous_invoice_candidates item\(s\) not shown; page them with get_execution_plan_page \{ plan_handle: "PLAN-D"/);
     expect(summary.samples?.[0]).toMatchObject({ match: { id: 900, confidence: 50, auto_confirm_rule: "document_reference_exact" } });
+  });
+
+  it("itemises held payment texts separately from payer mismatches", () => {
+    const reason = "payment_text_names_other_invoice: purchase_invoice #127 matches, but the payment text names purchase_invoice #128; review the payment before confirming.";
+    const { summary } = renderExactMatchCompact({
+      mode: "DRY_RUN",
+      projection: makeExactProjection(1, { confirms: [], skipped: [{ transaction_id: 42, reason }] }),
+      planHandle: "PLAN",
+    });
+    expect(summary.counts).toMatchObject({ would_confirm: 0, skipped: 1, payment_text_names_other_invoice: 1, third_party_payer_reviews: 0 });
+    expect(summary.warnings).toContainEqual({ item_id: "42", code: "payment_text_names_other_invoice", message: reason });
   });
 
   it("renders the rule and the wrapped matched reference in full results and plan errors", () => {

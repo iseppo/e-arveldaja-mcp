@@ -53,7 +53,7 @@ import {
 } from "../../tools/bank-reconciliation-plan.js";
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
-import { documentReferenceOnTransaction, invoiceNumbersNamedInText, otherInvoiceNamedInText, saleInvoiceNumber } from "./document-reference.js";
+import { documentReferenceOnTransaction, invoiceNumbersNamedInText, labelledNumberOnInvoice, otherNamedInvoice, saleInvoiceNumber } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, type MatchCandidate } from "./match-score.js";
 import { hasMeaningfulComparableAmount, resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
@@ -201,7 +201,7 @@ const DOCUMENT_REFERENCE_CONFIDENCE_CAP = 85;
  */
 const CONTRADICTED_CONFIDENCE_CAP = 65;
 /** Live 2026-11-28 (NYT): the card is charged 1-4 days before the subscription invoice's date. Tie-break only. */
-const CARD_PREPAYMENT_DAYS = 5;
+const PURCHASE_PREPAYMENT_DAYS = 5;
 
 /** Days from an invoice date to the payment date (positive when the invoice is earlier); undefined if unreadable. */
 function signedDayGap(invoiceDate: string | undefined, paymentDate: string): number | undefined {
@@ -248,7 +248,7 @@ export async function runSuggestMatches(
   const purchaseIndex = buildInvoiceIndex(openPurchases);
   // Every invoice a payment text may name ("Arve nr 128"); paid ones too, as in the exact-confirm veto.
   const namedInvoicePool = [
-    ...openSales.map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
+    ...allSales.map(inv => ({ type: "sale_invoice" as const, id: inv.id!, number: saleInvoiceNumber(inv), clients_id: inv.clients_id })),
     ...allPurchases.map(inv => ({ type: "purchase_invoice" as const, id: inv.id!, number: inv.number ?? "", clients_id: inv.clients_id })),
   ];
   // Cross-mechanism duplicate guard (Task 3): resolve bank dimensions once so
@@ -303,10 +303,8 @@ export async function runSuggestMatches(
           : undefined;
         // A short labelled number ("Arve nr 128") counts like a document reference for the same counterparty only:
         // a suggestion ranking, never confirmation authority (the cap stays 85).
-        const labelledNumber = matchedReference === undefined && reasons.includes("exact_amount") &&
-          (reasons.includes("client_id") || (reasons.includes("client_name_partial") && tx.clients_id == null)) &&
-          namedNumberKeys.has(journalReferenceKey(inv.number))
-          ? inv.number
+        const labelledNumber = matchedReference === undefined && reasons.includes("exact_amount")
+          ? labelledNumberOnInvoice(namedNumberKeys, tx, inv)
           : undefined;
         if (matchedReference !== undefined || labelledNumber !== undefined) {
           reasons.push("document_reference");
@@ -332,26 +330,28 @@ export async function runSuggestMatches(
       }
     }
 
-    // Before ranking: a candidate the payment text contradicts drops below the invoice the text names.
-    const contradictedBy = new Map<string, { type: MatchCandidate["type"]; id: number; number: string }>();
-    if (candidates.length > 0) {
+    // Keep a warning for every other named invoice; cap only candidates the text does not name.
+    const otherNamedByCandidate = new Map<string, { type: MatchCandidate["type"]; id: number }>();
+    if (namedNumberKeys.size > 0) {
       for (const candidate of candidates) {
-        const named = otherInvoiceNamedInText(tx.description, candidate.number, namedInvoicePool.filter(other =>
-          other.type === candidate.type && other.id !== candidate.id && other.clients_id === candidate.clients_id));
+        const named = otherNamedInvoice(namedNumberKeys, candidate, namedInvoicePool);
         if (named === undefined) continue;
-        contradictedBy.set(`${candidate.type}:${candidate.id}`, named);
-        candidate.confidence = Math.min(candidate.confidence, CONTRADICTED_CONFIDENCE_CAP);
+        otherNamedByCandidate.set(`${candidate.type}:${candidate.id}`, named);
+        if (!namedNumberKeys.has(journalReferenceKey(candidate.number))) {
+          candidate.confidence = Math.min(candidate.confidence, CONTRADICTED_CONFIDENCE_CAP);
+        }
       }
       // A capped candidate below the caller's threshold is not suggested at all.
       for (let i = candidates.length - 1; i >= 0; i--) if (candidates[i]!.confidence < threshold) candidates.splice(i, 1);
     }
     if (candidates.length > 0) {
       // Equal scores (e.g. a monthly subscription of one amount) are ordered by the invoice date: one dated on or
-      // before the payment, or at most CARD_PREPAYMENT_DAYS after it (a subscription card charge precedes its
-      // invoice by a few days), beats a later one; then the nearest date wins. Ranking only: the tie is reported.
+      // before the payment, or a purchase invoice within the prepayment window, beats a later one.
+      // Then the nearest date wins. Ranking only: the tie is reported.
       const dateRank = (candidate: MatchCandidate): [number, number] => {
         const days = tx.date ? signedDayGap(invoiceDateOf.get(`${candidate.type}:${candidate.id}`), tx.date) : undefined;
-        return days === undefined ? [2, 0] : [days >= -CARD_PREPAYMENT_DAYS ? 0 : 1, Math.abs(days)];
+        const prepaidDays = candidate.type === "purchase_invoice" ? PURCHASE_PREPAYMENT_DAYS : 0;
+        return days === undefined ? [2, 0] : [days >= -prepaidDays ? 0 : 1, Math.abs(days)];
       };
       candidates.sort((a, b) => {
         if (b.confidence !== a.confidence) return b.confidence - a.confidence;
@@ -392,7 +392,15 @@ export async function runSuggestMatches(
       const ambiguousForeignBase = isAmbiguousForeignInvoiceBase(
         candidates.map(c => ({ confidence: c.confidence, reasons: c.match_reasons })),
       );
-      const distribution = crossCurrency || ambiguousForeignBase
+      const namedOther = otherNamedByCandidate.get(`${bestMatch.type}:${bestMatch.id}`);
+      // A labelled-number winner may have displaced the invoice identified by
+      // the structured bank reference. Preserve that evidence even after ranking.
+      const referencedOthers = tx.ref_number && namedNumberKeys.has(journalReferenceKey(bestMatch.number))
+        ? (bestMatch.type === "purchase_invoice" ? allPurchases : allSales).filter(invoice =>
+          invoice.id !== bestMatch.id && invoice.clients_id === bestMatch.clients_id && invoice.bank_ref_number === tx.ref_number)
+        : [];
+      const namesMultiple = namedNumberKeys.size > 1;
+      const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || referencedOthers.length > 0
         ? undefined
         : buildSuggestedDistribution(
             bestMatch.type,
@@ -433,15 +441,19 @@ export async function runSuggestMatches(
       if (bestMatch.partially_paid_warning) {
         manualReviewNotes.push("Invoice is PARTIALLY_PAID; verify the remaining open balance before confirming.");
       }
-      const namedOther = contradictedBy.get(`${bestMatch.type}:${bestMatch.id}`);
+      if (referencedOthers.length > 0) {
+        const ids = referencedOthers.map(invoice => `#${invoice.id}`).join(", ");
+        manualReviewNotes.push(`The payment text names ${bestMatch.type} #${bestMatch.id}, but the structured bank reference identifies ${bestMatch.type} ${ids}. Review before confirming.`);
+      }
       if (namedOther !== undefined) {
         manualReviewNotes.push(
-          `The payment text names invoice number ${namedOther.number} (${namedOther.type} #${namedOther.id}), not this invoice's `
-          + `number ${bestMatch.number}; check which invoice was paid before confirming.`);
+          `The payment text names another invoice (${namedOther.type} #${namedOther.id}); review the payment before confirming.`);
+      } else if (namesMultiple) {
+        manualReviewNotes.push("The payment text names multiple invoice numbers; review how the payment should be allocated.");
       }
       if (tiedWithBest > 1) {
         manualReviewNotes.push(
-          `${tiedWithBest} invoices score equally; the one dated nearest on or before the payment (or up to 5 days after a card charge) is suggested. `
+          `${tiedWithBest} invoices score equally; the date breaks the tie and a purchase invoice can be dated up to ${PURCHASE_PREPAYMENT_DAYS} days after the payment. `
           + "Check the invoice number or period before confirming.");
       }
       if (ambiguousForeignBase) {
@@ -614,9 +626,10 @@ function issueExactMatchPlan(
   runtimeSafetyContext: RuntimeSafetyContext,
   projection: ExactMatchProjection,
   threshold: number,
+  blockOnDuplicate: boolean,
 ): string {
   const planInput = buildReconciliationExecutionPlanInput({
-    normalizedArgs: stripUndefinedDeep({ min_confidence: threshold }) as PlanRecord,
+    normalizedArgs: { min_confidence: threshold, block_on_duplicate: blockOnDuplicate },
     sourceIdentities: [],
     liveSnapshot: { kind: "exact_match_confirm" },
     reviewCommands: exactMatchReviewCommands(projection),
@@ -897,7 +910,7 @@ async function loadExactMatchProjection(
 
   // The document rule searches every purchase invoice: a paid or draft
   // invoice naming the same reference makes an open one ambiguous.
-  const projection = computeExactMatchProjection(unconfirmed, openSales, openPurchases, threshold, allPurchases);
+  const projection = computeExactMatchProjection(unconfirmed, openSales, openPurchases, threshold, allPurchases, allSales);
   await enrichExactMatchProjectionWithDuplicateGuard(api, projection, input.blockOnDuplicate === true, allTx, unconfirmed);
   return { projection, threshold };
 }
@@ -908,7 +921,7 @@ export async function prepareExactConfirm(
   input: ExactConfirmInput,
 ): Promise<ExactConfirmPreview> {
   const { projection, threshold } = await loadExactMatchProjection(api, input);
-  const planHandle = issueExactMatchPlan(runtimeSafetyContext, projection, threshold);
+  const planHandle = issueExactMatchPlan(runtimeSafetyContext, projection, threshold, input.blockOnDuplicate === true);
   return { projection, planHandle, threshold };
 }
 
@@ -935,7 +948,7 @@ export async function executeExactConfirm(
   if (typeof storedFingerprint !== "string" || storedFingerprint !== exactMatchFingerprint(projection, threshold)) {
     return { ok: false, failure: { kind: "plan_drift", category: "plan_drift", message: "The reviewed reconciliation plan no longer matches the current ledger." } };
   }
-  if (canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson(stripUndefinedDeep({ min_confidence: threshold }))) {
+  if (canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson({ min_confidence: threshold, block_on_duplicate: input.blockOnDuplicate === true })) {
     return { ok: false, failure: { kind: "plan_drift", category: "plan_drift", message: "The reconciliation arguments changed since the plan was reviewed." } };
   }
 

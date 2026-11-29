@@ -3610,8 +3610,13 @@ export function extractPaymentReferences(text: string): string[] {
 // unspaced value after the label on its line: a right-hand column may follow
 // on the same line ("Ostukorvi nr:   <nr>   KM (24%):   4,88 EUR"). The
 // reading packet's column mark `¦` counts as a gap.
-const ORDER_REFERENCE_RE =
-  /(?<![\p{L}\d])(?:ostukorvi\s*nr|tellimuse\s*(?:nr|number)|order\s*(?:no|number))\.?[:#\t ¦.-]*([A-Z0-9][A-Z0-9/_-]*\d[A-Z0-9/_-]*)(?![\p{L}\d])/giu;
+// A letters-only prefix may end in a dot (SOP.3356-6044-2412-51952).
+// A dot after a digit still signals a cut-short capture (ORD1.55).
+const DOTTED_ORDER_PREFIX = /(?:(?!(?:no|nr|ref)\.)[A-Z]{2,}\.(?=[A-Z0-9]))?/.source;
+const ORDER_REFERENCE_RE = new RegExp(
+  String.raw`(?<![\p{L}\d])(?:ostukorvi\s*nr|tellimuse\s*(?:nr|number)|order\s*(?:no|number))\.?[:#\t ¦.-]*(${DOTTED_ORDER_PREFIX}[A-Z0-9][A-Z0-9/_-]*\d[A-Z0-9/_-]*)(?![\p{L}\d])`,
+  "giu",
+);
 
 /** The label-anchored order / shopping-cart references in `text`, distinct (never an amount, date or IBAN). */
 export function extractOrderReferences(text: string): string[] {
@@ -3695,9 +3700,7 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
       /(?<![A-Za-zÀ-ž])(?:invoice|arve):[ \t]*#?((?=(?:[A-Z0-9/_-]*?\d){5})[A-Z0-9][A-Z0-9/_-]*)/i,
     ],
     [
-      // An order number may start with a letters-only prefix and a dot (Google Play "SOP.3356-6044-2412-51952"); a dot
-      // after a digit still reads as a cut-short value (ORD1.55).
-      /(?:tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\t .-]*((?:(?!(?:no|nr|ref)\.)[A-Z]{2,}\.(?=[A-Z0-9]))?[A-Z0-9/_-]{3,})/i,
+      new RegExp(String.raw`(?:tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\t .-]*(${DOTTED_ORDER_PREFIX}[A-Z0-9/_-]{3,})`, "i"),
     ],
   ];
 
@@ -3912,7 +3915,7 @@ function supplierNameSource(text: string, fileName: string, supplierName: string
 function invoiceNumberSource(text: string, invoiceNumber: string): { source: FieldProvenance["source"]; rationale?: string } {
   if (invoiceNumber.startsWith("AUTO-")) return { source: "fallback", rationale: "filename_token" };
   const labelPatterns = [
-    /(?:arve(?:\/tehingu)?(?:-saateleht)?\s*(?:nr|number|no\.?)|invoice\s*(?:nr|number|no\.?)|dokumendi\s*nr|receipt\s*(?:nr|number|no\.?)|tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\s.-]*((?:(?!(?:no|nr|ref)\.)[A-Z]{2,}\.(?=[A-Z0-9]))?[A-Z0-9/_-]{3,})/i,
+    new RegExp(String.raw`(?:arve(?:\/tehingu)?(?:-saateleht)?\s*(?:nr|number|no\.?)|invoice\s*(?:nr|number|no\.?)|dokumendi\s*nr|receipt\s*(?:nr|number|no\.?)|tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\s.-]*(${DOTTED_ORDER_PREFIX}[A-Z0-9/_-]{3,})`, "i"),
     /(?:number|nr|no\.?)[:#\s-]*([A-Z0-9/_-]{3,})/i,
   ];
   for (const pattern of labelPatterns) {
@@ -4287,12 +4290,13 @@ export function classifyReceiptDocument(text: string, fileName: string, ownCompa
   // "Makseviis: Seppo oü kaart": paid with the active company's own card, so a purchase to book, not an owner's
   // expense to reimburse. The value before the card word must be exactly this company's name (a bank's "Swedbank AS
   // kaart", a seller's name or another company of the owner never counts).
-  const paidWithOwnCompanyCard = ownCompanyName !== undefined && normalizeCompanyNameShared(ownCompanyName) !== "" &&
-    text.split(/\r?\n/).some((line) => {
-      const value = /\b(?:makseviis|maksemeetod|payment method)\b[ \t:]*(.*)$/iu.exec(line)?.[1];
-      const holder = value === undefined ? undefined : /^(.+?)[ \t]+(?:kaart|card)\b/iu.exec(value.trim())?.[1];
-      return holder !== undefined && normalizeCompanyNameShared(holder) === normalizeCompanyNameShared(ownCompanyName);
-    });
+  const paymentMethods = text.split(/\r?\n/).flatMap(line => {
+    const label = /(?:^|[¦|]|(?<![ \t])(?: *\t| {2}))[ \t]*(?:makseviis|maksemeetod|payment method)\b[ \t:]*/iu.exec(line);
+    return label ? [line.slice(label.index + label[0].length).trim()] : [];
+  });
+  const paidWithOwnCompanyCard = ownCompanyName !== undefined && paymentMethods.length === 1 &&
+    sameCompanyIdentity(/^([^¦|;]+?)\s+(?:kaart|card)(?:\s+(?:ending\s+|[*•]+)\d{4})?$/iu.exec(paymentMethods[0]!)?.[1], ownCompanyName) &&
+    !/(?:makse (?:ebaõnnestus|lükati tagasi)|payment (?:failed|declined)|(?:makse staatus|payment status)\s*:\s*(?:failed|declined|ebaõnnestunud|tagasi lükatud))/iu.test(text);
 
   if (hasSalesInvoiceKeywords || looksLikeOfferDocument(text)) {
     return "unclassifiable";
@@ -4302,7 +4306,7 @@ export function classifyReceiptDocument(text: string, fileName: string, ownCompa
     return "owner_paid_expense_reimbursement";
   }
 
-  if (hasExpenseKeywords && hasCardTerminalReceiptKeywords) {
+  if (hasExpenseKeywords && hasCardTerminalReceiptKeywords && !paidWithOwnCompanyCard) {
     return "owner_paid_expense_reimbursement";
   }
 

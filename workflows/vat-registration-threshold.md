@@ -42,12 +42,12 @@ Official EMTA sources:
    - use `outside_sale_invoices` when the manual bucket amounts are not already included in confirmed sale invoices
    - use `included_in_sale_invoices` when the manual bucket amounts are a reclassification of confirmed sale-invoice turnover; this prevents double counting
 4. Review `status`:
-   - `already_registered`: company already has a VAT number
+   - `already_registered`: the company is currently a fully registered VAT payer. A limited VAT registration is evaluated against the threshold. The tool uses the current status even for a historical year.
    - `exceeded`: ordinary taxable/0% turnover alone exceeds {{E_ARVELDAJA_VAT:THRESHOLD_DISPLAY}}
    - `needs_manual_review`: threshold depends on non-incidental finance, insurance, or real-estate turnover
    - `approaching`: counted turnover is at least 80% of the threshold; monitor the next invoices and turnover buckets
    - `ok`: no threshold issue from supplied data
-5. The tool counts only confirmed sale invoices, so an `ok` can hide turnover it never saw. Before concluding ANY status other than `already_registered` (`ok` included), ask whether there is taxable or 0% turnover without a confirmed sale invoice (sales without an invoice, unconfirmed invoices, invoices issued outside e-arveldaja). Before concluding `exceeded`, `needs_manual_review` or `approaching`, also ask whether any sale invoices are fixed-asset disposals or have a non-Estonian place of supply (for example B2B services to businesses in other EU countries). If an answer changes the amounts, re-run with `taxable_turnover_adjustment` (negative to exclude, positive to add), conclude from the re-run's `status`, and report both runs.
+5. Before drawing a threshold conclusion from the turnover figures, ask whether there is taxable or 0% turnover without a confirmed sale invoice (sales without an invoice, unconfirmed invoices, invoices issued outside e-arveldaja). When the ordinary or conditional turnover approaches or crosses the threshold, ask which sale invoices are fixed-asset disposals or have a non-Estonian place of supply. Re-run with `taxable_turnover_adjustment` when the answer changes the amounts (negative to exclude, positive to add), and report the change. For a historical period with `already_registered`, establish the full registration's effective date separately before drawing a conclusion about that period. Report historical turnover as evidence even when the current status still yields `already_registered`.
 6. If `needs_manual_review`, ask the user to classify the relevant turnover as incidental or non-incidental before concluding registration duty.
 
 ## Output

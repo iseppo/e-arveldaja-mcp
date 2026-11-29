@@ -3201,10 +3201,23 @@ describe("classifyReceiptDocument", () => {
     // Another company of the owner, a bank, a seller, an English "as", or no known company name: still held.
     expect(classifyReceiptDocument(gp, "gp.pdf", "Seppo AI OÜ")).toBe("owner_paid_expense_reimbursement");
     expect(classifyReceiptDocument(gp, "gp.pdf")).toBe("owner_paid_expense_reimbursement");
-    for (const line of ["Makseviis: Swedbank AS kaart", "Payment method: Paid as Visa card ending 1234",
-      "Maksemeetod: kaart; Müüja: Seppo OÜ; kaart ****1234", "Payment method Visa 1234   Seppo OÜ   Card"]) {
+    for (const line of ["Makseviis: Swedbank AS kaart", "Makseviis: Seppo AS kaart", "Makseviis: Seppo kaart",
+      "Payment method: Paid as Visa card ending 1234", "Maksemeetod: kaart; Müüja: Seppo OÜ; kaart ****1234",
+      "Payment method Visa 1234   Seppo OÜ   Card", "Soovituslik makseviis: Seppo OÜ kaart",
+      "Makseviis: Seppo OÜ ¦ kaart"]) {
       expect(classifyReceiptDocument(`Kviitung\n${line}`, "k.pdf", "Seppo OÜ"), line).toBe("owner_paid_expense_reimbursement");
     }
+    expect(classifyReceiptDocument("Kviitung\nKokku: 10 €   Makseviis: Seppo OÜ kaart", "k.pdf", "Seppo OÜ")).toBe("purchase_invoice");
+  });
+
+  it.each([
+    "Makseviis: Seppo OÜ kaart (tagasi lükatud)\nMakseviis: isiklik kaart",
+    "Makseviis: Seppo OÜ kaart 5,00 €\nMakseviis: isiklik kaart 95,00 €",
+    "Makseviis: isiklik kaart\nMakseviis: Seppo OÜ kaart",
+    "Makseviis: Seppo OÜ kaart\nPayment status: declined",
+    "Makseviis: Seppo OÜ kaart | Makseviis: sularaha",
+  ])("keeps a declined or split card tender in review (%s)", payment => {
+    expect(classifyReceiptDocument(`Kviitung\n${payment}`, "k.pdf", "Seppo OÜ")).toBe("owner_paid_expense_reimbursement");
   });
 
   it("classifies non-invoice confirmations as reimbursement-style review items", () => {
@@ -3214,6 +3227,12 @@ describe("classifyReceiptDocument", () => {
 
   it("classifies taxi card-terminal receipts as reimbursement-style review items", () => {
     expect(classifyReceiptDocument("Arve nr TG43882106\nMaksemeetod Kaarditerminal\nForus Taxi", "forus.pdf")).toBe("owner_paid_expense_reimbursement");
+  });
+
+  it("recognizes the company's own card on an expense receipt while holding a non-invoice confirmation", () => {
+    const receipt = "Bolt\nKviitung\nMakseviis: Acme OÜ kaart";
+    expect(classifyReceiptDocument(receipt, "bolt.pdf", "Acme OÜ")).toBe("purchase_invoice");
+    expect(classifyReceiptDocument(`${receipt}\nSee ei ole arve`, "bolt.pdf", "Acme OÜ")).toBe("owner_paid_expense_reimbursement");
   });
 
   it("classifies an Anthropic-style payment receipt as payment_receipt (#15)", () => {
@@ -3234,6 +3253,7 @@ describe("classifyReceiptDocument", () => {
       "Link               April 20, 2026   €90.00         2036 1466 3430",
     ].join("\n");
     expect(classifyReceiptDocument(text, "Receipt-2036-1466-3430.pdf")).toBe("payment_receipt");
+    expect(classifyReceiptDocument(`${text}\nPayment method: Acme Ltd card ending 1234\nBolt`, "Receipt-2036-1466-3430.pdf", "Acme Ltd")).toBe("payment_receipt");
   });
 
   it("does not classify a regular invoice that mentions 'Receipt of payment' in body text as payment_receipt", () => {
@@ -5224,6 +5244,7 @@ describe("extractOrderReferences (okt 2026 finding 5)", () => {
     ["Tellimuse nr: TL-2026-0042", ["TL-2026-0042"]],
     // Live 2026-11-28 (Arvutitark): the bank payment's description is this order number.
     ["E-poe tellimuse number: VT-26227153", ["VT-26227153"]],
+    ["Tellimuse number: SOP.3356-6044-2412-51952", ["SOP.3356-6044-2412-51952"]],
     ["Order number 7001234", ["7001234"]],
     ["Order no. A1234567", ["A1234567"]],
     ["Ostukorvi nr: ¦ 100000000002 ¦ KM (24%): ¦ 4,88 EUR", ["100000000002"]],
@@ -5239,6 +5260,7 @@ describe("extractOrderReferences (okt 2026 finding 5)", () => {
     expect(extractOrderReferences("Order no: 123456.ABC")).toEqual([]);
     expect(extractOrderReferences("Order no: 123456.ABC\nOrder no: 123456.DEF")).toEqual([]);
     expect(extractOrderReferences("Order no: 123456.ABC\nOrder no: 1234567")).toEqual(["1234567"]);
+    expect(extractOrderReferences("Order number: ORD1.55\nOrder number: SOP.3356-6044.99")).toEqual([]);
   });
 
   it("keeps the prepayment-reference reading of a continued value unchanged", () => {

@@ -9,10 +9,12 @@ import { REDUCED_VAT_RATES, STANDARD_VAT_RATE_TIMELINE, standardVatRateOn, vatRa
 import { isProjectTransaction } from "../transaction-status.js";
 import { PurchaseVatHistoricalReviewError } from "../company-vat-status.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
+import { invoiceNumbersNamedInText, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE } from "../banking/reconciliation/document-reference.js";
 import { withPurchaseInvoiceLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { MutationIndeterminateError, describeMutationCause, classifyMutationFailure } from "../mutation-outcome.js";
 import { HttpError } from "../http-client.js";
+import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import type { CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem, Transaction } from "../types/api.js";
 import { type ApiContext, tagNotes } from "./crud-tools.js";
 import { applyPurchaseVatDefaults, normalizeVatRate } from "./purchase-vat-defaults.js";
@@ -32,6 +34,20 @@ import type {
 } from "./receipt-inbox-types.js";
 
 const EXACT_MATCH_THRESHOLD = 90;
+const PAYMENT_TEXT_CONFLICT_CONFIDENCE = 85;
+
+function purchaseInvoiceNamedInPayment(
+  namedNumbers: ReadonlySet<string>,
+  supplierId: number | undefined,
+  invoices: readonly PurchaseInvoice[],
+  candidateId = 0,
+) {
+  if (namedNumbers.size === 0 || supplierId === undefined) return undefined;
+  return otherNamedInvoice(namedNumbers, { type: "purchase_invoice", id: candidateId, clients_id: supplierId },
+    invoices.flatMap(invoice => invoice.id !== undefined && invoice.clients_id === supplierId && !isInvalidatedPurchaseInvoice(invoice)
+      ? [{ type: "purchase_invoice" as const, id: invoice.id, clients_id: invoice.clients_id, number: invoice.number }]
+      : []));
+}
 
 export function buildDryRunCreatedInvoicePreview(invoiceNumber: string) {
   return {
@@ -295,6 +311,8 @@ export async function createAndMaybeMatchPurchaseInvoice(
   executionMode: ReceiptBatchExecutionMode,
   legacyExecuteCreate: boolean,
   consumedTransactionIds: Set<number>,
+  /** During a batch mutation pass, null means no bank link was approved for this file. */
+  approvedBankTransactionId?: number | null,
 ): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable">> {
   const file = snapshot.file;
   // The inbox dir-entry name is untrusted (control chars, odd bytes): upload and
@@ -459,7 +477,20 @@ export async function createAndMaybeMatchPurchaseInvoice(
   }
 
   const dryRunMatch = findBestTransactionMatch(bankTransactions, invoiceDraft, consumedTransactionIds);
-  const candidate = dryRunMatch?.candidate;
+  const rawCandidate = dryRunMatch.candidate;
+  const approvedTransaction = rawCandidate ? bankTransactions.find(tx => tx.id === rawCandidate.transaction_id) : undefined;
+  const namedNumbers = invoiceNumbersNamedInText(approvedTransaction?.description);
+  const namedOther = purchaseInvoiceNamedInPayment(namedNumbers, supplierId, context.purchaseInvoices);
+  const multipleInvoices = namedNumbers.size > 1;
+  const candidate = rawCandidate !== undefined && (namedOther !== undefined || multipleInvoices)
+    ? { ...rawCandidate, confidence: Math.min(rawCandidate.confidence, PAYMENT_TEXT_CONFLICT_CONFIDENCE),
+      reasons: [...rawCandidate.reasons, PAYMENT_TEXT_NAMES_OTHER_INVOICE] }
+    : rawCandidate;
+  if (approvedTransaction !== undefined && namedOther !== undefined) {
+    notes.push(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: payment text for transaction ${approvedTransaction.id} names other purchase invoice ${namedOther.id} of this supplier. Review before linking the payment.`);
+  } else if (approvedTransaction !== undefined && multipleInvoices) {
+    notes.push(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: payment text for transaction ${approvedTransaction.id} names multiple invoices. Review the distribution before linking the payment.`);
+  }
   // Base-amount-only matches need a manual distribution in the transaction's
   // currency, even at a high score. Share this eligibility with the dry run,
   // invoice confirmation checks and the eventual bank link.
@@ -467,9 +498,9 @@ export async function createAndMaybeMatchPurchaseInvoice(
     candidate.reasons.includes("exact_base_amount") && !candidate.reasons.includes("exact_amount");
   // Only a candidate approved for automatic linking can gate confirmation of
   // the invoice. Other candidates stay available for later reconciliation.
+  const bankLinkApproved = approvedBankTransactionId === undefined || approvedBankTransactionId === candidate?.transaction_id;
   const canAutoLink = candidate !== undefined &&
-    candidate.confidence >= EXACT_MATCH_THRESHOLD && !crossCurrencyMatch;
-  const approvedTransaction = candidate ? bankTransactions.find(tx => tx.id === candidate.transaction_id) : undefined;
+    candidate.confidence >= EXACT_MATCH_THRESHOLD && !crossCurrencyMatch && bankLinkApproved;
   const approvedSnapshot = approvedTransaction ? snapshotBankTransaction(approvedTransaction) : undefined;
   const approvedClientTransition = approvedSnapshot && supplierId !== undefined && approvedSnapshot.clients_id !== supplierId
     ? { from: approvedSnapshot.clients_id, to: supplierId } : undefined;
@@ -497,7 +528,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
       status: "dry_run_preview",
       created_invoice: buildDryRunCreatedInvoicePreview(extracted.invoice_number),
       bank_match: candidate || dryRunMatch.ambiguous ? { candidate, linked: false, ambiguous: dryRunMatch.ambiguous,
-        top_confidence: dryRunMatch.topConfidence, tied_count: dryRunMatch.tiedCount } : undefined,
+        top_confidence: candidate?.confidence ?? dryRunMatch.topConfidence, tied_count: dryRunMatch.tiedCount } : undefined,
     };
   }
 
@@ -538,7 +569,12 @@ export async function createAndMaybeMatchPurchaseInvoice(
     return { notes, status: "needs_review" as const, creation_partial,
       created_invoice: { id: createdInvoice.id, number: createdInvoice.number, status: createdInvoice.status,
         confirmed: createdInvoice.status === "CONFIRMED", ...(!uploadUncertain ? { uploaded_document: uploadedDocument } : {}) },
-      bank_match: candidate ? { candidate, linked: false } : undefined };
+      bank_match: candidate ? {
+        candidate: changed.includes(PAYMENT_TEXT_NAMES_OTHER_INVOICE)
+          ? { ...candidate, reasons: [...candidate.reasons, PAYMENT_TEXT_NAMES_OTHER_INVOICE] }
+          : candidate,
+        linked: false,
+      } : undefined };
   };
   const rollbackCreatedInvoice = async (reason: string, error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -687,6 +723,12 @@ export async function createAndMaybeMatchPurchaseInvoice(
     if (!isProjectTransaction(fresh) || comparison.snapshot.trusted_direction !== "outgoing") return ["status", "trusted_direction"];
     if (!score.candidate || score.ambiguous || score.candidate.confidence < EXACT_MATCH_THRESHOLD ||
       (score.candidate.reasons.includes("exact_base_amount") && !score.candidate.reasons.includes("exact_amount"))) return ["match_score"];
+    if (namedNumbers.size > 1) return [PAYMENT_TEXT_NAMES_OTHER_INVOICE];
+    if (namedNumbers.size > 0 && supplierId !== undefined) {
+      api.purchaseInvoices.invalidateListCache();
+      const invoices = await api.purchaseInvoices.listAll();
+      if (purchaseInvoiceNamedInPayment(namedNumbers, supplierId, invoices, createdInvoice.id) !== undefined) return [PAYMENT_TEXT_NAMES_OTHER_INVOICE];
+    }
     return undefined;
   };
   if (canAutoLink) {
@@ -748,22 +790,10 @@ export async function createAndMaybeMatchPurchaseInvoice(
     }
   }
 
-  const matchedInvoice: InvoiceSummaryForMatching = {
-    id: createdInvoice.id,
-    clients_id: createdInvoice.clients_id,
-    client_name: createdInvoice.client_name,
-    cl_currencies_id: createdInvoice.cl_currencies_id,
-    number: createdInvoice.number,
-    create_date: createdInvoice.create_date,
-    gross_price: createdInvoice.gross_price,
-    base_gross_price: createdInvoice.base_gross_price,
-    bank_ref_number: createdInvoice.bank_ref_number,
-  };
-  const matchResult = findBestTransactionMatch(bankTransactions, matchedInvoice, consumedTransactionIds);
   const matchedCandidate = candidate;
   let linked = false;
-  if (matchResult.ambiguous) {
-    notes.push(`Skipped bank match because ${matchResult.tiedCount} candidate transactions tied at confidence ${matchResult.topConfidence}; invoice was created without bank link.`);
+  if (dryRunMatch.ambiguous) {
+    notes.push(`Skipped bank match because ${dryRunMatch.tiedCount} candidate transactions tied at confidence ${dryRunMatch.topConfidence}; invoice was created without bank link.`);
   } else if (crossCurrencyMatch && matchedCandidate) {
     notes.push(`Skipped auto-link of transaction ${matchedCandidate.transaction_id} at confidence ${matchedCandidate.confidence}: cross-currency match (base-amount only). Compute the correct distribution amount manually before confirming; invoice was created without bank link.`);
   }
@@ -838,7 +868,9 @@ export async function createAndMaybeMatchPurchaseInvoice(
       // Wrap the untrusted API-error fragment interpolated into this note (#9).
       notes.push(`Could not link matched transaction ${matchedCandidate.transaction_id} to purchase invoice ${createdInvoice.id}: ${wrapUntrustedOcr(message) ?? message}. Invoice was kept without bank link.`);
     }
-  } else if (matchedCandidate && !crossCurrencyMatch) {
+  } else if (matchedCandidate && !crossCurrencyMatch && !bankLinkApproved && matchedCandidate.confidence >= EXACT_MATCH_THRESHOLD) {
+    notes.push(`Skipped auto-link of transaction ${matchedCandidate.transaction_id}: this bank link was not approved for this receipt. Review it in a fresh preview.`);
+  } else if (matchedCandidate && !crossCurrencyMatch && matchedCandidate.confidence < EXACT_MATCH_THRESHOLD) {
     notes.push(`Found transaction candidate ${matchedCandidate.transaction_id}, but confidence ${matchedCandidate.confidence} was below auto-link threshold ${EXACT_MATCH_THRESHOLD}.`);
   }
 
