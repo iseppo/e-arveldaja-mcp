@@ -461,6 +461,41 @@ export function findSplitWithoutMatch(
   return { type, clientsId, readings, split };
 }
 
+/**
+ * The one open invoice the payment text names by its number, of the payee's own client, for the whole payment
+ * (owner decision 2026-11-29: a right invoice number and a right payee settle it even when the bank reference is
+ * stale). Every other named number must be one only voided invoices carry; the invoice must be open (not partially
+ * paid), stated EUR like the payment, equal to the payment to the cent and not matched in this run already.
+ * The caller still checks the bank reference, the direction and the usual confirm gates.
+ */
+export function invoiceNamedByPaymentText(
+  tx: Pick<Transaction, "clients_id" | "bank_account_name">,
+  payment: PaymentTextPayment,
+  namedNumbers: ReadonlySet<string>,
+  pool: readonly NamedInvoicePoolEntry[],
+  allowed: { sale: boolean; purchase: boolean },
+  consumed: ReadonlySet<string> = new Set(),
+): { type: NamedInvoicePoolEntry["type"]; id: number; number: string } | undefined {
+  if (namedNumbers.size === 0 || payment.currency !== "EUR" || !Number.isFinite(payment.amount) || payment.amount <= 0) return undefined;
+  const owners = new Map<string, { type: NamedInvoicePoolEntry["type"]; clientsId: number }>();
+  for (const invoice of pool) {
+    if (invoice.clients_id == null || isInvalidatedPurchaseInvoice(invoice)) continue;
+    if (invoice.type === "sale_invoice" ? !allowed.sale : !allowed.purchase) continue;
+    if (labelledNumberOnInvoice(namedNumbers, tx, invoice) === undefined) continue;
+    owners.set(`${invoice.type}:${invoice.clients_id}`, { type: invoice.type, clientsId: invoice.clients_id });
+  }
+  if (owners.size !== 1) return undefined;
+  const { type, clientsId } = [...owners.values()][0]!;
+  const live = readNamedNumbers(namedNumbers, clientsId, type, pool).filter(reading => reading.state !== "voided");
+  if (live.length !== 1) return undefined;
+  const [reading] = live;
+  const invoice = reading!.invoice;
+  if (reading!.state !== "open" || invoice === undefined || invoice.currency !== "EUR") return undefined;
+  if (!Number.isFinite(invoice.gross_price) || Math.round(invoice.gross_price * 100) !== Math.round(payment.amount * 100)) return undefined;
+  if (consumed.has(`${type === "sale_invoice" ? "sale" : "purchase"}:${invoice.id}`)) return undefined;
+  return { type, id: invoice.id, number: reading!.number };
+}
+
 /** The review reason proposing the split of a payment no single invoice matches, else undefined. */
 export function paymentTextSplitWithoutMatch(
   tx: Pick<Transaction, "clients_id" | "bank_account_name">,

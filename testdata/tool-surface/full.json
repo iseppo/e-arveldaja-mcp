@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 150,
-    "toolsListBytes": 194585,
-    "descriptionsBytes": 31465,
-    "inputSchemasBytes": 126876,
+    "toolsListBytes": 195061,
+    "descriptionsBytes": 31883,
+    "inputSchemasBytes": 126934,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5734
@@ -4058,7 +4058,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Batch-confirm bank transactions with a single high-confidence match (>=90, or ref_number_exact: exact EUR amount + the reference of exactly one open unpaid invoice + a signed direction matching the invoice kind, or document_reference_exact: exact EUR amount + a verified outgoing CAMT direction + payment text naming exactly one open unpaid purchase invoice by its number or order number). DRY RUN by default — the dry run returns a plan_handle enumerating the reviewed confirms; execute=true REQUIRES that handle and confirms exactly the reviewed set.",
+      "description": "Batch-confirm bank transactions with a single high-confidence match (>=90, or ref_number_exact: exact EUR amount + the reference of exactly one open unpaid invoice + a signed direction matching the invoice kind, or document_reference_exact: exact EUR amount + a verified outgoing CAMT direction + payment text naming exactly one open unpaid purchase invoice by its number or order number, or payment_text_invoice_number: payment text naming by its number exactly one open EUR invoice of the payee for the exact amount + a verified direction, while the bank reference identifies no other unpaid invoice). DRY RUN by default — the dry run returns a plan_handle enumerating the reviewed confirms; execute=true REQUIRES that handle and confirms exactly the reviewed set.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4075,7 +4075,7 @@
             "type": "boolean"
           },
           "min_confidence": {
-            "description": "Minimum confidence (default 90). Above 90, ref_number_exact and document_reference_exact no longer admit rows; the conflict checks (a structured reference or payment text naming another invoice, or several) still hold rows for review.",
+            "description": "Minimum confidence (default 90). Above 90, ref_number_exact, document_reference_exact and payment_text_invoice_number no longer admit rows; the conflict checks (a structured reference or payment text naming another invoice, or several) still hold rows for review.",
             "maximum": 100,
             "minimum": 0,
             "type": "number"
@@ -4148,7 +4148,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Merged bank reconciliation entry point. Use mode='suggest' for invoice-match suggestions, mode='dry_run_auto_confirm' or mode='execute_auto_confirm' for exact invoice matches (confidence >= 90, or the ref_number_exact rule: the reference of exactly one open unpaid EUR invoice + the exact EUR amount + a proven direction matching the invoice kind, or the document_reference_exact rule: payment text naming exactly one open unpaid EUR purchase invoice by its number or order number + the exact amount + a verified outgoing CAMT direction; such rows keep their lower confidence and carry auto_confirm_rule), mode='inter_account_dry_run' for own-account transfer detection, and mode='execute_inter_account' (REQUIRES the plan_handle from the dry run) to reconcile the reviewed inter-account transfers.",
+      "description": "Merged bank reconciliation entry point. Use mode='suggest' for invoice-match suggestions, mode='dry_run_auto_confirm' or mode='execute_auto_confirm' for exact invoice matches (confidence >= 90, or the ref_number_exact rule: the reference of exactly one open unpaid EUR invoice + the exact EUR amount + a proven direction matching the invoice kind, or the document_reference_exact rule: payment text naming exactly one open unpaid EUR purchase invoice by its number or order number + the exact amount + a verified outgoing CAMT direction, or the payment_text_invoice_number rule: payment text naming by its number the payee's one open EUR invoice for the exact amount + a verified direction, the bank reference naming no other unpaid invoice; such rows keep their lower confidence and carry auto_confirm_rule), mode='inter_account_dry_run' for own-account transfer detection, and mode='execute_inter_account' (REQUIRES the plan_handle from the dry run) to reconcile the reviewed inter-account transfers.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4179,7 +4179,7 @@
             "type": "integer"
           },
           "min_confidence": {
-            "description": "Minimum confidence threshold for invoice matching modes (auto-confirm default 90). Above 90, ref_number_exact and document_reference_exact no longer admit rows; the conflict checks (a structured reference or payment text naming another invoice, or several) still hold rows for review.",
+            "description": "Minimum confidence threshold for invoice matching modes (auto-confirm default 90). Above 90, ref_number_exact, document_reference_exact and payment_text_invoice_number no longer admit rows; the conflict checks (a structured reference or payment text naming another invoice, or several) still hold rows for review.",
             "maximum": 100,
             "minimum": 0,
             "type": "number"

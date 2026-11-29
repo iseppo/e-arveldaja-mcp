@@ -891,6 +891,59 @@ describe("computeExactMatchProjection payment text naming another invoice", () =
     expect(projection.skipped[0]!.reason).toContain("purchase_invoice #128");
   });
 
+  describe("a right invoice number and payee settle the payment despite a stale reference (owner 2026-11-29)", () => {
+    const paid127 = { ...purchases[0]!, payment_status: "PAID" } as PurchaseInvoice;
+    const run = (rows: Transaction[], open: PurchaseInvoice[], reference: PurchaseInvoice[] = [paid127, ...open]) =>
+      computeExactMatchProjection(rows, [], open, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, reference);
+
+    it("confirms 128 when the reference names paid invoice 127", () => {
+      const projection = run([payment("Arve nr 128")], [purchases[1]!]);
+      expect(projection.skipped).toEqual([]);
+      expect(projection.confirms).toEqual([expect.objectContaining({
+        transactionId: 14379256, invoiceId: 128, autoConfirmRule: "payment_text_invoice_number", matchedDocumentReference: "128" })]);
+    });
+    it("matches the payee by name when the payment carries no client", () => {
+      const row = withSignedCamtMarker({ ...payment("Arve nr 128"), clients_id: null } as Transaction, "DBIT");
+      expect(run([row], [purchases[1]!]).confirms).toEqual([expect.objectContaining({ invoiceId: 128, clientResolution: "set_missing" })]);
+    });
+    it("keeps it in review when the reference still names another unpaid invoice", () => {
+      const open127 = { ...purchases[0]!, gross_price: 120, base_gross_price: 120 } as PurchaseInvoice;
+      const projection = run([payment("Arve nr 128")], [open127, purchases[1]!], [open127, purchases[1]!]);
+      expect(projection.confirms).toEqual([]);
+      expect(projection.skipped[0]!.reason).toContain("bank reference identifies purchase_invoice #127 (nr 127), not paid yet");
+    });
+    it("keeps it in review when the reference names a draft invoice", () => {
+      const draft130 = { ...purchases[0]!, id: 130, number: "130", status: "PROJECT", payment_status: "NOT_PAID" } as PurchaseInvoice;
+      const projection = run([payment("Arve nr 128")], [purchases[1]!], [paid127, draft130, purchases[1]!]);
+      expect(projection.confirms).toEqual([]);
+      expect(projection.skipped[0]!.reason).toContain("purchase_invoice #130 (nr 130), not paid yet");
+    });
+    it.each([
+      ["another supplier's payment", { clients_id: 99, bank_account_name: "Muu OÜ" }, "Arve nr 128"],
+      ["a different amount", { amount: 200, base_amount: 200 }, "Arve nr 128"],
+      ["a second number named", {}, "Arve nr 128, 130"],
+      ["a non-EUR payment", { cl_currencies_id: "USD" }, "Arve nr 128"],
+    ])("does not confirm %s", (_name, changes, description) => {
+      const row = withSignedCamtMarker({ ...payment(description), ...changes } as Transaction, "DBIT");
+      expect(run([row], [purchases[1]!]).confirms).toEqual([]);
+    });
+    it("does not confirm without a verified outgoing direction", () => {
+      const row = { ...payment("Arve nr 128"), description: "Arve nr 128" } as Transaction;
+      expect(run([row], [purchases[1]!]).confirms).toEqual([]);
+    });
+    it("does not confirm a partially paid invoice", () => {
+      const partial = { ...purchases[1]!, payment_status: "PARTIALLY_PAID" } as PurchaseInvoice;
+      expect(run([payment("Arve nr 128")], [partial]).confirms).toEqual([]);
+    });
+    it("settles one invoice only once in a run", () => {
+      const second = withSignedCamtMarker({ ...payment("Arve nr 128"), id: 14379257 } as Transaction, "DBIT");
+      expect(run([payment("Arve nr 128"), second], [purchases[1]!]).confirms.map(c => c.transactionId)).toEqual([14379256]);
+    });
+    it("is off above the default threshold", () => {
+      expect(computeExactMatchProjection([payment("Arve nr 128")], [], [purchases[1]!], 95, [paid127, purchases[1]!]).confirms).toEqual([]);
+    });
+  });
+
   it("does not confirm an order-reference match contradicted by a short invoice number", () => {
     const purchaseWithOrder = { ...purchases[0]!, notes: "Ostukorvi/tellimuse nr: ORDER-2026-117" };
     const invoices = [purchaseWithOrder, purchases[1]!];

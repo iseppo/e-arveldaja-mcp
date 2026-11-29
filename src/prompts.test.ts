@@ -1031,7 +1031,8 @@ describe("registerPrompts", () => {
     expect(text).toContain("Raising `min_confidence` above 90 disables rule admission but preserves conflict checks");
     expect(text).toContain("Read the reason in `manual_review_required`");
     // A document reference confirms only through the guarded Auto-mode rule; the suggestion score never does.
-    expect(text).toContain("`auto_confirm_rule: \"document_reference_exact\"`");
+    expect(text).toContain("`\"document_reference_exact\"`");
+    expect(text).toContain("the bank reference names no other unpaid invoice");
     expect(text).toContain("That suggestion score only ranks; it never confirms anything.");
     // already_handled rows without a mirror proposal are never offered for deletion.
     expect(text).toContain("Rows WITHOUT `mirror_proposal` are only listed for the owner");

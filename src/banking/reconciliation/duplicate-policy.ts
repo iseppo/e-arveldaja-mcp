@@ -15,7 +15,7 @@ import { transactionCurrency } from "./amount-resolution.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
-import { countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, voidedNamedInvoiceNote } from "./document-reference.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, voidedNamedInvoiceNote } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
@@ -394,6 +394,45 @@ export function computeExactMatchProjection(
           reason: `document_reference_review: purchase_invoice #${inv.id} is named in the payment text but ${gap}; no other invoice is matched in its place. Review it before confirming.`,
         });
         continue;
+      }
+    }
+    if (candidates.length === 0 && documentRuleApplies) {
+      // The text names one open invoice of the payee by its number, for the exact amount: it settles that invoice
+      // even when the bank reference is stale (a reused reference of an already-paid invoice), owner decision
+      // 2026-11-29. A reference that still identifies another unpaid invoice leaves the choice to the owner.
+      const named = invoiceNamedByPaymentText(tx, payment, namedNumbers, readingPool,
+        { sale: eligibility.allowSaleInvoices, purchase: eligibility.allowPurchaseInvoices }, consumedInvoiceKeys);
+      const inv = named === undefined ? undefined : named.type === "sale_invoice" ? salesById.get(named.id) : purchasesById.get(named.id);
+      if (named !== undefined && inv !== undefined && inv.status === "CONFIRMED" && isUnpaidPaymentStatus(inv.payment_status)
+        && explicitCurrency(inv.cl_currencies_id) === "EUR" && hasProvenDirectionFor(tx, named.type)) {
+        // Every not-yet-paid invoice carrying the reference counts, drafts included; paid and voided ones do not.
+        const ref = tx.ref_number?.trim();
+        const unpaidWithRef = (inv: SaleInvoice | PurchaseInvoice) =>
+          !isInvalidatedPurchaseInvoice(inv) && inv.payment_status !== "PAID" && inv.bank_ref_number?.trim() === ref;
+        const referenced = ref
+          ? [
+              ...referenceSales.filter(unpaidWithRef).map(other => ({ type: "sale_invoice" as const, inv: other as SaleInvoice | PurchaseInvoice, number: saleInvoiceNumber(other) })),
+              ...referencePurchases.filter(unpaidWithRef).map(other => ({ type: "purchase_invoice" as const, inv: other as SaleInvoice | PurchaseInvoice, number: other.number ?? "" })),
+            ].filter(other => other.type !== named.type || other.inv.id !== named.id)
+          : [];
+        const label = invoiceLabel(named.type, named.id, named.number);
+        if (referenced.length > 0) {
+          skipped.push({
+            transaction_id: tx.id,
+            reason: `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: the payment text names ${label}, open, ${(inv.gross_price ?? 0).toFixed(2)} EUR, `
+              + `but the bank reference identifies ${referenced.map(other => invoiceLabel(other.type, other.inv.id!, other.number)).join(", ")}, not paid yet. `
+              + `Ask which invoice this payment settles; nothing is confirmed until then.`,
+          });
+          continue;
+        }
+        const { confidence, reasons } = matchScore(tx, inv, tx.amount);
+        candidates = [{
+          type: named.type, id: named.id, number: named.number,
+          client_name: inv.client_name ?? "", clients_id: inv.clients_id,
+          gross_price: inv.gross_price ?? 0, payment_status: inv.payment_status ?? "NOT_PAID",
+          partially_paid_warning: false, confidence, match_reasons: reasons,
+          auto_confirm_rule: "payment_text_invoice_number", matched_document_reference: named.number,
+        }];
       }
     }
     if (candidates.length > 1) {

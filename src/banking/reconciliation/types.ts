@@ -76,7 +76,7 @@ export interface ExactConfirmDescriptor {
   /** Set when the match was admitted by the ref-number + exact-amount rule
    * (see duplicate-policy isRefNumberExactMatch) or chosen by the
    * document-reference rule (documentReferenceRuleGap), not by its score. */
-  autoConfirmRule?: "ref_number_exact" | "document_reference_exact";
+  autoConfirmRule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number";
   /** document_reference_exact: the invoice or order number the payment text names. */
   matchedDocumentReference?: string;
   /** How the confirm reconciles the transaction's client with the invoice's.

@@ -25,7 +25,7 @@ export interface MatchCandidate {
   match_reasons: string[];
   /** Set when the candidate is admitted to (or chosen within) the
    * exact-confirm set by a guarded rule rather than by its score alone. */
-  auto_confirm_rule?: "ref_number_exact" | "document_reference_exact";
+  auto_confirm_rule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number";
   /** document_reference_exact: the invoice or order number the payment text names. */
   matched_document_reference?: string;
 }

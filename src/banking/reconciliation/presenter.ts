@@ -82,7 +82,7 @@ export type ReconExactMatchConfirmRow = {
     id: number;
     number: string;
     confidence: number;
-    auto_confirm_rule?: "ref_number_exact" | "document_reference_exact";
+    auto_confirm_rule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number";
     /** document_reference_exact: the invoice or order number the payment text names (sandbox-wrapped). */
     matched_document_reference?: string;
   };
@@ -777,6 +777,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   // so the approval names them.
   const refRuleConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "ref_number_exact");
   const documentRuleConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "document_reference_exact");
+  const textNumberConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "payment_text_invoice_number");
   const directionUnproven = projection.skipped.filter(row => row.reason.startsWith("direction_unproven:"));
   // Rows withheld because several invoices, or one ineligible named invoice,
   // compete for the payment: itemised so the operator reviews them inline.
@@ -789,6 +790,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     [dryRun ? "would_confirm" : "confirmed"]: confirmedCount,
     ref_number_exact: refRuleConfirms.length,
     document_reference_exact: documentRuleConfirms.length,
+    payment_text_invoice_number: textNumberConfirms.length,
     skipped: projection.skipped.length,
     direction_unproven: directionUnproven.length,
     ambiguous_invoice_candidates: ambiguousCandidates.length,
@@ -822,6 +824,14 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     message: `Transaction ${descriptor.transactionId} is in the ${dryRun ? "proposed" : "executed"} confirm set against ${descriptor.invoiceType} #${descriptor.invoiceId} `
       + `by the document_reference_exact rule (confidence ${descriptor.confidence}): its payment text names this one open unpaid EUR purchase invoice, `
       + "the amount is exact and the outgoing direction is checksum-verified. Approve this batch only if every proposed match is acceptable.",
+  })), moreHint));
+  warnings.push(...cappedWarnings("payment_text_invoice_number", textNumberConfirms.map(descriptor => ({
+    item_id: String(descriptor.transactionId),
+    code: "payment_text_invoice_number",
+    message: `Transaction ${descriptor.transactionId} is in the ${dryRun ? "proposed" : "executed"} confirm set against ${descriptor.invoiceType} #${descriptor.invoiceId} `
+      + `(nr ${descriptor.invoiceNumber}) by the payment_text_invoice_number rule (confidence ${descriptor.confidence}): its payment text names this invoice's number, `
+      + "it is the payee's only open EUR invoice of that number, the amount is exact and the direction is verified; the bank reference identifies no other unpaid invoice. "
+      + "Approve this batch only if every proposed match is acceptable.",
   })), moreHint));
   for (const [code, rows] of [
     ["direction_unproven", directionUnproven],
@@ -981,6 +991,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     warningHints: {
       ref_number_exact: moreHint,
       document_reference_exact: moreHint,
+      payment_text_invoice_number: moreHint,
       direction_unproven: moreHint,
       ambiguous_invoice_candidates: moreHint,
       document_reference_review: moreHint,

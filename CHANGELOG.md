@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-11-29
+
+### Changed
+
+- **A payment whose text names the right invoice number and goes to the right payee is confirmed automatically, even when its bank reference is an old one.** Before, a payment saying "Arve nr 129" for exactly invoice 129's amount, but carrying invoice 127's reference number (reused from an earlier payment), was left for you to match by hand. Now it is in the automatic confirm set, as long as the reference does not point to another unpaid invoice; then you are still asked which invoice it settles. Details: new auto-confirm rule `payment_text_invoice_number` (at the default `min_confidence` only): a row no score or reference rule matches is taken when its visible text names by number exactly one open (not partially paid) confirmed EUR invoice of the payee (client id, or the same full name when the row has none), any other named number is carried only by voided invoices, the EUR amount equals the invoice total to the cent, the CAMT direction is checksum-verified for the invoice kind, and no other invoice that is not paid or voided (drafts included) carries the row's `ref_number` (else `payment_text_names_other_invoice` with both invoices). The dry run counts and itemises these rows (`payment_text_invoice_number`); every other confirm gate still applies (live 2026-11-29: Meening payment 14483664 → invoice 129).
+
 ## [0.44.0] - 2026-11-29
 
 ### Fixed
