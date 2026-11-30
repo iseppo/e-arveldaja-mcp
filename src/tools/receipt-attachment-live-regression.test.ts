@@ -125,6 +125,8 @@ describe("precise API pre-register failure classification", () => {
     const result = await run(fake, false);
     expect(result.status).toBe("failed");
     expect(fake.calls.some(c => c.path.endsWith("/register"))).toBe(true);
-    expect(fake.calls.some(c => c.path.endsWith("/invalidate"))).toBe(true);
+    // The rejected draft is still PROJECT, so it is deleted, never invalidated.
+    expect(fake.calls.some(c => c.method === "DELETE" && c.path === "/purchase_invoices/5555771")).toBe(true);
+    expect(fake.calls.some(c => c.path.endsWith("/invalidate"))).toBe(false);
   });
 });

@@ -36,11 +36,13 @@ async function expectNoPost(promise: Promise<unknown>, fake: ReturnType<typeof f
   expect(fake.writes()).toEqual([]);
 }
 
-async function expectInvalidated(promise: Promise<unknown>, fake: ReturnType<typeof fakeEarveldaja>, totalsPatches: number) {
+async function expectDeleted(promise: Promise<unknown>, fake: ReturnType<typeof fakeEarveldaja>, totalsPatches: number) {
+  await expect(promise).rejects.toMatchObject({ name: "InvoiceCreationError", cleanup: "deleted" });
   await expect(promise).rejects.toBeInstanceOf(InvoiceCreationError);
   expect(fake.posts()).toHaveLength(1);
   expect(fake.totalsPatches()).toHaveLength(totalsPatches);
-  expect(fake.invalidations()).toHaveLength(1);
+  expect(fake.deletions()).toHaveLength(1);
+  expect(fake.invalidations()).toEqual([]);
   expect(fake.registers()).toEqual([]);
 }
 
@@ -108,9 +110,9 @@ describe("7. P2: the first read-back must be the intended rows", () => {
     ["a substituted row base net", tamper(([row]) => [{ ...row, base_total_net_price: 150 }])],
     ["an inconsistent row VAT", tamper(([row]) => [{ ...row, vat_amount: 20 }])],
     ["a conflicting row gross override", tamper(([row]) => [{ ...row, project_no_vat_gross_price: 130 }])],
-  ])("%s → draft invalidated, zero totals PATCH", async (_label, onGet) => {
+  ])("%s → draft deleted, zero totals PATCH", async (_label, onGet) => {
     const fake = fakeEarveldaja({ onGet });
-    await expectInvalidated(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 0);
+    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 0);
   });
 });
 
@@ -138,16 +140,16 @@ describe("8. P3: the stored draft after the PATCH must be the intended one, prov
     ["a changed rate", rowsChanged((row) => ({ ...row, vat_rate_dropdown: "22" }))],
     ["reversed_vat_id introduced", rowsChanged((row) => ({ ...row, reversed_vat_id: 1 }))],
     ["a conflicting project_no_vat_gross_price", rowsChanged((row) => ({ ...row, project_no_vat_gross_price: 130 }))],
-  ])("%s → draft invalidated", async (_label, onGet) => {
+  ])("%s → draft deleted", async (_label, onGet) => {
     const fake = fakeEarveldaja({ onGet });
-    await expectInvalidated(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 1);
+    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 1);
   });
 
-  it("a VAT 24.01 / 23.99 redistribution between two rows → draft invalidated", async () => {
+  it("a VAT 24.01 / 23.99 redistribution between two rows → draft deleted", async () => {
     const fake = fakeEarveldaja({
       onGet: rowsChanged((row, index) => ({ ...row, vat_amount: index === 0 ? 24.01 : 23.99 })),
     });
-    await expectInvalidated(fake.purchaseInvoices.createAndSetTotals(data([row24(100), row24(100, 6000)]), 48, 248, false, chart()), fake, 1);
+    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100), row24(100, 6000)]), 48, 248, false, chart()), fake, 1);
   });
 });
 
@@ -158,7 +160,7 @@ describe("9a. row base net (EUR rows)", () => {
     const fake = fakeEarveldaja({
       onGet: (invoice, nth) => (nth === 2 ? { ...invoice, items: invoice.items.map(baseSwap) } : invoice),
     });
-    await expectInvalidated(fake.purchaseInvoices.createAndSetTotals(data([row24(100), row24(100, 6000)]), 48, 248, false, chart()), fake, 1);
+    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100), row24(100, 6000)]), 48, 248, false, chart()), fake, 1);
   });
 
   it("the same stored draft at confirm → P4 holds, zero register", async () => {
@@ -266,7 +268,7 @@ describe("10b. EUR only", () => {
     const fake = fakeEarveldaja({
       onGet: (invoice, nth) => (nth === 2 ? { ...invoice, base_net_price: 806.45, base_vat_price: 193.55, base_gross_price: 1000 } : invoice),
     });
-    await expectInvalidated(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 1);
+    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 1);
   });
 
   it("a stored EUR draft with such base amounts → P4 holds, zero register", async () => {

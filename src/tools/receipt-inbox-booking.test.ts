@@ -8,7 +8,7 @@ vi.mock("../bank-posting-duplicate-guard.js", async (importOriginal) => ({
   formatDuplicatePostingWarnings: vi.fn().mockReturnValue([]),
 }));
 
-import { createAndMaybeMatchPurchaseInvoice, resolveReceiptVatRateDropdown } from "./receipt-inbox-booking.js";
+import { createAndMaybeMatchPurchaseInvoice, discardAndReport, resolveReceiptVatRateDropdown } from "./receipt-inbox-booking.js";
 import { sha256Hex } from "./receipt-inbox-files.js";
 
 const file = {
@@ -216,5 +216,32 @@ describe("receipt inbox booking — receipt source amount gate (live smoke 1d50f
       expect(result.notes.join(" ")).toContain("purchase_totals_mismatch");
       expect(createAndSetTotals).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe("discardAndReport audit trail", () => {
+  const messages = {
+    reason: "source document upload failed",
+    onDiscarded: (id: number, outcome: string) => `${outcome} ${id}`,
+    onDiscardFailed: (id: number, message: string) => `failed ${id}: ${message}`,
+  };
+
+  it.each(["deleted", "invalidated"] as const)("records a %s discard in the local audit log", async outcome => {
+    vi.mocked(logAudit).mockClear();
+    const api = { purchaseInvoices: { discardCreatedInvoice: vi.fn().mockResolvedValue(outcome) } } as never;
+    const notes: string[] = [];
+    expect(await discardAndReport(api, { id: 9101 }, notes, messages)).toBeUndefined();
+    expect(notes).toEqual([`${outcome} 9101`]);
+    expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
+      tool: "process_receipt_batch", action: outcome === "deleted" ? "DELETED" : "INVALIDATED", entity_type: "purchase_invoice", entity_id: 9101,
+    }));
+  });
+
+  it("writes no discard audit entry when the cleanup fails", async () => {
+    vi.mocked(logAudit).mockClear();
+    const api = { purchaseInvoices: { discardCreatedInvoice: vi.fn().mockRejectedValue(new Error("refused")) } } as never;
+    const notes: string[] = [];
+    expect(await discardAndReport(api, { id: 9102 }, notes, messages)).toBe("refused");
+    expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   });
 });

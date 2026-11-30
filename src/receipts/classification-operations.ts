@@ -549,7 +549,10 @@ function historyAccountBindingRefusal(accountId: number, transaction: Transactio
       ? account?.transaction_out_bindable === true || (account?.transaction_out_user_bindable === true && account.transaction_out_user_bindable_set === true)
       : false;
   if (account?.is_valid === true && account.is_disabled !== true && bindable) return undefined;
-  return `Account ${accountId} cannot be used on an ${direction ?? "unknown-direction"} bank row in e-arveldaja. Review its eligibility and enable it in the chart settings, or book a separate journal and remove the bank row after verifying that journal and approving the deletion.`;
+  return `Account ${accountId} cannot be used on an ${direction ?? "unknown-direction"} bank row in e-arveldaja. ` +
+    "Book a journal on the row's date instead (bank line on the row's bank dimension, document_number \"BANK:<the row's bank reference>\" so a statement re-import recognises it), " +
+    "then delete the bank row after verifying that journal and with the owner's approval. A purchase invoice fits only an outgoing expense, never a refund or other incoming row. " +
+    "If your chart allows it, you can instead enable the account for bank rows in the chart settings.";
 }
 
 /** The distribution a plan-bound apply confirms the row with, re-derived from fresh history. */

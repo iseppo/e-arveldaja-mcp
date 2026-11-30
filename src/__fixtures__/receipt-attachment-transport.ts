@@ -66,6 +66,12 @@ export function receiptAttachmentTransport(options: ReceiptTransportOptions) {
       stored = { ...stored, ...body, base_net_price: stored.net_price, base_vat_price: body.vat_price, base_gross_price: body.gross_price, items: body.items.map(normalize) };
       return { code: 200 };
     }),
+    delete: vi.fn(async (path: string) => {
+      calls.push({ method: "DELETE", path });
+      if (path !== `/purchase_invoices/${id}`) throw new Error(`Unexpected DELETE ${path}`);
+      stored = { ...stored, is_deleted: true };
+      return { code: 200 };
+    }),
     request: vi.fn(async (path: string, init: any) => {
       calls.push({ method: init.method, path, body: structuredClone(init.body) });
       if (init.method !== "PUT" || path !== `/purchase_invoices/${id}/document_user`) throw new Error(`Unexpected request ${path}`);

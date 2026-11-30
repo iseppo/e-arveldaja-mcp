@@ -415,6 +415,25 @@ describe("recommend_workflow", () => {
     }]);
   });
 
+  it.each(["what else stands out at year end", "close the year 2026", "aastalõpp"])("routes the year-end goal %s to prepare_year_end_close", async (goal) => {
+    const payload = await callOnProfile("standard", { goal });
+    expect(payload.recommended_workflow).toMatchObject({ id: "year-end-close", prompt: "month-end-close" });
+    expect(payload.next_actions).toEqual([expect.objectContaining({ tool: "prepare_year_end_close", args: { year: "<YYYY>" } })]);
+  });
+
+  it("falls back to the December checklist when the year-end tools are not registered", async () => {
+    const { handler } = getRecommendWorkflowHarness({ enableAnnualReport: false });
+    const payload = parseToolPayload<RecommendPayload>((await runWithToolProfile("standard", () => handler({ goal: "year end close" }))).content[0]!.text);
+    expect(payload.recommended_workflow.id).toBe("year-end-close");
+    expect(payload.next_actions.map(action => [action.tool, action.args])).toEqual([["month_end_close_checklist", { month: "<YYYY>-12" }]]);
+    const guided = await callOnProfile("guided", { goal: "year end close" });
+    expect(guided.next_actions.map(action => [action.tool, action.args])).toEqual([["run_accounting_report", { report: "month_end", month: "<YYYY>-12" }]]);
+  });
+
+  it("still routes a month-end goal to the month-end workflow", async () => {
+    expect((await callOnProfile("standard", { goal: "month end close" })).recommended_workflow.id).toBe("month-end-close");
+  });
+
   it("keeps the granular month-end checklist on full without the guided alternative", async () => {
     const payload = await callOnProfile("full", { goal: "month end close" });
     expect(payload.next_actions.map(action => action.tool)).toEqual(["month_end_close_checklist"]);

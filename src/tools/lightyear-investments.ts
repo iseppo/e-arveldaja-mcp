@@ -57,6 +57,9 @@ import { BookingGuard, formatDocNumber, type DocKey } from "../booking-guard.js"
 import { isStrictDate } from "../strict-date.js";
 import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import type { Account, AccountDimension, Journal } from "../types/api.js";
+import { findUnregisteredDrafts } from "./account-balance.js";
+import { listAccountDimensionPostings } from "../account-postings.js";
+import { isOpeningBalanceJournal } from "../opening-balance-journal.js";
 import {
   ecbProvenanceFingerprint,
   fxOutcomeKey,
@@ -3455,6 +3458,8 @@ interface TradesProjection {
   newEntries: number;
   /** FX warnings dropped because the row is already booked or its ticker skipped. */
   suppressedWarnings?: LightyearSuppressedWarnings;
+  /** Rows waiting for the USD pool opening, aggregated into one owner decision. */
+  usdPoolOpening?: UsdPoolOpeningDecision;
 }
 
 interface TradesProjectionParams {
@@ -4494,6 +4499,8 @@ export type LightyearTradesPayload = Partial<LightyearDraftConfirmationFields> &
   warnings?: string[];
   /** Counts of FX warnings left out: rows already booked, or tickers skipped. Only when > 0. */
   suppressed_warnings?: LightyearSuppressedWarnings;
+  /** One aggregated owner decision when USD rows wait for the pool opening (usd_pool_checkpoint_missing). */
+  needs_decision?: UsdPoolOpeningDecision[];
   plan_handle?: string;
   execution_report?: PlanExecutionReport;
   note?: string;
@@ -4545,6 +4552,7 @@ function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
       projection.suppressedWarnings.already_booked + projection.suppressedWarnings.skipped_ticker > 0
       ? { suppressed_warnings: projection.suppressedWarnings }
       : {}),
+    ...(projection.usdPoolOpening !== undefined ? { needs_decision: [projection.usdPoolOpening] } : {}),
     ...(input.planHandle !== undefined ? { plan_handle: input.planHandle } : {}),
     ...(input.executionReport !== undefined ? { execution_report: input.executionReport } : {}),
     ...(dryRun
@@ -5166,6 +5174,70 @@ function firstPoolBarrier(
   return { barrier: found[0] ?? null, unproven };
 }
 
+/** Statement references that already have a live `LY:<ref>` or bare-reference journal. */
+function bookedStatementRefs(rows: readonly AccountStatementRow[], journals: readonly Journal[]): Set<string> {
+  const liveNumbers = new Set(journals.filter(j => j.is_deleted !== true).map(j => j.document_number));
+  return new Set(rows.map(row => row.reference).filter(ref => liveNumbers.has(`LY:${ref}`) || liveNumbers.has(ref)));
+}
+
+/** Per-row text of a row waiting for the pool opening when the run carries the aggregated decision. */
+const USD_POOL_OPENING_WAITING_MESSAGE = "Waits for the USD pool starting balance (one-time setup); see needs_decision.";
+
+const USD_POOL_OPENING_AS_OF_RULE = "The day before the earliest USD pool row of this statement (a retained USD distribution, a USD sale kept in USD, a buy paid from USD held at Lightyear, or a USD→EUR conversion with no trade) that has no LY:<reference> or bare-reference journal yet. The opening stands at 23:59:59 of as_of, so that row and every later one are booked by these tools, and the pool rows already in the books are all before it. Rows outside this statement are not seen.";
+
+/** The aggregated owner decision of a trades run whose USD pool rows wait for an approved opening. */
+export interface UsdPoolOpeningDecision {
+  code: "usd_pool_checkpoint_missing";
+  title: "USD pool starting balance (one-time setup)";
+  rows_waiting: number;
+  earliest_waiting_date: string;
+  /** {@link USD_POOL_OPENING_AS_OF_RULE}; null when the statement shows no unbooked pool row with a valid time. */
+  suggested_as_of: string | null;
+  suggested_as_of_rule: string;
+  /** A statement row after suggested_as_of that refuses pool bookings even with the opening (its review code and day). */
+  blocked_after_suggested_as_of?: { code: FxReviewCode; date: string };
+  file_requirement: string;
+  meaning: string;
+  next_action: { tool: "book_lightyear_fx_revaluation"; args: { mode: "opening"; as_of?: string; broker_account: number; broker_dimension_id?: number; dry_run: true } };
+}
+
+function usdPoolOpeningDecision(
+  rows: AccountStatementRow[],
+  journals: readonly Journal[],
+  waitingDates: readonly string[],
+  broker: { account: number; dimensionId?: number },
+): UsdPoolOpeningDecision {
+  const booked = bookedStatementRefs(rows, journals);
+  const pool = classifyLightyearStatementPool(rows, KNOWN_CASH_EQUIVALENT_TICKERS);
+  let earliest: PoolOrder | null = null;
+  for (const event of pool.events) {
+    if (event.ts === null || !LOGGED_POOL_ROLES.has(event.role) || booked.has(event.ref)) continue;
+    const order = eventOrder(event.ref, event.ts);
+    if (earliest === null || compareOrder(order, earliest) < 0) earliest = order;
+  }
+  const dayOf = (ts: number) => new Date(ts * 1000).toISOString().slice(0, 10);
+  const suggested = earliest === null ? null : dayOf(earliest.ts - 86400);
+  const barrier = suggested === null
+    ? null
+    : firstPoolBarrier(rows, null, new Set(), booked, checkpointOrder("opening", suggested), { ts: Number.MAX_SAFE_INTEGER, rank: 1, ref: "" }).barrier;
+  const count = waitingDates.length;
+  return {
+    code: "usd_pool_checkpoint_missing",
+    title: "USD pool starting balance (one-time setup)",
+    rows_waiting: count,
+    earliest_waiting_date: [...waitingDates].sort()[0]!,
+    suggested_as_of: suggested,
+    suggested_as_of_rule: USD_POOL_OPENING_AS_OF_RULE,
+    ...(barrier !== null ? { blocked_after_suggested_as_of: { code: barrier.code, date: dayOf(barrier.ts) } } : {}),
+    file_requirement: "A Lightyear AccountStatement CSV from the account's first day through at least as_of (the replay starts from an empty USD position); afterwards book_lightyear_trades needs a statement that starts no later than the day after as_of and covers these rows.",
+    meaning: `${count} USD row(s) are skipped because the USD held at Lightyear (cash + ICSUSSDP) has no approved starting balance. Setting it is a one-time step that books nothing: book_lightyear_fx_revaluation mode "opening" replays the statement to as_of, values that USD at the ECB rate and, after the owner approves it, stores it as the pool's start. Without it these rows stay skipped. Do not book them by hand: a pool row booked outside the pool cannot be logged later and blocks every later USD pool booking. After storing the opening, book retained USD distributions (fx_source "ecb"), then re-run this dry run.`,
+    next_action: {
+      tool: "book_lightyear_fx_revaluation",
+      args: { mode: "opening", ...(suggested !== null ? { as_of: suggested } : {}), broker_account: broker.account, ...(broker.dimensionId !== undefined ? { broker_dimension_id: broker.dimensionId } : {}), dry_run: true },
+    },
+  };
+}
+
 /**
  * Opening replay rows: the cash delta is the statement's own cash rule
  * ({@link getStatementRowCashDelta}) — a USD→EUR conversion takes its gross,
@@ -5177,6 +5249,63 @@ function openingReplayRows(rows: readonly AccountStatementRow[]): OpeningReplayR
     ccy: row.ccy, quantity: row.quantity, price_per_share: row.price_per_share,
     cash_delta: getStatementRowCashDelta(row)?.amount ?? null,
   }));
+}
+
+/** The books' USD carrying value next to an opening valuation, or why it cannot be read. */
+export type OpeningCarryingValue =
+  | { books_carrying_value: number; carrying_value_difference: number; carrying_value_basis: { broker_balance_eur: number; lightyear_eur_cash: number } }
+  | { carrying_value_unavailable: { reason: "journals_unreadable" | "unregistered_drafts" | "opening_balance_unattributed" | "eur_replay_unproven" | "other_currency_cash"; message: string } };
+
+/**
+ * Books' USD carrying value at as_of = registered broker account/dimension balance at as_of minus the EUR
+ * position Lightyear shows (EUR cash + BRICEKSP units at 1.00, replayed from the statement like the USD).
+ * Difference = carrying value − target_eur. Shown, never booked or bound in the plan.
+ */
+async function openingCarryingValue(
+  api: ApiContext,
+  rows: readonly AccountStatementRow[],
+  asOf: string,
+  broker: { account: number; dimensionId?: number },
+  targetEurCents: number,
+): Promise<OpeningCarryingValue> {
+  const unavailable = (reason: Extract<OpeningCarryingValue, { carrying_value_unavailable: unknown }>["carrying_value_unavailable"]["reason"], message: string): OpeningCarryingValue =>
+    ({ carrying_value_unavailable: { reason, message } });
+  const asOfTs = endOfDaySeconds(asOf);
+  const replayRows = openingReplayRows(rows);
+  const eur = replayUsdOpening(replayRows, asOfTs, KNOWN_CASH_EQUIVALENT_TICKERS, "EUR");
+  if (!eur.ok) return unavailable("eur_replay_unproven", "The statement's EUR cash and BRICEKSP units cannot be replayed from an empty start (a negative balance, a fund row not priced at 1.00 or an amount finer than a cent).");
+  const otherCash = new Map<string, number>();
+  for (const row of replayRows) {
+    const ccy = row.ccy.trim().toUpperCase();
+    if (row.ts === null || row.ts > asOfTs || ccy === "EUR" || ccy === "USD" || row.cash_delta === null) continue;
+    otherCash.set(ccy, (otherCash.get(ccy) ?? 0) + row.cash_delta);
+  }
+  const other = [...otherCash].filter(([, amount]) => Math.abs(amount) >= 0.005).map(([ccy]) => ccy);
+  if (other.length > 0) return unavailable("other_currency_cash", `Lightyear holds ${other.join(", ")} cash at as_of, which the broker balance carries at an unknown EUR value.`);
+  let journals: Journal[];
+  try {
+    journals = await api.journals.listAllWithPostings();
+  } catch {
+    return unavailable("journals_unreadable", "The journals could not be read; compare the broker balance by hand (compute_account_balance).");
+  }
+  const drafts = findUnregisteredDrafts(journals, broker.account, { dateTo: asOf, dimensionId: broker.dimensionId });
+  if (drafts.journal_count > 0) return unavailable("unregistered_drafts", `${drafts.journal_count} unconfirmed journal(s) post to the broker account up to as_of (ids ${drafts.journal_ids.slice(0, 20).join(", ")}); confirm or delete them first.`);
+  if (broker.dimensionId !== undefined && journals.some(j => isOpeningBalanceJournal(j) && j.registered && !j.is_deleted && j.effective_date <= asOf
+    && (j.postings ?? []).some(p => !p.is_deleted && p.accounts_id === broker.account && p.accounts_dimensions_id == null && (p.base_amount ?? p.amount) !== 0))) {
+    return unavailable("opening_balance_unattributed", "The API INITIAL opening balance posts to the broker account without a dimension, so the dimension's balance is incomplete.");
+  }
+  let brokerCents = 0;
+  for (const posting of listAccountDimensionPostings(journals, broker.account, { dateTo: asOf })) {
+    if (broker.dimensionId !== undefined && posting.accounts_dimensions_id !== broker.dimensionId) continue;
+    brokerCents += Math.round(posting.amount * 100) * (posting.type === "D" ? 1 : -1);
+  }
+  const eurCents = eur.value.cash_cents + eur.value.fund_units_cents;
+  const carrying = brokerCents - eurCents;
+  return {
+    books_carrying_value: carrying / 100,
+    carrying_value_difference: (carrying - targetEurCents) / 100,
+    carrying_value_basis: { broker_balance_eur: brokerCents / 100, lightyear_eur_cash: eurCents / 100 },
+  };
 }
 
 export { openingReplayRows as openingReplayRowsForTesting, getStatementRowCashDelta as statementRowCashDeltaForTesting };
@@ -5227,6 +5356,11 @@ export type LightyearFxRevaluationPayload = Partial<LightyearDraftConfirmationFi
   journal_id?: number;
   postings?: LyPosting[];
   replay?: OpeningReplaySummary;
+  /** Opening dry run: the books' USD carrying value and its difference to target_eur (shown, not booked). */
+  books_carrying_value?: number;
+  carrying_value_difference?: number;
+  carrying_value_basis?: { broker_balance_eur: number; lightyear_eur_cash: number };
+  carrying_value_unavailable?: { reason: string; message: string };
   review_reason?: { code: FxReviewCode; message: string; detail?: string };
   usd_pool_notes?: string[];
   plan_handle?: string;
@@ -5363,6 +5497,19 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     api, store: input.store, key: input.poolKey, rows, extraction, pool: poolTrades, fundingTickers, fxOutcomes, inLock: input.inLock, held: readiness.held,
     period: input.period, conversions, heldConversions,
   });
+  // Rows waiting for the pool opening get one aggregated decision; their per-row text points to it (code kept).
+  const isWaiting = (reason: FxReviewReason | null) => reason?.code === "usd_pool_checkpoint_missing";
+  const waitingTrades = poolTrades.filter(t => isWaiting(t.fx_review_reason) && readiness.held.get(t.reference) !== "reference_conflict" && readiness.held.get(t.reference) !== "reference_journal_date_mismatch");
+  const waitingConversions = conversions.filter(c => isWaiting(c.review_reason) && !ownRefCandidates.has(c.reference));
+  const waitingDates = [...waitingTrades.map(t => t.date), ...waitingConversions.map(c => c.date)];
+  const usdPoolOpening = waitingDates.length > 0
+    ? usdPoolOpeningDecision(rows, guard.journals, waitingDates, { account: input.accounts.broker_account, dimensionId: input.accounts.broker_dimension_id })
+    : undefined;
+  if (usdPoolOpening) {
+    const waiting: FxReviewReason = { code: "usd_pool_checkpoint_missing", message: USD_POOL_OPENING_WAITING_MESSAGE };
+    for (const trade of waitingTrades) trade.fx_review_reason = waiting;
+    for (const conversion of waitingConversions) conversion.review_reason = waiting;
+  }
   const poolRefs = new Set(poolTrades.map(t => t.reference));
   const relevantFxWarnings = extraction.warnings.filter(warning => {
     if (skipSet.has(warning.ticker)) { suppressedWarnings.skipped_ticker += 1; return false; }
@@ -5385,6 +5532,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     ...input.accounts, poolKey: input.poolKey, conversions,
   });
   projection.suppressedWarnings = suppressedWarnings;
+  if (usdPoolOpening) projection.usdPoolOpening = usdPoolOpening;
   const poolRows = toPoolStatementRows(rows);
   for (const command of projection.commands) if (command.poolEvent) command.poolEvent = withPoolSource(command.poolEvent, poolRows);
   return { projection, fxOutcomes };
@@ -5713,7 +5861,7 @@ export function registerLightyearTools(
   );
 
   registerTool(server, "book_lightyear_trades",
-    "Book Lightyear stock Buy/Sell trades. DRY RUN by default. For sells, capital_gains_file is required for FIFO cost basis and recognized gain/loss. A USD trade with no 1:1 conversion goes through the USD pool (the USD held at Lightyear): a sell kept in USD is valued at the ECB rate and matched to its capital-gains row by exact date and time; a buy paid partly (at most one EUR→USD conversion up to 60 s before it) or fully from the pool is valued at the dealt rate for the converted part and the ECB rate for the pool part, relieves the pool at average carrying value and books the difference on fx_account. A USD→EUR conversion with no trade relieves the pool too: the conversion fee goes to fee_account, the difference between the relief and the EUR received plus fee to fx_account; with no fee and no difference it is recorded in the pool without a journal (status would_record / recorded).",
+    "Book Lightyear stock Buy/Sell trades. DRY RUN by default. For sells, capital_gains_file is required for FIFO cost basis and recognized gain/loss. A USD trade with no 1:1 conversion goes through the USD pool (the USD held at Lightyear): a sell kept in USD is valued at the ECB rate and matched to its capital-gains row by exact date and time; a buy paid partly (at most one EUR→USD conversion up to 60 s before it) or fully from the pool is valued at the dealt rate for the converted part and the ECB rate for the pool part, relieves the pool at average carrying value and books the difference on fx_account. A USD→EUR conversion with no trade relieves the pool too: the conversion fee goes to fee_account, the difference between the relief and the EUR received plus fee to fx_account; with no fee and no difference it is recorded in the pool without a journal (status would_record / recorded). USD rows waiting for the pool's opening (usd_pool_checkpoint_missing) are summed up in one needs_decision with suggested_as_of: set the opening with book_lightyear_fx_revaluation, never book those rows by hand.",
     {
       file_path: z.string().optional().describe("AccountStatement path/base64 input. Provide exactly one of file_path or file_ref."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
@@ -6200,7 +6348,7 @@ export function registerLightyearTools(
   );
 
   registerTool(server, "book_lightyear_fx_revaluation",
-    "Lightyear USD cash-fund pool at the ECB rate. mode \"opening\" replays the statement to as_of (USD cash + ICSUSSDP units at 1.00, from an empty start) and stores the ECB-valued opening checkpoint after approval; a later opening, dated after every record the pool holds, supersedes the earlier one (the way past a statement row the pool cannot book). The opening books nothing: before approval show the owner the books' USD carrying value (broker account/dimension balance at as_of minus the EUR cash Lightyear shows) next to target_eur and the difference; that one-off difference is shown, not booked, and later revaluations measure from target_eur, so any correction is the owner's separate manual journal. mode \"revalue\" (default) revalues the pool's USD at the ECB rate of as_of: the replayed USD must equal expected_usd_holding, and the difference to the carrying value is booked on fx_account (default 8500) as journal LY-FX:<account>:USD:<as_of>; zero difference records a journal-free checkpoint. DRY RUN by default; anything unproven is a review, never a plug.",
+    "Lightyear USD cash-fund pool at the ECB rate. mode \"opening\" replays the statement to as_of (USD cash + ICSUSSDP units at 1.00, from an empty start) and stores the ECB-valued opening checkpoint after approval; a later opening, dated after every record the pool holds, supersedes the earlier one (the way past a statement row the pool cannot book). The opening books nothing: its dry run returns the books' USD carrying value (books_carrying_value = registered broker account/dimension balance at as_of minus the EUR cash + BRICEKSP replayed from the statement) and carrying_value_difference (minus target_eur), or carrying_value_unavailable with the reason; show them to the owner before approval. That one-off difference is shown, not booked, and later revaluations measure from target_eur, so any correction is the owner's separate manual journal. mode \"revalue\" (default) revalues the pool's USD at the ECB rate of as_of: the replayed USD must equal expected_usd_holding, and the difference to the carrying value is booked on fx_account (default 8500) as journal LY-FX:<account>:USD:<as_of>; zero difference records a journal-free checkpoint. DRY RUN by default; anything unproven is a review, never a plug.",
     {
       mode: z.enum(["opening", "revalue"]).optional().describe("\"opening\" sets (or, after every pool record, re-sets) the pool's opening checkpoint; \"revalue\" (default) revalues at the reporting date."),
       file_path: z.string().optional().describe("AccountStatement path/base64 input covering the interval since the last checkpoint (from the account's start for mode=opening). Provide exactly one of file_path or file_ref."),
@@ -6291,8 +6439,7 @@ export function registerLightyearTools(
             } catch {
               return review("usd_pool_validation_unavailable");
             }
-            const liveNumbers = new Set(liveJournals.filter(j => j.is_deleted !== true).map(j => j.document_number));
-            const bookedRefs = new Set(rows.map(row => row.reference).filter(ref => liveNumbers.has(`LY:${ref}`) || liveNumbers.has(ref)));
+            const bookedRefs = bookedStatementRefs(rows, liveJournals);
             const gains = gainsRows === null ? null : { rows: gainsRows, coverage: capitalGainsCoverage(gainsRows, gainsSnapshot?.canonicalPath() ?? capital_gains_file) };
             const found = firstPoolBarrier(rows, gains, new Set(view.events.map(event => event.ref)), bookedRefs, checkpointOrder("opening", view.opening.as_of), reopening);
             barrier = found.barrier;
@@ -6459,10 +6606,14 @@ export function registerLightyearTools(
             reviews: [],
           }),
         );
+        const carrying = evaluation.kind === "opening"
+          ? await openingCarryingValue(api, parseAccountStatement(result.snapshot.text()), as_of, { account: broker_account, dimensionId: broker_dimension_id }, evaluation.checkpoint.eur_cents)
+          : {};
         return { content: [{ type: "text", text: toMcpJson(render(result, status, {
+          ...carrying,
           plan_handle: planHandleIssued,
           note: evaluation.kind === "opening"
-            ? "This is the ECB valuation of the replayed USD at as_of (the replay assumes the statement starts from an empty USD position), not the books' historical carrying value. Approving stores it as the pool's opening checkpoint; set dry_run=false with the plan_handle only after the owner approves."
+            ? "target_eur is the ECB valuation of the replayed USD at as_of (the replay assumes the statement starts from an empty USD position). books_carrying_value is what the books carry for that USD (registered broker balance at as_of minus Lightyear's EUR cash + BRICEKSP replayed from the statement) and carrying_value_difference = books_carrying_value − target_eur; when carrying_value_unavailable is set, say why instead of showing a figure. The difference is shown, not booked. Approving stores target_eur as the pool's opening checkpoint; set dry_run=false with the plan_handle only after the owner approves."
               + (evaluation.supersedes !== null
                 ? ` It replaces the opening of ${evaluation.supersedes}, past the blocking row ${wrapUntrustedOcr(evaluation.barrier!.ref)} (${evaluation.barrier!.code}): USD pool rows dated on or before as_of that are not booked yet are no longer booked by these tools (book them by hand first), and the carrying value restarts at target_eur.`
                 : "")

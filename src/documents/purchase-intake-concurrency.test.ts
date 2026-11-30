@@ -205,7 +205,7 @@ describe("actual automated purchase writers share one FIFO", () => {
     const gate = new Promise<void>(r => { release = r; }); const began = new Promise<void>(r => { entered = r; });
     w.api.purchaseInvoices.uploadDocument.mockImplementation(async () => { entered(); await gate;
       if (failUpload) throw new HttpError("upload failed", failUpload === "unknown" ? "network" : 409, "PUT", "/purchase_invoices/555/document_user"); return {}; });
-    w.api.purchaseInvoices.invalidate.mockImplementation(async (id: number) => { w.rows.find(row => row.id === id).status = "DELETED"; return {}; });
+    w.api.purchaseInvoices.discardCreatedInvoice.mockImplementation(async (id: number) => { w.rows.find(row => row.id === id).status = "DELETED"; return "deleted"; });
     const a = w.receipt()(); await began;
     const countBefore = w.api.purchaseInvoices.listAll.mock.calls.length;
     const attemptsBeforeWait = attempts;
@@ -217,7 +217,8 @@ describe("actual automated purchase writers share one FIFO", () => {
     expect(receiptResult.status).toBe(failUpload === "unknown" ? "needs_review" : failUpload ? "failed" : "created");
     expect(readingResult).toMatchObject({ ok: true, value: { status: "held" } });
     expect(w.create).toHaveBeenCalledOnce();
-    expect(w.api.purchaseInvoices.invalidate).toHaveBeenCalledTimes(failUpload === true ? 1 : 0);
+    expect(w.api.purchaseInvoices.discardCreatedInvoice).toHaveBeenCalledTimes(failUpload === true ? 1 : 0);
+    expect(w.api.purchaseInvoices.invalidate).not.toHaveBeenCalled();
     if (failUpload === "unknown") expect(receiptResult.creation_partial).toMatchObject({ automatic_retry_forbidden: true, mutation_occurred: true });
   });
 });

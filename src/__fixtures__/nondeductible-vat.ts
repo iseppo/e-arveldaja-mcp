@@ -109,13 +109,23 @@ export function fakeEarveldaja(options: FakeEarveldajaOptions = {}) {
     state.calls.push({ method: "PATCH", path, body: clone(body) });
     const action = /^\/purchase_invoices\/(\d+)\/(register|invalidate)$/.exec(path);
     if (action) {
-      state.invoices.get(Number(action[1]))!.status = action[2] === "register" ? "CONFIRMED" : "VOID";
+      const invoice = state.invoices.get(Number(action[1]))!;
+      // Live 2026-11-30: invalidating an unregistered draft is refused with 409 "Object not registered.".
+      if (action[2] === "invalidate" && invoice.status === "PROJECT") throw new Error("fake e-arveldaja: 409 Object not registered.");
+      invoice.status = action[2] === "register" ? "CONFIRMED" : "VOID";
       return { code: 200, messages: [] };
     }
     const match = /^\/purchase_invoices\/(\d+)$/.exec(path);
     if (!match) throw new Error(`fake e-arveldaja: unexpected PATCH ${path}`);
     const { items, ...header } = body;
     store(Number(match[1]), header, items ?? state.invoices.get(Number(match[1]))!.items);
+    return { code: 200, messages: [] };
+  });
+  const del = vi.fn(async (path: string) => {
+    state.calls.push({ method: "DELETE", path });
+    const match = /^\/purchase_invoices\/(\d+)$/.exec(path);
+    if (!match) throw new Error(`fake e-arveldaja: unexpected DELETE ${path}`);
+    state.invoices.delete(Number(match[1]));
     return { code: 200, messages: [] };
   });
   const request = vi.fn(async (path: string, init: { method?: string; body?: unknown }) => {
@@ -126,7 +136,7 @@ export function fakeEarveldaja(options: FakeEarveldajaOptions = {}) {
     cacheNamespace: `nondeductible-${Math.random().toString(16).slice(2)}`,
     connectionFingerprint: "fake",
     apiBaseUrl: "https://fake.invalid",
-    get, post, patch, request, delete: vi.fn(),
+    get, post, patch, request, delete: del,
   } as unknown as HttpClient;
 
   const purchaseInvoices = new PurchaseInvoicesApi(client);
@@ -144,9 +154,10 @@ export function fakeEarveldaja(options: FakeEarveldajaOptions = {}) {
   const totalsPatches = () => state.calls.filter((call) => call.method === "PATCH" && /^\/purchase_invoices\/\d+$/.test(call.path));
   const registers = () => state.calls.filter((call) => call.method === "PATCH" && call.path.endsWith("/register"));
   const invalidations = () => state.calls.filter((call) => call.method === "PATCH" && call.path.endsWith("/invalidate"));
+  const deletions = () => state.calls.filter((call) => call.method === "DELETE");
   const accountReads = () => state.calls.filter((call) => call.method === "GET" && call.path === "/accounts");
 
-  return { state, client, purchaseInvoices, readonly, seed, writes, posts, totalsPatches, registers, invalidations, accountReads, get, post, patch };
+  return { state, client, purchaseInvoices, readonly, seed, writes, posts, totalsPatches, registers, invalidations, deletions, accountReads, get, post, patch };
 }
 
 export type FakeEarveldaja = ReturnType<typeof fakeEarveldaja>;

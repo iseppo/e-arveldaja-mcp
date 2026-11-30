@@ -5,7 +5,7 @@ import { join } from "path";
 import { initAccountingRulesConnection } from "../accounting-rules.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { receiptAttachmentDigestStore, recordReceiptAttachmentDigest, sha256OfBase64 } from "./attachment-digest-store.js";
-import { uploadSourceDocumentOrInvalidate } from "../tools/pdf-workflow.js";
+import { uploadSourceDocumentOrDelete } from "../tools/pdf-workflow.js";
 
 let dir: string;
 beforeEach(() => {
@@ -70,12 +70,12 @@ describe("receipt attachment digest store", () => {
     expect(recordReceiptAttachmentDigest(record(2))).toContain("single-file");
   });
 
-  it("uploadSourceDocumentOrInvalidate records the uploaded bytes' digest after a successful upload only", async () => {
+  it("uploadSourceDocumentOrDelete records the uploaded bytes' digest after a successful upload only", async () => {
     const contents = Buffer.from("invoice pdf bytes").toString("base64");
     const uploadDocument = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("boom"));
-    const api = { purchaseInvoices: { uploadDocument, invalidate: vi.fn().mockResolvedValue({}) } } as never;
-    expect(await uploadSourceDocumentOrInvalidate(api, 41, "a.pdf", contents)).toBeUndefined();
-    expect(await uploadSourceDocumentOrInvalidate(api, 42, "b.pdf", contents)).toContain("upload failed");
+    const api = { purchaseInvoices: { uploadDocument, delete: vi.fn().mockResolvedValue({}) } } as never;
+    expect(await uploadSourceDocumentOrDelete(api, 41, "a.pdf", contents, "create_purchase_invoice_from_pdf")).toBeUndefined();
+    expect(await uploadSourceDocumentOrDelete(api, 42, "b.pdf", contents, "create_purchase_invoice_from_pdf")).toContain("upload failed");
     expect(receiptAttachmentDigestStore.read()).toEqual([expect.objectContaining({ sha256: sha256OfBase64(contents), entity_id: 41 })]);
   });
 });

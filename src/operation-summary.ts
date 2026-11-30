@@ -1,4 +1,4 @@
-import { cloneAndFreezePlanData, type PlanData } from "./plan-store.js";
+import { cloneAndFreezePlanData, planHandleExpiresAt, type PlanData } from "./plan-store.js";
 import type { CompactReviewItem, CompactWarning } from "./operation-outcome.js";
 import { mcpPayloadBytes, RESPONSE_BUDGETS, ResponseBudgetError, type ResponseBudgetKind } from "./response-budget.js";
 
@@ -26,6 +26,8 @@ export interface OperationSummaryV1 {
   /** Per-effect consume-once handles when one preview authorizes alternative
    * executions (e.g. receipt_batch create vs create_and_confirm). */
   readonly plan_handles?: Readonly<Record<string, string>>;
+  /** ISO time the earliest plan handle above lapses (set by createOperationSummary; re-run the dry run after it). */
+  readonly plan_handle_expires_at?: string;
   readonly details?: Readonly<{
     available: boolean;
     total_items: number;
@@ -35,7 +37,7 @@ export interface OperationSummaryV1 {
   }>;
 }
 
-export type OperationSummaryInput = Omit<OperationSummaryV1, "contract">;
+export type OperationSummaryInput = Omit<OperationSummaryV1, "contract" | "plan_handle_expires_at">;
 
 export function createOperationSummary(
   input: OperationSummaryInput,
@@ -49,7 +51,15 @@ export function createOperationSummary(
   }> = {},
 ): OperationSummaryV1 {
   const budget = RESPONSE_BUDGETS[options.budget ?? "normal"];
-  const safe = cloneAndFreezePlanData({ ...input, contract: "operation_summary_v1" } as unknown as PlanData) as unknown as OperationSummaryV1;
+  const expiries = [input.plan_handle, ...Object.values(input.plan_handles ?? {})]
+    .map(handle => (handle === undefined ? undefined : planHandleExpiresAt(handle)))
+    .filter((expiry): expiry is string => expiry !== undefined)
+    .sort();
+  const safe = cloneAndFreezePlanData({
+    ...input,
+    ...(expiries.length > 0 ? { plan_handle_expires_at: expiries[0] } : {}),
+    contract: "operation_summary_v1",
+  } as unknown as PlanData) as unknown as OperationSummaryV1;
   let samples = safe.samples ?? [];
   let warnings = safe.warnings ?? [];
   let blockers = safe.blockers ?? [];

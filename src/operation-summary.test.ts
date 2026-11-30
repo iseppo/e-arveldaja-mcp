@@ -1,6 +1,8 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { createOperationSummary, type OperationSummaryV1 } from "./operation-summary.js";
 import { mcpPayloadBytes, RESPONSE_BUDGETS } from "./response-budget.js";
+import { EXECUTION_PLAN_TTL_MS } from "./plan-store.js";
+import { createTestRuntimeSafetyContext } from "./__fixtures__/runtime-safety.js";
 
 describe("operation_summary_v1", () => {
   it("pins the public contract and recursively freezes caller-owned values", () => {
@@ -18,6 +20,23 @@ describe("operation_summary_v1", () => {
     expect(summary.counts).toEqual({ created: 2 });
     expect(Object.isFrozen(summary.scope?.period)).toBe(true);
     expect(Object.isFrozen(summary.details?.args)).toBe(true);
+  });
+
+  it("states when the earliest issued plan handle expires", () => {
+    const runtime = createTestRuntimeSafetyContext({ now: 1_800_000_000_000 });
+    const plan = () => runtime.planStore.issue("test", {
+      normalizedArgs: {}, sourceIdentities: [], liveSnapshot: null, commands: [], counts: {}, totals: {}, exclusions: [], reviews: [], privatePayload: null,
+    });
+    const create = plan();
+    runtime.advanceTime(1_000);
+    const confirm = plan();
+    const summary = createOperationSummary({
+      status: "ready_for_approval", message: "Dry run", plan_handle: create, plan_handles: { create, create_and_confirm: confirm },
+    });
+    expect(summary.plan_handle_expires_at).toBe(new Date(1_800_000_000_000 + EXECUTION_PLAN_TTL_MS).toISOString());
+    // No live handle (unknown or none) → no expiry claim.
+    expect(createOperationSummary({ status: "completed", message: "Done", plan_handle: "opaque" })).not.toHaveProperty("plan_handle_expires_at");
+    expect(createOperationSummary({ status: "completed", message: "Done" })).not.toHaveProperty("plan_handle_expires_at");
   });
 
   it("pins optional period endpoints, document names, and unconstrained samples", () => {

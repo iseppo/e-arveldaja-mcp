@@ -203,6 +203,7 @@ interface ApiSpies {
   uploadDocument: ReturnType<typeof vi.fn>;
   confirmWithTotals: ReturnType<typeof vi.fn>;
   invalidate: ReturnType<typeof vi.fn>;
+  discardCreatedInvoice: ReturnType<typeof vi.fn>;
 }
 
 function makeApi(spies: Partial<ApiSpies> = {}): { api: never; spies: ApiSpies } {
@@ -217,6 +218,7 @@ function makeApi(spies: Partial<ApiSpies> = {}): { api: never; spies: ApiSpies }
   });
   const confirmWithTotals = spies.confirmWithTotals ?? vi.fn(async () => { if (stored) stored.status = "CONFIRMED"; });
   const invalidate = spies.invalidate ?? vi.fn().mockResolvedValue(undefined);
+  const discardCreatedInvoice = spies.discardCreatedInvoice ?? vi.fn(async () => (stored?.status === "CONFIRMED" ? "invalidated" : "deleted"));
   const api = {
     clients: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },
     purchaseInvoices: {
@@ -228,6 +230,7 @@ function makeApi(spies: Partial<ApiSpies> = {}): { api: never; spies: ApiSpies }
       uploadDocument,
       confirmWithTotals,
       invalidate,
+      discardCreatedInvoice,
     },
     readonly: {
       getAccounts: vi.fn().mockResolvedValue([]),
@@ -238,7 +241,7 @@ function makeApi(spies: Partial<ApiSpies> = {}): { api: never; spies: ApiSpies }
     transactions: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },
     journals: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },
   } as never;
-  return { api, spies: { createAndSetTotals, uploadDocument, confirmWithTotals, invalidate } };
+  return { api, spies: { createAndSetTotals, uploadDocument, confirmWithTotals, invalidate, discardCreatedInvoice } };
 }
 
 function makeOperations(api: never) {
@@ -1083,7 +1086,7 @@ describe("receipt batch typed operation", () => {
     expect(invalidateOrder[1]!).toBeLessThan(scanOrder.at(-1)!);
   });
 
-  it("rolls back (invalidates) the created invoice when the document upload fails", async () => {
+  it("rolls back (deletes the unconfirmed draft) when the document upload fails", async () => {
     const uploadDocument = vi.fn().mockRejectedValue(new HttpError("upload boom", 409, "PUT", "/purchase_invoices/555/document_user"));
     const { api, spies } = makeApi({ uploadDocument });
     const ops = makeOperations(api);
@@ -1094,7 +1097,9 @@ describe("receipt batch typed operation", () => {
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("runBatch failed");
     expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
-    expect(spies.invalidate).toHaveBeenCalledTimes(1);
+    expect(spies.discardCreatedInvoice).toHaveBeenCalledWith(555);
+    expect(spies.invalidate).not.toHaveBeenCalled();
+    expect(outcome.value.results[0]!.notes.join(" ")).toContain("Deleted unconfirmed created purchase invoice 555");
     expect(outcome.value.results[0]!.status).toBe("failed");
   });
 
@@ -1109,10 +1114,10 @@ describe("receipt batch typed operation", () => {
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("runBatch failed");
     // Created exactly once, confirmation attempted exactly once, then compensated
-    // (invalidate) and reported — no second create/confirm.
+    // (status-aware discard) and reported — no second create/confirm.
     expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
     expect(spies.confirmWithTotals).toHaveBeenCalledTimes(1);
-    expect(spies.invalidate).toHaveBeenCalledTimes(1);
+    expect(spies.discardCreatedInvoice).toHaveBeenCalledTimes(1);
     expect(outcome.value.results[0]!.status).toBe("failed");
   });
 });

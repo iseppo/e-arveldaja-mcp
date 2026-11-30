@@ -27,6 +27,7 @@ import {
   resolveRetainedEarningsAccount,
 } from "../account-resolution.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
+import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts, type EmtaCitDoubleExpenseFinding } from "../emta-cit-double-expense.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord, StoredExecutionPlan } from "../plan-store.js";
 import { canonicalPlanJson } from "./camt-plan.js";
@@ -174,6 +175,8 @@ export interface YearEndCloseAnalysis {
     recommended_to_execute: boolean;
     reason: string;
   };
+  /** Advisory only, not part of the plan fingerprint: dividend tax possibly expensed twice by the EMTA import. */
+  emta_cit_double_expense?: EmtaCitDoubleExpenseFinding[];
   warnings: string[];
 }
 
@@ -1013,6 +1016,10 @@ async function analyzeYearEndClose(
   if (Math.abs(balanceDifference) >= 0.01) {
     warnings.push(`Balance sheet does not balance at ${to}. Difference: ${balanceDifference} EUR.`);
   }
+  const emtaCitFindings = detectEmtaCitDoubleExpense({
+    journals: allJournals, accounts: resolveEmtaCitAccounts(accounts), dateFrom: from, dateTo: to,
+  });
+  warnings.push(...emtaCitFindings.map(emtaCitDoubleExpenseWarning));
 
   const proposedJournalEntries = [
     ...accrualReview.automatic_entries,
@@ -1095,6 +1102,7 @@ async function analyzeYearEndClose(
       `ÄS § 179: kinnitatud majandusaasta aruanne tuleb esitada äriregistrile 6 kuu jooksul majandusaasta lõpust (${year} → ${year + 1}-06-30 tavapärase kalendriaasta puhul).`,
       "RPS § 12: algdokumente säilitatakse 7 aastat majandusaasta lõpust — kontrolli, et kanded kannavad alusdokumente (find_missing_documents).",
     ],
+    ...(emtaCitFindings.length > 0 && { emta_cit_double_expense: emtaCitFindings }),
     warnings,
   };
 }

@@ -624,6 +624,7 @@ describe("process_receipt_batch rollback handling", () => {
         uploadDocument: vi.fn().mockRejectedValue(error),
         confirmWithTotals: vi.fn().mockResolvedValue({}),
         invalidate: vi.fn().mockResolvedValue({}),
+        discardCreatedInvoice: vi.fn().mockResolvedValue("deleted"),
       },
     });
     const handler = registerProcessReceiptBatch(api);
@@ -647,7 +648,7 @@ describe("process_receipt_batch rollback handling", () => {
       expect(payload.results[0].created_invoice).not.toHaveProperty("uploaded_document");
       expect(payload.results[0].notes.join(" ")).toContain("source_document_upload_unknown");
       expect(api.purchaseInvoices.uploadDocument).toHaveBeenCalledTimes(1);
-      expect(api.purchaseInvoices.invalidate).not.toHaveBeenCalled();
+      expect(api.purchaseInvoices.discardCreatedInvoice).not.toHaveBeenCalled();
       expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
       return;
     }
@@ -685,9 +686,10 @@ describe("process_receipt_batch rollback handling", () => {
     // The interpolated API error fragment is untrusted-OCR-wrapped inside the
     // note (#9); the server-authored template text stays clean.
     expect(payload.results[0]!.notes).toEqual(expect.arrayContaining([
-      expect.stringMatching(/Invalidated created purchase invoice 9001 because source document upload failed: <<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nupload failed\n<<UNTRUSTED_OCR_END:\1>>\./),
+      expect.stringMatching(/Deleted unconfirmed created purchase invoice 9001 because source document upload failed: <<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nupload failed\n<<UNTRUSTED_OCR_END:\1>>\./),
     ]));
-    expect(api.purchaseInvoices.invalidate).toHaveBeenCalledWith(9001);
+    expect(api.purchaseInvoices.discardCreatedInvoice).toHaveBeenCalledWith(9001);
+    expect(api.purchaseInvoices.invalidate).not.toHaveBeenCalled();
     expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
   });
 

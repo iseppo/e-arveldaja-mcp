@@ -2581,3 +2581,43 @@ describe("execute_year_end_close indeterminate create (MINOR 5)", () => {
     expect(payload.next_action).toContain("YEC-RESULT-2025");
   });
 });
+
+describe("prepare_year_end_close EMTA dividend tax check", () => {
+  const extraAccounts = [
+    makeAccount({ id: 1516, balance_type: "D", account_type_est: "Varad", account_type_eng: "Assets", name_est: "Ettemaksukonto", name_eng: "Prepayment account" }),
+    makeAccount({ id: 2655, balance_type: "C", account_type_est: "Kohustused", account_type_eng: "Liabilities", name_est: "Dividenditulumaksu viitvõlg", name_eng: "Dividend tax" }),
+    makeAccount({ id: 5830, balance_type: "D", account_type_est: "Kulud", account_type_eng: "Expenses", name_est: "Tulumaks ettevõtlusega mitteseotud kuludelt", name_eng: "Income tax on non-business expenses" }),
+    makeAccount({ id: 8900, balance_type: "D", account_type_est: "Kulud", account_type_eng: "Expenses", name_est: "Tulumaks", name_eng: "Income tax" }),
+  ];
+  const emtaJournals = [
+    makeJournal("2025-03-12", [makePosting(8900, "D", 28.2), makePosting(2655, "C", 28.2)], { id: 2001, registered: true }),
+    makeJournal("2025-04-10", [makePosting(5830, "D", 28.2), makePosting(1516, "C", 28.2)], { id: 2002, registered: true, operation_type: "EMTA_PREPAYMENT" }),
+    makeJournal("2025-04-01", [makePosting(1516, "D", 28.2), makePosting(1020, "C", 28.2)], { id: 2003, registered: true }),
+  ];
+
+  it("lists the finding and a warning in the preview, outside the plan binding", async () => {
+    const journalsCreate = vi.fn().mockResolvedValue({ created_object_id: 9901 });
+    const preview = parseToolPayload<YearEndClosePreview>((await setupTool("prepare_year_end_close", {
+      journals: [...makeM20BaseJournals(), ...emtaJournals], extraAccounts,
+    })({ year: 2025 })).content[0]!.text);
+    expect(preview.emta_cit_double_expense).toEqual([expect.objectContaining({
+      emta_journal_id: 2002, cit_liability_account: 2655, amount: 28.2, confidence: "matched_dividend_tax",
+      proposed_correction: expect.objectContaining({ booked: false }),
+    })]);
+    expect(preview.warnings.some(w => w.includes("D 2655 / C 5830 28.2 EUR"))).toBe(true);
+    // The proposals are unchanged by the advisory: no correction journal is proposed.
+    expect(preview.proposed_journal_entries.some(p => p.postings.some(posting => posting.accounts_id === 5830))).toBe(false);
+    // Execute still accepts the handle (the advisory is not part of the fingerprint).
+    const execute = setupTool("execute_year_end_close", { journals: [...makeM20BaseJournals(), ...emtaJournals], extraAccounts, journalsCreate });
+    await execute({ year: 2025, confirm: true });
+    expect(journalsCreate).toHaveBeenCalled();
+  });
+
+  it("omits the field when the dividend tax liability has no open credit", async () => {
+    const paid = emtaJournals.map(j => j.id === 2002 ? { ...j, postings: [makePosting(2655, "D", 28.2), makePosting(1516, "C", 28.2)] } : j);
+    const preview = parseToolPayload<YearEndClosePreview>((await setupTool("prepare_year_end_close", {
+      journals: [...makeM20BaseJournals(), ...paid], extraAccounts,
+    })({ year: 2025 })).content[0]!.text);
+    expect(preview.emta_cit_double_expense).toBeUndefined();
+  });
+});

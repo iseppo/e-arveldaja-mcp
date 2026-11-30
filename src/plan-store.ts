@@ -66,7 +66,8 @@ const SAFE_ERROR_MESSAGES: Readonly<Record<PlanStoreErrorCode, string>> = Object
   plan_capacity_exceeded: "The execution-plan store is full. Wait for a plan to expire or consume an existing plan.",
   plan_handle_invalid: "The execution-plan handle is invalid or unknown.",
   plan_handle_consumed: "The execution-plan handle has already been consumed.",
-  plan_handle_expired: "The execution-plan handle has expired.",
+  plan_handle_expired: `The execution-plan handle has expired (a plan lasts ${EXECUTION_PLAN_TTL_MS / 60_000} minutes after its dry run). ` +
+    "Re-run the same dry run for a fresh plan_handle; ask the owner again only if the new plan differs from the approved one.",
   plan_domain_mismatch: "The execution-plan handle belongs to a different operation.",
   plan_scope_mismatch: "The execution-plan handle no longer matches the active runtime scope.",
   plan_data_invalid: "The execution plan contains invalid or oversized data.",
@@ -75,12 +76,30 @@ const SAFE_ERROR_MESSAGES: Readonly<Record<PlanStoreErrorCode, string>> = Object
 
 export class PlanStoreError extends Error {
   readonly code: PlanStoreErrorCode;
+  /** Expired handles are recoverable: the same dry run issues a fresh one. */
+  readonly next_action?: string;
 
   constructor(code: PlanStoreErrorCode) {
     super(SAFE_ERROR_MESSAGES[code]);
     this.name = "PlanStoreError";
     this.code = code;
+    if (code === "plan_handle_expired") {
+      this.next_action = "Re-run the same dry run; ask the owner again only if the plan changed.";
+    }
   }
+}
+
+/**
+ * Expiry of every live issued handle, across store instances, so an output
+ * envelope can state when its plan_handle lapses without holding the store.
+ * Entries leave with the plan (consumed, expired or purged).
+ */
+const liveHandleExpiry = new Map<string, number>();
+
+/** ISO expiry of a live, issued plan handle; undefined once it is consumed, expired or unknown. */
+export function planHandleExpiresAt(handle: string): string | undefined {
+  const expiresAt = liveHandleExpiry.get(handle);
+  return expiresAt === undefined ? undefined : new Date(expiresAt).toISOString();
 }
 
 export interface ExecutionPlanStoreOptions {
@@ -310,6 +329,7 @@ export class ExecutionPlanStore {
       if (handle === undefined) throw new PlanStoreError("plan_handle_collision");
       if (this.#active.has(handle) || this.#tombstones.has(handle)) continue;
       this.#active.set(handle, plan);
+      liveHandleExpiry.set(handle, expiresAt);
       return handle;
     }
     throw new PlanStoreError("plan_handle_collision");
@@ -322,6 +342,7 @@ export class ExecutionPlanStore {
     const plan = this.#active.get(handle);
     if (plan && now >= plan.expiresAt) {
       this.#active.delete(handle);
+      liveHandleExpiry.delete(handle);
       this.#purgeExpired(now);
       this.#addTombstone(handle, "expired");
       throw new PlanStoreError("plan_handle_expired");
@@ -368,6 +389,7 @@ export class ExecutionPlanStore {
     // One-attempt semantics: burn the credential before every execute-time
     // validation, including expiry, operation, connection, and feature drift.
     this.#active.delete(handle);
+    liveHandleExpiry.delete(handle);
     this.#purgeExpired(now);
     this.#addTombstone(handle, now >= plan.expiresAt ? "expired" : "consumed");
 
@@ -447,6 +469,7 @@ export class ExecutionPlanStore {
     for (const [handle, plan] of this.#active) {
       if (now >= plan.expiresAt) {
         this.#active.delete(handle);
+        liveHandleExpiry.delete(handle);
         this.#addTombstone(handle, "expired");
       }
     }

@@ -9,7 +9,7 @@ import {
   collectNonVatItemErrors,
   refuseNonVatItemsWithVatFields,
 } from "./purchase-vat-defaults.js";
-import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrInvalidate } from "./pdf-workflow.js";
+import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrDelete } from "./pdf-workflow.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -114,29 +114,36 @@ describe("applyPurchaseVatDefaultsAndValidateDimensions", () => {
   });
 });
 
-describe("uploadSourceDocumentOrInvalidate", () => {
-  const api = (upload: () => Promise<unknown>, invalidate: () => Promise<unknown> = async () => ({})) => ({
-    purchaseInvoices: { uploadDocument: vi.fn(upload), invalidate: vi.fn(invalidate) },
+describe("uploadSourceDocumentOrDelete", () => {
+  const api = (upload: () => Promise<unknown>, remove: () => Promise<unknown> = async () => ({})) => ({
+    purchaseInvoices: { uploadDocument: vi.fn(upload), delete: vi.fn(remove), invalidate: vi.fn(async () => ({})) },
   });
 
-  it("returns undefined and never invalidates on a successful upload", async () => {
+  it("returns undefined and never deletes on a successful upload", async () => {
     const mock = api(async () => ({}));
-    expect(await uploadSourceDocumentOrInvalidate(mock as never, 5, "a.pdf", "QQ==")).toBeUndefined();
+    expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf")).toBeUndefined();
     expect(mock.purchaseInvoices.uploadDocument).toHaveBeenCalledWith(5, "a.pdf", "QQ==");
-    expect(mock.purchaseInvoices.invalidate).not.toHaveBeenCalled();
+    expect(mock.purchaseInvoices.delete).not.toHaveBeenCalled();
   });
 
-  it("invalidates the draft and reports the upload failure", async () => {
+  it("deletes the unconfirmed draft (never invalidates it) and reports the upload failure", async () => {
     const mock = api(async () => { throw new Error("boom"); });
-    expect(await uploadSourceDocumentOrInvalidate(mock as never, 5, "a.pdf", "QQ=="))
-      .toBe("Purchase invoice 5 was created but source document upload failed and the draft was invalidated: boom");
-    expect(mock.purchaseInvoices.invalidate).toHaveBeenCalledWith(5);
+    expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf"))
+      .toBe("Purchase invoice 5 was created but source document upload failed and the unconfirmed draft was deleted: boom");
+    expect(mock.purchaseInvoices.delete).toHaveBeenCalledWith(5);
+    expect(mock.purchaseInvoices.invalidate).not.toHaveBeenCalled();
+    // The deleted draft leaves no trace in e-arveldaja, so the audit log records it.
+    expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
+      tool: "create_purchase_invoice_from_pdf", action: "DELETED", entity_type: "purchase_invoice", entity_id: 5,
+    }));
   });
 
-  it("reports both failures when invalidation also fails", async () => {
+  it("reports both failures and names delete_purchase_invoice when the deletion also fails", async () => {
     const mock = api(async () => { throw new Error("boom"); }, async () => { throw "nope"; });
-    expect(await uploadSourceDocumentOrInvalidate(mock as never, 5, "a.pdf", "QQ=="))
-      .toBe("Purchase invoice 5 was created but source document upload failed: boom. Automatic invalidation also failed: nope");
+    expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf"))
+      .toBe("Purchase invoice 5 was created but source document upload failed: boom. Automatic deletion of the unconfirmed draft also failed: nope. " +
+        "Delete it with delete_purchase_invoice (id 5) before any new attempt.");
+    expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   });
 });
 

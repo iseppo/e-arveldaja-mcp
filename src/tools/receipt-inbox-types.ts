@@ -158,7 +158,7 @@ export interface ReceiptBatchFileResult {
     mutation_occurred?: true;
     mutation_may_have_occurred?: true;
     automatic_retry_forbidden: true;
-    cleanup: "invalidated" | "failed" | "unknown";
+    cleanup: import("../api/purchase-invoices.api.js").CreatedDraftCleanup;
     follow_up: import("../mutation-outcome.js").MutationCause & { upstream_detail?: string };
     cleanup_error?: import("../mutation-outcome.js").MutationCause & { upstream_detail?: string };
   };

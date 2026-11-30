@@ -39,6 +39,8 @@ export interface MockAccountingWorkflowApi {
     confirmWithTotals: ReturnType<typeof vi.fn>;
     confirm?: ReturnType<typeof vi.fn>;
     invalidate: ReturnType<typeof vi.fn>;
+    delete: ReturnType<typeof vi.fn>;
+    discardCreatedInvoice: ReturnType<typeof vi.fn>;
     invalidateListCache: ReturnType<typeof vi.fn>;
     uploadDocument?: ReturnType<typeof vi.fn>;
   };
@@ -133,6 +135,8 @@ export function createAccountingWorkflowApi(options: AccountingWorkflowApiOption
       createAndSetTotals: write({ id: 9001 }),
       confirmWithTotals: write({}),
       invalidate: write({}),
+      delete: write({}),
+      discardCreatedInvoice: write("deleted"),
       invalidateListCache: vi.fn(),
       ...options.purchaseInvoices,
     },

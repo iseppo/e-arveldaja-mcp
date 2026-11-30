@@ -74,7 +74,7 @@ import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.
 import { canonicalPlanJson } from "../tools/camt-plan.js";
 import { isAmbiguousPostCreateFailure } from "../tools/receipt-inbox.js";
 import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
-import { uploadSourceDocumentOrInvalidate } from "../tools/pdf-workflow.js";
+import { uploadSourceDocumentOrDelete } from "../tools/pdf-workflow.js";
 import { assertFileInputSnapshotIdentity, FileInputSnapshotError, planBoundFileReference } from "../file-input-snapshot.js";
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { todayInTallinn } from "../local-date.js";
@@ -1279,7 +1279,7 @@ class ReadingDocumentOperations {
           });
           return fail("invoice_id_missing", "Purchase invoice was created but no invoice ID was returned.", "never", { mutationOccurred: true });
         }
-        const uploadFailure = await uploadSourceDocumentOrInvalidate(this.api, created.id, material.fileName, material.contentsBase64);
+        const uploadFailure = await uploadSourceDocumentOrDelete(this.api, created.id, material.fileName, material.contentsBase64, "process_accounting_document");
         if (uploadFailure !== undefined) {
           return fail("document_upload_failed", uploadFailure, "never", { mutationOccurred: true, mutatedObjects: [{ type: "purchase_invoice", id: created.id }] });
         }

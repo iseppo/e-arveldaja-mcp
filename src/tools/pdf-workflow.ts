@@ -15,7 +15,7 @@ import { reverseChargeSuggestion } from "../reverse-charge.js";
 import { LIMITED_VAT_GUIDANCE_VERIFIED_AT, LIMITED_VAT_NUMBER_CHECK_URL } from "../limited-vat-guidance.js";
 import { type ApiContext, parseJsonObjectArray, parsePurchaseInvoiceItems, jsonObjectArrayInput, coerceId, tagNotes } from "./crud-tools.js";
 import type { Client, PurchaseInvoice, CreatePurchaseInvoiceData, PurchaseInvoiceItem } from "../types/api.js";
-import { InvoiceCreationError, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
+import { InvoiceCreationError, previewPurchaseInvoiceTotals, type CreatedDraftCleanup } from "../api/purchase-invoices.api.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { issuePurchaseInvoiceConfirmPlan } from "../purchase-invoice-confirm-plan.js";
@@ -1195,16 +1195,18 @@ export async function limitedVatTaxNote(
 
 /**
  * Upload the source document to a just-created draft purchase invoice. On an
- * upload failure the draft is invalidated and the failure message returned
- * (naming whether the automatic invalidation also failed); undefined means the
- * document was uploaded. Shared by create_purchase_invoice_from_pdf and
- * process_accounting_document, which wrap the message in their own error shape.
+ * upload failure the unconfirmed draft is deleted (invalidate is refused for an
+ * unregistered draft) and the failure message returned (naming whether the
+ * automatic deletion also failed); undefined means the document was uploaded.
+ * Shared by create_purchase_invoice_from_pdf and process_accounting_document,
+ * which wrap the message in their own error shape.
  */
-export async function uploadSourceDocumentOrInvalidate(
+export async function uploadSourceDocumentOrDelete(
   api: ApiContext,
   invoiceId: number,
   fileName: string,
   contentsBase64: string,
+  tool: string,
 ): Promise<string | undefined> {
   try {
     await api.purchaseInvoices.uploadDocument(invoiceId, fileName, contentsBase64);
@@ -1218,13 +1220,17 @@ export async function uploadSourceDocumentOrInvalidate(
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     try {
-      await api.purchaseInvoices.invalidate(invoiceId);
-    } catch (invalidateError: unknown) {
-      const invalidateMessage = invalidateError instanceof Error ? invalidateError.message : String(invalidateError);
+      await api.purchaseInvoices.delete(invoiceId);
+    } catch (deleteError: unknown) {
+      const deleteMessage = deleteError instanceof Error ? deleteError.message : String(deleteError);
       return `Purchase invoice ${invoiceId} was created but source document upload failed: ${message}. ` +
-        `Automatic invalidation also failed: ${invalidateMessage}`;
+        `Automatic deletion of the unconfirmed draft also failed: ${deleteMessage}. Delete it with delete_purchase_invoice (id ${invoiceId}) before any new attempt.`;
     }
-    return `Purchase invoice ${invoiceId} was created but source document upload failed and the draft was invalidated: ${message}`;
+    // A deleted draft leaves no trace in e-arveldaja: the local audit log is the record.
+    logAudit({ tool, action: "DELETED", entity_type: "purchase_invoice", entity_id: invoiceId,
+      summary: "Created unconfirmed draft deleted after the source document upload failed.",
+      details: { file_name: fileName, follow_up_failed: true } });
+    return `Purchase invoice ${invoiceId} was created but source document upload failed and the unconfirmed draft was deleted: ${message}`;
   }
 }
 
@@ -1300,6 +1306,8 @@ export type CreatePurchaseInvoiceFromPdfFailurePayload = {
   confirmation_status?: "held";
   document_uploaded?: true;
   mismatches?: string[];
+  cleanup?: CreatedDraftCleanup;
+  next_actions?: InvoiceCreationError["next_actions"];
 };
 
 export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api: ApiContext, runtimeSafetyContext?: RuntimeSafetyContext): void {
@@ -1516,12 +1524,13 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
           accounts,
         );
       } catch (error: unknown) {
-        // createAndSetTotals invalidates the draft internally on PATCH failure but
+        // createAndSetTotals deletes the unconfirmed draft internally on PATCH failure but
         // throws InvoiceCreationError with the invoice_id so the caller can see
         // which draft was cleaned up. Surface both pieces instead of bubbling an
         // opaque MCP error.
         if (error instanceof InvoiceCreationError) {
-          return toolError({ error: error.message, invoice_id: error.invoiceId, created_invoice_id: error.invoiceId, automatic_retry_forbidden: true, mutation_occurred: true } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+          return toolError({ error: error.message, invoice_id: error.invoiceId, created_invoice_id: error.invoiceId, automatic_retry_forbidden: true, mutation_occurred: true,
+            cleanup: error.cleanup, ...(error.next_actions ? { next_actions: error.next_actions } : {}) } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
         }
         throw error;
       }
@@ -1529,7 +1538,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
         return toolError({ error: "Purchase invoice was created but no invoice ID was returned." } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
 
-      const uploadFailure = await uploadSourceDocumentOrInvalidate(api, result.id, documentUpload.fileName, documentUpload.contentsBase64);
+      const uploadFailure = await uploadSourceDocumentOrDelete(api, result.id, documentUpload.fileName, documentUpload.contentsBase64, "create_purchase_invoice_from_pdf");
       if (uploadFailure !== undefined) {
         return toolError({ error: uploadFailure, invoice_id: result.id } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }

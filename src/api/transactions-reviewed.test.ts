@@ -121,3 +121,30 @@ it("does not treat completed client fill as exemption for later external reassig
   await expect(f.run()).rejects.toMatchObject({category:"transaction_material_drift",mutation_occurred:true,register_attempted:false,client_update:{from:7,to:42,outcome:"updated"}});
   expect(f.http.patch.mock.calls.map((call:any[])=>call[0])).toEqual(["/transactions/1"]);
 });
+
+// Review MINOR: the reviewed path has no fresh `tx`; the refusal is built from the approved snapshot.
+it("reviewed account confirm refused by the chart carries the journal recipe from the approved snapshot", async () => {
+  const { HttpError } = await import("../http-client.js");
+  const { wrapUntrustedOcr } = await import("../mcp-json.js");
+  const row: Transaction = { id: 3, status: "PROJECT", type: "C", amount: 6.82, cl_currencies_id: "EUR", date: "2026-11-21",
+    clients_id: 7, accounts_id: 1020, accounts_dimensions_id: 900001, bank_ref_number: "2026112100042", description: "Refund" };
+  const patch = vi.fn(async (path: string) => {
+    throw new HttpError("HTTP 409", 409, "PATCH", path, {
+      upstream_detail: wrapUntrustedOcr("The account 5230 has not been allowed to be reconciled ([1010, 1020])!"),
+    });
+  });
+  const http = { cacheNamespace: "reviewed-refusal",
+    get: vi.fn(async (path: string) => {
+      if (path === "/transactions/3") return { ...row };
+      throw new Error("Unexpected offline read " + path);
+    }),
+    patch,
+  } as unknown as ConstructorParameters<typeof TransactionsApi>[0];
+  await expect(new TransactionsApi(http).confirm(3, [{ related_table: "accounts", related_id: 5230, amount: 6.82 }],
+    { expectedTransaction: snapshotBankTransaction(row), expectedLinkedInvoices: {} })).rejects.toMatchObject({
+    name: "AccountNotBankBindableError",
+    journal_recipe: { transaction_id: 3, date: "2026-11-21", amount_eur: 6.82, bank_accounts_dimensions_id: 900001,
+      document_number: "BANK:2026112100042", account_number: "5230" },
+  });
+  expect(patch.mock.calls.map((call) => call[0])).toEqual(["/transactions/3/register"]);
+});

@@ -9,6 +9,7 @@ import type { HttpClient } from "../http-client.js";
 import { HttpError } from "../http-client.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -63,6 +64,28 @@ describe("TransactionsApi.confirm", () => {
       next_action: expect.stringContaining("enable it in the chart settings"),
     });
     expect(patchCalls).toEqual([{ path: "/transactions/1/register", body: distribution }]);
+  });
+
+  it("carries the bank-row journal recipe from the freshly read row on the thrown refusal", async () => {
+    const detail = wrapUntrustedOcr("The account 5230 has not been allowed to be reconciled ([1010, 1020])!");
+    const row = {
+      id: 3, status: "PROJECT", clients_id: 7, type: "C", date: "2026-11-21", amount: 6.82, cl_currencies_id: "EUR",
+      accounts_dimensions_id: 900001, bank_ref_number: "2026112100042", description: "Refund",
+    };
+    const { client } = makeClient({
+      getById: () => row,
+      patchHandler: () => { throw new HttpError("HTTP 409", 409, "PATCH", "/transactions/3/register", { upstream_detail: detail }); },
+    });
+    const failure = await new TransactionsApi(client).confirm(3, [{ related_table: "accounts", related_id: 5230, amount: 6.82 }])
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      name: "AccountNotBankBindableError",
+      journal_recipe: { transaction_id: 3, date: "2026-11-21", amount_eur: 6.82, bank_accounts_dimensions_id: 900001,
+        bank_reference: "2026112100042", document_number: "BANK:2026112100042", direction: "unknown", account_number: "5230" },
+      next_action: expect.stringMatching(/^Account 5230 cannot be used on a bank row in e-arveldaja\. Book this row as a journal instead/),
+    });
+    // Callers that re-read the refusal (classification apply) keep the recipe.
+    expect(accountBindingRefusal(failure)).toMatchObject({ journal_recipe: { document_number: "BANK:2026112100042" } });
   });
 
   it("preserves other register failures and invoice-only confirmations", async () => {

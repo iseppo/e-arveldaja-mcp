@@ -21,10 +21,10 @@ const amounts = [[11.92, 1.07, 12.99], [23.84, 2.15, 25.99]] as const;
 // The null VAT/article/rate and gross-zero first GET reproduce recorded live
 // 5555767/68. The PATCH arithmetic check is a strict local regression rule,
 // NOT a recovered upstream validation message. Error detail below is synthetic.
-function transport(gross: number, options: { clearGrossOverride?: boolean; rejectPatch?: boolean; rejectInvalidate?: boolean | "unknown"; documentContents?: string } = {}) {
+function transport(gross: number, options: { clearGrossOverride?: boolean; rejectPatch?: boolean; rejectDelete?: boolean | "unknown"; documentContents?: string } = {}) {
   let stored: any; const writes: Array<{ path: string; body: any }> = []; const reads: any[] = [];
   const followUp = new HttpError("Synthetic totals rejection", 409, "PATCH", "/purchase_invoices/5555767", { upstream_detail: wrapUntrustedOcr("synthetic server detail") });
-  const cleanup = new HttpError("Synthetic invalidation rejection", options.rejectInvalidate === "unknown" ? "network" : 409, "PATCH", "/purchase_invoices/5555767/invalidate");
+  const cleanup = new HttpError("Synthetic deletion rejection", options.rejectDelete === "unknown" ? "network" : 409, "DELETE", "/purchase_invoices/5555767");
   const normalize = (row: any) => ({ ...row, id: 10908706, total_net_price: row.total_net_price, base_total_net_price: row.total_net_price, unit_net_price: null, project_no_vat_gross_price: options.clearGrossOverride ? null : gross, cl_vat_articles_id: null, vat_accounts_id: null, vat_accounts_dimensions_id: null, vat_rate_dropdown: "-", vat_rate: null, vat_amount: null });
   const client: any = { cacheNamespace: `receipt-live-${Math.random()}`, connectionFingerprint: "receipt-live", apiBaseUrl: "https://fake.invalid",
     post: vi.fn(async (path: string, body: any) => { writes.push({ path, body: structuredClone(body) }); stored = { ...body, id: 5555767, status: "PROJECT", base_document_files_id: null, net_price: body.items[0].total_net_price, vat_price: 0, gross_price: 0, base_net_price: 0, base_vat_price: 0, base_gross_price: 0, currency_rate: 1, items: body.items.map(normalize), transactions: [], journals: [], settlements: [] }; return { created_object_id: 5555767 }; }),
@@ -32,11 +32,13 @@ function transport(gross: number, options: { clearGrossOverride?: boolean; rejec
     request: vi.fn(async (path: string, init: any) => { writes.push({ path, body: structuredClone(init.body) }); stored.base_document_files_id = 9705134; return {}; }),
     patch: vi.fn(async (path: string, body: any) => {
       writes.push({ path, body: structuredClone(body) });
-      if (path.endsWith("/invalidate")) { if (options.rejectInvalidate) throw cleanup; stored.status = "VOID"; return {}; }
+      // Live 2026-11-30: an unregistered draft cannot be invalidated (409 "Object not registered.").
+      if (path.endsWith("/invalidate")) { if (stored.status === "PROJECT") throw new HttpError("Object not registered.", 409, "PATCH", path); stored.status = "VOID"; return {}; }
       if (path.endsWith("/register")) { stored.status = "CONFIRMED"; return {}; }
       if (options.rejectPatch || body.vat_price !== 0 || body.gross_price !== body.items[0].total_net_price) throw followUp;
       stored = { ...stored, ...body, base_net_price: body.gross_price, base_vat_price: 0, base_gross_price: body.gross_price, items: body.items.map(normalize) }; return {};
     }),
+    delete: vi.fn(async (path: string) => { writes.push({ path: `DELETE ${path}`, body: undefined }); if (options.rejectDelete) throw cleanup; stored = { ...stored, deleted: true }; return {}; }),
   };
   const purchaseInvoices = new PurchaseInvoicesApi(client);
   const upload = vi.spyOn(purchaseInvoices, "uploadDocument");
@@ -229,26 +231,28 @@ describe("strict live folded null equivalence", () => {
 
 describe("known receipt POST followed by failed totals", () => {
   it.each(amounts)("replays the original retained draft NET%s VAT%s GROSS%s", async (net, vat, gross) => {
-    const fake = transport(gross, { rejectInvalidate: true });
+    const fake = transport(gross, { rejectDelete: true });
     const error = await fake.purchaseInvoices.createAndSetTotals({ clients_id: 1702927, client_name: "Delfi Meedia AS", number: "ORIGINAL-FAILED", create_date: "2026-10-19", journal_date: "2026-10-19", liability_accounts_id: 2310, items: [{ ...suggestion.item, total_net_price: net, vat_rate_dropdown: "-", cl_vat_articles_id: 11 }] } as any, vat, gross, false).catch(e => e);
     expect(error).toBeInstanceOf(InvoiceCreationError);
     expect(fake.reads[0]).toMatchObject({ net_price: net, vat_price: 0, gross_price: 0, base_net_price: 0, base_vat_price: 0, base_gross_price: 0, items: [{ total_net_price: net, project_no_vat_gross_price: gross, vat_accounts_id: null, vat_rate_dropdown: "-", vat_rate: null, vat_amount: null, cl_vat_articles_id: null }] });
-    expect(fake.writes.map(w => w.path)).toEqual(["/purchase_invoices", "/purchase_invoices/5555767", "/purchase_invoices/5555767/invalidate"]);
+    expect(fake.writes.map(w => w.path)).toEqual(["/purchase_invoices", "/purchase_invoices/5555767", "DELETE /purchase_invoices/5555767"]);
     expect(fake.read().status).toBe("PROJECT");
   });
-  it.each([false, true])("retains typed cause and receipt recovery when invalidation fails=%s", async rejectInvalidate => {
-    const fake = transport(12.99, { rejectPatch: true, rejectInvalidate });
+  it.each([false, true])("retains typed cause and receipt recovery when deletion fails=%s", async rejectDelete => {
+    const fake = transport(12.99, { rejectPatch: true, rejectDelete });
     const result: any = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, source(), supplier, suggestion, [], "create", false, new Set());
-    expect(result).toMatchObject({ status: "failed", created_invoice: { id: 5555767, confirmed: false, uploaded_document: false }, creation_partial: { created_invoice_id: 5555767, mutation_occurred: true, automatic_retry_forbidden: true, cleanup: rejectInvalidate ? "failed" : "invalidated", follow_up: { status: 409, method: "PATCH" } } });
+    expect(result).toMatchObject({ status: "failed", created_invoice: { id: 5555767, confirmed: false, uploaded_document: false }, creation_partial: { created_invoice_id: 5555767, mutation_occurred: true, automatic_retry_forbidden: true, cleanup: rejectDelete ? "failed" : "deleted", follow_up: { status: 409, method: "PATCH" } } });
     expect(result.created_invoice.status).toBeUndefined();
     expect(fake.upload).not.toHaveBeenCalled();
     expect(fake.writes.some(w => w.path.endsWith("/register"))).toBe(false);
-    expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "CREATED", entity_id: 5555767, details: expect.objectContaining({ cleanup: rejectInvalidate ? "failed" : "invalidated", follow_up_failed: true }) }));
-    const direct = transport(12.99, { rejectPatch: true, rejectInvalidate });
+    expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "CREATED", entity_id: 5555767, details: expect.objectContaining({ cleanup: rejectDelete ? "failed" : "deleted", follow_up_failed: true }) }));
+    expect(fake.writes.some(w => w.path.endsWith("/invalidate"))).toBe(false);
+    if (!rejectDelete) expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "DELETED", entity_id: 5555767 }));
+    const direct = transport(12.99, { rejectPatch: true, rejectDelete });
     const error: any = await direct.purchaseInvoices.createAndSetTotals({ ...source(), clients_id: 1702927, client_name: "Delfi Meedia AS", number: "F-2", create_date: "2026-10-19", journal_date: "2026-10-19", liability_accounts_id: 2310, items: [{ ...suggestion.item, total_net_price: 12.99, vat_rate_dropdown: "-" }] } as any, 1.07, 12.99, false).catch(e => e);
     expect(error).toBeInstanceOf(InvoiceCreationError); expect(error.cause).toBe(direct.followUp);
-    expect(error.cleanup).toBe(rejectInvalidate ? "failed" : "invalidated");
-    if (rejectInvalidate) expect(error.cleanupError).toBe(direct.cleanup);
+    expect(error.cleanup).toBe(rejectDelete ? "failed" : "deleted");
+    if (rejectDelete) expect(error.cleanupError).toBe(direct.cleanup);
   });
   it("unknown POST commitment does not invent an invoice ID or repeat the POST", async () => {
     const fake = transport(12.99);
@@ -260,10 +264,10 @@ describe("known receipt POST followed by failed totals", () => {
     expect(fake.client.post).toHaveBeenCalledTimes(1); expect(fake.client.patch).not.toHaveBeenCalled(); expect(fake.upload).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalledWith(expect.objectContaining({ action: "CREATED" }));
   });
-  it("reports indeterminate invalidation as unknown and retains its underlying cause", async () => {
-    const fake = transport(12.99, { rejectPatch: true, rejectInvalidate: "unknown" });
+  it("reports indeterminate deletion as unknown and retains its underlying cause", async () => {
+    const fake = transport(12.99, { rejectPatch: true, rejectDelete: "unknown" });
     const result: any = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, source(), supplier, suggestion, [], "create", false, new Set());
-    expect(result.creation_partial).toMatchObject({ created_invoice_id: 5555767, mutation_occurred: true, cleanup: "unknown", automatic_retry_forbidden: true, cleanup_error: { status: "network", method: "PATCH", path: "/purchase_invoices/5555767/invalidate" } });
+    expect(result.creation_partial).toMatchObject({ created_invoice_id: 5555767, mutation_occurred: true, cleanup: "unknown", automatic_retry_forbidden: true, cleanup_error: { status: "network", method: "DELETE", path: "/purchase_invoices/5555767" } });
     expect(fake.upload).not.toHaveBeenCalled();
   });
 });

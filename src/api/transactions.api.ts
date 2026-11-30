@@ -450,7 +450,8 @@ export class TransactionsApi extends BaseResource<Transaction> {
           );
         }
       }
-      const refusal = body.some(row => row.related_table === "accounts") ? accountBindingRefusal(error) : undefined;
+      const refusal = body.some(row => row.related_table === "accounts")
+        ? accountBindingRefusal(error, tx ?? options?.expectedTransaction) : undefined;
       if (refusal && error instanceof HttpError) throw new AccountNotBankBindableError(error, refusal);
       throw error;
     }

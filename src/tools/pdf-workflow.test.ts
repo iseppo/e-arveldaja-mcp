@@ -119,6 +119,7 @@ function setupPdfWorkflowTool(
       confirmWithTotals: vi.fn().mockResolvedValue({ ok: true }),
       uploadDocument: vi.fn().mockResolvedValue({ ok: true }),
       invalidate: vi.fn().mockResolvedValue({ ok: true }),
+      delete: vi.fn().mockResolvedValue({ ok: true }),
       invalidateListCache: vi.fn(),
       ...options.purchaseInvoices,
     },
@@ -1572,7 +1573,7 @@ describe("pdf workflow tools", () => {
     expect(cleanup).toHaveBeenCalledTimes(1);
   });
 
-  it("invalidates the draft invoice and returns an error when document upload fails", async () => {
+  it("deletes the unconfirmed draft invoice and returns an error when document upload fails", async () => {
     const filePath = createTempInvoiceFile("invoice-fail.pdf", "%PDF-pdf-bytes");
     mockedResolveFileInput.mockResolvedValue({ path: filePath });
 
@@ -1607,9 +1608,10 @@ describe("pdf workflow tools", () => {
 
     expect(response.isError).toBe(true);
     expect(payload.error).toContain("source document upload failed");
-    expect(payload.error).toContain("draft was invalidated");
+    expect(payload.error).toContain("unconfirmed draft was deleted");
     expect(payload.invoice_id).toBe(9001);
-    expect(api.purchaseInvoices.invalidate).toHaveBeenCalledWith(9001);
+    expect(api.purchaseInvoices.delete).toHaveBeenCalledWith(9001);
+    expect(api.purchaseInvoices.invalidate).not.toHaveBeenCalled();
   });
 
   it("sanitizes Windows-style source paths down to the base file name", async () => {

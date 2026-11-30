@@ -25,6 +25,10 @@ If the user says they recently changed data in the e-arveldaja web UI or asks fo
 
 <!-- E_ARVELDAJA_FEATURE_START:standard -->
 Call `month_end_close_checklist` with `month`: the YYYY-MM value. Overdue and due-before-month-end lists show at most 10 rows (`truncated`); report their `count` and `total`.
+
+`earlier_unconfirmed_in_year` lists unconfirmed journals from earlier months of the same year (count, oldest date, IDs). Report them with the blockers: they are not in the ledger either.
+
+`emta_cit_double_expense` flags a dividend income tax that e-arveldaja's EMTA prepayment import expensed again on 5830 while the dividend journal already expensed it on 89xx (the import books every JTM payment to 5830). Leave the EMTA import entry as it is. A `matched_dividend_tax` finding carries a `proposed_correction` (D dividend tax liability / C 5830, not booked): show it, and after the owner approves book it with `create_journal` and offer `confirm_journal`. An `open_liability_only` finding has no correction: ask the owner whether the payment was dividend tax, and propose nothing unless they confirm it.
 <!-- E_ARVELDAJA_FEATURE_END:standard -->
 <!-- E_ARVELDAJA_FEATURE_START:guided -->
 Call `run_accounting_report` with `report`: `month_end` and `month`: the YYYY-MM value. Compact output cuts long lists (`truncated`): report the `count` values, and call again with `detail: "full"` when you need every row.
@@ -160,7 +164,7 @@ Status is HAS BLOCKERS when `ready_to_close` is false, OR `check.balanced` is fa
 If blockers exist, list specific actions needed. Offer to help fix them.
 <!-- E_ARVELDAJA_FEATURE_START:year-end -->
 
-For December (the last month of a calendar fiscal year), offer the year-end close next: `prepare_year_end_close` with `year` and the proposed reserve/transfer options (RIK method; dry run). Show the proposed journals and review items. After explicit owner approval, pass the returned single-use `plan_handle`, the same year/options and `confirm: true` to `execute_year_end_close`. A `plan_drift` refusal requires a fresh preview and approval; created journals remain drafts for separate review and registration.
+For November and December the checklist returns `year_end_hint`: mention it. For December (the last month of a calendar fiscal year), offer the year-end close next: `prepare_year_end_close` with `year` and the proposed reserve/transfer options (RIK method; dry run). Show the proposed journals and review items. After explicit owner approval, pass the returned single-use `plan_handle`, the same year/options and `confirm: true` to `execute_year_end_close`. A `plan_drift` refusal requires a fresh preview and approval; created journals remain drafts for separate review and registration.
 
 If the annual report's cash flow lists `cash_flow_account_reviews` (a 24xx debt account), show the owner its `explanation` and journals and ask per account. Short version: **Põhitegevus** — tavaline ärivõlg (grupi-/sidusettevõtte arve, omaniku makstud kulud); võlg tekib arvest või kulust. **Finantseerimine** — laen (ka intressita omanikulaen); raha tuleb ilma arveta ja makstakse tagasi. **Segu** — eralda eri kontodele/dimensioonidele, muidu vali suurem osa ja kirjelda lisas. After the owner chooses, save it with `save_annual_report_account_rule` (`rule_type: "cash_flow_category"`, the `account_id`, `value: "operating"` or `"financing"`; an `updated` result shows the old → new value) and re-run `generate_annual_report_data`. Edit the rules file by hand only if that call is refused.
 <!-- E_ARVELDAJA_FEATURE_END:year-end -->

@@ -1593,7 +1593,9 @@ describe("classification operations — ledger context (F6)", () => {
       expect(group.apply_mode).toBe("review_only");
       expect(group.suggested_booking.suggested_distribution).toBeUndefined();
       expect(group.suggested_booking.reason).toContain("cannot be used on an outgoing bank row in e-arveldaja");
-      expect(group.suggested_booking.reason).toContain("enable it in the chart settings");
+      expect(group.suggested_booking.reason).toContain("Book a journal on the row's date instead");
+      expect(group.suggested_booking.reason).toContain("\"BANK:<the row's bank reference>\"");
+      expect(group.suggested_booking.reason).toContain("If your chart allows it, you can instead enable the account for bank rows in the chart settings.");
       expect(group.review_guidance?.recommendation).toContain("cannot be used on an outgoing bank row in e-arveldaja");
       const classificationsJson = { groups: [{ ...group, apply_mode: "account_distribution" }] };
       const dry = await operations.applyClassifications({ classificationsJson });

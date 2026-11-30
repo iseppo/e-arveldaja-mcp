@@ -16,14 +16,25 @@ import {
   proveNonDeductibleInvoice,
 } from "../tools/purchase-vat-defaults.js";
 
+export type CreatedDraftCleanup = "deleted" | "invalidated" | "failed" | "unknown";
+
 export class InvoiceCreationError extends Error {
-  readonly cleanup: "invalidated" | "failed" | "unknown";
+  readonly cleanup: CreatedDraftCleanup;
   readonly cleanupError?: unknown;
-  constructor(message: string, public readonly invoiceId: number, options?: ErrorOptions & { cleanup?: "invalidated" | "failed" | "unknown"; cleanupError?: unknown }) {
+  /** Set when the created draft could not be removed automatically: delete it before any retry. */
+  readonly next_actions?: Array<{ tool: string; args: Record<string, unknown>; why: string }>;
+  constructor(message: string, public readonly invoiceId: number, options?: ErrorOptions & { cleanup?: CreatedDraftCleanup; cleanupError?: unknown }) {
     super(message, options);
     this.name = "InvoiceCreationError";
     this.cleanup = options?.cleanup ?? "unknown";
     this.cleanupError = options?.cleanupError;
+    if (this.cleanup === "failed" || this.cleanup === "unknown") {
+      this.next_actions = [{
+        tool: "delete_purchase_invoice",
+        args: { id: invoiceId },
+        why: `Unconfirmed draft ${invoiceId} is still in e-arveldaja. Check it with get_purchase_invoice, then delete it before any new attempt.`,
+      }];
+    }
   }
 }
 
@@ -635,7 +646,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
 
       // A changed/missing row set cannot be matched back to the intended
       // nondefault fringe treatment. Never PATCH a default over that intent.
-      // The standard follow-up failure path invalidates and retains the draft ID.
+      // The standard follow-up failure path deletes the draft and reports its ID.
       if (apiItems?.length !== normalizedItems.length &&
         normalizedItems.some(item => item.cl_fringe_benefits_id != null && item.cl_fringe_benefits_id !== 1)) {
         throw new Error("Purchase invoice row count changed: cannot preserve the intended fringe-benefit classifiers without a proven row mapping.");
@@ -687,37 +698,56 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
 
       return this.get(id);
     } catch (error) {
-      return this.invalidateAfterFailedFollowUp(id, error);
+      return this.deleteAfterFailedFollowUp(id, error);
     }
   }
 
-  /** Invalidates a created draft whose follow-up failed and throws InvoiceCreationError (never returns). */
-  private async invalidateAfterFailedFollowUp(id: number, error: unknown): Promise<never> {
+  /**
+   * Deletes a created draft whose follow-up failed and throws InvoiceCreationError (never returns).
+   * The draft was never registered here, so it is a PROJECT draft: DELETE removes it, while
+   * invalidate is refused by the API ("Object not registered.").
+   */
+  private async deleteAfterFailedFollowUp(id: number, error: unknown): Promise<never> {
     const followUpMessage = error instanceof Error ? error.message : String(error);
     try {
-      await this.invalidate(id);
-    } catch (invalidateError) {
-      const invalidateMessage = invalidateError instanceof Error ? invalidateError.message : String(invalidateError);
+      await this.delete(id);
+    } catch (deleteError) {
+      const deleteMessage = deleteError instanceof Error ? deleteError.message : String(deleteError);
       throw new InvoiceCreationError(
         `Purchase invoice ${id} was created but follow-up failed: ${followUpMessage}. ` +
-        `Automatic invalidation also failed: ${invalidateMessage}`,
+        `Automatic deletion of the unconfirmed draft also failed: ${deleteMessage}. ` +
+        `Delete draft ${id} with delete_purchase_invoice before any new attempt.`,
         id,
-        { cause: error, cleanup: classifyMutationFailure(invalidateError) === "indeterminate" ? "unknown" : "failed", cleanupError: invalidateError },
+        { cause: error, cleanup: classifyMutationFailure(deleteError) === "indeterminate" ? "unknown" : "failed", cleanupError: deleteError },
       );
     }
 
     throw new InvoiceCreationError(
-      `Purchase invoice ${id} was created but follow-up failed and the draft was invalidated: ${followUpMessage}`,
+      `Purchase invoice ${id} was created but follow-up failed and the unconfirmed draft was deleted: ${followUpMessage}`,
       id,
-      { cause: error, cleanup: "invalidated" },
+      { cause: error, cleanup: "deleted" },
     );
+  }
+
+  /**
+   * Removes a draft this server created after a later step failed: an unregistered
+   * (PROJECT) draft is deleted, a registered one is invalidated. Status is read fresh.
+   */
+  async discardCreatedInvoice(id: number): Promise<"deleted" | "invalidated"> {
+    const current = await this.getFreshInvoice(id);
+    if (current.status === "PROJECT") {
+      await this.delete(id);
+      return "deleted";
+    }
+    await this.invalidate(id);
+    return "invalidated";
   }
 
   /**
    * GitHub #63: create a non-VAT invoice in the non-deductible form (VAT on the
    * cost account). P1 proves the intended payload before the POST; P2 compares
    * the first read-back with the immutable intended rows before the PATCH; P3
-   * proves the read-back after the PATCH. Any P2/P3 failure invalidates the draft.
+   * proves the read-back after the PATCH. Any P2/P3 failure deletes the draft.
    */
   private async createNonDeductible(
     data: CreatePurchaseInvoiceData,
@@ -767,7 +797,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
       if (!proof.ok) throw new Error(`nonvat_form_unproven: ${proof.reason}`);
       return stored;
     } catch (error) {
-      return this.invalidateAfterFailedFollowUp(id, error);
+      return this.deleteAfterFailedFollowUp(id, error);
     }
   }
 

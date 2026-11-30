@@ -18,6 +18,7 @@ import { toolError } from "../tool-error.js";
 import { closingProfitAndLossAccountIds, isYearEndClosingJournal } from "../year-end-closing-journal.js";
 import { resolveCalculatedResultAccount, resolveCurrentYearProfitAccount } from "../account-resolution.js";
 import { getCurrentYearProfitAccountRule } from "../accounting-rules.js";
+import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts, type EmtaCitDoubleExpenseFinding } from "../emta-cit-double-expense.js";
 import type {
   BalanceSheetResult,
   MonthEndDueList,
@@ -325,6 +326,8 @@ export interface MonthEndScanInput {
 
 export interface MonthEndScan {
   unconfirmedJournals: Journal[];
+  /** Unconfirmed journals dated from 1 January of the month's year up to the day before the month. */
+  earlierUnconfirmedJournalsInYear: Journal[];
   unconfirmedTransactions: Transaction[];
   unconfirmedSales: SaleInvoice[];
   unconfirmedPurchases: PurchaseInvoice[];
@@ -355,6 +358,10 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
     !j.is_deleted && !j.registered &&
     j.effective_date >= dateFrom && j.effective_date <= dateTo
   );
+  const yearStart = `${dateFrom.slice(0, 4)}-01-01`;
+  const earlierUnconfirmedJournalsInYear = journals
+    .filter(j => !j.is_deleted && !j.registered && j.effective_date >= yearStart && j.effective_date < dateFrom)
+    .sort((a, b) => a.effective_date.localeCompare(b.effective_date) || (a.id ?? 0) - (b.id ?? 0));
 
   const unconfirmedTransactions = transactions.filter(tx =>
     isProjectTransaction(tx) &&
@@ -426,6 +433,7 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
 
   return {
     unconfirmedJournals,
+    earlierUnconfirmedJournalsInYear,
     unconfirmedTransactions,
     unconfirmedSales,
     unconfirmedPurchases,
@@ -563,12 +571,22 @@ export function monthEndWarnings(scan: MonthEndScan, month: string, dateTo: stri
   return warnings;
 }
 
+/** Fields month_end_close_checklist adds beside the shared month-end lists (present only when non-empty). */
+export interface MonthEndChecklistExtras {
+  earlier_unconfirmed_in_year?: { count: number; oldest_date: string; ids: number[]; ids_truncated?: true };
+  emta_cit_double_expense?: EmtaCitDoubleExpenseFinding[];
+  year_end_hint?: string;
+}
+
+const EARLIER_UNCONFIRMED_ID_CAP = 20;
+
 export function registerFinancialStatementTools(
   server: McpServer,
   api: ApiContext,
-  toolExposure?: Pick<ToolExposureConfig, "enableSales">,
+  toolExposure?: Partial<Pick<ToolExposureConfig, "enableSales" | "enableAnnualReport">>,
 ): void {
   const enableSales = toolExposure?.enableSales !== false;
+  const enableAnnualReport = toolExposure?.enableAnnualReport !== false;
 
   registerTool(server, "compute_trial_balance",
     "Compute trial balance (käibeandmik/proovibilanss) from journal postings. " +
@@ -705,6 +723,40 @@ export function registerFinancialStatementTools(
       };
 
       const warnings = monthEndWarnings(scan, month, dateTo);
+      const earlier = scan.earlierUnconfirmedJournalsInYear;
+      // Read-only advisory: e-arveldaja's EMTA import may expense dividend tax twice (5830); year to date.
+      // Postings are read only when the window has a registered EMTA journal; a failed read is a warning.
+      const yearStart = `${month.slice(0, 4)}-01-01`;
+      let emtaFindings: EmtaCitDoubleExpenseFinding[] = [];
+      try {
+        const listed = await api.journals.listAll();
+        if (listed.some(j => j.registered === true && j.is_deleted !== true && j.operation_type === "EMTA_PREPAYMENT" &&
+          j.effective_date >= yearStart && j.effective_date <= dateTo)) {
+          const [accounts, journalsWithPostings] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings()]);
+          emtaFindings = detectEmtaCitDoubleExpense({
+            journals: journalsWithPostings, accounts: resolveEmtaCitAccounts(accounts), dateFrom: yearStart, dateTo,
+          });
+        }
+      } catch (error) {
+        process.stderr.write(`month_end_close_checklist: EMTA dividend tax check skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+        warnings.push("The EMTA dividend tax check (income tax expensed twice on 5830) could not read the chart or journals and was skipped; the rest of the checklist is complete. Re-run later.");
+      }
+      warnings.push(...emtaFindings.map(emtaCitDoubleExpenseWarning));
+      const monthNumber = Number(month.slice(5, 7));
+      const extras: MonthEndChecklistExtras = {
+        ...(earlier.length > 0 && {
+          earlier_unconfirmed_in_year: {
+            count: earlier.length,
+            oldest_date: earlier[0]!.effective_date,
+            ids: earlier.slice(0, EARLIER_UNCONFIRMED_ID_CAP).map(j => j.id!),
+            ...(earlier.length > EARLIER_UNCONFIRMED_ID_CAP && { ids_truncated: true as const }),
+          },
+        }),
+        ...(emtaFindings.length > 0 && { emta_cit_double_expense: emtaFindings }),
+        ...(enableAnnualReport && monthNumber >= 11 && {
+          year_end_hint: `The year ends soon: run prepare_year_end_close with year ${month.slice(0, 4)} (a read-only preview) to see the year-end review items and closing entries.`,
+        }),
+      };
 
       return {
         content: [{
@@ -748,6 +800,7 @@ export function registerFinancialStatementTools(
               ...(enableSales && { due_before_month_end_receivables: dueList(dueBeforeMonthEndReceivables, false) }),
               due_before_month_end_payables: dueList(dueBeforeMonthEndPayables, false),
             }),
+            ...extras,
             summary: monthEndSummary(scan),
             ...cacheClearMetadata(cacheClear),
             ...(warnings.length > 0 && { warnings }),

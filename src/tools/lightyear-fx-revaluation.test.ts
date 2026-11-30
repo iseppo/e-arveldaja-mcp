@@ -113,6 +113,7 @@ function setup(options: { rate?: string; fetch?: FetchMock; pool?: UsdPoolRecord
       connectionFingerprint: CONNECTION,
       invalidateListCache: vi.fn(),
       listAll: vi.fn(async () => [...ledger.values()]),
+      listAllWithPostings: vi.fn(async () => [...ledger.values()]),
       get: vi.fn(async (id: number) => ledger.get(id)!),
       create,
     },
@@ -353,6 +354,33 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
       expect(exec.payload.status).toBe("opening_stored");
       expect(env.store.records).toEqual([expect.objectContaining({ record: "checkpoint", kind: "opening", as_of: "2026-09-30", usd_cents: 10000, eur_cents: 8900, approved: true, rate: "1.1236" })]);
       expect(env.create).not.toHaveBeenCalled();
+    });
+
+    const brokerJournal = (id: number, date: string, cents: number, registered = true): Journal => ({
+      id, document_number: `TEST-${id}`, effective_date: date, registered, is_deleted: false,
+      postings: [{ accounts_id: 1120, type: cents >= 0 ? "D" : "C", amount: Math.abs(cents) / 100 }],
+    });
+
+    it("shows the books' carrying value and its difference to target_eur", async () => {
+      mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(OPENING_ROWS), "utf8"));
+      // Books: 1000.50 EUR on the broker account at 30.09; Lightyear's EUR cash then is 1000 − 89 = 911.
+      const env = setup({ pool: [], rate: "1.1236", journals: [brokerJournal(601, "2026-09-02", 100050), brokerJournal(602, "2026-10-05", 5000)] });
+      const dry = await env.run({ dry_run: true, mode: "opening", as_of: "2026-09-30", expected_usd_holding: undefined });
+      expect(dry.payload).toMatchObject({
+        status: "would_store_opening", target_eur: 89,
+        books_carrying_value: 89.5, carrying_value_difference: 0.5,
+        carrying_value_basis: { broker_balance_eur: 1000.5, lightyear_eur_cash: 911 },
+      });
+      expect(dry.payload.carrying_value_unavailable).toBeUndefined();
+    });
+
+    it("an unconfirmed broker journal makes the carrying value unavailable", async () => {
+      mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(OPENING_ROWS), "utf8"));
+      const env = setup({ pool: [], rate: "1.1236", journals: [brokerJournal(601, "2026-09-02", 100050), brokerJournal(603, "2026-09-15", 1000, false)] });
+      const dry = await env.run({ dry_run: true, mode: "opening", as_of: "2026-09-30", expected_usd_holding: undefined });
+      expect(dry.payload.status).toBe("would_store_opening");
+      expect(dry.payload.books_carrying_value).toBeUndefined();
+      expect(dry.payload.carrying_value_unavailable?.reason).toBe("unregistered_drafts");
     });
 
     it("is refused once the pool has a checkpoint", async () => {

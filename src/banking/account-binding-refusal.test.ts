@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal } from "./account-binding-refusal.js";
+import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 
 describe("bank account binding refusal", () => {
   it.each(["1410", "8412", "00123"])("parses only the refused account digits (%s)", account => {
@@ -21,4 +22,45 @@ describe("bank account binding refusal", () => {
   ] as const)("leaves other upstream errors unchanged (%s %s %s)", (status, method, path, message) => {
     expect(accountBindingRefusal(new HttpError("HTTP failure", status, method, path, { upstream_detail: wrapUntrustedOcr(message) }))).toBeUndefined();
   });
+
+  const refused = (account = "5230") => new HttpError("HTTP 409", 409, "PATCH", "/transactions/14000001/register", {
+    upstream_detail: wrapUntrustedOcr(`The account ${account} has not been allowed to be reconciled ([1010, 1020])!`),
+  });
+  // Synthetic refund row: money in from a supplier, imported from a CAMT statement.
+  const refundRow = withSignedCamtMarker({
+    id: 14000001, status: "PROJECT", type: "C", date: "2026-11-21", amount: 6.82, cl_currencies_id: "EUR",
+    accounts_dimensions_id: 900001, bank_ref_number: null, ref_number: null, bank_account_no: null,
+    bank_account_name: "Näidis Teenus OÜ", description: "Refund",
+  }, "CRDT", "2026112100042");
+
+  it("leads with the bank-row journal recipe when the refused row is known", () => {
+    const refusal = accountBindingRefusal(refused(), refundRow)!;
+    expect(refusal.journal_recipe).toEqual({
+      transaction_id: 14000001, date: "2026-11-21", amount_eur: 6.82, currency: "EUR", direction: "incoming",
+      bank_accounts_dimensions_id: 900001, bank_reference: "2026112100042", document_number: "BANK:2026112100042", account_number: "5230",
+    });
+    expect(refusal.next_action).toMatch(/^Account 5230 cannot be used on a bank row in e-arveldaja\. Book this row as a journal instead: create_journal dated 2026-11-21: D bank \/ C 5230,/);
+    expect(refusal.next_action).toContain("after verifying that journal and with the owner's approval, delete unconfirmed bank row 14000001");
+    expect(refusal.next_action).toContain("document_number = journal_recipe.document_number");
+    expect(refusal.next_action).toContain("never a refund or other incoming row");
+    // The chart-setting route stays, but only as the secondary option.
+    expect(refusal.next_action.indexOf("If your chart allows it")).toBeGreaterThan(refusal.next_action.indexOf("create_journal"));
+  });
+
+  it("keeps an unproven direction open and asks for the statement reference when the row stores none", () => {
+    const refusal = accountBindingRefusal(refused("4000"), {
+      id: 14000002, date: "2026-11-22", amount: -10, cl_currencies_id: "USD", base_amount: -9.25, accounts_dimensions_id: 900001,
+      bank_ref_number: null, type: "C", ref_number: null, bank_account_no: null, bank_account_name: null, description: "Card payment",
+    })!;
+    expect(refusal.journal_recipe).toMatchObject({ amount_eur: 9.25, currency: "USD", direction: "unknown", bank_reference: null, document_number: null });
+    expect(refusal.next_action).toContain("D bank / C 4000 for money in, D 4000 / C bank for money out (check the statement)");
+    expect(refusal.next_action).toContain("\"BANK:<the statement's bank reference>\"");
+  });
+
+  it("gives no bank-statement recipe for a Wise row", () => {
+    const refusal = accountBindingRefusal(refused(), { ...refundRow, description: "WISE:TRANSFER-1 refund [source_direction=IN]" })!;
+    expect(refusal.journal_recipe).toBeUndefined();
+    expect(refusal.next_action).toContain("enable it in the chart settings");
+  });
 });
+

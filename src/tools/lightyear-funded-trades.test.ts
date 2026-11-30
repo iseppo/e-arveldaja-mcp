@@ -270,6 +270,50 @@ describe("book_lightyear_trades — buys paid from the USD pool (C4, generalised
     expect(dry.payload.created).toBe(0);
   });
 
+  it("rows waiting for the opening carry one aggregated decision; the per-row text points to it", async () => {
+    const SELL_IN = ["20/10/2026 09:00:00", "OR-TESTSELL01", "NVDA", "US67066G1040", "Sell", "0.5", "USD", "200", "100.00", "0", "0.10", "99.90", "0"];
+    const BACK_TO_EUR = [
+      ["21/10/2026 10:00:00", "CN-TESTBACK1", "", "", "Conversion", "0", "USD", "0", "-50.00", "0.88", "0", "-50.00", "0"],
+      ["21/10/2026 10:00:00", "CN-TESTBACK1", "", "", "Conversion", "0", "EUR", "0", "44.00", "1.136364", "0", "44.00", "0"],
+    ];
+    loadStatement([...DISTRIBUTIONS, FUNDING_SELL, ...CONVERSION, FUNDED_BUY, SELL_IN, ...BACK_TO_EUR]);
+    const dry = await setup({ pool: [], journals: WORKED_JOURNALS }).run({ dry_run: true });
+    expect(reviewCode(dry.payload, "OR-TESTBUY001")).toBe("usd_pool_checkpoint_missing");
+    expect(reviewCode(dry.payload, "OR-TESTSELL01")).toBe("usd_pool_checkpoint_missing");
+    expect(reviewCode(dry.payload, "CN-TESTBACK1")).toBe("usd_pool_checkpoint_missing");
+    expect(dry.payload.needs_decision).toEqual([expect.objectContaining({
+      code: "usd_pool_checkpoint_missing",
+      title: "USD pool starting balance (one-time setup)",
+      rows_waiting: 3,
+      earliest_waiting_date: "2026-10-19",
+      // The distributions of 01–02.10 are booked: the earliest unbooked pool row is the buy of 19.10.
+      suggested_as_of: "2026-10-18",
+      next_action: { tool: "book_lightyear_fx_revaluation", args: { mode: "opening", as_of: "2026-10-18", broker_account: 1120, dry_run: true } },
+    })]);
+    expect(dry.payload.needs_decision![0]!.meaning).toContain("Do not book them by hand");
+    expect(dry.payload.needs_decision![0]!.blocked_after_suggested_as_of).toBeUndefined();
+    // The long instruction is said once, in the decision, not per row.
+    const text = JSON.stringify({ ...dry.payload, needs_decision: undefined });
+    expect(text).not.toContain("no approved opening checkpoint yet");
+    expect(resultFor(dry.payload, "OR-TESTBUY001")!.skip_reason).toContain("see needs_decision");
+  });
+
+  it("suggested_as_of is the day before the earliest unbooked pool row, and names a booked pool row after it", async () => {
+    loadStatement([...DISTRIBUTIONS, FUNDING_SELL, ...CONVERSION, FUNDED_BUY]);
+    // IN-TESTFUND01 (01.10) is unbooked, DD-TESTNVDA01 (02.10) booked by hand.
+    const dry = await setup({ pool: [], journals: [poolJournal(502, "DD-TESTNVDA01", 116)] }).run({ dry_run: true });
+    expect(dry.payload.needs_decision![0]).toMatchObject({
+      rows_waiting: 1, earliest_waiting_date: "2026-10-19", suggested_as_of: "2026-09-30",
+      blocked_after_suggested_as_of: { code: "usd_pool_prerequisite_unbooked", date: "2026-10-02" },
+    });
+  });
+
+  it("no needs_decision once the opening exists", async () => {
+    loadStatement([...DISTRIBUTIONS, FUNDING_SELL, ...CONVERSION, FUNDED_BUY]);
+    const dry = await setup({ journals: WORKED_JOURNALS }).run({ dry_run: true });
+    expect(dry.payload.needs_decision).toBeUndefined();
+  });
+
   it("ECB failure → ecb_rate_unavailable", async () => {
     loadStatement([...DISTRIBUTIONS, FUNDING_SELL, ...CONVERSION, FUNDED_BUY]);
     const dry = await setup({ journals: WORKED_JOURNALS, fetch: vi.fn(async () => ecbResponse("", 503)) as FetchMock }).run({ dry_run: true });

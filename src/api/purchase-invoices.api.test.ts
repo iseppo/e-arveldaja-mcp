@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { PurchaseInvoicesApi, previewPurchaseInvoiceTotals } from "./purchase-invoices.api.js";
+import { InvoiceCreationError, PurchaseInvoicesApi, previewPurchaseInvoiceTotals } from "./purchase-invoices.api.js";
+import { toolError } from "../tool-error.js";
+import { fakeEarveldaja, resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
 import { cache } from "./base-resource.js";
 import { HttpError } from "../http-client.js";
 import { draftFingerprint } from "../documents/purchase-draft-verification.js";
@@ -352,57 +354,96 @@ describe("H05 correction approval", () => {
 });
 
 describe("PurchaseInvoicesApi.createAndSetTotals", () => {
-  it("invalidates the created invoice when follow-up totals repair fails", async () => {
+  const followUpData = {
+    clients_id: 10,
+    client_name: "Näidis Teenus OÜ",
+    number: "PI-17",
+    create_date: "2026-03-01",
+    journal_date: "2026-03-01",
+    term_days: 0,
+    cl_currencies_id: "EUR",
+    liability_accounts_id: 2310,
+    items: [{
+      custom_title: "Subscription",
+      amount: 1,
+      total_net_price: 100,
+      // The item states its rate, so the pre-create totals check predicts
+      // the same item VAT (24) the read-back returns.
+      vat_rate_dropdown: "24",
+    }],
+  };
+
+  function followUpApi(onDelete: () => Promise<unknown>) {
     const post = vi.fn().mockResolvedValue({ code: 200, created_object_id: 17, messages: [] });
-    const get = vi.fn().mockResolvedValue({
-      id: 17,
-      items: [{
-        total_net_price: 100,
-        vat_amount: 24,
-      }],
-    });
+    const get = vi.fn().mockResolvedValue({ id: 17, status: "PROJECT", items: [{ total_net_price: 100, vat_amount: 24 }] });
     const patch = vi.fn().mockImplementation(async (path: string) => {
       if (path === "/purchase_invoices/17") {
         // Definitive 4xx rejection: an unknown/5xx failure would now surface
         // as mutation_indeterminate instead.
-        throw new HttpError("patch failed", 422, "PATCH", "/purchase_invoices/17");
+        throw new HttpError("patch failed", 409, "PATCH", "/purchase_invoices/17");
       }
       if (path === "/purchase_invoices/17/invalidate") {
-        return { code: 200, messages: [] };
+        // Live 2026-11-30: an unregistered draft cannot be invalidated.
+        throw new HttpError("Object not registered.", 409, "PATCH", path);
       }
       throw new Error(`Unexpected PATCH ${path}`);
     });
+    const del = vi.fn().mockImplementation(onDelete);
+    const api = new PurchaseInvoicesApi({ cacheNamespace: "test", post, get, patch, delete: del } as any);
+    return { api, post, patch, del };
+  }
 
-    const api = new PurchaseInvoicesApi({
-      cacheNamespace: "test",
-      post,
-      get,
-      patch,
-    } as any);
+  it("deletes the unconfirmed draft (never invalidates it) when follow-up totals repair fails", async () => {
+    const { api, post, patch, del } = followUpApi(async () => ({ code: 200, messages: [] }));
 
-    await expect(api.createAndSetTotals({
-      clients_id: 10,
-      client_name: "OpenAI Ireland Limited",
-      number: "PI-17",
-      create_date: "2026-03-01",
-      journal_date: "2026-03-01",
-      term_days: 0,
-      cl_currencies_id: "EUR",
-      liability_accounts_id: 2310,
-      items: [{
-        custom_title: "ChatGPT subscription",
-        amount: 1,
-        total_net_price: 100,
-        // The item states its rate, so the pre-create totals check predicts
-        // the same item VAT (24) the read-back returns.
-        vat_rate_dropdown: "24",
-      }],
-    }, 24, 124, true)).rejects.toThrow(
-      "Purchase invoice 17 was created but follow-up failed and the draft was invalidated: patch failed"
-    );
+    const failure = await api.createAndSetTotals(followUpData, 24, 124, true).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(InvoiceCreationError);
+    expect(failure).toMatchObject({
+      message: "Purchase invoice 17 was created but follow-up failed and the unconfirmed draft was deleted: patch failed",
+      invoiceId: 17,
+      cleanup: "deleted",
+    });
+    expect((failure as InvoiceCreationError).next_actions).toBeUndefined();
 
     expect(post).toHaveBeenCalledTimes(1);
-    expect(patch).toHaveBeenCalledWith("/purchase_invoices/17/invalidate", {});
+    expect(del).toHaveBeenCalledWith("/purchase_invoices/17");
+    expect(patch).not.toHaveBeenCalledWith("/purchase_invoices/17/invalidate", {});
+  });
+
+  it("names delete_purchase_invoice for the draft when the automatic deletion fails", async () => {
+    const { api, del } = followUpApi(async () => { throw new HttpError("delete refused", 409, "DELETE", "/purchase_invoices/17"); });
+
+    const failure = await api.createAndSetTotals(followUpData, 24, 124, true).catch((error: unknown) => error) as InvoiceCreationError;
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(failure).toMatchObject({ invoiceId: 17, cleanup: "failed" });
+    expect(failure.message).toContain("Delete draft 17 with delete_purchase_invoice");
+    expect(failure.next_actions).toEqual([
+      expect.objectContaining({ tool: "delete_purchase_invoice", args: { id: 17 } }),
+    ]);
+    // The generic tool-error serializer (create_purchase_invoice rethrows) carries the field to the caller.
+    const text = (toolError(failure).content[0] as { text: string }).text;
+    expect(text).toMatch(/next_actions\[1\][^\n]*\n\s*delete_purchase_invoice,17,/);
+  });
+});
+
+describe("PurchaseInvoicesApi.discardCreatedInvoice", () => {
+  beforeEach(() => resetApiCaches());
+
+  it("deletes an unregistered (PROJECT) draft and never invalidates it", async () => {
+    const fake = fakeEarveldaja();
+    const id = fake.seed({ clients_id: 10, number: "PI-D1" }, []);
+    await expect(fake.purchaseInvoices.discardCreatedInvoice(id)).resolves.toBe("deleted");
+    expect(fake.deletions().map((call) => call.path)).toEqual([`/purchase_invoices/${id}`]);
+    expect(fake.invalidations()).toEqual([]);
+  });
+
+  it("invalidates a registered invoice instead of deleting it", async () => {
+    const fake = fakeEarveldaja();
+    const id = fake.seed({ clients_id: 10, number: "PI-D2" }, []);
+    fake.state.invoices.get(id)!.status = "CONFIRMED";
+    await expect(fake.purchaseInvoices.discardCreatedInvoice(id)).resolves.toBe("invalidated");
+    expect(fake.invalidations().map((call) => call.path)).toEqual([`/purchase_invoices/${id}/invalidate`]);
+    expect(fake.deletions()).toEqual([]);
   });
 });
 
@@ -413,8 +454,9 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
     const post = vi.fn().mockResolvedValue({ code: 200, created_object_id: 21, messages: [] });
     const get = vi.fn().mockResolvedValue({ id: 21, items: apiItems });
     const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
-    const api = new PurchaseInvoicesApi({ cacheNamespace: "ct", post, get, patch } as any);
-    return { api, post, get, patch };
+    const del = vi.fn().mockResolvedValue({ code: 200, messages: [] });
+    const api = new PurchaseInvoicesApi({ cacheNamespace: "ct", post, get, patch, delete: del } as any);
+    return { api, post, get, patch, del };
   }
 
   const baseData = {
@@ -524,24 +566,26 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
   });
 
   it.each([undefined, null, 1, 8])("refuses count-mismatch readback before resetting intended fringe 7 to %s", async returned => {
-    const { api, patch } = makeCreateApi([
+    const { api, patch, del } = makeCreateApi([
       { id: 1, total_net_price: 50, vat_amount: 12, cl_fringe_benefits_id: returned },
       { id: 2, total_net_price: 50, vat_amount: 12, cl_fringe_benefits_id: returned },
     ]);
     await expect(api.createAndSetTotals({ ...baseData, items: [
       { custom_title: "Benefit", amount: 1, total_net_price: 100, cl_fringe_benefits_id: 7 },
-    ] } as any, undefined, undefined, true)).rejects.toMatchObject({ invoiceId: 21, cleanup: "invalidated" });
+    ] } as any, undefined, undefined, true)).rejects.toMatchObject({ invoiceId: 21, cleanup: "deleted" });
     expect(totalsPatch(patch)).toBeUndefined();
-    expect(patch).toHaveBeenCalledWith("/purchase_invoices/21/invalidate", {});
+    expect(del).toHaveBeenCalledWith("/purchase_invoices/21");
+    expect(patch).not.toHaveBeenCalledWith("/purchase_invoices/21/invalidate", {});
   });
 
   it.each([{ items: undefined }, { items: [] }])("holds missing or empty readback rows with intended nondefault fringe: %j", async ({ items }) => {
-    const { api, patch } = makeCreateApi(items as any);
+    const { api, patch, del } = makeCreateApi(items as any);
     await expect(api.createAndSetTotals({ ...baseData, items: [
       { custom_title: "Benefit", amount: 1, total_net_price: 100, cl_fringe_benefits_id: 7 },
-    ] } as any, undefined, undefined, true)).rejects.toMatchObject({ invoiceId: 21, cleanup: "invalidated" });
+    ] } as any, undefined, undefined, true)).rejects.toMatchObject({ invoiceId: 21, cleanup: "deleted" });
     expect(totalsPatch(patch)).toBeUndefined();
-    expect(patch).toHaveBeenCalledWith("/purchase_invoices/21/invalidate", {});
+    expect(del).toHaveBeenCalledWith("/purchase_invoices/21");
+    expect(patch).not.toHaveBeenCalledWith("/purchase_invoices/21/invalidate", {});
   });
 
   it("absorbs a per-item rounding residue but refuses a larger VAT mismatch before create", async () => {
@@ -590,8 +634,9 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
     const post = vi.fn().mockResolvedValue({ code: 200, created_object_id: 31, messages: [] });
     const get = vi.fn().mockResolvedValue({ id: 31, items: apiItems });
     const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
-    const api = new PurchaseInvoicesApi({ cacheNamespace: "pv", post, get, patch } as any);
-    return { api, post, get, patch };
+    const del = vi.fn().mockResolvedValue({ code: 200, messages: [] });
+    const api = new PurchaseInvoicesApi({ cacheNamespace: "pv", post, get, patch, delete: del } as any);
+    return { api, post, get, patch, del };
   }
 
   function totalsPatch(patch: ReturnType<typeof vi.fn>) {
@@ -599,8 +644,8 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
     return call?.[1] as Record<string, any>;
   }
 
-  function invalidated(patch: ReturnType<typeof vi.fn>) {
-    return patch.mock.calls.some(([path]) => path === "/purchase_invoices/31/invalidate");
+  function deleted(del: ReturnType<typeof vi.fn>) {
+    return del.mock.calls.some(([path]) => path === "/purchase_invoices/31");
   }
 
   const baseData = {
@@ -629,7 +674,7 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
     const harness = makeCreateApi(apiItems);
     await harness.api.createAndSetTotals(data as any, vat, gross, isVatRegistered);
     expect(harness.post).toHaveBeenCalledTimes(1);
-    expect(invalidated(harness.patch)).toBe(false);
+    expect(deleted(harness.del)).toBe(false);
     return { preview, body: totalsPatch(harness.patch), post: harness.post };
   }
 
@@ -822,14 +867,14 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
       expect(body.items[0].project_no_vat_gross_price).toBe(124.01);
     });
 
-    it("refuses after create (and invalidates) when the API's item VAT differs from the prediction", async () => {
+    it("refuses after create (and deletes the draft) when the API's item VAT differs from the prediction", async () => {
       const data = { ...baseData, items: [item(100, "24")] };
       expect(previewPurchaseInvoiceTotals(data as any, 24, 124, true).ok).toBe(true);
       const harness = makeCreateApi([{ id: 1, total_net_price: 100, vat_amount: 20 }]);
       await expect(harness.api.createAndSetTotals(data as any, 24, 124, true)).rejects.toThrow(/totals mismatch/);
       expect(harness.post).toHaveBeenCalledTimes(1);
       expect(totalsPatch(harness.patch)).toBeUndefined();
-      expect(invalidated(harness.patch)).toBe(true);
+      expect(deleted(harness.del)).toBe(true);
     });
 
     it("after the read-back, a PATCH item count that differs from the request uses the API items for tolerance and the last-item adjustment", async () => {

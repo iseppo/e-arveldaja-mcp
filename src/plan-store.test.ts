@@ -8,6 +8,7 @@ import {
   MAX_ACTIVE_EXECUTION_PLANS,
   PlanStoreError,
   cloneRuntimeSafetyScope,
+  planHandleExpiresAt,
   runtimeSafetyScopesEqual,
   type ExecutionPlanInput,
 } from "./plan-store.js";
@@ -122,6 +123,36 @@ describe("ExecutionPlanStore", () => {
     runtime.advanceTime(1);
     expectCode(() => runtime.planStore.inspect(handle, "test"), "plan_handle_expired");
     expectCode(() => runtime.planStore.consume(handle, "test"), "plan_handle_expired");
+  });
+
+  it("states each live handle's ISO expiry until it is consumed or expires", () => {
+    const runtime = createTestRuntimeSafetyContext({ now: 1_800_000_000_000 });
+    const consumed = runtime.planStore.issue("test", input());
+    const expiring = runtime.planStore.issue("test", input());
+    const expected = new Date(1_800_000_000_000 + EXECUTION_PLAN_TTL_MS).toISOString();
+    expect(planHandleExpiresAt(consumed)).toBe(expected);
+    expect(planHandleExpiresAt(expiring)).toBe(expected);
+    runtime.planStore.consume(consumed, "test");
+    expect(planHandleExpiresAt(consumed)).toBeUndefined();
+    runtime.advanceTime(EXECUTION_PLAN_TTL_MS);
+    expectCode(() => runtime.planStore.inspect(expiring, "test"), "plan_handle_expired");
+    expect(planHandleExpiresAt(expiring)).toBeUndefined();
+    expect(planHandleExpiresAt("unknown")).toBeUndefined();
+  });
+
+  it("turns an expired handle into a re-run instruction instead of a dead end", () => {
+    const runtime = createTestRuntimeSafetyContext({ now: 500 });
+    const handle = runtime.planStore.issue("test", input());
+    runtime.advanceTime(EXECUTION_PLAN_TTL_MS);
+    let failure: unknown;
+    try { runtime.planStore.consume(handle, "test"); } catch (error) { failure = error; }
+    expect(failure).toMatchObject({
+      code: "plan_handle_expired",
+      next_action: "Re-run the same dry run; ask the owner again only if the plan changed.",
+    });
+    expect((failure as Error).message).toContain("Re-run the same dry run for a fresh plan_handle");
+    // Other plan errors stay unchanged.
+    expect(new PlanStoreError("plan_handle_consumed").next_action).toBeUndefined();
   });
 
   it("keeps all 128 active plans and refuses the 129th without eviction", () => {

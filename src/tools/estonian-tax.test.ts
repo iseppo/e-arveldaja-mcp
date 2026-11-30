@@ -3596,3 +3596,32 @@ describe("dividendJournalTitle", () => {
     expect(long.endsWith(amounts)).toBe(true);
   });
 });
+
+describe("prepare_dividend_package EMTA dividend tax check", () => {
+  it("warns about an earlier dividend tax expensed again on 5830 without binding it into the plan", async () => {
+    const accounts = [
+      ...makeStandardAccounts(),
+      makeAccount(1516, "D", "Varad", "Ettemaksukonto", "Prepayment account"),
+      makeAccount(5830, "D", "Kulud", "Tulumaks ettevõtlusega mitteseotud kuludelt", "Income tax on non-business expenses"),
+    ];
+    const api = makeApi([
+      makeJournal("2025-01-01", [makePosting(1000, "D", 20000), makePosting(2960, "C", 20000)]),
+      makeJournal("2026-03-02", [makePosting(2960, "D", 100), makePosting(8900, "D", 28.2), makePosting(2650, "C", 100), makePosting(2656, "C", 28.2)], { id: 3101 }),
+      makeJournal("2026-04-10", [makePosting(5830, "D", 28.2), makePosting(1516, "C", 28.2)], { id: 3102, operation_type: "EMTA_PREPAYMENT" }),
+    ], accounts);
+    const mock = makeMockServer();
+    registerEstonianTaxToolsImpl(mock.server, api, createTestRuntimeSafetyContext());
+    const call = mock.rawTools.get("prepare_dividend_package")!;
+    const payload = async (input: Record<string, unknown>) =>
+      parseToolPayload<DividendPackagePayload>((await call(input) as { content: Array<{ text: string }> }).content[0]!.text);
+    const args = {
+      net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01",
+      approved_report_year: 2025, approved_retained_earnings: 20000, approved_profit_for_year: 0,
+    };
+    const preview = await payload(args);
+    expect(preview.warnings).toEqual(expect.arrayContaining([expect.stringContaining("D 2656 / C 5830 28.2 EUR on 2026-04-10")]));
+    const result = await payload({ ...args, dry_run: false, plan_handle: preview.plan_handle });
+    expect(result.error_code).toBeUndefined();
+    expect(api.journals.create).toHaveBeenCalledTimes(1);
+  });
+});

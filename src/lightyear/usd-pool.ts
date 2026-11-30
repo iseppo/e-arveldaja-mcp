@@ -935,8 +935,10 @@ export function replayUsdOpening(
   rows: readonly OpeningReplayRow[],
   untilTs: number,
   fundTickers: ReadonlySet<string>,
+  /** The same replay for another currency's cash + fund units (the opening's EUR position). */
+  currency = "USD",
 ): UsdPoolResult<OpeningReplaySummary> {
-  const relevant = rows.filter(row => row.ccy.trim().toUpperCase() === "USD");
+  const relevant = rows.filter(row => row.ccy.trim().toUpperCase() === currency);
   if (relevant.some(row => row.ts === null)) return { ok: false, code: "usd_pool_opening_replay_unproven", detail: "invalid_timestamp" };
   const ordered = relevant.filter(row => row.ts! <= untilTs).sort((a, b) => a.ts! - b.ts! || a.row_index - b.row_index);
   let cash = 0;

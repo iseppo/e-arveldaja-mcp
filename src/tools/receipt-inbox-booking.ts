@@ -61,25 +61,30 @@ export function buildDryRunCreatedInvoicePreview(invoiceNumber: string) {
   };
 }
 
-export async function invalidateAndReport(
+/** Removes a created invoice after a later step failed: an unconfirmed draft is deleted, a registered one invalidated. */
+export async function discardAndReport(
   api: ApiContext,
   invoice: Pick<PurchaseInvoice, "id">,
   notes: string[],
   messages: {
     reason: string;
-    onInvalidated: (invoiceId: number) => string;
-    onInvalidationFailed: (invoiceId: number, invalidateMessage: string) => string;
+    onDiscarded: (invoiceId: number, outcome: "deleted" | "invalidated") => string;
+    onDiscardFailed: (invoiceId: number, failureMessage: string) => string;
   },
 ): Promise<string | undefined> {
   if (!invoice.id) return undefined;
   try {
-    await api.purchaseInvoices.invalidate(invoice.id);
-    notes.push(messages.onInvalidated(invoice.id));
+    const outcome = await api.purchaseInvoices.discardCreatedInvoice(invoice.id);
+    // A deleted draft leaves no trace in e-arveldaja: the local audit log is the record.
+    logAudit({ tool: "process_receipt_batch", action: outcome === "deleted" ? "DELETED" : "INVALIDATED", entity_type: "purchase_invoice", entity_id: invoice.id,
+      summary: `Created receipt invoice ${outcome === "deleted" ? "deleted (unconfirmed draft)" : "invalidated"} after ${messages.reason}.`,
+      details: { follow_up_failed: true, reason: messages.reason } });
+    notes.push(messages.onDiscarded(invoice.id, outcome));
     return undefined;
-  } catch (invalidateError) {
-    const invalidateMessage = invalidateError instanceof Error ? invalidateError.message : String(invalidateError);
-    notes.push(messages.onInvalidationFailed(invoice.id, invalidateMessage));
-    return invalidateMessage;
+  } catch (discardError) {
+    const failureMessage = discardError instanceof Error ? discardError.message : String(discardError);
+    notes.push(messages.onDiscardFailed(invoice.id, failureMessage));
+    return failureMessage;
   }
 }
 
@@ -610,14 +615,15 @@ export async function createAndMaybeMatchPurchaseInvoice(
       };
     }
 
-    const invalidateMessage = await invalidateAndReport(api, createdInvoice, notes, {
+    const discardFailure = await discardAndReport(api, createdInvoice, notes, {
       reason,
-      onInvalidated: invoiceId => `Invalidated created purchase invoice ${invoiceId} because ${reason}: ${wrappedMessage}.`,
-      onInvalidationFailed: (invoiceId, failedMessage) =>
-        `Created purchase invoice ${invoiceId} could not be invalidated after ${reason}: ${wrappedMessage}. ` +
-        `Automatic invalidation also failed: ${wrapUntrustedOcr(failedMessage) ?? failedMessage}.`,
+      onDiscarded: (invoiceId, outcome) => `${outcome === "deleted" ? "Deleted unconfirmed" : "Invalidated"} created purchase invoice ${invoiceId} because ${reason}: ${wrappedMessage}.`,
+      onDiscardFailed: (invoiceId, failedMessage) =>
+        `Created purchase invoice ${invoiceId} could not be removed after ${reason}: ${wrappedMessage}. ` +
+        `Automatic cleanup also failed: ${wrapUntrustedOcr(failedMessage) ?? failedMessage}. ` +
+        `Check it with get_purchase_invoice; delete it with delete_purchase_invoice if it is unconfirmed (invalidate_purchase_invoice if confirmed).`,
     });
-    if (!invalidateMessage) {
+    if (!discardFailure) {
       return {
         notes,
         status: "failed" as const,
@@ -627,7 +633,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
     return {
       notes,
       status: "failed" as const,
-      error: `${message}; automatic invalidation failed: ${invalidateMessage}`,
+      error: `${message}; automatic cleanup failed: ${discardFailure}`,
       created_invoice: {
         id: createdInvoice.id,
         number: createdInvoice.number,
@@ -672,8 +678,8 @@ export async function createAndMaybeMatchPurchaseInvoice(
           summary: `Receipt invoice created; follow-up failed; cleanup ${error.cleanup}. Review the known invoice before any retry.`,
           details: { invoice_number: invoiceNumber, file_name: uploadFileName, follow_up_failed: true, cleanup: error.cleanup,
             automatic_retry_forbidden: true } });
-        if (error.cleanup === "invalidated") logAudit({ tool: "process_receipt_batch", action: "INVALIDATED", entity_type: "purchase_invoice", entity_id: error.invoiceId,
-          summary: "Created receipt draft invalidated after failed follow-up.", details: { follow_up_failed: true } });
+        if (error.cleanup === "deleted") logAudit({ tool: "process_receipt_batch", action: "DELETED", entity_type: "purchase_invoice", entity_id: error.invoiceId,
+          summary: "Created unconfirmed receipt draft deleted after failed follow-up.", details: { follow_up_failed: true } });
         return { notes, status: "failed" as const, error: error.message, creation_partial,
           created_invoice: { id: error.invoiceId, number: invoiceNumber, confirmed: false, uploaded_document: false } };
       }

@@ -329,6 +329,36 @@ const WORKFLOWS: WorkflowGuide[] = [
     keywords: ["month end", "month-end", "close month", "close March", "closing", "checklist", "trial balance", "missing documents", "duplicates", "period close"],
   },
   {
+    // Shares the month-end prompt (its year-end section); listed under month-end-close only.
+    id: "year-end-close",
+    prompt: "month-end-close",
+    title: "Year-End Review and Close",
+    summary: "Preview the calendar-year close: unresolved items, balance check, year-end review warnings and the RIK closing entries (nothing is booked by the preview).",
+    when_to_use: ["year-end close", "what stands out at year end", "close the financial year", "annual closing"],
+    required_inputs: ["calendar year (YYYY)"],
+    primary_tools: ["prepare_year_end_close", "execute_year_end_close", "generate_annual_report_data", "month_end_close_checklist", "run_accounting_report"],
+    risk_policy: {
+      default_mode: "dry_run",
+      interrupt_when: ["unresolved items", "blocked or mismatched closing entries", "year-end review warnings", "imbalanced balance sheet"],
+    },
+    next_actions: [{
+      tool: "prepare_year_end_close",
+      args: { year: "<YYYY>" },
+      why: "Read-only preview of the year: unresolved items, review warnings and the proposed closing entries for owner approval.",
+    }, {
+      tool: "month_end_close_checklist",
+      args: { month: "<YYYY>-12" },
+      why: "The year-end tools are not registered here; start with the December checklist.",
+      unless_tool: "prepare_year_end_close",
+    }, {
+      tool: "run_accounting_report",
+      args: { report: "month_end", month: "<YYYY>-12" },
+      why: "The year-end tools are not registered here; start with the December checklist.",
+      unless_tool: "month_end_close_checklist",
+    }],
+    keywords: ["year end", "year-end", "end of year", "close year", "close the year", "year close", "annual close", "financial year", "aastalõpp", "aasta lõpp", "majandusaasta lõpp", "aasta sulgemine", "aastaaruanne"],
+  },
+  {
     id: "new-supplier",
     prompt: "new-supplier",
     title: "Create New Supplier",
@@ -521,7 +551,10 @@ export function registerWorkflowRecommendationTools(
           extra: {
             interaction_style: resolvedInteractionStyle,
             ...(risk_tolerance !== undefined ? { risk_tolerance } : {}),
-            available_workflows: visibleWorkflows.map(compactWorkflow),
+            // One entry per prompt: a goal-only route (year-end-close) shares its prompt.
+            available_workflows: visibleWorkflows
+              .filter((workflow, index) => visibleWorkflows.findIndex(other => other.prompt === workflow.prompt) === index)
+              .map(compactWorkflow),
             workflow: buildWorkflowEnvelope({
               summary: "Listed common e-arveldaja workflows. Pass goal to get a single recommendation.",
               fallback_actions: [{

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Account, Journal, SaleInvoice, PurchaseInvoice } from "../types/api.js";
 import type { ApiContext } from "./crud-tools.js";
-import { computeAllBalances, loadMonthEndScan, monthEndSummary, registerFinancialStatementTools } from "./financial-statements.js";
-import { parseMcpResponse } from "../__fixtures__/mcp-response.js";
+import { computeAllBalances, loadMonthEndScan, monthEndSummary, registerFinancialStatementTools, type MonthEndChecklistExtras } from "./financial-statements.js";
+import { parseMcpResponse, parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { makeAccount, makePosting, makeJournal } from "../__fixtures__/accounting.js";
 import { clearRuntimeCaches } from "../cache-control.js";
 import type { ToolExposureConfig } from "../config.js";
@@ -90,7 +90,7 @@ function createApi(options: {
 function setupTool(
   toolName: string,
   options: Parameters<typeof createApi>[0],
-  exposure?: Pick<ToolExposureConfig, "enableSales">,
+  exposure?: Partial<Pick<ToolExposureConfig, "enableSales" | "enableAnnualReport">>,
 ): (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }> {
   const server = { registerTool: vi.fn() } as any;
   const api = createApi(options);
@@ -1594,5 +1594,79 @@ describe("loadMonthEndScan / monthEndSummary", () => {
     expect(scan.overduePayables.map(i => i.id)).toEqual([5]);
     // Overdue items count as issues but do not block ready_to_close.
     expect(monthEndSummary(scan)).toEqual({ issues_found: 1, ready_to_close: true });
+  });
+});
+
+describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and year-end hint", () => {
+  type Extras = MonthEndChecklistExtras & { summary: { issues_found: number; ready_to_close: boolean }; warnings?: string[] };
+  const draft = (id: number, effective_date: string, overrides: Partial<Journal> = {}) =>
+    makeJournal(effective_date, [], { id, registered: false, is_deleted: false, ...overrides });
+  const run = async (month: string, options: Parameters<typeof createApi>[0], exposure?: Parameters<typeof setupTool>[2]) => {
+    const handler = setupTool("month_end_close_checklist", options, exposure);
+    return parseToolPayload<Extras>((await handler({ month })).content[0]!.text);
+  };
+
+  it("counts unconfirmed journals from earlier months of the same year without changing the month summary", async () => {
+    const payload = await run("2026-05", {
+      journals: [
+        draft(11, "2026-03-04"), draft(12, "2026-01-15"), draft(13, "2025-12-31"),
+        draft(14, "2026-05-02"), draft(15, "2026-02-01", { is_deleted: true }), draft(16, "2026-04-30", { registered: true }),
+      ],
+    });
+    expect(payload.earlier_unconfirmed_in_year).toEqual({ count: 2, oldest_date: "2026-01-15", ids: [12, 11] });
+    expect(payload.summary.issues_found).toBe(1);
+  });
+
+  it("omits earlier_unconfirmed_in_year when there are none and caps the id list", async () => {
+    expect((await run("2026-05", { journals: [draft(14, "2026-05-02")] })).earlier_unconfirmed_in_year).toBeUndefined();
+    const many = Array.from({ length: 22 }, (_, i) => draft(100 + i, "2026-02-10"));
+    const capped = (await run("2026-05", { journals: many })).earlier_unconfirmed_in_year!;
+    expect(capped.count).toBe(22);
+    expect(capped.ids).toHaveLength(20);
+    expect(capped.ids_truncated).toBe(true);
+  });
+
+  it("adds the year-end hint only for November and December and only when the year-end tools are registered", async () => {
+    expect((await run("2026-11", {})).year_end_hint).toContain("prepare_year_end_close with year 2026");
+    expect((await run("2026-12", {})).year_end_hint).toBeDefined();
+    expect((await run("2026-10", {})).year_end_hint).toBeUndefined();
+    expect((await run("2026-12", {}, { enableAnnualReport: false })).year_end_hint).toBeUndefined();
+  });
+
+  it("reports an EMTA JTM expensed on 5830 while 2655 is open, as a warning and an unbooked correction", async () => {
+    const accounts = [
+      makeAccount(2655, "C", "Kohustused", "Dividenditulumaksu viitvõlg"),
+      makeAccount(5830, "D", "Kulud", "Tulumaks ettevõtlusega mitteseotud kuludelt"),
+      makeAccount(8900, "D", "Kulud", "Tulumaks"),
+    ];
+    const journals = [
+      makeJournal("2026-05-12", [makePosting(8900, "D", 56.41), makePosting(2655, "C", 56.41)], { id: 21 }),
+      makeJournal("2026-06-10", [makePosting(5830, "D", 56.41), makePosting(1516, "C", 56.41)], { id: 22, operation_type: "EMTA_PREPAYMENT" }),
+    ];
+    const payload = await run("2026-08", { accounts, journals });
+    expect(payload.emta_cit_double_expense).toHaveLength(1);
+    expect(payload.emta_cit_double_expense![0]).toMatchObject({ emta_journal_id: 22, confidence: "matched_dividend_tax", proposed_correction: { booked: false } });
+    expect(payload.warnings!.some(w => w.includes("D 2655 / C 5830 56.41 EUR"))).toBe(true);
+    expect((await run("2026-05", { accounts, journals })).emta_cit_double_expense).toBeUndefined();
+  });
+
+  it("reads postings only when the window has a registered EMTA journal, and turns a read failure into a warning", async () => {
+    const checklistFor = (api: ApiContext) => {
+      const registerTool = vi.fn<(name: string, config: unknown, callback: unknown) => unknown>();
+      registerFinancialStatementTools({ registerTool } as unknown as Parameters<typeof registerFinancialStatementTools>[0], api);
+      return registerTool.mock.calls.find(([name]) => name === "month_end_close_checklist")![2] as
+        (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
+    };
+    const quiet = createApi({ journals: [draft(31, "2026-03-01")] });
+    await checklistFor(quiet)({ month: "2026-05" });
+    expect(quiet.journals.listAllWithPostings).not.toHaveBeenCalled();
+
+    const emtaJournal = makeJournal("2026-04-10", [makePosting(5830, "D", 10), makePosting(1516, "C", 10)], { id: 32, operation_type: "EMTA_PREPAYMENT" });
+    const failing = createApi({ journals: [emtaJournal] });
+    vi.mocked(failing.journals.listAllWithPostings).mockRejectedValue(new Error("upstream down"));
+    const payload = parseToolPayload<Extras>((await checklistFor(failing)({ month: "2026-05" })).content[0]!.text);
+    expect(payload.summary).toBeDefined();
+    expect(payload.warnings!.some(w => w.includes("EMTA dividend tax check") && w.includes("skipped"))).toBe(true);
+    expect(payload.warnings!.join(" ")).not.toContain("upstream down");
   });
 });

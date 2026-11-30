@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts } from "../emta-cit-double-expense.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../api/journals.api.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -1153,6 +1154,14 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         // entered as INITIAL opening-balance entries. Disclose the selected
         // source and any registration/date exclusion from the §157 figures.
         warnings.push(...withOpeningBalanceJournalStatus([], opening, undefined, effective_date));
+        // Advisory only (outside the plan fingerprint): an earlier dividend tax
+        // that e-arveldaja's EMTA import expensed again on 5830 (read-only check).
+        warnings.push(...detectEmtaCitDoubleExpense({
+          journals: allJournals,
+          accounts: resolveEmtaCitAccounts(accounts),
+          dateFrom: `${Number(effective_date.slice(0, 4)) - 1}-01-01`,
+          dateTo: effective_date,
+        }).map(emtaCitDoubleExpenseWarning));
 
         // Holds: the figures cannot be trusted, so no maximum and no verdict —
         // only a diagnostic. force never overrides a hold.

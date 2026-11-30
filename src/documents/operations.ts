@@ -38,7 +38,7 @@ import {
   computeBookingSuggestion,
   logDocumentPurchaseInvoiceAudit,
   textItemsWithPageNums,
-  uploadSourceDocumentOrInvalidate,
+  uploadSourceDocumentOrDelete,
   validateInvoiceData,
 } from "../tools/pdf-workflow.js";
 import { detectDuplicatePurchaseInvoice } from "../tools/document-audit.js";
@@ -929,9 +929,9 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         result = await this.api.purchaseInvoices.createAndSetTotals(invoiceData, input.vatPrice, input.grossPrice, isVatReg, accounts);
       } catch (error: unknown) {
         if (error instanceof InvoiceCreationError) {
-          // Thrown only AFTER the invoice exists (it carries the id). The draft
-          // is still in e-arveldaja — possibly with wrong invoice-level totals,
-          // since automatic invalidation is what failed here.
+          // Thrown only AFTER the invoice existed (it carries the id). The
+          // unconfirmed draft was deleted automatically unless error.cleanup
+          // says the deletion failed (then the message names the draft to delete).
           return fail("invoice_creation_failed", error.message, "never", {
             mutationOccurred: true,
             mutatedObjects: [{ type: "purchase_invoice", id: error.invoiceId }],
@@ -948,7 +948,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       }
 
       // APPROVAL ONE (create + upload). Upload failure invalidates the draft.
-      const uploadFailure = await uploadSourceDocumentOrInvalidate(this.api, result.id, material.fileName, material.contentsBase64);
+      const uploadFailure = await uploadSourceDocumentOrDelete(this.api, result.id, material.fileName, material.contentsBase64, "process_accounting_document");
       if (uploadFailure !== undefined) {
         return fail("document_upload_failed", uploadFailure, "never", {
           mutationOccurred: true,
