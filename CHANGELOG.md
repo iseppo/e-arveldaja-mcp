@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-11-30
+
 ### Fixed
 
 - **When an invoice can't be finished, the half-made draft is now removed automatically.** Before, the cleanup tried to void the draft, which e-arveldaja refuses for an unconfirmed invoice ("Object not registered."), so a stray draft was left for you to delete by hand (Seppo OÜ, 2026-11-30). Details: after a failed follow-up (totals, upload, confirmation) an unconfirmed (PROJECT) draft is deleted and the result says `cleanup: "deleted"`; a registered invoice is still invalidated; when the cleanup fails, `next_actions` names `delete_purchase_invoice {id}` instead of the generic duplicate check.
