@@ -23,6 +23,9 @@ import { approvalDigest } from "../wise/projection.js";
 import { wiseReviewBlocksApproval } from "../wise/types.js";
 import { buildCamtDescriptionWithMetadata } from "../camt/duplicate-identity.js";
 import { firstText } from "../__fixtures__/mcp-result.js";
+import { wiseEcbDeps, wiseEcbFetch } from "../__fixtures__/wise-ecb.js";
+import type { EcbRateDeps } from "../fx/ecb-rates.js";
+import { roundMoney } from "../money.js";
 
 const { mockedLogAudit } = vi.hoisted(() => ({ mockedLogAudit: vi.fn() }));
 
@@ -235,6 +238,10 @@ function setupWiseTool(
     purchaseInvoiceUpdate?: ReturnType<typeof vi.fn>;
     connectionFingerprint?: string;
     runtimeSafetyContext?: ReturnType<typeof createTestRuntimeSafetyContext>;
+    /** ECB source for non-EUR rows (default: offline, 1.25 per EUR for every currency). */
+    ecb?: EcbRateDeps;
+    /** The base_amount the fake API stores for a created non-EUR row (default round(amount / currency_rate, 2), as the live API does). */
+    storedBaseAmount?: (payload: Record<string, unknown>) => number | undefined;
   } = {},
 ) {
   const server = { registerTool: vi.fn() } as any;
@@ -244,11 +251,16 @@ function setupWiseTool(
   const create = vi.fn().mockImplementation(async (payload: Record<string, unknown>) => {
     const result = await (createSource as unknown as (payload: Record<string, unknown>) => Promise<{ created_object_id?: number } | undefined>)(payload);
     if (result?.created_object_id !== undefined) {
+      const rate = payload.currency_rate;
+      const baseAmount = options.storedBaseAmount !== undefined
+        ? options.storedBaseAmount(payload)
+        : typeof rate === "number" ? roundMoney((payload.amount as number) / rate) : undefined;
       runtimeCreatedTransactions.push({
         ...payload,
         id: result.created_object_id,
         status: "PROJECT",
         is_deleted: false,
+        ...(baseAmount !== undefined ? { base_amount: baseAmount } : {}),
       });
     }
     return result;
@@ -289,6 +301,8 @@ function setupWiseTool(
     transactions: {
       connectionFingerprint: options.connectionFingerprint ?? "wise-test-connection",
       listAll: vi.fn().mockImplementation(async () => [...existingTransactions, ...runtimeCreatedTransactions]),
+      get: vi.fn().mockImplementation(async (id: number) =>
+        [...existingTransactions, ...runtimeCreatedTransactions].find(tx => (tx as { id?: number }).id === id)),
       create,
       update: vi.fn().mockResolvedValue({}),
       confirm: vi.fn().mockResolvedValue({}),
@@ -300,7 +314,7 @@ function setupWiseTool(
   } as any;
 
   const runtimeSafetyContext = options.runtimeSafetyContext ?? createTestRuntimeSafetyContext();
-  registerWiseImportTools(server, api, runtimeSafetyContext);
+  registerWiseImportTools(server, api, runtimeSafetyContext, { ecb: options.ecb ?? wiseEcbDeps() });
 
   const registration = server.registerTool.mock.calls.find((call: unknown[]) => call[0] === "import_wise_transactions");
   if (!registration) throw new Error("Tool was not registered");
@@ -4055,9 +4069,14 @@ describe("wise import tool", () => {
         wise_id: "TRANSFER-M04-ORPHAN",
         status: expect.stringMatching(/^confirm_failed: <<UNTRUSTED_OCR_START:[0-9a-f]+>>\n[\s\S]*\n<<UNTRUSTED_OCR_END:[0-9a-f]+>>$/),
         orphan_project_transaction_id: 9720,
-        orphan_action_hint: expect.stringContaining("9720"),
+        orphan_action_hint: expect.stringContaining("confirm_transaction(9720)"),
       }),
     ]);
+    // A PROJECT row cannot be invalidated; the client set before the failed
+    // confirm is named (neon 2026-11-30 findings 6C, 7).
+    const orphanHint = executed.inter_account_reconciliation!.details![0]!.orphan_action_hint!;
+    expect(orphanHint).not.toContain("invalidate_transaction");
+    expect(orphanHint).toContain("client was already set");
     expect(setup.api.transactions.create).toHaveBeenCalledTimes(1);
     expect(setup.api.transactions.update).toHaveBeenCalledTimes(1);
     expect(setup.api.transactions.confirm).toHaveBeenCalledTimes(1);
@@ -4246,6 +4265,11 @@ describe("wise import tool", () => {
         reason: expect.stringMatching(wrapped("Inter-account confirmation failed: Stale inter-account precondition: a matching journal appeared before confirmation")),
       }),
     ]);
+    // A journal may already book it: no manual-confirm advice (neon 2026-11-30 finding 7).
+    const staleHint = interRun.executed.inter_account_reconciliation!.details![0]!.orphan_action_hint!;
+    expect(staleHint).toContain("delete_transaction(8830)");
+    expect(staleHint).not.toContain("confirm_transaction");
+    expect(staleHint).not.toContain("invalidate_transaction");
   });
 
   it("M04 fails closed when an approved already-journalized target disappears or changes", async () => {
@@ -5921,6 +5945,8 @@ describe("wise import server plan handle (P12/P19)", () => {
       clearWiseCallHistory(setup.api);
       const missingResult = await executeWith<WiseFailurePayload>(setup, ["TRANSFER-X"], missing.plan_handle!, missing.approved_command_digest!);
       expect(missingResult.code).toBe("wise_transfer_ownership_reapproval_required");
+      expect(missingResult.error).toContain("order does not matter");
+      expect(missingResult.error).not.toContain("reordered");
       expect(setup.api.transactions.create).not.toHaveBeenCalled();
 
       // EXTRA is checked against a plan baked with only [X].
@@ -6542,6 +6568,15 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
     ]);
     expect(setup.api.transactions.create).toHaveBeenCalledTimes(2);
     expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+    // The USD-booked transfer is created at the frozen ECB rate (offline fixture
+    // 1.25); the EUR-booked one carries none.
+    const payloads: Array<Record<string, unknown>> = setup.api.transactions.create.mock.calls.map((call: unknown[]) => call[0] as Record<string, unknown>);
+    for (const payload of payloads) {
+      if (payload.cl_currencies_id === "EUR") expect(payload).not.toHaveProperty("currency_rate");
+      else expect(payload).toMatchObject({ currency_rate: 1.25 });
+    }
+    expect(payloads.find(payload => String(payload.description).startsWith("WISE:TRANSFER-M2-USD ")))
+      .toMatchObject({ amount: 100, cl_currencies_id: "USD", currency_rate: 1.25 });
   });
 
   it("m1: caps description (150) and bank_account_name (100) keeping WISE:{id} and the direction marker, and still dedups the stored row by its tag", async () => {
@@ -7108,6 +7143,12 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
           reason: expect.stringMatching(wrapped("Stale Wise-side precondition: journal 993 on the Wise account may already book this transfer's fee leg (appeared or changed since the reviewed plan)")),
         }),
       ]));
+      // The main row left in PROJECT is reported (neon 2026-11-30 finding 6A).
+      expect(executed.inter_account_reconciliation!.details).toEqual([expect.objectContaining({
+        wise_id: "TRANSFER-RACE-ALT",
+        orphan_project_transaction_id: 9001,
+        orphan_action_hint: expect.stringContaining("delete_transaction(9001)"),
+      })]);
     });
 
     it("every guarded transfer-leg write reads the journals fresh", async () => {
@@ -8002,6 +8043,24 @@ describe("Wise row booked by a journal labelled with its exact Wise ID (live 202
     expectNoWiseMutations(setup.api);
   });
 
+  // Neon 2026-11-30 finding 5B: no fee row is left to create, so a missing
+  // Wise client (or fee dimension) does not abort the dry run.
+  it("a net-of-fee journal covering the only fee needs no Wise client", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([loanRow("0.5"), cardPaymentValues("2026-10-16")]));
+    const journal = loanJournal({ postings: [
+      { is_deleted: false, accounts_id: 1410, type: "D", amount: 50, base_amount: 50, cl_currencies_id: "EUR" },
+      { is_deleted: false, accounts_id: 8610, accounts_dimensions_id: 9, type: "D", amount: 0.5, base_amount: 0.5, cl_currencies_id: "EUR" },
+      { is_deleted: false, accounts_id: 1010, accounts_dimensions_id: 5, type: "C", amount: 50.5, base_amount: 50.5, cl_currencies_id: "EUR" },
+    ] });
+    const setup = setupWiseTool([], undefined, { ...options([journal]), clients: [{ id: 55, name: "Not Wise" }] });
+    const result = await setup.rawHandler({ ...baseArgs, fee_account_dimensions_id: 9, execute: false });
+    expect(result.isError).toBeFalsy();
+    const dry = parseWiseResponse(result);
+    expect(dry.execution.commands.map(command => command.wise_id)).toEqual(["CARD_TRANSACTION-PLAN-1"]);
+    expect(dry.execution.already_journalized_rows).toEqual([expect.objectContaining({ wise_id: "TRANSFER-2431991304", existing_journal_id: 29580059 })]);
+    expectNoWiseMutations(setup.api);
+  });
+
   it("is not journalized when the fee would be expensed twice or the ID has a filtered-out second leg", async () => {
     const netJournal = loanJournal({ postings: [
       { is_deleted: false, accounts_id: 1410, type: "D", amount: 50, base_amount: 50, cl_currencies_id: "EUR" },
@@ -8018,6 +8077,14 @@ describe("Wise row booked by a journal labelled with its exact Wise ID (live 202
           { is_deleted: false, accounts_id: 1010, accounts_dimensions_id: 5, type: "C", amount: 50, base_amount: 50, cl_currencies_id: "EUR" },
         ] }) },
       { label: "net-of-fee journal with the fee row already stored", rows: [loanRow("0.5")], stored: [storedFee], args: { fee_account_dimensions_id: 9 }, journal: netJournal },
+      // Neon 2026-11-30 finding 5A: the fee dimension is known even when no
+      // fee row is left to create, so the stored fee is not expensed twice.
+      { label: "gross journal that also expenses the fee, with the fee row already stored", rows: [loanRow("0.5")], stored: [storedFee],
+        args: { fee_account_dimensions_id: 9 }, journal: loanJournal({ postings: [
+          { is_deleted: false, accounts_id: 1410, type: "D", amount: 49.5, base_amount: 49.5, cl_currencies_id: "EUR" },
+          { is_deleted: false, accounts_id: 8610, accounts_dimensions_id: 9, type: "D", amount: 0.5, base_amount: 0.5, cl_currencies_id: "EUR" },
+          { is_deleted: false, accounts_id: 1010, accounts_dimensions_id: 5, type: "C", amount: 50, base_amount: 50, cl_currencies_id: "EUR" },
+        ] }) },
       { label: "second leg dropped by the date filter", rows: [loanRow(), buildM04Values({
         id: "TRANSFER-2431991304", direction: "OUT", date: "2026-10-13", sourceName: "Seppo AI OÜ",
         targetName: "voxpoll oü", sourceAmount: "20", sourceFeeAmount: "0",
@@ -8197,6 +8264,77 @@ describe("Wise row booked by a journal labelled with its exact Wise ID (live 202
   });
 });
 
+// Neon 2026-11-30 finding 1: own-account identity must be the same legal
+// person. A namesake person / other legal form, or the bank itself as payee,
+// never auto-confirms as an own transfer through the only-other-bank fallback.
+describe("Wise own-transfer identity keeps the legal form (neon 2026-11-30)", () => {
+  beforeEach(() => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
+    mockedReadFile.mockReset();
+    mockedLogAudit.mockClear();
+  });
+
+  const COMPANY = "Jaan Tamm OÜ";
+  const bankAccounts = [
+    { accounts_dimensions_id: 5, beneficiary_name: COMPANY, account_name_est: "Wise", account_name_eng: "Wise" },
+    { accounts_dimensions_id: 20, beneficiary_name: COMPANY, account_name_est: "LHV Pank", account_name_eng: "LHV" },
+  ];
+  const onlyOtherBankArgs = { file_path: "/tmp/wise.csv", accounts_dimensions_id: 5, fee_account_dimensions_id: 9 };
+
+  it.each([
+    ["a natural person sharing the company's name", "Jaan Tamm"],
+    ["a company of the same name with another legal form", "Jaan Tamm AS"],
+  ])("a transfer to %s is never auto-confirmed as an own transfer: the owner decides", async (_label, targetName) => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([buildM04Values({
+      id: "TRANSFER-910003", direction: "OUT", date: "2026-10-15", sourceName: COMPANY, targetName, sourceAmount: "100",
+    })]));
+    const setup = setupWiseTool([], undefined, {
+      accountDimensions: [...configuredTransferDimensions(), { id: 9, accounts_id: 8610, title_est: "Muud finantskulud", is_deleted: false }],
+      bankAccounts,
+      invoiceInfo: { invoice_company_name: COMPANY },
+    });
+    const dry = parseWiseResponse(await setup.handler({ ...onlyOtherBankArgs, execute: false }));
+
+    expect(dry.execution.commands.map(command => command.action)).not.toContain("inter_account");
+    expect(dry.transfers_treated_as_payments ?? []).toEqual([]);
+    expect(dry.ownership_reviews).toEqual([expect.objectContaining({
+      wise_id: "TRANSFER-910003", code: "wise_transfer_ownership_unverified",
+    })]);
+  });
+
+  it.each([
+    ["the bank behind an own account", "AS LHV Pank"],
+  ])("a transfer to %s is a third-party payment, not an own transfer", async (_label, targetName) => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([buildM04Values({
+      id: "TRANSFER-910001", direction: "OUT", date: "2026-10-15", sourceName: COMPANY, targetName, sourceAmount: "100",
+    })]));
+    const setup = setupWiseTool([], undefined, {
+      accountDimensions: [...configuredTransferDimensions(), { id: 9, accounts_id: 8610, title_est: "Muud finantskulud", is_deleted: false }],
+      bankAccounts,
+      invoiceInfo: { invoice_company_name: COMPANY },
+    });
+    const dry = parseWiseResponse(await setup.handler({ ...onlyOtherBankArgs, execute: false }));
+
+    expect(dry.execution.commands.map(command => command.action)).toEqual(["main_create"]);
+    expect(dry.transfers_treated_as_payments).toEqual([{ wise_id: "TRANSFER-910001", basis: "automatic" }]);
+  });
+
+  it("an own account's exact name still identifies it", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([buildM04Values({
+      id: "TRANSFER-910002", direction: "OUT", date: "2026-10-15", sourceName: COMPANY, targetName: "lhv  pank", sourceAmount: "100",
+    })]));
+    const setup = setupWiseTool([], undefined, {
+      accountDimensions: [...configuredTransferDimensions(), { id: 9, accounts_id: 8610, title_est: "Muud finantskulud", is_deleted: false }],
+      bankAccounts,
+      invoiceInfo: { invoice_company_name: COMPANY },
+    });
+    const dry = parseWiseResponse(await setup.handler({ ...onlyOtherBankArgs, execute: false }));
+
+    expect(dry.execution.commands.map(command => command.action)).toEqual(["main_create", "inter_account"]);
+    expect(dry.ownership_reviews).toBeUndefined();
+  });
+});
+
 describe("Wise transfer to a third party is imported as an ordinary payment (okt 2026, item 1)", () => {
   beforeEach(() => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
@@ -8289,7 +8427,6 @@ describe("Wise transfer to a third party is imported as an ordinary payment (okt
         },
       },
       { label: "no own company identity", row: personOut(), extra: { invoiceInfo: {} } },
-      { label: "spelled-out legal form of the own company", row: personOut({ targetName: "Osaühing Seppo AI" }) },
       { label: "weak evidence on the fallback bank", row: personOut(), existing: [weakLhvEvidence] },
     ];
     for (const { label, row, existing, extra } of cases) {
@@ -8301,6 +8438,18 @@ describe("Wise transfer to a third party is imported as an ordinary payment (okt
       expect(dry.transfers_treated_as_payments, label).toBeUndefined();
       expectNoWiseMutations(setup.api);
     }
+  });
+
+  // The own company with its legal form spelled out is the same legal person
+  // (sameCompanyIdentity): a verified own transfer, never a third-party payment.
+  it("a transfer to the own company with its legal form spelled out is a verified own transfer", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([personOut({ targetName: "Osaühing Seppo AI" })]));
+    const setup = setupWiseTool([], undefined, options());
+    const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+
+    expect(dry.ownership_reviews).toBeUndefined();
+    expect(dry.transfers_treated_as_payments).toBeUndefined();
+    expect(commandsOf(dry)).toEqual([["main_create", "TRANSFER-900001"], ["inter_account", "TRANSFER-900001"]]);
   });
 
   it("a confirmed, named, uncontested untagged lookalike never skips a transfer as wise_untagged_ledger_unique: it is held", async () => {
@@ -9000,6 +9149,157 @@ describe("wise fee client: only a live Wise client is selected", () => {
     expect(parseWiseResponse<WiseFailurePayload>(result)).toEqual(expect.objectContaining({
       error: expect.stringContaining("Wise client not found"), mutation_occurred: false,
     }));
+    expectNoWiseMutations(setup.api);
+  });
+});
+
+// Non-EUR rows (live 2026-11-30): the API refuses a non-EUR row without
+// currency_rate, stores base_amount = round(amount / rate, 2), and a register
+// distribution must sum to that base amount. Synthetic data only; the ECB
+// source is the offline fixture (1.25 per EUR unless a test says otherwise).
+describe("wise non-EUR rows at the frozen ECB rate", () => {
+  beforeEach(() => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
+    mockedReadFile.mockReset();
+    mockedLogAudit.mockClear();
+  });
+
+  // A 3.00 USD card payment with a 0.30 USD fee, and a 12.00 EUR one.
+  const usdAndEurCsv = () => buildCsvRows([
+    buildM04Values({ id: "CARD_TRANSACTION-FX-1", date: "2026-07-06", sourceAmount: "3", sourceCurrency: "USD", sourceFeeAmount: "0.3", targetName: "Hoster" }),
+    buildM04Values({ id: "CARD_TRANSACTION-FX-2", date: "2026-07-06", sourceAmount: "12", sourceFeeAmount: "0.1", targetName: "Shop" }),
+  ]);
+  const args = { file_path: "/tmp/wise.csv", accounts_dimensions_id: 5, fee_account_dimensions_id: 9 };
+
+  it("creates the USD rows at the frozen rate and confirms the fee with the read-back base amount; EUR rows unchanged", async () => {
+    mockedReadFile.mockResolvedValue(usdAndEurCsv());
+    const fetch = wiseEcbFetch({ USD: "1.05" });
+    const setup = setupWiseTool([], undefined, { ecb: wiseEcbDeps(fetch) });
+    const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(dry.results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ wise_id: "CARD_TRANSACTION-FX-1", amount: 3, currency_rate: "1.05", currency_rate_date: "2026-07-06", eur_amount: 2.86 }),
+      expect.objectContaining({ wise_id: "FEE:CARD_TRANSACTION-FX-1", amount: 0.3, currency_rate: "1.05", eur_amount: 0.29 }),
+    ]));
+    expect(dry.results.find(row => row.wise_id === "CARD_TRANSACTION-FX-2")).not.toHaveProperty("currency_rate");
+    // The paged plan review shows the rate and the EUR amount too.
+    const pageHandler = createExecutionPlanPageHandler(setup.runtimeSafetyContext, { cursorSecret: randomBytes(32) });
+    const page = parseToolPayload<ExecutionPlanPagePayload>(firstText(await pageHandler({ plan_handle: dry.plan_handle! })));
+    const reviewData = (page.commands ?? []).map(command => String((command as { review_data?: unknown }).review_data));
+    expect(reviewData[0]).toContain('"currency_rate":"1.05"');
+    expect(reviewData[0]).toContain('"eur_amount":2.86');
+    expect(reviewData[2]).not.toContain("currency_rate");
+
+    fetch.mockClear();
+    clearWiseCallHistory(setup.api);
+    const executed = parseWiseResponse(await setup.handler({
+      ...args, execute: true, approved_command_digest: dry.approved_command_digest, plan_handle: dry.plan_handle,
+    }));
+    // Execute replays the frozen rate: no ECB request.
+    expect(fetch).not.toHaveBeenCalled();
+    const payloads: Array<Record<string, unknown>> = setup.api.transactions.create.mock.calls.map((call: unknown[]) => call[0] as Record<string, unknown>);
+    expect(payloads.find(payload => payload.description === "WISE:CARD_TRANSACTION-FX-1 Hoster [source_direction=OUT]"))
+      .toMatchObject({ amount: 3, cl_currencies_id: "USD", currency_rate: 1.05 });
+    expect(payloads.find(payload => String(payload.description).startsWith("WISE:FEE:CARD_TRANSACTION-FX-1 ")))
+      .toMatchObject({ amount: 0.3, cl_currencies_id: "USD", currency_rate: 1.05 });
+    for (const payload of payloads.filter(payload => payload.cl_currencies_id === "EUR")) expect(payload).not.toHaveProperty("currency_rate");
+    const usdFeeId = executed.results.find(row => row.wise_id === "FEE:CARD_TRANSACTION-FX-1")!.api_id!;
+    expect(setup.api.transactions.get).toHaveBeenCalledWith(usdFeeId);
+    expect(setup.api.transactions.confirm).toHaveBeenCalledWith(usdFeeId, [{ related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 0.29 }]);
+    const eurFeeId = executed.results.find(row => row.wise_id === "FEE:CARD_TRANSACTION-FX-2")!.api_id!;
+    expect(setup.api.transactions.confirm).toHaveBeenCalledWith(eurFeeId, [{ related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 0.1 }]);
+    expect(setup.api.transactions.get).toHaveBeenCalledTimes(1);
+    expect(executed.results.find(row => row.wise_id === "FEE:CARD_TRANSACTION-FX-1")).toMatchObject({ status: "created_and_confirmed", eur_amount: 0.29 });
+  });
+
+  it("a stored base amount that is not round(fee / rate, 2) leaves the fee unconfirmed and reports it", async () => {
+    mockedReadFile.mockResolvedValue(usdAndEurCsv());
+    const setup = setupWiseTool([], undefined, {
+      ecb: wiseEcbDeps(wiseEcbFetch({ USD: "1.05" })),
+      storedBaseAmount: payload => payload.currency_rate === undefined ? undefined : roundMoney((payload.amount as number) / 1.05) + 0.01,
+    });
+    const { executed } = await runApprovedWiseImport(setup, args);
+    const usdFee = executed.results.find(row => row.wise_id === "FEE:CARD_TRANSACTION-FX-1")!;
+    expect(usdFee.status).toContain("confirm failed");
+    expect(usdFee.status).toContain(`Fee transaction ${usdFee.api_id} was created but left in PROJECT status`);
+    expect(usdFee.status).toContain("0.30");
+    expect(usdFee.status).toContain(`delete_transaction(${usdFee.api_id})`);
+    expect(setup.api.transactions.confirm).not.toHaveBeenCalledWith(usdFee.api_id, expect.anything());
+    expect(executed.skipped_details).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sample_ids: ["FEE:CARD_TRANSACTION-FX-1"] }),
+    ]));
+    // The EUR fee still confirms.
+    const eurFee = executed.results.find(row => row.wise_id === "FEE:CARD_TRANSACTION-FX-2")!;
+    expect(eurFee.status).toBe("created_and_confirmed");
+
+    // A rerun skips the PROJECT fee row (and everything else) as already imported.
+    clearWiseCallHistory(setup.api);
+    const rerun = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    expect(rerun.command_count).toBe(0);
+    expect(rerun.results).toEqual([]);
+    expect(JSON.stringify(rerun.skipped_details)).toContain("FEE:CARD_TRANSACTION-FX-1");
+    expect(setup.api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it("a weekend row date takes the latest earlier ECB observation", async () => {
+    // 2026-07-04 is a Saturday: Friday 2026-07-03's rate applies.
+    mockedReadFile.mockResolvedValue(buildCsvRows([
+      buildM04Values({ id: "CARD_TRANSACTION-FX-W", date: "2026-07-04", sourceAmount: "3", sourceCurrency: "USD", targetName: "Hoster" }),
+    ]));
+    const setup = setupWiseTool([], undefined, { ecb: wiseEcbDeps(wiseEcbFetch({ USD: "1.05" }, "1.25", { skipWeekends: true })) });
+    const { dry, executed } = await runApprovedWiseImport(setup, args);
+    expect(dry.results).toEqual([expect.objectContaining({ wise_id: "CARD_TRANSACTION-FX-W", date: "2026-07-04", currency_rate: "1.05", currency_rate_date: "2026-07-03", eur_amount: 2.86 })]);
+    expect(executed.execution.commands[0]).toMatchObject({ fx: { rate_date: "2026-07-03", requested_date: "2026-07-04" } });
+  });
+
+  it("an ECB failure holds the USD row and its fee; the EUR row is still planned and created", async () => {
+    mockedReadFile.mockResolvedValue(usdAndEurCsv());
+    const setup = setupWiseTool([], undefined, { ecb: wiseEcbDeps(wiseEcbFetch({ USD: null })) });
+    const { dry, executed } = await runApprovedWiseImport(setup, args);
+    expect(dry.ownership_reviews).toEqual([expect.objectContaining({ wise_id: "CARD_TRANSACTION-FX-1", code: "wise_fx_rate_unavailable" })]);
+    expect(dry.results.map(row => row.wise_id)).toEqual(["CARD_TRANSACTION-FX-2", "FEE:CARD_TRANSACTION-FX-2"]);
+    const payloads: Array<Record<string, unknown>> = setup.api.transactions.create.mock.calls.map((call: unknown[]) => call[0] as Record<string, unknown>);
+    expect(payloads.map(payload => payload.cl_currencies_id)).toEqual(["EUR", "EUR"]);
+    expect(executed.results.map(row => row.wise_id)).toEqual(["CARD_TRANSACTION-FX-2", "FEE:CARD_TRANSACTION-FX-2"]);
+  });
+
+  it("an EUR-only import binds no fx section into the digest", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([buildM04Values({ id: "CARD_TRANSACTION-FX-3", sourceAmount: "12" })]));
+    const fetch = wiseEcbFetch();
+    const setup = setupWiseTool([], undefined, { ecb: wiseEcbDeps(fetch) });
+    const digestSpy = vi.mocked(approvalDigest);
+    digestSpy.mockClear();
+    await setup.handler({ ...args, execute: false });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(digestSpy.mock.calls[0]![0]).not.toHaveProperty("fx_outcomes");
+  });
+
+  it.each([
+    ["a different frozen rate", (outcomes: Record<string, { ok: boolean; rate?: Record<string, unknown> }>) => {
+      for (const outcome of Object.values(outcomes)) if (outcome.rate) outcome.rate.rate = "1.10";
+    }, "no longer matches"],
+    ["a missing frozen rate", (outcomes: Record<string, unknown>) => {
+      for (const key of Object.keys(outcomes)) delete outcomes[key];
+    }, "fx_rate_unbound"],
+    ["a damaged (zero) frozen rate", (outcomes: Record<string, { ok: boolean; rate?: Record<string, unknown> }>) => {
+      for (const outcome of Object.values(outcomes)) if (outcome.rate) outcome.rate.rate = "0.000";
+    }, "fx_rate_unbound"],
+  ])("execute with %s in the plan is plan_drift and writes nothing", async (_label, tamper, detail) => {
+    mockedReadFile.mockResolvedValue(usdAndEurCsv());
+    const setup = setupWiseTool([], undefined, { ecb: wiseEcbDeps(wiseEcbFetch({ USD: "1.05" })) });
+    const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    const planStore = setup.runtimeSafetyContext.planStore;
+    const consume = planStore.consume.bind(planStore);
+    vi.spyOn(planStore, "consume").mockImplementation((handle, domain) => {
+      const plan = consume(handle, domain);
+      const privatePayload = structuredClone(plan.privatePayload) as unknown as { fx_outcomes: Record<string, { ok: boolean; rate?: Record<string, unknown> }> };
+      tamper(privatePayload.fx_outcomes);
+      return { ...plan, privatePayload: privatePayload as unknown as typeof plan.privatePayload };
+    });
+    clearWiseCallHistory(setup.api);
+    const result = await setup.handler({ ...args, execute: true, approved_command_digest: dry.approved_command_digest, plan_handle: dry.plan_handle });
+    expect(result.content[0]!.text).toContain("plan_drift");
+    expect(result.content[0]!.text).toContain(detail);
     expectNoWiseMutations(setup.api);
   });
 });

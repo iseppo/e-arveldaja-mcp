@@ -7,7 +7,7 @@ import type { ApiContext } from "./crud-tools.js";
 import { logAudit } from "../audit-log.js";
 import type { Account, Client, Journal, Posting, PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
 import { computeAllBalances, verifiedPostingEurAmount, type AccountBalance } from "./financial-statements.js";
-import { roundMoney, effectiveGross } from "../money.js";
+import { roundMoney, effectiveGross, signedByInvoiceType } from "../money.js";
 import { readOnly, batch, mutate } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
@@ -34,6 +34,7 @@ import { isOpeningBalanceJournal, loadJournalsWithOpeningBalance } from "../open
 import { calculateAnnualCashFlow, isCashFlowCashAccount, isLiabilityWorkingCapitalAccount } from "../reporting/annual-cash-flow.js";
 import { loadCashFlowEvidence } from "../reporting/cash-flow-evidence.js";
 import {
+  closingProfitAndLossAccountIds,
   isYearEndClosingJournal,
   isNumberedForOtherYear,
   isResultEntryShape,
@@ -451,6 +452,8 @@ interface CloseAccounts {
   retainedEarnings: number;
   reserve: number;
   reserves: number[];
+  /** Tulud/Kulud accounts except 9000: what a legacy title-only close zeroes. */
+  profitAndLoss: ReadonlySet<number>;
 }
 
 // Chart accounts of the RIK close, name-resolved against the company chart with
@@ -458,12 +461,14 @@ interface CloseAccounts {
 // accounting-rules "current year profit account" stays an explicit override.
 function resolveCloseAccounts(accounts: Account[], reserveOverride?: number): CloseAccounts {
   const reserve = resolveReserveCapitalAccount(accounts, reserveOverride);
+  const calculatedResult = resolveCalculatedResultAccount(accounts);
   return {
-    calculatedResult: resolveCalculatedResultAccount(accounts),
+    calculatedResult,
     currentYearProfit: resolveCurrentYearProfitAccount(accounts, getCurrentYearProfitAccountRule()),
     retainedEarnings: resolveRetainedEarningsAccount(accounts),
     reserve,
     reserves: [...new Set([reserve, ...resolveRestrictedReserveAccounts(accounts)])],
+    profitAndLoss: closingProfitAndLossAccountIds(accounts, calculatedResult),
   };
 }
 
@@ -487,7 +492,7 @@ function findExistingCloseJournals(allJournals: Journal[], year: number, ids: Cl
   const live = allJournals.filter((journal) => !journal.is_deleted && !isOpeningBalanceJournal(journal));
   // A legacy close zeroed P&L INTO 2970 — a YECL-numbered journal that never
   // touches 2970 is not a close (it stays excluded from the P&L, though).
-  const legacy = live.filter((journal) => isYearEndClosingJournal(journal, year, ids.currentYearProfit) &&
+  const legacy = live.filter((journal) => isYearEndClosingJournal(journal, year, ids.currentYearProfit, ids.profitAndLoss) &&
     (journal.postings ?? []).some((posting) => !posting.is_deleted && posting.accounts_id === ids.currentYearProfit));
   return {
     legacy,
@@ -706,11 +711,12 @@ async function analyzeYearEndClose(
   api: ApiContext,
   year: number,
   options: YearEndCloseOptions = {},
+  fresh = false,
 ): Promise<YearEndCloseAnalysis | { error: string; details: string[] }> {
   const { from, to } = getYearBounds(year);
 
   const [accounts, { journals: allJournals }, allTransactions, allSales, allPurchases] = await Promise.all([
-    api.readonly.getAccounts(),
+    api.readonly.getAccounts({ fresh }),
     loadJournalsWithOpeningBalance(api),
     api.transactions.listAll(),
     api.saleInvoices.listAll(),
@@ -722,7 +728,7 @@ async function analyzeYearEndClose(
     computeAllBalances(api, from, to, {
       preloadedAccounts: accounts,
       preloadedJournals: allJournals,
-      journalFilter: (journal) => !isYearEndClosingJournal(journal, year, ids.currentYearProfit),
+      journalFilter: (journal) => !isYearEndClosingJournal(journal, year, ids.currentYearProfit, ids.profitAndLoss),
     }),
   ]);
 
@@ -811,8 +817,10 @@ async function analyzeYearEndClose(
   // transfer; if it equally matches this year's result it is ambiguous.
   const isUnnumberedYearEnd = (journal: Journal) =>
     journal.effective_date === sameYearEnd && journal.document_number !== transferDocumentNumber;
+  // Only a registered journal is inside the year-end balances; a draft was
+  // never subtracted, so there is nothing to add back.
   const isEarlierYearsLateTransfer = (journal: Journal) => {
-    const residualWithout = roundMoney(priorYearResidual + netDebit([journal], ids.currentYearProfit));
+    const residualWithout = roundMoney(priorYearResidual + (journal.registered ? netDebit([journal], ids.currentYearProfit) : 0));
     return Math.abs(residualWithout) >= 0.01 && Math.abs(netDebit([journal], ids.currentYearProfit) - residualWithout) < 0.01;
   };
   const sameYearEndAmbiguous: Journal[] = [];
@@ -876,7 +884,7 @@ async function analyzeYearEndClose(
       `Journal(s) ${describeJournals(found)} transfer between ${ids.currentYearProfit} and ${ids.retainedEarnings} for ${year} ` +
       `(net ${ids.currentYearProfit} debit shown), but the ${year} result to transfer is ${expectedTransfer} EUR` +
       (offDateAmbiguous
-        ? ` and it cannot be told which year each belongs to (an earlier year's ${roundMoney(priorYearResidual + netDebit(sameYearEndAmbiguous, ids.currentYearProfit))} EUR is still untransferred on ${ids.currentYearProfit}).`
+        ? ` and it cannot be told which year each belongs to (an earlier year's ${roundMoney(priorYearResidual + netDebit(sameYearEndAmbiguous.filter((journal) => journal.registered), ids.currentYearProfit))} EUR is still untransferred on ${ids.currentYearProfit}).`
         : `; booked on 1 January: ${onDateBooked} EUR.`) +
       (malformedTransferJournals.length > 0
         ? ` Journal(s) ${malformedTransferJournals.map((journal) => journal.id).join(", ")} carry ${transferDocumentNumber} but also post outside ` +
@@ -1204,7 +1212,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number): Prom
       : computeAllBalances(api, undefined, priorTo, preloaded),
     computeAllBalances(api, from, to, {
       ...preloaded,
-      journalFilter: (journal) => !isYearEndClosingJournal(journal, year, closeAccounts.currentYearProfit),
+      journalFilter: (journal) => !isYearEndClosingJournal(journal, year, closeAccounts.currentYearProfit, closeAccounts.profitAndLoss),
     }),
   ]);
 
@@ -1543,6 +1551,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number): Prom
   const relatedPartyClients = allClients.filter((client) => !client.is_deleted && getRelatedPartyFlags(client).length > 0);
   const relatedPartyIds = new Set(relatedPartyClients.map((client) => client.id));
   const relatedSales = allSales.filter((invoice) =>
+    !invoice.is_deleted &&
     relatedPartyIds.has(invoice.clients_id) &&
     invoice.journal_date >= from &&
     invoice.journal_date <= to &&
@@ -1563,6 +1572,29 @@ export async function buildAnnualReportData(api: ApiContext, year: number): Prom
     journal.effective_date >= from &&
     journal.effective_date <= to,
   );
+
+  // EUR net only: a foreign invoice's net_price is in its own currency.
+  const eurNet = (invoice: { id?: number; base_net_price?: number; net_price?: number; cl_currencies_id?: string }, kind: string) => {
+    const amount = invoice.base_net_price ?? ((invoice.cl_currencies_id || "EUR").toUpperCase() === "EUR" ? invoice.net_price : undefined);
+    if (amount == null && invoice.net_price != null) {
+      warnings.push(`Related-party ${kind} invoice ${invoice.id ?? "unknown"} is in ${invoice.cl_currencies_id} with no EUR base_net_price; it is left out of the related-party ${kind} total.`);
+    }
+    return amount ?? 0;
+  };
+  const relatedSalesNetTotal = roundMoney(relatedSales.reduce((sum, invoice) => sum + signedByInvoiceType(eurNet(invoice, "sale"), invoice), 0));
+  const relatedPurchasesNetTotal = roundMoney(relatedPurchases.reduce((sum, invoice) => sum + eurNet(invoice, "purchase"), 0));
+
+  // Read-only flag: never throws. Unknown status is null; a registration that
+  // starts after the year end did not apply to this year.
+  const vatStatus = await companyVatStatusFromInfo(vatInfo);
+  let vatRegistered: boolean | null = vatStatus.status === "full";
+  if (vatStatus.status === "unknown") {
+    vatRegistered = null;
+    warnings.push(`Company VAT status could not be established (${vatStatus.reason ?? "unknown"}); notes.accounting_policies.vat_registered is null — check it with limited_vat mode "status".`);
+  } else if (vatStatus.status === "full" && vatStatus.effective_from && vatStatus.effective_from > to) {
+    vatRegistered = false;
+    warnings.push(`The company is VAT-registered from ${vatStatus.effective_from}, after the ${year} year end; notes.accounting_policies.vat_registered is false for ${year}.`);
+  }
 
   const staffClients = allClients.filter((client) => !client.is_deleted && client.is_staff === true);
   if (staffClients.length === 0 && staffCostsLine.amount > 0) {
@@ -1753,7 +1785,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number): Prom
         presentation_currency: "EUR",
         income_statement_schema: "Schema 1 (kulude liigitus iseloomu järgi)",
         cash_flow_method: "Indirect",
-        vat_registered: (await companyVatStatusFromInfo(vatInfo)).status === "full",
+        vat_registered: vatRegistered,
         assumptions: [
           "Line mapping follows the e-arveldaja standard chart-of-accounts ranges; accounts outside them are listed under kaardistamata_tulud_ja_kulud.",
           "Cash flows use the indirect method. Proven received interest and dividends follow the operating default unless an explicit account rule overrides it; an ambiguous financial-result account alone does not prove dividend or disposal proceeds and requires review.",
@@ -1776,8 +1808,8 @@ export async function buildAnnualReportData(api: ApiContext, year: number): Prom
           name: wrapUntrustedOcr(client.name) ?? "",
           flags: getRelatedPartyFlags(client),
         })),
-        sale_invoices_net_total: roundMoney(relatedSales.reduce((sum, invoice) => sum + (invoice.base_net_price ?? invoice.net_price ?? 0), 0)),
-        purchase_invoices_net_total: roundMoney(relatedPurchases.reduce((sum, invoice) => sum + (invoice.base_net_price ?? invoice.net_price ?? 0), 0)),
+        sale_invoices_net_total: relatedSalesNetTotal,
+        purchase_invoices_net_total: relatedPurchasesNetTotal,
         sale_invoice_count: relatedSales.length,
         purchase_invoice_count: relatedPurchases.length,
         related_journal_count: relatedJournals.length,
@@ -1817,8 +1849,8 @@ function closeFingerprint(analysis: YearEndCloseAnalysis): string {
   });
 }
 
-async function validateCloseProposalDimensions(api: ApiContext, analysis: YearEndCloseAnalysis): Promise<string[]> {
-  const [accounts, dimensions] = await Promise.all([api.readonly.getAccounts(), api.readonly.getAccountDimensions()]);
+async function validateCloseProposalDimensions(api: ApiContext, analysis: YearEndCloseAnalysis, fresh = false): Promise<string[]> {
+  const [accounts, dimensions] = await Promise.all([api.readonly.getAccounts({ fresh }), api.readonly.getAccountDimensions({ fresh })]);
   return analysis.proposed_journal_entries.filter((proposal) => proposal.auto_executable).flatMap((proposal) =>
     validatePostingDimensions(proposal.postings, accounts, dimensions).map((message) => `${proposal.document_number}: ${message}`));
 }
@@ -2006,13 +2038,18 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       return withBookingKeyLock(lockScope, { ns: "YEC", id: String(year) }, async () => {
         // Uncached: existing-close detection (and the closing amounts) come from
         // the journals — a close booked elsewhere within the 120 s cache window
-        // must be seen, or it would be booked twice.
+        // must be seen, or it would be booked twice. The unresolved documents
+        // (bound in the plan fingerprint), the chart and the dimensions the
+        // drafts are built on are read fresh too.
         api.journals.invalidateListCache();
-        const analysis = await analyzeYearEndClose(api, year, options);
+        api.transactions.invalidateListCache();
+        api.saleInvoices.invalidateListCache();
+        api.purchaseInvoices.invalidateListCache();
+        const analysis = await analyzeYearEndClose(api, year, options, true);
         if ("error" in analysis) {
           return toolError(analysis);
         }
-        const dimensionErrors = await validateCloseProposalDimensions(api, analysis);
+        const dimensionErrors = await validateCloseProposalDimensions(api, analysis, true);
         if (dimensionErrors.length > 0) return toolError({ error: "Account validation failed", details: dimensionErrors, note: "Nothing was written." });
         const approved = boundPlan.privatePayload as { fingerprint?: unknown } | null;
         if (approved?.fingerprint !== closeFingerprint(analysis)) {
@@ -2030,8 +2067,9 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
             blocked_entries: analysis.blocked_entries,
             existing_year_end_close_journals: analysis.existing_year_end_close_journals,
             warnings: analysis.warnings,
-            hint: "No journals were created. Correct the existing closing entries (or, for resolution allow_additional_transfer, " +
-              "re-run with allow_additional_transfer=true after checking the existing transfer) and re-run execute_year_end_close.",
+            hint: "No journals were created and this plan_handle is used up. Correct the existing closing entries (or, for resolution " +
+              "allow_additional_transfer, check the existing transfer), then run prepare_year_end_close again (with allow_additional_transfer=true " +
+              "when that is the resolution) and call execute_year_end_close with its new plan_handle.",
           });
         }
 
@@ -2101,10 +2139,10 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
                 ? `The create request for ${proposal.document_number} may have reached e-arveldaja before the connection failed. ` +
                   `Check for a ${proposal.document_number} draft journal dated ${proposal.effective_date} (list_journals) before doing anything else` +
                   (createdIds.length > 0 ? `; draft closing journals ${createdIds.join(", ")} were also already created` : "") +
-                  ". Re-running execute_year_end_close is safe either way: it detects existing closing entries (drafts included) and creates only the missing ones."
+                  ". Then run prepare_year_end_close again and execute with its new plan_handle (this one is used up); that is safe either way: it detects existing closing entries (drafts included) and creates only the missing ones."
                 : createdIds.length > 0
-                  ? `Draft closing journals ${createdIds.join(", ")} were already created. Fix the failure and re-run execute_year_end_close — it detects those drafts and creates only the missing entry.`
-                  : "No journals were created. Fix the failure and re-run execute_year_end_close.",
+                  ? `Draft closing journals ${createdIds.join(", ")} were already created. Fix the failure, then run prepare_year_end_close again and execute with its new plan_handle (this one is used up) — it detects those drafts and creates only the missing entry.`
+                  : "No journals were created. Fix the failure, then run prepare_year_end_close again and execute with its new plan_handle (this one is used up).",
             });
           }
           logAudit({

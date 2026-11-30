@@ -15,7 +15,7 @@ import { todayInTallinn } from "../local-date.js";
 import { daysPastDue, getMonthLastDay } from "../date-utils.js";
 import { parseStrictMonth, validateOptionalStrictDate, validateOptionalStrictDateRange } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
-import { isYearEndClosingJournal } from "../year-end-closing-journal.js";
+import { closingProfitAndLossAccountIds, isYearEndClosingJournal } from "../year-end-closing-journal.js";
 import { resolveCalculatedResultAccount, resolveCurrentYearProfitAccount } from "../account-resolution.js";
 import { getCurrentYearProfitAccountRule } from "../accounting-rules.js";
 import type {
@@ -53,7 +53,7 @@ export function verifiedPostingEurAmount(posting: Posting, journal: Journal): nu
   const amount = eurGross({
     base_gross_price: posting.base_amount,
     gross_price: posting.amount,
-    cl_currencies_id: posting.cl_currencies_id ?? journal.cl_currencies_id,
+    cl_currencies_id: posting.cl_currencies_id || journal.cl_currencies_id,
   });
   if (amount === undefined || !Number.isFinite(amount)) {
     throw new Error(`posting_eur_amount_unverified: Journal ${journal.id ?? "unknown"}, account ${posting.accounts_id} has no verified EUR amount. Review its currency valuation before preparing reports or closing entries. Nothing was written.`);
@@ -265,12 +265,13 @@ export async function computeProfitAndLossReport(
   const [{ journals, opening }, accounts] = await Promise.all([loadJournalsWithOpeningBalance(api), api.readonly.getAccounts()]);
   const calculatedResultAccount = resolveCalculatedResultAccount(accounts);
   const currentYearProfitAccount = resolveCurrentYearProfitAccount(accounts, getCurrentYearProfitAccountRule());
+  const profitAndLossAccounts = closingProfitAndLossAccountIds(accounts, calculatedResultAccount);
   const excludedClosing = new Set<number | undefined>();
   const allBalances = await computeAllBalances(api, dateFrom, dateTo, {
     preloadedAccounts: accounts,
     preloadedJournals: journals,
     journalFilter: journal => {
-      if (!isYearEndClosingJournal(journal, undefined, currentYearProfitAccount)) return true;
+      if (!isYearEndClosingJournal(journal, undefined, currentYearProfitAccount, profitAndLossAccounts)) return true;
       excludedClosing.add(journal.id);
       return false;
     },

@@ -1,9 +1,11 @@
 import { describe, it, expect } from "vitest";
 import { preflightWiseCsv } from "./preflight.js";
-import { projectWiseCommands } from "./projection.js";
+import { eurAmountAtRate, projectWiseCommands, wiseFxKeys, wisePlanReviewProjection } from "./projection.js";
 import { BookingGuard } from "../booking-guard.js";
 import type { AccountDimension, Journal, Transaction } from "../types/api.js";
 import type { WiseRow, WiseTransferDecision } from "./types.js";
+import type { EcbRateRecord, FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { roundMoney } from "../money.js";
 
 const HEADER = `ID,Status,Direction,"Created on","Finished on","Source fee amount","Source fee currency","Target fee amount","Target fee currency","Source name","Source amount (after fees)","Source currency","Target name","Target amount (after fees)","Target currency","Exchange rate",Reference,Batch,"Created by",Category,Note`;
 const WISE = 100;
@@ -190,6 +192,43 @@ describe("Wise card payment split across two balances (same ID)", () => {
       ]);
     },
   );
+
+  // Neon 2026-11-30 finding 4.
+  const datedEurLeg = (date: string, amount: string, fee = "0", direction = "OUT") =>
+    `CARD_TRANSACTION-9101,COMPLETED,${direction},"${date} 10:00:00","${date} 10:00:01",${fee},EUR,,,"Test OÜ",${amount},EUR,"Hoster",${amount},EUR,1,,,"Test Person","Software",`;
+
+  it("a leg the date filter dropped still counts: the other leg's stored row does not hide the leg exported now", () => {
+    const all = rowsOf([datedEurLeg("2026-04-01", "12.00"), datedEurLeg("2026-04-02", "33.23")]);
+    // A ledger written when only the first leg was in range (plain tag).
+    const firstRun = [stored(1, "WISE:CARD_TRANSACTION-9101", 12)];
+    const output = project([all[1]!], firstRun, { allRows: all });
+    expect(created(output)).toEqual(["main_create:33.23 EUR"]);
+    expect(project(all, [...firstRun, ...ledgerOf(output.commands, 10)], { allRows: all }).commands).toEqual([]);
+    // The same with the first run made by this release (leg-tagged).
+    const tagged = project([all[0]!], [], { allRows: all });
+    const second = project([all[1]!], ledgerOf(tagged.commands), { allRows: all });
+    expect(created(second)).toEqual(["main_create:33.23 EUR"]);
+  });
+
+  it("a same-currency stored leg of another amount fitting several legs routes them to review, never claims the first", () => {
+    const rows = rowsOf([datedEurLeg("2026-04-01", "50.00"), datedEurLeg("2026-04-01", "100.00", "2.00")]);
+    const output = project(rows, [stored(1, "WISE:CARD_TRANSACTION-9101:EUR-2", 98)]);
+    expect(output.commands).toEqual([]);
+    expect(output.ownershipReviews.map(review => `${review.code}:${review.wise_id}`).sort()).toEqual([
+      "wise_legacy_leg_ambiguous:CARD_TRANSACTION-9101:EUR-1",
+      "wise_legacy_leg_ambiguous:CARD_TRANSACTION-9101:EUR-2",
+    ]);
+  });
+
+  it("a stored row of the same ID moving money the other way is not this row: it is held, not skipped", () => {
+    const incoming = { ...stored(1, "WISE:CARD_TRANSACTION-9101", 12), description: "WISE:CARD_TRANSACTION-9101 Hoster [source_direction=IN]" } as Transaction;
+    const output = project(rowsOf([datedEurLeg("2026-04-01", "12.00")]), [incoming]);
+    expect(output.commands).toEqual([]);
+    expect(output.skipped.some(entry => entry.kind === "already_imported")).toBe(false);
+    expect(output.ownershipReviews.map(review => `${review.code}:${review.wise_id}`)).toEqual([
+      "wise_legacy_leg_ambiguous:CARD_TRANSACTION-9101",
+    ]);
+  });
 
   it("an old plain-ID row still covers its own single-row transaction", () => {
     // Pre-currency-fix rows were stored as EUR at the nominal amount; incoming
@@ -490,6 +529,27 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
     expect(actions(output)).toEqual(["already_journalized:TRANSFER-1001:701"]);
     expect(output.ownershipReviews).toEqual([]);
     expect(output.created).toEqual([]);
+  });
+
+  // Neon 2026-11-30 finding 3: the dry run lists a net-of-fee journal as a
+  // candidate and asks for journalized_transfer_ids; mapping it must be accepted.
+  it("an operator mapping accepts a candidate journal that books the transfer net of its fee, and drops the fee row", () => {
+    const withFee = `TRANSFER-1004,COMPLETED,IN,"2026-03-23 10:00:00","2026-03-23 10:00:01",0,EUR,0.50,EUR,"Firma OÜ",100.00,EUR,"Firma OÜ",99.50,EUR,1,,,,"Money added",`;
+    const netJournal = labelledJournal({
+      postings: [
+        { accounts_dimensions_id: LHV, accounts_id: 1020, type: "C", amount: 100 },
+        { accounts_dimensions_id: WISE, accounts_id: 1020, type: "D", amount: 99.5 },
+        { accounts_dimensions_id: FEE_DIM, accounts_id: 8610, type: "D", amount: 0.5 },
+      ],
+    });
+    const unmapped = run([withFee], [netJournal, secondCandidate()]);
+    expect(unmapped.ownershipReviews).toEqual([expect.objectContaining({
+      wise_id: "TRANSFER-1004", code: "wise_transfer_journal_ambiguous", candidate_journal_ids: [701, 702],
+    })]);
+    const output = run([withFee], [netJournal, secondCandidate()], mapped(["TRANSFER-1004", 701]));
+    expect(reviewCodes(output)).toEqual([]);
+    expect(actions(output)).toEqual(["already_journalized:TRANSFER-1004:701"]);
+    expect(output.skipped.map(entry => entry.wise_id)).toEqual(["TRANSFER-1004", "FEE:TRANSFER-1004"]);
   });
 
   it("a journalized transfer is not re-matched to an untagged stored lookalike on the Wise account", () => {
@@ -1240,6 +1300,22 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
       expect(output.holdCheckRows).toEqual([expect.objectContaining({ wise_id: "TRANSFER-A", acknowledged_ids: [701, 702, 703] })]);
     });
 
+    it("an FX hold on a USD row its acknowledgement released drops the released note too", () => {
+      const usd = { cl_currencies_id: "USD" };
+      const usdGross = (id: number, label: string) => journal(id, [[WISE, "D", 100, usd], [LHV, "C", 100, usd]], { document_number: label });
+      const usdEvidence = [usdGross(701, "LHVREF-1"), usdGross(702, "LHVREF-2"), journal(703, [[WISE, "C", 0.5, usd], [FEE_DIM, "D", 0.5, usd]])];
+      const usdCsv = [line("TRANSFER-A", "IN", "100.00", { fee: "0.50", currency: "USD" })];
+      const released = run(usdCsv, usdEvidence, ack(701, 702, 703));
+      expect(released.acknowledgedHolds).toEqual([expect.objectContaining({ wise_id: "TRANSFER-A" })]);
+      const held = run(usdCsv, usdEvidence, { extra: { ...ack(701, 702, 703).extra, fxOutcomes: {} } });
+      expect(held.commands).toEqual([]);
+      expect(held.acknowledgedHolds).toEqual([]);
+      expect(held.holdCheckRows).toEqual([]);
+      // Neither a stale release nor an "unused acknowledgement": the FX hold is the only review.
+      expect(held.ownershipReviews.map(review => review.code)).toEqual(["wise_fx_rate_unavailable"]);
+      expect(held.ownershipReviews[0]!.reason).toContain("created unconfirmed, for reconcile_inter_account_transfers");
+    });
+
     it("an existing-elsewhere hold is released the same way", () => {
       const loan = journal(745, [[WISE, "D", 100], [LOAN, "C", 100]]);
       expect(actions(run([line("TRANSFER-S", "IN", "100.00")], [loan]))).toEqual([`held:TRANSFER-S:${HELD_ELSEWHERE}`]);
@@ -1357,5 +1433,102 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
         fee: { leg: { date: "2026-04-10", direction: "OUT", currency: "EUR", amounts: [0.5] }, coverage: [] },
       },
     }]);
+  });
+});
+
+// Neon 2026-11-30 finding 8: the paged plan review shows a planned row's client.
+describe("wisePlanReviewProjection", () => {
+  it("carries the client of a planned main row, and none for other commands", () => {
+    const card = `CARD_TRANSACTION-9201,COMPLETED,OUT,"2026-07-05 10:00:00","2026-07-05 10:00:01",0.10,EUR,,,"Test OÜ",12.00,EUR,"Hoster",12.00,EUR,1,,,"Test Person","Software",`;
+    const rows = rowsOf([card]);
+    const output = project(rows, [], { clientResolutions: new Map([[rows[0]!, { clients_id: 4242, match_type: "confirmed_history" as const }]]) });
+    expect(output.commands.map(wisePlanReviewProjection)).toEqual([
+      expect.objectContaining({ action: "main_create", clients_id: 4242 }),
+      expect.not.objectContaining({ clients_id: expect.anything() }),
+    ]);
+  });
+});
+
+// Non-EUR rows (live 2026-11-30): POST /transactions refuses a non-EUR row
+// without currency_rate, the server stores base_amount = round(amount / rate, 2),
+// and register distributions are base EUR. Synthetic data only.
+describe("Wise non-EUR rows and the frozen ECB rate", () => {
+  const usdCard = `CARD_TRANSACTION-9301,COMPLETED,OUT,"2026-07-06 10:00:00","2026-07-06 10:00:01",0.30,USD,,,"Test OÜ",3.00,USD,"Hoster",3.00,USD,1,,,"Test Person","Software",`;
+  const eurCard = `CARD_TRANSACTION-9302,COMPLETED,OUT,"2026-07-06 11:00:00","2026-07-06 11:00:01",0.10,EUR,,,"Test OÜ",12.00,EUR,"Shop",12.00,EUR,1,,,"Test Person","Software",`;
+  const ecb = (rate: string, date = "2026-07-06"): EcbRateRecord => ({
+    source: "ecb", series: "EXR.D.USD.EUR.SP00.A", currency: "USD", rate, orientation: "foreign_per_eur",
+    rate_date: date, requested_date: date, fetched_at: "2026-11-30T08:00:00.000Z", url: "https://data-api.ecb.europa.eu/x",
+  });
+  const frozen = (rate = "1.05"): FrozenFxOutcomes => ({ "USD:2026-07-06": { ok: true, rate: ecb(rate) } });
+
+  it("lists the rate keys of the non-EUR creates only", () => {
+    const output = project(rowsOf([usdCard, eurCard]), []);
+    expect(wiseFxKeys(output.commands)).toEqual(["USD:2026-07-06"]);
+  });
+
+  it("a USD main and fee row carry the frozen currency_rate; the fee confirms its EUR base amount", () => {
+    const output = project(rowsOf([usdCard, eurCard]), [], { fxOutcomes: frozen() });
+    const [main, fee, eurMain, eurFee] = output.commands;
+    expect(main).toMatchObject({ action: "main_create", booked_currency: "USD", create_payload: { amount: 3, cl_currencies_id: "USD", currency_rate: 1.05 } });
+    expect(main!.action === "main_create" && main!.fx).toEqual({
+      source: "ecb", rate: "1.05", rate_date: "2026-07-06", requested_date: "2026-07-06", series: "EXR.D.USD.EUR.SP00.A", eur_amount: 2.86,
+    });
+    expect(fee).toMatchObject({ action: "fee_create_and_confirm", create_payload: { amount: 0.3, currency_rate: 1.05 },
+      confirmation_distribution: [{ related_table: "accounts", related_id: 8610, related_sub_id: FEE_DIM, amount: 0.29 }] });
+    // EUR rows: no rate at all, byte-identical to a projection without fx.
+    expect(eurMain!.action === "main_create" && "currency_rate" in eurMain!.create_payload).toBe(false);
+    expect(eurMain).not.toHaveProperty("fx");
+    expect(eurFee).not.toHaveProperty("fx");
+    expect(output.created.find(entry => entry.wise_id === "CARD_TRANSACTION-9301")).toMatchObject({ currency_rate: "1.05", eur_amount: 2.86 });
+    expect(output.created.find(entry => entry.wise_id === "FEE:CARD_TRANSACTION-9301")).toMatchObject({ currency_rate: "1.05", eur_amount: 0.29 });
+    expect(wisePlanReviewProjection(main!)).toMatchObject({ currency_rate: "1.05", currency_rate_date: "2026-07-06", eur_amount: 2.86 });
+    expect(wisePlanReviewProjection(eurMain!)).not.toHaveProperty("currency_rate");
+  });
+
+  it("EUR-only statements project exactly as without fx", () => {
+    const rows = rowsOf([eurCard]);
+    expect(project(rows, [], { fxOutcomes: {} })).toEqual(project(rows, []));
+  });
+
+  it("a failed or unbound rate holds the row and its fee; the EUR row is unaffected", () => {
+    const cases: FrozenFxOutcomes[] = [{ "USD:2026-07-06": { ok: false, code: "ecb_rate_unavailable" } }, {}];
+    for (const fxOutcomes of cases) {
+      const output = project(rowsOf([usdCard, eurCard]), [], { fxOutcomes });
+      expect(created(output)).toEqual(["main_create:12 EUR", "fee_create_and_confirm:0.1 EUR"]);
+      expect(output.created.map(entry => entry.wise_id)).toEqual(["CARD_TRANSACTION-9302", "FEE:CARD_TRANSACTION-9302"]);
+      expect(output.ownershipReviews).toEqual([expect.objectContaining({ wise_id: "CARD_TRANSACTION-9301", code: "wise_fx_rate_unavailable" })]);
+      expect(output.ownershipReviews[0]!.reason).toContain(Object.keys(fxOutcomes).length > 0 ? "(ecb_rate_unavailable)" : "(fx_rate_unbound)");
+      expect(output.skipped).toContainEqual(expect.objectContaining({ wise_id: "CARD_TRANSACTION-9301", kind: "held" }));
+    }
+  });
+
+  it("rounds the EUR amount half-up in exact decimals, as the API does (2.01 USD / 1.2 = 1.675 → 1.68)", () => {
+    expect(roundMoney(2.01 / 1.2)).toBe(1.67); // the binary-float trap
+    expect(eurAmountAtRate(2.01, "1.2")).toBe(1.68);
+    expect(eurAmountAtRate(3, "1.05")).toBe(2.86);
+    expect(eurAmountAtRate(0.3, "1.05")).toBe(0.29);
+    expect(eurAmountAtRate(100, "1.1225")).toBe(89.09);
+    const card = `CARD_TRANSACTION-9303,COMPLETED,OUT,"2026-07-06 10:00:00","2026-07-06 10:00:01",0,USD,,,"Test OÜ",2.01,USD,"Hoster",2.01,USD,1,,,"Test Person","Software",`;
+    const output = project(rowsOf([card]), [], { fxOutcomes: frozen("1.2") });
+    expect(output.commands[0]).toMatchObject({ create_payload: { currency_rate: 1.2 }, fx: { eur_amount: 1.68 } });
+  });
+
+  it("a split conversion (USD leg + EUR leg, one Wise ID) is held together, each review naming its leg", () => {
+    const output = project(rowsOf(splitCard), [], { fxOutcomes: {} });
+    expect(output.commands).toEqual([]);
+    expect(output.ownershipReviews.map(review => `${review.code}:${review.wise_id}`)).toEqual([
+      "wise_fx_rate_unavailable:CARD_TRANSACTION-9001:USD",
+      "wise_fx_rate_unavailable:CARD_TRANSACTION-9001:EUR",
+    ]);
+    expect(output.ownershipReviews[1]!.reason).toContain("No ECB reference rate for USD on 2026-07-05");
+    expect(output.ownershipReviews[1]!.reason).toContain("the conversion's other leg too");
+  });
+
+  it("a different frozen rate changes the command (so the approved digest cannot carry over)", () => {
+    const rows = rowsOf([usdCard]);
+    const at105 = project(rows, [], { fxOutcomes: frozen("1.05") }).commands;
+    const at110 = project(rows, [], { fxOutcomes: frozen("1.10") }).commands;
+    expect(at110[0]).toMatchObject({ create_payload: { currency_rate: 1.1 }, fx: { rate: "1.10", eur_amount: 2.73 } });
+    expect(at110).not.toEqual(at105);
   });
 });

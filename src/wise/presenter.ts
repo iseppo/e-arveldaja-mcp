@@ -203,10 +203,11 @@ const SIMPLE_WISE_FAILURES: Readonly<Record<SimpleWiseFailureKind, WiseFailurePa
     affected_cache_names: [],
   },
   // The operator's ownership approvals must equal the previewed unverified
-  // transfer IDs exactly, in the presented order (extra/missing/reordered all
-  // invalidate). This is a distinct, clearer signal than a digest mismatch.
+  // transfer IDs exactly as a set (both lists are sorted before comparison;
+  // extra/missing invalidate). This is a distinct, clearer signal than a
+  // digest mismatch.
   ownership_reapproval_required: {
-    error: "Wise ownership approvals must match the previewed unverified transfer IDs exactly, in the order presented. Extra, missing, or reordered approvals invalidate the plan — re-run the dry run, approve the enumerated IDs only, and use the new plan handle and digest.",
+    error: "Wise ownership approvals must match the previewed unverified transfer IDs exactly (order does not matter). Extra or missing approvals invalidate the plan — re-run the dry run, approve the enumerated IDs only, and use the new plan handle and digest.",
     category: "wise_transfer_ownership_reapproval_required",
     code: "wise_transfer_ownership_reapproval_required",
     retry: "never",
@@ -538,7 +539,7 @@ export function renderWiseImportFull(data: WiseImportRenderData): { content: Arr
           skipped_jar_transfer_details: skippedJarRows,
         } : {}),
         created: summary.created,
-        skipped: skipped.length,
+        skipped: summary.skipped,
         ...(approvedCommandDigest ? { approved_command_digest: approvedCommandDigest } : {}),
         ...(planHandle ? { plan_handle: planHandle } : {}),
         command_version: WISE_COMMAND_VERSION,
@@ -774,7 +775,7 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     warnings.push({
       item_id: hold.wise_id,
       code: "wise_acknowledged_hold_released",
-      message: `Released by acknowledged_journal_holds: journal(s) ${hold.journal_ids.join(", ")} acknowledged as not booking this transfer; the row is imported and confirmed normally, and execute re-checks those journals.`,
+      message: `Released by acknowledged_journal_holds: journal(s) ${hold.journal_ids.join(", ")} acknowledged as not booking this transfer; the row is created under its reviewed treatment (an own-account transfer is confirmed against its counterpart account; any other row stays unconfirmed), and execute re-checks those journals.`,
     });
   }
   // Transfers imported as ordinary payments: info (not a review; approval is
@@ -792,7 +793,7 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     message: `Client ${entry.clients_id} is set from earlier confirmed card payments to this merchant (client_match: confirmed_history), `
       + "not from an exact name match. Check it is the right supplier before approving.",
   })), dryRun && data.planHandle !== undefined
-    ? `page them with get_execution_plan_page { plan_handle: "${data.planHandle}", section: "commands", detail: "full" } (create_payload.clients_id).`
+    ? `page them with get_execution_plan_page { plan_handle: "${data.planHandle}", section: "commands", detail: "full" } (clients_id).`
     : "re-run the preview and page its plan commands with get_execution_plan_page."));
   warnings.push(...cappedWarnings("wise_client_ambiguous", data.created.filter(entry => entry.client_ambiguous === true).map(entry => ({
     item_id: entry.wise_id,
@@ -859,6 +860,8 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     date: row.date,
     amount: row.amount,
     ...(row.source_row ? { currency: bookedCurrencyForWiseRow(row.source_row) } : {}),
+    // A non-EUR row: the frozen ECB rate and the EUR amount it books.
+    ...(row.eur_amount !== undefined ? { currency_rate: row.currency_rate, eur_amount: row.eur_amount } : {}),
     type: row.type,
     source_direction: row.source_direction,
     // Free-form CSV fields are OCR-sandbox-wrapped at this output layer; identity
@@ -876,8 +879,12 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
 
   const journalizedSkips = data.skipped.filter(entry => entry.kind === "already_journalized").length;
   const importedSkips = data.skipped.filter(entry => entry.kind === "already_imported").length;
+  const heldCount = data.ownershipReviews.length;
+  const heldNote = heldCount > 0 || executionErrors.length > 0
+    ? `; ${heldCount} held for review, ${executionErrors.length} error(s)`
+    : "";
   const baseMessage = zeroWrite
-    ? `Nothing to approve: the Wise dry run found no rows to write (${journalizedSkips + importedSkips} already booked: ${journalizedSkips} already journalized, ${importedSkips} already imported); no plan handle was issued.`
+    ? `Nothing to approve: the Wise dry run found no rows to write (${journalizedSkips + importedSkips} already booked: ${journalizedSkips} already journalized, ${importedSkips} already imported${heldNote}); no plan handle was issued.`
     : dryRun
       ? `Wise dry run would create ${data.created.length} bank transaction(s), skip ${executionSkipped.length}, and report ${executionErrors.length} error(s).`
       : `Wise import created ${data.created.length} bank transaction(s), skipped ${executionSkipped.length}, and reported ${executionErrors.length} error(s).`;

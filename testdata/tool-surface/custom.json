@@ -2,12 +2,12 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 100349,
+    "toolsListBytes": 100457,
     "descriptionsBytes": 14953,
-    "inputSchemasBytes": 64744,
+    "inputSchemasBytes": 64852,
     "largestTool": {
       "name": "import_wise_transactions",
-      "bytes": 5734
+      "bytes": 5842
     },
     "serverInstructionsBytes": 1077,
     "promptMetadataBytes": 8266,
@@ -3318,7 +3318,7 @@
             "type": "integer"
           },
           "acknowledged_journal_holds": {
-            "description": "Owner-confirmed only: { wise_id, journal_ids } stating those journals do NOT book that held Wise transfer. Releases the row (imported and confirmed normally; an exact-label double-booking hold stays recorded as booked by its labelled journal) only when journal_ids lists every required_acknowledgement_ids journal of its review; never for counterpart, identity or untagged-row holds.",
+            "description": "Owner-confirmed only: { wise_id, journal_ids } stating those journals do NOT book that held Wise transfer. Releases the row (created under its reviewed treatment: an own-account transfer is confirmed against its counterpart account, any other row stays unconfirmed; an exact-label double-booking hold stays recorded as booked by its labelled journal) only when journal_ids lists every required_acknowledgement_ids journal of its review; never for counterpart, identity or untagged-row holds.",
             "items": {
               "properties": {
                 "journal_ids": {

@@ -185,7 +185,7 @@ describe("renderWiseImportCompact — client from confirmed history", () => {
       + "not from an exact name match. Check it is the right supplier before approving."]));
     expect(summary.warnings?.find(w => w.code === "wise_client_from_history_more")?.message).toBe(
       "1 more wise_client_from_history item(s) not shown; page them with get_execution_plan_page "
-      + "{ plan_handle: \"PLAN-HANDLE-XYZ\", section: \"commands\", detail: \"full\" } (create_payload.clients_id).",
+      + "{ plan_handle: \"PLAN-HANDLE-XYZ\", section: \"commands\", detail: \"full\" } (clients_id).",
     );
     expect(summary.warnings?.some(w => w.item_id === "WISE-4")).toBe(false);
   });
@@ -431,6 +431,8 @@ describe("renderWiseImportCompact — zero-write preview", () => {
     const { summary } = renderWiseImportCompact({ data });
     expect(summary.status).toBe("needs_review");
     expect(summary.next_action).toBeUndefined();
+    // The headline names the held row too (neon 2026-11-30 finding 9c).
+    expect(summary.message).toBe("Nothing to approve: the Wise dry run found no rows to write (6 already booked: 5 already journalized, 1 already imported; 1 held for review, 0 error(s)); no plan handle was issued.");
   });
 
   it("a preview with write commands stays ready_for_approval", () => {
@@ -595,6 +597,15 @@ describe("Wise acknowledged_journal_holds round trip (compact and full)", () => 
     expect(full.workflow.approval_previews[0].execute_args.acknowledged_journal_holds).toEqual(acknowledgement);
   });
 
+  // Neon 2026-11-30 finding 9a: a released row is not necessarily confirmed.
+  it("the release note does not promise a confirmation", () => {
+    const data = makeData(1);
+    data.acknowledgedHolds = acknowledgement;
+    const released = renderWiseImportCompact({ data }).summary.warnings?.find(w => w.code === "wise_acknowledged_hold_released")?.message ?? "";
+    expect(released).not.toContain("confirmed normally");
+    expect(released).toContain("any other row stays unconfirmed");
+  });
+
   it("guided counts.inter_account counts planned confirmations in both modes, excluding already-journalized results", () => {
     const data = makeData(1);
     data.acknowledgedHolds = acknowledgement;
@@ -624,5 +635,16 @@ describe("Wise acknowledged_journal_holds round trip (compact and full)", () => 
       code: "wise_transfer_journal_existing_elsewhere",
       message: "Held. required_acknowledgement_ids: 801, 802. Not acknowledged: 802.",
     }]));
+  });
+});
+
+// Neon 2026-11-30 finding 9d.
+describe("renderWiseImportFull — skipped count", () => {
+  it("the top-level skipped count excludes errors, as summary.skipped does", () => {
+    const data = { ...makeData(1, "EXECUTED", 2), commands: [] };
+    data.skipped.push({ wise_id: "CARD-1", reason: "Already imported (Wise ID match)", kind: "already_imported" });
+    const full = parseToolPayload<WiseImportFullPayload>(renderWiseImportFull(data).content[0]!.text);
+    expect(full.summary.skipped).toBe(1);
+    expect(full.skipped).toBe(1);
   });
 });

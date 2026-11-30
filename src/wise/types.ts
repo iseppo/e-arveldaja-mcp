@@ -53,7 +53,8 @@ export interface WiseTransferReview {
     | "wise_transfer_counterpart_conflict"
     | "wise_transfer_journal_existing_elsewhere"
     | "wise_exact_label_possible_double_booking"
-    | "not_own_transfer_conflicts_evidence";
+    | "not_own_transfer_conflicts_evidence"
+    | "wise_fx_rate_unavailable";
   reason: string;
   source_verified: boolean;
   target_verified: boolean;
@@ -232,9 +233,24 @@ export interface WiseCommandBase {
   depends_on: string | null;
 }
 
+/** A non-EUR main or fee row's ECB rate, resolved by the dry run and frozen
+ * in the plan (execute never refetches). The create payload carries `rate` as
+ * currency_rate; `eur_amount` = round(booked_amount / rate, 2), the base
+ * amount the API stores. Absent on EUR rows. */
+export interface WiseCommandFx {
+  source: "ecb";
+  /** Published decimal string, FOREIGN units per 1 EUR. */
+  rate: string;
+  rate_date: string;
+  requested_date: string;
+  series: string;
+  eur_amount: number;
+}
+
 export interface MainCreateCommand extends WiseCommandBase {
   action: "main_create";
   create_payload: TransactionCreatePayload;
+  fx?: WiseCommandFx;
 }
 
 export interface FeeCreateCommand extends WiseCommandBase {
@@ -244,6 +260,7 @@ export interface FeeCreateCommand extends WiseCommandBase {
   create_payload: TransactionCreatePayload;
   confirmation_distribution: TransactionConfirmPayload;
   wise_client_id: number;
+  fx?: WiseCommandFx;
 }
 
 export interface InterAccountCommand extends WiseCommandBase {
@@ -297,6 +314,11 @@ export interface WiseCreatedEntry {
    * (fee rows are synthesised, not lifted from a CSV line). Presentation only —
    * the amount is already the booked figure. */
   booked_currency?: string;
+  /** Non-EUR rows: the frozen ECB rate (foreign units per 1 EUR), its
+   * observation date and the EUR amount the row books. */
+  currency_rate?: string;
+  currency_rate_date?: string;
+  eur_amount?: number;
   /** The client set on the created row (create_payload.clients_id). */
   clients_id?: number;
   /** Dry run: how clients_id was found (counterparty name, or earlier confirmed card payments to the merchant). */

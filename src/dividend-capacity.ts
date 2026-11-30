@@ -139,7 +139,7 @@ const livePostings = (j: Journal): Array<Posting & { type: Side }> =>
   (j.postings ?? []).filter((p): p is Posting & { type: Side } => !p.is_deleted && (p.type === "D" || p.type === "C"));
 
 const isUnverified = (j: Journal, p: Posting): boolean =>
-  (p.cl_currencies_id ?? j.cl_currencies_id ?? "EUR") !== "EUR" && p.base_amount == null;
+  (p.cl_currencies_id || j.cl_currencies_id || "EUR").toUpperCase() !== "EUR" && p.base_amount == null;
 
 /** Σ(C−D) in cents over the journal's live postings on `set`; unverified postings are skipped (they hold elsewhere). */
 function delta(j: Journal, set: (id: number) => boolean): number {
@@ -315,13 +315,16 @@ export function computeDividendCapacity(input: DividendCapacityInput): DividendC
   }
 
   // Verified EUR: every posting feeding a calculation must be EUR or carry base_amount.
+  // The ledger cross-check balances (every account of each registered journal
+  // up to the dividend date) read them all, so those are checked on any account.
   const unverified: Array<{ journal_id: number | null; effective_date: string; account: number; currency: string }> = [];
   for (const j of live) {
     // A pre-report draft is read only when it touches net assets or the floor.
     if (preReportDraft(j) && !livePostings(j).some(p => inChecked(p.accounts_id))) continue;
+    const allAccountsRead = j.registered === true && j.effective_date <= effectiveDate;
     for (const p of livePostings(j)) {
-      if (inChecked(p.accounts_id) && isUnverified(j, p)) {
-        unverified.push({ journal_id: j.id ?? null, effective_date: j.effective_date, account: p.accounts_id, currency: p.cl_currencies_id ?? j.cl_currencies_id ?? "" });
+      if ((allAccountsRead || inChecked(p.accounts_id)) && isUnverified(j, p)) {
+        unverified.push({ journal_id: j.id ?? null, effective_date: j.effective_date, account: p.accounts_id, currency: p.cl_currencies_id || j.cl_currencies_id || "" });
       }
     }
   }
@@ -381,7 +384,9 @@ export function computeDividendCapacity(input: DividendCapacityInput): DividendC
   const naCents = asOf.reduce((s, j) => s + delta(j, inNa), 0);
   const balanceCents = (account: number) => asOf.reduce((s, j) => s + delta(j, id => id === account), 0);
   const shareCapitalCents = balanceCents(input.shareCapitalAccount);
+  // Share capital is already in the floor: a reserve list naming it again never doubles it.
   const reserveDetails = [...new Set(input.restrictedReserveAccounts)]
+    .filter(account => account !== input.shareCapitalAccount)
     .map(account => ({ account, cents: balanceCents(account) }))
     .filter(r => r.cents !== 0);
   const reserveFloorCents = reserveDetails.reduce((s, r) => s + Math.max(0, r.cents), 0);

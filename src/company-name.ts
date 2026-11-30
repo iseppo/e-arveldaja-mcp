@@ -99,7 +99,16 @@ function legalIdentityKey(name?: string | null): { base: string; form: string } 
  * matches.
  */
 export function sameCompanyIdentity(a?: string | null, b?: string | null): boolean {
-  const left = legalIdentityKey(a);
-  const right = legalIdentityKey(b);
-  return left.base !== "" && left.form !== "" && left.base === right.base && left.form === right.form;
+  const left = companyIdentityKey(a);
+  return left !== "" && left === companyIdentityKey(b);
+}
+
+/**
+ * The key {@link sameCompanyIdentity} compares: name base plus legal form, or
+ * "" for a name without a legal form (it never matches anything). Use it to
+ * index names by legal identity.
+ */
+export function companyIdentityKey(name?: string | null): string {
+  const { base, form } = legalIdentityKey(name);
+  return base !== "" && form !== "" ? `${base}\u0000${form}` : "";
 }

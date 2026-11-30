@@ -1,7 +1,7 @@
 import type { Account, Journal, Posting } from "../types/api.js";
 import type { CashFlowEvidence } from "./cash-flow-evidence.js";
 import { roundMoney } from "../money.js";
-import { isYearEndClosingJournal } from "../year-end-closing-journal.js";
+import { closingProfitAndLossAccountIds, isYearEndClosingJournal } from "../year-end-closing-journal.js";
 import { resolveDividendPayableAccount, resolveDividendCitPayableAccount, resolveCurrentYearProfitAccount } from "../account-resolution.js";
 
 export type CashCategory = "operating" | "investing" | "financing" | "fx" | "unclassified";
@@ -46,6 +46,7 @@ export function calculateAnnualCashFlow(input: Input) {
   const dividend = resolveDividendPayableAccount(input.accounts), cit = resolveDividendCitPayableAccount(input.accounts);
   const year = Number(input.dateFrom.slice(0,4));
   const currentYearProfit = input.currentYearProfitAccount ?? resolveCurrentYearProfitAccount(input.accounts);
+  const profitAndLossAccounts = closingProfitAndLossAccountIds(input.accounts, input.calculatedResultAccount??9000);
   const sourceRows: Adjustment[] = [], movements: Movement[] = [];
   const issues: Array<{ journal_id:number|null; reason:string }> = [];
   const consumed = new Map<string,number>(), usedItems = new Set<string>();
@@ -77,7 +78,7 @@ export function calculateAnnualCashFlow(input: Input) {
   };
   const components = (j:Journal,p:Posting): ComponentSlice => {
     const a=chart.get(p.accounts_id), n=signed(p), id=p.accounts_id;
-    const pl = a && (a.account_type_est==="Tulud" || a.account_type_est==="Kulud") && id !== (input.calculatedResultAccount??9000) && !isYearEndClosingJournal(j,year,currentYearProfit);
+    const pl = a && (a.account_type_est==="Tulud" || a.account_type_est==="Kulud") && id !== (input.calculatedResultAccount??9000) && !isYearEndClosingJournal(j,year,currentYearProfit,profitAndLossAccounts);
     const assetWC = a?.account_type_est==="Varad" && range(id,1200,1699);
     const liabilityWC = isLiabilityWorkingCapitalAccount(id,a?.account_type_est,input.categoryRule);
     return { posting_id:p.id??null,posting_index:j.postings.indexOf(p),account_id:id,profit:pl?-n:0,

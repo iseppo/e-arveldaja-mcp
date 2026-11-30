@@ -2,6 +2,7 @@ import { plainFailureOutcome, plainSuccessOutcome as ok, type OperationOutcome }
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { FileInputSource } from "../file-input-snapshot.js";
+import type { EcbRateDeps } from "../fx/ecb-rates.js";
 import {
   executeWiseImport,
   prepareWiseImport,
@@ -56,10 +57,12 @@ class WiseOperationsImpl implements WiseOperations {
   constructor(
     private readonly api: ApiContext,
     private readonly runtimeSafetyContext: RuntimeSafetyContext,
+    private readonly deps: WiseOperationsDeps,
   ) {}
 
   async prepare(input: WisePrepareInput): Promise<OperationOutcome<WiseImportPreview>> {
-    const result = await prepareWiseImport(this.api, this.runtimeSafetyContext, input);
+    const result = await prepareWiseImport(this.api, this.runtimeSafetyContext,
+      this.deps.ecb !== undefined && input.ecb === undefined ? { ...input, ecb: this.deps.ecb } : input);
     return result.ok ? ok(result.data) : fail(result.failure);
   }
 
@@ -69,11 +72,17 @@ class WiseOperationsImpl implements WiseOperations {
   }
 }
 
+export interface WiseOperationsDeps {
+  /** ECB source for the dry run's non-EUR rates (tests inject an offline fetch). */
+  readonly ecb?: EcbRateDeps;
+}
+
 export function createWiseOperations(
   api: ApiContext,
   runtimeSafetyContext: RuntimeSafetyContext,
+  deps: WiseOperationsDeps = {},
 ): WiseOperations {
-  return new WiseOperationsImpl(api, runtimeSafetyContext);
+  return new WiseOperationsImpl(api, runtimeSafetyContext, deps);
 }
 
 export type { FileInputSource, WiseFailure };

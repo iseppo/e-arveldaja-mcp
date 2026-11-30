@@ -198,6 +198,57 @@ describe("dividend approved plan binding (T6/F5)", () => {
     expect(api.journals.create).toHaveBeenCalledTimes(1);
   });
 
+  it("a force=true approval binds the reviewed § 157 capacity: a larger shortfall at execute is plan drift", async () => {
+    const journals = [makeJournal("2025-01-01", [makePosting(1000, "D", 20000), makePosting(2960, "C", 20000)])];
+    const api = makeApi(journals, makeStandardAccounts());
+    const mock = makeMockServer();
+    registerEstonianTaxToolsImpl(mock.server, api, createTestRuntimeSafetyContext());
+    const call = mock.rawTools.get("prepare_dividend_package")!;
+    const payload = async (input: Record<string, unknown>) =>
+      parseToolPayload<DividendPackagePayload>((await call(input) as { content: Array<{ text: string }> }).content[0]!.text);
+    const args = {
+      net_dividend: 25000, shareholder_client_id: 1, effective_date: "2026-06-01", force: true,
+      approved_report_year: 2025, approved_retained_earnings: 20000, approved_profit_for_year: 0,
+    };
+    const preview = await payload(args);
+    expect(preview.plan_handle).toEqual(expect.any(String));
+    expect(preview.warnings).toEqual(expect.arrayContaining([expect.stringContaining("Journal would be created because force=true.")]));
+    // Another distribution is booked between preview and execute.
+    journals.push(makeJournal("2026-03-01", [makePosting(2960, "D", 5000), makePosting(2650, "C", 5000)], { id: 77 }));
+    const result = await payload({ ...args, dry_run: false, plan_handle: preview.plan_handle });
+    expect(result.error_code).toBe("plan_drift");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("an unchanged force=true approval executes, reports the draft as unconfirmed and says how to confirm it", async () => {
+    const api = makeApi([makeJournal("2025-01-01", [makePosting(1000, "D", 20000), makePosting(2960, "C", 20000)])], makeStandardAccounts());
+    const mock = makeMockServer();
+    registerEstonianTaxToolsImpl(mock.server, api, createTestRuntimeSafetyContext());
+    const call = mock.rawTools.get("prepare_dividend_package")!;
+    const payload = async (input: Record<string, unknown>) =>
+      parseToolPayload<DividendPackagePayload>((await call(input) as { content: Array<{ text: string }> }).content[0]!.text);
+    const args = {
+      net_dividend: 25000, shareholder_client_id: 1, effective_date: "2026-06-01", force: true,
+      approved_report_year: 2025, approved_retained_earnings: 20000, approved_profit_for_year: 0,
+    };
+    const preview = await payload(args);
+    const result = await payload({ ...args, dry_run: false, plan_handle: preview.plan_handle });
+    expect(result.error_code).toBeUndefined();
+    expect(result.journal_entry).toMatchObject({ booking_status: "created", registered: false });
+    expect(result.note).toContain("confirm_journal");
+    expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("Journal created because force=true.")]));
+    expect(api.readonly.getAccounts).toHaveBeenLastCalledWith({ fresh: true });
+  });
+
+  it("refuses at preview when a dividend posting account has dimensions", async () => {
+    const { api, args, payload } = setup();
+    vi.mocked(api.readonly.getAccountDimensions).mockResolvedValue([{ id: 501, accounts_id: 2650, title_est: "Osanik A" }] as never);
+    const result = await payload(args);
+    expect(result.error).toBe("Account 2650 has dimensions, so an entry must name one of them.");
+    expect(result.plan_handle).toBeUndefined();
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
   it.each(["scope", "expiry"])("refuses a preview after %s changes", async change => {
     const { api, ctx, args, payload } = setup();
     const preview = await payload(args);
@@ -2953,6 +3004,39 @@ describe("create_owner_expense_reimbursement", () => {
     expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
   });
 
+  it("rejects a net amount that rounds to 0.00 EUR instead of booking a zero journal", async () => {
+    setup(false);
+    const result = await tools.get("create_owner_expense_reimbursement")!({
+      owner_client_id: 1, effective_date: "2026-06-01", description: "Office supplies",
+      net_amount: 0.004, vat_rate: 0, expense_account: 5000,
+    });
+    expect(isError(result)).toBe(true);
+    expect((result as { content: Array<{ text: string }> }).content[0]!.text).toContain("net_amount rounds to 0.00 EUR");
+    expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
+  });
+
+  it("accepts a 0.01 EUR partial VAT deduction and refuses 0.01 EUR with vat_deduction_mode='none'", async () => {
+    setup(true);
+    const cb = tools.get("create_owner_expense_reimbursement")!;
+    const base = {
+      owner_client_id: 1, effective_date: "2026-06-01", description: "Office supplies",
+      net_amount: 0.08, vat_rate: 0.24, deductible_vat_amount: 0.01, expense_account: 5000,
+    };
+    const none = await cb({ ...base, vat_deduction_mode: "none" });
+    expect(isError(none)).toBe(true);
+    expect((none as { content: Array<{ text: string }> }).content[0]!.text).toContain("conflicts with vat_deduction_mode='none'");
+    expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
+
+    const partial = await cb({ ...base, vat_deduction_mode: "partial" });
+    expect(isError(partial)).toBe(false);
+    const created = vi.mocked(api.journals.create).mock.calls[0]![0] as { postings: Array<{ accounts_id: number; type: string; amount: number }> };
+    expect(created.postings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "D", amount: 0.01 }),
+      expect.objectContaining({ accounts_id: 5000, type: "D", amount: 0.09 }),
+      expect.objectContaining({ type: "C", amount: 0.1 }),
+    ]));
+  });
+
   it("rejects conflicting deductible_vat_amount when vat_deduction_mode='full'", async () => {
     setup(true);
     const cb = tools.get("create_owner_expense_reimbursement")!;
@@ -3405,6 +3489,27 @@ describe("check_vat_registration_threshold", () => {
     expect(String(payload.legal_basis)).toContain(ESTONIAN_VAT_METADATA.registration.scope_effective_from);
     expect(String(payload.legal_basis)).toContain(ESTONIAN_VAT_METADATA.registration.threshold.basis);
     expect(String(payload.legal_basis)).toContain(vatSourceById("registration-threshold").url);
+  });
+
+  it("uses only EUR base amounts for foreign invoices, holds an unvalued one for review and skips deleted invoices", async () => {
+    const handler = getHandler({
+      vatRegistered: false,
+      saleInvoices: [
+        makeSaleInvoice({ id: 1, journal_date: "2026-01-15", base_net_price: 1000, net_price: 1000, base_gross_price: 1240, gross_price: 1240 }),
+        // SEK: net_price is in SEK; only the EUR gross base is known.
+        makeSaleInvoice({ id: 2, journal_date: "2026-02-15", cl_currencies_id: "SEK", net_price: 50000, base_gross_price: 4400, gross_price: 54500 }),
+        // USD with no EUR base at all: never summed as EUR.
+        makeSaleInvoice({ id: 3, number: "US-7", journal_date: "2026-03-15", cl_currencies_id: "USD", net_price: 45000, gross_price: 45000 }),
+        makeSaleInvoice({ id: 4, journal_date: "2026-04-15", base_net_price: 90000, net_price: 90000, is_deleted: true }),
+      ],
+    });
+
+    const payload = parseResult(await handler({ year: 2026 }));
+
+    expect(payload.sale_invoice_confirmed_turnover).toBe(5400);
+    expect(payload.confirmed_sale_invoice_count).toBe(3);
+    expect(payload.status).toBe("needs_manual_review");
+    expect(payload.input_warnings).toEqual([expect.stringContaining("Sale invoice 3 (US-7) is in USD with no EUR base amount")]);
   });
 
   it("does not double-count manual buckets that are already included in confirmed sale invoices", async () => {

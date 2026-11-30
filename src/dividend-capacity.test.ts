@@ -97,3 +97,35 @@ describe("dividend capacity properties", () => {
     expect(maxNetDividend(5000, -1, rate).max_net_dividend).toBe(0);
   });
 });
+
+describe("dividend capacity inputs", () => {
+  it("share capital named again among the restricted reserves is counted once in the lg 2 floor", () => {
+    const withReserveList = (restrictedReserveAccounts: number[]) => computeDividendCapacity({
+      accounts: chart, journals: books, effectiveDate: "2026-06-01",
+      approved: { reportYear: 2025, retainedEarnings: 5000, profitForYear: 20000 },
+      roles, shareCapitalAccount: 2900, restrictedReserveAccounts,
+    });
+    expect(withReserveList([2900, 2940]).lg2.minimum_net_assets).toBe(2500);
+    expect(withReserveList([2900, 2940]).headroomCents).toBe(withReserveList([2940]).headroomCents);
+  });
+
+  it("an unvalued foreign posting on asset/liability accounts only is a dividend_amount_unverified hold", () => {
+    const foreign = makeJournal("2026-02-01", [
+      makePosting(1000, "D", 100, undefined, { cl_currencies_id: "USD" }),
+      makePosting(2110, "C", 100, undefined, { cl_currencies_id: "USD" }),
+    ], { id: 50 });
+    const result = capacity([...books, foreign]);
+    expect(result.holds).toEqual([expect.objectContaining({
+      code: "dividend_amount_unverified",
+      postings: expect.arrayContaining([expect.objectContaining({ journal_id: 50, account: 1000, currency: "USD" })]),
+    })]);
+  });
+
+  it.each(["", "eur"])("posting currency %j without base_amount is EUR, not an unverified hold", (currency) => {
+    const eur = makeJournal("2026-02-01", [
+      makePosting(1000, "D", 100, undefined, { cl_currencies_id: currency }),
+      makePosting(4000, "C", 100, undefined, { cl_currencies_id: currency }),
+    ], { id: 51 });
+    expect(capacity([...books, eur]).holds).toEqual([]);
+  });
+});

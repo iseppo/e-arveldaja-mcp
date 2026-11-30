@@ -18,6 +18,7 @@ import { buildInterAccountJournalIndex, normalizeReference, UNKNOWN_JOURNAL_ID }
 import { toUtcDay } from "../date-utils.js";
 import { findRegistrationJournal } from "../banking/receipt-ledger-check.js";
 import { journalBankDirection, provenBankDirection } from "../bank-transaction-journal-direction.js";
+import { ecbProvenanceFingerprint, fxOutcomeKey, replayFrozenFx, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
   bookedAmountForWiseRow,
   bookedCurrencyForWiseRow,
@@ -44,6 +45,7 @@ import {
   type MainCreateCommand,
   type TransactionCreatePayload,
   type WiseCommandBase,
+  type WiseCommandFx,
   type WiseAlreadyJournalizedAssertion,
   type WiseCreatedEntry,
   type WiseImportCommand,
@@ -163,7 +165,7 @@ function projectUntrustedCommandText(
 /** The review projection of a command's create payload: free text sandbox-wrapped (null stays null). */
 export type WiseProjectedCreatePayload = Pick<
   TransactionCreatePayload,
-  "accounts_dimensions_id" | "type" | "amount" | "cl_currencies_id" | "date" | "clients_id"
+  "accounts_dimensions_id" | "type" | "amount" | "cl_currencies_id" | "currency_rate" | "date" | "clients_id"
 > & {
   bank_account_name?: string | null;
   ref_number?: string | null;
@@ -189,6 +191,7 @@ export type WiseProjectedCommand = Pick<
   posting_dimension_id?: number;
   wise_client_id?: number;
   confirmation_distribution?: FeeCreateCommand["confirmation_distribution"] | InterAccountCommand["confirmation_distribution"];
+  fx?: WiseCommandFx;
 } & Partial<Pick<
   InterAccountCommand,
   "counterpart_dimension_id" | "flow_source_dimension_id" | "flow_target_dimension_id" | "ownership_basis" | "client_update"
@@ -201,6 +204,7 @@ function projectTransactionCreatePayload(command: MainCreateCommand | FeeCreateC
     type: payload.type,
     amount: payload.amount,
     cl_currencies_id: payload.cl_currencies_id,
+    ...(payload.currency_rate !== undefined ? { currency_rate: payload.currency_rate } : {}),
     date: payload.date,
     ...(payload.bank_account_name !== undefined
       ? { bank_account_name: projectUntrustedCommandText(command, "bank_account_name", payload.bank_account_name) }
@@ -242,6 +246,7 @@ export function projectWiseCommand(command: WiseImportCommand): WiseProjectedCom
       return {
         ...common,
         create_payload: projectTransactionCreatePayload(command),
+        ...(command.fx !== undefined ? { fx: command.fx } : {}),
       };
     case "fee_create_and_confirm":
       return {
@@ -251,6 +256,7 @@ export function projectWiseCommand(command: WiseImportCommand): WiseProjectedCom
         wise_client_id: command.wise_client_id,
         create_payload: projectTransactionCreatePayload(command),
         confirmation_distribution: command.confirmation_distribution,
+        ...(command.fx !== undefined ? { fx: command.fx } : {}),
       };
     case "inter_account":
       return {
@@ -300,7 +306,26 @@ export function wisePlanReviewProjection(command: WiseImportCommand): PlanData {
     // Validated at preflight (WISE_ID_REGEX) plus server-built FEE:/leg
     // affixes: an identifier, emitted raw like every other Wise id.
     wise_id: command.wise_id,
+    // Server-derived numeric client of a planned bank row (e.g. inferred from
+    // confirmed card history), so the owner can check it before approving.
+    ...(command.action === "main_create" && command.create_payload.clients_id !== undefined
+      ? { clients_id: command.create_payload.clients_id }
+      : {}),
+    // A non-EUR row: the frozen ECB rate it is created at and its EUR amount.
+    ...(command.action !== "inter_account" && command.fx !== undefined
+      ? { currency_rate: command.fx.rate, currency_rate_date: command.fx.rate_date, eur_amount: command.fx.eur_amount }
+      : {}),
   });
+}
+
+/** The ECB rate keys (`CCY:date`) of the non-EUR rows these commands create. */
+export function wiseFxKeys(commands: readonly WiseImportCommand[]): string[] {
+  const keys = new Set<string>();
+  for (const command of commands) {
+    if (command.action === "inter_account" || command.booked_currency === "EUR") continue;
+    keys.add(fxOutcomeKey(command.booked_currency, command.date));
+  }
+  return [...keys].sort();
 }
 
 export function orderedIdsEqual(left: readonly string[], right: readonly string[]): boolean {
@@ -351,6 +376,11 @@ export interface WiseProjectionInput {
    * (wiseRowNeedsClientResolution); a resolved clients_id joins the row's
    * main create payload. */
   readonly clientResolutions?: ReadonlyMap<WiseRow, WiseClientResolution>;
+  /** ECB outcomes frozen by the dry run (`CCY:date`, wiseFxKeys). Given, the
+   * last pass sets each non-EUR create's currency_rate from it and holds a row
+   * whose rate is missing or failed (wise_fx_rate_unavailable); never a
+   * guessed rate. Omitted only by the operation layer's preliminary passes. */
+  readonly fxOutcomes?: FrozenFxOutcomes;
 }
 
 /** A row booked as an ordinary payment needs a client to be confirmable:
@@ -410,6 +440,8 @@ const WISE_TRANSFER_JOURNAL_INCONSISTENT_REASON =
   "A journal labelled with this Wise transfer's ID already exists, but it is not the journal that books this row's amount (gross, or net of a fee the journal also books) in this row's direction. The transfer may already be booked, so the row and its fee are not imported. Correct or remove the labelled journal, then re-run the preview.";
 const WISE_LEGACY_LEG_AMBIGUOUS_REASON =
   "A bank row stored by an older release under this plain Wise ID (before split-leg tags and the currency fix) could be any of several legs of this ID, so which leg is still missing cannot be told. This leg and its fee are not imported; compare the stored row with the Wise statement and book the missing leg manually.";
+const WISE_STORED_LEG_DIRECTION_MISMATCH_REASON =
+  "A bank row stored under this Wise ID moves money in the other direction, so it is not this leg. This leg and its fee are not imported; compare the stored row with the Wise statement and book the missing leg manually.";
 const WISE_TRANSFER_MAPPING_REJECTED_REASON =
   "The journalized_transfer_ids mapping for this Wise transfer was not accepted, so the row resolves as if unmapped: it may still be skipped as already journalized, imported, or held for review (not imported); see this row's own result. Check the mapping. Rejected because";
 const WISE_TRANSFER_MAPPING_UNUSED_REASON =
@@ -428,6 +460,26 @@ const WISE_TRANSFER_ALREADY_IMPORTED_REASON =
   `This Wise transfer was already imported by an earlier run, so confirm_own_transfer_ids does not act on it. If the existing bank transaction is already CONFIRMED, nothing is left to do; if it is still unconfirmed (PROJECT), ${WISE_INTER_ACCOUNT_ROUTE}.`;
 
 /** The distinct ids of `lists`, ascending. */
+const WISE_FX_RATE_UNAVAILABLE_REASON = (currency: string, date: string, code: string, splitLegs: boolean, ownTransfer: boolean): string =>
+  `No ECB reference rate for ${currency} on ${date} (${code}). e-arveldaja needs an exchange rate for a non-EUR bank row and the import never guesses one, so this row and its fee are not imported` +
+  (splitLegs ? "; every leg of this Wise ID (the conversion's other leg too) is held with it, so the movement is never booked half-way" : "") +
+  ". Re-run the dry run later (the ECB publishes a business day's rate that afternoon); for a currency the ECB does not publish, book the row manually with its rate." +
+  (ownTransfer ? " As an own transfer in another currency it is then created unconfirmed, for reconcile_inter_account_transfers." : "");
+
+/** EUR base of a foreign amount at an ECB rate (FOREIGN units per 1 EUR):
+ * round(amount / rate, 2) half-up in exact decimal arithmetic, as the API
+ * computes base_amount (binary floats misround half cents: 2.01 / 1.2). */
+export function eurAmountAtRate(amount: number, rate: string): number {
+  const [whole = "", fraction = ""] = rate.split(".");
+  const rateUnits = BigInt(`${whole}${fraction}`);
+  const amountCents = BigInt(Math.round(Math.abs(amount) * 100));
+  if (rateUnits <= 0n) throw new Error(`ECB rate must be positive: ${rate}`);
+  // eur cents = amountCents * 10^scale / rateUnits, half-up.
+  const numerator = amountCents * 10n ** BigInt(fraction.length);
+  const cents = (2n * numerator + rateUnits) / (2n * rateUnits);
+  return (amount < 0 ? -1 : 1) * Number(cents) / 100;
+}
+
 export function sortedUniqueIds(...lists: readonly Iterable<number>[]): number[] {
   return [...new Set(lists.flatMap(list => [...list]))].sort((left, right) => left - right);
 }
@@ -761,6 +813,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     ownCompanyClientId,
     allPurchaseInvoices,
     clientResolutions,
+    fxOutcomes,
   } = input;
   const accounts_dimensions_id = accountsDimensionsId;
   const knownWiseLabels = knownWiseLabelsFor(allRows, existingTx);
@@ -795,8 +848,24 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   // Each is its own cash movement, so a split leg is identified by ID + booked
   // currency: WISE:{id}:{CUR} (WISE:FEE:{id}:{CUR} for its fee). A single-row
   // ID keeps the plain WISE:{id} tag.
+  // The legs come from the whole statement (completed money movements of an
+  // eligible ID, in file order), so a leg the date filter dropped still
+  // counts: a stored row of that leg never stands in for the leg exported here.
   const legsById = new Map<string, WiseRow[]>();
-  for (const row of eligible) legsById.set(row.id, [...(legsById.get(row.id) ?? []), row]);
+  const eligibleByIndex = new Map(eligible.map(row => [row.rowIndex, row]));
+  const eligibleIdSet = new Set(eligible.map(row => row.id));
+  for (const candidate of allRows) {
+    if (!eligibleIdSet.has(candidate.id)) continue;
+    const row = eligibleByIndex.get(candidate.rowIndex) ?? (
+      candidate.status === "COMPLETED" && sourceDirectionForWiseDirection(candidate.direction) !== undefined &&
+      !(candidate.sourceAmount === 0 && candidate.targetAmount === 0) ? candidate : undefined);
+    if (row !== undefined) legsById.set(row.id, [...(legsById.get(row.id) ?? []), row]);
+  }
+  // Eligible rows absent from allRows (callers that pass a narrower allRows).
+  for (const row of eligible) {
+    const legs = legsById.get(row.id) ?? [];
+    if (!legs.includes(row)) legsById.set(row.id, [...legs, row]);
+  }
   // Stored rows carrying an identity of an exported ID, plain or leg-suffixed.
   const storedTagged = (prefix: string): StoredWiseLeg[] => existingTx.flatMap((tx): StoredWiseLeg[] => {
     const tag = tx.description?.split(" ")[0];
@@ -864,7 +933,9 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
                 storedLegMatches(entry, candidate, candidateValue, legs.length, currencies, pass);
             });
             if (candidates.length === 0) continue;
-            if (pass >= 3 && candidates.length > 1) {
+            // A same-currency row of another amount (pass 2) that fits several
+            // legs cannot say which leg it is either.
+            if (pass >= 2 && candidates.length > 1) {
               ambiguousLegacyIds.add(id);
               break phases;
             }
@@ -886,7 +957,6 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   const mainCommandKeysByRow = new Map<number, string>();
   const alreadyImportedApprovalReviews: WiseTransferReview[] = [];
   const legacyLegReviews: WiseTransferReview[] = [];
-  let feeResolutionRequired = false;
 
   for (let i = 0; i < eligible.length; i++) {
     const row = eligible[i]!;
@@ -950,6 +1020,21 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // Only a WISE: identity proves the row is stored: an untagged lookalike
     // gets the wise_untagged_ledger_match advisory below, never a silent skip.
     const mainAlreadyImported = seenWiseIds.has(wiseIdTag) || claimedMainLegs.has(row);
+    // A stored row whose direction marker contradicts this leg is not this
+    // leg: hold it for review instead of skipping it as imported.
+    const storedMain = claimedMainLegs.get(row) ?? existingTx.find(tx => tx.description?.split(" ")[0] === wiseIdTag);
+    if (mainAlreadyImported && storedMain !== undefined &&
+      ![sourceDirection, "?"].includes(markedWiseDirection(storedMain.description))) {
+      legacyLegReviews.push(forRow(row, {
+        wise_id: legId,
+        code: "wise_legacy_leg_ambiguous",
+        reason: WISE_STORED_LEG_DIRECTION_MISMATCH_REASON,
+        source_verified: false,
+        target_verified: false,
+        approval_required: false,
+      }));
+      continue;
+    }
 
     if (mainAlreadyImported) {
       skipped.push({
@@ -1051,15 +1136,13 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
 
       const feeType = "C" as const; // Fees are always outgoing regardless of main transaction direction
 
-      // Resolved lazily by the caller: only a fee that survives dedup needs
-      // the fee dimension and the Wise client.
-      if (!feeAccountDimensionsId || !wiseClientId) {
-        feeResolutionRequired = true;
-        continue;
-      }
-      const confirmationDistribution = [
-        buildAccountDistributionFromDimension(accountDimensions, feeAccountDimensionsId, fee),
-      ];
+      // Resolved lazily by the caller: only a fee command that survives every
+      // later pass (journal coverage, holds) needs the fee dimension and the
+      // Wise client. Until then the command is provisional (no posting ids,
+      // no client), so the later passes treat it exactly as the real one.
+      const confirmationDistribution = feeAccountDimensionsId && wiseClientId
+        ? [buildAccountDistributionFromDimension(accountDimensions, feeAccountDimensionsId, fee)]
+        : [];
       commands.push({
         version: WISE_COMMAND_VERSION,
         action: "fee_create_and_confirm",
@@ -1080,8 +1163,8 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         exchange_rate_orientation: "source_to_target",
         wise_dimension_id: accounts_dimensions_id,
         depends_on: mainCommandKeysByRow.get(row.rowIndex) ?? null,
-        posting_account_id: confirmationDistribution[0]!.related_id,
-        posting_dimension_id: confirmationDistribution[0]!.related_sub_id!,
+        posting_account_id: confirmationDistribution[0]?.related_id ?? 0,
+        posting_dimension_id: confirmationDistribution[0]?.related_sub_id ?? 0,
         create_payload: {
           accounts_dimensions_id,
           type: feeType,
@@ -1090,10 +1173,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
           date,
           description: feeDesc,
           bank_account_name: "Wise",
-          clients_id: wiseClientId,
+          clients_id: wiseClientId ?? 0,
         },
         confirmation_distribution: confirmationDistribution,
-        wise_client_id: wiseClientId,
+        wise_client_id: wiseClientId ?? 0,
       });
       created.push({
         wise_id: `FEE:${legId}`,
@@ -1222,6 +1305,42 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
           : "other",
       };
     };
+    // Lane B binds each journal amount to its own bank leg. A journal booking
+    // this transfer net of the row's separate fee row carries the Wise leg at
+    // the net amount. It stands in for the row (and its fee) only when it
+    // reproduces the statement on both bank accounts: the Wise leg moves the
+    // net amount in the row's direction, the counterpart leg moves the booked
+    // amount the opposite way, no other own bank account is touched, and the
+    // one remaining posting is a fee expense DEBIT of exactly the fee. Base
+    // EUR, the basis the guard matched on. Anything else is reviewed.
+    // Eligibility is the transfer coverage's own: a registered, live journal
+    // whose postings all carry a EUR amount. A bank posting is any posting on
+    // a configured own bank dimension or on a bank account's GL account
+    // (e.g. 1020 with any or no dimension), never mistaken for the fee.
+    const journalBooksRowNetOfFee = (
+      journal: Journal | undefined,
+      row: WiseRow,
+      bookedAmount: number,
+      targetDimensionId: number,
+    ): boolean => {
+      const netAmount = wiseLegAmountNetOfFee(row, bookedAmount);
+      if (journal === undefined || netAmount === undefined) return false;
+      if (journal.registered !== true || journal.is_deleted || hasForeignPostingWithoutBase(journal)) return false;
+      const baseCents = (posting: { amount: number; base_amount?: number }) => cents(posting.base_amount ?? posting.amount);
+      const postings = (journal.postings ?? []).filter(posting => !posting.is_deleted);
+      const ownDimension = (posting: { accounts_id?: number | null; accounts_dimensions_id?: number | null }) =>
+        ownBankDimensionIds.has(posting.accounts_dimensions_id ?? -1) || ownBankAccountIds.has(posting.accounts_id ?? -1);
+      const nonBank = postings.filter(posting => !ownDimension(posting));
+      const counterpartCents = postings
+        .filter(posting => posting.accounts_dimensions_id === targetDimensionId)
+        .reduce((sum, posting) => sum + (posting.type === "D" ? 1 : -1) * baseCents(posting), 0);
+      const direction = sourceDirectionForWiseDirection(row.direction) === "IN" ? 1 : -1;
+      return wiseLegMoves(journal, row, netAmount) &&
+        postings.every(posting => !ownDimension(posting) ||
+          posting.accounts_dimensions_id === accounts_dimensions_id || posting.accounts_dimensions_id === targetDimensionId) &&
+        counterpartCents === -direction * cents(bookedAmount) &&
+        nonBank.length === 1 && nonBank[0]!.type === "D" && baseCents(nonBank[0]!) === cents(bookedFeeAmountForWiseRow(row));
+    };
     const mappingRejection = (row: WiseRow, journalId: number): string | undefined => {
       const decision = transferDecisions.get(row);
       const targetDimensionId = decision?.targetDimensionId;
@@ -1245,11 +1364,12 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         return "the journal has foreign-currency postings without an EUR base amount";
       }
       const amount = bookedAmountForWiseRow(row);
-      const candidateIds = laneBCandidateIds(targetDimensionId, [amount], wiseRowDate(row));
+      // Gross or net of the fee, as the dry run's own candidate search.
+      const candidateIds = laneBCandidateIds(targetDimensionId, wiseRowAmounts(row), wiseRowDate(row));
       if (!candidateIds.includes(journalId)) {
         return "the journal is not a same-amount transfer between this Wise account and the counterpart account within one day";
       }
-      if (!wiseLegMoves(journal, row, amount)) {
+      if (!wiseLegMoves(journal, row, amount) && !journalBooksRowNetOfFee(journal, row, amount, targetDimensionId)) {
         return "the journal's Wise-account posting does not move this amount in this row's direction";
       }
       // Exact-reference claims are reserved across the whole statement, before
@@ -1340,39 +1460,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         reference: row.id,
       };
       const feeKey = `row:${row.rowIndex}:fee`;
-      const baseCents = (posting: { amount: number; base_amount?: number }) => cents(posting.base_amount ?? posting.amount);
-      const signedCents = (posting: { type?: string; amount: number; base_amount?: number }) =>
-        (posting.type === "D" ? 1 : -1) * baseCents(posting);
-      // Lane B binds each journal amount to its own bank leg. A journal booking
-      // this transfer net of the row's separate fee row carries the Wise leg at
-      // the net amount. It stands in for the row (and its fee) only when it
-      // reproduces the statement on both bank accounts: the Wise leg moves the
-      // net amount in the row's direction, the counterpart leg moves the booked
-      // amount the opposite way, no other own bank account is touched, and the
-      // one remaining posting is a fee expense DEBIT of exactly the fee. Base
-      // EUR, the basis the guard matched on. Anything else is reviewed.
-      // Eligibility is the transfer coverage's own: a registered, live journal
-      // whose postings all carry a EUR amount. A bank posting is any posting on
-      // a configured own bank dimension or on a bank account's GL account
-      // (e.g. 1020 with any or no dimension), never mistaken for the fee.
+      // Net of the fee: see journalBooksRowNetOfFee.
       const netAmount = wiseLegAmountNetOfFee(row, entry.amount);
-      const journalBooksNetOfFee = (journal: Journal | undefined): boolean => {
-        if (journal === undefined || netAmount === undefined) return false;
-        if (journal.registered !== true || journal.is_deleted || hasForeignPostingWithoutBase(journal)) return false;
-        const postings = (journal.postings ?? []).filter(posting => !posting.is_deleted);
-        const ownDimension = (posting: { accounts_id?: number | null; accounts_dimensions_id?: number | null }) =>
-          ownBankDimensionIds.has(posting.accounts_dimensions_id ?? -1) || ownBankAccountIds.has(posting.accounts_id ?? -1);
-        const nonBank = postings.filter(posting => !ownDimension(posting));
-        const counterpartCents = postings
-          .filter(posting => posting.accounts_dimensions_id === targetDimensionId)
-          .reduce((sum, posting) => sum + signedCents(posting), 0);
-        const direction = sourceDirectionForWiseDirection(row.direction) === "IN" ? 1 : -1;
-        return wiseLegMoves(journal, row, netAmount) &&
-          postings.every(posting => !ownDimension(posting) ||
-            posting.accounts_dimensions_id === accounts_dimensions_id || posting.accounts_dimensions_id === targetDimensionId) &&
-          counterpartCents === -direction * cents(entry.amount) &&
-          nonBank.length === 1 && nonBank[0]!.type === "D" && baseCents(nonBank[0]!) === cents(bookedFeeAmountForWiseRow(row));
-      };
+      const journalBooksNetOfFee = (journal: Journal | undefined): boolean =>
+        journalBooksRowNetOfFee(journal, row, entry.amount, targetDimensionId);
       // Whether `journal` already books the fee this fee command would book.
       const journalBooksFee = (journal: Journal | undefined, feeCommand: WiseImportCommand | undefined): boolean =>
         feeCommand !== undefined &&
@@ -1483,7 +1574,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
           existingJournalId = uniqueLegacyJournalId(candidateIds);
           if (existingJournalId === undefined) {
             // Released only by an acknowledgement (the hold pass decides);
-            // never an assertion: the row is created and confirmed normally.
+            // never an assertion: the row is created under its reviewed treatment.
             if (!pushJournalReview("wise_transfer_journal_ambiguous", WISE_TRANSFER_JOURNAL_AMBIGUOUS_REASON, candidateIds)) continue;
           } else {
             uniqueLegacy = true;
@@ -2017,6 +2108,74 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     });
   }
 
+  // --- FX pass: every non-EUR main or fee create carries the ECB rate the dry
+  // run froze for its row date as currency_rate (FOREIGN units per 1 EUR): the
+  // API refuses a non-EUR row without one and stores base_amount =
+  // round(amount / rate, 2), the EUR amount a fee's confirmation distribution
+  // must sum to. A missing or failed rate holds the row and its fee (never a
+  // guessed rate, never 1); other rows are unaffected. Last, so a hold above
+  // keeps its own review.
+  if (fxOutcomes !== undefined) {
+    const foreignCreatesOf = (row: WiseRow) => commands.filter((command): command is MainCreateCommand | FeeCreateCommand =>
+      command.row_index === row.rowIndex && command.action !== "inter_account" && command.booked_currency !== "EUR");
+    // The first missing or failed rate of each Wise ID: every leg of that ID
+    // (a split conversion's EUR and foreign legs) is held together, so the
+    // movement is never booked half-way.
+    const failedById = new Map<string, { currency: string; date: string; code: string }>();
+    for (const row of eligible) {
+      if (failedById.has(row.id)) continue;
+      for (const command of foreignCreatesOf(row)) {
+        const outcome = replayFrozenFx(fxOutcomes, command.booked_currency, command.date);
+        if (!outcome.ok) {
+          failedById.set(row.id, { currency: command.booked_currency, date: command.date, code: outcome.code });
+          break;
+        }
+      }
+    }
+    for (const row of eligible) {
+      const failed = failedById.get(row.id);
+      if (failed !== undefined) {
+        if (!commands.some(command => command.row_index === row.rowIndex)) continue;
+        const decision = transferDecisions.get(row);
+        holdRow(row, {
+          wise_id: legIdOf(row),
+          code: "wise_fx_rate_unavailable",
+          reason: WISE_FX_RATE_UNAVAILABLE_REASON(failed.currency, failed.date, failed.code,
+            (legsById.get(row.id)?.length ?? 1) > 1, decision?.ownershipBasis !== undefined),
+          source_verified: decision?.sourceVerified ?? false,
+          target_verified: decision?.targetVerified ?? false,
+          approval_required: false,
+        });
+        // A released journal hold no longer applies: the row writes nothing.
+        for (const hold of [...acknowledgedHolds]) {
+          if (hold.wise_id === row.id) acknowledgedHolds.splice(acknowledgedHolds.indexOf(hold), 1);
+        }
+        continue;
+      }
+      for (const command of foreignCreatesOf(row)) {
+        const outcome = replayFrozenFx(fxOutcomes, command.booked_currency, command.date);
+        if (!outcome.ok) continue;
+        const fx: WiseCommandFx = { ...ecbProvenanceFingerprint(outcome.rate), eur_amount: eurAmountAtRate(command.booked_amount, outcome.rate.rate) };
+        command.fx = fx;
+        command.create_payload.currency_rate = Number(outcome.rate.rate);
+        // Distribution amounts are base EUR (the server's base_amount).
+        if (command.action === "fee_create_and_confirm") {
+          command.confirmation_distribution = (command.confirmation_distribution ?? []).map(distribution => ({ ...distribution, amount: fx.eur_amount }));
+        }
+        const entry = created.find(candidate => candidate.wise_id === command.wise_id);
+        if (entry !== undefined) {
+          entry.currency_rate = fx.rate;
+          entry.currency_rate_date = fx.rate_date;
+          entry.eur_amount = fx.eur_amount;
+        }
+      }
+    }
+    // Only rows that still write are re-checked at execute.
+    for (const check of [...holdCheckRows]) {
+      if (!commands.some(command => command.row_index === check.row_index)) holdCheckRows.splice(holdCheckRows.indexOf(check), 1);
+    }
+  }
+
   // not_own_transfer_ids on a row held for its counterpart: the hold stays,
   // and the conflict is reported unbound to the row (as an unused
   // acknowledgement is), so holdRow never replaces it.
@@ -2043,8 +2202,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       exactLabelAcknowledgedIds.has(acknowledgement.wise_id)) continue;
     const legs = eligible.filter(row => row.id === acknowledgement.wise_id);
     const codes = legs.flatMap(row => heldCodes.get(row) ?? []);
+    // An FX hold is not a journal hold: the acknowledgement may still apply
+    // once the rate is available, so it is not reported as unused.
     if (codes.some(code => code === "wise_transfer_journal_ambiguous" || code === "wise_transfer_journal_existing_elsewhere" ||
-      code === "wise_exact_label_possible_double_booking")) continue;
+      code === "wise_exact_label_possible_double_booking" || code === "wise_fx_rate_unavailable")) continue;
     const why = legs.length === 0
       ? "no eligible row of this statement has this Wise ID"
       : !legs.some(isWiseTransferCandidate)
@@ -2212,7 +2373,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     ownershipReviews,
     invoiceFixCandidates,
     alreadyJournalized,
-    feeResolutionRequired,
+    // Provisional fee commands left after every pass: the caller resolves the
+    // fee dimension and the Wise client and projects again.
+    feeResolutionRequired: (!feeAccountDimensionsId || !wiseClientId) &&
+      commands.some(command => command.action === "fee_create_and_confirm"),
     holdCheckRows,
     acknowledgedHolds,
     transfersTreatedAsPayments,

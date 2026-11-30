@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createWiseOperations } from "./operations.js";
 import { WiseOperationFailedError } from "./executor.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
+import { wiseEcbDeps } from "../__fixtures__/wise-ecb.js";
 
 // The typed Wise operations are exercised through narrow api/plan ports — NOT a
 // mock McpServer. This pins prepare (zero mutations, issue plan) → execute
@@ -63,7 +64,7 @@ function setup() {
     purchaseInvoices: undefined,
   } as any;
   const runtimeSafetyContext = createTestRuntimeSafetyContext();
-  const operations = createWiseOperations(api, runtimeSafetyContext);
+  const operations = createWiseOperations(api, runtimeSafetyContext, { ecb: wiseEcbDeps() });
   return { api, operations, runtimeSafetyContext };
 }
 
@@ -171,16 +172,19 @@ describe("WiseOperations", () => {
     // the executor just created, so the fee reaches the created_and_confirmed
     // push. The row must appear ONLY after the create — surfacing it earlier
     // changes the re-derived plan and the execute fails closed as plan_drift.
+    // The USD fee is read back for the EUR base amount the API stores
+    // (round(amount / currency_rate, 2)).
     const feeCommand = dry.value.commands.find(command => command.wise_id.startsWith("FEE:"));
     expect(feeCommand).toBeDefined();
     const live: Array<Record<string, unknown>> = [];
     let nextId = 9001;
     api.transactions.create.mockImplementation(async (payload: Record<string, unknown>) => {
       const id = nextId++;
-      live.push({ id, status: "PROJECT", is_deleted: false, ...payload });
+      live.push({ id, status: "PROJECT", is_deleted: false, ...payload, base_amount: Math.round((payload.amount as number) / (payload.currency_rate as number) * 100) / 100 });
       return { created_object_id: id };
     });
     api.transactions.listAll.mockImplementation(async () => [...live]);
+    api.transactions.get = vi.fn(async (id: number) => live.find(tx => tx.id === id));
 
     const outcome = await operations.execute({
       ...input,

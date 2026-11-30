@@ -161,5 +161,10 @@ describe("ECB reference rates", () => {
     expect(replayFrozenFx(roundTripped, "USD", "2026-10-01")).toMatchObject({ ok: true, rate: { rate: "1.1298" } });
     expect(replayFrozenFx(roundTripped, "USD", "2026-10-02")).toEqual({ ok: false, code: "fx_rate_unbound" });
     expect(replayFrozenFx(roundTripped, "USD", "__proto__")).toEqual({ ok: false, code: "fx_rate_unbound" });
+    // A damaged rate (zero, or too large to be finite) is dropped, never divided by.
+    for (const rate of ["0", "0.000", "1" + "0".repeat(400)]) {
+      const damaged = readFrozenFxOutcomes({ fx_outcomes: { "USD:2026-10-01": { ok: true, rate: { source: "ecb", rate, rate_date: "2026-10-01", requested_date: "2026-10-01" } } } });
+      expect(replayFrozenFx(damaged, "USD", "2026-10-01")).toEqual({ ok: false, code: "fx_rate_unbound" });
+    }
   });
 });

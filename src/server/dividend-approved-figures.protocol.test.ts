@@ -36,6 +36,7 @@ function fetchAdapter() {
     if (method === "GET" && path === "/invoice_info") data = { invoice_company_name: "Synthetic Dividend" };
     else if (method === "GET" && path === "/vat_info") data = { vat_number: null, tax_refnumber: "12345678" };
     else if (method === "GET" && path === "/accounts") data = accounts;
+    else if (method === "GET" && path === "/account_dimensions") data = [];
     else if (method === "GET" && path === "/clients/1") data = { id: 1, name: "Synthetic Shareholder" };
     else if (method === "GET" && path === "/journals") data = { items: journals, current_page: 1, total_pages: 1 };
     else throw new Error(`Unexpected synthetic fetch ${method} ${path}`);

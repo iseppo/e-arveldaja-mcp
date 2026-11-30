@@ -8,6 +8,7 @@ import { type ApiContext, coerceId } from "./crud-tools.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
 import { computeAllBalances, sumCategory, type AccountBalance } from "./financial-statements.js";
 import { roundMoney } from "../money.js";
+import { toCents } from "../money-cents.js";
 import { create, readOnly } from "../annotations.js";
 import {
   computeRepresentationCostLimit,
@@ -53,7 +54,7 @@ import {
   resolveDividendRoles,
   validateDividendTargets,
 } from "../dividend-capacity.js";
-import type { Account, ApiResponse, Posting, SaleInvoice } from "../types/api.js";
+import type { Account, AccountDimension, ApiResponse, Posting, SaleInvoice } from "../types/api.js";
 import {
   getCurrentYearProfitAccountRule,
   getDefaultOwnerExpenseVatDeductionMode,
@@ -89,9 +90,46 @@ function postingSignature(postings: ReadonlyArray<Pick<Posting, "accounts_id" | 
     .sort();
 }
 
-function saleInvoiceTurnoverAmount(invoice: SaleInvoice): number {
-  const raw = invoice.base_net_price ?? invoice.net_price ?? invoice.base_gross_price ?? invoice.gross_price;
+/**
+ * An account with dimensions takes entries only on one of its dimensions:
+ * `liveDimensions` are the chart's non-deleted dimensions (read fresh).
+ */
+function postingDimension(
+  liveDimensions: AccountDimension[],
+  account: number,
+  dimensionId: number | undefined,
+  param: string | undefined,
+): { ok: true; id: number | null } | { ok: false; error: CallToolResult } {
+  const own = liveDimensions.filter(dimension => dimension.accounts_id === account);
+  const listed = own.map(dimension => `${dimension.id} (${dimension.title_est ?? dimension.title_eng ?? "untitled"})`).join(", ");
+  if (dimensionId === undefined) {
+    if (own.length === 0) return { ok: true, id: null };
+    return { ok: false, error: toolError({
+      error: `Account ${account} has dimensions, so an entry must name one of them.`,
+      hint: param !== undefined
+        ? `Pass ${param} with the right dimension of account ${account}: ${listed}. Or choose an account without dimensions.`
+        : `Choose an account without dimensions instead (dimensions of ${account}: ${listed}).`,
+    }) };
+  }
+  if (own.some(dimension => dimension.id === dimensionId)) return { ok: true, id: dimensionId };
+  return { ok: false, error: toolError({
+    error: `${param ?? "The dimension"} ${dimensionId} is not a dimension of account ${account}.`,
+    hint: own.length > 0 ? `Dimensions of account ${account}: ${listed}.` : `Account ${account} has no dimensions: leave ${param ?? "the dimension"} out.`,
+  }) };
+}
+
+/**
+ * EUR turnover of a sale invoice, or `undefined` for a foreign-currency invoice
+ * without an EUR base amount: its net_price/gross_price are in the invoice
+ * currency and are never summed as EUR.
+ */
+function saleInvoiceTurnoverAmount(invoice: SaleInvoice): number | undefined {
+  const foreign = (invoice.cl_currencies_id || "EUR").toUpperCase() !== "EUR";
+  const raw = foreign
+    ? invoice.base_net_price ?? invoice.base_gross_price
+    : invoice.base_net_price ?? invoice.net_price ?? invoice.base_gross_price ?? invoice.gross_price;
   if (raw == null) {
+    if (foreign) return undefined;
     process.stderr.write(`WARNING: Sale invoice ${invoice.id ?? "unknown"} has no net/gross amount — treating as 0 for VAT threshold check\n`);
     return 0;
   }
@@ -252,8 +290,15 @@ export async function computeOwnerExpenseJournalProjection(
   // negatives, which would post an empty or sign-reversed journal (crediting
   // the expense, debiting the owner-payable) — reject them with a clear error
   // instead of booking nonsense.
-  if (net_amount <= 0) {
+  if (!(net_amount > 0)) {
     return { ok: false, error: toolError({ error: `net_amount must be greater than 0 (got ${net_amount}). A reimbursement books a positive business expense.` }) };
+  }
+  // Round to cents once, up front, so the echoed net and the posted amounts agree
+  // and a sub-cent amount can never book a zero journal.
+  const rawNetAmount = net_amount;
+  net_amount = roundMoney(net_amount);
+  if (!(net_amount > 0)) {
+    return { ok: false, error: toolError({ error: `net_amount rounds to 0.00 EUR (got ${rawNetAmount}). Pass at least 0.01 EUR.` }) };
   }
   if (vat_rate < 0) {
     return { ok: false, error: toolError({ error: `vat_rate must not be negative (got ${vat_rate}). Use 0 only when the document has no VAT; for non-deductible VAT keep the document rate and set vat_deduction_mode='none'.` }) };
@@ -283,27 +328,9 @@ export async function computeOwnerExpenseJournalProjection(
   // dimension added to (or removed from) an account since the preview must show.
   const liveDimensions = (await api.readonly.getAccountDimensions({ fresh: true }))
     .filter(dimension => dimension.is_deleted !== true);
-  const postingDimension = (account: number, dimensionId: number | undefined, param: string | undefined): { ok: true; id: number | null } | { ok: false; error: CallToolResult } => {
-    const own = liveDimensions.filter(dimension => dimension.accounts_id === account);
-    const listed = own.map(dimension => `${dimension.id} (${dimension.title_est ?? dimension.title_eng ?? "untitled"})`).join(", ");
-    if (dimensionId === undefined) {
-      if (own.length === 0) return { ok: true, id: null };
-      return { ok: false, error: toolError({
-        error: `Account ${account} has dimensions, so an entry must name one of them.`,
-        hint: param !== undefined
-          ? `Pass ${param} with the right dimension of account ${account}: ${listed}. Or choose an account without dimensions.`
-          : `Choose an account without dimensions instead (dimensions of ${account}: ${listed}).`,
-      }) };
-    }
-    if (own.some(dimension => dimension.id === dimensionId)) return { ok: true, id: dimensionId };
-    return { ok: false, error: toolError({
-      error: `${param ?? "The dimension"} ${dimensionId} is not a dimension of account ${account}.`,
-      hint: own.length > 0 ? `Dimensions of account ${account}: ${listed}.` : `Account ${account} has no dimensions: leave ${param ?? "the dimension"} out.`,
-    }) };
-  };
-  const expenseDimension = postingDimension(expense_account, expense_account_dimension_id, "expense_account_dimension_id");
+  const expenseDimension = postingDimension(liveDimensions, expense_account, expense_account_dimension_id, "expense_account_dimension_id");
   if (!expenseDimension.ok) return expenseDimension;
-  const payableDimension = postingDimension(payAcc, payable_account_dimension_id, "payable_account_dimension_id");
+  const payableDimension = postingDimension(liveDimensions, payAcc, payable_account_dimension_id, "payable_account_dimension_id");
   if (!payableDimension.ok) return payableDimension;
   const expenseAccountRecord = accounts.find(account => account.id === expense_account);
   const requiresReview = requiresOwnerExpenseVatReview(expenseAccountRecord?.name_est ?? expenseAccountRecord?.name_eng, description);
@@ -311,20 +338,23 @@ export async function computeOwnerExpenseJournalProjection(
   const configuredRatio = getOwnerExpenseVatDeductionRatioForAccount(expense_account) ?? getDefaultOwnerExpenseVatDeductionRatio();
 
   if (vatRegistered && grossVat > 0 && vat_deduction_mode !== undefined && deductible_vat_amount !== undefined) {
-    const differenceFromFull = Math.abs(deductible_vat_amount - grossVat);
-    if (vat_deduction_mode === "none" && deductible_vat_amount > 0.01) {
+    // Compared in cents: 0.01 EUR is a real partial deduction, and with mode
+    // "none" it is a conflict, never silently dropped.
+    const deductibleCents = toCents(deductible_vat_amount);
+    const grossVatCents = toCents(grossVat);
+    if (vat_deduction_mode === "none" && deductibleCents > 0) {
       return { ok: false, error: toolError({
         error: "deductible_vat_amount conflicts with vat_deduction_mode='none'",
         hint: "Suggested default: remove deductible_vat_amount or set it to 0 when VAT should be non-deductible.",
       }) };
     }
-    if (vat_deduction_mode === "full" && differenceFromFull >= 0.01) {
+    if (vat_deduction_mode === "full" && deductibleCents !== grossVatCents) {
       return { ok: false, error: toolError({
         error: "deductible_vat_amount conflicts with vat_deduction_mode='full'",
         hint: "Suggested default: omit deductible_vat_amount for full deduction, or pass the full VAT amount explicitly.",
       }) };
     }
-    if (vat_deduction_mode === "partial" && (deductible_vat_amount <= 0.01 || differenceFromFull < 0.01)) {
+    if (vat_deduction_mode === "partial" && (deductibleCents <= 0 || deductibleCents === grossVatCents)) {
       return { ok: false, error: toolError({
         error: "deductible_vat_amount conflicts with vat_deduction_mode='partial'",
         hint: "Suggested default: pass only the deductible VAT portion when vat_deduction_mode='partial'.",
@@ -373,7 +403,7 @@ export async function computeOwnerExpenseJournalProjection(
         ? roundMoney(deductible_vat_amount ?? (configuredRatio !== undefined ? grossVat * configuredRatio : 0))
         : 0;
 
-  if (deductibleVat < 0 || deductibleVat - grossVat > 0.01) {
+  if (deductibleVat < 0 || toCents(deductibleVat) > toCents(grossVat)) {
     return { ok: false, error: toolError({
       error: `deductible_vat_amount must be between 0 and total VAT ${grossVat}`,
       hint: "Suggested default: keep the VAT non-deductible unless the source document and business-use analysis support deduction.",
@@ -433,7 +463,7 @@ export async function computeOwnerExpenseJournalProjection(
     { side: "D", account_id: expense_account, dimension_id: expenseDimension.id, amount: expenseDebit, purpose: "expense" },
   ];
   if (deductibleVatPosted) {
-    const vatDimension = postingDimension(vatAcc, undefined, undefined);
+    const vatDimension = postingDimension(liveDimensions, vatAcc, undefined, undefined);
     if (!vatDimension.ok) return vatDimension;
     postings.push({ side: "D", account_id: vatAcc, dimension_id: null, amount: deductibleVat, purpose: "deductible_vat" });
   }
@@ -786,7 +816,8 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // active account matches), so the tool books to the right account whether
       // or not this company kept the standard account numbers. An explicit
       // caller override always wins.
-      const accounts = await api.readonly.getAccounts();
+      // Execute re-reads the chart past the 10-minute cache.
+      const accounts = await api.readonly.getAccounts(dry_run ? {} : { fresh: true });
       const retainedAccount = resolveRetainedEarningsAccount(accounts, retained_earnings_account);
       const payableAccount = resolveDividendPayableAccount(accounts, dividend_payable_account);
       const taxAccount = resolveDividendCitPayableAccount(accounts, tax_payable_account);
@@ -881,6 +912,15 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
             "Use the standard accounts (omit the override) or pass an account that really plays that role. A custom result account " +
             "is set once in the accounting rules (annual report: current year profit account), not through this tool's override.",
         });
+      }
+      // A dimensioned target (e.g. per-shareholder 2650 sub-accounts) cannot
+      // take this journal's dimension-free postings: refuse at preview, not
+      // only when the API rejects the create.
+      const liveDimensions = (await api.readonly.getAccountDimensions({ fresh: true }))
+        .filter(dimension => dimension.is_deleted !== true);
+      for (const account of [retainedAccount, incomeTaxExpenseAccount, payableAccount, taxAccount]) {
+        const dimension = postingDimension(liveDimensions, account, undefined, undefined);
+        if (!dimension.ok) return dimension.error;
       }
       if (approved_report_year !== undefined) {
         const yearProblem = approvedReportYearProblem(approved_report_year, effective_date);
@@ -1293,10 +1333,22 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           });
         }
 
+        // force=true lets a shortfall through, so the reviewed capacity is part
+        // of the approval: a shortfall that is new or larger than previewed
+        // (e.g. a loss or another dividend booked meanwhile) is plan drift.
+        if (boundPlan && force && (retainedShortfall || netAssetsBreach)) {
+          const reviewed = (boundPlan.privatePayload as { forced_capacity?: { lg1_cents: number; headroom_cents: number } }).forced_capacity;
+          if (!reviewed ||
+            (retainedShortfall && capacity.lg1Cents < reviewed.lg1_cents) ||
+            (netAssetsBreach && capacity.headroomCents < reviewed.headroom_cents)) {
+            return refusePlan("plan_drift", "The ÄS § 157 capacity is lower than in the approved force=true preview. Run and approve a new preview.");
+          }
+        }
+
         if (retainedShortfall) {
           warnings.push(
             `Distributable profit (${distributableProfit} EUR) is less than the net dividend (${net_dividend} EUR). ` +
-            `Verify that distribution is lawful per ÄS § 157 lg 1. Journal created because force=true.`
+            `Verify that distribution is lawful per ÄS § 157 lg 1. Journal ${dry_run ? "would be created" : "created"} because force=true.`
           );
         }
         if (netAssetsBreach) {
@@ -1304,7 +1356,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
             `Net assets after distribution (${netAssetsAfterDistribution} EUR) would fall below the ÄS § 157 floor of ${legalCapitalFloor} EUR ` +
             `(share capital ${shareCapitalFloor} EUR on account ${shareCapitalAccount}` +
             `${restrictedReserveFloor > 0 ? ` + restricted reserves ${restrictedReserveFloor} EUR` : ""}). ` +
-            `Journal created because force=true. Verify ÄS § 157 compliance through a separate legal action (e.g. capital reduction).`
+            `Journal ${dry_run ? "would be created" : "created"} because force=true. Verify ÄS § 157 compliance through a separate legal action (e.g. capital reduction).`
           );
         }
 
@@ -1313,7 +1365,10 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
             normalizedArgs, sourceIdentities: [], liveSnapshot: {},
             commands: [{ id: "dividend", category: "dividend_journal" }],
             counts: { journals: 1 }, totals: { net_dividend, cit, gross_dividend: grossDividend },
-            exclusions: [], reviews: [], privatePayload: { fingerprint: proposalFingerprint },
+            exclusions: [], reviews: [], privatePayload: {
+              fingerprint: proposalFingerprint,
+              ...(force === true && { forced_capacity: { lg1_cents: capacity.lg1Cents, headroom_cents: capacity.headroomCents } }),
+            },
           });
           return {
             content: [{
@@ -1346,8 +1401,11 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         // actual postings match this request before reporting success, and echo
         // what is really in the ledger.
         let echoedPostings = echoPostings(postings);
+        let registeredAfterBooking = booking.status === "created" && booking.registered;
         if (booking.status === "duplicate" || recovered) {
-          const existingPostings = await loadExistingPostings(createdId);
+          const existingJournal = await api.journals.get(createdId).catch(() => undefined);
+          registeredAfterBooking = existingJournal?.registered === true;
+          const existingPostings = await loadExistingPostings(createdId, existingJournal?.postings);
           if (!existingPostings || postingSignature(existingPostings).join() !== requestedSignature.join()) {
             return keyConflict(createdId, existingPostings);
           }
@@ -1399,9 +1457,13 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
                 api_response: apiResponse,
                 booking_status: booking.status,
                 ...(recovered ? { recovered: true } : {}),
+                registered: registeredAfterBooking,
                 postings: echoedPostings,
               },
               ...(warnings.length > 0 && { warnings }),
+              note: registeredAfterBooking
+                ? `Journal ${createdId} is registered.`
+                : `Journal ${createdId} is an unconfirmed draft (registered: false); it reaches the reports only after confirm_journal.`,
               compliance_notes: complianceNotes,
             }),
           }],
@@ -1476,12 +1538,14 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       ]);
 
       const confirmedSales = saleInvoices.filter(invoice =>
+        !invoice.is_deleted &&
         invoice.status === "CONFIRMED" &&
         invoice.journal_date >= from &&
         invoice.journal_date <= to,
       );
+      const unvaluedSales = confirmedSales.filter(invoice => saleInvoiceTurnoverAmount(invoice) === undefined);
       const saleInvoiceConfirmedTurnover = roundMoney(confirmedSales.reduce(
-        (sum, invoice) => sum + saleInvoiceTurnoverAmount(invoice),
+        (sum, invoice) => sum + (saleInvoiceTurnoverAmount(invoice) ?? 0),
         0,
       ));
       const taxableAdjustment = roundMoney(taxable_turnover_adjustment ?? 0);
@@ -1497,13 +1561,22 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       const countIfNotIncidental = roundMoney(realEstateTurnover + insuranceTurnover + financialTurnover);
       const taxableOrZeroRatedTurnover = roundMoney(Math.max(0, saleInvoiceOrdinaryTurnover + taxableAdjustment));
       const thresholdTotalIfAllNonIncidental = roundMoney(taxableOrZeroRatedTurnover + countIfNotIncidental);
-      const status = thresholdStatus({
+      const computedStatus = thresholdStatus({
         vatRegistered,
         taxableTurnover: taxableOrZeroRatedTurnover,
         thresholdTotalIfAllNonIncidental,
       });
+      // An excluded foreign invoice can move the total either way; only an
+      // "exceeded" without excluded credit notes stays certain.
+      const status = unvaluedSales.length > 0 && computedStatus !== "already_registered" &&
+        !(computedStatus === "exceeded" && unvaluedSales.every(invoice => invoice.sale_invoice_type !== "CREDIT_INVOICE"))
+        ? "needs_manual_review"
+        : computedStatus;
 
       const inputWarnings: string[] = [];
+      for (const invoice of unvaluedSales) {
+        inputWarnings.push(`Sale invoice ${invoice.id ?? "unknown"} (${invoice.number ?? "no number"}) is in ${invoice.cl_currencies_id} with no EUR base amount (base_net_price/base_gross_price); it is left out of the EUR turnover. Add its EUR value through taxable_turnover_adjustment.`);
+      }
       if (manualBucketSource === "included_in_sale_invoices" && reclassifiedFromSaleInvoices > saleInvoiceConfirmedTurnover) {
         inputWarnings.push("manual_bucket_source='included_in_sale_invoices' was used, but manual buckets exceed confirmed sale-invoice turnover. Check whether some buckets are actually outside sale invoices.");
       }

@@ -133,6 +133,8 @@ function createApi(
     accountDimensions?: AccountDimension[];
     clients?: unknown[];
     purchaseInvoices?: unknown[];
+    saleInvoices?: unknown[];
+    vatNumber?: string | null;
     journalsCreate?: (data: unknown) => Promise<unknown>;
   } = {},
 ): ApiContext {
@@ -225,20 +227,23 @@ function createApi(
         webpage: null,
       }),
       getVatInfo: async () => ({
-        vat_number: null,
+        vat_number: options.vatNumber ?? null,
       }),
     },
     clients: {
       listAll: async () => options.clients ?? [],
     },
     saleInvoices: {
-      listAll: async () => [],
+      listAll: async () => options.saleInvoices ?? [],
+      invalidateListCache: vi.fn(),
     },
     purchaseInvoices: {
       listAll: async () => options.purchaseInvoices ?? [],
+      invalidateListCache: vi.fn(),
     },
     transactions: {
       listAll: async () => options.transactions ?? [],
+      invalidateListCache: vi.fn(),
     },
     journals: {
       listAllWithPostings: async () => withApiOpening(journals),
@@ -894,6 +899,8 @@ describe("buildAnnualReportData", () => {
       { name: "valid explicit year", journal: canonical, year: 2025, expected: true },
       { name: "document without 2970 posting", journal: { ...canonical, postings: noProfitPosting }, expected: true },
       { name: "title-only without 2970 posting", journal: { ...canonical, document_number: null, postings: noProfitPosting }, expected: false },
+      { name: "title-only RIK entry A (9000 ↔ 2970)", journal: { ...canonical, document_number: null, postings: [makePosting(9000, "D", 60), makePosting(2970, "C", 60)] }, expected: false },
+      { name: "title-only transfer (2970 → 2960)", journal: { ...canonical, document_number: null, postings: [makePosting(2970, "D", 60), makePosting(2960, "C", 60)] }, expected: false },
       { name: "title-only with deleted 2970 posting", journal: { ...canonical, document_number: null, postings: [{ ...makePosting(2970, "C", 60), is_deleted: true }] }, expected: false },
       { name: "missing date", journal: { ...canonical, effective_date: undefined as unknown as string }, expected: false },
       { name: "empty date", journal: { ...canonical, effective_date: "" }, expected: false },
@@ -914,7 +921,7 @@ describe("buildAnnualReportData", () => {
     ];
 
     for (const vector of vectors) {
-      expect.soft(detector(vector.journal, vector.year, 2970), vector.name).toBe(vector.expected);
+      expect.soft(detector(vector.journal, vector.year, 2970, new Set([3100, 5990])), vector.name).toBe(vector.expected);
     }
   });
 
@@ -1476,6 +1483,7 @@ describe("execute_year_end_close partial-mutation visibility (F-YEAR-END-PARTIAL
     // and gives the concrete next action.
     expect(payload.created_journals).toEqual([]);
     expect(payload.next_action).toContain("No journals were created");
+    expect(payload.next_action).toContain("run prepare_year_end_close again and execute with its new plan_handle");
     expect(journalsCreate).toHaveBeenCalledTimes(1);
   });
 
@@ -1498,6 +1506,29 @@ describe("execute_year_end_close partial-mutation visibility (F-YEAR-END-PARTIAL
     expect(invalidateOrder).toHaveLength(1);
     expect(invalidateOrder[0]!).toBeLessThan(listAllWithPostings.mock.invocationCallOrder.at(-1)!);
     expect(listAllWithPostings.mock.invocationCallOrder.at(-1)!).toBeLessThan(journalsCreate.mock.invocationCallOrder[0]!);
+  });
+
+  it("execute also drops the document caches and reads the chart and dimensions fresh", async () => {
+    const journalsCreate = vi.fn().mockResolvedValue({ created_object_id: 7702 });
+    const api = createApi(makeM20BaseJournals(), { journalsCreate });
+    const getAccounts = vi.spyOn(api.readonly, "getAccounts");
+    const getAccountDimensions = vi.spyOn(api.readonly, "getAccountDimensions");
+    const server = { registerTool: vi.fn() };
+    registerAnnualReportTools(server as never, api, createTestRuntimeSafetyContext());
+    const tool = (name: string) => server.registerTool.mock.calls.find(([toolName]) => toolName === name)![2] as
+      (args: Record<string, unknown>) => Promise<unknown>;
+    const preview = parseToolPayload<YearEndClosePreview>(((await tool("prepare_year_end_close")({ year: 2025 })) as { content: Array<{ text: string }> }).content[0]!.text);
+    getAccounts.mockClear();
+    getAccountDimensions.mockClear();
+
+    await tool("execute_year_end_close")({ year: 2025, confirm: true, plan_handle: preview.plan_handle });
+    for (const resource of [api.transactions, api.saleInvoices, api.purchaseInvoices]) {
+      expect(resource.invalidateListCache).toHaveBeenCalledTimes(1);
+    }
+    expect(getAccounts.mock.calls.length).toBeGreaterThan(0);
+    expect(getAccounts.mock.calls.every(([options]) => options?.fresh === true)).toBe(true);
+    expect(getAccountDimensions.mock.calls.length).toBeGreaterThan(0);
+    expect(getAccountDimensions.mock.calls.every(([options]) => options?.fresh === true)).toBe(true);
   });
 });
 
@@ -1730,6 +1761,19 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
     expect((payload.warnings as string[]).some((w) => w.includes("legacy YECL-2025"))).toBe(true);
   });
 
+  it.each(["Aasta lõppkanne 2025", "Year-end close 2025"])("a hand-booked RIK close titled %s is no legacy YECL close", async (title) => {
+    const result = handResult({ title, document_number: null });
+    const transfer = makeJournal("2025-12-31", [makePosting(2970, "D", 50), makePosting(2960, "C", 50)],
+      { id: 3104, document_number: null, title });
+    const payload = await prepare([...profitYear(), result]);
+    expect(payload.close_status.result_entry).toBe("exists");
+    expect(payload.existing_year_end_close_journals).toEqual([expect.objectContaining({ id: 3101, kind: "result_entry" })]);
+    expect((payload.warnings as string[]).some((w) => w.includes("breaks e-arveldaja"))).toBe(false);
+    const withTransfer = await prepare([...profitYear(), handResult(), transfer]);
+    expect(withTransfer.close_status.result_entry).toBe("exists");
+    expect(withTransfer.blocked_entries.some((entry: { resolution: string }) => entry.resolution === "correct_result_entry")).toBe(false);
+  });
+
   it("does not mistake look-alikes for the result entry (wrong date, extra account)", async () => {
     const wrongDate = handResult({ id: 3201, effective_date: "2025-12-30" });
     const extraAccount = makeJournal("2025-12-31", [
@@ -1848,10 +1892,28 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
       expect(docs).toEqual([]);
     });
 
+    it("a blocked execute points to a new preview, never to re-running the used-up handle", async () => {
+      const { payload } = await execute([...profitYear(), handResult(), transferOn("2025-12-31", 50, 3507)]);
+      expect(payload.error).toBe("Year-end close entry blocked");
+      expect(payload.hint).toContain("run prepare_year_end_close again");
+      expect(payload.hint).not.toContain("re-run execute_year_end_close");
+    });
+
     it("the reason for a blocked unnumbered 31 December transfer tells how to attribute it", async () => {
       const payload = await prepare([...profitYear(), handResult(), transferOn("2025-12-31", 50, 3507)]);
       expect(payload.blocked_entries[0].reason).toContain(
         "an unnumbered 2970 transfer dated 2025-12-31 cannot be attributed; re-date it or number it YEC-RETAINED-2025");
+    });
+
+    it.each([30, 60])("an unconfirmed (draft) unnumbered 31 December transfer of %s EUR is never read as an earlier year's: manual review, no second transfer", async (amount) => {
+      const draft = { ...transferOn("2025-12-31", amount, 3509), registered: false };
+      const journals = [...profitYear(), handResult(), draft];
+      const payload = await prepare(journals);
+      expect(payload.close_status.retained_transfer_entry).not.toBe("proposed");
+      expect(payload.blocked_entries).toEqual([expect.objectContaining({ document_number: "YEC-RETAINED-2025", resolution: "manual_review" })]);
+      expect(docNumbers(payload)).toEqual([]);
+      const { docs } = await execute(journals, { allow_additional_transfer: true });
+      expect(docs).toEqual([]);
     });
 
     describe("an earlier year's transfer on 31 December or later never blocks this year", () => {
@@ -2418,6 +2480,60 @@ describe("annual report / year-end close real-chart MINORs", () => {
       const report = await buildAnnualReportData(createApi(journals, { extraAccounts }), 2025);
       const liabilities = (report.balance_sheet as { liabilities: Record<string, { source_accounts: Array<{ account_id: number }> }> }).liabilities;
       expect(liabilities.pikaajalised_kohustused!.source_accounts.map((a) => a.account_id)).toContain(2430);
+    });
+  });
+
+  it("nets related-party credit notes, never sums foreign net_price as EUR and skips deleted sale invoices", async () => {
+    const clients = [{ id: 2, name: "Seotud OÜ", is_related_party: true, is_deleted: false }];
+    const sale = { clients_id: 2, journal_date: "2025-03-01", status: "CONFIRMED", cl_currencies_id: "EUR" };
+    const saleInvoices = [
+      { ...sale, id: 11, base_net_price: 10000, net_price: 10000 },
+      { ...sale, id: 12, sale_invoice_type: "CREDIT_INVOICE", base_net_price: 10000, net_price: 10000 },
+      { ...sale, id: 13, net_price: 400 },
+      { ...sale, id: 14, net_price: 900, is_deleted: true },
+    ];
+    const purchaseInvoices = [
+      { id: 21, clients_id: 2, journal_date: "2025-04-01", status: "CONFIRMED", cl_currencies_id: "USD", net_price: 5000 },
+      { id: 22, clients_id: 2, journal_date: "2025-04-02", status: "CONFIRMED", cl_currencies_id: "USD", net_price: 1100, base_net_price: 1000 },
+    ];
+    const report = await buildAnnualReportData(createApi(makeM20BaseJournals(), { clients, saleInvoices, purchaseInvoices }), 2025);
+    const notes = report.notes as { related_party_transactions: Record<string, number> };
+    expect(notes.related_party_transactions).toMatchObject({
+      sale_invoices_net_total: 400, sale_invoice_count: 3, purchase_invoices_net_total: 1000, purchase_invoice_count: 2,
+    });
+    expect((report.warnings as string[]).some((w) => w.includes("purchase invoice 21 is in USD with no EUR base_net_price"))).toBe(true);
+  });
+
+  describe("notes.accounting_policies.vat_registered", () => {
+    const vatRegistered = async (vatNumber: string | null) => {
+      const report = await buildAnnualReportData(createApi(makeM20BaseJournals(), { vatNumber }), 2025);
+      return { flag: (report.notes as { accounting_policies: { vat_registered: boolean | null } }).accounting_policies.vat_registered, warnings: report.warnings as string[] };
+    };
+
+    it("is true for a full registration that applied during the year", async () => {
+      expect((await vatRegistered("EE100000000")).flag).toBe(true);
+    });
+
+    it("is null with a warning — never false, never a throw — when the status cannot be established", async () => {
+      const { flag, warnings } = await vatRegistered("XX123");
+      expect(flag).toBeNull();
+      expect(warnings.some((w) => w.includes("Company VAT status could not be established"))).toBe(true);
+    });
+
+    it("is false with a note when the registration starts after the year end", async () => {
+      const realFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", (async (input: unknown, init?: RequestInit) => {
+        const response = await realFetch(input as string, init);
+        const text = await response.clone().text();
+        return text.includes("class=\"grid\"") ? new Response(text.replace(/01\.01\.2020/g, "01.03.2026"), { headers: response.headers }) : response;
+      }) as typeof fetch);
+      try {
+        const { flag, warnings } = await vatRegistered("EE100000000");
+        expect(flag).toBe(false);
+        expect(warnings.some((w) => w.includes("VAT-registered from 2026-03-01, after the 2025 year end"))).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   });
 

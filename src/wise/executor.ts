@@ -37,6 +37,15 @@ import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
 import { selectClientByName } from "../camt/executor.js";
 import { isLiveClient } from "../api/clients.api.js";
 import { normalizeCompanyName } from "../company-name.js";
+import { roundMoney } from "../money.js";
+import {
+  ecbProvenanceFingerprint,
+  readFrozenFxOutcomes,
+  resolveFrozenFxOutcomes,
+  type EcbRateDeps,
+  type FrozenFxOutcomes,
+  type FxOutcome,
+} from "../fx/ecb-rates.js";
 import { resolveWiseRowCounterparts, wiseCounterpartHoldReview } from "./counterpart.js";
 import {
   bankIdentitiesByDimension,
@@ -74,6 +83,7 @@ import {
   transactionCommandExists,
   wisePlanCommandId,
   wisePlanReviewProjection,
+  wiseFxKeys,
   wiseRowNeedsClientResolution,
   wiseLegEvidence,
   WISE_APPROVAL_DOMAIN,
@@ -98,6 +108,7 @@ import type {
   WiseTransferDecision,
   WiseTransferReview,
 } from "./types.js";
+import type { WiseProjectionInput } from "./projection.js";
 import type { WiseImportRenderData } from "./presenter.js";
 
 const WISE_MAX_FILE_SIZE = 10 * 1024 * 1024;
@@ -118,6 +129,32 @@ async function acquireWiseExecutionLock(connectionFingerprint: string): Promise<
     releaseGate();
     if (wiseExecutionLocks.get(connectionFingerprint) === tail) wiseExecutionLocks.delete(connectionFingerprint);
   };
+}
+
+/** What to do with an own-transfer Wise row left in PROJECT. When a
+ * precondition blocked the confirm (a journal or bank row that may already
+ * book the transfer), confirming it by hand could book the transfer twice. */
+function interAccountOrphanHint(apiId: number, blockedByPrecondition: boolean, clientUpdated: boolean): string {
+  const client = clientUpdated
+    ? " Its client was already set to the company's own client before the confirm failed."
+    : "";
+  return blockedByPrecondition
+    ? `Transaction ${apiId} was created but left in PROJECT status because a check found a journal or bank row that may already book this transfer (see the status).${client} Inspect that journal or row first: if it books this transfer, delete_transaction(${apiId}); otherwise rerun the import preview.`
+    : `Transaction ${apiId} was created but left in PROJECT status. Rerunning the import will skip it via wise_id dedup.${client} Confirm it with confirm_transaction(${apiId}) against the target bank account, or delete_transaction(${apiId}) and rerun.`;
+}
+
+/** The fee dimension when it is given or unambiguous, else undefined (the
+ * strict resolveWiseFeeAccountDimensionId reports why once a fee row needs it). */
+function optionalWiseFeeAccountDimensionId(
+  accountDimensions: AccountDimension[],
+  feeAccountDimensionId: number | undefined,
+  deprecatedFeeAccountRelationId: number | undefined,
+): number | undefined {
+  try {
+    return resolveWiseFeeAccountDimensionId(accountDimensions, feeAccountDimensionId, deprecatedFeeAccountRelationId);
+  } catch {
+    return undefined;
+  }
 }
 
 function sha256(value: Buffer | string): string {
@@ -199,6 +236,9 @@ export interface WiseRunInput {
   readonly snapshot?: FileInputSnapshot;
   /** The file-reference operation `snapshot` was captured under (default wise_input). */
   readonly sourceOperation?: string;
+  /** ECB source for the dry run's non-EUR rates (tests inject an offline
+   * fetch). Execute never fetches: it replays the plan's frozen rates. */
+  readonly ecb?: EcbRateDeps;
 }
 
 export interface WisePrepareRunInput extends WiseRunInput {
@@ -427,7 +467,7 @@ async function runWiseImport(
         resolvedDim,
         configuredDimensions,
         identityDimensions,
-        ownCompanyIdentity,
+        invoiceInfoSnapshot.invoice_company_name ?? undefined,
         approvedSet.has(row.id),
       );
       // A confirmed third-party payment needs no counterpart bank. Only the
@@ -592,7 +632,10 @@ async function runWiseImport(
     allRows: rows,
     accountsDimensionsId: accounts_dimensions_id,
     accountDimensions: accountDimensionsSnapshot,
-    feeAccountDimensionsId: undefined as number | undefined,
+    // Known up front when given or unambiguous, so every pass sees which
+    // journal postings are fee expenses (a stored fee row is never expensed
+    // twice); a missing or ambiguous one fails only if a fee row survives.
+    feeAccountDimensionsId: optionalWiseFeeAccountDimensionId(accountDimensionsSnapshot, fee_account_dimensions_id, fee_account_relation_id),
     wiseClientId: undefined as number | undefined,
     existingTx,
     transferDecisions,
@@ -609,6 +652,7 @@ async function runWiseImport(
     allPurchaseInvoices,
     clientResolutions,
   };
+  let finalProjectionInput: WiseProjectionInput = projectionInput;
   let projected = projectWiseCommands(projectionInput);
   // A planned main create (e.g. a card row) may already be booked by a manual
   // journal labelled with its Wise ID (exact-label pass): read the journals and
@@ -632,8 +676,32 @@ async function runWiseImport(
     if (!wiseClient?.id) {
       return { ok: false, failure: { kind: "wise_client_not_found" } };
     }
-    projected = projectWiseCommands({ ...projectionInput, feeAccountDimensionsId, wiseClientId: wiseClient.id });
+    finalProjectionInput = { ...projectionInput, feeAccountDimensionsId, wiseClientId: wiseClient.id };
+    projected = projectWiseCommands(finalProjectionInput);
   }
+
+  // ECB rates of the non-EUR main and fee creates (the API refuses a non-EUR
+  // row without currency_rate). The dry run resolves each row date's rate once
+  // and freezes every outcome, success or failure, in the plan; execute
+  // replays exactly those and never fetches. A key the plan never resolved
+  // means the plan no longer fits the ledger and source: plan drift. The
+  // outcomes bind the digest, so a different rate needs a new plan.
+  const fxKeys = wiseFxKeys(projected.commands);
+  let fxOutcomes: FrozenFxOutcomes = {};
+  if (fxKeys.length > 0) {
+    if (executeRequested) {
+      const frozen = readFrozenFxOutcomes(storedWisePlan?.privatePayload);
+      const unbound = fxKeys.filter(key => !Object.prototype.hasOwnProperty.call(frozen, key));
+      if (unbound.length > 0) {
+        return { ok: false, failure: { kind: "plan_drift", detail: `the reviewed plan holds no ECB rate for ${unbound.join(", ")} (fx_rate_unbound)` } };
+      }
+      fxOutcomes = Object.fromEntries(fxKeys.map(key => [key, frozen[key]!]));
+    } else {
+      fxOutcomes = await resolveFrozenFxOutcomes(fxKeys, input.ecb);
+    }
+    projected = projectWiseCommands({ ...finalProjectionInput, fxOutcomes });
+  }
+  const fxFingerprint = (outcome: FxOutcome) => outcome.ok ? ecbProvenanceFingerprint(outcome.rate) : { code: outcome.code };
   const commands = projected.commands;
   const created = projected.created;
   const skipped = projected.skipped;
@@ -699,6 +767,10 @@ async function runWiseImport(
           own_company_client_matches: ownCompanyClientMatches,
           journals: journalSnapshot,
         },
+        // Omitted without non-EUR creates, keeping EUR digests byte-identical.
+        ...(fxKeys.length > 0
+          ? { fx_outcomes: Object.fromEntries(fxKeys.map(key => [key, fxFingerprint(fxOutcomes[key]!)])) }
+          : {}),
       })
     : undefined;
 
@@ -749,6 +821,7 @@ async function runWiseImport(
         unverified_ownership_ids: [...unverifiedOwnershipIds],
         normalized_args: canonicalPlanJson(canonicalPlanningArgs),
         source_paths: [planBoundFileReference(source, inputSnapshot, input.sourceOperation ?? FILE_REFERENCE_OPERATIONS.wise)],
+        ...(fxKeys.length > 0 ? { fx_outcomes: fxOutcomes as unknown as PlanData } : {}),
       },
     };
     planHandle = runtimeSafetyContext.planStore.issue(WISE_PLAN_DOMAIN, planInput);
@@ -960,6 +1033,9 @@ async function runWiseImport(
         description: command.create_payload.description ?? "",
         status,
         api_id: apiId,
+        ...(command.fx !== undefined
+          ? { currency_rate: command.fx.rate, currency_rate_date: command.fx.rate_date, eur_amount: command.fx.eur_amount }
+          : {}),
       });
       for (const command of commands) {
       if (command.depends_on && !successfulCommands.has(command.depends_on)) {
@@ -976,6 +1052,21 @@ async function runWiseImport(
           reason: "Skipped because an earlier Wise-side check of this transfer failed",
           kind: "error",
         });
+        // The main row may already exist: report it as left in PROJECT.
+        const orphanId = command.action === "inter_account" && command.depends_on
+          ? runtimeIds.get(command.depends_on)
+          : undefined;
+        if (command.action === "inter_account" && orphanId !== undefined) {
+          interAccountResults.push({
+            api_id: orphanId,
+            wise_id: command.wise_id,
+            amount: command.booked_amount,
+            status: "not_confirmed: an earlier Wise-side check of this transfer failed",
+            ownership_basis: command.ownership_basis,
+            orphan_project_transaction_id: orphanId,
+            orphan_action_hint: interAccountOrphanHint(orphanId, true, false),
+          });
+        }
         continue;
       }
       try {
@@ -992,6 +1083,7 @@ async function runWiseImport(
               type: command.source_direction === "IN" ? "D" : "C",
               source_direction: command.source_direction,
               wise_id: command.wise_id,
+              ...(command.fx !== undefined ? { currency_rate: command.fx.rate, eur_amount: command.fx.eur_amount } : {}),
               approved_command_digest: approvedCommandDigest,
               command_version: WISE_COMMAND_VERSION,
             },
@@ -1030,7 +1122,27 @@ async function runWiseImport(
               throw new Error(`Stale created transaction precondition: fee transaction ${apiId} is missing or changed before confirmation`);
             }
             await guardWiseLeg(command, "fee", freshTransactions);
-            await api.transactions.confirm(apiId, command.confirmation_distribution);
+            // A non-EUR fee is confirmed with the server's own EUR base
+            // amount (distribution amounts are base EUR), read back after the
+            // create; it must equal the plan's round(fee / rate, 2) to the
+            // cent, else the row stays in PROJECT for the owner.
+            let distribution = command.confirmation_distribution;
+            if (command.fx !== undefined) {
+              const stored = await api.transactions.get(apiId);
+              const baseAmount = stored?.id === apiId ? stored.base_amount : undefined;
+              if (typeof baseAmount !== "number" || !Number.isFinite(baseAmount) ||
+                Math.round(baseAmount * 100) !== Math.round(command.fx.eur_amount * 100)) {
+                throw new Error(
+                  `Fee transaction ${apiId} was created but left in PROJECT status: its stored EUR base amount ` +
+                  `(${typeof baseAmount === "number" ? baseAmount.toFixed(2) : "missing"}) is not the reviewed ` +
+                  `${command.fx.eur_amount.toFixed(2)} EUR (${command.booked_amount} ${command.booked_currency} at ECB rate ${command.fx.rate}). ` +
+                  `Rerunning the import will skip it via wise_id dedup. Check its rate in e-arveldaja, then confirm it against the fee account ` +
+                  `with confirm_transaction(${apiId}) using its base amount, or delete_transaction(${apiId}) and rerun the import preview.`,
+                );
+              }
+              distribution = (distribution ?? []).map(entry => ({ ...entry, amount: roundMoney(baseAmount) }));
+            }
+            await api.transactions.confirm(apiId, distribution);
             successfulCommands.add(command.row_key);
             logAudit({
               tool: "import_wise_transactions", action: "CONFIRMED", entity_type: "transaction",
@@ -1039,6 +1151,7 @@ async function runWiseImport(
               details: {
                 amount: command.booked_amount,
                 currency: command.booked_currency,
+                ...(command.fx !== undefined ? { currency_rate: command.fx.rate, eur_amount: command.fx.eur_amount } : {}),
                 date: command.date,
                 wise_id: command.wise_id,
                 approved_command_digest: approvedCommandDigest,
@@ -1071,6 +1184,7 @@ async function runWiseImport(
         if (command.action === "inter_account") {
           const apiId = command.depends_on ? runtimeIds.get(command.depends_on) : undefined;
           if (apiId === undefined) throw new Error("Inter-account command dependency returned no transaction ID");
+          let clientUpdated = false;
           try {
             clearRuntimeCaches();
             const [freshTransactions, freshJournals] = await Promise.all([
@@ -1135,7 +1249,10 @@ async function runWiseImport(
             // Checked again at the confirm (first before the main create).
             const drift = sourceRow === undefined ? undefined : counterpartDrift(sourceRow, command, freshTransactions, freshJournals);
             if (drift !== undefined) throw new Error(drift);
-            if (command.client_update) await api.transactions.update(apiId, command.client_update);
+            if (command.client_update) {
+              await api.transactions.update(apiId, command.client_update);
+              clientUpdated = true;
+            }
             if (!command.confirmation_distribution) throw new Error("Inter-account confirmation distribution is missing");
             await api.transactions.confirm(apiId, command.confirmation_distribution);
             successfulCommands.add(command.row_key);
@@ -1177,7 +1294,7 @@ async function runWiseImport(
               status: `confirm_failed: ${wrapUntrustedOcr(errorMessage)}`,
               ownership_basis: command.ownership_basis,
               orphan_project_transaction_id: apiId,
-              orphan_action_hint: `Transaction ${apiId} was created but left in PROJECT status. Rerunning the import will skip it via wise_id dedup. To retry confirmation: invalidate_transaction(${apiId}), then delete_transaction(${apiId}) and rerun — or confirm_transaction(${apiId}) manually against the target bank account.`,
+              orphan_action_hint: interAccountOrphanHint(apiId, errorMessage.startsWith("Stale "), clientUpdated),
             });
           }
           continue;

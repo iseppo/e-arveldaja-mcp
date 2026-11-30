@@ -1,13 +1,15 @@
-import type { Journal } from "./types/api.js";
+import type { Account, Journal } from "./types/api.js";
 
 /**
  * True for a LEGACY year-end closing journal (YECL-YYYY, dated YYYY-12-31) that
  * older execute_year_end_close versions booked to zero every Tulud/Kulud
  * account into 2970 (replaced by the RIK two-entry method below). A journal
  * found only by its title ("aasta lõppkanne YYYY" / "year-end close YYYY")
- * must also post to the current-year-result account: a close zeroes P&L into
- * it, while an ordinary accrual journal with such a title does not and stays
- * in the P&L.
+ * must also post to the current-year-result account AND to at least one
+ * revenue/expense account other than the calculated result (9000): a close
+ * zeroes P&L into 2970, while an ordinary accrual journal with such a title
+ * does not and stays in the P&L, and a hand-booked RIK entry A (9000 ↔ 2970)
+ * or a 2970 → 2960 transfer with such a title is no legacy close either.
  * Without `year` the year is derived from the journal's own effective_date, so
  * a P&L spanning several years excludes every closing journal it covers.
  * Balance-sheet style reports must keep these journals: for them the close is
@@ -18,6 +20,7 @@ export function isYearEndClosingJournal(
   journal: Pick<Journal, "document_number" | "effective_date" | "title" | "postings">,
   year: number | undefined,
   currentYearProfitAccount: number,
+  profitAndLossAccounts: ReadonlySet<number>,
 ): boolean {
   let targetYear: number;
 
@@ -35,8 +38,17 @@ export function isYearEndClosingJournal(
   if (journal.document_number === `YECL-${targetYear}`) return true;
 
   const title = journal.title?.toLocaleLowerCase("et-EE") ?? "";
+  const live = (journal.postings ?? []).filter((posting) => !posting.is_deleted);
   return (title.includes(`aasta lõppkanne ${targetYear}`) || title.includes(`year-end close ${targetYear}`)) &&
-    (journal.postings ?? []).some((posting) => !posting.is_deleted && posting.accounts_id === currentYearProfitAccount);
+    live.some((posting) => posting.accounts_id === currentYearProfitAccount) &&
+    live.some((posting) => profitAndLossAccounts.has(posting.accounts_id));
+}
+
+/** Revenue/expense (Tulud/Kulud) account ids except the calculated-result account (9000). */
+export function closingProfitAndLossAccountIds(accounts: Account[], calculatedResultAccount: number): Set<number> {
+  return new Set(accounts
+    .filter((account) => (account.account_type_est === "Tulud" || account.account_type_est === "Kulud") && account.id !== calculatedResultAccount)
+    .map((account) => account.id));
 }
 
 // ---------------------------------------------------------------------------

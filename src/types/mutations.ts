@@ -33,14 +33,18 @@ export type IsoDate = string & { readonly __brand?: "IsoDate" };
 
 // Verbatim from the plan. OMITS every server-managed / read-only field:
 // `id`, `status`, `type` (the D/C cash-leg discriminator — derived from the
-// statement direction, never caller-settable), `base_amount`, `currency_rate`,
+// statement direction, never caller-settable), `base_amount`,
 // `bank_accounts_id`, `operation_type`, `is_deleted`, `items`, `uploaded_files_id`,
 // `transactions_files_id`, `export_format`, `bank_code`, `bank_subtype`,
-// `accounts_id`.
+// `accounts_id`. `currency_rate` is caller-set: the API refuses a non-EUR row
+// without it (409, live-verified 2026-11-30) and stores
+// base_amount = round(amount / currency_rate, 2).
 export interface CreateBankTransactionRequest {
   accounts_dimensions_id: number;
   amount: number;
   cl_currencies_id: CurrencyCode;
+  /** Non-EUR rows only: FOREIGN currency units per 1 EUR (ECB convention). */
+  currency_rate?: number;
   date: IsoDate;
   description?: string;
   clients_id?: number;

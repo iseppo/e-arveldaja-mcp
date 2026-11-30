@@ -240,7 +240,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Read `privatePayload.fx_outcomes` back from a stored plan; malformed entries are dropped (→ unbound). */
+/** Read `privatePayload.fx_outcomes` back from a stored plan; malformed entries
+ * (incl. a zero or non-finite rate) are dropped (→ unbound). */
 export function readFrozenFxOutcomes(privatePayload: unknown): FrozenFxOutcomes {
   if (!isRecord(privatePayload) || !isRecord(privatePayload.fx_outcomes)) return {};
   const out: FrozenFxOutcomes = {};
@@ -250,6 +251,7 @@ export function readFrozenFxOutcomes(privatePayload: unknown): FrozenFxOutcomes 
       out[key] = { ok: false, code: value.code };
     } else if (value.ok === true && isRecord(value.rate) && value.rate.source === "ecb" &&
       typeof value.rate.rate === "string" && RATE_RE.test(value.rate.rate) &&
+      Number(value.rate.rate) > 0 && Number.isFinite(Number(value.rate.rate)) &&
       typeof value.rate.rate_date === "string" && typeof value.rate.requested_date === "string") {
       out[key] = { ok: true, rate: value.rate as unknown as EcbRateRecord };
     }

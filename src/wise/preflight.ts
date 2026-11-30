@@ -1,6 +1,6 @@
 import type { AccountDimension, BankAccount, Transaction } from "../types/api.js";
 import { parseCSV } from "../csv.js";
-import { normalizeCompanyName, sameCompanyIdentity } from "../company-name.js";
+import { companyIdentityKey, normalizeCompanyName, sameCompanyIdentity } from "../company-name.js";
 import { roundMoney } from "../money.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 import { DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT } from "../accounting-defaults.js";
@@ -57,20 +57,46 @@ export function bankIdentitiesByDimension(bankAccounts: BankAccount[]): {
   const dimensions = new Set<number>();
   const identityDimensions = new Map<string, Set<number>>();
 
+  const register = (identity: string, dimensionId: number): void => {
+    if (!identity) return;
+    const owners = identityDimensions.get(identity) ?? new Set<number>();
+    owners.add(dimensionId);
+    identityDimensions.set(identity, owners);
+  };
   for (const account of bankAccounts) {
     const dimensionId = account.accounts_dimensions_id;
     if (!isPositiveSafeInteger(dimensionId)) continue;
     dimensions.add(dimensionId);
     for (const value of [account.beneficiary_name, account.account_name_est, account.account_name_eng]) {
-      const identity = normalizeWiseCompanyName(value);
-      if (!identity) continue;
-      const owners = identityDimensions.get(identity) ?? new Set<number>();
-      owners.add(dimensionId);
-      identityDimensions.set(identity, owners);
+      register(wiseAccountNameIdentity(value), dimensionId);
     }
+    register(wiseLegalIdentity(account.beneficiary_name), dimensionId);
   }
 
   return { dimensions, identityDimensions };
+}
+
+// Bank-account identity keys. Account names compare case- and
+// whitespace-insensitively with every word kept: stripping legal forms would
+// make the bank "AS LHV Pank" the own account named "LHV". A beneficiary also
+// matches by legal identity (sameCompanyIdentity's key: base + legal form).
+function wiseAccountNameIdentity(value: unknown): string {
+  return typeof value === "string" && value.trim() ? `name:${normalizeWiseText(value)}` : "";
+}
+
+function wiseLegalIdentity(value: unknown): string {
+  const key = typeof value === "string" ? companyIdentityKey(value) : "";
+  return key ? `legal:${key}` : "";
+}
+
+/** The own bank dimensions a counterparty name identifies (by account name or
+ * the beneficiary's legal identity). */
+function ownDimensionsForName(value: string, identityDimensions: Map<string, Set<number>>): Set<number> {
+  const owners = new Set<number>();
+  for (const identity of [wiseAccountNameIdentity(value), wiseLegalIdentity(value)]) {
+    for (const dimensionId of identityDimensions.get(identity) ?? []) owners.add(dimensionId);
+  }
+  return owners;
 }
 
 export function uniqueActivePostingDimensions(accountDimensions: AccountDimension[]): Map<number, AccountDimension> {
@@ -96,15 +122,16 @@ export function uniqueActivePostingDimensions(accountDimensions: AccountDimensio
 function endpointMatchesOwnDimension(
   value: string,
   dimensionId: number | undefined,
-  ownCompanyIdentity: string,
+  companyLegalName: string | undefined,
   identityDimensions: Map<string, Set<number>>,
 ): boolean {
-  const identity = normalizeWiseCompanyName(value);
-  if (!identity) return false;
-  if (ownCompanyIdentity && identity === ownCompanyIdentity) return true;
+  if (!value.trim()) return false;
+  // Same legal person only: "Jaan Tamm" (a natural person) or "Jaan Tamm AS"
+  // is not the company "Jaan Tamm OÜ".
+  if (sameCompanyIdentity(value, companyLegalName)) return true;
   if (dimensionId === undefined) return false;
-  const owners = identityDimensions.get(identity);
-  return owners?.size === 1 && owners.has(dimensionId);
+  const owners = ownDimensionsForName(value, identityDimensions);
+  return owners.size === 1 && owners.has(dimensionId);
 }
 
 export function classifyWiseOwnTransfer(
@@ -113,7 +140,7 @@ export function classifyWiseOwnTransfer(
   targetDimensionId: number | undefined,
   configuredDimensions: Set<number>,
   identityDimensions: Map<string, Set<number>>,
-  ownCompanyIdentity: string,
+  companyLegalName: string | undefined,
   approved: boolean,
 ): WiseTransferDecision {
   const direction = normalizeWiseDirection(row.direction);
@@ -122,13 +149,13 @@ export function classifyWiseOwnTransfer(
   const sourceVerified = endpointMatchesOwnDimension(
     row.sourceName,
     sourceDimensionId,
-    ownCompanyIdentity,
+    companyLegalName,
     identityDimensions,
   );
   const targetVerified = endpointMatchesOwnDimension(
     row.targetName,
     destinationDimensionId,
-    ownCompanyIdentity,
+    companyLegalName,
     identityDimensions,
   );
   const structurallyValid = accountsDimensionsId !== undefined &&
@@ -177,7 +204,8 @@ export function classifyWiseOwnTransfer(
 /**
  * Whether a transfer row's external endpoint (OUT: the recipient, IN: the
  * sender; never the other side as a fallback) is provably not an own account:
- * a non-empty name that is not the company's own identity, appears in no
+ * a non-empty name that is not the company's own identity (not even its base
+ * name with a missing or different legal form), appears in no
  * configured bank account's identities (a name shared by several own accounts
  * still counts as own), and is not the company's legal name with its form
  * spelled out. Without an own company identity nothing is provably foreign.
@@ -193,7 +221,11 @@ export function wiseExternalEndpointIsForeign(
   if (direction !== "IN" && direction !== "OUT") return false;
   const name = direction === "IN" ? row.sourceName : row.targetName;
   const identity = normalizeWiseCompanyName(name);
-  if (!identity || identity === ownCompanyIdentity || identityDimensions.has(identity)) return false;
+  if (!identity || ownDimensionsForName(name, identityDimensions).size > 0) return false;
+  // The company's base name without its legal form ("Seppo AI"), or with
+  // another one, could be the company itself or a namesake: never provably
+  // foreign, so the row stays in ownership review for the owner to decide.
+  if (identity === ownCompanyIdentity) return false;
   return !sameCompanyIdentity(name, companyLegalName);
 }
 
