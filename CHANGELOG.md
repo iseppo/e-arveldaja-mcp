@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.47.1] - 2026-12-01
+
 ### Fixed
 
 - **A company's first financial year can be longer than a calendar year (up to 18 months, for example 12.12.2024–31.12.2025), and the year-end close and annual report data now use the right period.** Before, the year-end check always took 1 January–31 December, so after e-arveldaja's own close of a long first year it wrongly said the result entry was off (by the pre-January months) and that an earlier year was not closed, and the annual report left those months out. Details: `prepare_year_end_close`, `execute_year_end_close` and `generate_annual_report_data` take the period from e-arveldaja's own closing journals ("periood: DD.MM.YYYY-DD.MM.YYYY" on a 9000/2970 or 2970→2960 close only; other journal titles are ignored) or from the new optional `period_start`. When revenue or expenses appear in the months before 1 January and no earlier year is closed, they stop with `financial_period_start_required` and ask for `period_start` instead of guessing; a year inside a longer closed period is refused. Output shows `period: {from, to, source}`. Calendar-year companies are unaffected.
