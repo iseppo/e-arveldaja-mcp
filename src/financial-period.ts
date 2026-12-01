@@ -1,0 +1,246 @@
+import type { Journal } from "./types/api.js";
+import { roundMoney } from "./money.js";
+import { isOpeningBalanceJournal } from "./opening-balance-journal.js";
+import { verifiedPostingEurAmount } from "./tools/financial-statements.js";
+import {
+  isResultEntryShape,
+  isRetainedTransferShape,
+  isYearEndClosingJournal,
+  isYearEndResultEntry,
+  isYearEndTransferEntry,
+} from "./year-end-closing-journal.js";
+
+// The financial year closed by `year` always ends on 31 December of that year.
+// Usually it is the calendar year; a company's FIRST financial year may be
+// longer (ÄS / RPS: up to 18 months), e.g. 12.12.2024–31.12.2025. e-arveldaja's
+// own year-end close names the period in its journal titles
+// ("… (periood: 12.12.2024-31.12.2025)"), which is the native evidence.
+
+export type FinancialPeriodSource = "native_close" | "period_start" | "calendar";
+
+export interface FinancialPeriod {
+  from: string;
+  to: string;
+  source: FinancialPeriodSource;
+}
+
+export interface FinancialPeriodAccounts {
+  calculatedResult: number;
+  currentYearProfit: number;
+  retainedEarnings: number;
+  reserves: number[];
+  /** Revenue/expense account ids except 9000. */
+  profitAndLoss: ReadonlySet<number>;
+}
+
+/** Refusal raised when the period cannot be settled; fields become the tool error payload. */
+export class FinancialPeriodError extends Error {
+  readonly error_code: string;
+  readonly details: Record<string, unknown>;
+  readonly hint: string;
+  readonly note = "Nothing was written.";
+
+  constructor(errorCode: string, message: string, details: Record<string, unknown>, hint: string) {
+    super(message);
+    this.name = "FinancialPeriodError";
+    this.error_code = errorCode;
+    this.details = details;
+    this.hint = hint;
+  }
+}
+
+const MAX_PERIOD_MONTHS = 18;
+const NATIVE_PERIOD = /periood:\s*(\d{2})\.(\d{2})\.(\d{4})\s*-\s*(\d{2})\.(\d{2})\.(\d{4})/giu;
+
+function isoDate(day: string, month: string, year: string): string | null {
+  const iso = `${year}-${month}-${day}`;
+  const parsed = new Date(`${iso}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === iso ? iso : null;
+}
+
+/** Strict YYYY-MM-DD calendar date. */
+export function isIsoCalendarDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  return match !== null && isoDate(match[3]!, match[2]!, match[1]!) !== null;
+}
+
+/** Earliest allowed start of an 18-month financial year ending 31.12.`year`. */
+function earliestPeriodStart(year: number): string {
+  return `${year - 1}-07-01`;
+}
+
+/** The day before an ISO date. */
+export function dayBefore(iso: string): string {
+  const date = new Date(`${iso}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() - 1);
+  return date.toISOString().slice(0, 10);
+}
+
+interface NativePeriodEvidence {
+  journal_id: number | null;
+  from: string;
+  to: string;
+}
+
+/**
+ * Financial periods named by e-arveldaja's native year-end close: the title
+ * "periood: DD.MM.YYYY-DD.MM.YYYY" of a registered, non-deleted journal that is
+ * itself close-shaped (9000 ↔ 2970 result entry, 2970 → 2960/reserve transfer
+ * or a legacy YECL close). Other journals (accruals, insurance, rent) name
+ * periods too and are never evidence. A period that cannot be a financial year
+ * ending 31 December (end not 31.12, or more than 18 months long) is ignored,
+ * so the calendar default and its checks (long-first-year prompt, result-entry
+ * mismatch warnings) still apply. A SHORT native first year (start after
+ * 1 January, company founded mid-year) is legitimate: it proves that earlier
+ * year closed, and as the current period it holds the same postings as the
+ * calendar year.
+ */
+export function nativePeriodEvidence(journals: Journal[], accounts: FinancialPeriodAccounts): NativePeriodEvidence[] {
+  const evidence: NativePeriodEvidence[] = [];
+  for (const journal of journals) {
+    if (journal.is_deleted || journal.registered !== true || typeof journal.title !== "string") continue;
+    if (!isResultEntryShape(journal, accounts) && !isRetainedTransferShape(journal, accounts) &&
+      !isYearEndClosingJournal(journal, undefined, accounts.currentYearProfit, accounts.profitAndLoss)) continue;
+    for (const match of journal.title.matchAll(NATIVE_PERIOD)) {
+      const from = isoDate(match[1]!, match[2]!, match[3]!);
+      const to = isoDate(match[4]!, match[5]!, match[6]!);
+      if (from === null || to === null || !to.endsWith("-12-31")) continue;
+      const endYear = Number(to.slice(0, 4));
+      if (from > to || from < earliestPeriodStart(endYear)) continue;
+      evidence.push({ journal_id: journal.id ?? null, from, to });
+    }
+  }
+  return evidence;
+}
+
+function describeEvidence(evidence: NativePeriodEvidence[]): Array<{ journal_id: number | null; from: string; to: string }> {
+  return evidence.map(({ journal_id, from, to }) => ({ journal_id, from, to }));
+}
+
+const YEC_NUMBER = /^YEC-(?:RESULT|RETAINED)-(\d{4})$/u;
+
+/** True when the books show a year-end close (RIK entries, legacy YECL, MCP numbers) of a year before `year`. */
+function hasEarlierYearClose(journals: Journal[], year: number, ids: FinancialPeriodAccounts): boolean {
+  return journals.some((journal) => {
+    if (journal.is_deleted || isOpeningBalanceJournal(journal)) return false;
+    const numbered = YEC_NUMBER.exec(journal.document_number ?? "");
+    if (numbered && Number(numbered[1]) < year) return true;
+    const journalYear = Number(journal.effective_date?.slice(0, 4));
+    if (!Number.isInteger(journalYear)) return false;
+    // An earlier year's 2970 → 2960/reserve transfer may be booked on any day
+    // of the following year (up to and including `year`).
+    return (journalYear < year && isYearEndResultEntry(journal, journalYear, ids)) ||
+      (journalYear <= year && (isYearEndTransferEntry(journal, journalYear - 1, ids) || isRetainedTransferShape(journal, ids))) ||
+      (journalYear < year && isYearEndClosingJournal(journal, journalYear, ids.currentYearProfit, ids.profitAndLoss));
+  });
+}
+
+/**
+ * Resolve the financial period closed by `year` (always ending `year`-12-31):
+ * (a) native e-arveldaja close titles naming a period ending 31.12.`year`;
+ * (b) the caller's `periodStart` (must agree with native evidence);
+ * (c) otherwise the calendar year — unless registered revenue/expense postings
+ *     before 1 January with no earlier close look like a long first year, which
+ *     needs the owner's `period_start` (refused, never guessed).
+ */
+export function resolveFinancialPeriod(input: {
+  year: number;
+  periodStart?: string;
+  journals: Journal[];
+  accounts: FinancialPeriodAccounts;
+}): FinancialPeriod {
+  const { year, periodStart, journals, accounts } = input;
+  const yearStart = `${year}-01-01`;
+  const yearEnd = `${year}-12-31`;
+  const evidence = nativePeriodEvidence(journals, accounts);
+
+  // 31.12.year strictly inside a longer native period: not a financial-year end.
+  const covering = evidence.filter((entry) => entry.from <= yearEnd && entry.to > yearEnd);
+  if (covering.length > 0) {
+    throw new FinancialPeriodError(
+      "financial_period_year_inside_longer_period",
+      `${year} is not the end of a financial year: e-arveldaja's own year-end close names a longer period that includes 31.12.${year}.`,
+      { year, native_periods: describeEvidence(covering) },
+      `Close that financial year with the year its period ends in (e.g. year ${Number(covering[0]!.to.slice(0, 4))}).`,
+    );
+  }
+
+  const native = evidence.filter((entry) => entry.to === yearEnd);
+  const nativeStarts = [...new Set(native.map((entry) => entry.from))];
+  if (nativeStarts.length > 1) {
+    throw new FinancialPeriodError(
+      "financial_period_native_conflict",
+      `e-arveldaja's year-end close journals name different financial periods ending 31.12.${year}.`,
+      { year, native_periods: describeEvidence(native) },
+      "Check the closing journals in e-arveldaja (the period in their titles) and correct or delete the wrong ones.",
+    );
+  }
+
+  if (periodStart !== undefined) {
+    if (!isIsoCalendarDate(periodStart)) {
+      throw new FinancialPeriodError("period_start_invalid", `period_start ${periodStart} is not a valid YYYY-MM-DD date.`, { year, period_start: periodStart },
+        "Pass the first day of the financial year as YYYY-MM-DD.");
+    }
+    if (periodStart > yearStart || periodStart < earliestPeriodStart(year)) {
+      throw new FinancialPeriodError(
+        "period_start_out_of_range",
+        `period_start ${periodStart} must be on or before ${yearStart} and at most ${MAX_PERIOD_MONTHS} months before ${yearEnd} (not before ${earliestPeriodStart(year)}).`,
+        { year, period_start: periodStart, earliest_allowed: earliestPeriodStart(year), latest_allowed: yearStart },
+        "A financial year ending 31 December may start at most 18 months earlier (a long first year).",
+      );
+    }
+    if (nativeStarts.length === 1 && nativeStarts[0] !== periodStart) {
+      throw new FinancialPeriodError(
+        "period_start_conflicts_native_close",
+        `period_start ${periodStart} differs from the financial period ${nativeStarts[0]}–${yearEnd} named in e-arveldaja's own year-end close.`,
+        { year, period_start: periodStart, native_periods: describeEvidence(native) },
+        "Omit period_start to use the native period, or correct the closing journals in e-arveldaja.",
+      );
+    }
+  }
+  if (nativeStarts.length === 1) return { from: nativeStarts[0]!, to: yearEnd, source: "native_close" };
+  if (periodStart !== undefined) return { from: periodStart, to: yearEnd, source: "period_start" };
+
+  // Long-first-year detection: registered revenue/expense postings before
+  // 1 January that a long first year could hold (within 18 months), and no
+  // sign that an earlier financial year was closed.
+  const earliestAllowed = earliestPeriodStart(year);
+  let earliest: string | null = null;
+  // Postings older than 18 months before the year end belong to an earlier
+  // financial year, so the books already hold more than one year: calendar.
+  let olderPostings = false;
+  let resultBeforeYear = 0;
+  for (const journal of journals) {
+    if (journal.is_deleted || journal.registered !== true || isOpeningBalanceJournal(journal) || journal.effective_date >= yearStart) continue;
+    const postings = (journal.postings ?? []).filter((posting) => !posting.is_deleted && accounts.profitAndLoss.has(posting.accounts_id));
+    if (postings.length === 0) continue;
+    if (journal.effective_date < earliestAllowed) {
+      olderPostings = true;
+      continue;
+    }
+    if (earliest === null || journal.effective_date < earliest) earliest = journal.effective_date;
+    for (const posting of postings) {
+      const amount = verifiedPostingEurAmount(posting, journal);
+      resultBeforeYear += posting.type === "C" ? amount : posting.type === "D" ? -amount : 0;
+    }
+  }
+  const earlierNativeClose = evidence.some((entry) => entry.to < yearStart);
+  if (earliest !== null && !olderPostings && !earlierNativeClose && !hasEarlierYearClose(journals, year, accounts)) {
+    throw new FinancialPeriodError(
+      "financial_period_start_required",
+      `Revenue/expense postings exist before ${yearStart} and no earlier financial year is closed: ${year} may be a long first financial year. ` +
+        "Ask the owner when the first financial year started and pass period_start.",
+      {
+        year,
+        earliest_profit_and_loss_posting_date: earliest,
+        profit_and_loss_before_year_start: roundMoney(resultBeforeYear),
+        earliest_allowed_period_start: earliestAllowed,
+      },
+      `If the company's first financial year runs to 31.12.${year}, pass period_start = the day that financial year started ` +
+        `(normally the business-register entry date; on or before the earliest posting ${earliest}). ` +
+        `If the months before ${yearStart} were a separate short financial year ${year - 1}, close it first (year: ${year - 1}), ` +
+        `which clears this check, or pass period_start = ${yearStart}.`,
+    );
+  }
+  return { from: yearStart, to: yearEnd, source: "calendar" };
+}

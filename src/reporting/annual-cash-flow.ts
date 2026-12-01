@@ -44,7 +44,7 @@ export function calculateAnnualCashFlow(input: Input) {
   const chart = new Map(input.accounts.map(a => [a.id,a]));
   const cash = new Set(input.accounts.filter(isCashFlowCashAccount).map(a=>a.id));
   const dividend = resolveDividendPayableAccount(input.accounts), cit = resolveDividendCitPayableAccount(input.accounts);
-  const year = Number(input.dateFrom.slice(0,4));
+  const year = Number(input.dateTo.slice(0,4));
   const currentYearProfit = input.currentYearProfitAccount ?? resolveCurrentYearProfitAccount(input.accounts);
   const profitAndLossAccounts = closingProfitAndLossAccountIds(input.accounts, input.calculatedResultAccount??9000);
   const sourceRows: Adjustment[] = [], movements: Movement[] = [];

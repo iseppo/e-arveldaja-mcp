@@ -2621,3 +2621,158 @@ describe("prepare_year_end_close EMTA dividend tax check", () => {
     expect(preview.emta_cit_double_expense).toBeUndefined();
   });
 });
+
+describe("financial period: long first financial year (native close, period_start, detection)", () => {
+  // Fictional company founded 12.12.2024, first financial year 12.12.2024–31.12.2025.
+  // P&L 12.12.2024–31.12.2025 = 6283.46; calendar 2025 = 6617.32; Dec 2024 = −333.86.
+  const PERIOD_TITLE = "(periood: 12.12.2024-31.12.2025)";
+  const firstYearJournals = (): Journal[] => [
+    makeJournal("2024-12-12", [makePosting(1020, "D", 2500), makePosting(2900, "C", 2500)], { id: 7001 }),
+    makeJournal("2024-12-20", [makePosting(5990, "D", 333.86), makePosting(1020, "C", 333.86)], { id: 7002 }),
+    makeJournal("2025-06-01", [makePosting(1020, "D", 7000), makePosting(3100, "C", 7000)], { id: 7003 }),
+    makeJournal("2025-09-01", [makePosting(5990, "D", 382.68), makePosting(1020, "C", 382.68)], { id: 7004 }),
+  ];
+  const nativeClose = (): Journal[] => [
+    makeJournal("2025-12-31", [makePosting(9000, "D", 6283.46), makePosting(2970, "C", 6283.46)],
+      { id: 7101, title: `Aruandeaasta tulemuse kinnitamine ${PERIOD_TITLE}`, document_number: "" }),
+    makeJournal("2026-01-01", [makePosting(2970, "D", 6283.46), makePosting(2960, "C", 6283.46)],
+      { id: 7102, title: `Tulemuse sulgemiskanne ${PERIOD_TITLE}`, document_number: "" }),
+  ];
+  type PeriodRefusal = { error: string; error_code: string; details: Record<string, unknown>; hint: string };
+  const prepare = async (journals: Journal[], args: Record<string, unknown> = {}) =>
+    parseToolPayload<YearEndClosePreview & PeriodRefusal>((await setupTool("prepare_year_end_close", { journals })({ year: 2025, ...args })).content[0]!.text);
+
+  it("uses the period named by e-arveldaja's native close: result entry and transfer exist, no false warnings", async () => {
+    const preview = await prepare([...firstYearJournals(), ...nativeClose()]);
+    expect(preview.period).toEqual({ from: "2024-12-12", to: "2025-12-31", source: "native_close" });
+    expect(preview.current_year_result.net_profit).toBe(6283.46);
+    expect(preview.close_status).toEqual({ status: "closed", result_entry: "exists", retained_transfer_entry: "exists" });
+    expect(preview.blocked_entries).toEqual([]);
+    expect(preview.proposed_journal_entries).toEqual([]);
+    expect(preview.warnings.some((w) => /correct the result entry|earlier year is not closed|is not treated as the close/.test(w))).toBe(false);
+  });
+
+  it("asks for period_start when revenue/expense postings precede 1 January and no earlier year is closed", async () => {
+    const refusal = await prepare(firstYearJournals());
+    expect(refusal.error_code).toBe("financial_period_start_required");
+    expect(refusal.details).toMatchObject({
+      year: 2025, earliest_profit_and_loss_posting_date: "2024-12-20", profit_and_loss_before_year_start: -333.86,
+    });
+    expect(refusal.hint).toContain("period_start");
+    const report = setupTool("generate_annual_report_data", { journals: firstYearJournals() });
+    expect(parseToolPayload<PeriodRefusal>((await report({ year: 2025 })).content[0]!.text).error_code).toBe("financial_period_start_required");
+  });
+
+  it("closes the long first year from period_start and binds it into the plan", async () => {
+    const preview = await prepare(firstYearJournals(), { period_start: "2024-12-12" });
+    expect(preview.period).toEqual({ from: "2024-12-12", to: "2025-12-31", source: "period_start" });
+    expect(preview.current_year_result.net_profit).toBe(6283.46);
+    expect(preview.proposed_journal_entries.map((p) => [p.document_number, p.effective_date, p.totals.debit]))
+      .toEqual([["YEC-RESULT-2025", "2025-12-31", 6283.46], ["YEC-RETAINED-2025", "2026-01-01", 6283.46]]);
+    expect(preview.warnings.some((w) => /earlier year is not closed/.test(w))).toBe(false);
+
+    const journalsCreate = vi.fn().mockResolvedValue({ created_object_id: 9911 });
+    const execute = setupTool("execute_year_end_close", { journals: firstYearJournals(), journalsCreate });
+    await execute({ year: 2025, period_start: "2024-12-12", confirm: true });
+    expect(journalsCreate).toHaveBeenCalledTimes(2);
+
+    // A handle approved for one period_start is refused for another.
+    const server = { registerTool: vi.fn() } as unknown as McpServerLike;
+    registerAnnualReportTools(server as never, createApi(firstYearJournals(), { journalsCreate }), createTestRuntimeSafetyContext());
+    const raw = (name: string) => (server.registerTool.mock.calls.find(([n]) => n === name)![2]) as (a: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
+    const handle = parseToolPayload<YearEndClosePreview>((await raw("prepare_year_end_close")({ year: 2025, period_start: "2024-12-12" })).content[0]!.text).plan_handle;
+    const drift = parseToolPayload<PeriodRefusal>((await raw("execute_year_end_close")({ year: 2025, period_start: "2024-12-01", confirm: true, plan_handle: handle })).content[0]!.text);
+    expect(drift.error_code).toBe("plan_drift");
+    expect(drift.error).toContain("period_start");
+  });
+
+  it("refuses period_start that disagrees with the native close, or native closes that disagree", async () => {
+    const conflict = await prepare([...firstYearJournals(), ...nativeClose()], { period_start: "2024-12-01" });
+    expect(conflict.error_code).toBe("period_start_conflicts_native_close");
+    expect(await prepare([...firstYearJournals(), ...nativeClose()], { period_start: "2024-12-12" }))
+      .toMatchObject({ period: { from: "2024-12-12", source: "native_close" } });
+
+    const other = makeJournal("2025-12-31", [makePosting(9000, "D", 1), makePosting(2970, "C", 1)],
+      { id: 7103, title: "Aruandeaasta tulemuse kinnitamine (periood: 01.12.2024-31.12.2025)" });
+    const disagreement = await prepare([...firstYearJournals(), ...nativeClose(), other]);
+    expect(disagreement.error_code).toBe("financial_period_native_conflict");
+    expect(JSON.stringify(disagreement.details)).toContain("7103");
+    expect(JSON.stringify(disagreement.details)).toContain("7101");
+  });
+
+  it("refuses year 2024 when the native close puts 31.12.2024 inside the longer first year", async () => {
+    const refusal = await prepare([...firstYearJournals(), ...nativeClose()], { year: 2024 });
+    expect(refusal.error_code).toBe("financial_period_year_inside_longer_period");
+  });
+
+  it.each([
+    ["2024-06-30", "period_start_out_of_range"],
+    ["2025-01-02", "period_start_out_of_range"],
+    ["2024-02-30", "period_start_invalid"],
+  ])("refuses period_start %s (%s)", async (periodStart, code) => {
+    expect((await prepare(firstYearJournals(), { period_start: periodStart })).error_code).toBe(code);
+  });
+
+  it("annual report data covers the pre-January months of the long first year", async () => {
+    const report = await buildAnnualReportData(createApi([...firstYearJournals(), ...nativeClose()]), 2025);
+    expect(report.period).toEqual({ from: "2024-12-12", to: "2025-12-31", source: "native_close" });
+    expect(report.fiscal_period).toEqual({ from: "2024-12-12", to: "2025-12-31" });
+    const income = report.income_statement_schema_1 as { aruandeaasta_puhaskasum: { amount: number }; mitmesugused_tegevuskulud: { amount: number } };
+    expect(income.aruandeaasta_puhaskasum.amount).toBe(6283.46);
+    expect(income.mitmesugused_tegevuskulud.amount).toBe(716.54);
+    expect(extractEquity(report).result_reconciliation.difference).toBe(0);
+    const cash = report.cash_flow_statement as { opening_cash: number; closing_cash: number };
+    expect(cash.opening_cash).toBe(0);
+    expect(cash.closing_cash).toBe(8783.46);
+    expect((report.warnings as string[]).some((w) => /prior year is not closed|correct the result entry/.test(w))).toBe(false);
+    // period_start gives the same report without the native close.
+    const fromStart = await buildAnnualReportData(createApi(firstYearJournals()), 2025, "2024-12-12");
+    expect(fromStart.period).toEqual({ from: "2024-12-12", to: "2025-12-31", source: "period_start" });
+    expect((fromStart.income_statement_schema_1 as typeof income).aruandeaasta_puhaskasum.amount).toBe(6283.46);
+  });
+
+  it("leaves a calendar-year company with a closed earlier year unchanged (no prompt)", async () => {
+    const closed2024: Journal[] = [
+      makeJournal("2024-12-31", [makePosting(2970, "D", 333.86), makePosting(9000, "C", 333.86)], { id: 7201 }),
+      makeJournal("2025-01-01", [makePosting(2960, "D", 333.86), makePosting(2970, "C", 333.86)], { id: 7202 }),
+    ];
+    const preview = await prepare([...firstYearJournals(), ...closed2024]);
+    expect(preview.period).toEqual({ from: "2025-01-01", to: "2025-12-31", source: "calendar" });
+    expect(preview.current_year_result.net_profit).toBe(6617.32);
+    expect(preview.warnings.some((w) => /earlier year is not closed/.test(w))).toBe(false);
+  });
+
+  it("stays on the calendar year when earlier postings are older than an 18-month first year", async () => {
+    const older = makeJournal("2024-03-01", [makePosting(5990, "D", 10), makePosting(1020, "C", 10)], { id: 7301 });
+    const preview = await prepare([...firstYearJournals(), older]);
+    expect(preview.period.source).toBe("calendar");
+    // The existing unclosed-earlier-year warning still applies.
+    expect(preview.warnings.some((w) => /earlier year is not closed/.test(w))).toBe(true);
+  });
+
+  it("ignores period titles on journals that are not close-shaped (accruals, insurance)", async () => {
+    const insurance = makeJournal("2025-07-01", [makePosting(5990, "D", 120), makePosting(1020, "C", 120)],
+      { id: 7401, title: "Kindlustus (periood: 01.07.2025-30.06.2026)" });
+    const accrual = makeJournal("2025-12-31", [makePosting(5990, "D", 50), makePosting(1020, "C", 50)],
+      { id: 7402, title: "Viitvõlg (periood: 01.12.2024-31.12.2025)" });
+    const base = await prepare(makeM20BaseJournals());
+    const withTitles = await prepare([...makeM20BaseJournals(), insurance]);
+    expect(withTitles.period).toEqual({ from: "2025-01-01", to: "2025-12-31", source: "calendar" });
+    expect(withTitles.current_year_result.net_profit).toBe(roundTo2(base.current_year_result.net_profit - 120));
+    // A 2024 posting plus an accrual naming a long period is still no native evidence.
+    expect((await prepare([...firstYearJournals(), accrual])).error_code).toBe("financial_period_start_required");
+    // Accrual titles naming a period ending 31.12.2024 do not refuse year 2024 either.
+    const prepaid = makeJournal("2024-12-15", [makePosting(5990, "D", 10), makePosting(1020, "C", 10)],
+      { id: 7403, title: "Ettemaks (periood: 01.12.2024-30.11.2025)" });
+    expect((await prepare([...makeM20BaseJournals(), prepaid], { year: 2024 })).period.source).toBe("calendar");
+  });
+
+  it("reports source calendar for an ordinary calendar year with no earlier postings", async () => {
+    const preview = await prepare(makeM20BaseJournals());
+    expect(preview.period).toEqual({ from: "2025-01-01", to: "2025-12-31", source: "calendar" });
+  });
+});
+
+type McpServerLike = { registerTool: ReturnType<typeof vi.fn<(name: string, ...rest: unknown[]) => void>> };
+
+const roundTo2 = (value: number) => Math.round(value * 100) / 100;

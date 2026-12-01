@@ -45,6 +45,7 @@ import {
   yearEndResultDocumentNumber,
   yearEndTransferDocumentNumber,
 } from "../year-end-closing-journal.js";
+import { dayBefore, FinancialPeriodError, resolveFinancialPeriod, type FinancialPeriod } from "../financial-period.js";
 
 type PostingType = "D" | "C";
 type LiabilityClass = "current" | "non_current" | "manual_review";
@@ -113,10 +114,7 @@ interface BlockedCloseEntry {
 
 export interface YearEndCloseAnalysis {
   year: number;
-  period: {
-    from: string;
-    to: string;
-  };
+  period: FinancialPeriod;
   dry_run: boolean;
   method: string;
   accounts: {
@@ -186,7 +184,9 @@ export interface YearEndClosePreview extends YearEndCloseAnalysis {
 }
 
 const yearShape = {
-  year: z.number().int().min(2000).max(2200).describe("Fiscal year (YYYY)"),
+  year: z.number().int().min(2000).max(2200).describe("Financial year by its closing year (YYYY); the year ends 31 December"),
+  period_start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+    .describe("First day (YYYY-MM-DD) of a long first financial year ending 31.12.year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise"),
 };
 
 const closeOptionsShape = {
@@ -198,14 +198,6 @@ const closeOptionsShape = {
     .describe("Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)"),
 };
 
-function getYearBounds(year: number): { from: string; to: string; priorTo: string } {
-  const priorYear = year - 1;
-  return {
-    from: `${year}-01-01`,
-    to: `${year}-12-31`,
-    priorTo: `${priorYear}-12-31`,
-  };
-}
 
 function hasPrefix(accountId: number, prefix: string): boolean {
   return String(accountId).startsWith(prefix);
@@ -535,10 +527,11 @@ function netDebit(journals: Journal[], accountId: number): number {
 function buildCalculatedResultWarnings(
   allJournals: Journal[],
   year: number,
+  period: FinancialPeriod,
   ids: CloseAccounts,
   netProfit: number,
 ): string[] {
-  const { from, to } = getYearBounds(year);
+  const { from, to } = period;
   const warnings: string[] = [];
   const outside = allJournals.filter((journal) =>
     !journal.is_deleted && journal.registered &&
@@ -708,6 +701,7 @@ interface YearEndCloseOptions {
   reserveCapitalAmount?: number;
   reserveCapitalAccount?: number;
   allowAdditionalTransfer?: boolean;
+  periodStart?: string;
 }
 
 async function analyzeYearEndClose(
@@ -716,8 +710,6 @@ async function analyzeYearEndClose(
   options: YearEndCloseOptions = {},
   fresh = false,
 ): Promise<YearEndCloseAnalysis | { error: string; details: string[] }> {
-  const { from, to } = getYearBounds(year);
-
   const [accounts, { journals: allJournals }, allTransactions, allSales, allPurchases] = await Promise.all([
     api.readonly.getAccounts({ fresh }),
     loadJournalsWithOpeningBalance(api),
@@ -726,6 +718,8 @@ async function analyzeYearEndClose(
     api.purchaseInvoices.listAll(),
   ]);
   const ids = resolveCloseAccounts(accounts, options.reserveCapitalAccount);
+  const period = resolveFinancialPeriod({ year, periodStart: options.periodStart, journals: allJournals, accounts: ids });
+  const { from, to } = period;
   const [yearEndBalances, yearProfitAndLossBalances] = await Promise.all([
     computeAllBalances(api, undefined, to, { preloadedAccounts: accounts, preloadedJournals: allJournals }),
     computeAllBalances(api, from, to, {
@@ -1004,7 +998,7 @@ async function analyzeYearEndClose(
       `It is not treated as the close: correct it before ${transferDocumentNumber} is booked.`,
     );
   }
-  warnings.push(...buildCalculatedResultWarnings(allJournals, year, ids, netProfit));
+  warnings.push(...buildCalculatedResultWarnings(allJournals, year, period, ids, netProfit));
   if (Math.abs(priorYearResidual) >= 0.01) {
     warnings.push(
       `Aruandeaasta kasum (${ids.currentYearProfit}: ${currentYearProfitBalance} EUR) + sulgemata tulem (${openProfitAndLoss} EUR) at ${to} ` +
@@ -1045,7 +1039,7 @@ async function analyzeYearEndClose(
 
   return {
     year,
-    period: { from, to },
+    period,
     dry_run: true,
     method: "RIK e-arveldaja year-end close (Äriühingu majandusaasta lõpetamiskanded): " +
       `entry 1 on ${to} ${ids.calculatedResult} ↔ ${ids.currentYearProfit}, entry 2 on ${year + 1}-01-01 ` +
@@ -1188,9 +1182,7 @@ function buildCashFlowAccountReviews(
   return reviews;
 }
 
-export async function buildAnnualReportData(api: ApiContext, year: number): Promise<Record<string, unknown>> {
-  const { from, to, priorTo } = getYearBounds(year);
-
+export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string): Promise<Record<string, unknown>> {
   const [accounts, { opening, journals: allJournals }, invoiceInfo, vatInfo, allClients, allSales, allPurchases] = await Promise.all([
     api.readonly.getAccounts(),
     loadJournalsWithOpeningBalance(api),
@@ -1203,6 +1195,9 @@ export async function buildAnnualReportData(api: ApiContext, year: number): Prom
 
   const preloaded = { preloadedAccounts: accounts, preloadedJournals: allJournals };
   const closeAccounts = resolveCloseAccounts(accounts);
+  const period = resolveFinancialPeriod({ year, periodStart, journals: allJournals, accounts: closeAccounts });
+  const { from, to } = period;
+  const priorTo = dayBefore(from);
   // Start-of-period position for the cash flow's working-capital deltas and
   // opening equity (ROE). Normally the balances at the prior year-end; but when
   // the selected opening balance is dated INSIDE the report year (first year on
@@ -1402,7 +1397,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number): Prom
       "disposal is booked to 3820/7100; review the fixed-asset sale entries.",
     );
   }
-  warnings.push(...buildCalculatedResultWarnings(allJournals, year, closeAccounts, netProfit));
+  warnings.push(...buildCalculatedResultWarnings(allJournals, year, period, closeAccounts, netProfit));
   if (unclassifiedAssets.length > 0) {
     warnings.push(
       `Some asset accounts fall outside the current (10–16) / non-current (17–19) balance-sheet ranges, ` +
@@ -1622,6 +1617,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number): Prom
   return {
     year,
     fiscal_period: { from, to },
+    period,
     opening_balance_status: opening === null ? "not_present" : openingBalanceApiIncomplete ? "incomplete" : "complete",
     opening_balance_source: opening?.source ?? null,
     balance_scope: openingBalanceApiIncomplete
@@ -1836,11 +1832,13 @@ function closeNormalizedArgs(year: number, options: YearEndCloseOptions): PlanRe
     reserve_capital_amount: options.reserveCapitalAmount ?? null,
     reserve_capital_account: options.reserveCapitalAccount ?? null,
     allow_additional_transfer: options.allowAdditionalTransfer === true,
+    period_start: options.periodStart ?? null,
   };
 }
 
 function closeFingerprint(analysis: YearEndCloseAnalysis): string {
   return canonicalPlanJson({
+    period: analysis.period,
     proposals: analysis.proposed_journal_entries,
     blocked_entries: analysis.blocked_entries,
     close_status: analysis.close_status,
@@ -1945,17 +1943,25 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
   );
 
   registerTool(server, "prepare_year_end_close",
-    "Dry-run calendar-year close per RIK's e-arveldaja method: unresolved items, balance check, existing-close detection, and " +
+    "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, or a long first year from e-arveldaja's own close titles or period_start; " +
+    "refuses with financial_period_start_required when that is unclear): unresolved items, balance check, existing-close detection, and " +
     "the two drafts — Dec 31 result entry (profit D 9000 / K 2970) and Jan 1 transfer (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
     { ...yearShape, ...closeOptionsShape },
     { ...readOnly, title: "Prepare Year-End Close" },
-    async ({ year, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
+    async ({ year, period_start, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
       const options: YearEndCloseOptions = {
         reserveCapitalAmount: reserve_capital_amount,
         reserveCapitalAccount: reserve_capital_account,
         allowAdditionalTransfer: allow_additional_transfer === true,
+        periodStart: period_start,
       };
-      const analysis = await analyzeYearEndClose(api, year, options);
+      let analysis: Awaited<ReturnType<typeof analyzeYearEndClose>>;
+      try {
+        analysis = await analyzeYearEndClose(api, year, options);
+      } catch (error) {
+        if (error instanceof FinancialPeriodError) return toolError(error);
+        throw error;
+      }
       if ("error" in analysis) {
         return toolError(analysis);
       }
@@ -1964,7 +1970,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       const planHandle = runtimeSafetyContext.planStore.issue(YEAR_END_CLOSE_PLAN_DOMAIN, {
         normalizedArgs: closeNormalizedArgs(year, options),
         sourceIdentities: [],
-        liveSnapshot: { year },
+        liveSnapshot: { year, period: { ...analysis.period } },
         commands: analysis.proposed_journal_entries.filter((proposal) => proposal.auto_executable).map((proposal) => ({
           id: proposal.document_number, category: "create_year_end_draft", reviewProjection: { document_number: proposal.document_number },
         })),
@@ -1991,8 +1997,14 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
     "Generate Estonian RTJ micro/small-entity annual-report data: statements, cash-flow data, ratios, and notes.",
     yearShape,
     { ...readOnly, title: "Generate Annual Report Data" },
-    async ({ year }) => {
-      const reportData = await buildAnnualReportData(api, year);
+    async ({ year, period_start }) => {
+      let reportData: Record<string, unknown>;
+      try {
+        reportData = await buildAnnualReportData(api, year, period_start);
+      } catch (error) {
+        if (error instanceof FinancialPeriodError) return toolError(error);
+        throw error;
+      }
       return {
         content: [{
           type: "text",
@@ -2012,7 +2024,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       plan_handle: z.string().optional().describe("Required single-use handle from the approved prepare_year_end_close preview; use the same year and options"),
     },
     { ...batch, title: "Execute Year-End Close" },
-    async ({ year, confirm, plan_handle, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
+    async ({ year, period_start, confirm, plan_handle, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
       if (confirm !== true) {
         return toolError({
           error: "Explicit confirmation required",
@@ -2030,9 +2042,10 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         reserveCapitalAmount: reserve_capital_amount,
         reserveCapitalAccount: reserve_capital_account,
         allowAdditionalTransfer: allow_additional_transfer === true,
+        periodStart: period_start,
       };
       if (canonicalPlanJson(boundPlan.normalizedArgs) !== canonicalPlanJson(closeNormalizedArgs(year, options))) {
-        return refuseClosePlan("plan_drift", "The year or closing options differ from the approved preview. Review a new preview.");
+        return refuseClosePlan("plan_drift", "The year, period_start or closing options differ from the approved preview. Review a new preview.");
       }
 
       // One execute per company+year at a time: concurrent runs would both
@@ -2053,7 +2066,13 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         api.transactions.invalidateListCache();
         api.saleInvoices.invalidateListCache();
         api.purchaseInvoices.invalidateListCache();
-        const analysis = await analyzeYearEndClose(api, year, options, true);
+        let analysis: Awaited<ReturnType<typeof analyzeYearEndClose>>;
+        try {
+          analysis = await analyzeYearEndClose(api, year, options, true);
+        } catch (error) {
+          if (error instanceof FinancialPeriodError) return toolError(error);
+          throw error;
+        }
         if ("error" in analysis) {
           return toolError(analysis);
         }
