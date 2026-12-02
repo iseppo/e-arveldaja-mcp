@@ -244,6 +244,24 @@ export function prepareSaleInvoiceItemsForHeaderUpdate(items: SaleInvoiceItem[])
   });
 }
 
+/** e-arveldaja's limit for a sale-invoice item title (live 409 "… custom_title … longer than … (200 characters)"). */
+export const SALE_ITEM_TITLE_MAX_LENGTH = 200;
+
+/**
+ * One message per item whose `custom_title` exceeds the API limit, counted in
+ * characters. Run on the desandboxed items, so a round-tripped sandbox wrapper
+ * does not count toward the length.
+ */
+export function saleInvoiceItemTitleErrors(items: readonly { custom_title?: unknown }[]): string[] {
+  return items.flatMap((item, index) => {
+    if (typeof item.custom_title !== "string") return [];
+    const length = [...item.custom_title].length;
+    return length > SALE_ITEM_TITLE_MAX_LENGTH
+      ? [`"items" item ${index + 1} custom_title is ${length} characters; e-arveldaja accepts at most ${SALE_ITEM_TITLE_MAX_LENGTH}. Shorten it (move details to the invoice's additional info) and send again.`]
+      : [];
+  });
+}
+
 export function parseSaleInvoiceItems(input: unknown): SaleInvoiceItem[] {
   const items = parseJsonObjectArray(input, "items").map(item => ({ ...item }));
   requireFields(items, "items", ["products_id", "custom_title", "amount"]);

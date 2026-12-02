@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 39220,
-    "descriptionsBytes": 5916,
-    "inputSchemasBytes": 28434,
+    "toolsListBytes": 39542,
+    "descriptionsBytes": 6172,
+    "inputSchemasBytes": 28500,
     "largestTool": {
       "name": "process_accounting_document",
       "bytes": 5525
@@ -955,7 +955,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload).",
+      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1015,7 +1015,7 @@
                 "type": "string"
               }
             ],
-            "description": "create/update fields, send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."
+            "description": "create/update fields (items: custom_title at most 200 characters; vat_rate 0 = no VAT), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."
           },
           "payment_status": {
             "description": "read=list: PAID|PARTIALLY_PAID|NOT_PAID (unpaid rows read back with payment_status \"\" or null).",

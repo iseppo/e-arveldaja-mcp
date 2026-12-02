@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 163861,
-    "descriptionsBytes": 26680,
-    "inputSchemasBytes": 105108,
+    "toolsListBytes": 164807,
+    "descriptionsBytes": 27325,
+    "inputSchemasBytes": 105409,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5842
@@ -1932,7 +1932,7 @@
                 "type": "string"
               }
             ],
-            "description": "Invoice items [{products_id, custom_title, amount, unit_net_price, sale_accounts_id?, sale_accounts_dimensions_id?, vat_accounts_id?, cl_sale_articles_id?, discount_percent?, projects_project_id?, projects_location_id?, projects_person_id?}]. sale_accounts_dimensions_id is REQUIRED when the revenue account has dimensions. To apply a percentage discount, provide unit_net_price so the server can derive the absolute line discount_amount; an explicit discount_amount is preserved. total_net_price alone does not apply the discount in the API. Note: SaleInvoicesItems schema has no vat_accounts_dimensions_id field — only the purchase side does."
+            "description": "Invoice items [{products_id, custom_title, amount, unit_net_price, sale_accounts_id?, sale_accounts_dimensions_id?, vat_accounts_id?, vat_rate?, cl_sale_articles_id?, discount_percent?, projects_project_id?, projects_location_id?, projects_person_id?}]. custom_title is at most 200 characters. vat_rate is the line VAT percent (0 = no VAT); e-arveldaja may replace it with the product's sale-article VAT, so check vat_check in the answer. sale_accounts_dimensions_id is REQUIRED when the revenue account has dimensions. To apply a percentage discount, provide unit_net_price so the server can derive the absolute line discount_amount; an explicit discount_amount is preserved. total_net_price alone does not apply the discount in the API. Note: SaleInvoicesItems schema has no vat_accounts_dimensions_id field — only the purchase side does."
           },
           "journal_date": {
             "description": "Turnover date (YYYY-MM-DD)",
@@ -1980,7 +1980,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first.",
+      "description": "Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first. The answer carries vat_check from a fresh readback (e-arveldaja can keep VAT that was asked to be removed) and warns when the payment reference changed. Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -2001,7 +2001,7 @@
                 "type": "string"
               }
             ],
-            "description": "Object with fields to update."
+            "description": "Object with fields to update. items use the create_sale_invoice item shape (custom_title at most 200 characters; vat_rate 0 = no VAT)."
           },
           "id": {
             "description": "Invoice ID",
@@ -2056,7 +2056,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice.",
+      "description": "Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice. Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed). Warns when confirming changed the payment reference (re-download the PDF before sending).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -2196,7 +2196,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Download sales invoice PDF (base64)",
+      "description": "Download sales invoice PDF (base64). The PDF exists only for a confirmed invoice.",
       "execution": {
         "taskSupport": "forbidden"
       },

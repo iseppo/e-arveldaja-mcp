@@ -480,6 +480,24 @@ export async function companyVatStatusFromInfo(
   return readAndDerive(vatInfo, records => winningLookup(records, vatNumber, now(), own, own || outcome.ok ? undefined : outcome)).resolved;
 }
 
+/**
+ * The status from stored evidence only — the owner decision and the stored
+ * EMTA lookup of any age — never asking EMTA and never writing. For advisory
+ * checks on a hot path (sale-invoice VAT readback); `unknown` when nothing is
+ * stored or the store cannot be read. Never use it for a VAT-treatment decision.
+ */
+export function cachedCompanyVatStatus(vatInfo: CompanyVatInfo | undefined, now: Date = new Date()): ResolvedCompanyVatStatus {
+  let records: LimitedVatStoreRecord[] | null;
+  try {
+    records = readLimitedVatRecords();
+  } catch (error) {
+    return deriveCompanyVatStatus(vatInfo, null, (error as Error).message);
+  }
+  const number = companyVatNumber(vatInfo);
+  const normalized = number ? normalizeEstonianVatNumber(number) : null;
+  return deriveCompanyVatStatus(vatInfo, records, undefined, normalized ? winningLookup(records, normalized, now.getTime()) : undefined);
+}
+
 /** The resolved status for a VAT decision; throws `CompanyVatStatusUnknownError` for `unknown`. */
 export function requireKnownCompanyVatStatus(resolved: ResolvedCompanyVatStatus): CompanyVatStatus {
   if (resolved.status === "unknown") throw new CompanyVatStatusUnknownError(resolved);

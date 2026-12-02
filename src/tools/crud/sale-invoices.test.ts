@@ -1,0 +1,287 @@
+import { describe, expect, it, vi } from "vitest";
+import { registerSaleInvoiceTools, type SaleInvoiceWritePayload } from "./sale-invoices.js";
+import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
+import { HttpError } from "../../http-client.js";
+import { limitedVatStore, lookupRecordKey, type CompanyVatLookupRecord } from "../../company-vat-status.js";
+import type { SaleInvoice } from "../../types/api.js";
+
+vi.mock("../../audit-log.js", () => ({ logAudit: vi.fn() }));
+
+/** Shape of a toolError payload as these handlers emit it. */
+interface ErrorPayload { error: string; category?: string; details?: string[]; next_action?: string }
+
+type Handler = (args: Record<string, unknown>) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
+
+const VAT_NUMBER = "EE100000009";
+
+function draft(extra: Partial<SaleInvoice> = {}): SaleInvoice {
+  return {
+    id: 7, status: "PROJECT", sale_invoice_type: "INVOICE", cl_templates_id: 1, clients_id: 3, cl_countries_id: "EST",
+    number_suffix: "", create_date: "2026-11-30", journal_date: "2026-11-30", term_days: 14, cl_currencies_id: "EUR",
+    net_price: 2500, vat20_price: 0, gross_price: 2500, bank_ref_number: "1000001", show_client_balance: false,
+    items: [{ products_id: 5, custom_title: "Consulting", amount: 1, unit_net_price: 2500, vat_rate: 0, vat_amount: 0 }],
+    ...extra,
+  };
+}
+
+const withVat = (extra: Partial<SaleInvoice> = {}) => draft({
+  vat20_price: 600, gross_price: 3100,
+  items: [{ products_id: 5, custom_title: "Consulting", amount: 1, unit_net_price: 2500, vat_rate: 24, vat_amount: 600 }],
+  ...extra,
+});
+
+function harness(reads: Array<SaleInvoice | Error>, vatNumber: string | null = VAT_NUMBER) {
+  const queue = [...reads];
+  const api = {
+    readonly: {
+      getAccounts: vi.fn().mockResolvedValue([]),
+      getAccountDimensions: vi.fn().mockResolvedValue([]),
+      getVatInfo: vi.fn().mockResolvedValue(vatNumber ? { vat_number: vatNumber } : {}),
+    },
+    saleInvoices: {
+      invalidateListCache: vi.fn(),
+      get: vi.fn(async () => {
+        const next = queue.length > 1 ? queue.shift()! : queue[0]!;
+        if (next instanceof Error) throw next;
+        return structuredClone(next);
+      }),
+      create: vi.fn().mockResolvedValue({ code: 200, messages: [], created_object_id: 7 }),
+      update: vi.fn().mockResolvedValue({ code: 200, messages: ["Invoice saved."] }),
+      confirm: vi.fn().mockResolvedValue({ code: 200, messages: [] }),
+      getSystemPdf: vi.fn(),
+    },
+  };
+  const server = { registerTool: vi.fn() };
+  registerSaleInvoiceTools(server as never, api as never);
+  const tool = (name: string) => {
+    const call = server.registerTool.mock.calls.find(([registered]) => registered === name)!;
+    return { description: (call[1] as { description: string }).description, handler: call[2] as Handler };
+  };
+  return { api, tool };
+}
+
+const createArgs = (items: unknown[]) => ({
+  clients_id: 3, cl_templates_id: 1, create_date: "2026-11-30", journal_date: "2026-11-30", term_days: 14, items,
+});
+
+describe("sale invoice VAT readback (vat_check)", () => {
+  it("create: an item sent with vat_rate 0 that reads back with VAT is reported as replaced, nothing auto-changed", async () => {
+    const { api, tool } = harness([withVat()]);
+    const result = await tool("create_sale_invoice").handler(createArgs([{ products_id: 5, custom_title: "Consulting", amount: 1, unit_net_price: 2500, vat_rate: 0 }]));
+    const body = parseToolPayload<SaleInvoiceWritePayload>(result.content[0]!.text);
+    expect(body.ok).toBe(true);
+    expect(body.vat_check).toMatchObject({ status: "warning", findings: ["vat_replaced"], invoice_vat: 600, lines_with_unrequested_vat: [{ item: 1, vat_rate: 24, vat_amount: 600 }] });
+    expect(body.warnings![0]).toContain("e-arveldaja replaced the requested VAT: item 1 was sent without VAT but reads back with VAT (invoice VAT 600.00 EUR).");
+    expect(body.warnings![0]).toContain("limited VAT payer");
+    expect(body.warnings![0]).toContain("Käibemaksuvaba käive");
+    expect(api.saleInvoices.get).toHaveBeenCalledWith(7);
+    expect(api.saleInvoices.update).not.toHaveBeenCalled();
+  });
+
+  it("create: a VAT-free readback is ok with no warnings", async () => {
+    const { tool } = harness([draft()]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("create_sale_invoice").handler(createArgs([{ products_id: 5, custom_title: "Consulting", amount: 1, vat_rate: 0 }]))).content[0]!.text);
+    expect(body.vat_check).toMatchObject({ status: "ok", findings: [], invoice_vat: 0 });
+    expect(body.warnings).toBeUndefined();
+  });
+
+  it("create: an item with VAT requested that keeps it is not a replacement", async () => {
+    const { tool } = harness([withVat()]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("create_sale_invoice").handler(createArgs([{ products_id: 5, custom_title: "Consulting", amount: 1, vat_rate: 24 }]))).content[0]!.text);
+    expect(body.vat_check!.findings).toEqual([]);
+  });
+
+  it.each([
+    ["vat_rate_dropdown \"-\"", { vat_rate_dropdown: "-" }],
+    ["vat_accounts_id null", { vat_accounts_id: null }],
+    ["vat_rate \"0\"", { vat_rate: "0" }],
+  ])("update: %s that reads back with VAT is reported", async (_label, vatField) => {
+    const { tool } = harness([withVat(), withVat()]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({
+      id: 7, data: { items: [{ products_id: 5, custom_title: "Consulting", amount: 1, unit_net_price: 2500, ...vatField }] },
+    })).content[0]!.text);
+    expect(body.vat_check!.findings).toEqual(["vat_replaced"]);
+  });
+
+  it("update: the line is matched by position; an invoice-level VAT counts when every item asked for none", async () => {
+    const lineless = withVat({ items: [{ products_id: 5, custom_title: "Consulting", amount: 1 }] });
+    const { tool } = harness([lineless, lineless]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({
+      id: 7, data: { items: [{ products_id: 5, custom_title: "Consulting", amount: 1, vat_rate: 0 }] },
+    })).content[0]!.text);
+    expect(body.vat_check).toMatchObject({ findings: ["vat_replaced"], lines_with_unrequested_vat: [] });
+    expect(body.warnings![0]).toContain("every item was sent without VAT, but the invoice reads back with VAT 600.00 EUR.");
+  });
+
+  it("a company that is not a regular VAT payer (stored status) gets a warning for any VAT on the invoice, also on a header-only update", async () => {
+    limitedVatStore.upsert([{ kind: "status", key: "company_vat_status", status: "limited", effective_from: "2026-01-01", set_at: "2026-11-01T00:00:00Z", vat_number: VAT_NUMBER }]);
+    const { tool } = harness([withVat(), withVat()]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({ id: 7, data: { notes: "x" } })).content[0]!.text);
+    expect(body.vat_check).toMatchObject({ status: "warning", findings: ["vat_on_non_vat_payer"], company_vat_status: "limited" });
+    expect(body.warnings![0]).toContain("not a regular VAT payer (VAT status: limited), but this sale invoice carries VAT 600.00 EUR.");
+    expect(body.warnings![0]).not.toContain("may be outdated");
+  });
+
+  it("a company without a VAT number gets the same warning; without stored evidence no EMTA call is made and nothing is flagged", async () => {
+    const none = harness([withVat(), withVat()], null);
+    const noneBody = parseToolPayload<SaleInvoiceWritePayload>((await none.tool("update_sale_invoice").handler({ id: 7, data: { notes: "x" } })).content[0]!.text);
+    expect(noneBody.vat_check).toMatchObject({ findings: ["vat_on_non_vat_payer"], company_vat_status: "none" });
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const unknown = harness([withVat(), withVat()]);
+    const unknownBody = parseToolPayload<SaleInvoiceWritePayload>((await unknown.tool("update_sale_invoice").handler({ id: 7, data: { notes: "x" } })).content[0]!.text);
+    expect(unknownBody.vat_check).toMatchObject({ status: "ok", findings: [], company_vat_status: "unknown" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
+
+  it("matches lines by row id: a 0 % line inserted before existing VAT lines is not reported as replaced", async () => {
+    // VAT-registered company (no stored status): only the request/readback comparison is in play.
+    const readback = draft({
+      vat20_price: 240, gross_price: 3740, net_price: 3500,
+      items: [
+        { id: 11, products_id: 5, custom_title: "Licence", amount: 1, unit_net_price: 1000, vat_rate: 24, vat_amount: 240 },
+        { id: 12, products_id: 6, custom_title: "Export service", amount: 1, unit_net_price: 2500, vat_rate: 0, vat_amount: 0 },
+      ],
+    });
+    const { tool } = harness([readback, readback]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({ id: 7, data: { items: [
+      { products_id: 6, custom_title: "Export service", amount: 1, unit_net_price: 2500, vat_rate: 0 },
+      { id: 11, products_id: 5, custom_title: "Licence", amount: 1, unit_net_price: 1000, vat_rate: 24 },
+    ] } })).content[0]!.text);
+    expect(body.vat_check).toMatchObject({ status: "ok", findings: [], lines_with_unrequested_vat: [] });
+  });
+
+  it("matches a requested id to its row wherever e-arveldaja puts it", async () => {
+    const readback = withVat({
+      items: [
+        { id: 21, products_id: 5, custom_title: "Other", amount: 1, vat_rate: 0, vat_amount: 0 },
+        { id: 20, products_id: 5, custom_title: "Consulting", amount: 1, vat_rate: 24, vat_amount: 600 },
+      ],
+    });
+    const { tool } = harness([readback, readback]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({ id: 7, data: { items: [
+      { id: 20, products_id: 5, custom_title: "Consulting", amount: 1, vat_rate: 0 },
+      { id: 21, products_id: 5, custom_title: "Other", amount: 1, vat_rate: 24 },
+    ] } })).content[0]!.text);
+    expect(body.vat_check).toMatchObject({ findings: ["vat_replaced"], lines_with_unrequested_vat: [{ item: 1, vat_rate: 24, vat_amount: 600 }] });
+  });
+
+  it("without ids and with a different row count, no line is paired by position", async () => {
+    const readback = withVat({
+      items: [
+        { products_id: 5, custom_title: "Licence", amount: 1, vat_rate: 24, vat_amount: 600 },
+        { products_id: 6, custom_title: "Old", amount: 1, vat_rate: 0, vat_amount: 0 },
+        { products_id: 7, custom_title: "Export", amount: 1, vat_rate: 0, vat_amount: 0 },
+      ],
+    });
+    const { tool } = harness([readback, readback]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({ id: 7, data: { items: [
+      { products_id: 7, custom_title: "Export", amount: 1, vat_rate: 0 },
+      { products_id: 5, custom_title: "Licence", amount: 1, vat_rate: 24 },
+    ] } })).content[0]!.text);
+    expect(body.vat_check).toMatchObject({ status: "ok", findings: [], lines_with_unrequested_vat: [] });
+  });
+
+  it("a non-VAT-payer finding based on a stale stored EMTA lookup says so", async () => {
+    const stale: CompanyVatLookupRecord = {
+      kind: "emta_lookup", key: lookupRecordKey(VAT_NUMBER), vat_number: VAT_NUMBER, looked_up_at: "2026-01-05T10:00:00.000Z",
+      evidence: { kind: "success", registration: { vat_number: VAT_NUMBER, limited: true, registered_on: "2025-12-01", decision_on: null } },
+    };
+    limitedVatStore.upsert([stale]);
+    const { tool } = harness([withVat(), withVat()]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({ id: 7, data: { notes: "x" } })).content[0]!.text);
+    expect(body.vat_check).toMatchObject({ findings: ["vat_on_non_vat_payer"], company_vat_status: "limited", company_vat_status_stale_since: "2026-01-05T10:00:00.000Z" });
+    expect(body.warnings![0]).toContain("stored EMTA lookup of 2026-01-05 that may be outdated; refresh it with limited_vat mode \"status\"");
+  });
+
+  it("a failed readback keeps the write's ok answer and says the VAT could not be checked", async () => {
+    const { tool } = harness([new Error("boom")]);
+    const result = await tool("create_sale_invoice").handler(createArgs([{ products_id: 5, custom_title: "Consulting", amount: 1, vat_rate: 0 }]));
+    const body = parseToolPayload<SaleInvoiceWritePayload>(result.content[0]!.text);
+    expect(result.isError).toBeUndefined();
+    expect(body.vat_check).toMatchObject({ status: "readback_unavailable", readback_error: "boom", invoice_vat: null });
+    expect(body.warnings![0]).toContain("could not be read back");
+  });
+});
+
+describe("sale invoice payment reference changes", () => {
+  it("update: a changed bank_ref_number warns to download the document again", async () => {
+    const { tool } = harness([draft({ bank_ref_number: "1000001" }), draft({ bank_ref_number: "1000014" })]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({ id: 7, data: { notes: "x" } })).content[0]!.text);
+    expect(body.bank_ref_number_changed).toEqual({ before: "1000001", after: "1000014" });
+    expect(body.warnings).toEqual([expect.stringMatching(/changed from 1000001 to 1000014.*download the document again/)]);
+  });
+
+  it("update: an unchanged reference adds nothing", async () => {
+    const { tool } = harness([draft(), draft()]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({ id: 7, data: { notes: "x" } })).content[0]!.text);
+    expect(body.bank_ref_number_changed).toBeUndefined();
+    expect(body.warnings).toBeUndefined();
+  });
+
+  it("confirm: reads before and after the confirm and warns when the reference changed", async () => {
+    const { api, tool } = harness([draft({ bank_ref_number: "1000001" }), draft({ status: "CONFIRMED", bank_ref_number: "1000027" })]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("confirm_sale_invoice").handler({ id: 7 })).content[0]!.text);
+    expect(api.saleInvoices.confirm).toHaveBeenCalledWith(7);
+    expect(api.saleInvoices.get.mock.invocationCallOrder[0]).toBeLessThan(api.saleInvoices.confirm.mock.invocationCallOrder[0]!);
+    expect(api.saleInvoices.get.mock.invocationCallOrder[1]).toBeGreaterThan(api.saleInvoices.confirm.mock.invocationCallOrder[0]!);
+    expect(body).toMatchObject({ ok: true, action: "confirmed", bank_ref_number_changed: { before: "1000001", after: "1000027" } });
+    expect(body.warnings![0]).toContain("get_sale_invoice_document");
+  });
+
+  it("confirm: an unchanged reference or an unreadable invoice keeps the plain answer", async () => {
+    const same = harness([draft(), draft()]);
+    const sameBody = parseToolPayload<SaleInvoiceWritePayload>((await same.tool("confirm_sale_invoice").handler({ id: 7 })).content[0]!.text);
+    expect(sameBody.warnings).toBeUndefined();
+    expect(sameBody.bank_ref_number_changed).toBeUndefined();
+    const failing = harness([new Error("down")]);
+    const failingBody = parseToolPayload<SaleInvoiceWritePayload>((await failing.tool("confirm_sale_invoice").handler({ id: 7 })).content[0]!.text);
+    expect(failingBody).toMatchObject({ ok: true, action: "confirmed" });
+    expect(failing.api.saleInvoices.confirm).toHaveBeenCalledWith(7);
+    // No baseline: the after-read is skipped.
+    expect(failing.api.saleInvoices.get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sale invoice clear errors", () => {
+  it("refuses an item title over 200 characters before any API call, naming the item and its length", async () => {
+    const { api, tool } = harness([draft()]);
+    const long = "x".repeat(201);
+    const created = await tool("create_sale_invoice").handler(createArgs([{ products_id: 5, custom_title: "ok", amount: 1 }, { products_id: 5, custom_title: long, amount: 1 }]));
+    const body = parseToolPayload<ErrorPayload>(created.content[0]!.text);
+    expect(created.isError).toBe(true);
+    expect(body.category).toBe("sale_item_title_too_long");
+    expect(body.details).toEqual([expect.stringMatching(/item 2 custom_title is 201 characters; e-arveldaja accepts at most 200/)]);
+    expect(api.saleInvoices.create).not.toHaveBeenCalled();
+    const updated = await tool("update_sale_invoice").handler({ id: 7, data: { items: [{ products_id: 5, custom_title: long, amount: 1 }] } });
+    expect(updated.isError).toBe(true);
+    expect(api.saleInvoices.update).not.toHaveBeenCalled();
+  });
+
+  it("accepts exactly 200 characters, counted per character (not UTF-16 unit)", async () => {
+    const { api, tool } = harness([draft()]);
+    await tool("create_sale_invoice").handler(createArgs([{ products_id: 5, custom_title: "€".repeat(199) + "😀", amount: 1 }]));
+    expect(api.saleInvoices.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps the PDF 409 'Invoice is not confirmed.' to a clear message; other errors pass through", async () => {
+    const { api, tool } = harness([draft()]);
+    api.saleInvoices.getSystemPdf.mockRejectedValueOnce(new HttpError("API error 409", 409, "GET", "/sale_invoices/7/pdf_system", { upstream_detail: "Invoice is not confirmed." }));
+    const result = await tool("get_sale_invoice_document").handler({ id: 7 });
+    const body = parseToolPayload<ErrorPayload>(result.content[0]!.text);
+    expect(result.isError).toBe(true);
+    expect(body).toMatchObject({ category: "sale_invoice_not_confirmed" });
+    expect(body.error).toContain("the PDF only after confirm_sale_invoice");
+    const other = new HttpError("API error 409", 409, "GET", "/sale_invoices/7/pdf_system", { upstream_detail: "Something else." });
+    api.saleInvoices.getSystemPdf.mockRejectedValueOnce(other);
+    await expect(tool("get_sale_invoice_document").handler({ id: 7 })).rejects.toBe(other);
+  });
+
+  it("update and confirm descriptions say not to run them in parallel", () => {
+    const { tool } = harness([draft()]);
+    for (const name of ["update_sale_invoice", "confirm_sale_invoice"]) {
+      expect(tool(name).description).toContain("Do not run update_sale_invoice and confirm_sale_invoice in parallel");
+    }
+    expect(tool("create_sale_invoice").description).toBeDefined();
+  });
+});

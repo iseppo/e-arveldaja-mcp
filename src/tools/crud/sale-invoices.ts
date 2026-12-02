@@ -11,6 +11,10 @@ import { toolResponse } from "../../tool-response.js";
 import { lifecycleHandler } from "./lifecycle-handler.js";
 import { applyListView, viewParam } from "../../list-views.js";
 import { validateSaleInvoiceItemDimensions } from "../../account-validation.js";
+import { cachedCompanyVatStatus, type ResolvedCompanyVatStatus, type ResolvedVatStatus } from "../../company-vat-status.js";
+import { HttpError } from "../../http-client.js";
+import { parseVatRateDropdown, roundMoney } from "../../money.js";
+import type { SaleInvoice, SaleInvoiceItem } from "../../types/api.js";
 import type { ApiContext } from "./shared.js";
 import {
   coerceId,
@@ -23,9 +27,194 @@ import {
   parseJsonObject,
   parseSaleInvoiceItems,
   prepareSaleInvoiceItemsForHeaderUpdate,
+  saleInvoiceItemTitleErrors,
   tagNotes,
   validateUpdateFields,
 } from "./shared.js";
+
+/**
+ * `vat_check` on create_sale_invoice / update_sale_invoice: what a fresh
+ * readback of the invoice says about its VAT. e-arveldaja can answer
+ * "Invoice saved." while keeping VAT the request asked to remove (live
+ * 2026-12: the "limited VAT payer" company setting forces the product's
+ * sale-article VAT), so the answer alone is not evidence.
+ */
+export interface SaleInvoiceVatCheck {
+  status: "ok" | "warning" | "readback_unavailable";
+  /**
+   * `vat_replaced`: an item sent without VAT reads back with VAT;
+   * `vat_on_non_vat_payer`: the company is not a regular VAT payer (stored
+   * status, no EMTA call) and the invoice carries VAT.
+   */
+  findings: Array<"vat_replaced" | "vat_on_non_vat_payer">;
+  /** Invoice VAT total from the readback (EUR or invoice currency as stored), null when unreadable. */
+  invoice_vat: number | null;
+  /** 1-based item numbers sent without VAT that read back with VAT. */
+  lines_with_unrequested_vat: Array<{ item: number; vat_rate: number | null; vat_amount: number | null }>;
+  /** Company VAT status from stored evidence only (owner decision / stored EMTA lookup); `unknown` when none. */
+  company_vat_status: ResolvedVatStatus;
+  /** Set when that status rests on a stored EMTA lookup older than 7 days (its `looked_up_at`). */
+  company_vat_status_stale_since?: string;
+  readback_error?: string;
+}
+
+/** `bank_ref_number_changed` on update_sale_invoice / confirm_sale_invoice. */
+export interface SaleInvoiceBankRefChange {
+  before: string;
+  after: string;
+}
+
+/** The `toolResponse` envelope of create_sale_invoice / update_sale_invoice / confirm_sale_invoice. */
+export interface SaleInvoiceWritePayload {
+  ok: boolean;
+  action: "created" | "updated" | "confirmed";
+  entity: "sale_invoice";
+  id?: number;
+  message: string;
+  warnings?: string[];
+  /** create / update only. */
+  vat_check?: SaleInvoiceVatCheck;
+  /** update / confirm: present only when the reference changed. */
+  bank_ref_number_changed?: SaleInvoiceBankRefChange;
+  raw: unknown;
+}
+
+const VAT_EPSILON = 0.005;
+
+function finiteNumber(value: unknown): number | null {
+  const parsed = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+  return typeof parsed === "number" && Number.isFinite(parsed) ? parsed : null;
+}
+
+/** True when the requested item asks for no VAT: vat_rate 0, vat_rate_dropdown "-"/0, or an explicit null VAT account. */
+function requestsNoVat(item: Record<string, unknown>): boolean {
+  if (item.vat_rate !== undefined && item.vat_rate !== null && finiteNumber(item.vat_rate) === 0) return true;
+  const dropdown = item.vat_rate_dropdown;
+  if ((typeof dropdown === "string" || typeof dropdown === "number") && String(dropdown).trim() !== "" && parseVatRateDropdown(dropdown) === 0) return true;
+  return Object.hasOwn(item, "vat_accounts_id") && item.vat_accounts_id === null;
+}
+
+/** The invoice's VAT total: every vatN_price field, or gross − net when larger. */
+function invoiceVatTotal(invoice: SaleInvoice): number | null {
+  const record = invoice as unknown as Record<string, unknown>;
+  const parts = Object.keys(record).filter(key => /^vat\d+_price$/.test(key)).map(key => finiteNumber(record[key]));
+  const sum = parts.some(value => value !== null) ? parts.reduce<number>((total, value) => total + (value ?? 0), 0) : null;
+  const gross = finiteNumber(invoice.gross_price);
+  const net = finiteNumber(invoice.net_price);
+  const difference = gross !== null && net !== null ? gross - net : null;
+  if (sum === null && difference === null) return null;
+  return roundMoney(Math.max(sum ?? 0, difference ?? 0));
+}
+
+const VAT_CAUSES_AND_OPTIONS =
+  "Likely causes: the \"limited VAT payer\" (piiratud käibemaksukohustuslane) setting in e-arveldaja's company settings forces the product's sale-article VAT onto sale invoices, or the product / sale article itself carries a VAT default. " +
+  "Options: use a VAT-free sale article or product (e.g. a \"Käibemaksuvaba käive\" sale article), or — the owner's decision — change that setting in e-arveldaja. " +
+  "Nothing was changed automatically; check the invoice (get_sale_invoice) before confirming it.";
+
+export async function readBackSaleInvoice(api: ApiContext, id: number | undefined): Promise<{ invoice?: SaleInvoice; error?: string }> {
+  if (id === undefined) return { error: "the API returned no invoice id" };
+  try {
+    api.saleInvoices.invalidateListCache();
+    return { invoice: await api.saleInvoices.get(id) };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function companyStatusForCheck(api: ApiContext): Promise<ResolvedCompanyVatStatus | undefined> {
+  try {
+    return cachedCompanyVatStatus(await api.readonly.getVatInfo());
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The readback line for each requested item: by row `id` when the request
+ * carries one; by position only when no requested item has an id and the
+ * counts are equal (e-arveldaja may return rows in its own order).
+ */
+function matchReadbackLines(requested: readonly Record<string, unknown>[], readItems: readonly SaleInvoiceItem[]): Array<SaleInvoiceItem | undefined> {
+  const anyId = requested.some(item => item.id !== undefined && item.id !== null);
+  if (!anyId) return requested.length === readItems.length ? requested.map((_item, index) => readItems[index]) : requested.map(() => undefined);
+  return requested.map(item => {
+    const id = finiteNumber(item.id);
+    return id === null ? undefined : readItems.find(line => finiteNumber(line.id) === id);
+  });
+}
+
+/** The VAT check of a fresh readback against the requested items (undefined = items not sent). */
+export async function saleInvoiceVatCheck(
+  api: ApiContext,
+  readback: { invoice?: SaleInvoice; error?: string },
+  requestedItems: readonly Record<string, unknown>[] | undefined,
+): Promise<{ vat_check: SaleInvoiceVatCheck; warnings: string[] }> {
+  const resolved = await companyStatusForCheck(api);
+  const company_vat_status = resolved?.status ?? "unknown";
+  const staleSince = resolved?.source === "emta_lookup" && resolved.lookup?.stale ? resolved.lookup.looked_up_at : undefined;
+  const statusFields = { company_vat_status, ...(staleSince ? { company_vat_status_stale_since: staleSince } : {}) };
+  const invoice = readback.invoice;
+  if (!invoice) {
+    return {
+      vat_check: { status: "readback_unavailable", findings: [], invoice_vat: null, lines_with_unrequested_vat: [], ...statusFields, readback_error: readback.error },
+      warnings: [`The invoice could not be read back to check its VAT (${readback.error}). Check it with get_sale_invoice before confirming.`],
+    };
+  }
+  const invoiceVat = invoiceVatTotal(invoice);
+  const vatText = invoiceVat === null ? "" : ` ${invoiceVat.toFixed(2)} ${invoice.cl_currencies_id || "EUR"}`;
+  const readItems = Array.isArray(invoice.items) ? invoice.items : [];
+  const requested = requestedItems ?? [];
+  const zeroRequested = requested.map(requestsNoVat);
+  const matched = matchReadbackLines(requested, readItems);
+  const lines: SaleInvoiceVatCheck["lines_with_unrequested_vat"] = [];
+  zeroRequested.forEach((noVat, index) => {
+    const line = matched[index];
+    if (!noVat || !line) return;
+    const rate = finiteNumber(line.vat_rate);
+    const amount = finiteNumber(line.vat_amount);
+    if ((rate ?? 0) > 0 || (amount ?? 0) > VAT_EPSILON) lines.push({ item: index + 1, vat_rate: rate, vat_amount: amount });
+  });
+  const findings: SaleInvoiceVatCheck["findings"] = [];
+  const warnings: string[] = [];
+  const allZero = zeroRequested.length > 0 && zeroRequested.every(Boolean);
+  if (lines.length > 0 || (allZero && (invoiceVat ?? 0) > VAT_EPSILON)) {
+    findings.push("vat_replaced");
+    const what = lines.length > 0
+      ? `item${lines.length > 1 ? "s" : ""} ${lines.map(line => line.item).join(", ")} ${lines.length === 1 ? "was" : "were"} sent without VAT but read${lines.length === 1 ? "s" : ""} back with VAT (invoice VAT${vatText || ": not readable"})`
+      : `every item was sent without VAT, but the invoice reads back with VAT${vatText}`;
+    warnings.push(`e-arveldaja replaced the requested VAT: ${what}. The save answer ("Invoice saved.") does not mean the VAT was applied. ${VAT_CAUSES_AND_OPTIONS}`);
+  }
+  if ((company_vat_status === "limited" || company_vat_status === "none") && (invoiceVat ?? 0) > VAT_EPSILON) {
+    findings.push("vat_on_non_vat_payer");
+    const basis = staleSince
+      ? ` This status comes from a stored EMTA lookup of ${staleSince.slice(0, 10)} that may be outdated; refresh it with limited_vat mode "status".`
+      : "";
+    warnings.push(`The company is not a regular VAT payer (VAT status: ${company_vat_status}), but this sale invoice carries VAT${vatText}. A limited taxpayer (KMS § 21) does not charge VAT on its own sales.${basis} ${VAT_CAUSES_AND_OPTIONS}`);
+  }
+  return {
+    vat_check: { status: findings.length > 0 ? "warning" : "ok", findings, invoice_vat: invoiceVat, lines_with_unrequested_vat: lines, ...statusFields },
+    warnings,
+  };
+}
+
+/** A warning when the reference number changed across a write (both values known and different). */
+export function bankRefChange(before: SaleInvoice | undefined, after: SaleInvoice | undefined): { change?: SaleInvoiceBankRefChange; warnings: string[] } {
+  const previous = before?.bank_ref_number;
+  const current = after?.bank_ref_number;
+  if (!previous || !current || String(previous) === String(current)) return { warnings: [] };
+  return {
+    change: { before: String(previous), after: String(current) },
+    warnings: [`The invoice's payment reference (viitenumber) changed from ${previous} to ${current}. A PDF or e-invoice produced earlier carries the old reference — download the document again (get_sale_invoice_document) before sending it.`],
+  };
+}
+
+/** GET /sale_invoices/{id}/pdf_system on a draft: 409 "Invoice is not confirmed." */
+export function isSaleInvoiceNotConfirmedError(error: unknown): boolean {
+  return error instanceof HttpError && error.status === 409 && /not confirmed/i.test(`${error.message} ${error.upstream_detail ?? ""}`);
+}
+
+const NO_PARALLEL_UPDATE_CONFIRM =
+  "Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed).";
 
 export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): void {
   // =====================
@@ -63,7 +252,8 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
     sale_invoice_type: z.string().optional().describe("Type: INVOICE or CREDIT_INVOICE"),
     show_client_balance: z.boolean().optional().describe("Show client balance on invoice"),
       items: jsonObjectArrayInput.describe(
-        "Invoice items [{products_id, custom_title, amount, unit_net_price, sale_accounts_id?, sale_accounts_dimensions_id?, vat_accounts_id?, cl_sale_articles_id?, discount_percent?, projects_project_id?, projects_location_id?, projects_person_id?}]. " +
+        "Invoice items [{products_id, custom_title, amount, unit_net_price, sale_accounts_id?, sale_accounts_dimensions_id?, vat_accounts_id?, vat_rate?, cl_sale_articles_id?, discount_percent?, projects_project_id?, projects_location_id?, projects_person_id?}]. " +
+      "custom_title is at most 200 characters. vat_rate is the line VAT percent (0 = no VAT); e-arveldaja may replace it with the product's sale-article VAT, so check vat_check in the answer. " +
       "sale_accounts_dimensions_id is REQUIRED when the revenue account has dimensions. " +
       "To apply a percentage discount, provide unit_net_price so the server can derive the absolute line discount_amount; an explicit discount_amount is preserved. total_net_price alone does not apply the discount in the API. " +
       "Note: SaleInvoicesItems schema has no vat_accounts_dimensions_id field — only the purchase side does."
@@ -79,6 +269,10 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
     // wrapper's framing newlines inside a nested title ("\nWidget\n"). Parsing
     // first makes each title a whole value that desandboxAllStrings can unwrap.
     const items = desandboxAllStrings(parseSaleInvoiceItems(rawParams.items));
+    const titleErrors = saleInvoiceItemTitleErrors(items);
+    if (titleErrors.length > 0) {
+      return toolError({ category: "sale_item_title_too_long", error: "Item title too long; nothing was sent", details: titleErrors });
+    }
     const [accounts, accountDimensions] = await Promise.all([
       api.readonly.getAccounts(),
       api.readonly.getAccountDimensions(),
@@ -103,18 +297,25 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
       summary: `Created sale invoice for client ${params.clients_id} on ${params.create_date}`,
       details: { clients_id: params.clients_id, date: params.create_date, items: items.map(i => ({ title: i.custom_title, amount: i.amount })) },
     });
+    const { vat_check, warnings } = await saleInvoiceVatCheck(
+      api,
+      await readBackSaleInvoice(api, result.created_object_id),
+      items as unknown as Record<string, unknown>[],
+    );
     return toolResponse({
       action: "created",
       entity: "sale_invoice",
       id: result.created_object_id,
       message: `Created sale invoice for client ${params.clients_id} on ${params.create_date}.`,
+      ...(warnings.length > 0 ? { warnings } : {}),
+      extra: { vat_check },
       raw: result,
     });
   });
 
-  registerTool(server, "update_sale_invoice", "Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first.", {
+  registerTool(server, "update_sale_invoice", `Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first. The answer carries vat_check from a fresh readback (e-arveldaja can keep VAT that was asked to be removed) and warns when the payment reference changed. ${NO_PARALLEL_UPDATE_CONFIRM}`, {
     id: coerceId.describe("Invoice ID"),
-    data: jsonObjectInput.describe("Object with fields to update."),
+    data: jsonObjectInput.describe("Object with fields to update. items use the create_sale_invoice item shape (custom_title at most 200 characters; vat_rate 0 = no VAT)."),
   }, { ...mutate, title: "Update Sale Invoice" }, async ({ id, data }) => {
     const parsed = desandboxAllStrings(parseJsonObject(data, "data"));
     // Fresh read: the status gate must not act on a cached snapshot.
@@ -157,6 +358,10 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
     // Draft items get the same validation as create_sale_invoice.
     if (parsed.items !== undefined) {
       const items = desandboxAllStrings(parseSaleInvoiceItems(parsed.items));
+      const titleErrors = saleInvoiceItemTitleErrors(items);
+      if (titleErrors.length > 0) {
+        return toolError({ category: "sale_item_title_too_long", error: "Item title too long; nothing was sent", details: titleErrors });
+      }
       const [accounts, accountDimensions] = await Promise.all([
         api.readonly.getAccounts(),
         api.readonly.getAccountDimensions(),
@@ -167,6 +372,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
       }
       parsed.items = items;
     }
+    const requestedItems = parsed.items as Record<string, unknown>[] | undefined;
     // The API requires the complete item list for header-only draft updates.
     // Only PROJECT evidence permits sending ledger-bearing rows; confirmed or
     // unverified states retain their existing metadata-only policy.
@@ -187,18 +393,44 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
       summary: `Updated sale invoice ${id}`,
       details: { fields_changed: Object.keys(parsed) },
     });
+    const readback = await readBackSaleInvoice(api, id);
+    const { vat_check, warnings } = await saleInvoiceVatCheck(api, readback, requestedItems);
+    const refChange = bankRefChange(current, readback.invoice);
+    const allWarnings = [...warnings, ...refChange.warnings];
     return toolResponse({
       action: "updated",
       entity: "sale_invoice",
       id,
       message: `Updated sale invoice ${id}.`,
+      ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
+      extra: { vat_check, ...(refChange.change ? { bank_ref_number_changed: refChange.change } : {}) },
       raw: result,
     });
   });
 
   registerTool(server, "delete_sale_invoice", "Delete a sales invoice", idParam.shape, { ...destructive, title: "Delete Sale Invoice" }, lifecycleHandler("delete_sale_invoice", "Deleted", "sale_invoice", (id) => api.saleInvoices.delete(id)));
 
-  registerTool(server, "confirm_sale_invoice", "Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice.", idParam.shape, { ...destructive, title: "Confirm Sale Invoice" }, lifecycleHandler("confirm_sale_invoice", "Confirmed", "sale_invoice", (id) => api.saleInvoices.confirm(id)));
+  registerTool(server, "confirm_sale_invoice", `Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice. ${NO_PARALLEL_UPDATE_CONFIRM} Warns when confirming changed the payment reference (re-download the PDF before sending).`, idParam.shape, { ...destructive, title: "Confirm Sale Invoice" }, async ({ id }) => {
+    // Best-effort reads around the confirm: only for the reference-change warning.
+    const before = await readBackSaleInvoice(api, id);
+    const result = await api.saleInvoices.confirm(id);
+    logAudit({
+      tool: "confirm_sale_invoice", action: "CONFIRMED", entity_type: "sale_invoice", entity_id: id,
+      summary: `Confirmed sale invoice ${id}`,
+      details: {},
+    });
+    // No baseline, no comparison: skip the second read when the first failed.
+    const refChange = before.invoice ? bankRefChange(before.invoice, (await readBackSaleInvoice(api, id)).invoice) : { warnings: [] as string[] };
+    return toolResponse({
+      action: "confirmed",
+      entity: "sale_invoice",
+      id,
+      message: `Confirmed sale invoice ${id}.`,
+      ...(refChange.warnings.length > 0 ? { warnings: refChange.warnings } : {}),
+      ...(refChange.change ? { extra: { bank_ref_number_changed: refChange.change } } : {}),
+      raw: result,
+    });
+  });
 
   registerTool(server, "invalidate_sale_invoice",
     "Return a confirmed sale invoice to draft status for editing. Required before delete_sale_invoice against a CONFIRMED invoice. RPS § 10: corrections must stay traceable — record why and what replaces it.",
@@ -232,9 +464,20 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
     });
   });
 
-  registerTool(server, "get_sale_invoice_document", "Download sales invoice PDF (base64)", idParam.shape, { ...readOnly, title: "Download Invoice PDF" }, async ({ id }) => {
-    const result = await api.saleInvoices.getSystemPdf(id);
-    return { content: [{ type: "text", text: toMcpJson(result) }] };
+  registerTool(server, "get_sale_invoice_document", "Download sales invoice PDF (base64). The PDF exists only for a confirmed invoice.", idParam.shape, { ...readOnly, title: "Download Invoice PDF" }, async ({ id }) => {
+    try {
+      const result = await api.saleInvoices.getSystemPdf(id);
+      return { content: [{ type: "text", text: toMcpJson(result) }] };
+    } catch (error) {
+      if (isSaleInvoiceNotConfirmedError(error)) {
+        return toolError({
+          category: "sale_invoice_not_confirmed",
+          error: `Sale invoice ${id} is not confirmed: e-arveldaja creates the PDF only after confirm_sale_invoice.`,
+          next_action: "Confirm the invoice with confirm_sale_invoice (only after any update_sale_invoice has returned ok), then download the PDF again.",
+        });
+      }
+      throw error;
+    }
   });
 
   registerTool(server, "get_sale_invoice_xml",

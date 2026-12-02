@@ -173,6 +173,9 @@ describe("company VAT status", () => {
 
     const status = parseToolPayload<LimitedVatStatusPayload>((await call({ mode: "status" })).text);
     expect(status).toMatchObject({ status: "limited", source: "setting", vat_number: "EE102345678", effective_from: "2026-01-01" });
+    expect(status.settings_note).toContain("the API does not expose it");
+    expect(status.settings_note).toContain("KMS § 23 lg 2");
+    expect(status.settings_note).toContain("sale invoice footer");
     // A limited taxpayer with a VAT number is never treated as VAT-registered.
     expect(await isCompanyVatRegistered(api)).toBe(false);
   });
@@ -186,6 +189,7 @@ describe("company VAT status", () => {
     expect(refused.text).toContain("limited_vat_store_unavailable");
     const status = parseToolPayload<LimitedVatStatusPayload>((await call({ mode: "status" })).text);
     expect(status).toMatchObject({ status: "full", store_available: false });
+    expect(status.settings_note).toBeUndefined();
   });
 
   it("does not apply a reverse charge for a company that is not fully VAT-registered (foreign default or supplier history)", () => {

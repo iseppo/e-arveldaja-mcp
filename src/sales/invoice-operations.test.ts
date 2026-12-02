@@ -94,10 +94,12 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
     expect(outcome.ok).toBe(true);
     expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
-    expect(get).toHaveBeenCalledTimes(2);
-    expect(invalidateListCache).toHaveBeenCalledTimes(2);
+    // prepare snapshot, execute snapshot, then the post-confirm reference reread.
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(invalidateListCache).toHaveBeenCalledTimes(3);
     expect(invalidateListCache.mock.invocationCallOrder[1]!).toBeLessThan(get.mock.invocationCallOrder[1]!);
     expect(get.mock.invocationCallOrder[1]!).toBeLessThan(confirm.mock.invocationCallOrder[0]!);
+    expect(get.mock.invocationCallOrder[2]!).toBeGreaterThan(confirm.mock.invocationCallOrder[0]!);
   });
 
   it("R1: changing the last line of a 250-line reviewed invoice refuses confirmation", async () => {
@@ -177,8 +179,9 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     expect(executed.ok).toBe(true);
     expect(replayed.ok).toBe(false);
     expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
-    expect(get).toHaveBeenCalledTimes(2);
-    expect(invalidateListCache).toHaveBeenCalledTimes(2);
+    // prepare + execute snapshots and the post-confirm reference reread; the replay reads nothing.
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(invalidateListCache).toHaveBeenCalledTimes(3);
     expect(invalidateListCache.mock.invocationCallOrder[0]!).toBeLessThan(get.mock.invocationCallOrder[0]!);
     expect(invalidateListCache.mock.invocationCallOrder[1]!).toBeLessThan(get.mock.invocationCallOrder[1]!);
     expect(get).toHaveBeenCalledBefore(confirm);
@@ -1165,5 +1168,105 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const good = await ops.run({ mode: "execute", action: "recurring", planHandle: handle, payload: validParams });
     expect(good.ok).toBe(true);
     expect(create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("SaleInvoiceOperations VAT readback, reference changes and clear errors", () => {
+  const draftWithVat = (extra: Record<string, unknown> = {}) => ({
+    id: 5, status: "PROJECT", net_price: 2500, vat20_price: 600, gross_price: 3100, bank_ref_number: "1000001",
+    items: [{ products_id: 5, custom_title: "Consulting", amount: 1, unit_net_price: 2500, vat_rate: 24, vat_amount: 600 }],
+    ...extra,
+  });
+  const noVatItems = [{ products_id: 5, custom_title: "Consulting", amount: 1, unit_net_price: 2500, vat_rate: 0 }];
+  // A VAT number with no stored status: the non-VAT-payer check stays silent, so only vat_replaced is in play.
+  const vatReadonly = { getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE100000009" }) };
+
+  async function prepareAndExecute(ops: ReturnType<typeof createSaleInvoiceOperations>, action: "create" | "update" | "confirm", id: number | undefined, payload?: Record<string, unknown>) {
+    const prepared = await ops.run({ mode: "prepare", action, ...(id !== undefined ? { id } : {}), ...(payload ? { payload } : {}) });
+    if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error(`prepare failed: ${JSON.stringify(prepared)}`);
+    return ops.run({ mode: "execute", action, ...(id !== undefined ? { id } : {}), planHandle: prepared.value.planHandle, ...(payload ? { payload } : {}) });
+  }
+
+  it("create: a line sent with vat_rate 0 that reads back with VAT gets vat_check vat_replaced and a warning", async () => {
+    const get = vi.fn().mockResolvedValue(draftWithVat({ id: 500 }));
+    const ops = createSaleInvoiceOperations(makeApi({ get }, vatReadonly), createTestRuntimeSafetyContext());
+    const outcome = await prepareAndExecute(ops, "create", undefined, { clients_id: 3, cl_templates_id: 1, create_date: "2026-11-30", journal_date: "2026-11-30", term_days: 14, items: noVatItems });
+    if (!outcome.ok || outcome.value.mode !== "execute") throw new Error("execute failed");
+    expect(get).toHaveBeenCalledWith(500);
+    expect(outcome.value.vatCheck).toMatchObject({ status: "warning", findings: ["vat_replaced"], invoice_vat: 600 });
+    expect(outcome.value.warnings![0]).toContain("e-arveldaja replaced the requested VAT");
+  });
+
+  it("update: reports replaced VAT and a changed payment reference", async () => {
+    const get = vi.fn()
+      .mockResolvedValueOnce(draftWithVat())
+      .mockResolvedValueOnce(draftWithVat({ bank_ref_number: "1000014" }));
+    const update = vi.fn().mockResolvedValue({ code: 200, messages: ["Invoice saved."] });
+    const ops = createSaleInvoiceOperations(makeApi({ get, update }, vatReadonly), createTestRuntimeSafetyContext());
+    const outcome = await prepareAndExecute(ops, "update", 5, { items: noVatItems });
+    if (!outcome.ok || outcome.value.mode !== "execute") throw new Error("execute failed");
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(outcome.value.vatCheck!.findings).toEqual(["vat_replaced"]);
+    expect(outcome.value.bankRefNumberChanged).toEqual({ before: "1000001", after: "1000014" });
+    expect(outcome.value.warnings).toEqual([
+      expect.stringContaining("replaced the requested VAT"),
+      expect.stringMatching(/changed from 1000001 to 1000014/),
+    ]);
+  });
+
+  it("update: an unchanged VAT-free readback adds no warnings", async () => {
+    const clean = { id: 5, status: "PROJECT", net_price: 2500, vat20_price: 0, gross_price: 2500, bank_ref_number: "1000001", items: [{ products_id: 5, custom_title: "Consulting", amount: 1, vat_rate: 0, vat_amount: 0 }] };
+    const ops = createSaleInvoiceOperations(makeApi({ get: vi.fn().mockResolvedValue(clean) }), createTestRuntimeSafetyContext());
+    const outcome = await prepareAndExecute(ops, "update", 5, { items: noVatItems });
+    if (!outcome.ok || outcome.value.mode !== "execute") throw new Error("execute failed");
+    expect(outcome.value.vatCheck).toMatchObject({ status: "ok", findings: [] });
+    expect(outcome.value.warnings).toBeUndefined();
+    expect(outcome.value.bankRefNumberChanged).toBeUndefined();
+  });
+
+  it("confirm: warns when confirming changed the payment reference; unchanged stays plain", async () => {
+    const before = { id: 5, status: "PROJECT", gross_price: 10, bank_ref_number: "1000001", items: [] };
+    const get = vi.fn().mockResolvedValueOnce(before).mockResolvedValueOnce(before).mockResolvedValueOnce({ ...before, status: "CONFIRMED", bank_ref_number: "1000027" });
+    const confirm = vi.fn().mockResolvedValue({});
+    const ops = createSaleInvoiceOperations(makeApi({ get, confirm }), createTestRuntimeSafetyContext());
+    const outcome = await prepareAndExecute(ops, "confirm", 5);
+    if (!outcome.ok || outcome.value.mode !== "execute") throw new Error("execute failed");
+    expect(outcome.value.bankRefNumberChanged).toEqual({ before: "1000001", after: "1000027" });
+    expect(outcome.value.warnings![0]).toContain("download the document again");
+
+    const same = createSaleInvoiceOperations(makeApi({ get: vi.fn().mockResolvedValue(before) }), createTestRuntimeSafetyContext());
+    const plain = await prepareAndExecute(same, "confirm", 5);
+    if (!plain.ok || plain.value.mode !== "execute") throw new Error("execute failed");
+    expect(plain.value.warnings).toBeUndefined();
+    expect(plain.value.bankRefNumberChanged).toBeUndefined();
+  });
+
+  it("a title over 200 characters is refused at prepare (no plan) for create and update", async () => {
+    const create = vi.fn();
+    const update = vi.fn();
+    const ops = createSaleInvoiceOperations(makeApi({ create, update }), createTestRuntimeSafetyContext());
+    const longItems = [{ products_id: 5, custom_title: "x".repeat(201), amount: 1 }];
+    for (const action of ["create", "update"] as const) {
+      const prepared = await ops.run({ mode: "prepare", action, ...(action === "update" ? { id: 5 } : {}), payload: { clients_id: 3, items: longItems } });
+      expect(prepared.ok).toBe(false);
+      if (prepared.ok) throw new Error("plan issued");
+      expect(prepared.error.code).toBe("sale_item_title_too_long");
+      expect(prepared.error.message).toContain("item 1 custom_title is 201 characters");
+    }
+    expect(create).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("read document on an unconfirmed invoice maps the 409 to sale_invoice_not_confirmed; other errors pass through", async () => {
+    const getSystemPdf = vi.fn()
+      .mockRejectedValueOnce(new HttpError("API error 409", 409, "GET", "/sale_invoices/5/pdf_system", { upstream_detail: "Invoice is not confirmed." }))
+      .mockRejectedValueOnce(new HttpError("API error 500", 500, "GET", "/sale_invoices/5/pdf_system"));
+    const ops = createSaleInvoiceOperations(makeApi({ getSystemPdf }), createTestRuntimeSafetyContext());
+    const outcome = await ops.run({ mode: "read", action: "document", id: 5 });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) throw new Error("unexpected");
+    expect(outcome.error.code).toBe("sale_invoice_not_confirmed");
+    expect(outcome.error.message).toContain("creates the PDF only after it is confirmed");
+    await expect(ops.run({ mode: "read", action: "document", id: 5 })).rejects.toBeInstanceOf(HttpError);
   });
 });

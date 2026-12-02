@@ -8,6 +8,7 @@ import {
   COMPANY_VAT_STATUS_UNKNOWN,
   CompanyVatStatusUnknownError,
   LIMITED_VAT_STORE_FILE,
+  cachedCompanyVatStatus,
   companyVatStatusFromInfo,
   isCompanyVatRegistered,
   limitedVatStore,
@@ -462,5 +463,26 @@ describe("review fixes: fresh /vat_info for a decision bound to the number (find
     expect(getVatInfo).toHaveBeenLastCalledWith();
     await resolveCompanyVatStatus({ readonly: { getVatInfo } }, { freshVatInfo: true });
     expect(getVatInfo).toHaveBeenLastCalledWith({ fresh: true });
+  });
+});
+
+describe("cachedCompanyVatStatus (stored evidence only)", () => {
+  it("returns the stored EMTA answer of any age and never asks EMTA", async () => {
+    const fake = fakeEmtaFetch(emtaAnswerHtml([LIMITED_ROW]));
+    await companyVatStatusFromInfo({ vat_number: LIMITED_NUMBER }, { emta: { fetch: fake.impl }, now: at(0) });
+    resetEmtaKmkrCache();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    expect(cachedCompanyVatStatus({ vat_number: LIMITED_NUMBER }, at(30 * DAY)())).toMatchObject({ status: "limited", source: "emta_lookup", lookup: { stale: true } });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fake.queries()).toHaveLength(1);
+  });
+
+  it("is unknown with nothing stored, none without a number, and the owner decision wins", () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    expect(cachedCompanyVatStatus({ vat_number: FULL_NUMBER }).status).toBe("unknown");
+    expect(cachedCompanyVatStatus({}).status).toBe("none");
+    limitedVatStore.upsert([ownerRecord("limited", FULL_NUMBER)]);
+    expect(cachedCompanyVatStatus({ vat_number: FULL_NUMBER })).toMatchObject({ status: "limited", source: "setting" });
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

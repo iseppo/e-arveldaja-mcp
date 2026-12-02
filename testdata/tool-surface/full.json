@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 150,
-    "toolsListBytes": 196585,
-    "descriptionsBytes": 32405,
-    "inputSchemasBytes": 127936,
+    "toolsListBytes": 197853,
+    "descriptionsBytes": 33306,
+    "inputSchemasBytes": 128303,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5842
@@ -1932,7 +1932,7 @@
                 "type": "string"
               }
             ],
-            "description": "Invoice items [{products_id, custom_title, amount, unit_net_price, sale_accounts_id?, sale_accounts_dimensions_id?, vat_accounts_id?, cl_sale_articles_id?, discount_percent?, projects_project_id?, projects_location_id?, projects_person_id?}]. sale_accounts_dimensions_id is REQUIRED when the revenue account has dimensions. To apply a percentage discount, provide unit_net_price so the server can derive the absolute line discount_amount; an explicit discount_amount is preserved. total_net_price alone does not apply the discount in the API. Note: SaleInvoicesItems schema has no vat_accounts_dimensions_id field — only the purchase side does."
+            "description": "Invoice items [{products_id, custom_title, amount, unit_net_price, sale_accounts_id?, sale_accounts_dimensions_id?, vat_accounts_id?, vat_rate?, cl_sale_articles_id?, discount_percent?, projects_project_id?, projects_location_id?, projects_person_id?}]. custom_title is at most 200 characters. vat_rate is the line VAT percent (0 = no VAT); e-arveldaja may replace it with the product's sale-article VAT, so check vat_check in the answer. sale_accounts_dimensions_id is REQUIRED when the revenue account has dimensions. To apply a percentage discount, provide unit_net_price so the server can derive the absolute line discount_amount; an explicit discount_amount is preserved. total_net_price alone does not apply the discount in the API. Note: SaleInvoicesItems schema has no vat_accounts_dimensions_id field — only the purchase side does."
           },
           "journal_date": {
             "description": "Turnover date (YYYY-MM-DD)",
@@ -1980,7 +1980,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first.",
+      "description": "Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first. The answer carries vat_check from a fresh readback (e-arveldaja can keep VAT that was asked to be removed) and warns when the payment reference changed. Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -2001,7 +2001,7 @@
                 "type": "string"
               }
             ],
-            "description": "Object with fields to update."
+            "description": "Object with fields to update. items use the create_sale_invoice item shape (custom_title at most 200 characters; vat_rate 0 = no VAT)."
           },
           "id": {
             "description": "Invoice ID",
@@ -2056,7 +2056,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice.",
+      "description": "Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice. Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed). Warns when confirming changed the payment reference (re-download the PDF before sending).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -2196,7 +2196,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Download sales invoice PDF (base64)",
+      "description": "Download sales invoice PDF (base64). The PDF exists only for a confirmed invoice.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6827,7 +6827,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload).",
+      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6887,7 +6887,7 @@
                 "type": "string"
               }
             ],
-            "description": "create/update fields, send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."
+            "description": "create/update fields (items: custom_title at most 200 characters; vat_rate 0 = no VAT), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."
           },
           "payment_status": {
             "description": "read=list: PAID|PARTIALLY_PAID|NOT_PAID (unpaid rows read back with payment_status \"\" or null).",

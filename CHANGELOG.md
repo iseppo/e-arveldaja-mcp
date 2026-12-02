@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **When a sales invoice is saved, the answer now says whether e-arveldaja really applied the VAT you asked for.** Before, e-arveldaja could answer "Invoice saved." while keeping VAT on a line sent without VAT (for example while its "limited VAT payer" setting forces the product's VAT), and nothing told you. Details: `create_sale_invoice`, `update_sale_invoice` and `manage_sale_invoice` re-read the invoice and return `vat_check` (`vat_replaced`, `vat_on_non_vat_payer`, invoice VAT, lines with unrequested VAT, the company's VAT status from stored evidence only — no EMTA call; a finding based on a stored EMTA lookup older than 7 days says so in `company_vat_status_stale_since`). Lines are paired by row id, by position only when there are no ids and the counts match. The warning names the likely causes and the options (a VAT-free sale article or product, or the owner changing the setting); nothing is changed automatically. `items[].vat_rate` is now documented.
+- **You are told when a sales invoice's payment reference changes, so you don't send an old PDF.** Before, each invalidate → update → confirm could quietly give the invoice a new reference number while a PDF downloaded earlier still had the old one. Details: update and confirm (also in `manage_sale_invoice`) compare `bank_ref_number` before and after and return `bank_ref_number_changed {before, after}` with a warning to download the document again.
+- **Clearer errors for overly long line titles and for downloading the PDF too early.** Details: an item `custom_title` over 200 characters is refused before anything is sent (`sale_item_title_too_long`; in `manage_sale_invoice` at prepare, no plan issued); reading the PDF of an unconfirmed invoice returns `sale_invoice_not_confirmed` ("the PDF exists only after confirmation"); the update and confirm descriptions say not to run them in parallel.
+
+### Changed
+
+- **The limited-VAT status explains how e-arveldaja's own "limited VAT payer" setting relates to the EMTA registration.** Details: `limited_vat` `mode: "status"` returns `settings_note` when the status is limited: the setting is not readable through the API; the EMTA registration and the monthly check continue until EMTA removes it (no earlier than two years after registration, KMS § 23 lg 2); while the setting is on, invoice footers print the VAT number.
+
 ## [0.47.1] - 2026-12-01
 
 ### Fixed

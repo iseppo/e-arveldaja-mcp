@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { registerManageSaleInvoiceTool } from "./manage-sale-invoice.js";
+import { registerManageSaleInvoiceTool, type ManageSaleInvoiceExecutePayload } from "./manage-sale-invoice.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import type { ApiContext } from "../tools/crud-tools.js";
@@ -186,5 +187,24 @@ describe("manage_sale_invoice façade", () => {
     expect(result.isError).toBe(true);
     expect(parse(result).category).toBe("plan_handle_required");
     expect(confirm).not.toHaveBeenCalled();
+  });
+});
+
+describe("manage_sale_invoice VAT readback and reference warnings", () => {
+  it("execute update surfaces vat_check, bank_ref_number_changed and warnings", async () => {
+    const get = vi.fn()
+      .mockResolvedValueOnce({ id: 5, status: "PROJECT", bank_ref_number: "1000001", items: [] })
+      .mockResolvedValueOnce({ id: 5, status: "PROJECT", net_price: 2500, vat20_price: 600, gross_price: 3100, bank_ref_number: "1000014", items: [{ products_id: 5, custom_title: "Consulting", amount: 1, vat_rate: 24, vat_amount: 600 }] });
+    const handler = setup(makeApi({ get, update: vi.fn().mockResolvedValue({}) }));
+    const payload = { items: [{ products_id: 5, custom_title: "Consulting", amount: 1, unit_net_price: 2500, vat_rate: 0 }] };
+    const prepared = parseToolPayload<{ plan_handle: string }>((await handler({ mode: "prepare", action: "update", id: 5, payload })).content[0]!.text);
+    const result = await handler({ mode: "execute", action: "update", id: 5, plan_handle: prepared.plan_handle, payload });
+    const body = parseToolPayload<ManageSaleInvoiceExecutePayload>(result.content[0]!.text);
+    expect(result.isError).toBeUndefined();
+    // This harness has no VAT number, so the company also counts as a non-VAT payer.
+    expect(body.vat_check).toMatchObject({ findings: ["vat_replaced", "vat_on_non_vat_payer"], invoice_vat: 600, company_vat_status: "none" });
+    expect(body.bank_ref_number_changed).toEqual({ before: "1000001", after: "1000014" });
+    expect(body.warnings).toHaveLength(3);
+    expect(body.mutation_occurred).toBe(true);
   });
 });

@@ -1,3 +1,4 @@
+import type { SaleInvoiceBankRefChange, SaleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import type { OperationOutcome } from "../operation-outcome.js";
 import type { SaleInvoice } from "../types/api.js";
 
@@ -69,6 +70,11 @@ export interface SaleInvoiceExecuteResult {
   readonly action: SaleInvoiceMutationAction;
   readonly id?: number;
   readonly result: unknown;
+  /** create / update: VAT check of the fresh readback. */
+  readonly vatCheck?: SaleInvoiceVatCheck;
+  /** update / confirm: present only when the payment reference changed. */
+  readonly bankRefNumberChanged?: SaleInvoiceBankRefChange;
+  readonly warnings?: readonly string[];
 }
 export type SaleInvoiceOperationResult = SaleInvoiceReadResult | SaleInvoicePrepareResult | SaleInvoiceExecuteResult
   | Readonly<{ mode: "recovery"; action: "create"; status: "released"; releasedMarker: string }>;

@@ -10,6 +10,7 @@ import type { ApiContext } from "../tools/crud-tools.js";
 import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { createSaleInvoiceOperations } from "../sales/invoice-operations.js";
 import { failureResponsePayload } from "../operation-outcome.js";
+import { type SaleInvoiceBankRefChange, type SaleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import type {
   SaleInvoiceMutationAction,
   SaleInvoiceReadAction,
@@ -45,6 +46,20 @@ function renderRead(value: SaleInvoiceReadResult, view: "brief" | "full" | undef
   return { mode: "read", action: value.action, data: value.data };
 }
 
+/** The manage_sale_invoice mode='execute' success payload. */
+export interface ManageSaleInvoiceExecutePayload {
+  mode: "execute";
+  action: SaleInvoiceMutationAction;
+  id?: number;
+  result: unknown;
+  /** create / update: VAT check of a fresh readback (e-arveldaja can keep VAT that was asked to be removed). */
+  vat_check?: SaleInvoiceVatCheck;
+  /** update / confirm: present only when the payment reference changed. */
+  bank_ref_number_changed?: SaleInvoiceBankRefChange;
+  warnings?: string[];
+  mutation_occurred: true;
+}
+
 interface ManageArgs {
   mode?: "read" | "prepare" | "execute";
   action?: string;
@@ -71,14 +86,14 @@ export function registerManageSaleInvoiceTool(
 
   registerTool(server,
     "manage_sale_invoice",
-    "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload).",
+    "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
     {
       mode: z.enum(["read", "prepare", "execute"]).optional().describe("read (default), prepare (mint plan handle), or execute (consume it)."),
       action: z.string().optional().describe("read: list|get|document|xml|delivery_options. prepare/execute: create|update|delete|confirm|invalidate|send|recurring."),
       id: coerceId.optional().describe("Invoice ID (required for everything except list/create/recurring)."),
       plan_handle: z.string().optional().describe("Execution-plan handle from mode='prepare'. Required for mode='execute'."),
       release_indeterminate: z.string().optional().describe("prepare create only: explicitly release an uncertain-create marker after the owner checks no invoice exists and the earlier POST can no longer complete. This call issues no plan; prepare again separately."),
-      payload: jsonObjectInput.optional().describe("create/update fields, send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."),
+      payload: jsonObjectInput.optional().describe("create/update fields (items: custom_title at most 200 characters; vat_rate 0 = no VAT), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."),
       view: z.enum(["brief", "full"]).optional().describe("read=list: brief (default) or full."),
       page: z.number().int().positive().optional().describe("read=list: page number."),
       date_from: z.string().optional().describe("read=list: revenue date on/after (YYYY-MM-DD)."),
@@ -151,7 +166,15 @@ export function registerManageSaleInvoiceTool(
       // e-arveldaja with the response denying any write.
       if (!outcome.ok) return textResult(failureResponsePayload(outcome.error), true);
       if (outcome.value.mode !== "execute") return textResult({ error: "unexpected", category: "internal" }, true);
-      return textResult({ mode: "execute", action, ...(outcome.value.id !== undefined ? { id: outcome.value.id } : {}), result: outcome.value.result, mutation_occurred: true });
+      const value = outcome.value;
+      const executed: ManageSaleInvoiceExecutePayload = {
+        mode: "execute", action, ...(value.id !== undefined ? { id: value.id } : {}), result: value.result,
+        ...(value.vatCheck !== undefined ? { vat_check: value.vatCheck } : {}),
+        ...(value.bankRefNumberChanged !== undefined ? { bank_ref_number_changed: value.bankRefNumberChanged } : {}),
+        ...(value.warnings !== undefined ? { warnings: [...value.warnings] } : {}),
+        mutation_occurred: true,
+      };
+      return textResult({ ...executed });
     },
   );
 }

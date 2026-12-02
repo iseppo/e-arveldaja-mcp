@@ -13,7 +13,8 @@ import { decodeApiResponseCritical, decodeInvoiceStatusCritical } from "../api/c
 import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
 import { validateOptionalStrictDateRange } from "../strict-date.js";
 import { validateSaleInvoiceItemDimensions } from "../account-validation.js";
-import { parseSaleInvoiceItems, prepareSaleInvoiceItemsForHeaderUpdate, tagNotes, validateUpdateFields } from "../tools/crud/shared.js";
+import { parseSaleInvoiceItems, prepareSaleInvoiceItemsForHeaderUpdate, saleInvoiceItemTitleErrors, tagNotes, validateUpdateFields } from "../tools/crud/shared.js";
+import { bankRefChange, isSaleInvoiceNotConfirmedError, readBackSaleInvoice, saleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import { logAudit } from "../audit-log.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import {
@@ -45,6 +46,15 @@ function confirmationSnapshotDigest(invoice: SaleInvoice): string {
  * when a required field (source_month/target_date/target_journal_date) is
  * missing or the wrong type. Fields are desandboxed at this write boundary.
  */
+/**
+ * Item titles over the API limit, refused at prepare: no plan is issued, and
+ * execute replays only the payload a plan bound, so no write sees them.
+ */
+function titleLimitFailure(items: readonly { custom_title?: unknown }[]): OperationOutcome<never> | undefined {
+  const errors = saleInvoiceItemTitleErrors(items);
+  return errors.length > 0 ? fail("sale_item_title_too_long", `Item title too long; nothing was sent. ${errors.join(" ")}`) : undefined;
+}
+
 function parseRecurringParams(payload: Record<string, unknown> | undefined): RecurringCloneParams | undefined {
   if (!payload) return undefined;
   const p = desandboxAllStrings(payload) as Record<string, unknown>;
@@ -276,7 +286,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       case "get":
         return ok({ mode: "read", action: "get", data: await this.api.saleInvoices.get(input.id!) });
       case "document":
-        return ok({ mode: "read", action: "document", data: await this.api.saleInvoices.getSystemPdf(input.id!) });
+        try {
+          return ok({ mode: "read", action: "document", data: await this.api.saleInvoices.getSystemPdf(input.id!) });
+        } catch (error) {
+          if (!isSaleInvoiceNotConfirmedError(error)) throw error;
+          return fail("sale_invoice_not_confirmed", `Sale invoice ${input.id!} is not confirmed: e-arveldaja creates the PDF only after it is confirmed (manage_sale_invoice prepare/execute action='confirm', only after any update has succeeded). Then read the document again.`);
+        }
       case "xml":
         return ok({ mode: "read", action: "xml", data: await this.api.saleInvoices.getSystemXml(input.id!) });
       case "delivery_options":
@@ -359,9 +374,15 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       const conflict = clientInputConflict(input.payload);
       if (conflict) return conflict;
     }
-    if (input.action === "update" && input.payload?.items !== undefined) {
-      try { parseSaleInvoiceItems(input.payload.items); }
-      catch (error) { return fail("invalid_sale_invoice_items", error instanceof Error ? error.message : String(error)); }
+    if ((input.action === "update" || input.action === "create") && input.payload?.items !== undefined) {
+      let items;
+      try { items = desandboxAllStrings(parseSaleInvoiceItems(input.payload.items)); }
+      catch (error) {
+        if (input.action === "create") items = undefined;
+        else return fail("invalid_sale_invoice_items", error instanceof Error ? error.message : String(error));
+      }
+      const tooLong = items && titleLimitFailure(items);
+      if (tooLong) return tooLong;
     }
     // Bind the DESANDBOXED payload fingerprint for create/update/send so the
     // execute-time drift check rejects a changed payload (amounts, line items,
@@ -530,6 +551,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     let boundArgs: PlanRecord;
     let recurringSourceIds: ReadonlySet<number> | undefined;
     let recurringPayloadDigests: ReadonlyMap<number, string> | undefined;
+    let confirmSnapshot: SaleInvoice | undefined;
     if (input.action === "recurring") {
       // Recompute the reviewed preview (read-only dry run) so the bound
       // would-create set is compared against what execute would do NOW.
@@ -545,7 +567,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       boundArgs = saleMutationFingerprint(input.action, input.id, input.payload);
     } else if (input.action === "confirm" && input.id !== undefined) {
       let invoiceSnapshot: SaleInvoice;
-      try { invoiceSnapshot = await this.freshConfirmationSnapshot(input.id); }
+      try { invoiceSnapshot = confirmSnapshot = await this.freshConfirmationSnapshot(input.id); }
       catch { return fail("plan_drift", "The sale invoice could not be reread before confirmation. Prepare and review it again. Nothing was written.", "never", { reason: "source_read_failed" }); }
       boundArgs = { action: input.action, invoice_id: input.id, invoice_snapshot_sha256: confirmationSnapshotDigest(invoiceSnapshot) };
     } else {
@@ -563,7 +585,15 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       case "create": return this.executeCreate(input);
       case "update": return this.executeUpdate(input);
       case "delete": return this.executeSimple("delete", input.id!, () => this.api.saleInvoices.delete(input.id!));
-      case "confirm": return this.executeSimple("confirm", input.id!, () => this.api.saleInvoices.confirm(input.id!));
+      case "confirm": {
+        const outcome = await this.executeSimple("confirm", input.id!, () => this.api.saleInvoices.confirm(input.id!));
+        if (!outcome.ok || outcome.value.mode !== "execute") return outcome;
+        // Best-effort reread: only for the reference-change warning.
+        const refChange = bankRefChange(confirmSnapshot, (await readBackSaleInvoice(this.api, input.id!)).invoice);
+        return refChange.change
+          ? ok({ ...outcome.value, bankRefNumberChanged: refChange.change, warnings: refChange.warnings })
+          : outcome;
+      }
       case "invalidate": return this.executeSimple("invalidate", input.id!, () => this.api.saleInvoices.invalidate(input.id!));
       case "send": return this.executeSend(input);
       case "recurring": {
@@ -803,7 +833,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       summary: `Created sale invoice for client ${String(params.clients_id)}`,
       details: { clients_id: params.clients_id },
     });
-    return ok({ mode: "execute", action: "create", result });
+    const { vat_check, warnings } = await saleInvoiceVatCheck(
+      this.api,
+      await readBackSaleInvoice(this.api, decodeApiResponseCritical(result).created_object_id),
+      items as unknown as Record<string, unknown>[],
+    );
+    return ok({ mode: "execute", action: "create", result, vatCheck: vat_check, ...(warnings.length > 0 ? { warnings } : {}) });
   }
 
   private async executeUpdate(input: SaleInvoiceExecuteInput): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
@@ -830,6 +865,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         return fail("invoice_status_unverified", `Sale invoice ${input.id!} is not a PROJECT draft; ledger-bearing fields cannot be edited. ${updateErrors.join(" ")}`);
       }
     }
+    let requestedItems: Record<string, unknown>[] | undefined;
     if (status === "PROJECT") {
       if (parsed.items !== undefined) {
         let items;
@@ -839,6 +875,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         const errors = validateSaleInvoiceItemDimensions(items, accounts, dimensions);
         if (errors.length) return fail("account_validation_failed", `Account validation failed: ${errors.join("; ")}`);
         parsed.items = items;
+        requestedItems = items as unknown as Record<string, unknown>[];
       } else if (current.items !== undefined) {
         try { parsed.items = prepareSaleInvoiceItemsForHeaderUpdate(desandboxAllStrings(current.items)); }
         catch (error) { return fail("sale_row_rounding_requires_review", `${error instanceof Error ? error.message : String(error)}. Provide explicitly reviewed items with the intended absolute discount_amount; no update was sent.`); }
@@ -849,7 +886,15 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       tool: "manage_sale_invoice", action: "UPDATED", entity_type: "sale_invoice", entity_id: input.id!,
       summary: `Updated sale invoice ${input.id!}`, details: { fields_changed: Object.keys(parsed) },
     });
-    return ok({ mode: "execute", action: "update", id: input.id!, result });
+    const readback = await readBackSaleInvoice(this.api, input.id!);
+    const { vat_check, warnings } = await saleInvoiceVatCheck(this.api, readback, requestedItems);
+    const refChange = bankRefChange(current, readback.invoice);
+    const allWarnings = [...warnings, ...refChange.warnings];
+    return ok({
+      mode: "execute", action: "update", id: input.id!, result, vatCheck: vat_check,
+      ...(refChange.change ? { bankRefNumberChanged: refChange.change } : {}),
+      ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
+    });
   }
 
   /** Both the approval card and the final check must bypass cached drafts. */

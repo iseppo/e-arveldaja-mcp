@@ -129,6 +129,13 @@ export interface LimitedVatStatusPayload {
   /** Why the EMTA lookup failed (status `unknown`). */
   lookup_error?: string;
   explanation: string;
+  /**
+   * Only for status `limited`: e-arveldaja's own "limited VAT payer" company
+   * setting is not exposed by the API (`/vat_info` = vat_number +
+   * tax_refnumber), so it cannot be compared with EMTA; this says what the
+   * setting does and does not change.
+   */
+  settings_note?: string;
   /** Only for status `none`: foreign service candidates already in the books (read-only estimate). */
   registration_check?: {
     candidate_invoice_count: number;
@@ -212,6 +219,12 @@ function wrapView<T extends { supplier: string; number: string }>(row: T): T {
 // status
 // ---------------------------------------------------------------------------
 
+/** Status `limited`: what e-arveldaja's own "limited VAT payer" setting does and does not change. */
+export const LIMITED_VAT_SETTINGS_NOTE =
+  "e-arveldaja has its own \"limited VAT payer\" (piiratud käibemaksukohustuslane) company setting; the API does not expose it, so it cannot be compared with EMTA here. " +
+  "The EMTA registration applies whatever that setting says: the monthly check (mode \"month\", KMS § 30 foreign services) stays needed until EMTA removes the registration, which is possible no earlier than 2 years after registration (KMS § 23 lg 2). " +
+  "While the setting is on, e-arveldaja prints the company's VAT number in every sale invoice footer and can force the product's sale-article VAT onto sale invoices; with it off, the footer says \"ei ole KM kohustuslane\". Changing the setting is the owner's decision.";
+
 async function buildStatus(api: ApiContext): Promise<LimitedVatStatusPayload> {
   const resolved = await resolveCompanyVatStatus(api);
   const base = {
@@ -253,6 +266,7 @@ async function buildStatus(api: ApiContext): Promise<LimitedVatStatusPayload> {
     return {
       ...base,
       explanation: `Limited taxpayer: no input-VAT deduction, no reverse-charge input leg on purchase invoices. Run mode "month" for each month with foreign services, after the purchase invoices are confirmed and before the 20th of the following month.${lookupNote}`,
+      settings_note: LIMITED_VAT_SETTINGS_NOTE,
     };
   }
   const [clients, invoices] = await Promise.all([api.clients.listAll(), api.purchaseInvoices.listAll()]);
