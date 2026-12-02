@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-02
+
 ### Fixed
 
 - **When a sales invoice is saved, the answer now says whether e-arveldaja really applied the VAT you asked for.** Before, e-arveldaja could answer "Invoice saved." while keeping VAT on a line sent without VAT (for example while its "limited VAT payer" setting forces the product's VAT), and nothing told you. Details: `create_sale_invoice`, `update_sale_invoice` and `manage_sale_invoice` re-read the invoice and return `vat_check` (`vat_replaced`, `vat_on_non_vat_payer`, invoice VAT, lines with unrequested VAT, the company's VAT status from stored evidence only — no EMTA call; a finding based on a stored EMTA lookup older than 7 days says so in `company_vat_status_stale_since`). Lines are paired by row id only while e-arveldaja keeps the ids; it gives rows new ids on every update, so otherwise they are paired by position when the counts match (live-verified: rows come back in the order sent). The warning names the likely causes and the options (a VAT-free sale article or product, or the owner changing the setting); nothing is changed automatically. `items[].vat_rate` is now documented.
