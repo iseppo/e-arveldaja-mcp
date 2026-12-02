@@ -60,6 +60,18 @@ export interface ManageSaleInvoiceExecutePayload {
   mutation_occurred: true;
 }
 
+/**
+ * The plan binds only a digest of the reviewed payload, not the payload, so
+ * execute must be sent the same action, id and payload again (anything else
+ * is plan_drift).
+ */
+export function executeNextStep(action: SaleInvoiceMutationAction, id: number | undefined): string {
+  const idText = id !== undefined ? ` id=${id}` : "";
+  const bindsPayload = action === "create" || action === "update" || action === "send" || action === "recurring";
+  return `After explicit approval, call manage_sale_invoice mode='execute' action='${action}'${idText} with this plan_handle` +
+    (bindsPayload ? " and exactly the same payload as this prepare (the plan stores only its fingerprint; an omitted or changed payload is refused as plan_drift)." : ".");
+}
+
 interface ManageArgs {
   mode?: "read" | "prepare" | "execute";
   action?: string;
@@ -86,7 +98,7 @@ export function registerManageSaleInvoiceTool(
 
   registerTool(server,
     "manage_sale_invoice",
-    "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
+    "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle and the same action, id and payload runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
     {
       mode: z.enum(["read", "prepare", "execute"]).optional().describe("read (default), prepare (mint plan handle), or execute (consume it)."),
       action: z.string().optional().describe("read: list|get|document|xml|delivery_options. prepare/execute: create|update|delete|confirm|invalidate|send|recurring."),
@@ -148,7 +160,7 @@ export function registerManageSaleInvoiceTool(
           action,
           plan_handle: outcome.value.planHandle,
           projection: outcome.value.projection,
-          next_step: `After explicit approval, call manage_sale_invoice mode='execute' action='${action}' with this plan_handle.`,
+          next_step: executeNextStep(action, args.id),
           mutation_occurred: false,
         });
       }

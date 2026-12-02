@@ -2,8 +2,8 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 39542,
-    "descriptionsBytes": 6172,
+    "toolsListBytes": 39578,
+    "descriptionsBytes": 6208,
     "inputSchemasBytes": 28500,
     "largestTool": {
       "name": "process_accounting_document",
@@ -955,7 +955,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
+      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle and the same action, id and payload runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
       "execution": {
         "taskSupport": "forbidden"
       },

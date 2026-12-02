@@ -130,17 +130,22 @@ async function companyStatusForCheck(api: ApiContext): Promise<ResolvedCompanyVa
 }
 
 /**
- * The readback line for each requested item: by row `id` when the request
- * carries one; by position only when no requested item has an id and the
- * counts are equal (e-arveldaja may return rows in its own order).
+ * The readback line for each requested item. When every requested row id is
+ * still on the invoice, by id (lines sent without an id stay unpaired);
+ * otherwise by position when the counts are equal: e-arveldaja reissues
+ * every row id on each update and returns the rows in the order sent
+ * (live-verified 2026-12). Unequal counts pair nothing.
  */
 function matchReadbackLines(requested: readonly Record<string, unknown>[], readItems: readonly SaleInvoiceItem[]): Array<SaleInvoiceItem | undefined> {
-  const anyId = requested.some(item => item.id !== undefined && item.id !== null);
-  if (!anyId) return requested.length === readItems.length ? requested.map((_item, index) => readItems[index]) : requested.map(() => undefined);
-  return requested.map(item => {
-    const id = finiteNumber(item.id);
-    return id === null ? undefined : readItems.find(line => finiteNumber(line.id) === id);
-  });
+  const requestedIds = requested.map(item => finiteNumber(item.id)).filter((id): id is number => id !== null);
+  const readIds = new Set(readItems.map(line => finiteNumber(line.id)));
+  if (requestedIds.length > 0 && requestedIds.every(id => readIds.has(id))) {
+    return requested.map(item => {
+      const id = finiteNumber(item.id);
+      return id === null ? undefined : readItems.find(line => finiteNumber(line.id) === id);
+    });
+  }
+  return requested.length === readItems.length ? requested.map((_item, index) => readItems[index]) : requested.map(() => undefined);
 }
 
 /** The VAT check of a fresh readback against the requested items (undefined = items not sent). */

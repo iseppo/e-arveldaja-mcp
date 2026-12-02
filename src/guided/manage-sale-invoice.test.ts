@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { registerManageSaleInvoiceTool, type ManageSaleInvoiceExecutePayload } from "./manage-sale-invoice.js";
+import { executeNextStep, registerManageSaleInvoiceTool, type ManageSaleInvoiceExecutePayload } from "./manage-sale-invoice.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { parseMcpResponse } from "../mcp-json.js";
@@ -206,5 +206,30 @@ describe("manage_sale_invoice VAT readback and reference warnings", () => {
     expect(body.bank_ref_number_changed).toEqual({ before: "1000001", after: "1000014" });
     expect(body.warnings).toHaveLength(3);
     expect(body.mutation_occurred).toBe(true);
+  });
+});
+
+describe("manage_sale_invoice prepare next_step", () => {
+  it("payload-bound actions say to resend the same payload; id-only actions do not", () => {
+    for (const action of ["create", "update", "send", "recurring"] as const) {
+      expect(executeNextStep(action, action === "create" || action === "recurring" ? undefined : 5)).toContain("exactly the same payload as this prepare");
+    }
+    for (const action of ["delete", "confirm", "invalidate"] as const) {
+      const text = executeNextStep(action, 5);
+      expect(text).toContain(`action='${action}' id=5 with this plan_handle.`);
+      expect(text).not.toContain("payload");
+    }
+  });
+
+  it("an execute that omits the reviewed payload is plan_drift, and the next_step names that payload", async () => {
+    const create = vi.fn().mockResolvedValue({ created_object_id: 500 });
+    const handler = setup(makeApi({ create }));
+    const payload = { clients_id: 3, cl_templates_id: 1, create_date: "2026-11-30", journal_date: "2026-11-30", term_days: 14, items: [{ products_id: 5, custom_title: "Consulting", amount: 1 }] };
+    const prepared = parseToolPayload<{ plan_handle: string; next_step: string }>((await handler({ mode: "prepare", action: "create", payload })).content[0]!.text);
+    expect(prepared.next_step).toContain("exactly the same payload");
+    const omitted = await handler({ mode: "execute", action: "create", plan_handle: prepared.plan_handle });
+    expect(omitted.isError).toBe(true);
+    expect(omitted.content[0]!.text).toContain("plan_drift");
+    expect(create).not.toHaveBeenCalled();
   });
 });

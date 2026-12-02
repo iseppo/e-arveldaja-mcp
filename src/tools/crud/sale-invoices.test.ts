@@ -166,6 +166,41 @@ describe("sale invoice VAT readback (vat_check)", () => {
     expect(body.vat_check).toMatchObject({ findings: ["vat_replaced"], lines_with_unrequested_vat: [{ item: 1, vat_rate: 24, vat_amount: 600 }] });
   });
 
+  it("reissued row ids (live: every update gets new ids, rows in the order sent) fall back to position", async () => {
+    const readback = withVat({
+      vat20_price: 1080, gross_price: 5580, net_price: 4500,
+      items: [
+        { id: 3007, products_id: 6, custom_title: "Export service", amount: 1, vat_rate: 24, vat_amount: 480 },
+        { id: 3008, products_id: 5, custom_title: "Licence A", amount: 1, vat_rate: 24, vat_amount: 240 },
+        { id: 3009, products_id: 5, custom_title: "Licence B", amount: 1, vat_rate: 24, vat_amount: 360 },
+      ],
+    });
+    const { tool } = harness([readback, readback]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({ id: 7, data: { items: [
+      { products_id: 6, custom_title: "Export service", amount: 1, unit_net_price: 2000, vat_rate: 0 },
+      { id: 3005, products_id: 5, custom_title: "Licence A", amount: 1, unit_net_price: 1000, vat_rate: 24 },
+      { id: 3006, products_id: 5, custom_title: "Licence B", amount: 1, unit_net_price: 1500, vat_rate: 24 },
+    ] } })).content[0]!.text);
+    expect(body.vat_check).toMatchObject({ status: "warning", findings: ["vat_replaced"], lines_with_unrequested_vat: [{ item: 1, vat_rate: 24, vat_amount: 480 }] });
+  });
+
+  it("when only some requested ids are still present, pairing falls back to position (equal counts)", async () => {
+    const readback = withVat({
+      items: [
+        { id: 3010, products_id: 6, custom_title: "Export service", amount: 1, vat_rate: 24, vat_amount: 480 },
+        { id: 3005, products_id: 5, custom_title: "Licence A", amount: 1, vat_rate: 24, vat_amount: 240 },
+        { id: 3011, products_id: 5, custom_title: "Licence B", amount: 1, vat_rate: 24, vat_amount: 360 },
+      ],
+    });
+    const { tool } = harness([readback, readback]);
+    const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("update_sale_invoice").handler({ id: 7, data: { items: [
+      { products_id: 6, custom_title: "Export service", amount: 1, vat_rate: 0 },
+      { id: 3005, products_id: 5, custom_title: "Licence A", amount: 1, vat_rate: 24 },
+      { id: 3006, products_id: 5, custom_title: "Licence B", amount: 1, vat_rate: 24 },
+    ] } })).content[0]!.text);
+    expect(body.vat_check!.lines_with_unrequested_vat).toEqual([{ item: 1, vat_rate: 24, vat_amount: 480 }]);
+  });
+
   it("without ids and with a different row count, no line is paired by position", async () => {
     const readback = withVat({
       items: [
