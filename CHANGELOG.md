@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.48.1] - 2026-12-04
+
+### Fixed
+
+- **A security fix in a component used to start helper programs.** A dependency of the MCP SDK (cross-spawn 7.0.6) had a known critical flaw on Windows, where a crafted argument could inject commands when a batch file was started. Details: cross-spawn 7.0.6 → 7.1.2 (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh); `npm audit` reports 0 vulnerabilities. Dev tools @babel/parser 8.1.5 and vite 8.4.1.
+- **PDF text where the reader turned a "9" into "ti" is now read correctly.** Before, a payment reference such as "bf5ac9d2…" could come out as "bf5actid2…". Details: liteparse ^2.22.0; a comparison over 78 real PDFs found identical suppliers, amounts, dates and holds, and one generated description corrected.
+
 ## [0.48.0] - 2026-12-02
 
 ### Fixed
