@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A hand-made journal that changes share capital is held until you confirm that the business register changed too.** Before, an agent could "correct" share-capital entries that only looked wrong because it read them without the opening balance, and so create unpaid share capital that never existed (it happened in a live company in May 2026). Details: `create_journal` refuses postings on share capital (2900) or unpaid share capital (2950), found by number or name, with `share_capital_change_requires_confirmation` and nothing written, until `share_capital_change_confirmed: true`. The answer tells the agent to read the account with its opening journal first.
+- **A hand-made dividend journal that is larger than retained earnings is held, so an over-limit payout is noticed when it is booked, not at the annual review.** Before, a paid dividend booked as a plain journal (D 2960 / C 2650) skipped every ÄS § 157 check. Details: `create_journal` treats a debit on retained earnings or the reporting-year result (2960/2970) together with a credit on a liability or an asset (dividend payable, bank, owner receivable) as a distribution. It compares the dividend with the registered balance of retained earnings and the reporting-year result (2960/2970 by number and name, opening journal included, up to the journal date) and refuses `dividend_exceeds_retained_earnings` with the figures. `dividend_over_limit_acknowledged: true` records a payout that already happened, with a warning to document the return or set-off. An unreadable ledger, or a foreign-currency amount on these accounts without its EUR value, refuses `dividend_capacity_check_unavailable` with the reason. A covered dividend is created with a note that this is a ledger floor only; the full check (approved report, net-assets floor) stays in `prepare_dividend_package`. Both flags are recorded in the audit log and never sent to the API.
+
 ## [0.48.1] - 2026-12-04
 
 ### Fixed

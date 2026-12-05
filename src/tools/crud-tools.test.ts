@@ -4202,3 +4202,107 @@ describe("invoice update requires positive PROJECT evidence for ledger-bearing f
     });
   }
 });
+
+// Equity guards on create_journal (src/equity-journal-guard.ts)
+describe("create_journal equity guards", () => {
+  const equityChart = [
+    { id: 1020, name_est: "Pank", account_type_est: "Varad", allows_dimensions: false, is_valid: true },
+    { id: 2650, name_est: "Dividendivõlg", account_type_est: "Kohustused", allows_dimensions: false, is_valid: true },
+    { id: 2900, name_est: "Osakapital või aktsiakapital nimiväärtuses", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true },
+    { id: 2950, name_est: "Sissemaksmata osakapital", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true },
+    { id: 2960, name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true },
+  ];
+  const ledger = [{
+    id: 1, effective_date: "2025-12-01", registered: true, is_deleted: false,
+    postings: [{ accounts_id: 2960, type: "C", amount: 415.19 }, { accounts_id: 1020, type: "D", amount: 415.19 }],
+  }];
+  const harness = () => getCrudToolHarness("create_journal", {
+    readonly: { getAccounts: vi.fn().mockResolvedValue(equityChart), getAccountDimensions: vi.fn().mockResolvedValue([]) },
+    journals: {
+      create: vi.fn().mockResolvedValue({ code: 0, messages: [], created_object_id: 77 }),
+      listAllWithPostings: vi.fn().mockResolvedValue(ledger),
+    },
+  });
+  const shareCapitalFix = {
+    effective_date: "2026-05-02",
+    postings: [{ accounts_id: 2950, type: "D", amount: 2500 }, { accounts_id: 2900, type: "C", amount: 2500 }],
+  };
+  const dividend = (amount: number) => ({
+    effective_date: "2026-06-12",
+    postings: [{ accounts_id: 2960, type: "D", amount }, { accounts_id: 2650, type: "C", amount }],
+  });
+
+  it("holds a share-capital journal without owner confirmation and writes nothing", async () => {
+    const { api, handler } = harness();
+    const result = await handler(shareCapitalFix) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("share_capital_change_requires_confirmation");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("creates a share-capital journal once confirmed, without sending the flag to the API", async () => {
+    const { api, handler } = harness();
+    const result = await handler({ ...shareCapitalFix, share_capital_change_confirmed: true }) as { isError?: boolean };
+    expect(result.isError).toBeUndefined();
+    expect(api.journals.create).toHaveBeenCalledWith({
+      effective_date: "2026-05-02", cl_currencies_id: "EUR",
+      postings: [{ accounts_id: 2950, type: "D", amount: 2500 }, { accounts_id: 2900, type: "C", amount: 2500 }],
+    });
+  });
+
+  it("holds a dividend over retained earnings and names the shortfall", async () => {
+    const { api, handler } = harness();
+    const result = await handler(dividend(500)) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("dividend_exceeds_retained_earnings");
+    expect(result.content[0]!.text).toContain("-84.81");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("records an acknowledged over-limit payout with a warning", async () => {
+    const { api, handler } = harness();
+    const result = await handler({ ...dividend(500), dividend_over_limit_acknowledged: true }) as { content: Array<{ text: string }> };
+    expect(api.journals.create).toHaveBeenCalledTimes(1);
+    expect(result.content[0]!.text).toContain("exceeds retained earnings by 84.81");
+  });
+
+  it("creates a covered dividend with a ledger-floor advisory", async () => {
+    const { api, handler } = harness();
+    const result = await handler(dividend(400)) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBeUndefined();
+    expect(api.journals.create).toHaveBeenCalledTimes(1);
+    expect(result.content[0]!.text).toContain("prepare_dividend_package");
+  });
+
+  it("holds a dividend paid straight from the bank when it exceeds retained earnings", async () => {
+    const { api, handler } = harness();
+    const result = await handler({
+      effective_date: "2026-06-12",
+      postings: [{ accounts_id: 2960, type: "D", amount: 500 }, { accounts_id: 1020, type: "C", amount: 500 }],
+    }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("dividend_exceeds_retained_earnings");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("holds a foreign-currency dividend without a EUR value", async () => {
+    const { api, handler } = harness();
+    const result = await handler({ ...dividend(50000), cl_currencies_id: "USD" }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("dividend_capacity_check_unavailable");
+    expect(result.content[0]!.text).toContain("base_amount");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("holds a dividend when the ledger cannot be read", async () => {
+    const { api, handler } = getCrudToolHarness("create_journal", {
+      readonly: { getAccounts: vi.fn().mockResolvedValue(equityChart), getAccountDimensions: vi.fn().mockResolvedValue([]) },
+      journals: { create: vi.fn(), listAllWithPostings: vi.fn().mockRejectedValue(new Error("boom")) },
+    });
+    const result = await handler(dividend(100)) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("dividend_capacity_check_unavailable");
+    expect(result.content[0]!.text).toContain("boom");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+});

@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 100457,
-    "descriptionsBytes": 14953,
-    "inputSchemasBytes": 64852,
+    "toolsListBytes": 101600,
+    "descriptionsBytes": 15345,
+    "inputSchemasBytes": 65603,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5842
@@ -707,7 +707,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create a journal entry with postings",
+      "description": "Create a journal entry with postings. Equity guards: a journal touching share capital (2900) or unpaid share capital (2950) is held until share_capital_change_confirmed is true; a dividend-shaped journal (debit retained earnings/result 2960/2970, credit an asset or liability) is held when it would take the registered retained-earnings balance below zero. For a new dividend use prepare_dividend_package (full ÄS §157 check).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -726,6 +726,10 @@
           "clients_id": {
             "description": "Related client ID",
             "type": "number"
+          },
+          "dividend_over_limit_acknowledged": {
+            "description": "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings (ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package.",
+            "type": "boolean"
           },
           "document_number": {
             "description": "Document number. Recommended for imported or mechanism-crossing entries: a stable source reference (e.g. WISE:{id}, LY:{ref}, BANK:{stmt-ref}) — used for duplicate detection.",
@@ -753,6 +757,10 @@
               }
             ],
             "description": "Postings [{accounts_id, type: 'D'|'C', amount, accounts_dimensions_id?, base_amount?, projects_project_id?, projects_location_id?, projects_person_id?}]. accounts_dimensions_id is REQUIRED when accounts_id has sub-accounts. base_amount = EUR equivalent for non-EUR entries. projects_* fields link the posting to project tracking dimensions."
+          },
+          "share_capital_change_confirmed": {
+            "description": "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first.",
+            "type": "boolean"
           },
           "title": {
             "description": "Journal entry title (max 100 characters — the API rejects longer titles)",

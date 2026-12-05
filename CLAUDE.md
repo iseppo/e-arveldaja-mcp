@@ -574,6 +574,18 @@ legitimate identical payments are possible).
   the reference, and the execute-time `createdTransactionMatchesApprovedPayload`
   mirrors the canonicalization, so an over-cap Wise row neither double-imports
   nor fails its stored-row precondition.
+- **`create_journal` equity guards** (`src/equity-journal-guard.ts`): postings on
+  share capital (2900) / unpaid share capital (2950), by number or name, are refused
+  (`share_capital_change_requires_confirmation`) unless `share_capital_change_confirmed: true`
+  (owner-confirmed business-register change). A dividend shape (debit on 2960/2970 by
+  number or name + credit on a Varad or Kohustused account: payable, bank or owner
+  receivable) is checked against the registered balance of 2960/2970 (9000 excluded,
+  INITIAL included) up to the journal date: below zero → `dividend_exceeds_retained_earnings`;
+  unreadable ledger or a foreign 2960/2970 amount without `base_amount` (new or historical)
+  → `dividend_capacity_check_unavailable`; `dividend_over_limit_acknowledged: true` lets an
+  owner-reviewed already-paid payout or prior-period correction through with a warning.
+  A ledger floor only: drafts and later-dated distributions are not subtracted, so it is not
+  cumulative and not the § 157 check of `prepare_dividend_package`. Neither flag reaches the API.
 - **`create_journal` document_number advisory:** when `document_number` is set,
   the tool scans existing live journals for the same reference and warns
   "source reference already used by journal N" (creation still proceeds; a

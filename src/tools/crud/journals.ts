@@ -38,6 +38,8 @@ import {
 } from "./shared.js";
 import { isMutationIndeterminate } from "../../mutation-outcome.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../../api/journals.api.js";
+import { detectDividendShape, retainedEarningsFloor, shareCapitalAccountsTouched } from "../../equity-journal-guard.js";
+import { loadJournalsWithOpeningBalance } from "../../opening-balance-journal.js";
 
 // The JournalsApi boundary refuses the same titles; checking here first keeps
 // the tool's structured error and hint instead of a generic HTTP error.
@@ -155,7 +157,10 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     return { content: [{ type: "text", text: toMcpJson(renderExternalEntity("journal", result)) }] };
   });
 
-  registerTool(server, "create_journal", "Create a journal entry with postings", {
+  registerTool(server, "create_journal",
+    "Create a journal entry with postings. Equity guards: a journal touching share capital (2900) or unpaid share capital (2950) is held until " +
+    "share_capital_change_confirmed is true; a dividend-shaped journal (debit retained earnings/result 2960/2970, credit an asset or liability) is held when it would " +
+    "take the registered retained-earnings balance below zero. For a new dividend use prepare_dividend_package (full ÄS §157 check).", {
     title: z.string().optional().describe(`Journal entry title (max ${JOURNAL_TITLE_MAX_LENGTH} characters — the API rejects longer titles)`),
     effective_date: isoDateString("Entry date (YYYY-MM-DD)"),
     clients_id: z.number().optional().describe("Related client ID"),
@@ -168,6 +173,15 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       "projects_* fields link the posting to project tracking dimensions."
     ),
     block_on_duplicate: z.boolean().optional().describe("Refuse creation when a bank posting looks like an already-booked duplicate (default false: warn only)."),
+    share_capital_change_confirmed: z.boolean().optional().describe(
+      "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. " +
+      "Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first.",
+    ),
+    dividend_over_limit_acknowledged: z.boolean().optional().describe(
+      "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings " +
+      "(ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained " +
+      "earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package.",
+    ),
   }, { ...create, title: "Create Journal" }, async (rawParams) => {
     const params = desandboxAllStrings(rawParams);
     const titleError = journalTitleLengthError(params.title);
@@ -184,6 +198,85 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     const balanceError = validatePostingsBalanced(postings);
     if (balanceError) {
       return toolError({ error: "Posting validation failed", details: [balanceError] });
+    }
+
+    // Equity guards (src/equity-journal-guard.ts). A live 2026 incident: an
+    // agent "corrected" correct 2018 share-capital entries it read without the
+    // opening journal, and booked a paid dividend over retained earnings.
+    const shareCapitalAccounts = shareCapitalAccountsTouched(postings, accounts);
+    if (shareCapitalAccounts.length > 0 && params.share_capital_change_confirmed !== true) {
+      return toolError({
+        error: "Share-capital change needs owner confirmation",
+        category: "share_capital_change_requires_confirmation",
+        accounts: shareCapitalAccounts,
+        details: [
+          "Share capital changes only with a business-register entry (founding, increase, decrease, payment of unpaid capital).",
+          "Before correcting earlier share-capital entries, read the account with the opening-balance (INITIAL) journal: " +
+          "compute_account_balance with include_entries. Entries that look wrong alone often net to the registered capital.",
+        ],
+        next_action: "Show the owner the registered share capital and the proposed postings. Retry with " +
+          "share_capital_change_confirmed: true only after the owner confirms the business-register change. Nothing was written.",
+      });
+    }
+    const equityWarnings: string[] = [];
+    const isEurJournal = (params.cl_currencies_id ?? "EUR").toUpperCase() === "EUR";
+    const dividendShape = detectDividendShape(postings, accounts, isEurJournal);
+    if (dividendShape) {
+      const acknowledged = params.dividend_over_limit_acknowledged === true;
+      let floor: ReturnType<typeof retainedEarningsFloor> | undefined;
+      let unavailableReason: string | undefined;
+      try {
+        const { journals } = await loadJournalsWithOpeningBalance(api);
+        floor = retainedEarningsFloor(journals, accounts, params.effective_date, dividendShape.amount);
+      } catch (error) {
+        unavailableReason = `Ledger read failed: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      if (!unavailableReason && dividendShape.amountUnverified) {
+        unavailableReason = "A foreign-currency debit on retained earnings has no base_amount (EUR value); pass base_amount.";
+      }
+      if (!unavailableReason && floor && floor.unverified_journal_ids.length > 0) {
+        unavailableReason = `Journals ${floor.unverified_journal_ids.join(", ")} carry a foreign 2960/2970 posting without base_amount.`;
+      }
+      if (unavailableReason || !floor) {
+        if (!acknowledged) {
+          return toolError({
+            error: "Retained-earnings check unavailable for a dividend-shaped journal",
+            category: "dividend_capacity_check_unavailable",
+            dividend_shape: dividendShape,
+            reason: wrapUntrustedOcr(unavailableReason ?? "unknown") ?? "",
+            next_action: "Book a new dividend with prepare_dividend_package. Nothing was written.",
+          });
+        }
+        equityWarnings.push("Dividend-shaped journal: the retained-earnings check was unavailable; booked on the owner's acknowledgement.");
+      } else if (floor.balance_after < 0) {
+        if (!acknowledged) {
+          return toolError({
+            error: "Dividend exceeds retained earnings",
+            category: "dividend_exceeds_retained_earnings",
+            dividend_shape: dividendShape,
+            retained_earnings: floor,
+            details: [
+              `Registered retained earnings on ${floor.as_of} are ${floor.balance_before.toFixed(2)} EUR; ` +
+              `this journal debits ${floor.dividend.toFixed(2)} EUR, leaving ${floor.balance_after.toFixed(2)} EUR.`,
+              "ÄS §157 lg 1: a dividend may not exceed distributable profit. An unlawful payout must be returned or set off.",
+              "Only registered journals count: if last year's close (D 9000 / K 2970, D 2970 / K 2960) is still a draft, register it first. " +
+              "If this is not a distribution but a correction against retained earnings (prior-period error), ask the owner before acknowledging.",
+            ],
+            next_action: "Tell the owner now. Book a new dividend with prepare_dividend_package. To record a payout that already " +
+              "happened, retry with dividend_over_limit_acknowledged: true after the owner decided how the excess is returned or set off. " +
+              "Nothing was written.",
+          });
+        }
+        equityWarnings.push(
+          `Dividend exceeds retained earnings by ${(-floor.balance_after).toFixed(2)} EUR (ÄS §157 lg 1); booked on the owner's acknowledgement. ` +
+          "Document how the excess is returned or set off.",
+        );
+      } else {
+        equityWarnings.push(
+          `Dividend-shaped journal: registered retained earnings on ${floor.as_of} cover it (${floor.balance_after.toFixed(2)} EUR left). ` +
+          "This is a ledger floor only; the full ÄS §157 check (approved report, net-assets floor) is prepare_dividend_package.",
+        );
+      }
     }
 
     // Cross-mechanism duplicate guard (Task 5): consult only when at least one
@@ -224,8 +317,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       }
     }
     // The scan compares against journal postings' EUR base_amount, so a
-    // non-EUR posting without an explicit base_amount has no comparable value.
-    const isEurJournal = (params.cl_currencies_id ?? "EUR").toUpperCase() === "EUR";
+    // non-EUR posting without an explicit base_amount has no comparable value
+    // (isEurJournal is computed with the equity guards above).
     // A blocking scan gates the write: read journals live, not from cache.
     if (params.block_on_duplicate === true) api.journals.invalidateListCache();
     for (const posting of postings) {
@@ -282,7 +375,12 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     }
 
     // Tool-only flags never reach the API payload.
-    const { block_on_duplicate: _blockOnDuplicate, ...journalFields } = params;
+    const {
+      block_on_duplicate: _blockOnDuplicate,
+      share_capital_change_confirmed: _shareCapitalConfirmed,
+      dividend_over_limit_acknowledged: _dividendAcknowledged,
+      ...journalFields
+    } = params;
     const result = await api.journals.create({
       ...journalFields,
       cl_currencies_id: params.cl_currencies_id ?? "EUR",
@@ -295,6 +393,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       details: {
         effective_date: params.effective_date, title: params.title,
         document_number: params.document_number,
+        ...(params.share_capital_change_confirmed === true ? { share_capital_change_confirmed: true } : {}),
+        ...(params.dividend_over_limit_acknowledged === true ? { dividend_over_limit_acknowledged: true } : {}),
         postings: postings.map(p => ({
           accounts_id: p.accounts_id,
           type: p.type,
@@ -314,7 +414,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     // only reported once.
     const seenJournalIds = new Set<number>();
     let scanUnavailableNoteAdded = false;
-    const warnings: string[] = [];
+    const warnings: string[] = [...equityWarnings];
     const possibleDuplicatePostings: Array<{
       accounts_id: number;
       accounts_dimensions_id: number;
