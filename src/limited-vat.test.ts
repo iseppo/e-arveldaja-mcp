@@ -157,7 +157,7 @@ describe("limited VAT month computation", () => {
         expect(result.reviews).toEqual([expect.objectContaining({ code: "limited_vat_partial_prepayment", invoice_id: 30, service_date: "2026-03-28" })]);
         expect(result.reviews[0]!.message).toContain("raamatupidajalt");
         expect(buildLimitedVatPostings(result.included, LIABILITY)).toEqual([]);
-        expect(kmdFigures(result.included)).toMatchObject({ row_1_taxable_value: 0, row_4_vat: 0 });
+        expect(kmdFigures(month, result.included)).toMatchObject({ row_1_taxable_value: 0, row_4_vat: 0 });
       }
     });
 
@@ -254,9 +254,64 @@ describe("limited VAT month computation", () => {
     const eur = invoice(2, aws.id!, "2026-03-05", [item(50)]);
     const usd = invoice(1, openai.id!, "2026-03-10", [item(100)], { cl_currencies_id: "USD" });
     const result = computeLimitedVatMonth("2026-03", [input(eur, aws), input(usd, openai)], counts(aws.id!, openai.id!), usdRate("2026-03-10", "1.0800"));
-    expect(kmdFigures(result.included)).toMatchObject({ row_1_taxable_value: 142.59, row_4_vat: 34.22, row_6_eu_services_value: 50, row_7_non_eu_services_value: 92.59 });
+    expect(kmdFigures("2026-03", result.included)).toMatchObject({ row_1_taxable_value: 142.59, row_4_vat: 34.22, row_6_eu_services_value: 50, row_7_non_eu_services_value: 92.59 });
     expect(paymentDeadline("2026-03")).toBe("2026-04-20");
     expect(paymentDeadline("2026-12")).toBe("2027-01-20");
+  });
+
+  describe("kmd_steps (row-by-row e-arveldaja KMD fill-in)", () => {
+    const common = (row1: number, vat: number) => [
+      { step: 1, action: "delete_row", row: "sh pöördmaksustamisega seotud käive", text: "Kustuta rida \"sh pöördmaksustamisega seotud käive\" (RIK-i juhis piiratud maksukohustuslasele)." },
+      { step: 2, action: "delete_row", row: "5", text: "Kustuta rida 5: piiratud maksukohustuslane sisendkäibemaksu maha ei arva." },
+      { step: 3, action: "enter_amount", row: "1", amount: row1, text: `Rida 1 (maksustatav väärtus): ${row1.toFixed(2)} EUR.` },
+      { step: 4, action: "enter_amount", row: "4", amount: vat, text: `Rida 4 (käibemaks): ${vat.toFixed(2)} EUR.` },
+    ];
+    const tail = (step: number, vat: number) => [
+      { step, action: "enter_amount", row: "12", amount: vat, text: `Rida 12 (tasumisele kuuluv käibemaks), kui e-arveldaja seda salvestamisel küsib, täida käsitsi: ${vat.toFixed(2)} EUR (= rida 4, sest sisendkäibemaksu maha ei arvata).` },
+      { step: step + 1, action: "reminder", row: null, text: "Esita KMD ja tasu käibemaks hiljemalt 2026-04-20. See server KMD-d ei esita." },
+    ];
+
+    it("lists row 6 and omits row 7 for an EU-only month", () => {
+      const result = computeLimitedVatMonth("2026-03", [input(invoice(2, aws.id!, "2026-03-05", [item(50)]), aws)], counts(aws.id!), {});
+      expect(kmdFigures("2026-03", result.included).kmd_steps).toEqual([
+        ...common(50, 12),
+        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR." },
+        ...tail(6, 12),
+      ]);
+    });
+
+    it("lists row 7 and omits row 6 for a non-EU-only month", () => {
+      const usd = invoice(1, openai.id!, "2026-03-10", [item(100)], { cl_currencies_id: "USD" });
+      const result = computeLimitedVatMonth("2026-03", [input(usd, openai)], counts(openai.id!), usdRate("2026-03-10", "1.0800"));
+      const steps = kmdFigures("2026-03", result.included).kmd_steps;
+      expect(steps).toEqual([
+        ...common(92.59, 22.22),
+        { step: 5, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (ELi-väliste tarnijate teenuste väärtus): 92.59 EUR." },
+        ...tail(6, 22.22),
+      ]);
+      expect(steps.some(step => step.row === "6")).toBe(false);
+    });
+
+    it("lists rows 6 and 7 in order for a mixed month; row 12 equals row 4", () => {
+      const eur = invoice(2, aws.id!, "2026-03-05", [item(50)]);
+      const usd = invoice(1, openai.id!, "2026-03-10", [item(100)], { cl_currencies_id: "USD" });
+      const result = computeLimitedVatMonth("2026-03", [input(eur, aws), input(usd, openai)], counts(aws.id!, openai.id!), usdRate("2026-03-10", "1.0800"));
+      const figures = kmdFigures("2026-03", result.included);
+      expect(figures.kmd_steps).toEqual([
+        ...common(142.59, 34.22),
+        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR." },
+        { step: 6, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (ELi-väliste tarnijate teenuste väärtus): 92.59 EUR." },
+        ...tail(7, 34.22),
+      ]);
+      expect(figures.kmd_steps.find(step => step.row === "12")!.amount).toBe(figures.row_4_vat);
+    });
+
+    it("says no KMD is filed for a month with no included invoice", () => {
+      expect(kmdFigures("2026-03", []).kmd_steps).toEqual([
+        { step: 1, action: "no_return", row: null, text: "2026-03: piiratud maksukohustuslase käibemaksuga teenuseid ei ole, seega selle kuu kohta KMD-d ei esitata (KMS § 27 lg 2 p 2)." },
+        { step: 2, action: "reminder", row: null, text: "See server KMD-d ei esita." },
+      ]);
+    });
   });
 });
 

@@ -546,23 +546,75 @@ export function resolveLimitedVatMonthState(
   return { kind: "delta", document_number: limitedVatDocumentNumber(month, next), invoices: added, booked_journal_ids: journalIds };
 }
 
+/**
+ * One step of the row-by-row KMD fill-in in e-arveldaja (RIK's instruction for
+ * a limited taxpayer, 06.11.2026), in the order the owner does them.
+ * `delete_row`: remove a prefilled row; `enter_amount`: type `amount` (EUR) in
+ * `row`; `no_return`: nothing to declare this month; `reminder`: deadline and
+ * the fact that this server never files the KMD.
+ */
+export interface LimitedVatKmdStep {
+  step: number;
+  action: "delete_row" | "enter_amount" | "no_return" | "reminder";
+  /** KMD row ("1", "4", "5", "6", "7", "12", or the row title); null for no_return / reminder. */
+  row: string | null;
+  /** EUR, 2 decimals; only on enter_amount. */
+  amount?: number;
+  /** Estonian sentence to read out to the owner. */
+  text: string;
+}
+
 export interface LimitedVatKmdFigures {
   row_1_taxable_value: number;
   row_4_vat: number;
   row_6_eu_services_value: number;
   row_7_non_eu_services_value: number;
   note: string;
+  /** Ordered fill-in guide; rows 6 / 7 are listed only when nonzero. */
+  kmd_steps: LimitedVatKmdStep[];
 }
 
-export function kmdFigures(invoices: readonly LimitedVatIncludedInvoice[]): LimitedVatKmdFigures {
+const REVERSE_CHARGE_TURNOVER_ROW = "sh pöördmaksustamisega seotud käive";
+
+/** Row-by-row KMD fill-in for e-arveldaja; never an e-MTA KMD file. */
+export function kmdSteps(month: string, figures: Omit<LimitedVatKmdFigures, "note" | "kmd_steps">, invoiceCount: number): LimitedVatKmdStep[] {
+  const eur = (amount: number) => amount.toFixed(2);
+  const deadline = paymentDeadline(month);
+  const reminder = (text: string) => ({ action: "reminder" as const, row: null, text });
+  const steps: Array<Omit<LimitedVatKmdStep, "step">> = [];
+  if (invoiceCount === 0) {
+    steps.push({ action: "no_return", row: null, text: `${month}: piiratud maksukohustuslase käibemaksuga teenuseid ei ole, seega selle kuu kohta KMD-d ei esitata (KMS § 27 lg 2 p 2).` });
+    steps.push(reminder("See server KMD-d ei esita."));
+  } else {
+    steps.push({ action: "delete_row", row: REVERSE_CHARGE_TURNOVER_ROW, text: `Kustuta rida "${REVERSE_CHARGE_TURNOVER_ROW}" (RIK-i juhis piiratud maksukohustuslasele).` });
+    steps.push({ action: "delete_row", row: "5", text: "Kustuta rida 5: piiratud maksukohustuslane sisendkäibemaksu maha ei arva." });
+    steps.push({ action: "enter_amount", row: "1", amount: figures.row_1_taxable_value, text: `Rida 1 (maksustatav väärtus): ${eur(figures.row_1_taxable_value)} EUR.` });
+    steps.push({ action: "enter_amount", row: "4", amount: figures.row_4_vat, text: `Rida 4 (käibemaks): ${eur(figures.row_4_vat)} EUR.` });
+    if (figures.row_6_eu_services_value !== 0) {
+      steps.push({ action: "enter_amount", row: "6", amount: figures.row_6_eu_services_value, text: `Rida 6 (ELi tarnijate teenuste väärtus): ${eur(figures.row_6_eu_services_value)} EUR.` });
+    }
+    if (figures.row_7_non_eu_services_value !== 0) {
+      steps.push({ action: "enter_amount", row: "7", amount: figures.row_7_non_eu_services_value, text: `Rida 7 (ELi-väliste tarnijate teenuste väärtus): ${eur(figures.row_7_non_eu_services_value)} EUR.` });
+    }
+    steps.push({ action: "enter_amount", row: "12", amount: figures.row_4_vat, text: `Rida 12 (tasumisele kuuluv käibemaks), kui e-arveldaja seda salvestamisel küsib, täida käsitsi: ${eur(figures.row_4_vat)} EUR (= rida 4, sest sisendkäibemaksu maha ei arvata).` });
+    steps.push(reminder(`Esita KMD ja tasu käibemaks hiljemalt ${deadline}. See server KMD-d ei esita.`));
+  }
+  return steps.map((step, index) => ({ step: index + 1, ...step }));
+}
+
+export function kmdFigures(month: string, invoices: readonly LimitedVatIncludedInvoice[]): LimitedVatKmdFigures {
   const sum = (list: readonly LimitedVatIncludedInvoice[], pick: (invoice: LimitedVatIncludedInvoice) => number) =>
     roundMoney(list.reduce((total, invoice) => total + pick(invoice), 0));
-  return {
+  const figures = {
     row_1_taxable_value: sum(invoices, invoice => invoice.base_eur),
     row_4_vat: sum(invoices, invoice => invoice.vat),
     row_6_eu_services_value: sum(invoices.filter(invoice => invoice.supplier_area === "eu"), invoice => invoice.base_eur),
     row_7_non_eu_services_value: sum(invoices.filter(invoice => invoice.supplier_area === "non_eu"), invoice => invoice.base_eur),
-    note: "Rida 6 = ELi tarnija, rida 7 = ELi-väline tarnija. e-arveldaja KMD-s: kustuta rida \"sh pöördmaksustamisega seotud käive\" ja rida 5 (sisendkäibemaksu maha ei arvata); kui küsitakse, täida rida 12 käsitsi. See server KMD-d ei esita.",
+  };
+  return {
+    ...figures,
+    note: "Rida 6 = ELi tarnija, rida 7 = ELi-väline tarnija. e-arveldaja KMD-s: kustuta rida \"sh pöördmaksustamisega seotud käive\" ja rida 5 (sisendkäibemaksu maha ei arvata); kui küsitakse, täida rida 12 käsitsi. Täpsed sammud ja summad: kmd_steps. See server KMD-d ei esita.",
+    kmd_steps: kmdSteps(month, figures, invoices.length),
   };
 }
 
