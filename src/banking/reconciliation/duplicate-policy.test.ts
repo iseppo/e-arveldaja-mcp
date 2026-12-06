@@ -978,10 +978,20 @@ describe("computeExactMatchProjection payment text naming another invoice", () =
     expect(projection.skipped).toEqual([{ transaction_id: incoming.id, reason: expect.stringContaining("sale_invoice #502") }]);
   });
 
-  it("ignores another supplier's invoice of the same number", () => {
+  it("never names another supplier's invoice of the same number, and holds the unknown number (Astra D1)", () => {
     const otherSupplier = { ...purchase(990, "128", "11111111"), clients_id: 99, payment_status: "PAID" } as PurchaseInvoice;
     const projection = computeExactMatchProjection([payment("Arve nr 128")], [], [purchases[0]!, otherSupplier], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
-    expect(projection.confirms.map(confirm => confirm.invoiceId)).toEqual([127]);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped[0]?.reason).toContain("no such invoice of this client");
+    expect(projection.skipped[0]?.reason).not.toContain("#990");
+  });
+
+  it("holds a payment naming one invoice number not in the books (Astra D1)", () => {
+    const projection = computeExactMatchProjection([payment("Arve nr 128")], [], [purchases[0]!], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped[0]?.reason).toContain("payment_text_names_other_invoice");
+    expect(projection.skipped[0]?.reason).toContain("128 → no such invoice of this client");
+    expect(projection.skipped[0]?.reason).toContain("If invoice 128 is not entered yet, enter it first");
   });
 
   it("confirms when the text names the matched invoice itself, or no invoice", () => {

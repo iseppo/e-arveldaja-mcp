@@ -90,6 +90,8 @@ it("rechecks a paid sales invoice named by the payment before executing its earl
   api.transactions.listAll.mockResolvedValue([row]);
   api.transactions.get.mockResolvedValue(row);
   const { id, ...invoice } = matchingSale();
+  // A voided A-27 at preview does not hold (an unknown A-27 would, Astra D1); the paid one appearing later does.
+  api.saleInvoices.listAll.mockResolvedValue([{ ...invoice, id }, { ...invoice, id: id + 2, number: "A-27", status: "VOID" }]);
   const args = { minConfidence: 90, blockOnDuplicate: undefined };
   const preview = await operations.prepareExactConfirm(args);
   expect(preview.ok && preview.value.projection.confirms.map(item => item.invoiceId)).toEqual([id]);
@@ -741,9 +743,13 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
     expect(aboveCap.matches[0]!.manual_review_required).toContain("#127");
     // Another client's invoice 128 is never boosted by the bare number.
     const foreign128 = { ...inv128, clients_id: 99, client_name: "Muu OÜ" };
-    const vetoOnly = await suggest(paying("Arve nr 128"), [inv127, foreign128]);
-    expect(vetoOnly.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127 }));
-    expect(vetoOnly.matches[0]!.manual_review_required).toBeUndefined();
+    // Astra D1: to this client, 128 is a number not in the books: no ready distribution, a review note.
+    for (const invoices of [[inv127, foreign128], [inv127]]) {
+      const vetoOnly = await suggest(paying("Arve nr 128"), invoices);
+      expect(vetoOnly.matches[0]!.best_match).toEqual(expect.objectContaining({ id: 127 }));
+      expect(vetoOnly.matches[0]!.manual_review_required).toContain("128 → no such invoice of this client");
+      expect(vetoOnly.matches[0]!.distribution).toBeUndefined();
+    }
     for (const description of ["Arve nr 127, 128", "Arve nr 128, 129"]) {
       const notYetEntered = await suggest(paying(description), [inv127]);
       expect(notYetEntered.matches[0]!.manual_review_required).toContain("128 → no such invoice of this client");
