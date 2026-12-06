@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { makeJournal, makePosting } from "./__fixtures__/accounting.js";
-import { FinancialPeriodError, dayBefore, nativePeriodEvidence, resolveFinancialPeriod } from "./financial-period.js";
+import {
+  FinancialPeriodError, anniversary, dayAfter, dayBefore, defaultStartFor, earliestStartFor, isMonthEnd, nativeClosePeriods,
+  nativePeriodEvidence, nonCalendarPeriods, resolveFinancialPeriod, shiftMonths,
+} from "./financial-period.js";
 import type { Journal } from "./types/api.js";
 
 const accounts = { calculatedResult: 9000, currentYearProfit: 2970, retainedEarnings: 2960, reserves: [2940], profitAndLoss: new Set([3100, 5990]) };
@@ -75,5 +78,53 @@ describe("resolveFinancialPeriod", () => {
     expect(dayBefore("2024-12-12")).toBe("2024-12-11");
     expect(dayBefore("2025-01-01")).toBe("2024-12-31");
     expect(dayBefore("2024-03-01")).toBe("2024-02-29");
+  });
+});
+
+describe("non-calendar financial year helpers (B2.1)", () => {
+  it("shifts months with the day clamped, and moves a year end to another year", () => {
+    expect(shiftMonths("2026-12-01", -18)).toBe("2025-06-01");
+    expect(shiftMonths("2025-03-31", -1)).toBe("2025-02-28");
+    expect(shiftMonths("2025-12-01", 12)).toBe("2026-12-01");
+    expect(anniversary("2024-02-29", 2025)).toBe("2025-02-28");
+    expect(anniversary("2025-02-28", 2024)).toBe("2024-02-29");
+    expect(anniversary("2025-11-30", 2026)).toBe("2026-11-30");
+    expect(anniversary("2025-06-15", 2026)).toBe("2026-06-15");
+    expect(isMonthEnd("2025-11-30")).toBe(true);
+    expect(isMonthEnd("2025-12-01")).toBe(false);
+    expect(dayAfter("2025-11-30")).toBe("2025-12-01");
+    expect(dayAfter("2025-12-31")).toBe("2026-01-01");
+  });
+
+  it("gives the present 31 December bounds for a calendar year end", () => {
+    expect(earliestStartFor("2025-12-31")).toBe("2024-07-01");
+    expect(defaultStartFor("2025-12-31")).toBe("2025-01-01");
+    expect(earliestStartFor("2025-11-30")).toBe("2024-06-01");
+    expect(defaultStartFor("2025-11-30")).toBe("2024-12-01");
+  });
+
+  it("reads non-calendar periods from close titles, at most 18 months long", () => {
+    const close = (title: string, overrides: Partial<Journal> = {}) =>
+      makeJournal("2025-11-30", [makePosting(9000, "D", 1), makePosting(2970, "C", 1)], { id: 9, title, ...overrides });
+    expect(nativeClosePeriods([close("Majandusaasta lõpetamine (periood: 01.12.2024-30.11.2025)")], accounts))
+      .toEqual([{ journal_id: 9, from: "2024-12-01", to: "2025-11-30" }]);
+    expect(nativeClosePeriods([close("Majandusaasta lõpetamine (periood: 01.05.2024-30.11.2025)")], accounts)).toEqual([]);
+    expect(nativeClosePeriods([close("Majandusaasta lõpetamine (periood: 01.06.2024-30.11.2025)")], accounts)).toHaveLength(1);
+    expect(nonCalendarPeriods([close("Majandusaasta lõpetamine (periood: 01.12.2024-30.11.2025)")], accounts)).toHaveLength(1);
+    expect(nativePeriodEvidence([close("Majandusaasta lõpetamine (periood: 01.12.2024-30.11.2025)")], accounts)).toEqual([]);
+  });
+
+  it("counts e-arveldaja's own YEAR_CLOSING journal whatever its postings, never an accrual with the same title", () => {
+    const title = "Aruandeperioodi tulemuse parandamine (periood: 01.12.2025-30.11.2026)";
+    const reversed = makeJournal("2026-11-30", [makePosting(2970, "D", 96447.37), makePosting(9000, "C", 96447.37)],
+      { id: 30108074, title, operation_type: "YEAR_CLOSING" });
+    const otherAccounts = makeJournal("2026-11-30", [makePosting(5990, "D", 1), makePosting(1020, "C", 1)],
+      { id: 11, title, operation_type: "YEAR_CLOSING" });
+    const accrual = makeJournal("2026-11-30", [makePosting(5990, "D", 1), makePosting(1020, "C", 1)],
+      { id: 12, title, operation_type: "ENTRY" });
+    expect(nonCalendarPeriods([reversed], accounts)).toEqual([{ journal_id: 30108074, from: "2025-12-01", to: "2026-11-30" }]);
+    expect(nonCalendarPeriods([otherAccounts], accounts)).toHaveLength(1);
+    expect(nonCalendarPeriods([accrual], accounts)).toEqual([]);
+    expect(nonCalendarPeriods([{ ...reversed, registered: false }], accounts)).toEqual([]);
   });
 });

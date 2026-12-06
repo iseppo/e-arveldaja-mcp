@@ -76,6 +76,49 @@ export function dayBefore(iso: string): string {
   return date.toISOString().slice(0, 10);
 }
 
+/** The day after an ISO date. */
+export function dayAfter(iso: string): string {
+  const date = new Date(`${iso}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString().slice(0, 10);
+}
+
+function lastDayOfMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+/** Shift an ISO date by `months` (UTC); the day is clamped to the target month's last day. */
+export function shiftMonths(iso: string, months: number): string {
+  const year = Number(iso.slice(0, 4));
+  const month = Number(iso.slice(5, 7)) - 1 + months;
+  const targetYear = year + Math.floor(month / 12);
+  const targetMonth = ((month % 12) + 12) % 12 + 1;
+  const day = Math.min(Number(iso.slice(8, 10)), lastDayOfMonth(targetYear, targetMonth));
+  return `${targetYear}-${String(targetMonth).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/** True when the ISO date is the last day of its month. */
+export function isMonthEnd(iso: string): boolean {
+  return Number(iso.slice(8, 10)) === lastDayOfMonth(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)));
+}
+
+/** `end` moved to `year`: a month end stays a month end (29.02 → 28.02), any other day keeps its MM-DD. */
+export function anniversary(end: string, year: number): string {
+  const month = Number(end.slice(5, 7));
+  const day = isMonthEnd(end) ? lastDayOfMonth(year, month) : Math.min(Number(end.slice(8, 10)), lastDayOfMonth(year, month));
+  return `${year}-${end.slice(5, 7)}-${String(day).padStart(2, "0")}`;
+}
+
+/** Earliest allowed start of a financial year ending `end` (18 months). For YYYY-12-31: (YYYY−1)-07-01. */
+export function earliestStartFor(end: string): string {
+  return shiftMonths(dayAfter(end), -MAX_PERIOD_MONTHS);
+}
+
+/** Start of a 12-month financial year ending `end`. For YYYY-12-31: YYYY-01-01. */
+export function defaultStartFor(end: string): string {
+  return shiftMonths(dayAfter(end), -12);
+}
+
 interface NativePeriodEvidence {
   journal_id: number | null;
   from: string;
@@ -84,33 +127,47 @@ interface NativePeriodEvidence {
 
 /**
  * Financial periods named by e-arveldaja's native year-end close: the title
- * "periood: DD.MM.YYYY-DD.MM.YYYY" of a registered, non-deleted journal that is
- * itself close-shaped (9000 ↔ 2970 result entry, 2970 → 2960/reserve transfer
- * or a legacy YECL close). Other journals (accruals, insurance, rent) name
- * periods too and are never evidence. A period that cannot be a financial year
- * ending 31 December (end not 31.12, or more than 18 months long) is ignored,
- * so the calendar default and its checks (long-first-year prompt, result-entry
- * mismatch warnings) still apply. A SHORT native first year (start after
- * 1 January, company founded mid-year) is legitimate: it proves that earlier
- * year closed, and as the current period it holds the same postings as the
- * calendar year.
+ * "periood: DD.MM.YYYY-DD.MM.YYYY" of a registered, non-deleted journal that
+ * is e-arveldaja's own `YEAR_CLOSING` operation (any postings: its correction
+ * entry may run D 2970 / C 9000) or is itself close-shaped (9000 ↔ 2970 result
+ * entry, 2970 → 2960/reserve transfer or a legacy YECL close). Other journals
+ * (accruals, insurance, rent) name periods too and are never evidence. A
+ * period longer than 18 months is ignored. A SHORT native first year (start
+ * later than 12 months before the end, company founded mid-year) is
+ * legitimate: it proves that earlier year closed.
  */
-export function nativePeriodEvidence(journals: Journal[], accounts: FinancialPeriodAccounts): NativePeriodEvidence[] {
+export function nativeClosePeriods(journals: Journal[], accounts: FinancialPeriodAccounts): NativePeriodEvidence[] {
   const evidence: NativePeriodEvidence[] = [];
   for (const journal of journals) {
     if (journal.is_deleted || journal.registered !== true || typeof journal.title !== "string") continue;
-    if (!isResultEntryShape(journal, accounts) && !isRetainedTransferShape(journal, accounts) &&
+    if (journal.operation_type !== "YEAR_CLOSING" && !isResultEntryShape(journal, accounts) && !isRetainedTransferShape(journal, accounts) &&
       !isYearEndClosingJournal(journal, undefined, accounts.currentYearProfit, accounts.profitAndLoss)) continue;
     for (const match of journal.title.matchAll(NATIVE_PERIOD)) {
       const from = isoDate(match[1]!, match[2]!, match[3]!);
       const to = isoDate(match[4]!, match[5]!, match[6]!);
-      if (from === null || to === null || !to.endsWith("-12-31")) continue;
-      const endYear = Number(to.slice(0, 4));
-      if (from > to || from < earliestPeriodStart(endYear)) continue;
+      if (from === null || to === null) continue;
+      if (from > to || from < earliestStartFor(to)) continue;
       evidence.push({ journal_id: journal.id ?? null, from, to });
     }
   }
   return evidence;
+}
+
+/**
+ * Native periods of a financial year ending 31 December. A period not ending
+ * 31.12 is a non-calendar financial year (`nonCalendarPeriods`).
+ */
+export function nativePeriodEvidence(journals: Journal[], accounts: FinancialPeriodAccounts): NativePeriodEvidence[] {
+  return nativeClosePeriods(journals, accounts).filter((period) => period.to.endsWith("-12-31"));
+}
+
+/**
+ * Native periods whose financial year does NOT end on 31 December: the one
+ * anchor for non-calendar financial years (year-end close, annual report and
+ * the dividend report-end hold).
+ */
+export function nonCalendarPeriods(journals: Journal[], accounts: FinancialPeriodAccounts): NativePeriodEvidence[] {
+  return nativeClosePeriods(journals, accounts).filter((period) => !period.to.endsWith("-12-31"));
 }
 
 function describeEvidence(evidence: NativePeriodEvidence[]): Array<{ journal_id: number | null; from: string; to: string }> {
