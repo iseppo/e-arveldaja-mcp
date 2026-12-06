@@ -1826,6 +1826,25 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
       return { payload, journalsCreate, docs: journalsCreate.mock.calls.map((call) => (call[0] as { document_number: string }).document_number) };
     }
 
+    // B3: a YEC-RESULT-YYYY moved off the year's last day is still this year's entry 1.
+    const misdatedResult = (overrides: Partial<Journal> = {}) => makeJournal("2026-01-01", [
+      makePosting(9000, "D", 50), makePosting(2970, "C", 50),
+    ], { id: 3601, document_number: "YEC-RESULT-2025", title: "Majandusaasta lõpetamine 2025", registered: true, ...overrides });
+
+    it.each([true, false])("a re-dated YEC-RESULT-2025 (registered: %s) is a mismatch with a blocked entry, never proposed again", async (registered) => {
+      const journals = [...profitYear(), misdatedResult({ registered }), handTransfer()];
+      const payload = await prepare(journals);
+      expect(payload.close_status).toEqual({ status: "partially_closed", result_entry: "mismatch", retained_transfer_entry: "exists" });
+      expect(payload.proposed_journal_entries).toEqual([]);
+      expect(payload.blocked_entries).toEqual([expect.objectContaining({ document_number: "YEC-RESULT-2025", resolution: "correct_result_entry" })]);
+      expect(payload.blocked_entries[0].reason).toContain("dated 2026-01-01 instead of 2025-12-31");
+      expect(payload.execution_status.can_execute).toBe(false);
+      expect(payload.existing_year_end_close_journals).toEqual(expect.arrayContaining([expect.objectContaining({ id: 3601, kind: "result_entry" })]));
+      const { payload: executed, journalsCreate } = await execute(journals);
+      expect(executed.error).toBe("Year-end close entry blocked");
+      expect(journalsCreate).not.toHaveBeenCalled();
+    });
+
     it("an off-date next-year transfer of the full result (e.g. 1 December) counts as entry 2 — no second YEC-RETAINED", async () => {
       const journals = [...profitYear(), transferOn("2026-12-01", 50)];
       const payload = await prepare(journals);
@@ -2904,6 +2923,17 @@ describe("non-calendar financial year (1.12–30.11)", () => {
     expect(fy2026.period).toEqual({ from: "2025-12-01", to: "2026-11-30", source: "native_pattern" });
     expect(fy2026.proposed_journal_entries).toEqual([]);
     expect(fy2026.warnings.some((w) => w.includes("outside the RIK year-end result entry"))).toBe(true);
+  });
+
+  it("a YEC-RESULT-2026 dated 31.12 while the year ends 30.11 is a mismatch with a blocked entry (B3)", async () => {
+    const misdated = makeJournal("2026-12-31", [makePosting(9000, "D", 5000), makePosting(2970, "C", 5000)],
+      { id: 8501, registered: true, document_number: "YEC-RESULT-2026" });
+    const preview = await prepare([...books(), misdated], { year: 2026 });
+    expect(preview.close_status.result_entry).toBe("mismatch");
+    expect(preview.proposed_journal_entries.map((p) => p.document_number)).not.toContain("YEC-RESULT-2026");
+    expect(preview.blocked_entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ document_number: "YEC-RESULT-2026", resolution: "correct_result_entry" }),
+    ]));
   });
 
   it("calendar control: an in-year catch-up does not join a 31.12 entry that already equals the result", async () => {

@@ -481,6 +481,8 @@ interface ExistingCloseJournals {
   legacy: Journal[];
   result: Journal[];
   transfer: Journal[];
+  /** YEC-RESULT-YYYY journals dated on another day than the year's last day. */
+  misdatedResult: Journal[];
 }
 
 // Live (not deleted; registered OR draft) closing journals for `year`: entry 1
@@ -500,6 +502,8 @@ function findExistingCloseJournals(allJournals: Journal[], year: number, ids: Cl
       retainedEarnings: ids.retainedEarnings,
       reserves: ids.reserves,
     }, dayAfter(period.to))),
+    misdatedResult: live.filter((journal) =>
+      journal.document_number === yearEndResultDocumentNumber(year) && journal.effective_date !== period.to),
   };
 }
 
@@ -818,14 +822,21 @@ async function analyzeYearEndClose(
   // Entry A: an existing result entry (or legacy YECL) must move exactly the
   // year's result in the right direction (profit → credit 2970). Anything else
   // is not a close — and entry B must never be derived from it.
-  const resultJournals = resolveResultEntries(allJournals, year, period, ids, netProfit, existing);
+  // A YEC-RESULT-YYYY moved to another day is still this year's entry 1
+  // (measured against 2970 like the others), but never a correct one.
+  const resultJournals = [...resolveResultEntries(allJournals, year, period, ids, netProfit, existing), ...existing.misdatedResult];
   const resultEntryBooked = resultJournals.length > 0;
   const bookedResult = netCredit(resultJournals, ids.currentYearProfit);
   // A YEC-RESULT-YYYY found by number alone must still post only 9000 ↔ 2970;
   // e.g. an edited D 2960 / K 2970 draft moves the right amount but is no close.
   const malformedResultJournals = existing.result.filter((journal) => !isResultEntryShape(journal, ids));
   const resultEntryMismatch = resultEntryBooked &&
-    (Math.abs(bookedResult - netProfit) >= 0.01 || malformedResultJournals.length > 0);
+    (Math.abs(bookedResult - netProfit) >= 0.01 || malformedResultJournals.length > 0 || existing.misdatedResult.length > 0);
+  for (const journal of existing.misdatedResult) {
+    const reason = `Journal ${journal.id} carries ${yearEndResultDocumentNumber(year)} but is dated ${journal.effective_date} instead of ${to}.`;
+    blockedEntries.push({ document_number: yearEndResultDocumentNumber(year), reason, resolution: "correct_result_entry" });
+    warnings.push(`${reason} Re-date it to ${to} (or delete it) and run prepare_year_end_close again.`);
+  }
   // What entry A put (or will put) on 2970 is what entry B must move on.
   const expectedTransfer = resultEntryBooked ? bookedResult : netProfit;
   const matchesExpected = (amount: number) => Math.abs(amount - expectedTransfer) < 0.01;
