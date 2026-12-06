@@ -1088,13 +1088,6 @@ async function analyzeYearEndClose(
     ...(transferProposal ? [transferProposal] : []),
   ];
 
-  const canExecute = proposedJournalEntries.some((proposal) => proposal.auto_executable && Math.abs(proposal.totals.difference) < 0.01);
-
-  const recommendedToExecute = canExecute &&
-    blockedEntries.length === 0 &&
-    unresolvedItems.total_issues === 0 &&
-    Math.abs(balanceDifference) < 0.01;
-
   // e-arveldaja's own close: YEAR_CLOSING journals whose title names this period.
   const nativeIds = new Set(nativeClosePeriods(allJournals.filter((journal) => journal.operation_type === "YEAR_CLOSING"), ids)
     .filter((entry) => entry.to === to).map((entry) => entry.journal_id));
@@ -1102,6 +1095,23 @@ async function analyzeYearEndClose(
   const nativeKind = (journal: Journal): "result_entry" | "retained_transfer" | "other" =>
     isResultEntryShape(journal, ids) ? "result_entry" : isRetainedTransferShape(journal, transferAccounts) ? "retained_transfer" : "other";
   const nativeBooked = nativeJournals.length > 0;
+
+  // execute_year_end_close books only with the fallback flag and never beside
+  // a native close: the status must not advertise what execute refuses.
+  const hasExecutableProposal = proposedJournalEntries.some((proposal) => proposal.auto_executable && Math.abs(proposal.totals.difference) < 0.01);
+  const executeRefusal = !hasExecutableProposal ? null
+    : nativeBooked
+      ? "e-arveldaja's own year-end close is booked for this financial year; execute_year_end_close books nothing beside it (native_year_end_close_exists). Check the closing journals in e-arveldaja."
+      : options.annualReportOutsideEArveldaja !== true
+        ? "e-arveldaja's annual report (\"Majandusaasta aruanne\") books the year-end entries itself; execute_year_end_close books the proposed fallback entries only " +
+          "when the owner confirms the annual report is prepared outside e-arveldaja (preview again with annual_report_outside_e_arveldaja=true)."
+        : null;
+  const canExecute = hasExecutableProposal && executeRefusal === null;
+
+  const recommendedToExecute = canExecute &&
+    blockedEntries.length === 0 &&
+    unresolvedItems.total_issues === 0 &&
+    Math.abs(balanceDifference) < 0.01;
   const possibleDuplicates = nativeBooked
     ? [
       ...(resultEntryMismatch && nativeJournals.some((journal) => nativeKind(journal) === "result_entry")
@@ -1177,7 +1187,9 @@ async function analyzeYearEndClose(
     execution_status: {
       can_execute: canExecute,
       recommended_to_execute: recommendedToExecute,
-      reason: !canExecute
+      reason: executeRefusal !== null
+        ? executeRefusal
+        : !canExecute
         ? (blockedEntries.length > 0
           ? "Nothing can be booked automatically: see blocked_entries."
           : "Nothing to book: the year-end close already exists, or the year's result is zero.")
