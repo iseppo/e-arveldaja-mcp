@@ -99,6 +99,7 @@ async function booksAsApproved(api: ApiContext, effectiveDate: string): Promise<
 
 function makeMockServer() {
   const tools = new Map<string, ToolCallback>();
+  const previewTools = new Map<string, ToolCallback>();
   const rawTools = new Map<string, ToolCallback>();
   const configs = new Map<string, { description?: string; inputSchema?: Record<string, unknown> }>();
   const server = {
@@ -111,26 +112,35 @@ function makeMockServer() {
       // pinned through rawTools below.
       // Calls that pass no approved-report figures get the books' own figures
       // (booksAsApproved); tests of the anchor itself pass them explicitly.
-      tools.set(name, name === "prepare_dividend_package"
-        ? (async (args: Record<string, unknown>, extra: unknown) => {
-          const api = serverApi.get(server);
-          const approved = !("approved_report_year" in args) && api && typeof args.effective_date === "string"
-            ? await booksAsApproved(api, args.effective_date)
-            : {};
-          const input = { dry_run: false, ...approved, ...args };
-          const invoke = callback as (a: Record<string, unknown>, e: unknown) => Promise<unknown>;
-          if (input.dry_run === false && !("plan_handle" in args)) {
-            const preview = await invoke({ ...input, dry_run: true }, extra) as { content: Array<{ text: string }> };
-            const data = parseToolPayload<DividendPackagePayload>(preview.content[0]!.text);
-            if (!data.plan_handle) return preview;
-            return invoke({ ...input, plan_handle: data.plan_handle }, extra);
+      // `tools` asserts that the preview issued a plan handle, so an execute
+      // test really reaches execute. `previewTools` returns the preview's own
+      // answer (a refusal or an existing duplicate) when it issues no handle:
+      // there the outcome comes from the preview and execute is never reached,
+      // because without a handle it cannot be.
+      const wrap = (previewMayStop: boolean) => (async (args: Record<string, unknown>, extra: unknown) => {
+        const api = serverApi.get(server);
+        const approved = !("approved_report_year" in args) && api && typeof args.effective_date === "string"
+          ? await booksAsApproved(api, args.effective_date)
+          : {};
+        const input = { dry_run: false, ...approved, ...args };
+        const invoke = callback as (a: Record<string, unknown>, e: unknown) => Promise<unknown>;
+        if (input.dry_run === false && !("plan_handle" in args)) {
+          const preview = await invoke({ ...input, dry_run: true }, extra) as { content: Array<{ text: string }> };
+          const data = parseToolPayload<DividendPackagePayload>(preview.content[0]!.text);
+          if (!data.plan_handle) {
+            if (previewMayStop) return preview;
+            throw new Error(`The preview issued no plan_handle (${data.error_code ?? data.error ?? "no error"}), so execute was not reached; ` +
+              "use previewTools for an answer that comes from the preview.");
           }
-          return invoke(input, extra);
-        }) as unknown as ToolCallback
-        : callback);
+          return invoke({ ...input, plan_handle: data.plan_handle }, extra);
+        }
+        return invoke(input, extra);
+      }) as unknown as ToolCallback;
+      tools.set(name, name === "prepare_dividend_package" ? wrap(false) : callback);
+      previewTools.set(name, name === "prepare_dividend_package" ? wrap(true) : callback);
     }),
   };
-  return { server: server as unknown as import("@modelcontextprotocol/sdk/server/mcp.js").McpServer, tools, rawTools, configs };
+  return { server: server as unknown as import("@modelcontextprotocol/sdk/server/mcp.js").McpServer, tools, previewTools, rawTools, configs };
 }
 
 // Convenience: parse the JSON text from a tool result
@@ -331,6 +341,7 @@ function makeSaleInvoice(overrides: Partial<SaleInvoice> & Pick<SaleInvoice, "id
 
 describe("prepare_dividend_package", () => {
   let tools: Map<string, ToolCallback>;
+  let previewTools: Map<string, ToolCallback>;
   let api: ApiContext;
 
   // Journals that give retained-earnings account 3020 a credit balance of 20 000 EUR
@@ -355,6 +366,7 @@ describe("prepare_dividend_package", () => {
     mockedLogAudit.mockClear();
     const mock = makeMockServer();
     tools = mock.tools;
+    previewTools = mock.previewTools;
     api = makeApi(makeHealthyJournals(), makeStandardAccounts());
     registerEstonianTaxTools(mock.server, api);
   });
@@ -550,7 +562,7 @@ describe("prepare_dividend_package", () => {
   });
 
   it("refuses (dividend_target_invalid) an override that points the CIT at a non-expense account, writing nothing", async () => {
-    const cb = tools.get("prepare_dividend_package")!;
+    const cb = previewTools.get("prepare_dividend_package")!;
     for (const dry_run of [true, false]) {
       const result = await cb({
         net_dividend: 10000,
@@ -575,7 +587,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(makeHealthyJournals(), accountsWithoutTaxExpense);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 10000,
@@ -711,7 +723,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(journals, makeStandardAccounts());
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 10000,
@@ -853,7 +865,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(journals, accounts);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 6000,
@@ -948,7 +960,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(journals, accounts);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 2000,
@@ -985,7 +997,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(journals, accounts);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({ net_dividend: 100, shareholder_client_id: 1, effective_date: "2026-06-01" });
 
@@ -1019,7 +1031,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(journals, accounts);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 100,
@@ -1120,7 +1132,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(reserveFloorJournals(), accountsWithReserveCapital());
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 2000,
@@ -1219,7 +1231,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(journals, accounts);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({ net_dividend: 2000, shareholder_client_id: 1, effective_date: "2026-06-01" });
 
@@ -1258,7 +1270,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(journals, accounts);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({ net_dividend: 2000, shareholder_client_id: 1, effective_date: "2026-06-01" });
 
@@ -1299,7 +1311,7 @@ describe("prepare_dividend_package", () => {
   it("errors when an explicit restricted_reserve_accounts entry does not exist in the chart", async () => {
     // A mistyped/absent reserve override must fail loudly — silently reading a
     // 0 balance would LOWER the §157(2) floor and could pass an unlawful dividend.
-    const cb = tools.get("prepare_dividend_package")!;
+    const cb = previewTools.get("prepare_dividend_package")!;
     const result = await cb({
       net_dividend: 100,
       shareholder_client_id: 1,
@@ -1324,7 +1336,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(journals, makeStandardAccounts());
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 100,
@@ -1349,7 +1361,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(makeHealthyJournals(), accountsWithoutTaxAccount);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 10000,
@@ -1406,7 +1418,7 @@ describe("prepare_dividend_package", () => {
     { name: "an equity account as dividend payable", override: { dividend_payable_account: 2950 }, text: "not a liability" },
     { name: "one account in two roles", override: { tax_payable_account: 2650 }, text: "used both as dividend payable and as tax payable" },
     { name: "a Kulud account outside 8900–8999 as CIT expense", override: { income_tax_expense_account: 5000 }, text: "'Tulumaks' line" },
-  ])("refuses $name (dividend_target_invalid) on preview and create, writing nothing", async ({ override, text }) => {
+  ])("refuses $name (dividend_target_invalid) at the preview whatever dry_run, writing nothing", async ({ override, text }) => {
     const accounts = [
       ...makeStandardAccounts(),
       makeAccount(2950, "C", "Omakapital", "Vabatahtlik reservkapital", "Voluntary reserve"),
@@ -1417,7 +1429,7 @@ describe("prepare_dividend_package", () => {
     registerEstonianTaxTools(mock.server, api);
     for (const dry_run of [true, false]) {
       for (const force of [false, true]) {
-        const result = await mock.tools.get("prepare_dividend_package")!({
+        const result = await mock.previewTools.get("prepare_dividend_package")!({
           net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01", dry_run, force, ...override,
         });
         expect(isError(result)).toBe(true);
@@ -1435,7 +1447,7 @@ describe("prepare_dividend_package", () => {
     api = makeApi(makeHealthyJournals(), accounts);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const result = await mock.tools.get("prepare_dividend_package")!({
+    const result = await mock.previewTools.get("prepare_dividend_package")!({
       net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01", retained_earnings_account: 2961,
     });
     expect(isError(result)).toBe(true);
@@ -1447,7 +1459,7 @@ describe("prepare_dividend_package", () => {
     expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
   });
 
-  it("refuses a missing or inactive dividend-payable override with the same structured refusal, on preview and create", async () => {
+  it("refuses a missing or inactive dividend-payable override with the same structured refusal at the preview, whatever dry_run", async () => {
     const accounts = [...makeStandardAccounts(), makeAccount(2651, "C", "Kohustused", "Vana dividendivõlg", "Old payable", { is_valid: false })];
     api = makeApi(makeHealthyJournals(), accounts);
     const mock = makeMockServer();
@@ -1455,7 +1467,7 @@ describe("prepare_dividend_package", () => {
     for (const [account, text] of [[2651, "is inactive"], [2659, "not found"]] as const) {
       for (const dry_run of [true, false]) {
         for (const force of [false, true]) {
-          const result = await mock.tools.get("prepare_dividend_package")!({
+          const result = await mock.previewTools.get("prepare_dividend_package")!({
             net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01", dividend_payable_account: account, dry_run, force,
           });
           expect(isError(result)).toBe(true);
@@ -1496,7 +1508,7 @@ describe("prepare_dividend_package", () => {
     const api2 = makeApi(journals, makeStandardAccounts());
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api2);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 1000,
@@ -1527,7 +1539,7 @@ describe("prepare_dividend_package", () => {
     const api2 = makeApi(journals, makeStandardAccounts());
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api2);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
 
     const result = await cb({
       net_dividend: 1000,
@@ -1587,7 +1599,7 @@ describe("prepare_dividend_package", () => {
   });
 
   it("rejects a non-positive net_dividend and books nothing", async () => {
-    const cb = tools.get("prepare_dividend_package")!;
+    const cb = previewTools.get("prepare_dividend_package")!;
     for (const bad of [0, -0.01, -10000]) {
       const result = await cb({
         net_dividend: bad,
@@ -1602,7 +1614,7 @@ describe("prepare_dividend_package", () => {
   });
 
   it("rejects a net_dividend that rounds to 0.00 EUR and books nothing", async () => {
-    const cb = tools.get("prepare_dividend_package")!;
+    const cb = previewTools.get("prepare_dividend_package")!;
     // 0.004 EUR is positive but rounds to 0.00 — must be caught AFTER rounding,
     // not by the raw > 0 guard, or an empty journal would be booked.
     const result = await cb({
@@ -1731,7 +1743,7 @@ describe("prepare_dividend_package", () => {
       const apiBefore = makeApi(journals, accounts);
       const before = makeMockServer();
       registerEstonianTaxTools(before.server, apiBefore);
-      const resultBefore = await before.tools.get("prepare_dividend_package")!({
+      const resultBefore = await before.previewTools.get("prepare_dividend_package")!({
         net_dividend: 3000,
         shareholder_client_id: 1,
         effective_date: "2026-06-01",
@@ -1829,7 +1841,7 @@ describe("prepare_dividend_package", () => {
       const apiAfter = makeApi(journals, accounts);
       const after = makeMockServer();
       registerEstonianTaxTools(after.server, apiAfter);
-      const resultAfter = await after.tools.get("prepare_dividend_package")!({
+      const resultAfter = await after.previewTools.get("prepare_dividend_package")!({
         net_dividend: 3000,
         shareholder_client_id: 1,
         effective_date: "2026-06-01",
@@ -1976,7 +1988,7 @@ describe("prepare_dividend_package remediation", () => {
     const api = makeApi(journals, accounts, options);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    return { api, cb: mock.tools.get("prepare_dividend_package")! };
+    return { api, cb: mock.tools.get("prepare_dividend_package")!, previewCb: mock.previewTools.get("prepare_dividend_package")! };
   }
 
   const base = (retained: number): Journal[] => [
@@ -1995,8 +2007,9 @@ describe("prepare_dividend_package remediation", () => {
 
   // ---- M2: same key, different amount → conflict; same → echo existing ----
 
-  it("M2 refuses a same-key call with a different amount (dividend_key_conflict), on execute and on dry_run", async () => {
-    const { api, cb } = setup([...base(100000), dividendDraft(501, "2026-06-01", 1, 1000, 282.05)]);
+  // The pre-check refuses at the preview; the execute-time (guard duplicate) path is the next test.
+  it("M2 refuses a same-key call with a different amount (dividend_key_conflict) at the preview, whatever dry_run", async () => {
+    const { api, previewCb: cb } = setup([...base(100000), dividendDraft(501, "2026-06-01", 1, 1000, 282.05)]);
     for (const dry_run of [false, true]) {
       const result = await cb({ net_dividend: 2000, shareholder_client_id: 1, effective_date: "2026-06-01", dry_run });
       expect(isError(result)).toBe(true);
@@ -2043,7 +2056,7 @@ describe("prepare_dividend_package remediation", () => {
     const stored = dividendDraft(501, "2026-06-01", 1, 1000, 282.05);
     stored.postings = [...stored.postings].reverse();
     const pre = setup([...base(100000), stored]);
-    const preData = parseResult(await pre.cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
+    const preData = parseResult(await pre.previewCb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
     expect((preData.journal_entry as { postings: Array<{ account: number }> }).postings.map(p => p.account)).toEqual([2656, 2650, 8900, 2960]);
 
     // Guard-duplicate path: the journal fetched by id stores its postings reordered.
@@ -2059,8 +2072,10 @@ describe("prepare_dividend_package remediation", () => {
 
   // ---- B5: an "identical" same-key journal must also match client, date and currency ----
 
-  it("B5 refuses a same-key journal whose client was changed (dry run and execute)", async () => {
-    const { api, cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), clients_id: 43 }]);
+  // Pre-check path (refused at the preview, whatever dry_run); the execute-time
+  // guard path is "B5 refuses a guard duplicate" below.
+  it("B5 refuses a same-key journal whose client was changed (at the preview, whatever dry_run)", async () => {
+    const { api, previewCb: cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), clients_id: 43 }]);
     for (const dry_run of [true, false]) {
       const result = await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01", dry_run });
       expect(isError(result)).toBe(true);
@@ -2074,7 +2089,7 @@ describe("prepare_dividend_package remediation", () => {
   });
 
   it("B5 refuses a same-key journal whose date was changed", async () => {
-    const { cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), effective_date: "2026-06-02" }]);
+    const { previewCb: cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), effective_date: "2026-06-02" }]);
     const data = parseResult(await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
     expect(data.error_code).toBe("dividend_key_conflict");
     expect(data.mismatch).toEqual(["effective_date"]);
@@ -2082,7 +2097,7 @@ describe("prepare_dividend_package remediation", () => {
   });
 
   it("B5 refuses a same-key journal in another currency", async () => {
-    const { cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), cl_currencies_id: "USD" }]);
+    const { previewCb: cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), cl_currencies_id: "USD" }]);
     const data = parseResult(await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
     expect(data.error_code).toBe("dividend_key_conflict");
     expect(data.mismatch).toEqual(["currency"]);
@@ -2103,7 +2118,7 @@ describe("prepare_dividend_package remediation", () => {
     // Retained 1000 fully distributed by the confirmed DIV journal 501 → the
     // ledger now shows 0 retained; the retry must be recognised before the
     // legality checks run.
-    const { api, cb } = setup([...base(1000), dividendDraft(501, "2026-06-01", 1, 1000, 282.05, true)]);
+    const { api, previewCb: cb } = setup([...base(1000), dividendDraft(501, "2026-06-01", 1, 1000, 282.05, true)]);
     for (const dry_run of [true, false]) {
       const result = await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01", dry_run });
       expect(isError(result)).toBe(false);
@@ -2194,7 +2209,10 @@ describe("prepare_dividend_package approved-report anchor", () => {
     const api = makeApi(journals, accounts);
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
-    const cb = mock.tools.get("prepare_dividend_package")!;
+    // Most cases here are holds, which stop at the preview (no plan handle):
+    // a dry_run=false call returns the preview's refusal. Cases that book
+    // assert isError false and the create call themselves.
+    const cb = mock.previewTools.get("prepare_dividend_package")!;
     const call = async (args: Record<string, unknown> = {}) => {
       const result = await cb({ net_dividend: 1, shareholder_client_id: 1, effective_date: "2026-06-01", dry_run: true, ...APPROVED, ...args });
       return { isError: isError(result), data: parseToolPayload<DividendPackagePayload>((result as { content: Array<{ text: string }> }).content[0]!.text) };
@@ -2714,6 +2732,21 @@ describe("prepare_dividend_package approved-report anchor", () => {
       const { isError: failed, data } = await setup([...books2, own, other, smaller]).call({ ...ask, approved_retained_earnings: 50000, force: true });
       expect(data.error_code).not.toBe("possible_existing_dividend_journal");
       expect(failed).toBe(false);
+    });
+
+    it("treats a hand-numbered DIV- journal as a candidate; only the canonical key of its own date and client is exempt", async () => {
+      const handNumbered = dividend(207, "2026-06-01", 7800, 2200, { document_number: "DIV-001", clients_id: 42 });
+      const { api, call } = setup([...books(), handNumbered]);
+      const { data } = await call(ask);
+      expect(data.error_code).toBe("possible_existing_dividend_journal");
+      expect((data.candidate_journals as Candidate[]).map(c => c.journal_id)).toEqual([207]);
+      expect(data.plan_handle).toBeUndefined();
+      expect(api.journals.create).not.toHaveBeenCalled();
+      // A canonical-looking key whose date does not agree with the journal's own date is not exempt either.
+      const redated = dividend(208, "2026-03-01", 7800, 2200, { document_number: "DIV-2026-02-01-42", clients_id: 42 });
+      const second = await setup([...books(), redated]).call(ask);
+      expect(second.data.error_code).toBe("possible_existing_dividend_journal");
+      expect((second.data.candidate_journals as Candidate[]).map(c => c.journal_id)).toEqual([208]);
     });
 
     it("counts a draft hand-booked journal", async () => {

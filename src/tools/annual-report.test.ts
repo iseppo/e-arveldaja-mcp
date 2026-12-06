@@ -440,9 +440,9 @@ async function m20Profit(journals: Journal[]): Promise<number> {
   }).aruandeaasta_puhaskasum.amount;
 }
 
-async function m20Prepare(journals: Journal[]): Promise<Record<string, any>> {
+async function m20Prepare(journals: Journal[], args: Record<string, unknown> = {}): Promise<Record<string, any>> {
   const handler = setupTool("prepare_year_end_close", { journals });
-  const result = await handler({ year: 2025 });
+  const result = await handler({ year: 2025, ...args });
   return parseMcpResponse(result.content[0]!.text);
 }
 
@@ -1164,7 +1164,9 @@ describe("buildAnnualReportData", () => {
     const touched = closing.flatMap((entry: { postings: Array<{ accounts_id: number }> }) => entry.postings.map((p) => p.accounts_id));
     expect(touched).not.toContain(3100);
     expect(touched).not.toContain(5990);
-    expect(payload.execution_status.can_execute).toBe(true);
+    // Executable only as the fallback for an annual report made outside e-arveldaja.
+    expect(payload.execution_status.can_execute).toBe(false);
+    expect((await m20Prepare(baseJournals, FALLBACK)).execution_status.can_execute).toBe(true);
   });
 
   it("prepare_year_end_close honors the configured current-year profit account", async () => {
@@ -1597,7 +1599,7 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
 
   it.each([undefined, "EUR"])("keeps EUR postings without base_amount working: currency=%s (T3)", async (currency) => {
     const journals = profitYear().map((journal) => ({ ...journal, cl_currencies_id: currency }));
-    const payload = await prepare(journals);
+    const payload = await prepare(journals, FALLBACK);
     expect(payload.current_year_result.net_profit).toBe(50);
     expect(payload.execution_status.can_execute).toBe(true);
   });
@@ -3020,6 +3022,24 @@ describe("e-arveldaja's own year-end close comes first (owner decision 2026-12-0
     const drift = parseToolPayload<Refusal>((await raw("execute_year_end_close")({ year: 2025, confirm: true, plan_handle: handle, ...FALLBACK })).content[0]!.text);
     expect(drift.error_code).toBe("plan_drift");
     expect(journalsCreate).not.toHaveBeenCalled();
+  });
+
+  it("execution_status does not advertise execution without annual_report_outside_e_arveldaja", async () => {
+    const preview = await prepare(profitYear());
+    expect(preview.execution_status).toMatchObject({ can_execute: false, recommended_to_execute: false });
+    expect(preview.execution_status.reason).toContain("annual_report_outside_e_arveldaja=true");
+    expect(preview.execution_status.reason).not.toContain("Ready to execute");
+    const fallback = await prepare(profitYear(), FALLBACK);
+    expect(fallback.execution_status).toEqual({ can_execute: true, recommended_to_execute: true, reason: "Ready to execute." });
+  });
+
+  it("execution_status does not advertise execution beside e-arveldaja's own close whose transfer is missing", async () => {
+    const preview = await prepare([...profitYear(), nativeResult], FALLBACK);
+    expect(preview.native_year_end_close.status).toBe("booked");
+    expect(preview.proposed_journal_entries.map((p) => p.document_number)).toEqual(["YEC-RETAINED-2025"]);
+    expect(preview.execution_status).toMatchObject({ can_execute: false, recommended_to_execute: false });
+    expect(preview.execution_status.reason).toContain("native_year_end_close_exists");
+    expect(preview.execution_status.reason).not.toContain("Ready to execute");
   });
 
   it("execute never books beside e-arveldaja's own close, even with the flag", async () => {

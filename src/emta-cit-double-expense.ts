@@ -35,9 +35,15 @@ import { getCitRateForDate } from "./estonian-tax-rules.js";
  *   within 1 cent: all of that month's unused payouts together, else one.
  * Each accrual and each payout backs one finding only. Open credit = the
  * liability's registered credits dated on or before the EMTA journal minus
- * every registered debit up to dateTo, minus what earlier findings used.
+ * every registered debit up to dateTo, minus what earlier findings used. A
+ * correction debit allocated to an EMTA line counts only from that line on
+ * (as used), so a later line's correction never settles an earlier line.
  * 2. `matched_dividend_tax`: payout evidence and an open credit ≥ X. Only
  *    this case carries a proposed correction.
+ *    The liability must be unambiguous: the one with the accrual evidence, or
+ *    the only one whose open credit covers X.
+ * 2b. `liability_ambiguous`: payout evidence, no accrual evidence, and more
+ *    than one liability covers X. A warning only, naming the accounts.
  * 2a. `accrual_without_payout`: accrual evidence, no payout, open credit ≥ X.
  *    A warning only: an amount coincidence must not get a correction.
  * 3. `open_liability_only`: no evidence at all, but the liability's open credit
@@ -88,7 +94,9 @@ export interface EmtaCitDoubleExpenseFinding {
   dividend_tax_journal_ids: number[];
   /** Dividend payouts of the month before the EMTA journal whose CIT equals the JTM. */
   dividend_payout_journal_ids: number[];
-  confidence: "matched_dividend_tax" | "accrual_without_payout" | "open_liability_only";
+  confidence: "matched_dividend_tax" | "accrual_without_payout" | "liability_ambiguous" | "open_liability_only";
+  /** liability_ambiguous only: every dividend tax liability account open enough to hold this tax. */
+  ambiguous_liability_accounts?: number[];
   /** Suggested journal only (never booked); present only for matched_dividend_tax. */
   proposed_correction?: {
     booked: false;
@@ -128,22 +136,26 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
   // Open credit (cents) for a finding: credits dated on or before the EMTA
   // journal, minus every debit up to dateTo, minus what earlier findings used.
   // A tax that arose after the EMTA payment can never make it look unpaid.
-  const liabilityPostings: Array<{ liability: number; date: string; signed: number }> = [];
+  // A correction debit allocated to an EMTA line is not a general debit: it
+  // counts as used only from that line on, so a later line's correction never
+  // settles an earlier line's liability.
+  const liabilityPostings: Array<{ posting: Posting; liability: number; date: string; signed: number }> = [];
   for (const journal of journals) {
     if (!isLive(journal) || journal.effective_date > dateTo) continue;
     for (const posting of livePostings(journal)) {
       const amount = cents(posting);
       if (!isLiability(posting.accounts_id) || amount === undefined) continue;
-      liabilityPostings.push({ liability: posting.accounts_id, date: journal.effective_date, signed: posting.type === "C" ? amount : -amount });
+      liabilityPostings.push({ posting, liability: posting.accounts_id, date: journal.effective_date, signed: posting.type === "C" ? amount : -amount });
     }
   }
+  const allocatedDebits = new Set<Posting>();
   const used = new Map<number, number>();
   const openAt = (liability: number, emtaDate: string): number => liabilityPostings
-    .filter(p => p.liability === liability && (p.signed < 0 || p.date <= emtaDate))
+    .filter(p => p.liability === liability && !allocatedDebits.has(p.posting) && (p.signed < 0 || p.date <= emtaDate))
     .reduce((sum, p) => sum + p.signed, -(used.get(liability) ?? 0));
 
   // Rule 1: existing corrections D liability X / C JTM X.
-  const corrections: Array<{ jtm: number; amount: number; date: string; id: number }> = [];
+  const corrections: Array<{ jtm: number; amount: number; date: string; id: number; debit: Posting }> = [];
   // Rule 3: dividend tax journals D 89xx / C liability, per liability.
   const dividendTax: Array<{ id: number | null; month: string; liability: number; amount: number }> = [];
   // Each dividend tax journal backs at most one finding.
@@ -158,7 +170,7 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
       const amount = cents(debit);
       if (debit.type !== "D" || !isLiability(debit.accounts_id) || amount === undefined) continue;
       const credit = postings.find(p => p.type === "C" && isJtm(p.accounts_id) && cents(p) === amount);
-      if (credit) corrections.push({ jtm: credit.accounts_id, amount, date: journal.effective_date, id: journal.id ?? 0 });
+      if (credit) corrections.push({ jtm: credit.accounts_id, amount, date: journal.effective_date, id: journal.id ?? 0, debit });
     }
     if (isLive(journal)) {
       const net = postings
@@ -186,20 +198,31 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
         ? [{ journal, posting, amount }]
         : [];
     }));
-  const corrected = new Set<(typeof candidates)[number]>();
+  const corrected = new Map<(typeof candidates)[number], (typeof corrections)[number]>();
   corrections.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
   for (const correction of corrections) {
     const open = candidates.filter(c => !corrected.has(c) && c.posting.accounts_id === correction.jtm && c.amount === correction.amount);
     const target = open.filter(c => c.journal.effective_date <= correction.date).at(-1)
       ?? open.find(c => c.journal.effective_date > correction.date);
-    if (target) corrected.add(target);
+    if (target) corrected.set(target, correction);
+  }
+  const counted = new Set(liabilityPostings.map(p => p.posting));
+  for (const correction of corrected.values()) {
+    if (counted.has(correction.debit)) allocatedDebits.add(correction.debit);
   }
 
   const findings: EmtaCitDoubleExpenseFinding[] = [];
   for (const candidate of candidates) {
     const { journal, posting, amount } = candidate;
     if (journal.effective_date > dateTo) break;
-    if (corrected.has(candidate)) continue;
+    const correction = corrected.get(candidate);
+    if (correction) {
+      // Its own correction settles its own amount, from this line on.
+      if (allocatedDebits.has(correction.debit)) {
+        used.set(correction.debit.accounts_id, (used.get(correction.debit.accounts_id) ?? 0) + correction.amount);
+      }
+      continue;
+    }
     const months = new Set([journal.effective_date.slice(0, 7), previousMonth(journal.effective_date)]);
     const evidenceFor = (liability: number): Array<(typeof dividendTax)[number]> => {
       const window = dividendTax.filter(d => d.liability === liability && months.has(d.month) && !usedEvidence.has(d));
@@ -220,14 +243,20 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
     const monthPayouts = payouts.filter(p => p.date.startsWith(`${payoutMonth}-`) && !usedPayouts.has(p));
     const single = monthPayouts.find(p => taxMatches([p]));
     const payoutEvidence = taxMatches(monthPayouts) ? monthPayouts : single ? [single] : [];
-    const liability = accounts.citLiability.find(l => openAt(l, date) >= amount && evidenceFor(l).length > 0)
-      ?? (payoutEvidence.length > 0 ? accounts.citLiability.find(l => openAt(l, date) >= amount) : undefined)
+    // A payout alone does not say which liability the tax was accrued on:
+    // with several open enough, no correction is proposed.
+    const coveringLiabilities = accounts.citLiability.filter(l => openAt(l, date) >= amount);
+    const accrued = accounts.citLiability.find(l => openAt(l, date) >= amount && evidenceFor(l).length > 0);
+    const ambiguous = accrued === undefined && payoutEvidence.length > 0 && coveringLiabilities.length > 1;
+    const liability = accrued
+      ?? (ambiguous ? accounts.citLiability.find(l => openAt(l, date) === amount) ?? coveringLiabilities[0] : undefined)
+      ?? (payoutEvidence.length > 0 ? coveringLiabilities[0] : undefined)
       ?? accounts.citLiability.find(l => openAt(l, date) === amount);
     if (liability === undefined) continue;
     const evidence = evidenceFor(liability);
     evidence.forEach(d => usedEvidence.add(d));
-    const matched = payoutEvidence.length > 0 && openAt(liability, date) >= amount;
-    if (matched) payoutEvidence.forEach(p => usedPayouts.add(p));
+    const matched = !ambiguous && payoutEvidence.length > 0 && openAt(liability, date) >= amount;
+    if (matched || ambiguous) payoutEvidence.forEach(p => usedPayouts.add(p));
     const openBefore = openAt(liability, date);
     used.set(liability, (used.get(liability) ?? 0) + amount);
     if (journal.effective_date < dateFrom) continue;
@@ -240,8 +269,10 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
       cit_liability_account: liability,
       open_liability_credit: roundMoney(openBefore / 100),
       dividend_tax_journal_ids: evidence.flatMap(d => d.id === null ? [] : [d.id]),
-      dividend_payout_journal_ids: matched ? payoutEvidence.flatMap(p => p.id === null ? [] : [p.id]) : [],
-      confidence: matched ? "matched_dividend_tax" : evidence.length > 0 ? "accrual_without_payout" : "open_liability_only",
+      dividend_payout_journal_ids: matched || ambiguous ? payoutEvidence.flatMap(p => p.id === null ? [] : [p.id]) : [],
+      confidence: matched ? "matched_dividend_tax" : ambiguous ? "liability_ambiguous"
+        : evidence.length > 0 ? "accrual_without_payout" : "open_liability_only",
+      ...(ambiguous && { ambiguous_liability_accounts: coveringLiabilities }),
       ...(matched && {
         proposed_correction: {
           booked: false as const,
@@ -268,6 +299,11 @@ export function emtaCitDoubleExpenseWarning(finding: EmtaCitDoubleExpenseFinding
     const ids = finding.dividend_tax_journal_ids.length > 0 ? ` ${finding.dividend_tax_journal_ids.join(", ")}` : "";
     return `${head}; a dividend tax journal${ids} of that amount exists, but no dividend payout was booked on the dividend payable account in ` +
       `${previousMonth(finding.emta_date)}. Ask the owner whether this JTM was the dividend tax (TSD annex 7); no correction is proposed. ${why}`;
+  }
+  if (finding.confidence === "liability_ambiguous") {
+    const payouts = finding.dividend_payout_journal_ids.length > 0 ? ` ${finding.dividend_payout_journal_ids.join(", ")}` : "";
+    return `${head}; it is the tax on the dividend payout journal${payouts} of ${previousMonth(finding.emta_date)}, but the open dividend tax could be on ` +
+      `${(finding.ambiguous_liability_accounts ?? []).join(" or ")}. Ask the owner which account the dividend tax was accrued on; no correction is proposed. ${why}`;
   }
   if (!finding.proposed_correction) {
     return `${head}, but no dividend tax journal of that amount was found. Ask the owner whether this JTM was dividend tax; ` +

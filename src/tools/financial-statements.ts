@@ -742,7 +742,39 @@ export function registerFinancialStatementTools(
         warnings.push("The EMTA dividend tax check (income tax expensed twice on 5830) could not read the chart or journals and was skipped; the rest of the checklist is complete. Re-run later.");
       }
       warnings.push(...emtaFindings.map(emtaCitDoubleExpenseWarning));
-      const monthNumber = Number(month.slice(5, 7));
+      // Year-end hint in the last two months of the resolved financial year;
+      // when it cannot be resolved, November and December of the calendar year.
+      let yearEnd: { year: number; to: string; lastTwoMonths: string[] } | undefined;
+      if (enableAnnualReport) {
+        const monthNumber = Number(month.slice(5, 7));
+        const calendar = monthNumber >= 11
+          ? { year: Number(month.slice(0, 4)), to: `${month.slice(0, 4)}-12-31`, lastTwoMonths: [month] }
+          : undefined;
+        try {
+          // Postings are read only when a journal title names a period not
+          // ending 31.12 (e-arveldaja's own close of a non-calendar year);
+          // otherwise the financial year is the calendar year.
+          const listed = await api.journals.listAll();
+          const nonCalendarTitle = listed.some(j => j.is_deleted !== true && typeof j.title === "string" &&
+            [...j.title.matchAll(/periood:\s*\d{1,2}\.\d{1,2}\.\d{4}\s*-\s*(\d{1,2})\.(\d{1,2})\.\d{4}/giu)]
+              .some(m => !(Number(m[1]) === 31 && Number(m[2]) === 12)));
+          // Dynamic import: annual-report.ts imports this module.
+          const resolved = nonCalendarTitle
+            ? await (await import("./annual-report.js")).resolveFinancialYearContaining(api, dateTo)
+            : undefined;
+          if (resolved) {
+            const toYear = Number(resolved.period.to.slice(0, 4));
+            const toMonthNumber = Number(resolved.period.to.slice(5, 7));
+            const before = toMonthNumber === 1 ? `${toYear - 1}-12` : `${toYear}-${String(toMonthNumber - 1).padStart(2, "0")}`;
+            yearEnd = { year: resolved.year, to: resolved.period.to, lastTwoMonths: [before, resolved.period.to.slice(0, 7)] };
+          } else {
+            yearEnd = calendar;
+          }
+        } catch (error) {
+          process.stderr.write(`month_end_close_checklist: financial year not resolved, calendar year-end hint used: ${error instanceof Error ? error.message : String(error)}\n`);
+          yearEnd = calendar;
+        }
+      }
       const extras: MonthEndChecklistExtras = {
         ...(earlier.length > 0 && {
           earlier_unconfirmed_in_year: {
@@ -753,8 +785,9 @@ export function registerFinancialStatementTools(
           },
         }),
         ...(emtaFindings.length > 0 && { emta_cit_double_expense: emtaFindings }),
-        ...(enableAnnualReport && monthNumber >= 11 && {
-          year_end_hint: `The year ends soon: run prepare_year_end_close with year ${month.slice(0, 4)} (a read-only preview) to see the year-end review items and closing entries.`,
+        ...(yearEnd && yearEnd.lastTwoMonths.includes(month) && {
+          year_end_hint: `The financial year ends on ${yearEnd.to}. e-arveldaja's annual report ("Majandusaasta aruanne") books the closing entries; ` +
+            `run prepare_year_end_close with year ${yearEnd.year} (read-only) to check that the year is ready to close.`,
         }),
       };
 
