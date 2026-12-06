@@ -2179,16 +2179,20 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const feeLeg = feeCommand === undefined ? undefined : wiseFeeLeg(row);
     if (feeCommand === undefined || feeLeg === undefined) continue;
     const legId = legIdOf(row);
+    // A split ID's generated leg (FEE:<id>:<CCY>) is also matched by the unsuffixed fee reference
+    // (WISE:FEE:<id>): it cannot say which leg's fee it books, so every fee leg of the ID is held (Astra rr1 C2).
+    const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])
+      .flatMap(reference => bankReferenceLookupKey(reference) ?? []);
+    const labelledAsThisFee = (journal: Journal) => journalDocumentReferenceKeys(journal.document_number).some(key => feeKeys.includes(key));
     const amountEvidence = wiseLegEvidence(wiseSideIndex, feeLeg, journal =>
-      labelledWithOtherWiseId(journal, row, knownWiseLabels) || taggedWiseRegistration(journal));
-    const feeKeys = [`WISE:FEE:${legId}`, `FEE:${legId}`].flatMap(reference => bankReferenceLookupKey(reference) ?? []);
+      !labelledAsThisFee(journal) && (labelledWithOtherWiseId(journal, row, knownWiseLabels) || taggedWiseRegistration(journal)));
     const ownJournals = new Set<number>([
       ...alreadyJournalized.filter(assertion => assertion.row_index === row.rowIndex).map(assertion => assertion.existing_journal_id),
       ...existingTx.filter(tx => tx.description?.split(" ")[0] === `WISE:${legId}`).flatMap(registrationJournalIds),
     ]);
     const identityIds = journalSnapshot
       .filter(journal => journal.id !== undefined && !journal.is_deleted && (
-        journalDocumentReferenceKeys(journal.document_number).some(key => feeKeys.includes(key)) ||
+        labelledAsThisFee(journal) ||
         (journalLabelledWithWiseId(journal, row.id) && !ownJournals.has(journal.id))))
       .map(journal => journal.id!);
     const evidenceIds = sortedUniqueIds(amountEvidence.certain, amountEvidence.uncertain, identityIds);
