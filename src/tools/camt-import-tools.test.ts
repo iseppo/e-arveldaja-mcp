@@ -130,13 +130,30 @@ describe("CAMT marker dense forms: execution and reporting", () => {
     let freshReads = 0;
     api.readonly.getBankAccounts.mockImplementation(async (options?: { fresh?: boolean }) => {
       if (!options?.fresh) return [own];
-      return ++freshReads >= (phase === "projection" ? 1 : 2) ? [own, newlyOwn] : [own];
+      // Fresh read 1 is the execute-time statement-account check (C6), 2 the projection, 3 the row.
+      return ++freshReads >= (phase === "projection" ? 2 : 3) ? [own, newlyOwn] : [own];
     });
     const text = (await handler({ ...args, execute: true, plan_handle })).content[0]!.text;
     expect(api.transactions.create).not.toHaveBeenCalled();
     expect(api.readonly.getBankAccounts).toHaveBeenCalledWith({ fresh: true });
     if (phase === "projection") expect(parseToolPayload<CamtPlanErrorPayload>(text).category).toBe("plan_drift");
     else expect(parseToolPayload<CamtImportFullPayload>(text).execution.execution_report!.stop_reason).toMatchObject({ category: "plan_drift", code: "camt_iban_ownership_changed" });
+  });
+
+  it("C6 re-checks the statement account against fresh bank accounts at execute", async () => {
+    load(markerXml());
+    const { api, handler } = setupCamtTool({ allowWrites: true });
+    const own = fixtureBankAccount({ accounts_dimensions_id: 7 });
+    api.readonly.getBankAccounts.mockImplementation(async () => [own]);
+    const plan_handle = await issueCamtPlanHandle(handler, args);
+    const moved = fixtureBankAccount({ accounts_dimensions_id: 8 });
+    const other = fixtureBankAccount({ accounts_dimensions_id: 7, iban_code: "GB82WEST12345698765432", account_no: "GB82WEST12345698765432" });
+    // The 10-minute reference cache still answers with the preview-time binding.
+    api.readonly.getBankAccounts.mockImplementation(async (options?: { fresh?: boolean }) => options?.fresh ? [moved, other] : [own]);
+    // Same refusal shape as the preview-time check: a thrown validation_failed error.
+    await expect(handler({ ...args, execute: true, plan_handle })).rejects.toMatchObject({ category: "validation_failed" });
+    expect(api.transactions.create).not.toHaveBeenCalled();
+    expect(api.readonly.getBankAccounts).toHaveBeenCalledWith({ fresh: true });
   });
 
   it.each(["C3", "V1"])("holds competing %s identities when the stored row appears at the write boundary", async kind => {

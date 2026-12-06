@@ -116,8 +116,12 @@ export async function loadCamt053SnapshotAndPreflight(
   return { snapshot, preflight: preflightCamt053Xml(snapshot.text()) };
 }
 
-export async function ensureAccountDimensionExists(api: ApiContext, accountsDimensionsId: number): Promise<void> {
-  const dimensions = await api.readonly.getAccountDimensions();
+export async function ensureAccountDimensionExists(
+  api: ApiContext,
+  accountsDimensionsId: number,
+  options: { fresh?: boolean } = {},
+): Promise<void> {
+  const dimensions = await api.readonly.getAccountDimensions(options);
   if (!dimensions.some(dimension => dimension.id === accountsDimensionsId && !dimension.is_deleted)) {
     throw new Error(
       `Account dimension ${accountsDimensionsId} not found. Use list_account_dimensions to find the bank account dimension ID.`
@@ -147,8 +151,9 @@ export async function assertStatementAccountMatchesDimension(
   api: ApiContext,
   statementIban: string,
   dimensionId: number,
+  options: { fresh?: boolean } = {},
 ): Promise<void> {
-  const bankAccounts = await api.readonly.getBankAccounts();
+  const bankAccounts = await api.readonly.getBankAccounts(options);
   const selectedRows = bankAccounts.filter(account => account.accounts_dimensions_id === dimensionId);
   if (selectedRows.length === 0) {
     throw accountBindingValidationError(`No bank account record is bound to selected dimension ${dimensionId}`);
@@ -732,8 +737,9 @@ export async function executeCamtImport(
     return { ok: false, code: "plan_drift", message: "The import arguments changed since the plan was reviewed." };
   }
 
-  await ensureAccountDimensionExists(api, accountsDimensionsId);
-  await assertStatementAccountMatchesDimension(api, loaded.statement_metadata.iban, accountsDimensionsId);
+  // Fresh reads: the bank-account binding may have changed since the preview.
+  await ensureAccountDimensionExists(api, accountsDimensionsId, { fresh: true });
+  await assertStatementAccountMatchesDimension(api, loaded.statement_metadata.iban, accountsDimensionsId, { fresh: true });
 
   let projection: CamtImportProjection;
   try {
