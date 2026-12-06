@@ -292,6 +292,25 @@ describe("detectEmtaCitDoubleExpense", () => {
       expect(warning).toContain("no correction is proposed");
       expect(warning).not.toContain("Suggested correction");
     });
+
+    it("an ambiguous allocation consumes no guessed account, so a later dependent JTM stays ambiguous too (Astra rr2)", () => {
+      // 300 open on 2655, 220 on 2656; May and June payouts of 780 each (CIT 220 each) → June and July JTM 220.
+      // Which account June's JTM used is unknown, so July's liability is unknown as well: no D 2655 proposal.
+      const unrelated = makeJournal("2026-01-05", [makePosting(2960, "D", 300), makePosting(2655, "C", 300)], { id: 1041 });
+      const marchAccrual = makeJournal("2026-03-12", [
+        makePosting(2960, "D", 780), makePosting(8900, "D", 220),
+        makePosting(2650, "C", 780), makePosting(2656, "C", 220),
+      ], { id: 1042 });
+      const mayPayout = makeJournal("2026-05-20", [makePosting(2650, "D", 780), makePosting(1020, "C", 780)], { id: 1043 });
+      const junePayout = makeJournal("2026-06-20", [makePosting(2650, "D", 780), makePosting(1020, "C", 780)], { id: 1044 });
+      const juneEmta = makeJournal("2026-06-10", [makePosting(5830, "D", 220), makePosting(1516, "C", 220)], { id: 1045, operation_type: "EMTA_PREPAYMENT" });
+      const julyEmta = makeJournal("2026-07-10", [makePosting(5830, "D", 220), makePosting(1516, "C", 220)], { id: 1046, operation_type: "EMTA_PREPAYMENT" });
+      const findings = detect([unrelated, marchAccrual, mayPayout, junePayout, juneEmta, julyEmta]);
+      expect(findings).toHaveLength(2);
+      expect(findings[0]).toMatchObject({ emta_journal_id: 1045, confidence: "liability_ambiguous", dividend_payout_journal_ids: [1043] });
+      expect(findings[1]).toMatchObject({ emta_journal_id: 1046, confidence: "liability_ambiguous", dividend_payout_journal_ids: [1044] });
+      expect(findings.map(f => f.proposed_correction)).toEqual([undefined, undefined]);
+    });
   });
 
   it("prefers the liability account that has the matching dividend tax journal", () => {

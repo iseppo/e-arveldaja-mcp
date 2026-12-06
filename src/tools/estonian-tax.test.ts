@@ -2355,7 +2355,7 @@ describe("prepare_dividend_package approved-report anchor", () => {
     expect(components.distributions_since_report.map(d => d.journal_id)).toEqual([6]);
   });
 
-  it.each([2026, 2023])("refuses approved_report_year %s for a 2026 dividend before reading the ledger", async year => {
+  it.each([2026, 2023])("refuses approved_report_year %s for a 2026 dividend before writing", async year => {
     const { api, call } = setup(books());
     for (const dry_run of [true, false]) {
       const { isError: failed, data } = await call({ approved_report_year: year, dry_run, force: true });
@@ -2363,7 +2363,6 @@ describe("prepare_dividend_package approved-report anchor", () => {
       expect(data.error_code).toBe("approved_report_year_out_of_range");
       expect(data.compliance_notes).toHaveLength(2);
     }
-    expect(api.journals.listAllWithPostings).not.toHaveBeenCalled();
     expect(api.journals.create).not.toHaveBeenCalled();
   });
 
@@ -2778,6 +2777,17 @@ describe("prepare_dividend_package approved-report anchor", () => {
           expect(data.native_periods).toEqual([expect.objectContaining({ to: "2026-11-30" })]);
         }
       }
+      expect(api.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("asks for the period end first when the 31.12 default of approved_report_year would be out of range (Astra rr2 live test)", async () => {
+      // Financial year ends 30.11; dividend 2026-12-06 against the 2026 report: 2026-12-31 is after the dividend date.
+      const { api, call } = setup([...books(), nativeClose()]);
+      const { isError: failed, data } = await call({ approved_report_year: 2026, effective_date: "2026-12-06" });
+      expect(failed).toBe(true);
+      expect(data.error_code).toBe("approved_report_period_end_required");
+      expect(String(data.error)).toContain("30.11");
+      expect(data.native_periods).toEqual([expect.objectContaining({ to: "2026-11-30" })]);
       expect(api.journals.create).not.toHaveBeenCalled();
     });
 

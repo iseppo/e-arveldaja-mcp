@@ -43,7 +43,10 @@ import { getCitRateForDate } from "./estonian-tax-rules.js";
  *    The liability must be unambiguous: the one with the accrual evidence, or
  *    the only one whose open credit covers X.
  * 2b. `liability_ambiguous`: payout evidence, no accrual evidence, and more
- *    than one liability covers X. A warning only, naming the accounts.
+ *    than one liability covers X; or payout evidence on a liability an earlier
+ *    ambiguous finding may have drawn on. An ambiguous finding consumes no
+ *    open credit, its accounts stay unresolved. A warning only, naming the
+ *    accounts.
  * 2a. `accrual_without_payout`: accrual evidence, no payout, open credit ≥ X.
  *    A warning only: an amount coincidence must not get a correction.
  * 3. `open_liability_only`: no evidence at all, but the liability's open credit
@@ -211,6 +214,10 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
     if (counted.has(correction.debit)) allocatedDebits.add(correction.debit);
   }
 
+  // Liabilities an ambiguous finding may have drawn on: its amount is not
+  // consumed from a guessed account, so their open credit stays unresolved and
+  // every later finding on one of them is ambiguous too.
+  const unresolved = new Set<number>();
   const findings: EmtaCitDoubleExpenseFinding[] = [];
   for (const candidate of candidates) {
     const { journal, posting, amount } = candidate;
@@ -247,18 +254,21 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
     // with several open enough, no correction is proposed.
     const coveringLiabilities = accounts.citLiability.filter(l => openAt(l, date) >= amount);
     const accrued = accounts.citLiability.find(l => openAt(l, date) >= amount && evidenceFor(l).length > 0);
-    const ambiguous = accrued === undefined && payoutEvidence.length > 0 && coveringLiabilities.length > 1;
+    const splitBetween = accrued === undefined && payoutEvidence.length > 0 && coveringLiabilities.length > 1;
     const liability = accrued
-      ?? (ambiguous ? accounts.citLiability.find(l => openAt(l, date) === amount) ?? coveringLiabilities[0] : undefined)
+      ?? (splitBetween ? accounts.citLiability.find(l => openAt(l, date) === amount) ?? coveringLiabilities[0] : undefined)
       ?? (payoutEvidence.length > 0 ? coveringLiabilities[0] : undefined)
       ?? accounts.citLiability.find(l => openAt(l, date) === amount);
     if (liability === undefined) continue;
+    const ambiguous = splitBetween || (payoutEvidence.length > 0 && unresolved.has(liability));
+    const ambiguousAccounts = [...new Set([...coveringLiabilities, ...(ambiguous ? unresolved : [])])].sort((x, y) => x - y);
     const evidence = evidenceFor(liability);
     evidence.forEach(d => usedEvidence.add(d));
     const matched = !ambiguous && payoutEvidence.length > 0 && openAt(liability, date) >= amount;
     if (matched || ambiguous) payoutEvidence.forEach(p => usedPayouts.add(p));
     const openBefore = openAt(liability, date);
-    used.set(liability, (used.get(liability) ?? 0) + amount);
+    if (ambiguous) ambiguousAccounts.forEach(l => unresolved.add(l));
+    else used.set(liability, (used.get(liability) ?? 0) + amount);
     if (journal.effective_date < dateFrom) continue;
     const euros = roundMoney(amount / 100);
     findings.push({
@@ -272,7 +282,7 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
       dividend_payout_journal_ids: matched || ambiguous ? payoutEvidence.flatMap(p => p.id === null ? [] : [p.id]) : [],
       confidence: matched ? "matched_dividend_tax" : ambiguous ? "liability_ambiguous"
         : evidence.length > 0 ? "accrual_without_payout" : "open_liability_only",
-      ...(ambiguous && { ambiguous_liability_accounts: coveringLiabilities }),
+      ...(ambiguous && { ambiguous_liability_accounts: ambiguousAccounts }),
       ...(matched && {
         proposed_correction: {
           booked: false as const,
