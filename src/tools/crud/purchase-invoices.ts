@@ -468,7 +468,13 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
           excludeInvoiceId: id, zeroGrossIsValue: true,
         });
         const duplicateRefusal = purchaseIntakeDuplicateRefusal(duplicates, allow_duplicate_invoice_number);
-        if (duplicateRefusal) return toolError({ ...duplicateRefusal, mutation_occurred: false } satisfies PurchaseInvoiceDuplicateRefusalPayload);
+        if (duplicateRefusal) {
+          // This tool takes no comparison values: the draft's own gross/date are the fix (Fable verify V2).
+          const fixDraft = duplicateRefusal.category === "purchase_duplicate_comparison_required"
+            ? { next_action: `Set draft ${id}'s gross_price (and its create_date when invalid) from the original document with update_purchase_invoice, then confirm it again.` }
+            : {};
+          return toolError({ ...duplicateRefusal, ...fixDraft, mutation_occurred: false } satisfies PurchaseInvoiceDuplicateRefusalPayload);
+        }
       }
       // Non-VAT: the fresh chart for the register proof (GitHub #63).
       const chart = isVatReg ? {} : { accounts: await api.readonly.getAccounts({ fresh: true }) };

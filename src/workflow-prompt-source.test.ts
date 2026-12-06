@@ -85,7 +85,7 @@ describe("buildWorkflowRunData month derivation", () => {
     expect(buildWorkflowRunData({ month: "2024-02" }).derived).toEqual({
       date_from: "2024-02-01",
       date_to: "2024-02-29",
-      fiscal_year_date_from: "2024-01-01",
+      calendar_year_date_from: "2024-01-01",
     });
     expect(buildWorkflowRunData({ month: "2026-02" }).derived.date_to).toBe("2026-02-28");
   });

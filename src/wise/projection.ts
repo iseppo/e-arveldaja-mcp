@@ -459,7 +459,7 @@ const WISE_UNTAGGED_LEDGER_MATCH_REASON =
 const WISE_UNTAGGED_LEDGER_MATCH_TRANSFER_REASON =
   "A bank row without a WISE: identity tag, already stored on this Wise account, has the same date, amount and currency as this transfer. It may be this transfer entered by hand, so the row and its fee are not imported. If the stored row is this transfer, nothing is left to do; otherwise book the transfer with the owner.";
 const WISE_TRANSFER_JOURNAL_EXISTING_ELSEWHERE_REASON =
-  `A registered journal already moves this amount on the Wise account within one day of this transfer (or may, for a journal of several Wise postings). The row and its fee are not imported. First check whether one of those journals IS this transfer: then it is already booked and nothing is needed (an inter-account journal can be recorded with journalized_transfer_ids). ${WISE_JOURNAL_HOLD_RELEASE}`;
+  `A registered journal already moves this amount on the Wise account within one day of this transfer (or may, for a journal of several Wise postings). The row and its fee are not imported. First check whether one of those journals IS this transfer: then its principal is already booked (an inter-account journal can be recorded with journalized_transfer_ids), but its fee is booked only when a journal in fee_leg_journal_ids books it (otherwise see unbooked_fee). ${WISE_JOURNAL_HOLD_RELEASE}`;
 const WISE_EXACT_LABEL_POSSIBLE_DOUBLE_BOOKING_REASON = (journalId: number, releasable: boolean): string =>
   `Journal ${journalId} (journal_id) is labelled with this Wise ID and books this movement on the Wise account, but another booking of the same amount in the same direction within one day is also on the Wise account (candidate_journal_ids, ledger_transaction_ids), so the movement may be booked twice. The row and its fee are not imported. Check them with the owner: if one also books this movement, remove the duplicate booking (after approval) and re-run the preview. ${releasable
     ? `Only if the owner confirms every journal in required_acknowledgement_ids is a different movement, re-run with acknowledged_journal_holds [{ wise_id, journal_ids: <required_acknowledgement_ids> }]: the row is then recorded as already journalized by journal ${journalId} (nothing is created).`
@@ -558,10 +558,31 @@ export function knownWiseLabelsFor(allRows: readonly WiseRow[], existingTx: read
   ].filter(label => normalizeReference(label) !== ""))];
 }
 
-/** Whether `journal` is labelled with a Wise ID other than this row's. */
+/** The fee reference the import generates for one leg (`legId` = the row's
+ * ID, or ID:<CCY>[-n] for a split leg): its fee row's tag and the label a
+ * hand-booked fee journal is told to carry. */
+export function wiseFeeDocumentNumber(legId: string): string {
+  return `WISE:FEE:${legId}`;
+}
+
+/** Whether `journal` carries a fee label of this row's transfer in this
+ * leg's currency: `WISE:FEE:<id>`, or `WISE:FEE:<id>:<CCY>` / `:<CCY>-<n>`
+ * with any `n`. Split-leg numbers depend on the export's row order and
+ * contents, so such a journal may book this leg's fee whatever its number
+ * (Astra verify3 M2); another currency's suffix is another leg. */
+export function labelledAsSameTransferFee(journal: Journal, row: WiseRow): boolean {
+  const label = normalizeReference(journal.document_number).toUpperCase();
+  const match = label === "" ? undefined : matchWiseLegTag(label, `WISE:FEE:${row.id.toUpperCase()}`);
+  return match !== undefined && (match.suffixCurrency === undefined || match.suffixCurrency === bookedCurrencyForWiseRow(row));
+}
+
+/** Whether `journal` is labelled with a Wise ID other than this row's. A fee
+ * label of this transfer in this leg's currency is never "another movement"
+ * (Astra verify M2). */
 export function labelledWithOtherWiseId(journal: Journal, row: WiseRow, knownWiseLabels: readonly string[]): boolean {
   const label = normalizeReference(journal.document_number);
   if (label === "" || journalLabelledWithWiseId(journal, row.id) || label === normalizeReference(row.reference)) return false;
+  if (labelledAsSameTransferFee(journal, row)) return false;
   return /^WISE:/i.test(label) || WISE_ID_SHAPED_LABEL.test(label) ||
     knownWiseLabels.some(other => other !== row.id && other !== row.reference && journalLabelledWithWiseId(journal, other));
 }
@@ -998,7 +1019,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // description cannot fit them within the description cap is not booked.
     if (
       withWiseSourceDirection(wiseIdTag, sourceDirection).length > TRANSACTION_DESCRIPTION_MAX_LENGTH ||
-      (fee > 0 && withWiseSourceDirection(`WISE:FEE:${legId} Wise teenustasu`, "OUT").length > TRANSACTION_DESCRIPTION_MAX_LENGTH)
+      (fee > 0 && withWiseSourceDirection(`${wiseFeeDocumentNumber(legId)} Wise teenustasu`, "OUT").length > TRANSACTION_DESCRIPTION_MAX_LENGTH)
     ) {
       skipped.push({
         wise_id: row.id,
@@ -1131,7 +1152,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     }
 
     if (fee > 0) {
-      const feeWiseIdTag = `WISE:FEE:${legId}`;
+      const feeWiseIdTag = wiseFeeDocumentNumber(legId);
       const feeDesc = withWiseSourceDirection(`${feeWiseIdTag} Wise teenustasu`, "OUT");
       const feeCurrency = bookedFeeCurrencyForWiseRow(row, transactionCurrency);
       const feeTagImported = seenWiseIds.has(feeWiseIdTag) || claimedFeeLegs.has(row);
@@ -2120,7 +2141,15 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       };
     };
     const mainEvidence = evidenceFor(mainLeg, mainCoverage);
-    const feeEvidence = evidenceFor(feeLeg, feeCoverage);
+    const amountFeeEvidence = evidenceFor(feeLeg, feeCoverage);
+    // A journal with this transfer's fee label in this currency may book this
+    // leg's fee whatever its amount or split-leg number: it holds the fee.
+    const sameTransferFeeIds = feeLeg === undefined ? [] : journalSnapshot
+      .filter(journal => journal.id !== undefined && !journal.is_deleted && !feeCoverage.has(journal.id) && labelledAsSameTransferFee(journal, row))
+      .map(journal => journal.id!);
+    const feeEvidence = { certain: amountFeeEvidence.certain, uncertain: sortedUniqueIds(amountFeeEvidence.uncertain, sameTransferFeeIds) };
+    const otherNumberedFeeIds = sortedUniqueIds(sameTransferFeeIds.filter(id => normalizeReference(
+      journalSnapshot.find(journal => journal.id === id)?.document_number).toUpperCase() !== wiseFeeDocumentNumber(legId).toUpperCase()));
     const ambiguous = ownershipReviews.find(review => reviewRows.get(review) === row.rowIndex && review.code === "wise_transfer_journal_ambiguous") ??
       pendingReleaseReviews.get(row);
     const evidenceIds = sortedUniqueIds(
@@ -2147,6 +2176,11 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // 6. Hold, with the full union to acknowledge from the first response.
     const uncertainIds = sortedUniqueIds(mainEvidence.uncertain, feeEvidence.uncertain);
     const feeLegIds = sortedUniqueIds(feeEvidence.certain, feeEvidence.uncertain);
+    // The hold drops the fee command too: a fee no journal books stays visible as
+    // unbooked, so "the transfer is already booked" never leaves it out (Astra M2).
+    const unbookedFee = feeLeg !== undefined && feeLegIds.length === 0
+      ? { wise_id: `FEE:${legId}`, amount: feeLeg.amounts[0]!, currency: feeLeg.currency, document_number: wiseFeeDocumentNumber(legId) }
+      : undefined;
     const base: WiseTransferReview = ambiguous ?? {
       wise_id: row.id,
       code: "wise_transfer_journal_existing_elsewhere",
@@ -2156,8 +2190,22 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       approval_required: false,
       candidate_journal_ids: evidenceIds,
     };
+    const otherNumberedFeeNote = otherNumberedFeeIds.length > 0
+      ? ` ${otherNumberedFeeIds.length === 1 ? `Journal ${otherNumberedFeeIds[0]} carries` : `Journals ${otherNumberedFeeIds.join(", ")} carry`} ` +
+        `this transfer's fee label in ${feeLeg!.currency} but not this leg's own (${wiseFeeDocumentNumber(legId)}); ` +
+        "split-leg numbers follow the export's row order and contents, so ask the owner whether one of them books this leg's fee " +
+        `(${feeLeg!.amounts[0]!} ${feeLeg!.currency}). If one does, no further fee booking is needed (the principal still needs its own proof); acknowledge them only when the owner confirms each books another leg's fee.`
+      : "";
     holdRow(row, {
       ...base,
+      ...(otherNumberedFeeNote !== "" ? { reason: `${base.reason}${otherNumberedFeeNote}` } : {}),
+      ...(unbookedFee !== undefined ? {
+        reason: `${base.reason} No listed journal books this transfer's fee (${unbookedFee.amount} ${unbookedFee.currency}, ${unbookedFee.wise_id}): ` +
+          "if a listed journal is this transfer, the fee is still unbooked and stays unresolved until the owner approves a fee-only booking " +
+          `(a journal on the Wise account with document_number ${unbookedFee.document_number}, so a re-import recognises it). ` +
+          "Never use acknowledged_journal_holds for that: it would book the transfer again.",
+        unbooked_fee: unbookedFee,
+      } : {}),
       required_acknowledgement_ids: evidenceIds,
       ...(uncertainIds.length > 0 ? { uncertain_journal_ids: uncertainIds } : {}),
       ...(feeLegIds.length > 0 ? { fee_leg_journal_ids: feeLegIds } : {}),
@@ -2183,7 +2231,8 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // (WISE:FEE:<id>): it cannot say which leg's fee it books, so every fee leg of the ID is held (Astra rr1 C2).
     const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])
       .flatMap(reference => bankReferenceLookupKey(reference) ?? []);
-    const labelledAsThisFee = (journal: Journal) => journalDocumentReferenceKeys(journal.document_number).some(key => feeKeys.includes(key));
+    const labelledAsThisFee = (journal: Journal) =>
+      journalDocumentReferenceKeys(journal.document_number).some(key => feeKeys.includes(key)) || labelledAsSameTransferFee(journal, row);
     const ownJournals = new Set<number>([
       ...alreadyJournalized.filter(assertion => assertion.row_index === row.rowIndex).map(assertion => assertion.existing_journal_id),
       ...existingTx.filter(tx => tx.description?.split(" ")[0] === `WISE:${legId}`).flatMap(registrationJournalIds),

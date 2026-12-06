@@ -1486,7 +1486,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
             date: s.date,
             amount: s.amount,
           })),
-          next_action: `Verify journal(s) ${journalIds.join(", ")} before creating this purchase invoice, or retry without block_on_duplicate to proceed with an advisory warning.`,
+          next_action: `Verify journal(s) ${journalIds.join(", ")} before creating this purchase invoice. Keep it held while any of them may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed journal is a different movement and the owner explicitly approves the separate booking.`,
         } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
 

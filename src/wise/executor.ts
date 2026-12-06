@@ -76,6 +76,7 @@ import {
   exactStateMatches,
   journalLabelledWithWiseId,
   knownWiseLabelsFor,
+  labelledAsSameTransferFee,
   labelledWithOtherWiseId,
   orderedIdsEqual,
   projectWiseCommands,
@@ -922,7 +923,8 @@ async function runWiseImport(
           exactStateMatches(journal, snapshotJournals.get(journal.id)));
         const rowCoverage = new Set([...(check.legs.main?.coverage ?? []), ...(check.legs.fee?.coverage ?? [])]);
         const identityIds = freshJournals
-          .filter(journal => journal.id !== undefined && !journal.is_deleted && journalLabelledWithWiseId(journal, row.id) && !exempt(journal, rowCoverage))
+          .filter(journal => journal.id !== undefined && !journal.is_deleted && !exempt(journal, rowCoverage) &&
+            (journalLabelledWithWiseId(journal, row.id) || (legKind === "fee" && labelledAsSameTransferFee(journal, row))))
           .map(journal => journal.id!);
         if (identityIds.length > 0) {
           return `journal ${identityIds.sort((left, right) => left - right).join(", ")} labelled with this Wise transfer appeared or changed before the ${legKind} leg was written`;

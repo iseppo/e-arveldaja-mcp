@@ -12,6 +12,7 @@ import { ESTONIAN_VAT_METADATA, vatSourceById } from "../estonian-tax-rules.js";
 import { resetAccountingRulesCache } from "../accounting-rules.js";
 import { toolMetadataText } from "../__fixtures__/tool-metadata.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
+import { runWithToolProfile } from "../tool-profile.js";
 
 const { mockedLogAudit } = vi.hoisted(() => ({ mockedLogAudit: vi.fn() }));
 // API-only fixture: the values below become normalized rows returned by the mock server.
@@ -3419,6 +3420,23 @@ describe("create_owner_expense_reimbursement", () => {
     expect(expense.non_deductible_vat).toBe(0);
     expect(expense.expense_debited).toBe(100);
     expect((data.suggestions as string[])[0]).toContain("fully deducted");
+    // A rerun would create a second draft: correct this one instead (Astra T2).
+    expect((data.suggestions as string[])[0]).not.toContain("rerun with");
+    expect((data.suggestions as string[])[0]).toContain("update_journal");
+    expect(data.note).toContain("confirm_journal");
+  });
+
+  it("on a guided profile names no unavailable tool as the next step (Astra T6)", async () => {
+    setup(true);
+    const params = {
+      owner_client_id: 1, effective_date: "2026-06-01", description: "Office supplies",
+      net_amount: 100, vat_rate: 0.24, expense_account: 5000,
+    };
+    const data = parseResult(await runWithToolProfile("guided", () => bookOwnerExpenseReimbursement(api, params)));
+    expect(data.note).toContain("inspect_accounting_record");
+    expect(data.note).toContain("standard or full profile");
+    expect(data.note).not.toContain("reaches the ledger and reports only after confirm_journal");
+    expect((data.suggestions as string[])[0]).toContain("Do not book it again");
   });
 
   it("asks for clarification on likely restricted VAT categories when no deduction mode is provided", async () => {

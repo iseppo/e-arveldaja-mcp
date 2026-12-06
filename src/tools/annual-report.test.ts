@@ -2291,6 +2291,9 @@ describe("annual report / year-end close real-chart MINORs", () => {
       expect(review.journals[0]!.title).toContain(UNTRUSTED_OCR_START_PREFIX);
       expect(review.explanation).toContain("Põhitegevus");
       expect(review.explanation).toContain("Finantseerimine");
+      // A whole-account rule cannot split a mixed account: no majority shortcut (Astra T3).
+      expect(review.explanation).not.toContain("suurem osa ja");
+      expect(review.explanation).toContain("Ära salvesta reeglit");
       expect(review.action).toContain("| 2430 | operating |");
       expect(review.action).toContain("| 2430 | financing |");
       expect((report.warnings as string[]).some((w) => w.includes("Cash-flow category undecided for 2430"))).toBe(true);

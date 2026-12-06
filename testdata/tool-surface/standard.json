@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 130,
-    "toolsListBytes": 170404,
+    "toolsListBytes": 170822,
     "descriptionsBytes": 28560,
-    "inputSchemasBytes": 110514,
+    "inputSchemasBytes": 110932,
     "largestTool": {
       "name": "prepare_dividend_package",
-      "bytes": 6441
+      "bytes": 6583
     },
     "serverInstructionsBytes": 1077,
     "promptMetadataBytes": 11696,
@@ -4333,7 +4333,7 @@
             "type": "string"
           },
           "approved_report_year": {
-            "description": "Required. Financial year of the last APPROVED annual report: the dividend year − 1, or − 2 when last year's report is not approved yet.",
+            "description": "Required. Financial year of the last APPROVED annual report, named by the year its last day falls in. That last day must be before the dividend date and no earlier than 1 January two years before the dividend year (e.g. a report ending 2026-06-30 for a dividend in September 2026).",
             "maximum": 9007199254740991,
             "minimum": -9007199254740991,
             "type": "integer"
@@ -4804,7 +4804,7 @@
         "additionalProperties": false,
         "properties": {
           "allow_additional_transfer": {
-            "description": "Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)",
+            "description": "Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on the day after the financial year ends (1 January for a calendar year) and include its proposed remainder in the reviewed plan (transfers on any other date or ambiguous ones always need manual review)",
             "type": "boolean"
           },
           "annual_report_outside_e_arveldaja": {
@@ -4828,7 +4828,7 @@
             "type": "integer"
           },
           "reserve_capital_amount": {
-            "description": "Part of a profit to credit to reserve capital (default account: name-resolved Kohustuslik reservkapital, 2940) instead of retained earnings in the 1 January entry",
+            "description": "Part of a profit to credit to reserve capital (default account: name-resolved Kohustuslik reservkapital, 2940) instead of retained earnings in the transfer entry dated the day after the financial year ends (1 January for a calendar year)",
             "exclusiveMinimum": 0,
             "type": "number"
           },
@@ -4903,7 +4903,7 @@
         "additionalProperties": false,
         "properties": {
           "allow_additional_transfer": {
-            "description": "Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)",
+            "description": "Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on the day after the financial year ends (1 January for a calendar year) and include its proposed remainder in the reviewed plan (transfers on any other date or ambiguous ones always need manual review)",
             "type": "boolean"
           },
           "annual_report_outside_e_arveldaja": {
@@ -4935,7 +4935,7 @@
             "type": "integer"
           },
           "reserve_capital_amount": {
-            "description": "Part of a profit to credit to reserve capital (default account: name-resolved Kohustuslik reservkapital, 2940) instead of retained earnings in the 1 January entry",
+            "description": "Part of a profit to credit to reserve capital (default account: name-resolved Kohustuslik reservkapital, 2940) instead of retained earnings in the transfer entry dated the day after the financial year ends (1 January for a calendar year)",
             "exclusiveMinimum": 0,
             "type": "number"
           },

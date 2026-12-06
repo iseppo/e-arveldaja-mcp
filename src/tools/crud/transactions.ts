@@ -388,7 +388,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
           date: s.date,
           amount: s.amount,
         })),
-        next_action: `Verify journal(s) ${journalIds.join(", ")} before creating this transaction, or retry without block_on_duplicate to proceed with an advisory warning.`,
+        next_action: `Verify journal(s) ${journalIds.join(", ")} before creating this transaction. Keep it held while any of them may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed journal is a different movement and the owner explicitly approves the separate booking.`,
       });
     }
 
@@ -566,7 +566,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
             category: "possible_duplicate_posting",
             conflicting_journal_ids: conflictingJournalIds,
             ...(existingJournalIds.length > 0 ? { existing_inter_account_journal_ids: existingJournalIds } : {}),
-            next_action: `Verify journal(s) ${conflictingJournalIds.join(", ")} before confirming; if the transfer is already booked, delete this PROJECT row instead. Retry without block_on_duplicate to proceed with an advisory warning.`,
+            next_action: `Verify journal(s) ${conflictingJournalIds.join(", ")} before confirming; if the transfer is already booked, delete this PROJECT row instead (after the owner approves). Keep it held while any of them may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed journal is a different movement and the owner explicitly approves the separate booking.`,
           });
         }
         if (existingJournalIds.length > 0) {

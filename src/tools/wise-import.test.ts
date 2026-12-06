@@ -7087,6 +7087,42 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
       ]));
     });
 
+    it.each([
+      ["WISE:FEE:TRANSFER-RACE-OWNFEE", 1],
+      // Same transfer and currency, another split-leg number and amount (Astra verify3 M2).
+      ["WISE:FEE:TRANSFER-RACE-OWNFEE:EUR-2", 0.7],
+    ] as const)("a fee journal labelled %s appearing before the fee create stops the fee (Astra verify M2)", async (label, amount) => {
+      // Before, the prescribed fee label counted as "another Wise id" and was
+      // skipped, so execution booked the fee a second time.
+      mockedReadFile.mockResolvedValue(buildCsvRows([transferOutWithFee("TRANSFER-RACE-OWNFEE")]));
+      const setup = setupWiseTool([], undefined, feeOptions());
+      setup.api.journals.listAllWithPostings.mockImplementation(async () =>
+        setup.api.transactions.create.mock.calls.length > 0
+          ? [{ ...loanJournal(990, "2026-02-02", amount, "C"), document_number: label }]
+          : []);
+      const { executed } = await runApprovedWiseImport(setup, feeArgs);
+      expect(setup.api.transactions.create).toHaveBeenCalledTimes(1);
+      expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+      expect(executed.execution.errors).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          wise_id: "FEE:TRANSFER-RACE-OWNFEE",
+          reason: expect.stringMatching(wrapped("Stale Wise-side precondition: journal 990 labelled with this Wise transfer appeared or changed before the fee leg was written")),
+        }),
+      ]));
+    });
+
+    it("another currency's fee label of the same transfer does not stop this leg's fee (Astra verify2 MINOR)", async () => {
+      mockedReadFile.mockResolvedValue(buildCsvRows([transferOutWithFee("TRANSFER-RACE-USDFEE")]));
+      const setup = setupWiseTool([], undefined, feeOptions());
+      setup.api.journals.listAllWithPostings.mockImplementation(async () =>
+        setup.api.transactions.create.mock.calls.length > 0
+          ? [{ ...loanJournal(990, "2026-02-02", 0.7, "C"), document_number: "WISE:FEE:TRANSFER-RACE-USDFEE:USD" }]
+          : []);
+      const { executed } = await runApprovedWiseImport(setup, feeArgs);
+      expect(setup.api.transactions.create).toHaveBeenCalledTimes(2);
+      expect(executed.execution.errors ?? []).toEqual([]);
+    });
+
     it("a fee-leg journal appearing between the fee create and its confirm leaves the fee unconfirmed and stops the transfer confirm", async () => {
       // E.g. another MCP process (the lock is per process) confirmed the same
       // fee meanwhile: the fee confirm reads the journals again.

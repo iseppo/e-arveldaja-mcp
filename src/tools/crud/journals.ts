@@ -380,7 +380,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             category: "possible_duplicate_posting",
             conflicting_journal_ids: journalIds,
             details: [...conflicting.values()],
-            next_action: `Verify journal(s) ${journalIds.join(", ")} before creating this journal, or retry without block_on_duplicate to proceed with an advisory warning.`,
+            next_action: `Verify journal(s) ${journalIds.join(", ")} before creating this journal. Keep it held while any of them may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed journal is a different movement and the owner explicitly approves the separate booking.`,
           });
         }
       }

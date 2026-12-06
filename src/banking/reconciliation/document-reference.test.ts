@@ -268,6 +268,13 @@ describe("unknownNamedNumber (Astra D1)", () => {
       expect(otherNamedInvoice(withLedgerNumbers(invoiceNumbersNamedInText("Arve 127 - 128"), short), { ...own, number: "128" }, short)?.id).toBe(1);
     });
 
+    it("an explicit reference to another client's invoice still counts after a spaced-dash clause (Astra verify2 V1)", () => {
+      const pool = [sale(1, "127"), { ...sale(2, "2026-128"), clients_id: 88 }];
+      const candidate = { type: "sale_invoice" as const, id: 1, clients_id: 9, number: "127" };
+      const numbers = withLedgerNumbers(invoiceNumbersNamedInText("Arve 127 - 2026-128; arve 2026 - 128"), pool);
+      expect(countedNamedNumbers(numbers, 9, "sale_invoice", pool, candidate.number).size).toBe(2);
+    });
+
     it("reads the own number with payment detail after a spaced dash as the own number, never an unknown one", () => {
       for (const text of ["Arve 2026-128 - 2 osamakse", "Arve 2026-128 - 12 kuud", "Arve 2026-128 - 3 tk", "Arve 2026-128 - 2026",
         "Arve 2026-128 - 15-03-2026", "Arve 2026-128 - 2026-03-15", "Arve nr 2026-128 - 250"]) {

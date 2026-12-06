@@ -32,7 +32,7 @@ describe("month-end close safety (core prompt review 2026-10-30)", () => {
     expect(standard).toContain("Never batch-approve purchase invoices or journals");
     expect(standard).not.toContain("ask for one batch approval");
     expect(standard).toContain("call `get_journal`, show its number and postings");
-    expect(standard).toContain("`DIV-…` (dividend) or `YEC-…` (year-end close): do not confirm them here");
+    expect(standard).toContain("Dividend-shaped and year-end close journals: do not confirm them as ordinary blockers");
   });
 
   it("routes transfers and other bank rows to their appropriate review", () => {
@@ -338,5 +338,59 @@ describe("money prompt review 2026-11-07", () => {
     expect(body).toContain("After storing a pool opening or booking prerequisite distributions, run a fresh `book_lightyear_trades` dry run");
     expect(body).toContain("Never execute the earlier trade handle after those prerequisites change");
     expect(body).toContain("Review the fresh trade plan completely and obtain approval for newly bookable or changed effects");
+  });
+});
+
+describe("astra prompt review 2026-12-06", () => {
+  it("identifies a dividend draft by its postings and never registers or rebooks it as an ordinary draft", () => {
+    const standard = render("month-end-close", "standard");
+    expect(standard).toContain("when the checklist marks it `dividend_shaped`, or when its postings debit retained earnings (2960/2970)");
+    // Shape is a reason to ask, never a classification: a correction is kept and confirmed on its own (Astra verify C1).
+    expect(standard).toContain("The shape alone does not make it a dividend: show its postings and ask the owner what it records");
+    expect(standard).toContain("is kept as it is and confirmed on its own after the owner approves it");
+    expect(standard).toContain("never route a correction through `prepare_dividend_package`");
+    expect(standard).toContain("A hand-made draft the owner confirms is a new dividend");
+    expect(standard).toContain("whatever its number");
+    expect(standard).toContain("so exactly one dividend booking exists. Never create a second booking while the draft exists");
+    expect(render("month-end-close", "guided")).not.toContain("prepare_dividend_package");
+  });
+
+  it("continues an approved fallback year-end close to readback and one-by-one confirmation, with FY-relative hint timing", () => {
+    const standard = render("month-end-close", "standard");
+    expect(standard).toContain("read each back with `get_journal`, compare its postings with the approved preview, and offer `confirm_journal` for each one separately");
+    expect(standard).toContain("Whenever the checklist returns `year_end_hint`, mention it");
+    expect(standard).not.toContain("For November and December the checklist returns");
+    expect(standard).not.toContain("muidu vali suurem osa");
+    expect(standard).toContain("When its `dividend_tax_journal_ids` is empty, no 89xx expense was found");
+  });
+
+  it("resolves an unvalued foreign sale invoice before asking about incidental turnover", () => {
+    const body = render("vat-registration-threshold", "standard");
+    expect(body).toContain("read `input_warnings` first");
+    expect(body).toContain("Keep the conclusion qualified until every such question is answered");
+  });
+
+  it("never rebooks an already-booked Lightyear row when re-opening the pool", () => {
+    const body = render("lightyear-booking", "standard");
+    expect(body).toContain("mean the row is already booked, so keep (or correct) that journal and never create another");
+    expect(body).toContain("Only a movement verified as missing from the books is booked by hand");
+  });
+
+  it.each(["standard", "guided"] as const)("keeps an unbooked Wise fee open instead of calling the transfer done on %s", profile => {
+    const body = render("import-wise", profile);
+    expect(body).toContain("the row is complete only when a journal also books its fee");
+    expect(body).toContain("Never acknowledge the hold for it: that would book the transfer again");
+    expect(body).not.toContain("If one of them books the transfer, nothing is needed");
+  });
+
+  it("allows the non-bindable-account journal recipe and reports guided needs_review", () => {
+    expect(render("reconcile-bank", "standard")).toContain("when `confirm_transaction` refuses with `account_not_bank_bindable`");
+    expect(render("reconcile-bank", "guided")).toContain("`needs_review` means the executed confirmations stand");
+  });
+
+  it("describes the upload-failure cleanup as deletion", () => {
+    const body = render("book-invoice", "standard");
+    expect(body).toContain("the tool deletes the unconfirmed draft");
+    expect(body).not.toContain("attempts to invalidate the draft invoice");
   });
 });

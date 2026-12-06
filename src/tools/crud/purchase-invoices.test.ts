@@ -170,6 +170,19 @@ describe("a 0.00 numbered purchase invoice (Fable B2)", () => {
     expect(w.api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledOnce();
   });
 
+  it("confirm_purchase_invoice on a draft whose gross reads null stays held and points at update_purchase_invoice (Fable verify V2)", async () => {
+    const draft: Partial<PurchaseInvoice> = { id: 600, clients_id: 42, number: "INV-1023", create_date: "2026-11-12", gross_price: null as unknown as number,
+      vat_price: 0, cl_currencies_id: "EUR", status: "PROJECT", items: [] };
+    const w = harness([LEDGER_INVOICE, draft], draft);
+    const result = await w.confirm({ id: 600 });
+    expect(result.isError).toBe(true);
+    const payload = parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text);
+    expect(payload.category).toBe("purchase_duplicate_comparison_required");
+    expect(payload.next_action).toContain("update_purchase_invoice");
+    expect(payload.next_action).not.toContain("Supply the original document comparison values");
+    expect(w.api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+  });
+
   it("a blank-number amount/date match does not recommend allow_duplicate_invoice_number, which cannot lift it", async () => {
     const blank = { ...LEDGER_INVOICE, number: "", gross_price: 240, create_date: "2026-11-12" };
     const w = harness([blank]);

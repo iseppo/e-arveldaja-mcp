@@ -252,6 +252,20 @@ describe("detectEmtaCitDoubleExpense", () => {
       expect(finding!.proposed_correction).toBeDefined();
     });
 
+    it("without an 89xx expense journal the warning asserts no prior expense and asks to verify the accrual (Astra T4)", () => {
+      // Erroneous accrual on equity (D 2960 / C 2656), payout of 780 in May, JTM 220 on 5830 in June.
+      const equityAccrual = makeJournal("2026-05-12", [makePosting(2960, "D", 220), makePosting(2656, "C", 220)], { id: 1061 });
+      const mayPayout = makeJournal("2026-05-20", [makePosting(2650, "D", 780), makePosting(1020, "C", 780)], { id: 1062 });
+      const juneEmta = makeJournal("2026-06-10", [makePosting(5830, "D", 220), makePosting(1516, "C", 220)], { id: 1063, operation_type: "EMTA_PREPAYMENT" });
+      const [finding] = detect([equityAccrual, mayPayout, juneEmta]);
+      expect(finding).toMatchObject({ confidence: "matched_dividend_tax", dividend_tax_journal_ids: [], dividend_payout_journal_ids: [1062] });
+      const warning = emtaCitDoubleExpenseWarning(finding!);
+      expect(warning).not.toContain("already expensed");
+      expect(warning).toContain("no journal expensing this dividend tax on 89xx was found");
+      expect(warning).toContain("find the journal that credited 2656");
+      expect(warning).not.toContain("Suggested correction");
+    });
+
     it("an accrual of the same amount without a payout keeps the warning but proposes no correction", () => {
       const accrual = makeJournal("2026-05-12", [
         makePosting(2960, "D", 780), makePosting(8900, "D", 220),

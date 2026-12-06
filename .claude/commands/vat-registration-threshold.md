@@ -68,11 +68,11 @@ Official EMTA sources:
 4. Review `status`:
    - `already_registered`: the company is currently a fully registered VAT payer. A limited VAT registration is evaluated against the threshold. The tool uses the current status even for a historical year.
    - `exceeded`: ordinary taxable/0% turnover alone exceeds 40 000 EUR
-   - `needs_manual_review`: threshold depends on non-incidental finance, insurance, or real-estate turnover
+   - `needs_manual_review`: the result depends on non-incidental finance, insurance, or real-estate turnover, or on a confirmed sale invoice left out of the EUR turnover (no EUR base amount; named in `input_warnings`)
    - `approaching`: counted turnover is at least 80% of the threshold; monitor the next invoices and turnover buckets
    - `ok`: no threshold issue from supplied data
 5. Before drawing a threshold conclusion from the turnover figures, ask whether there is taxable or 0% turnover without a confirmed sale invoice (sales without an invoice, unconfirmed invoices, invoices issued outside e-arveldaja). When the ordinary or conditional turnover approaches or crosses the threshold, ask which sale invoices are fixed-asset disposals or have a non-Estonian place of supply. Re-run with `taxable_turnover_adjustment` when the answer changes the amounts (negative to exclude, positive to add), and report the change. For a historical period with `already_registered`, establish the full registration's effective date separately before drawing a conclusion about that period. Report historical turnover as evidence even when the current status still yields `already_registered`.
-6. If `needs_manual_review`, ask the user to classify the relevant turnover as incidental or non-incidental before concluding registration duty.
+6. If `needs_manual_review`, read `input_warnings` first. For each confirmed sale invoice left out for a missing EUR base amount, ask the owner for its EUR value and re-run with that value added to `taxable_turnover_adjustment` (negative for a credit invoice). For finance, insurance or real-estate turnover, ask the user to classify it as incidental or non-incidental. Keep the conclusion qualified until every such question is answered.
 
 ## Output
 
