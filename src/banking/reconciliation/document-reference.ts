@@ -415,6 +415,11 @@ export function paymentTextHoldReason(
       ...otherOpen.map(reading => invoiceLabel(reading.invoice!.type, reading.invoice!.id, reading.number, "named in the text"))];
     return `${head} Ask which invoice this payment settles: ${options.join(" or ")}; nothing is confirmed until then.`;
   }
+  const unknown = readings.length === 1 && readings[0]!.state === "not_found" ? readings[0]!.number : undefined;
+  if (unknown !== undefined) {
+    return `${head} If invoice ${displayNumber(unknown)} is not entered yet, enter it first; `
+      + `if this payment does pay ${invoiceLabel(match.type, match.id, match.number)}, confirm it by hand.`;
+  }
   return `${head} Ask how the payment is allocated before confirming; nothing is confirmed until then.`;
 }
 
@@ -538,6 +543,51 @@ export function voidedNamedInvoiceNote(
   const basis = `its ${matchBasis(match).text}`;
   return `The payment text names ${voided.map(reading => displayNumber(reading.number)).join(", ")}, which ${voided.length > 1 ? "are" : "is"} voided; `
     + `the payment is matched to ${invoiceLabel(match.type, match.id, match.number)} by ${basis}.`;
+}
+
+/** True when a number token as the payment text wrote it is a date, period or decimal amount ("11.2026", "240.00"). */
+export function isDateOrAmountShaped(spelling: string): boolean {
+  return LIST_DATE_OR_PERIOD.test(spelling) || LIST_DECIMAL_AMOUNT.test(spelling);
+}
+
+/** O/0, I/l/1, S/5 read as one glyph: a one-glyph misreading of the own number is still the own number. */
+function foldGlyphs(key: string): string {
+  return key.replace(/o/g, "0").replace(/[il]/g, "1").replace(/s/g, "5");
+}
+
+/** The own number written differently: equal after glyph folding, or one key ends with the other (3+ characters). */
+function sameOwnNumber(named: string, own: string): boolean {
+  const [a, b] = [foldGlyphs(named), foldGlyphs(own)];
+  if (a === b) return true;
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  return shorter.length >= 3 && longer.endsWith(shorter);
+}
+
+/**
+ * The one number the payment text names that differs from the matched invoice's own number and that no invoice
+ * of the client carries (Astra D1): "Arve nr 128" against invoice 127 when 128 is not entered yet. Undefined when
+ * the text names no number or several, the candidate has no real number (blank or an `AUTO-` placeholder), the
+ * number is the own one written differently, any invoice of the client carries it (live: `otherNamedInvoice`;
+ * voided: never holds), it is the payment's own structured reference copied into the text ("Arve 202618"), or it
+ * is a date, period or amount. Returns the number as the text wrote it.
+ */
+export function unknownNamedNumber(
+  namedNumbers: ReadonlySet<string>,
+  clientsId: number | null | undefined,
+  type: NamedInvoicePoolEntry["type"],
+  pool: readonly NamedInvoicePoolEntry[],
+  ownNumber: string | null | undefined,
+  paymentReference?: string | null,
+): string | undefined {
+  if (namedNumbers.size !== 1 || clientsId == null) return undefined;
+  const own = journalReferenceKey(ownNumber);
+  if (own === "" || (ownNumber ?? "").trim().toUpperCase().startsWith("AUTO-")) return undefined;
+  const [reading] = readNamedNumbers(namedNumbers, clientsId, type, pool);
+  if (reading?.state !== "not_found") return undefined;
+  const [key] = [...namedNumbers];
+  const spelling = spellingOf(namedNumbers, key!);
+  if (sameOwnNumber(key!, own) || isDateOrAmountShaped(spelling) || key === journalReferenceKey(paymentReference)) return undefined;
+  return spelling;
 }
 
 /**

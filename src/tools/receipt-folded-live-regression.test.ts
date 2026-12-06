@@ -132,6 +132,7 @@ describe("receipt bank-link invoice number conflict", () => {
 
   it.each([
     { description: "Arve nr 128", existing: [otherInvoice] },
+    { description: "Arve nr 128", existing: [] },
     { description: "Arve nr 127, 128", existing: [] },
     { description: "Arve nr 128, 129", existing: [] },
   ])("leaves a payment open for $description, even if the other invoice is absent", async ({ description, existing }) => {
@@ -176,11 +177,44 @@ describe("receipt bank-link invoice number conflict", () => {
 
   it("keeps a reviewed bank link from registering when a named invoice appears after the invoice was confirmed", async () => {
     const fake = transport(gross);
-    const list = vi.spyOn(fake.purchaseInvoices, "listAll").mockResolvedValue([]);
+    // A voided 128 does not hold the link (an unknown 128 would, Astra D1); a live one appearing later does.
+    const voided = { ...otherInvoice, status: "VOID", payment_status: "NOT_PAID" };
+    const list = vi.spyOn(fake.purchaseInvoices, "listAll").mockResolvedValue([voided as never]);
     const tx = bank(fake, gross, nth => { if (nth === 3) list.mockResolvedValue([otherInvoice as never]); }, "Arve nr 128");
-    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, receipt, supplier, suggestion, tx, "create_and_confirm", false, new Set());
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [voided as never] }, snapshot, receipt, supplier, suggestion, tx, "create_and_confirm", false, new Set());
     expect(result).toMatchObject({ status: "needs_review", created_invoice: { confirmed: true }, bank_match: { linked: false } });
     expect(result.notes.join("\n")).toContain("payment_text_names_other_invoice");
+    expect(fake.api.transactions.confirm).not.toHaveBeenCalled();
+  });
+});
+
+describe("receipt bank link and an invoice number not in the books (Astra D1)", () => {
+  const receipt = { ...source(), invoice_number: "127" };
+  const gross = receipt.total_gross;
+  const voided128 = { id: 323, clients_id: 1702927, number: "128", status: "VOID", payment_status: "NOT_PAID" };
+
+  it("says the named number is no invoice of this supplier", async () => {
+    const fake = transport(gross);
+    const tx = bank(fake, gross, undefined, "Arve nr 128");
+    const preview = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, receipt, supplier, suggestion, tx, "dry_run", false, new Set());
+    expect(preview.notes.join("\n")).toContain("128 → no such invoice of this client");
+    expect(preview.notes.join("\n")).toContain("enter that invoice first");
+  });
+
+  it("still links a payment that names the receipt's own number", async () => {
+    const fake = transport(gross);
+    const tx = bank(fake, gross, undefined, "Arve nr 127");
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, receipt, supplier, suggestion, tx, "create_and_confirm", false, new Set());
+    expect(result.status).toBe("matched");
+    expect(fake.api.transactions.confirm).toHaveBeenCalledOnce();
+  });
+
+  it("holds the link when the named invoice is gone from the books at the final check", async () => {
+    const fake = transport(gross);
+    const list = vi.spyOn(fake.purchaseInvoices, "listAll").mockResolvedValue([voided128 as never]);
+    const tx = bank(fake, gross, nth => { if (nth === 3) list.mockResolvedValue([]); }, "Arve nr 128");
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [voided128 as never] }, snapshot, receipt, supplier, suggestion, tx, "create_and_confirm", false, new Set());
+    expect(result).toMatchObject({ status: "needs_review", created_invoice: { confirmed: true }, bank_match: { linked: false } });
     expect(fake.api.transactions.confirm).not.toHaveBeenCalled();
   });
 });

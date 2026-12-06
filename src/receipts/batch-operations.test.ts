@@ -603,7 +603,9 @@ describe("P01 bound supplier identity and public pager", () => {
     vi.mocked(extractReceiptFieldsFromText).mockReturnValueOnce({ ...fields, invoice_number: "INV-ONE", ref_number: "111" } as never).mockReturnValueOnce({ ...fields, invoice_number: "INV-TWO", ref_number: "222" } as never);
     const supplier = { name: "Supplier OU", cl_code_country: "EST" };
     vi.mocked(resolveSupplierInternal).mockResolvedValueOnce({ found: true, client: { ...supplier, id: 7 } } as never).mockResolvedValueOnce({ found: true, client: { ...supplier, id: 8 } } as never);
-    const banks = [{ ...outgoing, id: 42, clients_id: 7, ref_number: "111" }, { ...outgoing, id: 43, clients_id: null, ref_number: "222" }];
+    // Each payment names its own receipt: a payment naming another number is held (Astra D1).
+    const banks = [{ ...outgoing, id: 42, clients_id: 7, ref_number: "111", description: "WISE:PAY invoice INV-ONE [source_direction=OUT]" },
+      { ...outgoing, id: 43, clients_id: null, ref_number: "222", description: "WISE:PAY invoice INV-TWO [source_direction=OUT]" }];
     const { api } = makeApi();
     (api as any).transactions.listAll.mockResolvedValue(banks);
     (api as any).transactions.get = vi.fn(async (id: number) => banks.find(bank => bank.id === id));
