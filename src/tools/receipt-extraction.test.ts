@@ -2126,6 +2126,103 @@ describe("suggestBookingInternal — allSettled tolerance (Codex review #5)", ()
   });
 });
 
+describe("suggestBookingInternal — mixed supplier history (Astra D3)", () => {
+  type HistoryItem = { custom_title: string; cl_purchase_articles_id?: number; purchase_accounts_id?: number };
+  const LAPTOP: HistoryItem = { custom_title: "Sülearvuti Lenovo", cl_purchase_articles_id: 20, purchase_accounts_id: 1830 };
+  const SOFTWARE: HistoryItem = { custom_title: "Software subscription", cl_purchase_articles_id: 10, purchase_accounts_id: 5230 };
+  const HOSTING: HistoryItem = { custom_title: "Hosting", cl_purchase_articles_id: 11, purchase_accounts_id: 5240 };
+  const ACCOUNTS = [
+    makeAccount({ id: 1830, name_est: "Arvutid", is_fixed_asset: true }),
+    makeAccount({ id: 5230, name_est: "Tarkvara" }),
+    makeAccount({ id: 5240, name_est: "Serveriteenus" }),
+  ];
+
+  // Invoice 1 is the newest (2026-11-01), invoice 2 older (2026-06-01).
+  function fixture(newest: HistoryItem[] | Error, older: HistoryItem[], accounts = ACCOUNTS) {
+    const items: Record<number, HistoryItem[] | Error> = { 1: newest, 2: older };
+    const api = { purchaseInvoices: { get: async (id: number) => {
+      const value = items[id]!;
+      if (value instanceof Error) throw value;
+      return { id, number: `INV-${id}`, liability_accounts_id: 2310, items: value };
+    } } };
+    const context = {
+      purchaseInvoices: [
+        { id: 2, clients_id: 7, status: "CONFIRMED", create_date: "2026-06-01" },
+        { id: 1, clients_id: 7, status: "CONFIRMED", create_date: "2026-11-01" },
+      ],
+      purchaseArticlesWithVat: [
+        { id: 10, name_est: "Tarkvara", name_eng: "Software", accounts_id: 5230 },
+        { id: 11, name_est: "Majutus", name_eng: "Hosting", accounts_id: 5240 },
+        { id: 20, name_est: "Arvutid", name_eng: "Computers", accounts_id: 1830 },
+      ],
+      accounts,
+    };
+    return (description: string) => suggestBookingInternal(api, context, 7, description);
+  }
+
+  it("follows an older invoice line whose title matches", async () => {
+    const result = await fixture([LAPTOP], [SOFTWARE])("Software subscription");
+    expect(result?.matched_invoice_id).toBe(2);
+    expect(result?.item.purchase_accounts_id).toBe(5230);
+    expect(result?.history_conflict_note).toBeUndefined();
+  });
+
+  it("keeps the newest first line and notes the fixed-asset conflict", async () => {
+    const result = await fixture([LAPTOP], [SOFTWARE])("Annual plan");
+    expect(result?.matched_invoice_id).toBe(1);
+    expect(result?.item.purchase_accounts_id).toBe(1830);
+    expect(result?.history_conflict_note).toContain("1830");
+    expect(result?.history_conflict_note).toContain("5230");
+    expect(result?.history_conflict_note).toContain("invoice 1");
+  });
+
+  it("notes the conflict when the fixed-asset account is on the older invoice", async () => {
+    const result = await fixture([SOFTWARE], [LAPTOP])("Annual plan");
+    expect(result?.matched_invoice_id).toBe(1);
+    expect(result?.item.purchase_accounts_id).toBe(5230);
+    expect(result?.history_conflict_note).toContain("5230, 1830");
+  });
+
+  it("stays automatic when the invoices alternate between expense accounts", async () => {
+    const result = await fixture([SOFTWARE], [HOSTING])("Annual plan");
+    expect(result?.matched_invoice_id).toBe(1);
+    expect(result?.item.purchase_accounts_id).toBe(5230);
+    expect(result?.history_conflict_note).toBeUndefined();
+  });
+
+  it("raises no conflict for an account missing from the chart", async () => {
+    const result = await fixture([LAPTOP], [SOFTWARE], ACCOUNTS.filter(account => account.id !== 1830))("Annual plan");
+    expect(result?.matched_invoice_id).toBe(1);
+    expect(result?.history_conflict_note).toBeUndefined();
+  });
+
+  it("raises no conflict when every invoice books the same account", async () => {
+    const result = await fixture([SOFTWARE], [SOFTWARE])("Annual plan");
+    expect(result?.matched_invoice_id).toBe(1);
+    expect(result?.history_conflict_note).toBeUndefined();
+  });
+
+  it("raises no conflict when the first line is stable on multi-line invoices", async () => {
+    const result = await fixture([SOFTWARE, LAPTOP], [SOFTWARE, LAPTOP])("Annual plan");
+    expect(result?.matched_invoice_id).toBe(1);
+    expect(result?.item.purchase_accounts_id).toBe(5230);
+    expect(result?.history_conflict_note).toBeUndefined();
+  });
+
+  it("uses the older invoice when the newest GET fails, with only the partial note", async () => {
+    const result = await fixture(new Error("transient 503"), [LAPTOP])("Annual plan");
+    expect(result?.matched_invoice_id).toBe(2);
+    expect(result?.history_partial_note).toBeDefined();
+    expect(result?.history_conflict_note).toBeUndefined();
+  });
+
+  it("skips a newest invoice whose first line has no article", async () => {
+    const result = await fixture([{ custom_title: "Misc" }], [SOFTWARE])("Annual plan");
+    expect(result?.matched_invoice_id).toBe(2);
+    expect(result?.history_conflict_note).toBeUndefined();
+  });
+});
+
 describe("supplier-history booking titles belong to the current document (L2)", () => {
   it.each([
     ["old English service period", "Claude Max plan - 5x (Sep 20–Oct 20, 2026)", "Max plan - 5x\nOct 20–Nov 20, 2026", "Claude Max plan - 5x"],
