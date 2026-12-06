@@ -254,7 +254,7 @@ export type PurchaseInvoiceTotalsResolution =
     }
   | {
       ok: false;
-      code: "currency_rate_required" | "purchase_totals_mismatch" | "purchase_base_sign_mismatch" | "nonvat_form_unproven";
+      code: "currency_rate_required" | "purchase_totals_mismatch" | "purchase_base_sign_mismatch" | "nonvat_form_unproven" | "purchase_items_all_zero_price";
       message: string;
     };
 
@@ -431,6 +431,26 @@ export function predictPurchaseItemAmounts(items: readonly PurchaseInvoiceItem[]
 }
 
 /**
+ * RIK refuses a purchase invoice whose items all have price 0 (live-verified
+ * 2026-12-06: 409 "At least one item must have nonzero price"); +0.50 / −0.50
+ * rows with gross 0 are accepted. Refused before any write instead.
+ */
+export function purchaseItemsAllZeroPriceRefusal(
+  items: readonly PurchaseInvoiceItem[] | undefined,
+): Extract<PurchaseInvoiceTotalsResolution, { ok: false }> | undefined {
+  if (!items || items.length === 0) return undefined;
+  const amounts = predictPurchaseItemAmounts(items);
+  const allZero = items.every((item, index) =>
+    Math.round(amounts[index]!.net * 100) === 0 && Math.round((item.project_no_vat_gross_price ?? 0) * 100) === 0);
+  if (!allZero) return undefined;
+  return {
+    ok: false,
+    code: "purchase_items_all_zero_price",
+    message: "RIK requires at least one purchase invoice item with a nonzero price; every item here has price 0. Nothing was created.",
+  };
+}
+
+/**
  * Pre-write check of createAndSetTotals' totals rules on predicted item
  * amounts. Call it before any mutation (supplier creation, upload, create) so
  * totals the API would refuse after create cause zero writes.
@@ -443,10 +463,11 @@ export function previewPurchaseInvoiceTotals(
   accounts?: readonly Account[],
 ): PurchaseInvoiceTotalsResolution {
   if (!isVatRegistered && data.items?.some(hasVatAccountFields)) {
-    return previewNonDeductibleTotals(data, vatPrice, grossPrice, accounts);
+    const nonDeductible = previewNonDeductibleTotals(data, vatPrice, grossPrice, accounts);
+    return nonDeductible.ok ? purchaseItemsAllZeroPriceRefusal(data.items) ?? nonDeductible : nonDeductible;
   }
   const normalizedItems = normalizeItemsForNonVat(data.items, isVatRegistered, grossPrice);
-  return resolvePurchaseInvoiceTotals({
+  const totals = resolvePurchaseInvoiceTotals({
     data,
     vatPrice,
     grossPrice,
@@ -454,6 +475,8 @@ export function previewPurchaseInvoiceTotals(
     items: normalizedItems,
     itemAmounts: normalizedItems ? predictPurchaseItemAmounts(normalizedItems) : undefined,
   });
+  // After the totals rules, so a totals mismatch keeps its more specific code.
+  return totals.ok ? purchaseItemsAllZeroPriceRefusal(data.items) ?? totals : totals;
 }
 
 type TotalsFailure = Extract<PurchaseInvoiceTotalsResolution, { ok: false }>;
@@ -620,6 +643,8 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
     accounts?: readonly Account[],
   ): Promise<PurchaseInvoice> {
     if (!isVatRegistered && data.items?.some(hasVatAccountFields)) {
+      const zeroPrice = purchaseItemsAllZeroPriceRefusal(data.items);
+      if (zeroPrice) throw new Error(zeroPrice.message);
       return this.createNonDeductible(data, vatPrice, grossPrice, accounts);
     }
     // Same totals rules as after the read-back, on predicted item amounts:
