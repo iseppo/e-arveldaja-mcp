@@ -1852,6 +1852,17 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
       expect(journalsCreate).not.toHaveBeenCalled();
     });
 
+    it("a re-dated YEC-RESULT-2025 of the right amount gets only the date warning, not an amount warning (Astra rr2 live test)", async () => {
+      const payload = await prepare([...profitYear(), misdatedResult(), handTransfer()]);
+      const warnings = payload.warnings as string[];
+      expect(warnings.some((w) => w.includes("dated 2026-01-01 instead of 2025-12-31"))).toBe(true);
+      expect(warnings.filter((w) => w.includes("It is not treated as the close"))).toEqual([]);
+      // A wrong amount on the re-dated entry still gets the amount warning.
+      const wrongAmount = misdatedResult({ postings: [makePosting(9000, "D", 40), makePosting(2970, "C", 40)] });
+      const second = await prepare([...profitYear(), wrongAmount, handTransfer()]);
+      expect((second.warnings as string[]).filter((w) => w.includes("moves 40 EUR") && w.includes("It is not treated as the close"))).toHaveLength(1);
+    });
+
     it("an off-date next-year transfer of the full result (e.g. 1 December) counts as entry 2 — no second YEC-RETAINED", async () => {
       const journals = [...profitYear(), transferOn("2026-12-01", 50)];
       const payload = await prepare(journals);

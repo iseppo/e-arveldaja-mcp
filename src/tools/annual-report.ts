@@ -870,8 +870,10 @@ async function analyzeYearEndClose(
   // A YEC-RESULT-YYYY found by number alone must still post only 9000 ↔ 2970;
   // e.g. an edited D 2960 / K 2970 draft moves the right amount but is no close.
   const malformedResultJournals = existing.result.filter((journal) => !isResultEntryShape(journal, ids));
-  const resultEntryMismatch = resultEntryBooked &&
-    (Math.abs(bookedResult - netProfit) >= 0.01 || malformedResultJournals.length > 0 || existing.misdatedResult.length > 0);
+  // A misdated entry is a mismatch too, but its amount warning is suppressed
+  // when only the date is wrong: the date warning below names the problem.
+  const resultAmountOrShapeWrong = Math.abs(bookedResult - netProfit) >= 0.01 || malformedResultJournals.length > 0;
+  const resultEntryMismatch = resultEntryBooked && (resultAmountOrShapeWrong || existing.misdatedResult.length > 0);
   for (const journal of existing.misdatedResult) {
     const reason = `Journal ${journal.id} carries ${yearEndResultDocumentNumber(year)} but is dated ${journal.effective_date} instead of ${to}.`;
     blockedEntries.push({ document_number: yearEndResultDocumentNumber(year), reason, resolution: "correct_result_entry" });
@@ -1074,7 +1076,7 @@ async function analyzeYearEndClose(
   } else if (closeStatus === "nothing_to_close") {
     warnings.push(`The ${year} result is zero; no year-end closing entries are needed.`);
   }
-  if (resultEntryMismatch) {
+  if (resultEntryMismatch && resultAmountOrShapeWrong) {
     const expectedSide = netProfit >= 0 ? `D ${ids.calculatedResult} / K ${ids.currentYearProfit}` : `D ${ids.currentYearProfit} / K ${ids.calculatedResult}`;
     warnings.push(
       `The ${year} result entry (journal ${resultJournals.map((journal) => journal.id).join(", ")}) moves ${bookedResult} EUR to ` +
