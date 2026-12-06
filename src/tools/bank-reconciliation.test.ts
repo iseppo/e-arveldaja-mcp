@@ -1660,7 +1660,7 @@ describe("reconcile_inter_account_transfers", () => {
     expect(payload.matched_pairs).toBe(0);
   });
 
-  it("pairs reciprocal same-type own-IBAN transfers instead of treating both legs as one-sided", async () => {
+  it("C1 books the signed leg one-sided and leaves an unsigned own-IBAN mirror for review", async () => {
     const { handler } = setupInterAccountTool({
       transactions: [
         { id: 109, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T109 Transfer to SEB [source_direction=OUT]" },
@@ -1672,11 +1672,30 @@ describe("reconcile_inter_account_transfers", () => {
     const result = await handler({});
     const payload = parseToolPayload<ReconInterAccountPayload>(result.content[0]!.text);
 
+    expect(payload.matched_pairs).toBe(0);
+    expect(payload.matched_one_sided).toBe(1);
+    expect(payload.one_sided[0]).toMatchObject({ transaction_id: 109 });
+    expect(payload.ambiguous_refless).toEqual([expect.objectContaining({ transaction_ids: [110], code: "mirror_direction_unproven" })]);
+  });
+
+  it("pairs reciprocal same-type own-IBAN transfers when the mirror carries a signed incoming marker", async () => {
+    const { handler } = setupInterAccountTool({
+      transactions: [
+        { id: 109, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T109 Transfer to SEB [source_direction=OUT]" },
+        camtSigned({ id: 110, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
+      ],
+      bankAccounts,
+    });
+
+    const result = await handler({});
+    const payload = parseToolPayload<ReconInterAccountPayload>(result.content[0]!.text);
+
     expect(payload.matched_pairs).toBe(1);
     expect(payload.matched_one_sided).toBe(0);
     expect(payload.pairs[0]!.outgoing_transaction_id).toBe(109);
     expect(payload.pairs[0]!.incoming_transaction_id).toBe(110);
-    expect(payload.pairs[0]!.match_reasons).toContain("same_type_reciprocal_own_iban");
+    // Both legs signed: the signed-direction pairing (Phase 1) takes it.
+    expect(payload.pairs[0]!.match_reasons).toContain("exact_amount");
   });
 
   it("pairs reciprocal same-type company-name transfers when both sides strongly infer each other", async () => {
@@ -1692,6 +1711,24 @@ describe("reconcile_inter_account_transfers", () => {
     const result = await handler({});
     const payload = parseToolPayload<ReconInterAccountPayload>(result.content[0]!.text);
 
+    // C1: the unsigned mirror is never deleted automatically.
+    expect(payload.matched_pairs).toBe(0);
+    expect(payload.ambiguous_refless).toEqual(expect.arrayContaining([expect.objectContaining({ transaction_ids: [116], code: "mirror_direction_unproven" })]));
+  });
+
+  it("pairs reciprocal same-type company-name transfers when the mirror carries a signed incoming marker", async () => {
+    const { handler } = setupInterAccountTool({
+      transactions: [
+        camtSigned({ id: 115, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: null, bank_account_name: "Test OÜ", description: "Transfer out\n[e-arveldaja-mcp:camt d=DBIT s=abc123abc123abcd]" }),
+        camtSigned({ id: 116, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: null, bank_account_name: "Test OÜ", description: "Transfer in\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
+      ],
+      bankAccounts,
+      companyName: "Test OÜ",
+    });
+
+    const result = await handler({});
+    const payload = parseToolPayload<ReconInterAccountPayload>(result.content[0]!.text);
+
     expect(payload.matched_pairs).toBe(1);
     expect(payload.matched_one_sided).toBe(0);
     expect(payload.pairs[0]!.outgoing_transaction_id).toBe(115);
@@ -1699,14 +1736,60 @@ describe("reconcile_inter_account_transfers", () => {
     expect(payload.pairs[0]!.match_reasons).toContain("same_type_reciprocal_target_inference");
   });
 
-  it("confirms reciprocal same-type own-IBAN transfers with a single journal and deletes the duplicate when execute=true", async () => {
-    // Same single-journal invariant as the C/D case — confirming one same-type
-    // row creates the full journal; the reciprocal PROJECT row is a duplicate
-    // and is deleted instead of being confirmed.
+  it("C1 execute: confirms the signed leg one-sided and never deletes an unsigned mirror", async () => {
     const { handler, api } = setupInterAccountTool({
       transactions: [
         { id: 111, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T111 Transfer to SEB [source_direction=OUT]" },
         { id: 112, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV" },
+      ],
+      bankAccounts,
+    });
+
+    const result = await executeInterAccount(handler);
+    const payload = parseToolPayload<ReconInterAccountPayload>(result.content[0]!.text);
+
+    expect(payload.matched_pairs).toBe(0);
+    expect(payload.matched_one_sided).toBe(1);
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm.mock.calls[0]![0]).toBe(111);
+    expect(api.transactions.confirm.mock.calls[0]![1]).toEqual([{ related_table: "accounts", related_id: 1020, related_sub_id: 200, amount: 500 }]);
+    expect(api.transactions.delete).not.toHaveBeenCalled();
+    expect(payload.ambiguous_refless).toEqual([expect.objectContaining({ transaction_ids: [112], code: "mirror_direction_unproven" })]);
+  });
+
+  it("C1 second run: the booked transfer's unsigned mirror is reported as already journalized, nothing written", async () => {
+    const registration = {
+      id: 7001, registered: true, is_deleted: false, effective_date: "2026-03-20", operation_type: "TRANSACTION", operations_id: 111,
+      document_number: null,
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: 200, type: "D", amount: 500, is_deleted: false },
+        { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 500, is_deleted: false },
+      ],
+    };
+    const { handler, api } = setupInterAccountTool({
+      transactions: [
+        { id: 111, status: "CONFIRMED", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T111 Transfer to SEB [source_direction=OUT]" },
+        { id: 112, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV" },
+      ],
+      bankAccounts,
+      journals: [registration],
+    });
+
+    const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+
+    expect(payload.already_handled).toEqual([expect.objectContaining({ transaction_id: 112, reason: expect.stringContaining("Already journalized from the other account side") })]);
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+    expect(api.transactions.delete).not.toHaveBeenCalled();
+  });
+
+  it("confirms reciprocal same-type own-IBAN transfers with a single journal and deletes the signed duplicate when execute=true", async () => {
+    // Same single-journal invariant as the C/D case — confirming one same-type
+    // row creates the full journal; the reciprocal PROJECT row, signed
+    // incoming, is a duplicate and is deleted instead of being confirmed.
+    const { handler, api } = setupInterAccountTool({
+      transactions: [
+        { id: 111, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T111 Transfer to SEB [source_direction=OUT]" },
+        camtSigned({ id: 112, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
       ],
       bankAccounts,
     });
@@ -1999,7 +2082,9 @@ describe("reconcile_inter_account_transfers", () => {
 
     it("confirms the signed outgoing leg even when the incoming mirror is listed first", async () => {
       const out = lhvOut("WISE:T131 Transfer to SEB [source_direction=OUT]");
-      const { handler, api } = setupInterAccountTool({ transactions: [sebIn, out], bankAccounts });
+      // A signed incoming mirror (C1: an unsigned one is left for review, not deleted).
+      const signedIn = camtSigned({ ...sebIn, description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" });
+      const { handler, api } = setupInterAccountTool({ transactions: [signedIn, out], bankAccounts });
       const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
       expect(payload.pairs[0]).toMatchObject({ outgoing_transaction_id: 131, incoming_transaction_id: 132, from_dimension_id: 100, to_dimension_id: 200, status: "confirmed" });
       expect(api.transactions.confirm).toHaveBeenCalledTimes(1);

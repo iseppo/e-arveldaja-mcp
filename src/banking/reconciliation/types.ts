@@ -307,8 +307,10 @@ export interface AmbiguousReflessRow {
   source_account: string; target_account: string; reason: string;
   /** Why the row needs review when it is not a plain ref-less collision: its CAMT
    * marker sig does not verify, or the counterparty IBAN is an own account that
-   * cannot be booked (no dimension, or not registered in e-arveldaja). */
-  code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror";
+   * cannot be booked (no dimension, or not registered in e-arveldaja), or it
+   * looks like the mirror of a transfer booked one-sided but has no signed
+   * incoming direction (mirror_direction_unproven). */
+  code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "mirror_direction_unproven";
 }
 
 export interface CrossCurrencyRow {

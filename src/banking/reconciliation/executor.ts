@@ -74,6 +74,7 @@ import {
   camtInstructionIdOf,
   wiseReferenceInstructionIdOf,
   getSameTypeReciprocalEvidence,
+  counterpartyIbanOf,
   hasMirrorOwnOriginEvidence,
   hasMirrorPostingEvidence,
   journalMovesTransfer,
@@ -1536,6 +1537,26 @@ export async function runInterAccountMatching(
 
     const fromTitleEarly = dimensionToTitle.get(source.accounts_dimensions_id) ?? `dim:${source.accounts_dimensions_id}`;
     const toTitleEarly = dimensionToTitle.get(counterpart.accounts_dimensions_id) ?? `dim:${counterpart.accounts_dimensions_id}`;
+
+    // A mirror without a signed incoming direction that names an own account
+    // (the source's IBAN or the company) reads the same as a separate transfer
+    // back. The source's signed OUT marker proves its own booking, so it stays
+    // free for the one-sided path; only the mirror's delete is unsafe, so the
+    // mirror goes to review. A mirror naming a non-own IBAN cannot be a
+    // transfer to the source account and keeps the automatic delete.
+    const mirrorIban = counterpartyIbanOf(counterpart);
+    const mirrorFromNonOwnIban = mirrorIban !== "" &&
+      !lookups.ownIbanToDimension.has(mirrorIban) && !lookups.ownIbansWithoutDimension.has(mirrorIban);
+    if (!keepIncoming && signedBankTransactionDirection(counterpart) !== "incoming" && !mirrorFromNonOwnIban) {
+      blockedOneSidedTxIds.add(counterpartId);
+      ambiguousRefless.push({
+        transaction_ids: [counterpartId], amount: counterpart.amount, date: counterpart.date,
+        source_account: fromTitleEarly, target_account: toTitleEarly,
+        code: "mirror_direction_unproven",
+        reason: `Transaction ${counterpartId} looks like the mirror row of transfer ${sourceId} (${fromTitleEarly} -> ${toTitleEarly}), which is booked on its own. The row has no signed statement direction, so it could also be a separate transfer back. Check the bank statement. If it is the mirror, delete it after the owner approves. If it is a real transfer back, confirm it inline.`,
+      });
+      continue;
+    }
 
     const resolution = resolveExistingJournal(source, counterpart.accounts_dimensions_id, distributionAmount, maxGap, true);
     if (resolution.status === "matched") {
