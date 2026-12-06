@@ -128,3 +128,60 @@ describe("non-calendar financial year helpers (B2.1)", () => {
     expect(nonCalendarPeriods([{ ...reversed, registered: false }], accounts)).toEqual([]);
   });
 });
+
+describe("resolveFinancialPeriod, non-calendar financial year (B2.2)", () => {
+  const closeNov2025 = makeJournal("2025-11-30", [makePosting(9000, "D", 30000), makePosting(2970, "C", 30000)],
+    { id: 20, title: "Majandusaasta lõpetamine (periood: 01.12.2024-30.11.2025)" });
+  const run = (journals: Journal[], year: number, periods: { periodStart?: string; periodEnd?: string } = {}) =>
+    resolveFinancialPeriod({ year, journals, accounts, ...periods });
+
+  it("takes the native period, then its pattern for later years", () => {
+    expect(run([closeNov2025], 2025)).toEqual({ from: "2024-12-01", to: "2025-11-30", source: "native_close" });
+    expect(run([closeNov2025], 2026)).toEqual({ from: "2025-12-01", to: "2026-11-30", source: "native_pattern" });
+    expect(run([closeNov2025], 2027)).toEqual({ from: "2026-12-01", to: "2027-11-30", source: "native_pattern" });
+  });
+
+  it("never guesses a year before the first non-calendar close", () => {
+    expect(codeOf(() => run([closeNov2025], 2024))).toBe("financial_period_end_required");
+    expect(run([closeNov2025], 2024, { periodEnd: "2024-11-30" })).toEqual({ from: "2023-12-01", to: "2024-11-30", source: "period_end" });
+  });
+
+  it("the native period wins over a different period_end or period_start", () => {
+    expect(codeOf(() => run([closeNov2025], 2025, { periodEnd: "2025-12-31" }))).toBe("period_start_conflicts_native_close");
+    expect(codeOf(() => run([closeNov2025], 2025, { periodStart: "2025-01-01" }))).toBe("period_start_conflicts_native_close");
+    expect(codeOf(() => run([closeNov2025], 2026, { periodStart: "2026-01-01" }))).toBe("period_start_conflicts_native_close");
+  });
+
+  it("refuses an explicit period that overlaps a native one, or ends in another year", () => {
+    expect(codeOf(() => run([closeNov2025], 2026, { periodEnd: "2026-06-30", periodStart: "2025-07-01" }))).toBe("financial_period_overlaps_native_close");
+    expect(codeOf(() => run([closeNov2025], 2026, { periodEnd: "2027-11-30" }))).toBe("period_end_out_of_range");
+    expect(codeOf(() => run([closeNov2025], 2026, { periodEnd: "2026-02-30" }))).toBe("period_end_invalid");
+  });
+
+  it("calendar books: a 31.12 period_end changes nothing", () => {
+    expect(run([dec2024Expense], 2025, { periodEnd: "2025-12-31", periodStart: "2024-07-01" }))
+      .toEqual(run([dec2024Expense], 2025, { periodStart: "2024-07-01" }));
+    expect(run([], 2025, { periodEnd: "2025-12-31" })).toEqual({ from: "2025-01-01", to: "2025-12-31", source: "calendar" });
+  });
+
+  it("calendar books switching year end: a short year is refused, a hand close inside the stated year too", () => {
+    expect(codeOf(() => run([], 2026, { periodEnd: "2026-06-30", periodStart: "2026-01-01" }))).toBe("period_start_out_of_range");
+    const handClose = makeJournal("2025-12-31", [makePosting(9000, "D", 5), makePosting(2970, "C", 5)], { id: 21 });
+    expect(codeOf(() => run([handClose], 2026, { periodEnd: "2026-06-30" }))).toBe("financial_period_contains_close");
+    expect(run([], 2026, { periodEnd: "2026-06-30" })).toEqual({ from: "2025-07-01", to: "2026-06-30", source: "period_end" });
+  });
+
+  it("a draft, deleted or accrual-shaped journal with a non-calendar title leaves calendar behaviour", () => {
+    const accrual = makeJournal("2025-11-30", [makePosting(5990, "D", 1), makePosting(1020, "C", 1)],
+      { id: 22, title: closeNov2025.title });
+    for (const journal of [{ ...closeNov2025, registered: false }, { ...closeNov2025, is_deleted: true }, accrual]) {
+      expect(run([journal], 2025)).toEqual({ from: "2025-01-01", to: "2025-12-31", source: "calendar" });
+    }
+  });
+
+  it("a calendar long first year from a native title keeps the calendar resolver (Seppo AI shape)", () => {
+    const longFirst = titled("Aruandeperioodi tulemuse kinnitamine (periood: 12.12.2024-31.12.2025)", { operation_type: "YEAR_CLOSING" });
+    expect(run([dec2024Expense, longFirst], 2025)).toEqual({ from: "2024-12-12", to: "2025-12-31", source: "native_close" });
+    expect(codeOf(() => run([dec2024Expense, longFirst], 2024))).toBe("financial_period_year_inside_longer_period");
+  });
+});

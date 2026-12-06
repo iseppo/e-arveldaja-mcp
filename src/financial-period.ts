@@ -10,13 +10,15 @@ import {
   isYearEndTransferEntry,
 } from "./year-end-closing-journal.js";
 
-// The financial year closed by `year` always ends on 31 December of that year.
+// The financial year closed by `year` is named by the calendar year it ends in.
 // Usually it is the calendar year; a company's FIRST financial year may be
 // longer (ÄS / RPS: up to 18 months), e.g. 12.12.2024–31.12.2025. e-arveldaja's
 // own year-end close names the period in its journal titles
-// ("… (periood: 12.12.2024-31.12.2025)"), which is the native evidence.
+// ("… (periood: 12.12.2024-31.12.2025)"), which is the native evidence. A
+// financial year that does not end on 31 December (e.g. 1.12–30.11) is taken
+// from those titles, the pattern of the latest such close, or `period_end`.
 
-export type FinancialPeriodSource = "native_close" | "period_start" | "calendar";
+export type FinancialPeriodSource = "native_close" | "native_pattern" | "period_start" | "period_end" | "calendar";
 
 export interface FinancialPeriod {
   from: string;
@@ -203,12 +205,19 @@ function hasEarlierYearClose(journals: Journal[], year: number, ids: FinancialPe
 export function resolveFinancialPeriod(input: {
   year: number;
   periodStart?: string;
+  periodEnd?: string;
   journals: Journal[];
   accounts: FinancialPeriodAccounts;
 }): FinancialPeriod {
-  const { year, periodStart, journals, accounts } = input;
+  const { year, periodStart, periodEnd, journals, accounts } = input;
   const yearStart = `${year}-01-01`;
   const yearEnd = `${year}-12-31`;
+  // Calendar books and calls without a non-31.12 period_end run the
+  // calendar resolver below unchanged.
+  const explicitEnd = periodEnd !== undefined && periodEnd !== yearEnd ? periodEnd : undefined;
+  if (nonCalendarPeriods(journals, accounts).length > 0 || explicitEnd !== undefined) {
+    return resolveNonCalendarPeriod({ year, periodStart, periodEnd, journals, accounts });
+  }
   const evidence = nativePeriodEvidence(journals, accounts);
 
   // 31.12.year strictly inside a longer native period: not a financial-year end.
@@ -300,4 +309,120 @@ export function resolveFinancialPeriod(input: {
     );
   }
   return { from: yearStart, to: yearEnd, source: "calendar" };
+}
+
+/**
+ * The books show a financial year not ending 31 December, or the caller named
+ * one (`periodEnd`). Order: the native period ending in `year`; the caller's
+ * `periodEnd`; the pattern of the latest native close (a later year only);
+ * otherwise refuse `financial_period_end_required`. Never the calendar year.
+ */
+function resolveNonCalendarPeriod(input: {
+  year: number;
+  periodStart?: string;
+  periodEnd?: string;
+  journals: Journal[];
+  accounts: FinancialPeriodAccounts;
+}): FinancialPeriod {
+  const { year, periodStart, periodEnd, journals, accounts } = input;
+  const all = nativeClosePeriods(journals, accounts);
+  if (periodStart !== undefined && !isIsoCalendarDate(periodStart)) {
+    throw new FinancialPeriodError("period_start_invalid", `period_start ${periodStart} is not a valid YYYY-MM-DD date.`, { year, period_start: periodStart },
+      "Pass the first day of the financial year as YYYY-MM-DD.");
+  }
+  if (periodEnd !== undefined) {
+    if (!isIsoCalendarDate(periodEnd)) {
+      throw new FinancialPeriodError("period_end_invalid", `period_end ${periodEnd} is not a valid YYYY-MM-DD date.`, { year, period_end: periodEnd },
+        "Pass the last day of the financial year as YYYY-MM-DD.");
+    }
+    if (Number(periodEnd.slice(0, 4)) !== year) {
+      throw new FinancialPeriodError(
+        "period_end_out_of_range",
+        `period_end ${periodEnd} is not in ${year}: the financial year is named by the year it ends in.`,
+        { year, period_end: periodEnd },
+        `Pass year ${periodEnd.slice(0, 4)} with this period_end, or the end of the financial year that ends in ${year}.`,
+      );
+    }
+  }
+
+  const own = all.filter((period) => period.to.slice(0, 4) === String(year));
+  const ownPeriods = [...new Map(own.map((period) => [`${period.from}|${period.to}`, period])).values()];
+  if (ownPeriods.length > 1) {
+    throw new FinancialPeriodError(
+      "financial_period_native_conflict",
+      `e-arveldaja's year-end close journals name different financial periods ending in ${year}.`,
+      { year, native_periods: describeEvidence(own) },
+      "Check the closing journals in e-arveldaja (the period in their titles) and correct or delete the wrong ones.",
+    );
+  }
+  if (ownPeriods.length === 1) {
+    const native = ownPeriods[0]!;
+    if ((periodEnd !== undefined && periodEnd !== native.to) || (periodStart !== undefined && periodStart !== native.from)) {
+      throw new FinancialPeriodError(
+        "period_start_conflicts_native_close",
+        `The requested financial year ${periodStart ?? native.from}–${periodEnd ?? native.to} differs from the financial period ` +
+          `${native.from}–${native.to} named in e-arveldaja's own year-end close.`,
+        { year, period_start: periodStart, period_end: periodEnd, native_periods: describeEvidence(own) },
+        "Omit period_start and period_end to use the native period, or correct the closing journals in e-arveldaja.",
+      );
+    }
+    return { from: native.from, to: native.to, source: "native_close" };
+  }
+
+  if (periodEnd !== undefined) {
+    const earliest = earliestStartFor(periodEnd);
+    const latest = defaultStartFor(periodEnd);
+    const from = periodStart ?? latest;
+    if (from < earliest || from > latest) {
+      throw new FinancialPeriodError(
+        "period_start_out_of_range",
+        `period_start ${from} must be on or before ${latest} and at most ${MAX_PERIOD_MONTHS} months before ${periodEnd} (not before ${earliest}).`,
+        { year, period_start: from, period_end: periodEnd, earliest_allowed: earliest, latest_allowed: latest },
+        "A financial year is 12 months long, or up to 18 months as a long first year. A short transitional year is supported only when e-arveldaja's own close names it.",
+      );
+    }
+    const overlapping = all.filter((period) => period.from <= periodEnd && period.to >= from);
+    if (overlapping.length > 0) {
+      throw new FinancialPeriodError(
+        "financial_period_overlaps_native_close",
+        `The financial year ${from}–${periodEnd} overlaps a financial period named in e-arveldaja's own year-end close.`,
+        { year, period_start: from, period_end: periodEnd, native_periods: describeEvidence(overlapping) },
+        "Check period_start and period_end against the closing journals in e-arveldaja; one day can belong to one financial year only.",
+      );
+    }
+    const closes = journals.filter((journal) => !journal.is_deleted && journal.registered === true && !isOpeningBalanceJournal(journal) &&
+      journal.effective_date >= from && journal.effective_date < periodEnd && isResultEntryShape(journal, accounts));
+    if (closes.length > 0) {
+      throw new FinancialPeriodError(
+        "financial_period_contains_close",
+        `A year-end result entry (9000 ↔ 2970) is dated inside the financial year ${from}–${periodEnd}: an earlier financial year ended there.`,
+        { year, period_start: from, period_end: periodEnd, journal_ids: closes.map((journal) => journal.id ?? null) },
+        "Check period_start and period_end with the owner; the months of that earlier year would be counted twice.",
+      );
+    }
+    return { from, to: periodEnd, source: "period_end" };
+  }
+
+  const latestClose = all.reduce<NativePeriodEvidence | undefined>((best, period) => (best === undefined || period.to > best.to ? period : best), undefined);
+  if (latestClose !== undefined && !latestClose.to.endsWith("-12-31") && year > Number(latestClose.to.slice(0, 4))) {
+    const to = anniversary(latestClose.to, year);
+    const from = dayAfter(anniversary(latestClose.to, year - 1));
+    if (periodStart !== undefined && periodStart !== from) {
+      throw new FinancialPeriodError(
+        "period_start_conflicts_native_close",
+        `period_start ${periodStart} differs from ${from}, the start that follows e-arveldaja's latest year-end close (${latestClose.from}–${latestClose.to}).`,
+        { year, period_start: periodStart, native_periods: describeEvidence([latestClose]) },
+        "Omit period_start to continue the native pattern, or pass period_end for a changed financial year.",
+      );
+    }
+    return { from, to, source: "native_pattern" };
+  }
+
+  const nonCalendar = all.filter((period) => !period.to.endsWith("-12-31"));
+  throw new FinancialPeriodError(
+    "financial_period_end_required",
+    `e-arveldaja's own year-end close shows a financial year that does not end on 31 December, and the books do not say when financial year ${year} ended.`,
+    { year, native_periods: describeEvidence(nonCalendar) },
+    "Ask the owner and pass period_end (and period_start when that year was not 12 months).",
+  );
 }
