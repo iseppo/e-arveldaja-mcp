@@ -191,6 +191,14 @@ describe("unknownNamedNumber (Astra D1)", () => {
     expect(read("Arve INV-1023", "INV-1O23")).toBeUndefined();
   });
 
+  it("matches an abbreviated number only at a non-digit boundary (Astra rr1 D1)", () => {
+    expect(read("Arve nr 127", "2026-127")).toBeUndefined();
+    expect(read("Arve nr 127", "INV127")).toBeUndefined();
+    expect(read("Arve nr INV127", "127")).toBeUndefined();
+    expect(read("Arve nr 1127", "127")).toBe("1127");
+    expect(read("Arve nr 20261127", "2026-127")).toBe("20261127");
+  });
+
   it("needs three characters for the suffix tolerance", () => {
     expect(read("Arve nr 28", "127")).toBe("28");
     expect(read("Arve nr 28", "1128")).toBe("28");

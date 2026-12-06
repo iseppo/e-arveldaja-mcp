@@ -555,12 +555,38 @@ function foldGlyphs(key: string): string {
   return key.replace(/o/g, "0").replace(/[il]/g, "1").replace(/s/g, "5");
 }
 
-/** The own number written differently: equal after glyph folding, or one key ends with the other (3+ characters). */
-function sameOwnNumber(named: string, own: string): boolean {
-  const [a, b] = [foldGlyphs(named), foldGlyphs(own)];
+/** Characters a reference key drops (`journalReferenceKey`): whitespace, dashes and `/._:`. */
+const KEY_DROPPED_CHAR = /[\s\-‐‑‒–—/._:]/;
+
+/**
+ * True when `longerSpelling` ends with `shorterKey` at a boundary: the character before it, as written, is a
+ * delimiter, the start, or of another kind than the key's first character (a letter before a digit, a digit before
+ * a letter). "2026-127" and "INV127" end with "127"; "1127" does not (Astra rr1 D1).
+ */
+function endsAtBoundary(longerSpelling: string, shorterKey: string): boolean {
+  const chars = longerSpelling.toLowerCase();
+  let i = chars.length - 1;
+  for (let j = shorterKey.length - 1; j >= 0; i--) {
+    if (i < 0) return false;
+    if (KEY_DROPPED_CHAR.test(chars[i]!)) continue;
+    if (foldGlyphs(chars[i]!) !== shorterKey[j]) return false;
+    j--;
+  }
+  const before = chars[i];
+  if (before === undefined || KEY_DROPPED_CHAR.test(before)) return true;
+  const isDigit = (c: string) => /[0-9]/.test(c);
+  return isDigit(before) !== isDigit(shorterKey[0]!);
+}
+
+/**
+ * The own number written differently: equal after glyph folding, or one ends with the other (3+ characters) at a
+ * boundary ("2026-127" / "INV127" ~ "127", never "1127" ~ "127"). Spellings are as written; keys as compared.
+ */
+function sameOwnNumber(namedKey: string, namedSpelling: string, ownKey: string, ownSpelling: string): boolean {
+  const [a, b] = [foldGlyphs(namedKey), foldGlyphs(ownKey)];
   if (a === b) return true;
-  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
-  return shorter.length >= 3 && longer.endsWith(shorter);
+  const [shorter, longer, longerSpelling] = a.length <= b.length ? [a, b, ownSpelling] : [b, a, namedSpelling];
+  return shorter.length >= 3 && longer.endsWith(shorter) && endsAtBoundary(longerSpelling, shorter);
 }
 
 /**
@@ -586,7 +612,7 @@ export function unknownNamedNumber(
   if (reading?.state !== "not_found") return undefined;
   const [key] = [...namedNumbers];
   const spelling = spellingOf(namedNumbers, key!);
-  if (sameOwnNumber(key!, own) || isDateOrAmountShaped(spelling) || key === journalReferenceKey(paymentReference)) return undefined;
+  if (sameOwnNumber(key!, spelling, own, ownNumber ?? "") || isDateOrAmountShaped(spelling) || key === journalReferenceKey(paymentReference)) return undefined;
   return spelling;
 }
 
