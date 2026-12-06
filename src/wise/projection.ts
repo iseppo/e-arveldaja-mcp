@@ -559,9 +559,17 @@ export function knownWiseLabelsFor(allRows: readonly WiseRow[], existingTx: read
 }
 
 /** Whether `journal` is labelled with a Wise ID other than this row's. */
+/** The row's own fee reference (WISE:FEE:<id>, FEE:<id>, a split leg's :<CCY> suffix included): the fee booking the import prescribes. */
+function labelledAsOwnWiseFee(label: string, row: WiseRow): boolean {
+  const id = row.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^(?:WISE:)?FEE:${id}(?::[A-Z]{3})?$`, "i").test(label);
+}
+
 export function labelledWithOtherWiseId(journal: Journal, row: WiseRow, knownWiseLabels: readonly string[]): boolean {
   const label = normalizeReference(journal.document_number);
   if (label === "" || journalLabelledWithWiseId(journal, row.id) || label === normalizeReference(row.reference)) return false;
+  // This row's own fee journal is evidence for its fee leg, never "another movement" (Astra verify M2).
+  if (labelledAsOwnWiseFee(label, row)) return false;
   return /^WISE:/i.test(label) || WISE_ID_SHAPED_LABEL.test(label) ||
     knownWiseLabels.some(other => other !== row.id && other !== row.reference && journalLabelledWithWiseId(journal, other));
 }

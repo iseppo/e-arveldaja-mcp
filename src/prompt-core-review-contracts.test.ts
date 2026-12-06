@@ -32,7 +32,7 @@ describe("month-end close safety (core prompt review 2026-10-30)", () => {
     expect(standard).toContain("Never batch-approve purchase invoices or journals");
     expect(standard).not.toContain("ask for one batch approval");
     expect(standard).toContain("call `get_journal`, show its number and postings");
-    expect(standard).toContain("Dividend and year-end close journals: do not confirm them as ordinary blockers");
+    expect(standard).toContain("Dividend-shaped and year-end close journals: do not confirm them as ordinary blockers");
   });
 
   it("routes transfers and other bank rows to their appropriate review", () => {
@@ -345,6 +345,11 @@ describe("astra prompt review 2026-12-06", () => {
   it("identifies a dividend draft by its postings and never registers or rebooks it as an ordinary draft", () => {
     const standard = render("month-end-close", "standard");
     expect(standard).toContain("when the checklist marks it `dividend_shaped`, or when its postings debit retained earnings (2960/2970)");
+    // Shape is a reason to ask, never a classification: a correction is kept and confirmed on its own (Astra verify C1).
+    expect(standard).toContain("The shape alone does not make it a dividend: show its postings and ask the owner what it records");
+    expect(standard).toContain("is kept as it is and confirmed on its own after the owner approves it");
+    expect(standard).toContain("never route a correction through `prepare_dividend_package`");
+    expect(standard).toContain("A hand-made draft the owner confirms is a new dividend");
     expect(standard).toContain("whatever its number");
     expect(standard).toContain("so exactly one dividend booking exists. Never create a second booking while the draft exists");
     expect(render("month-end-close", "guided")).not.toContain("prepare_dividend_package");

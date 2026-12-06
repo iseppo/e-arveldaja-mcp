@@ -1267,6 +1267,34 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
       expect(both.unbooked_fee).toBeUndefined();
     });
 
+    describe("the prescribed fee-only journal WISE:FEE:<id> is this row's fee evidence (Astra verify M2)", () => {
+      const fee = journal(751, [[WISE, "C", 0.5], [FEE_DIM, "D", 0.5]], { document_number: "WISE:FEE:TRANSFER-F" });
+
+      it("with an untagged principal: the fee is listed as booked, no unbooked_fee, no fee command", () => {
+        const output = run([line("TRANSFER-F", "OUT", "100.00", { fee: "0.50" })], [journal(750, [[WISE, "C", 100], [LOAN, "D", 100]]), fee]);
+        expect(actions(output)).toEqual([`held:TRANSFER-F:${HELD_ELSEWHERE}`]);
+        const review = onlyReview(output);
+        expect(review.fee_leg_journal_ids).toEqual([751]);
+        expect(review.unbooked_fee).toBeUndefined();
+      });
+
+      it.each(["WISE:TRANSFER-F", "TRANSFER-F"])("with a principal labelled %s: no second fee is created", label => {
+        const principal = journal(750, [[WISE, "C", 100], [LHV, "D", 100]], { document_number: label });
+        const output = run([line("TRANSFER-F", "OUT", "100.00", { fee: "0.50" })], [principal, fee]);
+        expect(output.commands.map(command => command.action)).not.toContain("fee_create_and_confirm");
+        expect(actions(output)).toContain("already_journalized:TRANSFER-F:750");
+        expect(onlyReview(output).fee_leg_journal_ids).toEqual([751]);
+        // Control: without the fee journal the fee is still booked by the import.
+        expect(actions(run([line("TRANSFER-F", "OUT", "100.00", { fee: "0.50" })], [principal]))).toContain("fee_create_and_confirm:FEE:TRANSFER-F");
+      });
+
+      it("another transfer's fee label stays another movement", () => {
+        const otherFee = journal(752, [[WISE, "C", 0.5], [FEE_DIM, "D", 0.5]], { document_number: "WISE:FEE:TRANSFER-OTHER" });
+        const principal = journal(750, [[WISE, "C", 100], [LHV, "D", 100]], { document_number: "WISE:TRANSFER-F" });
+        expect(actions(run([line("TRANSFER-F", "OUT", "100.00", { fee: "0.50" })], [principal, otherFee]))).toContain("fee_create_and_confirm:FEE:TRANSFER-F");
+      });
+    });
+
     it("a stored untagged lookalike of a transfer is a hard hold", () => {
       const lookalike = {
         id: 54, status: "PROJECT", accounts_dimensions_id: WISE, type: "D", amount: 100, cl_currencies_id: "EUR", date: "2026-04-10",

@@ -7087,6 +7087,23 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
       ]));
     });
 
+    it("a fee journal labelled WISE:FEE:<this id> appearing before the fee create stops the fee (Astra verify M2)", async () => {
+      // Before, the prescribed fee label counted as "another Wise id" and was
+      // skipped, so execution booked the fee a second time.
+      mockedReadFile.mockResolvedValue(buildCsvRows([transferOutWithFee("TRANSFER-RACE-OWNFEE")]));
+      const setup = setupWiseTool([], undefined, feeOptions());
+      setup.api.journals.listAllWithPostings.mockImplementation(async () =>
+        setup.api.transactions.create.mock.calls.length > 0
+          ? [{ ...loanJournal(990, "2026-02-02", 1, "C"), document_number: "WISE:FEE:TRANSFER-RACE-OWNFEE" }]
+          : []);
+      const { executed } = await runApprovedWiseImport(setup, feeArgs);
+      expect(setup.api.transactions.create).toHaveBeenCalledTimes(1);
+      expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+      expect(executed.execution.errors).toEqual(expect.arrayContaining([
+        expect.objectContaining({ wise_id: "FEE:TRANSFER-RACE-OWNFEE", reason: expect.stringMatching(wrapped(`${STALE_WISE_SIDE} fee leg${SINCE_PLAN}`)) }),
+      ]));
+    });
+
     it("a fee-leg journal appearing between the fee create and its confirm leaves the fee unconfirmed and stops the transfer confirm", async () => {
       // E.g. another MCP process (the lock is per process) confirmed the same
       // fee meanwhile: the fee confirm reads the journals again.

@@ -80,6 +80,9 @@ const DETAILS = new WeakMap<ReadonlySet<string>, Map<string, string>>();
 /** `right`: the token after the dash alone, a number of its own when the join is unproven (Fable verify V1). */
 type SpacedJoin = { key: string; raw: string; right: { key: string; raw: string } };
 const JOINS = new WeakMap<ReadonlySet<string>, Map<string, SpacedJoin[]>>();
+// Right-hand tokens of unproven joins counted only because some live invoice carries them: they count
+// for a candidate only when that client's invoice of the same kind does (Astra verify V1).
+const PROMOTED = new WeakMap<ReadonlySet<string>, Set<string>>();
 
 /** The spaced-dash join a number token may continue into, and the characters it takes from `after`. */
 function spacedJoin(token: string, after: string): { join: SpacedJoin; length: number } | undefined {
@@ -146,6 +149,7 @@ export function withLedgerNumbers(
   const details = DETAILS.get(namedNumbers);
   const joins = JOINS.get(namedNumbers);
   const live = new Set(pool.filter(invoice => !isInvalidatedPurchaseInvoice(invoice)).map(invoice => journalReferenceKey(invoice.number)));
+  const promoted = new Set(PROMOTED.get(namedNumbers) ?? []);
   if (details !== undefined && details.size > 0) {
     for (const [key, raw] of details) {
       if (!live.has(key)) continue;
@@ -161,8 +165,9 @@ export function withLedgerNumbers(
     // "2026-127 - 2026-128": an unproven join whose right-hand token is itself a live invoice's
     // number names that invoice too, so a payment naming both is held (Fable verify V1).
     for (const join of leftJoins) {
-      if (live.has(join.key) || !live.has(join.right.key)) continue;
+      if (live.has(join.key) || !live.has(join.right.key) || out.has(join.right.key)) continue;
       out.add(join.right.key);
+      promoted.add(join.right.key);
       if (!spellings.has(join.right.key)) spellings.set(join.right.key, join.right.raw);
     }
     if (proven.length === 0) continue;
@@ -173,6 +178,28 @@ export function withLedgerNumbers(
     }
   }
   SPELLINGS.set(out, spellings);
+  if (details !== undefined) DETAILS.set(out, details);
+  if (joins !== undefined) JOINS.set(out, joins);
+  if (promoted.size > 0) PROMOTED.set(out, promoted);
+  return out;
+}
+
+/** `namedNumbers` without promoted right-hand tokens that are not an invoice of this client and kind (Astra verify V1). */
+function scopedToCandidate(
+  namedNumbers: ReadonlySet<string>,
+  clientsId: number | null | undefined,
+  type: NamedInvoicePoolEntry["type"],
+  pool: readonly NamedInvoicePoolEntry[],
+): ReadonlySet<string> {
+  const promoted = PROMOTED.get(namedNumbers);
+  if (promoted === undefined) return namedNumbers;
+  const foreign = [...promoted].filter(key => readNamedNumbers(new Set([key]), clientsId, type, pool)[0]?.state === "not_found");
+  if (foreign.length === 0) return namedNumbers;
+  const out = new Set([...namedNumbers].filter(key => !foreign.includes(key)));
+  const spellings = SPELLINGS.get(namedNumbers);
+  const details = DETAILS.get(namedNumbers);
+  const joins = JOINS.get(namedNumbers);
+  if (spellings !== undefined) SPELLINGS.set(out, spellings);
   if (details !== undefined) DETAILS.set(out, details);
   if (joins !== undefined) JOINS.set(out, joins);
   return out;
@@ -666,6 +693,7 @@ export function unknownNamedNumber(
   ownNumber: string | null | undefined,
   paymentReference?: string | null,
 ): string | undefined {
+  namedNumbers = scopedToCandidate(namedNumbers, clientsId, type, pool);
   if (namedNumbers.size !== 1 || clientsId == null) return undefined;
   const own = journalReferenceKey(ownNumber);
   if (own === "" || (ownNumber ?? "").trim().toUpperCase().startsWith("AUTO-")) return undefined;
@@ -697,6 +725,7 @@ export function countedNamedNumbers(
   pool: readonly NamedInvoicePoolEntry[],
   ownNumber: string | null | undefined,
 ): Set<string> {
+  namedNumbers = scopedToCandidate(namedNumbers, clientsId, type, pool);
   const all = new Set(namedNumbers);
   if (namedNumbers.size === 0) return all;
   const own = journalReferenceKey(ownNumber);
