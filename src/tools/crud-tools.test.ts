@@ -24,7 +24,9 @@ import { isoDateString } from "./crud/shared.js";
 import { parseMcpResponse, UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
 import { logAudit } from "../audit-log.js";
 import { HttpError } from "../http-client.js";
-import { LinkedInvoiceClientMismatchError } from "../api/transactions.api.js";
+import { LinkedInvoiceClientMismatchError, TransactionsApi } from "../api/transactions.api.js";
+import { cache } from "../api/base-resource.js";
+import type { HttpClient } from "../http-client.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import {
   PurchaseInvoicesApi,
@@ -56,6 +58,7 @@ function getCrudToolHarness<O extends CrudToolHarnessOverrides = {}>(toolName: s
       update: vi.fn(),
       confirm: vi.fn(),
       invalidateListCache: vi.fn(),
+      withConfirmLock: vi.fn((_id: number, run: () => Promise<unknown>) => run()),
       ...overrides?.transactions,
     },
     readonly: {
@@ -1549,7 +1552,8 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(result.isError).toBeUndefined();
     expect(api.transactions.update).toHaveBeenCalledTimes(1);
     expect(api.transactions.update).toHaveBeenCalledWith(1, { clients_id: 42 });
-    expect(api.transactions.confirm).toHaveBeenCalledWith(1, ACCOUNT_DIST);
+    expect(api.transactions.confirm).toHaveBeenCalledWith(1, ACCOUNT_DIST, { expectedClientsId: 42 });
+    expect(api.transactions.withConfirmLock).toHaveBeenCalledWith(1, expect.any(Function));
     expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ clients_id_before: 17, clients_id_after: 42 });
     expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
       details: expect.objectContaining({ clients_id_before: 17, clients_id_after: 42 }),
@@ -1634,6 +1638,83 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(result.isError).toBe(true);
     expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ category: "linked_invoice_client_mismatch" });
     expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: 17 });
+  });
+});
+
+describe("C3 replace_client under the transaction confirm lock (Astra full2 C1)", () => {
+  beforeEach(() => { vi.mocked(logAudit).mockClear(); cache.invalidate(); });
+
+  // Simulated RIK: one PROJECT row with client 17. Every request takes a timer tick,
+  // a client PATCH on a CONFIRMED row is refused, and register records the live client.
+  function simulatedRik() {
+    const row = { id: 1, status: "PROJECT", clients_id: 17 as number | null, date: "2026-06-12", cl_currencies_id: "EUR", description: "Payment" };
+    const registeredWith: Array<number | null> = [];
+    const tick = () => new Promise(resolve => setTimeout(resolve, 1));
+    const client = {
+      cacheNamespace: "c1-test",
+      connectionFingerprint: "c1-test",
+      get: vi.fn(async () => { await tick(); return { ...row }; }),
+      post: vi.fn(),
+      delete: vi.fn(),
+      patch: vi.fn(async (path: string, body: unknown) => {
+        await tick();
+        if (path === "/transactions/1/register") {
+          if (row.status === "CONFIRMED") throw new HttpError("already confirmed", 409, "PATCH", path);
+          registeredWith.push(row.clients_id);
+          row.status = "CONFIRMED";
+          return { code: 200, messages: [] };
+        }
+        if (row.status === "CONFIRMED") throw new HttpError("confirmed row", 409, "PATCH", path);
+        row.clients_id = (body as { clients_id: number | null }).clients_id;
+        return { code: 200, messages: [] };
+      }),
+    } as unknown as HttpClient;
+    const real = new TransactionsApi(client);
+    const transactions = {
+      get: (id: number) => real.get(id),
+      update: (id: number, data: Parameters<TransactionsApi["update"]>[1]) => real.update(id, data),
+      confirm: (...args: Parameters<TransactionsApi["confirm"]>) => real.confirm(...args),
+      invalidateListCache: () => real.invalidateListCache(),
+      withConfirmLock: <T>(id: number, run: () => Promise<T>) => real.withConfirmLock(id, run),
+    };
+    return { row, registeredWith, transactions };
+  }
+  const readonly = {
+    getAccounts: vi.fn().mockResolvedValue([{ id: 4000, account_code: "4000", allows_dimensions: false, is_valid: true }]),
+    getAccountDimensions: vi.fn().mockResolvedValue([]),
+  };
+  const ACCOUNT_DIST = [{ related_table: "accounts", related_id: 4000, amount: 1000 }];
+
+  it("two overlapping replacements: one registers under its own client, the other is refused", async () => {
+    const rik = simulatedRik();
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions, readonly });
+    const outcomes = await Promise.allSettled([
+      handler({ id: 1, clients_id: 42, replace_client: true, distributions: ACCOUNT_DIST }),
+      handler({ id: 1, clients_id: 99, replace_client: true, distributions: ACCOUNT_DIST }),
+    ]);
+    expect(rik.registeredWith).toHaveLength(1);
+    const ok = outcomes.filter((o): o is PromiseFulfilledResult<unknown> =>
+      o.status === "fulfilled" && (o.value as { isError?: boolean }).isError !== true);
+    expect(ok).toHaveLength(1);
+    const response = parseMcpResponse((ok[0]!.value as { content: Array<{ text: string }> }).content[0]!.text) as { clients_id_after?: number };
+    expect(response.clients_id_after).toBe(rik.registeredWith[0]);
+    const audits = vi.mocked(logAudit).mock.calls.map(([entry]) => entry as { details?: { clients_id_after?: number } });
+    expect(audits.filter(a => a.details?.clients_id_after !== undefined).map(a => a.details!.clients_id_after)).toEqual([rik.registeredWith[0]]);
+    // The registered client is never changed afterwards.
+    expect(rik.row.clients_id).toBe(rik.registeredWith[0]);
+  });
+
+  it("refuses with client_conflict and confirms nothing when the client changes before register", async () => {
+    const rik = simulatedRik();
+    // Another writer sets client 99 right after the replacement was read back.
+    const realConfirm = rik.transactions.confirm;
+    rik.transactions.confirm = async (...args) => { rik.row.clients_id = 99; return realConfirm(...args); };
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions, readonly });
+    const result = await handler({ id: 1, clients_id: 42, replace_client: true, distributions: ACCOUNT_DIST }) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ category: "client_conflict" });
+    expect(rik.registeredWith).toEqual([]);
+    expect(rik.row.status).toBe("PROJECT");
   });
 });
 
@@ -4433,6 +4514,29 @@ describe("create_journal equity guards", () => {
     expect(result.content[0]!.text).toContain("prepare_dividend_package");
   });
 
+  it("holds a storno-signed dividend C 2960 -500 / D 2650 -500 like the positive one (Astra full2 A1)", async () => {
+    const { api, handler } = harness();
+    const result = await handler({
+      effective_date: "2026-06-12",
+      postings: [{ accounts_id: 2960, type: "C", amount: -500 }, { accounts_id: 2650, type: "D", amount: -500 }],
+    }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("dividend_exceeds_retained_earnings");
+    expect(result.content[0]!.text).toContain("-84.81");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("holds a negative share-capital posting (Astra full2 A1)", async () => {
+    const { api, handler } = harness();
+    const result = await handler({
+      effective_date: "2026-05-02",
+      postings: [{ accounts_id: 2900, type: "D", amount: -2500 }, { accounts_id: 1020, type: "C", amount: -2500 }],
+    }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("share_capital_change_requires_confirmation");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
   it("holds a dividend paid straight from the bank when it exceeds retained earnings", async () => {
     const { api, handler } = harness();
     const result = await handler({
@@ -4579,6 +4683,77 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     expect(results.filter(isError)).toHaveLength(1);
     expect(text(results.find(isError))).toContain("-184.81");
     expect(l.journals.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("confirm_journal holds a storno-signed dividend draft exactly like the positive one (Astra full2 A1)", async () => {
+    const storno: P[] = [{ accounts_id: 2960, type: "C", amount: -500 }, { accounts_id: 2650, type: "D", amount: -500 }];
+    const l = ledger([draft(10, dividendPostings(500)), draft(11, storno)]);
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });
+    for (const id of [10, 11]) {
+      const held = await handler({ id });
+      expect(isError(held)).toBe(true);
+      expect(text(held)).toContain("dividend_exceeds_retained_earnings");
+      expect(text(held)).toContain("-84.81");
+    }
+    expect(l.journals.confirm).not.toHaveBeenCalled();
+  });
+
+  // Astra full2 A2: an in-process draft update must not slip between confirm's read and its registration.
+  function applyingUpdates(l: ReturnType<typeof ledger>, delayMs: number) {
+    l.journals.update.mockImplementation((async (id: number, data: { postings?: P[] }) => {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      if (data.postings) l.store.get(id)!.postings = structuredClone(data.postings);
+      return { code: 0, messages: [] };
+    }) as never);
+  }
+  const registeredRetainedEarnings = (l: ReturnType<typeof ledger>) => Math.round([...l.store.values()]
+    .filter(j => j.registered)
+    .flatMap(j => j.postings)
+    .filter(p => p.accounts_id === 2960)
+    .reduce((sum, p) => sum + (p.type === "C" ? p.amount : -p.amount), 0) * 100) / 100;
+
+  for (const tool of ["confirm_journal", "batch_confirm_journals"] as const) {
+    it(`${tool} never registers an updated 300 validated against its stale 100 (Astra full2 A2)`, async () => {
+      const l = ledger([draft(10, dividendPostings(100)), draft(11, dividendPostings(200))]);
+      applyingUpdates(l, 20);
+      const update = getCrudToolHarness("update_journal", { journals: l.journals, readonly: l.readonly }).handler;
+      const confirm = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly }).handler;
+      const confirmA = tool === "confirm_journal"
+        ? () => confirm({ id: 10 })
+        : () => getCrudToolHarness("batch_confirm_journals", { journals: l.journals, readonly: l.readonly }).handler({ ids: [10], reason: "race" });
+      const updated = update({ id: 10, data: { postings: dividendPostings(300) } });
+      await new Promise(resolve => setTimeout(resolve, 1));
+      const confirmedB = confirm({ id: 11 });
+      await new Promise(resolve => setTimeout(resolve, 1));
+      await Promise.all([updated, confirmedB, confirmA()]);
+      expect(isError(await updated)).toBe(false);
+      // 415.19 registered; 300 + 200 would leave -84.81. One of them must be held.
+      expect(registeredRetainedEarnings(l)).toBeGreaterThanOrEqual(0);
+      expect(l.journals.confirm).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  it("confirm_journal checks a draft that changes from ordinary to a dividend mid-confirm (Astra full2 A2)", async () => {
+    const l = ledger([draft(10, [{ accounts_id: 5000, type: "D", amount: 50 }, { accounts_id: 1020, type: "C", amount: 50 }])]);
+    applyingUpdates(l, 0);
+    // The confirm's read is slow: its snapshot is taken at call time and arrives 20 ms later.
+    const read = l.journals.get.getMockImplementation()!;
+    let first = true;
+    l.journals.get.mockImplementation(async (id: number) => {
+      const snapshot = await read(id);
+      if (first) { first = false; await new Promise(resolve => setTimeout(resolve, 20)); }
+      return snapshot;
+    });
+    const confirm = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly }).handler;
+    const update = getCrudToolHarness("update_journal", { journals: l.journals, readonly: l.readonly }).handler;
+    const confirmed = confirm({ id: 10 });
+    await new Promise(resolve => setTimeout(resolve, 1));
+    const updated = await update({ id: 10, data: { postings: dividendPostings(300) } });
+    expect(isError(await confirmed)).toBe(false);
+    // The update waited for the registration and then met a registered journal.
+    expect(isError(updated)).toBe(true);
+    expect(text(updated)).toContain("confirmed_record_immutable");
+    expect(l.store.get(10)!.postings[0]!.accounts_id).toBe(5000);
   });
 
   it("confirm_journal confirms an ordinary journal without a ledger scan", async () => {

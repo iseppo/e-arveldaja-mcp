@@ -85,7 +85,9 @@ function equityBankGuardApplies(
   const rows = distributions.filter(d => d.related_table === "accounts" && typeof d.related_id === "number");
   if (shareCapitalAccountsTouched(rows.map(row => ({ accounts_id: row.related_id!, type: "C" as const, amount: row.amount })), accounts).length > 0) return true;
   const retained = retainedEarningsAccounts(accounts);
-  return bankTransactionDirection({ description: transaction.description }) !== "incoming" && rows.some(row => retained.has(row.related_id!));
+  const incoming = bankTransactionDirection({ description: transaction.description }) === "incoming";
+  const retainedRows = rows.filter(row => retained.has(row.related_id!));
+  return incoming ? retainedRows.reduce((sum, row) => sum + row.amount, 0) < 0 : retainedRows.length > 0;
 }
 
 export interface EquityPolicyFlags {
@@ -379,7 +381,7 @@ export class ProtectedEquityDistributionError extends Error {
  * Share capital / unpaid capital rows need the owner's confirmation. Money out
  * (or of unknown direction) booked to 2960/2970 is a payout: checked against
  * the retained-earnings floor in EUR; a foreign-currency row has no verified
- * EUR value. Money in to 2960/2970 passes.
+ * EUR value. Money in to 2960/2970 passes unless its 2960/2970 rows net to a decrease (storno).
  */
 export async function evaluateEquityBankDistribution(
   api: ApiContext,
@@ -402,10 +404,14 @@ export async function evaluateEquityBankDistribution(
   if (shareCapitalAccounts.length > 0) exceptions.push(shareCapitalException(shareCapitalAccounts, nothingDone));
   const retained = retainedEarningsAccounts(accounts);
   const direction = bankTransactionDirection({ description: input.transaction.description });
-  const payoutRows = direction === "incoming" ? [] : rows.filter(row => retained.has(row.related_id!));
+  // Money in to 2960/2970 passes unless its 2960/2970 rows net to a decrease (negative storno rows
+  // larger than the positive ones): that net debits 2960/2970 like a payout.
+  const incoming = direction === "incoming";
+  const retainedRows = rows.filter(row => retained.has(row.related_id!));
+  const payoutRows = !incoming || roundMoney(retainedRows.reduce((sum, row) => sum + row.amount, 0)) < 0 ? retainedRows : [];
   if (payoutRows.length > 0) {
     const currency = (input.transaction.cl_currencies_id || "EUR").toUpperCase();
-    const amount = roundMoney(payoutRows.reduce((sum, row) => sum + row.amount, 0));
+    const amount = roundMoney(payoutRows.reduce((sum, row) => sum + (incoming ? -row.amount : row.amount), 0));
     const result = await dividendFloor(api, accounts, {
       effectiveDate: input.transaction.date ?? "",
       netDecrease: currency === "EUR" ? amount : 0,

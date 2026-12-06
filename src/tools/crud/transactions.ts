@@ -14,6 +14,7 @@ import {
   getNormalizedNetworkCause,
   LinkedInvoiceClientMismatchError,
   LinkedInvoiceClientsAmbiguousError,
+  TransactionClientChangedError,
 } from "../../api/transactions.api.js";
 import { BookingGuard } from "../../booking-guard.js";
 import { TransactionMaterialDriftError } from "../../banking/transaction-material-snapshot.js";
@@ -589,107 +590,138 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
       clientsIdBefore = (await api.transactions.get(id)).clients_id ?? null;
     }
 
-    // Value to write back if the confirm fails after clients_id was written
-    // (`undefined` = nothing was written, so nothing to roll back).
-    let clientsIdRollback: number | null | undefined;
-    if (clients_id) {
-      // The client decides the journal's client: read it live, not from the per-id cache.
-      api.transactions.invalidateListCache();
-      const tx = await api.transactions.get(id);
-      if (!tx.clients_id) {
-        await api.transactions.update(id, { clients_id } as Partial<Transaction>);
-        clientsIdRollback = null;
-      } else if (tx.clients_id !== clients_id && reassign_client_to_invoice !== true) {
-        if (replace_client !== true) {
-          return toolError({
-            error: "Transaction already has a different client",
-            category: "client_conflict",
-            transaction_clients_id: tx.clients_id,
-            requested_clients_id: clients_id,
-            next_action: "Show both clients to the owner. To book under clients_id, retry with replace_client: true. " +
-              "To keep the current client, retry without clients_id.",
-          });
-        }
-        await api.transactions.update(id, { clients_id } as Partial<Transaction>);
+    const equityWarnings: string[] = [];
+    let equityExceptions: string[] = [];
+    // replace_client runs its client write, readback, registration and rollback under the
+    // transaction's confirm lock, so an overlapping confirm cannot swap the client in between (Astra full2 C1).
+    const clientWriteAndConfirm = async () => {
+      // Value to write back if the confirm fails after clients_id was written
+      // (`undefined` = nothing was written, so nothing to roll back).
+      let clientsIdRollback: number | null | undefined;
+      if (clients_id) {
+        // The client decides the journal's client: read it live, not from the per-id cache.
         api.transactions.invalidateListCache();
-        const fresh = await api.transactions.get(id);
-        if (fresh.clients_id !== clients_id) {
-          await api.transactions.update(id, { clients_id: tx.clients_id } as Partial<Transaction>);
+        const tx = await api.transactions.get(id);
+        if (!tx.clients_id) {
+          await api.transactions.update(id, { clients_id } as Partial<Transaction>);
+          clientsIdRollback = null;
+        } else if (tx.clients_id !== clients_id && reassign_client_to_invoice !== true) {
+          if (replace_client !== true) {
+            return toolError({
+              error: "Transaction already has a different client",
+              category: "client_conflict",
+              transaction_clients_id: tx.clients_id,
+              requested_clients_id: clients_id,
+              next_action: "Show both clients to the owner. To book under clients_id, retry with replace_client: true. " +
+                "To keep the current client, retry without clients_id.",
+            });
+          }
+          if (tx.status === "CONFIRMED") {
+            return toolError({
+              error: `Transaction ${id} is already CONFIRMED; its client was not replaced and nothing was confirmed`,
+              category: "client_conflict",
+              transaction_clients_id: tx.clients_id,
+              requested_clients_id: clients_id,
+              next_action: `Freshly read transaction ${id} and its journal before retrying.`,
+            });
+          }
+          await api.transactions.update(id, { clients_id } as Partial<Transaction>);
+          api.transactions.invalidateListCache();
+          const fresh = await api.transactions.get(id);
+          if (fresh.clients_id !== clients_id) {
+            await api.transactions.update(id, { clients_id: tx.clients_id } as Partial<Transaction>);
+            return toolError({
+              error: `Transaction ${id} clients_id read back as ${String(fresh.clients_id)} after replacing it with ` +
+                `${clients_id}; the previous client was written back and nothing was confirmed`,
+              category: "client_conflict",
+              transaction_clients_id: tx.clients_id,
+              requested_clients_id: clients_id,
+              next_action: `Freshly read transaction ${id} before retrying.`,
+            });
+          }
+          clientsIdRollback = tx.clients_id;
+          clientsIdBefore = tx.clients_id;
+          clientsIdAfter = clients_id;
+        }
+      }
+
+      // Equity approval is passed only when the caller sets a flag, so the default call shape is unchanged.
+      const passEquityApproval = (dist?.some(d => d.related_table === "accounts") ?? false)
+        && (share_capital_change_confirmed !== undefined || dividend_over_limit_acknowledged !== undefined || equity_exception_handle !== undefined);
+      try {
+        // Only pass options on the opt-in path so the default call shape stays
+        // exactly what it was.
+        const confirmed = reassign_client_to_invoice === true || passEquityApproval || clientsIdAfter !== undefined
+          ? await api.transactions.confirm(id, dist, {
+            ...(reassign_client_to_invoice === true ? { reassignClientToInvoice: true } : {}),
+            // A replaced client is bound: register only while the approved client is still on the row.
+            ...(clientsIdAfter !== undefined ? { expectedClientsId: clients_id } : {}),
+            ...(passEquityApproval ? {
+              equityApproval: {
+                shareCapitalChangeConfirmed: share_capital_change_confirmed,
+                dividendOverLimitAcknowledged: dividend_over_limit_acknowledged,
+                exceptionHandle: equity_exception_handle,
+                onAccepted: accepted => { equityWarnings.push(...accepted.warnings); equityExceptions = accepted.exceptions; },
+              },
+            } : {}),
+          })
+          : await api.transactions.confirm(id, dist);
+        return { confirmed };
+      } catch (error) {
+        if (error instanceof TransactionMaterialDriftError) return toolError(error);
+        // Another writer changed the client after ours: nothing was registered, and the
+        // client now on the row is not ours to roll back.
+        if (error instanceof TransactionClientChangedError) {
           return toolError({
-            error: `Transaction ${id} clients_id read back as ${String(fresh.clients_id)} after replacing it with ` +
-              `${clients_id}; the previous client was written back and nothing was confirmed`,
+            error: error.message,
             category: "client_conflict",
-            transaction_clients_id: tx.clients_id,
+            transaction_clients_id: error.actualClientsId,
             requested_clients_id: clients_id,
             next_action: `Freshly read transaction ${id} before retrying.`,
           });
         }
-        clientsIdRollback = tx.clients_id;
-        clientsIdBefore = tx.clients_id;
-        clientsIdAfter = clients_id;
-      }
-    }
-
-    let result: Awaited<ReturnType<typeof api.transactions.confirm>>;
-    // Equity approval is passed only when the caller sets a flag, so the default call shape is unchanged.
-    const passEquityApproval = (dist?.some(d => d.related_table === "accounts") ?? false)
-      && (share_capital_change_confirmed !== undefined || dividend_over_limit_acknowledged !== undefined || equity_exception_handle !== undefined);
-    const equityWarnings: string[] = [];
-    let equityExceptions: string[] = [];
-    try {
-      // Only pass options on the opt-in path so the default call shape stays
-      // exactly what it was.
-      result = reassign_client_to_invoice === true || passEquityApproval
-        ? await api.transactions.confirm(id, dist, {
-          ...(reassign_client_to_invoice === true ? { reassignClientToInvoice: true } : {}),
-          ...(passEquityApproval ? {
-            equityApproval: {
-              shareCapitalChangeConfirmed: share_capital_change_confirmed,
-              dividendOverLimitAcknowledged: dividend_over_limit_acknowledged,
-              exceptionHandle: equity_exception_handle,
-              onAccepted: accepted => { equityWarnings.push(...accepted.warnings); equityExceptions = accepted.exceptions; },
-            },
-          } : {}),
-        })
-        : await api.transactions.confirm(id, dist);
-    } catch (error) {
-      if (error instanceof TransactionMaterialDriftError) return toolError(error);
-      if (clientsIdRollback !== undefined && !isMutationIndeterminate(error)) {
-        try {
-          await api.transactions.update(id, { clients_id: clientsIdRollback } as Partial<Transaction>);
-        } catch (cleanupError) {
-          // update() goes through BaseResource.mutate, so an ambiguous cleanup
-          // normally arrives already classified as MutationIndeterminateError;
-          // a raw HttpError is classified with the same shared classifier.
-          const normalizedNetworkCause = getNormalizedNetworkCause(cleanupError)
-            ?? (cleanupError instanceof HttpError && classifyMutationFailure(cleanupError) === "indeterminate"
-              ? cleanupError
-              : undefined);
-          if (normalizedNetworkCause) {
-            api.transactions.invalidateTransactionsAfterAmbiguousCleanup();
-            throw new MutationIndeterminateError({
-              operation: "rollback",
-              entity: "transaction",
-              entityId: id,
-              businessKey: "transaction:" + id,
-              affectedCaches: ["/transactions"],
-              cause: normalizedNetworkCause,
-              nextAction: "Freshly read transaction " + id +
-                "; clients_id cleanup may or may not have committed.",
-            });
+        if (clientsIdRollback !== undefined && !isMutationIndeterminate(error)) {
+          try {
+            await api.transactions.update(id, { clients_id: clientsIdRollback } as Partial<Transaction>);
+          } catch (cleanupError) {
+            // update() goes through BaseResource.mutate, so an ambiguous cleanup
+            // normally arrives already classified as MutationIndeterminateError;
+            // a raw HttpError is classified with the same shared classifier.
+            const normalizedNetworkCause = getNormalizedNetworkCause(cleanupError)
+              ?? (cleanupError instanceof HttpError && classifyMutationFailure(cleanupError) === "indeterminate"
+                ? cleanupError
+                : undefined);
+            if (normalizedNetworkCause) {
+              api.transactions.invalidateTransactionsAfterAmbiguousCleanup();
+              throw new MutationIndeterminateError({
+                operation: "rollback",
+                entity: "transaction",
+                entityId: id,
+                businessKey: "transaction:" + id,
+                affectedCaches: ["/transactions"],
+                cause: normalizedNetworkCause,
+                nextAction: "Freshly read transaction " + id +
+                  "; clients_id cleanup may or may not have committed.",
+              });
+            }
+            throw cleanupError;
           }
-          throw cleanupError;
         }
+        // Refused before the register call — no mutation happened, so this is a
+        // structured tool error the caller can act on, not a thrown failure.
+        if (
+          error instanceof LinkedInvoiceClientMismatchError
+          || error instanceof LinkedInvoiceClientsAmbiguousError
+        ) return toolError(error);
+        if (error instanceof ProtectedEquityDistributionError) return toolError(error.refusal);
+        throw error;
       }
-      // Refused before the register call — no mutation happened, so this is a
-      // structured tool error the caller can act on, not a thrown failure.
-      if (
-        error instanceof LinkedInvoiceClientMismatchError
-        || error instanceof LinkedInvoiceClientsAmbiguousError
-      ) return toolError(error);
-      if (error instanceof ProtectedEquityDistributionError) return toolError(error.refusal);
-      throw error;
-    }
+    };
+    const outcome = clients_id !== undefined && replace_client === true
+      ? await api.transactions.withConfirmLock(id, clientWriteAndConfirm)
+      : await clientWriteAndConfirm();
+    if (!("confirmed" in outcome)) return outcome;
+    const result = outcome.confirmed;
 
     // Post-confirm receipt invariant: the register call returns no journal id,
     // so the only way to know the receipt landed in the right client sub-ledger
