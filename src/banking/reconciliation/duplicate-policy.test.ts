@@ -891,6 +891,12 @@ describe("computeExactMatchProjection payment text naming another invoice", () =
     expect(projection.skipped[0]!.reason).toContain("purchase_invoice #128");
   });
 
+  it("holds a payment naming 1127 when only invoice 127 carries its reference (Astra rr1 D1)", () => {
+    const projection = computeExactMatchProjection([payment("Arve nr 1127")], [], [purchases[0]!], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: 14379256, reason: expect.stringContaining("payment_text_names_other_invoice") }]);
+  });
+
   describe("a right invoice number and payee settle the payment despite a stale reference (owner 2026-11-29)", () => {
     const paid127 = { ...purchases[0]!, payment_status: "PAID" } as PurchaseInvoice;
     const run = (rows: Transaction[], open: PurchaseInvoice[], reference: PurchaseInvoice[] = [paid127, ...open]) =>

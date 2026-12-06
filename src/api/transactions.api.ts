@@ -170,10 +170,11 @@ export class TransactionsApi extends BaseResource<Transaction> {
     id: number,
     transaction: { date?: string | null; description?: string | null; cl_currencies_id?: string | null },
     body: TransactionDistribution[],
-    options?: TransactionConfirmOptions,
+    options: TransactionConfirmOptions | undefined,
+    equityLock: { release?: () => void },
   ): Promise<void> {
     if (!this.accountDistributionGuard || !body.some(dist => dist.related_table === "accounts")) return;
-    await this.accountDistributionGuard({ transactionId: id, transaction, distributions: body, approval: options?.equityApproval });
+    equityLock.release = await this.accountDistributionGuard({ transactionId: id, transaction, distributions: body, approval: options?.equityApproval });
   }
 
   public invalidateTransactionsAfterAmbiguousCleanup(): void {
@@ -245,9 +246,12 @@ export class TransactionsApi extends BaseResource<Transaction> {
     const tail = previous.then(() => gate);
     confirmLocks.set(lockKey, tail);
     await previous;
+    // The equity guard's lock, held through registration and cache invalidation (Astra rr1 A1).
+    const equityLock: { release?: () => void } = {};
     try {
-      return await this.confirmUnlocked(id, distributions, options);
+      return await this.confirmUnlocked(id, distributions, options, equityLock);
     } finally {
+      equityLock.release?.();
       release();
       if (confirmLocks.get(lockKey) === tail) confirmLocks.delete(lockKey);
     }
@@ -281,8 +285,9 @@ export class TransactionsApi extends BaseResource<Transaction> {
 
   private async confirmUnlocked(
     id: number,
-    distributions?: TransactionDistribution[],
-    options?: TransactionConfirmOptions,
+    distributions: TransactionDistribution[] | undefined,
+    options: TransactionConfirmOptions | undefined,
+    equityLock: { release?: () => void },
   ): Promise<ApiResponse> {
     const body = distributions ?? [];
     const autoFixClientsId = options?.autoFixClientsId !== false;
@@ -295,7 +300,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     let clientsIdRollbackValue: number | null | undefined;
     let reviewedClientWrite: { from: number | null; to: number } | undefined;
     if (options?.expectedTransaction) {
-      await this.guardAccountDistributions(id, options.expectedTransaction, body, options);
+      await this.guardAccountDistributions(id, options.expectedTransaction, body, options, equityLock);
       reviewedClientWrite = await this.prepareReviewedConfirm(id, body, options);
       clientsIdRollbackValue = reviewedClientWrite?.from;
     } else if (options?.expectedLinkedInvoices || options?.approvedClientTransition) {
@@ -317,7 +322,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
         "Freshly read the transaction (and its journal) before retrying.",
       );
     }
-    if (tx) await this.guardAccountDistributions(id, tx, body, options);
+    if (tx) await this.guardAccountDistributions(id, tx, body, options, equityLock);
     if (tx && body.length > 0 && (autoFixClientsId || hasInvoiceDistribution)) {
       if (!tx.clients_id) {
         // Auto-fix missing clients_id from linked invoice

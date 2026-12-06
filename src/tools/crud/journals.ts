@@ -40,7 +40,7 @@ import {
 } from "./shared.js";
 import { isMutationIndeterminate } from "../../mutation-outcome.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../../api/journals.api.js";
-import { evaluateEquityJournalPolicy } from "../../equity-journal-policy.js";
+import { acquireEquityLock, equityJournalGuardApplies, evaluateEquityJournalPolicy, withEquityLock } from "../../equity-journal-policy.js";
 
 // The JournalsApi boundary refuses the same titles; checking here first keeps
 // the tool's structured error and hint instead of a generic HTTP error.
@@ -241,229 +241,235 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       return toolError({ error: "Posting validation failed", details: [balanceError] });
     }
 
-    // Equity guards (src/equity-journal-policy.ts), shared with update/confirm.
-    const equity = await evaluateEquityJournalPolicy(api, accounts, {
-      postings,
-      effective_date: params.effective_date,
-      cl_currencies_id: params.cl_currencies_id,
-      share_capital_change_confirmed: params.share_capital_change_confirmed,
-      dividend_over_limit_acknowledged: params.dividend_over_limit_acknowledged,
-      equity_exception_handle: params.equity_exception_handle,
-      stage: "create",
-    }, runtimeSafetyContext);
-    if (!equity.ok) return toolError(equity.refusal);
-    const equityWarnings = equity.warnings;
-    const isEurJournal = (params.cl_currencies_id ?? "EUR").toUpperCase() === "EUR";
+    // The equity check through the create holds the connection's equity lock (Astra rr1 A1).
+    const releaseEquityLock = await acquireEquityLock(api, equityJournalGuardApplies(postings, accounts, params.cl_currencies_id));
+    try {
+      // Equity guards (src/equity-journal-policy.ts), shared with update/confirm.
+      const equity = await evaluateEquityJournalPolicy(api, accounts, {
+        postings,
+        effective_date: params.effective_date,
+        cl_currencies_id: params.cl_currencies_id,
+        share_capital_change_confirmed: params.share_capital_change_confirmed,
+        dividend_over_limit_acknowledged: params.dividend_over_limit_acknowledged,
+        equity_exception_handle: params.equity_exception_handle,
+        stage: "create",
+      }, runtimeSafetyContext);
+      if (!equity.ok) return toolError(equity.refusal);
+      const equityWarnings = equity.warnings;
+      const isEurJournal = (params.cl_currencies_id ?? "EUR").toUpperCase() === "EUR";
 
-    // Cross-mechanism duplicate guard (Task 5): consult only when at least one
-    // posting touches a known bank-account dimension — the exact shape of the
-    // incident this guard exists for (a manual journal crediting a bank
-    // dimension directly, later re-booked by a reconcile). Fast-pathed: a
-    // journal with no bank-dimension posting never triggers a journals scan.
-    const bankDimsResult = await resolveBankDimensionsSafe(api);
-    const bankDimById = new Map(bankDimsResult.dimensions.map(d => [d.dimensionId, d]));
-    const postingScans: Array<{
-      dim: BankDimensionInfo;
-      candidate: DuplicatePostingCandidate;
-      scan: DuplicatePostingScanResult;
-    }> = [];
-    // T3-M1: reference-data resolution failed. We can no longer tell which
-    // postings are bank postings, so if ANY posting carries a dimension (a
-    // potential bank posting) surface a single scan-unavailable note through the
-    // existing emit path; the fast-path (no dimensioned posting → no note) holds.
-    if (!bankDimsResult.scanAvailable) {
-      const firstDimPosting = postings.find(p => p.accounts_dimensions_id != null);
-      if (firstDimPosting) {
-        postingScans.push({
-          dim: { dimensionId: firstDimPosting.accounts_dimensions_id!, accountId: -1, title: "" },
-          candidate: {
-            accountId: -1,
-            dimensionId: firstDimPosting.accounts_dimensions_id!,
-            amount: firstDimPosting.base_amount ?? firstDimPosting.amount,
-            direction: firstDimPosting.type === "D" ? "D" : "C",
-            date: params.effective_date,
-          },
-          scan: {
-            scan_available: false,
-            scan_note: bankDimsResult.scanNote,
-            window_days: DUPLICATE_SCAN_WINDOW_DAYS,
-            suspects: [],
-          },
-        });
-      }
-    }
-    // The scan compares against journal postings' EUR base_amount, so a
-    // non-EUR posting without an explicit base_amount has no comparable value
-    // (isEurJournal is computed with the equity guards above).
-    // A blocking scan gates the write: read journals live, not from cache.
-    if (params.block_on_duplicate === true) api.journals.invalidateListCache();
-    for (const posting of postings) {
-      if (posting.accounts_dimensions_id == null) continue;
-      const dim = bankDimById.get(posting.accounts_dimensions_id);
-      if (!dim) continue;
-      const eurAmount = posting.base_amount ?? (isEurJournal ? posting.amount : undefined);
-      const candidate: DuplicatePostingCandidate = {
-        accountId: dim.accountId,
-        dimensionId: dim.dimensionId,
-        amount: eurAmount ?? posting.amount,
-        direction: posting.type === "D" ? "D" : "C",
-        date: params.effective_date,
-      };
-      const scan: DuplicatePostingScanResult = eurAmount === undefined
-        ? {
-            scan_available: false,
-            scan_note: "Cross-mechanism duplicate scan skipped: non-EUR posting without base_amount (no EUR-equivalent available to compare).",
-            window_days: DUPLICATE_SCAN_WINDOW_DAYS,
-            suspects: [],
-          }
-        : await annotateDistinctSourceReferences(
-            await findDuplicateBankPostings(api, candidate),
-            () => journalSourceReferenceIdentity(params.document_number, dim.dimensionId),
-            () => api.transactions.listAll(),
-          );
-      postingScans.push({ dim, candidate, scan });
-    }
-
-    if (params.block_on_duplicate === true) {
-      const conflicting = new Map<number, { journal_id: number; journal_title: string; date: string; amount: number }>();
-      for (const ps of postingScans) {
-        if (!ps.scan.scan_available) continue;
-        for (const suspect of ps.scan.suspects) {
-          if (conflicting.has(suspect.journal_id)) continue;
-          conflicting.set(suspect.journal_id, {
-            journal_id: suspect.journal_id,
-            journal_title: wrapUntrustedOcr(suspect.journal_title) ?? "",
-            date: suspect.date,
-            amount: suspect.amount,
+      // Cross-mechanism duplicate guard (Task 5): consult only when at least one
+      // posting touches a known bank-account dimension — the exact shape of the
+      // incident this guard exists for (a manual journal crediting a bank
+      // dimension directly, later re-booked by a reconcile). Fast-pathed: a
+      // journal with no bank-dimension posting never triggers a journals scan.
+      const bankDimsResult = await resolveBankDimensionsSafe(api);
+      const bankDimById = new Map(bankDimsResult.dimensions.map(d => [d.dimensionId, d]));
+      const postingScans: Array<{
+        dim: BankDimensionInfo;
+        candidate: DuplicatePostingCandidate;
+        scan: DuplicatePostingScanResult;
+      }> = [];
+      // T3-M1: reference-data resolution failed. We can no longer tell which
+      // postings are bank postings, so if ANY posting carries a dimension (a
+      // potential bank posting) surface a single scan-unavailable note through the
+      // existing emit path; the fast-path (no dimensioned posting → no note) holds.
+      if (!bankDimsResult.scanAvailable) {
+        const firstDimPosting = postings.find(p => p.accounts_dimensions_id != null);
+        if (firstDimPosting) {
+          postingScans.push({
+            dim: { dimensionId: firstDimPosting.accounts_dimensions_id!, accountId: -1, title: "" },
+            candidate: {
+              accountId: -1,
+              dimensionId: firstDimPosting.accounts_dimensions_id!,
+              amount: firstDimPosting.base_amount ?? firstDimPosting.amount,
+              direction: firstDimPosting.type === "D" ? "D" : "C",
+              date: params.effective_date,
+            },
+            scan: {
+              scan_available: false,
+              scan_note: bankDimsResult.scanNote,
+              window_days: DUPLICATE_SCAN_WINDOW_DAYS,
+              suspects: [],
+            },
           });
         }
       }
-      if (conflicting.size > 0) {
-        const journalIds = [...conflicting.keys()];
-        return toolError({
-          error: "Possible duplicate bank posting",
-          category: "possible_duplicate_posting",
-          conflicting_journal_ids: journalIds,
-          details: [...conflicting.values()],
-          next_action: `Verify journal(s) ${journalIds.join(", ")} before creating this journal, or retry without block_on_duplicate to proceed with an advisory warning.`,
-        });
+      // The scan compares against journal postings' EUR base_amount, so a
+      // non-EUR posting without an explicit base_amount has no comparable value
+      // (isEurJournal is computed with the equity guards above).
+      // A blocking scan gates the write: read journals live, not from cache.
+      if (params.block_on_duplicate === true) api.journals.invalidateListCache();
+      for (const posting of postings) {
+        if (posting.accounts_dimensions_id == null) continue;
+        const dim = bankDimById.get(posting.accounts_dimensions_id);
+        if (!dim) continue;
+        const eurAmount = posting.base_amount ?? (isEurJournal ? posting.amount : undefined);
+        const candidate: DuplicatePostingCandidate = {
+          accountId: dim.accountId,
+          dimensionId: dim.dimensionId,
+          amount: eurAmount ?? posting.amount,
+          direction: posting.type === "D" ? "D" : "C",
+          date: params.effective_date,
+        };
+        const scan: DuplicatePostingScanResult = eurAmount === undefined
+          ? {
+              scan_available: false,
+              scan_note: "Cross-mechanism duplicate scan skipped: non-EUR posting without base_amount (no EUR-equivalent available to compare).",
+              window_days: DUPLICATE_SCAN_WINDOW_DAYS,
+              suspects: [],
+            }
+          : await annotateDistinctSourceReferences(
+              await findDuplicateBankPostings(api, candidate),
+              () => journalSourceReferenceIdentity(params.document_number, dim.dimensionId),
+              () => api.transactions.listAll(),
+            );
+        postingScans.push({ dim, candidate, scan });
       }
-    }
 
-    // Tool-only flags never reach the API payload.
-    const {
-      block_on_duplicate: _blockOnDuplicate,
-      share_capital_change_confirmed: _shareCapitalConfirmed,
-      dividend_over_limit_acknowledged: _dividendAcknowledged,
-      equity_exception_handle: _equityExceptionHandle,
-      ...journalFields
-    } = params;
-    const result = await api.journals.create({
-      ...journalFields,
-      cl_currencies_id: params.cl_currencies_id ?? "EUR",
-      postings,
-    });
-    logAudit({
-      tool: "create_journal", action: "CREATED", entity_type: "journal",
-      entity_id: result.created_object_id,
-      summary: `Created journal "${params.title ?? ""}" on ${params.effective_date}`,
-      details: {
-        effective_date: params.effective_date, title: params.title,
-        document_number: params.document_number,
-        ...equityAudit(equity.exceptions),
-        postings: postings.map(p => ({
-          accounts_id: p.accounts_id,
-          type: p.type,
-          amount: p.amount,
-          accounts_dimensions_id: p.accounts_dimensions_id,
-          base_amount: p.base_amount,
-          projects_project_id: p.projects_project_id,
-          projects_location_id: p.projects_location_id,
-          projects_person_id: p.projects_person_id,
-        })),
-      },
-    });
-
-    // Collect advisory warnings across all bank-dimension postings, deduped by
-    // journal_id so a journal that shows up as a suspect against more than one
-    // posting (e.g. an inter-account transfer touching two bank dimensions) is
-    // only reported once.
-    const seenJournalIds = new Set<number>();
-    let scanUnavailableNoteAdded = false;
-    const warnings: string[] = [...equityWarnings];
-    const possibleDuplicatePostings: Array<{
-      accounts_id: number;
-      accounts_dimensions_id: number;
-      amount: number;
-      direction: "D" | "C";
-      suspects: Array<Record<string, unknown>>;
-    }> = [];
-    for (const ps of postingScans) {
-      const newSuspects = ps.scan.suspects.filter(s => !seenJournalIds.has(s.journal_id));
-      newSuspects.forEach(s => seenJournalIds.add(s.journal_id));
-      const filteredScan: DuplicatePostingScanResult = { ...ps.scan, suspects: newSuspects };
-      const lines = formatDuplicatePostingWarnings(filteredScan, ps.candidate, t => wrapUntrustedOcr(t) ?? "");
-      for (const line of lines) {
-        if (!ps.scan.scan_available && ps.scan.scan_note && line === ps.scan.scan_note) {
-          if (scanUnavailableNoteAdded) continue;
-          scanUnavailableNoteAdded = true;
-        }
-        warnings.push(line);
-      }
-      if (newSuspects.length > 0) {
-        possibleDuplicatePostings.push({
-          accounts_id: ps.dim.accountId,
-          accounts_dimensions_id: ps.dim.dimensionId,
-          amount: ps.candidate.amount,
-          direction: ps.candidate.direction,
-          suspects: renderDuplicatePostingSuspects(newSuspects),
-        });
-      }
-    }
-
-    // Source-ref idempotency advisory (Task 9): when the caller stamps a stable
-    // document_number (WISE:{id}, LY:{ref}, BANK:{stmt-ref}), surface an advisory
-    // if a LIVE (non-deleted) journal already carries the same source reference.
-    // Creation still proceeds — this is a soft signal, not a block. Cheap fields
-    // only (listAll, no postings); a scan failure never blocks creation.
-    //
-    // Gate to SOURCE-reference-shaped values (`PREFIX:...`) only. Plain document
-    // numbers (e.g. "INV-100") are legitimately reused across journals, so
-    // scanning them produces false-positive advisories; the guard is meant for
-    // stable mechanism-crossing references that carry a `WISE:`/`LY:`/`BANK:`-style
-    // prefix.
-    const isSourceRefShaped = /^[A-Za-z][\w-]*:/.test(params.document_number ?? "");
-    if (params.document_number && isSourceRefShaped) {
-      try {
-        const existingJournals = await api.journals.listAll();
-        const priorLive = existingJournals.find(j =>
-          j.is_deleted !== true &&
-          j.id !== result.created_object_id &&
-          j.document_number === params.document_number,
-        );
-        if (priorLive?.id != null) {
-          warnings.push(`source reference already used by journal ${priorLive.id}`);
-        }
-      } catch {
-        // Advisory only: an unavailable journals scan must never fail creation.
-      }
-    }
-
-    return toolResponse({
-      action: "created",
-      entity: "journal",
-      id: result.created_object_id,
-      message: `Created journal${params.title ? ` "${params.title}"` : ""} on ${params.effective_date}.`,
-      raw: result,
-      ...(warnings.length > 0
-        ? {
-            warnings,
-            ...(possibleDuplicatePostings.length > 0
-              ? { extra: { possible_duplicate_postings: possibleDuplicatePostings } }
-              : {}),
+      if (params.block_on_duplicate === true) {
+        const conflicting = new Map<number, { journal_id: number; journal_title: string; date: string; amount: number }>();
+        for (const ps of postingScans) {
+          if (!ps.scan.scan_available) continue;
+          for (const suspect of ps.scan.suspects) {
+            if (conflicting.has(suspect.journal_id)) continue;
+            conflicting.set(suspect.journal_id, {
+              journal_id: suspect.journal_id,
+              journal_title: wrapUntrustedOcr(suspect.journal_title) ?? "",
+              date: suspect.date,
+              amount: suspect.amount,
+            });
           }
-        : {}),
-    });
+        }
+        if (conflicting.size > 0) {
+          const journalIds = [...conflicting.keys()];
+          return toolError({
+            error: "Possible duplicate bank posting",
+            category: "possible_duplicate_posting",
+            conflicting_journal_ids: journalIds,
+            details: [...conflicting.values()],
+            next_action: `Verify journal(s) ${journalIds.join(", ")} before creating this journal, or retry without block_on_duplicate to proceed with an advisory warning.`,
+          });
+        }
+      }
+
+      // Tool-only flags never reach the API payload.
+      const {
+        block_on_duplicate: _blockOnDuplicate,
+        share_capital_change_confirmed: _shareCapitalConfirmed,
+        dividend_over_limit_acknowledged: _dividendAcknowledged,
+        equity_exception_handle: _equityExceptionHandle,
+        ...journalFields
+      } = params;
+      const result = await api.journals.create({
+        ...journalFields,
+        cl_currencies_id: params.cl_currencies_id ?? "EUR",
+        postings,
+      });
+      logAudit({
+        tool: "create_journal", action: "CREATED", entity_type: "journal",
+        entity_id: result.created_object_id,
+        summary: `Created journal "${params.title ?? ""}" on ${params.effective_date}`,
+        details: {
+          effective_date: params.effective_date, title: params.title,
+          document_number: params.document_number,
+          ...equityAudit(equity.exceptions),
+          postings: postings.map(p => ({
+            accounts_id: p.accounts_id,
+            type: p.type,
+            amount: p.amount,
+            accounts_dimensions_id: p.accounts_dimensions_id,
+            base_amount: p.base_amount,
+            projects_project_id: p.projects_project_id,
+            projects_location_id: p.projects_location_id,
+            projects_person_id: p.projects_person_id,
+          })),
+        },
+      });
+
+      // Collect advisory warnings across all bank-dimension postings, deduped by
+      // journal_id so a journal that shows up as a suspect against more than one
+      // posting (e.g. an inter-account transfer touching two bank dimensions) is
+      // only reported once.
+      const seenJournalIds = new Set<number>();
+      let scanUnavailableNoteAdded = false;
+      const warnings: string[] = [...equityWarnings];
+      const possibleDuplicatePostings: Array<{
+        accounts_id: number;
+        accounts_dimensions_id: number;
+        amount: number;
+        direction: "D" | "C";
+        suspects: Array<Record<string, unknown>>;
+      }> = [];
+      for (const ps of postingScans) {
+        const newSuspects = ps.scan.suspects.filter(s => !seenJournalIds.has(s.journal_id));
+        newSuspects.forEach(s => seenJournalIds.add(s.journal_id));
+        const filteredScan: DuplicatePostingScanResult = { ...ps.scan, suspects: newSuspects };
+        const lines = formatDuplicatePostingWarnings(filteredScan, ps.candidate, t => wrapUntrustedOcr(t) ?? "");
+        for (const line of lines) {
+          if (!ps.scan.scan_available && ps.scan.scan_note && line === ps.scan.scan_note) {
+            if (scanUnavailableNoteAdded) continue;
+            scanUnavailableNoteAdded = true;
+          }
+          warnings.push(line);
+        }
+        if (newSuspects.length > 0) {
+          possibleDuplicatePostings.push({
+            accounts_id: ps.dim.accountId,
+            accounts_dimensions_id: ps.dim.dimensionId,
+            amount: ps.candidate.amount,
+            direction: ps.candidate.direction,
+            suspects: renderDuplicatePostingSuspects(newSuspects),
+          });
+        }
+      }
+
+      // Source-ref idempotency advisory (Task 9): when the caller stamps a stable
+      // document_number (WISE:{id}, LY:{ref}, BANK:{stmt-ref}), surface an advisory
+      // if a LIVE (non-deleted) journal already carries the same source reference.
+      // Creation still proceeds — this is a soft signal, not a block. Cheap fields
+      // only (listAll, no postings); a scan failure never blocks creation.
+      //
+      // Gate to SOURCE-reference-shaped values (`PREFIX:...`) only. Plain document
+      // numbers (e.g. "INV-100") are legitimately reused across journals, so
+      // scanning them produces false-positive advisories; the guard is meant for
+      // stable mechanism-crossing references that carry a `WISE:`/`LY:`/`BANK:`-style
+      // prefix.
+      const isSourceRefShaped = /^[A-Za-z][\w-]*:/.test(params.document_number ?? "");
+      if (params.document_number && isSourceRefShaped) {
+        try {
+          const existingJournals = await api.journals.listAll();
+          const priorLive = existingJournals.find(j =>
+            j.is_deleted !== true &&
+            j.id !== result.created_object_id &&
+            j.document_number === params.document_number,
+          );
+          if (priorLive?.id != null) {
+            warnings.push(`source reference already used by journal ${priorLive.id}`);
+          }
+        } catch {
+          // Advisory only: an unavailable journals scan must never fail creation.
+        }
+      }
+
+      return toolResponse({
+        action: "created",
+        entity: "journal",
+        id: result.created_object_id,
+        message: `Created journal${params.title ? ` "${params.title}"` : ""} on ${params.effective_date}.`,
+        raw: result,
+        ...(warnings.length > 0
+          ? {
+              warnings,
+              ...(possibleDuplicatePostings.length > 0
+                ? { extra: { possible_duplicate_postings: possibleDuplicatePostings } }
+                : {}),
+            }
+          : {}),
+      });
+    } finally {
+      releaseEquityLock();
+    }
   });
 
   registerTool(server, "update_journal",
@@ -515,23 +521,33 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     }
     // A draft whose ledger-bearing fields change meets the same equity guards
     // as create_journal, evaluated on the merged draft. A title-only edit is not.
-    if (!isConfirmed && (parsed.postings !== undefined || parsed.effective_date !== undefined || parsed.cl_currencies_id !== undefined)) {
-      const accounts = await api.readonly.getAccounts();
-      const equity = await evaluateEquityJournalPolicy(api, accounts, {
-        postings: livePostings((parsed.postings as Posting[] | undefined) ?? current.postings),
-        effective_date: String(parsed.effective_date ?? current.effective_date),
-        cl_currencies_id: (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id,
-        share_capital_change_confirmed,
-        dividend_over_limit_acknowledged,
-        equity_exception_handle,
-        stage: "update",
-        entity_id: id,
-      }, runtimeSafetyContext);
-      if (!equity.ok) return toolError(equity.refusal);
-      equityWarnings.push(...equity.warnings);
-      equityExceptions = equity.exceptions;
-    }
-    const result = await api.journals.update(id, parsed);
+    const guarded = !isConfirmed && (parsed.postings !== undefined || parsed.effective_date !== undefined || parsed.cl_currencies_id !== undefined);
+    const accounts = guarded ? await api.readonly.getAccounts() : undefined;
+    const mergedPostings = livePostings((parsed.postings as Posting[] | undefined) ?? current.postings);
+    const mergedCurrency = (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id;
+    // Equity check through the update under the connection's equity lock (Astra rr1 A1).
+    const outcome = await withEquityLock(api,
+      accounts !== undefined && equityJournalGuardApplies(mergedPostings, accounts, mergedCurrency),
+      async () => {
+        if (accounts !== undefined) {
+          const equity = await evaluateEquityJournalPolicy(api, accounts, {
+            postings: mergedPostings,
+            effective_date: String(parsed.effective_date ?? current.effective_date),
+            cl_currencies_id: mergedCurrency,
+            share_capital_change_confirmed,
+            dividend_over_limit_acknowledged,
+            equity_exception_handle,
+            stage: "update",
+            entity_id: id,
+          }, runtimeSafetyContext);
+          if (!equity.ok) return { refusal: equity.refusal };
+          equityWarnings.push(...equity.warnings);
+          equityExceptions = equity.exceptions;
+        }
+        return { result: await api.journals.update(id, parsed) };
+      });
+    if ("refusal" in outcome) return toolError(outcome.refusal);
+    const { result } = outcome;
     logAudit({
       tool: "update_journal", action: "UPDATED", entity_type: "journal", entity_id: id,
       summary: `Updated journal ${id}`,
@@ -560,25 +576,32 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     // Fresh read: the guard must see the draft as it will be registered.
     api.journals.invalidateListCache();
     const journal = await api.journals.get(id);
-    let warnings: string[] = [];
-    let exceptions: string[] = [];
-    if (journal.registered !== true) {
-      const accounts = await api.readonly.getAccounts();
-      const equity = await evaluateEquityJournalPolicy(api, accounts, {
-        postings: livePostings(journal.postings),
-        effective_date: journal.effective_date,
-        cl_currencies_id: journal.cl_currencies_id,
-        share_capital_change_confirmed,
-        dividend_over_limit_acknowledged,
-        equity_exception_handle,
-        stage: "confirm",
-        entity_id: id,
-      }, runtimeSafetyContext);
-      if (!equity.ok) return toolError(equity.refusal);
-      warnings = equity.warnings;
-      exceptions = equity.exceptions;
-    }
-    const result = await api.journals.confirm(id);
+    const accounts = journal.registered === true ? undefined : await api.readonly.getAccounts();
+    // Equity check through registration under the connection's equity lock (Astra rr1 A1).
+    const outcome = await withEquityLock(api,
+      accounts !== undefined && equityJournalGuardApplies(livePostings(journal.postings), accounts, journal.cl_currencies_id),
+      async () => {
+        let warnings: string[] = [];
+        let exceptions: string[] = [];
+        if (accounts !== undefined) {
+          const equity = await evaluateEquityJournalPolicy(api, accounts, {
+            postings: livePostings(journal.postings),
+            effective_date: journal.effective_date,
+            cl_currencies_id: journal.cl_currencies_id,
+            share_capital_change_confirmed,
+            dividend_over_limit_acknowledged,
+            equity_exception_handle,
+            stage: "confirm",
+            entity_id: id,
+          }, runtimeSafetyContext);
+          if (!equity.ok) return { refusal: equity.refusal };
+          warnings = equity.warnings;
+          exceptions = equity.exceptions;
+        }
+        return { result: await api.journals.confirm(id), warnings, exceptions };
+      });
+    if ("refusal" in outcome) return toolError(outcome.refusal);
+    const { result, warnings, exceptions } = outcome;
     logAudit({
       tool: "confirm_journal", action: "CONFIRMED", entity_type: "journal", entity_id: id,
       summary: `Confirmed journal ${id}`,
@@ -642,6 +665,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           continue;
         }
         // Equity guards with no flags: an exception is confirmed alone with confirm_journal.
+        // A guarded draft holds the connection's equity lock from its check through its confirm (Astra rr1 A1).
+        let releaseEquityLock: () => void = () => {};
         try {
           api.journals.invalidateListCache();
           const journal = await api.journals.get(id);
@@ -650,6 +675,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             continue;
           }
           accounts ??= await api.readonly.getAccounts();
+          releaseEquityLock = await acquireEquityLock(api,
+            equityJournalGuardApplies(livePostings(journal.postings), accounts, journal.cl_currencies_id));
           const equity = await evaluateEquityJournalPolicy(api, accounts, {
             postings: livePostings(journal.postings),
             effective_date: journal.effective_date,
@@ -658,6 +685,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             entity_id: id,
           }, runtimeSafetyContext);
           if (!equity.ok) {
+            releaseEquityLock();
             results.push({
               id,
               status: "held_equity_guard",
@@ -667,6 +695,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             continue;
           }
         } catch (error: unknown) {
+          releaseEquityLock();
           results.push({ id, status: "lookup_failed", error: error instanceof Error ? error.message : String(error) });
           continue;
         }
@@ -691,6 +720,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           } else {
             results.push({ id, status: "failed", error: message });
           }
+        } finally {
+          releaseEquityLock();
         }
       }
       const confirmed = results.filter(r => r.status === "confirmed").length;

@@ -1591,6 +1591,32 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
   });
 
+  it("returns an equity refusal after a replacement, restores the previous client and registers nothing", async () => {
+    const refusal = { error: "Dividend exceeds retained earnings", category: "dividend_exceeds_retained_earnings" };
+    const get = vi.fn()
+      .mockResolvedValueOnce({ id: 1, clients_id: 17 })
+      .mockResolvedValue({ id: 1, clients_id: 42 });
+    const confirm = vi.fn().mockRejectedValue(new ProtectedEquityDistributionError(refusal));
+    const { api, handler } = getCrudToolHarness("confirm_transaction", {
+      transactions: { get, update: vi.fn().mockResolvedValue({}), confirm },
+      readonly: {
+        getAccounts: vi.fn().mockResolvedValue([{ id: 2960, name_est: "Jaotamata kasum", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true }]),
+        getAccountDimensions: vi.fn().mockResolvedValue([]),
+      },
+    });
+    const result = await handler({
+      id: 1, clients_id: 42, replace_client: true,
+      distributions: [{ related_table: "accounts", related_id: 2960, amount: 300 }],
+    }) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ category: "dividend_exceeds_retained_earnings" });
+    expect(api.transactions.update).toHaveBeenCalledTimes(2);
+    expect(api.transactions.update).toHaveBeenNthCalledWith(1, 1, { clients_id: 42 });
+    expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: 17 });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
+  });
+
   it("surfaces an invoice client mismatch after a replacement and restores the previous client", async () => {
     const mismatch = new LinkedInvoiceClientMismatchError({
       transactionId: 1, transactionClientsId: 42, invoiceTable: "sale_invoices", invoiceId: 77, invoiceClientsId: 99,
@@ -4533,6 +4559,26 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     expect(text(second)).toContain("The journal was not registered.");
     expect(l.journals.confirm).toHaveBeenCalledTimes(1);
     expect(l.journals.confirm).toHaveBeenCalledWith(10);
+  });
+
+  it("confirm_journal registers exactly one of two concurrent 300 drafts against 415.19 (Astra rr1 A1)", async () => {
+    const l = ledger([draft(10, dividendPostings(300)), draft(11, dividendPostings(300))]);
+    // Synchronized ledger reads: each read waits for the other one (or 50 ms), so both
+    // checks see the same ledger unless the second check waits for the first registration.
+    const read = l.journals.listAllWithPostings.getMockImplementation()!;
+    let arrived = 0;
+    let bothArrived!: () => void;
+    const barrier = new Promise<void>(resolve => { bothArrived = resolve; });
+    l.journals.listAllWithPostings.mockImplementation(async () => {
+      if (++arrived === 2) bothArrived();
+      await Promise.race([barrier, new Promise(resolve => setTimeout(resolve, 50))]);
+      return read();
+    });
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });
+    const results = await Promise.all([handler({ id: 10 }), handler({ id: 11 })]);
+    expect(results.filter(isError)).toHaveLength(1);
+    expect(text(results.find(isError))).toContain("-184.81");
+    expect(l.journals.confirm).toHaveBeenCalledTimes(1);
   });
 
   it("confirm_journal confirms an ordinary journal without a ledger scan", async () => {

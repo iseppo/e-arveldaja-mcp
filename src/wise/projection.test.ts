@@ -1703,6 +1703,29 @@ describe("C2 a card fee retried after an interrupted import", () => {
     expect(output.ownershipReviews).toEqual([]);
   });
 
+  it("holds a split card payment's fee booked by hand under the unsuffixed fee reference (Astra rr1 C2)", () => {
+    const rows = rowsOf(splitCard);
+    const handFee = (id: number, extra: Record<string, unknown> = {}) => ({
+      id, registered: true, is_deleted: false, effective_date: "2026-07-05", operation_type: "ENTRY",
+      document_number: "WISE:FEE:CARD_TRANSACTION-9001",
+      postings: [
+        { accounts_dimensions_id: FEE_DIM, accounts_id: 8610, type: "D", amount: 0.16 },
+        { accounts_dimensions_id: WISE, accounts_id: 1020, type: "C", amount: 0.16 },
+      ],
+      ...extra,
+    }) as unknown as Journal;
+    const output = project(rows, mainsOnly(rows), { journalSnapshot: [handFee(970)] });
+    expect(feeCommands(output)).toEqual([]);
+    expect(output.ownershipReviews).toEqual([expect.objectContaining({
+      wise_id: "CARD_TRANSACTION-9001", code: "wise_fee_journal_existing_elsewhere", candidate_journal_ids: [970],
+    })]);
+    expect(output.skipped).toEqual(expect.arrayContaining([expect.objectContaining({ wise_id: "FEE:CARD_TRANSACTION-9001:EUR", kind: "held" })]));
+    // Dated outside the amount window, the label alone still holds it.
+    const late = project(rows, mainsOnly(rows), { journalSnapshot: [handFee(971, { effective_date: "2026-07-20" })] });
+    expect(feeCommands(late)).toEqual([]);
+    expect(late.ownershipReviews).toEqual([expect.objectContaining({ code: "wise_fee_journal_existing_elsewhere", candidate_journal_ids: [971] })]);
+  });
+
   it("without a manual journal the fee is planned as before", () => {
     const rows = rowsOf([card("CARD_TRANSACTION-9101")]);
     const output = project(rows, mainsOnly(rows));

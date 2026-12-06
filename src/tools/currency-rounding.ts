@@ -535,12 +535,6 @@ export function registerCurrencyRoundingTools(
       const fxAccounts = await api.readonly.getAccounts();
       const fxGainAccount = resolveFxAccount(fxAccounts, fx_gain_account_id);
       const fxLossAccount = resolveFxAccount(fxAccounts, fx_loss_account_id);
-      const fxAccountErrors = validateAccounts(fxAccounts, [
-        { id: fxGainAccount, label: "FX gain account", rejectEquity: true },
-        { id: fxLossAccount, label: "FX loss account", rejectEquity: true },
-      ]);
-      if (fxAccountErrors.length > 0) return toolError({ error: "Account validation failed", details: fxAccountErrors });
-
       if (!dryRun) {
         // Execute patches invoices / books FX journals from these reads (payment
         // status, residual, linked payments, existing FX journal): bypass the
@@ -765,6 +759,15 @@ export function registerCurrencyRoundingTools(
           ...(existingFxJournalId === undefined ? {} : { existing_fx_journal_id: existingFxJournalId }),
         });
       }
+
+      // Validate an FX account only when a proposed FX journal posts to it (Astra rr1 A6): an
+      // in-place small_rounding correction books no journal and needs no FX account.
+      const fxJournals = candidates.filter(c => c.category === "fx_difference" && !c.already_reconciled);
+      const fxAccountErrors = validateAccounts(fxAccounts, [
+        ...(fxJournals.some(c => (c.diff_eur ?? 0) > 0) ? [{ id: fxGainAccount, label: "FX gain account", rejectEquity: true }] : []),
+        ...(fxJournals.some(c => (c.diff_eur ?? 0) < 0) ? [{ id: fxLossAccount, label: "FX loss account", rejectEquity: true }] : []),
+      ]);
+      if (fxAccountErrors.length > 0) return toolError({ error: "Account validation failed", details: fxAccountErrors });
 
       const fingerprint = candidateSetFingerprint(candidates, patchItemsByInvoice, { gain: fxGainAccount, loss: fxLossAccount });
       let planHandle: string | undefined;

@@ -540,6 +540,22 @@ function historyApplicable(history: CounterpartyHistorySuggestion, transaction: 
     clients.some(client => client.id === clientsId && isLiveClient(client));
 }
 
+/**
+ * A purchase row resolved from supplier history on an equity account (share capital, retained
+ * earnings/result, any Omakapital account) is never created automatically (Astra rr1 A7): the invoice
+ * would debit equity past the equity guards, which see only the bank row's purchase-invoice link.
+ */
+function purchaseItemEquityRefusal(accountId: number | null | undefined, accounts: readonly Account[]): string | undefined {
+  if (accountId == null) return undefined;
+  const equity = accounts.find(candidate => candidate.id === accountId)?.account_type_est === "Omakapital" ||
+    retainedEarningsAccounts(accounts).has(accountId) ||
+    shareCapitalAccountsTouched([{ accounts_id: accountId, type: "D", amount: 0 }], accounts).length > 0;
+  return equity
+    ? `The suggested purchase account ${accountId} is an equity account; a purchase invoice is never created on it automatically. ` +
+      "Check the supplier's earlier invoice and choose the expense account by the document."
+    : undefined;
+}
+
 /** Direct journal history does not prove that the chart allows bank-row binding. */
 function historyAccountBindingRefusal(accountId: number, transaction: Transaction, accounts: readonly Account[]): string | undefined {
   // Share capital and retained earnings/result are never booked automatically from history (equity guards).
@@ -805,6 +821,10 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           },
           context.isVatRegistered,
         );
+        if (purchaseItemEquityRefusal(purchaseItem.purchase_accounts_id, context.accounts as Account[]) !== undefined) {
+          txFingerprints.push({ ...(liveState as Record<string, PlanData>), booking: null, equity_account_refused: purchaseItem.purchase_accounts_id ?? null });
+          continue;
+        }
         const booking = classificationBooking(supplier, resolved.suggestion, purchaseItem, transaction,
           netAmount, grossAmount, deriveAutoBookedVatPrice(grossAmount, vatConfig));
         bookings.set(`${index}:${stub.id}`, booking);
@@ -1509,6 +1529,11 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             },
             isVatRegistered,
           );
+          const equityRefusal = purchaseItemEquityRefusal(purchaseItem.purchase_accounts_id, accounts);
+          if (equityRefusal !== undefined) {
+            notes.push(`Transaction ${transaction.id} requires manual review before booking. ${equityRefusal}`);
+            continue;
+          }
 
           if (dryRun) {
             wouldCreateCount += 1;

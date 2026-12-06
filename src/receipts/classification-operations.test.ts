@@ -316,6 +316,25 @@ it("R1: holds a later payment when transient history failure changes its approve
   expect(result.value.results[0]!.notes.join(" ")).toContain("plan_drift");
 });
 
+it("A7: supplier history on retained earnings creates no purchase invoice, in preview or execute (Astra rr1)", async () => {
+  // The supplier's last invoice booked a prior-period correction on 2960; a new 25 EUR payment must not copy it.
+  const { operations, api } = makeSaasOperations(SAAS_TX, {
+    allowWrites: true,
+    accounts: [...SAAS_ACCOUNTS, { id: 2960, name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", name_eng: "Retained earnings", account_type_est: "Omakapital", account_type_eng: "Equity" }],
+    purchaseInvoiceDetails: { 88: { ...SAAS_HISTORY_DETAILS[88], items: [{ ...SAAS_HISTORY_DETAILS[88].items[0], purchase_accounts_id: 2960 }] } },
+  });
+  const dryRun = await operations.applyClassifications({ classificationsJson: { groups: [saasGroup()] } });
+  if (!dryRun.ok) throw new Error(dryRun.error.code);
+  const preview = dryRun.value.results[0]!;
+  expect(preview.status).not.toBe("dry_run_preview");
+  expect(preview.notes.join(" ")).not.toContain("would create purchase invoice");
+  expect(preview.notes.join(" ")).toContain("equity account");
+  const outcome = await operations.applyClassifications({ classificationsJson: { groups: [saasGroup()] }, execute: true, planHandle: dryRun.value.planHandle });
+  if (!outcome.ok) throw new Error(outcome.error.code);
+  expect(outcome.value.results[0]!.status).not.toBe("applied");
+  expectNoWrites(api);
+});
+
 it("R3: classification execute refreshes VAT registration through the real reference-data cache", async () => {
   readonlyCache.invalidate();
   let vatNumber: string | null = "EE123456789";
