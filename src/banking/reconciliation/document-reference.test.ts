@@ -226,4 +226,17 @@ describe("unknownNamedNumber (Astra D1)", () => {
   it("needs the client", () => {
     expect(unknownNamedNumber(invoiceNumbersNamedInText("Arve nr 128"), null, "purchase_invoice", pool, "127")).toBeUndefined();
   });
+
+  it("reads an en-dash or spaced hyphen inside the number as one number (Astra full2 D)", () => {
+    for (const text of ["Arve nr 2026–127", "Arve nr 2026 - 127", "Arve nr 2026 – 127", "Arve nr 2026—127", "Arve nr 2026 -127"]) {
+      expect([...invoiceNumbersNamedInText(text)], text).toEqual(["2026127"]);
+      expect(read(text, "2026-127", [entry(1, "2026-127")]), text).toBeUndefined();
+    }
+    expect([...invoiceNumbersNamedInText("Arve nr 2026 – 127, 2026 – 128")]).toEqual(["2026127", "2026128"]);
+    // A conflicting number written the same way still holds.
+    expect(read("Arve nr 2026 – 128", "2026-127", [entry(1, "2026-127")])).toBe("2026-128");
+    // A date or amount after a dash stays payment detail.
+    expect([...invoiceNumbersNamedInText("Arve nr 127 - 15.03.2026")]).toEqual(["127"]);
+    expect([...invoiceNumbersNamedInText("Arve nr 127 – 240,00 EUR")]).toEqual(["127"]);
+  });
 });

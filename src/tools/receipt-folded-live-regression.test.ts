@@ -209,6 +209,23 @@ describe("receipt bank link and an invoice number not in the books (Astra D1)", 
     expect(fake.api.transactions.confirm).toHaveBeenCalledOnce();
   });
 
+  it.each(["Arve nr 2026–127", "Arve nr 2026 - 127"])("links a payment naming the own number as %s (Astra full2 D)", async description => {
+    const fake = transport(gross);
+    const tx = bank(fake, gross, undefined, description);
+    const dashed = { ...receipt, invoice_number: "2026-127" };
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, dashed, supplier, suggestion, tx, "create_and_confirm", false, new Set());
+    expect(result.status).toBe("matched");
+    expect(fake.api.transactions.confirm).toHaveBeenCalledOnce();
+  });
+
+  it("still holds a payment naming another dashed number (Astra full2 D)", async () => {
+    const fake = transport(gross);
+    const tx = bank(fake, gross, undefined, "Arve nr 2026 – 128");
+    const dashed = { ...receipt, invoice_number: "2026-127" };
+    const preview = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, dashed, supplier, suggestion, tx, "dry_run", false, new Set());
+    expect(preview).toMatchObject({ bank_match: { linked: false, candidate: { reasons: expect.arrayContaining(["payment_text_names_other_invoice"]) } } });
+  });
+
   it("holds the link when the named invoice is gone from the books at the final check", async () => {
     const fake = transport(gross);
     const list = vi.spyOn(fake.purchaseInvoices, "listAll").mockResolvedValue([voided128 as never]);
