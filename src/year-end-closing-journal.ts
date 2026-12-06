@@ -91,7 +91,8 @@ function postedAccountIds(journal: ClosingCandidate): Set<number> {
 }
 
 /**
- * RIK entry A for `year`: dated YYYY-12-31 and posting ONLY between the
+ * RIK entry A for `year`: dated on the financial year's last day (`periodEnd`,
+ * default YYYY-12-31) and posting ONLY between the
  * calculated-result account (9000) and the current-year-result account (2970),
  * touching both — or carrying the MCP's YEC-RESULT-YYYY number on that date.
  * Deleted/unregistered filtering is left to the caller.
@@ -100,8 +101,9 @@ export function isYearEndResultEntry(
   journal: ClosingCandidate,
   year: number,
   accounts: { calculatedResult: number; currentYearProfit: number },
+  periodEnd = `${year}-12-31`,
 ): boolean {
-  if (journal.effective_date !== `${year}-12-31`) return false;
+  if (journal.effective_date !== periodEnd) return false;
   if (journal.document_number === yearEndResultDocumentNumber(year)) return true;
   return isResultEntryShape(journal, accounts);
 }
@@ -120,15 +122,17 @@ export function isResultEntryShape(
 }
 
 /**
- * RIK entry B for `year`: dated (YYYY+1)-01-01 with the transfer shape below
+ * RIK entry B for `year`: dated the day after the financial year
+ * (`transferDate`, default (YYYY+1)-01-01) with the transfer shape below
  * — or carrying YEC-RETAINED-YYYY on that date.
  */
 export function isYearEndTransferEntry(
   journal: ClosingCandidate,
   year: number,
   accounts: { currentYearProfit: number; retainedEarnings: number; reserves: number[] },
+  transferDate = `${year + 1}-01-01`,
 ): boolean {
-  if (journal.effective_date !== `${year + 1}-01-01`) return false;
+  if (journal.effective_date !== transferDate) return false;
   if (journal.document_number === yearEndTransferDocumentNumber(year)) return true;
   return isRetainedTransferShape(journal, accounts);
 }
