@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 166450,
-    "descriptionsBytes": 27939,
-    "inputSchemasBytes": 106438,
+    "toolsListBytes": 167537,
+    "descriptionsBytes": 28075,
+    "inputSchemasBytes": 107389,
     "largestTool": {
       "name": "prepare_dividend_package",
       "bytes": 6073
@@ -4869,7 +4869,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, or a long first year from e-arveldaja's own close titles or period_start; refuses with financial_period_start_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — Dec 31 result entry (profit D 9000 / K 2970) and Jan 1 transfer (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
+      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4881,8 +4881,13 @@
             "description": "Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)",
             "type": "boolean"
           },
+          "period_end": {
+            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
           "period_start": {
-            "description": "First day (YYYY-MM-DD) of a long first financial year ending 31.12.year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
+            "description": "First day (YYYY-MM-DD) of a long first financial year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
             "type": "string"
           },
@@ -4898,7 +4903,7 @@
             "type": "number"
           },
           "year": {
-            "description": "Financial year by its closing year (YYYY); the year ends 31 December",
+            "description": "Financial year named by the year it ends in (YYYY). A year not ending 31 December is taken from e-arveldaja's own close titles, the pattern of the latest such close, or period_end",
             "maximum": 2200,
             "minimum": 2000,
             "type": "integer"
@@ -4927,13 +4932,18 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "period_end": {
+            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
           "period_start": {
-            "description": "First day (YYYY-MM-DD) of a long first financial year ending 31.12.year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
+            "description": "First day (YYYY-MM-DD) of a long first financial year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
             "type": "string"
           },
           "year": {
-            "description": "Financial year by its closing year (YYYY); the year ends 31 December",
+            "description": "Financial year named by the year it ends in (YYYY). A year not ending 31 December is taken from e-arveldaja's own close titles, the pattern of the latest such close, or period_end",
             "maximum": 2200,
             "minimum": 2000,
             "type": "integer"
@@ -4970,8 +4980,13 @@
             "description": "Must be true to create the closing journal entries",
             "type": "boolean"
           },
+          "period_end": {
+            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
           "period_start": {
-            "description": "First day (YYYY-MM-DD) of a long first financial year ending 31.12.year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
+            "description": "First day (YYYY-MM-DD) of a long first financial year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
             "type": "string"
           },
@@ -4991,7 +5006,7 @@
             "type": "number"
           },
           "year": {
-            "description": "Financial year by its closing year (YYYY); the year ends 31 December",
+            "description": "Financial year named by the year it ends in (YYYY). A year not ending 31 December is taken from e-arveldaja's own close titles, the pattern of the latest such close, or period_end",
             "maximum": 2200,
             "minimum": 2000,
             "type": "integer"

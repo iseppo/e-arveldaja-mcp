@@ -2779,3 +2779,142 @@ describe("financial period: long first financial year (native close, period_star
 type McpServerLike = { registerTool: ReturnType<typeof vi.fn<(name: string, ...rest: unknown[]) => void>> };
 
 const roundTo2 = (value: number) => Math.round(value * 100) / 100;
+
+describe("non-calendar financial year (1.12–30.11)", () => {
+  type Refusal = { error: string; error_code: string; details?: Record<string, unknown>; existing_year_end_close_journals?: Array<{ id: number }> };
+  const revenue = (id: number, date: string, amount: number) =>
+    makeJournal(date, [makePosting(1020, "D", amount), makePosting(3100, "C", amount)], { id, registered: true });
+  const closeNov2025 = (amount = 30000) => makeJournal("2025-11-30", [makePosting(9000, "D", amount), makePosting(2970, "C", amount)],
+    { id: 8101, registered: true, title: "Majandusaasta lõpetamine (periood: 01.12.2024-30.11.2025)" });
+  const transfer = (date: string, amount = 30000, id = 8102) =>
+    makeJournal(date, [makePosting(2970, "D", amount), makePosting(2960, "C", amount)], { id, registered: true });
+  const books = (): Journal[] => [
+    revenue(8001, "2024-12-15", 10000), revenue(8002, "2025-06-15", 20000), revenue(8003, "2025-12-15", 5000),
+    closeNov2025(), transfer("2025-12-01"),
+  ];
+  const prepare = async (journals: Journal[], args: Record<string, unknown>) =>
+    parseToolPayload<YearEndClosePreview & Refusal>((await setupTool("prepare_year_end_close", { journals })(args)).content[0]!.text);
+  const rawTools = (journals: Journal[], journalsCreate: (data: unknown) => Promise<unknown>) => {
+    const server = { registerTool: vi.fn() } as unknown as McpServerLike;
+    registerAnnualReportTools(server as never, createApi(journals, { journalsCreate }), createTestRuntimeSafetyContext());
+    return (name: string) => (server.registerTool.mock.calls.find(([n]) => n === name)![2]) as (a: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
+  };
+
+  it("year 2025 is the native period 1.12.2024–30.11.2025 and already closed", async () => {
+    const preview = await prepare(books(), { year: 2025 });
+    expect(preview.period).toEqual({ from: "2024-12-01", to: "2025-11-30", source: "native_close" });
+    expect(preview.current_year_result.net_profit).toBe(30000);
+    expect(preview.close_status.status).toBe("closed");
+    expect(preview.proposed_journal_entries).toEqual([]);
+  });
+
+  it("year 2026 follows the native pattern and proposes entries on 30.11 and 1.12", async () => {
+    const preview = await prepare(books(), { year: 2026 });
+    expect(preview.period).toEqual({ from: "2025-12-01", to: "2026-11-30", source: "native_pattern" });
+    expect(preview.current_year_result.net_profit).toBe(5000);
+    expect(preview.proposed_journal_entries.map((p) => [p.document_number, p.effective_date, p.postings.map((x) => `${x.type} ${x.accounts_id} ${x.amount}`)]))
+      .toEqual([
+        ["YEC-RESULT-2026", "2026-11-30", ["D 9000 5000", "C 2970 5000"]],
+        ["YEC-RETAINED-2026", "2026-12-01", ["D 2970 5000", "C 2960 5000"]],
+      ]);
+  });
+
+  it("executes the 2026 plan with those dates, then sees its drafts; a different period_end is plan drift", async () => {
+    const journals = books();
+    let nextId = 8201;
+    const journalsCreate = vi.fn(async (data: unknown) => {
+      journals.push({ ...(data as Journal), id: nextId, registered: false, is_deleted: false });
+      return { created_object_id: nextId++ };
+    });
+    const tool = rawTools(journals, journalsCreate);
+    const preview = parseToolPayload<YearEndClosePreview>((await tool("prepare_year_end_close")({ year: 2026 })).content[0]!.text);
+    const drift = parseToolPayload<Refusal>((await tool("execute_year_end_close")({
+      year: 2026, period_end: "2026-11-29", confirm: true, plan_handle: preview.plan_handle,
+    })).content[0]!.text);
+    expect(drift.error_code).toBe("plan_drift");
+    expect(journalsCreate).not.toHaveBeenCalled();
+
+    const again = parseToolPayload<YearEndClosePreview>((await tool("prepare_year_end_close")({ year: 2026 })).content[0]!.text);
+    await tool("execute_year_end_close")({ year: 2026, confirm: true, plan_handle: again.plan_handle });
+    expect(journalsCreate.mock.calls.map(([data]) => (data as Journal).effective_date)).toEqual(["2026-11-30", "2026-12-01"]);
+    const after = parseToolPayload<YearEndClosePreview>((await tool("prepare_year_end_close")({ year: 2026 })).content[0]!.text);
+    expect(after.close_status).toEqual({ status: "closed", result_entry: "exists", retained_transfer_entry: "exists" });
+    expect(after.existing_year_end_close_journals.map((j) => j.id)).toEqual([8201, 8202]);
+  });
+
+  it("recognises a hand transfer inside the next financial year only", async () => {
+    const inside = [...books().filter((j) => j.id !== 8102), transfer("2026-03-01")];
+    expect((await prepare(inside, { year: 2025 })).close_status.retained_transfer_entry).toBe("exists");
+    const outside = [...books().filter((j) => j.id !== 8102), transfer("2026-12-05")];
+    expect((await prepare(outside, { year: 2025 })).close_status.retained_transfer_entry).toBe("proposed");
+  });
+
+  it("generate_annual_report_data uses the same period and the opening position of 30.11.2024", async () => {
+    const report = await buildAnnualReportData(createApi(books()), 2025);
+    expect(report.period).toMatchObject({ from: "2024-12-01", to: "2025-11-30" });
+    expect(extractEquity(report).result_reconciliation.year_net_profit).toBe(30000);
+  });
+
+  // The six closing journals of Seppo OÜ (live read-only, 2026-12-06).
+  const SEPPO_OU_CLOSES = (): Journal[] => [
+    makeJournal("2025-11-30", [makePosting(9000, "D", 11393.45), makePosting(2970, "C", 11393.45)],
+      { id: 30108075, registered: true, operation_type: "YEAR_CLOSING", document_number: "", title: "Aruandeperioodi tulemuse kinnitamine (periood: 01.12.2024-30.11.2025)" }),
+    makeJournal("2025-12-01", [makePosting(2970, "D", 11393.45), makePosting(2960, "C", 11393.45)],
+      { id: 25820747, registered: true, operation_type: "ENTRY", document_number: "", title: "2025. aasta kasumi sulgemine" }),
+    makeJournal("2025-12-01", [makePosting(9000, "D", 96447.37), makePosting(2970, "C", 96447.37)],
+      { id: 30107700, registered: true, operation_type: "ENTRY", document_number: "", title: "Koondtulemus bilanssi MA 2019-2025 (vahelejäänud D9000/K2970 kanded)" }),
+    makeJournal("2026-11-30", [makePosting(2970, "D", 96447.37), makePosting(9000, "C", 96447.37)],
+      { id: 30108074, registered: true, operation_type: "YEAR_CLOSING", document_number: "", title: "Aruandeperioodi tulemuse parandamine (periood: 01.12.2025-30.11.2026)" }),
+    makeJournal("2026-11-30", [makePosting(9000, "D", 15617.18), makePosting(2970, "C", 15617.18)],
+      { id: 30107702, registered: true, operation_type: "ENTRY", document_number: "", title: "Koondtulemus bilanssi MA 2026 (1.12.2025-30.11.2026)" }),
+    makeJournal("2026-12-01", [makePosting(2970, "D", 15617.18), makePosting(2960, "C", 15617.18)],
+      { id: 30107703, registered: true, operation_type: "ENTRY", document_number: "", title: "2026. majandusaasta kasumi sulgemine" }),
+  ];
+  const seppoBooks = () => [...SEPPO_OU_CLOSES(), revenue(8301, "2025-06-15", 11393.45), revenue(8302, "2026-06-15", 15617.18)];
+
+  it("SEPPO_OU_CLOSES: FY 2025 and FY 2026 are closed with no proposal", async () => {
+    const fy2025 = await prepare(seppoBooks(), { year: 2025 });
+    expect(fy2025.period).toEqual({ from: "2024-12-01", to: "2025-11-30", source: "native_close" });
+    expect(fy2025.current_year_result.net_profit).toBe(11393.45);
+    expect(fy2025.close_status).toEqual({ status: "closed", result_entry: "exists", retained_transfer_entry: "exists" });
+    expect(fy2025.proposed_journal_entries).toEqual([]);
+    expect(fy2025.blocked_entries).toEqual([]);
+    expect(fy2025.existing_year_end_close_journals.map((j) => j.id)).toEqual([30108075, 25820747]);
+
+    const fy2026 = await prepare(seppoBooks(), { year: 2026 });
+    expect(fy2026.period).toEqual({ from: "2025-12-01", to: "2026-11-30", source: "native_close" });
+    expect(fy2026.current_year_result.net_profit).toBe(15617.18);
+    expect(fy2026.close_status).toEqual({ status: "closed", result_entry: "exists", retained_transfer_entry: "exists" });
+    expect(fy2026.proposed_journal_entries).toEqual([]);
+    expect(fy2026.blocked_entries).toEqual([]);
+    expect(fy2026.existing_year_end_close_journals.map((j) => j.id).sort()).toEqual([30107700, 30107702, 30107703, 30108074].sort());
+    expect(fy2026.warnings.some((w) => w.includes("outside the RIK year-end result entry"))).toBe(false);
+  });
+
+  it("SEPPO_OU_CLOSES: FY 2027 continues the pattern and has nothing to close", async () => {
+    const fy2027 = await prepare(seppoBooks(), { year: 2027 });
+    expect(fy2027.period).toEqual({ from: "2026-12-01", to: "2027-11-30", source: "native_pattern" });
+    expect(fy2027.close_status.status).toBe("nothing_to_close");
+  });
+
+  it("SEPPO_OU_CLOSES without the wizard correction: never a second proposal for 2026", async () => {
+    // Plan expected a mismatch here; under the result-set rule the 30.11 hand entry alone equals the result
+    // (rule step 3), so the year is closed and the 1.12 catch-up is reported as a 9000 posting outside the close.
+    const fy2026 = await prepare(seppoBooks().filter((j) => j.id !== 30108074), { year: 2026 });
+    expect(fy2026.period).toEqual({ from: "2025-12-01", to: "2026-11-30", source: "native_pattern" });
+    expect(fy2026.proposed_journal_entries).toEqual([]);
+    expect(fy2026.warnings.some((w) => w.includes("outside the RIK year-end result entry"))).toBe(true);
+  });
+
+  it("calendar control: an in-year catch-up does not join a 31.12 entry that already equals the result", async () => {
+    const journals = [
+      revenue(8401, "2025-06-15", 1000),
+      makeJournal("2025-01-01", [makePosting(9000, "D", 500), makePosting(2970, "C", 500)], { id: 8402, registered: true }),
+      makeJournal("2025-12-31", [makePosting(9000, "D", 1000), makePosting(2970, "C", 1000)], { id: 8403, registered: true }),
+    ];
+    const preview = await prepare(journals, { year: 2025 });
+    expect(preview.close_status.result_entry).toBe("exists");
+    expect(preview.existing_year_end_close_journals.filter((j) => j.kind === "result_entry").map((j) => j.id)).toEqual([8403]);
+    expect(preview.warnings.some((w) => w.includes("outside the RIK year-end result entry"))).toBe(true);
+  });
+});

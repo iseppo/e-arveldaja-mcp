@@ -45,7 +45,7 @@ import {
   yearEndResultDocumentNumber,
   yearEndTransferDocumentNumber,
 } from "../year-end-closing-journal.js";
-import { dayBefore, FinancialPeriodError, resolveFinancialPeriod, type FinancialPeriod } from "../financial-period.js";
+import { dayAfter, dayBefore, FinancialPeriodError, resolveFinancialPeriod, shiftMonths, type FinancialPeriod } from "../financial-period.js";
 
 type PostingType = "D" | "C";
 type LiabilityClass = "current" | "non_current" | "manual_review";
@@ -184,9 +184,11 @@ export interface YearEndClosePreview extends YearEndCloseAnalysis {
 }
 
 const yearShape = {
-  year: z.number().int().min(2000).max(2200).describe("Financial year by its closing year (YYYY); the year ends 31 December"),
+  year: z.number().int().min(2000).max(2200).describe("Financial year named by the year it ends in (YYYY). A year not ending 31 December is taken from e-arveldaja's own close titles, the pattern of the latest such close, or period_end"),
   period_start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
-    .describe("First day (YYYY-MM-DD) of a long first financial year ending 31.12.year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise"),
+    .describe("First day (YYYY-MM-DD) of a long first financial year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise"),
+  period_end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+    .describe("Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year"),
 };
 
 const closeOptionsShape = {
@@ -471,8 +473,8 @@ type ExistingCloseKind = "legacy_yecl" | "result_entry" | "retained_transfer";
 
 // The close analysis never claims a journal numbered for another year's close
 // (the shared predicate keeps it, for the dividend lg 1 calculation).
-function isCloseResultEntry(journal: Journal, year: number, ids: CloseAccounts): boolean {
-  return !isNumberedForOtherYear(journal, year) && isYearEndResultEntry(journal, year, ids);
+function isCloseResultEntry(journal: Journal, year: number, ids: CloseAccounts, periodEnd: string): boolean {
+  return !isNumberedForOtherYear(journal, year) && isYearEndResultEntry(journal, year, ids, periodEnd);
 }
 
 interface ExistingCloseJournals {
@@ -481,9 +483,10 @@ interface ExistingCloseJournals {
   transfer: Journal[];
 }
 
-// Live (not deleted; registered OR draft) closing journals for `year`. The
-// API INITIAL opening journals are never closing entries.
-function findExistingCloseJournals(allJournals: Journal[], year: number, ids: CloseAccounts): ExistingCloseJournals {
+// Live (not deleted; registered OR draft) closing journals for `year`: entry 1
+// on the financial year's last day, entry 2 on the next day. The API INITIAL
+// opening journals are never closing entries.
+function findExistingCloseJournals(allJournals: Journal[], year: number, ids: CloseAccounts, period: FinancialPeriod): ExistingCloseJournals {
   const live = allJournals.filter((journal) => !journal.is_deleted && !isOpeningBalanceJournal(journal));
   // A legacy close zeroed P&L INTO 2970 — a YECL-numbered journal that never
   // touches 2970 is not a close (it stays excluded from the P&L, though).
@@ -491,13 +494,41 @@ function findExistingCloseJournals(allJournals: Journal[], year: number, ids: Cl
     (journal.postings ?? []).some((posting) => !posting.is_deleted && posting.accounts_id === ids.currentYearProfit));
   return {
     legacy,
-    result: live.filter((journal) => !legacy.includes(journal) && isCloseResultEntry(journal, year, ids)),
+    result: live.filter((journal) => !legacy.includes(journal) && isCloseResultEntry(journal, year, ids, period.to)),
     transfer: live.filter((journal) => !isNumberedForOtherYear(journal, year) && isYearEndTransferEntry(journal, year, {
       currentYearProfit: ids.currentYearProfit,
       retainedEarnings: ids.retainedEarnings,
       reserves: ids.reserves,
-    })),
+    }, dayAfter(period.to))),
   };
+}
+
+/**
+ * Entry 1 as a set. Usually the journals on the year's last day (result
+ * entries and legacy YECL). When they do not move the year's result, the
+ * 9000 ↔ 2970 journals booked earlier inside the financial year are added if
+ * the whole set then does: e-arveldaja's own close books the result as a
+ * correction ("parandamine") of what is already on 9000 in the period. Only
+ * ever turns a mismatch into a match; no on-date entry means no set.
+ */
+function resolveResultEntries(
+  allJournals: Journal[],
+  year: number,
+  period: FinancialPeriod,
+  ids: CloseAccounts,
+  netProfit: number,
+  existing: ExistingCloseJournals,
+): Journal[] {
+  const onDate = [...existing.result, ...existing.legacy];
+  if (onDate.length === 0) return [];
+  if (Math.abs(netCredit(onDate, ids.currentYearProfit) - netProfit) < 0.01) return onDate;
+  const inPeriod = allJournals.filter((journal) => !journal.is_deleted && !isOpeningBalanceJournal(journal) &&
+    !onDate.includes(journal) && journal.effective_date >= period.from && journal.effective_date < period.to &&
+    !isNumberedForOtherYear(journal, year) && isResultEntryShape(journal, ids));
+  if (inPeriod.length > 0 && Math.abs(netCredit([...onDate, ...inPeriod], ids.currentYearProfit) - netProfit) < 0.01) {
+    return [...onDate, ...inPeriod];
+  }
+  return onDate;
 }
 
 // Net credit − debit on one account across the given journals' live postings.
@@ -533,22 +564,20 @@ function buildCalculatedResultWarnings(
 ): string[] {
   const { from, to } = period;
   const warnings: string[] = [];
+  const resultEntries = resolveResultEntries(allJournals, year, period, ids, netProfit, findExistingCloseJournals(allJournals, year, ids, period));
   const outside = allJournals.filter((journal) =>
     !journal.is_deleted && journal.registered &&
     journal.effective_date >= from && journal.effective_date <= to &&
-    !isCloseResultEntry(journal, year, ids),
+    !resultEntries.includes(journal) && !isCloseResultEntry(journal, year, ids, to),
   );
   const outsideAmount = roundMoney(-netCredit(outside, ids.calculatedResult));
   if (Math.abs(outsideAmount) >= 0.01) {
     warnings.push(
       `Account ${ids.calculatedResult} (Arvestuslik koondtulemus) carries ${outsideAmount} EUR (debit − credit) from postings outside ` +
-      `the RIK year-end result entry (${year}-12-31, ${ids.calculatedResult} ↔ ${ids.currentYearProfit}). It is excluded from the ` +
+      `the RIK year-end result entry (${to}, ${ids.calculatedResult} ↔ ${ids.currentYearProfit}). It is excluded from the ` +
       "income statement; review and move those postings to the correct revenue/expense accounts.",
     );
   }
-  const resultEntries = allJournals.filter((journal) =>
-    !journal.is_deleted && !isOpeningBalanceJournal(journal) && isCloseResultEntry(journal, year, ids),
-  );
   if (resultEntries.length > 0) {
     const booked = netCredit(resultEntries, ids.currentYearProfit);
     if (Math.abs(booked - netProfit) >= 0.01) {
@@ -590,6 +619,7 @@ function buildResultEntryProposal(
   netProfit: number,
   ids: CloseAccounts,
   accountsById: Map<number, Account>,
+  periodEnd: string,
 ): JournalProposal {
   const amount = roundMoney(Math.abs(netProfit));
   const profit = netProfit > 0;
@@ -597,7 +627,7 @@ function buildResultEntryProposal(
   const currentName = accountsById.get(ids.currentYearProfit)?.name_est ?? "Aruandeaasta kasum (kahjum)";
   return makeProposal(
     `Majandusaasta lõpetamine ${year}`,
-    `${year}-12-31`,
+    periodEnd,
     yearEndResultDocumentNumber(year),
     `RIK e-arveldaja year-end close, entry 1: moves the ${year} ${profit ? "profit" : "loss"} (${netProfit} EUR = revenue − expenses, ` +
     `excluding ${ids.calculatedResult}) from ${ids.calculatedResult} to ${ids.currentYearProfit}. Revenue and expense accounts are NOT zeroed.`,
@@ -616,6 +646,7 @@ function buildTransferEntryProposal(
   reserveAmount: number,
   ids: CloseAccounts,
   accountsById: Map<number, Account>,
+  transferDate: string,
 ): JournalProposal {
   const amount = roundMoney(Math.abs(result));
   const profit = result > 0;
@@ -637,7 +668,7 @@ function buildTransferEntryProposal(
     ];
   return makeProposal(
     `Aruandeaasta ${year} tulemuse kandmine eelmiste perioodide jaotamata kasumisse`,
-    `${year + 1}-01-01`,
+    transferDate,
     yearEndTransferDocumentNumber(year),
     `RIK e-arveldaja year-end close, entry 2: transfers the ${year} result (${result} EUR) from ${ids.currentYearProfit} to ` +
     `${ids.retainedEarnings}${reserveAmount >= 0.005 ? `, of which ${reserveAmount} EUR to reserve capital ${ids.reserve}` : ""}.`,
@@ -702,6 +733,7 @@ interface YearEndCloseOptions {
   reserveCapitalAccount?: number;
   allowAdditionalTransfer?: boolean;
   periodStart?: string;
+  periodEnd?: string;
 }
 
 async function analyzeYearEndClose(
@@ -718,8 +750,13 @@ async function analyzeYearEndClose(
     api.purchaseInvoices.listAll(),
   ]);
   const ids = resolveCloseAccounts(accounts, options.reserveCapitalAccount);
-  const period = resolveFinancialPeriod({ year, periodStart: options.periodStart, journals: allJournals, accounts: ids });
+  const period = resolveFinancialPeriod({ year, periodStart: options.periodStart, periodEnd: options.periodEnd, journals: allJournals, accounts: ids });
   const { from, to } = period;
+  // Entry 2 is dated the day after the financial year; the next financial
+  // year runs to nextPeriodEnd (for 31.12: the whole next calendar year).
+  const transferDate = dayAfter(to);
+  const nextPeriodEnd = dayBefore(shiftMonths(transferDate, 12));
+  const onTransferDate = transferDate.endsWith("-01-01") ? "1 January" : transferDate;
   const [yearEndBalances, yearProfitAndLossBalances] = await Promise.all([
     computeAllBalances(api, undefined, to, { preloadedAccounts: accounts, preloadedJournals: allJournals }),
     computeAllBalances(api, from, to, {
@@ -753,7 +790,7 @@ async function analyzeYearEndClose(
 
   const accountsById = new Map(accounts.map((account) => [account.id, account]));
   const unresolvedItems = buildUnresolvedItems(from, to, allJournals, allTransactions, allSales, allPurchases);
-  const existing = findExistingCloseJournals(allJournals, year, ids);
+  const existing = findExistingCloseJournals(allJournals, year, ids, period);
 
   const isIncomeStatementAccount = (balance: AccountBalance) => balance.account_id !== ids.calculatedResult;
   const assets = sumStatementBalances(yearEndBalances, (balance) => balance.account_type_est === "Varad");
@@ -781,7 +818,7 @@ async function analyzeYearEndClose(
   // Entry A: an existing result entry (or legacy YECL) must move exactly the
   // year's result in the right direction (profit → credit 2970). Anything else
   // is not a close — and entry B must never be derived from it.
-  const resultJournals = [...existing.result, ...existing.legacy];
+  const resultJournals = resolveResultEntries(allJournals, year, period, ids, netProfit, existing);
   const resultEntryBooked = resultJournals.length > 0;
   const bookedResult = netCredit(resultJournals, ids.currentYearProfit);
   // A YEC-RESULT-YYYY found by number alone must still post only 9000 ↔ 2970;
@@ -807,7 +844,7 @@ async function analyzeYearEndClose(
   // Off-date candidates: transfer-shaped journals of the next year or of
   // 31 December of this year, plus YEC-RETAINED-YYYY on ANY date (its number
   // is this year's transfer even when booked years late).
-  const sameYearEnd = `${year}-12-31`;
+  const sameYearEnd = to;
   // An unnumbered 31 December transfer is inside the year-end balances, so
   // adding it back to the residual gives what earlier years left on 2970.
   // When it moves exactly that (non-zero) amount it is an earlier year's late
@@ -824,7 +861,7 @@ async function analyzeYearEndClose(
   const offDateCandidates = allJournals.filter((journal) => {
     if (journal.is_deleted || isOpeningBalanceJournal(journal) || existing.transfer.includes(journal) || isNumberedForOtherYear(journal, year)) return false;
     if (journal.document_number === transferDocumentNumber) return true;
-    if (!(journal.effective_date.startsWith(`${year + 1}-`) || journal.effective_date === sameYearEnd) ||
+    if (!((journal.effective_date > to && journal.effective_date <= nextPeriodEnd) || journal.effective_date === sameYearEnd) ||
       !isRetainedTransferShape(journal, transferAccounts)) return false;
     if (isUnnumberedYearEnd(journal) && isEarlierYearsLateTransfer(journal)) {
       if (!matchesExpected(onDateBooked + netDebit([journal], ids.currentYearProfit))) return false;
@@ -882,7 +919,7 @@ async function analyzeYearEndClose(
       `(net ${ids.currentYearProfit} debit shown), but the ${year} result to transfer is ${expectedTransfer} EUR` +
       (offDateAmbiguous
         ? ` and it cannot be told which year each belongs to (an earlier year's ${roundMoney(priorYearResidual + netDebit(sameYearEndAmbiguous.filter((journal) => journal.registered), ids.currentYearProfit))} EUR is still untransferred on ${ids.currentYearProfit}).`
-        : `; booked on 1 January: ${onDateBooked} EUR.`) +
+        : `; booked on ${onTransferDate}: ${onDateBooked} EUR.`) +
       (malformedTransferJournals.length > 0
         ? ` Journal(s) ${malformedTransferJournals.map((journal) => journal.id).join(", ")} carry ${transferDocumentNumber} but also post outside ` +
           `${ids.currentYearProfit}/${ids.retainedEarnings}/reserves.`
@@ -946,22 +983,22 @@ async function analyzeYearEndClose(
   }
 
   const resultProposal = !resultEntryBooked && Math.abs(netProfit) >= 0.01
-    ? buildResultEntryProposal(year, netProfit, ids, accountsById)
+    ? buildResultEntryProposal(year, netProfit, ids, accountsById, to)
     : null;
   const transferProposal = Math.abs(transferAmount) >= 0.01
-    ? buildTransferEntryProposal(year, transferAmount, reserveAmount, ids, accountsById)
+    ? buildTransferEntryProposal(year, transferAmount, reserveAmount, ids, accountsById, transferDate)
     : null;
   if (transferProposal && transferNeedsAcknowledgement) {
     transferProposal.auto_executable = false;
     transferProposal.warnings = [
-      `Not booked by execute_year_end_close unless allow_additional_transfer=true: a smaller ${year} transfer already exists on 1 January; only the remainder is proposed.`,
+      `Not booked by execute_year_end_close unless allow_additional_transfer=true: a smaller ${year} transfer already exists on ${onTransferDate}; only the remainder is proposed.`,
     ];
   }
   const accrualReview = buildAccrualReview(yearEndBalances, accountsById, unresolvedItems);
 
   const resultState: YearEndCloseAnalysis["close_status"]["result_entry"] = resultEntryMismatch
     ? "mismatch"
-    : existing.legacy.length > 0 ? "legacy_yecl" : existing.result.length > 0 ? "exists" : resultProposal ? "proposed" : "not_needed";
+    : existing.legacy.length > 0 ? "legacy_yecl" : resultJournals.length > 0 ? "exists" : resultProposal ? "proposed" : "not_needed";
   const anythingBooked = resultEntryBooked || transferJournals.length > 0 || offDateCandidates.length > 0;
   const complete = (resultState === "exists" || resultState === "legacy_yecl" || resultState === "not_needed") &&
     (transferState === "exists" || transferState === "not_needed");
@@ -1042,7 +1079,7 @@ async function analyzeYearEndClose(
     period,
     dry_run: true,
     method: "RIK e-arveldaja year-end close (Äriühingu majandusaasta lõpetamiskanded): " +
-      `entry 1 on ${to} ${ids.calculatedResult} ↔ ${ids.currentYearProfit}, entry 2 on ${year + 1}-01-01 ` +
+      `entry 1 on ${to} ${ids.calculatedResult} ↔ ${ids.currentYearProfit}, entry 2 on ${transferDate} ` +
       `${ids.currentYearProfit} → ${ids.retainedEarnings}. Revenue/expense accounts are not zeroed.`,
     accounts: {
       calculated_result: ids.calculatedResult,
@@ -1073,7 +1110,7 @@ async function analyzeYearEndClose(
     blocked_entries: blockedEntries,
     existing_year_end_close_journals: [
       ...existing.legacy.map((journal) => describeExisting(journal, "legacy_yecl")),
-      ...existing.result.map((journal) => describeExisting(journal, "result_entry")),
+      ...resultJournals.filter((journal) => !existing.legacy.includes(journal)).map((journal) => describeExisting(journal, "result_entry")),
       ...transferJournals.map((journal) => describeExisting(journal, "retained_transfer")),
     ],
     execution_status: {
@@ -1093,7 +1130,9 @@ async function analyzeYearEndClose(
     // confirms each before treating the year as closed.
     statutory_reminders: [
       "RPS § 15: inventeeri aastaaruande koostamisel varade ja kohustiste saldod (pangasaldod, nõuded/kohustused saldokinnitustega, laoseis, põhivara olemasolu ja väärtus).",
-      `ÄS § 179: kinnitatud majandusaasta aruanne tuleb esitada äriregistrile 6 kuu jooksul majandusaasta lõpust (${year} → ${year + 1}-06-30 tavapärase kalendriaasta puhul).`,
+      to.endsWith("-12-31")
+        ? `ÄS § 179: kinnitatud majandusaasta aruanne tuleb esitada äriregistrile 6 kuu jooksul majandusaasta lõpust (${year} → ${year + 1}-06-30 tavapärase kalendriaasta puhul).`
+        : `ÄS § 179: kinnitatud majandusaasta aruanne tuleb esitada äriregistrile 6 kuu jooksul majandusaasta lõpust (${to} → ${shiftMonths(to, 6)}).`,
       "RPS § 12: algdokumente säilitatakse 7 aastat majandusaasta lõpust — kontrolli, et kanded kannavad alusdokumente (find_missing_documents).",
     ],
     ...(emtaCitFindings.length > 0 && { emta_cit_double_expense: emtaCitFindings }),
@@ -1182,7 +1221,7 @@ function buildCashFlowAccountReviews(
   return reviews;
 }
 
-export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string): Promise<Record<string, unknown>> {
+export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string, periodEnd?: string): Promise<Record<string, unknown>> {
   const [accounts, { opening, journals: allJournals }, invoiceInfo, vatInfo, allClients, allSales, allPurchases] = await Promise.all([
     api.readonly.getAccounts(),
     loadJournalsWithOpeningBalance(api),
@@ -1195,7 +1234,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
 
   const preloaded = { preloadedAccounts: accounts, preloadedJournals: allJournals };
   const closeAccounts = resolveCloseAccounts(accounts);
-  const period = resolveFinancialPeriod({ year, periodStart, journals: allJournals, accounts: closeAccounts });
+  const period = resolveFinancialPeriod({ year, periodStart, periodEnd, journals: allJournals, accounts: closeAccounts });
   const { from, to } = period;
   const priorTo = dayBefore(from);
   // Start-of-period position for the cash flow's working-capital deltas and
@@ -1596,7 +1635,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     warnings.push(`Company VAT status could not be established (${vatStatus.reason ?? "unknown"}); notes.accounting_policies.vat_registered is null — check it with limited_vat mode "status".`);
   } else if (vatStatus.status === "full" && vatStatus.effective_from && vatStatus.effective_from > to) {
     vatRegistered = false;
-    warnings.push(`The company is VAT-registered from ${vatStatus.effective_from}, after the ${year} year end; notes.accounting_policies.vat_registered is false for ${year}.`);
+    warnings.push(`The company is VAT-registered from ${vatStatus.effective_from}, after ${to.endsWith("-12-31") ? `the ${year} year end` : to}; notes.accounting_policies.vat_registered is false for ${year}.`);
   }
 
   const staffClients = allClients.filter((client) => !client.is_deleted && client.is_staff === true);
@@ -1833,6 +1872,7 @@ function closeNormalizedArgs(year: number, options: YearEndCloseOptions): PlanRe
     reserve_capital_account: options.reserveCapitalAccount ?? null,
     allow_additional_transfer: options.allowAdditionalTransfer === true,
     period_start: options.periodStart ?? null,
+    period_end: options.periodEnd ?? null,
   };
 }
 
@@ -1943,17 +1983,19 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
   );
 
   registerTool(server, "prepare_year_end_close",
-    "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, or a long first year from e-arveldaja's own close titles or period_start; " +
-    "refuses with financial_period_start_required when that is unclear): unresolved items, balance check, existing-close detection, and " +
-    "the two drafts — Dec 31 result entry (profit D 9000 / K 2970) and Jan 1 transfer (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
+    "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, " +
+    "or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): " +
+    "unresolved items, balance check, existing-close detection, and " +
+    "the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
     { ...yearShape, ...closeOptionsShape },
     { ...readOnly, title: "Prepare Year-End Close" },
-    async ({ year, period_start, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
+    async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
       const options: YearEndCloseOptions = {
         reserveCapitalAmount: reserve_capital_amount,
         reserveCapitalAccount: reserve_capital_account,
         allowAdditionalTransfer: allow_additional_transfer === true,
         periodStart: period_start,
+        periodEnd: period_end,
       };
       let analysis: Awaited<ReturnType<typeof analyzeYearEndClose>>;
       try {
@@ -1997,10 +2039,10 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
     "Generate Estonian RTJ micro/small-entity annual-report data: statements, cash-flow data, ratios, and notes.",
     yearShape,
     { ...readOnly, title: "Generate Annual Report Data" },
-    async ({ year, period_start }) => {
+    async ({ year, period_start, period_end }) => {
       let reportData: Record<string, unknown>;
       try {
-        reportData = await buildAnnualReportData(api, year, period_start);
+        reportData = await buildAnnualReportData(api, year, period_start, period_end);
       } catch (error) {
         if (error instanceof FinancialPeriodError) return toolError(error);
         throw error;
@@ -2024,7 +2066,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       plan_handle: z.string().optional().describe("Required single-use handle from the approved prepare_year_end_close preview; use the same year and options"),
     },
     { ...batch, title: "Execute Year-End Close" },
-    async ({ year, period_start, confirm, plan_handle, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
+    async ({ year, period_start, period_end, confirm, plan_handle, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
       if (confirm !== true) {
         return toolError({
           error: "Explicit confirmation required",
@@ -2043,9 +2085,10 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         reserveCapitalAccount: reserve_capital_account,
         allowAdditionalTransfer: allow_additional_transfer === true,
         periodStart: period_start,
+        periodEnd: period_end,
       };
       if (canonicalPlanJson(boundPlan.normalizedArgs) !== canonicalPlanJson(closeNormalizedArgs(year, options))) {
-        return refuseClosePlan("plan_drift", "The year, period_start or closing options differ from the approved preview. Review a new preview.");
+        return refuseClosePlan("plan_drift", "The year, period_start, period_end or closing options differ from the approved preview. Review a new preview.");
       }
 
       // One execute per company+year at a time: concurrent runs would both
