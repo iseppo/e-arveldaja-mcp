@@ -9303,3 +9303,44 @@ describe("wise non-EUR rows at the frozen ECB rate", () => {
     expectNoWiseMutations(setup.api);
   });
 });
+
+describe("C2 Wise card fee retried after an interrupted import", () => {
+  beforeEach(() => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
+    mockedReadFile.mockReset();
+    mockedLogAudit.mockClear();
+    mockedClearRuntimeCaches.mockClear();
+    mockedReportProgress.mockClear();
+  });
+
+  const args = { file_path: "/tmp/wise.csv", accounts_dimensions_id: 5 };
+  const cardWithFee = buildM04Values({ id: "CARD_TRANSACTION-9101", date: "2026-07-05", sourceName: "Firma OÜ", targetName: "Shop", sourceAmount: "50", sourceFeeAmount: "1.20" });
+  const manualFeeJournal = {
+    id: 950, operation_type: "ENTRY", registered: true, is_deleted: false, effective_date: "2026-07-05", document_number: "",
+    postings: [
+      { is_deleted: false, accounts_id: 8610, accounts_dimensions_id: 9, type: "D", amount: 1.2, base_amount: 1.2, cl_currencies_id: "EUR" },
+      { is_deleted: false, accounts_id: 1010, accounts_dimensions_id: 5, type: "C", amount: 1.2, base_amount: 1.2, cl_currencies_id: "EUR" },
+    ],
+  };
+
+  it("a fee-only retry reads the journals and does not book a fee a manual journal already books", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));
+    // The first run stored the payment row; its fee was never created.
+    const first = setupWiseTool([]);
+    await runApprovedWiseImport(first, args);
+    const mainPayload = first.api.transactions.create.mock.calls
+      .map((call: unknown[]) => call[0] as Record<string, unknown>)
+      .find((payload: Record<string, unknown>) => String(payload.description).startsWith("WISE:CARD_TRANSACTION-9101 "))!;
+    const storedMain = { ...mainPayload, id: 41, status: "CONFIRMED", is_deleted: false };
+
+    const retry = setupWiseTool([storedMain], undefined, { journals: [manualFeeJournal] });
+    const dry = parseWiseResponse(await retry.handler({ ...args, execute: false }));
+    expect(retry.api.journals.listAllWithPostings).toHaveBeenCalled();
+    expect(dry.execution.commands).toEqual([]);
+    expect(dry.ownership_reviews).toEqual([expect.objectContaining({
+      wise_id: "CARD_TRANSACTION-9101", code: "wise_fee_journal_existing_elsewhere", candidate_journal_ids: [950],
+    })]);
+    expect(retry.api.transactions.create).not.toHaveBeenCalled();
+    expect(retry.api.transactions.confirm).not.toHaveBeenCalled();
+  });
+});

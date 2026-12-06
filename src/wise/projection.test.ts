@@ -1394,7 +1394,7 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
       // Not in the statement, not a transfer row, not held.
       expect(unusedReasons(run([line("TRANSFER-P", "IN", "100.00"), card], [], acks("TRANSFER-ABSENT", "CARD_TRANSACTION-7", "TRANSFER-P")))).toEqual([
         "TRANSFER-ABSENT: This acknowledged_journal_holds entry was not used: no eligible row of this statement has this Wise ID.",
-        "CARD_TRANSACTION-7: This acknowledged_journal_holds entry was not used: the row is not a Wise transfer row, and only transfer rows are held by journals.",
+        "CARD_TRANSACTION-7: This acknowledged_journal_holds entry was not used: the row is not a Wise transfer row, and only transfer rows and a pending fee are held by journals.",
         "TRANSFER-P: This acknowledged_journal_holds entry was not used: the row is not held by a journal on the Wise account, so there is nothing to release.",
       ]);
       // A hold an acknowledgement cannot release.
@@ -1641,5 +1641,80 @@ describe("C5 a key-only journal match next to an unconfirmed same-key row on the
   it("a journal labelled with this Wise ID is identity, never held", () => {
     const output = run([lhvA, lhvB()], [registration(801, 6001, "2026-11-30", { document_number: "WISE:TRANSFER-B" })]);
     expect(output.alreadyJournalized.map(entry => entry.existing_journal_id)).toEqual([801]);
+  });
+});
+
+describe("C2 a card fee retried after an interrupted import", () => {
+  const card = (id: string, fee = "1.20") =>
+    `${id},COMPLETED,OUT,"2026-07-05 10:00:00","2026-07-05 10:00:01",${fee},EUR,,,"Test OÜ",50.00,EUR,"Shop",50.00,EUR,1,,,"Test Person","Software",`;
+  // The stored main rows of a fresh import, without their fee rows: the run stopped after the main create.
+  const mainsOnly = (rows: WiseRow[], firstId = 1) =>
+    ledgerOf(project(rows, []).commands, firstId).filter(tx => !tx.description?.startsWith("WISE:FEE:"));
+  const feeJournal = (id: number, extra: Record<string, unknown> = {}) => ({
+    id, registered: true, is_deleted: false, effective_date: "2026-07-05", document_number: "", operation_type: "ENTRY",
+    postings: [
+      { accounts_dimensions_id: FEE_DIM, accounts_id: 8610, type: "D", amount: 1.2 },
+      { accounts_dimensions_id: WISE, accounts_id: 1020, type: "C", amount: 1.2 },
+    ],
+    ...extra,
+  }) as unknown as Journal;
+  const feeCommands = (output: ReturnType<typeof project>) =>
+    output.commands.filter(command => command.action === "fee_create_and_confirm").map(command => command.wise_id);
+
+  it("holds the fee when a manual journal on the same day already books it", () => {
+    const rows = rowsOf([card("CARD_TRANSACTION-9101")]);
+    const output = project(rows, mainsOnly(rows), { journalSnapshot: [feeJournal(950)] });
+    expect(output.commands).toEqual([]);
+    expect(output.ownershipReviews).toEqual([expect.objectContaining({
+      wise_id: "CARD_TRANSACTION-9101", code: "wise_fee_journal_existing_elsewhere",
+      candidate_journal_ids: [950], required_acknowledgement_ids: [950], fee_leg_journal_ids: [950],
+    })]);
+    expect(output.skipped).toEqual(expect.arrayContaining([expect.objectContaining({ wise_id: "FEE:CARD_TRANSACTION-9101", kind: "held" })]));
+  });
+
+  it("holds the fee when a journal labelled with the fee's Wise ID books it, whatever its date", () => {
+    const rows = rowsOf([card("CARD_TRANSACTION-9101")]);
+    const labelled = feeJournal(951, { effective_date: "2026-07-15", document_number: "WISE:FEE:CARD_TRANSACTION-9101" });
+    const output = project(rows, mainsOnly(rows), { journalSnapshot: [labelled] });
+    expect(feeCommands(output)).toEqual([]);
+    expect(output.ownershipReviews).toEqual([expect.objectContaining({ code: "wise_fee_journal_existing_elsewhere", candidate_journal_ids: [951] })]);
+  });
+
+  it("an acknowledgement of every evidence journal keeps the fee, without an unused-acknowledgement note", () => {
+    const rows = rowsOf([card("CARD_TRANSACTION-9101")]);
+    const output = project(rows, mainsOnly(rows), {
+      journalSnapshot: [feeJournal(950)],
+      acknowledgedJournalHolds: [{ wise_id: "CARD_TRANSACTION-9101", journal_ids: [950] }],
+    });
+    expect(feeCommands(output)).toEqual(["FEE:CARD_TRANSACTION-9101"]);
+    expect(output.ownershipReviews).toEqual([]);
+    expect(output.acknowledgedHolds).toEqual([{ wise_id: "CARD_TRANSACTION-9101", journal_ids: [950] }]);
+  });
+
+  it("another card fee of the same amount, already stored and booked, does not hold this one", () => {
+    const rows = rowsOf([card("CARD_TRANSACTION-9101"), card("CARD_TRANSACTION-9102")]);
+    const ledger = ledgerOf(project(rows, []).commands);
+    const firstFee = ledger.find(tx => tx.description?.startsWith("WISE:FEE:CARD_TRANSACTION-9101"))!;
+    const storedFirstFee = { ...firstFee, status: "CONFIRMED" } as Transaction;
+    const stored = [...ledger.filter(tx => !tx.description?.startsWith("WISE:FEE:")), storedFirstFee];
+    const registration = feeJournal(960, { operation_type: "TRANSACTION", operations_id: storedFirstFee.id });
+    const output = project(rows, stored, { journalSnapshot: [registration] });
+    expect(feeCommands(output)).toEqual(["FEE:CARD_TRANSACTION-9102"]);
+    expect(output.ownershipReviews).toEqual([]);
+  });
+
+  it("without a manual journal the fee is planned as before", () => {
+    const rows = rowsOf([card("CARD_TRANSACTION-9101")]);
+    const output = project(rows, mainsOnly(rows));
+    expect(feeCommands(output)).toEqual(["FEE:CARD_TRANSACTION-9101"]);
+    expect(output.ownershipReviews).toEqual([]);
+  });
+
+  it("with the main row still pending the whole row is held", () => {
+    const rows = rowsOf([card("CARD_TRANSACTION-9101")]);
+    const output = project(rows, [], { journalSnapshot: [feeJournal(950)] });
+    expect(output.commands).toEqual([]);
+    expect(output.skipped).toEqual(expect.arrayContaining([expect.objectContaining({ wise_id: "CARD_TRANSACTION-9101", kind: "held" })]));
+    expect(output.ownershipReviews.map(review => review.code)).toEqual(["wise_fee_journal_existing_elsewhere"]);
   });
 });

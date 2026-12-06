@@ -657,9 +657,11 @@ async function runWiseImport(
   let finalProjectionInput: WiseProjectionInput = projectionInput;
   let projected = projectWiseCommands(projectionInput);
   // A planned main create (e.g. a card row) may already be booked by a manual
-  // journal labelled with its Wise ID (exact-label pass): read the journals and
-  // re-project. Same condition on dry run and execute, so the digest agrees.
-  if (!journalsReadUpFront && projected.commands.some(command => command.action === "main_create")) {
+  // journal labelled with its Wise ID (exact-label pass), and a planned fee by
+  // a manual fee journal (fee pass): read the journals and re-project. Same
+  // condition on dry run and execute, so the digest agrees.
+  if (!journalsReadUpFront && projected.commands.some(command =>
+    command.action === "main_create" || command.action === "fee_create_and_confirm")) {
     journalSnapshot = await api.journals.listAllWithPostings();
     projectionInput.journalSnapshot = journalSnapshot;
     projected = projectWiseCommands(projectionInput);

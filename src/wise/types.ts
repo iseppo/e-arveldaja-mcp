@@ -52,6 +52,7 @@ export interface WiseTransferReview {
     | "wise_untagged_ledger_match"
     | "wise_transfer_counterpart_conflict"
     | "wise_transfer_journal_existing_elsewhere"
+    | "wise_fee_journal_existing_elsewhere"
     | "wise_exact_label_possible_double_booking"
     | "not_own_transfer_conflicts_evidence"
     | "wise_fx_rate_unavailable";

@@ -2165,6 +2165,71 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     });
   }
 
+  // --- Fee pass (C2): a non-transfer row whose fee command survives (e.g. a
+  // fee-only retry after an interrupted import) is held when a journal on the
+  // Wise account may already book that fee: one moving the fee out within one
+  // day, or one labelled with the fee's or the row's Wise ID. Journals of
+  // another Wise ID, registration journals of stored WISE:-tagged rows and the
+  // row's own exact-label or main registration journal book other movements.
+  const taggedWiseRegistration = (journal: Journal) => journal.operation_type === "TRANSACTION" && existingTx.some(tx =>
+    tx.id === journal.operations_id && tx.accounts_dimensions_id === accounts_dimensions_id && tx.description?.startsWith("WISE:"));
+  for (const row of eligible) {
+    if (transferDecisions.get(row) !== undefined) continue;
+    const feeCommand = commands.find(command => command.row_index === row.rowIndex && command.action === "fee_create_and_confirm");
+    const feeLeg = feeCommand === undefined ? undefined : wiseFeeLeg(row);
+    if (feeCommand === undefined || feeLeg === undefined) continue;
+    const legId = legIdOf(row);
+    const amountEvidence = wiseLegEvidence(wiseSideIndex, feeLeg, journal =>
+      labelledWithOtherWiseId(journal, row, knownWiseLabels) || taggedWiseRegistration(journal));
+    const feeKeys = [`WISE:FEE:${legId}`, `FEE:${legId}`].flatMap(reference => bankReferenceLookupKey(reference) ?? []);
+    const ownJournals = new Set<number>([
+      ...alreadyJournalized.filter(assertion => assertion.row_index === row.rowIndex).map(assertion => assertion.existing_journal_id),
+      ...existingTx.filter(tx => tx.description?.split(" ")[0] === `WISE:${legId}`).flatMap(registrationJournalIds),
+    ]);
+    const identityIds = journalSnapshot
+      .filter(journal => journal.id !== undefined && !journal.is_deleted && (
+        journalDocumentReferenceKeys(journal.document_number).some(key => feeKeys.includes(key)) ||
+        (journalLabelledWithWiseId(journal, row.id) && !ownJournals.has(journal.id))))
+      .map(journal => journal.id!);
+    const evidenceIds = sortedUniqueIds(amountEvidence.certain, amountEvidence.uncertain, identityIds);
+    if (evidenceIds.length === 0) continue;
+    const acknowledged = acknowledgedIds.get(row.id);
+    if (acknowledged !== undefined && evidenceIds.every(id => acknowledged.has(id))) {
+      acknowledgedHolds.push({ wise_id: row.id, journal_ids: evidenceIds });
+      continue;
+    }
+    const review: WiseTransferReview = {
+      wise_id: row.id,
+      code: "wise_fee_journal_existing_elsewhere",
+      reason: `Journal(s) ${evidenceIds.join(", ")} on the Wise account may already book this row's fee. Show them to the owner. ` +
+        "If one books this fee, nothing more is needed. Only if the owner confirms each is a different movement, " +
+        "rerun with acknowledged_journal_holds listing all of them.",
+      source_verified: false,
+      target_verified: false,
+      approval_required: false,
+      candidate_journal_ids: evidenceIds,
+      required_acknowledgement_ids: evidenceIds,
+      fee_leg_journal_ids: evidenceIds,
+      ...(acknowledged !== undefined ? { unacknowledged_journal_ids: evidenceIds.filter(id => !acknowledged.has(id)) } : {}),
+    };
+    if (commands.some(command => command.row_index === row.rowIndex && command.action === "main_create")) {
+      holdRow(row, review);
+      continue;
+    }
+    // The payment row is already stored: hold only the fee leg.
+    commands.splice(commands.indexOf(feeCommand), 1);
+    const feeEntryIndex = created.findIndex(entry => entry.wise_id === feeCommand.wise_id);
+    if (feeEntryIndex >= 0) created.splice(feeEntryIndex, 1);
+    skipped.push({
+      wise_id: `FEE:${legId}`,
+      reason: "Held for review (wise_fee_journal_existing_elsewhere): fee leg not imported; the payment row is already stored",
+      kind: "held",
+    });
+    heldCodes.set(row, review.code);
+    reviewRows.set(review, row.rowIndex);
+    ownershipReviews.push(review);
+  }
+
   // --- FX pass: every non-EUR main or fee create carries the ECB rate the dry
   // run froze for its row date as currency_rate (FOREIGN units per 1 EUR): the
   // API refuses a non-EUR row without one and stores base_amount =
@@ -2262,11 +2327,12 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // An FX hold is not a journal hold: the acknowledgement may still apply
     // once the rate is available, so it is not reported as unused.
     if (codes.some(code => code === "wise_transfer_journal_ambiguous" || code === "wise_transfer_journal_existing_elsewhere" ||
-      code === "wise_exact_label_possible_double_booking" || code === "wise_fx_rate_unavailable")) continue;
+      code === "wise_exact_label_possible_double_booking" || code === "wise_fee_journal_existing_elsewhere" ||
+      code === "wise_fx_rate_unavailable")) continue;
     const why = legs.length === 0
       ? "no eligible row of this statement has this Wise ID"
       : !legs.some(isWiseTransferCandidate)
-        ? "the row is not a Wise transfer row, and only transfer rows are held by journals"
+        ? "the row is not a Wise transfer row, and only transfer rows and a pending fee are held by journals"
         : codes.length > 0
           ? `the row is held for ${codes[0]}, which an acknowledgement cannot release`
           : "the row is not held by a journal on the Wise account, so there is nothing to release";
