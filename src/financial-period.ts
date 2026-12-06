@@ -314,7 +314,8 @@ export function resolveFinancialPeriod(input: {
 /**
  * The books show a financial year not ending 31 December, or the caller named
  * one (`periodEnd`). Order: the native period ending in `year`; the caller's
- * `periodEnd`; the pattern of the latest native close (a later year only);
+ * `periodEnd`; the pattern of the latest native close (a later year only; a
+ * latest close ending 31.12 gives calendar years);
  * otherwise refuse `financial_period_end_required`. Never the calendar year.
  */
 function resolveNonCalendarPeriod(input: {
@@ -404,7 +405,9 @@ function resolveNonCalendarPeriod(input: {
   }
 
   const latestClose = all.reduce<NativePeriodEvidence | undefined>((best, period) => (best === undefined || period.to > best.to ? period : best), undefined);
-  if (latestClose !== undefined && !latestClose.to.endsWith("-12-31") && year > Number(latestClose.to.slice(0, 4))) {
+  // A latest close ending 31.12 continues as calendar years (Fable A3): one historic
+  // non-31.12 close does not leave every later year without a period.
+  if (latestClose !== undefined && year > Number(latestClose.to.slice(0, 4))) {
     const to = anniversary(latestClose.to, year);
     const from = dayAfter(anniversary(latestClose.to, year - 1));
     if (periodStart !== undefined && periodStart !== from) {

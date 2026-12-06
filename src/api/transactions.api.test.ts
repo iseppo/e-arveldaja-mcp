@@ -1247,7 +1247,8 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
   it("registers the same row with the owner's acknowledgement and reports the shortfall", async () => {
     const { api, registered } = setup(OUT);
     const warnings: string[] = [];
-    const exceptionHandle = (await refusalOf(api.confirm(1, row(2960, 500)))).equity_exception_handle as string;
+    // confirm_transaction passes an approval on every accounts-row confirm, so the refusal carries a handle.
+    const exceptionHandle = (await refusalOf(api.confirm(1, row(2960, 500), { equityApproval: {} }))).equity_exception_handle as string;
     await api.confirm(1, row(2960, 500), {
       equityApproval: { dividendOverLimitAcknowledged: true, exceptionHandle, onAccepted: accepted => warnings.push(...accepted.warnings) },
     });
@@ -1266,6 +1267,37 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
     expect(registered()).toEqual([]);
   });
 
+  it("issues no equity_exception_handle to a caller that cannot return it (Fable A4)", async () => {
+    const { api, registered } = setup(OUT);
+    const runtime = createTestRuntimeSafetyContext();
+    const context = {
+      readonly: { getAccounts: vi.fn().mockResolvedValue(chart) },
+      journals: { invalidateListCache: vi.fn(), listAllWithPostings: vi.fn().mockResolvedValue([]) },
+    };
+    const issued = vi.spyOn(runtime.planStore, "issue");
+    api.setAccountDistributionGuard(createAccountDistributionGuard(context as unknown as ApiContext, runtime));
+    const automatic = await refusalOf(api.confirm(1, row(2960, 500)));
+    expect(automatic).toMatchObject({ category: "dividend_exceeds_retained_earnings" });
+    expect(automatic).not.toHaveProperty("equity_exception_handle");
+    expect(issued).not.toHaveBeenCalled();
+    const surfaced = await refusalOf(api.confirm(1, row(2960, 500), { equityApproval: {} }));
+    expect(surfaced.equity_exception_handle).toEqual(expect.any(String));
+    expect(registered()).toEqual([]);
+  });
+
+  it("holds a negative 2960 row on a row of unknown direction like a payout (Fable A2)", async () => {
+    const { api, registered } = setup("legacy unsigned row");
+    const failure = await refusalOf(api.confirm(1, [
+      { related_table: "accounts", related_id: 4000, amount: 1500 }, { related_table: "accounts", related_id: 2960, amount: -500 },
+    ]));
+    expect(failure).toMatchObject({
+      category: "dividend_exceeds_retained_earnings",
+      bank_distribution: { amount: 500, direction: "unknown" },
+      retained_earnings: { balance_after: -84.81 },
+    });
+    expect(registered()).toEqual([]);
+  });
+
   it("treats a row without a direction marker as money out", async () => {
     const { api, registered } = setup("Payment");
     await expect(api.confirm(1, row(2960, 500))).rejects.toBeInstanceOf(ProtectedEquityDistributionError);
@@ -1274,7 +1306,7 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
 
   it("refuses incoming 2500 to unpaid share capital until confirmed", async () => {
     const { api, registered } = setup(IN);
-    const failure = await api.confirm(1, row(2950, 2500)).catch((error: unknown) => error);
+    const failure = await api.confirm(1, row(2950, 2500), { equityApproval: {} }).catch((error: unknown) => error);
     expect((failure as ProtectedEquityDistributionError).refusal).toMatchObject({ category: "share_capital_change_requires_confirmation" });
     expect(registered()).toEqual([]);
     const exceptionHandle = (failure as ProtectedEquityDistributionError).refusal.equity_exception_handle as string;

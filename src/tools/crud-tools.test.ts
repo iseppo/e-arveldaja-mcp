@@ -82,6 +82,7 @@ function getCrudToolHarness<O extends CrudToolHarnessOverrides = {}>(toolName: s
     journals: {
       update: vi.fn(),
       invalidateListCache: vi.fn(),
+      invalidateItemCache: vi.fn(),
       get: vi.fn().mockResolvedValue({ id: 7, registered: false }),
       listAllWithPostings: vi.fn().mockResolvedValue([]),
       ...overrides?.journals,
@@ -1447,9 +1448,10 @@ describe("confirm_transaction", () => {
     expect(api.transactions.update).toHaveBeenCalledTimes(2);
     expect(api.transactions.update).toHaveBeenNthCalledWith(1, 1, { clients_id: 99 });
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+    // An accounts row always carries the equity approval (Fable A4).
     expect(api.transactions.confirm).toHaveBeenCalledWith(1, [
       { related_table: "accounts", related_id: 4000, amount: 12 },
-    ]);
+    ], { equityApproval: expect.any(Object) });
     expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: null });
     expect(invalidateTransactionsAfterAmbiguousCleanup).toHaveBeenCalledTimes(1);
   });
@@ -1552,7 +1554,7 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(result.isError).toBeUndefined();
     expect(api.transactions.update).toHaveBeenCalledTimes(1);
     expect(api.transactions.update).toHaveBeenCalledWith(1, { clients_id: 42 });
-    expect(api.transactions.confirm).toHaveBeenCalledWith(1, ACCOUNT_DIST, { expectedClientsId: 42 });
+    expect(api.transactions.confirm).toHaveBeenCalledWith(1, ACCOUNT_DIST, { expectedClientsId: 42, equityApproval: expect.any(Object) });
     expect(api.transactions.withConfirmLock).toHaveBeenCalledWith(1, expect.any(Function));
     expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ clients_id_before: 17, clients_id_after: 42 });
     expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
@@ -4580,7 +4582,7 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     { id: 5000, name_est: "Kulud", account_type_est: "Kulud", allows_dimensions: false, is_valid: true },
   ];
   type P = { accounts_id: number; type: "D" | "C"; amount: number };
-  type J = { id: number; effective_date: string; registered: boolean; is_deleted: boolean; title?: string; postings: P[] };
+  type J = { id: number; effective_date: string; registered: boolean; is_deleted: boolean; title?: string; document_number?: string; postings: P[] };
   const dividendPostings = (amount: number): P[] => [
     { accounts_id: 2960, type: "D", amount }, { accounts_id: 2650, type: "C", amount },
   ];
@@ -4917,5 +4919,55 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     });
     await handler({ effective_date: "2026-06-12", postings: [{ accounts_id: 5000, type: "D", amount: 5 }, { accounts_id: 1020, type: "C", amount: 5 }] });
     expect(l.journals.invalidateListCache).not.toHaveBeenCalled();
+  });
+
+  it("holds a payout netted in its own journal by a result credit while retained earnings are below zero (Fable A1)", async () => {
+    const l = ledger([
+      { id: 5, effective_date: "2026-01-10", registered: true, is_deleted: false, postings: [
+        { accounts_id: 2960, type: "D", amount: 1000 }, { accounts_id: 1020, type: "C", amount: 1000 }] },
+      draft(10, [...dividendPostings(500), { accounts_id: 9000, type: "D", amount: 500 }, { accounts_id: 2970, type: "C", amount: 500 }]),
+    ]);
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly }, createTestRuntimeSafetyContext());
+    const held = await handler({ id: 10 });
+    expect(isError(held)).toBe(true);
+    expect(parseMcpResponse(text(held))).toMatchObject({
+      category: "dividend_exceeds_retained_earnings", retained_earnings: { balance_after: -584.81 },
+    });
+    expect(l.journals.confirm).not.toHaveBeenCalled();
+  });
+
+  it("points a floor refusal on prepare_dividend_package's own draft at the books, not at a new package (Fable A5)", async () => {
+    const l = ledger([{ ...draft(10, dividendPostings(500)), document_number: "DIV-2026-06-12-7" }]);
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly }, createTestRuntimeSafetyContext());
+    const refusal = parseMcpResponse(text(await handler({ id: 10 }))) as { category: string; next_action: string };
+    expect(refusal.category).toBe("dividend_exceeds_retained_earnings");
+    expect(refusal.next_action).toContain("register the previous financial year's close");
+    expect(refusal.next_action).not.toContain("Book a new dividend with prepare_dividend_package");
+    const hand = ledger([{ ...draft(11, dividendPostings(500)), document_number: "DIV-001" }]);
+    const other = getCrudToolHarness("confirm_journal", { journals: hand.journals, readonly: hand.readonly }, createTestRuntimeSafetyContext()).handler;
+    expect((parseMcpResponse(text(await other({ id: 11 }))) as { next_action: string }).next_action).toContain("Book a new dividend with prepare_dividend_package");
+  });
+
+  it("batch_confirm_journals issues no equity_exception_handle it never returns (Fable A4)", async () => {
+    const l = ledger([draft(10, dividendPostings(500))]);
+    const runtime = createTestRuntimeSafetyContext();
+    const issued = vi.spyOn(runtime.planStore, "issue");
+    const { handler } = getCrudToolHarness("batch_confirm_journals", { journals: l.journals, readonly: l.readonly }, runtime);
+    const result = parseToolPayload<BatchConfirmJournalsPayload>(text(await handler({ ids: [10], reason: "month end" })));
+    expect(result.results).toEqual([expect.objectContaining({ id: 10, status: "held_equity_guard" })]);
+    expect(issued).not.toHaveBeenCalled();
+  });
+
+  it("batch_confirm_journals re-reads each journal without dropping the journals list cache (Fable A6)", async () => {
+    const ordinary = (id: number) => draft(id, [{ accounts_id: 5000, type: "D", amount: 5 }, { accounts_id: 1020, type: "C", amount: 5 }]);
+    const l = ledger([ordinary(12), ordinary(13)]);
+    const invalidateItemCache = vi.fn();
+    const { handler } = getCrudToolHarness("batch_confirm_journals", { journals: { ...l.journals, invalidateItemCache }, readonly: l.readonly });
+    const result = parseToolPayload<BatchConfirmJournalsPayload>(text(await handler({ ids: [12, 13], reason: "month end" })));
+    expect(result.confirmed_count).toBe(2);
+    expect(l.journals.invalidateListCache).not.toHaveBeenCalled();
+    expect(invalidateItemCache.mock.calls).toEqual([[12], [13]]);
+    // Each confirm is preceded by its fresh read.
+    expect(l.journals.get.mock.calls).toEqual([[12], [13]]);
   });
 });

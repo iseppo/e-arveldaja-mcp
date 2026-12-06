@@ -142,3 +142,41 @@ describe("confirm_purchase_invoice handle-free duplicate guard (Astra D2)", () =
     expect(w.api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledOnce();
   });
 });
+
+describe("a 0.00 numbered purchase invoice (Fable B2)", () => {
+  const ZERO = { gross_price: 0, vat_price: 0, items: [{ cl_purchase_articles_id: 45, custom_title: "Free tier", total_net_price: 0, vat_rate_dropdown: "0" }] };
+
+  it("create_purchase_invoice creates it instead of asking for comparison values", async () => {
+    const w = harness([LEDGER_INVOICE]);
+    const result = await w.create(createArgs(ZERO));
+    expect(result.content[0]!.text).not.toContain("purchase_duplicate_comparison_required");
+    expect(result.isError).toBeUndefined();
+    expect(w.api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+  });
+
+  it("still compares the 0.00 gross: another 0.00 invoice of the supplier nearby under another number is held, and the flag lifts it", async () => {
+    const w = harness([{ ...LEDGER_INVOICE, gross_price: 0 }]);
+    const held = parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>((await w.create(createArgs(ZERO))).content[0]!.text);
+    expect(held).toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: [501] });
+    expect((await w.create(createArgs({ ...ZERO, allow_duplicate_invoice_number: true }))).isError).toBeUndefined();
+  });
+
+  it("confirm_purchase_invoice confirms a draft whose gross reads 0", async () => {
+    const draft: Partial<PurchaseInvoice> = { id: 600, clients_id: 42, number: "INV-1023", create_date: "2026-11-12", gross_price: 0, vat_price: 0,
+      cl_currencies_id: "EUR", status: "PROJECT", items: [] };
+    const w = harness([LEDGER_INVOICE, draft], draft);
+    const result = await w.confirm({ id: 600 });
+    expect(result.content[0]!.text).not.toContain("purchase_duplicate_comparison_required");
+    expect(w.api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledOnce();
+  });
+
+  it("a blank-number amount/date match does not recommend allow_duplicate_invoice_number, which cannot lift it", async () => {
+    const blank = { ...LEDGER_INVOICE, number: "", gross_price: 240, create_date: "2026-11-12" };
+    const w = harness([blank]);
+    const result = await w.create(createArgs({ number: "", allow_duplicate_invoice_number: true }));
+    const payload = parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text);
+    expect(payload.category).toBe("possible_duplicate_purchase_invoice");
+    expect(payload.next_action).not.toContain("allow_duplicate_invoice_number");
+    expect(w.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+  });
+});

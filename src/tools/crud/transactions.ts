@@ -645,9 +645,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
         }
       }
 
-      // Equity approval is passed only when the caller sets a flag, so the default call shape is unchanged.
-      const passEquityApproval = (dist?.some(d => d.related_table === "accounts") ?? false)
-        && (share_capital_change_confirmed !== undefined || dividend_over_limit_acknowledged !== undefined || equity_exception_handle !== undefined);
+      // Equity approval rides on every confirm with an accounts row: this tool returns the refusal's
+      // equity_exception_handle, so the guard issues one only here (Fable A4). Other rows keep the default call shape.
+      const passEquityApproval = dist?.some(d => d.related_table === "accounts") ?? false;
       try {
         // Only pass options on the opt-in path so the default call shape stays
         // exactly what it was.

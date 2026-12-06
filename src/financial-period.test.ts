@@ -141,6 +141,21 @@ describe("resolveFinancialPeriod, non-calendar financial year (B2.2)", () => {
     expect(run([closeNov2025], 2027)).toEqual({ from: "2026-12-01", to: "2027-11-30", source: "native_pattern" });
   });
 
+  it("continues calendar years after a latest native close ending 31.12 (Fable A3)", () => {
+    const close = (id: number, date: string, period: string) => makeJournal(date, [makePosting(9000, "D", 1), makePosting(2970, "C", 1)],
+      { id, title: `Aruandeperioodi tulemuse kinnitamine (periood: ${period})`, operation_type: "YEAR_CLOSING" } as Partial<Journal>);
+    const journals = [
+      close(31, "2020-06-30", "01.07.2019-30.06.2020"),
+      close(32, "2021-12-31", "01.07.2020-31.12.2021"),
+      close(33, "2022-12-31", "01.01.2022-31.12.2022"),
+      close(34, "2023-12-31", "01.01.2023-31.12.2023"),
+    ];
+    expect(run(journals, 2023)).toEqual({ from: "2023-01-01", to: "2023-12-31", source: "native_close" });
+    expect(run(journals, 2024)).toEqual({ from: "2024-01-01", to: "2024-12-31", source: "native_pattern" });
+    expect(run(journals, 2025)).toEqual({ from: "2025-01-01", to: "2025-12-31", source: "native_pattern" });
+    expect(codeOf(() => run(journals, 2024, { periodStart: "2023-07-01" }))).toBe("period_start_conflicts_native_close");
+  });
+
   it("never guesses a year before the first non-calendar close", () => {
     expect(codeOf(() => run([closeNov2025], 2024))).toBe("financial_period_end_required");
     expect(run([closeNov2025], 2024, { periodEnd: "2024-11-30" })).toEqual({ from: "2023-12-01", to: "2024-11-30", source: "period_end" });

@@ -60,16 +60,35 @@ function paymentDetailTail(token: string, separator: string, after: string): num
   return decimal ? decimal[0].length : undefined;
 }
 
-// A dash between two digit runs, any dash glyph, optionally spaced ("2026–127", "2026 - 127"), is read as one
-// number "2026-127", as the full-reference matcher joins those tokens (Astra full2 D). Not when the digits after it
-// start a date or amount ("127 - 15.03.2026", "127 – 240,00", "127 - 240 EUR", "127 - 15%").
-const DASH_INSIDE_NUMBER =
-  /(?<=\d)[ \t]*[-‐‑‒–—][ \t]*(?=\d+(?!\d|[.,]\d)(?![ \t]*(?:%|€|eur(?!\p{L})|usd(?!\p{L})|gbp(?!\p{L}))))/giu;
+// An unspaced dash between two digit runs, any dash glyph ("2026–127"), is read as one number "2026-127", as the
+// full-reference matcher joins those tokens (Astra full2 D). Not when the digits after it start a date or amount
+// ("127–15.03.2026", "127–240,00", "127–240 EUR", "127–15%").
+const AMOUNT_OR_DATE_AHEAD = "(?=\\d+(?!\\d|[.,]\\d)(?![ \\t]*(?:%|€|eur(?!\\p{L})|usd(?!\\p{L})|gbp(?!\\p{L}))))";
+const DASH_INSIDE_NUMBER = new RegExp(`(?<=\\d)[-‐‑‒–—]${AMOUNT_OR_DATE_AHEAD}`, "giu");
+// A spaced dash ("2026 - 127", "2026 -127") joins the two runs only when the joined number is a known invoice
+// number (a live invoice in the pool, or the candidate's own): "2026-127 - 2026-128" stays 2026-127 (the text after
+// the spaced dash is not read as a number), and "127 - 250" or "127 - 2 osamakse" stay the own number (Fable B1).
+const NUMBER_TOKEN = "([\\p{L}\\d][\\p{L}\\d/_-]*(?:\\.[\\p{L}\\d/_-]+)*)";
+const SPACED_DASH_TAIL = new RegExp(`^(?:[ \\t]+[-‐‑‒–—][ \\t]*|[-‐‑‒–—][ \\t]+)${AMOUNT_OR_DATE_AHEAD}${NUMBER_TOKEN}`, "iu");
+// "2026- 127": the token already ends with the dash.
+const AFTER_TRAILING_DASH = new RegExp(`^[ \\t]+${AMOUNT_OR_DATE_AHEAD}${NUMBER_TOKEN}`, "iu");
 
-// How each key was written in the payment text (first spelling), and the skipped detail tokens, kept beside the
-// returned set.
+// How each key was written in the payment text (first spelling), the skipped detail tokens, and the spaced-dash
+// joins not yet proven (left key → joined key and spelling), kept beside the returned set.
 const SPELLINGS = new WeakMap<ReadonlySet<string>, Map<string, string>>();
 const DETAILS = new WeakMap<ReadonlySet<string>, Map<string, string>>();
+type SpacedJoin = { key: string; raw: string };
+const JOINS = new WeakMap<ReadonlySet<string>, Map<string, SpacedJoin[]>>();
+
+/** The spaced-dash join a number token may continue into, and the characters it takes from `after`. */
+function spacedJoin(token: string, after: string): { join: SpacedJoin; length: number } | undefined {
+  const trailingDash = /\d-$/u.test(token);
+  if (!trailingDash && !/\d$/u.test(token)) return undefined;
+  const match = (trailingDash ? AFTER_TRAILING_DASH : SPACED_DASH_TAIL).exec(after);
+  if (!match) return undefined;
+  const raw = trailingDash ? `${token}${match[1]!}` : `${token}-${match[1]!}`;
+  return { join: { key: journalReferenceKey(raw), raw }, length: match[0].length };
+}
 
 /** Comparison keys of the invoice numbers the visible payment text names behind an invoice-number label. */
 export function invoiceNumbersNamedInText(description: string | null | undefined): Set<string> {
@@ -77,29 +96,39 @@ export function invoiceNumbersNamedInText(description: string | null | undefined
   const keys = new Set<string>();
   const spellings = new Map<string, string>();
   const details = new Map<string, string>();
-  const add = (key: string, raw: string) => {
+  const joins = new Map<string, SpacedJoin[]>();
+  // Adds the number; returns how many characters of `after` a possible spaced-dash join takes.
+  const add = (key: string, raw: string, after: string): number => {
     keys.add(key);
     if (!spellings.has(key)) spellings.set(key, raw);
+    const joined = spacedJoin(raw, after);
+    if (!joined || joined.join.key === key) return 0;
+    // "2026 – 128, 2026 – 127": one left key, a join each.
+    joins.set(key, [...(joins.get(key) ?? []), joined.join]);
+    return joined.length;
   };
   for (const match of visibleText.matchAll(LABELLED_INVOICE_NUMBER_RE)) {
     const key = journalReferenceKey(match[1]);
     if (!/\d/.test(key)) continue;
-    add(key, match[1]!);
     let tail = visibleText.slice(match.index! + match[0].length);
+    tail = tail.slice(add(key, match[1]!, tail));
     for (let next = NEXT_INVOICE_IN_LIST.exec(tail); next; next = NEXT_INVOICE_IN_LIST.exec(tail)) {
       const token = next[1]!;
       const nextKey = journalReferenceKey(token);
       if (!/\d/.test(nextKey)) break;
       const after = tail.slice(next[0].length);
       const detailTail = paymentDetailTail(token, next[0].slice(0, next[0].length - token.length), after);
-      if (detailTail === undefined) add(nextKey, token);
-      else if (!details.has(nextKey)) details.set(nextKey, token);
-      tail = after.slice(detailTail ?? 0);
+      if (detailTail === undefined) tail = after.slice(add(nextKey, token, after));
+      else {
+        if (!details.has(nextKey)) details.set(nextKey, token);
+        tail = after.slice(detailTail);
+      }
     }
   }
   for (const key of keys) details.delete(key);
   SPELLINGS.set(keys, spellings);
   DETAILS.set(keys, details);
+  JOINS.set(keys, joins);
   return keys;
 }
 
@@ -114,16 +143,30 @@ export function withLedgerNumbers(
   const out = new Set(namedNumbers);
   const spellings = new Map(SPELLINGS.get(namedNumbers) ?? []);
   const details = DETAILS.get(namedNumbers);
+  const joins = JOINS.get(namedNumbers);
+  const live = new Set(pool.filter(invoice => !isInvalidatedPurchaseInvoice(invoice)).map(invoice => journalReferenceKey(invoice.number)));
   if (details !== undefined && details.size > 0) {
-    const live = new Set(pool.filter(invoice => !isInvalidatedPurchaseInvoice(invoice)).map(invoice => journalReferenceKey(invoice.number)));
     for (const [key, raw] of details) {
       if (!live.has(key)) continue;
       out.add(key);
       spellings.set(key, raw);
     }
   }
+  // "2026 - 127" is the one number 2026-127 when a live invoice carries it. The left number stays
+  // while any of its joins is unproven.
+  for (const [left, leftJoins] of joins ?? []) {
+    if (!out.has(left)) continue;
+    const proven = leftJoins.filter(join => live.has(join.key));
+    if (proven.length === 0) continue;
+    if (proven.length === leftJoins.length) out.delete(left);
+    for (const join of proven) {
+      out.add(join.key);
+      if (!spellings.has(join.key)) spellings.set(join.key, join.raw);
+    }
+  }
   SPELLINGS.set(out, spellings);
   if (details !== undefined) DETAILS.set(out, details);
+  if (joins !== undefined) JOINS.set(out, joins);
   return out;
 }
 
@@ -139,7 +182,11 @@ export function labelledNumberOnInvoice(
   invoice: { number?: string | null; clients_id?: number | null; client_name?: string | null },
 ): string | undefined {
   const { number } = invoice;
-  if (!number || !namedNumbers.has(journalReferenceKey(number))) return undefined;
+  const key = journalReferenceKey(number);
+  // The invoice's own number written with a spaced dash ("2026 - 127") is a known number (Fable B1).
+  const joined = [...(JOINS.get(namedNumbers)?.entries() ?? [])]
+    .some(([left, joins]) => namedNumbers.has(left) && joins.some(join => join.key === key));
+  if (!number || !(namedNumbers.has(key) || joined)) return undefined;
   if (tx.clients_id != null) return tx.clients_id === invoice.clients_id ? number : undefined;
   const nameKey = (name: string | null | undefined) => (name ?? "").normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
   const txName = nameKey(tx.bank_account_name);
@@ -619,6 +666,14 @@ export function unknownNamedNumber(
   const [key] = [...namedNumbers];
   const spelling = spellingOf(namedNumbers, key!);
   if (sameOwnNumber(key!, spelling, own, ownNumber ?? "") || isDateOrAmountShaped(spelling) || key === journalReferenceKey(paymentReference)) return undefined;
+  // "2026 - 127": the own number, or another invoice of the client (the other checks), joined across the spaced
+  // dash; otherwise the joined spelling is what the owner is asked about (Fable B1).
+  const joins = JOINS.get(namedNumbers)?.get(key!);
+  if (joins !== undefined) {
+    const unknown = joins.find(join => !sameOwnNumber(join.key, join.raw, own, ownNumber ?? "") &&
+      readNamedNumbers(new Set([join.key]), clientsId, type, pool)[0]?.state === "not_found");
+    return unknown?.raw;
+  }
   return spelling;
 }
 

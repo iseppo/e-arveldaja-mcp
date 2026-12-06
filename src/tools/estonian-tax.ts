@@ -707,7 +707,7 @@ export interface DividendPackagePayload {
   candidate_journals?: Array<{ journal_id: number; effective_date: string; status: "registered" | "draft"; document_number: string | null; d: number }>;
   existing_journal_id?: number;
   /** dividend_key_conflict: what differs between the same-key journal and the request. */
-  mismatch?: Array<"client" | "effective_date" | "currency" | "postings">;
+  mismatch?: Array<"client" | "effective_date" | "currency" | "postings" | "journal_unreadable">;
   existing_client_id?: number | null;
   existing_effective_date?: string | null;
   existing_postings?:Array<{ account: number; type?: string; amount: number }> | null;
@@ -1050,7 +1050,8 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // client, date, currency or postings was changed after it was created:
       // never report it as this request's duplicate.
       const dividendIdentityMismatch = (journal: Journal | undefined, existingPostings: Posting[] | undefined): string[] => {
-        if (!journal || !existingPostings) return ["postings"];
+        // Nothing was compared: say so rather than report a postings difference (Fable A7). Still a conflict.
+        if (!journal || !existingPostings) return ["journal_unreadable"];
         const foreign = (currency: string | null | undefined) =>
           currency != null && currency !== "" && currency.toUpperCase() !== "EUR";
         return [
@@ -1061,7 +1062,9 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         ];
       };
       const keyConflict = (journalId: number, existingPostings: Posting[] | undefined, mismatch: string[], journal: Journal | undefined) => toolError({
-        error: `dividend_key_conflict: journal ${journalId} already carries ${documentNumber} but differs from this request (${mismatch.join(", ")})`,
+        error: mismatch.includes("journal_unreadable")
+          ? `dividend_key_conflict: journal ${journalId} already carries ${documentNumber} but could not be read to compare it with this request`
+          : `dividend_key_conflict: journal ${journalId} already carries ${documentNumber} but differs from this request (${mismatch.join(", ")})`,
         error_code: "dividend_key_conflict",
         document_number: documentNumber,
         existing_journal_id: journalId,
@@ -1075,7 +1078,10 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         hint:
           `One dividend journal per shareholder per date. If the existing journal ${journalId} is wrong, ` +
           "delete (or invalidate and delete) it first and re-run; for an additional distribution to the same " +
-          "shareholder, use a different effective_date. The journal was changed after it was created; check it in e-arveldaja.",
+          "shareholder, use a different effective_date. " +
+          (mismatch.includes("journal_unreadable")
+            ? `Journal ${journalId} could not be read; check it in e-arveldaja and run this again once it can be read.`
+            : "The journal was changed after it was created; check it in e-arveldaja."),
       });
 
       // Two concurrent executions must not spend the same § 157 headroom: hold
@@ -1103,7 +1109,11 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         const describePeriods = (periods: ReturnType<typeof nativeClosePeriods>) =>
           periods.map(({ journal_id, from, to }) => ({ journal_id, from, to }));
         const nonCalendar = nonCalendarPeriods(allJournals, periodAccounts);
-        if (approved_report_period_end === undefined && nonCalendar.length > 0) {
+        // A latest native close ending 31.12 puts the books back on calendar years (Fable A3):
+        // the 31.12 default holds, and a native close of the report year still conflicts below.
+        const latestNativeClose = nativeClosePeriods(allJournals, periodAccounts)
+          .reduce<string | undefined>((latest, period) => (latest === undefined || period.to > latest ? period.to : latest), undefined);
+        if (approved_report_period_end === undefined && nonCalendar.length > 0 && !latestNativeClose?.endsWith("-12-31")) {
           const ends = [...new Set(nonCalendar.map(period => `${period.to.slice(8, 10)}.${period.to.slice(5, 7)}`))].join(", ");
           return toolError({
             error: `approved_report_period_end_required: e-arveldaja's own year-end close names a financial year ending ${ends}.`,

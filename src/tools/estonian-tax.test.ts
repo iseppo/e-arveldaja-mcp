@@ -2103,6 +2103,18 @@ describe("prepare_dividend_package remediation", () => {
     expect(data.mismatch).toEqual(["currency"]);
   });
 
+  it("says a same-key journal that could not be read was not compared, and still refuses (Fable A7)", async () => {
+    const { api, cb } = setup(base(100000));
+    await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" });
+    vi.mocked(api.journals.get).mockRejectedValue(new Error("read failed"));
+    const data = parseResult(await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
+    expect(data.error_code).toBe("dividend_key_conflict");
+    expect(data.mismatch).toEqual(["journal_unreadable"]);
+    expect(String(data.error)).toContain("could not be read");
+    expect(String(data.error)).not.toContain("differs from this request");
+    expect(vi.mocked(api.journals.create)).toHaveBeenCalledTimes(1);
+  });
+
   it("B5 refuses a guard duplicate (appearing after the pre-check) whose client differs", async () => {
     const { api, cb } = setup(base(100000));
     await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" });
@@ -2789,6 +2801,18 @@ describe("prepare_dividend_package approved-report anchor", () => {
       expect(String(data.error)).toContain("30.11");
       expect(data.native_periods).toEqual([expect.objectContaining({ to: "2026-11-30" })]);
       expect(api.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("uses the 31.12 default again once e-arveldaja's latest close ends 31.12 (Fable A3)", async () => {
+      const oldClose = (id: number, date: string, period: string) => makeJournal(date, [makePosting(9000, "D", 1), makePosting(2970, "C", 1)],
+        { id, title: `Majandusaasta lõpetamine (periood: ${period})` });
+      const history = [oldClose(41, "2023-06-30", "01.07.2022-30.06.2023"), oldClose(42, "2024-12-31", "01.07.2023-31.12.2024")];
+      const { isError: failed, data } = await setup([...books(), ...history]).call();
+      expect(data.error_code).not.toBe("approved_report_period_end_required");
+      expect(failed, JSON.stringify(data)).toBe(false);
+      // The old non-calendar year itself still conflicts with the 31.12 default.
+      const old = await setup([...books(), ...history]).call({ approved_report_year: 2023, effective_date: "2024-03-01" });
+      expect(old.data.error_code).toBe("approved_report_period_end_conflicts_native_close");
     });
 
     it("refuses a period end that contradicts e-arveldaja's own close of that year", async () => {

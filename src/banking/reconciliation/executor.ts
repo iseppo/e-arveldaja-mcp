@@ -1574,7 +1574,7 @@ export async function runInterAccountMatching(
         transaction_ids: [counterpartId], amount: counterpart.amount, date: counterpart.date,
         source_account: fromTitleEarly, target_account: toTitleEarly,
         code: "mirror_direction_unproven",
-        reason: `Transaction ${counterpartId} looks like the mirror row of transfer ${sourceId} (${fromTitleEarly} -> ${toTitleEarly}), which is booked on its own. The row has no signed statement direction, so it could also be a separate transfer back. Check the bank statement. If it is the mirror, delete it after the owner approves. If it is a real transfer back, confirm it inline.`,
+        reason: `Transaction ${counterpartId} looks like the mirror row of transfer ${sourceId} (${fromTitleEarly} -> ${toTitleEarly}), which is handled on its own (see its own row). The row has no signed statement direction, so it could also be a separate transfer back. Check the bank statement. If it is the mirror, delete it after the owner approves. If it is a real transfer back, confirm it inline.`,
       });
       continue;
     }

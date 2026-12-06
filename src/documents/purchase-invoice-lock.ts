@@ -67,8 +67,12 @@ export function purchaseIntakeDuplicateRefusal(
     error: `A live purchase invoice with the same supplier and ${duplicates.kind === "number" ? "invoice number" : "amount/date"} already exists`,
     category: duplicates.kind === "number" ? "duplicate_purchase_invoice" : "possible_duplicate_purchase_invoice",
     existing_invoice_ids: ids,
-    next_action: `Review purchase invoice(s) ${ids.join(", ")}; invalidate the existing one first if this is a deliberate re-booking, ` +
-      "or pass allow_duplicate_invoice_number=true if the supplier genuinely reuses this number (e.g. across years).",
+    next_action: duplicates.kind === "number"
+      ? `Review purchase invoice(s) ${ids.join(", ")}; invalidate the existing one first if this is a deliberate re-booking, ` +
+        "or pass allow_duplicate_invoice_number=true if the supplier genuinely reuses this number (e.g. across years)."
+      // allow_duplicate_invoice_number never lifts a blank-number match (Fable B2): name what does.
+      : `Review purchase invoice(s) ${ids.join(", ")}; invalidate the existing one first if this is a deliberate re-booking, ` +
+        "or enter the invoice number from the document if this is a separate invoice.",
   };
 }
 
@@ -81,6 +85,11 @@ export async function scanPurchaseIntakeDuplicates(
     derivedGrossPrice?: number;
     /** The draft being confirmed: never its own duplicate. */
     excludeInvoiceId?: number;
+    /**
+     * A supplied gross of exactly 0 is the document's value (a 0.00 invoice), compared like any other
+     * (create_purchase_invoice / confirm_purchase_invoice). Unset: 0 counts as no comparison value.
+     */
+    zeroGrossIsValue?: boolean;
   },
 ): Promise<PurchaseIntakeDuplicateScan> {
   const numbered = normalizeInvoiceNumberForComparison(candidate.invoiceNumber).length > 0;
@@ -115,7 +124,8 @@ export async function scanPurchaseIntakeDuplicates(
   if (numbered && invoiceIds.length === 0 && !candidate.invoiceNumber.trim().toUpperCase().startsWith("AUTO-")) {
     const gross = candidate.grossPrice ?? candidate.derivedGrossPrice;
     const unavailable: Array<"gross_price" | "invoice_date"> = [];
-    if (typeof gross !== "number" || !Number.isFinite(gross) || gross === 0) unavailable.push("gross_price");
+    const zeroCompares = candidate.zeroGrossIsValue === true && candidate.grossPrice === 0;
+    if (typeof gross !== "number" || !Number.isFinite(gross) || (gross === 0 && !zeroCompares)) unavailable.push("gross_price");
     if (typeof candidate.invoiceDate !== "string" || !isStrictDate(candidate.invoiceDate)) unavailable.push("invoice_date");
     if (unavailable.length) return { kind: "amount_date_other_number", invoiceIds: [], comparisonUnavailable: unavailable };
     const sameCurrency = rows.filter(row => (row.cl_currencies_id ?? "EUR") === (candidate.currency ?? "EUR"));

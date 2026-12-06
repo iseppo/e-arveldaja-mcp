@@ -1686,6 +1686,20 @@ describe("reconcile_inter_account_transfers", () => {
     expect(payload.ambiguous_refless).toEqual([expect.objectContaining({ transaction_ids: [110], code: "mirror_direction_unproven" })]);
   });
 
+  it("does not tell the owner the source is booked before it is (Fable B3)", async () => {
+    const { handler } = setupInterAccountTool({
+      transactions: [
+        { id: 109, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T109 Transfer to SEB [source_direction=OUT]" },
+        { id: 110, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV" },
+      ],
+      bankAccounts,
+    });
+    const payload = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
+    const reason = payload.ambiguous_refless.find(item => item.code === "mirror_direction_unproven")!.reason;
+    expect(reason).not.toContain("is booked on its own");
+    expect(reason).toContain("handled on its own (see its own row)");
+  });
+
   it("pairs reciprocal same-type own-IBAN transfers when the mirror carries a signed incoming marker", async () => {
     const { handler } = setupInterAccountTool({
       transactions: [

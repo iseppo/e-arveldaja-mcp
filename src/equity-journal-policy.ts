@@ -105,7 +105,12 @@ export interface EquityPolicyInput extends EquityPolicyFlags {
   stage: Exclude<EquityPolicyStage, "bank">;
   /** Journal id (update/confirm); null for create. */
   entity_id?: number | null;
+  /** The journal's document number (update/confirm), to recognise prepare_dividend_package's own draft. */
+  document_number?: string | null;
 }
+
+/** prepare_dividend_package's key: DIV-<YYYY-MM-DD>-<client id>. */
+const DIVIDEND_PACKAGE_NUMBER = /^DIV-\d{4}-\d{2}-\d{2}-\d+$/u;
 
 export type EquityPolicyResult =
   | { ok: true; warnings: string[]; /** Owner exceptions accepted with a valid handle (for the audit log). */ exceptions: string[] }
@@ -155,7 +160,11 @@ function shareCapitalException(accountsTouched: number[], nothingDone: string): 
 async function dividendFloor(
   api: ApiContext,
   accounts: readonly Account[],
-  args: { effectiveDate: string; netDecrease: number; unverifiedReason?: string; evidence: Record<string, unknown>; nothingDone: string },
+  args: {
+    effectiveDate: string; netDecrease: number; unverifiedReason?: string; evidence: Record<string, unknown>; nothingDone: string;
+    /** The draft is prepare_dividend_package's own (DIV-<date>-<client>): the remedy is the books, not a new package. */
+    dividendPackageDraft?: boolean;
+  },
 ): Promise<{ exception?: EquityException; warning?: string }> {
   let floor: ReturnType<typeof retainedEarningsFloor> | undefined;
   let unavailableReason: string | undefined;
@@ -188,7 +197,10 @@ async function dividendFloor(
       },
     };
   }
-  if (args.netDecrease > 0 && floor.balance_after < 0) {
+  // Any dividend shape on books already below zero is held, even when the same
+  // journal nets the payout with a credit on 2960/2970 (Fable A1): booked as
+  // two journals the payout would be held too.
+  if (floor.balance_after < 0) {
     return {
       exception: {
         category: "dividend_exceeds_retained_earnings",
@@ -200,13 +212,19 @@ async function dividendFloor(
           retained_earnings: floor,
           details: [
             `Registered retained earnings on ${floor.as_of} are ${floor.balance_before.toFixed(2)} EUR; ` +
-            `this booking reduces them by ${floor.dividend.toFixed(2)} EUR, leaving ${floor.balance_after.toFixed(2)} EUR.`,
+            (floor.dividend > 0
+              ? `this booking reduces them by ${floor.dividend.toFixed(2)} EUR, leaving ${floor.balance_after.toFixed(2)} EUR.`
+              : `this booking pays out of them while they stay below zero (${floor.balance_after.toFixed(2)} EUR after it).`),
             "ÄS §157 lg 1: a dividend may not exceed distributable profit. An unlawful payout must be returned or set off.",
             "Only registered journals count: if last year's close (D 9000 / K 2970, D 2970 / K 2960) is still a draft, register it first. " +
             "If this is not a distribution but a correction against retained earnings (prior-period error), ask the owner before acknowledging.",
           ],
-          next_action: "Tell the owner now. Book a new dividend with prepare_dividend_package. To record a payout that already " +
-            "happened, retry with dividend_over_limit_acknowledged: true after the owner decided how the excess is returned or set off. " +
+          next_action: (args.dividendPackageDraft
+            ? "Tell the owner now. This draft is prepare_dividend_package's own: register the previous financial year's close " +
+              "(D 9000 / K 2970, D 2970 / K 2960) first, or book it from the approved annual report, then confirm this draft again. " +
+              "If the approved report does not cover the dividend, delete this draft. "
+            : "Tell the owner now. Book a new dividend with prepare_dividend_package. To record a payout that already " +
+              "happened, retry with dividend_over_limit_acknowledged: true after the owner decided how the excess is returned or set off. ") +
             args.nothingDone,
         },
         acceptedWarning:
@@ -325,6 +343,7 @@ export async function evaluateEquityJournalPolicy(
         : undefined,
       evidence: { dividend_shape: dividendShape },
       nothingDone,
+      dividendPackageDraft: DIVIDEND_PACKAGE_NUMBER.test(input.document_number ?? ""),
     });
     if (result.exception) exceptions.push(result.exception);
     if (result.warning) warnings.push(result.warning);
@@ -411,7 +430,10 @@ export async function evaluateEquityBankDistribution(
   const payoutRows = !incoming || roundMoney(retainedRows.reduce((sum, row) => sum + row.amount, 0)) < 0 ? retainedRows : [];
   if (payoutRows.length > 0) {
     const currency = (input.transaction.cl_currencies_id || "EUR").toUpperCase();
-    const amount = roundMoney(payoutRows.reduce((sum, row) => sum + (incoming ? -row.amount : row.amount), 0));
+    const net = roundMoney(payoutRows.reduce((sum, row) => sum + (incoming ? -row.amount : row.amount), 0));
+    // Unknown direction: read the rows the way that lowers 2960/2970 (Fable A2), so a negative
+    // row on a row that is really money in is not taken as an increase.
+    const amount = direction === "unknown" ? Math.abs(net) : net;
     const result = await dividendFloor(api, accounts, {
       effectiveDate: input.transaction.date ?? "",
       netDecrease: currency === "EUR" ? amount : 0,
@@ -440,7 +462,11 @@ export async function evaluateEquityBankDistribution(
   });
 }
 
-/** The TransactionsApi guard for one connection's API context. */
+/**
+ * The TransactionsApi guard for one connection's API context. A refusal issues an
+ * equity_exception_handle only when the caller passed `approval` (confirm_transaction,
+ * which returns it); automatic bank flows never see the handle, so none is stored for them.
+ */
 export function createAccountDistributionGuard(api: ApiContext, runtime?: RuntimeSafetyContext): AccountDistributionGuard {
   return async ({ transactionId, transaction, distributions, approval }) => {
     const accounts = await api.readonly.getAccounts();
@@ -455,7 +481,7 @@ export function createAccountDistributionGuard(api: ApiContext, runtime?: Runtim
           dividend_over_limit_acknowledged: approval?.dividendOverLimitAcknowledged,
           equity_exception_handle: approval?.exceptionHandle,
         },
-      }, runtime);
+      }, approval === undefined ? undefined : runtime);
       if (!result.ok) throw new ProtectedEquityDistributionError(result.refusal);
       approval?.onAccepted?.({ warnings: result.warnings, exceptions: result.exceptions });
       return release;
