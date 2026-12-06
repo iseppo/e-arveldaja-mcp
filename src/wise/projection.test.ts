@@ -1726,6 +1726,34 @@ describe("C2 a card fee retried after an interrupted import", () => {
     expect(late.ownershipReviews).toEqual([expect.objectContaining({ code: "wise_fee_journal_existing_elsewhere", candidate_journal_ids: [971] })]);
   });
 
+  it("a labelled main journal split over two Wise postings is not fee evidence (Astra full2 C2)", () => {
+    const rows = rowsOf([card("CARD_TRANSACTION-9101")]);
+    const main = (postings: Array<[number, "D" | "C", number]>) => ({
+      id: 980, registered: true, is_deleted: false, effective_date: "2026-07-05", operation_type: "ENTRY",
+      document_number: "WISE:CARD_TRANSACTION-9101",
+      postings: postings.map(([amount, type, n]) => ({
+        accounts_dimensions_id: n === 1020 ? WISE : null, accounts_id: n, type, amount,
+      })),
+    }) as unknown as Journal;
+    for (const journal of [
+      main([[50, "D", 5000], [50, "C", 1020]]),
+      main([[50, "D", 5000], [30, "C", 1020], [20, "C", 1020]]),
+    ]) {
+      const output = project(rows, [], { journalSnapshot: [journal] });
+      expect(output.alreadyJournalized.map(entry => entry.existing_journal_id)).toEqual([980]);
+      expect(feeCommands(output)).toEqual(["FEE:CARD_TRANSACTION-9101"]);
+      expect(output.ownershipReviews).toEqual([]);
+    }
+  });
+
+  it("a labelled main journal that also carries the fee's label still holds the fee (Astra full2 C2)", () => {
+    const rows = rowsOf([card("CARD_TRANSACTION-9101")]);
+    const labelled = feeJournal(981, { document_number: "WISE:FEE:CARD_TRANSACTION-9101" });
+    const output = project(rows, mainsOnly(rows), { journalSnapshot: [labelled] });
+    expect(feeCommands(output)).toEqual([]);
+    expect(output.ownershipReviews).toEqual([expect.objectContaining({ code: "wise_fee_journal_existing_elsewhere", candidate_journal_ids: [981] })]);
+  });
+
   it("without a manual journal the fee is planned as before", () => {
     const rows = rowsOf([card("CARD_TRANSACTION-9101")]);
     const output = project(rows, mainsOnly(rows));
