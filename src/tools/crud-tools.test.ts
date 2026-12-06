@@ -15,6 +15,7 @@ import {
 } from "./crud-tools.js";
 import { registerPurchaseInvoiceTools } from "./crud/purchase-invoices.js";
 import type { UpdateClientPayload } from "./crud/clients.js";
+import type { BatchConfirmJournalsPayload } from "./crud/journals.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { isoDateString } from "./crud/shared.js";
 import { parseMcpResponse, UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
@@ -4065,6 +4066,7 @@ describe("F3 / minors on transactions", () => {
         listAllCached: vi.fn().mockResolvedValue([{ id: 5, registered: false }]),
         confirm: vi.fn().mockRejectedValue(indeterminate),
       },
+      readonly: { getAccounts: vi.fn().mockResolvedValue([]) },
     });
     const body = parseMcpResponse(((await handler({ ids: [5], reason: "r" })) as { content: Array<{ text: string }> }).content[0]!.text) as any;
     expect(body.indeterminate_count).toBe(1);
@@ -4304,5 +4306,150 @@ describe("create_journal equity guards", () => {
     expect(result.content[0]!.text).toContain("dividend_capacity_check_unavailable");
     expect(result.content[0]!.text).toContain("boom");
     expect(api.journals.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("equity guards on draft updates and registration (A1, A4)", () => {
+  const chart = [
+    { id: 1020, name_est: "Pank", account_type_est: "Varad", allows_dimensions: false, is_valid: true },
+    { id: 2650, name_est: "Dividendivõlg", account_type_est: "Kohustused", allows_dimensions: false, is_valid: true },
+    { id: 2900, name_est: "Osakapital või aktsiakapital nimiväärtuses", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true },
+    { id: 2950, name_est: "Sissemaksmata osakapital", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true },
+    { id: 2960, name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true },
+    { id: 5000, name_est: "Kulud", account_type_est: "Kulud", allows_dimensions: false, is_valid: true },
+  ];
+  type P = { accounts_id: number; type: "D" | "C"; amount: number };
+  type J = { id: number; effective_date: string; registered: boolean; is_deleted: boolean; title?: string; postings: P[] };
+  const dividendPostings = (amount: number): P[] => [
+    { accounts_id: 2960, type: "D", amount }, { accounts_id: 2650, type: "C", amount },
+  ];
+  // Registered retained earnings 415.19 (journal 1); drafts are confirmed in place.
+  function ledger(drafts: J[]) {
+    const store = new Map<number, J>([[1, {
+      id: 1, effective_date: "2025-12-01", registered: true, is_deleted: false,
+      postings: [{ accounts_id: 2960, type: "C", amount: 415.19 }, { accounts_id: 1020, type: "D", amount: 415.19 }],
+    }]]);
+    for (const d of drafts) store.set(d.id, structuredClone(d));
+    const journals = {
+      get: vi.fn(async (id: number) => structuredClone(store.get(id)!)),
+      listAllWithPostings: vi.fn(async () => [...store.values()].map(j => structuredClone(j))),
+      listAllCached: vi.fn(async () => [...store.values()].map(({ postings: _p, ...rest }) => ({ ...rest }))),
+      invalidateListCache: vi.fn(),
+      update: vi.fn(async () => ({ code: 0, messages: [] })),
+      confirm: vi.fn(async (id: number) => { store.get(id)!.registered = true; return { code: 0, messages: [] }; }),
+    };
+    const readonly = { getAccounts: vi.fn().mockResolvedValue(chart), getAccountDimensions: vi.fn().mockResolvedValue([]) };
+    return { journals, readonly, store };
+  }
+  const draft = (id: number, postings: P[], effective_date = "2026-06-12"): J =>
+    ({ id, effective_date, registered: false, is_deleted: false, postings });
+  const text = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]!.text;
+  const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
+
+  it("update_journal holds share-capital postings on a draft without confirmation", async () => {
+    const l = ledger([draft(10, [{ accounts_id: 5000, type: "D", amount: 1 }, { accounts_id: 1020, type: "C", amount: 1 }])]);
+    const { handler } = getCrudToolHarness("update_journal", { journals: l.journals, readonly: l.readonly });
+    const postings = [{ accounts_id: 2950, type: "D", amount: 2500 }, { accounts_id: 2900, type: "C", amount: 2500 }];
+    const held = await handler({ id: 10, data: { postings } });
+    expect(isError(held)).toBe(true);
+    expect(text(held)).toContain("share_capital_change_requires_confirmation");
+    expect(text(held)).toContain("The draft was not changed.");
+    expect(l.journals.update).not.toHaveBeenCalled();
+  });
+
+  it("update_journal holds new dividend postings over retained earnings (-84.81)", async () => {
+    const l = ledger([draft(10, [{ accounts_id: 5000, type: "D", amount: 1 }, { accounts_id: 1020, type: "C", amount: 1 }])]);
+    const { handler } = getCrudToolHarness("update_journal", { journals: l.journals, readonly: l.readonly });
+    const held = await handler({ id: 10, data: { postings: dividendPostings(500) } });
+    expect(text(held)).toContain("dividend_exceeds_retained_earnings");
+    expect(text(held)).toContain("-84.81");
+    expect(l.journals.update).not.toHaveBeenCalled();
+  });
+
+  it("update_journal holds a dividend draft moved before the journal that made retained earnings (-500)", async () => {
+    const l = ledger([draft(10, dividendPostings(300))]);
+    const { handler } = getCrudToolHarness("update_journal", { journals: l.journals, readonly: l.readonly });
+    const held = await handler({ id: 10, data: { effective_date: "2025-11-30" } });
+    expect(text(held)).toContain("dividend_exceeds_retained_earnings");
+    expect(text(held)).toContain("-300");
+    expect(l.journals.update).not.toHaveBeenCalled();
+  });
+
+  it("update_journal changes only the title of a dividend draft without a ledger scan", async () => {
+    const l = ledger([draft(10, dividendPostings(500))]);
+    const { handler } = getCrudToolHarness("update_journal", { journals: l.journals, readonly: l.readonly });
+    const result = await handler({ id: 10, data: { title: "Dividend 2026" } });
+    expect(isError(result)).toBe(false);
+    expect(l.journals.update).toHaveBeenCalledWith(10, { title: "Dividend 2026" });
+    expect(l.journals.listAllWithPostings).not.toHaveBeenCalled();
+  });
+
+  it("confirm_journal registers one 300 draft and holds the second (-184.81)", async () => {
+    const l = ledger([draft(10, dividendPostings(300)), draft(11, dividendPostings(300))]);
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });
+    const first = await handler({ id: 10 });
+    expect(isError(first)).toBe(false);
+    expect(text(first)).toContain("115.19 EUR left");
+    const second = await handler({ id: 11 });
+    expect(isError(second)).toBe(true);
+    expect(text(second)).toContain("dividend_exceeds_retained_earnings");
+    expect(text(second)).toContain("-184.81");
+    expect(text(second)).toContain("The journal was not registered.");
+    expect(l.journals.confirm).toHaveBeenCalledTimes(1);
+    expect(l.journals.confirm).toHaveBeenCalledWith(10);
+  });
+
+  it("confirm_journal confirms an ordinary journal without a ledger scan", async () => {
+    const l = ledger([draft(12, [{ accounts_id: 5000, type: "D", amount: 50 }, { accounts_id: 1020, type: "C", amount: 50 }])]);
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });
+    const result = await handler({ id: 12 });
+    expect(isError(result)).toBe(false);
+    expect(l.journals.confirm).toHaveBeenCalledWith(12);
+    expect(l.journals.listAllWithPostings).not.toHaveBeenCalled();
+  });
+
+  it("batch_confirm_journals holds the draft that would overdraw retained earnings", async () => {
+    const l = ledger([
+      draft(12, [{ accounts_id: 5000, type: "D", amount: 50 }, { accounts_id: 1020, type: "C", amount: 50 }]),
+      draft(10, dividendPostings(300)),
+      draft(11, dividendPostings(300)),
+    ]);
+    const { handler } = getCrudToolHarness("batch_confirm_journals", { journals: l.journals, readonly: l.readonly });
+    const result = parseToolPayload<BatchConfirmJournalsPayload>(text(await handler({ ids: [12, 10, 11], reason: "month end" })));
+    expect(result.confirmed_count).toBe(2);
+    expect(result.held_count).toBe(1);
+    expect(result.results).toEqual([
+      { id: 12, status: "confirmed" },
+      { id: 10, status: "confirmed" },
+      expect.objectContaining({ id: 11, status: "held_equity_guard", category: "dividend_exceeds_retained_earnings" }),
+    ]);
+    expect(result.results[2]!.error).toContain("confirm_journal");
+    expect(l.journals.confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads the ledger fresh before the floor (A4)", async () => {
+    // 1000 in the cached view; 800 of dividends registered elsewhere leave 200 once the cache is dropped.
+    const l = ledger([]);
+    let fresh = false;
+    l.journals.invalidateListCache.mockImplementation(() => { fresh = true; });
+    l.journals.listAllWithPostings.mockImplementation(async () => [{
+      id: 1, effective_date: "2025-12-01", registered: true, is_deleted: false,
+      postings: [{ accounts_id: 2960, type: "C", amount: fresh ? 200 : 1000 }, { accounts_id: 1020, type: "D", amount: fresh ? 200 : 1000 }],
+    }]);
+    const { handler } = getCrudToolHarness("create_journal", {
+      journals: { ...l.journals, create: vi.fn() }, readonly: l.readonly,
+    });
+    const held = await handler({ effective_date: "2026-06-12", postings: dividendPostings(500) });
+    expect(text(held)).toContain("dividend_exceeds_retained_earnings");
+    expect(text(held)).toContain("-300");
+  });
+
+  it("does not drop the journals cache for a journal without equity postings (A4)", async () => {
+    const l = ledger([]);
+    const { handler } = getCrudToolHarness("create_journal", {
+      journals: { ...l.journals, create: vi.fn().mockResolvedValue({ code: 0, messages: [], created_object_id: 5 }) }, readonly: l.readonly,
+    });
+    await handler({ effective_date: "2026-06-12", postings: [{ accounts_id: 5000, type: "D", amount: 5 }, { accounts_id: 1020, type: "C", amount: 5 }] });
+    expect(l.journals.invalidateListCache).not.toHaveBeenCalled();
   });
 });

@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 165950,
-    "descriptionsBytes": 27717,
-    "inputSchemasBytes": 106160,
+    "toolsListBytes": 167653,
+    "descriptionsBytes": 27918,
+    "inputSchemasBytes": 107662,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5842
@@ -1202,7 +1202,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Update draft journal fields. Server-managed fields are rejected; registered effective_date requires invalidate_journal first.",
+      "description": "Update draft journal fields. Server-managed fields are rejected; registered effective_date requires invalidate_journal first. A draft whose postings, date or currency change meets the create_journal equity guards.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1225,11 +1225,19 @@
             ],
             "description": "Object with fields to update."
           },
+          "dividend_over_limit_acknowledged": {
+            "description": "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings (ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Journal ID",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "share_capital_change_confirmed": {
+            "description": "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1278,7 +1286,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Confirm/register a journal entry. IRREVERSIBLE — use invalidate_journal to reverse if needed.",
+      "description": "Confirm/register a journal entry. IRREVERSIBLE — use invalidate_journal to reverse if needed. A draft meets the create_journal equity guards (share capital, retained-earnings floor) before it is registered.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1286,11 +1294,19 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "dividend_over_limit_acknowledged": {
+            "description": "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings (ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "share_capital_change_confirmed": {
+            "description": "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first.",
+            "type": "boolean"
           }
         },
         "required": [
