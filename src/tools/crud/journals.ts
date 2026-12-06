@@ -220,14 +220,14 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     }
     const equityWarnings: string[] = [];
     const isEurJournal = (params.cl_currencies_id ?? "EUR").toUpperCase() === "EUR";
-    const dividendShape = detectDividendShape(postings, accounts, isEurJournal);
+    const dividendShape = detectDividendShape(postings, accounts, params.cl_currencies_id);
     if (dividendShape) {
       const acknowledged = params.dividend_over_limit_acknowledged === true;
       let floor: ReturnType<typeof retainedEarningsFloor> | undefined;
       let unavailableReason: string | undefined;
       try {
         const { journals } = await loadJournalsWithOpeningBalance(api);
-        floor = retainedEarningsFloor(journals, accounts, params.effective_date, dividendShape.amount);
+        floor = retainedEarningsFloor(journals, accounts, params.effective_date, dividendShape.netDecrease);
       } catch (error) {
         unavailableReason = `Ledger read failed: ${error instanceof Error ? error.message : String(error)}`;
       }
@@ -248,7 +248,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
           });
         }
         equityWarnings.push("Dividend-shaped journal: the retained-earnings check was unavailable; booked on the owner's acknowledgement.");
-      } else if (floor.balance_after < 0) {
+      } else if (dividendShape.netDecrease > 0 && floor.balance_after < 0) {
         if (!acknowledged) {
           return toolError({
             error: "Dividend exceeds retained earnings",
@@ -257,7 +257,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
             retained_earnings: floor,
             details: [
               `Registered retained earnings on ${floor.as_of} are ${floor.balance_before.toFixed(2)} EUR; ` +
-              `this journal debits ${floor.dividend.toFixed(2)} EUR, leaving ${floor.balance_after.toFixed(2)} EUR.`,
+              `this journal reduces them by ${floor.dividend.toFixed(2)} EUR, leaving ${floor.balance_after.toFixed(2)} EUR.`,
               "ÄS §157 lg 1: a dividend may not exceed distributable profit. An unlawful payout must be returned or set off.",
               "Only registered journals count: if last year's close (D 9000 / K 2970, D 2970 / K 2960) is still a draft, register it first. " +
               "If this is not a distribution but a correction against retained earnings (prior-period error), ask the owner before acknowledging.",

@@ -26,7 +26,7 @@ const UNPAID_SHARE_CAPITAL_NAME = /^sissemaksmata (osa|aktsia)kapital/i;
 const toCents = (amount: number): number => Math.round(roundMoney(amount) * 100);
 const fromCents = (cents: number): number => roundMoney(cents / 100);
 
-type GuardPosting = Pick<Posting, "accounts_id" | "type" | "amount" | "base_amount">;
+export type GuardPosting = Pick<Posting, "accounts_id" | "type" | "amount" | "base_amount"> & { cl_currencies_id?: string | null };
 
 /** Share-capital and unpaid-share-capital accounts the postings touch, sorted. */
 export function shareCapitalAccountsTouched(postings: readonly GuardPosting[], accounts: readonly Account[]): number[] {
@@ -49,6 +49,11 @@ export interface DividendShape {
   counterAccounts: number[];
   /** Σ debits on the equity accounts, EUR. */
   amount: number;
+  /**
+   * Net decrease of the equity accounts by this journal (Σ D − Σ C on 2960/2970, EUR):
+   * what the floor subtracts, so a transfer 2970 → 2960 in the same journal is not a payout.
+   */
+  netDecrease: number;
   /** True when a debit on an equity account is foreign without base_amount (no EUR value). */
   amountUnverified: boolean;
 }
@@ -62,21 +67,29 @@ export interface DividendShape {
 export function detectDividendShape(
   postings: readonly GuardPosting[],
   accounts: readonly Account[],
-  isEurJournal: boolean,
+  journalCurrency: string | null | undefined,
 ): DividendShape | null {
   const byId = new Map(accounts.map(a => [a.id, a]));
   const retained = retainedEarningsAccounts(accounts);
   const equityAccounts = new Set<number>();
   const counterAccounts = new Set<number>();
   let cents = 0;
+  let netCents = 0;
   let amountUnverified = false;
   for (const p of postings) {
+    // Posting currency first, then the journal's (as retainedEarningsFloor and verifiedPostingEurAmount do).
+    const foreign = (p.cl_currencies_id || journalCurrency || "EUR").toUpperCase() !== "EUR";
+    const eur = p.base_amount ?? (foreign ? undefined : p.amount);
     if (p.type === "D" && retained.has(p.accounts_id)) {
       equityAccounts.add(p.accounts_id);
-      const eur = p.base_amount ?? (isEurJournal ? p.amount : undefined);
       if (eur === undefined) amountUnverified = true;
-      else cents += toCents(eur);
+      else {
+        cents += toCents(eur);
+        netCents += toCents(eur);
+      }
     }
+    // An unvalued credit is left out: that can only raise the decrease (conservative).
+    if (p.type === "C" && retained.has(p.accounts_id) && eur !== undefined) netCents -= toCents(eur);
     const type = byId.get(p.accounts_id)?.account_type_est;
     if (p.type === "C" && (type === "Kohustused" || type === "Varad")) counterAccounts.add(p.accounts_id);
   }
@@ -85,6 +98,7 @@ export function detectDividendShape(
     equityAccounts: [...equityAccounts].sort((a, b) => a - b),
     counterAccounts: [...counterAccounts].sort((a, b) => a - b),
     amount: fromCents(cents),
+    netDecrease: fromCents(netCents),
     amountUnverified,
   };
 }
@@ -94,7 +108,7 @@ export function detectDividendShape(
  * name. The calculated result 9000 is left out: the RIK close D 9000 / K 2970
  * is what brings the year's profit into 2970.
  */
-function retainedEarningsAccounts(accounts: readonly Account[]): Set<number> {
+export function retainedEarningsAccounts(accounts: readonly Account[]): Set<number> {
   const set = new Set<number>([RETAINED_EARNINGS_ACCOUNT, CURRENT_YEAR_PROFIT_ACCOUNT]);
   for (const a of accounts) {
     const name = a.name_est ?? "";
