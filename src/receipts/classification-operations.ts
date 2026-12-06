@@ -1,3 +1,4 @@
+import { retainedEarningsAccounts, shareCapitalAccountsTouched } from "../equity-journal-guard.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { safeJsonParse, tagNotes } from "../tools/crud-tools.js";
@@ -541,6 +542,11 @@ function historyApplicable(history: CounterpartyHistorySuggestion, transaction: 
 
 /** Direct journal history does not prove that the chart allows bank-row binding. */
 function historyAccountBindingRefusal(accountId: number, transaction: Transaction, accounts: readonly Account[]): string | undefined {
+  // Share capital and retained earnings/result are never booked automatically from history (equity guards).
+  if (retainedEarningsAccounts(accounts).has(accountId) || shareCapitalAccountsTouched([{ accounts_id: accountId, type: "C", amount: 0 }], accounts).length > 0) {
+    return `Account ${accountId} is a protected equity account (share capital or retained earnings); a bank row is never booked there automatically. ` +
+      "Confirm it with confirm_transaction, which applies the equity guards and needs the owner's confirmation.";
+  }
   const account = accounts.find(candidate => candidate.id === accountId);
   const direction = trustedDirection(transaction);
   const bindable = direction === "incoming"

@@ -1608,6 +1608,23 @@ describe("classification operations — ledger context (F6)", () => {
       expect(api.transactions.update).not.toHaveBeenCalled();
     });
 
+    it("A2: keeps consistent history on retained earnings review-only, even when the chart allows bank rows", async () => {
+      const history = kassaHistory([[2960, null], [2960, null]]);
+      const { api, operations } = historyOperations({
+        rows: [...payments(), ...history.transactions], journals: history.journals, allowWrites: true,
+        accounts: [{ id: 2960, name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", account_type_est: "Omakapital", is_valid: true, transaction_in_bindable: true, transaction_out_bindable: true }],
+      });
+      const group = (await analyze(operations)).groups[0]!;
+      expect(group.apply_mode).toBe("review_only");
+      expect(group.suggested_booking.suggested_distribution).toBeUndefined();
+      expect(group.suggested_booking.reason).toContain("protected equity account");
+      const classificationsJson = { groups: [{ ...group, apply_mode: "account_distribution" }] };
+      const dry = await operations.applyClassifications({ classificationsJson });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]!.status).toBe("skipped");
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["built-in incoming permission", { transaction_in_bindable: true }, "account_distribution"],
       ["enabled user incoming permission", { transaction_in_user_bindable: true, transaction_in_user_bindable_set: true }, "account_distribution"],

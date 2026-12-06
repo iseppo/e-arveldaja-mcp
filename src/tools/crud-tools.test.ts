@@ -16,6 +16,7 @@ import {
 import { registerPurchaseInvoiceTools } from "./crud/purchase-invoices.js";
 import type { UpdateClientPayload } from "./crud/clients.js";
 import type { BatchConfirmJournalsPayload } from "./crud/journals.js";
+import { ProtectedEquityDistributionError } from "../equity-journal-policy.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { isoDateString } from "./crud/shared.js";
 import { parseMcpResponse, UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
@@ -1050,6 +1051,29 @@ describe("structured JSON-compatible inputs", () => {
     expect(api.transactions.confirm).toHaveBeenCalledWith(1, [
       { related_table: "sale_invoices", related_id: 321, amount: 12 },
     ]);
+  });
+
+  it("confirm_transaction returns the equity refusal and passes the owner's acknowledgement (A2)", async () => {
+    const refusal = { error: "Dividend exceeds retained earnings", category: "dividend_exceeds_retained_earnings" };
+    const confirm = vi.fn().mockRejectedValueOnce(new ProtectedEquityDistributionError(refusal))
+      .mockImplementationOnce(async (_id: number, _dist: unknown, options: { equityApproval?: { onWarnings?: (w: string[]) => void } }) => {
+        options.equityApproval?.onWarnings?.(["Dividend exceeds retained earnings by 84.81 EUR"]);
+        return { code: 0, messages: [] };
+      });
+    const { handler } = getCrudToolHarness("confirm_transaction", {
+      transactions: { get: vi.fn().mockResolvedValue({ id: 1, clients_id: 99 }), confirm },
+      readonly: { getAccounts: vi.fn().mockResolvedValue([{ id: 2960, name_est: "Jaotamata kasum", account_type_est: "Omakapital", is_valid: true }]) },
+    });
+    const distributions = [{ related_table: "accounts", related_id: 2960, amount: 500 }];
+    const held = await handler({ id: 1, distributions }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(held.isError).toBe(true);
+    expect(held.content[0]!.text).toContain("dividend_exceeds_retained_earnings");
+    const done = await handler({ id: 1, distributions, dividend_over_limit_acknowledged: true }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(done.isError).toBeUndefined();
+    expect(confirm).toHaveBeenLastCalledWith(1, distributions, expect.objectContaining({
+      equityApproval: expect.objectContaining({ dividendOverLimitAcknowledged: true }),
+    }));
+    expect(done.content[0]!.text).toContain("84.81");
   });
 });
 

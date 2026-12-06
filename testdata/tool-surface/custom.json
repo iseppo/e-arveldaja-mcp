@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 103303,
+    "toolsListBytes": 103903,
     "descriptionsBytes": 15546,
-    "inputSchemasBytes": 67105,
+    "inputSchemasBytes": 67705,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5842
@@ -1214,6 +1214,10 @@
             ],
             "description": "Array of distribution rows: [{related_table: 'accounts'|'purchase_invoices'|'sale_invoices', related_id, related_sub_id?, amount}]. related_id is always REQUIRED (the account or invoice DB ID). related_sub_id is REQUIRED when related_table='accounts' and the account has dimensions — pass the dimension ID (e.g. 1360 has one sub-account per person); the API rejects dimensioned postings without it."
           },
+          "dividend_over_limit_acknowledged": {
+            "description": "Equity guard (as create_journal): money out booked to retained earnings/result (2960/2970) is refused when it takes the registered balance below zero or cannot be checked, unless true. Set true only after the owner reviewed the shortfall of a payout that already happened.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Transaction ID",
             "exclusiveMinimum": 0,
@@ -1222,6 +1226,10 @@
           },
           "reassign_client_to_invoice": {
             "description": "Explicit approval to replace a differing payer client on the transaction with the linked invoice's client before confirming (default false). Use when a third party paid someone else's invoice: without it the confirm is refused, because the journal's client comes from the transaction and the receivable/payable leg would land in the payer's sub-ledger. bank_account_name (the real payer's name) is never changed.",
+            "type": "boolean"
+          },
+          "share_capital_change_confirmed": {
+            "description": "Equity guard (as create_journal): a row to share capital (2900) or unpaid share capital (2950) is refused unless true. Set true only after the owner confirmed the business-register change.",
             "type": "boolean"
           }
         },
