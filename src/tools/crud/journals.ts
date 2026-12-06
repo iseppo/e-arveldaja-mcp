@@ -628,6 +628,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
               equity_exception_handle,
               stage: "confirm",
               entity_id: id,
+              document_number: journal.document_number,
             }, runtimeSafetyContext);
             if (!equity.ok) return { refusal: equity.refusal };
             warnings = equity.warnings;
@@ -706,7 +707,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
         // The journal lock (Astra full2 A2) spans the fresh read through the confirm.
         const releaseJournalLock = await acquireJournalLock(api, id);
         try {
-          api.journals.invalidateListCache();
+          // Fresh read of this journal only; the 500-id batch keeps the list cache (Fable A6).
+          api.journals.invalidateItemCache(id);
           const journal = await api.journals.get(id);
           if (journal.registered === true) {
             releaseJournalLock();
@@ -722,7 +724,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             cl_currencies_id: journal.cl_currencies_id,
             stage: "confirm",
             entity_id: id,
-          }, runtimeSafetyContext);
+            // No runtime: this tool never returns an equity_exception_handle (Fable A4).
+          });
           if (!equity.ok) {
             releaseEquityLock();
             releaseJournalLock();

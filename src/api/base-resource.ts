@@ -169,6 +169,11 @@ export class BaseResource<T> {
     this.invalidateCache();
   }
 
+  /** Drop only the cached `get(id)` of one record, so the next `get(id)` reads it live; list caches stay. */
+  invalidateItemCache(id: number): void {
+    cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
+  }
+
   protected async mutate<R>(
     operation: MutationOperation,
     entityId: number | undefined,
