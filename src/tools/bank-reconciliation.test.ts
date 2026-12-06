@@ -1864,6 +1864,36 @@ describe("reconcile_inter_account_transfers", () => {
     expect(api.transactions.delete).not.toHaveBeenCalled();
   });
 
+  it("C1 (Astra rr3): keep_side incoming keeps a held pair's journal claim, so an extra same-key transfer stays in review", async () => {
+    // Two signed A→B rows and one unsigned B→A row, same day, €500; one journal books A→B.
+    // The held pair (131/132) still claims journal 7004, so row 133 cannot be its sole claimant.
+    const journal = {
+      id: 7004, registered: true, is_deleted: false, effective_date: "2026-03-20", operation_type: "JOURNAL",
+      document_number: null,
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: 200, type: "D", amount: 500, is_deleted: false },
+        { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 500, is_deleted: false },
+      ],
+    };
+    const { handler, api } = setupInterAccountTool({
+      transactions: [
+        { id: 131, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T131 Transfer to SEB [source_direction=OUT]" },
+        { id: 132, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer to LHV" },
+        { id: 133, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T133 Transfer to SEB [source_direction=OUT]" },
+      ],
+      bankAccounts,
+      journals: [journal],
+    });
+
+    const payload = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: false, keep_side: "incoming" })).content[0]!.text);
+
+    expect(payload.already_handled.map(row => row.transaction_id)).not.toContain(133);
+    expect(payload.ambiguous_pairs).toEqual([expect.objectContaining({ outgoing_transaction_id: 131, candidate_incoming_transaction_ids: [132], code: "direction_unresolved" })]);
+    expect(payload.ambiguous_refless.flatMap(row => row.transaction_ids)).toContain(133);
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+    expect(api.transactions.delete).not.toHaveBeenCalled();
+  });
+
   it("confirms reciprocal same-type own-IBAN transfers with a single journal and deletes the signed duplicate when execute=true", async () => {
     // Same single-journal invariant as the C/D case — confirming one same-type
     // row creates the full journal; the reciprocal PROJECT row, signed

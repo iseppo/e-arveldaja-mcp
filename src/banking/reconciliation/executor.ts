@@ -1542,8 +1542,11 @@ export async function runInterAccountMatching(
     // #11 keep_side "incoming", as in Phase 1: only a checksum-verified CRDT
     // marker on the incoming leg lets it be confirmed; else review. Checked
     // before existing-journal matching, so an unproven incoming leg is never
-    // reported as already journalized (Astra rr2 C1).
+    // reported as already journalized (Astra rr2 C1). The held source still
+    // claims its matching journal, so a later same-key row cannot become that
+    // journal's sole claimant (Astra rr3).
     if (keepIncoming && verifiedCamtDirection(counterpart) !== "incoming") {
+      resolveExistingJournal(source, counterpart.accounts_dimensions_id, distributionAmount, maxGap, true);
       ambiguousPairs.push({
         outgoing_transaction_id: sourceId,
         amount: source.amount,
