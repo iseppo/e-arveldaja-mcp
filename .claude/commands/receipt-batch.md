@@ -156,7 +156,7 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 
 , then link it through the **Reconcile Bank** workflow
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->.
-- A `payment_text_names_other_invoice` warning or an entry in `bank_match.candidate.reasons` means the payment text names multiple invoices or identifies a different purchase invoice of the same supplier. That payment stays unlinked. Review the original payment text, the named invoices and the split of the amount with the owner through **Reconcile Bank** before offering a bank confirmation. The receipt's invoice can still be created and confirmed if the approved effect covers it. If execution reports a retained invoice, inspect that invoice first and leave its bank link for fresh review.
+- A `payment_text_names_other_invoice` warning or an entry in `bank_match.candidate.reasons` means the payment text names multiple invoices, identifies a different purchase invoice of the same supplier, or names one invoice number that is not in the books yet. That payment stays unlinked. Review the original payment text, the named invoices and the split of the amount with the owner through **Reconcile Bank** before offering a bank confirmation. The receipt's invoice can still be created and confirmed if the approved effect covers it. If execution reports a retained invoice, inspect that invoice first and leave its bank link for fresh review.
 
 ### Step 3: Approval gate
 

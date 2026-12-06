@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countedNamedNumbers, describeNamedNumbers, exactSplitDistribution, invoiceNumbersNamedInText, otherNamedInvoice, readNamedNumbers, splitPaymentOf, withLedgerNumbers, type NamedInvoicePoolEntry } from "./document-reference.js";
+import { countedNamedNumbers, describeNamedNumbers, exactSplitDistribution, invoiceNumbersNamedInText, otherNamedInvoice, readNamedNumbers, splitPaymentOf, unknownNamedNumber, withLedgerNumbers, type NamedInvoicePoolEntry } from "./document-reference.js";
 
 describe("invoiceNumbersNamedInText", () => {
   it("reads the token behind an invoice-number label", () => {
@@ -158,5 +158,64 @@ describe("payment text review hardening (Neon round 3)", () => {
       .toBe("Ä-128 → purchase_invoice #1, open, 100.00 EUR; Arve 129 → purchase_invoice #2, open, 100.00 EUR");
     expect(describeNamedNumbers(readNamedNumbers(new Set(["12\u202e8"]), 5, "purchase_invoice", [inv(3, "12\u202e8")])))
       .toBe("(unprintable number) → purchase_invoice #3, open, 100.00 EUR");
+  });
+});
+
+describe("unknownNamedNumber (Astra D1)", () => {
+  const entry = (id: number, number: string, clients_id = 77, status = "CONFIRMED"): NamedInvoicePoolEntry =>
+    ({ type: "purchase_invoice", id, number, clients_id, status });
+  const pool = [entry(1, "127")];
+  const read = (text: string, own: string | null | undefined, invoices = pool) =>
+    unknownNamedNumber(invoiceNumbersNamedInText(text), 77, "purchase_invoice", invoices, own);
+
+  it("returns the one named number no invoice of the client carries", () => {
+    expect(read("Arve nr 128", "127")).toBe("128");
+    expect(read("Arve nr 128", "127", [...pool, entry(2, "128", 99)])).toBe("128");
+  });
+
+  it("leaves the own number, unlabelled text and several numbers alone", () => {
+    expect(read("Arve nr 127", "127")).toBeUndefined();
+    expect(read("Meening oktoober", "127")).toBeUndefined();
+    expect(read("Arve nr 127, 128", "127")).toBeUndefined();
+  });
+
+  it("leaves a number an invoice of the client carries to the other checks", () => {
+    expect(read("Arve nr 128", "127", [...pool, entry(2, "128", 77, "VOID")])).toBeUndefined();
+    expect(read("Arve nr 128", "127", [...pool, entry(2, "128")])).toBeUndefined();
+  });
+
+  it("tolerates the own number written differently", () => {
+    expect(read("Arve nr 128", "INV-2026-128")).toBeUndefined();
+    expect(read("Arve nr 2026-128", "128")).toBeUndefined();
+    expect(read("Arve nr 127", "I27")).toBeUndefined();
+    expect(read("Arve INV-1023", "INV-1O23")).toBeUndefined();
+  });
+
+  it("needs three characters for the suffix tolerance", () => {
+    expect(read("Arve nr 28", "127")).toBe("28");
+    expect(read("Arve nr 28", "1128")).toBe("28");
+  });
+
+  it("cannot tell a differing number without a real own number", () => {
+    expect(read("Arve nr 128", "")).toBeUndefined();
+    expect(read("Arve nr 128", null)).toBeUndefined();
+    expect(read("Arve nr 128", "AUTO-20261130-1")).toBeUndefined();
+  });
+
+  it("ignores a date, period or amount and keeps a dashed year-month", () => {
+    expect(read("Arve 11.2026", "127")).toBeUndefined();
+    expect(read("Arve 30.11.2026", "127")).toBeUndefined();
+    expect(read("Arve 240.00", "127")).toBeUndefined();
+    expect(read("Arve 2026-11", "127")).toBe("2026-11");
+  });
+
+  it("ignores the payment's own structured reference copied into the text", () => {
+    const named = invoiceNumbersNamedInText("Arve 202618");
+    expect(unknownNamedNumber(named, 77, "purchase_invoice", pool, "127", "202618")).toBeUndefined();
+    expect(unknownNamedNumber(named, 77, "purchase_invoice", pool, "127", "999999")).toBe("202618");
+  });
+
+  it("needs the client", () => {
+    expect(unknownNamedNumber(invoiceNumbersNamedInText("Arve nr 128"), null, "purchase_invoice", pool, "127")).toBeUndefined();
   });
 });

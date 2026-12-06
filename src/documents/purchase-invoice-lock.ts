@@ -21,6 +21,57 @@ export async function withPurchaseInvoiceLock<T>(
   finally { if (tails.get(key) === tail) tails.delete(key); }
 }
 
+export type PurchaseIntakeDuplicateScan = {
+  kind: "number" | "amount_date" | "amount_date_other_number";
+  invoiceIds: number[];
+  comparisonUnavailable?: Array<"gross_price" | "invoice_date">;
+};
+
+export type PurchaseIntakeDuplicateRefusal = {
+  error: string;
+  category: "purchase_duplicate_comparison_required" | "duplicate_purchase_invoice" | "possible_duplicate_purchase_invoice";
+  retry?: "never";
+  existing_invoice_ids?: number[];
+  next_action: string;
+};
+
+/**
+ * The refusal for a scan result, or undefined when the intake may proceed.
+ * `allowDuplicate` (allow_duplicate_invoice_number) lifts a number or
+ * other-number match, never a blank-number amount/date match or a missing comparison value.
+ */
+export function purchaseIntakeDuplicateRefusal(
+  duplicates: PurchaseIntakeDuplicateScan,
+  allowDuplicate: boolean | undefined,
+): PurchaseIntakeDuplicateRefusal | undefined {
+  if (duplicates.comparisonUnavailable) {
+    return { category: "purchase_duplicate_comparison_required", retry: "never",
+      error: (duplicates.kind === "amount_date"
+        ? "Blank invoice numbers require a positive finite supplied gross_price and a valid invoice_date for duplicate review."
+        : "The same-supplier amount/date duplicate review needs a nonzero gross and a valid invoice_date.") +
+        ` Missing or invalid: ${duplicates.comparisonUnavailable.join(", ")}.`,
+      next_action: "Supply the original document comparison values and review again before creating." };
+  }
+  const ids = duplicates.invoiceIds;
+  if (ids.length === 0 || (duplicates.kind !== "amount_date" && allowDuplicate === true)) return undefined;
+  if (duplicates.kind === "amount_date_other_number") {
+    return {
+      error: "A live purchase invoice of the same supplier with the same gross and a date within 7 days already exists under a different invoice number",
+      category: "possible_duplicate_purchase_invoice",
+      existing_invoice_ids: ids,
+      next_action: `Compare with purchase invoice(s) ${ids.join(", ")}: it may be the same invoice with a misread number. ` +
+        "If this is a separate invoice, pass allow_duplicate_invoice_number=true.",
+    };
+  }
+  return {
+    error: `A live purchase invoice with the same supplier and ${duplicates.kind === "number" ? "invoice number" : "amount/date"} already exists`,
+    category: duplicates.kind === "number" ? "duplicate_purchase_invoice" : "possible_duplicate_purchase_invoice",
+    existing_invoice_ids: ids,
+    next_action: `Review purchase invoice(s) ${ids.join(", ")}; invalidate the existing one first if this is a deliberate re-booking, ` +
+      "or pass allow_duplicate_invoice_number=true if the supplier genuinely reuses this number (e.g. across years).",
+  };
+}
+
 /** Run inside the intake FIFO, after waiting, immediately before create. */
 export async function scanPurchaseIntakeDuplicates(
   api: Pick<ApiContext, "purchaseInvoices">,
@@ -28,8 +79,10 @@ export async function scanPurchaseIntakeDuplicates(
     supplierClientId: number; invoiceNumber: string; grossPrice?: number; invoiceDate?: string; currency?: string;
     /** Gross the totals rules derive from the items; compared only for a numbered invoice when no gross was supplied. */
     derivedGrossPrice?: number;
+    /** The draft being confirmed: never its own duplicate. */
+    excludeInvoiceId?: number;
   },
-): Promise<{ kind: "number" | "amount_date" | "amount_date_other_number"; invoiceIds: number[]; comparisonUnavailable?: Array<"gross_price" | "invoice_date"> }> {
+): Promise<PurchaseIntakeDuplicateScan> {
   const numbered = normalizeInvoiceNumberForComparison(candidate.invoiceNumber).length > 0;
   if (!numbered) {
     const unavailable: Array<"gross_price" | "invoice_date"> = [];
@@ -40,7 +93,8 @@ export async function scanPurchaseIntakeDuplicates(
     if (unavailable.length) return { kind: "amount_date", invoiceIds: [], comparisonUnavailable: unavailable };
   }
   api.purchaseInvoices.invalidateListCache();
-  const rows = await api.purchaseInvoices.listAll();
+  const rows = (await api.purchaseInvoices.listAll())
+    .filter(row => candidate.excludeInvoiceId === undefined || row.id !== candidate.excludeInvoiceId);
   // An absent number has no exact-number match. Keep the existing amount/date
   // window and currency, rather than inventing a number or comparing FX sums.
   const eligible = numbered ? rows : rows.filter(row => (row.cl_currencies_id ?? "EUR") === (candidate.currency ?? "EUR"));

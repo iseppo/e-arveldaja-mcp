@@ -15,7 +15,7 @@ import { transactionCurrency } from "./amount-resolution.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
-import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, voidedNamedInvoiceNote } from "./document-reference.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
@@ -451,7 +451,9 @@ export function computeExactMatchProjection(
 
     // A known reference conflict or explicit list needs review before allocating the whole payment.
     const namedOther = otherNamedInvoice(namedNumbers, match, namedInvoicePool);
-    if (namedOther !== undefined || countedNamedNumbers(namedNumbers, match.clients_id, match.type, readingPool, match.number).size > 1) {
+    if (namedOther !== undefined || countedNamedNumbers(namedNumbers, match.clients_id, match.type, readingPool, match.number).size > 1
+      // Astra D1: one named number, not the match's own, that no invoice of the client carries yet.
+      || unknownNamedNumber(namedNumbers, match.clients_id, match.type, readingPool, match.number, tx.ref_number) !== undefined) {
       skipped.push({ transaction_id: tx.id, reason: paymentTextHoldReason(payment, match, namedNumbers, readingPool) });
       continue;
     }

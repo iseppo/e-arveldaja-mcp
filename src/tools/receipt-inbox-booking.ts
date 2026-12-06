@@ -9,7 +9,7 @@ import { REDUCED_VAT_RATES, STANDARD_VAT_RATE_TIMELINE, standardVatRateOn, vatRa
 import { isProjectTransaction } from "../transaction-status.js";
 import { PurchaseVatHistoricalReviewError } from "../company-vat-status.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
-import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, readNamedNumbers, withLedgerNumbers } from "../banking/reconciliation/document-reference.js";
+import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, readNamedNumbers, unknownNamedNumber, withLedgerNumbers } from "../banking/reconciliation/document-reference.js";
 import { journalReferenceKey } from "../journal-reference-scan.js";
 import { withPurchaseInvoiceLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
@@ -493,7 +493,10 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // A number carried only by a voided invoice of this supplier counts only beside another number than the receipt's own.
   const multipleInvoices = countedNamedNumbers(namedNumbers, supplierId, "purchase_invoice",
     namedInvoicePoolEntries([], context.purchaseInvoices), invoiceNumber).size > 1;
-  const candidate = rawCandidate !== undefined && (namedOther !== undefined || multipleInvoices)
+  // Astra D1: one named number, not this receipt's own, that no invoice of this supplier carries yet.
+  const namedUnknown = unknownNamedNumber(namedNumbers, supplierId, "purchase_invoice",
+    namedInvoicePoolEntries([], context.purchaseInvoices), invoiceNumber, approvedTransaction?.ref_number);
+  const candidate = rawCandidate !== undefined && (namedOther !== undefined || multipleInvoices || namedUnknown !== undefined)
     ? { ...rawCandidate, confidence: Math.min(rawCandidate.confidence, PAYMENT_TEXT_CONFLICT_CONFIDENCE),
       reasons: [...rawCandidate.reasons, PAYMENT_TEXT_NAMES_OTHER_INVOICE] }
     : rawCandidate;
@@ -510,6 +513,9 @@ export async function createAndMaybeMatchPurchaseInvoice(
   } else if (approvedTransaction !== undefined && multipleInvoices) {
     notes.push(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: payment text for transaction ${approvedTransaction.id} names several invoice numbers: ${readingText}. `
       + "The payment is not linked; ask how it is split before linking it.");
+  } else if (approvedTransaction !== undefined && namedUnknown !== undefined) {
+    notes.push(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: payment text for transaction ${approvedTransaction.id} names invoice number ${readingText}, not this receipt's number. `
+      + "The payment is not linked; enter that invoice first, or link this payment by hand if it does pay this receipt.");
   } else if (approvedTransaction !== undefined && otherReadings.some(reading => reading.state === "voided")) {
     notes.push(`Payment text for transaction ${approvedTransaction.id} also names ${describeNamedNumbers(otherReadings.filter(reading => reading.state === "voided"))}; `
       + "a voided invoice does not hold the link.");
@@ -753,6 +759,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
       const freshNumbers = withLedgerNumbers(namedNumbers, invoices);
       if (countedNamedNumbers(freshNumbers, supplierId, "purchase_invoice", namedInvoicePoolEntries([], invoices), invoiceNumber).size > 1) return [PAYMENT_TEXT_NAMES_OTHER_INVOICE];
       if (supplierId !== undefined && purchaseInvoiceNamedInPayment(freshNumbers, supplierId, invoices, invoiceNumber, createdInvoice.id) !== undefined) return [PAYMENT_TEXT_NAMES_OTHER_INVOICE];
+      if (unknownNamedNumber(freshNumbers, supplierId, "purchase_invoice", namedInvoicePoolEntries([], invoices), invoiceNumber, fresh.ref_number) !== undefined) return [PAYMENT_TEXT_NAMES_OTHER_INVOICE];
     }
     return undefined;
   };

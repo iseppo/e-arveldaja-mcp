@@ -603,7 +603,9 @@ describe("P01 bound supplier identity and public pager", () => {
     vi.mocked(extractReceiptFieldsFromText).mockReturnValueOnce({ ...fields, invoice_number: "INV-ONE", ref_number: "111" } as never).mockReturnValueOnce({ ...fields, invoice_number: "INV-TWO", ref_number: "222" } as never);
     const supplier = { name: "Supplier OU", cl_code_country: "EST" };
     vi.mocked(resolveSupplierInternal).mockResolvedValueOnce({ found: true, client: { ...supplier, id: 7 } } as never).mockResolvedValueOnce({ found: true, client: { ...supplier, id: 8 } } as never);
-    const banks = [{ ...outgoing, id: 42, clients_id: 7, ref_number: "111" }, { ...outgoing, id: 43, clients_id: null, ref_number: "222" }];
+    // Each payment names its own receipt: a payment naming another number is held (Astra D1).
+    const banks = [{ ...outgoing, id: 42, clients_id: 7, ref_number: "111", description: "WISE:PAY invoice INV-ONE [source_direction=OUT]" },
+      { ...outgoing, id: 43, clients_id: null, ref_number: "222", description: "WISE:PAY invoice INV-TWO [source_direction=OUT]" }];
     const { api } = makeApi();
     (api as any).transactions.listAll.mockResolvedValue(banks);
     (api as any).transactions.get = vi.fn(async (id: number) => banks.find(bank => bank.id === id));
@@ -2909,5 +2911,58 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!dry.ok) throw new Error("dry run failed");
     expect(dry.value.results[0]!.status).toBe("needs_review");
+  });
+});
+
+describe("mixed fixed-asset supplier history goes to review (Astra D3)", () => {
+  const conflictNote = "supplier_history_conflict: recent invoices of this supplier book to a fixed-asset account and to other accounts (1830, 5230, newest first); the newest (invoice 1) was used";
+
+  beforeEach(async () => {
+    const fallback = await vi.importActual<typeof import("../invoice-extraction-fallback.js")>("../invoice-extraction-fallback.js");
+    vi.mocked(summarizeInvoiceExtraction).mockImplementation(fallback.summarizeInvoiceExtraction);
+    vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
+      supplier_name: "Supplier OÜ", supplier_vat_no: "EE100000010", invoice_number: "INV-1", invoice_date: "2026-03-20",
+      due_date: "2026-03-20", total_net: 1000, total_vat: 240, total_gross: 1240, currency: "EUR", description: "Annual plan", raw_text: "ignored",
+    } as never);
+  });
+
+  function primeSuggestion(note: string | undefined, account = 1830) {
+    vi.mocked(suggestBookingInternal).mockResolvedValue({
+      item: { custom_title: "Annual plan", amount: 1, cl_purchase_articles_id: 501, purchase_accounts_id: account },
+      source: "supplier_history", matched_invoice_id: 1,
+      suggested_purchase_article: { id: 501, name: "Computers" },
+      ...(note ? { history_conflict_note: note } : {}),
+    } as never);
+  }
+
+  it("holds create_and_confirm with the conflict note and a medium signal", async () => {
+    primeSuggestion(conflictNote);
+    const { api, spies } = makeApi();
+    const ops = makeOperations(api);
+    const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error("dry run failed");
+    const result = dry.value.results[0]!;
+    expect(result.llm_fallback?.confidence).toBe("medium");
+    expect(result.llm_fallback?.confidence_signals).toContain("booking_history_conflict");
+    expect(result.notes).toContain(conflictNote);
+    const executed = await ops.runBatch({ ...baseRun, executionMode: "create_and_confirm", dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create_and_confirm });
+    if (!executed.ok) throw new Error("execution failed");
+    expect(executed.value.results[0]!.status).toBe("needs_review");
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it.each([5230, 5240])("keeps a stable or expense-only history automatic (account %s)", async account => {
+    primeSuggestion(undefined, account);
+    const { api, spies } = makeApi();
+    const ops = makeOperations(api);
+    const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error("dry run failed");
+    const result = dry.value.results[0]!;
+    expect(result.llm_fallback?.confidence).toBe("high");
+    expect(result.llm_fallback?.confidence_signals ?? []).not.toContain("booking_history_conflict");
+    const executed = await ops.runBatch({ ...baseRun, executionMode: "create_and_confirm", dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create_and_confirm });
+    if (!executed.ok) throw new Error("execution failed");
+    expect(spies.createAndSetTotals).toHaveBeenCalledOnce();
+    expect(spies.confirmWithTotals).toHaveBeenCalledOnce();
   });
 });

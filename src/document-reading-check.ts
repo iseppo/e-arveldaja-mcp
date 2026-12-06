@@ -208,6 +208,7 @@ export const READING_SIGNAL_CLASS = {
   supplier_resolution_failed: "unattended_gate",
   booking_from_history: "unattended_gate",
   improbable_fixed_asset: "unattended_gate",
+  booking_history_conflict: "unattended_gate",
   missing_supplier_vat_on_est_invoice: "unattended_gate",
 } as const satisfies Record<SignalName, SignalClass>;
 

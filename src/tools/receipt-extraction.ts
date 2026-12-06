@@ -376,6 +376,14 @@ export interface BookingSuggestion {
    * is not silently trusted as complete.
    */
   history_partial_note?: string;
+  /**
+   * Astra D3: set when no line matched the description by title, the default
+   * pick (newest invoice's first line) books to a different account than the
+   * same pick on the other recent invoices, and one of those accounts is a
+   * fixed asset. Account ids only (titles are untrusted text). Routes the
+   * receipt to review.
+   */
+  history_conflict_note?: string;
 }
 
 export const CATEGORY_KEYWORD_MAP: Array<{
@@ -4953,16 +4961,9 @@ async function suggestBookingInternalImpl(
   const withHistoryNote = (suggestion: BookingSuggestion | undefined): BookingSuggestion | undefined =>
     suggestion && historyPartialNote ? { ...suggestion, history_partial_note: historyPartialNote } : suggestion;
 
-  for (const settled of settledInvoices) {
-    if (settled.status !== "fulfilled") continue;
-    const fullInvoice = settled.value;
-    if (!fullInvoice) continue;
-    const matchedItem = fullInvoice.items?.find(item =>
-      item.custom_title?.toLowerCase().includes(description.toLowerCase())
-    ) ?? fullInvoice.items?.[0];
-
-    if (!matchedItem?.cl_purchase_articles_id) continue;
-
+  const fetched = settledInvoices.flatMap(settled => settled.status === "fulfilled" && settled.value ? [settled.value] : []);
+  type FetchedInvoice = (typeof fetched)[number];
+  const build = (fullInvoice: FetchedInvoice, matchedItem: PurchaseInvoiceItem): BookingSuggestion => {
     const suggestedArticle = context.purchaseArticlesWithVat.find(article => article.id === matchedItem.cl_purchase_articles_id);
     const suggestedAccount = matchedItem.purchase_accounts_id
       ? context.accounts.find(account => account.id === matchedItem.purchase_accounts_id)
@@ -4975,7 +4976,7 @@ async function suggestBookingInternalImpl(
       ? historyTitle
       : withoutHistoryTitlePeriod(historyTitle) || suggestedArticle?.name_est || suggestedArticle?.name_eng || description;
 
-    return withHistoryNote({
+    return {
       source: "supplier_history",
       matched_invoice_id: fullInvoice.id,
       matched_invoice_number: fullInvoice.number,
@@ -4995,7 +4996,42 @@ async function suggestBookingInternalImpl(
         custom_title: title,
         amount: 1,
       },
-    });
+    };
+  };
+
+  // Pass 1 (Astra D3): a line whose title contains the description, on any
+  // fetched invoice, newest first, before any default pick.
+  const lowered = description.toLowerCase();
+  if (lowered.trim() !== "") {
+    for (const fullInvoice of fetched) {
+      const matchedItem = fullInvoice.items?.find(item =>
+        item.cl_purchase_articles_id && item.custom_title?.toLowerCase().includes(lowered));
+      if (matchedItem) return withHistoryNote(build(fullInvoice, matchedItem));
+    }
+  }
+
+  // Pass 2: the newest invoice whose first line carries an article.
+  const firstLines = fetched.flatMap(fullInvoice => {
+    const first = fullInvoice.items?.[0];
+    return first?.cl_purchase_articles_id ? [{ fullInvoice, first }] : [];
+  });
+  const picked = firstLines[0];
+  if (picked) {
+    const suggestion = build(picked.fullInvoice, picked.first);
+    // The default pick is unstable when the same pick on the other recent
+    // invoices books elsewhere. Owner decision 2026-12-06: only a positively
+    // known fixed-asset account among those makes it a review.
+    const firstLineAccounts = [...new Set(firstLines.flatMap(({ first }) => {
+      const account = first.purchase_accounts_id
+        ?? context.purchaseArticlesWithVat.find(article => article.id === first.cl_purchase_articles_id)?.accounts_id;
+      return account === undefined ? [] : [account];
+    }))];
+    const fixedAssetInvolved = firstLineAccounts.some(id => context.accounts.find(account => account.id === id)?.is_fixed_asset === true);
+    if (firstLineAccounts.length > 1 && fixedAssetInvolved) {
+      suggestion.history_conflict_note = "supplier_history_conflict: recent invoices of this supplier book to a fixed-asset account and to other accounts " +
+        `(${firstLineAccounts.join(", ")}, newest first); the newest (invoice ${picked.fullInvoice.id}) was used`;
+    }
+    return withHistoryNote(suggestion);
   }
 
   return withHistoryNote(buildKeywordSuggestion(

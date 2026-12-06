@@ -39,6 +39,12 @@ export interface ExtractionConfidenceSignals {
   /** Booking suggestion proposes a fixed-asset account for an implausibly small invoice. */
   improbable_fixed_asset?: boolean;
   /**
+   * Supplier history disagrees on the account of the default pick and one of
+   * the accounts is a fixed asset (Astra D3): the newest invoice's line may be
+   * the wrong treatment for this receipt.
+   */
+  booking_history_conflict?: boolean;
+  /**
    * Reverse-charge was set via the foreign-supplier default (#18) — i.e.
    * not by an explicit phrase in the document and not by supplier history.
    * The default is convenient for the SaaS/service common case but wrong
@@ -322,6 +328,7 @@ export function summarizeInvoiceExtraction(
 
   if (signals?.supplier_resolution_failed) mediumSignals.push("supplier_resolution_failed");
   if (signals?.improbable_fixed_asset) mediumSignals.push("improbable_fixed_asset");
+  if (signals?.booking_history_conflict) mediumSignals.push("booking_history_conflict");
   if (signals?.foreign_reverse_charge_default_unverified) mediumSignals.push("foreign_reverse_charge_default_unverified");
   if (signals?.missing_supplier_vat_on_est_invoice) mediumSignals.push("missing_supplier_vat_on_est_invoice");
   if (signals?.partial_ocr_failure) mediumSignals.push("partial_ocr_failure");

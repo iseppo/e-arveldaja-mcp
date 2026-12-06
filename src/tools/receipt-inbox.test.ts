@@ -22,6 +22,7 @@ import {
   deriveOwnCompanyRegistryCode,
   detectSelfVatOnly,
   detectSelfRegCodeOnly,
+  resolveClassificationSuggestion,
   resolveSupplierFromTransaction,
   selectBatchBankTransactions,
   shouldGateCreation,
@@ -2080,5 +2081,52 @@ describe("applyReverseChargeAutoDetection — phrase path requires VAT registrat
     const registered = { source: "keyword_match", item: { custom_title: "x" } } as any;
     applyReverseChargeAutoDetection(registered, { raw_text: "Reverse charge applies" } as any, { found: false, created: false } as any, true, notes);
     expect(registered.item.reversed_vat_id).toBe(1);
+  });
+});
+
+describe("classification follows mixed fixed-asset supplier history only after review (Astra D3)", () => {
+  type HistoryItem = { custom_title: string; cl_purchase_articles_id: number; purchase_accounts_id: number };
+  const LAPTOP: HistoryItem = { custom_title: "Sülearvuti Lenovo", cl_purchase_articles_id: 20, purchase_accounts_id: 1830 };
+  const SOFTWARE: HistoryItem = { custom_title: "Software subscription", cl_purchase_articles_id: 10, purchase_accounts_id: 5230 };
+  const HOSTING: HistoryItem = { custom_title: "Hosting", cl_purchase_articles_id: 11, purchase_accounts_id: 5240 };
+
+  async function resolve(newest: HistoryItem, older: HistoryItem) {
+    const items: Record<number, HistoryItem[]> = { 1: [newest], 2: [older] };
+    const api = { purchaseInvoices: { get: vi.fn(async (id: number) => ({ id, number: `INV-${id}`, liability_accounts_id: 2310, items: items[id] })) } };
+    const context = {
+      purchaseInvoices: [
+        { id: 1, clients_id: 7, status: "CONFIRMED", create_date: "2026-11-01" },
+        { id: 2, clients_id: 7, status: "CONFIRMED", create_date: "2026-06-01" },
+      ],
+      purchaseArticlesWithVat: [
+        { id: 10, name_est: "Tarkvara", name_eng: "Software", accounts_id: 5230 },
+        { id: 11, name_est: "Majutus", name_eng: "Hosting", accounts_id: 5240 },
+        { id: 20, name_est: "Arvutid", name_eng: "Computers", accounts_id: 1830 },
+      ],
+      accounts: [
+        { id: 1830, name_est: "Arvutid", name_eng: "Computers", is_fixed_asset: true, is_valid: true },
+        { id: 5230, name_est: "Tarkvara", name_eng: "Software", is_fixed_asset: false, is_valid: true },
+        { id: 5240, name_est: "Serveriteenus", name_eng: "Hosting", is_fixed_asset: false, is_valid: true },
+      ],
+    };
+    const transaction = { id: 42, clients_id: 7, amount: 1240, date: "2026-11-20", description: "Annual plan", status: "PROJECT" };
+    const group = { normalized_counterparty: "supplier", display_counterparty: "Supplier OÜ", transactions: [transaction] };
+    const classification = { category: "saas_subscriptions", apply_mode: "purchase_invoice", recurring: false, similar_amounts: false, reasons: [] };
+    return resolveClassificationSuggestion(api as never, context as never, [{ id: 7, name: "Supplier OÜ", is_deleted: false }] as never, group as never, classification as never);
+  }
+
+  it("routes a fixed-asset / expense conflict to review with the note", async () => {
+    const result = await resolve(LAPTOP, SOFTWARE);
+    expect(result.applyMode).toBe("review_only");
+    expect(result.suggestion.reason).toContain("supplier_history_conflict");
+  });
+
+  it.each([
+    ["the same account", SOFTWARE, SOFTWARE],
+    ["two expense accounts", SOFTWARE, HOSTING],
+  ])("keeps %s automatic", async (_label, newest, older) => {
+    const result = await resolve(newest, older);
+    expect(result.applyMode).toBe("purchase_invoice");
+    expect(result.suggestion.reason).not.toContain("supplier_history_conflict");
   });
 });

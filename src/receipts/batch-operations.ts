@@ -740,6 +740,10 @@ async function processSingleReceipt(
       if (bookingSuggestion.history_partial_note) {
         notes.push(bookingSuggestion.history_partial_note);
       }
+      if (bookingSuggestion.history_conflict_note) {
+        notes.push(bookingSuggestion.history_conflict_note);
+        signals.booking_history_conflict = true;
+      }
       applyReverseChargeAutoDetection(bookingSuggestion, extracted, supplierResolution, context.isVatRegistered, notes);
       const limitedVatNote = context.companyVatStatus
         ? limitedVatPointOfUseNote(context.companyVatStatus, supplierResolution.client ?? supplierResolution.preview_client)

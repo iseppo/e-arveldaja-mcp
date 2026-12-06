@@ -660,6 +660,11 @@ export async function resolveClassificationSuggestion(
         group.normalized_counterparty, { bookingSuggestion },
       );
       if (reverseNote) suggestion.reason += ` ${reverseNote}`;
+      // Astra D3: mixed fixed-asset / other history is shown for review.
+      if (bookingSuggestion.history_conflict_note) {
+        suggestion.reason += ` ${bookingSuggestion.history_conflict_note}`;
+        return { applyMode: "review_only", suggestion };
+      }
       return {
         applyMode: classification.apply_mode,
         suggestion,

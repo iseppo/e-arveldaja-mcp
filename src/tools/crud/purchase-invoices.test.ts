@@ -1,0 +1,144 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { registerPurchaseInvoiceTools, type CreatePurchaseInvoicePayload, type PurchaseInvoiceDuplicateRefusalPayload } from "./purchase-invoices.js";
+import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
+import { logAudit } from "../../audit-log.js";
+import type { PurchaseInvoice } from "../../types/api.js";
+
+vi.mock("../../audit-log.js", () => ({ logAudit: vi.fn() }));
+
+// Astra D2: the granular create / handle-free confirm run the same intake
+// duplicate scan as every other purchase writer.
+
+type Result = { isError?: boolean; content: Array<{ text: string }> };
+
+const LEDGER_INVOICE: Partial<PurchaseInvoice> = {
+  id: 501, clients_id: 42, number: "INV-1O23", create_date: "2026-11-10", gross_price: 240,
+  cl_currencies_id: "EUR", status: "CONFIRMED",
+};
+
+function harness(rows: Array<Partial<PurchaseInvoice>>, draft?: Partial<PurchaseInvoice>) {
+  const order: string[] = [];
+  const purchaseInvoices = {
+    connectionFingerprint: "d2-test",
+    invalidateListCache: vi.fn(() => { order.push("invalidate"); }),
+    listAll: vi.fn(async () => { order.push("listAll"); return structuredClone(rows); }),
+    get: vi.fn(async () => structuredClone(draft)),
+    createAndSetTotals: vi.fn(async () => ({ id: 777 })),
+    confirmWithTotals: vi.fn(async () => ({ code: 200, messages: [] })),
+  };
+  const api = {
+    purchaseInvoices,
+    readonly: {
+      getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }),
+      getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
+      getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }]),
+      getAccountDimensions: vi.fn().mockResolvedValue([]),
+    },
+  };
+  const server = { registerTool: vi.fn() };
+  registerPurchaseInvoiceTools(server as never, api as never);
+  const handler = (name: string) => server.registerTool.mock.calls.find(([n]) => n === name)![2] as (args: Record<string, unknown>) => Promise<Result>;
+  return { api, order, create: handler("create_purchase_invoice"), confirm: handler("confirm_purchase_invoice") };
+}
+
+function createArgs(changes: Record<string, unknown> = {}) {
+  return {
+    clients_id: 42, client_name: "Supplier OÜ", number: "INV-1023", create_date: "2026-11-12", journal_date: "2026-11-12",
+    term_days: 14, vat_price: 46.45, gross_price: 240,
+    items: [{ cl_purchase_articles_id: 45, custom_title: "Service", total_net_price: 193.55 }],
+    ...changes,
+  };
+}
+
+beforeEach(() => vi.mocked(logAudit).mockClear());
+
+describe("create_purchase_invoice duplicate guard (Astra D2)", () => {
+  it("refuses the same supplier, gross and nearby date under a misread number", async () => {
+    const w = harness([LEDGER_INVOICE]);
+    const result = await w.create(createArgs());
+    expect(result.isError).toBe(true);
+    const payload = parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text);
+    expect(payload.category).toBe("possible_duplicate_purchase_invoice");
+    expect(payload.existing_invoice_ids).toEqual([501]);
+    expect(w.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(logAudit).not.toHaveBeenCalled();
+  });
+
+  it("refuses the same normalized invoice number at any amount", async () => {
+    const w = harness([LEDGER_INVOICE]);
+    const result = await w.create(createArgs({ number: "inv 1o23", gross_price: 999, vat_price: 0, items: [{ cl_purchase_articles_id: 45, custom_title: "Service", total_net_price: 999, vat_rate_dropdown: "0" }] }));
+    const payload = parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text);
+    expect(payload.category).toBe("duplicate_purchase_invoice");
+    expect(payload.existing_invoice_ids).toEqual([501]);
+    expect(w.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it("creates with allow_duplicate_invoice_number and reports the acknowledged invoices", async () => {
+    const w = harness([LEDGER_INVOICE]);
+    const result = await w.create(createArgs({ allow_duplicate_invoice_number: true }));
+    expect(result.isError).toBeUndefined();
+    const payload = parseToolPayload<CreatePurchaseInvoicePayload>(result.content[0]!.text);
+    expect(payload.id).toBe(777);
+    expect(payload.duplicate_override_invoice_ids).toEqual([501]);
+    expect(w.api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+    expect(vi.mocked(logAudit).mock.calls[0]![0].details).toMatchObject({ duplicate_override_invoice_ids: [501] });
+  });
+
+  it("creates the next monthly invoice of the same amount without a warning", async () => {
+    const w = harness([LEDGER_INVOICE]);
+    const result = await w.create(createArgs({ number: "INV-1053", create_date: "2026-12-10", journal_date: "2026-12-10" }));
+    expect(result.isError).toBeUndefined();
+    const payload = parseToolPayload<CreatePurchaseInvoicePayload>(result.content[0]!.text);
+    expect(payload.duplicate_override_invoice_ids).toBeUndefined();
+    expect(w.api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["void", { status: "VOID" }],
+    ["another supplier", { clients_id: 99 }],
+    ["another currency", { cl_currencies_id: "USD" }],
+  ])("creates when the ledger invoice is of %s", async (_label, change) => {
+    const w = harness([{ ...LEDGER_INVOICE, ...change }]);
+    const result = await w.create(createArgs());
+    expect(result.isError).toBeUndefined();
+    expect(w.api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+  });
+
+  it("reads the ledger uncached", async () => {
+    const w = harness([]);
+    await w.create(createArgs());
+    expect(w.order.slice(0, 2)).toEqual(["invalidate", "listAll"]);
+  });
+});
+
+describe("confirm_purchase_invoice handle-free duplicate guard (Astra D2)", () => {
+  const DRAFT: Partial<PurchaseInvoice> = {
+    id: 600, clients_id: 42, number: "INV-1023", create_date: "2026-11-12", gross_price: 240, vat_price: 46.45,
+    cl_currencies_id: "EUR", status: "PROJECT", items: [],
+  };
+
+  it("refuses a draft that duplicates a live invoice, without writing", async () => {
+    const w = harness([LEDGER_INVOICE, DRAFT], DRAFT);
+    const result = await w.confirm({ id: 600 });
+    expect(result.isError).toBe(true);
+    const payload = parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text);
+    expect(payload.category).toBe("possible_duplicate_purchase_invoice");
+    expect(payload.existing_invoice_ids).toEqual([501]);
+    expect(payload.mutation_occurred).toBe(false);
+    expect(w.api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+  });
+
+  it("confirms with allow_duplicate_invoice_number", async () => {
+    const w = harness([LEDGER_INVOICE, DRAFT], DRAFT);
+    const result = await w.confirm({ id: 600, allow_duplicate_invoice_number: true });
+    expect(result.isError).toBeUndefined();
+    expect(w.api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the draft itself out of the scan", async () => {
+    const w = harness([DRAFT], DRAFT);
+    const result = await w.confirm({ id: 600 });
+    expect(result.isError).toBeUndefined();
+    expect(w.api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledOnce();
+  });
+});

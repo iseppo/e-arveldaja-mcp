@@ -54,7 +54,7 @@ import {
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
-import { countedNamedNumbers, describeInvoiceState, invoiceLabel, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
+import { countedNamedNumbers, describeInvoiceState, invoiceLabel, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, type MatchCandidate } from "./match-score.js";
 import { hasMeaningfulComparableAmount, resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
@@ -439,10 +439,12 @@ export async function runSuggestMatches(
         : [];
       // A number carried only by a voided invoice of the client does not make this a multi-invoice payment.
       const namesMultiple = countedNamedNumbers(namedNumberKeys, bestMatch.clients_id, bestMatch.type, readingPool, bestMatch.number).size > 1;
+      // Astra D1: one named number, not the match's own, that no invoice of the client carries yet.
+      const namesUnknown = unknownNamedNumber(namedNumberKeys, bestMatch.clients_id, bestMatch.type, readingPool, bestMatch.number, tx.ref_number) !== undefined;
       // The bank reference's invoices all being paid already leaves the invoice the text names as the payment's
       // likely target: its distribution is offered, the row still needs review.
       const referencedAllPaid = referencedOthers.length > 0 && referencedOthers.every(invoice => invoice.payment_status === "PAID");
-      const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || (referencedOthers.length > 0 && !referencedAllPaid)
+      const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || (referencedOthers.length > 0 && !referencedAllPaid)
         ? undefined
         : buildSuggestedDistribution(
             bestMatch.type,
@@ -508,7 +510,7 @@ export async function runSuggestMatches(
         manualReviewNotes.push(`No single invoice matches the payment, but its text names ${describeNamedNumbers(splitOnly.readings)}. `
           + `These invoices add up exactly to the payment: ${describeSplit(splitOnly.split)}. If that is right, confirm the transaction `
           + `with this split (split_distribution: ${JSON.stringify(splitOnly.split)}).`);
-      } else if (namedOther !== undefined || namesMultiple) {
+      } else if (namedOther !== undefined || namesMultiple || namesUnknown) {
         const { note, split } = paymentTextSuggestionNote(splitPaymentOf(tx), bestMatch, namedNumberKeys, readingPool);
         splitDistribution = split;
         manualReviewNotes.push(note.replace(/\(distributions (\[.*?\])\)/u, "(split_distribution: $1)"));
