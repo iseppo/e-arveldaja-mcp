@@ -4433,6 +4433,29 @@ describe("create_journal equity guards", () => {
     expect(result.content[0]!.text).toContain("prepare_dividend_package");
   });
 
+  it("holds a storno-signed dividend C 2960 -500 / D 2650 -500 like the positive one (Astra full2 A1)", async () => {
+    const { api, handler } = harness();
+    const result = await handler({
+      effective_date: "2026-06-12",
+      postings: [{ accounts_id: 2960, type: "C", amount: -500 }, { accounts_id: 2650, type: "D", amount: -500 }],
+    }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("dividend_exceeds_retained_earnings");
+    expect(result.content[0]!.text).toContain("-84.81");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("holds a negative share-capital posting (Astra full2 A1)", async () => {
+    const { api, handler } = harness();
+    const result = await handler({
+      effective_date: "2026-05-02",
+      postings: [{ accounts_id: 2900, type: "D", amount: -2500 }, { accounts_id: 1020, type: "C", amount: -2500 }],
+    }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("share_capital_change_requires_confirmation");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
   it("holds a dividend paid straight from the bank when it exceeds retained earnings", async () => {
     const { api, handler } = harness();
     const result = await handler({
@@ -4579,6 +4602,19 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     expect(results.filter(isError)).toHaveLength(1);
     expect(text(results.find(isError))).toContain("-184.81");
     expect(l.journals.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("confirm_journal holds a storno-signed dividend draft exactly like the positive one (Astra full2 A1)", async () => {
+    const storno: P[] = [{ accounts_id: 2960, type: "C", amount: -500 }, { accounts_id: 2650, type: "D", amount: -500 }];
+    const l = ledger([draft(10, dividendPostings(500)), draft(11, storno)]);
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });
+    for (const id of [10, 11]) {
+      const held = await handler({ id });
+      expect(isError(held)).toBe(true);
+      expect(text(held)).toContain("dividend_exceeds_retained_earnings");
+      expect(text(held)).toContain("-84.81");
+    }
+    expect(l.journals.confirm).not.toHaveBeenCalled();
   });
 
   it("confirm_journal confirms an ordinary journal without a ledger scan", async () => {

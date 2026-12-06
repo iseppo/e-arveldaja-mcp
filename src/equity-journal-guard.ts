@@ -79,8 +79,13 @@ export function detectDividendShape(
   for (const p of postings) {
     // Posting currency first, then the journal's (as retainedEarningsFloor and verifiedPostingEurAmount do).
     const foreign = (p.cl_currencies_id || journalCurrency || "EUR").toUpperCase() !== "EUR";
-    const eur = p.base_amount ?? (foreign ? undefined : p.amount);
-    if (p.type === "D" && retained.has(p.accounts_id)) {
+    // Economic side: a negative (storno) amount flips the posting side, so
+    // C 2960 −500 / D 2650 −500 is the same payout as D 2960 500 / C 2650 500.
+    const negative = (p.base_amount ?? p.amount) < 0;
+    const side = negative ? (p.type === "D" ? "C" : p.type === "C" ? "D" : p.type) : p.type;
+    const signed = p.base_amount ?? (foreign ? undefined : p.amount);
+    const eur = signed === undefined ? undefined : Math.abs(signed);
+    if (side === "D" && retained.has(p.accounts_id)) {
       equityAccounts.add(p.accounts_id);
       if (eur === undefined) amountUnverified = true;
       else {
@@ -89,9 +94,9 @@ export function detectDividendShape(
       }
     }
     // An unvalued credit is left out: that can only raise the decrease (conservative).
-    if (p.type === "C" && retained.has(p.accounts_id) && eur !== undefined) netCents -= toCents(eur);
+    if (side === "C" && retained.has(p.accounts_id) && eur !== undefined) netCents -= toCents(eur);
     const type = byId.get(p.accounts_id)?.account_type_est;
-    if (p.type === "C" && (type === "Kohustused" || type === "Varad")) counterAccounts.add(p.accounts_id);
+    if (side === "C" && (type === "Kohustused" || type === "Varad")) counterAccounts.add(p.accounts_id);
   }
   if (equityAccounts.size === 0 || counterAccounts.size === 0) return null;
   return {

@@ -153,6 +153,65 @@ describe("detectDividendShape: net decrease (A10)", () => {
   });
 });
 
+describe("detectDividendShape: signed (storno) postings (Astra full2 A1)", () => {
+  it("reads C 2960 -500 / D 2650 -500 like D 2960 500 / C 2650 500", () => {
+    const positive = detectDividendShape([
+      { accounts_id: 2960, type: "D", amount: 500 },
+      { accounts_id: 2650, type: "C", amount: 500 },
+    ], chart, "EUR");
+    const storno = detectDividendShape([
+      { accounts_id: 2960, type: "C", amount: -500 },
+      { accounts_id: 2650, type: "D", amount: -500 },
+    ], chart, "EUR");
+    expect(storno).toEqual(positive);
+    expect(storno).toEqual({ equityAccounts: [2960], counterAccounts: [2650], amount: 500, netDecrease: 500, amountUnverified: false });
+  });
+
+  it("reads the side from base_amount's sign on a foreign posting", () => {
+    expect(detectDividendShape([
+      { accounts_id: 2960, type: "C", amount: -600, base_amount: -500, cl_currencies_id: "USD" },
+      { accounts_id: 1020, type: "D", amount: -600, base_amount: -500, cl_currencies_id: "USD" },
+    ], chart, "USD")).toMatchObject({ equityAccounts: [2960], counterAccounts: [1020], netDecrease: 500 });
+  });
+
+  it("does not match a negative-amount reversal of a dividend (D 2960 -500 / C 2650 -500)", () => {
+    expect(detectDividendShape([
+      { accounts_id: 2960, type: "D", amount: -500 },
+      { accounts_id: 2650, type: "C", amount: -500 },
+    ], chart, "EUR")).toBeNull();
+  });
+
+  it("still does not match the year-end close D 9000 / C 2970 or D 2970 / C 2960, signed or not", () => {
+    for (const sign of [1, -1]) {
+      const flip = (t: "D" | "C"): "D" | "C" => (sign < 0 ? (t === "D" ? "C" : "D") : t);
+      expect(detectDividendShape([
+        { accounts_id: 9000, type: flip("D"), amount: 1000 * sign },
+        { accounts_id: 2970, type: flip("C"), amount: 1000 * sign },
+      ], chart, "EUR")).toBeNull();
+      expect(detectDividendShape([
+        { accounts_id: 2970, type: flip("D"), amount: 1000 * sign },
+        { accounts_id: 2960, type: flip("C"), amount: 1000 * sign },
+      ], chart, "EUR")).toBeNull();
+    }
+  });
+
+  it("the floor subtracts the storno payout the same as the positive one (-84.81)", () => {
+    const shape = detectDividendShape([
+      { accounts_id: 2960, type: "C", amount: -500 },
+      { accounts_id: 2650, type: "D", amount: -500 },
+    ], chart, "EUR")!;
+    const registered = [journal(1, "2025-12-01", [[2960, "C", 415.19], [1020, "D", 415.19]])];
+    expect(retainedEarningsFloor(registered, chart, "2026-06-12", shape.netDecrease).balance_after).toBe(-84.81);
+  });
+
+  it("still finds a negative share-capital posting", () => {
+    expect(shareCapitalAccountsTouched([
+      { accounts_id: 2900, type: "D", amount: -2500 },
+      { accounts_id: 1020, type: "C", amount: -2500 },
+    ], chart)).toEqual([2900]);
+  });
+});
+
 describe("retainedEarningsFloor", () => {
   // Seppo OÜ 2026 shape: opening 21.74, close 11 393.45 (RIK method), dividends 11 000 then 500.
   const journals = [

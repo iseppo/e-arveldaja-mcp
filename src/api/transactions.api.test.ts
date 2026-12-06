@@ -1282,6 +1282,13 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
     expect(registered()).toHaveLength(1);
   });
 
+  it("refuses a negative (storno) 500 row to 2960 on an incoming transaction like an outgoing payout (Astra full2 A1)", async () => {
+    const { api, registered } = setup(IN);
+    const failure = await refusalOf(api.confirm(1, row(2960, -500)));
+    expect(failure).toMatchObject({ category: "dividend_exceeds_retained_earnings", retained_earnings: { balance_after: -84.81 } });
+    expect(registered()).toEqual([]);
+  });
+
   it("registers incoming 100 to 2960 without a ledger scan", async () => {
     const { api, context, registered } = setup(IN);
     await api.confirm(1, row(2960, 100));
