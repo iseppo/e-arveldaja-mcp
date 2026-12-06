@@ -253,6 +253,10 @@ function createApi(
   } as unknown as ApiContext;
 }
 
+// e-arveldaja's annual report books the year-end entries itself; these tests
+// exercise the fallback booking path, which the owner enables explicitly.
+const FALLBACK = { annual_report_outside_e_arveldaja: true } as const;
+
 function setupTool(
   toolName: string,
   options: {
@@ -282,7 +286,8 @@ function setupTool(
   // Legacy execution tests focus on accounting/partial writes; explicitly prepare
   // the same proposal first. Plan-contract regressions use the raw handlers above.
   const prepare = server.registerTool.mock.calls.find(([name]: [string]) => name === "prepare_year_end_close")![2] as Handler;
-  return async (args) => {
+  return async (rawArgs) => {
+    const args: Record<string, unknown> = { ...FALLBACK, ...rawArgs };
     if (args.confirm !== true || args.plan_handle) return handler(args);
     const preview = await prepare(args);
     const payload = parseToolPayload<YearEndClosePreview | { error: string }>(preview.content[0]!.text);
@@ -341,8 +346,8 @@ describe("year-end approved plan binding (T6/F4)", () => {
       if (!callback) throw new Error(`Missing ${name}`);
       return callback as unknown as (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
     };
-    const prepare = tool("prepare_year_end_close");
-    const execute = tool("execute_year_end_close");
+    const prepare = (args: Record<string, unknown>) => tool("prepare_year_end_close")({ ...FALLBACK, ...args });
+    const execute = (args: Record<string, unknown>) => tool("execute_year_end_close")({ ...FALLBACK, ...args });
     const preview = async (options: Record<string, unknown> = {}) => parseToolPayload<YearEndClosePreview>((await prepare({ year: 2025, ...options })).content[0]!.text);
     return { journals, journalsCreate, api, ctx, execute, preview };
   }
@@ -1464,8 +1469,8 @@ describe("execute_year_end_close partial-mutation visibility (F-YEAR-END-PARTIAL
     registerAnnualReportTools(server, api, createTestRuntimeSafetyContext());
     const handler = server.registerTool.mock.calls.find(([name]: [string]) => name === "execute_year_end_close")[2];
     const prepare = server.registerTool.mock.calls.find(([name]: [string]) => name === "prepare_year_end_close")[2];
-    const preview = parseToolPayload<YearEndClosePreview>((await prepare({ year: 2025 })).content[0]!.text);
-    const result = await handler({ year: 2025, confirm: true, plan_handle: preview.plan_handle });
+    const preview = parseToolPayload<YearEndClosePreview>((await prepare({ year: 2025, ...FALLBACK })).content[0]!.text);
+    const result = await handler({ year: 2025, ...FALLBACK, confirm: true, plan_handle: preview.plan_handle });
     expect(result.isError).toBe(true);
     expect(result.content[0]!.text).toContain("Could not determine company identity for the booking lock; retry");
     expect(journalsCreate).not.toHaveBeenCalled();
@@ -1498,10 +1503,10 @@ describe("execute_year_end_close partial-mutation visibility (F-YEAR-END-PARTIAL
     const tool = (name: string) => server.registerTool.mock.calls.find(([toolName]: [string]) => toolName === name)![2] as
       (args: Record<string, unknown>) => Promise<unknown>;
 
-    const preview = parseToolPayload<YearEndClosePreview>(((await tool("prepare_year_end_close")({ year: 2025 })) as { content: Array<{ text: string }> }).content[0]!.text);
+    const preview = parseToolPayload<YearEndClosePreview>(((await tool("prepare_year_end_close")({ year: 2025, ...FALLBACK })) as { content: Array<{ text: string }> }).content[0]!.text);
     expect(api.journals.invalidateListCache).not.toHaveBeenCalled();
 
-    await tool("execute_year_end_close")({ year: 2025, confirm: true, plan_handle: preview.plan_handle });
+    await tool("execute_year_end_close")({ year: 2025, ...FALLBACK, confirm: true, plan_handle: preview.plan_handle });
     const invalidateOrder = api.journals.invalidateListCache.mock.invocationCallOrder;
     expect(invalidateOrder).toHaveLength(1);
     expect(invalidateOrder[0]!).toBeLessThan(listAllWithPostings.mock.invocationCallOrder.at(-1)!);
@@ -1517,11 +1522,11 @@ describe("execute_year_end_close partial-mutation visibility (F-YEAR-END-PARTIAL
     registerAnnualReportTools(server as never, api, createTestRuntimeSafetyContext());
     const tool = (name: string) => server.registerTool.mock.calls.find(([toolName]) => toolName === name)![2] as
       (args: Record<string, unknown>) => Promise<unknown>;
-    const preview = parseToolPayload<YearEndClosePreview>(((await tool("prepare_year_end_close")({ year: 2025 })) as { content: Array<{ text: string }> }).content[0]!.text);
+    const preview = parseToolPayload<YearEndClosePreview>(((await tool("prepare_year_end_close")({ year: 2025, ...FALLBACK })) as { content: Array<{ text: string }> }).content[0]!.text);
     getAccounts.mockClear();
     getAccountDimensions.mockClear();
 
-    await tool("execute_year_end_close")({ year: 2025, confirm: true, plan_handle: preview.plan_handle });
+    await tool("execute_year_end_close")({ year: 2025, ...FALLBACK, confirm: true, plan_handle: preview.plan_handle });
     for (const resource of [api.transactions, api.saleInvoices, api.purchaseInvoices]) {
       expect(resource.invalidateListCache).toHaveBeenCalledTimes(1);
     }
@@ -1825,6 +1830,25 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
       const payload = parseMcpResponse((await handler({ year: 2025, confirm: true, ...args })).content[0]!.text) as Record<string, any>;
       return { payload, journalsCreate, docs: journalsCreate.mock.calls.map((call) => (call[0] as { document_number: string }).document_number) };
     }
+
+    // B3: a YEC-RESULT-YYYY moved off the year's last day is still this year's entry 1.
+    const misdatedResult = (overrides: Partial<Journal> = {}) => makeJournal("2026-01-01", [
+      makePosting(9000, "D", 50), makePosting(2970, "C", 50),
+    ], { id: 3601, document_number: "YEC-RESULT-2025", title: "Majandusaasta lõpetamine 2025", registered: true, ...overrides });
+
+    it.each([true, false])("a re-dated YEC-RESULT-2025 (registered: %s) is a mismatch with a blocked entry, never proposed again", async (registered) => {
+      const journals = [...profitYear(), misdatedResult({ registered }), handTransfer()];
+      const payload = await prepare(journals);
+      expect(payload.close_status).toEqual({ status: "partially_closed", result_entry: "mismatch", retained_transfer_entry: "exists" });
+      expect(payload.proposed_journal_entries).toEqual([]);
+      expect(payload.blocked_entries).toEqual([expect.objectContaining({ document_number: "YEC-RESULT-2025", resolution: "correct_result_entry" })]);
+      expect(payload.blocked_entries[0].reason).toContain("dated 2026-01-01 instead of 2025-12-31");
+      expect(payload.execution_status.can_execute).toBe(false);
+      expect(payload.existing_year_end_close_journals).toEqual(expect.arrayContaining([expect.objectContaining({ id: 3601, kind: "result_entry" })]));
+      const { payload: executed, journalsCreate } = await execute(journals);
+      expect(executed.error).toBe("Year-end close entry blocked");
+      expect(journalsCreate).not.toHaveBeenCalled();
+    });
 
     it("an off-date next-year transfer of the full result (e.g. 1 December) counts as entry 2 — no second YEC-RETAINED", async () => {
       const journals = [...profitYear(), transferOn("2026-12-01", 50)];
@@ -2588,11 +2612,14 @@ describe("prepare_year_end_close EMTA dividend tax check", () => {
     makeAccount({ id: 2655, balance_type: "C", account_type_est: "Kohustused", account_type_eng: "Liabilities", name_est: "Dividenditulumaksu viitvõlg", name_eng: "Dividend tax" }),
     makeAccount({ id: 5830, balance_type: "D", account_type_est: "Kulud", account_type_eng: "Expenses", name_est: "Tulumaks ettevõtlusega mitteseotud kuludelt", name_eng: "Income tax on non-business expenses" }),
     makeAccount({ id: 8900, balance_type: "D", account_type_est: "Kulud", account_type_eng: "Expenses", name_est: "Tulumaks", name_eng: "Income tax" }),
+    makeAccount({ id: 2650, balance_type: "C", account_type_est: "Kohustused", account_type_eng: "Liabilities", name_est: "Dividendivõlad", name_eng: "Dividends payable" }),
   ];
   const emtaJournals = [
     makeJournal("2025-03-12", [makePosting(8900, "D", 28.2), makePosting(2655, "C", 28.2)], { id: 2001, registered: true }),
     makeJournal("2025-04-10", [makePosting(5830, "D", 28.2), makePosting(1516, "C", 28.2)], { id: 2002, registered: true, operation_type: "EMTA_PREPAYMENT" }),
     makeJournal("2025-04-01", [makePosting(1516, "D", 28.2), makePosting(1020, "C", 28.2)], { id: 2003, registered: true }),
+    // The March payout whose CIT (100 × 22/78 = 28.21, within 1 cent) EMTA charged in April.
+    makeJournal("2025-03-20", [makePosting(2650, "D", 100), makePosting(1020, "C", 100)], { id: 2004, registered: true }),
   ];
 
   it("lists the finding and a warning in the preview, outside the plan binding", async () => {
@@ -2680,8 +2707,8 @@ describe("financial period: long first financial year (native close, period_star
     const server = { registerTool: vi.fn() } as unknown as McpServerLike;
     registerAnnualReportTools(server as never, createApi(firstYearJournals(), { journalsCreate }), createTestRuntimeSafetyContext());
     const raw = (name: string) => (server.registerTool.mock.calls.find(([n]) => n === name)![2]) as (a: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
-    const handle = parseToolPayload<YearEndClosePreview>((await raw("prepare_year_end_close")({ year: 2025, period_start: "2024-12-12" })).content[0]!.text).plan_handle;
-    const drift = parseToolPayload<PeriodRefusal>((await raw("execute_year_end_close")({ year: 2025, period_start: "2024-12-01", confirm: true, plan_handle: handle })).content[0]!.text);
+    const handle = parseToolPayload<YearEndClosePreview>((await raw("prepare_year_end_close")({ year: 2025, ...FALLBACK, period_start: "2024-12-12" })).content[0]!.text).plan_handle;
+    const drift = parseToolPayload<PeriodRefusal>((await raw("execute_year_end_close")({ year: 2025, ...FALLBACK, period_start: "2024-12-01", confirm: true, plan_handle: handle })).content[0]!.text);
     expect(drift.error_code).toBe("plan_drift");
     expect(drift.error).toContain("period_start");
   });
@@ -2776,3 +2803,231 @@ describe("financial period: long first financial year (native close, period_star
 type McpServerLike = { registerTool: ReturnType<typeof vi.fn<(name: string, ...rest: unknown[]) => void>> };
 
 const roundTo2 = (value: number) => Math.round(value * 100) / 100;
+
+describe("non-calendar financial year (1.12–30.11)", () => {
+  type Refusal = { error: string; error_code: string; details?: Record<string, unknown>; existing_year_end_close_journals?: Array<{ id: number }> };
+  const revenue = (id: number, date: string, amount: number) =>
+    makeJournal(date, [makePosting(1020, "D", amount), makePosting(3100, "C", amount)], { id, registered: true });
+  const closeNov2025 = (amount = 30000) => makeJournal("2025-11-30", [makePosting(9000, "D", amount), makePosting(2970, "C", amount)],
+    { id: 8101, registered: true, title: "Majandusaasta lõpetamine (periood: 01.12.2024-30.11.2025)" });
+  const transfer = (date: string, amount = 30000, id = 8102) =>
+    makeJournal(date, [makePosting(2970, "D", amount), makePosting(2960, "C", amount)], { id, registered: true });
+  const books = (): Journal[] => [
+    revenue(8001, "2024-12-15", 10000), revenue(8002, "2025-06-15", 20000), revenue(8003, "2025-12-15", 5000),
+    closeNov2025(), transfer("2025-12-01"),
+  ];
+  const prepare = async (journals: Journal[], args: Record<string, unknown>) =>
+    parseToolPayload<YearEndClosePreview & Refusal>((await setupTool("prepare_year_end_close", { journals })(args)).content[0]!.text);
+  const rawTools = (journals: Journal[], journalsCreate: (data: unknown) => Promise<unknown>) => {
+    const server = { registerTool: vi.fn() } as unknown as McpServerLike;
+    registerAnnualReportTools(server as never, createApi(journals, { journalsCreate }), createTestRuntimeSafetyContext());
+    return (name: string) => (server.registerTool.mock.calls.find(([n]) => n === name)![2]) as (a: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
+  };
+
+  it("year 2025 is the native period 1.12.2024–30.11.2025 and already closed", async () => {
+    const preview = await prepare(books(), { year: 2025 });
+    expect(preview.period).toEqual({ from: "2024-12-01", to: "2025-11-30", source: "native_close" });
+    expect(preview.current_year_result.net_profit).toBe(30000);
+    expect(preview.close_status.status).toBe("closed");
+    expect(preview.proposed_journal_entries).toEqual([]);
+  });
+
+  it("year 2026 follows the native pattern and proposes entries on 30.11 and 1.12", async () => {
+    const preview = await prepare(books(), { year: 2026 });
+    expect(preview.period).toEqual({ from: "2025-12-01", to: "2026-11-30", source: "native_pattern" });
+    expect(preview.current_year_result.net_profit).toBe(5000);
+    expect(preview.proposed_journal_entries.map((p) => [p.document_number, p.effective_date, p.postings.map((x) => `${x.type} ${x.accounts_id} ${x.amount}`)]))
+      .toEqual([
+        ["YEC-RESULT-2026", "2026-11-30", ["D 9000 5000", "C 2970 5000"]],
+        ["YEC-RETAINED-2026", "2026-12-01", ["D 2970 5000", "C 2960 5000"]],
+      ]);
+  });
+
+  it("executes the 2026 plan with those dates, then sees its drafts; a different period_end is plan drift", async () => {
+    const journals = books();
+    let nextId = 8201;
+    const journalsCreate = vi.fn(async (data: unknown) => {
+      journals.push({ ...(data as Journal), id: nextId, registered: false, is_deleted: false });
+      return { created_object_id: nextId++ };
+    });
+    const tool = rawTools(journals, journalsCreate);
+    const preview = parseToolPayload<YearEndClosePreview>((await tool("prepare_year_end_close")({ year: 2026, ...FALLBACK })).content[0]!.text);
+    const drift = parseToolPayload<Refusal>((await tool("execute_year_end_close")({
+      year: 2026, ...FALLBACK, period_end: "2026-11-29", confirm: true, plan_handle: preview.plan_handle,
+    })).content[0]!.text);
+    expect(drift.error_code).toBe("plan_drift");
+    expect(journalsCreate).not.toHaveBeenCalled();
+
+    const again = parseToolPayload<YearEndClosePreview>((await tool("prepare_year_end_close")({ year: 2026, ...FALLBACK })).content[0]!.text);
+    await tool("execute_year_end_close")({ year: 2026, ...FALLBACK, confirm: true, plan_handle: again.plan_handle });
+    expect(journalsCreate.mock.calls.map(([data]) => (data as Journal).effective_date)).toEqual(["2026-11-30", "2026-12-01"]);
+    const after = parseToolPayload<YearEndClosePreview>((await tool("prepare_year_end_close")({ year: 2026, ...FALLBACK })).content[0]!.text);
+    expect(after.close_status).toEqual({ status: "closed", result_entry: "exists", retained_transfer_entry: "exists" });
+    expect(after.existing_year_end_close_journals.map((j) => j.id)).toEqual([8201, 8202]);
+  });
+
+  it("recognises a hand transfer inside the next financial year only", async () => {
+    const inside = [...books().filter((j) => j.id !== 8102), transfer("2026-03-01")];
+    expect((await prepare(inside, { year: 2025 })).close_status.retained_transfer_entry).toBe("exists");
+    const outside = [...books().filter((j) => j.id !== 8102), transfer("2026-12-05")];
+    expect((await prepare(outside, { year: 2025 })).close_status.retained_transfer_entry).toBe("proposed");
+  });
+
+  it("generate_annual_report_data uses the same period and the opening position of 30.11.2024", async () => {
+    const report = await buildAnnualReportData(createApi(books()), 2025);
+    expect(report.period).toMatchObject({ from: "2024-12-01", to: "2025-11-30" });
+    expect(extractEquity(report).result_reconciliation.year_net_profit).toBe(30000);
+  });
+
+  // The six closing journals of Seppo OÜ (live read-only, 2026-12-06).
+  const SEPPO_OU_CLOSES = (): Journal[] => [
+    makeJournal("2025-11-30", [makePosting(9000, "D", 11393.45), makePosting(2970, "C", 11393.45)],
+      { id: 30108075, registered: true, operation_type: "YEAR_CLOSING", document_number: "", title: "Aruandeperioodi tulemuse kinnitamine (periood: 01.12.2024-30.11.2025)" }),
+    makeJournal("2025-12-01", [makePosting(2970, "D", 11393.45), makePosting(2960, "C", 11393.45)],
+      { id: 25820747, registered: true, operation_type: "ENTRY", document_number: "", title: "2025. aasta kasumi sulgemine" }),
+    makeJournal("2025-12-01", [makePosting(9000, "D", 96447.37), makePosting(2970, "C", 96447.37)],
+      { id: 30107700, registered: true, operation_type: "ENTRY", document_number: "", title: "Koondtulemus bilanssi MA 2019-2025 (vahelejäänud D9000/K2970 kanded)" }),
+    makeJournal("2026-11-30", [makePosting(2970, "D", 96447.37), makePosting(9000, "C", 96447.37)],
+      { id: 30108074, registered: true, operation_type: "YEAR_CLOSING", document_number: "", title: "Aruandeperioodi tulemuse parandamine (periood: 01.12.2025-30.11.2026)" }),
+    makeJournal("2026-11-30", [makePosting(9000, "D", 15617.18), makePosting(2970, "C", 15617.18)],
+      { id: 30107702, registered: true, operation_type: "ENTRY", document_number: "", title: "Koondtulemus bilanssi MA 2026 (1.12.2025-30.11.2026)" }),
+    makeJournal("2026-12-01", [makePosting(2970, "D", 15617.18), makePosting(2960, "C", 15617.18)],
+      { id: 30107703, registered: true, operation_type: "ENTRY", document_number: "", title: "2026. majandusaasta kasumi sulgemine" }),
+  ];
+  const seppoBooks = () => [...SEPPO_OU_CLOSES(), revenue(8301, "2025-06-15", 11393.45), revenue(8302, "2026-06-15", 15617.18)];
+
+  it("SEPPO_OU_CLOSES: FY 2025 and FY 2026 are closed with no proposal", async () => {
+    const fy2025 = await prepare(seppoBooks(), { year: 2025 });
+    expect(fy2025.period).toEqual({ from: "2024-12-01", to: "2025-11-30", source: "native_close" });
+    expect(fy2025.current_year_result.net_profit).toBe(11393.45);
+    expect(fy2025.close_status).toEqual({ status: "closed", result_entry: "exists", retained_transfer_entry: "exists" });
+    expect(fy2025.proposed_journal_entries).toEqual([]);
+    expect(fy2025.blocked_entries).toEqual([]);
+    expect(fy2025.existing_year_end_close_journals.map((j) => j.id)).toEqual([30108075, 25820747]);
+
+    const fy2026 = await prepare(seppoBooks(), { year: 2026 });
+    expect(fy2026.period).toEqual({ from: "2025-12-01", to: "2026-11-30", source: "native_close" });
+    expect(fy2026.current_year_result.net_profit).toBe(15617.18);
+    expect(fy2026.close_status).toEqual({ status: "closed", result_entry: "exists", retained_transfer_entry: "exists" });
+    expect(fy2026.proposed_journal_entries).toEqual([]);
+    expect(fy2026.blocked_entries).toEqual([]);
+    expect(fy2026.existing_year_end_close_journals.map((j) => j.id).sort()).toEqual([30107700, 30107702, 30107703, 30108074].sort());
+    expect(fy2026.warnings.some((w) => w.includes("outside the RIK year-end result entry"))).toBe(false);
+  });
+
+  it("SEPPO_OU_CLOSES: FY 2027 continues the pattern and has nothing to close", async () => {
+    const fy2027 = await prepare(seppoBooks(), { year: 2027 });
+    expect(fy2027.period).toEqual({ from: "2026-12-01", to: "2027-11-30", source: "native_pattern" });
+    expect(fy2027.close_status.status).toBe("nothing_to_close");
+  });
+
+  it("SEPPO_OU_CLOSES without the wizard correction: never a second proposal for 2026", async () => {
+    // Plan expected a mismatch here; under the result-set rule the 30.11 hand entry alone equals the result
+    // (rule step 3), so the year is closed and the 1.12 catch-up is reported as a 9000 posting outside the close.
+    const fy2026 = await prepare(seppoBooks().filter((j) => j.id !== 30108074), { year: 2026 });
+    expect(fy2026.period).toEqual({ from: "2025-12-01", to: "2026-11-30", source: "native_pattern" });
+    expect(fy2026.proposed_journal_entries).toEqual([]);
+    expect(fy2026.warnings.some((w) => w.includes("outside the RIK year-end result entry"))).toBe(true);
+  });
+
+  it("a YEC-RESULT-2026 dated 31.12 while the year ends 30.11 is a mismatch with a blocked entry (B3)", async () => {
+    const misdated = makeJournal("2026-12-31", [makePosting(9000, "D", 5000), makePosting(2970, "C", 5000)],
+      { id: 8501, registered: true, document_number: "YEC-RESULT-2026" });
+    const preview = await prepare([...books(), misdated], { year: 2026 });
+    expect(preview.close_status.result_entry).toBe("mismatch");
+    expect(preview.proposed_journal_entries.map((p) => p.document_number)).not.toContain("YEC-RESULT-2026");
+    expect(preview.blocked_entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ document_number: "YEC-RESULT-2026", resolution: "correct_result_entry" }),
+    ]));
+  });
+
+  it("SEPPO_OU_CLOSES: reports e-arveldaja's own close and execute books nothing", async () => {
+    const fy2025 = await prepare(seppoBooks(), { year: 2025 });
+    expect(fy2025.native_year_end_close).toMatchObject({
+      status: "booked", result_entries_net: 11393.45, matches_result: true, possible_duplicate_journal_ids: [],
+    });
+    expect(fy2025.native_year_end_close.journals.map((j) => [j.id, j.kind])).toEqual([[30108075, "result_entry"]]);
+    const fy2026 = await prepare(seppoBooks(), { year: 2026 });
+    expect(fy2026.native_year_end_close).toMatchObject({ status: "booked", result_entries_net: 15617.18, matches_result: true });
+    expect(fy2026.native_year_end_close.journals.map((j) => j.id)).toEqual([30108074]);
+    expect(fy2026.next_step_summary).toContain("do not book closing entries here");
+
+    for (const year of [2025, 2026]) {
+      const journalsCreate = vi.fn().mockResolvedValue({ created_object_id: 1 });
+      const result = parseToolPayload<Refusal>((await setupTool("execute_year_end_close", { journals: seppoBooks(), journalsCreate })({ year, confirm: true })).content[0]!.text);
+      expect(result.error).toBe("Year-end close already exists");
+      expect(journalsCreate).not.toHaveBeenCalled();
+    }
+  });
+
+  it("calendar control: an in-year catch-up does not join a 31.12 entry that already equals the result", async () => {
+    const journals = [
+      revenue(8401, "2025-06-15", 1000),
+      makeJournal("2025-01-01", [makePosting(9000, "D", 500), makePosting(2970, "C", 500)], { id: 8402, registered: true }),
+      makeJournal("2025-12-31", [makePosting(9000, "D", 1000), makePosting(2970, "C", 1000)], { id: 8403, registered: true }),
+    ];
+    const preview = await prepare(journals, { year: 2025 });
+    expect(preview.close_status.result_entry).toBe("exists");
+    expect(preview.existing_year_end_close_journals.filter((j) => j.kind === "result_entry").map((j) => j.id)).toEqual([8403]);
+    expect(preview.warnings.some((w) => w.includes("outside the RIK year-end result entry"))).toBe(true);
+  });
+});
+
+describe("e-arveldaja's own year-end close comes first (owner decision 2026-12-06)", () => {
+  type Refusal = { error: string; error_code: string };
+  const capital = makeJournal("2024-01-01", [makePosting(1020, "D", 100), makePosting(2900, "C", 100)], { id: 9301 });
+  const profitYear = (): Journal[] => [
+    capital,
+    makeJournal("2025-06-01", [makePosting(1020, "D", 60), makePosting(3100, "C", 60)], { id: 9302 }),
+    makeJournal("2025-06-15", [makePosting(5990, "D", 10), makePosting(1020, "C", 10)], { id: 9303 }),
+  ];
+  const nativeResult = makeJournal("2025-12-31", [makePosting(9000, "D", 50), makePosting(2970, "C", 50)],
+    { id: 9401, operation_type: "YEAR_CLOSING", title: "Aruandeperioodi tulemuse kinnitamine (periood: 01.01.2025-31.12.2025)" });
+  const prepare = async (journals: Journal[], args: Record<string, unknown> = {}) =>
+    parseToolPayload<YearEndClosePreview & Refusal>((await setupTool("prepare_year_end_close", { journals })({ year: 2025, ...args })).content[0]!.text);
+
+  it("is a readiness check: proposals are a fallback and the next step points to e-arveldaja's annual report", async () => {
+    const preview = await prepare(profitYear());
+    expect(preview.native_year_end_close).toEqual({
+      status: "not_found", journals: [], result_entries_net: null, matches_result: null,
+      possible_duplicate_journal_ids: [], proposed_entries_are_fallback: true,
+    });
+    expect(preview.proposed_journal_entries.map((p) => p.document_number)).toEqual(["YEC-RESULT-2025", "YEC-RETAINED-2025"]);
+    expect(preview.next_step_summary).toContain("Majandusaasta aruanne");
+    expect(preview.next_step_summary).toContain("do not book them by hand");
+    expect(preview.warnings.some((w) => w.includes("fallback only"))).toBe(true);
+  });
+
+  it("names a hand-made or MCP-made entry that duplicates the native close", async () => {
+    const mcpResult = makeJournal("2025-12-31", [makePosting(9000, "D", 50), makePosting(2970, "C", 50)], { id: 9402, document_number: "YEC-RESULT-2025" });
+    const preview = await prepare([...profitYear(), nativeResult, mcpResult]);
+    expect(preview.close_status.result_entry).toBe("mismatch");
+    expect(preview.native_year_end_close).toMatchObject({ status: "booked", result_entries_net: 100, matches_result: false, possible_duplicate_journal_ids: [9402] });
+  });
+
+  it("execute refuses without annual_report_outside_e_arveldaja, before using the plan handle", async () => {
+    const journalsCreate = vi.fn().mockResolvedValue({ created_object_id: 1 });
+    const result = parseToolPayload<Refusal>((await setupTool("execute_year_end_close", { journals: profitYear(), journalsCreate })({
+      year: 2025, confirm: true, annual_report_outside_e_arveldaja: false,
+    })).content[0]!.text);
+    expect(result.error_code).toBe("native_year_end_close_expected");
+    expect(journalsCreate).not.toHaveBeenCalled();
+    // The flag is bound to the plan: a preview without it cannot be executed with it.
+    const server = { registerTool: vi.fn() } as unknown as McpServerLike;
+    registerAnnualReportTools(server as never, createApi(profitYear(), { journalsCreate }), createTestRuntimeSafetyContext());
+    const raw = (name: string) => (server.registerTool.mock.calls.find(([n]) => n === name)![2]) as (a: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
+    const handle = parseToolPayload<YearEndClosePreview>((await raw("prepare_year_end_close")({ year: 2025 })).content[0]!.text).plan_handle;
+    const drift = parseToolPayload<Refusal>((await raw("execute_year_end_close")({ year: 2025, confirm: true, plan_handle: handle, ...FALLBACK })).content[0]!.text);
+    expect(drift.error_code).toBe("plan_drift");
+    expect(journalsCreate).not.toHaveBeenCalled();
+  });
+
+  it("execute never books beside e-arveldaja's own close, even with the flag", async () => {
+    const journalsCreate = vi.fn().mockResolvedValue({ created_object_id: 1 });
+    const result = parseToolPayload<Refusal>((await setupTool("execute_year_end_close", { journals: [...profitYear(), nativeResult], journalsCreate })({
+      year: 2025, confirm: true,
+    })).content[0]!.text);
+    expect(result.error_code).toBe("native_year_end_close_exists");
+    expect(journalsCreate).not.toHaveBeenCalled();
+  });
+});

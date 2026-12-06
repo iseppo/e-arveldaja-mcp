@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Account, Journal } from "./types/api.js";
 import { makeAccount, makeJournal, makePosting } from "./__fixtures__/accounting.js";
-import { computeDividendCapacity, dividendCit, maxNetDividend, resolveDividendRoles } from "./dividend-capacity.js";
+import { approvedReportEndProblem, computeDividendCapacity, dividendCit, maxNetDividend, resolveDividendRoles } from "./dividend-capacity.js";
 
 const chart: Account[] = [
   makeAccount(1000, "D", "Varad", "Pangakonto"),
@@ -28,7 +28,7 @@ const capacity = (journals: Journal[]) => computeDividendCapacity({
   accounts: chart,
   journals,
   effectiveDate: "2026-06-01",
-  approved: { reportYear: 2025, retainedEarnings: 5000, profitForYear: 20000 },
+  approved: { reportYear: 2025, reportEnd: "2025-12-31", retainedEarnings: 5000, profitForYear: 20000 },
   roles,
   shareCapitalAccount: 2900,
   restrictedReserveAccounts: [2940],
@@ -102,7 +102,7 @@ describe("dividend capacity inputs", () => {
   it("share capital named again among the restricted reserves is counted once in the lg 2 floor", () => {
     const withReserveList = (restrictedReserveAccounts: number[]) => computeDividendCapacity({
       accounts: chart, journals: books, effectiveDate: "2026-06-01",
-      approved: { reportYear: 2025, retainedEarnings: 5000, profitForYear: 20000 },
+      approved: { reportYear: 2025, reportEnd: "2025-12-31", retainedEarnings: 5000, profitForYear: 20000 },
       roles, shareCapitalAccount: 2900, restrictedReserveAccounts,
     });
     expect(withReserveList([2900, 2940]).lg2.minimum_net_assets).toBe(2500);
@@ -127,5 +127,56 @@ describe("dividend capacity inputs", () => {
       makePosting(4000, "C", 100, undefined, { cl_currencies_id: currency }),
     ], { id: 51 });
     expect(capacity([...books, eur]).holds).toEqual([]);
+  });
+});
+
+describe("non-calendar approved report (B1)", () => {
+  const run = (journals: Journal[], reportEnd: string, retainedEarnings = 4000, profitForYear = 6000) => computeDividendCapacity({
+    accounts: chart, journals, effectiveDate: "2026-02-01",
+    approved: { reportYear: Number(reportEnd.slice(0, 4)), reportEnd, retainedEarnings, profitForYear },
+    roles, shareCapitalAccount: 2900, restrictedReserveAccounts: [2940],
+  });
+
+  it("cuts at the report's real last day: a December payout after a 30.11 year end is subtracted", () => {
+    const journals = [
+      makeJournal("2025-06-01", [makePosting(1000, "D", 10000), makePosting(4000, "C", 10000)], { id: 11 }),
+      makeJournal("2025-12-10", [
+        makePosting(2960, "D", 2000), makePosting(8900, "D", 564.10), makePosting(2650, "C", 2000), makePosting(2656, "C", 564.10),
+      ], { id: 12 }),
+      makeJournal("2025-12-15", [makePosting(1000, "D", 2564.10), makePosting(4000, "C", 2564.10)], { id: 13 }),
+      makeJournal("2026-01-15", [makePosting(1000, "D", 5000), makePosting(4000, "C", 5000)], { id: 14 }),
+    ];
+    const result = run(journals, "2025-11-30");
+    expect(result.holds).toEqual([]);
+    expect(result.lg1.ledger_position_at_report_end).toBe(10000);
+    expect(result.lg1.approved_report_period_end).toBe("2025-11-30");
+    expect(result.lg1.distributions_since_report).toEqual([expect.objectContaining({ journal_id: 12, d: 2000 })]);
+    expect(result.lg1.distributable_profit).toBe(8000);
+    // The same books cut at 31 December hide the payout inside the report year.
+    const calendar = run(journals, "2025-12-31");
+    expect(calendar.lg1.ledger_position_at_report_end).toBe(10000);
+    expect(calendar.lg1.distributable_profit).toBe(10000);
+  });
+
+  it("the boundary opening is the day after the report end", () => {
+    const opening = (date: string) => makeJournal(date, [makePosting(1000, "D", 10000), makePosting(2960, "C", 10000)],
+      { id: 21, operation_type: "INITIAL" });
+    const onBoundary = run([opening("2025-12-01")], "2025-11-30", 10000, 0);
+    expect(onBoundary.holds).toEqual([]);
+    expect(onBoundary.lg1.ledger_position_at_report_end).toBe(10000);
+    expect(onBoundary.lg1.distributions_since_report).toEqual([]);
+    const late = run([opening("2026-01-01")], "2025-11-30", 10000, 0);
+    expect(late.holds).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "distribution_history_incomplete", boundary_opening_date: "2025-12-01" }),
+    ]));
+  });
+
+  it("approvedReportEndProblem accepts a report ending before the dividend, at most two calendar years back", () => {
+    expect(approvedReportEndProblem("2026-11-30", "2026-12-10")).toBeUndefined();
+    expect(approvedReportEndProblem("2026-12-10", "2026-12-10")).toBeDefined();
+    expect(approvedReportEndProblem("2024-12-31", "2026-06-01")).toBeUndefined();
+    expect(approvedReportEndProblem("2023-12-31", "2026-06-01")).toBeDefined();
+    expect(approvedReportEndProblem("2025-12-31", "2026-06-01")).toBeUndefined();
+    expect(approvedReportEndProblem("2026-12-31", "2026-06-01")).toBeDefined();
   });
 });

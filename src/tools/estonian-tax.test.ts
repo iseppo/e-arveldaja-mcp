@@ -1991,7 +1991,7 @@ describe("prepare_dividend_package remediation", () => {
       makePosting(8900, "D", cit),
       makePosting(2650, "C", net),
       makePosting(2656, "C", cit),
-    ], { id, registered, is_deleted: false, document_number: `DIV-${date}-${clientId}` });
+    ], { id, registered, is_deleted: false, clients_id: clientId, document_number: `DIV-${date}-${clientId}` });
 
   // ---- M2: same key, different amount → conflict; same → echo existing ----
 
@@ -2055,6 +2055,48 @@ describe("prepare_dividend_package remediation", () => {
     const je = data.journal_entry as { booking_status: string; postings: Array<{ account: number }> };
     expect(je.booking_status).toBe("duplicate");
     expect(je.postings.map(p => p.account)).toEqual([2656, 2650, 8900, 2960]);
+  });
+
+  // ---- B5: an "identical" same-key journal must also match client, date and currency ----
+
+  it("B5 refuses a same-key journal whose client was changed (dry run and execute)", async () => {
+    const { api, cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), clients_id: 43 }]);
+    for (const dry_run of [true, false]) {
+      const result = await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01", dry_run });
+      expect(isError(result)).toBe(true);
+      const data = parseResult(result);
+      expect(data.error_code).toBe("dividend_key_conflict");
+      expect(data.mismatch).toEqual(["client"]);
+      expect(data.existing_client_id).toBe(43);
+      expect(data.existing_effective_date).toBe("2026-06-01");
+    }
+    expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
+  });
+
+  it("B5 refuses a same-key journal whose date was changed", async () => {
+    const { cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), effective_date: "2026-06-02" }]);
+    const data = parseResult(await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
+    expect(data.error_code).toBe("dividend_key_conflict");
+    expect(data.mismatch).toEqual(["effective_date"]);
+    expect(data.existing_effective_date).toBe("2026-06-02");
+  });
+
+  it("B5 refuses a same-key journal in another currency", async () => {
+    const { cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), cl_currencies_id: "USD" }]);
+    const data = parseResult(await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
+    expect(data.error_code).toBe("dividend_key_conflict");
+    expect(data.mismatch).toEqual(["currency"]);
+  });
+
+  it("B5 refuses a guard duplicate (appearing after the pre-check) whose client differs", async () => {
+    const { api, cb } = setup(base(100000));
+    await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" });
+    const created = await api.journals.get(42);
+    vi.mocked(api.journals.get).mockResolvedValue({ ...created!, clients_id: 43 });
+    const data = parseResult(await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
+    expect(data.error_code).toBe("dividend_key_conflict");
+    expect(data.mismatch).toEqual(["client"]);
+    expect(vi.mocked(api.journals.create)).toHaveBeenCalledTimes(1);
   });
 
   it("MINOR-4 an identical retry of an already-CONFIRMED dividend reports duplicate, not 'insufficient retained earnings'", async () => {
@@ -2618,11 +2660,113 @@ describe("prepare_dividend_package approved-report anchor", () => {
   });
 
   it("keeps duplicate detection ahead of the capacity checks (an identical retry is a duplicate, not a shortfall)", async () => {
-    const { api, call } = setup([...books(), dividend(130, "2026-06-01", 25000, 7051.28, { document_number: "DIV-2026-06-01-1" })]);
+    const { api, call } = setup([...books(), dividend(130, "2026-06-01", 25000, 7051.28, { document_number: "DIV-2026-06-01-1", clients_id: 1 })]);
     const { isError: failed, data } = await call({ net_dividend: 25000, dry_run: false });
     expect(failed).toBe(false);
     expect(data.journal_entry).toMatchObject({ booking_status: "duplicate", api_response: { created_object_id: 130 } });
     expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  // ---- B4: a hand-booked dividend of the same net amount -------------------------
+
+  describe("possible existing dividend journal (B4)", () => {
+    type Candidate = { journal_id: number; effective_date: string; status: string; d: number };
+    const ask = { net_dividend: 7800, shareholder_client_id: 42, effective_date: "2026-06-01" };
+
+    it("refuses when a hand-booked journal since the report already debits retained earnings by the same net for this shareholder", async () => {
+      const resolution = dividend(200, "2026-06-01", 7800, 2200, { title: "Resolution 1", clients_id: 42 });
+      const { api, call } = setup([...books(), resolution]);
+      const { isError: failed, data } = await call(ask);
+      expect(failed).toBe(true);
+      expect(data.error_code).toBe("possible_existing_dividend_journal");
+      expect((data.candidate_journals as Candidate[]).map(c => c.journal_id)).toEqual([200]);
+      expect(data.plan_handle).toBeUndefined();
+      expect(api.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("takes only the net leg of a split accrual as the candidate", async () => {
+      const netLeg = pair(201, "2026-06-03", 2960, 2650, 7800);
+      const citLeg = pair(202, "2026-06-03", 8900, 2656, 2200, { clients_id: 42 });
+      const { data } = await setup([...books(), netLeg, citLeg]).call(ask);
+      expect(data.error_code).toBe("possible_existing_dividend_journal");
+      expect((data.candidate_journals as Candidate[]).map(c => c.journal_id)).toEqual([201]);
+    });
+
+    it("separate_from_journal_ids naming exactly the candidates lifts the refusal with a warning, and is bound to the plan", async () => {
+      const netLeg = pair(201, "2026-06-03", 2960, 2650, 7800);
+      const { api, call } = setup([...books(), netLeg]);
+      const preview = await call({ ...ask, separate_from_journal_ids: [201] });
+      expect(preview.isError).toBe(false);
+      expect(preview.data.plan_handle).toBeDefined();
+      expect(preview.data.warnings).toEqual(expect.arrayContaining([expect.stringContaining("201")]));
+      const drift = await call({ ...ask, separate_from_journal_ids: [201, 999], dry_run: false, plan_handle: preview.data.plan_handle });
+      expect(drift.data.error_code).toBe("plan_drift");
+      expect(api.journals.create).not.toHaveBeenCalled();
+      // A list that does not equal the candidates does not lift it.
+      expect((await call({ ...ask, separate_from_journal_ids: [999] })).data.error_code).toBe("possible_existing_dividend_journal");
+    });
+
+    it("ignores DIV- journals, other shareholders and other amounts", async () => {
+      const own = dividend(203, "2026-03-01", 7800, 2200, { document_number: "DIV-2026-03-01-42", clients_id: 42 });
+      const other = dividend(204, "2026-03-02", 7800, 2200, { clients_id: 43 });
+      const smaller = dividend(205, "2026-03-03", 5000, 1410.26, { clients_id: 42 });
+      const books2 = books().map(j => j.id === 2 ? { ...j, postings: [makePosting(1000, "D", 50000), makePosting(2960, "C", 50000)] } : j);
+      const { isError: failed, data } = await setup([...books2, own, other, smaller]).call({ ...ask, approved_retained_earnings: 50000, force: true });
+      expect(data.error_code).not.toBe("possible_existing_dividend_journal");
+      expect(failed).toBe(false);
+    });
+
+    it("counts a draft hand-booked journal", async () => {
+      const draft = dividend(206, "2026-06-01", 7800, 2200, { clients_id: 42, registered: false });
+      const { data } = await setup([...books(), draft]).call(ask);
+      expect(data.error_code).toBe("possible_existing_dividend_journal");
+      expect((data.candidate_journals as Candidate[])[0]).toMatchObject({ journal_id: 206, status: "draft", d: 7800 });
+    });
+  });
+
+  describe("non-calendar financial year (B1)", () => {
+    const nativeClose = () => makeJournal("2026-11-30", [makePosting(9000, "D", 100), makePosting(2970, "C", 100)],
+      { id: 40, title: "Majandusaasta lõpetamine (periood: 01.12.2025-30.11.2026)" });
+    const FY2026 = { approved_report_year: 2026, approved_report_period_end: "2026-11-30", effective_date: "2026-12-10" };
+
+    it("an approved report ending 30.11 backs a December dividend and is cut at its real last day", async () => {
+      const { isError: failed, data } = await setup(books()).call(FY2026);
+      expect(failed, JSON.stringify(data)).toBe(false);
+      expect(data.lg1_components).toMatchObject({ approved_report_period_end: "2026-11-30", ledger_position_at_report_end: 25000 });
+    });
+
+    it("refuses without approved_report_period_end when e-arveldaja's own close names a non-calendar year", async () => {
+      const { api, call } = setup([...books(), nativeClose()]);
+      for (const dry_run of [true, false]) {
+        const { isError: failed, data } = await call({ dry_run, plan_handle: dry_run ? undefined : "x" });
+        expect(failed).toBe(true);
+        if (dry_run) {
+          expect(data.error_code).toBe("approved_report_period_end_required");
+          expect(data.native_periods).toEqual([expect.objectContaining({ to: "2026-11-30" })]);
+        }
+      }
+      expect(api.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("refuses a period end that contradicts e-arveldaja's own close of that year", async () => {
+      const { data } = await setup([...books(), nativeClose()]).call({
+        approved_report_year: 2026, approved_report_period_end: "2026-12-31", effective_date: "2027-01-10",
+      });
+      expect(data.error_code).toBe("approved_report_period_end_conflicts_native_close");
+    });
+
+    it("the period end is bound to the plan", async () => {
+      const { api, call } = setup(books());
+      const preview = await call(FY2026);
+      const executed = await call({ ...FY2026, approved_report_period_end: "2026-12-01", dry_run: false, plan_handle: preview.data.plan_handle });
+      expect(executed.data.error_code).toBe("plan_drift");
+      expect(api.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("refuses a period end outside approved_report_year", async () => {
+      const { data } = await setup(books()).call({ approved_report_year: 2025, approved_report_period_end: "2026-11-30", effective_date: "2026-12-10" });
+      expect(data.error_code).toBe("approved_report_period_end_invalid");
+    });
   });
 
   // ---- properties ---------------------------------------------------------------
@@ -3633,6 +3777,7 @@ describe("prepare_dividend_package EMTA dividend tax check", () => {
       makeJournal("2025-01-01", [makePosting(1000, "D", 20000), makePosting(2960, "C", 20000)]),
       makeJournal("2026-03-02", [makePosting(2960, "D", 100), makePosting(8900, "D", 28.2), makePosting(2650, "C", 100), makePosting(2656, "C", 28.2)], { id: 3101 }),
       makeJournal("2026-04-10", [makePosting(5830, "D", 28.2), makePosting(1516, "C", 28.2)], { id: 3102, operation_type: "EMTA_PREPAYMENT" }),
+      makeJournal("2026-03-20", [makePosting(2650, "D", 100), makePosting(1000, "C", 100)], { id: 3103 }),
     ], accounts);
     const mock = makeMockServer();
     registerEstonianTaxToolsImpl(mock.server, api, createTestRuntimeSafetyContext());

@@ -11,6 +11,7 @@
  */
 import type { Account, Journal, Posting } from "./types/api.js";
 import { roundMoney } from "./money.js";
+import { dayAfter } from "./financial-period.js";
 import {
   CALCULATED_RESULT_NAME,
   CURRENT_YEAR_PROFIT_NAME,
@@ -122,12 +123,16 @@ export function validateDividendTargets(
   return problems;
 }
 
-/** approved_report_year must be Y−1 or Y−2 (Y = year of the dividend date). */
-export function approvedReportYearProblem(reportYear: number, effectiveDate: string): string | undefined {
+/**
+ * The approved report must end before the dividend date and no earlier than
+ * 1 January of Y−2 (Y = dividend year). For a 31 December end that is exactly
+ * report year Y−1 or Y−2.
+ */
+export function approvedReportEndProblem(reportEnd: string, effectiveDate: string): string | undefined {
   const y = Number(effectiveDate.slice(0, 4));
-  if (reportYear <= y - 1 && reportYear >= y - 2) return undefined;
-  return `approved_report_year ${reportYear} is outside ${y - 2}–${y - 1} for a dividend dated ${effectiveDate}: ` +
-    "it must be the last approved annual report, at most two years before the dividend year (never the dividend year itself).";
+  if (reportEnd >= `${y - 2}-01-01` && reportEnd < effectiveDate) return undefined;
+  return `the approved report ending ${reportEnd} is outside ${y - 2}-01-01 – ${effectiveDate} for a dividend dated ${effectiveDate}: ` +
+    "it must be the last approved annual report, ending before the dividend date and at most two years before the dividend year.";
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +163,8 @@ function delta(j: Journal, set: (id: number) => boolean): number {
 
 export interface ApprovedReportFigures {
   reportYear: number;
+  /** Last day of the approved report's financial year (31 December for a calendar year). */
+  reportEnd: string;
   retainedEarnings: number;
   profitForYear: number;
 }
@@ -184,6 +191,7 @@ export interface DistributionSinceReport {
 
 export interface DividendLg1Components {
   approved_report_year: number;
+  approved_report_period_end: string;
   approved_retained_earnings: number;
   approved_profit_for_year: number;
   approved_total: number;
@@ -263,8 +271,6 @@ export interface DividendCapacityResult {
   headroomCents: number;
 }
 
-const reportEnd = (reportYear: number) => `${reportYear}-12-31`;
-const boundaryOpeningDate = (reportYear: number) => `${reportYear + 1}-01-01`;
 const identity = (j: Journal) => ({ journal_id: j.id ?? null, document_number: j.document_number ?? null, effective_date: j.effective_date });
 const statusOf = (j: Journal): "registered" | "draft" => (j.registered === true ? "registered" : "draft");
 
@@ -273,17 +279,17 @@ const statusOf = (j: Journal): "registered" | "draft" => (j.registered === true 
  * end carries the report-end position: it is read with the report-end ledger
  * (cross-check) and never as a distribution.
  */
-const isBoundaryOpening = (j: Journal, reportYear: number) =>
-  j.operation_type === "INITIAL" && j.registered === true && j.effective_date === boundaryOpeningDate(reportYear);
+const isBoundaryOpening = (j: Journal, reportEnd: string) =>
+  j.operation_type === "INITIAL" && j.registered === true && j.effective_date === dayAfter(reportEnd);
 
 /** Ledger position L_R: Σ(C−D) on EQ ∪ Tulud/Kulud of registered journals up to the report end (plus a boundary opening). */
-export function ledgerPositionAtReportEnd(journals: readonly Journal[], roles: DividendRoles, reportYear: number): number {
-  const cutoff = reportEnd(reportYear);
+export function ledgerPositionAtReportEnd(journals: readonly Journal[], roles: DividendRoles, reportEnd: string): number {
+  const cutoff = reportEnd;
   const inSet = (id: number) => roles.eq.has(id) || roles.pl.has(id);
   let cents = 0;
   for (const j of journals) {
     if (j.is_deleted || j.registered !== true) continue;
-    if (j.effective_date <= cutoff || isBoundaryOpening(j, reportYear)) cents += delta(j, inSet);
+    if (j.effective_date <= cutoff || isBoundaryOpening(j, reportEnd)) cents += delta(j, inSet);
   }
   return fromCents(cents);
 }
@@ -291,7 +297,7 @@ export function ledgerPositionAtReportEnd(journals: readonly Journal[], roles: D
 export function computeDividendCapacity(input: DividendCapacityInput): DividendCapacityResult {
   const { journals, effectiveDate, approved, roles } = input;
   const R = approved.reportYear;
-  const cutoff = reportEnd(R);
+  const cutoff = approved.reportEnd;
   const protectedAccounts = new Set<number>([input.shareCapitalAccount, ...input.restrictedReserveAccounts]);
   const inEq = (id: number) => roles.eq.has(id);
   const inAllEq = (id: number) => roles.allEq.has(id);
@@ -305,11 +311,11 @@ export function computeDividendCapacity(input: DividendCapacityInput): DividendC
   // History coverage: an opening after the report other than the boundary
   // opening means the distributions in between are not in the books.
   const lateOpenings = live.filter(j =>
-    j.operation_type === "INITIAL" && j.registered === true && j.effective_date > cutoff && !isBoundaryOpening(j, R));
+    j.operation_type === "INITIAL" && j.registered === true && j.effective_date > cutoff && !isBoundaryOpening(j, cutoff));
   if (lateOpenings.length > 0) {
     holds.push({
       code: "distribution_history_incomplete",
-      boundary_opening_date: boundaryOpeningDate(R),
+      boundary_opening_date: dayAfter(cutoff),
       journals: lateOpenings.map(j => ({ journal_id: j.id ?? null, effective_date: j.effective_date })),
     });
   }
@@ -353,7 +359,7 @@ export function computeDividendCapacity(input: DividendCapacityInput): DividendC
 
   // Cross-check of the approved figure.
   const approvedCents = toCents(approved.retainedEarnings) + toCents(approved.profitForYear);
-  const ledgerCents = toCents(ledgerPositionAtReportEnd(journals, roles, R));
+  const ledgerCents = toCents(ledgerPositionAtReportEnd(journals, roles, cutoff));
   const differenceCents = approvedCents - ledgerCents;
   const acknowledged = input.ledgerDifferenceAcknowledged !== undefined &&
     toCents(input.ledgerDifferenceAcknowledged) === differenceCents;
@@ -368,7 +374,7 @@ export function computeDividendCapacity(input: DividendCapacityInput): DividendC
   }
 
   // Distributions since the report: monotone d(j) ≥ 0.
-  const sinceReport = live.filter(j => j.effective_date > cutoff && !isBoundaryOpening(j, R));
+  const sinceReport = live.filter(j => j.effective_date > cutoff && !isBoundaryOpening(j, cutoff));
   let totalDCents = 0;
   const distributions: DistributionSinceReport[] = [];
   for (const j of sinceReport) {
@@ -417,6 +423,7 @@ export function computeDividendCapacity(input: DividendCapacityInput): DividendC
     headroomCents,
     lg1: {
       approved_report_year: R,
+      approved_report_period_end: cutoff,
       approved_retained_earnings: fromCents(toCents(approved.retainedEarnings)),
       approved_profit_for_year: fromCents(toCents(approved.profitForYear)),
       approved_total: fromCents(approvedCents),

@@ -2,12 +2,12 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 170577,
-    "descriptionsBytes": 28239,
-    "inputSchemasBytes": 110265,
+    "toolsListBytes": 173488,
+    "descriptionsBytes": 29112,
+    "inputSchemasBytes": 112303,
     "largestTool": {
-      "name": "import_wise_transactions",
-      "bytes": 5842
+      "name": "prepare_dividend_package",
+      "bytes": 6441
     },
     "serverInstructionsBytes": 762,
     "promptMetadataBytes": 11696,
@@ -4446,7 +4446,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Calculate dividend CIT (22/78 from 2025-01-01; earlier dates date-gated) and create draft journal entries. Only the NET dividend debits retained earnings; the CIT books as income-tax expense (P&L 'Tulumaks', Kulud 8900–8999). ÄS § 157 lg 1 starts from the owner's APPROVED annual report: pass approved_report_year and, from that report's balance sheet, approved_retained_earnings = line 'Eelmiste perioodide jaotamata kasum (kahjum)' and approved_profit_for_year = line 'Aruandeaasta kasum (kahjum)'. Ask the owner or read them from the approved report; never compute them from the books. The tool cross-checks them against the ledger at that year end (a difference holds the dividend) and subtracts every equity distribution booked since, drafts and later dates included. Hard-blocks a net dividend above that, or a gross (net + CIT) that would push net assets below share capital + restricted reserves (lg 2, unconfirmed and later journals reserved), unless force=true; force never lifts a hold or a ledger imbalance. Reports max_net_dividend. One journal per shareholder+date: identical retry → duplicate, different amount → dividend_key_conflict. Attach the profit-distribution decision to the journal with attach_document. Previews by default (dry_run=true), returning a single-use plan_handle: after explicit user approval, call with identical inputs, dry_run=false and that handle. Changed inputs or proposed journal refuse with plan_drift; nothing is written.",
+      "description": "Calculate dividend CIT (22/78 from 2025-01-01; earlier dates date-gated) and create draft journal entries. Only the NET dividend debits retained earnings; the CIT books as income-tax expense (P&L 'Tulumaks', Kulud 8900–8999). ÄS § 157 lg 1 starts from the owner's APPROVED annual report: pass approved_report_year and, from that report's balance sheet, approved_retained_earnings = line 'Eelmiste perioodide jaotamata kasum (kahjum)' and approved_profit_for_year = line 'Aruandeaasta kasum (kahjum)'. Ask the owner or read them from the approved report; never compute them from the books. When the financial year does not end on 31 December, also pass approved_report_period_end (its last day, e.g. 2026-11-30). The tool cross-checks them against the ledger at that year end (a difference holds the dividend) and subtracts every equity distribution booked since, drafts and later dates included. Hard-blocks a net dividend above that, or a gross (net + CIT) that would push net assets below share capital + restricted reserves (lg 2, unconfirmed and later journals reserved), unless force=true; force never lifts a hold or a ledger imbalance. Reports max_net_dividend. One journal per shareholder+date: identical retry → duplicate, different amount → dividend_key_conflict. A journal booked by hand since the report with the same net for this shareholder refuses possible_existing_dividend_journal (already booked) unless the owner confirms a separate distribution via separate_from_journal_ids. Attach the profit-distribution decision to the journal with attach_document. Previews by default (dry_run=true), returning a single-use plan_handle: after explicit user approval, call with identical inputs, dry_run=false and that handle. Changed inputs or proposed journal refuse with plan_drift; nothing is written.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4457,6 +4457,10 @@
           "approved_profit_for_year": {
             "description": "Required. EUR, may be negative: balance-sheet line 'Aruandeaasta kasum (kahjum)' of that approved report. From the owner or the report, never computed.",
             "type": "number"
+          },
+          "approved_report_period_end": {
+            "description": "Last day of the financial year of that approved report. Default: 31 December of approved_report_year. Required when the financial year does not end on 31 December (e.g. 2026-11-30).",
+            "type": "string"
           },
           "approved_report_year": {
             "description": "Required. Financial year of the last APPROVED annual report: the dividend year − 1, or − 2 when last year's report is not approved yet.",
@@ -4512,6 +4516,15 @@
           "retained_earnings_account": {
             "description": "Retained earnings account debited with the NET dividend (default: auto-detect 'jaotamata kasum', standard 2960). Must be a retained-earnings or result account by name, number or the configured result account",
             "type": "number"
+          },
+          "separate_from_journal_ids": {
+            "description": "Only after the owner confirmed this is a separate distribution: the journal ids listed by possible_existing_dividend_journal, exactly.",
+            "items": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "type": "array"
           },
           "share_capital_account": {
             "description": "Share capital account for ÄS §157 net-assets check (default: auto-detect 'Osakapital', standard 2900). Must carry the share-capital name or be 2900",
@@ -4912,7 +4925,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, or a long first year from e-arveldaja's own close titles or period_start; refuses with financial_period_start_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — Dec 31 result entry (profit D 9000 / K 2970) and Jan 1 transfer (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
+      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4924,8 +4937,17 @@
             "description": "Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)",
             "type": "boolean"
           },
+          "annual_report_outside_e_arveldaja": {
+            "description": "Only when the owner confirms the annual report is NOT made in e-arveldaja (its 'Majandusaasta aruanne' books the closing entries itself): lets execute_year_end_close book the fallback entries. Bound to the plan",
+            "type": "boolean"
+          },
+          "period_end": {
+            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
           "period_start": {
-            "description": "First day (YYYY-MM-DD) of a long first financial year ending 31.12.year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
+            "description": "First day (YYYY-MM-DD) of a long first financial year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
             "type": "string"
           },
@@ -4941,7 +4963,7 @@
             "type": "number"
           },
           "year": {
-            "description": "Financial year by its closing year (YYYY); the year ends 31 December",
+            "description": "Financial year named by the year it ends in (YYYY). A year not ending 31 December is taken from e-arveldaja's own close titles, the pattern of the latest such close, or period_end",
             "maximum": 2200,
             "minimum": 2000,
             "type": "integer"
@@ -4970,13 +4992,18 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "period_end": {
+            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
           "period_start": {
-            "description": "First day (YYYY-MM-DD) of a long first financial year ending 31.12.year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
+            "description": "First day (YYYY-MM-DD) of a long first financial year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
             "type": "string"
           },
           "year": {
-            "description": "Financial year by its closing year (YYYY); the year ends 31 December",
+            "description": "Financial year named by the year it ends in (YYYY). A year not ending 31 December is taken from e-arveldaja's own close titles, the pattern of the latest such close, or period_end",
             "maximum": 2200,
             "minimum": 2000,
             "type": "integer"
@@ -4997,7 +5024,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create the missing RIK year-end closing entries from prepare_year_end_close as draft journals (never books an existing entry twice). Requires confirm=true and the single-use plan_handle from the owner's approved preview, with identical year/options and fresh proposals; drift refuses before writing. Review/register separately.",
+      "description": "Fallback only: create the missing RIK year-end closing entries from prepare_year_end_close as draft journals when the annual report is made outside e-arveldaja (annual_report_outside_e_arveldaja=true, else native_year_end_close_expected; never beside e-arveldaja's own close, never an existing entry twice). Requires confirm=true and the single-use plan_handle from the owner's approved preview, with identical year/options and fresh proposals; drift refuses before writing. Review/register separately.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -5009,12 +5036,21 @@
             "description": "Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)",
             "type": "boolean"
           },
+          "annual_report_outside_e_arveldaja": {
+            "description": "Only when the owner confirms the annual report is NOT made in e-arveldaja (its 'Majandusaasta aruanne' books the closing entries itself): lets execute_year_end_close book the fallback entries. Bound to the plan",
+            "type": "boolean"
+          },
           "confirm": {
             "description": "Must be true to create the closing journal entries",
             "type": "boolean"
           },
+          "period_end": {
+            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
           "period_start": {
-            "description": "First day (YYYY-MM-DD) of a long first financial year ending 31.12.year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
+            "description": "First day (YYYY-MM-DD) of a long first financial year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
             "type": "string"
           },
@@ -5034,7 +5070,7 @@
             "type": "number"
           },
           "year": {
-            "description": "Financial year by its closing year (YYYY); the year ends 31 December",
+            "description": "Financial year named by the year it ends in (YYYY). A year not ending 31 December is taken from e-arveldaja's own close titles, the pattern of the latest such close, or period_end",
             "maximum": 2200,
             "minimum": 2000,
             "type": "integer"

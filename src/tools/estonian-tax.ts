@@ -33,6 +33,9 @@ import { loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import { BookingGuard, companyLedgerLockScope, formatDocNumber, withBookingKeyLock, type DocKey } from "../booking-guard.js";
 import { INCOME_TAX_EXPENSE_ACCOUNT, DEFAULT_VAT_ACCOUNT, DEFAULT_OWNER_PAYABLE_ACCOUNT } from "../accounting-defaults.js";
 import {
+  resolveCalculatedResultAccount,
+  resolveCurrentYearProfitAccount,
+  resolveReserveCapitalAccount,
   resolveRestrictedReserveAccounts,
   resolveRetainedEarningsAccount,
   resolveDividendPayableAccount,
@@ -40,7 +43,7 @@ import {
   resolveShareCapitalAccount,
 } from "../account-resolution.js";
 import {
-  approvedReportYearProblem,
+  approvedReportEndProblem,
   computeDividendCapacity,
   dividendCit,
   dividendToCents,
@@ -55,7 +58,9 @@ import {
   resolveDividendRoles,
   validateDividendTargets,
 } from "../dividend-capacity.js";
-import type { Account, AccountDimension, ApiResponse, Posting, SaleInvoice } from "../types/api.js";
+import { dayAfter, nativeClosePeriods, nonCalendarPeriods } from "../financial-period.js";
+import { closingProfitAndLossAccountIds } from "../year-end-closing-journal.js";
+import type { Account, AccountDimension, ApiResponse, Journal, Posting, SaleInvoice } from "../types/api.js";
 import {
   getCurrentYearProfitAccountRule,
   getDefaultOwnerExpenseVatDeductionMode,
@@ -638,12 +643,18 @@ export interface DividendPackagePayload {
     | DividendCapacityHoldCode
     | "approved_annual_report_figures_required"
     | "approved_report_year_out_of_range"
+    | "approved_report_period_end_invalid"
+    | "approved_report_period_end_required"
+    | "approved_report_period_end_conflicts_native_close"
     | "dividend_target_invalid"
     | "dividend_key_conflict"
+    | "possible_existing_dividend_journal"
     | "plan_handle_required"
     | "plan_drift"
     | PlanStoreErrorCode;
   missing?: string[];
+  /** approved_report_period_end_required / _conflicts_native_close: e-arveldaja's own close periods. */
+  native_periods?: Array<{ journal_id: number | null; from: string; to: string }>;
   holds?: DividendCapacityHold[];
   details?: string[];
   diagnostic?: {
@@ -692,8 +703,14 @@ export interface DividendPackagePayload {
     recovered?: true;
     postings: Array<{ account: number; type?: string; amount: number; description?: string }>;
   };
+  /** possible_existing_dividend_journal: hand-booked journals of the same net for this shareholder. */
+  candidate_journals?: Array<{ journal_id: number; effective_date: string; status: "registered" | "draft"; document_number: string | null; d: number }>;
   existing_journal_id?: number;
-  existing_postings?: Array<{ account: number; type?: string; amount: number }> | null;
+  /** dividend_key_conflict: what differs between the same-key journal and the request. */
+  mismatch?: Array<"client" | "effective_date" | "currency" | "postings">;
+  existing_client_id?: number | null;
+  existing_effective_date?: string | null;
+  existing_postings?:Array<{ account: number; type?: string; amount: number }> | null;
   requested_postings?: Array<{ account: number; type?: string; amount: number }>;
   warnings?: string[];
   compliance_notes?: string[];
@@ -734,9 +751,11 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
     "ÄS § 157 lg 1 starts from the owner's APPROVED annual report: pass approved_report_year and, from that report's balance sheet, " +
     "approved_retained_earnings = line 'Eelmiste perioodide jaotamata kasum (kahjum)' and approved_profit_for_year = line 'Aruandeaasta kasum (kahjum)'. " +
     "Ask the owner or read them from the approved report; never compute them from the books. " +
+    "When the financial year does not end on 31 December, also pass approved_report_period_end (its last day, e.g. 2026-11-30). " +
     "The tool cross-checks them against the ledger at that year end (a difference holds the dividend) and subtracts every equity distribution booked since, drafts and later dates included. " +
     "Hard-blocks a net dividend above that, or a gross (net + CIT) that would push net assets below share capital + restricted reserves (lg 2, unconfirmed and later journals reserved), unless force=true; force never lifts a hold or a ledger imbalance. Reports max_net_dividend. " +
     "One journal per shareholder+date: identical retry → duplicate, different amount → dividend_key_conflict. " +
+    "A journal booked by hand since the report with the same net for this shareholder refuses possible_existing_dividend_journal (already booked) unless the owner confirms a separate distribution via separate_from_journal_ids. " +
     "Attach the profit-distribution decision to the journal with attach_document. " +
     "Previews by default (dry_run=true), returning a single-use plan_handle: after explicit user approval, call with identical inputs, dry_run=false and that handle. Changed inputs or proposed journal refuse with plan_drift; nothing is written.",
     {
@@ -744,6 +763,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       shareholder_client_id: coerceId.describe("Shareholder client ID"),
       effective_date: isoDateSchema("Distribution date (YYYY-MM-DD)"),
       approved_report_year: z.number().int().optional().describe("Required. Financial year of the last APPROVED annual report: the dividend year − 1, or − 2 when last year's report is not approved yet."),
+      approved_report_period_end: isoDateSchema("Last day of the financial year of that approved report. Default: 31 December of approved_report_year. Required when the financial year does not end on 31 December (e.g. 2026-11-30).").optional(),
       approved_retained_earnings: z.number().finite().optional().describe("Required. EUR, may be negative: balance-sheet line 'Eelmiste perioodide jaotamata kasum (kahjum)' of that approved report. From the owner or the report, never computed."),
       approved_profit_for_year: z.number().finite().optional().describe("Required. EUR, may be negative: balance-sheet line 'Aruandeaasta kasum (kahjum)' of that approved report. From the owner or the report, never computed."),
       ledger_difference_acknowledged: z.number().finite().optional().describe("Only after the owner confirmed the approved figures against the report: the reported difference (approved − ledger at the report year end), to the cent. Never copy the displayed difference without that check."),
@@ -753,18 +773,20 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       income_tax_expense_account: z.number().optional().describe("Income-tax expense account debited with the CIT — the P&L 'Tulumaks' line, Kulud 8900–8999 (default: lowest active such account, else 8900)"),
       share_capital_account: z.number().optional().describe("Share capital account for ÄS §157 net-assets check (default: auto-detect 'Osakapital', standard 2900). Must carry the share-capital name or be 2900"),
       restricted_reserve_accounts: z.array(z.number().int()).optional().describe("Accounts whose balances ÄS §157(2) makes non-distributable (net assets must stay above share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed; only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK)."),
+      separate_from_journal_ids: z.array(z.number().int()).optional().describe("Only after the owner confirmed this is a separate distribution: the journal ids listed by possible_existing_dividend_journal, exactly."),
       force: z.boolean().optional().describe("Book even if the ÄS § 157 lg 1 or lg 2 amount check fails (only alongside e.g. a capital reduction). Never overrides a hold (approved-report mismatch, unverified amounts, history or draft holds, invalid targets) or a ledger-imbalance block. Default false."),
       dry_run: z.boolean().optional().describe("Preview calculation, legality checks, and postings without creating a journal (default true). Set false only after the user explicitly approves the previewed journal."),
       plan_handle: z.string().optional().describe("Required with dry_run=false: single-use handle from the approved preview, with the same inputs"),
     },
     { ...create, title: "Prepare Dividend Distribution" },
-    async ({ net_dividend: rawNetDividend, shareholder_client_id, effective_date, approved_report_year, approved_retained_earnings, approved_profit_for_year, ledger_difference_acknowledged, retained_earnings_account, dividend_payable_account, tax_payable_account, income_tax_expense_account, share_capital_account, restricted_reserve_accounts, force, dry_run = true, plan_handle }) => {
+    async ({ net_dividend: rawNetDividend, shareholder_client_id, effective_date, approved_report_year, approved_report_period_end, approved_retained_earnings, approved_profit_for_year, ledger_difference_acknowledged, retained_earnings_account, dividend_payable_account, tax_payable_account, income_tax_expense_account, share_capital_account, restricted_reserve_accounts, separate_from_journal_ids, force, dry_run = true, plan_handle }) => {
       const refusePlan = (error_code: string, error: string) => toolError({ error_code, error, note: "Nothing was written." });
       const normalizedArgs = stripUndefinedDeep({
-        net_dividend: rawNetDividend, shareholder_client_id, effective_date, approved_report_year,
+        net_dividend: rawNetDividend, shareholder_client_id, effective_date, approved_report_year, approved_report_period_end,
         approved_retained_earnings, approved_profit_for_year, ledger_difference_acknowledged,
         retained_earnings_account, dividend_payable_account, tax_payable_account, income_tax_expense_account,
         share_capital_account, restricted_reserve_accounts, force: force === true,
+        separate_from_journal_ids: separate_from_journal_ids === undefined ? undefined : [...separate_from_journal_ids].sort((a, b) => a - b),
       }) as PlanRecord;
       let boundPlan: StoredExecutionPlan | undefined;
       if (!dry_run) {
@@ -923,14 +945,29 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         const dimension = postingDimension(liveDimensions, account, undefined, undefined);
         if (!dimension.ok) return dimension.error;
       }
-      if (approved_report_year !== undefined) {
-        const yearProblem = approvedReportYearProblem(approved_report_year, effective_date);
+      // The financial year is named by the year it ends in.
+      if (approved_report_period_end !== undefined && approved_report_year !== undefined &&
+        Number(approved_report_period_end.slice(0, 4)) !== approved_report_year) {
+        return toolError({
+          error: `approved_report_period_end_invalid: ${approved_report_period_end} is not in approved_report_year ${approved_report_year} ` +
+            "(the financial year is named by the year it ends in).",
+          error_code: "approved_report_period_end_invalid",
+          compliance_notes: complianceNotes,
+          hint: "Pass the year the approved report's financial year ends in as approved_report_year, or omit it.",
+        });
+      }
+      const reportYear = approved_report_year ??
+        (approved_report_period_end !== undefined ? Number(approved_report_period_end.slice(0, 4)) : undefined);
+      const reportEnd = approved_report_period_end ?? (reportYear !== undefined ? `${reportYear}-12-31` : undefined);
+      if (reportEnd !== undefined) {
+        const yearProblem = approvedReportEndProblem(reportEnd, effective_date);
         if (yearProblem) {
           return toolError({
             error: yearProblem,
             error_code: "approved_report_year_out_of_range",
             compliance_notes: complianceNotes,
-            hint: "Pass the year of the last annual report the shareholders approved: the year before the dividend year, or two years before when last year's report is not approved yet.",
+            hint: "Pass the year of the last annual report the shareholders approved (and approved_report_period_end when it does not end on 31 December): " +
+              "it must end before the dividend date, at most two years before the dividend year.",
           });
         }
       }
@@ -1021,11 +1058,28 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // A same-key journal whose postings differ is a different decision (e.g.
       // a corrected amount), never a retry — reusing it silently would report
       // "duplicate" while the ledger holds the OLD amount.
-      const keyConflict = (journalId: number, existingPostings: Posting[] | undefined) => toolError({
-        error: `dividend_key_conflict: journal ${journalId} already carries ${documentNumber} with different postings`,
+      // The key embeds date and client, so a same-key journal that differs in
+      // client, date, currency or postings was changed after it was created:
+      // never report it as this request's duplicate.
+      const dividendIdentityMismatch = (journal: Journal | undefined, existingPostings: Posting[] | undefined): string[] => {
+        if (!journal || !existingPostings) return ["postings"];
+        const foreign = (currency: string | null | undefined) =>
+          currency != null && currency !== "" && currency.toUpperCase() !== "EUR";
+        return [
+          ...(journal.clients_id !== shareholder_client_id ? ["client"] : []),
+          ...(journal.effective_date !== effective_date ? ["effective_date"] : []),
+          ...(foreign(journal.cl_currencies_id) || existingPostings.some(p => !p.is_deleted && foreign(p.cl_currencies_id)) ? ["currency"] : []),
+          ...(postingSignature(existingPostings).join() !== requestedSignature.join() ? ["postings"] : []),
+        ];
+      };
+      const keyConflict = (journalId: number, existingPostings: Posting[] | undefined, mismatch: string[], journal: Journal | undefined) => toolError({
+        error: `dividend_key_conflict: journal ${journalId} already carries ${documentNumber} but differs from this request (${mismatch.join(", ")})`,
         error_code: "dividend_key_conflict",
         document_number: documentNumber,
         existing_journal_id: journalId,
+        mismatch,
+        existing_client_id: journal?.clients_id ?? null,
+        existing_effective_date: journal?.effective_date ?? null,
         existing_postings: existingPostings ? echoPostings(existingPostings) : null,
         requested_postings: echoPostings(postings),
         calculation,
@@ -1033,7 +1087,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         hint:
           `One dividend journal per shareholder per date. If the existing journal ${journalId} is wrong, ` +
           "delete (or invalidate and delete) it first and re-run; for an additional distribution to the same " +
-          "shareholder, use a different effective_date.",
+          "shareholder, use a different effective_date. The journal was changed after it was created; check it in e-arveldaja.",
       });
 
       // Two concurrent executions must not spend the same § 157 headroom: hold
@@ -1047,12 +1101,49 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         // and the lg2 net-assets floor.
         const { opening, journals: allJournals } = await loadJournalsWithOpeningBalance(api);
 
+        // e-arveldaja's own close titles name the financial year. They are read
+        // for a HOLD only; no amount is ever derived from a closing journal.
+        const calculatedResult = resolveCalculatedResultAccount(accounts);
+        const reserve = resolveReserveCapitalAccount(accounts);
+        const periodAccounts = {
+          calculatedResult,
+          currentYearProfit: resolveCurrentYearProfitAccount(accounts, getCurrentYearProfitAccountRule()),
+          retainedEarnings: resolveRetainedEarningsAccount(accounts),
+          reserves: [...new Set([reserve, ...resolveRestrictedReserveAccounts(accounts)])],
+          profitAndLoss: closingProfitAndLossAccountIds(accounts, calculatedResult),
+        };
+        const describePeriods = (periods: ReturnType<typeof nativeClosePeriods>) =>
+          periods.map(({ journal_id, from, to }) => ({ journal_id, from, to }));
+        const nonCalendar = nonCalendarPeriods(allJournals, periodAccounts);
+        if (approved_report_period_end === undefined && nonCalendar.length > 0) {
+          const ends = [...new Set(nonCalendar.map(period => `${period.to.slice(8, 10)}.${period.to.slice(5, 7)}`))].join(", ");
+          return toolError({
+            error: `approved_report_period_end_required: e-arveldaja's own year-end close names a financial year ending ${ends}.`,
+            error_code: "approved_report_period_end_required",
+            native_periods: describePeriods(nonCalendar),
+            compliance_notes: complianceNotes,
+            hint: `e-arveldaja's own year-end close names a financial year ending ${ends}. Pass approved_report_period_end = the last day of the approved report's financial year.`,
+          });
+        }
+        if (reportYear !== undefined && reportEnd !== undefined) {
+          const ofYear = nativeClosePeriods(allJournals, periodAccounts).filter(period => period.to.slice(0, 4) === String(reportYear));
+          if (ofYear.length > 0 && !ofYear.some(period => period.to === reportEnd)) {
+            return toolError({
+              error: `approved_report_period_end_conflicts_native_close: e-arveldaja's own close of ${reportYear} ends ${ofYear.map(p => p.to).join(", ")}, not ${reportEnd}.`,
+              error_code: "approved_report_period_end_conflicts_native_close",
+              native_periods: describePeriods(ofYear),
+              compliance_notes: complianceNotes,
+              hint: "Pass approved_report_period_end equal to the last day of the approved report's financial year as e-arveldaja closed it.",
+            });
+          }
+        }
+
         // The approved figures are business-required: without them nothing
         // beyond a diagnostic ledger position is computed.
-        if (approved_report_year === undefined || approved_retained_earnings === undefined || approved_profit_for_year === undefined) {
-          const diagnosticYear = approved_report_year ?? Number(effective_date.slice(0, 4)) - 1;
+        if (reportYear === undefined || reportEnd === undefined || approved_retained_earnings === undefined || approved_profit_for_year === undefined) {
+          const diagnosticEnd = reportEnd ?? `${Number(effective_date.slice(0, 4)) - 1}-12-31`;
           const missing = [
-            ...(approved_report_year === undefined ? ["approved_report_year"] : []),
+            ...(reportYear === undefined ? ["approved_report_year"] : []),
             ...(approved_retained_earnings === undefined ? ["approved_retained_earnings"] : []),
             ...(approved_profit_for_year === undefined ? ["approved_profit_for_year"] : []),
           ];
@@ -1061,10 +1152,10 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
             error_code: "approved_annual_report_figures_required",
             missing,
             diagnostic: {
-              report_year_end: `${diagnosticYear}-12-31`,
-              ledger_position_at_report_end: ledgerPositionAtReportEnd(allJournals, roles, diagnosticYear),
+              report_year_end: diagnosticEnd,
+              ledger_position_at_report_end: ledgerPositionAtReportEnd(allJournals, roles, diagnosticEnd),
               note:
-                `Books only (retained earnings + result + open income/expense up to ${diagnosticYear}-12-31). ` +
+                `Books only (retained earnings + result + open income/expense up to ${diagnosticEnd}). ` +
                 "This is not the approved figure and must not be passed back as one.",
             },
             compliance_notes: complianceNotes,
@@ -1075,7 +1166,8 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           });
         }
         const approved = {
-          reportYear: approved_report_year,
+          reportYear,
+          reportEnd,
           retainedEarnings: approved_retained_earnings,
           profitForYear: approved_profit_for_year,
         };
@@ -1089,9 +1181,12 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         if (existingSameKey) {
           const existingId = existingSameKey.id!;
           const existingPostings = await loadExistingPostings(existingId, existingSameKey.postings);
-          if (!existingPostings || postingSignature(existingPostings).join() !== requestedSignature.join()) {
-            return keyConflict(existingId, existingPostings);
-          }
+          // A list row without its client is read again rather than guessed.
+          const identityJournal = existingSameKey.clients_id !== undefined
+            ? existingSameKey
+            : await api.journals.get(existingId).catch(() => undefined);
+          const mismatch = dividendIdentityMismatch(identityJournal, existingPostings);
+          if (mismatch.length > 0 || !existingPostings) return keyConflict(existingId, existingPostings, mismatch, identityJournal);
           const echoed = echoPostings(existingPostings);
           if (!dry_run) {
             logAudit({
@@ -1176,26 +1271,26 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
                 return `dividend_amount_unverified: ${h.postings.length} foreign-currency posting(s) without a EUR value ` +
                   `(${[...new Set(h.postings.map(p => `journal ${p.journal_id}`))].join(", ")})`;
               case "pre_report_equity_draft":
-                return `pre_report_equity_draft: unconfirmed journal(s) dated on or before ${approved.reportYear}-12-31 change equity ` +
+                return `pre_report_equity_draft: unconfirmed journal(s) dated on or before ${approved.reportEnd} change equity ` +
                   `(${h.journals.map(j => `journal ${j.journal_id}`).join(", ")}); registering them would change the approved position`;
               case "pre_report_draft_reduces_net_assets":
-                return `pre_report_draft_reduces_net_assets: unconfirmed journal(s) dated on or before ${approved.reportYear}-12-31 reduce net assets ` +
+                return `pre_report_draft_reduces_net_assets: unconfirmed journal(s) dated on or before ${approved.reportEnd} reduce net assets ` +
                   `(${h.journals.map(j => `journal ${j.journal_id}`).join(", ")}); the net-assets check cannot tell whether the approved figures include them`;
               case "approved_report_ledger_mismatch":
                 return `approved_report_ledger_mismatch: the approved ${approved.reportYear} figures (${h.approved_total} EUR) differ from the ledger ` +
-                  `at ${approved.reportYear}-12-31 (${h.ledger_position_at_report_end} EUR) by ${h.difference} EUR`;
+                  `at ${approved.reportEnd} (${h.ledger_position_at_report_end} EUR) by ${h.difference} EUR`;
             }
           });
           const hints: Record<typeof primary, string> = {
             distribution_history_incomplete:
-              `Book the history since ${approved.reportYear}-12-31 (or move the opening to ${approved.reportYear + 1}-01-01 and book what follows), ` +
+              `Book the history since ${approved.reportEnd} (or move the opening to ${dayAfter(approved.reportEnd)} and book what follows), ` +
               "or use the approved report that the opening balance starts from. ledger_difference_acknowledged and force=true do not lift this hold.",
             dividend_amount_unverified:
               "Add the EUR value (base_amount) to the listed foreign-currency journals in e-arveldaja, then re-run. force=true does not override this hold.",
             pre_report_equity_draft:
-              `Confirm or delete the listed unconfirmed journal(s) dated on or before ${approved.reportYear}-12-31, then check the approved figures again. force=true does not override this hold.`,
+              `Confirm or delete the listed unconfirmed journal(s) dated on or before ${approved.reportEnd}, then check the approved figures again. force=true does not override this hold.`,
             pre_report_draft_reduces_net_assets:
-              `Register or delete the listed unconfirmed journal(s) dated on or before ${approved.reportYear}-12-31 so the books match the approved report, then retry; ` +
+              `Register or delete the listed unconfirmed journal(s) dated on or before ${approved.reportEnd} so the books match the approved report, then retry; ` +
               "the approved figures may already include them. force=true does not override this hold.",
             approved_report_ledger_mismatch:
               "Check approved_retained_earnings and approved_profit_for_year against the owner's approved annual report (balance-sheet lines " +
@@ -1213,6 +1308,46 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
             compliance_notes: complianceNotes,
             hint: hints[primary],
           });
+        }
+
+        // A journal booked by hand (no DIV- key) since the approved report that
+        // already reduces retained earnings by this net amount for this
+        // shareholder is most likely this dividend: never book it twice.
+        const requestedNetCents = dividendToCents(net_dividend);
+        const clientOf = new Map(allJournals.map(j => [j.id, j.clients_id]));
+        const existingCandidates = lg1Components.distributions_since_report.filter(row => {
+          if (row.journal_id === null || dividendToCents(row.d) !== requestedNetCents) return false;
+          if ((row.document_number ?? "").startsWith("DIV-")) return false;
+          const client = clientOf.get(row.journal_id);
+          return client == null || client === shareholder_client_id;
+        });
+        if (existingCandidates.length > 0) {
+          const candidateIds = existingCandidates.map(row => row.journal_id!).sort((a, b) => a - b);
+          const acknowledged = [...(separate_from_journal_ids ?? [])].sort((a, b) => a - b);
+          if (acknowledged.join() !== candidateIds.join()) {
+            return toolError({
+              error: `possible_existing_dividend_journal: journal(s) ${candidateIds.join(", ")} already reduce retained earnings by ${net_dividend} EUR`,
+              error_code: "possible_existing_dividend_journal",
+              candidate_journals: existingCandidates.map(row => ({
+                journal_id: row.journal_id!,
+                effective_date: row.effective_date,
+                status: row.status,
+                document_number: row.document_number === null ? null : wrapUntrustedOcr(row.document_number),
+                d: row.d,
+              })),
+              calculation,
+              compliance_notes: complianceNotes,
+              note: "Nothing was written.",
+              hint:
+                `Journal(s) ${candidateIds.join(", ")} already reduce retained earnings by the same net amount for this shareholder since the approved report. ` +
+                "If that is this dividend, it is already booked: do not create another. If this is a separate distribution, ask the owner, " +
+                `then pass separate_from_journal_ids: [${candidateIds.join(", ")}].`,
+            });
+          }
+          warnings.push(
+            `Journal(s) ${candidateIds.join(", ")} already reduce retained earnings by ${net_dividend} EUR for this shareholder; ` +
+            "booked as a separate distribution because the owner confirmed it (separate_from_journal_ids).",
+          );
         }
 
         const balances = await computeAllBalances(api, undefined, effective_date, {
@@ -1286,7 +1421,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         }
         if (lg1Components.difference_acknowledged) {
           warnings.push(
-            `The approved figures differ from the ledger at ${approved.reportYear}-12-31 by ${lg1Components.difference} EUR; ` +
+            `The approved figures differ from the ledger at ${approved.reportEnd} by ${lg1Components.difference} EUR; ` +
             "accepted because ledger_difference_acknowledged matches. lg 1 uses the approved figures."
           );
         }
@@ -1415,9 +1550,8 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           const existingJournal = await api.journals.get(createdId).catch(() => undefined);
           registeredAfterBooking = existingJournal?.registered === true;
           const existingPostings = await loadExistingPostings(createdId, existingJournal?.postings);
-          if (!existingPostings || postingSignature(existingPostings).join() !== requestedSignature.join()) {
-            return keyConflict(createdId, existingPostings);
-          }
+          const mismatch = dividendIdentityMismatch(existingJournal, existingPostings);
+          if (mismatch.length > 0 || !existingPostings) return keyConflict(createdId, existingPostings, mismatch, existingJournal);
           echoedPostings = echoPostings(existingPostings);
         }
         const apiResponse = booking.status === "created" && booking.upstream_response
