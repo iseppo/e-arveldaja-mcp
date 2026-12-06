@@ -7,6 +7,8 @@ import { parseDocument } from "../document-parser.js";
 import { createAccountingDocumentOperations } from "./operations.js";
 import { createReadingDocumentOperations } from "./reading-operations.js";
 import { registerCreatePurchaseInvoiceFromPdfTool } from "../tools/pdf-workflow.js";
+import { registerPurchaseInvoiceTools, type CreatePurchaseInvoicePayload, type PurchaseInvoiceDuplicateRefusalPayload } from "../tools/crud/purchase-invoices.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createAndMaybeMatchPurchaseInvoice } from "../tools/receipt-inbox-booking.js";
 import { createClassificationOperations } from "../receipts/classification-operations.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
@@ -82,6 +84,14 @@ function setup(number = "A-17", fingerprint = `cross-entry-${++sequence}`) {
     const handler = server.registerTool.mock.calls.find(([name]: any[]) => name === "create_purchase_invoice_from_pdf")![2];
     return async () => parseMcpResponse((await handler({ ...fields, ...changes })).content[0].text);
   };
+  const crud = (target = api) => {
+    const server = { registerTool: vi.fn() };
+    registerPurchaseInvoiceTools(server as never, target);
+    const handler = server.registerTool.mock.calls.find(([name]) => name === "create_purchase_invoice")![2] as
+      (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
+    return async () => parseToolPayload<CreatePurchaseInvoicePayload | PurchaseInvoiceDuplicateRefusalPayload>((await handler({ clients_id: 4242, client_name: supplier.name, number, create_date: booking.invoiceDate,
+      journal_date: booking.journalDate, term_days: 0, vat_price: 24, gross_price: 124, items: booking.items })).content[0].text);
+  };
   const prepareReading = async (target = api) => {
     const ops = createReadingDocumentOperations(target, createTestRuntimeSafetyContext());
     const { reading, proof } = readingFor(packetFor(sha, BASE_LINES));
@@ -103,7 +113,7 @@ function setup(number = "A-17", fingerprint = `cross-entry-${++sequence}`) {
     if (!preview.ok || !preview.value.planHandle) throw new Error(JSON.stringify(preview));
     return () => ops.applyClassifications({ classificationsJson, execute: true, planHandle: preview.value.planHandle });
   };
-  return { api, makeApi, rows, create, apis, prepareLegacy, prepareReading, prepareClassifier, pdf, receipt,
+  return { api, makeApi, rows, create, apis, prepareLegacy, prepareReading, prepareClassifier, pdf, receipt, crud,
     gate: (fn: () => Promise<void>) => { beforePost = fn; } };
 }
 
@@ -138,6 +148,15 @@ describe("actual automated purchase writers share one FIFO", () => {
     const w = setup(); const reading = await w.prepareReading(); const receipt = w.receipt();
     await compete(w, receiptFirst ? receipt : reading, receiptFirst ? reading : receipt);
     expect(w.api.purchaseInvoices.uploadDocument).toHaveBeenCalledOnce();
+  });
+  it.each([false, true])("granular create_purchase_invoice and PDF, PDF first=%s", async (pdfFirst) => {
+    const w = setup(); const crud = w.crud(); const pdf = w.pdf();
+    await compete(w, pdfFirst ? pdf : crud, pdfFirst ? crud : pdf);
+  });
+  it("two granular create_purchase_invoice calls of one number create once", async () => {
+    const w = setup();
+    const [, second] = await compete(w, w.crud(), w.crud());
+    expect(second.category).toBe("duplicate_purchase_invoice");
   });
   it.each([false, true])("legacy and classifier AUTO-TX, classifier first=%s", async (classifierFirst) => {
     const w = setup("AUTO-TX-42"); const legacy = await w.prepareLegacy(); const classification = await w.prepareClassifier();

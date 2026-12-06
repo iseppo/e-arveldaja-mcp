@@ -88,7 +88,8 @@ function getCrudToolHarness<O extends CrudToolHarnessOverrides = {}>(toolName: s
     purchaseInvoices: {
       update: vi.fn(),
       invalidateListCache: vi.fn(),
-      get: vi.fn().mockResolvedValue({ id: 7, status: "PROJECT" }),
+      listAll: vi.fn().mockResolvedValue([]),
+      get: vi.fn().mockResolvedValue({ id: 7, status: "PROJECT", clients_id: 10, number: "PI-7", create_date: "2026-03-01", gross_price: 123.99 }),
       previewTotalsCorrection: vi.fn(),
       confirmWithTotals: vi.fn().mockResolvedValue({ code: 200, messages: [] }),
       ...overrides?.purchaseInvoices,
@@ -2249,10 +2250,14 @@ describe("H05 correction tool inventory and workflow", () => {
         vat_rate_dropdown: "24",
       }],
     };
-    const get = vi.fn()
+    const invoiceGet = vi.fn()
       .mockResolvedValueOnce(initialInvoice)
       .mockResolvedValueOnce(initialInvoice)
       .mockResolvedValue({ ...initialInvoice, ...drift });
+    // The handle-free confirm's duplicate scan lists the ledger (Astra D2).
+    const get = vi.fn((path: string) => path === "/purchase_invoices"
+      ? Promise.resolve({ current_page: 1, total_pages: 1, items: [initialInvoice] })
+      : invoiceGet(path));
     const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const purchaseInvoices = new PurchaseInvoicesApi({
       cacheNamespace: `h05-public-${code}`,
@@ -2297,11 +2302,11 @@ describe("H05 correction tool inventory and workflow", () => {
       error,
       next_action: nextAction,
     });
-    expect(get).toHaveBeenCalledTimes(4);
-    expect(get).toHaveBeenNthCalledWith(1, "/purchase_invoices/7");
-    expect(get).toHaveBeenNthCalledWith(2, "/purchase_invoices/7");
-    expect(get).toHaveBeenNthCalledWith(3, "/purchase_invoices/7");
-    expect(get).toHaveBeenNthCalledWith(4, "/purchase_invoices/7");
+    expect(invoiceGet).toHaveBeenCalledTimes(4);
+    expect(invoiceGet).toHaveBeenNthCalledWith(1, "/purchase_invoices/7");
+    expect(invoiceGet).toHaveBeenNthCalledWith(2, "/purchase_invoices/7");
+    expect(invoiceGet).toHaveBeenNthCalledWith(3, "/purchase_invoices/7");
+    expect(invoiceGet).toHaveBeenNthCalledWith(4, "/purchase_invoices/7");
     expect(patch).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
   });

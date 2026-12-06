@@ -54,7 +54,7 @@ function harness(tool: string, date = "2026-10-31") {
     },
     purchaseInvoices: {
       createAndSetTotals, confirmWithTotals,
-      get: vi.fn().mockResolvedValue(draft), invalidateListCache: vi.fn(),
+      get: vi.fn().mockResolvedValue(draft), invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]),
     },
   };
   const server = { registerTool: vi.fn() };

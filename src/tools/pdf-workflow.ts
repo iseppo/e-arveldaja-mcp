@@ -55,7 +55,7 @@ import {
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import { log } from "../logger.js";
 import { recordReceiptAttachmentDigest, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
-import { scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "../documents/purchase-invoice-lock.js";
+import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "../documents/purchase-invoice-lock.js";
 
 const MAX_INVOICE_DOCUMENT_SIZE = 50 * 1024 * 1024; // 50 MB
 const INVOICE_DOCUMENT_EXTENSIONS = [".pdf", ".jpg", ".jpeg", ".png"];
@@ -1448,33 +1448,9 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
         grossPrice: params.gross_price, invoiceDate: params.invoice_date, currency: currencyCode,
         derivedGrossPrice: totalsPreview.gross,
       });
-      if (duplicates.comparisonUnavailable) {
-        return toolError({ category: "purchase_duplicate_comparison_required", retry: "never",
-          error: (duplicates.kind === "amount_date"
-            ? "Blank invoice numbers require a positive finite supplied gross_price and a valid invoice_date for duplicate review."
-            : "The same-supplier amount/date duplicate review needs a nonzero gross and a valid invoice_date.") +
-            ` Missing or invalid: ${duplicates.comparisonUnavailable.join(", ")}.`,
-          next_action: "Supply the original document comparison values and review again before creating." } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
-      }
+      const duplicateRefusal = purchaseIntakeDuplicateRefusal(duplicates, params.allow_duplicate_invoice_number);
+      if (duplicateRefusal) return toolError(duplicateRefusal satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       const duplicateNumberIds = duplicates.invoiceIds;
-      if (duplicateNumberIds.length > 0 && !(duplicates.kind !== "amount_date" && params.allow_duplicate_invoice_number === true)) {
-        if (duplicates.kind === "amount_date_other_number") {
-          return toolError({
-            error: "A live purchase invoice of the same supplier with the same gross and a date within 7 days already exists under a different invoice number",
-            category: "possible_duplicate_purchase_invoice",
-            existing_invoice_ids: duplicateNumberIds,
-            next_action: `Compare with purchase invoice(s) ${duplicateNumberIds.join(", ")}: it may be the same invoice with a misread number. ` +
-              "If this is a separate invoice, pass allow_duplicate_invoice_number=true.",
-          } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
-        }
-        return toolError({
-          error: `A live purchase invoice with the same supplier and ${duplicates.kind === "number" ? "invoice number" : "amount/date"} already exists`,
-          category: duplicates.kind === "number" ? "duplicate_purchase_invoice" : "possible_duplicate_purchase_invoice",
-          existing_invoice_ids: duplicateNumberIds,
-          next_action: `Review purchase invoice(s) ${duplicateNumberIds.join(", ")}; invalidate the existing one first if this is a deliberate re-booking, ` +
-            "or pass allow_duplicate_invoice_number=true if the supplier genuinely reuses this number (e.g. across years).",
-        } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
-      }
 
       // Task 6: cross-mechanism intake duplicate guard — catches the incident at
       // the EARLIEST moment (before this receipt becomes a fresh invoice), so no

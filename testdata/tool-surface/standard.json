@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 130,
-    "toolsListBytes": 162866,
-    "descriptionsBytes": 27165,
-    "inputSchemasBytes": 104371,
+    "toolsListBytes": 163476,
+    "descriptionsBytes": 27276,
+    "inputSchemasBytes": 104870,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5842
@@ -2234,7 +2234,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create a draft purchase invoice. Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate (foreign units per 1 EUR, e.g. USD 1.08); base_* may lock actual EUR settlement.",
+      "description": "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate (foreign units per 1 EUR, e.g. USD 1.08); base_* may lock actual EUR settlement.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -2242,6 +2242,10 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "allow_duplicate_invoice_number": {
+            "description": "Explicit acknowledgement that the supplier reuses this invoice number (e.g. across years): an existing live invoice with the same supplier and number becomes a warning instead of a refusal (default false: refuse).",
+            "type": "boolean"
+          },
           "bank_account_no": {
             "description": "Supplier bank account",
             "type": "string"
@@ -2478,6 +2482,10 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "allow_duplicate_invoice_number": {
+            "description": "Without plan_handle only: acknowledge a live invoice of the same supplier with the same number (or same gross within 7 days); default false refuses.",
+            "type": "boolean"
+          },
           "approved_correction": {
             "additionalProperties": false,
             "properties": {

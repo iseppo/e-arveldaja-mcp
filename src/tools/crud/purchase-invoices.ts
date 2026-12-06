@@ -30,7 +30,12 @@ import type { ApiContext } from "./shared.js";
 import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import { PURCHASE_INVOICE_PDF_CONFIRM_DOMAIN } from "../../purchase-invoice-confirm-plan.js";
 import { PlanStoreError } from "../../plan-store.js";
-import { withPurchaseInvoiceLock } from "../../documents/purchase-invoice-lock.js";
+import {
+  purchaseIntakeDuplicateRefusal,
+  scanPurchaseIntakeDuplicates,
+  withPurchaseInvoiceLock,
+  type PurchaseIntakeDuplicateRefusal,
+} from "../../documents/purchase-invoice-lock.js";
 import { isCompanyVatRegistered, PurchaseVatHistoricalReviewError } from "../../company-vat-status.js";
 import {
   coerceId,
@@ -56,6 +61,25 @@ const purchaseInvoiceTotalsCorrectionApprovalSchema = z.object({
   correction_required: z.boolean(),
   approval_digest: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict();
+
+const allowDuplicateInvoiceNumberParam = z.boolean().optional().describe(
+  "Explicit acknowledgement that the supplier reuses this invoice number (e.g. across years): an existing live invoice with the same supplier and number becomes a warning instead of a refusal (default false: refuse).",
+);
+
+/** create_purchase_invoice / confirm_purchase_invoice refusal when the intake duplicate scan finds a live duplicate. */
+export type PurchaseInvoiceDuplicateRefusalPayload = PurchaseIntakeDuplicateRefusal & { mutation_occurred?: false };
+
+/** create_purchase_invoice success payload. */
+export type CreatePurchaseInvoicePayload = {
+  ok: true;
+  action: "created";
+  entity: "purchase_invoice";
+  id: number;
+  message: string;
+  /** Live invoices of the same supplier passed under allow_duplicate_invoice_number. */
+  duplicate_override_invoice_ids?: number[];
+  raw: unknown;
+};
 
 const historicalVatReviewParam = z.boolean().optional().describe(
   "Only after owner review of a purchase dated before full VAT registration: false = no input-VAT deduction (non-deductible rows required); true = owner approved a statutory deduction exception. Omit to hold for review.",
@@ -95,7 +119,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
   });
 
   registerTool(server, "create_purchase_invoice",
-    "Create a draft purchase invoice. Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate (foreign units per 1 EUR, e.g. USD 1.08); base_* may lock actual EUR settlement.",
+    "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate (foreign units per 1 EUR, e.g. USD 1.08); base_* may lock actual EUR settlement.",
     {
       clients_id: coerceId.describe("Supplier client ID"),
       client_name: z.string().describe("Supplier name"),
@@ -118,6 +142,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       bank_ref_number: z.string().optional().describe("Payment reference number"),
       bank_account_no: z.string().optional().describe("Supplier bank account"),
       pre_registration_vat_deduction_approved: historicalVatReviewParam,
+      allow_duplicate_invoice_number: allowDuplicateInvoiceNumberParam,
     }, { ...create, title: "Create Purchase Invoice" }, async (rawParams) => {
       // Strip any sandbox markers round-tripped from a wrapped read off EVERY field
       // (client name, number, bank refs, notes, item titles) so no marker is
@@ -157,6 +182,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         });
       }
 
+      return withPurchaseInvoiceLock(api, async () => {
       const invoiceData: CreatePurchaseInvoiceData = {
         clients_id: params.clients_id,
         client_name,
@@ -175,6 +201,15 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         notes: tagNotes(params.notes),
         items,
       };
+      // Same live-duplicate scan as every other purchase intake writer, under
+      // the intake lock, uncached, immediately before the create.
+      const duplicates = await scanPurchaseIntakeDuplicates(api, {
+        supplierClientId: params.clients_id, invoiceNumber: params.number,
+        grossPrice: params.gross_price, invoiceDate: params.create_date, currency: currencyCode,
+      });
+      const duplicateRefusal = purchaseIntakeDuplicateRefusal(duplicates, params.allow_duplicate_invoice_number);
+      if (duplicateRefusal) return toolError(duplicateRefusal satisfies PurchaseInvoiceDuplicateRefusalPayload);
+      const overrideIds = duplicates.invoiceIds;
       const result = await api.purchaseInvoices.createAndSetTotals(
         invoiceData,
         params.vat_price,
@@ -190,6 +225,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
           supplier_name: client_name, invoice_number: params.number,
           invoice_date: params.create_date, total_vat: params.vat_price, total_gross: params.gross_price,
           items: items.map(i => ({ title: i.custom_title, cl_purchase_articles_id: i.cl_purchase_articles_id, total_net_price: i.total_net_price })),
+          ...(overrideIds.length > 0 ? { duplicate_override_invoice_ids: overrideIds } : {}),
         },
       });
       return toolResponse({
@@ -198,6 +234,8 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         id: result.id,
         message: `Created purchase invoice "${params.number}" from ${client_name}.`,
         raw: result,
+        ...(overrideIds.length > 0 ? { extra: { duplicate_override_invoice_ids: overrideIds } } : {}),
+      });
       });
     });
 
@@ -381,7 +419,8 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       recalculate_totals: z.boolean().optional(),
       approved_correction: purchaseInvoiceTotalsCorrectionApprovalSchema.optional(),
       pre_registration_vat_deduction_approved: historicalVatReviewParam,
-    }, { ...destructive, title: "Confirm Purchase Invoice" }, async ({ id, plan_handle, recalculate_totals, approved_correction, pre_registration_vat_deduction_approved }) => {
+      allow_duplicate_invoice_number: allowDuplicateInvoiceNumberParam.describe("Without plan_handle only: acknowledge a live invoice of the same supplier with the same number (or same gross within 7 days); default false refuses."),
+    }, { ...destructive, title: "Confirm Purchase Invoice" }, async ({ id, plan_handle, recalculate_totals, approved_correction, pre_registration_vat_deduction_approved, allow_duplicate_invoice_number }) => {
       let expectedDraftFingerprint: string | undefined;
       if (plan_handle !== undefined) {
         if (!runtimeSafetyContext) return toolError({ category: "runtime_safety_context_required", error: "Confirmation plan runtime unavailable.", mutation_occurred: false });
@@ -418,6 +457,18 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       } catch (error) {
         if (error instanceof PurchaseVatHistoricalReviewError) return toolError(error);
         throw error;
+      }
+      // Handle-free: the draft may have been created or edited past the intake
+      // scan. A plan handle comes from a create that already scanned it.
+      if (expectedDraftFingerprint === undefined && draft.status === "PROJECT") {
+        const duplicates = await scanPurchaseIntakeDuplicates(api, {
+          supplierClientId: draft.clients_id, invoiceNumber: draft.number ?? "",
+          // A totals correction books the approved gross, not the draft's.
+          grossPrice: approved_correction?.proposed_gross_price ?? draft.gross_price ?? undefined, invoiceDate: draft.create_date, currency: draft.cl_currencies_id ?? undefined,
+          excludeInvoiceId: id,
+        });
+        const duplicateRefusal = purchaseIntakeDuplicateRefusal(duplicates, allow_duplicate_invoice_number);
+        if (duplicateRefusal) return toolError({ ...duplicateRefusal, mutation_occurred: false } satisfies PurchaseInvoiceDuplicateRefusalPayload);
       }
       // Non-VAT: the fresh chart for the register proof (GitHub #63).
       const chart = isVatReg ? {} : { accounts: await api.readonly.getAccounts({ fresh: true }) };
@@ -458,7 +509,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         raw: result,
       });
       };
-      return expectedDraftFingerprint === undefined ? run() : withPurchaseInvoiceLock(api, run);
+      return withPurchaseInvoiceLock(api, run);
     });
 
   registerTool(server, "invalidate_purchase_invoice",
