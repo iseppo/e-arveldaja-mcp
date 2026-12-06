@@ -4244,6 +4244,26 @@ describe("exact-match confirm duplicate-posting guard", () => {
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
 
+  it("C4 blocks the confirm when a manual journal splits the same payment into two bank postings", async () => {
+    const splitJournal = {
+      ...duplicateJournal,
+      postings: [
+        { accounts_id: BANK_ACCOUNT_ID, accounts_dimensions_id: BANK_DIMENSION_ID, type: "D", amount: 60, is_deleted: false },
+        { accounts_id: BANK_ACCOUNT_ID, accounts_dimensions_id: BANK_DIMENSION_ID, type: "D", amount: 40, is_deleted: false },
+        { accounts_id: 5120, accounts_dimensions_id: null, type: "C", amount: 100, is_deleted: false },
+      ],
+    };
+    const { handler, api } = setupGuardAutoConfirm({ journals: [splitJournal] });
+
+    const dry = parseToolPayload<ReconExactMatchPayload>(
+      (await handler({ execute: false, min_confidence: 50, block_on_duplicate: true })).content[0]!.text,
+    );
+    const blockedRow = dry.results.find(r => r.transaction_id === 1)!;
+    if (blockedRow.status !== "blocked_duplicate_suspect") throw new Error("expected a blocked_duplicate_suspect row");
+    expect(blockedRow.conflicting_journal_ids).toEqual([DUP_JOURNAL_ID]);
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
   it("does NOT block on an unavailable scan even with block_on_duplicate=true", async () => {
     const { handler } = setupGuardAutoConfirm({ journalsThrows: true });
 

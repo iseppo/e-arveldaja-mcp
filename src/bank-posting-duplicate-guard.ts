@@ -151,8 +151,11 @@ export async function resolveBankDimensionsSafe(api: {
  * Pure in-memory matcher: scan `journals` for postings on
  * `candidate.accountId` within `+/-windowDays` of `candidate.date`, matching
  * direction and amount (within `amountTolerance`), filtered by dimension
- * (`null` = any) and `excludeJournalIds`. Sorted by day distance, then
- * journal id. Only registered journals count unless `includeUnregistered`.
+ * (`null` = any) and `excludeJournalIds`. A journal with no single matching
+ * row is still a suspect when its same-direction rows on one dimension sum to
+ * the amount (one payment split into several postings; no netting of opposite
+ * rows). Sorted by day distance, then journal id. Only registered journals
+ * count unless `includeUnregistered`.
  */
 export function findDuplicatePostingsInJournals(
   journals: Journal[],
@@ -170,11 +173,15 @@ export function findDuplicatePostingsInJournals(
   });
 
   const suspects: DuplicatePostingSuspect[] = [];
+  // Same-direction rows per journal + dimension, for one payment split into several postings.
+  const groups = new Map<string, typeof rows>();
   for (const row of rows) {
     if (candidate.dimensionId !== null && row.accounts_dimensions_id !== candidate.dimensionId) continue;
     if (row.type !== candidate.direction) continue;
-    if (Math.abs(row.amount - candidate.amount) > tolerance + 1e-9) continue;
     if (candidate.excludeJournalIds?.has(row.journal_id)) continue;
+    const groupKey = `${row.journal_id}:${row.accounts_dimensions_id}`;
+    groups.set(groupKey, [...groups.get(groupKey) ?? [], row]);
+    if (Math.abs(row.amount - candidate.amount) > tolerance + 1e-9) continue;
     suspects.push({
       journal_id: row.journal_id,
       journal_title: row.journal_title,
@@ -186,6 +193,26 @@ export function findDuplicatePostingsInJournals(
       dimension_id: row.accounts_dimensions_id,
       day_distance: utcDayDiff(row.date, candidate.date),
       ...(row.operations_id !== undefined ? { operations_id: row.operations_id } : {}),
+    });
+  }
+  const suspectJournalIds = new Set(suspects.map(s => s.journal_id));
+  for (const group of groups.values()) {
+    const first = group[0]!;
+    if (group.length < 2 || suspectJournalIds.has(first.journal_id)) continue;
+    const sum = roundMoney(group.reduce((total, row) => total + row.amount, 0));
+    if (Math.abs(sum - candidate.amount) > tolerance + 1e-9) continue;
+    suspectJournalIds.add(first.journal_id);
+    suspects.push({
+      journal_id: first.journal_id,
+      journal_title: first.journal_title,
+      document_number: first.document_number,
+      operation_type: first.operation_type,
+      date: first.date,
+      amount: sum,
+      type: candidate.direction,
+      dimension_id: first.accounts_dimensions_id,
+      day_distance: utcDayDiff(first.date, candidate.date),
+      ...(first.operations_id !== undefined ? { operations_id: first.operations_id } : {}),
     });
   }
 

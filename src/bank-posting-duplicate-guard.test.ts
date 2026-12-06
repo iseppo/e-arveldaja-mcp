@@ -143,6 +143,46 @@ describe("findDuplicatePostingsInJournals", () => {
     expect(suspects).toHaveLength(1);
     expect(suspects[0]!.journal_id).toBe(77);
   });
+
+  describe("C4 split postings on one bank dimension", () => {
+    const split = (postings: Journal["postings"]) => [journal({ id: 1, effective_date: "2024-06-10", postings })];
+    const candidate = { ...baseCandidate, date: "2024-06-12" };
+
+    it("C 60 + C 40 on the candidate's dimension sum to 100 → one suspect", () => {
+      const suspects = findDuplicatePostingsInJournals(split([
+        posting(2310, "D", 100), posting(BANK_ACCOUNT_ID, "C", 60, BANK_DIMENSION_ID), posting(BANK_ACCOUNT_ID, "C", 40, BANK_DIMENSION_ID),
+      ]), candidate);
+      expect(suspects).toEqual([expect.objectContaining({
+        journal_id: 1, amount: 100, type: "C", dimension_id: BANK_DIMENSION_ID, day_distance: 2,
+      })]);
+    });
+
+    it("parts on two dimensions never sum, also with an any-dimension candidate", () => {
+      const journals = split([posting(BANK_ACCOUNT_ID, "C", 60, BANK_DIMENSION_ID), posting(BANK_ACCOUNT_ID, "C", 40, 5002)]);
+      expect(findDuplicatePostingsInJournals(journals, candidate)).toEqual([]);
+      expect(findDuplicatePostingsInJournals(journals, { ...candidate, dimensionId: null })).toEqual([]);
+    });
+
+    it("C 60 + C 45 does not match 100", () => {
+      expect(findDuplicatePostingsInJournals(split([
+        posting(BANK_ACCOUNT_ID, "C", 60, BANK_DIMENSION_ID), posting(BANK_ACCOUNT_ID, "C", 45, BANK_DIMENSION_ID),
+      ]), candidate)).toEqual([]);
+    });
+
+    it("a journal already matched row by row gets no extra summed suspect", () => {
+      const suspects = findDuplicatePostingsInJournals(split([
+        posting(BANK_ACCOUNT_ID, "C", 100, BANK_DIMENSION_ID), posting(BANK_ACCOUNT_ID, "C", 100, BANK_DIMENSION_ID),
+      ]), candidate);
+      expect(suspects.every(s => s.journal_id === 1 && s.amount === 100)).toBe(true);
+      expect(suspects).toHaveLength(2);
+    });
+
+    it("opposite postings are not netted (C 160 + D 60 vs 100 C)", () => {
+      expect(findDuplicatePostingsInJournals(split([
+        posting(BANK_ACCOUNT_ID, "C", 160, BANK_DIMENSION_ID), posting(BANK_ACCOUNT_ID, "D", 60, BANK_DIMENSION_ID),
+      ]), candidate)).toEqual([]);
+    });
+  });
 });
 
 describe("findDuplicateBankPostings", () => {
