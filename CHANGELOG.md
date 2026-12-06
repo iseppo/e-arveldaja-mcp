@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-06
+
 ### Added
 
 - **For a limited taxpayer, the monthly VAT calculation now also gives a step-by-step guide for filling in the VAT return (KMD) in e-arveldaja, with the exact amount for each row.** Before, the answer had the row totals and one summary sentence, so the agent had to work out the order and the row 12 figure itself. Details: `limited_vat` `mode: "month"` adds `kmd.kmd_steps`, an ordered list in Estonian (`step`, `action` = `delete_row` / `enter_amount` / `no_return` / `reminder`, `row`, `amount` in EUR, `text`): delete the "sh pöördmaksustamisega seotud käive" row, delete row 5, row 1 = taxable value, row 4 = VAT, row 6 (EU suppliers) and row 7 (non-EU suppliers) only when nonzero, row 12 = row 4 filled by hand when e-arveldaja asks, then the 20th-of-next-month deadline and that the server does not file the KMD. A month with no included invoice gets one `no_return` step (no KMD for that month, KMS § 27 lg 2 p 2). The existing `kmd` figures and `note` are unchanged; the approval summary and the booked answer point to `kmd_steps`, and the `limited_vat` guide says row 12 equals row 4.
