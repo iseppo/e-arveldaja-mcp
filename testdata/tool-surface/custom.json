@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 101600,
-    "descriptionsBytes": 15345,
-    "inputSchemasBytes": 65603,
+    "toolsListBytes": 102000,
+    "descriptionsBytes": 15456,
+    "inputSchemasBytes": 65892,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5842
@@ -1162,7 +1162,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Confirm a bank transaction by providing distribution rows. If the transaction has no clients_id (common for CAMT imports), pass clients_id — otherwise the API rejects with 'buyer or supplier is missing'. For invoice distributions, clients_id is auto-resolved from the invoice. A transaction whose client differs from the linked invoice's client is refused (linked_invoice_client_mismatch) because the journal takes its client from the transaction; approve the swap with reassign_client_to_invoice. After an invoice-linked confirm the resulting registration journal is re-read and checked against the invoice client and both postings.",
+      "description": "Confirm a bank transaction by providing distribution rows. If the transaction has no clients_id (common for CAMT imports), pass clients_id — otherwise the API rejects with 'buyer or supplier is missing'. A clients_id that differs from the client already on the transaction is refused unless replace_client is true. For invoice distributions, clients_id is auto-resolved from the invoice. A transaction whose client differs from the linked invoice's client is refused (linked_invoice_client_mismatch) because the journal takes its client from the transaction; approve the swap with reassign_client_to_invoice. After an invoice-linked confirm the resulting registration journal is re-read and checked against the invoice client and both postings.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1175,7 +1175,7 @@
             "type": "boolean"
           },
           "clients_id": {
-            "description": "Client ID to set on the transaction before confirming (required when transaction has no clients_id and distribution is against accounts, not invoices)",
+            "description": "Client ID to set on the transaction before confirming (required when transaction has no clients_id and distribution is against accounts, not invoices). A different client already on the transaction is refused (client_conflict) unless replace_client is true.",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
@@ -1206,6 +1206,10 @@
           },
           "reassign_client_to_invoice": {
             "description": "Explicit approval to replace a differing payer client on the transaction with the linked invoice's client before confirming (default false). Use when a third party paid someone else's invoice: without it the confirm is refused, because the journal's client comes from the transaction and the receivable/payable leg would land in the payer's sub-ledger. bank_account_name (the real payer's name) is never changed.",
+            "type": "boolean"
+          },
+          "replace_client": {
+            "description": "Explicit approval to replace a different client already set on the transaction with clients_id before confirming (default false).",
             "type": "boolean"
           }
         },

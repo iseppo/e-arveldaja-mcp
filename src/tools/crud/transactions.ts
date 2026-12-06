@@ -443,6 +443,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
     "Confirm a bank transaction by providing distribution rows. " +
     "If the transaction has no clients_id (common for CAMT imports), pass clients_id — " +
     "otherwise the API rejects with 'buyer or supplier is missing'. " +
+    "A clients_id that differs from the client already on the transaction is refused unless replace_client is true. " +
     "For invoice distributions, clients_id is auto-resolved from the invoice. " +
     "A transaction whose client differs from the linked invoice's client is refused " +
     "(linked_invoice_client_mismatch) because the journal takes its client from the transaction; " +
@@ -456,7 +457,8 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
       "related_sub_id is REQUIRED when related_table='accounts' and the account has dimensions — " +
       "pass the dimension ID (e.g. 1360 has one sub-account per person); the API rejects dimensioned postings without it."
     ),
-    clients_id: coerceId.optional().describe("Client ID to set on the transaction before confirming (required when transaction has no clients_id and distribution is against accounts, not invoices)"),
+    clients_id: coerceId.optional().describe("Client ID to set on the transaction before confirming (required when transaction has no clients_id and distribution is against accounts, not invoices). A different client already on the transaction is refused (client_conflict) unless replace_client is true."),
+    replace_client: z.boolean().optional().describe("Explicit approval to replace a different client already set on the transaction with clients_id before confirming (default false)."),
     reassign_client_to_invoice: z.boolean().optional().describe(
       "Explicit approval to replace a differing payer client on the transaction with the linked invoice's client " +
       "before confirming (default false). Use when a third party paid someone else's invoice: without it the confirm " +
@@ -464,7 +466,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
       "in the payer's sub-ledger. bank_account_name (the real payer's name) is never changed."
     ),
     block_on_duplicate: z.boolean().optional().describe("Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found (default false: warn only)."),
-  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, reassign_client_to_invoice, block_on_duplicate }) => {
+  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate }) => {
     const dist = distributions ? parseTransactionDistributions(distributions) : undefined;
     if (dist && dist.some(d => d.related_table === "accounts")) {
       const [accounts, accountDimensions] = await Promise.all([
@@ -569,16 +571,49 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
     // The reassign path replaces the payer client on the transaction, so record
     // where it started for the audit trail.
     let clientsIdBefore: number | null | undefined;
+    let clientsIdAfter: number | null | undefined;
     if (reassign_client_to_invoice === true) {
       clientsIdBefore = (await api.transactions.get(id)).clients_id ?? null;
     }
 
-    let clientsIdWasSet = false;
+    // Value to write back if the confirm fails after clients_id was written
+    // (`undefined` = nothing was written, so nothing to roll back).
+    let clientsIdRollback: number | null | undefined;
     if (clients_id) {
+      // The client decides the journal's client: read it live, not from the per-id cache.
+      api.transactions.invalidateListCache();
       const tx = await api.transactions.get(id);
       if (!tx.clients_id) {
         await api.transactions.update(id, { clients_id } as Partial<Transaction>);
-        clientsIdWasSet = true;
+        clientsIdRollback = null;
+      } else if (tx.clients_id !== clients_id && reassign_client_to_invoice !== true) {
+        if (replace_client !== true) {
+          return toolError({
+            error: "Transaction already has a different client",
+            category: "client_conflict",
+            transaction_clients_id: tx.clients_id,
+            requested_clients_id: clients_id,
+            next_action: "Show both clients to the owner. To book under clients_id, retry with replace_client: true. " +
+              "To keep the current client, retry without clients_id.",
+          });
+        }
+        await api.transactions.update(id, { clients_id } as Partial<Transaction>);
+        api.transactions.invalidateListCache();
+        const fresh = await api.transactions.get(id);
+        if (fresh.clients_id !== clients_id) {
+          await api.transactions.update(id, { clients_id: tx.clients_id } as Partial<Transaction>);
+          return toolError({
+            error: `Transaction ${id} clients_id read back as ${String(fresh.clients_id)} after replacing it with ` +
+              `${clients_id}; the previous client was written back and nothing was confirmed`,
+            category: "client_conflict",
+            transaction_clients_id: tx.clients_id,
+            requested_clients_id: clients_id,
+            next_action: `Freshly read transaction ${id} before retrying.`,
+          });
+        }
+        clientsIdRollback = tx.clients_id;
+        clientsIdBefore = tx.clients_id;
+        clientsIdAfter = clients_id;
       }
     }
 
@@ -591,9 +626,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
         : await api.transactions.confirm(id, dist);
     } catch (error) {
       if (error instanceof TransactionMaterialDriftError) return toolError(error);
-      if (clientsIdWasSet && !isMutationIndeterminate(error)) {
+      if (clientsIdRollback !== undefined && !isMutationIndeterminate(error)) {
         try {
-          await api.transactions.update(id, { clients_id: null } as Partial<Transaction>);
+          await api.transactions.update(id, { clients_id: clientsIdRollback } as Partial<Transaction>);
         } catch (cleanupError) {
           // update() goes through BaseResource.mutate, so an ambiguous cleanup
           // normally arrives already classified as MutationIndeterminateError;
@@ -634,7 +669,6 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
     const hadInvoiceDistribution = dist?.some(d =>
       (d.related_table === "sale_invoices" || d.related_table === "purchase_invoices") && !!d.related_id) ?? false;
     let ledgerCheck: ReceiptLedgerCheckResult | undefined;
-    let clientsIdAfter: number | null | undefined;
     const warnings: string[] = [...interAccountWarnings];
     if (hadInvoiceDistribution || reassign_client_to_invoice === true) {
       try {
