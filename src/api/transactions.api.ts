@@ -10,6 +10,7 @@ import {
   type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
+import type { AccountDistributionGuard, EquityBankApproval } from "../equity-journal-policy.js";
 
 export interface TransactionConfirmOptions {
   autoFixClientsId?: boolean;
@@ -17,6 +18,8 @@ export interface TransactionConfirmOptions {
   expectedTransaction?: BankTransactionMaterialSnapshot;
   expectedLinkedInvoices?: ExpectedLinkedInvoices;
   approvedClientTransition?: { readonly from: number | null; readonly to: number };
+  /** Owner approval for equity `accounts` rows (confirm_transaction only); see setAccountDistributionGuard. */
+  equityApproval?: EquityBankApproval;
 }
 
 function isHttpMethod(value: unknown): value is HttpMethod {
@@ -152,6 +155,27 @@ export class TransactionsApi extends BaseResource<Transaction> {
     super(client, "/transactions");
   }
 
+  private accountDistributionGuard?: AccountDistributionGuard;
+
+  /**
+   * Equity guard for `accounts` rows (share capital, retained-earnings floor),
+   * run before anything is written by confirm. Every caller is covered; only
+   * `options.equityApproval` can pass an exception, so callers without it fail closed.
+   */
+  public setAccountDistributionGuard(guard: AccountDistributionGuard): void {
+    this.accountDistributionGuard = guard;
+  }
+
+  private async guardAccountDistributions(
+    id: number,
+    transaction: { date?: string | null; description?: string | null; cl_currencies_id?: string | null },
+    body: TransactionDistribution[],
+    options?: TransactionConfirmOptions,
+  ): Promise<void> {
+    if (!this.accountDistributionGuard || !body.some(dist => dist.related_table === "accounts")) return;
+    await this.accountDistributionGuard({ transactionId: id, transaction, distributions: body, approval: options?.equityApproval });
+  }
+
   public invalidateTransactionsAfterAmbiguousCleanup(): void {
     this.invalidateCache();
   }
@@ -271,6 +295,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     let clientsIdRollbackValue: number | null | undefined;
     let reviewedClientWrite: { from: number | null; to: number } | undefined;
     if (options?.expectedTransaction) {
+      await this.guardAccountDistributions(id, options.expectedTransaction, body, options);
       reviewedClientWrite = await this.prepareReviewedConfirm(id, body, options);
       clientsIdRollbackValue = reviewedClientWrite?.from;
     } else if (options?.expectedLinkedInvoices || options?.approvedClientTransition) {
@@ -292,6 +317,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
         "Freshly read the transaction (and its journal) before retrying.",
       );
     }
+    if (tx) await this.guardAccountDistributions(id, tx, body, options);
     if (tx && body.length > 0 && (autoFixClientsId || hasInvoiceDistribution)) {
       if (!tx.clients_id) {
         // Auto-fix missing clients_id from linked invoice

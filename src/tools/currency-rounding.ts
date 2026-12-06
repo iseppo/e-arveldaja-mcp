@@ -12,6 +12,7 @@ import {
   DEFAULT_FX_LOSS_ACCOUNT,
 } from "../accounting-defaults.js";
 import { resolveFxAccount } from "../account-resolution.js";
+import { validateAccounts } from "../account-validation.js";
 import type { PurchaseInvoice, PurchaseInvoiceItem, Transaction, TransactionItem } from "../types/api.js";
 import { applyPurchaseItemStructuralDefaults } from "./purchase-vat-defaults.js";
 import { desandboxAllStrings } from "../external-text-renderer.js";
@@ -534,6 +535,11 @@ export function registerCurrencyRoundingTools(
       const fxAccounts = await api.readonly.getAccounts();
       const fxGainAccount = resolveFxAccount(fxAccounts, fx_gain_account_id);
       const fxLossAccount = resolveFxAccount(fxAccounts, fx_loss_account_id);
+      const fxAccountErrors = validateAccounts(fxAccounts, [
+        { id: fxGainAccount, label: "FX gain account", rejectEquity: true },
+        { id: fxLossAccount, label: "FX loss account", rejectEquity: true },
+      ]);
+      if (fxAccountErrors.length > 0) return toolError({ error: "Account validation failed", details: fxAccountErrors });
 
       if (!dryRun) {
         // Execute patches invoices / books FX journals from these reads (payment

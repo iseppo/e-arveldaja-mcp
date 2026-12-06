@@ -369,3 +369,44 @@ describe("dimension validators", () => {
     expect(errors[0]).toContain("related_sub_id 999 is not a valid dimension");
   });
 });
+
+describe("equity accounts on income, expense, asset and liability targets (A5-A7)", () => {
+  const typed = (id: number, name_est: string, account_type_est: string): Account =>
+    ({ id, name_est, account_type_est, is_valid: true } as Account);
+  const chart = [
+    typed(2900, "Osakapital või aktsiakapital nimiväärtuses", "Omakapital"),
+    typed(2960, "Eelmiste perioodide jaotamata kasum (kahjum)", "Omakapital"),
+    typed(5000, "Kulud", "Kulud"),
+    typed(1150, "Masinad ja seadmed", "Varad"),
+    typed(1510, "Sisendkäibemaks", "Varad"),
+  ];
+
+  it("refuses an equity account only on a target that rejects equity", () => {
+    expect(validateAccounts(chart, [{ id: 2960, label: "Expense account" }])).toEqual([]);
+    const errors = validateAccounts(chart, [{ id: 2960, label: "Expense account", rejectEquity: true }]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("Expense account 2960");
+    expect(errors[0]).toContain("Omakapital");
+  });
+
+  it("refuses a purchase invoice row on retained earnings", () => {
+    const errors = validateItemDimensions([{ custom_title: "x", purchase_accounts_id: 2960, vat_accounts_id: 1510 }], chart, []);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("Item 1 purchase account 2960");
+    expect(errors[0]).toContain("Omakapital");
+  });
+
+  it("refuses a sale invoice row on share capital", () => {
+    const errors = validateSaleInvoiceItemDimensions([{ custom_title: "x", sale_accounts_id: 2900 } as SaleInvoiceItem], chart, []);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("sale account 2900");
+    expect(errors[0]).toContain("Omakapital");
+  });
+
+  it("accepts expense and fixed-asset purchase rows", () => {
+    expect(validateItemDimensions([
+      { custom_title: "a", purchase_accounts_id: 5000, vat_accounts_id: 1510 },
+      { custom_title: "b", purchase_accounts_id: 1150, vat_accounts_id: 1510 },
+    ], chart, [])).toEqual([]);
+  });
+});

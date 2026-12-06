@@ -24,6 +24,8 @@ import {
   type DuplicatePostingScanResult,
 } from "../../bank-posting-duplicate-guard.js";
 import type { ApiContext } from "./shared.js";
+import type { Account, Posting } from "../../types/api.js";
+import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import {
   coerceId,
   idParam,
@@ -38,8 +40,7 @@ import {
 } from "./shared.js";
 import { isMutationIndeterminate } from "../../mutation-outcome.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../../api/journals.api.js";
-import { detectDividendShape, retainedEarningsFloor, shareCapitalAccountsTouched } from "../../equity-journal-guard.js";
-import { loadJournalsWithOpeningBalance } from "../../opening-balance-journal.js";
+import { evaluateEquityJournalPolicy } from "../../equity-journal-policy.js";
 
 // The JournalsApi boundary refuses the same titles; checking here first keeps
 // the tool's structured error and hint instead of a generic HTTP error.
@@ -52,7 +53,52 @@ function journalTitleLengthError(title: unknown) {
   });
 }
 
-export function registerJournalTools(server: McpServer, api: ApiContext): void {
+const shareCapitalConfirmedParam = z.boolean().optional().describe(
+  "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. " +
+  "Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first. " +
+  "Works only with the equity_exception_handle from the refusal.",
+);
+const dividendAcknowledgedParam = z.boolean().optional().describe(
+  "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings " +
+  "(ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained " +
+  "earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package. " +
+  "Works only with the equity_exception_handle from the refusal.",
+);
+const equityExceptionHandleParam = z.string().optional().describe(
+  "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
+);
+/** Audit detail of an accepted equity exception. */
+const equityAudit = (exceptions: readonly string[]) =>
+  exceptions.length > 0 ? { equity_exception: { categories: exceptions, acknowledged: true } } : {};
+
+/** Postings the guard reads: deleted rows of a fetched draft do not count. */
+function livePostings(postings: readonly Posting[] | undefined): Posting[] {
+  return (postings ?? []).filter(p => p.is_deleted !== true);
+}
+
+export interface BatchConfirmJournalResult {
+  id: number;
+  status: "confirmed" | "skipped_already_confirmed" | "skipped_missing" | "lookup_failed" | "failed" | "indeterminate" | "held_equity_guard";
+  error?: string;
+  may_have_occurred?: true;
+  /** Equity-guard category when status is held_equity_guard. */
+  category?: string;
+}
+
+/** Output of batch_confirm_journals. */
+export interface BatchConfirmJournalsPayload {
+  requested: number;
+  confirmed_count: number;
+  skipped_count: number;
+  lookup_failed_count: number;
+  failed_count: number;
+  indeterminate_count: number;
+  held_count: number;
+  reason: string;
+  results: BatchConfirmJournalResult[];
+}
+
+export function registerJournalTools(server: McpServer, api: ApiContext, runtimeSafetyContext?: RuntimeSafetyContext): void {
   // =====================
   // JOURNALS
   // =====================
@@ -160,7 +206,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
   registerTool(server, "create_journal",
     "Create a journal entry with postings. Equity guards: a journal touching share capital (2900) or unpaid share capital (2950) is held until " +
     "share_capital_change_confirmed is true; a dividend-shaped journal (debit retained earnings/result 2960/2970, credit an asset or liability) is held when it would " +
-    "take the registered retained-earnings balance below zero. For a new dividend use prepare_dividend_package (full ÄS §157 check).", {
+    "take the registered retained-earnings balance below zero. An owner exception needs the flag plus the single-use equity_exception_handle the refusal returns. " +
+    "For a new dividend use prepare_dividend_package (full ÄS §157 check).", {
     title: z.string().optional().describe(`Journal entry title (max ${JOURNAL_TITLE_MAX_LENGTH} characters — the API rejects longer titles)`),
     effective_date: isoDateString("Entry date (YYYY-MM-DD)"),
     clients_id: z.number().optional().describe("Related client ID"),
@@ -173,15 +220,9 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       "projects_* fields link the posting to project tracking dimensions."
     ),
     block_on_duplicate: z.boolean().optional().describe("Refuse creation when a bank posting looks like an already-booked duplicate (default false: warn only)."),
-    share_capital_change_confirmed: z.boolean().optional().describe(
-      "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. " +
-      "Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first.",
-    ),
-    dividend_over_limit_acknowledged: z.boolean().optional().describe(
-      "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings " +
-      "(ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained " +
-      "earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package.",
-    ),
+    share_capital_change_confirmed: shareCapitalConfirmedParam,
+    dividend_over_limit_acknowledged: dividendAcknowledgedParam,
+    equity_exception_handle: equityExceptionHandleParam,
   }, { ...create, title: "Create Journal" }, async (rawParams) => {
     const params = desandboxAllStrings(rawParams);
     const titleError = journalTitleLengthError(params.title);
@@ -200,84 +241,19 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       return toolError({ error: "Posting validation failed", details: [balanceError] });
     }
 
-    // Equity guards (src/equity-journal-guard.ts). A live 2026 incident: an
-    // agent "corrected" correct 2018 share-capital entries it read without the
-    // opening journal, and booked a paid dividend over retained earnings.
-    const shareCapitalAccounts = shareCapitalAccountsTouched(postings, accounts);
-    if (shareCapitalAccounts.length > 0 && params.share_capital_change_confirmed !== true) {
-      return toolError({
-        error: "Share-capital change needs owner confirmation",
-        category: "share_capital_change_requires_confirmation",
-        accounts: shareCapitalAccounts,
-        details: [
-          "Share capital changes only with a business-register entry (founding, increase, decrease, payment of unpaid capital).",
-          "Before correcting earlier share-capital entries, read the account with the opening-balance (INITIAL) journal: " +
-          "compute_account_balance with include_entries. Entries that look wrong alone often net to the registered capital.",
-        ],
-        next_action: "Show the owner the registered share capital and the proposed postings. Retry with " +
-          "share_capital_change_confirmed: true only after the owner confirms the business-register change. Nothing was written.",
-      });
-    }
-    const equityWarnings: string[] = [];
+    // Equity guards (src/equity-journal-policy.ts), shared with update/confirm.
+    const equity = await evaluateEquityJournalPolicy(api, accounts, {
+      postings,
+      effective_date: params.effective_date,
+      cl_currencies_id: params.cl_currencies_id,
+      share_capital_change_confirmed: params.share_capital_change_confirmed,
+      dividend_over_limit_acknowledged: params.dividend_over_limit_acknowledged,
+      equity_exception_handle: params.equity_exception_handle,
+      stage: "create",
+    }, runtimeSafetyContext);
+    if (!equity.ok) return toolError(equity.refusal);
+    const equityWarnings = equity.warnings;
     const isEurJournal = (params.cl_currencies_id ?? "EUR").toUpperCase() === "EUR";
-    const dividendShape = detectDividendShape(postings, accounts, isEurJournal);
-    if (dividendShape) {
-      const acknowledged = params.dividend_over_limit_acknowledged === true;
-      let floor: ReturnType<typeof retainedEarningsFloor> | undefined;
-      let unavailableReason: string | undefined;
-      try {
-        const { journals } = await loadJournalsWithOpeningBalance(api);
-        floor = retainedEarningsFloor(journals, accounts, params.effective_date, dividendShape.amount);
-      } catch (error) {
-        unavailableReason = `Ledger read failed: ${error instanceof Error ? error.message : String(error)}`;
-      }
-      if (!unavailableReason && dividendShape.amountUnverified) {
-        unavailableReason = "A foreign-currency debit on retained earnings has no base_amount (EUR value); pass base_amount.";
-      }
-      if (!unavailableReason && floor && floor.unverified_journal_ids.length > 0) {
-        unavailableReason = `Journals ${floor.unverified_journal_ids.join(", ")} carry a foreign 2960/2970 posting without base_amount.`;
-      }
-      if (unavailableReason || !floor) {
-        if (!acknowledged) {
-          return toolError({
-            error: "Retained-earnings check unavailable for a dividend-shaped journal",
-            category: "dividend_capacity_check_unavailable",
-            dividend_shape: dividendShape,
-            reason: wrapUntrustedOcr(unavailableReason ?? "unknown") ?? "",
-            next_action: "Book a new dividend with prepare_dividend_package. Nothing was written.",
-          });
-        }
-        equityWarnings.push("Dividend-shaped journal: the retained-earnings check was unavailable; booked on the owner's acknowledgement.");
-      } else if (floor.balance_after < 0) {
-        if (!acknowledged) {
-          return toolError({
-            error: "Dividend exceeds retained earnings",
-            category: "dividend_exceeds_retained_earnings",
-            dividend_shape: dividendShape,
-            retained_earnings: floor,
-            details: [
-              `Registered retained earnings on ${floor.as_of} are ${floor.balance_before.toFixed(2)} EUR; ` +
-              `this journal debits ${floor.dividend.toFixed(2)} EUR, leaving ${floor.balance_after.toFixed(2)} EUR.`,
-              "ÄS §157 lg 1: a dividend may not exceed distributable profit. An unlawful payout must be returned or set off.",
-              "Only registered journals count: if last year's close (D 9000 / K 2970, D 2970 / K 2960) is still a draft, register it first. " +
-              "If this is not a distribution but a correction against retained earnings (prior-period error), ask the owner before acknowledging.",
-            ],
-            next_action: "Tell the owner now. Book a new dividend with prepare_dividend_package. To record a payout that already " +
-              "happened, retry with dividend_over_limit_acknowledged: true after the owner decided how the excess is returned or set off. " +
-              "Nothing was written.",
-          });
-        }
-        equityWarnings.push(
-          `Dividend exceeds retained earnings by ${(-floor.balance_after).toFixed(2)} EUR (ÄS §157 lg 1); booked on the owner's acknowledgement. ` +
-          "Document how the excess is returned or set off.",
-        );
-      } else {
-        equityWarnings.push(
-          `Dividend-shaped journal: registered retained earnings on ${floor.as_of} cover it (${floor.balance_after.toFixed(2)} EUR left). ` +
-          "This is a ledger floor only; the full ÄS §157 check (approved report, net-assets floor) is prepare_dividend_package.",
-        );
-      }
-    }
 
     // Cross-mechanism duplicate guard (Task 5): consult only when at least one
     // posting touches a known bank-account dimension — the exact shape of the
@@ -379,6 +355,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       block_on_duplicate: _blockOnDuplicate,
       share_capital_change_confirmed: _shareCapitalConfirmed,
       dividend_over_limit_acknowledged: _dividendAcknowledged,
+      equity_exception_handle: _equityExceptionHandle,
       ...journalFields
     } = params;
     const result = await api.journals.create({
@@ -393,8 +370,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       details: {
         effective_date: params.effective_date, title: params.title,
         document_number: params.document_number,
-        ...(params.share_capital_change_confirmed === true ? { share_capital_change_confirmed: true } : {}),
-        ...(params.dividend_over_limit_acknowledged === true ? { dividend_over_limit_acknowledged: true } : {}),
+        ...equityAudit(equity.exceptions),
         postings: postings.map(p => ({
           accounts_id: p.accounts_id,
           type: p.type,
@@ -490,10 +466,15 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     });
   });
 
-  registerTool(server, "update_journal", "Update draft journal fields. Server-managed fields are rejected; registered effective_date requires invalidate_journal first.", {
+  registerTool(server, "update_journal",
+    "Update draft journal fields. Server-managed fields are rejected; registered effective_date requires invalidate_journal first. " +
+    "A draft whose postings, date or currency change meets the create_journal equity guards.", {
     id: coerceId.describe("Journal ID"),
     data: jsonObjectInput.describe("Object with fields to update."),
-  }, { ...mutate, title: "Update Journal" }, async ({ id, data }) => {
+    share_capital_change_confirmed: shareCapitalConfirmedParam,
+    dividend_over_limit_acknowledged: dividendAcknowledgedParam,
+    equity_exception_handle: equityExceptionHandleParam,
+  }, { ...mutate, title: "Update Journal" }, async ({ id, data, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
     const parsed = desandboxAllStrings(parseJsonObject(data, "data"));
     const titleError = journalTitleLengthError(parsed.title);
     if (titleError) return titleError;
@@ -501,6 +482,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     api.journals.invalidateListCache();
     const current = await api.journals.get(id);
     const isConfirmed = current.registered === true;
+    const equityWarnings: string[] = [];
+    let equityExceptions: string[] = [];
     const updateErrors = validateUpdateFields(parsed, "journal", { isConfirmed });
     if (updateErrors.length > 0) {
       if (isConfirmed && Object.keys(parsed).length > 0) {
@@ -530,11 +513,29 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       }
       parsed.postings = postings;
     }
+    // A draft whose ledger-bearing fields change meets the same equity guards
+    // as create_journal, evaluated on the merged draft. A title-only edit is not.
+    if (!isConfirmed && (parsed.postings !== undefined || parsed.effective_date !== undefined || parsed.cl_currencies_id !== undefined)) {
+      const accounts = await api.readonly.getAccounts();
+      const equity = await evaluateEquityJournalPolicy(api, accounts, {
+        postings: livePostings((parsed.postings as Posting[] | undefined) ?? current.postings),
+        effective_date: String(parsed.effective_date ?? current.effective_date),
+        cl_currencies_id: (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id,
+        share_capital_change_confirmed,
+        dividend_over_limit_acknowledged,
+        equity_exception_handle,
+        stage: "update",
+        entity_id: id,
+      }, runtimeSafetyContext);
+      if (!equity.ok) return toolError(equity.refusal);
+      equityWarnings.push(...equity.warnings);
+      equityExceptions = equity.exceptions;
+    }
     const result = await api.journals.update(id, parsed);
     logAudit({
       tool: "update_journal", action: "UPDATED", entity_type: "journal", entity_id: id,
       summary: `Updated journal ${id}`,
-      details: { fields_changed: Object.keys(parsed) },
+      details: { fields_changed: Object.keys(parsed), ...equityAudit(equityExceptions) },
     });
     return toolResponse({
       action: "updated",
@@ -542,12 +543,56 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       id,
       message: `Updated journal ${id}.`,
       raw: result,
+      ...(equityWarnings.length > 0 ? { warnings: equityWarnings } : {}),
     });
   });
 
   registerTool(server, "delete_journal", "Delete a journal entry", idParam.shape, { ...destructive, title: "Delete Journal" }, lifecycleHandler("delete_journal", "Deleted", "journal", (id) => api.journals.delete(id)));
 
-  registerTool(server, "confirm_journal", "Confirm/register a journal entry. IRREVERSIBLE — use invalidate_journal to reverse if needed.", idParam.shape, { ...destructive, title: "Confirm Journal" }, lifecycleHandler("confirm_journal", "Confirmed", "journal", (id) => api.journals.confirm(id)));
+  registerTool(server, "confirm_journal",
+    "Confirm/register a journal entry. IRREVERSIBLE — use invalidate_journal to reverse if needed. " +
+    "A draft meets the create_journal equity guards (share capital, retained-earnings floor) before it is registered.", {
+    ...idParam.shape,
+    share_capital_change_confirmed: shareCapitalConfirmedParam,
+    dividend_over_limit_acknowledged: dividendAcknowledgedParam,
+    equity_exception_handle: equityExceptionHandleParam,
+  }, { ...destructive, title: "Confirm Journal" }, async ({ id, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
+    // Fresh read: the guard must see the draft as it will be registered.
+    api.journals.invalidateListCache();
+    const journal = await api.journals.get(id);
+    let warnings: string[] = [];
+    let exceptions: string[] = [];
+    if (journal.registered !== true) {
+      const accounts = await api.readonly.getAccounts();
+      const equity = await evaluateEquityJournalPolicy(api, accounts, {
+        postings: livePostings(journal.postings),
+        effective_date: journal.effective_date,
+        cl_currencies_id: journal.cl_currencies_id,
+        share_capital_change_confirmed,
+        dividend_over_limit_acknowledged,
+        equity_exception_handle,
+        stage: "confirm",
+        entity_id: id,
+      }, runtimeSafetyContext);
+      if (!equity.ok) return toolError(equity.refusal);
+      warnings = equity.warnings;
+      exceptions = equity.exceptions;
+    }
+    const result = await api.journals.confirm(id);
+    logAudit({
+      tool: "confirm_journal", action: "CONFIRMED", entity_type: "journal", entity_id: id,
+      summary: `Confirmed journal ${id}`,
+      details: equityAudit(exceptions),
+    });
+    return toolResponse({
+      action: "confirmed",
+      entity: "journal",
+      id,
+      message: `Confirmed journal ${id}.`,
+      raw: result,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    });
+  });
 
   registerTool(server, "batch_confirm_journals",
     "Confirm/register multiple journals. IRREVERSIBLE per success; already-registered rows are skipped; failures and indeterminate outcomes are reported per ID.",
@@ -564,12 +609,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       // cache was populated).
       const allJournals = await api.journals.listAllCached();
       const byId = new Map(allJournals.filter(j => j.id != null).map(j => [j.id!, j]));
-      const results: Array<{
-        id: number;
-        status: "confirmed" | "skipped_already_confirmed" | "skipped_missing" | "lookup_failed" | "failed" | "indeterminate";
-        error?: string;
-        may_have_occurred?: true;
-      }> = [];
+      const results: BatchConfirmJournalResult[] = [];
+      let accounts: Account[] | undefined;
       for (const id of unique) {
         // Pre-check lets us categorize already-registered journals (which the API
         // rejects) separately from real failures, matching the delete-batch shape.
@@ -598,6 +639,35 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
             status: "skipped_already_confirmed",
             error: "Journal is already registered — nothing to confirm.",
           });
+          continue;
+        }
+        // Equity guards with no flags: an exception is confirmed alone with confirm_journal.
+        try {
+          api.journals.invalidateListCache();
+          const journal = await api.journals.get(id);
+          if (journal.registered === true) {
+            results.push({ id, status: "skipped_already_confirmed", error: "Journal is already registered — nothing to confirm." });
+            continue;
+          }
+          accounts ??= await api.readonly.getAccounts();
+          const equity = await evaluateEquityJournalPolicy(api, accounts, {
+            postings: livePostings(journal.postings),
+            effective_date: journal.effective_date,
+            cl_currencies_id: journal.cl_currencies_id,
+            stage: "confirm",
+            entity_id: id,
+          }, runtimeSafetyContext);
+          if (!equity.ok) {
+            results.push({
+              id,
+              status: "held_equity_guard",
+              category: String(equity.refusal.category),
+              error: `${String(equity.refusal.error)}. Not registered; confirm it alone with confirm_journal after the owner reviewed it.`,
+            });
+            continue;
+          }
+        } catch (error: unknown) {
+          results.push({ id, status: "lookup_failed", error: error instanceof Error ? error.message : String(error) });
           continue;
         }
         try {
@@ -630,19 +700,22 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       const lookupFailed = results.filter(r => r.status === "lookup_failed").length;
       const failed = results.filter(r => r.status === "failed").length;
       const indeterminate = results.filter(r => r.status === "indeterminate").length;
+      const held = results.filter(r => r.status === "held_equity_guard").length;
+      const payload: BatchConfirmJournalsPayload = {
+        requested: unique.length,
+        confirmed_count: confirmed,
+        skipped_count: skipped,
+        lookup_failed_count: lookupFailed,
+        failed_count: failed,
+        indeterminate_count: indeterminate,
+        held_count: held,
+        reason,
+        results,
+      };
       return {
         content: [{
           type: "text",
-          text: toMcpJson({
-            requested: unique.length,
-            confirmed_count: confirmed,
-            skipped_count: skipped,
-            lookup_failed_count: lookupFailed,
-            failed_count: failed,
-            indeterminate_count: indeterminate,
-            reason,
-            results,
-          }),
+          text: toMcpJson(payload),
         }],
       };
     });

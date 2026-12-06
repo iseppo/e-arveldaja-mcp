@@ -425,9 +425,9 @@ export async function computeOwnerExpenseJournalProjection(
 
   // Validate all accounts exist
   const accountErrors = validateAccounts(accounts, [
-    { id: expense_account, label: "Expense account" },
+    { id: expense_account, label: "Expense account", rejectEquity: true },
     ...(deductibleVatPosted ? [{ id: vatAcc, label: "VAT account" }] : []),
-    { id: payAcc, label: "Payable account" },
+    { id: payAcc, label: "Payable account", rejectEquity: true },
   ]);
   if (accountErrors.length > 0) {
     return { ok: false, error: toolError({

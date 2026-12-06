@@ -20,7 +20,7 @@ export function registerCrudTools(
 ): void {
   registerClientTools(server, api);
   if (exposure.enableProducts) registerProductTools(server, api);
-  registerJournalTools(server, api);
+  registerJournalTools(server, api, runtimeSafetyContext);
   registerTransactionTools(server, api);
   if (exposure.enableSales) registerSaleInvoiceTools(server, api);
   registerPurchaseInvoiceTools(server, api, runtimeSafetyContext);

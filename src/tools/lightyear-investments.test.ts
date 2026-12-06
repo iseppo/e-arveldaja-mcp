@@ -6307,3 +6307,32 @@ describe("Lightyear trade warnings for rows that still matter (#7)", () => {
     expect(payload.fee_policy).toEqual({ trade_fee: "expensed", fx_conversion_fee: "expensed", account: 8335, cost_basis: "fee_exclusive" });
   });
 });
+
+describe("Lightyear account overrides never book into equity (A6)", () => {
+  const equityAccounts = [...PLAN_ACCOUNTS, { id: 2960, is_deleted: false, is_valid: true, code: "2960", title_est: "Jaotamata kasum", name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", account_type_est: "Omakapital" }];
+  beforeEach(() => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+  });
+
+  it("refuses a trades dry run with loss_account on retained earnings", async () => {
+    mockedReadFile.mockResolvedValue(PLAN_BUY_CSV());
+    const { api, rawHandler } = setupLightyearTool("book_lightyear_trades", { accounts: equityAccounts });
+    const result = await rawHandler({ file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, loss_account: 2960 });
+    const payload = parseMcpResponse(result.content[0]!.text) as { error?: string; details?: string[]; plan_handle?: string };
+    expect(payload.error).toBe("Account validation failed");
+    expect(payload.details!.join("\n")).toContain("Loss account 2960");
+    expect(payload.plan_handle).toBeUndefined();
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses a distributions dry run with income_account on retained earnings", async () => {
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "OK-A6-INCOME", "", "", "Dividend", "0", "EUR", "0", "5", "1", "0", "5", "0"]]));
+    const { api, rawHandler } = setupLightyearTool("book_lightyear_distributions", { accounts: equityAccounts });
+    const result = await rawHandler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 2960 });
+    const payload = parseMcpResponse(result.content[0]!.text) as { error?: string; details?: string[]; plan_handle?: string };
+    expect(payload.error).toBe("Account validation failed");
+    expect(payload.details!.join("\n")).toContain("Income account 2960");
+    expect(payload.plan_handle).toBeUndefined();
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+});

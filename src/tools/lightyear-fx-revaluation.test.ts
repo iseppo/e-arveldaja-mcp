@@ -477,3 +477,26 @@ describe("book_lightyear_fx_revaluation — astra review 2026-11-04", () => {
     expect(env.created).toHaveLength(1);
   });
 });
+
+describe("book_lightyear_fx_revaluation equity target (A6)", () => {
+  beforeEach(() => {
+    mockedResolveFileInput.mockResolvedValue({ path: STATEMENT_PATH });
+    mockedReadFileCapped.mockReset();
+    mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(ROWS), "utf8"));
+  });
+
+  it("refuses fx_account on retained earnings in the dry run", async () => {
+    const env = setup();
+    const chart = await env.api.readonly.getAccounts();
+    env.api.readonly.getAccounts.mockResolvedValue([...chart, {
+      id: 2960, is_deleted: false, is_valid: true, code: "2960", title_est: "Jaotamata kasum",
+      name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", account_type_est: "Omakapital",
+    }]);
+    const { result } = await env.run({ dry_run: true, fx_account: 2960 });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("Account validation failed");
+    expect(result.content[0]!.text).toContain("FX account 2960");
+    expect(result.content[0]!.text).not.toContain("plan_handle");
+    expect(env.create).not.toHaveBeenCalled();
+  });
+});

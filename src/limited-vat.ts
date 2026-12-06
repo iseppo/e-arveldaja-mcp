@@ -228,6 +228,7 @@ export type LimitedVatReviewCode =
   | "limited_vat_coverage_incomplete"
   | "limited_vat_fx_unavailable"
   | "limited_vat_item_account_missing"
+  | "limited_vat_item_account_is_equity"
   | "limited_vat_rate_unknown"
   | "limited_vat_partial_prepayment";
 
@@ -287,6 +288,8 @@ export function computeLimitedVatMonth(
   inputs: readonly LimitedVatInvoiceInput[],
   classifications: ReadonlyMap<number, SupplierClassification>,
   fx: FrozenFxOutcomes,
+  /** Omakapital accounts: an invoice row booked there is a review, never propagated into the VAT journal. */
+  equityAccountIds: ReadonlySet<number> = new Set(),
 ): LimitedVatMonthComputation {
   const { from, to } = monthBounds(month);
   const result: LimitedVatMonthComputation = { month, included: [], excluded: [], reviews: [] };
@@ -346,6 +349,10 @@ export function computeLimitedVatMonth(
     const items = invoice.items ?? [];
     if (items.length === 0 || items.some(item => typeof item.purchase_accounts_id !== "number")) {
       review("limited_vat_item_account_missing", "An invoice row has no cost account; the VAT cannot be assigned to a cost account.");
+      continue;
+    }
+    if (items.some(item => equityAccountIds.has(item.purchase_accounts_id!))) {
+      review("limited_vat_item_account_is_equity", "An invoice row is booked to an equity account; correct the invoice's account before its VAT is booked.");
       continue;
     }
     const currency = (invoice.cl_currencies_id ?? "EUR").toUpperCase();

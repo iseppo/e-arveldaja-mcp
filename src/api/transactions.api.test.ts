@@ -10,6 +10,10 @@ import { HttpError } from "../http-client.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
+import { createAccountDistributionGuard, ProtectedEquityDistributionError } from "../equity-journal-policy.js";
+import type { ApiContext } from "../tools/crud-tools.js";
+import type { BankTransactionMaterialSnapshot } from "../banking/transaction-material-snapshot.js";
+import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -1146,5 +1150,122 @@ describe("TransactionsApi.confirm reads the live client before registering", () 
     await expect(api.confirm(6, [{ related_table: "sale_invoices", related_id: 1, amount: 100 }]))
       .rejects.toBeInstanceOf(LinkedInvoiceClientMismatchError);
     expect(patchCalls).not.toContain("/transactions/6/register");
+  });
+});
+
+describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
+  beforeEach(() => cache.invalidate());
+  const chart = [
+    { id: 1020, name_est: "Pank", account_type_est: "Varad" },
+    { id: 1360, name_est: "Arveldused aruandvate isikutega", account_type_est: "Varad" },
+    { id: 2900, name_est: "Osakapital või aktsiakapital nimiväärtuses", account_type_est: "Omakapital" },
+    { id: 2950, name_est: "Sissemaksmata osakapital", account_type_est: "Omakapital" },
+    { id: 2960, name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", account_type_est: "Omakapital" },
+    { id: 4000, name_est: "Kaubad", account_type_est: "Kulud" },
+  ];
+  const OUT = "WISE:TEST-OUT dividend [source_direction=OUT]";
+  const IN = "WISE:TEST-IN capital [source_direction=IN]";
+  function setup(description: string, extra: Record<string, unknown> = {}) {
+    const { client, patchCalls } = makeClient({
+      getById: () => ({ id: 1, status: "PROJECT", clients_id: 7, date: "2026-06-12", cl_currencies_id: "EUR", description, ...extra }),
+    });
+    // Registered retained earnings 415.19.
+    const context = {
+      readonly: { getAccounts: vi.fn().mockResolvedValue(chart) },
+      journals: {
+        invalidateListCache: vi.fn(),
+        listAllWithPostings: vi.fn().mockResolvedValue([{
+          id: 1, effective_date: "2025-12-01", registered: true, is_deleted: false,
+          postings: [{ accounts_id: 2960, type: "C", amount: 415.19 }, { accounts_id: 1020, type: "D", amount: 415.19 }],
+        }]),
+      },
+    };
+    const api = new TransactionsApi(client);
+    api.setAccountDistributionGuard(createAccountDistributionGuard(context as unknown as ApiContext, createTestRuntimeSafetyContext()));
+    const registered = () => patchCalls.filter(call => call.path === "/transactions/1/register");
+    return { api, context, registered };
+  }
+  const row = (related_id: number, amount: number) => [{ related_table: "accounts", related_id, amount }];
+  const refusalOf = async (attempt: Promise<unknown>): Promise<Record<string, unknown>> => {
+    const failure = await attempt.then(() => undefined, (error: unknown) => error);
+    if (!(failure instanceof ProtectedEquityDistributionError)) throw new Error("expected an equity refusal");
+    return failure.refusal;
+  };
+
+  it("refuses an outgoing 500 EUR row to 2960 against 415.19 (-84.81) and registers nothing", async () => {
+    const { api, registered } = setup(OUT);
+    const failure = await api.confirm(1, row(2960, 500)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ProtectedEquityDistributionError);
+    expect((failure as ProtectedEquityDistributionError).refusal).toMatchObject({
+      category: "dividend_exceeds_retained_earnings", retained_earnings: { balance_after: -84.81 },
+    });
+    expect(registered()).toEqual([]);
+  });
+
+  it("registers the same row with the owner's acknowledgement and reports the shortfall", async () => {
+    const { api, registered } = setup(OUT);
+    const warnings: string[] = [];
+    const exceptionHandle = (await refusalOf(api.confirm(1, row(2960, 500)))).equity_exception_handle as string;
+    await api.confirm(1, row(2960, 500), {
+      equityApproval: { dividendOverLimitAcknowledged: true, exceptionHandle, onAccepted: accepted => warnings.push(...accepted.warnings) },
+    });
+    expect(registered()).toHaveLength(1);
+    expect(warnings.join(" ")).toContain("84.81");
+  });
+
+  it("refuses the acknowledgement without the handle from the refusal (A3)", async () => {
+    const { api, registered } = setup(OUT);
+    const failure = await refusalOf(api.confirm(1, row(2960, 500), { equityApproval: { dividendOverLimitAcknowledged: true } }));
+    expect(failure).toMatchObject({ category: "dividend_exceeds_retained_earnings", exception_detail: expect.stringContaining("flag alone") });
+    const other = await refusalOf(api.confirm(1, row(2960, 600), {
+      equityApproval: { dividendOverLimitAcknowledged: true, exceptionHandle: failure.equity_exception_handle as string },
+    }));
+    expect(other).toMatchObject({ handle_error: "equity_exception_mismatch" });
+    expect(registered()).toEqual([]);
+  });
+
+  it("treats a row without a direction marker as money out", async () => {
+    const { api, registered } = setup("Payment");
+    await expect(api.confirm(1, row(2960, 500))).rejects.toBeInstanceOf(ProtectedEquityDistributionError);
+    expect(registered()).toEqual([]);
+  });
+
+  it("refuses incoming 2500 to unpaid share capital until confirmed", async () => {
+    const { api, registered } = setup(IN);
+    const failure = await api.confirm(1, row(2950, 2500)).catch((error: unknown) => error);
+    expect((failure as ProtectedEquityDistributionError).refusal).toMatchObject({ category: "share_capital_change_requires_confirmation" });
+    expect(registered()).toEqual([]);
+    const exceptionHandle = (failure as ProtectedEquityDistributionError).refusal.equity_exception_handle as string;
+    await api.confirm(1, row(2950, 2500), { equityApproval: { shareCapitalChangeConfirmed: true, exceptionHandle } });
+    expect(registered()).toHaveLength(1);
+  });
+
+  it("registers incoming 100 to 2960 without a ledger scan", async () => {
+    const { api, context, registered } = setup(IN);
+    await api.confirm(1, row(2960, 100));
+    expect(registered()).toHaveLength(1);
+    expect(context.journals.listAllWithPostings).not.toHaveBeenCalled();
+  });
+
+  it("reads nothing for rows on expense or asset accounts", async () => {
+    const { api, context, registered } = setup(OUT);
+    await api.confirm(1, [...row(4000, 10), ...row(1360, 5)]);
+    expect(registered()).toHaveLength(1);
+    expect(context.journals.listAllWithPostings).not.toHaveBeenCalled();
+    expect(context.journals.invalidateListCache).not.toHaveBeenCalled();
+  });
+
+  it("guards a reviewed confirm on its snapshot before any read or write", async () => {
+    const { api, registered } = setup("unused");
+    const snapshot = { description: OUT, date: "2026-06-12", cl_currencies_id: "EUR" } as unknown as BankTransactionMaterialSnapshot;
+    await expect(api.confirm(1, row(2960, 500), { expectedTransaction: snapshot })).rejects.toBeInstanceOf(ProtectedEquityDistributionError);
+    expect(registered()).toEqual([]);
+  });
+
+  it("holds a foreign-currency payout to 2960 as unverified", async () => {
+    const { api, registered } = setup(OUT, { cl_currencies_id: "USD" });
+    const failure = await api.confirm(1, row(2960, 10)).catch((error: unknown) => error);
+    expect((failure as ProtectedEquityDistributionError).refusal).toMatchObject({ category: "dividend_capacity_check_unavailable" });
+    expect(registered()).toEqual([]);
   });
 });

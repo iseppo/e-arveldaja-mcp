@@ -58,6 +58,7 @@ import { createInvocationStorage, createScopedApiContext } from "../runtime/invo
 import { createConnectionState } from "../runtime/connection-manager.js";
 import { createAuditLabelResolver, normalizeAuditCompanyName } from "../runtime/audit-label-resolver.js";
 import { buildRuntimeSafetyContext } from "../runtime/runtime-context.js";
+import { createAccountDistributionGuard } from "../equity-journal-policy.js";
 import {
   buildSetupModePayload,
   createSetupModeApiContext,
@@ -342,6 +343,10 @@ export async function createMcpServer(
     toolProfile,
     getVerifiedCompanyIdentity: (index) => auditResolver.getVerifiedCompanyIdentity(index),
   });
+  // Equity guards on bank registrations to equity accounts (every caller of confirm).
+  for (const context of connectionContexts) {
+    context.transactions.setAccountDistributionGuard(createAccountDistributionGuard(context, runtimeSafetyContext));
+  }
 
   const instructions = buildServerInstructions({ setupMode, toolExposure, toolProfile });
   const baseServer = new McpServer({

@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 150,
-    "toolsListBytes": 200042,
-    "descriptionsBytes": 33956,
-    "inputSchemasBytes": 129842,
+    "toolsListBytes": 203659,
+    "descriptionsBytes": 34256,
+    "inputSchemasBytes": 133159,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 5842
@@ -1126,7 +1126,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create a journal entry with postings. Equity guards: a journal touching share capital (2900) or unpaid share capital (2950) is held until share_capital_change_confirmed is true; a dividend-shaped journal (debit retained earnings/result 2960/2970, credit an asset or liability) is held when it would take the registered retained-earnings balance below zero. For a new dividend use prepare_dividend_package (full ÄS §157 check).",
+      "description": "Create a journal entry with postings. Equity guards: a journal touching share capital (2900) or unpaid share capital (2950) is held until share_capital_change_confirmed is true; a dividend-shaped journal (debit retained earnings/result 2960/2970, credit an asset or liability) is held when it would take the registered retained-earnings balance below zero. An owner exception needs the flag plus the single-use equity_exception_handle the refusal returns. For a new dividend use prepare_dividend_package (full ÄS §157 check).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1147,7 +1147,7 @@
             "type": "number"
           },
           "dividend_over_limit_acknowledged": {
-            "description": "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings (ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package.",
+            "description": "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings (ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package. Works only with the equity_exception_handle from the refusal.",
             "type": "boolean"
           },
           "document_number": {
@@ -1157,6 +1157,10 @@
           "effective_date": {
             "description": "Entry date (YYYY-MM-DD)",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
+          "equity_exception_handle": {
+            "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
             "type": "string"
           },
           "postings": {
@@ -1178,7 +1182,7 @@
             "description": "Postings [{accounts_id, type: 'D'|'C', amount, accounts_dimensions_id?, base_amount?, projects_project_id?, projects_location_id?, projects_person_id?}]. accounts_dimensions_id is REQUIRED when accounts_id has sub-accounts. base_amount = EUR equivalent for non-EUR entries. projects_* fields link the posting to project tracking dimensions."
           },
           "share_capital_change_confirmed": {
-            "description": "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first.",
+            "description": "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first. Works only with the equity_exception_handle from the refusal.",
             "type": "boolean"
           },
           "title": {
@@ -1202,7 +1206,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Update draft journal fields. Server-managed fields are rejected; registered effective_date requires invalidate_journal first.",
+      "description": "Update draft journal fields. Server-managed fields are rejected; registered effective_date requires invalidate_journal first. A draft whose postings, date or currency change meets the create_journal equity guards.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1225,11 +1229,23 @@
             ],
             "description": "Object with fields to update."
           },
+          "dividend_over_limit_acknowledged": {
+            "description": "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings (ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package. Works only with the equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
+          "equity_exception_handle": {
+            "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
+            "type": "string"
+          },
           "id": {
             "description": "Journal ID",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "share_capital_change_confirmed": {
+            "description": "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first. Works only with the equity_exception_handle from the refusal.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1278,7 +1294,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Confirm/register a journal entry. IRREVERSIBLE — use invalidate_journal to reverse if needed.",
+      "description": "Confirm/register a journal entry. IRREVERSIBLE — use invalidate_journal to reverse if needed. A draft meets the create_journal equity guards (share capital, retained-earnings floor) before it is registered.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1286,11 +1302,23 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "dividend_over_limit_acknowledged": {
+            "description": "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings (ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package. Works only with the equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
+          "equity_exception_handle": {
+            "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
+            "type": "string"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "share_capital_change_confirmed": {
+            "description": "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first. Works only with the equity_exception_handle from the refusal.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1617,6 +1645,14 @@
             ],
             "description": "Array of distribution rows: [{related_table: 'accounts'|'purchase_invoices'|'sale_invoices', related_id, related_sub_id?, amount}]. related_id is always REQUIRED (the account or invoice DB ID). related_sub_id is REQUIRED when related_table='accounts' and the account has dimensions — pass the dimension ID (e.g. 1360 has one sub-account per person); the API rejects dimensioned postings without it."
           },
+          "dividend_over_limit_acknowledged": {
+            "description": "Equity guard (as create_journal): money out booked to retained earnings/result (2960/2970) is refused when it takes the registered balance below zero or cannot be checked, unless true. Set true only after the owner reviewed the shortfall of a payout that already happened; works only with the equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
+          "equity_exception_handle": {
+            "description": "Single-use handle from an equity refusal of this exact transaction and distribution; pass it with the flag after the owner confirmed.",
+            "type": "string"
+          },
           "id": {
             "description": "Transaction ID",
             "exclusiveMinimum": 0,
@@ -1629,6 +1665,10 @@
           },
           "replace_client": {
             "description": "Explicit approval to replace a different client already set on the transaction with clients_id before confirming (default false).",
+            "type": "boolean"
+          },
+          "share_capital_change_confirmed": {
+            "description": "Equity guard (as create_journal): a row to share capital (2900) or unpaid share capital (2950) is refused unless true. Set true only after the owner confirmed the business-register change; works only with the equity_exception_handle from the refusal.",
             "type": "boolean"
           }
         },

@@ -46,6 +46,7 @@ import {
 } from "../../bank-posting-duplicate-guard.js";
 import type { Transaction } from "../../types/api.js";
 import type { ApiContext } from "./shared.js";
+import { ProtectedEquityDistributionError } from "../../equity-journal-policy.js";
 import {
   coerceId,
   idParam,
@@ -466,7 +467,19 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
       "in the payer's sub-ledger. bank_account_name (the real payer's name) is never changed."
     ),
     block_on_duplicate: z.boolean().optional().describe("Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found (default false: warn only)."),
-  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate }) => {
+    share_capital_change_confirmed: z.boolean().optional().describe(
+      "Equity guard (as create_journal): a row to share capital (2900) or unpaid share capital (2950) is refused unless true. " +
+      "Set true only after the owner confirmed the business-register change; works only with the equity_exception_handle from the refusal.",
+    ),
+    dividend_over_limit_acknowledged: z.boolean().optional().describe(
+      "Equity guard (as create_journal): money out booked to retained earnings/result (2960/2970) is refused when it takes the registered " +
+      "balance below zero or cannot be checked, unless true. Set true only after the owner reviewed the shortfall of a payout that already happened; " +
+      "works only with the equity_exception_handle from the refusal.",
+    ),
+    equity_exception_handle: z.string().optional().describe(
+      "Single-use handle from an equity refusal of this exact transaction and distribution; pass it with the flag after the owner confirmed.",
+    ),
+  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
     const dist = distributions ? parseTransactionDistributions(distributions) : undefined;
     if (dist && dist.some(d => d.related_table === "accounts")) {
       const [accounts, accountDimensions] = await Promise.all([
@@ -618,11 +631,26 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
     }
 
     let result: Awaited<ReturnType<typeof api.transactions.confirm>>;
+    // Equity approval is passed only when the caller sets a flag, so the default call shape is unchanged.
+    const passEquityApproval = (dist?.some(d => d.related_table === "accounts") ?? false)
+      && (share_capital_change_confirmed !== undefined || dividend_over_limit_acknowledged !== undefined || equity_exception_handle !== undefined);
+    const equityWarnings: string[] = [];
+    let equityExceptions: string[] = [];
     try {
       // Only pass options on the opt-in path so the default call shape stays
       // exactly what it was.
-      result = reassign_client_to_invoice === true
-        ? await api.transactions.confirm(id, dist, { reassignClientToInvoice: true })
+      result = reassign_client_to_invoice === true || passEquityApproval
+        ? await api.transactions.confirm(id, dist, {
+          ...(reassign_client_to_invoice === true ? { reassignClientToInvoice: true } : {}),
+          ...(passEquityApproval ? {
+            equityApproval: {
+              shareCapitalChangeConfirmed: share_capital_change_confirmed,
+              dividendOverLimitAcknowledged: dividend_over_limit_acknowledged,
+              exceptionHandle: equity_exception_handle,
+              onAccepted: accepted => { equityWarnings.push(...accepted.warnings); equityExceptions = accepted.exceptions; },
+            },
+          } : {}),
+        })
         : await api.transactions.confirm(id, dist);
     } catch (error) {
       if (error instanceof TransactionMaterialDriftError) return toolError(error);
@@ -659,6 +687,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
         error instanceof LinkedInvoiceClientMismatchError
         || error instanceof LinkedInvoiceClientsAmbiguousError
       ) return toolError(error);
+      if (error instanceof ProtectedEquityDistributionError) return toolError(error.refusal);
       throw error;
     }
 
@@ -669,7 +698,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
     const hadInvoiceDistribution = dist?.some(d =>
       (d.related_table === "sale_invoices" || d.related_table === "purchase_invoices") && !!d.related_id) ?? false;
     let ledgerCheck: ReceiptLedgerCheckResult | undefined;
-    const warnings: string[] = [...interAccountWarnings];
+    const warnings: string[] = [...interAccountWarnings, ...equityWarnings];
     if (hadInvoiceDistribution || reassign_client_to_invoice === true) {
       try {
         if (reassign_client_to_invoice === true) {
@@ -697,6 +726,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
         distributions: dist?.map(d => ({ related_table: d.related_table, related_id: d.related_id, related_sub_id: d.related_sub_id, amount: d.amount })),
         ...(clientsIdChanged ? { clients_id_before: clientsIdBefore ?? null, clients_id_after: clientsIdAfter } : {}),
         ...(ledgerCheck ? { ledger_check: ledgerCheck.ok ? "ok" : ledgerCheck.code } : {}),
+        ...(equityExceptions.length > 0 ? { equity_exception: { categories: equityExceptions, acknowledged: true } } : {}),
       },
     });
 

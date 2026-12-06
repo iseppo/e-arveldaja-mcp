@@ -5913,11 +5913,11 @@ export function registerLightyearTools(
       const feeAccount = resolveSecuritiesExpenseAccount(accounts, fee_account);
       const fxAccount = resolveFxAccount(accounts, fx_account);
       const accountErrors = validateAccounts(accounts, [
-        { id: investment_account, label: "Investment account" },
-        { id: broker_account, label: "Broker account" },
-        { id: feeAccount, label: "Fee account" },
-        { id: gainAccount, label: "Gain account" },
-        { id: lossAccount, label: "Loss account" },
+        { id: investment_account, label: "Investment account", rejectEquity: true },
+        { id: broker_account, label: "Broker account", rejectEquity: true },
+        { id: feeAccount, label: "Fee account", rejectEquity: true },
+        { id: gainAccount, label: "Gain account", rejectEquity: true },
+        { id: lossAccount, label: "Loss account", rejectEquity: true },
       ]);
       if (accountErrors.length > 0) {
         return toolError({
@@ -5960,7 +5960,7 @@ export function registerLightyearTools(
 
       const fxAccountErrors = (projection: TradesProjection): string[] =>
         projection.commands.some(command => command.pool !== undefined)
-          ? validateAccounts(accounts, [{ id: fxAccount, label: "FX account" }])
+          ? validateAccounts(accounts, [{ id: fxAccount, label: "FX account", rejectEquity: true }])
           : [];
 
       if (isDryRun) {
@@ -6185,13 +6185,13 @@ export function registerLightyearTools(
         const interest_account = resolveAccountByName(accounts, /^intressitulu hoiustelt$/i, DEFAULT_INTEREST_INCOME_ACCOUNT, interest_account_param);
         const fund_distribution_account = resolveAccountByName(accounts, /^tulu fondiosakute ümberhindlusest$/i, DEFAULT_FUND_DISTRIBUTION_ACCOUNT, fund_distribution_account_param);
         const errors = validateAccounts(accounts, [
-          { id: broker_account, label: "Broker account" },
-          { id: income_account, label: "Income account" },
-          ...((hasInterest || interest_account_param !== undefined) ? [{ id: interest_account, label: "Interest account" }] : []),
-          ...((hasFundDistribution || fund_distribution_account_param !== undefined) ? [{ id: fund_distribution_account, label: "Fund distribution account" }] : []),
-          ...((hasReward || reward_account_param !== undefined) ? [{ id: reward_account, label: "Reward account" }] : []),
-          ...(tax_account !== undefined ? [{ id: tax_account, label: "Tax account" }] : []),
-          ...((needsFee || fee_account_param !== undefined) ? [{ id: fee_account, label: "Fee account" }] : []),
+          { id: broker_account, label: "Broker account", rejectEquity: true },
+          { id: income_account, label: "Income account", rejectEquity: true },
+          ...((hasInterest || interest_account_param !== undefined) ? [{ id: interest_account, label: "Interest account", rejectEquity: true }] : []),
+          ...((hasFundDistribution || fund_distribution_account_param !== undefined) ? [{ id: fund_distribution_account, label: "Fund distribution account", rejectEquity: true }] : []),
+          ...((hasReward || reward_account_param !== undefined) ? [{ id: reward_account, label: "Reward account", rejectEquity: true }] : []),
+          ...(tax_account !== undefined ? [{ id: tax_account, label: "Tax account", rejectEquity: true }] : []),
+          ...((needsFee || fee_account_param !== undefined) ? [{ id: fee_account, label: "Fee account", rejectEquity: true }] : []),
         ]);
         return { reward_account, interest_account, fund_distribution_account, needsTax, errors };
       };
@@ -6388,8 +6388,8 @@ export function registerLightyearTools(
       const accounts = await api.readonly.getAccounts();
       const fxAccount = resolveFxAccount(accounts, fx_account);
       const accountErrors = validateAccounts(accounts, [
-        { id: broker_account, label: "Broker account" },
-        ...(operation === "revalue" ? [{ id: fxAccount, label: "FX account" }] : []),
+        { id: broker_account, label: "Broker account", rejectEquity: true },
+        ...(operation === "revalue" ? [{ id: fxAccount, label: "FX account", rejectEquity: true }] : []),
       ]);
       if (accountErrors.length > 0) return toolError({ error: "Account validation failed", details: accountErrors });
 

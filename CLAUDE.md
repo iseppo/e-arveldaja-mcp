@@ -576,18 +576,36 @@ legitimate identical payments are possible).
   the reference, and the execute-time `createdTransactionMatchesApprovedPayload`
   mirrors the canonicalization, so an over-cap Wise row neither double-imports
   nor fails its stored-row precondition.
-- **`create_journal` equity guards** (`src/equity-journal-guard.ts`): postings on
+- **Equity guards** (`src/equity-journal-guard.ts`, policy `src/equity-journal-policy.ts`):
+  applied by `create_journal`, `update_journal` on a draft whose postings, date or currency
+  change (merged draft), `confirm_journal`, each `batch_confirm_journals` item (no flags:
+  `held_equity_guard`, `held_count`), and the `accounts` rows of every bank registration
+  (`TransactionsApi.confirm` guard set per connection in `create-server.ts`; only
+  `confirm_transaction` passes the flags, other callers fail closed). Postings on
   share capital (2900) / unpaid share capital (2950), by number or name, are refused
   (`share_capital_change_requires_confirmation`) unless `share_capital_change_confirmed: true`
   (owner-confirmed business-register change). A dividend shape (debit on 2960/2970 by
   number or name + credit on a Varad or Kohustused account: payable, bank or owner
-  receivable) is checked against the registered balance of 2960/2970 (9000 excluded,
-  INITIAL included) up to the journal date: below zero → `dividend_exceeds_retained_earnings`;
-  unreadable ledger or a foreign 2960/2970 amount without `base_amount` (new or historical)
-  → `dividend_capacity_check_unavailable`; `dividend_over_limit_acknowledged: true` lets an
+  receivable; on a bank row: money out or unknown direction to 2960/2970) is checked against
+  the registered balance of 2960/2970 (9000 excluded, INITIAL included, journals list cache
+  dropped first) up to the date, minus the booking's net decrease of 2960/2970 (Σ D − Σ C,
+  so a 2970 → 2960 transfer in the same journal is not a payout): below zero →
+  `dividend_exceeds_retained_earnings`; unreadable ledger or a foreign amount without
+  `base_amount` (posting currency before journal currency; a non-EUR bank row) →
+  `dividend_capacity_check_unavailable`; `dividend_over_limit_acknowledged: true` lets an
   owner-reviewed already-paid payout or prior-period correction through with a warning.
+  A flag counts only with the single-use `equity_exception_handle` the refusal returned
+  (`src/equity-exception-plan.ts`, plan store domain `equity_exception`, 10 minutes, bound to
+  the exceptions, step, journal/transaction id, date, currency and posting signature; a flag
+  alone, a reused, expired or mismatched handle is refused with a fresh handle; no runtime →
+  `runtime_safety_context_required`). It does not prove consent. One refusal lists every
+  exception the booking needs (`additional_exceptions`) and its handle covers them all.
   A ledger floor only: drafts and later-dated distributions are not subtracted, so it is not
-  cumulative and not the § 157 check of `prepare_dividend_package`. Neither flag reaches the API.
+  cumulative and not the § 157 check of `prepare_dividend_package`. Neither flag nor the
+  handle reaches the API. Classification never books history on 2900/2950/2960/2970.
+  Equity (Omakapital) accounts are refused (`validateAccounts` `rejectEquity`) on owner-expense,
+  Lightyear, FX-rounding and invoice-row targets; a limited-VAT invoice row on one is
+  `limited_vat_item_account_is_equity`.
 - **`create_journal` document_number advisory:** when `document_number` is set,
   the tool scans existing live journals for the same reference and warns
   "source reference already used by journal N" (creation still proceeds; a

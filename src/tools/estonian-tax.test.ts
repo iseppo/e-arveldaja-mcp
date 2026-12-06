@@ -3250,6 +3250,31 @@ describe("create_owner_expense_reimbursement", () => {
     const r = result as { content: Array<{ text: string }> };
     expect(r.content[0].text).toContain("Account validation failed");
   });
+
+  it.each([
+    ["expense_account", { expense_account: 2960, payable_account: 2650 }, "Expense account 2960"],
+    ["payable_account", { expense_account: 5000, payable_account: 2900 }, "Payable account 2900"],
+  ])("refuses an equity %s before any plan (A5)", async (_field, accountsArgs, label) => {
+    setup(false);
+    const result = await tools.get("create_owner_expense_reimbursement")!({
+      owner_client_id: 1, effective_date: "2026-06-01", description: "Test", net_amount: 500, vat_rate: 0, ...accountsArgs,
+    });
+    expect(isError(result)).toBe(true);
+    const text = (result as { content: Array<{ text: string }> }).content[0]!.text;
+    expect(text).toContain("Account validation failed");
+    expect(text).toContain(label);
+    expect(text).toContain("Omakapital");
+    expect(text).not.toContain("plan_handle\":");
+    expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
+  });
+
+  it("still accepts an asset (Varad) expense account (A5)", async () => {
+    setup(false);
+    const result = await tools.get("create_owner_expense_reimbursement")!({
+      owner_client_id: 1, effective_date: "2026-06-01", description: "Test", net_amount: 500, vat_rate: 0, expense_account: 1000,
+    });
+    expect(isError(result)).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -49,14 +49,14 @@ describe("detectDividendShape", () => {
     expect(detectDividendShape([
       { accounts_id: 2960, type: "D", amount: 500 },
       { accounts_id: 2650, type: "C", amount: 500 },
-    ], chart, true)).toEqual({ equityAccounts: [2960], counterAccounts: [2650], amount: 500, amountUnverified: false });
+    ], chart, "EUR")).toEqual({ equityAccounts: [2960], counterAccounts: [2650], amount: 500, netDecrease: 500, amountUnverified: false });
   });
 
   it("detects a dividend paid straight from the bank (D 2960 / C 1020)", () => {
     expect(detectDividendShape([
       { accounts_id: 2960, type: "D", amount: 500 },
       { accounts_id: 1020, type: "C", amount: 500 },
-    ], chart, true)?.counterAccounts).toEqual([1020]);
+    ], chart, "EUR")?.counterAccounts).toEqual([1020]);
   });
 
   it("does not treat the RIK result entry D 9000 / C 2970 or a reserve transfer as a dividend", () => {
@@ -64,36 +64,92 @@ describe("detectDividendShape", () => {
     expect(detectDividendShape([
       { accounts_id: 9000, type: "D", amount: 1000 },
       { accounts_id: 2970, type: "C", amount: 1000 },
-    ], reserve, true)).toBeNull();
+    ], reserve, "EUR")).toBeNull();
     expect(detectDividendShape([
       { accounts_id: 2970, type: "D", amount: 100 },
       { accounts_id: 2940, type: "C", amount: 100 },
-    ], reserve, true)).toBeNull();
+    ], reserve, "EUR")).toBeNull();
   });
 
   it("does not treat the year-end transfer 2970 → 2960 as a dividend", () => {
     expect(detectDividendShape([
       { accounts_id: 2970, type: "D", amount: 1000 },
       { accounts_id: 2960, type: "C", amount: 1000 },
-    ], chart, true)).toBeNull();
+    ], chart, "EUR")).toBeNull();
   });
 
   it("does not treat a liability payment as a dividend", () => {
     expect(detectDividendShape([
       { accounts_id: 2650, type: "D", amount: 500 },
       { accounts_id: 1020, type: "C", amount: 500 },
-    ], chart, true)).toBeNull();
+    ], chart, "EUR")).toBeNull();
   });
 
   it("uses base_amount for a foreign journal and flags an unvalued amount", () => {
     expect(detectDividendShape([
       { accounts_id: 2960, type: "D", amount: 100, base_amount: 90 },
       { accounts_id: 2650, type: "C", amount: 100, base_amount: 90 },
-    ], chart, false)).toMatchObject({ amount: 90, amountUnverified: false });
+    ], chart, "USD")).toMatchObject({ amount: 90, amountUnverified: false });
     expect(detectDividendShape([
       { accounts_id: 2960, type: "D", amount: 100 },
       { accounts_id: 2650, type: "C", amount: 100 },
-    ], chart, false)).toMatchObject({ amount: 0, amountUnverified: true });
+    ], chart, "USD")).toMatchObject({ amount: 0, amountUnverified: true });
+  });
+});
+
+describe("detectDividendShape: posting currency (A9)", () => {
+  const registered = [journal(1, "2026-01-01", [[2960, "C", 110], [1020, "D", 110]])];
+  const gbpDividend = (base_amount?: number) => [
+    { accounts_id: 2960, type: "D" as const, amount: 100, cl_currencies_id: "GBP", ...(base_amount !== undefined ? { base_amount } : {}) },
+    { accounts_id: 2650, type: "C" as const, amount: 100, cl_currencies_id: "GBP", ...(base_amount !== undefined ? { base_amount } : {}) },
+  ];
+
+  it("treats a GBP posting in a EUR journal without base_amount as unvalued", () => {
+    expect(detectDividendShape(gbpDividend(), chart, "EUR")).toMatchObject({ amountUnverified: true, netDecrease: 0 });
+  });
+
+  it("uses the posting's base_amount: 120 EUR against 110 leaves -10.00", () => {
+    const shape = detectDividendShape(gbpDividend(120), chart, "EUR")!;
+    expect(shape).toMatchObject({ amount: 120, netDecrease: 120, amountUnverified: false });
+    expect(retainedEarningsFloor(registered, chart, "2026-06-12", shape.netDecrease).balance_after).toBe(-10);
+  });
+
+  it("passes a GBP posting valued at 100 EUR against 110 (10.00 left)", () => {
+    const shape = detectDividendShape(gbpDividend(100), chart, "EUR")!;
+    expect(retainedEarningsFloor(registered, chart, "2026-06-12", shape.netDecrease).balance_after).toBe(10);
+  });
+});
+
+describe("detectDividendShape: net decrease (A10)", () => {
+  it("nets a 2970 → 2960 transfer booked with the dividend (500, not 1500)", () => {
+    const shape = detectDividendShape([
+      { accounts_id: 2970, type: "D", amount: 1000 },
+      { accounts_id: 2960, type: "C", amount: 1000 },
+      { accounts_id: 2960, type: "D", amount: 500 },
+      { accounts_id: 2650, type: "C", amount: 500 },
+    ], chart, "EUR")!;
+    expect(shape).toMatchObject({ amount: 1500, netDecrease: 500 });
+    const registered = [journal(1, "2025-12-31", [[9000, "D", 1000], [2970, "C", 1000]])];
+    expect(retainedEarningsFloor(registered, chart, "2026-06-12", shape.netDecrease).balance_after).toBe(500);
+  });
+
+  it("keeps a plain 500 dividend at 500 (-84.81 against 415.19)", () => {
+    const shape = detectDividendShape([
+      { accounts_id: 2960, type: "D", amount: 500 },
+      { accounts_id: 2650, type: "C", amount: 500 },
+    ], chart, "EUR")!;
+    expect(shape.netDecrease).toBe(500);
+    const registered = [journal(1, "2025-12-01", [[2960, "C", 415.19], [1020, "D", 415.19]])];
+    expect(retainedEarningsFloor(registered, chart, "2026-06-12", shape.netDecrease).balance_after).toBe(-84.81);
+  });
+
+  it("gives 0 when the journal also credits 2970 by the same amount", () => {
+    expect(detectDividendShape([
+      { accounts_id: 2960, type: "D", amount: 500 },
+      { accounts_id: 2650, type: "C", amount: 500 },
+      { accounts_id: 9000, type: "D", amount: 500 },
+      { accounts_id: 2970, type: "C", amount: 500 },
+    ], chart, "EUR")?.netDecrease).toBe(0);
   });
 });
 
