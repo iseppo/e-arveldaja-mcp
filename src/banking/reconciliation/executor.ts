@@ -1539,13 +1539,33 @@ export async function runInterAccountMatching(
     const fromTitleEarly = dimensionToTitle.get(source.accounts_dimensions_id) ?? `dim:${source.accounts_dimensions_id}`;
     const toTitleEarly = dimensionToTitle.get(counterpart.accounts_dimensions_id) ?? `dim:${counterpart.accounts_dimensions_id}`;
 
+    // #11 keep_side "incoming", as in Phase 1: only a checksum-verified CRDT
+    // marker on the incoming leg lets it be confirmed; else review. Checked
+    // before existing-journal matching, so an unproven incoming leg is never
+    // reported as already journalized (Astra rr2 C1).
+    if (keepIncoming && verifiedCamtDirection(counterpart) !== "incoming") {
+      ambiguousPairs.push({
+        outgoing_transaction_id: sourceId,
+        amount: source.amount,
+        date_out: source.date,
+        from_dimension_id: source.accounts_dimensions_id,
+        candidate_incoming_transaction_ids: [counterpartId],
+        candidate_incoming_dimension_ids: [counterpart.accounts_dimensions_id],
+        confidence: bestCandidate.confidence,
+        code: "direction_unresolved",
+        reason: `keep_side "incoming" needs a checksum-verified incoming CAMT marker on transaction ${counterpartId}; without it the incoming leg cannot be confirmed safely. Re-run with keep_side "outgoing" or confirm the pair inline.`,
+      });
+      blockedOneSidedTxIds.add(sourceId);
+      blockedOneSidedTxIds.add(counterpartId);
+      continue;
+    }
     // A mirror without a signed incoming direction reads the same as a separate
     // transfer (back to the source, or on to an account not set up here). The
     // source's signed OUT marker proves its own booking, so it stays free for
     // the one-sided path; only the mirror's delete is unsafe, so the mirror goes
     // to review. An automatic delete needs the importer's signed incoming
     // marker, whatever IBAN or name the mirror carries (Astra rr1 C1).
-    if (!keepIncoming && signedBankTransactionDirection(counterpart) !== "incoming") {
+    if (signedBankTransactionDirection(counterpart) !== "incoming") {
       blockedOneSidedTxIds.add(counterpartId);
       ambiguousRefless.push({
         transaction_ids: [counterpartId], amount: counterpart.amount, date: counterpart.date,
@@ -1611,26 +1631,6 @@ export async function runInterAccountMatching(
       continue;
     }
 
-    // #11 keep_side "incoming", as in Phase 1: only a checksum-verified CRDT
-    // marker on the incoming leg lets it be confirmed; else review.
-    if (keepIncoming && verifiedCamtDirection(counterpart) !== "incoming") {
-      consumedTxIds.delete(sourceId);
-      consumedTxIds.delete(counterpartId);
-      ambiguousPairs.push({
-        outgoing_transaction_id: sourceId,
-        amount: source.amount,
-        date_out: source.date,
-        from_dimension_id: source.accounts_dimensions_id,
-        candidate_incoming_transaction_ids: [counterpartId],
-        candidate_incoming_dimension_ids: [counterpart.accounts_dimensions_id],
-        confidence: bestCandidate.confidence,
-        code: "direction_unresolved",
-        reason: `keep_side "incoming" needs a checksum-verified incoming CAMT marker on transaction ${counterpartId}; without it the incoming leg cannot be confirmed safely. Re-run with keep_side "outgoing" or confirm the pair inline.`,
-      });
-      blockedOneSidedTxIds.add(sourceId);
-      blockedOneSidedTxIds.add(counterpartId);
-      continue;
-    }
     if (keepIncoming) {
       matchedPairs.push({
         outgoing_transaction_id: sourceId, incoming_transaction_id: counterpartId,
