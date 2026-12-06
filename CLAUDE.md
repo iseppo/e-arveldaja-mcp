@@ -602,7 +602,7 @@ legitimate identical payments are possible).
   exception the booking needs (`additional_exceptions`) and its handle covers them all.
   A ledger floor only: drafts and later-dated distributions are not subtracted, so it is not
   cumulative and not the § 157 check of `prepare_dividend_package`. Neither flag nor the
-  handle reaches the API. Classification never books history on 2900/2950/2960/2970.
+  handle reaches the API. A booking the guards apply to (dividend shape or share capital) runs its check, the write and the cache invalidation under one per-connection equity lock (`withEquityLock` / `acquireEquityLock`, shared by the journal tools and `TransactionsApi.confirm`), so two concurrent payouts cannot both pass the floor; ordinary bookings never take it. Classification never books history on 2900/2950/2960/2970, and never creates a supplier-history purchase row on an equity account.
   Equity (Omakapital) accounts are refused (`validateAccounts` `rejectEquity`) on owner-expense,
   Lightyear, FX-rounding and invoice-row targets; a limited-VAT invoice row on one is
   `limited_vat_item_account_is_equity`.
