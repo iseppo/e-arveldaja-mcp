@@ -67,6 +67,38 @@ const dividendAcknowledgedParam = z.boolean().optional().describe(
 const equityExceptionHandleParam = z.string().optional().describe(
   "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
 );
+// Per-connection, per-journal FIFO over a draft's fresh read, equity check and write
+// (Astra full2 A2): update_journal and confirm_journal/batch_confirm_journals on the
+// same journal id serialize, so a confirm never registers postings other than the
+// ones it checked. Taken before the equity lock. This process only.
+const journalLockTails = new Map<string, Promise<void>>();
+
+async function acquireJournalLock(api: Pick<ApiContext, "journals">, id: number): Promise<() => void> {
+  const key = `${api.journals.connectionFingerprint || "__unscoped_journal__"}:${id}`;
+  const previous = journalLockTails.get(key) ?? Promise.resolve();
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  const tail = previous.then(() => gate);
+  journalLockTails.set(key, tail);
+  await previous;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    open();
+    if (journalLockTails.get(key) === tail) journalLockTails.delete(key);
+  };
+}
+
+async function withJournalLock<T>(api: Pick<ApiContext, "journals">, id: number, run: () => Promise<T>): Promise<T> {
+  const release = await acquireJournalLock(api, id);
+  try {
+    return await run();
+  } finally {
+    release();
+  }
+}
+
 /** Audit detail of an accepted equity exception. */
 const equityAudit = (exceptions: readonly string[]) =>
   exceptions.length > 0 ? { equity_exception: { categories: exceptions, acknowledged: true } } : {};
@@ -484,82 +516,84 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     const parsed = desandboxAllStrings(parseJsonObject(data, "data"));
     const titleError = journalTitleLengthError(parsed.title);
     if (titleError) return titleError;
-    // Fresh read: the registered gate must not act on a cached snapshot.
-    api.journals.invalidateListCache();
-    const current = await api.journals.get(id);
-    const isConfirmed = current.registered === true;
-    const equityWarnings: string[] = [];
-    let equityExceptions: string[] = [];
-    const updateErrors = validateUpdateFields(parsed, "journal", { isConfirmed });
-    if (updateErrors.length > 0) {
-      if (isConfirmed && Object.keys(parsed).length > 0) {
-        return toolError({
-          category: "confirmed_record_immutable",
-          error: "Confirmed journal update contains ledger-bearing fields",
-          details: updateErrors,
-          next_action: "invalidate_journal, fetch the draft, update it, then explicitly re-confirm",
-        });
-      }
-      return toolError({ error: "Invalid update fields", details: updateErrors });
-    }
-    // Draft postings get the same validation as create_journal.
-    if (parsed.postings !== undefined) {
-      const postings = parsePostings(parsed.postings);
-      const [accounts, accountDimensions] = await Promise.all([
-        api.readonly.getAccounts(),
-        api.readonly.getAccountDimensions(),
-      ]);
-      const postingErrors = validatePostingDimensions(postings, accounts, accountDimensions);
-      if (postingErrors.length > 0) {
-        return toolError({ error: "Account validation failed", details: postingErrors });
-      }
-      const balanceError = validatePostingsBalanced(postings);
-      if (balanceError) {
-        return toolError({ error: "Posting validation failed", details: [balanceError] });
-      }
-      parsed.postings = postings;
-    }
-    // A draft whose ledger-bearing fields change meets the same equity guards
-    // as create_journal, evaluated on the merged draft. A title-only edit is not.
-    const guarded = !isConfirmed && (parsed.postings !== undefined || parsed.effective_date !== undefined || parsed.cl_currencies_id !== undefined);
-    const accounts = guarded ? await api.readonly.getAccounts() : undefined;
-    const mergedPostings = livePostings((parsed.postings as Posting[] | undefined) ?? current.postings);
-    const mergedCurrency = (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id;
-    // Equity check through the update under the connection's equity lock (Astra rr1 A1).
-    const outcome = await withEquityLock(api,
-      accounts !== undefined && equityJournalGuardApplies(mergedPostings, accounts, mergedCurrency),
-      async () => {
-        if (accounts !== undefined) {
-          const equity = await evaluateEquityJournalPolicy(api, accounts, {
-            postings: mergedPostings,
-            effective_date: String(parsed.effective_date ?? current.effective_date),
-            cl_currencies_id: mergedCurrency,
-            share_capital_change_confirmed,
-            dividend_over_limit_acknowledged,
-            equity_exception_handle,
-            stage: "update",
-            entity_id: id,
-          }, runtimeSafetyContext);
-          if (!equity.ok) return { refusal: equity.refusal };
-          equityWarnings.push(...equity.warnings);
-          equityExceptions = equity.exceptions;
+    return withJournalLock(api, id, async () => {
+      // Fresh read: the registered gate must not act on a cached snapshot.
+      api.journals.invalidateListCache();
+      const current = await api.journals.get(id);
+      const isConfirmed = current.registered === true;
+      const equityWarnings: string[] = [];
+      let equityExceptions: string[] = [];
+      const updateErrors = validateUpdateFields(parsed, "journal", { isConfirmed });
+      if (updateErrors.length > 0) {
+        if (isConfirmed && Object.keys(parsed).length > 0) {
+          return toolError({
+            category: "confirmed_record_immutable",
+            error: "Confirmed journal update contains ledger-bearing fields",
+            details: updateErrors,
+            next_action: "invalidate_journal, fetch the draft, update it, then explicitly re-confirm",
+          });
         }
-        return { result: await api.journals.update(id, parsed) };
+        return toolError({ error: "Invalid update fields", details: updateErrors });
+      }
+      // Draft postings get the same validation as create_journal.
+      if (parsed.postings !== undefined) {
+        const postings = parsePostings(parsed.postings);
+        const [accounts, accountDimensions] = await Promise.all([
+          api.readonly.getAccounts(),
+          api.readonly.getAccountDimensions(),
+        ]);
+        const postingErrors = validatePostingDimensions(postings, accounts, accountDimensions);
+        if (postingErrors.length > 0) {
+          return toolError({ error: "Account validation failed", details: postingErrors });
+        }
+        const balanceError = validatePostingsBalanced(postings);
+        if (balanceError) {
+          return toolError({ error: "Posting validation failed", details: [balanceError] });
+        }
+        parsed.postings = postings;
+      }
+      // A draft whose ledger-bearing fields change meets the same equity guards
+      // as create_journal, evaluated on the merged draft. A title-only edit is not.
+      const guarded = !isConfirmed && (parsed.postings !== undefined || parsed.effective_date !== undefined || parsed.cl_currencies_id !== undefined);
+      const accounts = guarded ? await api.readonly.getAccounts() : undefined;
+      const mergedPostings = livePostings((parsed.postings as Posting[] | undefined) ?? current.postings);
+      const mergedCurrency = (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id;
+      // Equity check through the update under the connection's equity lock (Astra rr1 A1).
+      const outcome = await withEquityLock(api,
+        accounts !== undefined && equityJournalGuardApplies(mergedPostings, accounts, mergedCurrency),
+        async () => {
+          if (accounts !== undefined) {
+            const equity = await evaluateEquityJournalPolicy(api, accounts, {
+              postings: mergedPostings,
+              effective_date: String(parsed.effective_date ?? current.effective_date),
+              cl_currencies_id: mergedCurrency,
+              share_capital_change_confirmed,
+              dividend_over_limit_acknowledged,
+              equity_exception_handle,
+              stage: "update",
+              entity_id: id,
+            }, runtimeSafetyContext);
+            if (!equity.ok) return { refusal: equity.refusal };
+            equityWarnings.push(...equity.warnings);
+            equityExceptions = equity.exceptions;
+          }
+          return { result: await api.journals.update(id, parsed) };
+        });
+      if ("refusal" in outcome) return toolError(outcome.refusal);
+      const { result } = outcome;
+      logAudit({
+        tool: "update_journal", action: "UPDATED", entity_type: "journal", entity_id: id,
+        summary: `Updated journal ${id}`,
+        details: { fields_changed: Object.keys(parsed), ...equityAudit(equityExceptions) },
       });
-    if ("refusal" in outcome) return toolError(outcome.refusal);
-    const { result } = outcome;
-    logAudit({
-      tool: "update_journal", action: "UPDATED", entity_type: "journal", entity_id: id,
-      summary: `Updated journal ${id}`,
-      details: { fields_changed: Object.keys(parsed), ...equityAudit(equityExceptions) },
-    });
-    return toolResponse({
-      action: "updated",
-      entity: "journal",
-      id,
-      message: `Updated journal ${id}.`,
-      raw: result,
-      ...(equityWarnings.length > 0 ? { warnings: equityWarnings } : {}),
+      return toolResponse({
+        action: "updated",
+        entity: "journal",
+        id,
+        message: `Updated journal ${id}.`,
+        raw: result,
+        ...(equityWarnings.length > 0 ? { warnings: equityWarnings } : {}),
+      });
     });
   });
 
@@ -573,47 +607,49 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     dividend_over_limit_acknowledged: dividendAcknowledgedParam,
     equity_exception_handle: equityExceptionHandleParam,
   }, { ...destructive, title: "Confirm Journal" }, async ({ id, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
-    // Fresh read: the guard must see the draft as it will be registered.
-    api.journals.invalidateListCache();
-    const journal = await api.journals.get(id);
-    const accounts = journal.registered === true ? undefined : await api.readonly.getAccounts();
-    // Equity check through registration under the connection's equity lock (Astra rr1 A1).
-    const outcome = await withEquityLock(api,
-      accounts !== undefined && equityJournalGuardApplies(livePostings(journal.postings), accounts, journal.cl_currencies_id),
-      async () => {
-        let warnings: string[] = [];
-        let exceptions: string[] = [];
-        if (accounts !== undefined) {
-          const equity = await evaluateEquityJournalPolicy(api, accounts, {
-            postings: livePostings(journal.postings),
-            effective_date: journal.effective_date,
-            cl_currencies_id: journal.cl_currencies_id,
-            share_capital_change_confirmed,
-            dividend_over_limit_acknowledged,
-            equity_exception_handle,
-            stage: "confirm",
-            entity_id: id,
-          }, runtimeSafetyContext);
-          if (!equity.ok) return { refusal: equity.refusal };
-          warnings = equity.warnings;
-          exceptions = equity.exceptions;
-        }
-        return { result: await api.journals.confirm(id), warnings, exceptions };
+    return withJournalLock(api, id, async () => {
+      // Fresh read under the journal lock: the guard must see the draft as it will be registered.
+      api.journals.invalidateListCache();
+      const journal = await api.journals.get(id);
+      const accounts = journal.registered === true ? undefined : await api.readonly.getAccounts();
+      // Equity check through registration under the connection's equity lock (Astra rr1 A1).
+      const outcome = await withEquityLock(api,
+        accounts !== undefined && equityJournalGuardApplies(livePostings(journal.postings), accounts, journal.cl_currencies_id),
+        async () => {
+          let warnings: string[] = [];
+          let exceptions: string[] = [];
+          if (accounts !== undefined) {
+            const equity = await evaluateEquityJournalPolicy(api, accounts, {
+              postings: livePostings(journal.postings),
+              effective_date: journal.effective_date,
+              cl_currencies_id: journal.cl_currencies_id,
+              share_capital_change_confirmed,
+              dividend_over_limit_acknowledged,
+              equity_exception_handle,
+              stage: "confirm",
+              entity_id: id,
+            }, runtimeSafetyContext);
+            if (!equity.ok) return { refusal: equity.refusal };
+            warnings = equity.warnings;
+            exceptions = equity.exceptions;
+          }
+          return { result: await api.journals.confirm(id), warnings, exceptions };
+        });
+      if ("refusal" in outcome) return toolError(outcome.refusal);
+      const { result, warnings, exceptions } = outcome;
+      logAudit({
+        tool: "confirm_journal", action: "CONFIRMED", entity_type: "journal", entity_id: id,
+        summary: `Confirmed journal ${id}`,
+        details: equityAudit(exceptions),
       });
-    if ("refusal" in outcome) return toolError(outcome.refusal);
-    const { result, warnings, exceptions } = outcome;
-    logAudit({
-      tool: "confirm_journal", action: "CONFIRMED", entity_type: "journal", entity_id: id,
-      summary: `Confirmed journal ${id}`,
-      details: equityAudit(exceptions),
-    });
-    return toolResponse({
-      action: "confirmed",
-      entity: "journal",
-      id,
-      message: `Confirmed journal ${id}.`,
-      raw: result,
-      ...(warnings.length > 0 ? { warnings } : {}),
+      return toolResponse({
+        action: "confirmed",
+        entity: "journal",
+        id,
+        message: `Confirmed journal ${id}.`,
+        raw: result,
+        ...(warnings.length > 0 ? { warnings } : {}),
+      });
     });
   });
 
@@ -667,10 +703,13 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
         // Equity guards with no flags: an exception is confirmed alone with confirm_journal.
         // A guarded draft holds the connection's equity lock from its check through its confirm (Astra rr1 A1).
         let releaseEquityLock: () => void = () => {};
+        // The journal lock (Astra full2 A2) spans the fresh read through the confirm.
+        const releaseJournalLock = await acquireJournalLock(api, id);
         try {
           api.journals.invalidateListCache();
           const journal = await api.journals.get(id);
           if (journal.registered === true) {
+            releaseJournalLock();
             results.push({ id, status: "skipped_already_confirmed", error: "Journal is already registered — nothing to confirm." });
             continue;
           }
@@ -686,6 +725,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           }, runtimeSafetyContext);
           if (!equity.ok) {
             releaseEquityLock();
+            releaseJournalLock();
             results.push({
               id,
               status: "held_equity_guard",
@@ -696,6 +736,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           }
         } catch (error: unknown) {
           releaseEquityLock();
+          releaseJournalLock();
           results.push({ id, status: "lookup_failed", error: error instanceof Error ? error.message : String(error) });
           continue;
         }
@@ -722,6 +763,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           }
         } finally {
           releaseEquityLock();
+          releaseJournalLock();
         }
       }
       const confirmed = results.filter(r => r.status === "confirmed").length;

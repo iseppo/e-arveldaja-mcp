@@ -4617,6 +4617,64 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     expect(l.journals.confirm).not.toHaveBeenCalled();
   });
 
+  // Astra full2 A2: an in-process draft update must not slip between confirm's read and its registration.
+  function applyingUpdates(l: ReturnType<typeof ledger>, delayMs: number) {
+    l.journals.update.mockImplementation((async (id: number, data: { postings?: P[] }) => {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      if (data.postings) l.store.get(id)!.postings = structuredClone(data.postings);
+      return { code: 0, messages: [] };
+    }) as never);
+  }
+  const registeredRetainedEarnings = (l: ReturnType<typeof ledger>) => Math.round([...l.store.values()]
+    .filter(j => j.registered)
+    .flatMap(j => j.postings)
+    .filter(p => p.accounts_id === 2960)
+    .reduce((sum, p) => sum + (p.type === "C" ? p.amount : -p.amount), 0) * 100) / 100;
+
+  for (const tool of ["confirm_journal", "batch_confirm_journals"] as const) {
+    it(`${tool} never registers an updated 300 validated against its stale 100 (Astra full2 A2)`, async () => {
+      const l = ledger([draft(10, dividendPostings(100)), draft(11, dividendPostings(200))]);
+      applyingUpdates(l, 20);
+      const update = getCrudToolHarness("update_journal", { journals: l.journals, readonly: l.readonly }).handler;
+      const confirm = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly }).handler;
+      const confirmA = tool === "confirm_journal"
+        ? () => confirm({ id: 10 })
+        : () => getCrudToolHarness("batch_confirm_journals", { journals: l.journals, readonly: l.readonly }).handler({ ids: [10], reason: "race" });
+      const updated = update({ id: 10, data: { postings: dividendPostings(300) } });
+      await new Promise(resolve => setTimeout(resolve, 1));
+      const confirmedB = confirm({ id: 11 });
+      await new Promise(resolve => setTimeout(resolve, 1));
+      await Promise.all([updated, confirmedB, confirmA()]);
+      expect(isError(await updated)).toBe(false);
+      // 415.19 registered; 300 + 200 would leave -84.81. One of them must be held.
+      expect(registeredRetainedEarnings(l)).toBeGreaterThanOrEqual(0);
+      expect(l.journals.confirm).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  it("confirm_journal checks a draft that changes from ordinary to a dividend mid-confirm (Astra full2 A2)", async () => {
+    const l = ledger([draft(10, [{ accounts_id: 5000, type: "D", amount: 50 }, { accounts_id: 1020, type: "C", amount: 50 }])]);
+    applyingUpdates(l, 0);
+    // The confirm's read is slow: its snapshot is taken at call time and arrives 20 ms later.
+    const read = l.journals.get.getMockImplementation()!;
+    let first = true;
+    l.journals.get.mockImplementation(async (id: number) => {
+      const snapshot = await read(id);
+      if (first) { first = false; await new Promise(resolve => setTimeout(resolve, 20)); }
+      return snapshot;
+    });
+    const confirm = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly }).handler;
+    const update = getCrudToolHarness("update_journal", { journals: l.journals, readonly: l.readonly }).handler;
+    const confirmed = confirm({ id: 10 });
+    await new Promise(resolve => setTimeout(resolve, 1));
+    const updated = await update({ id: 10, data: { postings: dividendPostings(300) } });
+    expect(isError(await confirmed)).toBe(false);
+    // The update waited for the registration and then met a registered journal.
+    expect(isError(updated)).toBe(true);
+    expect(text(updated)).toContain("confirmed_record_immutable");
+    expect(l.store.get(10)!.postings[0]!.accounts_id).toBe(5000);
+  });
+
   it("confirm_journal confirms an ordinary journal without a ledger scan", async () => {
     const l = ledger([draft(12, [{ accounts_id: 5000, type: "D", amount: 50 }, { accounts_id: 1020, type: "C", amount: 50 }])]);
     const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });
