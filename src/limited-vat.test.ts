@@ -63,6 +63,16 @@ describe("limited VAT month computation", () => {
     expect(result.included[0]).toMatchObject({ base_eur: 92.59, vat: 22.22, vat_rate: 24, supplier_area: "non_eu", ecb: { rate: "1.0800" } });
   });
 
+  it("holds an invoice row on an equity account for review (A8): no 240.00 VAT", () => {
+    const equity = new Set([2960]);
+    const onEquity = invoice(30, aws.id!, "2026-03-05", [item(1000, 2960)]);
+    const held = computeLimitedVatMonth("2026-03", [input(onEquity, aws)], counts(aws.id!), {}, equity);
+    expect(held.included).toEqual([]);
+    expect(held.reviews.map(review => review.code)).toEqual(["limited_vat_item_account_is_equity"]);
+    const onCost = invoice(31, aws.id!, "2026-03-05", [item(1000, 5000)]);
+    expect(computeLimitedVatMonth("2026-03", [input(onCost, aws)], counts(aws.id!), {}, equity).included[0]).toMatchObject({ base_eur: 1000, vat: 240 });
+  });
+
   it("takes a EUR invoice at its net (50.00 → 12.00)", () => {
     const eur = invoice(2, aws.id!, "2026-03-05", [item(50)]);
     const result = computeLimitedVatMonth("2026-03", [input(eur, aws)], counts(aws.id!), {});

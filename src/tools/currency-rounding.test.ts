@@ -1731,3 +1731,19 @@ describe("reconcile_currency_rounding plan binding", () => {
     expectNoWrites(f);
   });
 });
+
+describe("reconcile_currency_rounding equity target (A6)", () => {
+  it("refuses fx_loss_account_id on retained earnings before the dry run", async () => {
+    const { api, rawHandler } = setupTool({ invoices: [] });
+    api.readonly.getAccounts.mockResolvedValue([
+      { id: 8500, name_est: "Kasum/kahjum valuutakursi muutustest", is_valid: true, account_type_est: "Tulud" },
+      { id: 2960, name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", is_valid: true, account_type_est: "Omakapital" },
+    ]);
+    const result = await rawHandler({ fx_loss_account_id: 2960 });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("Account validation failed");
+    expect(result.content[0]!.text).toContain("FX loss account 2960");
+    expect(api.purchaseInvoices.listAll).not.toHaveBeenCalled();
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+});

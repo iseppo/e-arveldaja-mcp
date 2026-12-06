@@ -10,6 +10,11 @@ import type {
 export interface AccountValidationTarget {
   id: number;
   label: string;
+  /**
+   * Refuse an equity (Omakapital) account: the target books income, expenses,
+   * assets or liabilities only, so an equity account there bypasses the equity guards.
+   */
+  rejectEquity?: boolean;
 }
 
 export function validateAccounts(
@@ -38,6 +43,13 @@ export function validateAccounts(
       errors.push(
         `${target.label} ${target.id} (${account.name_est}) is inactive. ` +
         `Activate it in e-arveldaja: Seaded → Kontoplaan → ${account.name_est} → mark as active.`
+      );
+    }
+    if (target.rejectEquity === true && account.account_type_est === "Omakapital") {
+      errors.push(
+        `${target.label} ${target.id} (${account.name_est}) is an equity account (Omakapital). ` +
+        "This tool books income, expenses, assets and liabilities only; equity changes go through " +
+        "prepare_dividend_package, the year-end close or create_journal.",
       );
     }
   }
@@ -147,7 +159,7 @@ export function validateItemDimensions(
   const errors = validateReferencedAccounts(accounts, items.flatMap((item, index) => {
     const itemLabel = `Item ${index + 1}`;
     return [
-      item.purchase_accounts_id === undefined ? null : { id: item.purchase_accounts_id, label: `${itemLabel} purchase account` },
+      item.purchase_accounts_id === undefined ? null : { id: item.purchase_accounts_id, label: `${itemLabel} purchase account`, rejectEquity: true },
       item.vat_accounts_id === undefined || item.vat_accounts_id === null ? null : { id: item.vat_accounts_id, label: `${itemLabel} VAT account` },
     ];
   }));
@@ -191,7 +203,7 @@ export function validateSaleInvoiceItemDimensions(
   const errors = validateReferencedAccounts(accounts, items.flatMap((item, index) => {
     const itemLabel = `Item ${index + 1} "${item.custom_title}"`;
     return [
-      item.sale_accounts_id === undefined ? null : { id: item.sale_accounts_id, label: `${itemLabel} sale account` },
+      item.sale_accounts_id === undefined ? null : { id: item.sale_accounts_id, label: `${itemLabel} sale account`, rejectEquity: true },
       item.vat_accounts_id === undefined || item.vat_accounts_id === null ? null : { id: item.vat_accounts_id, label: `${itemLabel} VAT account` },
     ];
   }));

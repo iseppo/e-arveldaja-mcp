@@ -544,7 +544,8 @@ async function buildMonth(
   const classifications = storedSupplierClassifications(records);
   for (const entry of proposed) classifications.set(entry.clients_id, entry.classification);
   const fx = options.fx === "resolve" ? await resolveFrozenFxOutcomes(fxKeysFor(loaded.inputs, month), options.ecb) : options.fx;
-  const computation = computeLimitedVatMonth(month, loaded.inputs, classifications, fx);
+  const equityAccountIds = new Set(accounts.filter(account => account.account_type_est === "Omakapital").map(account => account.id));
+  const computation = computeLimitedVatMonth(month, loaded.inputs, classifications, fx, equityAccountIds);
   const effectiveFrom = status.effective_from;
   if (effectiveFrom && from < effectiveFrom) {
     const earlier = computation.included
