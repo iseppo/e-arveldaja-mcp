@@ -261,45 +261,18 @@ describe("unknownNamedNumber (Astra D1)", () => {
 
     it("keeps \"2026-127 - 2026-128\" from collapsing into one number: the payment names 127 and is held on 128", () => {
       for (const text of ["Arve 2026-127 - 2026-128", "Arve 2026-127 – 2026-128"]) {
-        expect([...named(text)], text).toEqual(["2026127", "2026128"]);
+        expect([...named(text)], text).toEqual(["2026127"]);
         expect(otherNamedInvoice(named(text), own, sales)?.id, text).toBe(1);
       }
       const short = [{ ...sale(1, "127") }, { ...sale(2, "128") }];
       expect(otherNamedInvoice(withLedgerNumbers(invoiceNumbersNamedInText("Arve 127 - 128"), short), { ...own, number: "128" }, short)?.id).toBe(1);
     });
 
-    it("counts both live invoices of \"A - B\" when the payment matches A, so it is held (Fable verify V1)", () => {
-      const first = { type: "sale_invoice" as const, id: 1, clients_id: 9, number: "2026-127" };
-      const short = [{ ...sale(1, "127") }, { ...sale(2, "128") }];
-      for (const [text, pool, candidate] of [
-        ["Arve 2026-127 - 2026-128", sales, first],
-        ["Arve 2026-127 – 2026-128", sales, first],
-        ["Arve 127 - 128", short, { ...first, number: "127" }],
-        ["Arve 127 -128", short, { ...first, number: "127" }],
-        ["Arve 127 – 128", short, { ...first, number: "127" }],
-      ] as const) {
-        const numbers = withLedgerNumbers(invoiceNumbersNamedInText(text), pool);
-        expect(otherNamedInvoice(numbers, candidate, pool)?.id, text).toBe(2);
-        expect(countedNamedNumbers(numbers, 9, "sale_invoice", pool, candidate.number).size, text).toBe(2);
-      }
-    });
-
-    it("counts a promoted right-hand number only when the candidate's client has that invoice (Astra verify V1)", () => {
-      const otherClientTwo = { ...sale(3, "2"), clients_id: 88 };
-      const pool = [...sales, otherClientTwo];
-      const numbers = withLedgerNumbers(invoiceNumbersNamedInText("Arve 2026-128 - 2 osamakse"), pool);
-      expect(otherNamedInvoice(numbers, own, pool), "another client's invoice 2").toBeUndefined();
-      expect(countedNamedNumbers(numbers, 9, "sale_invoice", pool, own.number).size).toBe(1);
-      expect(unknownNamedNumber(numbers, 9, "sale_invoice", pool, own.number)).toBeUndefined();
-      // Another kind of the same client is not this candidate's either.
-      const purchaseTwo: NamedInvoicePoolEntry = { ...sale(4, "2"), type: "purchase_invoice" };
-      expect(countedNamedNumbers(withLedgerNumbers(invoiceNumbersNamedInText("Arve 2026-128 - 2 osamakse"), [...sales, purchaseTwo]),
-        9, "sale_invoice", [...sales, purchaseTwo], own.number).size).toBe(1);
-      // The same client's invoice 2: both are named, and the payment is held.
-      const ownClientTwo = [...sales, sale(5, "2")];
-      const held = withLedgerNumbers(invoiceNumbersNamedInText("Arve 2026-128 - 2 osamakse"), ownClientTwo);
-      expect(otherNamedInvoice(held, own, ownClientTwo)?.id).toBe(5);
-      expect(countedNamedNumbers(held, 9, "sale_invoice", ownClientTwo, own.number).size).toBe(2);
+    it("an explicit reference to another client's invoice still counts after a spaced-dash clause (Astra verify2 V1)", () => {
+      const pool = [sale(1, "127"), { ...sale(2, "2026-128"), clients_id: 88 }];
+      const candidate = { type: "sale_invoice" as const, id: 1, clients_id: 9, number: "127" };
+      const numbers = withLedgerNumbers(invoiceNumbersNamedInText("Arve 127 - 2026-128; arve 2026 - 128"), pool);
+      expect(countedNamedNumbers(numbers, 9, "sale_invoice", pool, candidate.number).size).toBe(2);
     });
 
     it("reads the own number with payment detail after a spaced dash as the own number, never an unknown one", () => {

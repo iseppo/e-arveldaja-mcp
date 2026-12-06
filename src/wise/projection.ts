@@ -431,6 +431,8 @@ export interface WiseHoldCheckRow {
   readonly row_index: number;
   readonly wise_id: string;
   readonly legs: { readonly main?: WiseHoldCheckLeg; readonly fee?: WiseHoldCheckLeg };
+  /** The fee reference the import generates for this leg (rows with a fee): execute treats it as this row's own fee evidence too. */
+  readonly own_fee_document_number?: string;
   readonly acknowledged_ids?: number[];
 }
 
@@ -558,18 +560,22 @@ export function knownWiseLabelsFor(allRows: readonly WiseRow[], existingTx: read
   ].filter(label => normalizeReference(label) !== ""))];
 }
 
-/** Whether `journal` is labelled with a Wise ID other than this row's. */
-/** The row's own fee reference (WISE:FEE:<id>, FEE:<id>, a split leg's :<CCY> suffix included): the fee booking the import prescribes. */
-function labelledAsOwnWiseFee(label: string, row: WiseRow): boolean {
-  const id = row.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^(?:WISE:)?FEE:${id}(?::[A-Z]{3})?$`, "i").test(label);
+/** The fee reference the import generates for one leg (`legId` = the row's
+ * ID, or ID:<CCY>[-n] for a split leg): its fee row's tag and the label a
+ * hand-booked fee journal is told to carry. */
+export function wiseFeeDocumentNumber(legId: string): string {
+  return `WISE:FEE:${legId}`;
 }
 
-export function labelledWithOtherWiseId(journal: Journal, row: WiseRow, knownWiseLabels: readonly string[]): boolean {
+/** Whether `journal` is labelled with a Wise ID other than this row's.
+ * `ownFeeDocumentNumber` (this leg's generated fee reference) is this row's
+ * own fee evidence, never "another movement" (Astra verify M2). */
+export function labelledWithOtherWiseId(
+  journal: Journal, row: WiseRow, knownWiseLabels: readonly string[], ownFeeDocumentNumber?: string,
+): boolean {
   const label = normalizeReference(journal.document_number);
   if (label === "" || journalLabelledWithWiseId(journal, row.id) || label === normalizeReference(row.reference)) return false;
-  // This row's own fee journal is evidence for its fee leg, never "another movement" (Astra verify M2).
-  if (labelledAsOwnWiseFee(label, row)) return false;
+  if (ownFeeDocumentNumber !== undefined && label.toUpperCase() === ownFeeDocumentNumber.trim().toUpperCase()) return false;
   return /^WISE:/i.test(label) || WISE_ID_SHAPED_LABEL.test(label) ||
     knownWiseLabels.some(other => other !== row.id && other !== row.reference && journalLabelledWithWiseId(journal, other));
 }
@@ -922,6 +928,8 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     }
   }
   const legIdOf = (row: WiseRow): string => legSuffix.has(row) ? `${row.id}:${legSuffix.get(row)}` : row.id;
+  const ownFeeDocumentNumber = (row: WiseRow): string | undefined =>
+    wiseFeeLeg(row) === undefined ? undefined : wiseFeeDocumentNumber(legIdOf(row));
   // Each stored row accounts for at most one exported leg of its ID, matched by
   // booked currency and amount whatever its tag form, so a one-leg export, a
   // reordered export and a ledger written by releases before split-leg tags
@@ -1006,7 +1014,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // description cannot fit them within the description cap is not booked.
     if (
       withWiseSourceDirection(wiseIdTag, sourceDirection).length > TRANSACTION_DESCRIPTION_MAX_LENGTH ||
-      (fee > 0 && withWiseSourceDirection(`WISE:FEE:${legId} Wise teenustasu`, "OUT").length > TRANSACTION_DESCRIPTION_MAX_LENGTH)
+      (fee > 0 && withWiseSourceDirection(`${wiseFeeDocumentNumber(legId)} Wise teenustasu`, "OUT").length > TRANSACTION_DESCRIPTION_MAX_LENGTH)
     ) {
       skipped.push({
         wise_id: row.id,
@@ -1139,7 +1147,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     }
 
     if (fee > 0) {
-      const feeWiseIdTag = `WISE:FEE:${legId}`;
+      const feeWiseIdTag = wiseFeeDocumentNumber(legId);
       const feeDesc = withWiseSourceDirection(`${feeWiseIdTag} Wise teenustasu`, "OUT");
       const feeCurrency = bookedFeeCurrencyForWiseRow(row, transactionCurrency);
       const feeTagImported = seenWiseIds.has(feeWiseIdTag) || claimedFeeLegs.has(row);
@@ -1537,7 +1545,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         const journal = journalSnapshot.find(candidate => candidate.id === journalId);
         if (!journal || journal.registered !== true || journal.is_deleted || hasForeignPostingWithoutBase(journal)) return undefined;
         if (!(journalBooksGross(journal) || journalBooksNetOfFee(journal))) return undefined;
-        if (labelledWithOtherWiseId(journal, row, knownWiseLabels)) return undefined;
+        if (labelledWithOtherWiseId(journal, row, knownWiseLabels, ownFeeDocumentNumber(row))) return undefined;
         if (statementKeys.some(key => key.row.rowIndex !== row.rowIndex &&
           laneBCandidateIds(targetDimensionId, key.amounts, key.date).includes(journalId))) return undefined;
         if (storedWiseKeys.some(key => laneBCandidateIds(targetDimensionId, key.amounts, key.date).includes(journalId))) return undefined;
@@ -1875,7 +1883,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const taggedRegistration = (other: Journal) => other.operation_type === "TRANSACTION" && existingTx.some(tx =>
       tx.id === other.operations_id && tx.accounts_dimensions_id === accounts_dimensions_id && tx.description?.startsWith("WISE:"));
     const otherEvidence = wiseLegEvidence(wiseSideIndex, mainLeg, other =>
-      other.id === journalId || labelledWithOtherWiseId(other, row, knownWiseLabels) || taggedRegistration(other));
+      other.id === journalId || labelledWithOtherWiseId(other, row, knownWiseLabels, ownFeeDocumentNumber(row)) || taggedRegistration(other));
     const otherJournalIds = sortedUniqueIds(otherEvidence.certain, otherEvidence.uncertain);
     const otherRows = existingTx.filter(tx => isNonVoidTransaction(tx) && tx.id !== undefined && tx.id !== ownRegistrationTxId &&
       !tx.description?.startsWith("WISE:") && tx.accounts_dimensions_id === accounts_dimensions_id &&
@@ -2117,7 +2125,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     }
     // 4. Wise-side evidence of every pending leg, minus that leg's coverage,
     // plus the ambiguous review's candidates.
-    const skipOtherLabelled = (journal: Journal) => labelledWithOtherWiseId(journal, row, knownWiseLabels);
+    const skipOtherLabelled = (journal: Journal) => labelledWithOtherWiseId(journal, row, knownWiseLabels, ownFeeDocumentNumber(row));
     const mainLeg = pendingMain ? wiseMainLeg(row) : undefined;
     const feeLeg = pendingFee ? wiseFeeLeg(row) : undefined;
     const evidenceFor = (leg: WiseLeg | undefined, coverage: Set<number>) => {
@@ -2148,6 +2156,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
           ...(mainLeg ? { main: { leg: mainLeg, coverage: sortedUniqueIds(mainCoverage) } } : {}),
           ...(feeLeg ? { fee: { leg: feeLeg, coverage: sortedUniqueIds(feeCoverage) } } : {}),
         },
+        ...(ownFeeDocumentNumber(row) !== undefined ? { own_fee_document_number: ownFeeDocumentNumber(row) } : {}),
         ...(evidenceIds.length > 0 ? { acknowledged_ids: evidenceIds } : {}),
       });
       continue;
@@ -2158,7 +2167,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // The hold drops the fee command too: a fee no journal books stays visible as
     // unbooked, so "the transfer is already booked" never leaves it out (Astra M2).
     const unbookedFee = feeLeg !== undefined && feeLegIds.length === 0
-      ? { wise_id: `FEE:${legId}`, amount: feeLeg.amounts[0]!, currency: feeLeg.currency, document_number: `WISE:FEE:${legId}` }
+      ? { wise_id: `FEE:${legId}`, amount: feeLeg.amounts[0]!, currency: feeLeg.currency, document_number: wiseFeeDocumentNumber(legId) }
       : undefined;
     const base: WiseTransferReview = ambiguous ?? {
       wise_id: row.id,
@@ -2212,7 +2221,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // evidence (Astra full2 C2). A fee label on it still holds, through identityIds below.
     const amountEvidence = wiseLegEvidence(wiseSideIndex, feeLeg, journal =>
       !labelledAsThisFee(journal) && (
-        labelledWithOtherWiseId(journal, row, knownWiseLabels) || taggedWiseRegistration(journal) ||
+        labelledWithOtherWiseId(journal, row, knownWiseLabels, ownFeeDocumentNumber(row)) || taggedWiseRegistration(journal) ||
         (journal.id !== undefined && ownJournals.has(journal.id))));
     const identityIds = journalSnapshot
       .filter(journal => journal.id !== undefined && !journal.is_deleted && (

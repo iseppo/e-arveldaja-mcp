@@ -1288,6 +1288,43 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
         expect(actions(run([line("TRANSFER-F", "OUT", "100.00", { fee: "0.50" })], [principal]))).toContain("fee_create_and_confirm:FEE:TRANSFER-F");
       });
 
+      describe("numbered split legs: each leg's own generated fee label (Astra verify2 M2)", () => {
+        const legs = [line("TRANSFER-100", "OUT", "100.00", { fee: "0.50" }), line("TRANSFER-100", "OUT", "200.00", { fee: "0.60" })];
+        const storedLeg = (id: number, tag: string, amount: number) => ({
+          id, status: "CONFIRMED", accounts_dimensions_id: WISE, type: "C", amount, cl_currencies_id: "EUR", date: "2026-04-10",
+          description: `${tag} Firma OÜ [source_direction=OUT]`,
+        }) as Transaction;
+        const existingTx = [storedLeg(51, "WISE:TRANSFER-100:EUR-1", 100), storedLeg(52, "WISE:TRANSFER-100:EUR-2", 200)];
+        const registrations = [
+          journal(760, [[WISE, "C", 100], [LHV, "D", 100]], { operation_type: "TRANSACTION", operations_id: 51 }),
+          journal(761, [[WISE, "C", 200], [LHV, "D", 200]], { operation_type: "TRANSACTION", operations_id: 52 }),
+        ];
+        const fee1 = journal(762, [[WISE, "C", 0.5], [FEE_DIM, "D", 0.5]], { document_number: "WISE:FEE:TRANSFER-100:EUR-1" });
+        const fee2 = journal(763, [[WISE, "C", 0.6], [FEE_DIM, "D", 0.6]], { document_number: "WISE:FEE:TRANSFER-100:EUR-2" });
+        const feeCreates = (output: ReturnType<typeof project>) =>
+          output.commands.filter(command => command.action === "fee_create_and_confirm").map(command => command.wise_id);
+
+        it("both fee journals booked: no fee is created, each leg lists only its own fee journal", () => {
+          const output = run(legs, [...registrations, fee1, fee2], { existingTx });
+          expect(feeCreates(output)).toEqual([]);
+          expect(output.ownershipReviews.map(review => review.fee_leg_journal_ids)).toEqual([[762], [763]]);
+        });
+
+        it("one fee journal missing: only that leg's fee is created", () => {
+          expect(feeCreates(run(legs, [...registrations, fee1], { existingTx }))).toEqual(["FEE:TRANSFER-100:EUR-2"]);
+          expect(feeCreates(run(legs, [...registrations, fee2], { existingTx }))).toEqual(["FEE:TRANSFER-100:EUR-1"]);
+          // Control: no fee journal, both fees are created.
+          expect(feeCreates(run(legs, registrations, { existingTx }))).toEqual(["FEE:TRANSFER-100:EUR-1", "FEE:TRANSFER-100:EUR-2"]);
+        });
+      });
+
+      it("another currency leg's fee label is not this leg's fee (Astra verify2 MINOR)", () => {
+        const principal = journal(750, [[WISE, "C", 100], [LHV, "D", 100]], { document_number: "WISE:TRANSFER-F" });
+        const usdFee = journal(753, [[WISE, "C", 0.6, { currency: "USD", base_amount: 0.5 }], [FEE_DIM, "D", 0.5]], { document_number: "WISE:FEE:TRANSFER-F:USD" });
+        const output = run([line("TRANSFER-F", "OUT", "100.00", { fee: "0.50" })], [principal, usdFee]);
+        expect(actions(output)).toEqual(["fee_create_and_confirm:FEE:TRANSFER-F", "already_journalized:TRANSFER-F:750"]);
+      });
+
       it("another transfer's fee label stays another movement", () => {
         const otherFee = journal(752, [[WISE, "C", 0.5], [FEE_DIM, "D", 0.5]], { document_number: "WISE:FEE:TRANSFER-OTHER" });
         const principal = journal(750, [[WISE, "C", 100], [LHV, "D", 100]], { document_number: "WISE:TRANSFER-F" });
@@ -1483,6 +1520,7 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
         main: { leg: { date: "2026-04-10", direction: "OUT", currency: "EUR", amounts: [100, 100.5] }, coverage: [] },
         fee: { leg: { date: "2026-04-10", direction: "OUT", currency: "EUR", amounts: [0.5] }, coverage: [] },
       },
+      own_fee_document_number: "WISE:FEE:TRANSFER-P",
     }]);
   });
 });

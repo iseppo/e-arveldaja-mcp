@@ -928,7 +928,7 @@ async function runWiseImport(
           return `journal ${identityIds.sort((left, right) => left - right).join(", ")} labelled with this Wise transfer appeared or changed before the ${legKind} leg was written`;
         }
         const evidence = wiseLegEvidence(buildWiseSideJournalIndex(freshJournals, command.wise_dimension_id), leg.leg,
-          journal => labelledWithOtherWiseId(journal, row, wiseLabels));
+          journal => labelledWithOtherWiseId(journal, row, wiseLabels, check.own_fee_document_number));
         const byId = new Map(freshJournals.map(journal => [journal.id, journal]));
         const legCoverage = new Set(leg.coverage);
         const blocking = sortedUniqueIds(evidence.certain, evidence.uncertain)
