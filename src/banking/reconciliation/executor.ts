@@ -74,7 +74,6 @@ import {
   camtInstructionIdOf,
   wiseReferenceInstructionIdOf,
   getSameTypeReciprocalEvidence,
-  counterpartyIbanOf,
   hasMirrorOwnOriginEvidence,
   hasMirrorPostingEvidence,
   journalMovesTransfer,
@@ -1540,16 +1539,13 @@ export async function runInterAccountMatching(
     const fromTitleEarly = dimensionToTitle.get(source.accounts_dimensions_id) ?? `dim:${source.accounts_dimensions_id}`;
     const toTitleEarly = dimensionToTitle.get(counterpart.accounts_dimensions_id) ?? `dim:${counterpart.accounts_dimensions_id}`;
 
-    // A mirror without a signed incoming direction that names an own account
-    // (the source's IBAN or the company) reads the same as a separate transfer
-    // back. The source's signed OUT marker proves its own booking, so it stays
-    // free for the one-sided path; only the mirror's delete is unsafe, so the
-    // mirror goes to review. A mirror naming a non-own IBAN cannot be a
-    // transfer to the source account and keeps the automatic delete.
-    const mirrorIban = counterpartyIbanOf(counterpart);
-    const mirrorFromNonOwnIban = mirrorIban !== "" &&
-      !lookups.ownIbanToDimension.has(mirrorIban) && !lookups.ownIbansWithoutDimension.has(mirrorIban);
-    if (!keepIncoming && signedBankTransactionDirection(counterpart) !== "incoming" && !mirrorFromNonOwnIban) {
+    // A mirror without a signed incoming direction reads the same as a separate
+    // transfer (back to the source, or on to an account not set up here). The
+    // source's signed OUT marker proves its own booking, so it stays free for
+    // the one-sided path; only the mirror's delete is unsafe, so the mirror goes
+    // to review. An automatic delete needs the importer's signed incoming
+    // marker, whatever IBAN or name the mirror carries (Astra rr1 C1).
+    if (!keepIncoming && signedBankTransactionDirection(counterpart) !== "incoming") {
       blockedOneSidedTxIds.add(counterpartId);
       ambiguousRefless.push({
         transaction_ids: [counterpartId], amount: counterpart.amount, date: counterpart.date,
@@ -1873,6 +1869,20 @@ export async function runInterAccountMatching(
     const { nominalAmount, currency, amountEur } = amountResolution;
 
     const resolution = resolveExistingJournal(tx, targetDimension, amountEur, maxGap, true);
+    // An unsigned row is covered by a journal of either direction, so a journal that matched only on
+    // the amount/date key could as well book a separate transfer the other way: the row stays in
+    // review. A shared transfer reference is independent evidence of the same movement (Astra rr1 C1).
+    if (resolution.status === "matched" && resolution.matched_on !== "reference" &&
+      signedBankTransactionDirection(tx) === undefined) {
+      consumedTxIds.add(tx.id);
+      ambiguousRefless.push({
+        transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
+        source_account: sourceTitle, target_account: targetTitle,
+        code: "mirror_direction_unproven",
+        reason: `Journal #${resolution.journal_id} books a ${amountEur} EUR transfer between ${sourceTitle} and ${targetTitle}, and transaction ${tx.id} may be its mirror row. The row has no signed statement direction, so it could also be a separate transfer the other way. Check the bank statement. If it is the mirror, delete it after the owner approves. If it is a real transfer, confirm it inline.`,
+      });
+      continue;
+    }
     if (resolution.status === "matched") {
       consumedTxIds.add(tx.id);
       // Other unhandled rows with this transfer's key (same account and
@@ -2129,6 +2139,10 @@ export async function executeInterAccount(
       if (!mirror) return sourceInference.targetDimension === action.targetDimensionId && sourceInference.confidence >= ONE_SIDED_MIN_CONFIDENCE && !sourceInference.reasons.includes(COUNTERPARTY_IBAN_NOT_REGISTERED);
       const compatibility = getTransferPairCompatibility(source, mirror, action.pairEvidence.maxDateGap);
       if (!compatibility || compatibility.conflictingComparableAmounts || !sameAmountToTheCent(compatibility.txAComparableAmount, action.distributionAmount)) return false;
+      // A same-type mirror is deleted only on the importer's signed direction opposite to the kept leg
+      // (incoming beside a kept outgoing source), checked again at the final delete check (Astra rr1 C1).
+      if (action.pairEvidence.kind === "same_type" &&
+        signedBankTransactionDirection(mirror) !== (action.pairEvidence.sourceSide === "D" ? "outgoing" : "incoming")) return false;
       if (action.pairEvidence.kind === "same_type") return !!getSameTypeReciprocalEvidence(source, mirror, sourceInference, inferOneSidedTransfer(mirror, lookups, new Map()), mapping.dimensionToIban);
       // Re-run the Phase-1 admission predicate itself on the fresh rows. A
       // kept incoming leg (sourceSide "D") is the pair's incoming side.
