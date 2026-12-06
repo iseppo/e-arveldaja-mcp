@@ -1733,17 +1733,58 @@ describe("reconcile_currency_rounding plan binding", () => {
 });
 
 describe("reconcile_currency_rounding equity target (A6)", () => {
-  it("refuses fx_loss_account_id on retained earnings before the dry run", async () => {
-    const { api, rawHandler } = setupTool({ invoices: [] });
+  // fx_difference: booked 90.50 EUR, paid 90.00 EUR → an FX journal on the gain account.
+  const fxInvoice = {
+    id: 990, number: "USD-990", client_name: "Anthropic", status: "CONFIRMED",
+    payment_status: "PARTIALLY_PAID", cl_currencies_id: "USD",
+    net_price: 100, vat_price: 0, gross_price: 100, base_gross_price: 90.50,
+    liability_accounts_id: 2310, liability_accounts_dimensions_id: null,
+    create_date: "2026-05-01", transactions: [991],
+  };
+  const fxTx = {
+    id: 991, status: "CONFIRMED", type: "C", description: OUT_MARKER, amount: 90.00, cl_currencies_id: "EUR", date: "2026-05-03",
+    items: [{ accounts_id: 2310, relation_table: "purchase_invoices", relation_id: 990, amount: 90.00, cl_currencies_id: "EUR" }],
+  };
+  // small_rounding: booked 17.10 EUR, paid 17.07 EUR → an in-place invoice PATCH, no FX journal.
+  const smallInvoice = {
+    id: 980, number: "USD-980", client_name: "OpenAI", status: "CONFIRMED",
+    payment_status: "PARTIALLY_PAID", cl_currencies_id: "USD",
+    net_price: 20, vat_price: 0, gross_price: 20, base_net_price: 17.10, base_vat_price: 0, base_gross_price: 17.10,
+    liability_accounts_id: 2310, liability_accounts_dimensions_id: null,
+    create_date: "2026-05-01", transactions: [981],
+    items: [{ id: 5, custom_title: "API usage", total_net_price: 20, purchase_accounts_id: 5230 }],
+  };
+  const smallTx = {
+    id: 981, status: "CONFIRMED", type: "C", description: OUT_MARKER, amount: 17.07, cl_currencies_id: "EUR",
+    items: [{ accounts_id: 2310, relation_table: "purchase_invoices", relation_id: 980, amount: 17.07, cl_currencies_id: "EUR" }],
+  };
+
+  it("refuses an FX gain account on retained earnings before issuing a plan", async () => {
+    const { api, rawHandler } = setupTool({ invoices: [fxInvoice], transactionsById: { 991: fxTx } });
     api.readonly.getAccounts.mockResolvedValue([
       { id: 8500, name_est: "Kasum/kahjum valuutakursi muutustest", is_valid: true, account_type_est: "Tulud" },
       { id: 2960, name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", is_valid: true, account_type_est: "Omakapital" },
     ]);
-    const result = await rawHandler({ fx_loss_account_id: 2960 });
+    const result = await rawHandler({ fx_gain_account_id: 2960 });
     expect(result.isError).toBe(true);
     expect(result.content[0]!.text).toContain("Account validation failed");
-    expect(result.content[0]!.text).toContain("FX loss account 2960");
-    expect(api.purchaseInvoices.listAll).not.toHaveBeenCalled();
+    expect(result.content[0]!.text).toContain("FX gain account 2960");
+    expect(result.content[0]!.text).not.toContain("plan_handle");
+    expect(api.journals.create).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
+  });
+
+  it("runs a small-rounding-only correction when the chart has no active FX account (Astra rr1 A6)", async () => {
+    const { api, handler } = setupTool({ invoices: [smallInvoice], transactionsById: { 981: smallTx } });
+    api.readonly.getAccounts.mockResolvedValue([
+      { id: 5230, name_est: "Tarkvara", is_valid: true, account_type_est: "Kulud" },
+    ]);
+    const result = await handler({ execute: true });
+    expect(result.isError).toBeFalsy();
+    const payload = parseToolPayload<ReconcileCurrencyRoundingPayload>(result.content[0]!.text);
+    expect(payload.mode).toBe("EXECUTED");
+    expect(payload.summary.applied_success).toBe(1);
+    expect(api.purchaseInvoices.update).toHaveBeenCalledTimes(1);
     expect(api.journals.create).not.toHaveBeenCalled();
   });
 });
