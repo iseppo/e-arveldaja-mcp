@@ -246,10 +246,12 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
     if (correction) {
       // Its own correction settles its own amount, from this line on, and keeps the
       // payout that backs it, so a later JTM cannot reuse that payout (Astra full2 B).
+      // When no payout matches it exactly, which ones back it is unknown: the whole
+      // month's payouts are kept from later corrections (no proposal on their evidence).
       if (allocatedDebits.has(correction.debit)) {
         used.set(correction.debit.accounts_id, (used.get(correction.debit.accounts_id) ?? 0) + correction.amount);
       }
-      payoutEvidence.forEach(p => usedPayouts.add(p));
+      (payoutEvidence.length > 0 ? payoutEvidence : monthPayouts).forEach(p => usedPayouts.add(p));
       continue;
     }
     // A payout alone does not say which liability the tax was accrued on:
