@@ -1,5 +1,9 @@
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { beforeAll, describe, expect, it } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { resetAccountingRulesCache, saveAutoBookingRule } from "./accounting-rules.js";
 import {
   captureToolSurface,
   TOOL_SURFACE_PROFILES,
@@ -32,6 +36,38 @@ describe("MCP tool-surface contract", () => {
 
   it.each(TOOL_SURFACE_PROFILES)("captures a deterministic %s surface across repeated bootstraps", async (profile) => {
     expect(await captureToolSurface(profile)).toEqual(snapshots.get(profile));
+  });
+
+  describe("isolation from the developer's local config", () => {
+    let localRoot = "";
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      resetAccountingRulesCache();
+      rmSync(localRoot, { recursive: true, force: true });
+    });
+
+    it("ignores saved rules, config dirs and EARVELDAJA_* flags of the running environment", async () => {
+      localRoot = mkdtempSync(join(tmpdir(), "earveldaja-local-config-"));
+      const rulesDir = join(localRoot, "home", ".config", "e-arveldaja-mcp", "accounting-rules");
+      vi.stubEnv("HOME", join(localRoot, "home"));
+      vi.stubEnv("XDG_CONFIG_HOME", join(localRoot, "home", ".config"));
+      vi.stubEnv("EARVELDAJA_CONFIG_DIR", join(localRoot, "home", ".config", "e-arveldaja-mcp"));
+      vi.stubEnv("EARVELDAJA_RULES_DIR", rulesDir);
+      vi.stubEnv("EARVELDAJA_DOCUMENT_READING", "1");
+      vi.stubEnv("EARVELDAJA_API_KEY_ID", "local-key-id");
+      saveAutoBookingRule({ match: "Local Supplier", category: "saas_subscriptions", purchase_account_id: 5230, reason: "local rule" });
+      resetAccountingRulesCache();
+      expect(readdirSync(join(rulesDir, "auto-booking"))).not.toEqual([]);
+
+      const captured = await captureToolSurface("standard");
+
+      expect(captured).toEqual(JSON.parse(await readFile(fixtureUrl("standard"), "utf8")));
+      expect(JSON.stringify(captured)).not.toContain("Local Supplier");
+      expect(process.env.EARVELDAJA_RULES_DIR).toBe(rulesDir);
+      expect(process.env.EARVELDAJA_DOCUMENT_READING).toBe("1");
+      expect(process.env.EARVELDAJA_API_KEY_ID).toBe("local-key-id");
+      expect(process.env.HOME).toBe(join(localRoot, "home"));
+    });
   });
 
   it.each(TOOL_SURFACE_PROFILES)("never exposes retired local opening import in %s", (profile) => {

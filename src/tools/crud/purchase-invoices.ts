@@ -24,6 +24,7 @@ import type { CreatePurchaseInvoiceData, PurchaseInvoiceItem } from "../../types
 import {
   PurchaseInvoiceTotalsCorrectionError,
   PurchaseInvoiceDraftVerificationError,
+  purchaseItemsAllZeroPriceRefusal,
   type PurchaseInvoiceTotalsCorrectionPreview,
 } from "../../api/purchase-invoices.api.js";
 import type { ApiContext } from "./shared.js";
@@ -173,6 +174,14 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       );
       if (dimErrors.length > 0) {
         return toolError({ error: "Account validation failed", details: dimErrors });
+      }
+      const zeroPrice = purchaseItemsAllZeroPriceRefusal(items);
+      if (zeroPrice) {
+        return toolError({
+          error: zeroPrice.message,
+          code: zeroPrice.code,
+          next_action: "Give at least one item a nonzero price (a +x / -x pair of rows with gross 0 is accepted), or do not book this document as a purchase invoice.",
+        });
       }
 
       const currencyCode = (params.cl_currencies_id ?? "EUR").toUpperCase();

@@ -1,4 +1,7 @@
 import { Buffer } from "node:buffer";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -197,7 +200,52 @@ function measure(
   };
 }
 
+// The captured surface must not depend on the developer's machine: saved
+// accounting rules are listed as MCP resources and EARVELDAJA_* flags change
+// tool descriptions. Every capture runs with all EARVELDAJA_* variables dropped
+// and HOME / config / rules dirs pointed at one fresh empty temp dir; the
+// previous environment is restored when the last concurrent capture ends.
+let isolationDepth = 0;
+let savedEnv: NodeJS.ProcessEnv = {};
+let isolationRoot = "";
+
+function enterIsolatedEnvironment(): void {
+  if (isolationDepth++ > 0) return;
+  savedEnv = { ...process.env };
+  isolationRoot = mkdtempSync(join(tmpdir(), "earveldaja-tool-surface-"));
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith("EARVELDAJA_")) delete process.env[key];
+  }
+  const home = join(isolationRoot, "home");
+  Object.assign(process.env, {
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, "AppData", "Roaming"),
+    XDG_CONFIG_HOME: join(home, ".config"),
+    EARVELDAJA_CONFIG_DIR: join(isolationRoot, "config"),
+    EARVELDAJA_RULES_DIR: join(isolationRoot, "accounting-rules"),
+  });
+}
+
+function leaveIsolatedEnvironment(): void {
+  if (--isolationDepth > 0) return;
+  for (const key of Object.keys(process.env)) {
+    if (!(key in savedEnv)) delete process.env[key];
+  }
+  Object.assign(process.env, savedEnv);
+  rmSync(isolationRoot, { recursive: true, force: true });
+}
+
 export async function captureToolSurface(profileName: ToolSurfaceProfileName): Promise<ToolSurfaceSnapshot> {
+  enterIsolatedEnvironment();
+  try {
+    return await captureIsolatedToolSurface(profileName);
+  } finally {
+    leaveIsolatedEnvironment();
+  }
+}
+
+async function captureIsolatedToolSurface(profileName: ToolSurfaceProfileName): Promise<ToolSurfaceSnapshot> {
   const profile = PROFILES[profileName];
   // connect:false skips transport/startup work but intentionally runs the real
   // registration bootstrap, which initializes process-local audit/accounting

@@ -88,10 +88,10 @@ describe("recorded folded receipt representation", () => {
     });
     expect(fake.writes.filter(w => w.path.endsWith("/register"))).toHaveLength(1);
   });
-  it("keeps zero VAT/zero gross valid", () => {
+  it("holds a zero VAT/zero gross receipt: RIK refuses a purchase invoice whose items are all at price 0", () => {
     const net = 0, vat = 0, gross = 0;
     const prepared = prepareReceiptInvoiceItem(context, source(net, vat, gross), suggestion, "Expense");
-    expect(prepared.ok).toBe(true); if (prepared.ok) expect(prepared.item.total_net_price).toBe(gross);
+    expect(prepared.ok).toBe(false); if (!prepared.ok) expect(prepared.notes.join(" ")).toContain("purchase_items_all_zero_price");
   });
   it("keeps signed credit source on the existing review path", () => {
     const extracted = source(-11.92, -1.07, -12.99); const before = structuredClone(extracted);

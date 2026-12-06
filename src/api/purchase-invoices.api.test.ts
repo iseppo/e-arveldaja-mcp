@@ -694,6 +694,19 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
     expect(harness.patch).not.toHaveBeenCalled();
   }
 
+  describe("every item at price 0 (RIK 409 \"At least one item must have nonzero price\", live 2026-12-06)", () => {
+    it("is refused before create for VAT-registered and non-VAT companies", async () => {
+      const data = { ...baseData, items: [item(0, "24"), item(0, "0")] };
+      await expectRefusedBeforeCreate(data, 0, 0, true, "purchase_items_all_zero_price");
+      await expectRefusedBeforeCreate(data, 0, 0, false, "purchase_items_all_zero_price");
+    });
+
+    it("a +0.50 / -0.50 pair with gross 0 still passes", async () => {
+      const data = { ...baseData, items: [item(0.5, "0"), item(-0.5, "0")] };
+      await expectPasses(data, [{ total_net_price: 0.5, vat_amount: 0 }, { total_net_price: -0.5, vat_amount: 0 }], 0, 0, true);
+    });
+  });
+
   describe("VAT-registered item without vat_rate_dropdown", () => {
     it("net 100 with explicit V 24 / G 124 and no rate is refused before create (zero writes)", async () => {
       const { vat_rate_dropdown: _rate, ...itemWithoutRate } = item(100, "24");

@@ -144,7 +144,11 @@ describe("confirm_purchase_invoice handle-free duplicate guard (Astra D2)", () =
 });
 
 describe("a 0.00 numbered purchase invoice (Fable B2)", () => {
-  const ZERO = { gross_price: 0, vat_price: 0, items: [{ cl_purchase_articles_id: 45, custom_title: "Free tier", total_net_price: 0, vat_rate_dropdown: "0" }] };
+  // RIK refuses all-zero items, so a 0.00 invoice carries a +x / -x pair (live-accepted 2026-12-06).
+  const ZERO = { gross_price: 0, vat_price: 0, items: [
+    { cl_purchase_articles_id: 45, custom_title: "Free tier", total_net_price: 0.5, vat_rate_dropdown: "0" },
+    { cl_purchase_articles_id: 45, custom_title: "Free tier discount", total_net_price: -0.5, vat_rate_dropdown: "0" },
+  ] };
 
   it("create_purchase_invoice creates it instead of asking for comparison values", async () => {
     const w = harness([LEDGER_INVOICE]);
@@ -190,6 +194,26 @@ describe("a 0.00 numbered purchase invoice (Fable B2)", () => {
     const payload = parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text);
     expect(payload.category).toBe("possible_duplicate_purchase_invoice");
     expect(payload.next_action).not.toContain("allow_duplicate_invoice_number");
+    expect(w.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+  });
+});
+
+describe("create_purchase_invoice with every item at price 0", () => {
+  it("is refused before any read or write: RIK requires one nonzero item", async () => {
+    const w = harness([LEDGER_INVOICE]);
+    const result = await w.create(createArgs({
+      gross_price: 0, vat_price: 0,
+      items: [
+        { cl_purchase_articles_id: 45, custom_title: "Free tier", total_net_price: 0, vat_rate_dropdown: "0" },
+        { cl_purchase_articles_id: 45, custom_title: "Free add-on", unit_net_price: 0, amount: 3, vat_rate_dropdown: "0" },
+      ],
+    }));
+    expect(result.isError).toBe(true);
+    const payload = parseToolPayload<{ code: string; error: string; next_action: string }>(result.content[0]!.text);
+    expect(payload.code).toBe("purchase_items_all_zero_price");
+    expect(payload.error).toContain("nonzero price");
+    expect(payload.next_action).toContain("nonzero price");
+    expect(w.api.purchaseInvoices.listAll).not.toHaveBeenCalled();
     expect(w.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
   });
 });
