@@ -377,6 +377,17 @@ describe("limited_vat mode month", () => {
       { accounts_id: 2410, accounts_dimensions_id: null, type: "C", amount: 34.22 },
     ]);
     expect(dry.kmd).toMatchObject({ row_1_taxable_value: 142.59, row_4_vat: 34.22, row_6_eu_services_value: 50, row_7_non_eu_services_value: 92.59 });
+    expect(dry.kmd.kmd_steps.map(step => [step.action, step.row, step.amount])).toEqual([
+      ["delete_row", "sh pöördmaksustamisega seotud käive", undefined],
+      ["delete_row", "5", undefined],
+      ["enter_amount", "1", 142.59],
+      ["enter_amount", "4", 34.22],
+      ["enter_amount", "6", 50],
+      ["enter_amount", "7", 92.59],
+      ["enter_amount", "12", 34.22],
+      ["reminder", null, undefined],
+    ]);
+    expect(dry.next_step_summary).toContain("kmd_steps");
     expect(dry.payment_deadline).toBe("2026-04-20");
     expect(state.writes).toEqual([]);
 

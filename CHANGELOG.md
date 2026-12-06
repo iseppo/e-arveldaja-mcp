@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **For a limited taxpayer, the monthly VAT calculation now also gives a step-by-step guide for filling in the VAT return (KMD) in e-arveldaja, with the exact amount for each row.** Before, the answer had the row totals and one summary sentence, so the agent had to work out the order and the row 12 figure itself. Details: `limited_vat` `mode: "month"` adds `kmd.kmd_steps`, an ordered list in Estonian (`step`, `action` = `delete_row` / `enter_amount` / `no_return` / `reminder`, `row`, `amount` in EUR, `text`): delete the "sh pöördmaksustamisega seotud käive" row, delete row 5, row 1 = taxable value, row 4 = VAT, row 6 (EU suppliers) and row 7 (non-EU suppliers) only when nonzero, row 12 = row 4 filled by hand when e-arveldaja asks, then the 20th-of-next-month deadline and that the server does not file the KMD. A month with no included invoice gets one `no_return` step (no KMD for that month, KMS § 27 lg 2 p 2). The existing `kmd` figures and `note` are unchanged; the approval summary and the booked answer point to `kmd_steps`, and the `limited_vat` guide says row 12 equals row 4.
+
 ### Fixed
 
 - **A purchase invoice whose lines are all at price 0 is now stopped with a clear explanation before anything is sent to e-arveldaja.** Before, e-arveldaja refused it with a bare error ("At least one item must have nonzero price"). Details: `create_purchase_invoice` refuses with `purchase_items_all_zero_price` and a `next_action` (give one line a nonzero price; a +x / −x pair with gross 0 is accepted). The PDF, document-reading, receipt and classification paths share the same pre-create check (`previewPurchaseInvoiceTotals`, and `createAndSetTotals` before any write), so they hold or refuse such an invoice before it is created. The duplicate check for 0.00 invoices is unchanged.

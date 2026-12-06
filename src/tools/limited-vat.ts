@@ -614,7 +614,7 @@ function monthFingerprint(build: MonthBuild): string {
     included: computation.included as unknown as PlanData,
     suppliers,
     payments,
-    kmd: kmdFigures(computation.included) as unknown as PlanData,
+    kmd: kmdFigures(build.month, computation.included) as unknown as PlanData,
     review_details: computation.reviews.map(review => `${review.code}:${review.invoice_id}:${review.clients_id}:${review.service_date}`),
     month: build.month,
     effective_from: build.effectiveFrom,
@@ -665,7 +665,7 @@ function monthPayload(build: MonthBuild, status: LimitedVatMonthPayload["status"
       ? { proposed_journal: { document_number: documentNumber, title: journalTitle(month, documentNumber), effective_date: to, postings: build.postings } }
       : {}),
     supplier_classifications_to_save: build.proposed,
-    kmd: kmdFigures(build.computation.included),
+    kmd: kmdFigures(month, build.computation.included),
     payment_deadline: paymentDeadline(month),
     notes: [
       ...build.notes,
@@ -715,7 +715,7 @@ async function handleMonth(api: ApiContext, ctx: RuntimeSafetyContext, args: Mon
     return respond(monthPayload(build, "ready_for_approval", {
       plan_handle: planHandle,
       next_step_summary: bookable
-        ? "Show the owner the proposed journal, the KMD figures and every review item. Only after approval, call limited_vat mode \"month\" again with the same month, liability_account and supplier_classifications, execute: true and this plan_handle: the journal is created and confirmed, and the supplier classifications are saved."
+        ? "Show the owner the proposed journal, the KMD figures (read out kmd.kmd_steps in order for the e-arveldaja KMD) and every review item. Only after approval, call limited_vat mode \"month\" again with the same month, liability_account and supplier_classifications, execute: true and this plan_handle: the journal is created and confirmed, and the supplier classifications are saved."
         : adopt
           ? `No journal to create: journal ${adopt.journal_id} already books the month. After the owner approves adopting it, call limited_vat mode "month" again with the same month, liability_account and supplier_classifications, execute: true and this plan_handle: its booking record is stored (no journal write) and the supplier classifications are saved.`
           : "Nothing to book; after the owner approves, call again with execute: true and this plan_handle to save the supplier classifications.",
@@ -840,7 +840,7 @@ async function handleMonth(api: ApiContext, ctx: RuntimeSafetyContext, args: Mon
   }
   return respond(monthPayload(build, "booked", {
     journal_ids: [journalId],
-    notes: [`Journal ${journalId} (${state.document_number}) created and confirmed. Pay the VAT to EMTA by ${paymentDeadline(build.month)} (prepayment account flow); file the KMD for ${build.month}.`],
+    notes: [`Journal ${journalId} (${state.document_number}) created and confirmed. Pay the VAT to EMTA by ${paymentDeadline(build.month)} (prepayment account flow); file the KMD for ${build.month} in e-arveldaja following kmd.kmd_steps.`],
   }));
 }
 
