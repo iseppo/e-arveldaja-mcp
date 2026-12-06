@@ -1626,11 +1626,45 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     expect(capped.ids_truncated).toBe(true);
   });
 
-  it("adds the year-end hint only for November and December and only when the year-end tools are registered", async () => {
-    expect((await run("2026-11", {})).year_end_hint).toContain("prepare_year_end_close with year 2026");
-    expect((await run("2026-12", {})).year_end_hint).toBeDefined();
+  it("adds the year-end hint in the last two months of a calendar financial year, only when the year-end tools are registered", async () => {
+    const november = (await run("2026-11", {})).year_end_hint!;
+    expect(november).toContain("ends on 2026-12-31");
+    expect(november).toContain("Majandusaasta aruanne");
+    expect(november).toContain("prepare_year_end_close with year 2026");
+    expect(november).toContain("read-only");
+    expect((await run("2026-12", {})).year_end_hint).toContain("prepare_year_end_close with year 2026");
     expect((await run("2026-10", {})).year_end_hint).toBeUndefined();
     expect((await run("2026-12", {}, { enableAnnualReport: false })).year_end_hint).toBeUndefined();
+  });
+
+  it("follows a financial year that ends on 30 November: the hint comes in October and November", async () => {
+    const nativeClose = makeJournal("2025-11-30", [makePosting(9000, "D", 100), makePosting(2970, "C", 100)],
+      { id: 41, registered: true, operation_type: "YEAR_CLOSING", title: "Aruandeperioodi tulemuse kinnitamine (periood: 01.12.2024-30.11.2025)" });
+    const books = { journals: [nativeClose] };
+    for (const month of ["2026-10", "2026-11"]) {
+      const hint = (await run(month, books)).year_end_hint;
+      expect(hint, month).toContain("ends on 2026-11-30");
+      expect(hint, month).toContain("prepare_year_end_close with year 2026");
+    }
+    for (const month of ["2026-09", "2026-12"]) {
+      expect((await run(month, books)).year_end_hint, month).toBeUndefined();
+    }
+  });
+
+  it("falls back to the calendar hint when the financial year cannot be resolved", async () => {
+    // A 30 November close title, but the chart cannot be read: the calendar rule applies.
+    const nativeClose = makeJournal("2025-11-30", [makePosting(9000, "D", 100), makePosting(2970, "C", 100)],
+      { id: 41, registered: true, operation_type: "YEAR_CLOSING", title: "Aruandeperioodi tulemuse kinnitamine (periood: 01.12.2024-30.11.2025)" });
+    const api = createApi({ journals: [nativeClose] });
+    vi.mocked(api.readonly.getAccounts).mockRejectedValue(new Error("upstream down"));
+    const registerTool = vi.fn<(name: string, config: unknown, callback: unknown) => unknown>();
+    registerFinancialStatementTools({ registerTool } as unknown as Parameters<typeof registerFinancialStatementTools>[0], api);
+    const checklist = registerTool.mock.calls.find(([name]) => name === "month_end_close_checklist")![2] as
+      (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
+    const at = async (month: string) => parseToolPayload<Extras>((await checklist({ month })).content[0]!.text).year_end_hint;
+    expect(await at("2026-11")).toContain("ends on 2026-12-31");
+    expect(await at("2026-12")).toContain("prepare_year_end_close with year 2026");
+    expect(await at("2026-10")).toBeUndefined();
   });
 
   it("reports an EMTA JTM expensed on 5830 while 2655 is open, as a warning and an unbooked correction", async () => {
