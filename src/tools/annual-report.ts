@@ -45,7 +45,7 @@ import {
   yearEndResultDocumentNumber,
   yearEndTransferDocumentNumber,
 } from "../year-end-closing-journal.js";
-import { dayAfter, dayBefore, FinancialPeriodError, resolveFinancialPeriod, shiftMonths, type FinancialPeriod } from "../financial-period.js";
+import { dayAfter, dayBefore, FinancialPeriodError, nativeClosePeriods, resolveFinancialPeriod, shiftMonths, type FinancialPeriod } from "../financial-period.js";
 
 type PostingType = "D" | "C";
 type LiabilityClass = "current" | "non_current" | "manual_review";
@@ -175,6 +175,22 @@ export interface YearEndCloseAnalysis {
   };
   /** Advisory only, not part of the plan fingerprint: dividend tax possibly expensed twice by the EMTA import. */
   emta_cit_double_expense?: EmtaCitDoubleExpenseFinding[];
+  /**
+   * e-arveldaja's own year-end close (its annual report books YEAR_CLOSING
+   * journals titled with the period). When it is booked, nothing is booked here.
+   */
+  native_year_end_close: {
+    status: "booked" | "not_found";
+    journals: Array<{ id: number; kind: "result_entry" | "retained_transfer" | "other"; date: string; title: string | undefined; registered: boolean }>;
+    /** Net 2970 credit of every entry-1 journal of the period (native, corrections and hand entries together). */
+    result_entries_net: number | null;
+    /** True when those entries together move exactly the computed result. */
+    matches_result: boolean | null;
+    /** Hand-made or MCP-made closing journals that duplicate the native close. */
+    possible_duplicate_journal_ids: number[];
+    /** The proposed entries are only for an annual report prepared outside e-arveldaja. */
+    proposed_entries_are_fallback: true;
+  };
   warnings: string[];
 }
 
@@ -198,6 +214,8 @@ const closeOptionsShape = {
     .describe("Reserve capital account override for reserve_capital_amount; must independently be an Omakapital reserve, distinct from the other closing accounts"),
   allow_additional_transfer: z.boolean().optional()
     .describe("Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)"),
+  annual_report_outside_e_arveldaja: z.boolean().optional()
+    .describe("Only when the owner confirms the annual report is NOT made in e-arveldaja (its 'Majandusaasta aruanne' books the closing entries itself): lets execute_year_end_close book the fallback entries. Bound to the plan"),
 };
 
 
@@ -733,6 +751,7 @@ function buildAccrualReview(
 }
 
 interface YearEndCloseOptions {
+  annualReportOutsideEArveldaja?: boolean;
   reserveCapitalAmount?: number;
   reserveCapitalAccount?: number;
   allowAdditionalTransfer?: boolean;
@@ -1076,6 +1095,37 @@ async function analyzeYearEndClose(
     unresolvedItems.total_issues === 0 &&
     Math.abs(balanceDifference) < 0.01;
 
+  // e-arveldaja's own close: YEAR_CLOSING journals whose title names this period.
+  const nativeIds = new Set(nativeClosePeriods(allJournals.filter((journal) => journal.operation_type === "YEAR_CLOSING"), ids)
+    .filter((entry) => entry.to === to).map((entry) => entry.journal_id));
+  const nativeJournals = allJournals.filter((journal) => !journal.is_deleted && journal.id != null && nativeIds.has(journal.id));
+  const nativeKind = (journal: Journal): "result_entry" | "retained_transfer" | "other" =>
+    isResultEntryShape(journal, ids) ? "result_entry" : isRetainedTransferShape(journal, transferAccounts) ? "retained_transfer" : "other";
+  const nativeBooked = nativeJournals.length > 0;
+  const possibleDuplicates = nativeBooked
+    ? [
+      ...(resultEntryMismatch && nativeJournals.some((journal) => nativeKind(journal) === "result_entry")
+        ? resultJournals.filter((journal) => !nativeJournals.includes(journal)) : []),
+      ...((transferState === "mismatch" || transferState === "ambiguous") && nativeJournals.some((journal) => nativeKind(journal) === "retained_transfer")
+        ? [...existing.transfer, ...offDateCandidates].filter((journal) => !nativeJournals.includes(journal)) : []),
+    ].flatMap((journal) => journal.id == null ? [] : [journal.id])
+    : [];
+  if (nativeBooked) {
+    warnings.push(
+      `e-arveldaja's own year-end close for ${from}–${to} is booked (journal ${nativeJournals.map((journal) => journal.id).join(", ")}). ` +
+      (resultEntryMismatch || transferState === "mismatch" || transferState === "ambiguous"
+        ? `It does not agree with the computed result (${netProfit} EUR)` +
+          (possibleDuplicates.length > 0 ? `; journal(s) ${possibleDuplicates.join(", ")} may duplicate it` : "") +
+          ". Check the closing journals; execute_year_end_close never books beside the native close."
+        : "Nothing is booked here."),
+    );
+  } else if (resultProposal || transferProposal) {
+    warnings.push(
+      "e-arveldaja's annual report (\"Majandusaasta aruanne\" in e-arveldaja) books the year-end entries itself; do not book them by hand. " +
+      "The proposed entries are a fallback only, for an annual report prepared outside e-arveldaja (annual_report_outside_e_arveldaja=true).",
+    );
+  }
+
   const describeExisting = (journal: Journal, kind: ExistingCloseKind) => ({
     id: journal.id!,
     kind,
@@ -1147,6 +1197,16 @@ async function analyzeYearEndClose(
       "RPS § 12: algdokumente säilitatakse 7 aastat majandusaasta lõpust — kontrolli, et kanded kannavad alusdokumente (find_missing_documents).",
     ],
     ...(emtaCitFindings.length > 0 && { emta_cit_double_expense: emtaCitFindings }),
+    native_year_end_close: {
+      status: nativeBooked ? "booked" : "not_found",
+      journals: nativeJournals.map((journal) => ({
+        id: journal.id!, kind: nativeKind(journal), date: journal.effective_date, title: wrapUntrustedOcr(journal.title), registered: journal.registered === true,
+      })),
+      result_entries_net: resultEntryBooked ? bookedResult : null,
+      matches_result: resultEntryBooked ? !resultEntryMismatch : null,
+      possible_duplicate_journal_ids: possibleDuplicates,
+      proposed_entries_are_fallback: true,
+    },
     warnings,
   };
 }
@@ -1884,6 +1944,7 @@ function closeNormalizedArgs(year: number, options: YearEndCloseOptions): PlanRe
     allow_additional_transfer: options.allowAdditionalTransfer === true,
     period_start: options.periodStart ?? null,
     period_end: options.periodEnd ?? null,
+    annual_report_outside_e_arveldaja: options.annualReportOutsideEArveldaja === true,
   };
 }
 
@@ -1997,11 +2058,14 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
     "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, " +
     "or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): " +
     "unresolved items, balance check, existing-close detection, and " +
-    "the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
+    "the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. " +
+    "Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. " +
+    "Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
     { ...yearShape, ...closeOptionsShape },
     { ...readOnly, title: "Prepare Year-End Close" },
-    async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
+    async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja }) => {
       const options: YearEndCloseOptions = {
+        annualReportOutsideEArveldaja: annual_report_outside_e_arveldaja === true,
         reserveCapitalAmount: reserve_capital_amount,
         reserveCapitalAccount: reserve_capital_account,
         allowAdditionalTransfer: allow_additional_transfer === true,
@@ -2035,7 +2099,11 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       const preview: YearEndClosePreview = {
         ...analysis,
         plan_handle: planHandle,
-        next_step_summary: "Show the proposed closing entries and review items to the owner. After approval call execute_year_end_close with confirm=true, this single-use plan_handle and the same year and options. Changes require a fresh preview; journals remain drafts for separate registration.",
+        next_step_summary: analysis.native_year_end_close.status === "booked"
+          ? "e-arveldaja's own year-end close is booked for this financial year: do not book closing entries here. Show the readiness check (unresolved items, accrual review, the native close and any possible duplicates) to the owner."
+          : options.annualReportOutsideEArveldaja
+            ? "Fallback for an annual report prepared outside e-arveldaja: show the proposed closing entries and review items to the owner. After approval call execute_year_end_close with confirm=true, annual_report_outside_e_arveldaja=true, this single-use plan_handle and the same year and options. Changes require a fresh preview; journals remain drafts for separate registration."
+            : "Readiness check: show the unresolved items and the accrual review to the owner. e-arveldaja's annual report (\"Majandusaasta aruanne\" in e-arveldaja) books the year-end entries itself; do not book them by hand. The proposed entries are a fallback only: if the owner confirms the annual report is prepared outside e-arveldaja, run this preview again with annual_report_outside_e_arveldaja=true and, after approval, call execute_year_end_close with confirm=true, the same flag and its plan_handle.",
       };
       return {
         content: [{
@@ -2068,7 +2136,8 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
   );
 
   registerTool(server, "execute_year_end_close",
-    "Create the missing RIK year-end closing entries from prepare_year_end_close as draft journals (never books an existing entry twice). " +
+    "Fallback only: create the missing RIK year-end closing entries from prepare_year_end_close as draft journals when the annual report is made outside e-arveldaja " +
+    "(annual_report_outside_e_arveldaja=true, else native_year_end_close_expected; never beside e-arveldaja's own close, never an existing entry twice). " +
     "Requires confirm=true and the single-use plan_handle from the owner's approved preview, with identical year/options and fresh proposals; drift refuses before writing. Review/register separately.",
     {
       ...yearShape,
@@ -2077,11 +2146,20 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       plan_handle: z.string().optional().describe("Required single-use handle from the approved prepare_year_end_close preview; use the same year and options"),
     },
     { ...batch, title: "Execute Year-End Close" },
-    async ({ year, period_start, period_end, confirm, plan_handle, reserve_capital_amount, reserve_capital_account, allow_additional_transfer }) => {
+    async ({ year, period_start, period_end, confirm, plan_handle, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja }) => {
       if (confirm !== true) {
         return toolError({
           error: "Explicit confirmation required",
           hint: "Re-run execute_year_end_close with confirm=true to create the closing journal entries.",
+        });
+      }
+      if (annual_report_outside_e_arveldaja !== true) {
+        return toolError({
+          error: "native_year_end_close_expected: e-arveldaja's annual report books the year-end closing entries itself.",
+          error_code: "native_year_end_close_expected",
+          note: "Nothing was written.",
+          hint: "Make the annual report in e-arveldaja (\"Majandusaasta aruanne\"); it books the closing entries. Only if the owner confirms the annual " +
+            "report is prepared outside e-arveldaja, run prepare_year_end_close with annual_report_outside_e_arveldaja=true and execute its plan with the same flag.",
         });
       }
       if (!plan_handle) return refuseClosePlan("plan_handle_required", "Execution needs the plan_handle from the approved prepare_year_end_close preview.");
@@ -2092,6 +2170,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         return refuseClosePlan((error as { code?: string }).code ?? "plan_handle_invalid", "The reviewed year-end plan could not be consumed. Run prepare_year_end_close again.");
       }
       const options: YearEndCloseOptions = {
+        annualReportOutsideEArveldaja: true,
         reserveCapitalAmount: reserve_capital_amount,
         reserveCapitalAccount: reserve_capital_account,
         allowAdditionalTransfer: allow_additional_transfer === true,
@@ -2140,6 +2219,18 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         const executableProposals = analysis.proposed_journal_entries
           .filter((proposal) => proposal.auto_executable)
           .filter((proposal) => Math.abs(proposal.totals.difference) < 0.01);
+
+        if (executableProposals.length > 0 && analysis.native_year_end_close.status === "booked") {
+          return toolError({
+            error: "native_year_end_close_exists: e-arveldaja's own year-end close is booked for this financial year; nothing is booked beside it.",
+            error_code: "native_year_end_close_exists",
+            native_year_end_close: analysis.native_year_end_close,
+            close_status: analysis.close_status,
+            existing_year_end_close_journals: analysis.existing_year_end_close_journals,
+            note: "Nothing was written.",
+            hint: "Check the closing journals in e-arveldaja (possible_duplicate_journal_ids); correct them there rather than booking another close.",
+          });
+        }
 
         if (executableProposals.length === 0 && analysis.blocked_entries.length > 0) {
           return toolError({

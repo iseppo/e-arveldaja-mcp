@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 167537,
-    "descriptionsBytes": 28075,
-    "inputSchemasBytes": 107389,
+    "toolsListBytes": 168493,
+    "descriptionsBytes": 28467,
+    "inputSchemasBytes": 107953,
     "largestTool": {
       "name": "prepare_dividend_package",
       "bytes": 6073
@@ -4869,7 +4869,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
+      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4879,6 +4879,10 @@
         "properties": {
           "allow_additional_transfer": {
             "description": "Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)",
+            "type": "boolean"
+          },
+          "annual_report_outside_e_arveldaja": {
+            "description": "Only when the owner confirms the annual report is NOT made in e-arveldaja (its 'Majandusaasta aruanne' books the closing entries itself): lets execute_year_end_close book the fallback entries. Bound to the plan",
             "type": "boolean"
           },
           "period_end": {
@@ -4964,7 +4968,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create the missing RIK year-end closing entries from prepare_year_end_close as draft journals (never books an existing entry twice). Requires confirm=true and the single-use plan_handle from the owner's approved preview, with identical year/options and fresh proposals; drift refuses before writing. Review/register separately.",
+      "description": "Fallback only: create the missing RIK year-end closing entries from prepare_year_end_close as draft journals when the annual report is made outside e-arveldaja (annual_report_outside_e_arveldaja=true, else native_year_end_close_expected; never beside e-arveldaja's own close, never an existing entry twice). Requires confirm=true and the single-use plan_handle from the owner's approved preview, with identical year/options and fresh proposals; drift refuses before writing. Review/register separately.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4974,6 +4978,10 @@
         "properties": {
           "allow_additional_transfer": {
             "description": "Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)",
+            "type": "boolean"
+          },
+          "annual_report_outside_e_arveldaja": {
+            "description": "Only when the owner confirms the annual report is NOT made in e-arveldaja (its 'Majandusaasta aruanne' books the closing entries itself): lets execute_year_end_close book the fallback entries. Bound to the plan",
             "type": "boolean"
           },
           "confirm": {
