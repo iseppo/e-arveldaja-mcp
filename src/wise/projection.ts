@@ -459,7 +459,7 @@ const WISE_UNTAGGED_LEDGER_MATCH_REASON =
 const WISE_UNTAGGED_LEDGER_MATCH_TRANSFER_REASON =
   "A bank row without a WISE: identity tag, already stored on this Wise account, has the same date, amount and currency as this transfer. It may be this transfer entered by hand, so the row and its fee are not imported. If the stored row is this transfer, nothing is left to do; otherwise book the transfer with the owner.";
 const WISE_TRANSFER_JOURNAL_EXISTING_ELSEWHERE_REASON =
-  `A registered journal already moves this amount on the Wise account within one day of this transfer (or may, for a journal of several Wise postings). The row and its fee are not imported. First check whether one of those journals IS this transfer: then it is already booked and nothing is needed (an inter-account journal can be recorded with journalized_transfer_ids). ${WISE_JOURNAL_HOLD_RELEASE}`;
+  `A registered journal already moves this amount on the Wise account within one day of this transfer (or may, for a journal of several Wise postings). The row and its fee are not imported. First check whether one of those journals IS this transfer: then its principal is already booked (an inter-account journal can be recorded with journalized_transfer_ids), but its fee is booked only when a journal in fee_leg_journal_ids books it (otherwise see unbooked_fee). ${WISE_JOURNAL_HOLD_RELEASE}`;
 const WISE_EXACT_LABEL_POSSIBLE_DOUBLE_BOOKING_REASON = (journalId: number, releasable: boolean): string =>
   `Journal ${journalId} (journal_id) is labelled with this Wise ID and books this movement on the Wise account, but another booking of the same amount in the same direction within one day is also on the Wise account (candidate_journal_ids, ledger_transaction_ids), so the movement may be booked twice. The row and its fee are not imported. Check them with the owner: if one also books this movement, remove the duplicate booking (after approval) and re-run the preview. ${releasable
     ? `Only if the owner confirms every journal in required_acknowledgement_ids is a different movement, re-run with acknowledged_journal_holds [{ wise_id, journal_ids: <required_acknowledgement_ids> }]: the row is then recorded as already journalized by journal ${journalId} (nothing is created).`
@@ -2147,6 +2147,11 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // 6. Hold, with the full union to acknowledge from the first response.
     const uncertainIds = sortedUniqueIds(mainEvidence.uncertain, feeEvidence.uncertain);
     const feeLegIds = sortedUniqueIds(feeEvidence.certain, feeEvidence.uncertain);
+    // The hold drops the fee command too: a fee no journal books stays visible as
+    // unbooked, so "the transfer is already booked" never leaves it out (Astra M2).
+    const unbookedFee = feeLeg !== undefined && feeLegIds.length === 0
+      ? { wise_id: `FEE:${legId}`, amount: feeLeg.amounts[0]!, currency: feeLeg.currency, document_number: `WISE:FEE:${legId}` }
+      : undefined;
     const base: WiseTransferReview = ambiguous ?? {
       wise_id: row.id,
       code: "wise_transfer_journal_existing_elsewhere",
@@ -2158,6 +2163,13 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     };
     holdRow(row, {
       ...base,
+      ...(unbookedFee !== undefined ? {
+        reason: `${base.reason} No listed journal books this transfer's fee (${unbookedFee.amount} ${unbookedFee.currency}, ${unbookedFee.wise_id}): ` +
+          "if a listed journal is this transfer, the fee is still unbooked and stays unresolved until the owner approves a fee-only booking " +
+          `(a journal on the Wise account with document_number ${unbookedFee.document_number}, so a re-import recognises it). ` +
+          "Never use acknowledged_journal_holds for that: it would book the transfer again.",
+        unbooked_fee: unbookedFee,
+      } : {}),
       required_acknowledgement_ids: evidenceIds,
       ...(uncertainIds.length > 0 ? { uncertain_journal_ids: uncertainIds } : {}),
       ...(feeLegIds.length > 0 ? { fee_leg_journal_ids: feeLegIds } : {}),

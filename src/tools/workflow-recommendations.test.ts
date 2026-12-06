@@ -421,13 +421,14 @@ describe("recommend_workflow", () => {
     expect(payload.next_actions).toEqual([expect.objectContaining({ tool: "prepare_year_end_close", args: { year: "<YYYY>" } })]);
   });
 
-  it("falls back to the December checklist when the year-end tools are not registered", async () => {
+  it("falls back to the financial-year-end month's checklist when the year-end tools are not registered (Astra S1)", async () => {
     const { handler } = getRecommendWorkflowHarness({ enableAnnualReport: false });
     const payload = parseToolPayload<RecommendPayload>((await runWithToolProfile("standard", () => handler({ goal: "year end close" }))).content[0]!.text);
     expect(payload.recommended_workflow.id).toBe("year-end-close");
-    expect(payload.next_actions.map(action => [action.tool, action.args])).toEqual([["month_end_close_checklist", { month: "<YYYY>-12" }]]);
+    expect(payload.next_actions.map(action => [action.tool, action.args])).toEqual([["month_end_close_checklist", { month: "<financial-year-end YYYY-MM>" }]]);
+    expect(payload.next_actions[0]!.why).toContain("which month the financial year ends in");
     const guided = await callOnProfile("guided", { goal: "year end close" });
-    expect(guided.next_actions.map(action => [action.tool, action.args])).toEqual([["run_accounting_report", { report: "month_end", month: "<YYYY>-12" }]]);
+    expect(guided.next_actions.map(action => [action.tool, action.args])).toEqual([["run_accounting_report", { report: "month_end", month: "<financial-year-end YYYY-MM>" }]]);
   });
 
   it("still routes a month-end goal to the month-end workflow", async () => {

@@ -91,6 +91,9 @@ export interface WiseTransferReview {
   uncertain_journal_ids?: number[];
   /** Journals that may book this row's fee leg. */
   fee_leg_journal_ids?: number[];
+  /** A held transfer's fee that no listed journal books: still unbooked even when a listed
+   * journal is the transfer's principal; it needs an owner-approved fee-only booking. */
+  unbooked_fee?: { wise_id: string; amount: number; currency: string; document_number: string };
   /** A short acknowledged_journal_holds entry: the required journals it did not list. */
   unacknowledged_journal_ids?: number[];
 }

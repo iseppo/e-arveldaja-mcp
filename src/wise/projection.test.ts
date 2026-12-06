@@ -1246,6 +1246,27 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
       expect(reason).not.toContain("created and confirmed as a new transaction");
     });
 
+    it("a held transfer whose fee no journal books names that fee as unbooked (Astra M2)", () => {
+      // An untagged journal books the 100 principal (D loan / C Wise), but not the 0.50 fee.
+      const principal = journal(750, [[WISE, "C", 100], [LOAN, "D", 100]]);
+      const output = run([line("TRANSFER-F", "OUT", "100.00", { fee: "0.50" })], [principal]);
+      expect(actions(output)).toEqual([`held:TRANSFER-F:${HELD_ELSEWHERE}`]);
+      const review = onlyReview(output);
+      expect(review).toMatchObject({
+        code: "wise_transfer_journal_existing_elsewhere",
+        required_acknowledgement_ids: [750],
+        unbooked_fee: { wise_id: "FEE:TRANSFER-F", amount: 0.5, currency: "EUR", document_number: "WISE:FEE:TRANSFER-F" },
+      });
+      expect(review.fee_leg_journal_ids).toBeUndefined();
+      expect(review.reason).not.toContain("nothing is needed");
+      expect(review.reason).toContain("the fee is still unbooked");
+      // A journal that books the fee too: no unbooked fee.
+      const fee = journal(751, [[WISE, "C", 0.5], [FEE_DIM, "D", 0.5]]);
+      const both = onlyReview(run([line("TRANSFER-F", "OUT", "100.00", { fee: "0.50" })], [principal, fee]));
+      expect(both.fee_leg_journal_ids).toEqual([751]);
+      expect(both.unbooked_fee).toBeUndefined();
+    });
+
     it("a stored untagged lookalike of a transfer is a hard hold", () => {
       const lookalike = {
         id: 54, status: "PROJECT", accounts_dimensions_id: WISE, type: "D", amount: 100, cl_currencies_id: "EUR", date: "2026-04-10",

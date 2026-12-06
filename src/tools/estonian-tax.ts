@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts } from "../emta-cit-double-expense.js";
+import { currentToolProfile, isGuidedProfile } from "../tool-profile.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../api/journals.api.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -585,12 +586,25 @@ export async function bookOwnerExpenseFromProjection(
   const payableLabel = p.payable_account_dimension_id !== null
     ? `${p.payable_account} dimension ${p.payable_account_dimension_id}`
     : String(p.payable_account);
+  // Guided profiles have neither confirm_journal nor update_journal (Astra T6).
+  const guided = isGuidedProfile(currentToolProfile());
+  const journalId = String(result.created_object_id);
+  // A rerun creates a second draft (or conflicts): correct this one instead (Astra T2).
+  const correctDraft = guided
+    ? `Do not book it again (that creates a second draft): while it is a draft, journal ${journalId} is corrected with update_journal, or deleted after the owner approves and booked again, on the standard or full profile (EARVELDAJA_PROFILE).`
+    : `Do not rerun this booking (that creates a second draft): while journal ${journalId} is a draft, correct it with update_journal (expense and VAT postings), or delete it with delete_journal after the owner approves and book it again with the right vat_deduction_mode.`;
   const suggestions: string[] = [];
   if (p.vat_registered && p.vat_amount > 0 && p.deductible_vat_amount === p.vat_amount) {
-    suggestions.push("VAT was fully deducted by default. If this expense falls under passenger-car, representation, or mixed-use restrictions, rerun with vat_deduction_mode='partial' or 'none'.");
+    suggestions.push(`VAT was fully deducted by default. If this expense falls under passenger-car, representation, or mixed-use restrictions, the deduction must be partial or none. ${correctDraft}`);
   } else if (p.vat_registered && p.vat_amount > 0 && p.deductible_vat_amount === 0) {
-    suggestions.push("VAT was treated as non-deductible. If the receipt supports deduction, rerun with vat_deduction_mode='full' or 'partial' and deductible_vat_amount.");
+    suggestions.push(`VAT was treated as non-deductible. If the receipt supports deduction, the deduction must be full or partial. ${correctDraft}`);
   }
+  const confirmStep = guided
+    ? "This profile cannot confirm journals: inspect it with inspect_accounting_record; it is registered with confirm_journal on the standard or full profile (EARVELDAJA_PROFILE) after the owner approves it."
+    : "it reaches the ledger and reports only after confirm_journal.";
+  const draftNote = guided
+    ? `Draft journal ${journalId} created, not yet confirmed; it is not in the ledger or reports yet. ${confirmStep}`
+    : `Draft journal ${journalId} created, not yet confirmed: ${confirmStep}`;
 
   return {
     content: [{
@@ -622,8 +636,8 @@ export async function bookOwnerExpenseFromProjection(
         note: existingId !== undefined
           ? `An owner-expense journal ${existingId} with the same document number, owner, date and total already exists — no new journal was created.`
           : p.vat_registered
-          ? `Draft journal ${String(result.created_object_id)} created, not yet confirmed: it reaches the ledger and reports only after confirm_journal. Once confirmed, owner debt increases by ${p.total} EUR on account ${payableLabel}.`
-          : `Draft journal ${String(result.created_object_id)} created, not yet confirmed: it reaches the ledger and reports only after confirm_journal. Company is not VAT-registered, so the full gross amount is debited to expense account ${p.expense_account}. Once confirmed, owner debt increases by ${p.total} EUR on account ${payableLabel}.`,
+          ? `${draftNote} Once confirmed, owner debt increases by ${p.total} EUR on account ${payableLabel}.`
+          : `${draftNote} Company is not VAT-registered, so the full gross amount is debited to expense account ${p.expense_account}. Once confirmed, owner debt increases by ${p.total} EUR on account ${payableLabel}.`,
         ...(suggestions.length > 0 ? { suggestions } : {}),
       }),
     }],
@@ -762,7 +776,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       net_dividend: z.number().finite().describe("Net dividend amount to shareholder (EUR)"),
       shareholder_client_id: coerceId.describe("Shareholder client ID"),
       effective_date: isoDateSchema("Distribution date (YYYY-MM-DD)"),
-      approved_report_year: z.number().int().optional().describe("Required. Financial year of the last APPROVED annual report: the dividend year − 1, or − 2 when last year's report is not approved yet."),
+      approved_report_year: z.number().int().optional().describe("Required. Financial year of the last APPROVED annual report, named by the year its last day falls in. That last day must be before the dividend date and no earlier than 1 January two years before the dividend year (e.g. a report ending 2026-06-30 for a dividend in September 2026)."),
       approved_report_period_end: isoDateSchema("Last day of the financial year of that approved report. Default: 31 December of approved_report_year. Required when the financial year does not end on 31 December (e.g. 2026-11-30).").optional(),
       approved_retained_earnings: z.number().finite().optional().describe("Required. EUR, may be negative: balance-sheet line 'Eelmiste perioodide jaotamata kasum (kahjum)' of that approved report. From the owner or the report, never computed."),
       approved_profit_for_year: z.number().finite().optional().describe("Required. EUR, may be negative: balance-sheet line 'Aruandeaasta kasum (kahjum)' of that approved report. From the owner or the report, never computed."),

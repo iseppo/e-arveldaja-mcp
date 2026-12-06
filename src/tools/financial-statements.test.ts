@@ -74,6 +74,7 @@ function createApi(options: {
     journals: {
       listAllWithPostings: vi.fn().mockResolvedValue(options.journals ?? []),
       listAll: vi.fn().mockResolvedValue(options.journals ?? []),
+      get: vi.fn(async (id: number) => (options.journals ?? []).find(j => j.id === id) ?? { id, postings: [] }),
     },
     saleInvoices: {
       listAll: vi.fn().mockResolvedValue(options.saleInvoices ?? []),
@@ -1662,9 +1663,33 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     const checklist = registerTool.mock.calls.find(([name]) => name === "month_end_close_checklist")![2] as
       (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
     const at = async (month: string) => parseToolPayload<Extras>((await checklist({ month })).content[0]!.text).year_end_hint;
-    expect(await at("2026-11")).toContain("ends on 2026-12-31");
+    const november = (await at("2026-11"))!;
+    expect(november).toContain("could not be resolved");
+    expect(november).toContain("if it is the calendar year, it ends on 2026-12-31");
+    expect(november).not.toContain("The financial year ends on");
     expect(await at("2026-12")).toContain("prepare_year_end_close with year 2026");
     expect(await at("2026-10")).toBeUndefined();
+  });
+
+  it("marks an unconfirmed dividend-shaped journal by its postings, whatever its number (Astra C1)", async () => {
+    const accounts = [
+      makeAccount(2650, "C", "Kohustused", "Dividendivõlad"),
+      makeAccount(2960, "C", "Omakapital", "Eelmiste perioodide jaotamata kasum (kahjum)"),
+      makeAccount(5000, "D", "Kulud", "Kulud"),
+      makeAccount(1000, "D", "Varad", "Pank"),
+    ];
+    type Items = { unconfirmed_journals: { items: Array<{ id: number; dividend_shaped?: true }> } };
+    const handler = setupTool("month_end_close_checklist", {
+      accounts,
+      journals: [
+        draft(31, "2026-05-10", { document_number: "2026-17", postings: [makePosting(2960, "D", 500), makePosting(2650, "C", 500)] }),
+        // Storno form of the same payout.
+        draft(32, "2026-05-11", { postings: [makePosting(2960, "C", -300), makePosting(2650, "D", -300)] }),
+        draft(33, "2026-05-12", { postings: [makePosting(5000, "D", 40), makePosting(1000, "C", 40)] }),
+      ],
+    });
+    const items = parseToolPayload<Items>((await handler({ month: "2026-05" })).content[0]!.text).unconfirmed_journals.items;
+    expect(items.map(item => [item.id, item.dividend_shaped === true])).toEqual([[31, true], [32, true], [33, false]]);
   });
 
   it("reports an EMTA JTM expensed on 5830 while 2655 is open, as a warning and an unbooked correction", async () => {

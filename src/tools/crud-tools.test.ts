@@ -2959,10 +2959,12 @@ describe("create_transaction duplicate-posting guard", () => {
       category?: string;
       error?: string;
       conflicting_journal_ids?: number[];
+      next_action?: string;
     };
 
     expect(result.isError).toBe(true);
     expect(payload.category).toBe("possible_duplicate_posting");
+    expect(payload.next_action).toContain("Keep it held while any of them may be the same movement");
     expect(payload.conflicting_journal_ids).toEqual([DUP_JOURNAL_ID]);
     expect(create).not.toHaveBeenCalled();
   });
@@ -3242,11 +3244,15 @@ describe("create_journal duplicate-posting guard", () => {
     const payload = parseMcpResponse(result.content[0]!.text) as {
       category?: string;
       conflicting_journal_ids?: number[];
+      next_action?: string;
     };
 
     expect(result.isError).toBe(true);
     expect(payload.category).toBe("possible_duplicate_posting");
     expect(payload.conflicting_journal_ids).toEqual([DUP_JOURNAL_ID]);
+    // Verification first; disabling the guard is never offered as an alternative (Astra T1).
+    expect(payload.next_action).not.toContain("to proceed with an advisory warning");
+    expect(payload.next_action).toContain("owner explicitly approves the separate booking");
     expect(create).not.toHaveBeenCalled();
   });
 
@@ -3789,11 +3795,15 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
     const { api, handler } = interAccountHarness([bookedTransfer]);
     const result = await handler({ ...args, block_on_duplicate: true }) as { isError?: boolean; content: Array<{ text: string }> };
     expect(result.isError).toBe(true);
-    expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({
+    const refusal = parseMcpResponse(result.content[0]!.text) as { next_action?: string };
+    expect(refusal).toMatchObject({
       category: "possible_duplicate_posting",
       conflicting_journal_ids: [9],
       existing_inter_account_journal_ids: [9],
     });
+    // Disabling the guard is never offered as an alternative to verification (Astra T1).
+    expect(refusal.next_action).not.toContain("to proceed with an advisory warning");
+    expect(refusal.next_action).toContain("owner explicitly approves the separate booking");
     expect(api.transactions.confirm).not.toHaveBeenCalled();
     expect(api.transactions.update).not.toHaveBeenCalled();
   });

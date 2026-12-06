@@ -77,7 +77,8 @@ const AFTER_TRAILING_DASH = new RegExp(`^[ \\t]+${AMOUNT_OR_DATE_AHEAD}${NUMBER_
 // joins not yet proven (left key → joined key and spelling), kept beside the returned set.
 const SPELLINGS = new WeakMap<ReadonlySet<string>, Map<string, string>>();
 const DETAILS = new WeakMap<ReadonlySet<string>, Map<string, string>>();
-type SpacedJoin = { key: string; raw: string };
+/** `right`: the token after the dash alone, a number of its own when the join is unproven (Fable verify V1). */
+type SpacedJoin = { key: string; raw: string; right: { key: string; raw: string } };
 const JOINS = new WeakMap<ReadonlySet<string>, Map<string, SpacedJoin[]>>();
 
 /** The spaced-dash join a number token may continue into, and the characters it takes from `after`. */
@@ -87,7 +88,7 @@ function spacedJoin(token: string, after: string): { join: SpacedJoin; length: n
   const match = (trailingDash ? AFTER_TRAILING_DASH : SPACED_DASH_TAIL).exec(after);
   if (!match) return undefined;
   const raw = trailingDash ? `${token}${match[1]!}` : `${token}-${match[1]!}`;
-  return { join: { key: journalReferenceKey(raw), raw }, length: match[0].length };
+  return { join: { key: journalReferenceKey(raw), raw, right: { key: journalReferenceKey(match[1]!), raw: match[1]! } }, length: match[0].length };
 }
 
 /** Comparison keys of the invoice numbers the visible payment text names behind an invoice-number label. */
@@ -157,6 +158,13 @@ export function withLedgerNumbers(
   for (const [left, leftJoins] of joins ?? []) {
     if (!out.has(left)) continue;
     const proven = leftJoins.filter(join => live.has(join.key));
+    // "2026-127 - 2026-128": an unproven join whose right-hand token is itself a live invoice's
+    // number names that invoice too, so a payment naming both is held (Fable verify V1).
+    for (const join of leftJoins) {
+      if (live.has(join.key) || !live.has(join.right.key)) continue;
+      out.add(join.right.key);
+      if (!spellings.has(join.right.key)) spellings.set(join.right.key, join.right.raw);
+    }
     if (proven.length === 0) continue;
     if (proven.length === leftJoins.length) out.delete(left);
     for (const join of proven) {

@@ -19,6 +19,7 @@ import { closingProfitAndLossAccountIds, isYearEndClosingJournal } from "../year
 import { resolveCalculatedResultAccount, resolveCurrentYearProfitAccount } from "../account-resolution.js";
 import { getCurrentYearProfitAccountRule } from "../accounting-rules.js";
 import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts, type EmtaCitDoubleExpenseFinding } from "../emta-cit-double-expense.js";
+import { detectDividendShape } from "../equity-journal-guard.js";
 import type {
   BalanceSheetResult,
   MonthEndDueList,
@@ -742,9 +743,26 @@ export function registerFinancialStatementTools(
         warnings.push("The EMTA dividend tax check (income tax expensed twice on 5830) could not read the chart or journals and was skipped; the rest of the checklist is complete. Re-run later.");
       }
       warnings.push(...emtaFindings.map(emtaCitDoubleExpenseWarning));
+      // A dividend draft is recognised by its postings, not its number (Astra C1): the
+      // prompt keeps it out of the ordinary one-by-one confirmations.
+      const dividendShaped = new Set<number>();
+      if (unconfirmedJournals.length > 0) {
+        try {
+          const accounts = await api.readonly.getAccounts();
+          for (const journal of unconfirmedJournals) {
+            if (journal.id == null) continue;
+            const withPostings = journal.postings && journal.postings.length > 0 ? journal : await api.journals.get(journal.id);
+            const postings = (withPostings.postings ?? []).filter(p => p.is_deleted !== true);
+            if (detectDividendShape(postings, accounts, withPostings.cl_currencies_id) !== null) dividendShaped.add(journal.id);
+          }
+        } catch (error) {
+          process.stderr.write(`month_end_close_checklist: dividend draft check skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+          warnings.push("The dividend draft check could not read the chart or a journal's postings; check every unconfirmed journal's postings with get_journal before confirming it.");
+        }
+      }
       // Year-end hint in the last two months of the resolved financial year;
       // when it cannot be resolved, November and December of the calendar year.
-      let yearEnd: { year: number; to: string; lastTwoMonths: string[] } | undefined;
+      let yearEnd: { year: number; to: string; lastTwoMonths: string[]; unresolved?: true } | undefined;
       if (enableAnnualReport) {
         const monthNumber = Number(month.slice(5, 7));
         const calendar = monthNumber >= 11
@@ -772,7 +790,8 @@ export function registerFinancialStatementTools(
           }
         } catch (error) {
           process.stderr.write(`month_end_close_checklist: financial year not resolved, calendar year-end hint used: ${error instanceof Error ? error.message : String(error)}\n`);
-          yearEnd = calendar;
+          // Unresolved: the calendar date is only a conditional reminder (Astra T8).
+          yearEnd = calendar && { ...calendar, unresolved: true };
         }
       }
       const extras: MonthEndChecklistExtras = {
@@ -786,7 +805,11 @@ export function registerFinancialStatementTools(
         }),
         ...(emtaFindings.length > 0 && { emta_cit_double_expense: emtaFindings }),
         ...(yearEnd && yearEnd.lastTwoMonths.includes(month) && {
-          year_end_hint: `The financial year ends on ${yearEnd.to}. e-arveldaja's annual report ("Majandusaasta aruanne") books the closing entries; ` +
+          year_end_hint: (yearEnd.unresolved
+            ? `The financial year could not be resolved (reading the chart or journals failed); if it is the calendar year, it ends on ${yearEnd.to}. ` +
+              "A financial year e-arveldaja closed on another date ends elsewhere: re-run the checklist later to resolve it. "
+            : `The financial year ends on ${yearEnd.to}. `) +
+            `e-arveldaja's annual report ("Majandusaasta aruanne") books the closing entries; ` +
             `run prepare_year_end_close with year ${yearEnd.year} (read-only) to check that the year is ready to close.`,
         }),
       };
@@ -798,7 +821,10 @@ export function registerFinancialStatementTools(
             month,
             unconfirmed_journals: {
               count: unconfirmedJournals.length,
-              items: unconfirmedJournals.map(j => ({ id: j.id, date: j.effective_date, title: wrapUntrustedOcr(j.title) })),
+              items: unconfirmedJournals.map(j => ({
+                id: j.id, date: j.effective_date, title: wrapUntrustedOcr(j.title),
+                ...(j.id != null && dividendShaped.has(j.id) && { dividend_shaped: true as const }),
+              })),
             },
             unconfirmed_transactions: {
               count: unconfirmedTx.length,

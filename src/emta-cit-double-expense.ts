@@ -323,12 +323,18 @@ export function emtaCitDoubleExpenseWarning(finding: EmtaCitDoubleExpenseFinding
     return `${head}, but no dividend tax journal of that amount was found. Ask the owner whether this JTM was dividend tax; ` +
       `tax on fringe benefits or non-business expenses does belong on ${finding.jtm_expense_account}. No correction is proposed. ${why}`;
   }
-  const backing = finding.dividend_tax_journal_ids.length > 0
-    ? `the dividend tax journal ${finding.dividend_tax_journal_ids.join(", ")} already expensed it on 89xx`
-    : finding.dividend_payout_journal_ids.length > 0
-      ? `it is the tax on the dividend payout journal ${finding.dividend_payout_journal_ids.join(", ")} of ${previousMonth(finding.emta_date)}, already expensed on 89xx`
-      : "a dividend tax journal already expensed it on 89xx";
-  return `${head}; ${backing}. ${why} ` +
-    `Suggested correction for owner approval (not booked): D ${finding.cit_liability_account} / C ${finding.jtm_expense_account} ` +
-    `${finding.amount} EUR on ${finding.emta_date}.`;
+  if (finding.dividend_tax_journal_ids.length > 0) {
+    return `${head}; the dividend tax journal ${finding.dividend_tax_journal_ids.join(", ")} already expensed it on 89xx. ${why} ` +
+      `Suggested correction for owner approval (not booked): D ${finding.cit_liability_account} / C ${finding.jtm_expense_account} ` +
+      `${finding.amount} EUR on ${finding.emta_date}.`;
+  }
+  // No 89xx expense journal was found (Astra T4): only the payout and the open liability are established.
+  const payouts = finding.dividend_payout_journal_ids.length > 0
+    ? ` it matches the tax on the dividend payout journal ${finding.dividend_payout_journal_ids.join(", ")} of ${previousMonth(finding.emta_date)}, but`
+    : "";
+  return `${head};${payouts} no journal expensing this dividend tax on 89xx was found. ${why} ` +
+    `Before approving anything, find the journal that credited ${finding.cit_liability_account}: only when it debited the income-tax expense (89xx) ` +
+    `and the owner confirms this JTM was that dividend tax is D ${finding.cit_liability_account} / C ${finding.jtm_expense_account} ` +
+    `${finding.amount} EUR on ${finding.emta_date} the correction (not booked). If the accrual debited equity or another account, ` +
+    `that accrual is what needs the owner's review; this correction would remove the only tax expense.`;
 }

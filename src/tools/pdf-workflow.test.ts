@@ -1438,6 +1438,7 @@ describe("pdf workflow tools", () => {
       expect(response.isError).toBe(true);
       expect(payload.category).toBe("possible_duplicate_posting");
       expect(payload.conflicting_journal_ids).toEqual([DUP_JOURNAL_ID]);
+      expect(payload.next_action).toContain("owner explicitly approves the separate booking");
       expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
       expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
     });

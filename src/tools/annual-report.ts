@@ -209,11 +209,11 @@ const yearShape = {
 
 const closeOptionsShape = {
   reserve_capital_amount: z.number().positive().optional()
-    .describe("Part of a profit to credit to reserve capital (default account: name-resolved Kohustuslik reservkapital, 2940) instead of retained earnings in the 1 January entry"),
+    .describe("Part of a profit to credit to reserve capital (default account: name-resolved Kohustuslik reservkapital, 2940) instead of retained earnings in the transfer entry dated the day after the financial year ends (1 January for a calendar year)"),
   reserve_capital_account: z.number().int().optional()
     .describe("Reserve capital account override for reserve_capital_amount; must independently be an Omakapital reserve, distinct from the other closing accounts"),
   allow_additional_transfer: z.boolean().optional()
-    .describe("Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on 1 January and include its proposed remainder in the reviewed plan (transfers on other dates or ambiguous ones always need manual review)"),
+    .describe("Acknowledge that a smaller same-direction 2970 → 2960 transfer for the year already exists on the day after the financial year ends (1 January for a calendar year) and include its proposed remainder in the reviewed plan (transfers on any other date or ambiguous ones always need manual review)"),
   annual_report_outside_e_arveldaja: z.boolean().optional()
     .describe("Only when the owner confirms the annual report is NOT made in e-arveldaja (its 'Majandusaasta aruanne' books the closing entries itself): lets execute_year_end_close book the fallback entries. Bound to the plan"),
 };
@@ -1278,10 +1278,11 @@ const CASH_FLOW_24XX_EXPLANATION =
   "makstud kulud (kuluaruanne), muu tegevusega seotud võlg. Tunnus: võlg tekib arvest või kulust, mitte rahast. " +
   "Finantseerimine: konto peal on laen — omanik, emaettevõte või sidusettevõte kandis firmale raha laenuks või firma maksab " +
   "laenu tagasi (ka intressita omanikulaen). Tunnus: raha liigub firmasse ilma arveta ja see tuleb tagasi maksta. " +
-  "Segu ühel kontol: eralda laen ja ärivõlg eri kontodele/dimensioonidele; kui ei saa, vali suurem osa ja kirjelda lisas.";
+  "Segu ühel kontol: valik kehtib kogu kontole (dimensioone ei eristata), seega ära vali suurema osa järgi — see liigitaks " +
+  "väiksema osa valesti. Ära salvesta reeglit: konto jääb ülevaatusse, kuni laen ja ärivõlg on eri kontodel.";
 
 function cashFlowAccountAction(accountId: number): string {
-  return `Küsi omanikult valik ja salvesta see tööriistaga save_annual_report_account_rule ` +
+  return `Kui kõik konto liikumised on ühte liiki, küsi omanikult valik ja salvesta see tööriistaga save_annual_report_account_rule ` +
     `{ rule_type: "cash_flow_category", account_id: ${accountId}, value: "operating" } (põhitegevus) või ` +
     `value: "financing" (finantseerimine). Seejärel käivita generate_annual_report_data uuesti. ` +
     `Alternatiiv käsitsi: rida "| ${accountId} | operating |" või "| ${accountId} | financing |" tabelisse "account_id | category" — ` +
@@ -2386,7 +2387,8 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
                 balance_sheet_check: analysis.balance_sheet_check,
                 warnings: analysis.warnings,
               },
-              note: "Closing journals were created as drafts. Review and confirm them separately.",
+              note: "Closing journals were created as drafts. Read each back with get_journal, compare its postings with the approved preview, " +
+                "and confirm each one separately with confirm_journal after the owner approves it.",
             }),
           }],
         };

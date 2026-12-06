@@ -63,7 +63,7 @@ function deriveWorkflowRunData(args: Record<string, unknown>): Record<string, un
     if (dateTo) {
       derived.date_from = `${month}-01`;
       derived.date_to = dateTo;
-      derived.fiscal_year_date_from = `${month.slice(0, 4)}-01-01`;
+      derived.calendar_year_date_from = `${month.slice(0, 4)}-01-01`;
     }
   }
   if (mode === "transaction" && typeof transactionId === "number") {
