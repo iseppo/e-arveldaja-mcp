@@ -24,7 +24,9 @@ import { isoDateString } from "./crud/shared.js";
 import { parseMcpResponse, UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
 import { logAudit } from "../audit-log.js";
 import { HttpError } from "../http-client.js";
-import { LinkedInvoiceClientMismatchError } from "../api/transactions.api.js";
+import { LinkedInvoiceClientMismatchError, TransactionsApi } from "../api/transactions.api.js";
+import { cache } from "../api/base-resource.js";
+import type { HttpClient } from "../http-client.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import {
   PurchaseInvoicesApi,
@@ -56,6 +58,7 @@ function getCrudToolHarness<O extends CrudToolHarnessOverrides = {}>(toolName: s
       update: vi.fn(),
       confirm: vi.fn(),
       invalidateListCache: vi.fn(),
+      withConfirmLock: vi.fn((_id: number, run: () => Promise<unknown>) => run()),
       ...overrides?.transactions,
     },
     readonly: {
@@ -1549,7 +1552,8 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(result.isError).toBeUndefined();
     expect(api.transactions.update).toHaveBeenCalledTimes(1);
     expect(api.transactions.update).toHaveBeenCalledWith(1, { clients_id: 42 });
-    expect(api.transactions.confirm).toHaveBeenCalledWith(1, ACCOUNT_DIST);
+    expect(api.transactions.confirm).toHaveBeenCalledWith(1, ACCOUNT_DIST, { expectedClientsId: 42 });
+    expect(api.transactions.withConfirmLock).toHaveBeenCalledWith(1, expect.any(Function));
     expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ clients_id_before: 17, clients_id_after: 42 });
     expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
       details: expect.objectContaining({ clients_id_before: 17, clients_id_after: 42 }),
@@ -1634,6 +1638,83 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(result.isError).toBe(true);
     expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ category: "linked_invoice_client_mismatch" });
     expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: 17 });
+  });
+});
+
+describe("C3 replace_client under the transaction confirm lock (Astra full2 C1)", () => {
+  beforeEach(() => { vi.mocked(logAudit).mockClear(); cache.invalidate(); });
+
+  // Simulated RIK: one PROJECT row with client 17. Every request takes a timer tick,
+  // a client PATCH on a CONFIRMED row is refused, and register records the live client.
+  function simulatedRik() {
+    const row = { id: 1, status: "PROJECT", clients_id: 17 as number | null, date: "2026-06-12", cl_currencies_id: "EUR", description: "Payment" };
+    const registeredWith: Array<number | null> = [];
+    const tick = () => new Promise(resolve => setTimeout(resolve, 1));
+    const client = {
+      cacheNamespace: "c1-test",
+      connectionFingerprint: "c1-test",
+      get: vi.fn(async () => { await tick(); return { ...row }; }),
+      post: vi.fn(),
+      delete: vi.fn(),
+      patch: vi.fn(async (path: string, body: unknown) => {
+        await tick();
+        if (path === "/transactions/1/register") {
+          if (row.status === "CONFIRMED") throw new HttpError("already confirmed", 409, "PATCH", path);
+          registeredWith.push(row.clients_id);
+          row.status = "CONFIRMED";
+          return { code: 200, messages: [] };
+        }
+        if (row.status === "CONFIRMED") throw new HttpError("confirmed row", 409, "PATCH", path);
+        row.clients_id = (body as { clients_id: number | null }).clients_id;
+        return { code: 200, messages: [] };
+      }),
+    } as unknown as HttpClient;
+    const real = new TransactionsApi(client);
+    const transactions = {
+      get: (id: number) => real.get(id),
+      update: (id: number, data: Parameters<TransactionsApi["update"]>[1]) => real.update(id, data),
+      confirm: (...args: Parameters<TransactionsApi["confirm"]>) => real.confirm(...args),
+      invalidateListCache: () => real.invalidateListCache(),
+      withConfirmLock: <T>(id: number, run: () => Promise<T>) => real.withConfirmLock(id, run),
+    };
+    return { row, registeredWith, transactions };
+  }
+  const readonly = {
+    getAccounts: vi.fn().mockResolvedValue([{ id: 4000, account_code: "4000", allows_dimensions: false, is_valid: true }]),
+    getAccountDimensions: vi.fn().mockResolvedValue([]),
+  };
+  const ACCOUNT_DIST = [{ related_table: "accounts", related_id: 4000, amount: 1000 }];
+
+  it("two overlapping replacements: one registers under its own client, the other is refused", async () => {
+    const rik = simulatedRik();
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions, readonly });
+    const outcomes = await Promise.allSettled([
+      handler({ id: 1, clients_id: 42, replace_client: true, distributions: ACCOUNT_DIST }),
+      handler({ id: 1, clients_id: 99, replace_client: true, distributions: ACCOUNT_DIST }),
+    ]);
+    expect(rik.registeredWith).toHaveLength(1);
+    const ok = outcomes.filter((o): o is PromiseFulfilledResult<unknown> =>
+      o.status === "fulfilled" && (o.value as { isError?: boolean }).isError !== true);
+    expect(ok).toHaveLength(1);
+    const response = parseMcpResponse((ok[0]!.value as { content: Array<{ text: string }> }).content[0]!.text) as { clients_id_after?: number };
+    expect(response.clients_id_after).toBe(rik.registeredWith[0]);
+    const audits = vi.mocked(logAudit).mock.calls.map(([entry]) => entry as { details?: { clients_id_after?: number } });
+    expect(audits.filter(a => a.details?.clients_id_after !== undefined).map(a => a.details!.clients_id_after)).toEqual([rik.registeredWith[0]]);
+    // The registered client is never changed afterwards.
+    expect(rik.row.clients_id).toBe(rik.registeredWith[0]);
+  });
+
+  it("refuses with client_conflict and confirms nothing when the client changes before register", async () => {
+    const rik = simulatedRik();
+    // Another writer sets client 99 right after the replacement was read back.
+    const realConfirm = rik.transactions.confirm;
+    rik.transactions.confirm = async (...args) => { rik.row.clients_id = 99; return realConfirm(...args); };
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions, readonly });
+    const result = await handler({ id: 1, clients_id: 42, replace_client: true, distributions: ACCOUNT_DIST }) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ category: "client_conflict" });
+    expect(rik.registeredWith).toEqual([]);
+    expect(rik.row.status).toBe("PROJECT");
   });
 });
 

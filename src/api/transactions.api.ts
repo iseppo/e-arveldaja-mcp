@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { HttpClient } from "../http-client.js";
 import { HttpError, type HttpMethod } from "../http-client.js";
 import type { Transaction, TransactionDistribution, PurchaseInvoice, SaleInvoice, ApiResponse } from "../types/api.js";
@@ -20,6 +21,28 @@ export interface TransactionConfirmOptions {
   approvedClientTransition?: { readonly from: number | null; readonly to: number };
   /** Owner approval for equity `accounts` rows (confirm_transaction only); see setAccountDistributionGuard. */
   equityApproval?: EquityBankApproval;
+  /**
+   * The client the caller approved and wrote (confirm_transaction replace_client): re-read right
+   * before register; any other client throws TransactionClientChangedError and nothing is registered.
+   */
+  expectedClientsId?: number;
+}
+
+/** The transaction's client changed after the caller wrote the approved one; nothing was registered. */
+export class TransactionClientChangedError extends Error {
+  readonly transactionId: number;
+  readonly expectedClientsId: number;
+  readonly actualClientsId: number | null;
+  constructor(transactionId: number, expectedClientsId: number, actualClientsId: number | null) {
+    super(
+      `Transaction ${transactionId} clients_id is ${String(actualClientsId)} right before registration, not the approved ` +
+      `${expectedClientsId}; nothing was confirmed.`,
+    );
+    this.name = "TransactionClientChangedError";
+    this.transactionId = transactionId;
+    this.expectedClientsId = expectedClientsId;
+    this.actualClientsId = actualClientsId;
+  }
 }
 
 function isHttpMethod(value: unknown): value is HttpMethod {
@@ -149,6 +172,8 @@ interface LinkedInvoiceClient {
 // lock): two in-process confirms of one transaction must not interleave their
 // client auto-fix/reassign update with the other's register call.
 const confirmLocks = new Map<string, Promise<void>>();
+// Confirm locks the current async call chain holds, so confirm() inside withConfirmLock() does not wait on itself.
+const heldConfirmLocks = new AsyncLocalStorage<ReadonlySet<string>>();
 
 export class TransactionsApi extends BaseResource<Transaction> {
   constructor(client: HttpClient) {
@@ -239,19 +264,35 @@ export class TransactionsApi extends BaseResource<Transaction> {
     distributions?: TransactionDistribution[],
     options?: TransactionConfirmOptions,
   ): Promise<ApiResponse> {
+    return this.withConfirmLock(id, async () => {
+      // The equity guard's lock, held through registration and cache invalidation (Astra rr1 A1).
+      const equityLock: { release?: () => void } = {};
+      try {
+        return await this.confirmUnlocked(id, distributions, options, equityLock);
+      } finally {
+        equityLock.release?.();
+      }
+    });
+  }
+
+  /**
+   * Run `run` under this transaction's confirm lock (re-entrant: confirm() inside it does not
+   * wait again). confirm_transaction's replace_client holds it from the client write through
+   * registration and rollback (Astra full2 C1).
+   */
+  async withConfirmLock<T>(id: number, run: () => Promise<T>): Promise<T> {
     const lockKey = this.cacheKey(`${this.basePath}:${id}`);
+    const held = heldConfirmLocks.getStore();
+    if (held?.has(lockKey)) return run();
     const previous = confirmLocks.get(lockKey) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const tail = previous.then(() => gate);
     confirmLocks.set(lockKey, tail);
     await previous;
-    // The equity guard's lock, held through registration and cache invalidation (Astra rr1 A1).
-    const equityLock: { release?: () => void } = {};
     try {
-      return await this.confirmUnlocked(id, distributions, options, equityLock);
+      return await heldConfirmLocks.run(new Set([...(held ?? []), lockKey]), run);
     } finally {
-      equityLock.release?.();
       release();
       if (confirmLocks.get(lockKey) === tail) confirmLocks.delete(lockKey);
     }
@@ -388,6 +429,13 @@ export class TransactionsApi extends BaseResource<Transaction> {
       }
     }
 
+    if (options?.expectedClientsId !== undefined) {
+      cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
+      const live = await this.get(id);
+      if (live?.clients_id !== options.expectedClientsId) {
+        throw new TransactionClientChangedError(id, options.expectedClientsId, live?.clients_id ?? null);
+      }
+    }
     try {
       const result = await this.client.patch<ApiResponse>(`/transactions/${id}/register`, body);
       // Registering a transaction creates a journal server-side and flips the
