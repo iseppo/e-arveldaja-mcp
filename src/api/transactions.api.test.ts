@@ -1289,6 +1289,20 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
     expect(registered()).toEqual([]);
   });
 
+  it("registers an incoming allocation 2960 -300 / 2970 +500 that raises retained earnings by 200 (Astra full2 verify A1)", async () => {
+    const { api, context, registered } = setup(IN);
+    await api.confirm(1, [...row(2960, -300), ...row(2970, 500)]);
+    expect(registered()).toHaveLength(1);
+    expect(context.journals.listAllWithPostings).not.toHaveBeenCalled();
+  });
+
+  it("holds an incoming allocation 2960 -600 / 2970 +100 that lowers retained earnings by 500 (-84.81)", async () => {
+    const { api, registered } = setup(IN);
+    const failure = await refusalOf(api.confirm(1, [...row(2960, -600), ...row(2970, 100)]));
+    expect(failure).toMatchObject({ category: "dividend_exceeds_retained_earnings", retained_earnings: { balance_after: -84.81 } });
+    expect(registered()).toEqual([]);
+  });
+
   it("registers incoming 100 to 2960 without a ledger scan", async () => {
     const { api, context, registered } = setup(IN);
     await api.confirm(1, row(2960, 100));
