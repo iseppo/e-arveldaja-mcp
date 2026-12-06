@@ -4561,6 +4561,26 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     expect(l.journals.confirm).toHaveBeenCalledWith(10);
   });
 
+  it("confirm_journal registers exactly one of two concurrent 300 drafts against 415.19 (Astra rr1 A1)", async () => {
+    const l = ledger([draft(10, dividendPostings(300)), draft(11, dividendPostings(300))]);
+    // Synchronized ledger reads: each read waits for the other one (or 50 ms), so both
+    // checks see the same ledger unless the second check waits for the first registration.
+    const read = l.journals.listAllWithPostings.getMockImplementation()!;
+    let arrived = 0;
+    let bothArrived!: () => void;
+    const barrier = new Promise<void>(resolve => { bothArrived = resolve; });
+    l.journals.listAllWithPostings.mockImplementation(async () => {
+      if (++arrived === 2) bothArrived();
+      await Promise.race([barrier, new Promise(resolve => setTimeout(resolve, 50))]);
+      return read();
+    });
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });
+    const results = await Promise.all([handler({ id: 10 }), handler({ id: 11 })]);
+    expect(results.filter(isError)).toHaveLength(1);
+    expect(text(results.find(isError))).toContain("-184.81");
+    expect(l.journals.confirm).toHaveBeenCalledTimes(1);
+  });
+
   it("confirm_journal confirms an ordinary journal without a ledger scan", async () => {
     const l = ledger([draft(12, [{ accounts_id: 5000, type: "D", amount: 50 }, { accounts_id: 1020, type: "C", amount: 50 }])]);
     const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });

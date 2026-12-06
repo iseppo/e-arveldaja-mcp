@@ -31,6 +31,63 @@ import {
 
 export type EquityPolicyStage = "create" | "update" | "confirm" | "bank";
 
+// Per-connection FIFO over an equity booking's floor check, registration and
+// cache invalidation (Astra rr1 A1): two concurrent payouts must not both
+// pass a check that read the ledger before either registered. Taken only by
+// bookings the guards apply to, so ordinary bookings never wait. Covers this
+// process only; the UI and other processes stay outside it.
+const equityLockTails = new Map<string, Promise<void>>();
+
+/** Take the connection's equity lock when `needed`; returns its release (a no-op when not taken). */
+export async function acquireEquityLock(api: Pick<ApiContext, "journals">, needed: boolean): Promise<() => void> {
+  if (!needed) return () => {};
+  const key = api.journals.connectionFingerprint || "__unscoped_equity__";
+  const previous = equityLockTails.get(key) ?? Promise.resolve();
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  const tail = previous.then(() => gate);
+  equityLockTails.set(key, tail);
+  await previous;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    open();
+    if (equityLockTails.get(key) === tail) equityLockTails.delete(key);
+  };
+}
+
+/** Run `run` under the connection's equity lock when `needed`. */
+export async function withEquityLock<T>(api: Pick<ApiContext, "journals">, needed: boolean, run: () => Promise<T>): Promise<T> {
+  const release = await acquireEquityLock(api, needed);
+  try {
+    return await run();
+  } finally {
+    release();
+  }
+}
+
+/** True when the journal guards apply to these postings: share capital or a dividend shape. */
+export function equityJournalGuardApplies(
+  postings: readonly GuardPosting[],
+  accounts: readonly Account[],
+  currency: string | null | undefined,
+): boolean {
+  return shareCapitalAccountsTouched(postings, accounts).length > 0 || detectDividendShape(postings, accounts, currency) !== null;
+}
+
+/** True when the bank guards apply: a share-capital row, or money out (or unknown) to 2960/2970. */
+function equityBankGuardApplies(
+  accounts: readonly Account[],
+  transaction: EquityBankTransaction,
+  distributions: readonly TransactionDistribution[],
+): boolean {
+  const rows = distributions.filter(d => d.related_table === "accounts" && typeof d.related_id === "number");
+  if (shareCapitalAccountsTouched(rows.map(row => ({ accounts_id: row.related_id!, type: "C" as const, amount: row.amount })), accounts).length > 0) return true;
+  const retained = retainedEarningsAccounts(accounts);
+  return bankTransactionDirection({ description: transaction.description }) !== "incoming" && rows.some(row => retained.has(row.related_id!));
+}
+
 export interface EquityPolicyFlags {
   share_capital_change_confirmed?: boolean;
   dividend_over_limit_acknowledged?: boolean;
@@ -295,13 +352,17 @@ export interface EquityBankApproval {
   onAccepted?: (accepted: { warnings: string[]; exceptions: string[] }) => void;
 }
 
-/** Guard TransactionsApi.confirm calls before writing; throws ProtectedEquityDistributionError. */
+/**
+ * Guard TransactionsApi.confirm calls before writing; throws ProtectedEquityDistributionError.
+ * Resolves to the equity lock's release: the caller holds it through registration and cache
+ * invalidation and calls it afterwards (a no-op when the guards did not apply).
+ */
 export type AccountDistributionGuard = (input: {
   transactionId: number;
   transaction: EquityBankTransaction;
   distributions: readonly TransactionDistribution[];
   approval?: EquityBankApproval;
-}) => Promise<void>;
+}) => Promise<() => void>;
 
 /** A bank registration refused by the equity guards; nothing was written. */
 export class ProtectedEquityDistributionError extends Error {
@@ -377,17 +438,24 @@ export async function evaluateEquityBankDistribution(
 export function createAccountDistributionGuard(api: ApiContext, runtime?: RuntimeSafetyContext): AccountDistributionGuard {
   return async ({ transactionId, transaction, distributions, approval }) => {
     const accounts = await api.readonly.getAccounts();
-    const result = await evaluateEquityBankDistribution(api, accounts, {
-      transactionId,
-      transaction,
-      distributions,
-      flags: {
-        share_capital_change_confirmed: approval?.shareCapitalChangeConfirmed,
-        dividend_over_limit_acknowledged: approval?.dividendOverLimitAcknowledged,
-        equity_exception_handle: approval?.exceptionHandle,
-      },
-    }, runtime);
-    if (!result.ok) throw new ProtectedEquityDistributionError(result.refusal);
-    approval?.onAccepted?.({ warnings: result.warnings, exceptions: result.exceptions });
+    const release = await acquireEquityLock(api, equityBankGuardApplies(accounts, transaction, distributions));
+    try {
+      const result = await evaluateEquityBankDistribution(api, accounts, {
+        transactionId,
+        transaction,
+        distributions,
+        flags: {
+          share_capital_change_confirmed: approval?.shareCapitalChangeConfirmed,
+          dividend_over_limit_acknowledged: approval?.dividendOverLimitAcknowledged,
+          equity_exception_handle: approval?.exceptionHandle,
+        },
+      }, runtime);
+      if (!result.ok) throw new ProtectedEquityDistributionError(result.refusal);
+      approval?.onAccepted?.({ warnings: result.warnings, exceptions: result.exceptions });
+      return release;
+    } catch (error) {
+      release();
+      throw error;
+    }
   };
 }

@@ -1192,6 +1192,48 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
     return failure.refusal;
   };
 
+  it("registers exactly one of two concurrent 300 EUR payouts on different rows against 415.19 (Astra rr1 A1)", async () => {
+    const ledger: Array<Record<string, unknown>> = [{
+      id: 1, effective_date: "2025-12-01", registered: true, is_deleted: false,
+      postings: [{ accounts_id: 2960, type: "C", amount: 415.19 }, { accounts_id: 1020, type: "D", amount: 415.19 }],
+    }];
+    const { client, patchCalls } = makeClient({
+      getById: (path: string) => ({ id: Number(path.split("/").pop()), status: "PROJECT", clients_id: 7, date: "2026-06-12", cl_currencies_id: "EUR", description: OUT }),
+      patchHandler: async ({ path }) => {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        ledger.push({
+          id: 100 + ledger.length, effective_date: "2026-06-12", registered: true, is_deleted: false,
+          postings: [{ accounts_id: 2960, type: "D", amount: 300 }, { accounts_id: 1020, type: "C", amount: 300 }],
+          operations_id: Number(path.split("/")[2]),
+        });
+        return { code: 200, messages: [] };
+      },
+    });
+    let arrived = 0;
+    let bothArrived!: () => void;
+    const barrier = new Promise<void>(resolve => { bothArrived = resolve; });
+    const context = {
+      readonly: { getAccounts: vi.fn().mockResolvedValue(chart) },
+      journals: {
+        invalidateListCache: vi.fn(),
+        // Synchronized ledger reads: each waits for the other (or 50 ms).
+        listAllWithPostings: vi.fn(async () => {
+          if (++arrived === 2) bothArrived();
+          await Promise.race([barrier, new Promise(resolve => setTimeout(resolve, 50))]);
+          return ledger.map(journal => structuredClone(journal));
+        }),
+      },
+    };
+    const api = new TransactionsApi(client);
+    api.setAccountDistributionGuard(createAccountDistributionGuard(context as unknown as ApiContext, createTestRuntimeSafetyContext()));
+    const outcomes = await Promise.allSettled([api.confirm(1, row(2960, 300)), api.confirm(2, row(2960, 300))]);
+    expect(outcomes.filter(outcome => outcome.status === "fulfilled")).toHaveLength(1);
+    const rejected = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected")!;
+    expect(rejected.reason).toBeInstanceOf(ProtectedEquityDistributionError);
+    expect((rejected.reason as ProtectedEquityDistributionError).refusal).toMatchObject({ retained_earnings: { balance_after: -184.81 } });
+    expect(patchCalls.filter(call => call.path.endsWith("/register"))).toHaveLength(1);
+  });
+
   it("refuses an outgoing 500 EUR row to 2960 against 415.19 (-84.81) and registers nothing", async () => {
     const { api, registered } = setup(OUT);
     const failure = await api.confirm(1, row(2960, 500)).catch((error: unknown) => error);
