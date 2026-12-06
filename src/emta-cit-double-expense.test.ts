@@ -190,6 +190,29 @@ describe("detectEmtaCitDoubleExpense", () => {
       const findings = detect(journals, "2025-01-01", "2025-12-31");
       expect(findings.map(f => f.emta_journal_id)).toEqual([912]);
     });
+
+    it("a later candidate's correction does not use up an earlier candidate's liability in the same window", () => {
+      // December 2025 dividend: CIT 220 accrued on 2656 and paid out; January's JTM 220 on 5830 is never corrected.
+      const decAccrual = makeJournal("2025-12-12", [
+        makePosting(2960, "D", 780), makePosting(8900, "D", 220),
+        makePosting(2650, "C", 780), makePosting(2656, "C", 220),
+      ], { id: 930 });
+      const decPayout = makeJournal("2025-12-20", [makePosting(2650, "D", 780), makePosting(1516, "C", 780)], { id: 931 });
+      const janEmta = makeJournal("2026-01-10", [makePosting(5830, "D", 220), makePosting(1516, "C", 220)], { id: 932, operation_type: "EMTA_PREPAYMENT" });
+      // May repeats it; June's JTM gets its own correction.
+      const journals = [decAccrual, decPayout, janEmta, y26.accrual, y26.payout, y26.emta, y26.correction];
+      const findings = detect(journals, "2025-12-01", "2026-11-30");
+      expect(findings).toHaveLength(1);
+      expect(findings[0]).toMatchObject({
+        emta_journal_id: 932,
+        confidence: "matched_dividend_tax",
+        cit_liability_account: 2656,
+        open_liability_credit: 220,
+        dividend_payout_journal_ids: [931],
+      });
+      // Through January alone the answer is the same.
+      expect(detect(journals, "2025-12-01", "2026-01-31").map(f => f.emta_journal_id)).toEqual([932]);
+    });
   });
 
   describe("payout linkage (B7, B8)", () => {
@@ -242,6 +265,31 @@ describe("detectEmtaCitDoubleExpense", () => {
       const warning = emtaCitDoubleExpenseWarning(finding!);
       expect(warning).toContain("no correction is proposed");
       expect(warning).toContain("2026-05");
+      expect(warning).not.toContain("Suggested correction");
+    });
+
+    it("proposes no correction when the payout's tax could sit on more than one open liability account", () => {
+      // Unrelated 300 open on 2655; March accrues the dividend CIT 220 on 2656 (outside the accrual window).
+      const unrelated = makeJournal("2026-01-05", [makePosting(2960, "D", 300), makePosting(2655, "C", 300)], { id: 1031 });
+      const marchAccrual = makeJournal("2026-03-12", [
+        makePosting(2960, "D", 780), makePosting(8900, "D", 220),
+        makePosting(2650, "C", 780), makePosting(2656, "C", 220),
+      ], { id: 1032 });
+      const mayPayout = makeJournal("2026-05-20", [makePosting(2650, "D", 780), makePosting(1020, "C", 780)], { id: 1033 });
+      const juneEmta = makeJournal("2026-06-10", [makePosting(5830, "D", 220), makePosting(1516, "C", 220)], { id: 1034, operation_type: "EMTA_PREPAYMENT" });
+      const [finding, ...rest] = detect([unrelated, marchAccrual, mayPayout, juneEmta]);
+      expect(rest).toEqual([]);
+      expect(finding).toMatchObject({
+        emta_journal_id: 1034,
+        confidence: "liability_ambiguous",
+        cit_liability_account: 2656,
+        ambiguous_liability_accounts: [2655, 2656],
+        dividend_payout_journal_ids: [1033],
+      });
+      expect(finding!.proposed_correction).toBeUndefined();
+      const warning = emtaCitDoubleExpenseWarning(finding!);
+      expect(warning).toContain("2655 or 2656");
+      expect(warning).toContain("no correction is proposed");
       expect(warning).not.toContain("Suggested correction");
     });
   });
