@@ -151,6 +151,40 @@ describe("detectEmtaCitDoubleExpense", () => {
     expect(finding!.proposed_correction).toBeDefined();
   });
 
+  describe("an old correction does not cancel a new candidate (B6)", () => {
+    // Same four-step pattern each year: accrual CIT 220 (net 780), payout, EMTA JTM 220 on 5830.
+    const year = (y: number, id: number) => ({
+      accrual: makeJournal(`${y}-05-12`, [
+        makePosting(2960, "D", 780), makePosting(8900, "D", 220),
+        makePosting(2650, "C", 780), makePosting(2656, "C", 220),
+      ], { id }),
+      payout: makeJournal(`${y}-05-20`, [makePosting(2650, "D", 780), makePosting(1516, "C", 780)], { id: id + 1 }),
+      emta: makeJournal(`${y}-06-10`, [makePosting(5830, "D", 220), makePosting(1516, "C", 220)], { id: id + 2, operation_type: "EMTA_PREPAYMENT" }),
+      correction: makeJournal(`${y}-06-10`, [makePosting(2656, "D", 220), makePosting(5830, "C", 220)], { id: id + 3 }),
+    });
+    const y25 = year(2025, 910);
+    const y26 = year(2026, 920);
+
+    it("a 2025 correction does not hide the uncorrected 2026 JTM", () => {
+      const journals = [y25.accrual, y25.payout, y25.emta, y25.correction, y26.accrual, y26.payout, y26.emta];
+      const findings = detect(journals, "2026-01-01", "2026-12-31");
+      expect(findings).toHaveLength(1);
+      expect(findings[0]).toMatchObject({
+        emta_journal_id: 922,
+        confidence: "matched_dividend_tax",
+        cit_liability_account: 2656,
+        open_liability_credit: 220,
+      });
+    });
+
+    it("a 2026 correction does not hide the uncorrected 2025 JTM", () => {
+      const journals = [y25.accrual, y25.payout, y25.emta, y26.accrual, y26.payout, y26.emta, y26.correction];
+      expect(detect(journals, "2026-01-01", "2026-12-31")).toEqual([]);
+      const findings = detect(journals, "2025-01-01", "2025-12-31");
+      expect(findings.map(f => f.emta_journal_id)).toEqual([912]);
+    });
+  });
+
   it("prefers the liability account that has the matching dividend tax journal", () => {
     const other = makeJournal("2026-01-05", [makePosting(2960, "D", 300), makePosting(2655, "C", 300)], { id: 507 });
     const on2656 = { ...dividend, postings: [makePosting(8900, "D", 112.82), makePosting(2656, "C", 112.82)] };

@@ -14,10 +14,15 @@ import { roundMoney } from "./money.js";
  * (D liability / C 5830) for the owner to approve. Nothing is booked here.
  *
  * Matching rules, per D posting of amount X on the JTM expense account in a
- * registered EMTA_PREPAYMENT journal dated in [dateFrom, dateTo]:
- * 1. Skipped when a correction already exists: a non-deleted journal (draft
- *    or registered, any date) with D liability X and C JTM account X. Each
- *    correction cancels one finding.
+ * registered EMTA_PREPAYMENT journal dated up to dateTo (in date/id order;
+ * only those dated in [dateFrom, dateTo] are reported, earlier ones still
+ * consume corrections, evidence and open credit):
+ * 1. Skipped when a correction is allocated to it: a non-deleted journal
+ *    (draft or registered, any date) with D liability X and C JTM account X.
+ *    Corrections are allocated in date order, each to one JTM posting of the
+ *    same JTM account and amount: the latest unallocated one dated on or
+ *    before the correction, else the earliest unallocated one after it. So an
+ *    old correction never cancels a newer JTM of the same amount.
  * 2. `matched_dividend_tax`: a registered D 89xx / C liability journal of
  *    exactly X (or several summing to X) is dated in the EMTA journal's month
  *    or the month before (each such journal backs one finding only), and that
@@ -120,8 +125,8 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
     .filter(p => p.liability === liability && (p.signed < 0 || p.date <= emtaDate))
     .reduce((sum, p) => sum + p.signed, -(used.get(liability) ?? 0));
 
-  // Rule 1: existing corrections D liability X / C JTM X, keyed liability:jtm:cents.
-  const corrections = new Map<string, number>();
+  // Rule 1: existing corrections D liability X / C JTM X.
+  const corrections: Array<{ jtm: number; amount: number; date: string; id: number }> = [];
   // Rule 3: dividend tax journals D 89xx / C liability, per liability.
   const dividendTax: Array<{ id: number | null; month: string; liability: number; amount: number }> = [];
   // Each dividend tax journal backs at most one finding.
@@ -133,10 +138,7 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
       const amount = cents(debit);
       if (debit.type !== "D" || !isLiability(debit.accounts_id) || amount === undefined) continue;
       const credit = postings.find(p => p.type === "C" && isJtm(p.accounts_id) && cents(p) === amount);
-      if (credit) {
-        const key = `${debit.accounts_id}:${credit.accounts_id}:${amount}`;
-        corrections.set(key, (corrections.get(key) ?? 0) + 1);
-      }
+      if (credit) corrections.push({ jtm: credit.accounts_id, amount, date: journal.effective_date, id: journal.id ?? 0 });
     }
     if (!isLive(journal) || !postings.some(p => p.type === "D" && isIncomeTaxExpense(p.accounts_id))) continue;
     for (const credit of postings) {
@@ -146,58 +148,68 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
     }
   }
 
+  // Every registered JTM debit on an EMTA journal, any date, in date/id order.
   const candidates = journals
-    .filter(j => isLive(j) && j.operation_type === "EMTA_PREPAYMENT" && j.effective_date >= dateFrom && j.effective_date <= dateTo)
-    .sort((a, b) => a.effective_date.localeCompare(b.effective_date) || (a.id ?? 0) - (b.id ?? 0));
-  const findings: EmtaCitDoubleExpenseFinding[] = [];
-  for (const journal of candidates) {
-    for (const posting of livePostings(journal)) {
+    .filter(j => isLive(j) && j.operation_type === "EMTA_PREPAYMENT")
+    .sort((a, b) => a.effective_date.localeCompare(b.effective_date) || (a.id ?? 0) - (b.id ?? 0))
+    .flatMap(journal => livePostings(journal).flatMap(posting => {
       const amount = cents(posting);
-      if (posting.type !== "D" || !isJtm(posting.accounts_id) || amount === undefined || amount <= 0) continue;
-      const corrected = accounts.citLiability.find(l => (corrections.get(`${l}:${posting.accounts_id}:${amount}`) ?? 0) > 0);
-      if (corrected !== undefined) {
-        const key = `${corrected}:${posting.accounts_id}:${amount}`;
-        corrections.set(key, corrections.get(key)! - 1);
-        continue;
-      }
-      const months = new Set([journal.effective_date.slice(0, 7), previousMonth(journal.effective_date)]);
-      const evidenceFor = (liability: number): Array<(typeof dividendTax)[number]> => {
-        const window = dividendTax.filter(d => d.liability === liability && months.has(d.month) && !usedEvidence.has(d));
-        const single = window.find(d => d.amount === amount);
-        if (single) return [single];
-        return window.length > 1 && window.reduce((sum, d) => sum + d.amount, 0) === amount ? window : [];
-      };
-      const date = journal.effective_date;
-      const liability = accounts.citLiability.find(l => openAt(l, date) >= amount && evidenceFor(l).length > 0)
-        ?? accounts.citLiability.find(l => openAt(l, date) === amount);
-      if (liability === undefined) continue;
-      const evidence = evidenceFor(liability);
-      evidence.forEach(d => usedEvidence.add(d));
-      const openBefore = openAt(liability, date);
-      used.set(liability, (used.get(liability) ?? 0) + amount);
-      const euros = roundMoney(amount / 100);
-      findings.push({
-        emta_journal_id: journal.id ?? null,
-        emta_date: journal.effective_date,
-        amount: euros,
-        jtm_expense_account: posting.accounts_id,
-        cit_liability_account: liability,
-        open_liability_credit: roundMoney(openBefore / 100),
-        dividend_tax_journal_ids: evidence.flatMap(d => d.id === null ? [] : [d.id]),
-        confidence: evidence.length > 0 ? "matched_dividend_tax" : "open_liability_only",
-        ...(evidence.length > 0 && {
-          proposed_correction: {
-            booked: false as const,
-            effective_date: journal.effective_date,
-            title: `Parandus: dividendi tulumaks ${posting.accounts_id} → ${liability} (EMTA kanne ${journal.number ?? journal.id ?? journal.effective_date})`,
-            postings: [
-              { accounts_id: liability, type: "D" as const, amount: euros },
-              { accounts_id: posting.accounts_id, type: "C" as const, amount: euros },
-            ],
-          },
-        }),
-      });
-    }
+      return posting.type === "D" && isJtm(posting.accounts_id) && amount !== undefined && amount > 0
+        ? [{ journal, posting, amount }]
+        : [];
+    }));
+  const corrected = new Set<(typeof candidates)[number]>();
+  corrections.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+  for (const correction of corrections) {
+    const open = candidates.filter(c => !corrected.has(c) && c.posting.accounts_id === correction.jtm && c.amount === correction.amount);
+    const target = open.filter(c => c.journal.effective_date <= correction.date).at(-1)
+      ?? open.find(c => c.journal.effective_date > correction.date);
+    if (target) corrected.add(target);
+  }
+
+  const findings: EmtaCitDoubleExpenseFinding[] = [];
+  for (const candidate of candidates) {
+    const { journal, posting, amount } = candidate;
+    if (journal.effective_date > dateTo) break;
+    if (corrected.has(candidate)) continue;
+    const months = new Set([journal.effective_date.slice(0, 7), previousMonth(journal.effective_date)]);
+    const evidenceFor = (liability: number): Array<(typeof dividendTax)[number]> => {
+      const window = dividendTax.filter(d => d.liability === liability && months.has(d.month) && !usedEvidence.has(d));
+      const single = window.find(d => d.amount === amount);
+      if (single) return [single];
+      return window.length > 1 && window.reduce((sum, d) => sum + d.amount, 0) === amount ? window : [];
+    };
+    const date = journal.effective_date;
+    const liability = accounts.citLiability.find(l => openAt(l, date) >= amount && evidenceFor(l).length > 0)
+      ?? accounts.citLiability.find(l => openAt(l, date) === amount);
+    if (liability === undefined) continue;
+    const evidence = evidenceFor(liability);
+    evidence.forEach(d => usedEvidence.add(d));
+    const openBefore = openAt(liability, date);
+    used.set(liability, (used.get(liability) ?? 0) + amount);
+    if (journal.effective_date < dateFrom) continue;
+    const euros = roundMoney(amount / 100);
+    findings.push({
+      emta_journal_id: journal.id ?? null,
+      emta_date: journal.effective_date,
+      amount: euros,
+      jtm_expense_account: posting.accounts_id,
+      cit_liability_account: liability,
+      open_liability_credit: roundMoney(openBefore / 100),
+      dividend_tax_journal_ids: evidence.flatMap(d => d.id === null ? [] : [d.id]),
+      confidence: evidence.length > 0 ? "matched_dividend_tax" : "open_liability_only",
+      ...(evidence.length > 0 && {
+        proposed_correction: {
+          booked: false as const,
+          effective_date: journal.effective_date,
+          title: `Parandus: dividendi tulumaks ${posting.accounts_id} → ${liability} (EMTA kanne ${journal.number ?? journal.id ?? journal.effective_date})`,
+          postings: [
+            { accounts_id: liability, type: "D" as const, amount: euros },
+            { accounts_id: posting.accounts_id, type: "C" as const, amount: euros },
+          ],
+        },
+      }),
+    });
   }
   return findings;
 }
