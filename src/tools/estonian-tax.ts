@@ -55,7 +55,7 @@ import {
   resolveDividendRoles,
   validateDividendTargets,
 } from "../dividend-capacity.js";
-import type { Account, AccountDimension, ApiResponse, Posting, SaleInvoice } from "../types/api.js";
+import type { Account, AccountDimension, ApiResponse, Journal, Posting, SaleInvoice } from "../types/api.js";
 import {
   getCurrentYearProfitAccountRule,
   getDefaultOwnerExpenseVatDeductionMode,
@@ -693,7 +693,11 @@ export interface DividendPackagePayload {
     postings: Array<{ account: number; type?: string; amount: number; description?: string }>;
   };
   existing_journal_id?: number;
-  existing_postings?: Array<{ account: number; type?: string; amount: number }> | null;
+  /** dividend_key_conflict: what differs between the same-key journal and the request. */
+  mismatch?: Array<"client" | "effective_date" | "currency" | "postings">;
+  existing_client_id?: number | null;
+  existing_effective_date?: string | null;
+  existing_postings?:Array<{ account: number; type?: string; amount: number }> | null;
   requested_postings?: Array<{ account: number; type?: string; amount: number }>;
   warnings?: string[];
   compliance_notes?: string[];
@@ -1021,11 +1025,28 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // A same-key journal whose postings differ is a different decision (e.g.
       // a corrected amount), never a retry — reusing it silently would report
       // "duplicate" while the ledger holds the OLD amount.
-      const keyConflict = (journalId: number, existingPostings: Posting[] | undefined) => toolError({
-        error: `dividend_key_conflict: journal ${journalId} already carries ${documentNumber} with different postings`,
+      // The key embeds date and client, so a same-key journal that differs in
+      // client, date, currency or postings was changed after it was created:
+      // never report it as this request's duplicate.
+      const dividendIdentityMismatch = (journal: Journal | undefined, existingPostings: Posting[] | undefined): string[] => {
+        if (!journal || !existingPostings) return ["postings"];
+        const foreign = (currency: string | null | undefined) =>
+          currency != null && currency !== "" && currency.toUpperCase() !== "EUR";
+        return [
+          ...(journal.clients_id !== shareholder_client_id ? ["client"] : []),
+          ...(journal.effective_date !== effective_date ? ["effective_date"] : []),
+          ...(foreign(journal.cl_currencies_id) || existingPostings.some(p => !p.is_deleted && foreign(p.cl_currencies_id)) ? ["currency"] : []),
+          ...(postingSignature(existingPostings).join() !== requestedSignature.join() ? ["postings"] : []),
+        ];
+      };
+      const keyConflict = (journalId: number, existingPostings: Posting[] | undefined, mismatch: string[], journal: Journal | undefined) => toolError({
+        error: `dividend_key_conflict: journal ${journalId} already carries ${documentNumber} but differs from this request (${mismatch.join(", ")})`,
         error_code: "dividend_key_conflict",
         document_number: documentNumber,
         existing_journal_id: journalId,
+        mismatch,
+        existing_client_id: journal?.clients_id ?? null,
+        existing_effective_date: journal?.effective_date ?? null,
         existing_postings: existingPostings ? echoPostings(existingPostings) : null,
         requested_postings: echoPostings(postings),
         calculation,
@@ -1033,7 +1054,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         hint:
           `One dividend journal per shareholder per date. If the existing journal ${journalId} is wrong, ` +
           "delete (or invalidate and delete) it first and re-run; for an additional distribution to the same " +
-          "shareholder, use a different effective_date.",
+          "shareholder, use a different effective_date. The journal was changed after it was created; check it in e-arveldaja.",
       });
 
       // Two concurrent executions must not spend the same § 157 headroom: hold
@@ -1089,9 +1110,12 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         if (existingSameKey) {
           const existingId = existingSameKey.id!;
           const existingPostings = await loadExistingPostings(existingId, existingSameKey.postings);
-          if (!existingPostings || postingSignature(existingPostings).join() !== requestedSignature.join()) {
-            return keyConflict(existingId, existingPostings);
-          }
+          // A list row without its client is read again rather than guessed.
+          const identityJournal = existingSameKey.clients_id !== undefined
+            ? existingSameKey
+            : await api.journals.get(existingId).catch(() => undefined);
+          const mismatch = dividendIdentityMismatch(identityJournal, existingPostings);
+          if (mismatch.length > 0 || !existingPostings) return keyConflict(existingId, existingPostings, mismatch, identityJournal);
           const echoed = echoPostings(existingPostings);
           if (!dry_run) {
             logAudit({
@@ -1415,9 +1439,8 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           const existingJournal = await api.journals.get(createdId).catch(() => undefined);
           registeredAfterBooking = existingJournal?.registered === true;
           const existingPostings = await loadExistingPostings(createdId, existingJournal?.postings);
-          if (!existingPostings || postingSignature(existingPostings).join() !== requestedSignature.join()) {
-            return keyConflict(createdId, existingPostings);
-          }
+          const mismatch = dividendIdentityMismatch(existingJournal, existingPostings);
+          if (mismatch.length > 0 || !existingPostings) return keyConflict(createdId, existingPostings, mismatch, existingJournal);
           echoedPostings = echoPostings(existingPostings);
         }
         const apiResponse = booking.status === "created" && booking.upstream_response

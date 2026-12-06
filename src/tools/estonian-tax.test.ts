@@ -1991,7 +1991,7 @@ describe("prepare_dividend_package remediation", () => {
       makePosting(8900, "D", cit),
       makePosting(2650, "C", net),
       makePosting(2656, "C", cit),
-    ], { id, registered, is_deleted: false, document_number: `DIV-${date}-${clientId}` });
+    ], { id, registered, is_deleted: false, clients_id: clientId, document_number: `DIV-${date}-${clientId}` });
 
   // ---- M2: same key, different amount → conflict; same → echo existing ----
 
@@ -2055,6 +2055,48 @@ describe("prepare_dividend_package remediation", () => {
     const je = data.journal_entry as { booking_status: string; postings: Array<{ account: number }> };
     expect(je.booking_status).toBe("duplicate");
     expect(je.postings.map(p => p.account)).toEqual([2656, 2650, 8900, 2960]);
+  });
+
+  // ---- B5: an "identical" same-key journal must also match client, date and currency ----
+
+  it("B5 refuses a same-key journal whose client was changed (dry run and execute)", async () => {
+    const { api, cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), clients_id: 43 }]);
+    for (const dry_run of [true, false]) {
+      const result = await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01", dry_run });
+      expect(isError(result)).toBe(true);
+      const data = parseResult(result);
+      expect(data.error_code).toBe("dividend_key_conflict");
+      expect(data.mismatch).toEqual(["client"]);
+      expect(data.existing_client_id).toBe(43);
+      expect(data.existing_effective_date).toBe("2026-06-01");
+    }
+    expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
+  });
+
+  it("B5 refuses a same-key journal whose date was changed", async () => {
+    const { cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), effective_date: "2026-06-02" }]);
+    const data = parseResult(await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
+    expect(data.error_code).toBe("dividend_key_conflict");
+    expect(data.mismatch).toEqual(["effective_date"]);
+    expect(data.existing_effective_date).toBe("2026-06-02");
+  });
+
+  it("B5 refuses a same-key journal in another currency", async () => {
+    const { cb } = setup([...base(100000), { ...dividendDraft(501, "2026-06-01", 1, 1000, 282.05), cl_currencies_id: "USD" }]);
+    const data = parseResult(await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
+    expect(data.error_code).toBe("dividend_key_conflict");
+    expect(data.mismatch).toEqual(["currency"]);
+  });
+
+  it("B5 refuses a guard duplicate (appearing after the pre-check) whose client differs", async () => {
+    const { api, cb } = setup(base(100000));
+    await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" });
+    const created = await api.journals.get(42);
+    vi.mocked(api.journals.get).mockResolvedValue({ ...created!, clients_id: 43 });
+    const data = parseResult(await cb({ net_dividend: 1000, shareholder_client_id: 1, effective_date: "2026-06-01" }));
+    expect(data.error_code).toBe("dividend_key_conflict");
+    expect(data.mismatch).toEqual(["client"]);
+    expect(vi.mocked(api.journals.create)).toHaveBeenCalledTimes(1);
   });
 
   it("MINOR-4 an identical retry of an already-CONFIRMED dividend reports duplicate, not 'insufficient retained earnings'", async () => {
@@ -2618,7 +2660,7 @@ describe("prepare_dividend_package approved-report anchor", () => {
   });
 
   it("keeps duplicate detection ahead of the capacity checks (an identical retry is a duplicate, not a shortfall)", async () => {
-    const { api, call } = setup([...books(), dividend(130, "2026-06-01", 25000, 7051.28, { document_number: "DIV-2026-06-01-1" })]);
+    const { api, call } = setup([...books(), dividend(130, "2026-06-01", 25000, 7051.28, { document_number: "DIV-2026-06-01-1", clients_id: 1 })]);
     const { isError: failed, data } = await call({ net_dividend: 25000, dry_run: false });
     expect(failed).toBe(false);
     expect(data.journal_entry).toMatchObject({ booking_status: "duplicate", api_response: { created_object_id: 130 } });
