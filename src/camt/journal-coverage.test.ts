@@ -189,8 +189,17 @@ describe("classifyCamtJournalCoverage", () => {
     expect(classify([ridango("2026-06-23")], ridangoEntry())).toEqual({ kind: "none" });
   });
 
-  it("14: USD entry → none", () => {
-    expect(classify([loanJournal("BANK:REF-LOAN-1")], loanEntry({ currency: "USD" }))).toEqual({ kind: "none" });
+  it("14: USD entry whose bank reference labels a journal → review camt_journal_inconsistent_amounts (C7)", () => {
+    expect(classify([loanJournal("BANK:REF-LOAN-1")], loanEntry({ currency: "USD" })))
+      .toEqual({ kind: "review", code: "camt_journal_inconsistent_amounts", journal_ids: [601] });
+  });
+
+  it("14b: USD entry, journal labelled with another reference → none", () => {
+    expect(classify([loanJournal("BANK:REF-OTHER-9")], loanEntry({ currency: "USD" }))).toEqual({ kind: "none" });
+  });
+
+  it("14c: USD entry without a bank reference → none", () => {
+    expect(classify([loanJournal("BANK:REF-LOAN-1")], loanEntry({ currency: "USD", bank_reference: undefined }))).toEqual({ kind: "none" });
   });
 
   const tx = (id: number, o: Partial<Transaction> = {}): Transaction => ({
@@ -331,6 +340,22 @@ describe("journal coverage through the projection (Codex round 2)", () => {
     // Review rows carry the opaque leg identity; plain duplicate skips do not.
     expect(projection.skipped.find(row => row.bank_reference === "R")!.movement_identity).toMatch(/^[0-9a-f]{64}$/);
     expect(projection.skipped.find(row => row.bank_reference === "R2")!.movement_identity).toBeUndefined();
+  });
+
+  it("C7: a USD entry whose bank reference labels a registered journal is held, not imported", async () => {
+    const usd = { ...base, currency: "USD", bank_reference: "PAY123" };
+    const labelled = journal(602, [p(1020, 7, "C", 100, { cl_currencies_id: "USD", base_amount: 92 }), p(5000, null, "D", 100, { cl_currencies_id: "USD", base_amount: 92 })],
+      { document_number: "BANK:PAY123", effective_date: base.date });
+    const projection = await computeCamtImportProjection({
+      loaded: { entries: [usd], summary: summarizeEntries([usd]), statement_metadata: { iban: "EE000", period: {} } },
+      accountsDimensionsId: 7, dateFrom: undefined, dateTo: undefined, ledgerTransactions: [],
+      journalCoverage: { journals: [labelled], accountId: 1020, bankAccounts: [], accountDimensions: [],
+        interAccountResolver: () => ({ resolveInterAccount: () => ({ status: "none" }), hasOtherLabelledInterAccount: () => false }) },
+      resolveClient: async () => ({}), reportProgress: async () => {},
+    });
+    expect(projection.descriptors).toHaveLength(0);
+    expect(projection.skipped).toHaveLength(1);
+    expect(projection.skipped[0]).toMatchObject({ review_code: "camt_journal_inconsistent_amounts", journal_ids: [602] });
   });
 });
 

@@ -278,7 +278,18 @@ export function classifyCamtJournalCoverage(
   /** Stored lookup key for a row whose marker kept only the reference hash. */
   referenceKey?: string,
 ): CamtJournalCoverage {
-  if ((entry.currency || "EUR") !== "EUR") return { kind: "none" };
+  if ((entry.currency || "EUR") !== "EUR") {
+    // Amounts cannot be compared in EUR, but an exact bank-reference label
+    // still means the movement is already booked: hold it for review.
+    const key = bankReferenceLookupKey(entry.bank_reference) ?? referenceKey;
+    const ids = key === undefined ? [] : context.journals
+      .filter(journal => journal.id != null && journalDocumentReferenceKeys(journal.document_number).includes(key))
+      .map(journal => journal.id!)
+      .sort((a, b) => a - b);
+    return ids.length > 0
+      ? { kind: "review", code: "camt_journal_inconsistent_amounts", journal_ids: ids }
+      : { kind: "none" };
+  }
   const expectedNet = (entry.direction === "CRDT" ? 1 : -1) * cents(entry.amount);
   const entryKey = bankReferenceLookupKey(entry.bank_reference) ?? referenceKey;
   const covering = new Map<number, "identity" | "inter_account">();
