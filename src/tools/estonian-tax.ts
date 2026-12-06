@@ -640,6 +640,7 @@ export interface DividendPackagePayload {
     | "approved_report_year_out_of_range"
     | "dividend_target_invalid"
     | "dividend_key_conflict"
+    | "possible_existing_dividend_journal"
     | "plan_handle_required"
     | "plan_drift"
     | PlanStoreErrorCode;
@@ -692,6 +693,8 @@ export interface DividendPackagePayload {
     recovered?: true;
     postings: Array<{ account: number; type?: string; amount: number; description?: string }>;
   };
+  /** possible_existing_dividend_journal: hand-booked journals of the same net for this shareholder. */
+  candidate_journals?: Array<{ journal_id: number; effective_date: string; status: "registered" | "draft"; document_number: string | null; d: number }>;
   existing_journal_id?: number;
   /** dividend_key_conflict: what differs between the same-key journal and the request. */
   mismatch?: Array<"client" | "effective_date" | "currency" | "postings">;
@@ -741,6 +744,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
     "The tool cross-checks them against the ledger at that year end (a difference holds the dividend) and subtracts every equity distribution booked since, drafts and later dates included. " +
     "Hard-blocks a net dividend above that, or a gross (net + CIT) that would push net assets below share capital + restricted reserves (lg 2, unconfirmed and later journals reserved), unless force=true; force never lifts a hold or a ledger imbalance. Reports max_net_dividend. " +
     "One journal per shareholder+date: identical retry → duplicate, different amount → dividend_key_conflict. " +
+    "A journal booked by hand since the report with the same net for this shareholder refuses possible_existing_dividend_journal (already booked) unless the owner confirms a separate distribution via separate_from_journal_ids. " +
     "Attach the profit-distribution decision to the journal with attach_document. " +
     "Previews by default (dry_run=true), returning a single-use plan_handle: after explicit user approval, call with identical inputs, dry_run=false and that handle. Changed inputs or proposed journal refuse with plan_drift; nothing is written.",
     {
@@ -757,18 +761,20 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       income_tax_expense_account: z.number().optional().describe("Income-tax expense account debited with the CIT — the P&L 'Tulumaks' line, Kulud 8900–8999 (default: lowest active such account, else 8900)"),
       share_capital_account: z.number().optional().describe("Share capital account for ÄS §157 net-assets check (default: auto-detect 'Osakapital', standard 2900). Must carry the share-capital name or be 2900"),
       restricted_reserve_accounts: z.array(z.number().int()).optional().describe("Accounts whose balances ÄS §157(2) makes non-distributable (net assets must stay above share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed; only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK)."),
+      separate_from_journal_ids: z.array(z.number().int()).optional().describe("Only after the owner confirmed this is a separate distribution: the journal ids listed by possible_existing_dividend_journal, exactly."),
       force: z.boolean().optional().describe("Book even if the ÄS § 157 lg 1 or lg 2 amount check fails (only alongside e.g. a capital reduction). Never overrides a hold (approved-report mismatch, unverified amounts, history or draft holds, invalid targets) or a ledger-imbalance block. Default false."),
       dry_run: z.boolean().optional().describe("Preview calculation, legality checks, and postings without creating a journal (default true). Set false only after the user explicitly approves the previewed journal."),
       plan_handle: z.string().optional().describe("Required with dry_run=false: single-use handle from the approved preview, with the same inputs"),
     },
     { ...create, title: "Prepare Dividend Distribution" },
-    async ({ net_dividend: rawNetDividend, shareholder_client_id, effective_date, approved_report_year, approved_retained_earnings, approved_profit_for_year, ledger_difference_acknowledged, retained_earnings_account, dividend_payable_account, tax_payable_account, income_tax_expense_account, share_capital_account, restricted_reserve_accounts, force, dry_run = true, plan_handle }) => {
+    async ({ net_dividend: rawNetDividend, shareholder_client_id, effective_date, approved_report_year, approved_retained_earnings, approved_profit_for_year, ledger_difference_acknowledged, retained_earnings_account, dividend_payable_account, tax_payable_account, income_tax_expense_account, share_capital_account, restricted_reserve_accounts, separate_from_journal_ids, force, dry_run = true, plan_handle }) => {
       const refusePlan = (error_code: string, error: string) => toolError({ error_code, error, note: "Nothing was written." });
       const normalizedArgs = stripUndefinedDeep({
         net_dividend: rawNetDividend, shareholder_client_id, effective_date, approved_report_year,
         approved_retained_earnings, approved_profit_for_year, ledger_difference_acknowledged,
         retained_earnings_account, dividend_payable_account, tax_payable_account, income_tax_expense_account,
         share_capital_account, restricted_reserve_accounts, force: force === true,
+        separate_from_journal_ids: separate_from_journal_ids === undefined ? undefined : [...separate_from_journal_ids].sort((a, b) => a - b),
       }) as PlanRecord;
       let boundPlan: StoredExecutionPlan | undefined;
       if (!dry_run) {
@@ -1237,6 +1243,46 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
             compliance_notes: complianceNotes,
             hint: hints[primary],
           });
+        }
+
+        // A journal booked by hand (no DIV- key) since the approved report that
+        // already reduces retained earnings by this net amount for this
+        // shareholder is most likely this dividend: never book it twice.
+        const requestedNetCents = dividendToCents(net_dividend);
+        const clientOf = new Map(allJournals.map(j => [j.id, j.clients_id]));
+        const existingCandidates = lg1Components.distributions_since_report.filter(row => {
+          if (row.journal_id === null || dividendToCents(row.d) !== requestedNetCents) return false;
+          if ((row.document_number ?? "").startsWith("DIV-")) return false;
+          const client = clientOf.get(row.journal_id);
+          return client == null || client === shareholder_client_id;
+        });
+        if (existingCandidates.length > 0) {
+          const candidateIds = existingCandidates.map(row => row.journal_id!).sort((a, b) => a - b);
+          const acknowledged = [...(separate_from_journal_ids ?? [])].sort((a, b) => a - b);
+          if (acknowledged.join() !== candidateIds.join()) {
+            return toolError({
+              error: `possible_existing_dividend_journal: journal(s) ${candidateIds.join(", ")} already reduce retained earnings by ${net_dividend} EUR`,
+              error_code: "possible_existing_dividend_journal",
+              candidate_journals: existingCandidates.map(row => ({
+                journal_id: row.journal_id!,
+                effective_date: row.effective_date,
+                status: row.status,
+                document_number: row.document_number === null ? null : wrapUntrustedOcr(row.document_number),
+                d: row.d,
+              })),
+              calculation,
+              compliance_notes: complianceNotes,
+              note: "Nothing was written.",
+              hint:
+                `Journal(s) ${candidateIds.join(", ")} already reduce retained earnings by the same net amount for this shareholder since the approved report. ` +
+                "If that is this dividend, it is already booked: do not create another. If this is a separate distribution, ask the owner, " +
+                `then pass separate_from_journal_ids: [${candidateIds.join(", ")}].`,
+            });
+          }
+          warnings.push(
+            `Journal(s) ${candidateIds.join(", ")} already reduce retained earnings by ${net_dividend} EUR for this shareholder; ` +
+            "booked as a separate distribution because the owner confirmed it (separate_from_journal_ids).",
+          );
         }
 
         const balances = await computeAllBalances(api, undefined, effective_date, {

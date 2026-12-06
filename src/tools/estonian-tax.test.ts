@@ -2667,6 +2667,63 @@ describe("prepare_dividend_package approved-report anchor", () => {
     expect(api.journals.create).not.toHaveBeenCalled();
   });
 
+  // ---- B4: a hand-booked dividend of the same net amount -------------------------
+
+  describe("possible existing dividend journal (B4)", () => {
+    type Candidate = { journal_id: number; effective_date: string; status: string; d: number };
+    const ask = { net_dividend: 7800, shareholder_client_id: 42, effective_date: "2026-06-01" };
+
+    it("refuses when a hand-booked journal since the report already debits retained earnings by the same net for this shareholder", async () => {
+      const resolution = dividend(200, "2026-06-01", 7800, 2200, { title: "Resolution 1", clients_id: 42 });
+      const { api, call } = setup([...books(), resolution]);
+      const { isError: failed, data } = await call(ask);
+      expect(failed).toBe(true);
+      expect(data.error_code).toBe("possible_existing_dividend_journal");
+      expect((data.candidate_journals as Candidate[]).map(c => c.journal_id)).toEqual([200]);
+      expect(data.plan_handle).toBeUndefined();
+      expect(api.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("takes only the net leg of a split accrual as the candidate", async () => {
+      const netLeg = pair(201, "2026-06-03", 2960, 2650, 7800);
+      const citLeg = pair(202, "2026-06-03", 8900, 2656, 2200, { clients_id: 42 });
+      const { data } = await setup([...books(), netLeg, citLeg]).call(ask);
+      expect(data.error_code).toBe("possible_existing_dividend_journal");
+      expect((data.candidate_journals as Candidate[]).map(c => c.journal_id)).toEqual([201]);
+    });
+
+    it("separate_from_journal_ids naming exactly the candidates lifts the refusal with a warning, and is bound to the plan", async () => {
+      const netLeg = pair(201, "2026-06-03", 2960, 2650, 7800);
+      const { api, call } = setup([...books(), netLeg]);
+      const preview = await call({ ...ask, separate_from_journal_ids: [201] });
+      expect(preview.isError).toBe(false);
+      expect(preview.data.plan_handle).toBeDefined();
+      expect(preview.data.warnings).toEqual(expect.arrayContaining([expect.stringContaining("201")]));
+      const drift = await call({ ...ask, separate_from_journal_ids: [201, 999], dry_run: false, plan_handle: preview.data.plan_handle });
+      expect(drift.data.error_code).toBe("plan_drift");
+      expect(api.journals.create).not.toHaveBeenCalled();
+      // A list that does not equal the candidates does not lift it.
+      expect((await call({ ...ask, separate_from_journal_ids: [999] })).data.error_code).toBe("possible_existing_dividend_journal");
+    });
+
+    it("ignores DIV- journals, other shareholders and other amounts", async () => {
+      const own = dividend(203, "2026-03-01", 7800, 2200, { document_number: "DIV-2026-03-01-42", clients_id: 42 });
+      const other = dividend(204, "2026-03-02", 7800, 2200, { clients_id: 43 });
+      const smaller = dividend(205, "2026-03-03", 5000, 1410.26, { clients_id: 42 });
+      const books2 = books().map(j => j.id === 2 ? { ...j, postings: [makePosting(1000, "D", 50000), makePosting(2960, "C", 50000)] } : j);
+      const { isError: failed, data } = await setup([...books2, own, other, smaller]).call({ ...ask, approved_retained_earnings: 50000, force: true });
+      expect(data.error_code).not.toBe("possible_existing_dividend_journal");
+      expect(failed).toBe(false);
+    });
+
+    it("counts a draft hand-booked journal", async () => {
+      const draft = dividend(206, "2026-06-01", 7800, 2200, { clients_id: 42, registered: false });
+      const { data } = await setup([...books(), draft]).call(ask);
+      expect(data.error_code).toBe("possible_existing_dividend_journal");
+      expect((data.candidate_journals as Candidate[])[0]).toMatchObject({ journal_id: 206, status: "draft", d: 7800 });
+    });
+  });
+
   // ---- properties ---------------------------------------------------------------
 
   function prng(seed: number) {
