@@ -467,13 +467,17 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
     block_on_duplicate: z.boolean().optional().describe("Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found (default false: warn only)."),
     share_capital_change_confirmed: z.boolean().optional().describe(
       "Equity guard (as create_journal): a row to share capital (2900) or unpaid share capital (2950) is refused unless true. " +
-      "Set true only after the owner confirmed the business-register change.",
+      "Set true only after the owner confirmed the business-register change; works only with the equity_exception_handle from the refusal.",
     ),
     dividend_over_limit_acknowledged: z.boolean().optional().describe(
       "Equity guard (as create_journal): money out booked to retained earnings/result (2960/2970) is refused when it takes the registered " +
-      "balance below zero or cannot be checked, unless true. Set true only after the owner reviewed the shortfall of a payout that already happened.",
+      "balance below zero or cannot be checked, unless true. Set true only after the owner reviewed the shortfall of a payout that already happened; " +
+      "works only with the equity_exception_handle from the refusal.",
     ),
-  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, reassign_client_to_invoice, block_on_duplicate, share_capital_change_confirmed, dividend_over_limit_acknowledged }) => {
+    equity_exception_handle: z.string().optional().describe(
+      "Single-use handle from an equity refusal of this exact transaction and distribution; pass it with the flag after the owner confirmed.",
+    ),
+  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, reassign_client_to_invoice, block_on_duplicate, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
     const dist = distributions ? parseTransactionDistributions(distributions) : undefined;
     if (dist && dist.some(d => d.related_table === "accounts")) {
       const [accounts, accountDimensions] = await Promise.all([
@@ -594,8 +598,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
     let result: Awaited<ReturnType<typeof api.transactions.confirm>>;
     // Equity approval is passed only when the caller sets a flag, so the default call shape is unchanged.
     const passEquityApproval = (dist?.some(d => d.related_table === "accounts") ?? false)
-      && (share_capital_change_confirmed !== undefined || dividend_over_limit_acknowledged !== undefined);
+      && (share_capital_change_confirmed !== undefined || dividend_over_limit_acknowledged !== undefined || equity_exception_handle !== undefined);
     const equityWarnings: string[] = [];
+    let equityExceptions: string[] = [];
     try {
       // Only pass options on the opt-in path so the default call shape stays
       // exactly what it was.
@@ -606,7 +611,8 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
             equityApproval: {
               shareCapitalChangeConfirmed: share_capital_change_confirmed,
               dividendOverLimitAcknowledged: dividend_over_limit_acknowledged,
-              onWarnings: (lines: string[]) => { equityWarnings.push(...lines); },
+              exceptionHandle: equity_exception_handle,
+              onAccepted: accepted => { equityWarnings.push(...accepted.warnings); equityExceptions = accepted.exceptions; },
             },
           } : {}),
         })
@@ -686,8 +692,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
         distributions: dist?.map(d => ({ related_table: d.related_table, related_id: d.related_id, related_sub_id: d.related_sub_id, amount: d.amount })),
         ...(clientsIdChanged ? { clients_id_before: clientsIdBefore ?? null, clients_id_after: clientsIdAfter } : {}),
         ...(ledgerCheck ? { ledger_check: ledgerCheck.ok ? "ok" : ledgerCheck.code } : {}),
-        ...(share_capital_change_confirmed === true ? { share_capital_change_confirmed: true } : {}),
-        ...(dividend_over_limit_acknowledged === true ? { dividend_over_limit_acknowledged: true } : {}),
+        ...(equityExceptions.length > 0 ? { equity_exception: { categories: equityExceptions, acknowledged: true } } : {}),
       },
     });
 

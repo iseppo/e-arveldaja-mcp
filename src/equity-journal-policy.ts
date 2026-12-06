@@ -19,24 +19,37 @@ import {
 import { loadJournalsWithOpeningBalance } from "./opening-balance-journal.js";
 import { bankTransactionDirection } from "./bank-transaction-direction.js";
 import { roundMoney } from "./money.js";
+import { postingSignature } from "./limited-vat.js";
+import { PlanStoreError, planHandleExpiresAt } from "./plan-store.js";
+import type { RuntimeSafetyContext } from "./runtime-safety-context.js";
+import {
+  consumeEquityException,
+  issueEquityException,
+  type EquityExceptionBinding,
+  type EquityExceptionCategory,
+} from "./equity-exception-plan.js";
 
 export type EquityPolicyStage = "create" | "update" | "confirm" | "bank";
 
 export interface EquityPolicyFlags {
   share_capital_change_confirmed?: boolean;
   dividend_over_limit_acknowledged?: boolean;
+  /** Single-use handle from the refusal; a flag counts only together with it. */
+  equity_exception_handle?: string;
 }
 
 export interface EquityPolicyInput extends EquityPolicyFlags {
   /** Live postings only (is_deleted dropped by the caller). */
-  postings: readonly GuardPosting[];
+  postings: readonly (GuardPosting & { accounts_dimensions_id?: number | null })[];
   effective_date: string;
   cl_currencies_id?: string | null;
   stage: Exclude<EquityPolicyStage, "bank">;
+  /** Journal id (update/confirm); null for create. */
+  entity_id?: number | null;
 }
 
 export type EquityPolicyResult =
-  | { ok: true; warnings: string[] }
+  | { ok: true; warnings: string[]; /** Owner exceptions accepted with a valid handle (for the audit log). */ exceptions: string[] }
   | { ok: false; refusal: Record<string, unknown> };
 
 const NOTHING_DONE: Record<EquityPolicyStage, string> = {
@@ -46,10 +59,7 @@ const NOTHING_DONE: Record<EquityPolicyStage, string> = {
   bank: "The transaction was not registered.",
 };
 
-type ExceptionCategory =
-  | "share_capital_change_requires_confirmation"
-  | "dividend_exceeds_retained_earnings"
-  | "dividend_capacity_check_unavailable";
+type ExceptionCategory = EquityExceptionCategory;
 
 /** One owner exception the bookings need, with its refusal and the warning once accepted. */
 interface EquityException {
@@ -153,30 +163,96 @@ async function dividendFloor(
   };
 }
 
-/** Accept the exceptions whose flags are set; refuse the first one that is not. */
-function decide(exceptions: readonly EquityException[], warnings: string[], flags: EquityPolicyFlags): EquityPolicyResult {
-  for (const exception of exceptions) {
-    if (flags[exception.flag] !== true) return { ok: false, refusal: exception.refusal };
+const HANDLE_NEXT_ACTION =
+  "After the owner confirms, retry the same call with the flag and the equity_exception_handle from this refusal " +
+  "(single use, valid 10 minutes, only for these postings).";
+
+/**
+ * Accept the exceptions only when every flag is set AND the single-use handle
+ * a refusal issued for exactly these bookings comes back. Otherwise refuse the
+ * first unflagged exception (others under additional_exceptions) with a fresh handle.
+ */
+function decide(
+  exceptions: readonly EquityException[],
+  warnings: string[],
+  flags: EquityPolicyFlags,
+  runtime: RuntimeSafetyContext | undefined,
+  scope: Omit<EquityExceptionBinding, "categories">,
+): EquityPolicyResult {
+  if (exceptions.length === 0) return { ok: true, warnings, exceptions: [] };
+  const binding: EquityExceptionBinding = { categories: exceptions.map(exception => exception.category), ...scope };
+  const refuse = (primary: EquityException, extra: Record<string, unknown> = {}): EquityPolicyResult => {
+    const others = exceptions.filter(exception => exception !== primary).map(exception => exception.refusal);
+    let handleFields: Record<string, unknown> = {};
+    if (runtime) {
+      try {
+        const handle = issueEquityException(runtime, binding);
+        handleFields = { equity_exception_handle: handle, equity_exception_expires_at: planHandleExpiresAt(handle) };
+      } catch (error) {
+        if (!(error instanceof PlanStoreError)) throw error;
+        handleFields = { equity_exception_unavailable: error.code };
+      }
+    }
+    return {
+      ok: false,
+      refusal: {
+        ...primary.refusal,
+        ...(others.length > 0 ? { additional_exceptions: others } : {}),
+        ...extra,
+        ...handleFields,
+        next_action: `${String(primary.refusal.next_action)} ${HANDLE_NEXT_ACTION}`,
+      },
+    };
+  };
+  const unflagged = exceptions.find(exception => flags[exception.flag] !== true);
+  if (unflagged) return refuse(unflagged);
+  const primary = exceptions[0]!;
+  if (!runtime) {
+    return {
+      ok: false,
+      refusal: {
+        error: "Equity exception approval runtime unavailable",
+        category: "runtime_safety_context_required",
+        exceptions: binding.categories,
+        mutation_occurred: false,
+      },
+    };
+  }
+  if (flags.equity_exception_handle === undefined) {
+    return refuse(primary, {
+      exception_detail: "The flag alone is not accepted; pass the equity_exception_handle from this refusal after the owner confirmed.",
+    });
+  }
+  let outcome: "ok" | "mismatch";
+  try {
+    outcome = consumeEquityException(runtime, flags.equity_exception_handle, binding);
+  } catch (error) {
+    if (!(error instanceof PlanStoreError)) throw error;
+    return refuse(primary, { handle_error: error.code, exception_detail: `The equity_exception_handle was not accepted: ${error.message}` });
+  }
+  if (outcome === "mismatch") {
+    return refuse(primary, {
+      handle_error: "equity_exception_mismatch",
+      exception_detail: "The equity_exception_handle was issued for other postings, date, currency, step or exception. The old handle is used up.",
+    });
   }
   for (const exception of exceptions) {
     if (exception.acceptedWarning) warnings.push(exception.acceptedWarning);
   }
-  return { ok: true, warnings };
+  return { ok: true, warnings, exceptions: binding.categories };
 }
 
 export async function evaluateEquityJournalPolicy(
   api: ApiContext,
   accounts: readonly Account[],
   input: EquityPolicyInput,
+  runtime?: RuntimeSafetyContext,
 ): Promise<EquityPolicyResult> {
   const nothingDone = NOTHING_DONE[input.stage];
   // A live 2026 incident: an agent "corrected" correct 2018 share-capital
   // entries it read without the opening journal, and booked a paid dividend
   // over retained earnings.
   const shareCapitalAccounts = shareCapitalAccountsTouched(input.postings, accounts);
-  if (shareCapitalAccounts.length > 0 && input.share_capital_change_confirmed !== true) {
-    return { ok: false, refusal: shareCapitalException(shareCapitalAccounts, nothingDone).refusal };
-  }
   const warnings: string[] = [];
   const exceptions: EquityException[] = [];
   if (shareCapitalAccounts.length > 0) exceptions.push(shareCapitalException(shareCapitalAccounts, nothingDone));
@@ -194,7 +270,13 @@ export async function evaluateEquityJournalPolicy(
     if (result.exception) exceptions.push(result.exception);
     if (result.warning) warnings.push(result.warning);
   }
-  return decide(exceptions, warnings, input);
+  return decide(exceptions, warnings, input, runtime, {
+    stage: input.stage,
+    entity_id: input.entity_id ?? null,
+    effective_date: input.effective_date,
+    currency: (input.cl_currencies_id || "EUR").toUpperCase(),
+    posting_signature: postingSignature(input.postings),
+  });
 }
 
 /** Transaction fields the bank guard reads (a live row or a reviewed snapshot). */
@@ -207,8 +289,10 @@ export interface EquityBankTransaction {
 export interface EquityBankApproval {
   shareCapitalChangeConfirmed?: boolean;
   dividendOverLimitAcknowledged?: boolean;
-  /** Receives the advisory warnings of an accepted registration. */
-  onWarnings?: (warnings: string[]) => void;
+  /** The equity_exception_handle from the refusal (never sent to the API). */
+  exceptionHandle?: string;
+  /** Receives the warnings and the accepted exceptions of an accepted registration. */
+  onAccepted?: (accepted: { warnings: string[]; exceptions: string[] }) => void;
 }
 
 /** Guard TransactionsApi.confirm calls before writing; throws ProtectedEquityDistributionError. */
@@ -239,11 +323,17 @@ export class ProtectedEquityDistributionError extends Error {
 export async function evaluateEquityBankDistribution(
   api: ApiContext,
   accounts: readonly Account[],
-  input: { transaction: EquityBankTransaction; distributions: readonly TransactionDistribution[]; flags: EquityPolicyFlags },
+  input: {
+    transactionId: number;
+    transaction: EquityBankTransaction;
+    distributions: readonly TransactionDistribution[];
+    flags: EquityPolicyFlags;
+  },
+  runtime?: RuntimeSafetyContext,
 ): Promise<EquityPolicyResult> {
   const rows = input.distributions.filter(d => d.related_table === "accounts" && typeof d.related_id === "number");
   const warnings: string[] = [];
-  if (rows.length === 0) return { ok: true, warnings };
+  if (rows.length === 0) return { ok: true, warnings, exceptions: [] };
   const nothingDone = NOTHING_DONE.bank;
   const exceptions: EquityException[] = [];
   const shareCapitalAccounts = shareCapitalAccountsTouched(
@@ -274,22 +364,30 @@ export async function evaluateEquityBankDistribution(
     if (result.exception) exceptions.push(result.exception);
     if (result.warning) warnings.push(result.warning);
   }
-  return decide(exceptions, warnings, input.flags);
+  return decide(exceptions, warnings, input.flags, runtime, {
+    stage: "bank",
+    entity_id: input.transactionId,
+    effective_date: input.transaction.date ?? "",
+    currency: (input.transaction.cl_currencies_id || "EUR").toUpperCase(),
+    posting_signature: rows.map(row => `${row.related_id}|${row.related_sub_id ?? ""}||${Math.round(row.amount * 100)}`).sort(),
+  });
 }
 
 /** The TransactionsApi guard for one connection's API context. */
-export function createAccountDistributionGuard(api: ApiContext): AccountDistributionGuard {
-  return async ({ transaction, distributions, approval }) => {
+export function createAccountDistributionGuard(api: ApiContext, runtime?: RuntimeSafetyContext): AccountDistributionGuard {
+  return async ({ transactionId, transaction, distributions, approval }) => {
     const accounts = await api.readonly.getAccounts();
     const result = await evaluateEquityBankDistribution(api, accounts, {
+      transactionId,
       transaction,
       distributions,
       flags: {
         share_capital_change_confirmed: approval?.shareCapitalChangeConfirmed,
         dividend_over_limit_acknowledged: approval?.dividendOverLimitAcknowledged,
+        equity_exception_handle: approval?.exceptionHandle,
       },
-    });
+    }, runtime);
     if (!result.ok) throw new ProtectedEquityDistributionError(result.refusal);
-    if (result.warnings.length > 0) approval?.onWarnings?.(result.warnings);
+    approval?.onAccepted?.({ warnings: result.warnings, exceptions: result.exceptions });
   };
 }

@@ -17,6 +17,8 @@ import { registerPurchaseInvoiceTools } from "./crud/purchase-invoices.js";
 import type { UpdateClientPayload } from "./crud/clients.js";
 import type { BatchConfirmJournalsPayload } from "./crud/journals.js";
 import { ProtectedEquityDistributionError } from "../equity-journal-policy.js";
+import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
+import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { isoDateString } from "./crud/shared.js";
 import { parseMcpResponse, UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
@@ -47,7 +49,7 @@ interface CrudToolHarnessOverrides {
 }
 
 // Generic so each spread override stays visible on the returned `api` type.
-function getCrudToolHarness<O extends CrudToolHarnessOverrides = {}>(toolName: string, overrides?: O) {
+function getCrudToolHarness<O extends CrudToolHarnessOverrides = {}>(toolName: string, overrides?: O, runtime?: RuntimeSafetyContext) {
   const api = {
     transactions: {
       get: vi.fn(),
@@ -98,7 +100,7 @@ function getCrudToolHarness<O extends CrudToolHarnessOverrides = {}>(toolName: s
   };
   const server = { registerTool: vi.fn() };
 
-  registerCrudTools(server as never, api as never);
+  registerCrudTools(server as never, api as never, undefined, runtime);
 
   const call = server.registerTool.mock.calls.find(([name]) => name === toolName);
   if (!call) throw new Error(`${toolName} tool was not registered`);
@@ -1056,8 +1058,8 @@ describe("structured JSON-compatible inputs", () => {
   it("confirm_transaction returns the equity refusal and passes the owner's acknowledgement (A2)", async () => {
     const refusal = { error: "Dividend exceeds retained earnings", category: "dividend_exceeds_retained_earnings" };
     const confirm = vi.fn().mockRejectedValueOnce(new ProtectedEquityDistributionError(refusal))
-      .mockImplementationOnce(async (_id: number, _dist: unknown, options: { equityApproval?: { onWarnings?: (w: string[]) => void } }) => {
-        options.equityApproval?.onWarnings?.(["Dividend exceeds retained earnings by 84.81 EUR"]);
+      .mockImplementationOnce(async (_id: number, _dist: unknown, options: { equityApproval?: { onAccepted?: (a: { warnings: string[]; exceptions: string[] }) => void } }) => {
+        options.equityApproval?.onAccepted?.({ warnings: ["Dividend exceeds retained earnings by 84.81 EUR"], exceptions: ["dividend_exceeds_retained_earnings"] });
         return { code: 0, messages: [] };
       });
     const { handler } = getCrudToolHarness("confirm_transaction", {
@@ -1068,10 +1070,10 @@ describe("structured JSON-compatible inputs", () => {
     const held = await handler({ id: 1, distributions }) as { content: Array<{ text: string }>; isError?: boolean };
     expect(held.isError).toBe(true);
     expect(held.content[0]!.text).toContain("dividend_exceeds_retained_earnings");
-    const done = await handler({ id: 1, distributions, dividend_over_limit_acknowledged: true }) as { content: Array<{ text: string }>; isError?: boolean };
+    const done = await handler({ id: 1, distributions, dividend_over_limit_acknowledged: true, equity_exception_handle: "h-1" }) as { content: Array<{ text: string }>; isError?: boolean };
     expect(done.isError).toBeUndefined();
     expect(confirm).toHaveBeenLastCalledWith(1, distributions, expect.objectContaining({
-      equityApproval: expect.objectContaining({ dividendOverLimitAcknowledged: true }),
+      equityApproval: expect.objectContaining({ dividendOverLimitAcknowledged: true, exceptionHandle: "h-1" }),
     }));
     expect(done.content[0]!.text).toContain("84.81");
   });
@@ -4242,13 +4244,15 @@ describe("create_journal equity guards", () => {
     id: 1, effective_date: "2025-12-01", registered: true, is_deleted: false,
     postings: [{ accounts_id: 2960, type: "C", amount: 415.19 }, { accounts_id: 1020, type: "D", amount: 415.19 }],
   }];
-  const harness = () => getCrudToolHarness("create_journal", {
+  const harness = (runtime: RuntimeSafetyContext = createTestRuntimeSafetyContext()) => getCrudToolHarness("create_journal", {
     readonly: { getAccounts: vi.fn().mockResolvedValue(equityChart), getAccountDimensions: vi.fn().mockResolvedValue([]) },
     journals: {
       create: vi.fn().mockResolvedValue({ code: 0, messages: [], created_object_id: 77 }),
       listAllWithPostings: vi.fn().mockResolvedValue(ledger),
     },
-  });
+  }, runtime);
+  const handleOf = (result: unknown) =>
+    (parseMcpResponse((result as { content: Array<{ text: string }> }).content[0]!.text) as { equity_exception_handle?: string }).equity_exception_handle;
   const shareCapitalFix = {
     effective_date: "2026-05-02",
     postings: [{ accounts_id: 2950, type: "D", amount: 2500 }, { accounts_id: 2900, type: "C", amount: 2500 }],
@@ -4268,7 +4272,8 @@ describe("create_journal equity guards", () => {
 
   it("creates a share-capital journal once confirmed, without sending the flag to the API", async () => {
     const { api, handler } = harness();
-    const result = await handler({ ...shareCapitalFix, share_capital_change_confirmed: true }) as { isError?: boolean };
+    const handle = handleOf(await handler(shareCapitalFix));
+    const result = await handler({ ...shareCapitalFix, share_capital_change_confirmed: true, equity_exception_handle: handle }) as { isError?: boolean };
     expect(result.isError).toBeUndefined();
     expect(api.journals.create).toHaveBeenCalledWith({
       effective_date: "2026-05-02", cl_currencies_id: "EUR",
@@ -4287,7 +4292,8 @@ describe("create_journal equity guards", () => {
 
   it("records an acknowledged over-limit payout with a warning", async () => {
     const { api, handler } = harness();
-    const result = await handler({ ...dividend(500), dividend_over_limit_acknowledged: true }) as { content: Array<{ text: string }> };
+    const handle = handleOf(await handler(dividend(500)));
+    const result = await handler({ ...dividend(500), dividend_over_limit_acknowledged: true, equity_exception_handle: handle }) as { content: Array<{ text: string }> };
     expect(api.journals.create).toHaveBeenCalledTimes(1);
     expect(result.content[0]!.text).toContain("exceeds retained earnings by 84.81");
   });
@@ -4361,6 +4367,11 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
       invalidateListCache: vi.fn(),
       update: vi.fn(async () => ({ code: 0, messages: [] })),
       confirm: vi.fn(async (id: number) => { store.get(id)!.registered = true; return { code: 0, messages: [] }; }),
+      create: vi.fn(async (payload: Omit<J, "id" | "registered" | "is_deleted">) => {
+        const id = 100 + store.size;
+        store.set(id, { ...structuredClone(payload), id, registered: false, is_deleted: false });
+        return { code: 0, messages: [], created_object_id: id };
+      }),
     };
     const readonly = { getAccounts: vi.fn().mockResolvedValue(chart), getAccountDimensions: vi.fn().mockResolvedValue([]) };
     return { journals, readonly, store };
@@ -4466,6 +4477,115 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     const held = await handler({ effective_date: "2026-06-12", postings: dividendPostings(500) });
     expect(text(held)).toContain("dividend_exceeds_retained_earnings");
     expect(text(held)).toContain("-300");
+  });
+
+  describe("single-use equity exception handle (A3)", () => {
+    type Refusal = { category?: string; equity_exception_handle?: string; handle_error?: string; exception_detail?: string; additional_exceptions?: unknown[] };
+    const payload = (r: unknown) => parseMcpResponse(text(r)) as Refusal;
+    const tools = (l: ReturnType<typeof ledger>, runtime: RuntimeSafetyContext) => ({
+      create: getCrudToolHarness("create_journal", { journals: l.journals, readonly: l.readonly }, runtime).handler,
+      confirm: getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly }, runtime).handler,
+    });
+    const dividendJournal = (amount: number) => ({ effective_date: "2026-06-12", postings: dividendPostings(amount) });
+
+    it("refuses the flag on a first call and returns a handle; nothing is created", async () => {
+      const l = ledger([]);
+      const { create } = tools(l, createTestRuntimeSafetyContext());
+      const first = payload(await create({ ...dividendJournal(500), dividend_over_limit_acknowledged: true }));
+      expect(first.category).toBe("dividend_exceeds_retained_earnings");
+      expect(first.equity_exception_handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(first.exception_detail).toContain("flag alone is not accepted");
+      expect(l.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("creates with the flag and the handle; another amount is a mismatch and burns the handle", async () => {
+      const l = ledger([]);
+      const { create } = tools(l, createTestRuntimeSafetyContext());
+      const handle = payload(await create(dividendJournal(500))).equity_exception_handle;
+      const mismatch = payload(await create({ ...dividendJournal(600), dividend_over_limit_acknowledged: true, equity_exception_handle: handle }));
+      expect(mismatch.handle_error).toBe("equity_exception_mismatch");
+      expect(mismatch.equity_exception_handle).not.toBe(handle);
+      const reused = payload(await create({ ...dividendJournal(500), dividend_over_limit_acknowledged: true, equity_exception_handle: handle }));
+      expect(reused.handle_error).toBe("plan_handle_consumed");
+      expect(l.journals.create).not.toHaveBeenCalled();
+      const fresh = payload(await create(dividendJournal(500))).equity_exception_handle;
+      const created = await create({ ...dividendJournal(500), dividend_over_limit_acknowledged: true, equity_exception_handle: fresh });
+      expect(isError(created)).toBe(false);
+      expect(text(created)).toContain("exceeds retained earnings by 84.81");
+      expect(l.journals.create).toHaveBeenCalledTimes(1);
+      expect(l.journals.create.mock.calls[0]![0]).not.toHaveProperty("equity_exception_handle");
+    });
+
+    it("a create handle does not register the draft; confirm's own handle does", async () => {
+      const l = ledger([]);
+      const { create, confirm } = tools(l, createTestRuntimeSafetyContext());
+      const createHandle = payload(await create(dividendJournal(500))).equity_exception_handle;
+      const created = await create({ ...dividendJournal(500), dividend_over_limit_acknowledged: true, equity_exception_handle: createHandle });
+      const id = (parseMcpResponse(text(created)) as { id: number }).id;
+      const freshCreateHandle = payload(await create(dividendJournal(500))).equity_exception_handle;
+      const wrongStep = payload(await confirm({ id, dividend_over_limit_acknowledged: true, equity_exception_handle: freshCreateHandle }));
+      expect(wrongStep.handle_error).toBe("equity_exception_mismatch");
+      expect(l.journals.confirm).not.toHaveBeenCalled();
+      const confirmHandle = payload(await confirm({ id })).equity_exception_handle;
+      const done = await confirm({ id, dividend_over_limit_acknowledged: true, equity_exception_handle: confirmHandle });
+      expect(isError(done)).toBe(false);
+      expect(l.journals.confirm).toHaveBeenCalledWith(id);
+    });
+
+    it("an expired handle is refused with a new one", async () => {
+      const l = ledger([]);
+      const runtime = createTestRuntimeSafetyContext();
+      const { create } = tools(l, runtime);
+      const handle = payload(await create(dividendJournal(500))).equity_exception_handle;
+      runtime.advanceTime(600_001);
+      const expired = payload(await create({ ...dividendJournal(500), dividend_over_limit_acknowledged: true, equity_exception_handle: handle }));
+      expect(expired.handle_error).toBe("plan_handle_expired");
+      expect(expired.equity_exception_handle).toBeDefined();
+      expect(l.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("confirm_journal registers the second 300 draft with the acknowledgement and its handle (184.81 short)", async () => {
+      const l = ledger([draft(10, dividendPostings(300)), draft(11, dividendPostings(300))]);
+      const { confirm } = tools(l, createTestRuntimeSafetyContext());
+      await confirm({ id: 10 });
+      const handle = payload(await confirm({ id: 11 })).equity_exception_handle;
+      const done = await confirm({ id: 11, dividend_over_limit_acknowledged: true, equity_exception_handle: handle });
+      expect(isError(done)).toBe(false);
+      expect(text(done)).toContain("184.81");
+      expect(l.journals.confirm).toHaveBeenCalledTimes(2);
+    });
+
+    it("share capital and an over-limit dividend in one journal: one refusal lists both, one handle covers both", async () => {
+      const l = ledger([]);
+      const { create } = tools(l, createTestRuntimeSafetyContext());
+      const journal = { effective_date: "2026-06-12", postings: [
+        { accounts_id: 2950, type: "D", amount: 2500 }, { accounts_id: 2900, type: "C", amount: 2500 }, ...dividendPostings(500),
+      ] };
+      const first = payload(await create(journal));
+      expect(first.category).toBe("share_capital_change_requires_confirmation");
+      expect(first.additional_exceptions).toEqual([expect.objectContaining({ category: "dividend_exceeds_retained_earnings" })]);
+      const onlyShare = payload(await create({ ...journal, share_capital_change_confirmed: true, equity_exception_handle: first.equity_exception_handle }));
+      expect(onlyShare.category).toBe("dividend_exceeds_retained_earnings");
+      const done = await create({ ...journal, share_capital_change_confirmed: true, dividend_over_limit_acknowledged: true, equity_exception_handle: onlyShare.equity_exception_handle });
+      expect(isError(done)).toBe(false);
+      expect(l.journals.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("an ordinary journal never touches the plan store", async () => {
+      const l = ledger([]);
+      const runtime = createTestRuntimeSafetyContext();
+      const { create } = tools(l, runtime);
+      await create({ effective_date: "2026-06-12", postings: [{ accounts_id: 5000, type: "D", amount: 5 }, { accounts_id: 1020, type: "C", amount: 5 }] });
+      expect(runtime.planStore.stats).toEqual({ active: 0, tombstones: 0 });
+    });
+
+    it("without a runtime a flagged exception is refused, never accepted on the flag alone", async () => {
+      const l = ledger([]);
+      const { handler } = getCrudToolHarness("create_journal", { journals: l.journals, readonly: l.readonly });
+      const result = payload(await handler({ ...dividendJournal(500), dividend_over_limit_acknowledged: true }));
+      expect(result.category).toBe("runtime_safety_context_required");
+      expect(l.journals.create).not.toHaveBeenCalled();
+    });
   });
 
   it("does not drop the journals cache for a journal without equity postings (A4)", async () => {

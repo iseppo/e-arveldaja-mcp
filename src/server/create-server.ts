@@ -345,7 +345,7 @@ export async function createMcpServer(
   });
   // Equity guards on bank registrations to equity accounts (every caller of confirm).
   for (const context of connectionContexts) {
-    context.transactions.setAccountDistributionGuard(createAccountDistributionGuard(context));
+    context.transactions.setAccountDistributionGuard(createAccountDistributionGuard(context, runtimeSafetyContext));
   }
 
   const instructions = buildServerInstructions({ setupMode, toolExposure, toolProfile });

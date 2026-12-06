@@ -25,6 +25,7 @@ import {
 } from "../../bank-posting-duplicate-guard.js";
 import type { ApiContext } from "./shared.js";
 import type { Account, Posting } from "../../types/api.js";
+import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import {
   coerceId,
   idParam,
@@ -54,13 +55,21 @@ function journalTitleLengthError(title: unknown) {
 
 const shareCapitalConfirmedParam = z.boolean().optional().describe(
   "Set true only after the owner confirmed that this share-capital change mirrors a business-register (äriregister) change. " +
-  "Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first.",
+  "Historical share-capital entries usually look wrong only when read without the opening-balance (INITIAL) journal: check that first. " +
+  "Works only with the equity_exception_handle from the refusal.",
 );
 const dividendAcknowledgedParam = z.boolean().optional().describe(
   "Set true only after the owner reviewed the shortfall: to record a dividend already paid although it exceeds retained earnings " +
   "(ÄS §157), once the owner decided how the excess is returned or set off; or for a non-dividend correction against retained " +
-  "earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package.",
+  "earnings (prior-period error, RPS §10). Never use it to book a new dividend: use prepare_dividend_package. " +
+  "Works only with the equity_exception_handle from the refusal.",
 );
+const equityExceptionHandleParam = z.string().optional().describe(
+  "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
+);
+/** Audit detail of an accepted equity exception. */
+const equityAudit = (exceptions: readonly string[]) =>
+  exceptions.length > 0 ? { equity_exception: { categories: exceptions, acknowledged: true } } : {};
 
 /** Postings the guard reads: deleted rows of a fetched draft do not count. */
 function livePostings(postings: readonly Posting[] | undefined): Posting[] {
@@ -89,7 +98,7 @@ export interface BatchConfirmJournalsPayload {
   results: BatchConfirmJournalResult[];
 }
 
-export function registerJournalTools(server: McpServer, api: ApiContext): void {
+export function registerJournalTools(server: McpServer, api: ApiContext, runtimeSafetyContext?: RuntimeSafetyContext): void {
   // =====================
   // JOURNALS
   // =====================
@@ -197,7 +206,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
   registerTool(server, "create_journal",
     "Create a journal entry with postings. Equity guards: a journal touching share capital (2900) or unpaid share capital (2950) is held until " +
     "share_capital_change_confirmed is true; a dividend-shaped journal (debit retained earnings/result 2960/2970, credit an asset or liability) is held when it would " +
-    "take the registered retained-earnings balance below zero. For a new dividend use prepare_dividend_package (full ÄS §157 check).", {
+    "take the registered retained-earnings balance below zero. An owner exception needs the flag plus the single-use equity_exception_handle the refusal returns. " +
+    "For a new dividend use prepare_dividend_package (full ÄS §157 check).", {
     title: z.string().optional().describe(`Journal entry title (max ${JOURNAL_TITLE_MAX_LENGTH} characters — the API rejects longer titles)`),
     effective_date: isoDateString("Entry date (YYYY-MM-DD)"),
     clients_id: z.number().optional().describe("Related client ID"),
@@ -212,6 +222,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     block_on_duplicate: z.boolean().optional().describe("Refuse creation when a bank posting looks like an already-booked duplicate (default false: warn only)."),
     share_capital_change_confirmed: shareCapitalConfirmedParam,
     dividend_over_limit_acknowledged: dividendAcknowledgedParam,
+    equity_exception_handle: equityExceptionHandleParam,
   }, { ...create, title: "Create Journal" }, async (rawParams) => {
     const params = desandboxAllStrings(rawParams);
     const titleError = journalTitleLengthError(params.title);
@@ -237,8 +248,9 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       cl_currencies_id: params.cl_currencies_id,
       share_capital_change_confirmed: params.share_capital_change_confirmed,
       dividend_over_limit_acknowledged: params.dividend_over_limit_acknowledged,
+      equity_exception_handle: params.equity_exception_handle,
       stage: "create",
-    });
+    }, runtimeSafetyContext);
     if (!equity.ok) return toolError(equity.refusal);
     const equityWarnings = equity.warnings;
     const isEurJournal = (params.cl_currencies_id ?? "EUR").toUpperCase() === "EUR";
@@ -343,6 +355,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       block_on_duplicate: _blockOnDuplicate,
       share_capital_change_confirmed: _shareCapitalConfirmed,
       dividend_over_limit_acknowledged: _dividendAcknowledged,
+      equity_exception_handle: _equityExceptionHandle,
       ...journalFields
     } = params;
     const result = await api.journals.create({
@@ -357,8 +370,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
       details: {
         effective_date: params.effective_date, title: params.title,
         document_number: params.document_number,
-        ...(params.share_capital_change_confirmed === true ? { share_capital_change_confirmed: true } : {}),
-        ...(params.dividend_over_limit_acknowledged === true ? { dividend_over_limit_acknowledged: true } : {}),
+        ...equityAudit(equity.exceptions),
         postings: postings.map(p => ({
           accounts_id: p.accounts_id,
           type: p.type,
@@ -461,7 +473,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     data: jsonObjectInput.describe("Object with fields to update."),
     share_capital_change_confirmed: shareCapitalConfirmedParam,
     dividend_over_limit_acknowledged: dividendAcknowledgedParam,
-  }, { ...mutate, title: "Update Journal" }, async ({ id, data, share_capital_change_confirmed, dividend_over_limit_acknowledged }) => {
+    equity_exception_handle: equityExceptionHandleParam,
+  }, { ...mutate, title: "Update Journal" }, async ({ id, data, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
     const parsed = desandboxAllStrings(parseJsonObject(data, "data"));
     const titleError = journalTitleLengthError(parsed.title);
     if (titleError) return titleError;
@@ -470,6 +483,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     const current = await api.journals.get(id);
     const isConfirmed = current.registered === true;
     const equityWarnings: string[] = [];
+    let equityExceptions: string[] = [];
     const updateErrors = validateUpdateFields(parsed, "journal", { isConfirmed });
     if (updateErrors.length > 0) {
       if (isConfirmed && Object.keys(parsed).length > 0) {
@@ -509,16 +523,19 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
         cl_currencies_id: (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id,
         share_capital_change_confirmed,
         dividend_over_limit_acknowledged,
+        equity_exception_handle,
         stage: "update",
-      });
+        entity_id: id,
+      }, runtimeSafetyContext);
       if (!equity.ok) return toolError(equity.refusal);
       equityWarnings.push(...equity.warnings);
+      equityExceptions = equity.exceptions;
     }
     const result = await api.journals.update(id, parsed);
     logAudit({
       tool: "update_journal", action: "UPDATED", entity_type: "journal", entity_id: id,
       summary: `Updated journal ${id}`,
-      details: { fields_changed: Object.keys(parsed) },
+      details: { fields_changed: Object.keys(parsed), ...equityAudit(equityExceptions) },
     });
     return toolResponse({
       action: "updated",
@@ -538,11 +555,13 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
     ...idParam.shape,
     share_capital_change_confirmed: shareCapitalConfirmedParam,
     dividend_over_limit_acknowledged: dividendAcknowledgedParam,
-  }, { ...destructive, title: "Confirm Journal" }, async ({ id, share_capital_change_confirmed, dividend_over_limit_acknowledged }) => {
+    equity_exception_handle: equityExceptionHandleParam,
+  }, { ...destructive, title: "Confirm Journal" }, async ({ id, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
     // Fresh read: the guard must see the draft as it will be registered.
     api.journals.invalidateListCache();
     const journal = await api.journals.get(id);
     let warnings: string[] = [];
+    let exceptions: string[] = [];
     if (journal.registered !== true) {
       const accounts = await api.readonly.getAccounts();
       const equity = await evaluateEquityJournalPolicy(api, accounts, {
@@ -551,19 +570,19 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
         cl_currencies_id: journal.cl_currencies_id,
         share_capital_change_confirmed,
         dividend_over_limit_acknowledged,
+        equity_exception_handle,
         stage: "confirm",
-      });
+        entity_id: id,
+      }, runtimeSafetyContext);
       if (!equity.ok) return toolError(equity.refusal);
       warnings = equity.warnings;
+      exceptions = equity.exceptions;
     }
     const result = await api.journals.confirm(id);
     logAudit({
       tool: "confirm_journal", action: "CONFIRMED", entity_type: "journal", entity_id: id,
       summary: `Confirmed journal ${id}`,
-      details: {
-        ...(share_capital_change_confirmed === true ? { share_capital_change_confirmed: true } : {}),
-        ...(dividend_over_limit_acknowledged === true ? { dividend_over_limit_acknowledged: true } : {}),
-      },
+      details: equityAudit(exceptions),
     });
     return toolResponse({
       action: "confirmed",
@@ -636,7 +655,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext): void {
             effective_date: journal.effective_date,
             cl_currencies_id: journal.cl_currencies_id,
             stage: "confirm",
-          });
+            entity_id: id,
+          }, runtimeSafetyContext);
           if (!equity.ok) {
             results.push({
               id,

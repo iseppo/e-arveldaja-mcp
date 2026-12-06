@@ -13,6 +13,7 @@ import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
 import { createAccountDistributionGuard, ProtectedEquityDistributionError } from "../equity-journal-policy.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { BankTransactionMaterialSnapshot } from "../banking/transaction-material-snapshot.js";
+import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -1180,11 +1181,16 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
       },
     };
     const api = new TransactionsApi(client);
-    api.setAccountDistributionGuard(createAccountDistributionGuard(context as unknown as ApiContext));
+    api.setAccountDistributionGuard(createAccountDistributionGuard(context as unknown as ApiContext, createTestRuntimeSafetyContext()));
     const registered = () => patchCalls.filter(call => call.path === "/transactions/1/register");
     return { api, context, registered };
   }
   const row = (related_id: number, amount: number) => [{ related_table: "accounts", related_id, amount }];
+  const refusalOf = async (attempt: Promise<unknown>): Promise<Record<string, unknown>> => {
+    const failure = await attempt.then(() => undefined, (error: unknown) => error);
+    if (!(failure instanceof ProtectedEquityDistributionError)) throw new Error("expected an equity refusal");
+    return failure.refusal;
+  };
 
   it("refuses an outgoing 500 EUR row to 2960 against 415.19 (-84.81) and registers nothing", async () => {
     const { api, registered } = setup(OUT);
@@ -1199,9 +1205,23 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
   it("registers the same row with the owner's acknowledgement and reports the shortfall", async () => {
     const { api, registered } = setup(OUT);
     const warnings: string[] = [];
-    await api.confirm(1, row(2960, 500), { equityApproval: { dividendOverLimitAcknowledged: true, onWarnings: lines => warnings.push(...lines) } });
+    const exceptionHandle = (await refusalOf(api.confirm(1, row(2960, 500)))).equity_exception_handle as string;
+    await api.confirm(1, row(2960, 500), {
+      equityApproval: { dividendOverLimitAcknowledged: true, exceptionHandle, onAccepted: accepted => warnings.push(...accepted.warnings) },
+    });
     expect(registered()).toHaveLength(1);
     expect(warnings.join(" ")).toContain("84.81");
+  });
+
+  it("refuses the acknowledgement without the handle from the refusal (A3)", async () => {
+    const { api, registered } = setup(OUT);
+    const failure = await refusalOf(api.confirm(1, row(2960, 500), { equityApproval: { dividendOverLimitAcknowledged: true } }));
+    expect(failure).toMatchObject({ category: "dividend_exceeds_retained_earnings", exception_detail: expect.stringContaining("flag alone") });
+    const other = await refusalOf(api.confirm(1, row(2960, 600), {
+      equityApproval: { dividendOverLimitAcknowledged: true, exceptionHandle: failure.equity_exception_handle as string },
+    }));
+    expect(other).toMatchObject({ handle_error: "equity_exception_mismatch" });
+    expect(registered()).toEqual([]);
   });
 
   it("treats a row without a direction marker as money out", async () => {
@@ -1215,7 +1235,8 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
     const failure = await api.confirm(1, row(2950, 2500)).catch((error: unknown) => error);
     expect((failure as ProtectedEquityDistributionError).refusal).toMatchObject({ category: "share_capital_change_requires_confirmation" });
     expect(registered()).toEqual([]);
-    await api.confirm(1, row(2950, 2500), { equityApproval: { shareCapitalChangeConfirmed: true } });
+    const exceptionHandle = (failure as ProtectedEquityDistributionError).refusal.equity_exception_handle as string;
+    await api.confirm(1, row(2950, 2500), { equityApproval: { shareCapitalChangeConfirmed: true, exceptionHandle } });
     expect(registered()).toHaveLength(1);
   });
 
