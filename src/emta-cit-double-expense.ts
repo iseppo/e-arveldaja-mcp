@@ -222,14 +222,6 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
   for (const candidate of candidates) {
     const { journal, posting, amount } = candidate;
     if (journal.effective_date > dateTo) break;
-    const correction = corrected.get(candidate);
-    if (correction) {
-      // Its own correction settles its own amount, from this line on.
-      if (allocatedDebits.has(correction.debit)) {
-        used.set(correction.debit.accounts_id, (used.get(correction.debit.accounts_id) ?? 0) + correction.amount);
-      }
-      continue;
-    }
     const months = new Set([journal.effective_date.slice(0, 7), previousMonth(journal.effective_date)]);
     const evidenceFor = (liability: number): Array<(typeof dividendTax)[number]> => {
       const window = dividendTax.filter(d => d.liability === liability && months.has(d.month) && !usedEvidence.has(d));
@@ -250,6 +242,16 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
     const monthPayouts = payouts.filter(p => p.date.startsWith(`${payoutMonth}-`) && !usedPayouts.has(p));
     const single = monthPayouts.find(p => taxMatches([p]));
     const payoutEvidence = taxMatches(monthPayouts) ? monthPayouts : single ? [single] : [];
+    const correction = corrected.get(candidate);
+    if (correction) {
+      // Its own correction settles its own amount, from this line on, and keeps the
+      // payout that backs it, so a later JTM cannot reuse that payout (Astra full2 B).
+      if (allocatedDebits.has(correction.debit)) {
+        used.set(correction.debit.accounts_id, (used.get(correction.debit.accounts_id) ?? 0) + correction.amount);
+      }
+      payoutEvidence.forEach(p => usedPayouts.add(p));
+      continue;
+    }
     // A payout alone does not say which liability the tax was accrued on:
     // with several open enough, no correction is proposed.
     const coveringLiabilities = accounts.citLiability.filter(l => openAt(l, date) >= amount);

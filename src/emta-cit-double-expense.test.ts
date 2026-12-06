@@ -313,6 +313,19 @@ describe("detectEmtaCitDoubleExpense", () => {
     });
   });
 
+  it("a corrected JTM keeps its payout: a second unrelated same-month JTM gets no proposal (Astra full2 B)", () => {
+    // 440 accrued; the May payout of 780 carries 780 × 22/78 = 220 tax, charged by EMTA in June
+    // and already corrected D 2656 / C 5830. Another, legitimate 220 JTM arrives in June too.
+    const accrual = makeJournal("2026-04-30", [makePosting(8900, "D", 440), makePosting(2656, "C", 440)], { id: 601 });
+    const mayPayout = makeJournal("2026-05-20", [makePosting(2650, "D", 780), makePosting(1020, "C", 780)], { id: 602 });
+    const dividendJtm = makeJournal("2026-06-10", [makePosting(5830, "D", 220), makePosting(1516, "C", 220)], { id: 603, operation_type: "EMTA_PREPAYMENT" });
+    const fixed = makeJournal("2026-06-11", [makePosting(2656, "D", 220), makePosting(5830, "C", 220)], { id: 604 });
+    const otherJtm = makeJournal("2026-06-20", [makePosting(5830, "D", 220), makePosting(1516, "C", 220)], { id: 605, operation_type: "EMTA_PREPAYMENT" });
+    const findings = detect([accrual, mayPayout, dividendJtm, fixed, otherJtm]);
+    expect(findings.filter(f => f.proposed_correction !== undefined)).toEqual([]);
+    expect(findings.every(f => f.dividend_payout_journal_ids.length === 0)).toBe(true);
+  });
+
   it("prefers the liability account that has the matching dividend tax journal", () => {
     const other = makeJournal("2026-01-05", [makePosting(2960, "D", 300), makePosting(2655, "C", 300)], { id: 507 });
     const on2656 = { ...dividend, postings: [makePosting(8900, "D", 112.82), makePosting(2656, "C", 112.82)] };
