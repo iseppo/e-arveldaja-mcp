@@ -239,4 +239,12 @@ describe("unknownNamedNumber (Astra D1)", () => {
     expect([...invoiceNumbersNamedInText("Arve nr 127 - 15.03.2026")]).toEqual(["127"]);
     expect([...invoiceNumbersNamedInText("Arve nr 127 – 240,00 EUR")]).toEqual(["127"]);
   });
+
+  it("keeps an amount with a currency after a dash as payment detail (Astra full2 verify D)", () => {
+    for (const text of ["Arve nr 127 - 240 EUR", "Arve nr 127 - 240 eur", "Arve nr 127 - 240€", "Arve nr 127 – 240 USD", "Arve nr 127 - 15%"]) {
+      expect([...invoiceNumbersNamedInText(text)], text).toEqual(["127"]);
+      expect(read(text, "127"), text).toBeUndefined();
+    }
+    expect([...invoiceNumbersNamedInText("Arve nr 2026 - 127 240 EUR")]).toEqual(["2026127"]);
+  });
 });

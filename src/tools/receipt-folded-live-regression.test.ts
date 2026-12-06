@@ -218,6 +218,14 @@ describe("receipt bank link and an invoice number not in the books (Astra D1)", 
     expect(fake.api.transactions.confirm).toHaveBeenCalledOnce();
   });
 
+  it("links a payment saying \"Arve nr 127 - <amount> EUR\" to receipt 127 (Astra full2 verify D)", async () => {
+    const fake = transport(gross);
+    const tx = bank(fake, gross, undefined, `Arve nr 127 - ${Math.round(gross)} EUR`);
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, receipt, supplier, suggestion, tx, "create_and_confirm", false, new Set());
+    expect(result.status).toBe("matched");
+    expect(fake.api.transactions.confirm).toHaveBeenCalledOnce();
+  });
+
   it("still holds a payment naming another dashed number (Astra full2 D)", async () => {
     const fake = transport(gross);
     const tx = bank(fake, gross, undefined, "Arve nr 2026 – 128");

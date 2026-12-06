@@ -62,8 +62,9 @@ function paymentDetailTail(token: string, separator: string, after: string): num
 
 // A dash between two digit runs, any dash glyph, optionally spaced ("2026–127", "2026 - 127"), is read as one
 // number "2026-127", as the full-reference matcher joins those tokens (Astra full2 D). Not when the digits after it
-// start a date or amount ("127 - 15.03.2026", "127 – 240,00").
-const DASH_INSIDE_NUMBER = /(?<=\d)[ \t]*[-‐‑‒–—][ \t]*(?=\d+(?!\d|[.,]\d))/gu;
+// start a date or amount ("127 - 15.03.2026", "127 – 240,00", "127 - 240 EUR", "127 - 15%").
+const DASH_INSIDE_NUMBER =
+  /(?<=\d)[ \t]*[-‐‑‒–—][ \t]*(?=\d+(?!\d|[.,]\d)(?![ \t]*(?:%|€|eur(?!\p{L})|usd(?!\p{L})|gbp(?!\p{L}))))/giu;
 
 // How each key was written in the payment text (first spelling), and the skipped detail tokens, kept beside the
 // returned set.
