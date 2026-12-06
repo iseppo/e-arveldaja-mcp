@@ -1310,15 +1310,17 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           });
         }
 
-        // A journal booked by hand (no DIV- key) since the approved report that
-        // already reduces retained earnings by this net amount for this
-        // shareholder is most likely this dividend: never book it twice.
+        // A journal booked by hand since the approved report that already
+        // reduces retained earnings by this net amount for this shareholder is
+        // most likely this dividend: never book it twice. Only the key this
+        // tool generates for the journal's own date and client is exempt; a
+        // hand-made "DIV-001" is a hand booking like any other.
         const requestedNetCents = dividendToCents(net_dividend);
         const clientOf = new Map(allJournals.map(j => [j.id, j.clients_id]));
         const existingCandidates = lg1Components.distributions_since_report.filter(row => {
           if (row.journal_id === null || dividendToCents(row.d) !== requestedNetCents) return false;
-          if ((row.document_number ?? "").startsWith("DIV-")) return false;
           const client = clientOf.get(row.journal_id);
+          if (client != null && row.document_number === formatDocNumber({ ns: "DIV", id: `${row.effective_date}-${client}` })) return false;
           return client == null || client === shareholder_client_id;
         });
         if (existingCandidates.length > 0) {

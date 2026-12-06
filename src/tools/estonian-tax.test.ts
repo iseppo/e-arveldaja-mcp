@@ -2716,6 +2716,21 @@ describe("prepare_dividend_package approved-report anchor", () => {
       expect(failed).toBe(false);
     });
 
+    it("treats a hand-numbered DIV- journal as a candidate; only the canonical key of its own date and client is exempt", async () => {
+      const handNumbered = dividend(207, "2026-06-01", 7800, 2200, { document_number: "DIV-001", clients_id: 42 });
+      const { api, call } = setup([...books(), handNumbered]);
+      const { data } = await call(ask);
+      expect(data.error_code).toBe("possible_existing_dividend_journal");
+      expect((data.candidate_journals as Candidate[]).map(c => c.journal_id)).toEqual([207]);
+      expect(data.plan_handle).toBeUndefined();
+      expect(api.journals.create).not.toHaveBeenCalled();
+      // A canonical-looking key whose date does not agree with the journal's own date is not exempt either.
+      const redated = dividend(208, "2026-03-01", 7800, 2200, { document_number: "DIV-2026-02-01-42", clients_id: 42 });
+      const second = await setup([...books(), redated]).call(ask);
+      expect(second.data.error_code).toBe("possible_existing_dividend_journal");
+      expect((second.data.candidate_journals as Candidate[]).map(c => c.journal_id)).toEqual([208]);
+    });
+
     it("counts a draft hand-booked journal", async () => {
       const draft = dividend(206, "2026-06-01", 7800, 2200, { clients_id: 42, registered: false });
       const { data } = await setup([...books(), draft]).call(ask);
