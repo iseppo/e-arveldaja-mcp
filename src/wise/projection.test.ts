@@ -1304,17 +1304,43 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
         const feeCreates = (output: ReturnType<typeof project>) =>
           output.commands.filter(command => command.action === "fee_create_and_confirm").map(command => command.wise_id);
 
-        it("both fee journals booked: no fee is created, each leg lists only its own fee journal", () => {
+        const held = (output: ReturnType<typeof project>) => output.ownershipReviews.map(review => review.fee_leg_journal_ids);
+
+        it("both fee journals booked, original order: no fee is created and both legs are held on the fee journals", () => {
           const output = run(legs, [...registrations, fee1, fee2], { existingTx });
           expect(feeCreates(output)).toEqual([]);
-          expect(output.ownershipReviews.map(review => review.fee_leg_journal_ids)).toEqual([[762], [763]]);
+          expect(held(output)).toEqual([[762, 763], [762, 763]]);
+          // Each leg's reason names the journal with the other leg's number and asks the owner (Astra verify3 M2).
+          expect(output.ownershipReviews[0]!.reason).toContain("Journal 763 carries this transfer's fee label in EUR but not this leg's own (WISE:FEE:TRANSFER-100:EUR-1)");
+          expect(output.ownershipReviews[0]!.reason).toContain("ask the owner whether one of them books this leg's fee (0.5 EUR)");
         });
 
-        it("one fee journal missing: only that leg's fee is created", () => {
-          expect(feeCreates(run(legs, [...registrations, fee1], { existingTx }))).toEqual(["FEE:TRANSFER-100:EUR-2"]);
-          expect(feeCreates(run(legs, [...registrations, fee2], { existingTx }))).toEqual(["FEE:TRANSFER-100:EUR-1"]);
+        it("reversed row order: the leg numbers swap, but no fee is created (Astra verify3 M2)", () => {
+          const output = run([...legs].reverse(), [...registrations, fee1, fee2], { existingTx });
+          expect(feeCreates(output)).toEqual([]);
+          expect(held(output)).toEqual([[762, 763], [762, 763]]);
+        });
+
+        it.each([0, 1])("leg %i exported alone: its fee is held, not created (Astra verify3 M2)", index => {
+          const output = run([legs[index]!], [...registrations, fee1, fee2], { existingTx });
+          expect(feeCreates(output)).toEqual([]);
+          expect(held(output)).toEqual([[762, 763]]);
+          expect(output.ownershipReviews[0]!.reason).toContain("Journals 762, 763 carry this transfer's fee label in EUR");
+        });
+
+        it("one fee journal missing: both legs are held on the booked one, nothing is created", () => {
+          const output = run(legs, [...registrations, fee1], { existingTx });
+          expect(feeCreates(output)).toEqual([]);
+          expect(held(output)).toEqual([[762], [762]]);
+          expect(output.ownershipReviews[1]!.reason).toContain("Journal 762 carries this transfer's fee label in EUR but not this leg's own (WISE:FEE:TRANSFER-100:EUR-2)");
           // Control: no fee journal, both fees are created.
           expect(feeCreates(run(legs, registrations, { existingTx }))).toEqual(["FEE:TRANSFER-100:EUR-1", "FEE:TRANSFER-100:EUR-2"]);
+        });
+
+        it("another currency's or another transfer's fee labels do not hold these legs", () => {
+          const usd = journal(764, [[WISE, "C", 0.6, { currency: "USD", base_amount: 0.55 }], [FEE_DIM, "D", 0.55]], { document_number: "WISE:FEE:TRANSFER-100:USD-1" });
+          const other = journal(765, [[WISE, "C", 0.7], [FEE_DIM, "D", 0.7]], { document_number: "WISE:FEE:TRANSFER-101:EUR-1" });
+          expect(feeCreates(run(legs, [...registrations, usd, other], { existingTx }))).toEqual(["FEE:TRANSFER-100:EUR-1", "FEE:TRANSFER-100:EUR-2"]);
         });
       });
 
@@ -1520,7 +1546,6 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
         main: { leg: { date: "2026-04-10", direction: "OUT", currency: "EUR", amounts: [100, 100.5] }, coverage: [] },
         fee: { leg: { date: "2026-04-10", direction: "OUT", currency: "EUR", amounts: [0.5] }, coverage: [] },
       },
-      own_fee_document_number: "WISE:FEE:TRANSFER-P",
     }]);
   });
 });
