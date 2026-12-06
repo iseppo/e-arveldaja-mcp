@@ -2724,6 +2724,51 @@ describe("prepare_dividend_package approved-report anchor", () => {
     });
   });
 
+  describe("non-calendar financial year (B1)", () => {
+    const nativeClose = () => makeJournal("2026-11-30", [makePosting(9000, "D", 100), makePosting(2970, "C", 100)],
+      { id: 40, title: "Majandusaasta lõpetamine (periood: 01.12.2025-30.11.2026)" });
+    const FY2026 = { approved_report_year: 2026, approved_report_period_end: "2026-11-30", effective_date: "2026-12-10" };
+
+    it("an approved report ending 30.11 backs a December dividend and is cut at its real last day", async () => {
+      const { isError: failed, data } = await setup(books()).call(FY2026);
+      expect(failed, JSON.stringify(data)).toBe(false);
+      expect(data.lg1_components).toMatchObject({ approved_report_period_end: "2026-11-30", ledger_position_at_report_end: 25000 });
+    });
+
+    it("refuses without approved_report_period_end when e-arveldaja's own close names a non-calendar year", async () => {
+      const { api, call } = setup([...books(), nativeClose()]);
+      for (const dry_run of [true, false]) {
+        const { isError: failed, data } = await call({ dry_run, plan_handle: dry_run ? undefined : "x" });
+        expect(failed).toBe(true);
+        if (dry_run) {
+          expect(data.error_code).toBe("approved_report_period_end_required");
+          expect(data.native_periods).toEqual([expect.objectContaining({ to: "2026-11-30" })]);
+        }
+      }
+      expect(api.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("refuses a period end that contradicts e-arveldaja's own close of that year", async () => {
+      const { data } = await setup([...books(), nativeClose()]).call({
+        approved_report_year: 2026, approved_report_period_end: "2026-12-31", effective_date: "2027-01-10",
+      });
+      expect(data.error_code).toBe("approved_report_period_end_conflicts_native_close");
+    });
+
+    it("the period end is bound to the plan", async () => {
+      const { api, call } = setup(books());
+      const preview = await call(FY2026);
+      const executed = await call({ ...FY2026, approved_report_period_end: "2026-12-01", dry_run: false, plan_handle: preview.data.plan_handle });
+      expect(executed.data.error_code).toBe("plan_drift");
+      expect(api.journals.create).not.toHaveBeenCalled();
+    });
+
+    it("refuses a period end outside approved_report_year", async () => {
+      const { data } = await setup(books()).call({ approved_report_year: 2025, approved_report_period_end: "2026-11-30", effective_date: "2026-12-10" });
+      expect(data.error_code).toBe("approved_report_period_end_invalid");
+    });
+  });
+
   // ---- properties ---------------------------------------------------------------
 
   function prng(seed: number) {

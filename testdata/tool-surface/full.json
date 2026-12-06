@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 150,
-    "toolsListBytes": 201575,
-    "descriptionsBytes": 34484,
-    "inputSchemasBytes": 130847,
+    "toolsListBytes": 201943,
+    "descriptionsBytes": 34607,
+    "inputSchemasBytes": 131092,
     "largestTool": {
       "name": "prepare_dividend_package",
-      "bytes": 6073
+      "bytes": 6441
     },
     "serverInstructionsBytes": 1045,
     "promptMetadataBytes": 11696,
@@ -4464,7 +4464,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Calculate dividend CIT (22/78 from 2025-01-01; earlier dates date-gated) and create draft journal entries. Only the NET dividend debits retained earnings; the CIT books as income-tax expense (P&L 'Tulumaks', Kulud 8900–8999). ÄS § 157 lg 1 starts from the owner's APPROVED annual report: pass approved_report_year and, from that report's balance sheet, approved_retained_earnings = line 'Eelmiste perioodide jaotamata kasum (kahjum)' and approved_profit_for_year = line 'Aruandeaasta kasum (kahjum)'. Ask the owner or read them from the approved report; never compute them from the books. The tool cross-checks them against the ledger at that year end (a difference holds the dividend) and subtracts every equity distribution booked since, drafts and later dates included. Hard-blocks a net dividend above that, or a gross (net + CIT) that would push net assets below share capital + restricted reserves (lg 2, unconfirmed and later journals reserved), unless force=true; force never lifts a hold or a ledger imbalance. Reports max_net_dividend. One journal per shareholder+date: identical retry → duplicate, different amount → dividend_key_conflict. A journal booked by hand since the report with the same net for this shareholder refuses possible_existing_dividend_journal (already booked) unless the owner confirms a separate distribution via separate_from_journal_ids. Attach the profit-distribution decision to the journal with attach_document. Previews by default (dry_run=true), returning a single-use plan_handle: after explicit user approval, call with identical inputs, dry_run=false and that handle. Changed inputs or proposed journal refuse with plan_drift; nothing is written.",
+      "description": "Calculate dividend CIT (22/78 from 2025-01-01; earlier dates date-gated) and create draft journal entries. Only the NET dividend debits retained earnings; the CIT books as income-tax expense (P&L 'Tulumaks', Kulud 8900–8999). ÄS § 157 lg 1 starts from the owner's APPROVED annual report: pass approved_report_year and, from that report's balance sheet, approved_retained_earnings = line 'Eelmiste perioodide jaotamata kasum (kahjum)' and approved_profit_for_year = line 'Aruandeaasta kasum (kahjum)'. Ask the owner or read them from the approved report; never compute them from the books. When the financial year does not end on 31 December, also pass approved_report_period_end (its last day, e.g. 2026-11-30). The tool cross-checks them against the ledger at that year end (a difference holds the dividend) and subtracts every equity distribution booked since, drafts and later dates included. Hard-blocks a net dividend above that, or a gross (net + CIT) that would push net assets below share capital + restricted reserves (lg 2, unconfirmed and later journals reserved), unless force=true; force never lifts a hold or a ledger imbalance. Reports max_net_dividend. One journal per shareholder+date: identical retry → duplicate, different amount → dividend_key_conflict. A journal booked by hand since the report with the same net for this shareholder refuses possible_existing_dividend_journal (already booked) unless the owner confirms a separate distribution via separate_from_journal_ids. Attach the profit-distribution decision to the journal with attach_document. Previews by default (dry_run=true), returning a single-use plan_handle: after explicit user approval, call with identical inputs, dry_run=false and that handle. Changed inputs or proposed journal refuse with plan_drift; nothing is written.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4475,6 +4475,10 @@
           "approved_profit_for_year": {
             "description": "Required. EUR, may be negative: balance-sheet line 'Aruandeaasta kasum (kahjum)' of that approved report. From the owner or the report, never computed.",
             "type": "number"
+          },
+          "approved_report_period_end": {
+            "description": "Last day of the financial year of that approved report. Default: 31 December of approved_report_year. Required when the financial year does not end on 31 December (e.g. 2026-11-30).",
+            "type": "string"
           },
           "approved_report_year": {
             "description": "Required. Financial year of the last APPROVED annual report: the dividend year − 1, or − 2 when last year's report is not approved yet.",
