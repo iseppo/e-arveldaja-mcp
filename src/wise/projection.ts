@@ -2194,7 +2194,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       ? ` ${otherNumberedFeeIds.length === 1 ? `Journal ${otherNumberedFeeIds[0]} carries` : `Journals ${otherNumberedFeeIds.join(", ")} carry`} ` +
         `this transfer's fee label in ${feeLeg!.currency} but not this leg's own (${wiseFeeDocumentNumber(legId)}); ` +
         "split-leg numbers follow the export's row order and contents, so ask the owner whether one of them books this leg's fee " +
-        `(${feeLeg!.amounts[0]!} ${feeLeg!.currency}). If one does, the fee is booked and nothing is needed; acknowledge them only when the owner confirms each books another leg's fee.`
+        `(${feeLeg!.amounts[0]!} ${feeLeg!.currency}). If one does, no further fee booking is needed (the principal still needs its own proof); acknowledge them only when the owner confirms each books another leg's fee.`
       : "";
     holdRow(row, {
       ...base,
