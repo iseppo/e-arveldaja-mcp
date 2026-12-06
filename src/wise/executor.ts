@@ -651,6 +651,8 @@ async function runWiseImport(
     ownCompanyClientId,
     allPurchaseInvoices,
     clientResolutions,
+    companyLegalName: invoiceInfoSnapshot?.invoice_company_name ?? undefined,
+    bankAccountLookups,
   };
   let finalProjectionInput: WiseProjectionInput = projectionInput;
   let projected = projectWiseCommands(projectionInput);

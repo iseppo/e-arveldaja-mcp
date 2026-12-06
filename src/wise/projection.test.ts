@@ -2,8 +2,10 @@ import { describe, it, expect } from "vitest";
 import { preflightWiseCsv } from "./preflight.js";
 import { eurAmountAtRate, projectWiseCommands, wiseFxKeys, wisePlanReviewProjection } from "./projection.js";
 import { BookingGuard } from "../booking-guard.js";
-import type { AccountDimension, Journal, Transaction } from "../types/api.js";
+import type { AccountDimension, BankAccount, Journal, Transaction } from "../types/api.js";
 import type { WiseRow, WiseTransferDecision } from "./types.js";
+import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
+import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
 import type { EcbRateRecord, FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { roundMoney } from "../money.js";
 
@@ -1530,5 +1532,114 @@ describe("Wise non-EUR rows and the frozen ECB rate", () => {
     const at110 = project(rows, [], { fxOutcomes: frozen("1.10") }).commands;
     expect(at110[0]).toMatchObject({ create_payload: { currency_rate: 1.1 }, fx: { rate: "1.10", eur_amount: 2.73 } });
     expect(at110).not.toEqual(at105);
+  });
+});
+
+describe("C5 a key-only journal match next to an unconfirmed same-key row on the other bank", () => {
+  const LHV = 200;
+  const COMPANY = "Firma OÜ";
+  const dims = [
+    { id: WISE, accounts_id: 1020, is_deleted: false },
+    { id: LHV, accounts_id: 1020, is_deleted: false },
+    { id: FEE_DIM, accounts_id: 8610, is_deleted: false },
+  ] as AccountDimension[];
+  const transferB = `TRANSFER-B,COMPLETED,IN,"2026-12-01 10:00:00","2026-12-01 10:00:01",0,EUR,,,"${COMPANY}",1000.00,EUR,"${COMPANY}",1000.00,EUR,1,,,,"Money added",`;
+  // LHV row A is confirmed; J_A is its ref-less registration journal (LHV -> Wise).
+  const lhvA = {
+    id: 6001, status: "CONFIRMED", accounts_dimensions_id: LHV, type: "C", amount: 1000, cl_currencies_id: "EUR",
+    date: "2026-11-30", description: "top-up", bank_account_name: COMPANY,
+  } as Transaction;
+  const registration = (id: number, operationsId: number, date: string, extra: Record<string, unknown> = {}) => ({
+    id, registered: true, is_deleted: false, effective_date: date, operation_type: "TRANSACTION", operations_id: operationsId,
+    document_number: null,
+    postings: [
+      { accounts_dimensions_id: LHV, accounts_id: 1020, type: "C", amount: 1000 },
+      { accounts_dimensions_id: WISE, accounts_id: 1020, type: "D", amount: 1000 },
+    ],
+    ...extra,
+  }) as unknown as Journal;
+  const jA = registration(801, 6001, "2026-11-30");
+  // LHV row B: the second top-up, not yet booked.
+  const lhvB = (o: Partial<Transaction> = {}, direction: "CRDT" | "DBIT" = "DBIT") => withSignedCamtMarker({
+    id: 6002, status: "PROJECT", accounts_dimensions_id: LHV, type: "C", amount: 1000, cl_currencies_id: "EUR",
+    date: "2026-12-01", description: "top-up", bank_account_name: COMPANY, bank_account_no: null, ref_number: null, ...o,
+  } as Transaction, direction);
+  const run = (existingTx: Transaction[], journals: Journal[], extra: Partial<Parameters<typeof projectWiseCommands>[0]> = {}) => {
+    const rows = rowsOf([transferB]);
+    const decision = { targetDimensionId: LHV, sourceVerified: true, targetVerified: true, ownershipBasis: "verified_endpoints" } as WiseTransferDecision;
+    return project(rows, existingTx, {
+      accountDimensions: dims,
+      transferDecisions: new Map(rows.map(row => [row, decision])),
+      postingDimensionsSnapshot: new Map(dims.map(dim => [dim.id!, dim])),
+      journalSnapshot: journals,
+      createInterAccountGuard: own => BookingGuard.fromSnapshot({} as never, journals, own),
+      companyLegalName: COMPANY,
+      ...extra,
+    });
+  };
+  const skippedAs = (output: ReturnType<typeof project>, kind: string) => output.skipped.filter(entry => entry.kind === kind).map(entry => entry.wise_id);
+
+  it("holds the Wise row instead of suppressing it by the other transfer's journal", () => {
+    const output = run([lhvA, lhvB()], [jA]);
+    expect(skippedAs(output, "already_journalized")).toEqual([]);
+    expect(output.alreadyJournalized).toEqual([]);
+    expect(output.ownershipReviews).toEqual([expect.objectContaining({
+      wise_id: "TRANSFER-B", code: "wise_transfer_journal_ambiguous", candidate_journal_ids: [801], ledger_transaction_ids: [6002],
+    })]);
+    expect(output.ownershipReviews[0]!.reason).toContain("6002");
+    expect(skippedAs(output, "held")).toEqual(["TRANSFER-B"]);
+  });
+
+  it("holds also when the journal is accepted as the unique legacy candidate", () => {
+    const labelled = registration(801, 6001, "2026-11-30", { document_number: "LHV-BANK-REF-A" });
+    const output = run([lhvA, lhvB()], [labelled]);
+    expect(output.alreadyJournalized).toEqual([]);
+    expect(output.ownershipReviews).toEqual([expect.objectContaining({
+      code: "wise_transfer_journal_ambiguous", candidate_journal_ids: [801], ledger_transaction_ids: [6002],
+    })]);
+  });
+
+  it("without LHV row B the journal still marks the row as already journalized", () => {
+    const output = run([lhvA], [jA]);
+    expect(output.alreadyJournalized.map(entry => entry.existing_journal_id)).toEqual([801]);
+    expect(output.ownershipReviews).toEqual([]);
+  });
+
+  it("with LHV row B confirmed under its own journal the result is unchanged (same-day J_B books it)", () => {
+    const confirmedB = { ...lhvB(), status: "CONFIRMED" } as Transaction;
+    const output = run([lhvA, confirmedB], [jA, registration(802, 6002, "2026-12-01")]);
+    expect(output.alreadyJournalized.map(entry => entry.existing_journal_id)).toEqual([802]);
+    expect(output.ownershipReviews).toEqual([]);
+  });
+
+  it("an acknowledgement of journal J_A releases the hold and the row is imported", () => {
+    const output = run([lhvA, lhvB()], [jA], { acknowledgedJournalHolds: [{ wise_id: "TRANSFER-B", journal_ids: [801] }] });
+    expect(output.commands.map(command => `${command.action}:${command.wise_id}`)).toEqual(["main_create:TRANSFER-B", "inter_account:TRANSFER-B"]);
+    expect(output.alreadyJournalized).toEqual([]);
+  });
+
+  it("an LHV payment to a third party does not hold the row", () => {
+    const output = run([lhvA, lhvB({ bank_account_name: "Klient AS", bank_account_no: "EE471000001020145685" })], [jA]);
+    expect(output.alreadyJournalized.map(entry => entry.existing_journal_id)).toEqual([801]);
+  });
+
+  it("an LHV row moving the same way as the Wise row does not hold it", () => {
+    const output = run([lhvA, lhvB({}, "CRDT")], [jA]);
+    expect(output.alreadyJournalized.map(entry => entry.existing_journal_id)).toEqual([801]);
+  });
+
+  it("an LHV row naming the Wise account's own IBAN counts as the company", () => {
+    const wiseIban = "BE08905767222113";
+    const output = run([lhvA, lhvB({ bank_account_name: "Wise Europe", bank_account_no: wiseIban })], [jA], {
+      bankAccountLookups: buildBankAccountLookups(
+        [{ accounts_dimensions_id: WISE, iban_code: wiseIban, account_no: wiseIban }] as BankAccount[], dims),
+    });
+    expect(output.alreadyJournalized).toEqual([]);
+    expect(output.ownershipReviews[0]).toMatchObject({ ledger_transaction_ids: [6002] });
+  });
+
+  it("a journal labelled with this Wise ID is identity, never held", () => {
+    const output = run([lhvA, lhvB()], [registration(801, 6001, "2026-11-30", { document_number: "WISE:TRANSFER-B" })]);
+    expect(output.alreadyJournalized.map(entry => entry.existing_journal_id)).toEqual([801]);
   });
 });

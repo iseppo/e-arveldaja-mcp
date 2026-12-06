@@ -14,7 +14,10 @@ import { canonicalRefNumber } from "../ref-number.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH, weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 import { isNonVoidTransaction, isProjectTransaction } from "../transaction-status.js";
 import { bankReferenceLookupKey, journalDocumentReferenceKeys } from "../camt/duplicate-identity.js";
-import { buildInterAccountJournalIndex, normalizeReference, UNKNOWN_JOURNAL_ID } from "../tools/inter-account-utils.js";
+import { buildInterAccountJournalIndex, normalizeReference, UNKNOWN_JOURNAL_ID, type BankAccountLookups } from "../tools/inter-account-utils.js";
+import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
+import { sameCompanyIdentity } from "../company-name.js";
+import { counterpartyIbanOf } from "../banking/reconciliation/inter-account-matcher.js";
 import { toUtcDay } from "../date-utils.js";
 import { findRegistrationJournal } from "../banking/receipt-ledger-check.js";
 import { journalBankDirection, provenBankDirection } from "../bank-transaction-journal-direction.js";
@@ -381,6 +384,11 @@ export interface WiseProjectionInput {
    * whose rate is missing or failed (wise_fx_rate_unavailable); never a
    * guessed rate. Omitted only by the operation layer's preliminary passes. */
   readonly fxOutcomes?: FrozenFxOutcomes;
+  /** Company name (invoice_info) and own bank-account lookups: identify a stored
+   * PROJECT row on the counterpart bank as another own transfer (C5). Without
+   * the name every same-key PROJECT row counts (fail closed). */
+  readonly companyLegalName?: string;
+  readonly bankAccountLookups?: BankAccountLookups;
 }
 
 /** A row booked as an ordinary payment needs a client to be confirmable:
@@ -814,6 +822,8 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     allPurchaseInvoices,
     clientResolutions,
     fxOutcomes,
+    companyLegalName,
+    bankAccountLookups,
   } = input;
   const accounts_dimensions_id = accountsDimensionsId;
   const knownWiseLabels = knownWiseLabelsFor(allRows, existingTx);
@@ -1408,7 +1418,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // journal, and neither file contains the other transfer, each import
     // still sees that journal as unique and both are recorded as booked by it.
     // Only an import whose CSV holds both, or a ledger holding a stored row of
-    // the other, is protected.
+    // the other, is protected. A ledger holding an unconfirmed row of the other
+    // transfer on the counterpart bank is protected too (unbookedCounterpartRows):
+    // a key-only match is then held. The residual gap is a second transfer with
+    // no stored row on either bank account.
     const statementKeys = allRows.map(row => ({ row, amounts: wiseRowAmounts(row), date: wiseRowDate(row) }));
     const storedWiseKeys = existingTx.flatMap(tx => {
       if (!isNonVoidTransaction(tx) || tx.accounts_dimensions_id !== accounts_dimensions_id || typeof tx.amount !== "number") return [];
@@ -1418,6 +1431,30 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         fee.description?.split(" ")[0] === tag.replace(/^WISE:/, "WISE:FEE:")).map(fee => fee.amount);
       return [{ amounts: [tx.amount, ...fees.flatMap(fee => [tx.amount - fee, tx.amount + fee])], date: tx.date ?? "" }];
     });
+    // Unconfirmed rows on the counterpart bank that may be the other leg of a
+    // second same-key transfer: same amount within one day, not moving the same
+    // way as the Wise row, paid to or from the company itself (C5).
+    const unbookedCounterpartRows = (row: WiseRow, targetDimensionId: number, journalId: number): number[] => {
+      // A journal labelled with this row's Wise ID is identity evidence, never held.
+      const journal = journalSnapshot.find(candidate => candidate.id === journalId);
+      if (journal !== undefined && journalLabelledWithWiseId(journal, row.id)) return [];
+      const amounts = new Set(wiseRowAmounts(row).map(cents));
+      const rowDirection = sourceDirectionForWiseDirection(row.direction) === "IN" ? "incoming" : "outgoing";
+      return existingTx.filter(tx => {
+        if (!isNonVoidTransaction(tx) || tx.status !== "PROJECT" || tx.accounts_dimensions_id !== targetDimensionId) return false;
+        if (typeof tx.amount !== "number" || !amounts.has(cents(tx.amount)) || !withinOneDay(tx.date, wiseRowDate(row))) return false;
+        if (signedBankTransactionDirection(tx) === rowDirection) return false;
+        if (companyLegalName === undefined) return true;
+        const iban = counterpartyIbanOf(tx);
+        return (iban !== "" && bankAccountLookups?.ownIbanToDimension.get(iban)?.has(accounts_dimensions_id) === true) ||
+          sameCompanyIdentity(tx.bank_account_name, companyLegalName);
+      }).map(tx => tx.id!).sort((left, right) => left - right);
+    };
+    const secondTransferReason = (journalId: number, rowIds: number[]): string =>
+      `Journal ${journalId} books one same-amount transfer between these accounts, but unconfirmed bank row(s) ` +
+      `${rowIds.join(", ")} on the other account carry the same amount within one day, so this may be a second transfer. ` +
+      `If those rows are a leftover mirror of the booked transfer, delete them after the owner approves and re-run. ` +
+      `If this is a second transfer, re-run with acknowledged_journal_holds for journal ${journalId} so this row is imported.`;
     for (const entry of [...created]) {
       const row = entry.source_row;
       if (!row || entry.status !== "would_create") continue;
@@ -1510,13 +1547,15 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       // its fee keeps the fee out of the plan: confirming it would expense
       // the fee twice if that journal is this transfer.
       const pushJournalReview = (code: "wise_transfer_journal_ambiguous" | "wise_transfer_journal_inconsistent",
-        reason: string, candidateIds: number[]): boolean => {
+        reason: string, candidateIds: number[], ledgerTransactionIds: number[] = []): boolean => {
+        const ledgerEvidence = ledgerTransactionIds.length > 0 ? { ledger_transaction_ids: ledgerTransactionIds } : {};
         const acknowledged = acknowledgedIds.get(row.id);
         if (code === "wise_transfer_journal_ambiguous" && acknowledged !== undefined && candidateIds.every(id => acknowledged.has(id))) {
           pendingReleaseReviews.set(row, forRow(row, {
             ...reviewFor(code, reason),
             candidate_journal_ids: candidateIds,
             candidates: candidateIds.map(describeCandidate),
+            ...ledgerEvidence,
           }));
           return true;
         }
@@ -1531,6 +1570,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
           candidate_journal_ids: candidateIds,
           candidates: candidateIds.map(describeCandidate),
           ...(feeHeldIds.length > 0 ? { fee_held_journal_ids: feeHeldIds } : {}),
+          ...ledgerEvidence,
         }));
         return false;
       };
@@ -1572,15 +1612,32 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         if (resolution.status === "ambiguous_refless" || otherLabelled || matchUncovered) {
           const candidateIds = laneBCandidateIds(targetDimensionId, wiseRowAmounts(row), entry.date);
           existingJournalId = uniqueLegacyJournalId(candidateIds);
-          if (existingJournalId === undefined) {
+          const secondRows = existingJournalId === undefined ? [] : unbookedCounterpartRows(row, targetDimensionId, existingJournalId);
+          if (existingJournalId === undefined || secondRows.length > 0) {
+            const reason = existingJournalId === undefined
+              ? WISE_TRANSFER_JOURNAL_AMBIGUOUS_REASON
+              : secondTransferReason(existingJournalId, secondRows);
+            existingJournalId = undefined;
             // Released only by an acknowledgement (the hold pass decides);
             // never an assertion: the row is created under its reviewed treatment.
-            if (!pushJournalReview("wise_transfer_journal_ambiguous", WISE_TRANSFER_JOURNAL_AMBIGUOUS_REASON, candidateIds)) continue;
+            if (!pushJournalReview("wise_transfer_journal_ambiguous", reason, candidateIds, secondRows)) continue;
           } else {
             uniqueLegacy = true;
           }
         } else {
           existingJournalId = resolution.status === "matched" ? resolution.journal_id : undefined;
+          // A key-only (ref-less) match next to an unconfirmed same-key row on
+          // the other bank may be another transfer's journal (C5).
+          const secondRows = resolution.status === "matched" && resolution.matched_on !== "reference"
+            ? unbookedCounterpartRows(row, targetDimensionId, resolution.journal_id)
+            : [];
+          if (existingJournalId !== undefined && secondRows.length > 0) {
+            const journalId = existingJournalId;
+            existingJournalId = undefined;
+            const candidateIds = [...new Set([journalId, ...laneBCandidateIds(targetDimensionId, wiseRowAmounts(row), entry.date)])]
+              .sort((left, right) => left - right);
+            if (!pushJournalReview("wise_transfer_journal_ambiguous", secondTransferReason(journalId, secondRows), candidateIds, secondRows)) continue;
+          }
         }
       }
       // Exact-reference identity is independent of the amount keys above: a
