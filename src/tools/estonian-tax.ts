@@ -959,18 +959,6 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       const reportYear = approved_report_year ??
         (approved_report_period_end !== undefined ? Number(approved_report_period_end.slice(0, 4)) : undefined);
       const reportEnd = approved_report_period_end ?? (reportYear !== undefined ? `${reportYear}-12-31` : undefined);
-      if (reportEnd !== undefined) {
-        const yearProblem = approvedReportEndProblem(reportEnd, effective_date);
-        if (yearProblem) {
-          return toolError({
-            error: yearProblem,
-            error_code: "approved_report_year_out_of_range",
-            compliance_notes: complianceNotes,
-            hint: "Pass the year of the last annual report the shareholders approved (and approved_report_period_end when it does not end on 31 December): " +
-              "it must end before the dividend date, at most two years before the dividend year.",
-          });
-        }
-      }
 
       const cit = dividendCit(net_dividend, citRate);
       const grossDividend = roundMoney(net_dividend + cit);
@@ -1134,6 +1122,22 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
               native_periods: describePeriods(ofYear),
               compliance_notes: complianceNotes,
               hint: "Pass approved_report_period_end equal to the last day of the approved report's financial year as e-arveldaja closed it.",
+            });
+          }
+        }
+
+        // After the native-period holds: on books whose own close ends on
+        // another day than 31.12, a missing period end is the problem to report,
+        // not the 31.12 default falling outside the range.
+        if (reportEnd !== undefined) {
+          const yearProblem = approvedReportEndProblem(reportEnd, effective_date);
+          if (yearProblem) {
+            return toolError({
+              error: yearProblem,
+              error_code: "approved_report_year_out_of_range",
+              compliance_notes: complianceNotes,
+              hint: "Pass the year of the last annual report the shareholders approved (and approved_report_period_end when it does not end on 31 December): " +
+                "it must end before the dividend date, at most two years before the dividend year.",
             });
           }
         }
