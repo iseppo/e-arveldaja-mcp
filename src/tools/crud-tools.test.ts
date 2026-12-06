@@ -1591,6 +1591,32 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
   });
 
+  it("returns an equity refusal after a replacement, restores the previous client and registers nothing", async () => {
+    const refusal = { error: "Dividend exceeds retained earnings", category: "dividend_exceeds_retained_earnings" };
+    const get = vi.fn()
+      .mockResolvedValueOnce({ id: 1, clients_id: 17 })
+      .mockResolvedValue({ id: 1, clients_id: 42 });
+    const confirm = vi.fn().mockRejectedValue(new ProtectedEquityDistributionError(refusal));
+    const { api, handler } = getCrudToolHarness("confirm_transaction", {
+      transactions: { get, update: vi.fn().mockResolvedValue({}), confirm },
+      readonly: {
+        getAccounts: vi.fn().mockResolvedValue([{ id: 2960, name_est: "Jaotamata kasum", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true }]),
+        getAccountDimensions: vi.fn().mockResolvedValue([]),
+      },
+    });
+    const result = await handler({
+      id: 1, clients_id: 42, replace_client: true,
+      distributions: [{ related_table: "accounts", related_id: 2960, amount: 300 }],
+    }) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ category: "dividend_exceeds_retained_earnings" });
+    expect(api.transactions.update).toHaveBeenCalledTimes(2);
+    expect(api.transactions.update).toHaveBeenNthCalledWith(1, 1, { clients_id: 42 });
+    expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: 17 });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
+  });
+
   it("surfaces an invoice client mismatch after a replacement and restores the previous client", async () => {
     const mismatch = new LinkedInvoiceClientMismatchError({
       transactionId: 1, transactionClientsId: 42, invoiceTable: "sale_invoices", invoiceId: 77, invoiceClientsId: 99,
