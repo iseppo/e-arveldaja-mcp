@@ -4,6 +4,7 @@ import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCit
 import type { Journal } from "./types/api.js";
 
 const CHART = [
+  makeAccount(1020, "D", "Varad", "Pank"),
   makeAccount(1516, "D", "Varad", "Ettemaksukonto"),
   makeAccount(2655, "C", "Kohustused", "Dividenditulumaksu viitvõlg"),
   makeAccount(2656, "C", "Kohustused", "Dividenditulumaksu võlg"),
@@ -22,18 +23,20 @@ const dividend = makeJournal("2026-05-12", [
 const emta = makeJournal("2026-06-10", [
   makePosting(5830, "D", 112.82), makePosting(1516, "C", 112.82),
 ], { id: 502, number: 777, operation_type: "EMTA_PREPAYMENT" });
+// The dividend paid out on 20 May: 400 × 22/78 = 112.82 is the JTM EMTA charges on 10 June.
+const payout = makeJournal("2026-05-20", [makePosting(2650, "D", 400), makePosting(1020, "C", 400)], { id: 503 });
 
 const detect = (journals: Journal[], dateFrom = "2026-01-01", dateTo = "2026-12-31") =>
   detectEmtaCitDoubleExpense({ journals, accounts: ACCOUNTS, dateFrom, dateTo });
 
 describe("detectEmtaCitDoubleExpense", () => {
   it("resolves the JTM expense and both dividend tax liability accounts from the chart", () => {
-    expect(ACCOUNTS).toEqual({ jtmExpense: [5830], citLiability: [2655, 2656] });
-    expect(resolveEmtaCitAccounts([])).toEqual({ jtmExpense: [], citLiability: [] });
+    expect(ACCOUNTS).toEqual({ jtmExpense: [5830], citLiability: [2655, 2656], dividendPayable: [2650] });
+    expect(resolveEmtaCitAccounts([])).toEqual({ jtmExpense: [], citLiability: [], dividendPayable: [] });
   });
 
   it("flags the EMTA JTM on 5830 when 2655 is still open and proposes an unbooked D 2655 / C 5830", () => {
-    const [finding, ...rest] = detect([dividend, emta]);
+    const [finding, ...rest] = detect([dividend, payout, emta]);
     expect(rest).toEqual([]);
     expect(finding).toEqual({
       emta_journal_id: 502,
@@ -43,6 +46,7 @@ describe("detectEmtaCitDoubleExpense", () => {
       cit_liability_account: 2655,
       open_liability_credit: 112.82,
       dividend_tax_journal_ids: [501],
+      dividend_payout_journal_ids: [503],
       confidence: "matched_dividend_tax",
       proposed_correction: {
         booked: false,
@@ -109,6 +113,9 @@ describe("detectEmtaCitDoubleExpense", () => {
     const december = makeJournal("2025-12-15", [makePosting(2960, "D", 1772.73), makePosting(8900, "D", 500), makePosting(2650, "C", 1772.73), makePosting(2655, "C", 500)], { id: 701 });
     const fringe = makeJournal("2026-01-10", [makePosting(5830, "D", 40), makePosting(1516, "C", 40)], { id: 702, operation_type: "EMTA_PREPAYMENT" });
     expect(detect([december, fringe], "2026-01-01", "2026-01-31")).toEqual([]);
+    // Also with the December payout booked: its tax (1 772.73 × 22/78 = 500.00) is not the 40 EUR JTM.
+    const decemberPayout = makeJournal("2025-12-20", [makePosting(2650, "D", 1772.73), makePosting(1020, "C", 1772.73)], { id: 703 });
+    expect(detect([december, decemberPayout, fringe], "2026-01-01", "2026-01-31")).toEqual([]);
   });
 
   it("does not flag a combined JTM larger than the dividend tax (dividend tax plus other income tax in one line)", () => {
@@ -119,12 +126,12 @@ describe("detectEmtaCitDoubleExpense", () => {
   it("matches two dividend tax journals that sum to the JTM amount", () => {
     const a = { ...dividend, id: 601, postings: [makePosting(8900, "D", 100), makePosting(2655, "C", 100)] };
     const b = { ...dividend, id: 602, effective_date: "2026-06-03", postings: [makePosting(8900, "D", 12.82), makePosting(2655, "C", 12.82)] };
-    expect(detect([a, b, emta])[0]).toMatchObject({ confidence: "matched_dividend_tax", dividend_tax_journal_ids: [601, 602] });
+    expect(detect([a, b, payout, emta])[0]).toMatchObject({ confidence: "matched_dividend_tax", dividend_tax_journal_ids: [601, 602] });
   });
 
   it("uses the open credit once: a second equal JTM line is not flagged again", () => {
     const second = { ...emta, id: 506, effective_date: "2026-07-10" };
-    expect(detect([dividend, emta, second]).map(f => f.emta_journal_id)).toEqual([502]);
+    expect(detect([dividend, payout, emta, second]).map(f => f.emta_journal_id)).toEqual([502]);
   });
 
   it("does not re-propose a JTM already fixed another way when a later unrelated dividend tax of the same amount is open", () => {
@@ -133,20 +140,20 @@ describe("detectEmtaCitDoubleExpense", () => {
     const october = makeJournal("2026-10-12", [makePosting(8900, "D", 112.82), makePosting(2655, "C", 112.82)], { id: 802 });
     expect(detect([dividend, emta, handFix, october])).toEqual([]);
     // Without the hand fix the June JTM is still flagged.
-    expect(detect([dividend, emta, october]).map(f => f.emta_journal_id)).toEqual([502]);
+    expect(detect([dividend, payout, emta, october]).map(f => f.emta_journal_id)).toEqual([502]);
   });
 
   it("lets one dividend tax journal back only one proposal", () => {
     const opening = makeJournal("2026-01-01", [makePosting(2655, "C", 112.82), makePosting(2960, "D", 112.82)], { id: 803, operation_type: "INITIAL" });
     const second = { ...emta, id: 804, effective_date: "2026-06-20" };
-    const [first, other] = detect([opening, dividend, emta, second]);
+    const [first, other] = detect([opening, dividend, payout, emta, second]);
     expect(first).toMatchObject({ emta_journal_id: 502, confidence: "matched_dividend_tax", dividend_tax_journal_ids: [501] });
     expect(other).toMatchObject({ emta_journal_id: 804, confidence: "open_liability_only", dividend_tax_journal_ids: [] });
     expect(other!.proposed_correction).toBeUndefined();
   });
 
   it("never reports a fake journal id for a dividend tax journal without an id", () => {
-    const [finding] = detect([{ ...dividend, id: undefined }, emta]);
+    const [finding] = detect([{ ...dividend, id: undefined }, payout, emta]);
     expect(finding).toMatchObject({ confidence: "matched_dividend_tax", dividend_tax_journal_ids: [] });
     expect(finding!.proposed_correction).toBeDefined();
   });
@@ -185,9 +192,63 @@ describe("detectEmtaCitDoubleExpense", () => {
     });
   });
 
+  describe("payout linkage (B7, B8)", () => {
+    it("matches instalment payouts: each JTM is the tax on the previous month's payout", () => {
+      const accrual = makeJournal("2026-05-12", [
+        makePosting(2960, "D", 7800), makePosting(8900, "D", 2200),
+        makePosting(2650, "C", 7800), makePosting(2656, "C", 2200),
+      ], { id: 1001 });
+      const payMay = makeJournal("2026-05-20", [makePosting(2650, "D", 3900), makePosting(1020, "C", 3900)], { id: 1002 });
+      const payJune = makeJournal("2026-06-15", [makePosting(2650, "D", 3900), makePosting(1020, "C", 3900)], { id: 1003 });
+      const emtaJune = makeJournal("2026-06-10", [makePosting(5830, "D", 1100), makePosting(1516, "C", 1100)], { id: 1004, operation_type: "EMTA_PREPAYMENT" });
+      const emtaJuly = makeJournal("2026-07-10", [makePosting(5830, "D", 1100), makePosting(1516, "C", 1100)], { id: 1005, operation_type: "EMTA_PREPAYMENT" });
+      const findings = detect([accrual, payMay, payJune, emtaJune, emtaJuly]);
+      expect(findings).toHaveLength(2);
+      expect(findings[0]).toMatchObject({
+        emta_journal_id: 1004, confidence: "matched_dividend_tax", cit_liability_account: 2656,
+        open_liability_credit: 2200, dividend_payout_journal_ids: [1002],
+        proposed_correction: { postings: [{ accounts_id: 2656, type: "D", amount: 1100 }, { accounts_id: 5830, type: "C", amount: 1100 }] },
+      });
+      expect(findings[1]).toMatchObject({
+        emta_journal_id: 1005, confidence: "matched_dividend_tax", cit_liability_account: 2656,
+        open_liability_credit: 1100, dividend_payout_journal_ids: [1003],
+        proposed_correction: { postings: [{ accounts_id: 2656, type: "D", amount: 1100 }, { accounts_id: 5830, type: "C", amount: 1100 }] },
+      });
+      expect(emtaCitDoubleExpenseWarning(findings[0]!)).toContain("1002");
+    });
+
+    it("matches a payout whose accrual is older than a month", () => {
+      const oldAccrual = { ...dividend, id: 1011, effective_date: "2026-03-10" };
+      const latePayout = makeJournal("2026-06-05", [makePosting(2650, "D", 400), makePosting(1020, "C", 400)], { id: 1012 });
+      const emtaJuly = { ...emta, id: 1013, effective_date: "2026-07-10" };
+      const [finding, ...rest] = detect([oldAccrual, latePayout, emtaJuly]);
+      expect(rest).toEqual([]);
+      expect(finding).toMatchObject({
+        confidence: "matched_dividend_tax", dividend_tax_journal_ids: [], dividend_payout_journal_ids: [1012],
+      });
+      expect(finding!.proposed_correction).toBeDefined();
+    });
+
+    it("an accrual of the same amount without a payout keeps the warning but proposes no correction", () => {
+      const accrual = makeJournal("2026-05-12", [
+        makePosting(2960, "D", 780), makePosting(8900, "D", 220),
+        makePosting(2650, "C", 780), makePosting(2656, "C", 220),
+      ], { id: 1021 });
+      const emtaJune = makeJournal("2026-06-10", [makePosting(5830, "D", 220), makePosting(1516, "C", 220)], { id: 1022, operation_type: "EMTA_PREPAYMENT" });
+      const [finding, ...rest] = detect([accrual, emtaJune]);
+      expect(rest).toEqual([]);
+      expect(finding).toMatchObject({ confidence: "accrual_without_payout", dividend_tax_journal_ids: [1021], dividend_payout_journal_ids: [] });
+      expect(finding!.proposed_correction).toBeUndefined();
+      const warning = emtaCitDoubleExpenseWarning(finding!);
+      expect(warning).toContain("no correction is proposed");
+      expect(warning).toContain("2026-05");
+      expect(warning).not.toContain("Suggested correction");
+    });
+  });
+
   it("prefers the liability account that has the matching dividend tax journal", () => {
     const other = makeJournal("2026-01-05", [makePosting(2960, "D", 300), makePosting(2655, "C", 300)], { id: 507 });
     const on2656 = { ...dividend, postings: [makePosting(8900, "D", 112.82), makePosting(2656, "C", 112.82)] };
-    expect(detect([other, on2656, emta])[0]).toMatchObject({ cit_liability_account: 2656, confidence: "matched_dividend_tax" });
+    expect(detect([other, on2656, payout, emta])[0]).toMatchObject({ cit_liability_account: 2656, confidence: "matched_dividend_tax" });
   });
 });

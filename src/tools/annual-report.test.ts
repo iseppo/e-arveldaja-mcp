@@ -2588,11 +2588,14 @@ describe("prepare_year_end_close EMTA dividend tax check", () => {
     makeAccount({ id: 2655, balance_type: "C", account_type_est: "Kohustused", account_type_eng: "Liabilities", name_est: "Dividenditulumaksu viitvõlg", name_eng: "Dividend tax" }),
     makeAccount({ id: 5830, balance_type: "D", account_type_est: "Kulud", account_type_eng: "Expenses", name_est: "Tulumaks ettevõtlusega mitteseotud kuludelt", name_eng: "Income tax on non-business expenses" }),
     makeAccount({ id: 8900, balance_type: "D", account_type_est: "Kulud", account_type_eng: "Expenses", name_est: "Tulumaks", name_eng: "Income tax" }),
+    makeAccount({ id: 2650, balance_type: "C", account_type_est: "Kohustused", account_type_eng: "Liabilities", name_est: "Dividendivõlad", name_eng: "Dividends payable" }),
   ];
   const emtaJournals = [
     makeJournal("2025-03-12", [makePosting(8900, "D", 28.2), makePosting(2655, "C", 28.2)], { id: 2001, registered: true }),
     makeJournal("2025-04-10", [makePosting(5830, "D", 28.2), makePosting(1516, "C", 28.2)], { id: 2002, registered: true, operation_type: "EMTA_PREPAYMENT" }),
     makeJournal("2025-04-01", [makePosting(1516, "D", 28.2), makePosting(1020, "C", 28.2)], { id: 2003, registered: true }),
+    // The March payout whose CIT (100 × 22/78 = 28.21, within 1 cent) EMTA charged in April.
+    makeJournal("2025-03-20", [makePosting(2650, "D", 100), makePosting(1020, "C", 100)], { id: 2004, registered: true }),
   ];
 
   it("lists the finding and a warning in the preview, outside the plan binding", async () => {

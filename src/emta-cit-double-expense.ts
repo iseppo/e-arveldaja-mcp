@@ -1,5 +1,6 @@
 import type { Account, Journal, Posting } from "./types/api.js";
 import { roundMoney } from "./money.js";
+import { getCitRateForDate } from "./estonian-tax-rules.js";
 
 /**
  * Read-only check for a dividend income tax that is expensed twice.
@@ -23,14 +24,23 @@ import { roundMoney } from "./money.js";
  *    same JTM account and amount: the latest unallocated one dated on or
  *    before the correction, else the earliest unallocated one after it. So an
  *    old correction never cancels a newer JTM of the same amount.
- * 2. `matched_dividend_tax`: a registered D 89xx / C liability journal of
- *    exactly X (or several summing to X) is dated in the EMTA journal's month
- *    or the month before (each such journal backs one finding only), and that
- *    liability still has an open credit ≥ X: registered credits dated on or
- *    before the EMTA journal minus every registered debit up to dateTo, minus
- *    what earlier findings used.
- *    Only this case carries a proposed correction.
- * 3. `open_liability_only`: no such journal, but the liability's open credit
+ * Evidence:
+ * - accrual: a registered D 89xx / C liability journal of exactly X (or
+ *   several summing to X) dated in the EMTA journal's month or the month
+ *   before;
+ * - payout: the JTM EMTA charges on the 10th is the tax on the dividends PAID
+ *   in the previous month (TuMS § 54), so registered non-EMTA journals dated
+ *   in the calendar month before the EMTA journal with a debit on a dividend
+ *   payable account whose CIT (net × the rate of the payout date) equals X
+ *   within 1 cent: all of that month's unused payouts together, else one.
+ * Each accrual and each payout backs one finding only. Open credit = the
+ * liability's registered credits dated on or before the EMTA journal minus
+ * every registered debit up to dateTo, minus what earlier findings used.
+ * 2. `matched_dividend_tax`: payout evidence and an open credit ≥ X. Only
+ *    this case carries a proposed correction.
+ * 2a. `accrual_without_payout`: accrual evidence, no payout, open credit ≥ X.
+ *    A warning only: an amount coincidence must not get a correction.
+ * 3. `open_liability_only`: no evidence at all, but the liability's open credit
  *    equals X exactly (for example an opening balance carried the tax). A
  *    warning for the owner to check, with no proposed correction: a legitimate
  *    5830 JTM (fringe benefits, non-business expenses) must not get one just
@@ -44,13 +54,17 @@ const JTM_EXPENSE_ACCOUNT = 5830;
 const CIT_LIABILITY_ACCOUNTS = [2655, 2656];
 const JTM_EXPENSE_NAME = /ettevõtlusega mitteseotud kuludelt/i;
 const CIT_LIABILITY_NAME = /^dividenditulumaksu (?:viit)?v[õo]lg$/i;
+/** Standard chart: 2650 Dividendivõlad (the pattern of resolveDividendPayableAccount). */
+const DIVIDEND_PAYABLE_ACCOUNT = 2650;
+const DIVIDEND_PAYABLE_NAME = /^dividendiv[õo]lad$/i;
 
 export interface EmtaCitAccounts {
   readonly jtmExpense: readonly number[];
   readonly citLiability: readonly number[];
+  readonly dividendPayable: readonly number[];
 }
 
-/** JTM expense (Kulud) and dividend tax liability (Kohustused) accounts present in the chart, by number or name. */
+/** JTM expense (Kulud), dividend tax liability and dividend payable (Kohustused) accounts present in the chart, by number or name. */
 export function resolveEmtaCitAccounts(accounts: readonly Account[]): EmtaCitAccounts {
   const pick = (type: string, ids: readonly number[], name: RegExp) => accounts
     .filter(a => a.account_type_est === type && (ids.includes(a.id) || name.test(a.name_est ?? "")))
@@ -59,6 +73,7 @@ export function resolveEmtaCitAccounts(accounts: readonly Account[]): EmtaCitAcc
   return {
     jtmExpense: pick("Kulud", [JTM_EXPENSE_ACCOUNT], JTM_EXPENSE_NAME),
     citLiability: pick("Kohustused", CIT_LIABILITY_ACCOUNTS, CIT_LIABILITY_NAME),
+    dividendPayable: pick("Kohustused", [DIVIDEND_PAYABLE_ACCOUNT], DIVIDEND_PAYABLE_NAME),
   };
 }
 
@@ -71,7 +86,9 @@ export interface EmtaCitDoubleExpenseFinding {
   /** Open credit on the liability for this finding (credits up to the EMTA date, debits up to the check date). */
   open_liability_credit: number;
   dividend_tax_journal_ids: number[];
-  confidence: "matched_dividend_tax" | "open_liability_only";
+  /** Dividend payouts of the month before the EMTA journal whose CIT equals the JTM. */
+  dividend_payout_journal_ids: number[];
+  confidence: "matched_dividend_tax" | "accrual_without_payout" | "open_liability_only";
   /** Suggested journal only (never booked); present only for matched_dividend_tax. */
   proposed_correction?: {
     booked: false;
@@ -131,6 +148,9 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
   const dividendTax: Array<{ id: number | null; month: string; liability: number; amount: number }> = [];
   // Each dividend tax journal backs at most one finding.
   const usedEvidence = new Set<(typeof dividendTax)[number]>();
+  // Payouts: debits on a dividend payable account, net cents per journal; each backs one finding.
+  const payouts: Array<{ id: number | null; date: string; net: number }> = [];
+  const usedPayouts = new Set<(typeof payouts)[number]>();
   for (const journal of journals) {
     if (journal.is_deleted === true || journal.operation_type === "EMTA_PREPAYMENT") continue;
     const postings = livePostings(journal);
@@ -139,6 +159,14 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
       if (debit.type !== "D" || !isLiability(debit.accounts_id) || amount === undefined) continue;
       const credit = postings.find(p => p.type === "C" && isJtm(p.accounts_id) && cents(p) === amount);
       if (credit) corrections.push({ jtm: credit.accounts_id, amount, date: journal.effective_date, id: journal.id ?? 0 });
+    }
+    if (isLive(journal)) {
+      const net = postings
+        .filter(p => p.type === "D" && accounts.dividendPayable.includes(p.accounts_id))
+        .map(cents);
+      if (net.length > 0 && net.every(n => n !== undefined)) {
+        payouts.push({ id: journal.id ?? null, date: journal.effective_date, net: net.reduce<number>((sum, n) => sum + n!, 0) });
+      }
     }
     if (!isLive(journal) || !postings.some(p => p.type === "D" && isIncomeTaxExpense(p.accounts_id))) continue;
     for (const credit of postings) {
@@ -180,11 +208,26 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
       return window.length > 1 && window.reduce((sum, d) => sum + d.amount, 0) === amount ? window : [];
     };
     const date = journal.effective_date;
+    const payoutMonth = previousMonth(date);
+    const taxMatches = (group: ReadonlyArray<(typeof payouts)[number]>): boolean => {
+      if (group.length === 0) return false;
+      const rates = group.map(p => getCitRateForDate(p.date));
+      const sumEach = group.reduce((sum, p, i) => sum + Math.round(p.net * rates[i]!.num / rates[i]!.den), 0);
+      const sameRate = rates.every(r => r.num === rates[0]!.num && r.den === rates[0]!.den);
+      const ofSum = Math.round(group.reduce((sum, p) => sum + p.net, 0) * rates[0]!.num / rates[0]!.den);
+      return Math.abs(amount - sumEach) <= 1 || (sameRate && Math.abs(amount - ofSum) <= 1);
+    };
+    const monthPayouts = payouts.filter(p => p.date.startsWith(`${payoutMonth}-`) && !usedPayouts.has(p));
+    const single = monthPayouts.find(p => taxMatches([p]));
+    const payoutEvidence = taxMatches(monthPayouts) ? monthPayouts : single ? [single] : [];
     const liability = accounts.citLiability.find(l => openAt(l, date) >= amount && evidenceFor(l).length > 0)
+      ?? (payoutEvidence.length > 0 ? accounts.citLiability.find(l => openAt(l, date) >= amount) : undefined)
       ?? accounts.citLiability.find(l => openAt(l, date) === amount);
     if (liability === undefined) continue;
     const evidence = evidenceFor(liability);
     evidence.forEach(d => usedEvidence.add(d));
+    const matched = payoutEvidence.length > 0 && openAt(liability, date) >= amount;
+    if (matched) payoutEvidence.forEach(p => usedPayouts.add(p));
     const openBefore = openAt(liability, date);
     used.set(liability, (used.get(liability) ?? 0) + amount);
     if (journal.effective_date < dateFrom) continue;
@@ -197,8 +240,9 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
       cit_liability_account: liability,
       open_liability_credit: roundMoney(openBefore / 100),
       dividend_tax_journal_ids: evidence.flatMap(d => d.id === null ? [] : [d.id]),
-      confidence: evidence.length > 0 ? "matched_dividend_tax" : "open_liability_only",
-      ...(evidence.length > 0 && {
+      dividend_payout_journal_ids: matched ? payoutEvidence.flatMap(p => p.id === null ? [] : [p.id]) : [],
+      confidence: matched ? "matched_dividend_tax" : evidence.length > 0 ? "accrual_without_payout" : "open_liability_only",
+      ...(matched && {
         proposed_correction: {
           booked: false as const,
           effective_date: journal.effective_date,
@@ -220,11 +264,21 @@ export function emtaCitDoubleExpenseWarning(finding: EmtaCitDoubleExpenseFinding
     `debits ${finding.amount} EUR to ${finding.jtm_expense_account} while ${finding.cit_liability_account} still has ` +
     `${finding.open_liability_credit} EUR open`;
   const why = `e-arveldaja's EMTA import books every JTM payment to ${finding.jtm_expense_account} by default. Do not change the EMTA import entry itself.`;
+  if (finding.confidence === "accrual_without_payout") {
+    const ids = finding.dividend_tax_journal_ids.length > 0 ? ` ${finding.dividend_tax_journal_ids.join(", ")}` : "";
+    return `${head}; a dividend tax journal${ids} of that amount exists, but no dividend payout was booked on the dividend payable account in ` +
+      `${previousMonth(finding.emta_date)}. Ask the owner whether this JTM was the dividend tax (TSD annex 7); no correction is proposed. ${why}`;
+  }
   if (!finding.proposed_correction) {
     return `${head}, but no dividend tax journal of that amount was found. Ask the owner whether this JTM was dividend tax; ` +
       `tax on fringe benefits or non-business expenses does belong on ${finding.jtm_expense_account}. No correction is proposed. ${why}`;
   }
-  return `${head}; ${finding.dividend_tax_journal_ids.length > 0 ? `the dividend tax journal ${finding.dividend_tax_journal_ids.join(", ")}` : "a dividend tax journal"} already expensed it on 89xx. ${why} ` +
+  const backing = finding.dividend_tax_journal_ids.length > 0
+    ? `the dividend tax journal ${finding.dividend_tax_journal_ids.join(", ")} already expensed it on 89xx`
+    : finding.dividend_payout_journal_ids.length > 0
+      ? `it is the tax on the dividend payout journal ${finding.dividend_payout_journal_ids.join(", ")} of ${previousMonth(finding.emta_date)}, already expensed on 89xx`
+      : "a dividend tax journal already expensed it on 89xx";
+  return `${head}; ${backing}. ${why} ` +
     `Suggested correction for owner approval (not booked): D ${finding.cit_liability_account} / C ${finding.jtm_expense_account} ` +
     `${finding.amount} EUR on ${finding.emta_date}.`;
 }

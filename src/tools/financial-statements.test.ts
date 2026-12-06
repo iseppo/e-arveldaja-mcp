@@ -1635,6 +1635,7 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
 
   it("reports an EMTA JTM expensed on 5830 while 2655 is open, as a warning and an unbooked correction", async () => {
     const accounts = [
+      makeAccount(2650, "C", "Kohustused", "Dividendivõlad"),
       makeAccount(2655, "C", "Kohustused", "Dividenditulumaksu viitvõlg"),
       makeAccount(5830, "D", "Kulud", "Tulumaks ettevõtlusega mitteseotud kuludelt"),
       makeAccount(8900, "D", "Kulud", "Tulumaks"),
@@ -1642,6 +1643,7 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     const journals = [
       makeJournal("2026-05-12", [makePosting(8900, "D", 56.41), makePosting(2655, "C", 56.41)], { id: 21 }),
       makeJournal("2026-06-10", [makePosting(5830, "D", 56.41), makePosting(1516, "C", 56.41)], { id: 22, operation_type: "EMTA_PREPAYMENT" }),
+      makeJournal("2026-05-20", [makePosting(2650, "D", 200), makePosting(1516, "C", 200)], { id: 23 }),
     ];
     const payload = await run("2026-08", { accounts, journals });
     expect(payload.emta_cit_double_expense).toHaveLength(1);

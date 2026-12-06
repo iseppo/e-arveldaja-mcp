@@ -3608,6 +3608,7 @@ describe("prepare_dividend_package EMTA dividend tax check", () => {
       makeJournal("2025-01-01", [makePosting(1000, "D", 20000), makePosting(2960, "C", 20000)]),
       makeJournal("2026-03-02", [makePosting(2960, "D", 100), makePosting(8900, "D", 28.2), makePosting(2650, "C", 100), makePosting(2656, "C", 28.2)], { id: 3101 }),
       makeJournal("2026-04-10", [makePosting(5830, "D", 28.2), makePosting(1516, "C", 28.2)], { id: 3102, operation_type: "EMTA_PREPAYMENT" }),
+      makeJournal("2026-03-20", [makePosting(2650, "D", 100), makePosting(1000, "C", 100)], { id: 3103 }),
     ], accounts);
     const mock = makeMockServer();
     registerEstonianTaxToolsImpl(mock.server, api, createTestRuntimeSafetyContext());
