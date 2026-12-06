@@ -205,7 +205,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       // the intake lock, uncached, immediately before the create.
       const duplicates = await scanPurchaseIntakeDuplicates(api, {
         supplierClientId: params.clients_id, invoiceNumber: params.number,
-        grossPrice: params.gross_price, invoiceDate: params.create_date, currency: currencyCode,
+        grossPrice: params.gross_price, invoiceDate: params.create_date, currency: currencyCode, zeroGrossIsValue: true,
       });
       const duplicateRefusal = purchaseIntakeDuplicateRefusal(duplicates, params.allow_duplicate_invoice_number);
       if (duplicateRefusal) return toolError(duplicateRefusal satisfies PurchaseInvoiceDuplicateRefusalPayload);
@@ -465,7 +465,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
           supplierClientId: draft.clients_id, invoiceNumber: draft.number ?? "",
           // A totals correction books the approved gross, not the draft's.
           grossPrice: approved_correction?.proposed_gross_price ?? draft.gross_price ?? undefined, invoiceDate: draft.create_date, currency: draft.cl_currencies_id ?? undefined,
-          excludeInvoiceId: id,
+          excludeInvoiceId: id, zeroGrossIsValue: true,
         });
         const duplicateRefusal = purchaseIntakeDuplicateRefusal(duplicates, allow_duplicate_invoice_number);
         if (duplicateRefusal) return toolError({ ...duplicateRefusal, mutation_occurred: false } satisfies PurchaseInvoiceDuplicateRefusalPayload);

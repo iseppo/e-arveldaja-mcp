@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countedNamedNumbers, describeNamedNumbers, exactSplitDistribution, invoiceNumbersNamedInText, otherNamedInvoice, readNamedNumbers, splitPaymentOf, unknownNamedNumber, withLedgerNumbers, type NamedInvoicePoolEntry } from "./document-reference.js";
+import { countedNamedNumbers, describeNamedNumbers, exactSplitDistribution, invoiceNumbersNamedInText, labelledNumberOnInvoice, otherNamedInvoice, readNamedNumbers, splitPaymentOf, unknownNamedNumber, withLedgerNumbers, type NamedInvoicePoolEntry } from "./document-reference.js";
 
 describe("invoiceNumbersNamedInText", () => {
   it("reads the token behind an invoice-number label", () => {
@@ -228,11 +228,15 @@ describe("unknownNamedNumber (Astra D1)", () => {
   });
 
   it("reads an en-dash or spaced hyphen inside the number as one number (Astra full2 D)", () => {
-    for (const text of ["Arve nr 2026–127", "Arve nr 2026 - 127", "Arve nr 2026 – 127", "Arve nr 2026—127", "Arve nr 2026 -127"]) {
-      expect([...invoiceNumbersNamedInText(text)], text).toEqual(["2026127"]);
+    const dashed = [entry(1, "2026-127"), entry(2, "2026-128")];
+    // A spaced dash joins only into a known number (Fable B1): the pool's, or the own number.
+    const named = (text: string) => [...withLedgerNumbers(invoiceNumbersNamedInText(text), dashed)];
+    for (const text of ["Arve nr 2026–127", "Arve nr 2026 - 127", "Arve nr 2026 – 127", "Arve nr 2026—127", "Arve nr 2026 -127", "Arve nr 2026- 127"]) {
+      expect(named(text), text).toEqual(["2026127"]);
       expect(read(text, "2026-127", [entry(1, "2026-127")]), text).toBeUndefined();
+      expect(read(text, "2026-127", []), text).toBeUndefined();
     }
-    expect([...invoiceNumbersNamedInText("Arve nr 2026 – 127, 2026 – 128")]).toEqual(["2026127", "2026128"]);
+    expect(named("Arve nr 2026 – 127, 2026 – 128")).toEqual(["2026127", "2026128"]);
     // A conflicting number written the same way still holds.
     expect(read("Arve nr 2026 – 128", "2026-127", [entry(1, "2026-127")])).toBe("2026-128");
     // A date or amount after a dash stays payment detail.
@@ -245,6 +249,46 @@ describe("unknownNamedNumber (Astra D1)", () => {
       expect([...invoiceNumbersNamedInText(text)], text).toEqual(["127"]);
       expect(read(text, "127"), text).toBeUndefined();
     }
-    expect([...invoiceNumbersNamedInText("Arve nr 2026 - 127 240 EUR")]).toEqual(["2026127"]);
+    expect([...withLedgerNumbers(invoiceNumbersNamedInText("Arve nr 2026 - 127 240 EUR"), [entry(1, "2026-127")])]).toEqual(["2026127"]);
+  });
+
+  describe("a spaced dash joins only into a known invoice number (Fable B1)", () => {
+    const sale = (id: number, number: string): NamedInvoicePoolEntry =>
+      ({ type: "sale_invoice", id, number, clients_id: 9, status: "CONFIRMED", payment_status: null, gross_price: id === 1 ? 100 : 250, currency: "EUR" });
+    const sales = [sale(1, "2026-127"), sale(2, "2026-128")];
+    const own = { type: "sale_invoice" as const, id: 2, clients_id: 9, number: "2026-128" };
+    const named = (text: string) => withLedgerNumbers(invoiceNumbersNamedInText(text), sales);
+
+    it("keeps \"2026-127 - 2026-128\" from collapsing into one number: the payment names 127 and is held on 128", () => {
+      for (const text of ["Arve 2026-127 - 2026-128", "Arve 2026-127 – 2026-128"]) {
+        expect([...named(text)], text).toEqual(["2026127"]);
+        expect(otherNamedInvoice(named(text), own, sales)?.id, text).toBe(1);
+      }
+      const short = [{ ...sale(1, "127") }, { ...sale(2, "128") }];
+      expect(otherNamedInvoice(withLedgerNumbers(invoiceNumbersNamedInText("Arve 127 - 128"), short), { ...own, number: "128" }, short)?.id).toBe(1);
+    });
+
+    it("reads the own number with payment detail after a spaced dash as the own number, never an unknown one", () => {
+      for (const text of ["Arve 2026-128 - 2 osamakse", "Arve 2026-128 - 12 kuud", "Arve 2026-128 - 3 tk", "Arve 2026-128 - 2026",
+        "Arve 2026-128 - 15-03-2026", "Arve 2026-128 - 2026-03-15", "Arve nr 2026-128 - 250"]) {
+        const numbers = named(text);
+        expect([...numbers], text).toEqual(["2026128"]);
+        expect(otherNamedInvoice(numbers, own, sales), text).toBeUndefined();
+        expect(countedNamedNumbers(numbers, 9, "sale_invoice", sales, own.number).size, text).toBe(1);
+        expect(unknownNamedNumber(numbers, 9, "sale_invoice", sales, own.number), text).toBeUndefined();
+      }
+    });
+
+    it("asks about the joined number when neither part is known, and keeps every join of a repeated left part", () => {
+      expect(unknownNamedNumber(named("Arve 2026 – 129"), 9, "sale_invoice", sales, own.number)).toBe("2026-129");
+      expect([...named("Arve 2026 – 128, 2026 – 127")]).toEqual(["2026128", "2026127"]);
+      expect(otherNamedInvoice(named("Arve 2026 – 128, 2026 – 127"), own, sales)?.id).toBe(1);
+    });
+
+    it("lets an invoice match its own number written with a spaced dash", () => {
+      const tx = { clients_id: 9, bank_account_name: null };
+      expect(labelledNumberOnInvoice(invoiceNumbersNamedInText("Arve nr 2026 - 127"), tx, { number: "2026-127", clients_id: 9 })).toBe("2026-127");
+      expect(labelledNumberOnInvoice(invoiceNumbersNamedInText("Arve nr 2026 - 127"), tx, { number: "2026-128", clients_id: 9 })).toBeUndefined();
+    });
   });
 });
