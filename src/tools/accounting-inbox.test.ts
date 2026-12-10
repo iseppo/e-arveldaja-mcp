@@ -3314,6 +3314,7 @@ ${entryXml}
     expect(booked.journal_entry.api_response.created_object_id).toBe(42);
   });
 
+  type HeldOwnerExpensePayload = { plan_handle?: string; error_code?: string };
   it("#65: an owner-expense receipt held for page coverage is never prepared or booked, whatever its answers", async () => {
     const { handler, api, runtime } = ownerExpenseContinuationSetup();
     const answered = ownerExpenseItemWithQuestions({
@@ -3325,18 +3326,18 @@ ${entryXml}
         [ownerExpenseQuestionId(documentQuestion)]: true,
       },
     });
-    const ready = parseMcpResponse((await handler({ action: "prepare_action", review_item_json: answered })).content[0]!.text) as any;
+    const ready = parseToolPayload<HeldOwnerExpensePayload>((await handler({ action: "prepare_action", review_item_json: answered })).content[0]!.text);
     expect(ready.plan_handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
     const heldBySignal = { ...answered, item: { ...answered.item, llm_fallback: { confidence_signals: ["page_coverage_incomplete"] } } };
     const heldByNote = { ...answered, item: { ...answered.item, notes: ["page_coverage_incomplete: page 2 not returned by the parser."] } };
     const before = runtime.planStore.activeCount;
     for (const held of [heldBySignal, heldByNote]) {
-      const prepared = parseMcpResponse((await handler({ action: "prepare_action", review_item_json: held })).content[0]!.text) as any;
+      const prepared = parseToolPayload<HeldOwnerExpensePayload>((await handler({ action: "prepare_action", review_item_json: held })).content[0]!.text);
       expect(prepared.error_code).toBe("page_coverage_incomplete");
       expect(prepared.plan_handle).toBeUndefined();
-      const executed = parseMcpResponse((await handler({
+      const executed = parseToolPayload<HeldOwnerExpensePayload>((await handler({
         action: "execute_review_action", review_item_json: held, plan_handle: ready.plan_handle,
-      })).content[0]!.text) as any;
+      })).content[0]!.text);
       expect(executed.error_code).toBe("page_coverage_incomplete");
     }
     expect(runtime.planStore.activeCount).toBe(before);

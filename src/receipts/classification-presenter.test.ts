@@ -264,10 +264,11 @@ describe("classification apply compact", () => {
       }),
     } as never);
     expect(compact.summary.status).toBe("partial");
-    const warning = compact.summary.warnings.find(entry => entry.code === "transaction_not_booked");
+    const warnings = compact.summary.warnings ?? [];
+    const warning = warnings.find(entry => entry.code === "transaction_not_booked");
     expect(warning).toMatchObject({ item_id: "51" });
     expect(warning!.message).toContain("no currency_rate");
-    expect(compact.summary.warnings.some(entry => entry.item_id === "50")).toBe(false);
+    expect(warnings.some(entry => entry.item_id === "50")).toBe(false);
   });
 
   // The counterparty is remitter-controlled (bank_account_name on an inbound
