@@ -131,6 +131,8 @@ interface EquityException {
   flag: keyof EquityPolicyFlags;
   refusal: Record<string, unknown>;
   acceptedWarning?: string;
+  /** The refusal text offers no flag/handle retry (a prepare_dividend_package draft: delete and re-prepare instead). */
+  noAcknowledgementAdvice?: boolean;
 }
 
 function shareCapitalException(accountsTouched: number[], nothingDone: string): EquityException {
@@ -230,6 +232,7 @@ async function dividendFloor(
               "happened, retry with dividend_over_limit_acknowledged: true after the owner decided how the excess is returned or set off. ") +
             args.nothingDone,
         },
+        ...(args.dividendPackageDraft ? { noAcknowledgementAdvice: true } : {}),
         acceptedWarning:
           `Dividend exceeds retained earnings by ${(-floor.balance_after).toFixed(2)} EUR (ÄS §157 lg 1); booked on the owner's acknowledgement. ` +
           "Document how the excess is returned or set off.",
@@ -280,7 +283,11 @@ function decide(
         ...(others.length > 0 ? { additional_exceptions: others } : {}),
         ...extra,
         ...handleFields,
-        next_action: `${String(primary.refusal.next_action)} ${HANDLE_NEXT_ACTION}`,
+        // Text only: the guard and the handle are unchanged, but a package draft's
+        // refusal points to delete + a fresh prepare_dividend_package, never to a retry.
+        next_action: exceptions.some(exception => exception.noAcknowledgementAdvice)
+          ? String(primary.refusal.next_action)
+          : `${String(primary.refusal.next_action)} ${HANDLE_NEXT_ACTION}`,
       },
     };
   };

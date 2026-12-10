@@ -4960,9 +4960,16 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     expect(refusal.next_action).toContain("run prepare_dividend_package again (fresh preview with the full capacity check");
     expect(refusal.next_action).not.toContain("confirm it again once the close is registered");
     expect(refusal.next_action).not.toContain("Book a new dividend with prepare_dividend_package");
+    // Astra round 3 C2: a package draft is never released by the acknowledgement flag; no retry advice.
+    expect(refusal.next_action).not.toMatch(/retry/i);
+    expect(refusal.next_action).not.toContain("dividend_over_limit_acknowledged");
+    expect(refusal.next_action).not.toContain("equity_exception_handle");
     const hand = ledger([{ ...draft(11, dividendPostings(500)), document_number: "DIV-001" }]);
     const other = getCrudToolHarness("confirm_journal", { journals: hand.journals, readonly: hand.readonly }, createTestRuntimeSafetyContext()).handler;
-    expect((parseMcpResponse(text(await other({ id: 11 }))) as { next_action: string }).next_action).toContain("Book a new dividend with prepare_dividend_package");
+    const handAction = (parseMcpResponse(text(await other({ id: 11 }))) as { next_action: string }).next_action;
+    expect(handAction).toContain("Book a new dividend with prepare_dividend_package");
+    // A non-package booking keeps the acknowledgement route (already-paid payout, prior-period correction).
+    expect(handAction).toContain("retry the same call with the flag and the equity_exception_handle");
   });
 
   it("batch_confirm_journals issues no equity_exception_handle it never returns (Fable A4)", async () => {
