@@ -246,6 +246,8 @@ async function dividendFloor(
   };
 }
 
+const PACKAGE_DRAFT_EXCEPTION_DETAIL =
+  "A prepare_dividend_package draft is not confirmed with the acknowledgement or a handle: after owner approval delete it and run prepare_dividend_package again.";
 const HANDLE_NEXT_ACTION =
   "After the owner confirms, retry the same call with the flag and the equity_exception_handle from this refusal " +
   "(single use, valid 10 minutes, only for these postings).";
@@ -264,6 +266,7 @@ function decide(
 ): EquityPolicyResult {
   if (exceptions.length === 0) return { ok: true, warnings, exceptions: [] };
   const binding: EquityExceptionBinding = { categories: exceptions.map(exception => exception.category), ...scope };
+  const noAcknowledgementAdvice = exceptions.some(exception => exception.noAcknowledgementAdvice);
   const refuse = (primary: EquityException, extra: Record<string, unknown> = {}): EquityPolicyResult => {
     const others = exceptions.filter(exception => exception !== primary).map(exception => exception.refusal);
     let handleFields: Record<string, unknown> = {};
@@ -281,11 +284,13 @@ function decide(
       refusal: {
         ...primary.refusal,
         ...(others.length > 0 ? { additional_exceptions: others } : {}),
-        ...extra,
+        ...(noAcknowledgementAdvice && extra.exception_detail !== undefined
+          ? { ...extra, exception_detail: PACKAGE_DRAFT_EXCEPTION_DETAIL }
+          : extra),
         ...handleFields,
         // Text only: the guard and the handle are unchanged, but a package draft's
         // refusal points to delete + a fresh prepare_dividend_package, never to a retry.
-        next_action: exceptions.some(exception => exception.noAcknowledgementAdvice)
+        next_action: noAcknowledgementAdvice
           ? String(primary.refusal.next_action)
           : `${String(primary.refusal.next_action)} ${HANDLE_NEXT_ACTION}`,
       },
