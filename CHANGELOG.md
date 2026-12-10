@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.49.1] - 2026-12-10
+
 ### Fixed
 
 - **An invoice whose PDF was only partly read is no longer booked from the pages that were read.** Before, if page 2 of a PDF was left out (for example by a page limit), a complete-looking first page could still be booked automatically by the receipt batch or turned into a booking plan, even though the missing page might hold VAT details, a correction or another document. Now the receipt batch holds such a file for review, the document booking preview refuses to issue a plan, and the PDF extraction preview warns; each names the pages that were not read. Details (#65 part 1): new creation-gating signal `page_coverage_incomplete` with detail `page_coverage: {total_pages, failed_pages, missing_pages}`, decided by `pageCoverageGap` (`src/tools/document-text-hazards.ts`) on what the parse returned (liteparse `totalPages`, counted before page selection, vs the returned page numbers; `pageErrors` too, which is defensive: without liteparse's `continueOnPageError` a page failure fails the whole parse), so a page selection that still returns every page raises nothing. `receipt_batch`: `needs_review` in dry run and both create modes (a note names the pages). `process_accounting_document` prepare: blocker, no `plan_handle`; `create` repeats the check on the parse of the snapshot it uploads and refuses `page_coverage_incomplete` before any write. `extract_pdf_invoice`: warning. Verified reading keeps its existing packet holds (`page_extraction_failed`, `page_count_mismatch`, `partial_parse_config`).
