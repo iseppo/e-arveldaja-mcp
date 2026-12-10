@@ -16,6 +16,11 @@ import { issuePurchaseInvoiceConfirmPlan } from "../purchase-invoice-confirm-pla
 import { readingApi, SUPPLIER_ID } from "../__fixtures__/document-reading/verified-draft.js";
 
 vi.mock("../audit-log.js", async importOriginal => ({ ...await importOriginal<typeof import("../audit-log.js")>(), logAudit: vi.fn() }));
+// The stub PDF bytes are not a real PDF: the create's page-coverage parse (#65) sees a complete document.
+vi.mock("../document-parser.js", async importOriginal => {
+  const { twoPageParse } = await import("../__fixtures__/document-reading/text-hazard-parses.js");
+  return { ...await importOriginal<typeof import("../document-parser.js")>(), parseDocument: vi.fn(async () => twoPageParse("ok")) };
+});
 
 const dirs: string[] = [];
 beforeEach(resetApiCaches);
