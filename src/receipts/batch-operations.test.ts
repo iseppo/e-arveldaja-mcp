@@ -28,7 +28,7 @@ import { parseMcpResponse } from "../mcp-json.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 import type { ReceiptApprovedManifestEntry } from "./types.js";
 import { textHazardSignals } from "../tools/document-text-hazards.js";
-import { TEXT_HAZARD_EXPECTED, parseOfLines, textHazardParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
+import { TEXT_HAZARD_EXPECTED, parseOfLines, textHazardParse, twoPageParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
 import { firstText } from "../__fixtures__/mcp-result.js";
 import { sanitizeReceiptResultForOutput } from "../tools/receipt-inbox-output.js";
 import { receiptAttachmentDigestStore } from "./attachment-digest-store.js";
@@ -2561,6 +2561,33 @@ describe("receipt batch — a cut-short invoice number is held, never booked (Co
     const { api, spies } = apiWithJournals([]);
     const result = await runMode(api, mode);
     expect(result.status).not.toBe("needs_review");
+    expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
+  });
+
+  // #65: page 1 alone validates (supplier, number, date, totals); page 2 failed or was not returned.
+  for (const page2 of ["error", "missing"] as const) {
+    it.each(["dry_run", "create", "create_and_confirm"] as const)(
+      `page 2 ${page2} × %s → needs_review with page_coverage_incomplete naming page 2, zero writes`,
+      async (mode) => {
+        vi.mocked(parseDocument).mockResolvedValue(twoPageParse(page2) as never);
+        const { api, spies } = apiWithJournals([]);
+        const result = await runMode(api, mode);
+        expect(result.status).toBe("needs_review");
+        expect(result.llm_fallback?.confidence_signals).toContain("page_coverage_incomplete");
+        expect(result.notes?.some((note) => note.startsWith("page_coverage_incomplete:") && note.includes("page 2"))).toBe(true);
+        expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+        expect(spies.uploadDocument).not.toHaveBeenCalled();
+        expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+      },
+    );
+  }
+
+  it.each(["create", "create_and_confirm"] as const)("#65 control: both pages parsed is created (%s)", async (mode) => {
+    vi.mocked(parseDocument).mockResolvedValue(twoPageParse("ok") as never);
+    const { api, spies } = apiWithJournals([]);
+    const result = await runMode(api, mode);
+    expect(result.status).not.toBe("needs_review");
+    expect(result.llm_fallback?.confidence_signals).not.toContain("page_coverage_incomplete");
     expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
   });
 });

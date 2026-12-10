@@ -183,6 +183,23 @@ export interface ExtractionConfidenceSignals {
    * over it was lost (C1's packet hold; P2 E2). Gated in every mode.
    */
   text_layer_value_lost?: boolean;
+  /**
+   * #65: the parse does not cover the whole document: a page failed to
+   * extract, or a source page was not returned (a page selection, an
+   * omission). A later page may carry VAT details, a correction or another
+   * document, so values from the pages read are not enough. Gated in every
+   * mode. `page_coverage` names the pages.
+   */
+  page_coverage_incomplete?: boolean;
+  /** The detail of page_coverage_incomplete (not a signal of its own). */
+  page_coverage?: PageCoverageGap;
+}
+
+/** #65: the source pages a parse did not cover. `failed_pages` reported an error; `missing_pages` were not returned. */
+export interface PageCoverageGap {
+  total_pages: number;
+  failed_pages: number[];
+  missing_pages: number[];
 }
 
 /**
@@ -205,6 +222,7 @@ export const CREATION_GATING_EXTRACTION_SIGNALS = [
   "text_layer_value_lost",
   "credit_word_present",
   "signed_amount_present",
+  "page_coverage_incomplete",
 ] as const satisfies ReadonlyArray<keyof ExtractionConfidenceSignals>;
 
 /** The gating signals raised only by textHazardSignals on the caller's parse, never by the extraction. */
@@ -213,6 +231,7 @@ export const TEXT_HAZARD_GATING_SIGNALS = [
   "text_layer_value_lost",
   "credit_word_present",
   "signed_amount_present",
+  "page_coverage_incomplete",
 ] as const satisfies ReadonlyArray<typeof CREATION_GATING_EXTRACTION_SIGNALS[number]>;
 
 /** Operator-facing review warning per creation-gating extraction signal. */
@@ -232,7 +251,35 @@ export const CREATION_GATING_SIGNAL_WARNINGS: Record<typeof CREATION_GATING_EXTR
   text_layer_value_lost: "The PDF text layer shows only a dotted line where a value (for example the invoice date or number) is printed; the value was not read. Type it from the document before booking.",
   credit_word_present: "The document contains a credit-note or refund word; verify it is a purchase invoice, not a credit note or refund, before booking.",
   signed_amount_present: "The document prints an amount with a minus sign or in parentheses; verify the totals are not a credit or refund before booking.",
+  page_coverage_incomplete: "Not every page of the document was read; a later page may hold VAT details, a correction or another document. Read the whole document again before booking.",
 };
+
+function pageList(pages: readonly number[]): string {
+  return pages.length === 1 ? `page ${pages[0]}` : `pages ${pages.join(", ")}`;
+}
+
+/**
+ * The review warning of one creation-gating signal, with the pages named for
+ * page_coverage_incomplete (#65). Server-authored text only: page numbers are
+ * integers from the parse result.
+ */
+export function creationGatingSignalWarning(
+  signal: typeof CREATION_GATING_EXTRACTION_SIGNALS[number],
+  signals: Pick<ExtractionConfidenceSignals, "page_coverage">,
+): string {
+  const gap = signal === "page_coverage_incomplete" ? signals.page_coverage : undefined;
+  if (!gap) return CREATION_GATING_SIGNAL_WARNINGS[signal];
+  const parts = [
+    gap.failed_pages.length > 0 ? `${pageList(gap.failed_pages)} failed to extract` : undefined,
+    gap.missing_pages.length > 0 ? `${pageList(gap.missing_pages)} not returned by the parser` : undefined,
+  ].filter((part): part is string => part !== undefined);
+  // No page to name: the parser returned pages that do not map one-to-one onto the source (e.g. a repeated page).
+  const detail = parts.length > 0 ? parts.join("; ") : "the pages returned do not match the source pages";
+  const retry = gap.missing_pages.length > 0
+    ? "Check that no page limit (EARVELDAJA_LITEPARSE_MAX_PAGES / EARVELDAJA_LITEPARSE_TARGET_PAGES) is set, then retry the whole document."
+    : "Retry the whole document.";
+  return `${CREATION_GATING_SIGNAL_WARNINGS[signal]} Of ${gap.total_pages} page(s): ${detail}. ${retry}`;
+}
 
 export interface InvoiceExtractionFallback {
   raw_text_available: boolean;

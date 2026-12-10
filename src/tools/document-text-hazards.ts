@@ -7,7 +7,7 @@
 import type { ParsedDocument } from "../document-parser.js";
 import { documentTextHazards } from "../document-reading-check.js";
 import { buildReadingPacket, type PacketBuildInput, type ReadingPacket } from "../document-reading-packet.js";
-import type { ExtractionConfidenceSignals } from "../invoice-extraction-fallback.js";
+import type { ExtractionConfidenceSignals, PageCoverageGap } from "../invoice-extraction-fallback.js";
 import { blankLeaderLines, type BlankLeaderProof } from "../documents/lost-value-ocr.js";
 
 /** The packet input of one parse, the same mapping the reading harness uses (OCR item = one with a confidence). */
@@ -71,5 +71,34 @@ export async function textHazardSignals(parsed: ParsedDocument, currency: string
   if (hazards.signed_amount_present) signals.signed_amount_present = true;
   if (hazards.foreign_currency_marker && (currency ?? "EUR").toUpperCase() === "EUR") signals.foreign_currency_marker = true;
   if (packet.holds.some((hold) => hold.code === "text_layer_value_lost")) signals.text_layer_value_lost = true;
+  const gap = pageCoverageGap(parsed);
+  if (gap) {
+    signals.page_coverage_incomplete = true;
+    signals.page_coverage = gap;
+  }
   return signals;
+}
+
+/**
+ * #65: the source pages the parse did not cover, or undefined when it covers all of them. Decided on what the parse
+ * returned, not on the page-selection settings: a selection that still returns every page is complete. A parse
+ * without a result (nothing parsed) has no coverage to report. `failed_pages` is defensive: the parser runs without
+ * liteparse's continueOnPageError, so a page failure today fails the whole parse instead of reaching pageErrors.
+ */
+export function pageCoverageGap(parsed: ParsedDocument): PageCoverageGap | undefined {
+  const result = parsed.result;
+  if (!result) return undefined;
+  const pages = result.pages ?? [];
+  const returned = new Set(pages.map((page) => page.pageNum));
+  const failed = [...new Set((result.pageErrors ?? []).map((error) => error.pageNum))].sort((a, b) => a - b);
+  // liteparse counts the source pages before page selection; without that count, the highest page seen bounds it.
+  const totalPages = Number.isInteger(result.totalPages) && result.totalPages > 0
+    ? result.totalPages
+    : Math.max(pages.length, ...pages.map((page) => page.pageNum), ...failed);
+  const missing: number[] = [];
+  for (let pageNum = 1; pageNum <= totalPages; pageNum += 1) {
+    if (!returned.has(pageNum) && !failed.includes(pageNum)) missing.push(pageNum);
+  }
+  if (failed.length === 0 && missing.length === 0 && pages.length === totalPages) return undefined;
+  return { total_pages: totalPages, failed_pages: failed, missing_pages: missing };
 }

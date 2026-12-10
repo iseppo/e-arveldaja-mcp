@@ -24,6 +24,42 @@ export function textHazardParse(kind: TextHazardFixture): ParsedDocument {
   return parseOfLines(LINES[kind]);
 }
 
+/**
+ * #65: a two-page parse whose first page alone is a plausible, complete invoice. `page2` decides the second page:
+ * `ok` (parsed), `error` (in pageErrors, no page returned) or `missing` (neither returned nor reported: an omitted
+ * page, e.g. a page selection). `totalPages` is always the source's 2.
+ */
+export type PageCoverageCase = "ok" | "error" | "missing";
+export function twoPageParse(page2: PageCoverageCase, page1Lines: string[] = COMPLETE_INVOICE_LINES): ParsedDocument {
+  const page = (pageNum: number, lines: string[]) => ({
+    pageNum, width: 595, height: 842, text: lines.join("\n"),
+    textItems: lines.map((line, index) => ({ text: line, x: 40, y: 40 + 20 * index, width: 200, height: 12 })),
+  });
+  const pages = [page(1, page1Lines), ...(page2 === "ok" ? [page(2, ["Lisa", "Tingimused"])] : [])];
+  const text = pages.map((entry) => entry.text).join("\n\n");
+  return {
+    text,
+    pageCount: pages.length,
+    ocrPartialFailure: false,
+    result: {
+      text,
+      totalPages: 2,
+      pageErrors: page2 === "error" ? [{ pageNum: 2, message: "synthetic page failure" }] : [],
+      pages,
+    },
+  } as unknown as ParsedDocument;
+}
+
+/** A page that alone carries supplier, number, date and closing totals. */
+export const COMPLETE_INVOICE_LINES = ["Supplier OÜ", "Arve nr AB1234", "Kuupäev 20.03.2026", "Summa km-ta 100,00", "Käibemaks 24,00", "Kokku 124,00 EUR"];
+
+/** The signals each two-page case must raise, on every intake path. */
+export const PAGE_COVERAGE_EXPECTED: Record<PageCoverageCase, ExtractionConfidenceSignals> = {
+  ok: {},
+  error: { page_coverage_incomplete: true, page_coverage: { total_pages: 2, failed_pages: [2], missing_pages: [] } },
+  missing: { page_coverage_incomplete: true, page_coverage: { total_pages: 2, failed_pages: [], missing_pages: [2] } },
+};
+
 export function parseOfLines(lines: string[]): ParsedDocument {
   const text = lines.join("\n");
   return {

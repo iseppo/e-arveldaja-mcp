@@ -15,6 +15,7 @@ import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } fro
 import { findAttachedInvoice, newAttachmentCheckBudget, verifyCurrentAttachment, type AttachedInvoice } from "./already-booked.js";
 import { parseDocument } from "../document-parser.js";
 import {
+  creationGatingSignalWarning,
   type ExtractionConfidenceSignals,
   type InvoiceExtractionFallback,
   summarizeInvoiceExtraction,
@@ -524,6 +525,10 @@ async function processSingleReceipt(
       ownCompanyRegistryCode: options.ownCompanyRegistryCode,
     });
     Object.assign(signals, textHazards);
+    // #65: name the pages not read; the signal itself holds creation (CREATION_GATING_EXTRACTION_SIGNALS).
+    if (signals.page_coverage_incomplete) {
+      notes.push(`page_coverage_incomplete: ${creationGatingSignalWarning("page_coverage_incomplete", signals)}`);
+    }
     const selfVatDetected = signals.self_vat_detected === true;
     const selfRegCodeDetected = signals.self_reg_code_detected === true;
     // #1: an echo-only supplier identifier (rationale coordinate_confirmed_echo)

@@ -147,6 +147,7 @@ Capability condition for `limited-vat`: inspect the connected MCP server's adver
   - `foreign_currency_marker`: a non-EUR currency code or symbol appears next to an amount on a document read as EUR.
   - `text_layer_value_lost`: a printed value (e.g. the invoice number or date after a dot leader) was lost from the text layer.
   - `credit_word_present`, `signed_amount_present`: a credit/refund word, or a negative or parenthesised amount, suggests a credit note.
+  - `page_coverage_incomplete`: not every page of the file was read (for example a page limit dropped one); the note names the pages. A later page may hold VAT details, a correction or another document. Read the whole document again before booking.
 - "N bank transactions tied at confidence X; no candidate auto-selected": the booking flow found multiple equally-good bank transaction matches and refused to auto-pick. The invoice will still be created (in `mode: "create"` / `mode: "create_and_confirm"`) but without a bank link. Show the tied transactions to the user and ask which one is correct<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `list_account_dimensions`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 

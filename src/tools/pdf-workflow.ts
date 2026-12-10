@@ -30,7 +30,7 @@ import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import { parseDocument, parseDocumentTextLayerOnly } from "../document-parser.js";
 import { appendOrderReferenceNote, orderReferenceNoteLine } from "../order-reference-note.js";
 import { isForeignVatShape, isValidEeRegistryCode, isValidEeVatNumber, type LayoutTextItem } from "../document-identifiers.js";
-import { CREATION_GATING_EXTRACTION_SIGNALS, CREATION_GATING_SIGNAL_WARNINGS, summarizeInvoiceExtraction, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
+import { CREATION_GATING_EXTRACTION_SIGNALS, creationGatingSignalWarning, summarizeInvoiceExtraction, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
 import { checkCurrencyEquivalent, type CurrencyEquivalentWarning } from "../currency-equivalent-check.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import { computeMinOcrConfidence, mixedVatRateLinesText, detectCurrencyEquivalentAmbiguity, extractOrderReferences, extractReceiptFieldsFromText, inferSupplierCountry, toIsoDate, type FieldProvenance, type ExtractedReceiptFields } from "./receipt-extraction.js";
@@ -607,7 +607,7 @@ export function registerPdfWorkflowTools(server: McpServer, api: ApiContext, run
           warnings.push(`mixed_vat_rates: the document prints a VAT breakdown by rate (${mixedVatRateLinesText(extracted.mixed_vat_rates.lines)}); book one item per line: the non-taxed line at rate "-", the rated line last.`);
         }
         for (const signal of CREATION_GATING_EXTRACTION_SIGNALS) {
-          if (signals[signal]) warnings.push(`${signal}: ${CREATION_GATING_SIGNAL_WARNINGS[signal]}`);
+          if (signals[signal]) warnings.push(`${signal}: ${creationGatingSignalWarning(signal, signals)}`);
         }
         // ISO-4217 codes are exactly three uppercase letters. Reject anything
         // else — the OCR-derived `extracted.currency` could otherwise smuggle

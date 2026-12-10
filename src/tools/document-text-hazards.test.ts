@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { documentTextHazards } from "../document-reading-check.js";
 import { BASE_LINES, holdCodes, runCase } from "../__fixtures__/document-reading/invoice.js";
 import { makePacket } from "../__fixtures__/document-reading/make-packet.js";
-import { TEXT_HAZARD_EXPECTED, textHazardParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
-import { packetInputFromParse, textHazardSignals } from "./document-text-hazards.js";
+import { PAGE_COVERAGE_EXPECTED, TEXT_HAZARD_EXPECTED, textHazardParse, twoPageParse, type PageCoverageCase, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
+import { packetInputFromParse, pageCoverageGap, textHazardSignals } from "./document-text-hazards.js";
 
 const FIXTURES = Object.keys(TEXT_HAZARD_EXPECTED) as TextHazardFixture[];
 
@@ -64,5 +64,47 @@ describe("textHazardSignals (tool-side adapter)", () => {
     expect(input).toMatchObject({ sourceSha256: "b".repeat(64), parserVersion: "liteparse@x", totalPages: 1, pageErrors: [] });
     expect(input.pages[0]).toMatchObject({ pageNum: 1, text: parsed.result.pages[0]!.text, fullPageImage: false, reasons: [], isGarbled: false });
     expect(input.pages[0]!.items.every((item) => item.ocr === false)).toBe(true);
+  });
+});
+
+describe("#65 page coverage on the caller's parse", () => {
+  afterEach(() => { delete process.env.EARVELDAJA_LITEPARSE_TARGET_PAGES; delete process.env.EARVELDAJA_LITEPARSE_MAX_PAGES; });
+
+  it.each(["ok", "error", "missing"] as PageCoverageCase[])("two pages, page 2 %s: exactly the expected signals", async (page2) => {
+    expect(await textHazardSignals(twoPageParse(page2), "EUR", "/nonexistent.pdf")).toEqual(PAGE_COVERAGE_EXPECTED[page2]);
+  });
+
+  it("a page selection that still returns every page raises nothing; one that drops a page names it", async () => {
+    process.env.EARVELDAJA_LITEPARSE_TARGET_PAGES = "1-2";
+    process.env.EARVELDAJA_LITEPARSE_MAX_PAGES = "2";
+    expect(await textHazardSignals(twoPageParse("ok"), "EUR", "/nonexistent.pdf")).toEqual({});
+    process.env.EARVELDAJA_LITEPARSE_TARGET_PAGES = "1";
+    expect(await textHazardSignals(twoPageParse("missing"), "EUR", "/nonexistent.pdf")).toEqual(PAGE_COVERAGE_EXPECTED.missing);
+  });
+
+  it("a complete one-page parse raises nothing (completeness alone adds no hold)", async () => {
+    expect(await textHazardSignals(textHazardParse("credit_word"), undefined, "/nonexistent.pdf")).toEqual(TEXT_HAZARD_EXPECTED.credit_word);
+  });
+
+  it("names what it can: a repeated page blocks with a generic reason; no page limit hint without a missing page", async () => {
+    const { creationGatingSignalWarning } = await import("../invoice-extraction-fallback.js");
+    const repeated = twoPageParse("ok");
+    repeated.result.pages.push({ ...repeated.result.pages[1]! });
+    const signals = await textHazardSignals(repeated, "EUR", "/nonexistent.pdf");
+    expect(signals.page_coverage).toEqual({ total_pages: 2, failed_pages: [], missing_pages: [] });
+    const warning = creationGatingSignalWarning("page_coverage_incomplete", signals);
+    expect(warning).toContain("the pages returned do not match the source pages");
+    expect(warning).not.toContain("EARVELDAJA_LITEPARSE");
+    const failedOnly = creationGatingSignalWarning("page_coverage_incomplete", PAGE_COVERAGE_EXPECTED.error);
+    expect(failedOnly).toContain("page 2 failed to extract");
+    expect(failedOnly).not.toContain("EARVELDAJA_LITEPARSE");
+    expect(creationGatingSignalWarning("page_coverage_incomplete", PAGE_COVERAGE_EXPECTED.missing)).toContain("EARVELDAJA_LITEPARSE_TARGET_PAGES");
+  });
+
+  it("without a source page count, the highest page seen bounds the document (pages 1 and 3 → page 2 missing)", async () => {
+    const parsed = twoPageParse("ok");
+    (parsed.result as { totalPages?: number }).totalPages = 0;
+    parsed.result.pages[1]!.pageNum = 3;
+    expect(pageCoverageGap(parsed)).toEqual({ total_pages: 3, failed_pages: [], missing_pages: [2] });
   });
 });

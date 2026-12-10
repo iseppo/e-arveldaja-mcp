@@ -30,7 +30,7 @@ import { ESTONIAN_VAT_METADATA, vatSourceById } from "../estonian-tax-rules.js";
 import { ARIREGISTER_AUTOCOMPLETE_DELETED, ARIREGISTER_AUTOCOMPLETE_TELIA } from "../__fixtures__/ariregister-autocomplete.js";
 import { toolMetadataText } from "../__fixtures__/tool-metadata.js";
 import { textHazardSignals } from "./document-text-hazards.js";
-import { LEADER_CELL_LINES, TEXT_HAZARD_EXPECTED, parseOfLines, textHazardParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
+import { LEADER_CELL_LINES, TEXT_HAZARD_EXPECTED, parseOfLines, textHazardParse, twoPageParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
 
 vi.mock("../file-validation.js", async () => ({
   ...await vi.importActual<typeof import("../file-validation.js")>("../file-validation.js"),
@@ -2382,6 +2382,30 @@ describe("P2 E0: text hazards on the extract_pdf_invoice parse", () => {
       expect(await vi.mocked(textHazardSignals).mock.results[0]!.value).toEqual(TEXT_HAZARD_EXPECTED[kind]);
     },
   );
+});
+
+describe("#65: a partly read PDF is a preview warning naming the page", () => {
+  it.each([["error", "page 2 failed to extract"], ["missing", "page 2 not returned by the parser"]] as const)(
+    "page 2 %s: extract_pdf_invoice warns page_coverage_incomplete",
+    async (page2, detail) => {
+      mockedResolveFileInput.mockResolvedValue({ path: createTempInvoiceFile("two.pdf", "%PDF-1.4") });
+      mockedParseDocument.mockResolvedValue(twoPageParse(page2));
+      const { handler } = setupPdfWorkflowTool("extract_pdf_invoice", { clients: { listAll: vi.fn().mockResolvedValue([]) } });
+      const payload = parseToolPayload<ExtractPdfInvoicePayload>((await handler({ file_path: "/tmp/two.pdf" })).content[0]!.text);
+      const warning = payload.extracted.warnings!.find((w: string) => w.startsWith("page_coverage_incomplete:"));
+      expect(warning).toContain(detail);
+      expect(payload.llm_fallback.confidence_signals).toContain("page_coverage_incomplete");
+    },
+  );
+
+  it("both pages parsed: no page_coverage_incomplete warning", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: createTempInvoiceFile("two.pdf", "%PDF-1.4") });
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok"));
+    const { handler } = setupPdfWorkflowTool("extract_pdf_invoice", { clients: { listAll: vi.fn().mockResolvedValue([]) } });
+    const payload = parseToolPayload<ExtractPdfInvoicePayload>((await handler({ file_path: "/tmp/two.pdf" })).content[0]!.text);
+    expect((payload.extracted.warnings ?? []).some((w: string) => w.startsWith("page_coverage_incomplete:"))).toBe(false);
+    expect(payload.llm_fallback.confidence_signals).not.toContain("page_coverage_incomplete");
+  });
 });
 
 describe("P2 E3: a foreign-currency marker on an EUR reading is a preview warning", () => {

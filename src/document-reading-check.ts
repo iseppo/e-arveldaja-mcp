@@ -111,6 +111,8 @@ export const HOLD_CODES = {
   page_count_mismatch: nonContent("1.2"),
   page_extraction_failed: nonContent("1.2"),
   text_layer_value_lost: nonContent("1.2"),
+  // #65: the intake paths' signal; the reading path's packet holds page_extraction_failed / page_count_mismatch.
+  page_coverage_incomplete: nonContent("1.2"),
   // OCR and origin
   ocr_document: nonContent("1.2"),
   ocr_cited_text: nonContent("1.2"),
@@ -166,7 +168,8 @@ export function makeHold(code: HoldCode, field?: ReadingField): Hold {
 // ---------------------------------------------------------------------------
 
 export type SignalName =
-  | keyof ExtractionConfidenceSignals
+  // page_coverage is the detail of page_coverage_incomplete, not a signal.
+  | Exclude<keyof ExtractionConfidenceSignals, "page_coverage">
   | "raw_text_missing"
   | "missing_required_fields"
   | "currency_defaulted"
@@ -193,6 +196,7 @@ export const READING_SIGNAL_CLASS = {
   signed_amount_present: "hazard",
   foreign_currency_marker: "hazard",
   text_layer_value_lost: "hazard",
+  page_coverage_incomplete: "hazard",
   gross_unlabelled: "heuristic_pick",
   invoice_number_ambiguous: "heuristic_pick",
   labelled_amount_over_max: "heuristic_pick",

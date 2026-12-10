@@ -35,7 +35,7 @@ export const DISPOSITION = {
   // schema / digest
   reading_schema_invalid: B, proof_schema_invalid: B, computed_field: B, packet_changed: B,
   // packet / page / OCR
-  packet_oversize: B, partial_parse_config: B, page_count_mismatch: B, page_extraction_failed: B,
+  packet_oversize: B, partial_parse_config: B, page_count_mismatch: B, page_extraction_failed: B, page_coverage_incomplete: B,
   ocr_document: B, partial_ocr_failure: B, low_ocr_confidence: B, raw_text_missing: B,
   // amount structure
   arithmetic_mismatch: B, zero_vat_unproven: B, vat_rate_not_snapped: B, competitor_omitted: B,

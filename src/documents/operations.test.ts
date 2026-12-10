@@ -12,7 +12,7 @@ import { createAccountingDocumentOperations, ACCOUNTING_DOCUMENT_CONFIRM_DOMAIN 
 import { textHazardSignals } from "../tools/document-text-hazards.js";
 import { installLegacyDraftReadback } from "../__fixtures__/document-reading/legacy-draft.js";
 import { draftFingerprint } from "./purchase-draft-verification.js";
-import { LEADER_CELL_LINES, TEXT_HAZARD_EXPECTED, parseOfLines, textHazardParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
+import { LEADER_CELL_LINES, PAGE_COVERAGE_EXPECTED, TEXT_HAZARD_EXPECTED, parseOfLines, textHazardParse, twoPageParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 vi.mock("../document-parser.js", () => ({ parseDocument: vi.fn() }));
@@ -455,6 +455,18 @@ describe("AccountingDocumentOperations.create", () => {
     expectNoWrites(api);
   });
 
+  // #65: the completeness decision is repeated on the create-time parse of the snapshot that would be uploaded.
+  it.each(["error", "missing"] as const)("create refuses page_coverage_incomplete when page 2 is %s at create, no writes", async (page2) => {
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", contestedHead));
+    const { path, sha256, api, ops } = createSetup();
+    const handle = await prepareBookingHandle(ops, path);
+    mockedParseDocument.mockResolvedValue(twoPageParse(page2, contestedHead));
+    const outcome = await ops.create({ ...baseCreateInput(path, sha256), planHandle: handle });
+    expect(outcome).toMatchObject({ ok: false, error: { code: "page_coverage_incomplete" } });
+    if (!outcome.ok) expect(outcome.error.message).toContain("page 2");
+    expectNoWrites(api);
+  });
+
   // A document addressed to another company would be booked whole into the
   // wrong books: prepare issues no handle, and create re-checks the document.
   const docWithBuyer = (buyer: string): Awaited<ReturnType<typeof parseDocument>> => {
@@ -529,6 +541,32 @@ describe("AccountingDocumentOperations.create", () => {
     if (!ok.ok) return;
     expect(ok.value.supplierResolution.status).toBe("resolved");
     expect(ok.value.extraction.fields.supplier_identifier_ambiguous).toBeUndefined();
+    expect(ok.value.blockers).toEqual([]);
+    expect(typeof ok.value.planHandle).toBe("string");
+  });
+
+  // #65: page 1 alone is a complete invoice; a failed or omitted page 2 blocks the parser-derived plan.
+  it.each(["error", "missing"] as const)("page 2 %s: blocker page_coverage_incomplete naming page 2, no plan handle, no writes", async (page2) => {
+    mockedParseDocument.mockResolvedValue(twoPageParse(page2, contestedHead));
+    const { path, api, ops } = createSetup();
+    const held = await ops.prepare({ source: { file_path: path }, booking: bookingFields() });
+    expect(held.ok).toBe(true);
+    if (!held.ok) return;
+    expect(held.value.supplierResolution.status).toBe("resolved");
+    expect(held.value.extraction.confidence_signals).toMatchObject(PAGE_COVERAGE_EXPECTED[page2]);
+    const blocker = held.value.blockers.find(b => b.code === "page_coverage_incomplete");
+    expect(blocker?.message).toContain("page 2");
+    expect(held.value.warnings.map(w => w.code)).not.toContain("page_coverage_incomplete");
+    expect(held.value.planHandle).toBeUndefined();
+    expectNoWrites(api);
+  });
+
+  it("#65 control: both pages parsed keeps the plan handle", async () => {
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", contestedHead));
+    const { path, ops } = createSetup();
+    const ok = await ops.prepare({ source: { file_path: path }, booking: bookingFields() });
+    expect(ok.ok).toBe(true);
+    if (!ok.ok) return;
     expect(ok.value.blockers).toEqual([]);
     expect(typeof ok.value.planHandle).toBe("string");
   });

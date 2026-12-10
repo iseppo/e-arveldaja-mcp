@@ -16,7 +16,7 @@ import {
 } from "../file-input-snapshot.js";
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { sanitizeUploadFileName } from "../file-validation.js";
-import { parseDocument } from "../document-parser.js";
+import { parseDocument, type ParsedDocument } from "../document-parser.js";
 import {
   computeMinOcrConfidence,
   extractOrderReferences,
@@ -27,12 +27,12 @@ import {
 } from "../tools/receipt-extraction.js";
 import { appendOrderReferenceNote, orderReferenceNoteLine } from "../order-reference-note.js";
 import { isRecord } from "../record-utils.js";
-import { CREATION_GATING_EXTRACTION_SIGNALS, CREATION_GATING_SIGNAL_WARNINGS, summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
+import { CREATION_GATING_EXTRACTION_SIGNALS, CREATION_GATING_SIGNAL_WARNINGS, creationGatingSignalWarning, summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
 import { checkCurrencyEquivalent } from "../currency-equivalent-check.js";
 import { isOwnCompanyClient, resolveOwnCompanyIdentifiers } from "../tools/own-company-identity.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { buildExtractionConfidenceSignals } from "../tools/receipt-inbox.js";
-import { textHazardSignals } from "../tools/document-text-hazards.js";
+import { pageCoverageGap, textHazardSignals } from "../tools/document-text-hazards.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import {
   computeBookingSuggestion,
@@ -375,8 +375,10 @@ function printedSupplierIdentifierMatch(
 }
 
 /** The wrong-company signal the document raises for the active company, if any. */
-export async function wrongCompanySignal(api: ApiContext, path: string, fileName: string): Promise<typeof WRONG_COMPANY_SIGNALS[number] | undefined> {
-  const parsedDocument = await parseDocument(path);
+export async function wrongCompanySignal(
+  api: ApiContext, path: string, fileName: string, parsed?: ParsedDocument,
+): Promise<typeof WRONG_COMPANY_SIGNALS[number] | undefined> {
+  const parsedDocument = parsed ?? await parseDocument(path);
   const allClients = await api.clients.listAll().catch(() => []);
   let own: Awaited<ReturnType<typeof resolveOwnCompanyIdentifiers>> | undefined;
   try {
@@ -599,14 +601,17 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
             continue;
           }
         }
+        // #65: values read from part of the document are not a plan: a
+        // missing page may hold VAT details, a correction or another document.
         if (
           (WRONG_COMPANY_SIGNALS as readonly string[]).includes(signal) ||
           signal === "supplier_from_footer_block" ||
-          signal === "supplier_identifier_ambiguous"
+          signal === "supplier_identifier_ambiguous" ||
+          signal === "page_coverage_incomplete"
         ) {
-          blockers.push({ item_id: signal, code: signal, message: CREATION_GATING_SIGNAL_WARNINGS[signal], severity: "blocker" });
+          blockers.push({ item_id: signal, code: signal, message: creationGatingSignalWarning(signal, signals), severity: "blocker" });
         } else {
-          warnings.push({ code: signal, message: CREATION_GATING_SIGNAL_WARNINGS[signal] });
+          warnings.push({ code: signal, message: creationGatingSignalWarning(signal, signals) });
         }
       }
       if (currencyWarning) {
@@ -777,8 +782,8 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
   }
 
   /** The wrong-company signal the document raises for the active company, if any. */
-  private wrongCompanySignal(path: string, fileName: string): Promise<typeof WRONG_COMPANY_SIGNALS[number] | undefined> {
-    return wrongCompanySignal(this.api, path, fileName);
+  private wrongCompanySignal(path: string, fileName: string, parsed?: ParsedDocument): Promise<typeof WRONG_COMPANY_SIGNALS[number] | undefined> {
+    return wrongCompanySignal(this.api, path, fileName, parsed);
   }
 
   async create(input: ExecuteAccountingDocumentInput): Promise<OperationOutcome<AccountingDocumentExecution>> {
@@ -872,10 +877,16 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
           return fail("plan_drift", "The acknowledged supplier now carries one of the active company's own identifiers, or the company's own identifiers cannot be read. Re-run mode='prepare' and review again.", "never");
         }
       }
-      // Re-check the document's addressee before any write: a handle issued
-      // earlier (other own-company identity, older extraction) must not book
-      // another company's document.
-      const wrongCompany = await this.wrongCompanySignal(material.path, material.fileName);
+      // Re-check the document before any write, on a parse of the snapshot
+      // that is uploaded: a handle issued earlier (other own-company identity,
+      // older extraction, a page that parsed then) must not book another
+      // company's document or one only partly read (#65).
+      const parsedAtCreate = await parseDocument(material.path);
+      const coverageGap = pageCoverageGap(parsedAtCreate);
+      if (coverageGap) {
+        return fail("page_coverage_incomplete", `${creationGatingSignalWarning("page_coverage_incomplete", { page_coverage: coverageGap })} Nothing was written.`, "never");
+      }
+      const wrongCompany = await this.wrongCompanySignal(material.path, material.fileName, parsedAtCreate);
       if (wrongCompany !== undefined) {
         return fail(wrongCompany, CREATION_GATING_SIGNAL_WARNINGS[wrongCompany], "never");
       }
