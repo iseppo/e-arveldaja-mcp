@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **The PDF reader library is updated; invoices are read exactly as before.** Details: `@llamaindex/liteparse` 2.22.0 → 2.23.3 (declared floor `^2.23.3`), plus patch updates of `@types/node`, `vite` and `@babel/parser` with floors raised to the tested versions. A parity run over 86 real invoice PDFs gave identical fields, holds, text hazards and reading-packet text on both versions. No new dependencies; `npm audit` is clean.
+
 ## [0.49.0] - 2026-12-06
 
 ### Added
