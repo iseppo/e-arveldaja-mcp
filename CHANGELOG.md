@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.49.2] - 2026-12-11
+
 ### Fixed
 
 - **Booking a document no longer fails with a vague "plan changed" error when the totals are added at the last step.** Before, the tool description said the invoice VAT and total belong to the final create call, but they are fixed already in the reviewed preview, so adding them at create was refused with no hint why. Details: `process_accounting_document` field descriptions now say "Booking-binding prepare + mode='create'" for `vat_price`, `gross_price`, `liability_accounts_id`, `currency`, `currency_rate`, `base_*` and `block_on_duplicate`; a `plan_drift` at create now lists the fields that differ (names only, e.g. "Fields that differ: gross_price, vat_price.") and says every booking field is bound at prepare. Nothing about what is bound changed (live test 2026-12-10).
