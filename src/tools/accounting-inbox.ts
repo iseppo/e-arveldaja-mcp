@@ -1974,7 +1974,9 @@ export function resolveReviewItemPlan(
     // Owner-paid expenses book through the plan-gated continuation on every
     // profile (it needs no tax-group tool): prepare_action mints a drift-bound
     // plan handle for the full journal, execute_review_action books it.
-    const ownerExpenseSummary = "After the missing VAT/business-use answers are known, call continue_accounting_workflow action='prepare_action' with this review item and the answers under item.owner_expense (it asks for any that are missing); after the user approves the returned journal, book it with action='execute_review_action' and the returned plan_handle. Do not force it through purchase-invoice booking.";
+    const ownerExpenseSummary = ownerExpensePageCoverageHeld(reviewItem)
+      ? OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE
+      : "After the missing VAT/business-use answers are known, call continue_accounting_workflow action='prepare_action' with this review item and the answers under item.owner_expense (it asks for any that are missing); after the user approves the returned journal, book it with action='execute_review_action' and the returned plan_handle. Do not force it through purchase-invoice booking.";
     return {
       review_type: "receipt_review",
       status: (guidance?.follow_up_questions.length ?? 0) > 0 ? "needs_answers" : "ready_for_action",
@@ -2835,6 +2837,20 @@ function ownerExpenseBookingPreview(projection: OwnerExpenseJournalProjection): 
   };
 }
 
+// #65: a receipt the batch held because a page was not read (page_coverage_incomplete,
+// in its confidence signals or notes) is never prepared or booked as an owner expense:
+// the answered VAT/business-use questions say nothing about the unread page.
+function ownerExpensePageCoverageHeld(reviewItem: Record<string, unknown>): boolean {
+  const item = recordAt(reviewItem, "item");
+  if (item === undefined) return false;
+  const signals = recordAt(item, "llm_fallback")?.confidence_signals;
+  if (Array.isArray(signals) && signals.includes("page_coverage_incomplete")) return true;
+  const notes = item.notes;
+  return Array.isArray(notes) && notes.some(note => typeof note === "string" && desandboxText(note).startsWith("page_coverage_incomplete"));
+}
+
+const OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE = "This receipt was held because not every page of its document was read (page_coverage_incomplete). Answering the VAT or business-use questions does not clear that. Re-read the whole document (rerun receipt_batch on the complete file) and review the fresh result before preparing an owner-expense journal. Nothing was prepared or written.";
+
 function ownerExpenseError(code: string, message: string): CallToolResult {
   return {
     content: [{
@@ -2869,6 +2885,9 @@ async function buildOwnerExpenseContinuationPrepareResponse(
   api: ApiContext,
   runtimeSafetyContext: RuntimeSafetyContext,
 ): Promise<CallToolResult> {
+  if (ownerExpensePageCoverageHeld(reviewItem)) {
+    return ownerExpenseError("page_coverage_incomplete", OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE);
+  }
   const resolution = resolveReviewItemPlan(reviewItem);
   const answers = readOwnerExpenseAnswers(reviewItem, resolution.unresolved_questions);
   // Recommendation/compliance text and the review questions are echoed from the
@@ -2963,6 +2982,9 @@ async function buildOwnerExpenseExecuteResponse(
   // 1. Server-executable ONLY for owner-expense continuations.
   if (!isOwnerExpenseReviewItem(reviewItem)) {
     return ownerExpenseNotServerExecutableResponse();
+  }
+  if (ownerExpensePageCoverageHeld(reviewItem)) {
+    return ownerExpenseError("page_coverage_incomplete", OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE);
   }
   const item = recordAt(reviewItem, "item");
   const answers = readOwnerExpenseAnswers(reviewItem, (item ? reviewGuidanceFromRecord(item)?.follow_up_questions : undefined) ?? []);

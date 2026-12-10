@@ -34,6 +34,7 @@ For owner-paid expense receipts:
 - With full VAT registration applicable to the expense date, ordinary business input VAT is generally deductible subject to the document and statutory restrictions.
 - For status `none` or `limited`, book the gross amount with no input-VAT deduction. If VAT status or the applicable registration date is unresolved, resolve it before selecting the deduction.
 - Likely restricted categories (representation, passenger-car, etc.): need confirmation, unless a saved company booking rule already defines the policy.
+- A receipt held with `page_coverage_incomplete` (in its notes or confidence signals) stays held: answered VAT or business-use questions do not clear it. Re-read the whole document and review the fresh result before preparing anything.
 - To book it, continue with `action: "prepare_action"` (see the `prepare-accounting-review-action` workflow, "Owner-paid expense receipts"): the answers go into `review_item_json.item.owner_expense`, and the prepared journal is booked with `action: "execute_review_action"`.
 
 For CAMT journal reviews (`review_type: "camt_journal_review"`):

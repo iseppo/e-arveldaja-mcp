@@ -62,7 +62,7 @@ Choose input-VAT deduction only when full VAT registration applies to the expens
 
 Steps:
 
-1. Call `action: "prepare_action"`. With `status="needs_answers"`, ask only the `unresolved_questions`; `missing_answers` names the `owner_expense` field for each answer (`question_answers.<question_id>` for a review question). Add the answers to `item.owner_expense` and call `prepare_action` again with the updated item.
+1. Call `action: "prepare_action"`. A receipt held with `page_coverage_incomplete` returns that error and no plan: re-read the whole document and review the fresh result first; answers never clear it. With `status="needs_answers"`, ask only the `unresolved_questions`; `missing_answers` names the `owner_expense` field for each answer (`question_answers.<question_id>` for a review question). Add the answers to `item.owner_expense` and call `prepare_action` again with the updated item.
 2. With `status="ready_for_approval"`, show `proposed_action.booking_preview` (date, amounts, VAT split, accounts, postings) and ask for explicit approval.
 3. After approval, call `continue_accounting_workflow` with `action: "execute_review_action"`, the same `review_item_json`, and the returned `plan_handle`. This creates the journal as an unconfirmed draft. Until registration, the expense and owner debt remain outside the ledger. A `plan_drift` error requires a fresh preparation and review. If the outcome is uncertain, inspect the live journals before preparing again. The plan handle is single-use. A freshly approved execution can return an existing document-numbered journal with `journal_entry.booking_status: "duplicate"`; report the existing record.
 4. Take the journal id from `journal_entry.api_response.created_object_id` and read the journal back.
