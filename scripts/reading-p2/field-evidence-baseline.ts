@@ -4,7 +4,9 @@
 //   - location: does provenance name a page + box at all (due date has no provenance today);
 //   - label proxy: does the text row at that box carry a label of the field's kind (automatic proxy, not a manual
 //     label check: a row with both "Kuupäev" and "Maksetähtaeg" counts for both);
-//   - OCR (part 3): is the located item OCR text, its confidence, and the document's minimum OCR confidence.
+//   - OCR (part 3): the OCR item covering most of the located box, its confidence, and the document's minimum OCR
+//     confidence. Note: "ocr_document" means any OCR item at all; the 2026-12 corpus has no scans (0 of 62 documents
+//     are >= 50% OCR text), so part 3 needs scanned documents before it can be measured.
 // Real parses (no frozen-parse cache), so it measures the installed liteparse. Nothing is written anywhere but the
 // private data dir.
 // Usage: npx tsx scripts/reading-p2/field-evidence-baseline.ts --out <name>   → <data>/p2-batch/<name>.fields.json
@@ -30,6 +32,22 @@ function rowOf(items: Item[], page: number | undefined, box: FieldProvenance["bb
   if (page === undefined || !box) return [];
   const mid = box.y + box.height / 2;
   return items.filter((item) => item.pageNum === page && Math.abs(item.y + item.height / 2 - mid) <= Math.max(box.height, item.height) * 0.6);
+}
+
+// The item covering most of the provenance box on its page (OCR boxes differ from the merged provenance box, so
+// exact x/y equality never matches).
+function overlapping(items: Item[], page: number | undefined, box: FieldProvenance["bbox"]): Item | undefined {
+  if (page === undefined || !box) return undefined;
+  let best: Item | undefined;
+  let bestArea = 0;
+  for (const item of items) {
+    if (item.pageNum !== page) continue;
+    const w = Math.min(item.x + item.width, box.x + box.width) - Math.max(item.x, box.x);
+    const h = Math.min(item.y + item.height, box.y + box.height) - Math.max(item.y, box.y);
+    if (w <= 0 || h <= 0) continue;
+    if (w * h > bestArea) { bestArea = w * h; best = item; }
+  }
+  return best;
 }
 
 const out = argValue(process.argv, "--out");
@@ -72,7 +90,7 @@ for (const scope of SCOPES) {
         const prov = (extracted.field_provenance ?? []).find((entry) => entry.field === field);
         const row = rowOf(items, prov?.pageNum, prov?.bbox);
         const rowText = row.map((item) => item.text).join(" ");
-        const located = items.find((item) => prov?.bbox && item.pageNum === prov.pageNum && item.x === prov.bbox.x && item.y === prov.bbox.y);
+        const located = overlapping(items, prov?.pageNum, prov?.bbox);
         return {
           field, value,
           source: prov?.source ?? null, rationale: prov?.rationale ?? null,
