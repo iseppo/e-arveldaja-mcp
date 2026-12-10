@@ -223,7 +223,8 @@ async function dividendFloor(
             ? "Tell the owner now. This draft is prepare_dividend_package's own: register the previous financial year's close " +
               "(D 9000 / K 2970, D 2970 / K 2960) first through prepare_year_end_close: after the owner approves, confirm verified existing close drafts, " +
               "otherwise let e-arveldaja's annual report book the close, or use that tool's approved outside-e-arveldaja fallback with a fresh plan. " +
-              "Never book the close by hand with create_journal. Keep this draft and confirm it again once the close is registered. " +
+              "Never book the close by hand with create_journal. Do not confirm this draft later on its old capacity check: once the close is registered, " +
+              "delete it after the owner approves and run prepare_dividend_package again (fresh preview with the full capacity check, execute after approval). " +
               "If the approved report does not cover the dividend, delete this draft. "
             : "Tell the owner now. Book a new dividend with prepare_dividend_package. To record a payout that already " +
               "happened, retry with dividend_over_limit_acknowledged: true after the owner decided how the excess is returned or set off. ") +

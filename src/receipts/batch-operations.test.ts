@@ -475,6 +475,8 @@ it("P01 exposes bound per-receipt creation and exact outgoing payment effects", 
   expect(row).toMatchObject({ kind: "planned_receipt_effect", file_index: 0, relative_path: "receipt.pdf", source_sha256: plan.manifest[0]!.sha256, invoice_number: "INV-1", supplier_client_id: 7, create_supplier: false, gross_amount: 124, currency: "EUR", create_invoice: true, upload_document: true, confirm_invoice: false, bank_confirmation: null });
   // The approval card carries the bound booking: rows with their accounts and VAT fields, liability account, totals.
   expect(row.prepared_booking).toMatchObject({ gross_total: 124, liability_accounts_id: expect.any(Number) });
+  // ...and the dates the create writes (Astra re-review M2).
+  expect(row.prepared_booking).toMatchObject({ invoice_date: "2026-03-20", journal_date: "2026-03-20", due_date: "2026-03-20", term_days: 0 });
   expect(row.prepared_booking.items.length).toBeGreaterThan(0);
   expect(row.prepared_booking.items[0]).toHaveProperty("purchase_accounts_id");
   const confirm = await read(plan.planHandles.create_and_confirm);

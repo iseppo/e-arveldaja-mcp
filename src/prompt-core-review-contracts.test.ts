@@ -403,11 +403,15 @@ describe("Astra review 2026-12-11 safety sentences", () => {
   });
 
   it("an older dividend-package draft is not confirmed on its creation-time check", () => {
-    expect(render("month-end-close", "standard")).toContain("Do not confirm an older package draft on the strength of its creation-time check");
+    const monthEnd = render("month-end-close", "standard");
+    expect(monthEnd).toContain("registered or still a draft");
+    expect(monthEnd).toContain("month-end never confirms a package draft");
+    expect(monthEnd).not.toContain("with nothing registered since");
   });
 
   it("guided receipt approval shows the booking and guided classification accounts for every transaction", () => {
     expect(render("receipt-batch", "guided")).toContain("the booking from `prepared_booking`");
+    expect(render("receipt-batch", "guided")).toContain("its `invoice_date`, `journal_date`, `due_date` and `term_days`");
     expect(render("classify-unmatched", "guided")).toContain("report each `transaction_not_booked` warning");
   });
 });

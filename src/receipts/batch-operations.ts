@@ -36,6 +36,7 @@ import {
   looksLikeOfferDocument,
   normalizeCounterpartyName,
   suggestBookingInternal,
+  computeTermDays,
 } from "../tools/receipt-extraction.js";
 import { resolveSupplierInternal, type SupplierResolution } from "../tools/supplier-resolution.js";
 import {
@@ -1350,6 +1351,12 @@ function preparedBookingSnapshot(
 ): PlanData {
   if (!prepared.ok) return { held: true };
   return stripUndefinedDeep({
+    // The dates the create writes (create_date = journal_date = invoice date;
+    // term_days from the due date), bound and shown on the approval card.
+    invoice_date: extracted.invoice_date ?? null,
+    journal_date: extracted.invoice_date ?? null,
+    due_date: extracted.due_date ?? null,
+    term_days: computeTermDays(extracted.invoice_date, extracted.due_date),
     gross_total: prepared.grossTotal,
     vat_total: context.isVatRegistered ? extracted.total_vat ?? null : 0,
     liability_accounts_id: bookingSuggestion.suggested_liability_account_id ?? DEFAULT_LIABILITY_ACCOUNT,

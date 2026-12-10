@@ -473,7 +473,9 @@ export function renderApplyClassificationsCompact(
 
   // A group counts as applied when every row it attempted was linked, but a row
   // skipped inside it (no EUR rate, review needed) was never attempted: name each
-  // such transaction (never capped) so it is not left silently unresolved.
+  // such transaction so it is not left silently unresolved. The response budget
+  // may drop some of these warnings: counts.transactions_not_booked keeps the
+  // total and the truncation notice names the inspection route.
   const unbookedRows = dryRun ? [] : results
     .filter(group => group.status === "applied")
     .flatMap(group => {
@@ -489,6 +491,11 @@ export function renderApplyClassificationsCompact(
       });
     });
   warnings.push(...unbookedRows);
+  if (unbookedRows.length > 0) counts.transactions_not_booked = unbookedRows.length;
+  const unbookedInspection = `${unbookedRows.length} transaction(s) in applied groups were not booked (counts.transactions_not_booked). `
+    + "The groups' transactions are the ones you selected in classifications_json; read each one with "
+    + (granularRecordToolsVisible() ? "get_transaction" : "inspect_accounting_record (entity \"transactions\")")
+    + ": a transaction still PROJECT was not booked and stays unresolved.";
 
   const samples = results.slice(0, 3).map((group, index) => ({
     i: index,
@@ -535,7 +542,7 @@ export function renderApplyClassificationsCompact(
     blockers,
     samples,
     ...(next_action !== undefined ? { next_action } : {}),
-  }, { budget: "batch", measureEnvelope: "summary" });
+  }, { budget: "batch", measureEnvelope: "summary", warningHints: { transaction_not_booked: unbookedInspection } });
 
   return { summary };
 }

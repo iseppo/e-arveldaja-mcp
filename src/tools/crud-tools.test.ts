@@ -4956,6 +4956,9 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     expect(refusal.next_action).toContain("through prepare_year_end_close");
     expect(refusal.next_action).toContain("Never book the close by hand with create_journal");
     expect(refusal.next_action).not.toContain("book it from the approved annual report");
+    // Astra re-review C2: a later confirm would rest on the old capacity check; a fresh package is required.
+    expect(refusal.next_action).toContain("run prepare_dividend_package again (fresh preview with the full capacity check");
+    expect(refusal.next_action).not.toContain("confirm it again once the close is registered");
     expect(refusal.next_action).not.toContain("Book a new dividend with prepare_dividend_package");
     const hand = ledger([{ ...draft(11, dividendPostings(500)), document_number: "DIV-001" }]);
     const other = getCrudToolHarness("confirm_journal", { journals: hand.journals, readonly: hand.readonly }, createTestRuntimeSafetyContext()).handler;
