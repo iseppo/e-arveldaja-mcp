@@ -473,6 +473,10 @@ it("P01 exposes bound per-receipt creation and exact outgoing payment effects", 
   expect(create.items).toHaveLength(1);
   const row = JSON.parse(stripSandboxMarkers(create.items[0].review_data));
   expect(row).toMatchObject({ kind: "planned_receipt_effect", file_index: 0, relative_path: "receipt.pdf", source_sha256: plan.manifest[0]!.sha256, invoice_number: "INV-1", supplier_client_id: 7, create_supplier: false, gross_amount: 124, currency: "EUR", create_invoice: true, upload_document: true, confirm_invoice: false, bank_confirmation: null });
+  // The approval card carries the bound booking: rows with their accounts and VAT fields, liability account, totals.
+  expect(row.prepared_booking).toMatchObject({ gross_total: 124, liability_accounts_id: expect.any(Number) });
+  expect(row.prepared_booking.items.length).toBeGreaterThan(0);
+  expect(row.prepared_booking.items[0]).toHaveProperty("purchase_accounts_id");
   const confirm = await read(plan.planHandles.create_and_confirm);
   expect(JSON.parse(stripSandboxMarkers(confirm.items[0].review_data))).toMatchObject({ confirm_invoice: true, bank_confirmation: { transaction_id: 42, distribution: { related_table: "purchase_invoices", invoice_reference: "receipt:0:future_purchase_invoice", amount: 124 }, client_transition: { from: 9, to: 7 } } });
 });

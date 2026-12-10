@@ -471,6 +471,25 @@ export function renderApplyClassificationsCompact(
     "the standard/full profile lists every group; re-preview to review them.",
   );
 
+  // A group counts as applied when every row it attempted was linked, but a row
+  // skipped inside it (no EUR rate, review needed) was never attempted: name each
+  // such transaction (never capped) so it is not left silently unresolved.
+  const unbookedRows = dryRun ? [] : results
+    .filter(group => group.status === "applied")
+    .flatMap(group => {
+      const linked = new Set(group.linked_transaction_ids ?? []);
+      const groupNotes = group.notes ?? [];
+      return group.transactions.filter(id => !linked.has(id)).map(id => {
+        const note = groupNotes.find(candidate => new RegExp(`\\b${id}\\b`).test(candidate));
+        return {
+          item_id: String(id),
+          code: "transaction_not_booked",
+          message: `Transaction ${id} in classification group ${group.category} was not booked.${note ? ` ${note}` : ""}`,
+        };
+      });
+    });
+  warnings.push(...unbookedRows);
+
   const samples = results.slice(0, 3).map((group, index) => ({
     i: index,
     status: group.status,
@@ -481,7 +500,7 @@ export function renderApplyClassificationsCompact(
 
   const status: OperationSummaryV1["status"] = dryRun
     ? "ready_for_approval"
-    : (statusSummary.failed > 0 || partialMutationCount > 0)
+    : (statusSummary.failed > 0 || partialMutationCount > 0 || unbookedRows.length > 0)
       ? "partial"
       : "completed";
   const message = applyClassificationsMessage(result);

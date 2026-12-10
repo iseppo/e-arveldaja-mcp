@@ -248,6 +248,28 @@ describe("classification apply compact", () => {
     ...overrides,
   });
 
+  it("names a row skipped inside an applied group and does not report completed", () => {
+    const compact = renderApplyClassificationsCompact({
+      result: baseApply({
+        summary: { applied: 1, skipped: 0, dry_run_preview: 0, failed: 0 },
+        results: [{
+          category: "saas_subscriptions",
+          counterparty: "OpenAI",
+          status: "applied",
+          notes: ["Non-EUR transaction 51 uses USD but has no currency_rate. Review manually or retry after the transaction exposes a valid EUR conversion rate."],
+          transactions: [50, 51],
+          created_invoice_ids: [9001],
+          linked_transaction_ids: [50],
+        }],
+      }),
+    } as never);
+    expect(compact.summary.status).toBe("partial");
+    const warning = compact.summary.warnings.find(entry => entry.code === "transaction_not_booked");
+    expect(warning).toMatchObject({ item_id: "51" });
+    expect(warning!.message).toContain("no currency_rate");
+    expect(compact.summary.warnings.some(entry => entry.item_id === "50")).toBe(false);
+  });
+
   // The counterparty is remitter-controlled (bank_account_name on an inbound
   // row). The full envelope is what the default/standard profile emits, and it
   // returned the scalar field raw.

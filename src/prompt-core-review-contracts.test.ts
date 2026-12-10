@@ -394,3 +394,20 @@ describe("astra prompt review 2026-12-06", () => {
     expect(body).not.toContain("attempts to invalidate the draft invoice");
   });
 });
+
+describe("Astra review 2026-12-11 safety sentences", () => {
+  it("page coverage is never acknowledged or answered away", () => {
+    expect(render("book-invoice", "standard")).toContain("`page_coverage_incomplete` cannot be acknowledged");
+    expect(render("resolve-accounting-review", "guided")).toContain("answered VAT or business-use questions do not clear it");
+    expect(render("prepare-accounting-review-action", "guided")).toContain("answers never clear it");
+  });
+
+  it("an older dividend-package draft is not confirmed on its creation-time check", () => {
+    expect(render("month-end-close", "standard")).toContain("Do not confirm an older package draft on the strength of its creation-time check");
+  });
+
+  it("guided receipt approval shows the booking and guided classification accounts for every transaction", () => {
+    expect(render("receipt-batch", "guided")).toContain("the booking from `prepared_booking`");
+    expect(render("classify-unmatched", "guided")).toContain("report each `transaction_not_booked` warning");
+  });
+});

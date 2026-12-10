@@ -1472,7 +1472,12 @@ function receiptEffectReviews(fingerprint: PlanRecord) {
       invoice_reference: invoiceReference, invoice_number: file.invoice_number!,
       supplier_client_id: file.supplier_client_id!, supplier_identity: file.supplier_identity!,
       create_supplier: supplierReference !== null, supplier_reference: supplierReference,
-      gross_amount: file.gross_amount!, currency: file.currency!, create_invoice: true, upload_document: true, confirm_invoice: confirm,
+      gross_amount: file.gross_amount!, currency: file.currency!,
+      // The bound booking the create writes (rows with accounts, dimensions, VAT
+      // fields; liability account; totals), so the owner approves the accounting
+      // choices, not only the supplier and amount.
+      prepared_booking: file.prepared_booking ?? null,
+      create_invoice: true, upload_document: true, confirm_invoice: confirm,
       bank_confirmation: eligible ? {
         transaction_id: bankId, distribution: { related_table: "purchase_invoices", invoice_reference: invoiceReference, amount: file.gross_amount! },
         client_transition: clientTransition,
