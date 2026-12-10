@@ -19,6 +19,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { parseDocument } from "../../src/document-parser.js";
+import { EMTA_KMKR_FORM_URL, EMTA_KMKR_QUERY_URL } from "../../src/emta-kmkr.js";
 import { createReceiptBatchOperations } from "../../src/receipts/batch-operations.js";
 import { createTestRuntimeSafetyContext } from "../../src/__fixtures__/runtime-safety.js";
 import type { Client, PurchaseInvoice } from "../../src/types/api.js";
@@ -113,8 +114,23 @@ function stubRegistry(registry: Registry, truth: TruthRecord | undefined, snapsh
   const known = truth?.status === "available" && truth.supplier_reg
     ? { reg: String(truth.supplier_reg), name: snapshot.clients.find((client) => client.id === truth.supplier_client_id)?.name ?? truth.supplier_name }
     : undefined;
-  globalThis.fetch = (async (input: unknown) => {
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const url = String(input);
+    // EMTA's KMKR query (company VAT status, 0.41+): every VAT number is an active full registration, the status a
+    // VAT number had for these companies before the lookup existed (as the unit-test setup fakes it).
+    if (url === EMTA_KMKR_FORM_URL) {
+      return new Response('<form><input type="hidden" name="CSRFToken" value="replay-csrf-token"></form>', {
+        headers: { "content-type": "text/html;charset=UTF-8", "set-cookie": "JSESSIONID=replay; Path=/; Secure" },
+      });
+    }
+    if (url === EMTA_KMKR_QUERY_URL) {
+      const vatNumber = new URLSearchParams(String(init?.body ?? "")).get("personCode") ?? "";
+      return new Response(
+        "<table class=\"grid\"><tr><th>Jrk</th><th>Isikukood/registrikood</th><th>Nimi</th><th>Registreerimise kuupäev</th><th>Kustutamise kuupäev</th><th>Otsuse kuupäev</th><th>Käibemaksukohustuslasena registreerimise number</th></tr>" +
+          `<tr><td>1</td><td>10000000</td><td>Replay OÜ</td><td>01.01.2020</td><td></td><td>01.01.2020</td><td>${vatNumber}</td></tr></table>`,
+        { headers: { "content-type": "text/html;charset=UTF-8" } },
+      );
+    }
     const code = /[?&]q=([^&]+)/.exec(url)?.[1] ?? "";
     lookups.push(decodeURIComponent(code));
     const state = registryIn(registry, phase);
