@@ -259,7 +259,7 @@ const PROMPT_DEFINITIONS = [
     description: "Scan a workspace for likely accounting inputs, propose the next safe dry-run steps, and ask only the smallest necessary follow-up questions.",
     argsSchema: {
       workspace_path: optionalAbsolutePath("Optional folder to scan for CAMT statements, Wise CSV files, and receipt folders"),
-      bank_account_dimension_id: optionalPositiveId("Optional default bank-account dimension ID reused for CAMT and receipt suggestions"),
+      bank_account_dimension_id: optionalPositiveId("Optional default bank-account dimension ID for receipt suggestions and for CAMT statements whose IBAN does not name one bank account"),
       receipt_matching_dimension_id: optionalPositiveId("Optional bank-account dimension ID used specifically for receipt matching"),
       wise_account_dimension_id: optionalPositiveId("Optional bank-account dimension ID used specifically for Wise suggestions"),
       wise_inter_account_dimension_id: optionalPositiveId("Optional own bank-account dimension ID that Wise transfers go to and from (the Wise inter-account counterpart)"),

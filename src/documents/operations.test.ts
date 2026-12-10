@@ -1216,6 +1216,19 @@ describe("AccountingDocumentOperations.create", () => {
     });
   }
 
+  it("names the drifted booking fields and says every booking field is bound at prepare (live 2026-12-10: totals first given at create)", async () => {
+    const { path, sha256, api, ops } = createSetup();
+    const handle = await prepareBookingHandle(ops, path);
+    const outcome = await ops.create({ ...baseCreateInput(path, sha256), planHandle: handle, vatPrice: 2.01, grossPrice: 12.01, termDays: 30 });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.error.code).toBe("plan_drift");
+    expect(outcome.error.message).toContain("Fields that differ: gross_price, term_days, vat_price.");
+    expect(outcome.error.message).toContain("totals");
+    expect(outcome.error.message).not.toContain("12.01");
+    expectNoWrites(api);
+  });
+
   it("does NOT drift when a default is omitted on one side and explicit on the other (canonical default normalization)", async () => {
     const { path, sha256, api, ops } = createSetup();
     // Prepare with defaults OMITTED; create with the SAME defaults EXPLICIT.

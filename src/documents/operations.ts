@@ -851,7 +851,10 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson(effective.value.fingerprint) ||
         (acknowledged !== undefined && acknowledged.client_id !== input.supplierClientId)
       ) {
-        return fail("plan_drift", "The reviewed booking plan no longer matches the requested create model. Re-run mode='prepare' with the final booking fields and review again.", "never");
+        const differing = driftedPlanFields(storedPlan.normalizedArgs, effective.value.fingerprint);
+        const supplierAck = acknowledged !== undefined && acknowledged.client_id !== input.supplierClientId ? ["supplier_client_id (acknowledged)"] : [];
+        const names = [...new Set([...differing, ...supplierAck])];
+        return fail("plan_drift", `The reviewed booking plan no longer matches the requested create model.${names.length > 0 ? ` Fields that differ: ${names.join(", ")}.` : ""} Re-run mode='prepare' with the final booking fields and review again. Every booking field, the totals (vat_price, gross_price) included, is bound at that prepare, so create must repeat the same values.`, "never");
       }
       // The acknowledged client must still carry the printed identifier and
       // must still not be the active company: re-read it and the own
@@ -1152,4 +1155,11 @@ export function createAccountingDocumentOperations(
   runtimeSafetyContext: RuntimeSafetyContext,
 ): AccountingDocumentOperations {
   return new AccountingDocumentOperationsImpl(api, runtimeSafetyContext);
+}
+
+/** Top-level keys whose canonical value differs between the reviewed plan and the create model (names only, no values). */
+function driftedPlanFields(stored: unknown, current: Record<string, unknown>): string[] {
+  const reviewed = isRecord(stored) ? stored : {};
+  const keys = new Set([...Object.keys(reviewed), ...Object.keys(current)]);
+  return [...keys].filter((key) => canonicalPlanJson(reviewed[key] ?? null) !== canonicalPlanJson(current[key] ?? null)).sort();
 }

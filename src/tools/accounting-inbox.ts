@@ -871,10 +871,14 @@ function resolveSuggestedCamtDimensionId(
   file: InboxFileCandidate,
   defaults: ReturnType<typeof buildBankDefaults>,
 ): number | undefined {
-  // Per-CAMT ordered fallback via the shared resolver: override → unique
-  // statement IBAN → unique-local-bank-by-count. The adapter projects the
-  // three-way result back to today's `number | undefined`, byte-identical to
-  // the former `override ? default : (ibanUnique ?? default)`.
+  // Per-CAMT order: unique statement IBAN → explicit default (override) →
+  // unique-local-bank-by-count (the last two through the shared resolver).
+  // A statement whose IBAN names exactly one local bank account goes to that
+  // account even when a default dimension was given: the default is for
+  // statements (and receipts) that do not name their account. Importing it
+  // under the default would only fail the import's own IBAN check.
+  const ibanMatch = pickSingleCandidateByIban(defaults.local_bank_candidates, file.detected_iban);
+  if (ibanMatch) return ibanMatch.accounts_dimensions_id;
   return projectBankResolution(resolveBankAccountSync({
     candidates: defaults.local_bank_candidates,
     override: defaults.bank_dimension_from_override ? defaults.suggested_bank_dimension_id : undefined,
@@ -891,13 +895,16 @@ function buildCamtImportReason(
     return "A bank account dimension is still needed before the statement can be imported safely.";
   }
 
-  if (defaults.bank_dimension_from_override) {
-    return `Using the explicit bank dimension override ${dimensionId}. Run dry first, then ask for approval before execute=true.`;
-  }
-
   const ibanMatch = pickSingleCandidateByIban(defaults.local_bank_candidates, file.detected_iban);
   if (ibanMatch) {
-    return `Matched CAMT statement IBAN ${file.detected_iban} to ${ibanMatch.label} (${dimensionId}). Run dry first, then ask for approval before execute=true.`;
+    const overridden = defaults.bank_dimension_from_override && defaults.suggested_bank_dimension_id !== dimensionId
+      ? ` (the default bank dimension ${defaults.suggested_bank_dimension_id} applies only to statements that do not name their account)`
+      : "";
+    return `Matched CAMT statement IBAN ${file.detected_iban} to ${ibanMatch.label} (${dimensionId})${overridden}. Run dry first, then ask for approval before execute=true.`;
+  }
+
+  if (defaults.bank_dimension_from_override) {
+    return `Using the explicit bank dimension override ${dimensionId}. Run dry first, then ask for approval before execute=true.`;
   }
 
   return `Recommended default bank dimension: ${dimensionId}. Run dry first, then ask for approval before execute=true.`;
@@ -2230,7 +2237,7 @@ function prepareReviewAction(
 const accountingInboxInputShape = {
   workspace_path: z.string().optional().describe("Optional folder to scan. Defaults to the current workspace."),
   max_depth: z.number().int().min(0).max(MAX_SCAN_DEPTH).optional().describe("Optional scan depth (default 2, max 4)."),
-  bank_account_dimension_id: z.number().optional().describe("Optional default bank account dimension to reuse for CAMT and receipt suggestions."),
+  bank_account_dimension_id: z.number().optional().describe("Optional default bank account dimension for receipt suggestions and for CAMT statements whose IBAN does not name one bank account (a statement IBAN that does keeps its own account)."),
   receipt_matching_dimension_id: z.number().optional().describe("Optional bank account dimension to use specifically for receipt matching suggestions."),
   wise_account_dimension_id: z.number().optional().describe("Optional bank account dimension to use specifically for Wise suggestions."),
   wise_inter_account_dimension_id: z.number().optional().describe("Optional own bank account dimension that Wise transfers go to and from (answers the wise_inter_account_dimension_id question; becomes the Wise step's inter_account_dimension_id). Ignored unless it is one of the other bank accounts."),

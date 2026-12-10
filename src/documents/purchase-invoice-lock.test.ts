@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
 
 const apiFor = (connectionFingerprint: string) => ({ purchaseInvoices: { connectionFingerprint, invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) } }) as any;
 
@@ -101,5 +101,14 @@ describe("purchase intake FIFO", () => {
     api.purchaseInvoices.listAll.mockResolvedValue([{ id: 9, clients_id: 4242, number: "A-17", status: "PROJECT" }]);
     expect(await scanPurchaseIntakeDuplicates(api, { supplierClientId: 4242, invoiceNumber: " A-17 " }))
       .toEqual({ kind: "number", invoiceIds: [9] });
+  });
+});
+
+describe("duplicate refusal guidance (live 2026-12-10: an invalidated invoice still blocks)", () => {
+  it.each(["number", "amount_date"] as const)("%s match: tells to delete the existing invoice, not only invalidate it", (kind) => {
+    const refusal = purchaseIntakeDuplicateRefusal({ kind, invoiceIds: [42] } as never, false);
+    expect(refusal?.next_action).toContain("delete the existing invoice after the owner approves (invalidate it first if it is confirmed;");
+    expect(refusal?.next_action).toContain("an invalidated invoice still counts");
+    expect(refusal?.next_action).not.toContain("invalidate the existing one first");
   });
 });

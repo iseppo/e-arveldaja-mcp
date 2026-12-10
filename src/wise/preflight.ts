@@ -370,6 +370,17 @@ function validateWiseHeaders(
   rejected: ImportRejectedField[],
 ): { headers: string[]; idx: WiseHeaderIndex } {
   const headers = records[0]!.map(header => header.replace(/^\uFEFF/, "").trim());
+  // Wise's account-statement export ("TransferWise ID", "Running Balance", …) is a different file than the
+  // transaction-history export this import reads: say so once instead of listing every missing column.
+  if (!headers.includes("ID") && headers.includes("TransferWise ID") && headers.includes("Running Balance")) {
+    rejected.push({
+      source_row_id: "wise:header",
+      field: "export_type",
+      value: "account statement",
+      reason: "This is a Wise account statement export (columns \"TransferWise ID\", \"Running Balance\"). The import reads Wise's transaction history CSV export (columns \"ID\", \"Status\", \"Direction\", \"Created on\", …): export that file from Wise and import it instead.",
+    });
+    return { headers, idx: name => headers.indexOf(name) };
+  }
   for (const expected of WISE_ROW_HEADERS) {
     const count = headers.filter(header => header === expected).length;
     if (count !== 1) {

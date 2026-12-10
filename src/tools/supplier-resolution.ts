@@ -72,7 +72,8 @@ export interface SupplierResolution {
    * Set with supplier_name_unverified: what this call's registry lookup returned
    * (never the name, which may be the text-derived fallback).
    */
-  registry_lookup?: { found: boolean; status?: string };
+  /** performed: whether THIS resolution step asked the registry (only for an Estonian supplier with an 8-digit code); a receipt's separate registry cross-check may still have asked it. */
+  registry_lookup?: { found: boolean; status?: string; performed?: boolean };
 }
 
 export interface SupplierResolutionOptions {
@@ -192,6 +193,22 @@ export async function fetchRegistryData(regCode?: string, country = "EST", fallb
   } catch {
     return null;
   }
+}
+
+/** fetchRegistryData asks the register only for an Estonian supplier with an 8-digit code. */
+function registryLookupAsked(regCode: string | undefined, country: string | undefined): boolean {
+  return country === "EST" && regCode !== undefined && /^\d{8}$/.test(regCode);
+}
+
+/** Why no registry-confirmed name exists, without claiming a lookup that was never made. */
+function registryNotConfirmedReason(regCode: string | undefined, country: string | undefined, entryFound: boolean): string {
+  if (entryFound) return "the registry entry carries no name";
+  if (regCode === undefined || !/^\d{8}$/.test(regCode)) return "the document gives no Estonian 8-digit registry code, so there is no registry name to use";
+  if (country === undefined) {
+    return `a registry name is used only when the document shows the supplier is Estonian, and its country could not be told (missing or conflicting VAT number, IBAN or address country), so no registry name is used for code ${regCode} here`;
+  }
+  if (country !== "EST") return `the supplier's country reads as ${country}, so no Estonian registry name is used for code ${regCode} here`;
+  return "the registry did not confirm a name (no answer or no entry for the code)";
 }
 
 // ---------------------------------------------------------------------------
@@ -362,8 +379,10 @@ export async function resolveSupplierInternal(
       found: false,
       created: false,
       code: "supplier_name_unverified",
-      reason: "A new supplier is created only under the name the business registry returns for its registry code; the registry did not confirm a name. Confirm the supplier name before creating it.",
-      registry_lookup: registryData ? { found: true, status: registryData.status } : { found: false },
+      reason: `A new supplier is created only under the name the business registry returns for its registry code; ${registryNotConfirmedReason(fields.supplier_reg_code, supplierCountry, registryData !== null)}. Confirm the supplier name before creating it.`,
+      registry_lookup: registryData
+        ? { found: true, status: registryData.status, performed: true }
+        : { found: false, performed: registryLookupAsked(fields.supplier_reg_code, supplierCountry) },
       ...(selfMatchBlocked ? { self_match_blocked: true } : {}),
     };
   }

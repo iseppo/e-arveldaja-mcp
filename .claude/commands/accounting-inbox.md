@@ -30,7 +30,7 @@ Start from one workspace-level scan, propose only the next safe dry-run steps, a
 
 - Optional `workspace_path`: folder to scan for CAMT statements, Wise CSV files, and receipt folders
 - Optional dimension overrides (pass when the user picks a specific bank-account dimension):
-  - `bank_account_dimension_id`: default bank-account dimension reused for CAMT and receipt suggestions
+  - `bank_account_dimension_id`: default bank-account dimension for receipt suggestions and for CAMT statements whose IBAN does not name one bank account (a statement IBAN that does keeps its own account)
   - `receipt_matching_dimension_id`: bank-account dimension used specifically for receipt matching
   - `wise_account_dimension_id`: bank-account dimension used specifically for Wise suggestions
   - `wise_inter_account_dimension_id`: the company's other own bank account that Wise transfers go to and from; becomes the Wise step's `inter_account_dimension_id` (ignored unless it is one of the other bank accounts). With exactly one other bank account it is suggested automatically.

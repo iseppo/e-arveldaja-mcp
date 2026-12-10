@@ -582,6 +582,33 @@ describe("accounting_inbox (scan mode)", () => {
     expect(payload.user_summary).toContain("small decision");
   });
 
+  it("a default bank dimension does not override a statement whose IBAN names another bank account (live 2026-12-10)", async () => {
+    const workspace = await createAccountingWorkflowWorkspace({ includeWise: false });
+    workspacesToClean.push(workspace);
+    const { handler } = setupAccountingInboxTool({
+      readonly: {
+        getBankAccounts: vi.fn().mockResolvedValue([
+          { accounts_dimensions_id: 101, account_name_est: "LHV põhikonto", account_no: "EE637700771011212909", iban_code: "EE637700771011212909" },
+          { accounts_dimensions_id: 102, account_name_est: "SEB põhikonto", account_no: "EE381010220123456789", iban_code: "EE381010220123456789" },
+        ]),
+        getAccountDimensions: vi.fn().mockResolvedValue([]),
+      },
+    });
+
+    // The fixture statement carries the LHV IBAN (dimension 101); the default names SEB (102).
+    const result = await handler({ workspace_path: workspace, bank_account_dimension_id: 102 });
+    const payload = parseMcpResponse(result.content[0]!.text) as {
+      recommended_steps: Array<{ tool: string; reason: string; suggested_args: { accounts_dimensions_id?: number } }>;
+      defaults: { suggested_bank_dimension_id?: number };
+    };
+    const camtStep = payload.recommended_steps.find((step) => step.tool === "import_camt053");
+    expect(camtStep?.suggested_args.accounts_dimensions_id).toBe(101);
+    expect(camtStep?.reason).toContain("statement IBAN");
+    expect(camtStep?.reason).toContain("the default bank dimension 102 applies only to statements that do not name their account");
+    // The default still applies where no statement names its account (receipt matching).
+    expect(payload.defaults.suggested_bank_dimension_id).toBe(102);
+  });
+
   it("still asks for CAMT bank dimension when ambiguous accounts cannot be matched by IBAN", async () => {
     const workspace = await createAccountingWorkflowWorkspace({ includeWise: false, camtIban: "EE001234567890123456" });
     workspacesToClean.push(workspace);

@@ -68,10 +68,10 @@ export function purchaseIntakeDuplicateRefusal(
     category: duplicates.kind === "number" ? "duplicate_purchase_invoice" : "possible_duplicate_purchase_invoice",
     existing_invoice_ids: ids,
     next_action: duplicates.kind === "number"
-      ? `Review purchase invoice(s) ${ids.join(", ")}; invalidate the existing one first if this is a deliberate re-booking, ` +
+      ? `Review purchase invoice(s) ${ids.join(", ")}; if this is a deliberate re-booking, delete the existing invoice after the owner approves (invalidate it first if it is confirmed; an invalidated invoice still counts), ` +
         "or pass allow_duplicate_invoice_number=true if the supplier genuinely reuses this number (e.g. across years)."
       // allow_duplicate_invoice_number never lifts a blank-number match (Fable B2): name what does.
-      : `Review purchase invoice(s) ${ids.join(", ")}; invalidate the existing one first if this is a deliberate re-booking, ` +
+      : `Review purchase invoice(s) ${ids.join(", ")}; if this is a deliberate re-booking, delete the existing invoice after the owner approves (invalidate it first if it is confirmed; an invalidated invoice still counts), ` +
         "or enter the invoice number from the document if this is a separate invoice.",
   };
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveWiseCardClientFromHistory } from "./preflight.js";
+import { preflightWiseCsv, resolveWiseCardClientFromHistory } from "./preflight.js";
 import type { Transaction } from "../types/api.js";
 import type { WiseRow } from "./types.js";
 
@@ -98,5 +98,21 @@ describe("resolveWiseCardClientFromHistory", () => {
   it("depends on the row's own date: a payment before the first history resolves nothing", () => {
     expect(resolveWiseCardClientFromHistory(cardRow({ createdOn: "2026-06-10 09:00:00", finishedOn: "2026-06-10 09:00:00" }), threeMonths, WISE_DIMENSION)).toBeUndefined();
     expect(resolveWiseCardClientFromHistory(cardRow({ createdOn: "2026-06-20 09:00:00", finishedOn: "2026-06-20 09:00:00" }), threeMonths, WISE_DIMENSION)).toBe(2010417);
+  });
+});
+
+describe("Wise account-statement export (live 2026-12-10)", () => {
+  it("names the wrong export instead of listing every missing header", () => {
+    const csv = [
+      '"TransferWise ID",Date,"Date Time",Amount,Currency,Description,"Payment Reference","Running Balance","Exchange From","Exchange To"',
+      'TRANSFER-1,01-05-2026,"01-05-2026 10:00:00.000",-10.00,EUR,"Sent money",,90.00,,',
+    ].join("\n");
+    const result = preflightWiseCsv(csv);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.rejected_fields).toHaveLength(1);
+    expect(result.rejected_fields[0]).toMatchObject({ source_row_id: "wise:header", field: "export_type" });
+    expect(result.rejected_fields[0]!.reason).toContain("account statement");
+    expect(result.rejected_fields[0]!.reason).toContain("transaction history");
   });
 });

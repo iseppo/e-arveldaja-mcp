@@ -877,6 +877,28 @@ describe("resolveSupplierInternal — P2 E1 supplier-name proof at the client-cr
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("says no registry name is used when the supplier's country is unknown (live 2026-12-10: receipt photo with only a registry code)", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const { api, create } = recordingApi();
+    const result = await resolveSupplierInternal(api, [], { supplier_name: "PEGASUS", supplier_reg_code: "11694773", raw_text: "PEGASUS\nReg. Nr: 11694773" }, false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ found: false, created: false, code: "supplier_name_unverified", registry_lookup: { found: false, performed: false } });
+    expect(result.reason).toContain("no registry name is used for code 11694773");
+    // The receipt's own registry cross-check may have asked the register: never claim it was not asked.
+    expect(result.reason).not.toContain("not asked");
+    expect(result.reason).not.toContain("the registry did not confirm a name");
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("says the registry gave no name when it was asked (registry down)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(REGISTRY_DOWN));
+    const { api } = recordingApi();
+    const result = await resolveSupplierInternal(api, [], fields(undefined), false, { _resolveSupplierOverrides: { country: "EST" } });
+    expect(result).toMatchObject({ code: "supplier_name_unverified", registry_lookup: { found: false, performed: true } });
+    expect(result.reason).toContain("the registry did not confirm a name");
+  });
+
   it("a supplier with no registry id (a foreign supplier) is refused even with operator-style attestation flags", async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
