@@ -996,7 +996,7 @@ async function analyzeYearEndClose(
         document_number: transferDocumentNumber,
         reason: `The existing ${year} transfer (${describeJournals(found)}) exceeds, reverses or duplicates the result to transfer (${expectedTransfer} EUR).` +
           (found.some(isUnnumberedYearEnd)
-            ? ` Note: an unnumbered ${ids.currentYearProfit} transfer dated ${sameYearEnd} cannot be attributed; re-date it or number it ${transferDocumentNumber}.`
+            ? ` Note: an unnumbered ${ids.currentYearProfit} transfer dated ${sameYearEnd} cannot be attributed to a financial year. Establish from its source document and the owner which year's result it transfers before renumbering or re-dating it (YEC-RETAINED-<that year>); it stays held until then.`
             : ""),
         resolution: "manual_review",
       });
@@ -2286,7 +2286,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
             error: "Year-end close already exists",
             close_status: analysis.close_status,
             existing_year_end_close_journals: analysis.existing_year_end_close_journals,
-            hint: "Delete or invalidate the existing close manually if you need to recreate it.",
+            hint: "An existing close (registered or draft) blocks a new one. If it is wrong, offer to correct and confirm the existing draft after the owner approves; for an approved replacement, invalidate a registered close and then delete it (a draft is deleted directly), then take a fresh preview and approval.",
           });
         }
 

@@ -557,7 +557,9 @@ export async function bookOwnerExpenseFromProjection(
   if (existing?.kind === "conflict") {
     return toolError({
       error: `Owner-expense journal ${existing.id} already has this document number, owner, date and total, but books different lines (account, dimension or amount) than the approved journal. Nothing was created.`,
-      hint: `Check journal ${existing.id} with get_journal: correct or delete it if it is wrong (e.g. the debt on no dimension or on another person's dimension), then book again; or use another document_number if it is a different expense.`,
+      hint: isGuidedProfile(currentToolProfile())
+        ? `Check journal ${existing.id} with inspect_accounting_record (entity "journals"). Correcting or deleting it, after the owner approves, needs the standard or full profile (EARVELDAJA_PROFILE); then take a fresh preview. If it is a different expense, use another document_number.`
+        : `Check journal ${existing.id} with get_journal: correct or delete it if it is wrong (e.g. the debt on no dimension or on another person's dimension), then book again; or use another document_number if it is a different expense.`,
       code: "owner_expense_journal_conflict",
       journal_id: existing.id,
     });
@@ -1091,8 +1093,10 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         compliance_notes: complianceNotes,
         hint:
           `One dividend journal per shareholder per date. If the existing journal ${journalId} is wrong, ` +
-          "delete (or invalidate and delete) it first and re-run; for an additional distribution to the same " +
-          "shareholder, use a different effective_date. " +
+          "delete (or invalidate and delete) it first, after the owner approves, and re-run. Never change " +
+          "effective_date to get around this: it is the actual distribution date and sets the CIT rate and the " +
+          "booking month. Keep an additional same-day distribution to the same shareholder held until the owner " +
+          "approves how to resolve the existing journal, then take a fresh preview. " +
           (mismatch.includes("journal_unreadable")
             ? `Journal ${journalId} could not be read; check it in e-arveldaja and run this again once it can be read.`
             : "The journal was changed after it was created; check it in e-arveldaja."),

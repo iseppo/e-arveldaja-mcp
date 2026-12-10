@@ -1725,6 +1725,8 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
     const execute = setupTool("execute_year_end_close", { journals, journalsCreate });
     const result = parseMcpResponse((await execute({ year: 2025, confirm: true })).content[0]!.text) as Record<string, any>;
     expect(result.error).toBe("Year-end close already exists");
+    // Astra T4: invalidation alone leaves a draft that still blocks; the hint says invalidate then delete.
+    expect((result as unknown as { hint: string }).hint).toContain("invalidate a registered close and then delete it");
     expect(result.existing_year_end_close_journals.map((j: { kind: string }) => j.kind)).toEqual(["result_entry", "retained_transfer"]);
     expect(journalsCreate).not.toHaveBeenCalled();
   });
@@ -1938,8 +1940,10 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
 
     it("the reason for a blocked unnumbered 31 December transfer tells how to attribute it", async () => {
       const payload = await prepare([...profitYear(), handResult(), transferOn("2025-12-31", 50, 3507)]);
+      // Astra T2: the year is established from evidence and the owner, never prescribed as the reviewed year.
       expect(payload.blocked_entries[0].reason).toContain(
-        "an unnumbered 2970 transfer dated 2025-12-31 cannot be attributed; re-date it or number it YEC-RETAINED-2025");
+        "an unnumbered 2970 transfer dated 2025-12-31 cannot be attributed to a financial year. Establish from its source document and the owner which year's result it transfers");
+      expect(payload.blocked_entries[0].reason).not.toContain("YEC-RETAINED-2025");
     });
 
     it.each([30, 60])("an unconfirmed (draft) unnumbered 31 December transfer of %s EUR is never read as an earlier year's: manual review, no second transfer", async (amount) => {

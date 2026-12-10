@@ -2017,6 +2017,9 @@ describe("prepare_dividend_package remediation", () => {
       const data = parseResult(result);
       expect(data.error_code).toBe("dividend_key_conflict");
       expect(data.existing_journal_id).toBe(501);
+      // Astra T1: the distribution date is never moved to get around the key.
+      expect(data.hint).toContain("Never change effective_date to get around this");
+      expect(data.hint).not.toContain("use a different effective_date");
       expect(data.compliance_notes).toEqual([expect.stringContaining("ÄS § 157 lg 1"), expect.stringContaining("TSD lisal 7")]);
       const existing = data.existing_postings as Array<{ account: number; type: string; amount: number }>;
       const requested = data.requested_postings as Array<{ account: number; type: string; amount: number }>;
@@ -2970,6 +2973,17 @@ describe("create_owner_expense_reimbursement", () => {
       expect(errorText(retry)).toContain("owner_expense_journal_conflict");
       expect(errorText(retry)).toContain("42");
       expect(vi.mocked(api.journals.create)).toHaveBeenCalledTimes(1);
+    });
+
+    it("guided: the conflict hint names only registered tools (Astra T5)", async () => {
+      setupWithDimensions([]);
+      const withDoc = { ...base, document_number: "R-4" };
+      await tools.get("create_owner_expense_reimbursement")!(withDoc);
+      vi.mocked(api.readonly.getAccountDimensions).mockResolvedValue([LOAN_DIMENSION, OWNER_DIMENSION] as never);
+      const retry = await runWithToolProfile("guided", () => tools.get("create_owner_expense_reimbursement")!({ ...withDoc, payable_account_dimension_id: 12637385 }));
+      expect(errorText(retry)).toContain("owner_expense_journal_conflict");
+      expect(errorText(retry)).toContain("inspect_accounting_record");
+      expect(errorText(retry)).not.toContain("get_journal");
     });
 
     it("does not reuse an earlier same-document draft on another person's dimension", async () => {

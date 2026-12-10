@@ -258,6 +258,9 @@ describe("recommend_workflow", () => {
       id: "reconcile-bank",
     });
     expect(payload.raw.primary_tools).toContain("reconcile_bank_transactions");
+    // Astra S1: confidence is never an alternative to the owner's approval.
+    expect(JSON.stringify(payload)).toContain("regardless of confidence");
+    expect(JSON.stringify(payload)).not.toContain("high-confidence or approved");
     expect(payload.raw.primary_tools).not.toContain("reconcile_transactions");
     expect(payload.raw.primary_tools).not.toContain("auto_confirm_exact_matches");
     expect(payload.next_actions[0]).toMatchObject({

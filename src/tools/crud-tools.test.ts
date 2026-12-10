@@ -4952,6 +4952,10 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     const refusal = parseMcpResponse(text(await handler({ id: 10 }))) as { category: string; next_action: string };
     expect(refusal.category).toBe("dividend_exceeds_retained_earnings");
     expect(refusal.next_action).toContain("register the previous financial year's close");
+    // Astra T3: the close goes through the guarded year-end workflow, never a hand-made journal.
+    expect(refusal.next_action).toContain("through prepare_year_end_close");
+    expect(refusal.next_action).toContain("Never book the close by hand with create_journal");
+    expect(refusal.next_action).not.toContain("book it from the approved annual report");
     expect(refusal.next_action).not.toContain("Book a new dividend with prepare_dividend_package");
     const hand = ledger([{ ...draft(11, dividendPostings(500)), document_number: "DIV-001" }]);
     const other = getCrudToolHarness("confirm_journal", { journals: hand.journals, readonly: hand.readonly }, createTestRuntimeSafetyContext()).handler;

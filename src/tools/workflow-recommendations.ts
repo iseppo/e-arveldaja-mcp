@@ -300,7 +300,7 @@ const WORKFLOWS: WorkflowGuide[] = [
     next_actions: [{
       tool: "reconcile_bank_transactions",
       args: { mode: "suggest", min_confidence: 30 },
-      why: "Show plausible matches through the merged bank reconciliation entry point first, then confirm only high-confidence or approved matches.",
+      why: "Show plausible matches through the merged bank reconciliation entry point first, then confirm only matches whose exact effects the owner has approved, regardless of confidence.",
     }],
     keywords: ["reconcile", "match", "unconfirmed", "payment", "bank transaction", "partial", "confirm"],
   },
