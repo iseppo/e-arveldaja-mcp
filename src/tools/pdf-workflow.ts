@@ -38,7 +38,7 @@ import { resolveSupplierInternal, type SupplierResolution } from "./supplier-res
 import { isOwnCompanyClient, resolveOwnCompanyIdentifiers } from "./own-company-identity.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { buildExtractionConfidenceSignals } from "./receipt-inbox.js";
-import { textHazardSignals } from "./document-text-hazards.js";
+import { pageCoverageGap, textHazardSignals } from "./document-text-hazards.js";
 import {
   detectVatDeductionNotes,
   ESTONIAN_VAT_METADATA,
@@ -1366,6 +1366,18 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       }
       const documentUpload = await prepareInvoiceDocumentUpload(rawParams.file_path, rawParams.source_sha256, params.file_name);
       try {
+      // #65: book only a document whose every page was read. Checked on a parse
+      // of the sha-verified snapshot that is uploaded, before any API call, so
+      // no draft and no confirmation handle exist for a partly read document.
+      const coverageGap = pageCoverageGap(await parseDocument(documentUpload.snapshotPath));
+      if (coverageGap) {
+        return toolError({
+          category: "page_coverage_incomplete",
+          error: `${creationGatingSignalWarning("page_coverage_incomplete", { page_coverage: coverageGap })} Nothing was written.`,
+          retry: "never",
+          mutation_occurred: false,
+        } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+      }
       // The document's order / cart number goes into the notes (okt 2026
       // finding 5), read from the sha-verified snapshot's text layer outside
       // the invoice lock. A read failure adds no line and never fails the create.

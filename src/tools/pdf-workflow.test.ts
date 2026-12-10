@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
@@ -183,6 +183,12 @@ function setupPdfWorkflowTool(
     api,
   };
 }
+
+// create_purchase_invoice_from_pdf parses the upload snapshot for page coverage (#65):
+// by default every page was read; a test overrides this to model a partly read document.
+beforeEach(() => {
+  mockedParseDocument.mockResolvedValue(twoPageParse("ok"));
+});
 
 afterEach(() => {
   mockedResolveFileInput.mockReset();
@@ -2385,6 +2391,27 @@ describe("P2 E0: text hazards on the extract_pdf_invoice parse", () => {
 });
 
 describe("#65: a partly read PDF is a preview warning naming the page", () => {
+  const coverageCreateArgs = (filePath: string) => ({
+    supplier_client_id: 7,
+    invoice_number: "PI-6501",
+    invoice_date: "2026-03-20",
+    journal_date: "2026-03-20",
+    term_days: 14,
+    items: JSON.stringify([{
+      cl_purchase_articles_id: 45,
+      custom_title: "Internet subscription",
+      purchase_accounts_id: 5230,
+      total_net_price: 100,
+      vat_rate_dropdown: "24",
+      vat_accounts_id: 1510,
+      cl_vat_articles_id: 1,
+    }]),
+    vat_price: 24,
+    gross_price: 124,
+    file_path: filePath,
+    source_sha256: sha256Hex(Buffer.from("%PDF-pdf-bytes")),
+  });
+
   it.each([["error", "page 2 failed to extract"], ["missing", "page 2 not returned by the parser"]] as const)(
     "page 2 %s: extract_pdf_invoice warns page_coverage_incomplete",
     async (page2, detail) => {
@@ -2397,6 +2424,37 @@ describe("#65: a partly read PDF is a preview warning naming the page", () => {
       expect(payload.llm_fallback.confidence_signals).toContain("page_coverage_incomplete");
     },
   );
+
+  it.each(["error", "missing"] as const)(
+    "page 2 %s: create_purchase_invoice_from_pdf refuses before any write and issues no confirm handle",
+    async (page2) => {
+      const filePath = createTempInvoiceFile("two-create.pdf", "%PDF-pdf-bytes");
+      mockedResolveFileInput.mockResolvedValue({ path: filePath });
+      mockedParseDocument.mockResolvedValue(twoPageParse(page2));
+      const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf");
+      const response = await handler(coverageCreateArgs(filePath));
+      expect(response.isError).toBe(true);
+      const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(response.content[0]!.text);
+      expect(payload.category).toBe("page_coverage_incomplete");
+      expect(payload.mutation_occurred).toBe(false);
+      expect(response.content[0]!.text).not.toContain("plan_handle");
+      // The parse was of the uploaded snapshot, not the caller's path.
+      expect(mockedParseDocument.mock.calls[0]![0]).not.toBe(filePath);
+      expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+      expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+      expect(api.clients.get).not.toHaveBeenCalled();
+    },
+  );
+
+  it("both pages parsed: create_purchase_invoice_from_pdf creates the draft", async () => {
+    const filePath = createTempInvoiceFile("two-create-ok.pdf", "%PDF-pdf-bytes");
+    mockedResolveFileInput.mockResolvedValue({ path: filePath });
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok"));
+    const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf");
+    const response = await handler(coverageCreateArgs(filePath));
+    expect(response.isError).not.toBe(true);
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+  });
 
   it("both pages parsed: no page_coverage_incomplete warning", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: createTempInvoiceFile("two.pdf", "%PDF-1.4") });
