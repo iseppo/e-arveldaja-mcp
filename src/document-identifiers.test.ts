@@ -15,6 +15,7 @@ import {
   buildIdentifierMarkers,
   type LayoutTextItem,
 } from "./document-identifiers.js";
+import { FOREIGN_VAT_EXAMPLES, punctuateVat } from "./__fixtures__/foreign-vat-examples.js";
 
 describe("extractRegistryCode", () => {
   it("extracts a valid 8-digit Estonian registry code with 'Reg. nr' prefix", () => {
@@ -378,20 +379,44 @@ describe("foreign VAT recognition", () => {
     ]);
   });
 
+  it("has a shape example for every supported prefix", () => {
+    expect(Object.keys(FOREIGN_VAT_EXAMPLES).sort()).toEqual([...FOREIGN_VAT_PREFIXES]);
+  });
+
+  // Punctuated forms are read only through the country table (the permissive shape needs letters
+  // and digits only), so each country's own format decides them.
+  it.each(Object.entries(FOREIGN_VAT_EXAMPLES))("reads the %s format, plain and punctuated", (_prefix, { valid, nearMiss }) => {
+    expect(isForeignVatShape(valid)).toBe(true);
+    expect(isForeignVatShape(punctuateVat(valid))).toBe(true);
+    expect(isForeignVatShape(punctuateVat(nearMiss))).toBe(false);
+  });
+
+  it("keeps the permissive shape for a short number and an unknown prefix", () => {
+    expect(isForeignVatShape("DE123456")).toBe(true);
+    expect(isForeignVatShape("ZZ123456")).toBe(true);
+    expect(isForeignVatShape("US12345678")).toBe(true);
+    expect(isForeignVatShape("ZZ12345")).toBe(false);
+    expect(isForeignVatShape("ZZ-123.456")).toBe(false);
+    expect(isForeignVatShape("EE100000024")).toBe(false);
+    expect(isForeignVatShape("EE100000023")).toBe(false);
+  });
+
   // Recorded from the jsvat 2.5.4 implementation this table replaced (every country format, cut short,
-  // lengthened, and with `-` `.` `/` inserted). Two deliberate differences, both toward holding more:
-  // a bare number with no country prefix (jsvat read it as an unprefixed Brazilian CNPJ) is no foreign
-  // VAT number, and a punctuated value is read with its punctuation dropped in the same way as the
-  // unpunctuated one (`EST-12345678` like `EST12345678`).
+  // lengthened, and with `-` `.` `/` inserted). Three deliberate differences: a bare number with no
+  // country prefix (jsvat read it as an unprefixed Brazilian CNPJ) is no foreign VAT number; an EE
+  // value is never foreign (the permissive shape used to accept an EE number failing its checksum);
+  // and a punctuated value is read like the unpunctuated one (`EST-12345678` like `EST12345678`).
   it("reads foreign VAT shapes as jsvat 2.5.4 did", () => {
     const recorded = JSON.parse(
       readFileSync(new URL("../testdata/foreign-vat-shape-jsvat-2.5.4.json", import.meta.url), "utf8"),
     ) as Record<string, boolean>;
     const changed = Object.entries(recorded).filter(([value, expected]) => isForeignVatShape(value) !== expected);
     const unexplained = changed.filter(([value, expected]) =>
-      !(expected && /^[\d./-]+$/.test(value)) && !(!expected && value.replace(/[-./]/g, "") === "EST12345678"));
+      !(expected && /^[\d./-]+$/.test(value)) &&
+      !(!expected && value.replace(/[-./]/g, "") === "EST12345678") &&
+      !(expected && value.startsWith("EE")));
     expect(unexplained).toEqual([]);
-    expect(changed).toHaveLength(64);
+    expect(changed).toHaveLength(70);
     expect(isForeignVatShape("12345678901234")).toBe(false);
     expect(isForeignVatShape("BR12345678901234")).toBe(true);
   });

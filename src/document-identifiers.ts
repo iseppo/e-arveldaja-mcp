@@ -267,6 +267,8 @@ export const VAT_LABEL_RE = new RegExp(
  * hold is acceptable, silently ignoring a third party's VAT number is not.
  */
 export function isForeignVatShape(normalized: string): boolean {
+  // An EE number is Estonian, never foreign: only its own checksum validator may accept it.
+  if (normalized.toUpperCase().startsWith("EE")) return false;
   return FOREIGN_VAT_SHAPE_RE.test(normalized) || hasKnownForeignFormat(normalized);
 }
 
