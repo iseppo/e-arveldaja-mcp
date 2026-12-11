@@ -1,4 +1,4 @@
-import { XMLParser } from "fast-xml-parser";
+import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { roundMoney } from "../money.js";
 import { assertRealDate, capture, reject } from "./preflight.js";
 import { normalizeOptionalReference } from "./duplicate-identity.js";
@@ -34,6 +34,22 @@ const xmlParser = new XMLParser({
   // "Expected exactly one <Stmt>, found 0".
   removeNSPrefix: true,
 });
+
+/**
+ * Parse after a well-formedness check: `parse()` alone closes a truncated document, accepts
+ * mis-nested closing tags and keeps elements after the root, so a cut-off or corrupt export could
+ * read as a shorter, valid-looking statement. (The bundled validator is marked deprecated in favour
+ * of the separate fast-xml-validator package, which would add three dependencies for the same check.)
+ */
+function parseWellFormedXml(xml: string): unknown {
+  // Blank lines before the XML declaration are a common export slip the parser has always read.
+  const validation = XMLValidator.validate(xml.replace(/^\uFEFF?\s+/, ""));
+  if (validation !== true) {
+    const { msg, line, col } = validation.err;
+    throw new Error(`CAMT.053 XML is not well-formed: ${msg} (line ${line}, column ${col}). Export the statement from the bank again.`);
+  }
+  return xmlParser.parse(xml);
+}
 
 const CAMT_MONEY_REGEX = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 const CURRENCY_REGEX = /^[A-Z]{3}$/;
@@ -316,7 +332,7 @@ export function summarizeEntries(entries: ParsedCamtEntry[]): CamtParseResult["s
 export function countCamtStatements(xml: string): number | undefined {
   if (XML_DTD_PATTERN.test(xml)) return undefined;
   try {
-    return asArray(valueAt(xmlParser.parse(xml), ["Document", "BkToCstmrStmt", "Stmt"])).length;
+    return asArray(valueAt(parseWellFormedXml(xml), ["Document", "BkToCstmrStmt", "Stmt"])).length;
   } catch {
     return undefined;
   }
@@ -326,7 +342,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
   if (XML_DTD_PATTERN.test(xml)) {
     throw new Error("CAMT.053 files must not contain DOCTYPE or ENTITY declarations");
   }
-  const parsed = xmlParser.parse(xml);
+  const parsed = parseWellFormedXml(xml);
   const statements = asArray(valueAt(parsed, ["Document", "BkToCstmrStmt", "Stmt"]));
 
   if (statements.length === 0) {

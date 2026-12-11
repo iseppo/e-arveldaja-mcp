@@ -463,6 +463,31 @@ describe("parseCamt053Xml", () => {
     expect(() => preflightCamt053Xml(malicious)).toThrow(/must not contain DOCTYPE or ENTITY/);
   });
 
+  // fast-xml-parser's parse() is lenient: without validation it closes a truncated document, accepts a
+  // closing tag that skips an open one and drops trailing elements, so a cut-off or corrupt export
+  // could read as a shorter, valid-looking statement.
+  it.each([
+    ["truncated after an entry", (xml: string) => xml.slice(0, xml.indexOf("</Ntry>") + "</Ntry>".length)],
+    ["mis-nested closing tags", (xml: string) => xml.replace("</Amt>", "</Ntry></Amt>")],
+    ["an unclosed tag", (xml: string) => xml.replace("</CdtDbtInd>", "")],
+    ["an unquoted attribute", (xml: string) => xml.replace(/Ccy="EUR"/, "Ccy=EUR")],
+    ["a second root element", (xml: string) => `${xml.trimEnd()}<Document></Document>`],
+  ])("rejects malformed XML (%s) structurally, before reading it", (_kind, corrupt) => {
+    const malformed = corrupt(sampleXml);
+    expect(malformed).not.toBe(sampleXml);
+    expect(() => parseCamt053Xml(malformed)).toThrow(/CAMT\.053 XML is not well-formed/);
+    expect(() => preflightCamt053Xml(malformed)).toThrow(/CAMT\.053 XML is not well-formed/);
+    expect(countCamtStatements(malformed)).toBeUndefined();
+  });
+
+  it("still reads a well-formed statement with a byte-order mark, CRLF line ends or blank lines before the declaration", () => {
+    const expected = parseCamt053Xml(sampleXml);
+    for (const variant of [`\uFEFF${sampleXml}`, sampleXml.replace(/\n/g, "\r\n"), `\n  \n${sampleXml}`, `\uFEFF\r\n${sampleXml}`]) {
+      expect(parseCamt053Xml(variant)).toEqual(expected);
+      expect(countCamtStatements(variant)).toBe(1);
+    }
+  });
+
   // The second entry gets the status; the first keeps none (accepted).
   const withSecondEntryStatus = (status: string) => {
     const at = sampleXml.indexOf("<CdtDbtInd>DBIT</CdtDbtInd>");
