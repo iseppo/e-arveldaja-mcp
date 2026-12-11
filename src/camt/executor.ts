@@ -907,6 +907,7 @@ export async function executeCamtImport(
       dimension: accountsDimensionsId,
       context: dayContext,
       pendingDays: pendingCamtWriteDays(camtConnectionKey(api), accountsDimensionsId, ledger),
+      proofs: crossSource.proofs,
     });
     const changedSincePreview = new Set<ParsedCamtEntry>();
     crossSource.parsed.entries.forEach((freshEntry, index) => {

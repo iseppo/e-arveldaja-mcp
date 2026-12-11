@@ -62,6 +62,7 @@ CAMT files and MCP statements can be mixed and overlap. A row already in the boo
 - `cross_source_unreconciled_day`: the books hold rows that day that no statement row accounts for (`reconciliation.unmatched_ledger_transaction_ids`, hand-made, from another source, or edited).
 - `cross_source_ambiguous`: a row matches several stored rows (same-second twins).
 - `camt_split_entry_day`: a CAMT entry split into several legs, on a day that already has rows in the books.
+- `camt_legacy_row_day`: a row was matched to one an older release stored, which may be one part of a split entry; nothing else that day is created.
 - `camt_booking_date_mismatch`: a CAMT booking date that is not the settlement day.
 - `write_outcome_pending`: an earlier write that day in this server process ended without a known outcome; check the ledger for it.
 - `changed_since_preview` at execute: the books changed after the preview; nothing was written for that row, so run a fresh dry run.
@@ -192,7 +193,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
 `result.execution.held` rows with those `skip_code`s or a partial-legacy `review_note`
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->)
-- rows held for day reconciliation (`cross_source_unreconciled_day`, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`), with the unmatched ledger transaction IDs of each day
+- rows held for day reconciliation (`cross_source_unreconciled_day`, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_legacy_row_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`), with the unmatched ledger transaction IDs of each day
 - rows created with a review note (unsplit entries: <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 

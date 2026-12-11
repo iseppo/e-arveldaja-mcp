@@ -34,6 +34,7 @@ CAMT files and MCP statements can be mixed and overlap. A row already in the boo
 - `cross_source_unreconciled_day`: the books hold rows that day that no statement row accounts for (`reconciliation.unmatched_ledger_transaction_ids`, hand-made, from another source, or edited).
 - `cross_source_ambiguous`: a row matches several stored rows (same-second twins).
 - `camt_split_entry_day`: a CAMT entry split into several legs, on a day that already has rows in the books.
+- `camt_legacy_row_day`: a row was matched to one an older release stored, which may be one part of a split entry; nothing else that day is created.
 - `camt_booking_date_mismatch`: a CAMT booking date that is not the settlement day.
 - `write_outcome_pending`: an earlier write that day in this server process ended without a known outcome; check the ledger for it.
 - `changed_since_preview` at execute: the books changed after the preview; nothing was written for that row, so run a fresh dry run.
@@ -116,7 +117,7 @@ The approval card must include:
 - journal review items by `review_code` (not created; for `camt_duplicate_journal_conflict` / `camt_journal_direction_conflict`, show whether the same-movement identity and booking error are proved before proposing any repair)
 - possible duplicate review items (created as PROJECT rows; cleaned up after execute)
 - rows held for review and not created (<!-- E_ARVELDAJA_FEATURE_START:guided -->`summary.counts.held_for_review`: `camt_marker_identity_unfit`, `camt_marker_conflict_review`, `camt_lossy_identity_ambiguous`, plus `camt_partial_legacy_import` warnings<!-- E_ARVELDAJA_FEATURE_END:guided --><!-- E_ARVELDAJA_FEATURE_START:standard -->`result.execution.held` rows with those `skip_code`s or a partial-legacy `review_note`<!-- E_ARVELDAJA_FEATURE_END:standard -->)
-- rows held for day reconciliation (`cross_source_unreconciled_day`, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`), with the unmatched ledger transaction IDs of each day
+- rows held for day reconciliation (`cross_source_unreconciled_day`, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_legacy_row_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`), with the unmatched ledger transaction IDs of each day
 - rows created with a review note (unsplit entries: <!-- E_ARVELDAJA_FEATURE_START:guided -->`camt_unsplit_entry` warnings<!-- E_ARVELDAJA_FEATURE_END:guided --><!-- E_ARVELDAJA_FEATURE_START:standard -->a `review_note` on the created row<!-- E_ARVELDAJA_FEATURE_END:standard -->)
 - the closing-balance check result when it warns (<!-- E_ARVELDAJA_FEATURE_START:guided -->`closing_balance` warning<!-- E_ARVELDAJA_FEATURE_END:guided --><!-- E_ARVELDAJA_FEATURE_START:standard -->`result.statement_balance_check`<!-- E_ARVELDAJA_FEATURE_END:standard -->)
 - side effect: PROJECT (draft/unconfirmed) bank transactions created in e-arveldaja

@@ -326,6 +326,21 @@ describe("legacy CAMT rows without t= (P3)", () => {
     expect(alone.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [], skip_code: "cross_source_unreconciled_day" })]);
   });
 
+  it("a surviving legacy leg (no l=) matched by P3 holds its day: the aggregate is never created over it", async () => {
+    const env = setup();
+    // An interrupted pre-feature import stored only the €40 leg of a €100 split entry.
+    const leg: CrossSourceMovement = { id: 731, dtime: "2026-03-10T09:00:00Z", amount: 40, text: "Leg one", counterparty: BUYER };
+    expect((await env.importOnce(legacyCamt(leg))).created).toBe(1);
+    const aggregate: CrossSourceMovement = { id: 732, dtime: "2026-03-10T09:00:00Z", amount: 100, text: "Batch 7", counterparty: BUYER };
+    const separate: CrossSourceMovement = { ...leg, id: 733, dtime: "2026-03-10T12:00:00Z" };
+    const mcp = await env.importOnce(lhvOf(DAY, aggregate, separate), DAY);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped).toEqual(expect.arrayContaining([
+      expect.objectContaining({ amount: 100, duplicate_transaction_ids: [], skip_code: "camt_legacy_row_day" }),
+    ]));
+    expect(env.ledger).toHaveLength(1);
+  });
+
   it("a V1-era row cut on a whitespace run (long marker, room left) never proves its head: review", async () => {
     const env = setup();
     const a: CrossSourceMovement = { id: 721, dtime: "2026-03-10T09:00:00Z", amount: -10, text: `Rent${" ".repeat(60)}tail`, counterparty: RENT };

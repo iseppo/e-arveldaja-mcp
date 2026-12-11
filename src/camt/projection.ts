@@ -163,7 +163,10 @@ export function computeCamtDayHolds(input: {
   readonly dimension: number;
   readonly context: CamtJournalCoverageContext;
   readonly pendingDays?: ReadonlySet<string>;
+  /** The cross-source proofs of `parsed` (P3 days hold, see findDayHolds). */
+  readonly proofs: ReadonlyMap<ParsedCamtEntry, CamtCrossSourceProof>;
 }): Map<string, CamtDayHold> {
+  const legacyMatchDays = new Set([...input.proofs].filter(([, proof]) => proof.proof === "P3").map(([entry]) => entry.date));
   return findDayHolds({
     entries: input.entries,
     ledger: input.ledgerTransactions,
@@ -171,6 +174,7 @@ export function computeCamtDayHolds(input: {
     consumed: camtConsumedLedgerIds(input.parsed.entries, input.context),
     ...(input.parsed.statement_metadata.provisional_day !== undefined ? { provisionalDay: input.parsed.statement_metadata.provisional_day } : {}),
     ...(input.pendingDays !== undefined ? { pendingDays: input.pendingDays } : {}),
+    legacyMatchDays,
   });
 }
 
@@ -623,6 +627,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     dimension: accountsDimensionsId,
     context: journalCoverage,
     ...(input.pendingDays !== undefined ? { pendingDays: input.pendingDays } : {}),
+    proofs: crossSource.proofs,
   });
   const createdPerDay = new Map<string, number>();
   for (const descriptor of descriptors) {

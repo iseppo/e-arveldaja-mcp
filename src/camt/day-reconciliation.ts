@@ -30,12 +30,14 @@ export const CAMT_BOOKING_DATE_MISMATCH = "camt_booking_date_mismatch";
 export const PROVISIONAL_DAY = "provisional_day";
 export const CAMT_SPLIT_ENTRY_DAY = "camt_split_entry_day";
 export const WRITE_OUTCOME_PENDING = "write_outcome_pending";
+export const CAMT_LEGACY_ROW_DAY = "camt_legacy_row_day";
 
 export type CamtDayHoldCode =
   | typeof CROSS_SOURCE_UNRECONCILED_DAY
   | typeof CAMT_BOOKING_DATE_MISMATCH
   | typeof PROVISIONAL_DAY
   | typeof CAMT_SPLIT_ENTRY_DAY
+  | typeof CAMT_LEGACY_ROW_DAY
   | typeof WRITE_OUTCOME_PENDING;
 
 /** Every review code the day rule and the cross-source matching produce. */
@@ -45,6 +47,7 @@ export const CAMT_DAY_REVIEW_CODES: readonly string[] = [
   CAMT_BOOKING_DATE_MISMATCH,
   PROVISIONAL_DAY,
   CAMT_SPLIT_ENTRY_DAY,
+  CAMT_LEGACY_ROW_DAY,
   WRITE_OUTCOME_PENDING,
 ];
 
@@ -275,7 +278,12 @@ export function findCrossSourceMatches(input: {
  * the unmatched ledger rows. `consumed` = every ledger row a statement entry
  * accounts for (P1/P2/P3 matches, rows whose registration journal books an
  * entry). Priority: a pending write, the provisional day, a booking-date
- * mismatch, a split entry, then unmatched ledger rows.
+ * mismatch, a split entry, a P3 match, then unmatched ledger rows.
+ *
+ * `legacyMatchDays`: days on which a P3 match consumed a legacy CAMT row. A
+ * row stored before `l=` existed may be one leg of a split entry (its other
+ * legs lost), and P3 may have given it to a separate payment that looks like
+ * the leg, so nothing else is created that day.
  */
 export function findDayHolds(input: {
   readonly entries: readonly ParsedCamtEntry[];
@@ -284,6 +292,7 @@ export function findDayHolds(input: {
   readonly consumed: ReadonlySet<number>;
   readonly provisionalDay?: string;
   readonly pendingDays?: ReadonlySet<string>;
+  readonly legacyMatchDays?: ReadonlySet<string>;
 }): Map<string, CamtDayHold> {
   const unmatchedByDay = new Map<string, number[]>();
   const liveDays = new Set<string>();
@@ -308,8 +317,9 @@ export function findDayHolds(input: {
         : day === input.provisionalDay ? PROVISIONAL_DAY
           : mismatchDays.has(day) ? CAMT_BOOKING_DATE_MISMATCH
             : splitDays.has(day) && liveDays.has(day) ? CAMT_SPLIT_ENTRY_DAY
-              : unmatched.length > 0 ? CROSS_SOURCE_UNRECONCILED_DAY
-                : undefined;
+              : input.legacyMatchDays?.has(day) ? CAMT_LEGACY_ROW_DAY
+                : unmatched.length > 0 ? CROSS_SOURCE_UNRECONCILED_DAY
+                  : undefined;
     if (code !== undefined) holds.set(day, { code, unmatched_ledger_transaction_ids: unmatched });
   }
   return holds;
@@ -326,6 +336,9 @@ export function dayHoldReason(code: CamtDayHoldCode, day: string, ledgerIds: rea
       return `A statement entry on ${day} has a booking date that is not the date of its settlement time; the day cannot be reconciled. Not created.${rows}`;
     case CAMT_SPLIT_ENTRY_DAY:
       return `${day} holds a statement entry split into several legs and the books already have rows that day; it cannot be reconciled row by row. Not created.${rows}`;
+    case CAMT_LEGACY_ROW_DAY:
+      return `A statement entry on ${day} was matched to a row an earlier release stored without a settlement time; such a row may be one leg of a split entry, ` +
+        `so no other row of that day is created.${rows} Compare that day with the bank statement.`;
     case CROSS_SOURCE_UNRECONCILED_DAY:
       return `The books hold rows on ${day} that no statement entry accounts for (entered by hand, from another statement source or changed); ` +
         `new rows of that day are not created until the day is reconciled.${rows} Compare that day with the bank statement.`;

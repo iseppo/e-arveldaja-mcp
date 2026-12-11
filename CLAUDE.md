@@ -646,7 +646,8 @@ legitimate identical payments are possible).
   and its row. Per (dimension, date), any unmatched ledger row holds every new
   entry of that day for review (`cross_source_unreconciled_day`; also
   `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`,
-  `write_outcome_pending`). Execute re-runs this on the fresh ledger read under
+  `write_outcome_pending`; `camt_legacy_row_day` when a P3 match consumed a
+  legacy row, which may be a leg stored before `l=`). Execute re-runs this on the fresh ledger read under
   the row lock (`changed_since_preview`). An indeterminate create records its
   day in an in-process pending set (`src/camt/pending-writes.ts`) until a fresh
   read shows the row. MCP rows never set `clients_id`; acknowledgements never
