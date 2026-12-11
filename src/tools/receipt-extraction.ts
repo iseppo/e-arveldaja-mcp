@@ -2491,7 +2491,12 @@ function extractAmountsFromTextWithMetadata(text: string, ocr = false): Extracte
   const lines = text
     .split(/\r?\n/)
     .map(clampTextLine)
-    .filter(Boolean);
+    .filter(Boolean)
+    // OCR: a zero-led whole number ("0041", "050") is an identifier fragment
+    // or a misread amount, never a printed amount; it is blanked (same length,
+    // line indexes kept) so the value goes missing and is held, as in
+    // buildLayoutCells.
+    .map(line => ocr ? line.replace(/(?<![\d.,])0\d+(?![\d]|[.,]\d)/g, match => " ".repeat(match.length)) : line);
 
   let totalGross: number | undefined;
   let totalVat: number | undefined;
@@ -3976,6 +3981,46 @@ function findTextItemForStringValue(value: string | undefined, textItems?: reado
   return textItems.find(item => textItemContainsStringValue(item, value));
 }
 
+// A date is printed in many forms ("12.05.2026", "12/05/2026", "May 12,
+// 2026"), so the item is found by the printed date that normalizes to the
+// ISO value, not by the ISO string. OCR may split one date over adjacent
+// words on a row ("12." + "05.2026", "May" + "12," + "2026"); the joined run
+// then carries its weakest word's confidence.
+const DATE_TOKEN_RE = new RegExp(`(?:${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})`, "giu");
+
+function textHasDateValue(text: string, value: string): boolean {
+  return [...text.matchAll(DATE_TOKEN_RE)].some(match => normalizeDate(match[0]) === value);
+}
+
+function findTextItemForDateValue(value: string | undefined, textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
+  if (!value || !textItems || textItems.length === 0) return undefined;
+  const single = textItems.find(item => textHasDateValue(item.text, value));
+  if (single) return single;
+  for (const [index, first] of textItems.entries()) {
+    const row = textItems
+      .filter((item, other) => other !== index
+        && (item.pageNum ?? 1) === (first.pageNum ?? 1)
+        && Math.abs(item.y - first.y) <= Math.max(first.height, item.height) / 2
+        && item.x > first.x)
+      .sort((left, right) => left.x - right.x);
+    const run = [first];
+    for (const next of row.slice(0, 3)) {
+      run.push(next);
+      const joined = run.map(item => item.text.trim());
+      if (!textHasDateValue(joined.join(" "), value) && !textHasDateValue(joined.join(""), value)) continue;
+      const confidences = run.map(item => item.confidence).filter((confidence): confidence is number => confidence !== undefined);
+      const last = run.at(-1)!;
+      return {
+        ...first,
+        text: joined.join(" "),
+        width: last.x + last.width - first.x,
+        ...(confidences.length > 0 ? { confidence: Math.min(...confidences) } : {}),
+      };
+    }
+  }
+  return undefined;
+}
+
 function findTextItemForAmountValue(value: number, lineIndex: number | undefined, lines: readonly string[], textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
   if (!textItems || textItems.length === 0) return undefined;
   const line = lineIndex !== undefined ? lines[lineIndex] : undefined;
@@ -4135,7 +4180,7 @@ function buildFieldProvenance(
 
   if (fields.invoice_date !== undefined) {
     const source = dateSource(text, fields.invoice_date);
-    pushString("invoice_date", fields.invoice_date, source.source, source.rationale);
+    pushString("invoice_date", fields.invoice_date, source.source, source.rationale, findTextItemForDateValue(fields.invoice_date, textItems));
   }
 
   if (fields.currency !== undefined) {
@@ -4817,6 +4862,16 @@ export function extractReceiptFieldsFromText(
       (entry.field === "total_gross" || entry.field === "total_vat" || entry.field === "invoice_date") &&
       entry.confidence !== undefined && entry.confidence < LOW_FIELD_OCR_CONFIDENCE_THRESHOLD)
     .map(entry => entry.field);
+  // #65 part 3: on an OCR document, a booked gross or VAT whose OCR word was not
+  // located (split over words, or printed only in a form the search misses) has
+  // no confidence to gate on. It is reported, not held (the recall cost of a
+  // hold is unmeasured).
+  const unlocatedOcrAmountNotes = options?.textItems && isOcrDominant(options.textItems)
+    ? (["total_gross", "total_vat"] as const)
+      .filter(field => amounts[field] !== undefined && amounts[field] !== 0 &&
+        fieldProvenance.find(entry => entry.field === field)?.confidence === undefined)
+      .map(field => `ocr_field_word_not_located: the ${field === "total_gross" ? "gross" : "VAT"} ${amounts[field]} was not found as one OCR word, so its OCR confidence is unknown; compare it with the document image.`)
+    : [];
   const invoiceNumberConfidence = fieldProvenance.find(entry => entry.field === "invoice_number")?.confidence;
   const invoiceNumberOcrNote = invoiceNumberConfidence !== undefined && invoiceNumberConfidence < LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD
     ? `invoice_number_low_ocr_confidence: the invoice number was read by OCR with low confidence (${invoiceNumberConfidence.toFixed(2)}). It is kept, because the supplier, amount and date identify the invoice; compare it with the document image, as one character may be misread (O/0/Q, I/1, S/5).`
@@ -4857,6 +4912,7 @@ export function extractReceiptFieldsFromText(
       ? [`currency_conflict_${grossOwnCurrency}_${componentConflict}_verify_before_booking`]
       : []),
     ...(invoiceNumberOcrNote ? [invoiceNumberOcrNote] : []),
+    ...unlocatedOcrAmountNotes,
   ];
 
   return {

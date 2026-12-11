@@ -3346,6 +3346,30 @@ ${entryXml}
     expect(resolved.next_step_summary).toContain("page_coverage_incomplete");
   });
 
+  it("#65 part 3: an owner-expense receipt with a low-confidence OCR field is prepared with a warning naming the field", async () => {
+    const { handler } = ownerExpenseContinuationSetup();
+    const answered = ownerExpenseItemWithQuestions({
+      ...ownerExpensePartialAnswers,
+      payable_account: 2110,
+      vat_deduction_mode: "none",
+      question_answers: {
+        [ownerExpenseQuestionId(vatQuestion)]: true,
+        [ownerExpenseQuestionId(documentQuestion)]: true,
+      },
+    });
+    type Payload = { plan_handle?: string; low_field_ocr_confidence_warning?: string };
+    const clean = parseToolPayload<Payload>((await handler({ action: "prepare_action", review_item_json: answered })).content[0]!.text);
+    expect(clean.low_field_ocr_confidence_warning).toBeUndefined();
+    const byNote = { ...answered, item: { ...answered.item, notes: ["low_field_ocr_confidence: The scan or photo was read by OCR, and the gross was read with low confidence; compare it with the document image and enter the verified value before booking."] } };
+    const noted = parseToolPayload<Payload>((await handler({ action: "prepare_action", review_item_json: byNote })).content[0]!.text);
+    expect(noted.plan_handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(noted.low_field_ocr_confidence_warning).toContain("the gross");
+    expect(noted.low_field_ocr_confidence_warning).toContain("verified value");
+    const bySignal = { ...answered, item: { ...answered.item, llm_fallback: { confidence_signals: ["low_field_ocr_confidence"] } } };
+    const signalled = parseToolPayload<Payload>((await handler({ action: "prepare_action", review_item_json: bySignal })).content[0]!.text);
+    expect(signalled.low_field_ocr_confidence_warning).toContain("document image");
+  });
+
   it("owner-expense vat_deduction_mode does not answer a non-VAT review question (no handle)", async () => {
     const { handler, runtime } = ownerExpenseContinuationSetup();
     const before = runtime.planStore.activeCount;

@@ -325,14 +325,20 @@ export function ocrDominantPages(packet: Pick<ReadingPacket, "origin">): Set<num
   return new Set(packet.origin.filter((page) => page.ocr_items.length > page.native_items.length).map((page) => page.page));
 }
 
+// A total, gross or VAT label: a dash before such an amount stays a sign hazard.
+const TOTAL_OR_VAT_LABEL_RE =
+  /kokku(?!võt)|kogusumma|summa|total|tasuda|tasumis|maksta|maksmisele|bruto|to\s+pay|payable|amount\s+due|käibemaks|\bkm\b|\bvat\b|\btax\b|\bmva\b|\bmoms\b|\balv\b/iu;
+
 /**
  * #65 part 3: OCR reads a table rule or column bar as an em dash ("1 aasta — 30,00 €"). On an OCR page of a document
- * with no credit word, a lone em dash (whitespace on both sides) before an amount is that glyph, not a minus sign.
- * Hyphen-minus, the minus sign, an en dash, an attached dash and parentheses stay signs everywhere.
+ * with no credit word, a lone em dash (whitespace on both sides) before an amount on a line-item line (no total,
+ * gross or VAT label) is that glyph, not a minus sign. Hyphen-minus, the minus sign, an en dash, an attached dash,
+ * parentheses and any dash on a total or VAT line stay signs everywhere.
  */
 function isOcrRuleDash(line: TokenLine, token: MoneyToken, ocrPages: ReadonlySet<number>): boolean {
   const page = (line as Partial<PacketLine>).page;
   if (page === undefined || !ocrPages.has(page)) return false;
+  if (TOTAL_OR_VAT_LABEL_RE.test(line.text)) return false;
   return /(?:^|\s)\u2014\s+$/u.test(line.text.slice(0, token.start)) && !/^\s*[\u2014)\-\u2212\u2013]/u.test(line.text.slice(token.end));
 }
 

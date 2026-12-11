@@ -19,6 +19,7 @@ import { batch, mutate, readOnly } from "../annotations.js";
 import { getAllowedRoots, isPathWithinRoot, resolveFilePath } from "../file-validation.js";
 import { logAudit } from "../audit-log.js";
 import { roundMoney } from "../money.js";
+import { creationGatingSignalWarning } from "../invoice-extraction-fallback.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { loadProvenBankDirection } from "../bank-transaction-journal-direction.js";
 import type { AccountDimension, BankAccount, Transaction } from "../types/api.js";
@@ -2849,6 +2850,26 @@ function ownerExpensePageCoverageHeld(reviewItem: Record<string, unknown>): bool
   return Array.isArray(notes) && notes.some(note => typeof note === "string" && desandboxText(note).startsWith("page_coverage_incomplete"));
 }
 
+// #65 part 3: the batch read a gross, VAT or date word with low OCR confidence
+// (low_field_ocr_confidence). The owner-expense answers carry the values, so this
+// is reported, not held. The warning is server-authored: only the field names are
+// taken from the batch note (the review item is caller-supplied text).
+const LOW_FIELD_OCR_NOTE_FIELDS: Record<string, string> = { gross: "total_gross", VAT: "total_vat", "invoice date": "invoice_date" };
+
+function ownerExpenseLowFieldOcrWarning(reviewItem: Record<string, unknown>): string | undefined {
+  const item = recordAt(reviewItem, "item");
+  if (item === undefined) return undefined;
+  const notes = Array.isArray(item.notes) ? item.notes : [];
+  const note = notes
+    .map(entry => typeof entry === "string" ? desandboxText(entry) : "")
+    .find(entry => entry.startsWith("low_field_ocr_confidence"));
+  const signals = recordAt(item, "llm_fallback")?.confidence_signals;
+  if (note === undefined && !(Array.isArray(signals) && signals.includes("low_field_ocr_confidence"))) return undefined;
+  const named = /and the (.+?) (?:was|were) read with low confidence/.exec(note ?? "")?.[1]?.split(", ") ?? [];
+  const fields = named.map(name => LOW_FIELD_OCR_NOTE_FIELDS[name]).filter((field): field is string => field !== undefined);
+  return creationGatingSignalWarning("low_field_ocr_confidence", { low_field_ocr_confidence_fields: fields });
+}
+
 const OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE = "This receipt was held because not every page of its document was read (page_coverage_incomplete). Answering the VAT or business-use questions does not clear that. Re-read the whole document (rerun receipt_batch on the complete file) and review the fresh result before preparing an owner-expense journal. Nothing was prepared or written.";
 
 function ownerExpenseError(code: string, message: string): CallToolResult {
@@ -2890,6 +2911,8 @@ async function buildOwnerExpenseContinuationPrepareResponse(
   }
   const resolution = resolveReviewItemPlan(reviewItem);
   const answers = readOwnerExpenseAnswers(reviewItem, resolution.unresolved_questions);
+  const ocrWarning = ownerExpenseLowFieldOcrWarning(reviewItem);
+  const ocrWarningField = ocrWarning !== undefined ? { low_field_ocr_confidence_warning: ocrWarning } : {};
   // Recommendation/compliance text and the review questions are echoed from the
   // caller's review item; the booking-field questions are server-authored.
   const sandboxedResolution = sandboxReviewFields({
@@ -2913,6 +2936,7 @@ async function buildOwnerExpenseContinuationPrepareResponse(
           missing_answers: publicMissing,
           ...(publicBlocked.length > 0 ? { blocked_answers: publicBlocked } : {}),
           answer_input: "review_item_json.item.owner_expense",
+          ...ocrWarningField,
           next_step_summary: publicBlocked.length > 0
             ? "A review question was answered false (see blocked_answers), so this receipt cannot be booked as an owner reimbursement as it stands. Resolve the issue (e.g. obtain a proper source document) and re-answer, or book it another way; nothing is prepared until then."
             : "Ask the user only these questions, put each answer at review_item_json.item.owner_expense.<field> (see missing_answers; review questions go under question_answers.<question_id>), then call continue_accounting_workflow action='prepare_action' again with the updated item to get an approval plan_handle.",
@@ -2955,6 +2979,7 @@ async function buildOwnerExpenseContinuationPrepareResponse(
         recommendation: sandboxedResolution.recommendation,
         compliance_basis: sandboxedResolution.compliance_basis,
         plan_handle: planHandle,
+        ...ocrWarningField,
         proposed_action: {
           type: "owner_expense_reimbursement",
           server_executable: true,

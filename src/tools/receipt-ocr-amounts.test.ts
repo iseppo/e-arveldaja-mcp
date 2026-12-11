@@ -253,6 +253,20 @@ describe("OCR identifier fragments and table rules (#65 part 3)", () => {
     expect(read([...PREPAID_TRIO, { extra: "Kreeditarve 1 aasta — 30.00 EUR" }]).signals).toContain("signed_amount_present");
   });
 
+  it("a zero-led OCR word on a total line is never read as the gross; the value goes missing and is held", () => {
+    const { fields, signals } = read([...HEADER, { label: "Kokku:", value: "050" }]);
+    expect(fields.total_gross).not.toBe(50);
+    expect(signals).not.toEqual([]);
+    expect(read([...HEADER, { label: "Summa km-ta:", value: "0,40" }, { label: "KM 24%:", value: "0,10" }, { label: "Kokku:", value: "050" }]).signals).not.toEqual([]);
+  });
+
+  it.each(["Kokku — 51,09", "Summa kokku — 51,09", "Käibemaks 24% — 9,89", "Total — 51,09"])(
+    "an em dash before a total or VAT amount stays a sign on an OCR page: %s",
+    (line) => {
+      expect(read([...HEADER, { extra: line }]).signals).toContain("signed_amount_present");
+    },
+  );
+
   it.each(["1 aasta - 30.00 EUR", "1 aasta −30.00 EUR", "1 aasta – 30.00 EUR", "1 aasta (30.00) EUR"])(
     "a hyphen, minus, en dash or parentheses stay signs on an OCR page: %s",
     (line) => {
@@ -264,19 +278,30 @@ describe("OCR identifier fragments and table rules (#65 part 3)", () => {
 describe("field-level OCR confidence gate (#65 part 3 B)", () => {
   // One OCR word per value; `conf` overrides the confidence of the named word only. The document minimum stays high
   // (most words read well), so only the field gate can see the weak word.
-  function readWithWeakWord(weak: Partial<Record<"number" | "date" | "gross" | "vat", number>>) {
+  /** `dateWords`: the printed date as one or more OCR words on the date row (`undefined` confidence = 0.95). */
+  function readWithWeakWord(
+    weak: Partial<Record<"number" | "date" | "gross" | "vat", number>>,
+    { dateWords = [["12.05.2026", weak.date]] }: { dateWords?: Array<[string, number | undefined]> } = {},
+  ) {
     const word = (text: string, x: number, y: number, confidence = 0.95): LayoutTextItem =>
       ({ text, x, y, width: text.length * 6, height: 9, pageNum: 1, confidence });
+    let dateX = 120;
+    const dateItems = dateWords.map(([text, confidence]) => {
+      const item = word(text, dateX, 74, confidence);
+      dateX += item.width + 4;
+      return item;
+    });
+    const dateText = dateWords.map(([text]) => text).join(dateWords.length > 1 && dateWords[0]![0].endsWith(".") ? "" : " ");
     const items = [
       word("Näidis Kaubandus OÜ", 40, 40),
       word("Arve nr", 40, 60), word("KX-5521", 120, 60, weak.number),
-      word("Kuupäev", 40, 74), word("12.05.2026", 120, 74, weak.date),
+      word("Kuupäev", 40, 74), ...dateItems,
       word("Summa km-ta", 300, 120), word("50,00", 500, 120),
       word("Käibemaks 24%", 300, 134), word("12,00", 500, 134, weak.vat),
       word("Kokku EUR", 300, 148), word("62,00", 500, 148, weak.gross),
       ...Array.from({ length: 12 }, (_, index) => word(`Rida ${index + 1} kaup`, 40, 200 + index * 12)),
     ];
-    const text = ["Näidis Kaubandus OÜ", "Arve nr    KX-5521", "Kuupäev    12.05.2026", "Summa km-ta    50,00",
+    const text = ["Näidis Kaubandus OÜ", "Arve nr    KX-5521", `Kuupäev    ${dateText}`, "Summa km-ta    50,00",
       "Käibemaks 24%    12,00", "Kokku EUR    62,00", ...Array.from({ length: 12 }, (_, index) => `Rida ${index + 1} kaup`)].join("\n");
     const fields = extractReceiptFieldsFromText(text, "scan.jpg", { textItems: items });
     const signals = buildExtractionConfidenceSignals(fields, { minOcrConfidence: fields.min_ocr_confidence });
@@ -305,6 +330,49 @@ describe("field-level OCR confidence gate (#65 part 3 B)", () => {
     expect(gate.gate).toBe(true);
     expect(gate.reason).toContain("low_field_ocr_confidence");
     expect(creationGatingSignalWarning("low_field_ocr_confidence", signals)).toContain(message);
+  });
+
+  it.each(["12.05.2026", "12/05/2026", "May 12, 2026"])("a weak printed date %s holds, a confident one does not", (printed) => {
+    const weakRead = readWithWeakWord({}, { dateWords: [[printed, 0.3]] });
+    expect(weakRead.fields.invoice_date).toBe("2026-05-12");
+    expect(weakRead.signals.low_field_ocr_confidence_fields).toEqual(["invoice_date"]);
+    expect(shouldGateCreation(weakRead.summary, "create").gate).toBe(true);
+    const sureRead = readWithWeakWord({}, { dateWords: [[printed, 0.95]] });
+    expect(sureRead.fields.invoice_date).toBe("2026-05-12");
+    expect(sureRead.signals.low_field_ocr_confidence).toBeUndefined();
+    expect(shouldGateCreation(sureRead.summary, "create").gate).toBe(false);
+  });
+
+  it.each([
+    ["12.", "05.2026"],
+    ["May", "12, 2026"],
+  ])("a date split over OCR words (%s + %s) takes its weakest word's confidence", (first, second) => {
+    const weakRead = readWithWeakWord({}, { dateWords: [[first, 0.95], [second, 0.3]] });
+    expect(weakRead.fields.invoice_date).toBe("2026-05-12");
+    expect(weakRead.signals.low_field_ocr_confidence_fields).toEqual(["invoice_date"]);
+    expect(readWithWeakWord({}, { dateWords: [[first, 0.95], [second, 0.95]] }).signals.low_field_ocr_confidence).toBeUndefined();
+  });
+
+  it("a gross whose OCR word is not located (split over two words) is reported in a note, not held", () => {
+    const word = (text: string, x: number, y: number): LayoutTextItem => ({ text, x, y, width: text.length * 6, height: 9, pageNum: 1, confidence: 0.95 });
+    const items = [
+      word("Näidis Kaubandus OÜ", 40, 40), word("Arve nr KX-5521", 40, 60), word("Kuupäev 12.05.2026", 40, 74),
+      word("Summa km-ta", 300, 120), word("50,00", 500, 120),
+      word("Käibemaks 24%", 300, 134), word("12,00", 500, 134),
+      word("Kokku EUR", 300, 148), word("6", 500, 148), word("2,00", 508, 148),
+      ...Array.from({ length: 12 }, (_, index) => word(`Rida ${index + 1} kaup`, 40, 200 + index * 12)),
+    ];
+    const text = ["Näidis Kaubandus OÜ", "Arve nr KX-5521", "Kuupäev 12.05.2026", "Summa km-ta    50,00", "Käibemaks 24%    12,00",
+      "Kokku EUR    62,00", ...Array.from({ length: 12 }, (_, index) => `Rida ${index + 1} kaup`)].join("\n");
+    const fields = extractReceiptFieldsFromText(text, "scan.jpg", { textItems: items });
+    const signals = buildExtractionConfidenceSignals(fields, { minOcrConfidence: fields.min_ocr_confidence });
+    expect(fields.total_gross).toBe(62);
+    expect(fields.extraction_notes ?? []).toEqual(expect.arrayContaining([expect.stringContaining("ocr_field_word_not_located: the gross 62")]));
+    expect(fields.extraction_notes ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("the VAT 12 was not found")]));
+    expect(signals.low_field_ocr_confidence).toBeUndefined();
+    // Here the layout reading of the split words already conflicts with the text total and holds; the note
+    // itself never adds a hold.
+    expect(signals.total_gross_conflict).toBe(true);
   });
 
   it("a word at the threshold does not hold", () => {
