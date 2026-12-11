@@ -644,7 +644,8 @@ legitimate identical payments are possible).
   counts only for the source of the journal's own marked bank row; a label of
   unknown source never proves an LHV entry), P2 equal `t=` + amount +
   direction + byte-identical text (+ IBAN/reference), only when no other
-  row of that second, amount and direction exists on either side, P3 an LHV entry against a
+  row of that second, amount and direction exists on either side (a row without a
+  settlement time counts in every second of its day), P3 an LHV entry against a
   trusted, uncut legacy CAMT marker; each edge must be the only one of its entry
   and its row. For an LHV entry, or any entry on a day with a trusted LHV row,
   the native-import match and an own-transfer (Lane B) journal are no proof:

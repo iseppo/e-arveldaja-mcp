@@ -428,6 +428,26 @@ describe("references and counterparties", () => {
     expect(mcp.skipped.every(isDayReview)).toBe(true);
   });
 
+  it("a CAMT entry with a date-only ValDt counts in every same-second group of its day: no P2 proof for its twin", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    const a: CrossSourceMovement = { ...M1, id: 831, dtime: "2026-03-10T09:00:00Z", amount: -10, text: "Rent" };
+    const b: CrossSourceMovement = { ...a, id: 832 };
+    // Only A reached the books from the LHV MCP (B's POST was rejected).
+    expect((await env.importOnce(lhvOf(day, a), day)).created).toBe(1);
+    // The CAMT file has both: A with a date-only ValDt, B with ValDt/DtTm in that second.
+    const xml = camt08Xml({ from: day.from, to: day.to, entries: [
+      { ...movementAsCamtEntry(a), dtime: undefined },
+      movementAsCamtEntry(b),
+    ] }).replace("<BookgDt><Dt>2026-03-10</Dt></BookgDt>\n        <AcctSvcrRef>", "<BookgDt><Dt>2026-03-10</Dt></BookgDt><ValDt><Dt>2026-03-10</Dt></ValDt>\n        <AcctSvcrRef>");
+    expect(xml).toContain("<ValDt><Dt>2026-03-10</Dt></ValDt>");
+    const camt = await env.importOnce(`base64:${Buffer.from(xml).toString("base64")}`);
+    expect(camt.created).toBe(0);
+    expect(env.ledger).toHaveLength(1);
+    expect(camt.skipped).toHaveLength(2);
+    expect(camt.skipped.every(isDayReview)).toBe(true);
+  });
+
   it("a CAMT entry's EndToEndId never proves a stored MCP row whose customer reference equals it", async () => {
     const env = setup();
     const day = { from: "2026-03-10", to: "2026-03-10" };

@@ -225,13 +225,24 @@ export function findCrossSourceMatches(input: {
     `${source}\0${date}\0${time}\0${centsKey(amount)}\0${direction}`;
   const secondCounts = new Map<string, number>();
   const countSecond = (key: string) => secondCounts.set(key, (secondCounts.get(key) ?? 0) + 1);
+  // A row without a settlement time (a date-only ValDt, a legacy or unmarked
+  // ledger row) may belong to any second of its day: it counts in every group
+  // of that day, amount and direction (WILDCARD; an unknown direction both ways).
+  const WILDCARD = "*";
   for (const entry of input.entries) {
-    const time = encodeMarkerTime(entry.settlement_time);
-    if (time !== undefined) countSecond(secondKey(entry.source === "lhv" ? "lhv" : "camt", entry.date, time, entry.amount, entry.direction));
+    const time = encodeMarkerTime(entry.settlement_time) ?? WILDCARD;
+    countSecond(secondKey(entry.source === "lhv" ? "lhv" : "camt", entry.date, time, entry.amount, entry.direction));
   }
   for (const row of input.ledger) {
     if (!isLiveRow(row, input.dimension)) continue;
     const stored = storedCandidate(row);
+    if (stored?.time === undefined && Number.isFinite(row.amount)) {
+      const metadata = extractCamtDescriptionMetadata(row.description);
+      const direction = stored?.direction ?? (metadata.poisoned ? undefined : metadata.source_direction);
+      for (const each of direction !== undefined ? [direction] : ["CRDT", "DBIT"]) {
+        countSecond(`stored\0${secondKey(WILDCARD, row.date, WILDCARD, row.amount, each)}`);
+      }
+    }
     if (!stored) continue;
     if (stored.time !== undefined) countSecond(`stored\0${secondKey(stored.source, row.date, stored.time, row.amount, stored.direction)}`);
     if (stored.referenceKey !== undefined) {
@@ -258,8 +269,11 @@ export function findCrossSourceMatches(input: {
       if (references === "differ") continue;
       const blocking = references === "unknown" ? { blocking: true as const } : {};
       if (proofP2(entry, stored)) {
-        const crowded = (secondCounts.get(secondKey(entrySource, entry.date, stored.time!, entry.amount, entry.direction)) ?? 0) > 1 ||
-          (secondCounts.get(`stored\0${secondKey(stored.source, stored.row.date, stored.time!, stored.row.amount, stored.direction)}`) ?? 0) > 1;
+        const entrySide = (secondCounts.get(secondKey(entrySource, entry.date, stored.time!, entry.amount, entry.direction)) ?? 0) +
+          (secondCounts.get(secondKey(entrySource, entry.date, WILDCARD, entry.amount, entry.direction)) ?? 0);
+        const storedSide = (secondCounts.get(`stored\0${secondKey(stored.source, stored.row.date, stored.time!, stored.row.amount, stored.direction)}`) ?? 0) +
+          (secondCounts.get(`stored\0${secondKey(WILDCARD, stored.row.date, WILDCARD, stored.row.amount, stored.direction)}`) ?? 0);
+        const crowded = entrySide > 1 || storedSide > 1;
         edges.push({ entry, row: stored.row.id, proof: "P2", ...(crowded ? { blocking: true as const } : blocking) });
       }
       else if (proofP3(entry, stored, shared)) edges.push({ entry, row: stored.row.id, proof: "P3", ...blocking });
