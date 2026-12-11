@@ -1906,6 +1906,50 @@ const AUTO_BOOKING_FIELDS = new Set<string>([
   "match", "category", "vat_rate_dropdown", "reason", ...AUTO_BOOKING_INT_FIELDS,
 ]);
 
+/**
+ * How the reader takes one auto-booking concept file: not a rule (a plain
+ * note without a fence that does not declare a SupplierBookingRule), a rule,
+ * or an invalid rule file (with its match when that is readable). Shared by
+ * the bundle reader and the company-data import.
+ */
+export function inspectAutoBookingConcept(
+  file: string,
+  content: string,
+): { kind: "ignored" } | { kind: "rule"; rule: AccountingAutoBookingRule } | { kind: "invalid"; entry: InvalidRuleFile } {
+  const fenced = content.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0]?.trim() === "---";
+  if (!fenced && !/^type:\s*["']?SupplierBookingRule["']?\s*$/im.test(content)) return { kind: "ignored" };
+  const { frontmatter, structuralKeys, problems: parseProblems, unreliableKeys, closed } = parseFrontmatter(content);
+  const problems = [...parseProblems];
+  for (const key of structuralKeys) {
+    if (AUTO_BOOKING_FIELDS.has(key)) problems.push(`"${key}" holds a nested block, not a value`);
+  }
+  for (const key of AUTO_BOOKING_INT_FIELDS) {
+    if (emptyToUndefined(frontmatter[key]) !== undefined && parseOptionalInt(frontmatter[key]) === undefined) {
+      problems.push(`"${key}" is not a whole number`);
+    }
+  }
+  // The match is known only when the file names it once, as a plain value.
+  const match = closed && !unreliableKeys.has("match") && !structuralKeys.has("match")
+    ? emptyToUndefined(frontmatter.match)
+    : undefined;
+  if (problems.length === 0) {
+    const parsed = autoBookingRuleSchema.safeParse({
+      match: emptyToUndefined(frontmatter.match),
+      category: emptyToUndefined(frontmatter.category)?.toLowerCase(),
+      purchase_article_id: parseOptionalInt(frontmatter.purchase_article_id),
+      purchase_account_id: parseOptionalInt(frontmatter.purchase_account_id),
+      purchase_account_dimensions_id: parseOptionalInt(frontmatter.purchase_account_dimensions_id),
+      liability_account_id: parseOptionalInt(frontmatter.liability_account_id),
+      vat_rate_dropdown: emptyToUndefined(frontmatter.vat_rate_dropdown),
+      reversed_vat_id: parseOptionalInt(frontmatter.reversed_vat_id),
+      reason: emptyToUndefined(frontmatter.reason),
+    });
+    if (parsed.success) return { kind: "rule", rule: parsed.data };
+    problems.push(...parsed.error.issues.map(issue => issue.message));
+  }
+  return { kind: "invalid", entry: { file, problem: problems.join("; "), ...(match !== undefined ? { match } : {}) } };
+}
+
 function readAutoBookingConcepts(dir: string, invalid: InvalidRuleFile[]): AccountingAutoBookingRule[] {
   const subdir = resolve(dir, AUTO_BOOKING_SUBDIR);
   if (!existsSync(subdir)) return [];
@@ -1913,48 +1957,14 @@ function readAutoBookingConcepts(dir: string, invalid: InvalidRuleFile[]): Accou
   for (const name of readdirSync(subdir).sort()) {
     if (!name.endsWith(".md") || name === "index.md") continue;
     const file = `${AUTO_BOOKING_SUBDIR}/${name}`;
-    const content = readFileSync(resolve(subdir, name), "utf8");
-    // A plain note (README.md) has no opening fence and does not declare a
-    // rule: it is not a rule file. A file with a fence, or one that declares
-    // itself a SupplierBookingRule, is a rule and must read cleanly.
-    const fenced = content.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0]?.trim() === "---";
-    if (!fenced && !/^type:\s*["']?SupplierBookingRule["']?\s*$/im.test(content)) {
+    const inspected = inspectAutoBookingConcept(file, readFileSync(resolve(subdir, name), "utf8"));
+    if (inspected.kind === "ignored") {
       process.stderr.write(`WARNING: Ignoring ${file} in the accounting rules bundle: it has no frontmatter and is not a rule.\n`);
-      continue;
+    } else if (inspected.kind === "rule") {
+      rules.push(inspected.rule);
+    } else {
+      invalid.push(inspected.entry);
     }
-    const { frontmatter, structuralKeys, problems: parseProblems, unreliableKeys, closed } = parseFrontmatter(content);
-    const problems = [...parseProblems];
-    for (const key of structuralKeys) {
-      if (AUTO_BOOKING_FIELDS.has(key)) problems.push(`"${key}" holds a nested block, not a value`);
-    }
-    for (const key of AUTO_BOOKING_INT_FIELDS) {
-      if (emptyToUndefined(frontmatter[key]) !== undefined && parseOptionalInt(frontmatter[key]) === undefined) {
-        problems.push(`"${key}" is not a whole number`);
-      }
-    }
-    // The match is known only when the file names it once, as a plain value.
-    const match = closed && !unreliableKeys.has("match") && !structuralKeys.has("match")
-      ? emptyToUndefined(frontmatter.match)
-      : undefined;
-    if (problems.length === 0) {
-      const parsed = autoBookingRuleSchema.safeParse({
-        match: emptyToUndefined(frontmatter.match),
-        category: emptyToUndefined(frontmatter.category)?.toLowerCase(),
-        purchase_article_id: parseOptionalInt(frontmatter.purchase_article_id),
-        purchase_account_id: parseOptionalInt(frontmatter.purchase_account_id),
-        purchase_account_dimensions_id: parseOptionalInt(frontmatter.purchase_account_dimensions_id),
-        liability_account_id: parseOptionalInt(frontmatter.liability_account_id),
-        vat_rate_dropdown: emptyToUndefined(frontmatter.vat_rate_dropdown),
-        reversed_vat_id: parseOptionalInt(frontmatter.reversed_vat_id),
-        reason: emptyToUndefined(frontmatter.reason),
-      });
-      if (parsed.success) {
-        rules.push(parsed.data);
-        continue;
-      }
-      problems.push(...parsed.error.issues.map(issue => issue.message));
-    }
-    invalid.push({ file, problem: problems.join("; "), ...(match !== undefined ? { match } : {}) });
   }
   return rules;
 }

@@ -15,6 +15,7 @@ import {
   getBundleRecordIdentity,
   isTransferableRuleFile,
   listTransferableRuleFiles,
+  inspectAutoBookingConcept,
   parseRuleFileContent,
   readBoundedBundleJson,
   resetAccountingRulesCache,
@@ -401,7 +402,9 @@ export interface ImportRuleFilePlan {
   path: string;
   status: "new" | "identical" | "differs" | "skipped";
   action: "write" | "none" | "replace" | "held";
-  hold?: "rule_file_differs";
+  hold?: "rule_file_differs" | "rule_file_invalid";
+  /** rule_file_invalid: why the rule reader would reject the file (text from the file is sandbox-wrapped). */
+  problem?: string;
   diff?: RuleFileDiff;
 }
 
@@ -421,7 +424,7 @@ interface ImportPlan {
   stateWrites: Array<{ name: StateStoreFile; records: Record<string, unknown>[] }>;
 }
 
-export type ImportHoldCode = "rule_file_differs" | "state_store_exists" | "state_store_server_mismatch";
+export type ImportHoldCode = "rule_file_differs" | "rule_file_invalid" | "state_store_exists" | "state_store_server_mismatch";
 
 export interface AccountingDataImportPreviewPayload {
   mode: "import";
@@ -543,6 +546,21 @@ function buildImportPlan(
         continue;
       }
       const localPath = resolve(dir, file.path);
+      // An auto-booking rule the reader would reject is never written: it
+      // would block rule lookups (or, before, silently stop applying).
+      if (file.path.startsWith("auto-booking/") && file.path !== "auto-booking/index.md") {
+        const inspected = inspectAutoBookingConcept(file.path, file.content);
+        if (inspected.kind === "invalid") {
+          plan.rules.push({
+            path: file.path,
+            status: existsSync(localPath) ? "differs" : "new",
+            action: "held",
+            hold: "rule_file_invalid",
+            problem: wrapUntrustedOcr(inspected.entry.problem) ?? inspected.entry.problem,
+          });
+          continue;
+        }
+      }
       if (!existsSync(localPath)) {
         plan.rules.push({ path: file.path, status: "new", action: "write" });
         plan.ruleWrites.push({ rel: file.path, content: file.content });
@@ -631,7 +649,7 @@ interface ImportArgs {
 
 function heldOf(plan: ImportPlan): AccountingDataImportPreviewPayload["held"] {
   return [
-    ...plan.rules.filter(r => r.hold).map(r => ({ path: r.path, code: "rule_file_differs" as const })),
+    ...plan.rules.filter(r => r.hold).map(r => ({ path: r.path, code: r.hold! })),
     ...plan.state.filter(s => s.hold).map(s => ({ path: s.name, code: s.hold! })),
   ];
 }
@@ -747,7 +765,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
       held,
       ...(truncated ? { diffs_truncated: true as const } : {}),
       notes,
-      next_step_summary: "Show the owner what would be written and what is held. A held rule file is written only when named in apply_rule_files (the imported file then replaces the local one); a held state store only when named in replace_state_stores (this company's records in it are replaced). Change those lists by running the dry run again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
+      next_step_summary: "Show the owner what would be written and what is held. A held rule file (rule_file_differs) is written only when named in apply_rule_files (the imported file then replaces the local one); a rule file the rule reader would reject (rule_file_invalid, see its problem) is never written; a held state store only when named in replace_state_stores (this company's records in it are replaced). Change those lists by running the dry run again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
     };
     return respond(payload);
   }
