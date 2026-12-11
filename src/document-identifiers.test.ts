@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
+import { composeIBAN, getCountrySpecifications } from "ibantools";
 import {
   extractRegistryCode,
   extractVatNumber,
@@ -207,6 +208,32 @@ describe("extractIban", () => {
   it("extracts IBANs grouped with no-break spaces from PDF text", () => {
     expect(extractIban("IBAN EE38\u00A02200\u00A02210\u00A02014\u00A05685 BIC HABAEE2X")).toBe("EE382200221020145685");
     expect(extractIban("FR76\u202F3000\u202F6000\u202F0112\u202F3456\u202F7890\u202F189")).toBe("FR7630006000011234567890189");
+  });
+
+  it("extracts an IBAN of every country the IBAN validator knows, at that country's length", () => {
+    // Countries with national check digits reject this synthetic BBAN in the validator itself;
+    // they are covered by the real IBANs above. Every sample the validator accepts must be extracted.
+    const missed: string[] = [];
+    let checked = 0;
+    for (const [country, spec] of Object.entries(getCountrySpecifications())) {
+      if (!spec.chars || !spec.bban_regexp) continue;
+      // Smallest BBAN the country's format accepts: digits where it allows them, else letters.
+      const bban = spec.bban_regexp.replace(/^\^|\$$/g, "").replace(/\[([^\]]+)\]\{(\d+)\}/g, (_, cls: string, n: string) =>
+        (cls.includes("0-9") ? "1" : "A").repeat(Number(n)));
+      const iban = composeIBAN({ countryCode: country, bban });
+      if (iban === null || iban.length !== spec.chars) missed.push(`${country}: no sample`);
+      else if (isValidIban(iban)) {
+        checked += 1;
+        if (extractIban(`IBAN ${iban} BIC TESTEE22`) !== iban) missed.push(country);
+      }
+    }
+    expect(missed).toEqual([]);
+    expect(checked).toBeGreaterThan(100);
+  });
+
+  it("extracts an IBAN of a territory that uses its own country code (Åland, Réunion)", () => {
+    expect(extractIban("IBAN AX21 1234 5600 0007 85")).toBe("AX2112345600000785");
+    expect(extractIban("IBAN RE42 2004 1010 0505 0001 3M02 606")).toBe("RE4220041010050500013M02606");
   });
 
   it("extracts a valid Estonian IBAN", () => {
