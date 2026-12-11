@@ -997,7 +997,21 @@ export async function executeCamtImport(
         }
         throw error;
       }
-      const createdId = decodeApiResponseCritical(response).created_object_id;
+      let createdId: ReturnType<typeof decodeApiResponseCritical>["created_object_id"];
+      try {
+        createdId = decodeApiResponseCritical(response).created_object_id;
+      } catch (error) {
+        // The POST succeeded but its answer does not decode: the row may
+        // exist, so its day is pending exactly like an indeterminate write.
+        recordPendingCamtWrite({
+          connection: camtConnectionKey(api),
+          dimension: accountsDimensionsId,
+          date: descriptor.entry.date,
+          amount: descriptor.entry.amount,
+          description: descriptor.payload.description,
+        });
+        throw error;
+      }
       logAudit({
         tool: "import_camt053", action: "IMPORTED", entity_type: "transaction",
         entity_id: createdId,

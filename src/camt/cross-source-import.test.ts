@@ -583,6 +583,23 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(env.ledger).toHaveLength(2);
   });
 
+  it("a create whose answer does not decode is pending: the same movement from the other source is not created", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    // The POST lands the row but answers with a string id, which does not decode.
+    env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+      env.land(payload);
+      return { code: 200, created_object_id: "512", messages: [] };
+    });
+    await env.importOnce(camtInput([movementAsCamtEntry(M1)], day.from, day.to));
+    expect(env.ledger).toHaveLength(1);
+    // The row is not listed yet.
+    env.ledger.splice(0, 1);
+    const mcp = await env.importOnce(lhvOf(day, M1), day);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "write_outcome_pending" })]);
+  });
+
   it("re-reads the ledger before every write: a row of the other source that becomes visible mid-run is not written again", async () => {
     const env = setup();
     // An earlier CAMT import stored M3 (B); the API does not list it until after A's POST.
