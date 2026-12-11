@@ -4200,8 +4200,8 @@ describe("create_journal remediation", () => {
       .toThrow(/"postings" item 1 field "amount" has more than 2 decimals \(1\.005\)/);
     expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1, base_amount: 0.905 }]))
       .toThrow(/field "base_amount" has more than 2 decimals/);
-    expect(parsePostings([{ accounts_id: 4000, type: "D", amount: "12.34" }, { accounts_id: 1020, type: "C", amount: 0.1 + 0.2 }]))
-      .toHaveLength(2);
+    expect(parsePostings([{ accounts_id: 4000, type: "D", amount: "12.34" }, { accounts_id: 1020, type: "C", amount: 0.1 + 0.2, base_amount: 0.1 + 0.2 }]))
+      .toEqual([{ accounts_id: 4000, type: "D", amount: 12.34 }, { accounts_id: 1020, type: "C", amount: 0.3, base_amount: 0.3 }]);
     // A caller that bypasses parsePostings is still balanced on canonical cents.
     expect(validatePostingsBalanced([{ accounts_id: 4000, type: "D", amount: 1.005 } as never, { accounts_id: 1020, type: "C", amount: 1 } as never]))
       .toMatch(/unbalanced: debit 1\.01 != credit 1\.00/);

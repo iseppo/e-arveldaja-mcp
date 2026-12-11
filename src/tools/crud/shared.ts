@@ -2,7 +2,7 @@ import { z } from "zod";
 import { isRecord } from "../../record-utils.js";
 import { isStrictDate } from "../../strict-date.js";
 import { decimalFraction } from "../../money.js";
-import { exactCents, toCents } from "../../money-cents.js";
+import { exactCents, fromCents, toCents } from "../../money-cents.js";
 import type { ClientsApi } from "../../api/clients.api.js";
 import type { ProductsApi } from "../../api/products.api.js";
 import type { JournalsApi } from "../../api/journals.api.js";
@@ -133,7 +133,8 @@ export function parsePostings(input: unknown): Posting[] {
       const value = posting[field];
       if (typeof value !== "number") continue;
       try {
-        exactCents(value);
+        // Stored canonical: float noise such as 0.30000000000000004 is sent as 0.3.
+        posting[field] = fromCents(exactCents(value));
       } catch {
         throw new Error(`"postings" item ${index + 1} field "${field}" has more than 2 decimals (${value}). Postings are booked in whole cents: round it and keep debits equal to credits.`);
       }

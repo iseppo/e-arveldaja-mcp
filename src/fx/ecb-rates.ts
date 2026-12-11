@@ -179,8 +179,10 @@ export async function fetchEcbObservations(
   try {
     const response = await fetchImpl(url, { signal: controller.signal });
     // The ECB answers 404 "No results found" for an empty window.
-    if (response.status === 404) return { ok: true, observations: [], url };
-    if (!response.ok) return { ok: false, code: "ecb_rate_unavailable" };
+    if (response.status === 404 || !response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return response.status === 404 ? { ok: true, observations: [], url } : { ok: false, code: "ecb_rate_unavailable" };
+    }
     const declared = Number(response.headers.get("content-length") ?? "0");
     if (!Number.isFinite(declared) || declared > ECB_MAX_BODY_BYTES) {
       await response.body?.cancel().catch(() => undefined);

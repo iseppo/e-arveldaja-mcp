@@ -126,6 +126,16 @@ describe("ECB reference rates", () => {
     expect(endless.text).not.toHaveBeenCalled();
   });
 
+  it("releases the unread body of a 404 and an HTTP error", async () => {
+    for (const status of [404, 503]) {
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({ pull() {}, cancel() { cancelled = true; } });
+      const fetch = fakeFetch({ ...response("", { status }), body });
+      await resolveEcbRate("USD", "2026-10-02", deps(fetch));
+      expect(cancelled).toBe(true);
+    }
+  });
+
   it("timeout, network error and HTTP errors are unavailable; 404 is an empty window", async () => {
     expect(await resolveEcbRate("USD", "2026-10-02", deps(fakeFetch(new Error("aborted"))))).toEqual({ ok: false, code: "ecb_rate_unavailable" });
     expect(await resolveEcbRate("USD", "2026-10-02", deps(fakeFetch(response("err", { status: 503 }))))).toEqual({ ok: false, code: "ecb_rate_unavailable" });
