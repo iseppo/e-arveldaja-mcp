@@ -5411,11 +5411,14 @@ describe("accounting_inbox: public CAMT journal-review acknowledgement round tri
     const importStep = second.autopilot.executed_steps.find(step => step.tool === "import_camt053")!;
     expect(importStep.preview).toMatchObject({ skipped_count: 1, journal_review_count: 0 });
     if (profile === "standard") {
-      const preview = (await camt({ mode: "dry_run", file_ref: importStep.suggested_args.file_ref, accounts_dimensions_id: 101 })).content[0]!.text;
-      expect(preview).toContain("skip_code: camt_review_acknowledged");
-      expect(preview).toContain("acknowledged_review_count: 1");
-      expect(preview).toContain("journal_review_count: 0");
-      expect(preview).not.toContain("code: camt_journal_review");
+      // Compared as decoded JSON: the response is TOON or JSON, whichever is smaller.
+      const preview = JSON.stringify(parseMcpResponse(
+        (await camt({ mode: "dry_run", file_ref: importStep.suggested_args.file_ref, accounts_dimensions_id: 101 })).content[0]!.text,
+      ));
+      expect(preview).toContain('"skip_code":"camt_review_acknowledged"');
+      expect(preview).toContain('"acknowledged_review_count":1');
+      expect(preview).toContain('"journal_review_count":0');
+      expect(preview).not.toContain('"code":"camt_journal_review"');
     }
   });
 });

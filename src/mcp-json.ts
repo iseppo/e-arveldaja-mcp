@@ -116,7 +116,12 @@ export function jsonDeepEqual(left: unknown, right: unknown): boolean {
       jsonDeepEqual(leftRecord[key], rightRecord[key]));
 }
 
-/** Strip undefined fields recursively, then encode as TOON when it round-trips losslessly. */
+/**
+ * Strip undefined fields recursively, then encode as TOON when it round-trips losslessly and is no
+ * larger than the JSON. TOON wins on uniform arrays (bank rows, receipts: about half the bytes) but
+ * loses on deeply nested, non-uniform objects, where its indentation costs more than JSON's
+ * punctuation (classification groups: +10% bytes, and more tokens too).
+ */
 export function toMcpJson(obj: unknown): string {
   let stripped: unknown;
   let json: string;
@@ -130,6 +135,7 @@ export function toMcpJson(obj: unknown): string {
   }
 
   const encoded = encode(stripped);
+  if (Buffer.byteLength(encoded, "utf8") > Buffer.byteLength(json, "utf8")) return json;
   try {
     const decoded = decode(encoded);
     return jsonDeepEqual(decoded, stripped) ? encoded : json;

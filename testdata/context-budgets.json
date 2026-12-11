@@ -50,19 +50,19 @@
       "name": "classifications-10",
       "category": "classification",
       "itemCount": 10,
-      "encoding": "toon",
-      "encodedBytes": 2846,
+      "encoding": "json",
+      "encodedBytes": 2602,
       "jsonBytes": 2602,
-      "sha256": "c19aa56c3dbdc9fc80509c0c8c49060879070c33db346096db196566681d37df"
+      "sha256": "0826a305620990fb99b9f1e89fa7e0ae7a6a45ce0ef4130440c435dce9d935e6"
     },
     {
       "name": "classifications-100",
       "category": "classification",
       "itemCount": 100,
-      "encoding": "toon",
-      "encodedBytes": 27983,
+      "encoding": "json",
+      "encodedBytes": 25510,
       "jsonBytes": 25510,
-      "sha256": "8d90df33936e306e686d6747b447892142385ff2861f7484547f00c8862d5710"
+      "sha256": "a70f8402bb1d9184cf9d8828763c7fceb4f4267144adb8b9c7e09369b36d55b1"
     },
     {
       "name": "accounting-inbox-1",
