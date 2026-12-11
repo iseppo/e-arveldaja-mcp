@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { InvoiceCreationError, PurchaseInvoicesApi, previewPurchaseInvoiceTotals } from "./purchase-invoices.api.js";
+import { InvoiceCreationError, PurchaseInvoicesApi, normalizeItemsForNonVat, predictPurchaseItemAmounts, previewPurchaseInvoiceTotals } from "./purchase-invoices.api.js";
 import { toolError } from "../tool-error.js";
 import { fakeEarveldaja, resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
 import { cache } from "./base-resource.js";
@@ -1001,5 +1001,21 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
     );
     expect(previewPurchaseInvoiceTotals({ ...baseData, cl_currencies_id: "USD", items: [] } as any, 0, 100, true))
       .toMatchObject({ message: expect.stringContaining('currency_rate is required when cl_currencies_id="USD"') });
+  });
+});
+
+describe("purchase item amounts use the decimal operands (no float cent loss)", () => {
+  it("predicts unit price × quantity 0.15 × 1.5 as 0.23, not 0.22", () => {
+    expect(predictPurchaseItemAmounts([{ unit_net_price: 0.15, amount: 1.5, vat_rate_dropdown: "-" } as never])).toEqual([{ net: 0.23, vat: 0 }]);
+  });
+
+  it("normalises a non-VAT gross 14.25 at 22% to 17.39, not 17.38", () => {
+    const [normalized] = normalizeItemsForNonVat([{ total_net_price: 14.25, vat_rate_dropdown: "22" } as never], false);
+    expect(normalized!.project_no_vat_gross_price).toBe(17.39);
+  });
+
+  it("normalises a non-VAT net from unit price × quantity exactly", () => {
+    const [normalized] = normalizeItemsForNonVat([{ unit_net_price: 0.15, amount: 1.5, vat_rate_dropdown: "-" } as never], false);
+    expect(normalized!.project_no_vat_gross_price).toBe(0.23);
   });
 });

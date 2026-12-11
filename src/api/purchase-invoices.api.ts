@@ -4,7 +4,7 @@ import type { Account, PurchaseInvoice, PurchaseInvoiceItem, CreatePurchaseInvoi
 import type { CreatePurchaseInvoiceRequest, UpdatePurchaseInvoiceRequest } from "../types/mutations.js";
 import { BaseResource } from "./base-resource.js";
 import { draftFingerprint } from "../purchase-invoice-draft-fingerprint.js";
-import { roundMoney, parseVatRateDropdown } from "../money.js";
+import { roundMoney, roundMoneyExact, parseVatRateDropdown } from "../money.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import {
   applyPurchaseItemStructuralDefaults,
@@ -192,7 +192,7 @@ export function normalizeItemsForNonVat(
   if (items.length > 1 && grossPrice !== undefined && items.every(item => item.project_no_vat_gross_price == null)) {
     const nets = items.map(item => item.total_net_price
       ?? (item.unit_net_price !== undefined && item.amount !== undefined
-        ? roundMoney(item.unit_net_price * item.amount)
+        ? roundMoneyExact([item.unit_net_price, item.amount])
         : undefined));
     if (nets.every((net): net is number => net !== undefined)) {
       const netCents = nets.map(net => Math.round(net * 100));
@@ -217,7 +217,7 @@ export function normalizeItemsForNonVat(
 
     const net = item.total_net_price
       ?? (item.unit_net_price !== undefined && item.amount !== undefined
-        ? roundMoney(item.unit_net_price * item.amount)
+        ? roundMoneyExact([item.unit_net_price, item.amount])
         : undefined);
 
     const rate = item.vat_rate_dropdown !== undefined
@@ -227,7 +227,7 @@ export function normalizeItemsForNonVat(
     // Single-item invoice: use explicit gross_price if available
     const derivedGross =
       items.length === 1 && grossPrice !== undefined ? grossPrice :
-      net !== undefined && rate !== undefined ? roundMoney(net * (1 + rate / 100)) :
+      net !== undefined && rate !== undefined ? roundMoneyExact([net, 100 + rate], [100]) :
       undefined;
 
     if (derivedGross === undefined) return item; // best-effort: skip if not derivable
@@ -372,14 +372,14 @@ export function resolvePurchaseInvoiceTotals(input: {
   const rate = data.currency_rate!;
   const net = roundMoney(itemNet);
   // currency_rate is FOREIGN units per 1 EUR, so EUR = foreign / rate.
-  const baseGross = data.base_gross_price ?? roundMoney(gross / rate);
+  const baseGross = data.base_gross_price ?? roundMoneyExact([gross], [rate]);
   // With an explicit EUR gross (actual settlement), split it in the
   // invoice's own net/gross proportion rather than re-deriving net from
   // the nominal rate — otherwise a 0-VAT invoice gets a phantom base VAT.
   const baseNet = data.base_net_price ?? (
     data.base_gross_price !== undefined && gross !== 0
-      ? roundMoney(net * baseGross / gross)
-      : roundMoney(net / rate)
+      ? roundMoneyExact([net, baseGross], [gross])
+      : roundMoneyExact([net], [rate])
   );
   // Derive base_vat as the residual of base_gross − base_net so the trio
   // reconciles exactly (base_net + base_vat === base_gross). Rounding net,
@@ -422,10 +422,10 @@ export function resolvePurchaseInvoiceTotals(input: {
 export function predictPurchaseItemAmounts(items: readonly PurchaseInvoiceItem[]): PurchaseItemAmounts[] {
   return items.map(item => {
     const net = item.total_net_price
-      ?? (item.unit_net_price !== undefined ? roundMoney(item.unit_net_price * (item.amount ?? 1)) : 0);
+      ?? (item.unit_net_price !== undefined ? roundMoneyExact([item.unit_net_price, item.amount ?? 1]) : 0);
     const vat = item.project_no_vat_gross_price != null
       ? roundMoney(item.project_no_vat_gross_price - net)
-      : roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
+      : roundMoneyExact([net, parseVatRateDropdown(item.vat_rate_dropdown)], [100]);
     return { net, vat };
   });
 }

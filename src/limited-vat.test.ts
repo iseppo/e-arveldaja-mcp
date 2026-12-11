@@ -63,6 +63,16 @@ describe("limited VAT month computation", () => {
     expect(result.included[0]).toMatchObject({ base_eur: 92.59, vat: 22.22, vat_rate: 24, supplier_area: "non_eu", ecb: { rate: "1.0800" } });
   });
 
+  it("computes base and VAT from the decimal operands (4.77 USD @ 1.2000 → 3.98, VAT 0.96; floats gave 3.97 / 0.95)", () => {
+    const usd = invoice(1, openai.id!, "2026-03-10", [item(4.77)], { cl_currencies_id: "USD" });
+    const result = computeLimitedVatMonth("2026-03", [input(usd, openai)], counts(openai.id!), usdRate("2026-03-10", "1.2000"));
+    expect(result.included[0]).toMatchObject({ base_eur: 3.98, vat: 0.96 });
+    expect(buildLimitedVatPostings(result.included, LIABILITY)).toEqual([
+      { accounts_id: 5000, accounts_dimensions_id: null, type: "D", amount: 0.96 },
+      { accounts_id: LIABILITY, accounts_dimensions_id: null, type: "C", amount: 0.96 },
+    ]);
+  });
+
   it("holds an invoice row on an equity account for review (A8): no 240.00 VAT", () => {
     const equity = new Set([2960]);
     const onEquity = invoice(30, aws.id!, "2026-03-05", [item(1000, 2960)]);

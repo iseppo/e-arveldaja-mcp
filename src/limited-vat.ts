@@ -6,7 +6,7 @@
  * month's `PKM-YYYY-MM` journal family. No IO here — the tool module reads and
  * writes.
  */
-import { roundMoney } from "./money.js";
+import { roundMoney, roundMoneyExact } from "./money.js";
 import { replayFrozenFx, fxOutcomeKey, type FrozenFxOutcomes, type EcbRateRecord } from "./fx/ecb-rates.js";
 import { standardVatRateOn } from "./estonian-tax-rules.js";
 import { isInvalidatedPurchaseInvoice } from "./purchase-invoice-status.js";
@@ -367,13 +367,13 @@ export function computeLimitedVatMonth(
     }
     const lines: LimitedVatLine[] = items.map(item => {
       const net = roundMoney(item.total_net_price ?? 0);
-      const baseEur = ecb ? roundMoney(net / Number(ecb.rate)) : net;
+      const baseEur = ecb ? roundMoneyExact([net], [ecb.rate]) : net;
       return {
         accounts_id: item.purchase_accounts_id!,
         accounts_dimensions_id: item.purchase_accounts_dimensions_id ?? null,
         net,
         base_eur: baseEur,
-        vat: roundMoney(baseEur * rate / 100),
+        vat: roundMoneyExact([baseEur, rate], [100]),
       };
     });
     result.included.push({
