@@ -13,6 +13,13 @@ describe("toUtcDay", () => {
     expect(toUtcDay("2026-02-30")).toBe(Date.UTC(2026, 2, 2));
     expect(toUtcDay("not-a-date")).toBeNaN();
   });
+
+  it("keeps years 0000-0099 (Date.UTC would remap them to 1900-1999)", () => {
+    const day = (s: string) => new Date(toUtcDay(s)).toISOString().slice(0, 10);
+    expect(day("0000-02-29")).toBe("0000-02-29");
+    expect(day("0099-12-31")).toBe("0099-12-31");
+    expect(toUtcDay("0001-01-02") - toUtcDay("0001-01-01")).toBe(86_400_000);
+  });
 });
 
 describe("getMonthLastDay", () => {
