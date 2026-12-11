@@ -252,13 +252,15 @@ export interface AmbiguousPairResult {
   /** Why the pair needs review: unknown source leg, a possible fee-deducted
    * transfer, a mirror leg without own-origin evidence (so it cannot be
    * deleted), legs whose base amounts conflict, or a payment instruction id
-   * naming a different candidate than the best-scoring one. */
+   * naming a different candidate than the best-scoring one, or an LHV MCP
+   * statement row (no instruction id) with several plausible counterparts. */
   code?:
     | "direction_unresolved"
     | "possible_fee_deducted_transfer"
     | "counterpart_lacks_own_origin"
     | "conflicting_transfer_amounts"
-    | "instruction_id_conflict";
+    | "instruction_id_conflict"
+    | "instruction_id_unavailable";
   reason: string;
 }
 

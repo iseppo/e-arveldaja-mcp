@@ -26,6 +26,9 @@ import {
   type LhvFixtureRow,
 } from "../__fixtures__/lhv-statement.js";
 import { todayInTallinn } from "../local-date.js";
+import { preflightLhvStatementJson } from "../lhv/statement-adapter.js";
+import { encodeMarkerTime } from "../settlement-time.js";
+import { preflightCamt053Xml } from "./parser.js";
 import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
 import type { CamtSkippedRow } from "./types.js";
 
@@ -56,12 +59,12 @@ interface ImportOutcome {
   executeText?: string;
 }
 
-function setup() {
+function setup(ownIban = LHV_FIXTURE_IBAN) {
   const ledger: Array<Record<string, unknown>> = [];
   const api = createAccountingWorkflowApi({
     allowWrites: true,
     accountDimensions: [fixtureAccountDimension({ id: DIMENSION })],
-    bankAccounts: [fixtureBankAccount({ accounts_dimensions_id: DIMENSION, iban_code: LHV_FIXTURE_IBAN, account_no: LHV_FIXTURE_IBAN })],
+    bankAccounts: [fixtureBankAccount({ accounts_dimensions_id: DIMENSION, iban_code: ownIban, account_no: ownIban })],
     transactionRows: [],
   });
   // Read back as the API does: no direct bank fields, type always "C".
@@ -136,6 +139,23 @@ afterEach(() => {
   if (previousAllowed === undefined) delete process.env.EARVELDAJA_ALLOWED_PATHS;
   else process.env.EARVELDAJA_ALLOWED_PATHS = previousAllowed;
   rmSync(folder, { recursive: true, force: true });
+});
+
+describe("parity", () => {
+  it("one movement read from CAMT .08 and from the MCP gives the same identity fields", () => {
+    const movement: CrossSourceMovement = { ...M2, reference: "1234561" };
+    const camt = preflightCamt053Xml(camt08Xml({ from: "2026-03-10", to: "2026-03-10", entries: [movementAsCamtEntry(movement)] }));
+    const lhv = preflightLhvStatementJson(JSON.stringify(lhvStatement({ from: "2026-03-10", to: "2026-03-10", rows: [movementAsLhvRow(movement)] })), { from: "2026-03-10", to: "2026-03-10" }, "2026-12-11");
+    if (!camt.ok || !lhv.ok) throw new Error("preflight refused a synthetic statement");
+    const fields = (e: (typeof camt.value.entries)[number]) => ({
+      date: e.date, amount: e.amount, currency: e.currency, direction: e.direction,
+      counterparty_name: e.counterparty_name, counterparty_iban: e.counterparty_iban,
+      description: e.description, reference_number: e.reference_number, t: encodeMarkerTime(e.settlement_time),
+    });
+    expect(fields(lhv.value.entries[0]!)).toEqual(fields(camt.value.entries[0]!));
+    expect(lhv.value.entries[0]!.source).toBe("lhv");
+    expect(camt.value.entries[0]!.source).toBeUndefined();
+  });
 });
 
 describe("every import order books each movement once", () => {
@@ -268,6 +288,37 @@ describe("the day rule (§3.3)", () => {
     await env.importOnce(`base64:${Buffer.from(fixtureCamtXml({ iban: LHV_FIXTURE_IBAN })).toString("base64")}`);
     expect(env.ledger.length).toBeGreaterThan(0);
     for (const row of env.ledger) expect(String(row.description)).not.toMatch(/ t=/);
+  });
+});
+
+describe("references and counterparties", () => {
+  it("a CAMT EndToEndId used as the reference, against an MCP row without one, is no proof: review", async () => {
+    const env = setup();
+    const entry = movementAsCamtEntry(M1);
+    await env.importOnce(camtInput([{ ...entry, legs: [{ amount: entry.amount, text: M1.text, counterparty: SUPPLIER, ref: entry.ref, endToEndId: "E2E-SYNTH-1" }] }], "2026-03-10", "2026-03-10"));
+    expect(env.ledger[0]!.ref_number).toBe("E2E-SYNTH-1");
+    const mcp = await env.importOnce(lhvOf({ from: "2026-03-10", to: "2026-03-10" }, M1), { from: "2026-03-10", to: "2026-03-10" });
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [], skip_code: "cross_source_unreconciled_day" })]);
+  });
+
+  it("a transfer between two own companies is an ordinary external row in each company's books", async () => {
+    const companyA = "EE997700000000000001";
+    const companyB = "EE997700000000000002";
+    const movementOut: CrossSourceMovement = { id: 601, dtime: "2026-03-10T09:00:00Z", amount: -250, text: "Synthetic loan", counterparty: { name: "Synthetic Sister OÜ", iban: companyB } };
+    const movementIn: CrossSourceMovement = { ...movementOut, id: 602, amount: 250, counterparty: { name: "Synthetic Own OÜ", iban: companyA } };
+    const period = { from: "2026-03-10", to: "2026-03-10" };
+    for (const [own, movement] of [[companyA, movementOut], [companyB, movementIn]] as const) {
+      const env = setup(own);
+      const statement = lhvInline(lhvStatement({ iban: own, ...period, rows: [movementAsLhvRow(movement)] }));
+      const first = await env.importOnce(statement, period);
+      expect(first.created).toBe(1);
+      expect(first.skipped).toEqual([]);
+      const camt = `base64:${Buffer.from(camt08Xml({ iban: own, ...period, entries: [movementAsCamtEntry(movement)] })).toString("base64")}`;
+      const again = await env.importOnce(camt);
+      expect(again.created).toBe(0);
+      expect(again.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001] })]);
+    }
   });
 });
 

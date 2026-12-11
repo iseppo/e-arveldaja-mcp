@@ -72,6 +72,7 @@ import {
   getTransferPairCompatibility,
   evaluateTransferPair,
   camtInstructionIdOf,
+  isLhvMcpStatementRow,
   wiseReferenceInstructionIdOf,
   getSameTypeReciprocalEvidence,
   hasMirrorOwnOriginEvidence,
@@ -1243,6 +1244,25 @@ export async function runInterAccountMatching(
     });
 
     const topConfidence = candidates[0]!.confidence;
+    // Plan §5: an LHV MCP row carries no instruction id, so nothing can show a
+    // lower-scored candidate is the real counterpart. Several plausible
+    // counterparts, even with unequal scores, go to review; no one-sided fallback.
+    if (candidates.length > 1 && isLhvMcpStatementRow(txOut)) {
+      ambiguousPairs.push({
+        outgoing_transaction_id: txOut.id,
+        amount: txOut.amount,
+        date_out: txOut.date,
+        from_dimension_id: txOut.accounts_dimensions_id,
+        candidate_incoming_transaction_ids: candidates.map(candidate => candidate.txIn.id!),
+        candidate_incoming_dimension_ids: candidates.map(candidate => candidate.txIn.accounts_dimensions_id),
+        confidence: topConfidence,
+        code: "instruction_id_unavailable",
+        reason: `Outgoing transaction ${txOut.id} came from an LHV MCP statement, which carries no payment instruction id, and ${candidates.length} incoming transactions could be its other side. Check both statements and confirm the right pair inline.`,
+      });
+      blockedOneSidedTxIds.add(txOut.id);
+      for (const candidate of candidates) blockedOneSidedTxIds.add(candidate.txIn.id!);
+      continue;
+    }
     let topCandidates = candidates.filter(candidate => candidate.confidence === topConfidence);
     // Payment instruction id (LHV Refs/InstrId = the Wise reference's "/<id>"
     // suffix): identity evidence only among candidates that already pass every

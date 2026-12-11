@@ -108,6 +108,7 @@ export interface Camt08FixtureLeg {
   reference?: string;
   ref?: string;
   instrId?: string;
+  endToEndId?: string;
 }
 
 export interface Camt08FixtureEntry {
@@ -137,7 +138,7 @@ export function camt08Xml(options: { iban?: string; from: string; to: string; en
       const role = entry.direction === "DBIT" ? "Cdtr" : "Dbtr";
       return `
           <TxDtls>
-            <Refs>${leg.ref ? `<AcctSvcrRef>${xmlEscape(leg.ref)}</AcctSvcrRef>` : ""}${leg.instrId ? `<InstrId>${leg.instrId}</InstrId>` : ""}</Refs>
+            <Refs>${leg.ref ? `<AcctSvcrRef>${xmlEscape(leg.ref)}</AcctSvcrRef>` : ""}${leg.instrId ? `<InstrId>${leg.instrId}</InstrId>` : ""}${leg.endToEndId ? `<EndToEndId>${leg.endToEndId}</EndToEndId>` : ""}</Refs>
             <AmtDtls><TxAmt><Amt Ccy="EUR">${leg.amount}</Amt></TxAmt></AmtDtls>
             <RltdPties>${party.name ? `<${role}><Pty><Nm>${xmlEscape(party.name)}</Nm></Pty></${role}>` : ""}${party.iban ? `<${role}Acct><Id><IBAN>${party.iban}</IBAN></Id></${role}Acct>` : ""}</RltdPties>
             <RmtInf>${leg.text !== undefined ? `<Ustrd>${xmlEscape(leg.text)}</Ustrd>` : ""}${leg.reference ? `<Strd><CdtrRefInf><Ref>${leg.reference}</Ref></CdtrRefInf></Strd>` : ""}</RmtInf>

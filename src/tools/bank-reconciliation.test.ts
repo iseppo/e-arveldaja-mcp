@@ -5621,6 +5621,37 @@ describe("reconcile_inter_account_transfers: LHV InstrId ↔ Wise reference suff
     })]);
   });
 
+  /** The same transfer read from an LHV MCP statement: `src=lhv`, a settlement time, no InstrId. */
+  function lhvMcpOut(id: number, date = "2026-05-04") {
+    return {
+      ...lhvOut(id, undefined, date),
+      description: buildCamtDescriptionWithMetadata(company, {
+        date, amount: 500, currency: "EUR", direction: "DBIT", counterparty_name: company,
+        counterparty_iban: WISE_IBAN, bank_reference: `LHVT${id}`, description: company,
+        source: "lhv", settlement_time: `${date}T07:00:00Z`,
+      }),
+    };
+  }
+
+  it("an LHV MCP row with several plausible Wise legs, even with unequal scores, goes to review (instruction_id_unavailable)", async () => {
+    const payload = await run([lhvMcpOut(1), wiseIn(11, "NÄIDE OÜ/69"), wiseIn(12, "NÄIDE OÜ/68", "2026-05-05")]);
+    expect(payload.matched_pairs).toBe(0);
+    expect(payload.pairs).toEqual([]);
+    expect(payload.ambiguous_pairs).toEqual([expect.objectContaining({
+      outgoing_transaction_id: 1,
+      candidate_incoming_transaction_ids: [11, 12],
+      code: "instruction_id_unavailable",
+    })]);
+    // No one-sided fallback for any of the three rows.
+    expect(JSON.stringify(payload.one_sided ?? [])).not.toMatch(/"transaction_id":(1|11|12)\b/);
+  });
+
+  it("an LHV MCP row with one plausible Wise leg pairs as before", async () => {
+    const payload = await run([lhvMcpOut(1), wiseIn(11, "NÄIDE OÜ/69")]);
+    expect(payload.matched_pairs).toBe(1);
+    expect(payload.pairs[0]).toMatchObject({ outgoing_transaction_id: 1, incoming_transaction_id: 11 });
+  });
+
   it("ignores the id on a non-Wise incoming row", async () => {
     const plain = { ...wiseIn(12, "NÄIDE OÜ/68"), description: "Top-up" };
     const payload = await run([lhvOut(1, "68"), wiseIn(11, "NÄIDE OÜ/69"), plain]);
