@@ -602,6 +602,54 @@ describe("a CAMT booking date given as a DtTm", () => {
   });
 });
 
+describe("a side without a settlement time looks at the next and previous day", () => {
+  const late: CrossSourceMovement = { id: 961, dtime: "2026-03-10T22:30:00Z", amount: -10, text: "Synthetic late debit", counterparty: SUPPLIER };
+  // The CAMT file has only BookgDt/Dt 2026-03-10 (no ValDt); the LHV MCP dates it 2026-03-11 (Tallinn).
+  const camtNoValDt = () => camtInput([{ ...movementAsCamtEntry(late), date: "2026-03-10", dtime: undefined }], "2026-03-10", "2026-03-10");
+  const mcp = (env: ReturnType<typeof setup>) => env.importOnce(lhvOf(PERIOD_10_11, late), PERIOD_10_11);
+
+  it("CAMT first: the MCP row of the next day is held, not created", async () => {
+    const env = setup();
+    expect((await env.importOnce(camtNoValDt())).created).toBe(1);
+    const second = await mcp(env);
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual([expect.objectContaining({ date: "2026-03-11", skip_code: "cross_source_unreconciled_day",
+      reconciliation: expect.objectContaining({ unmatched_ledger_transaction_ids: [9001] }) })]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("MCP first: the CAMT row without a settlement time of the previous day is held, not created", async () => {
+    const env = setup();
+    expect((await mcp(env)).created).toBe(1);
+    expect(env.ledger[0]!.date).toBe("2026-03-11");
+    const second = await env.importOnce(camtNoValDt());
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual([expect.objectContaining({ date: "2026-03-10", skip_code: "cross_source_unreconciled_day" })]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("a row an earlier release booked on the BookgDt date holds the MCP row of the next day", async () => {
+    const env = setup();
+    expect((await env.importOnce(camtNoValDt())).created).toBe(1);
+    const parsed = preflightCamt053Xml(Buffer.from(camtNoValDt().slice("base64:".length), "base64").toString("utf8"));
+    if (!parsed.ok) throw new Error("fixture");
+    env.ledger[0]!.description = renderCamtDescriptionV1(parsed.value.entries[0]!.description, parsed.value.entries[0]!);
+    const second = await mcp(env);
+    expect(second.created).toBe(0);
+    expect(second.skipped.every(isDayReview)).toBe(true);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("with a settlement time on both sides the exact day rule stays: a row the day before does not hold", async () => {
+    const env = setup();
+    const earlier: CrossSourceMovement = { ...late, id: 962, dtime: "2026-03-10T08:00:00Z" };
+    expect((await env.importOnce(camtOf(earlier))).created).toBe(1);
+    const next: CrossSourceMovement = { ...late, id: 963, dtime: "2026-03-11T08:00:00Z" };
+    const period = { from: "2026-03-11", to: "2026-03-11" };
+    expect((await env.importOnce(lhvOf(period, next), period)).created).toBe(1);
+  });
+});
+
 describe("amount-based matches are no proof across sources", () => {
   it("confirmed ref-less split legs are not taken by unrelated MCP rows of the same amounts and name; the €100 MCP row is not created", async () => {
     const env = setup();

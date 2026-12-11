@@ -329,6 +329,29 @@ export function lhvSourcedDays(ledger: readonly Transaction[], dimension: number
   return days;
 }
 
+function shiftDay(date: string, days: number): string {
+  const ms = Date.parse(`${date}T00:00:00Z`) + days * 86_400_000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/**
+ * `row` (on the day next to the entry's) may be this entry's movement: the
+ * other source, the same direction (or unknown), and a settlement time
+ * missing on at least one side.
+ */
+function mayBeSameMovementOnAnotherDay(entry: ParsedCamtEntry, row: Transaction): boolean {
+  const metadata = extractCamtDescriptionMetadata(row.description);
+  const trusted = !metadata.poisoned && isTrustedCamtDescriptionMetadata(row, metadata);
+  const rowSource = trusted ? (metadata.source === "lhv" ? "lhv" : "camt") : undefined;
+  const rowTime = trusted ? metadata.time : undefined;
+  const direction = metadata.poisoned ? undefined : metadata.source_direction;
+  if (direction !== undefined && direction !== entry.direction) return false;
+  if (entry.source === "lhv") {
+    return rowSource !== "lhv" && rowTime === undefined;
+  }
+  return rowSource === "lhv" && encodeMarkerTime(entry.settlement_time) === undefined;
+}
+
 export function findDayHolds(input: {
   readonly entries: readonly ParsedCamtEntry[];
   readonly ledger: readonly Transaction[];
@@ -348,11 +371,31 @@ export function findDayHolds(input: {
     list.push(row.id);
     unmatchedByDay.set(row.date, list);
   }
+  // A movement with no settlement time on one side may sit on the next or
+  // previous day on the other (a CAMT BookgDt vs the LHV Tallinn day): an
+  // unmatched other-source row of the same amount and direction on day ±1
+  // holds the entry's day too. Rows with a settlement time on both sides keep
+  // the exact day rule; a CAMT entry looks only at LHV MCP rows (CAMT-only
+  // days are unchanged).
+  const neighbourByDay = new Map<string, Set<number>>();
+  for (const entry of input.entries) {
+    if (entry.duplicate) continue;
+    for (const day of [shiftDay(entry.date, -1), shiftDay(entry.date, 1)]) {
+      for (const row of input.ledger) {
+        if (row.date !== day || !isLiveRow(row, input.dimension) || input.consumed.has(row.id)) continue;
+        if (!Number.isFinite(row.amount) || centsKey(row.amount) !== centsKey(entry.amount)) continue;
+        if (!mayBeSameMovementOnAnotherDay(entry, row)) continue;
+        const ids = neighbourByDay.get(entry.date) ?? new Set<number>();
+        ids.add(row.id);
+        neighbourByDay.set(entry.date, ids);
+      }
+    }
+  }
   const splitDays = new Set(input.entries.filter((entry) => entry.leg_count !== undefined).map((entry) => entry.date));
   const mismatchDays = new Set(input.entries.filter((entry) => entry.booking_date_mismatch === true).map((entry) => entry.date));
   const holds = new Map<string, CamtDayHold>();
   for (const day of new Set(input.entries.map((entry) => entry.date))) {
-    const unmatched = [...unmatchedByDay.get(day) ?? []].sort((left, right) => left - right);
+    const unmatched = [...new Set([...unmatchedByDay.get(day) ?? [], ...neighbourByDay.get(day) ?? []])].sort((left, right) => left - right);
     // A split entry never cross-matches (§3.9): its day is reviewed whenever
     // the books hold anything on it; on an empty day its legs are created
     // with their `l=` mark, which keeps them out of every later P2/P3.
@@ -384,7 +427,8 @@ export function dayHoldReason(code: CamtDayHoldCode, day: string, ledgerIds: rea
       return `A statement entry on ${day} was matched to a row an earlier release stored without a settlement time; such a row may be one leg of a split entry, ` +
         `so no other row of that day is created.${rows} Compare that day with the bank statement.`;
     case CROSS_SOURCE_UNRECONCILED_DAY:
-      return `The books hold rows on ${day} that no statement entry accounts for (entered by hand, from another statement source or changed); ` +
-        `new rows of that day are not created until the day is reconciled.${rows} Compare that day with the bank statement.`;
+      return `The books hold rows on ${day} (or, for a movement without a settlement time, of the same amount on the day before or after) ` +
+        "that no statement entry accounts for (entered by hand, from another statement source or changed); " +
+        `new rows of that day are not created until the day is reconciled.${ledgerIds.length > 0 ? ` Unmatched ledger rows: ${ledgerIds.join(", ")}.` : ""} Compare that day with the bank statement.`;
   }
 }

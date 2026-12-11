@@ -651,7 +651,10 @@ legitimate identical payments are possible).
   the native-import match and an own-transfer (Lane B) journal are no proof:
   the entry is `cross_source_ambiguous` and the row stays unmatched
   (`camtHeuristicMatchIsNoProof`). Per (dimension, date), any unmatched ledger row holds every new
-  entry of that day for review (`cross_source_unreconciled_day`; also
+  entry of that day for review (`cross_source_unreconciled_day`; when one side has
+  no settlement time, an unmatched other-source row of the same amount and
+  direction on day ±1 holds it too: an LHV entry looks at non-LHV rows without
+  `t=`, a CAMT entry without a settlement time only at LHV rows; also
   `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`,
   `write_outcome_pending`; `camt_legacy_row_day` when a P3 match consumed a
   legacy row, which may be a leg stored before `l=`; when that holds another
