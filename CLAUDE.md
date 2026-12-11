@@ -654,7 +654,8 @@ legitimate identical payments are possible).
   entry of that day for review (`cross_source_unreconciled_day`; also
   `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`,
   `write_outcome_pending`; `camt_legacy_row_day` when a P3 match consumed a
-  legacy row, which may be a leg stored before `l=`). Execute re-reads the
+  legacy row, which may be a leg stored before `l=`; when that holds another
+  entry of the day, the P3-matched entry is reviewed with the same code too). Execute re-reads the
   ledger and journals under the row lock before every create and re-runs this
   on that read, leaving out the run's own rows (`changed_since_preview`). Every create (also an
   indeterminate one, or one whose answer does not decode) records its day in an

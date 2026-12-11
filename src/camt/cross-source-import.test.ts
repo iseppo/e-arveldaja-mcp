@@ -363,6 +363,11 @@ describe("legacy CAMT rows without t= (P3)", () => {
     expect(mcp.skipped).toEqual(expect.arrayContaining([
       expect.objectContaining({ amount: 100, duplicate_transaction_ids: [], skip_code: "camt_legacy_row_day" }),
     ]));
+    // The separate €40 payment is not reported as booked against the leg: it is reviewed too.
+    expect(mcp.skipped).toEqual(expect.arrayContaining([
+      expect.objectContaining({ amount: 40, duplicate_transaction_ids: [9001], skip_code: "camt_legacy_row_day" }),
+    ]));
+    expect(mcp.skipped.every(isDayReview)).toBe(true);
     expect(env.ledger).toHaveLength(1);
   });
 
