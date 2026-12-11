@@ -97,6 +97,35 @@ describe("ECB reference rates", () => {
     expect(await resolveEcbRate("USD", "2026-10-02", deps(fakeFetch(response(big))))).toEqual({ ok: false, code: "ecb_response_invalid" });
   });
 
+  it("reads a streamed body and stops pulling an undeclared oversized one at the cap", async () => {
+    const encoder = new TextEncoder();
+    const streamed = (chunks: () => Uint8Array | null) => {
+      let pulled = 0;
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const chunk = chunks();
+          pulled += chunk?.byteLength ?? 0;
+          if (chunk) controller.enqueue(chunk); else controller.close();
+        },
+        cancel() { cancelled = true; },
+      });
+      const text = vi.fn(async () => { throw new Error("text() must not be read"); });
+      return { response: { ok: true, status: 200, headers: { get: () => null }, body, text }, pulled: () => pulled, cancelled: () => cancelled, text };
+    };
+    const good = encoder.encode(csv([["2026-10-02", "1.1225"], ["2026-10-05", "1.1300"]]));
+    let sent = false;
+    const ok = streamed(() => (sent ? null : (sent = true, good)));
+    expect(await resolveEcbRate("USD", "2026-10-02", deps(fakeFetch(ok.response)))).toMatchObject({ ok: true, rate: { rate: "1.1225" } });
+    expect(ok.text).not.toHaveBeenCalled();
+
+    const endless = streamed(() => encoder.encode("x".repeat(8 * 1024)));
+    expect(await resolveEcbRate("USD", "2026-10-02", deps(fakeFetch(endless.response)))).toEqual({ ok: false, code: "ecb_response_invalid" });
+    expect(endless.cancelled()).toBe(true);
+    expect(endless.pulled()).toBeLessThanOrEqual(64 * 1024 + 3 * 8 * 1024);
+    expect(endless.text).not.toHaveBeenCalled();
+  });
+
   it("timeout, network error and HTTP errors are unavailable; 404 is an empty window", async () => {
     expect(await resolveEcbRate("USD", "2026-10-02", deps(fakeFetch(new Error("aborted"))))).toEqual({ ok: false, code: "ecb_rate_unavailable" });
     expect(await resolveEcbRate("USD", "2026-10-02", deps(fakeFetch(response("err", { status: 503 }))))).toEqual({ ok: false, code: "ecb_rate_unavailable" });
