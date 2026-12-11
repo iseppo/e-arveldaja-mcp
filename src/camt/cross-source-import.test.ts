@@ -844,6 +844,53 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(env.ledger).toHaveLength(2);
   });
 
+  it("a timed-out write without an id is never cleared, not even by an older row the API omitted before the POST", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    // Bob's row exists already, registered by a journal labelled BANK:BBBB on March 12.
+    env.ledger.push({ id: 501, date: day.from, amount: 10, cl_currencies_id: "EUR", description: "Rent", bank_account_name: "Synthetic Bob",
+      accounts_dimensions_id: DIMENSION, status: "CONFIRMED", is_deleted: false });
+    env.api.journals.listAllWithPostings.mockResolvedValue([{
+      id: 801, effective_date: "2026-03-12", registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 501,
+      document_number: "BANK:BBBB",
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "D", amount: 10, base_amount: 10, cl_currencies_id: "EUR", is_deleted: false },
+        { accounts_id: 3000, accounts_dimensions_id: null, type: "C", amount: 10, base_amount: 10, cl_currencies_id: "EUR", is_deleted: false },
+      ],
+    }]);
+    // Alice: no bank reference, no IBAN, the same text.
+    const camt = camtInput([
+      { date: day.from, amount: "10.00", direction: "CRDT", ref: "BBBB", text: "Rent", counterparty: { name: "Synthetic Bob" } },
+      { date: day.from, amount: "10.00", direction: "CRDT", ref: "", text: "Rent", counterparty: { name: "Synthetic Alice" } },
+    ], day.from, day.to);
+    // Alice's POST commits but times out, and her row is not listed yet.
+    let hidden: Record<string, unknown> | undefined;
+    env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+      env.land(payload);
+      hidden = env.ledger[env.ledger.length - 1];
+      throw new Error("socket hang up");
+    });
+    // The reads before Alice's POST omit Bob's row 501; later reads list it (and not Alice's).
+    let bobListed = false;
+    let reads = 0;
+    env.api.transactions.listAll.mockImplementation(async () => {
+      reads += 1;
+      return env.ledger
+        .filter(row => row !== hidden && (bobListed || row.id !== 501))
+        .map(row => ({ ...row, bank_ref_number: null, bank_account_no: null, type: "C" }));
+    });
+    const first = await env.importOnce(camt);
+    expect(reads).toBeGreaterThan(0);
+    bobListed = true;
+    expect(first.created).toBe(0);
+    expect(env.ledger).toHaveLength(2);
+    expect(hidden?.description).toBe("Rent");
+    const retry = await env.importOnce(camt);
+    expect(retry.created).toBe(0);
+    expect(retry.skipped).toEqual(expect.arrayContaining([expect.objectContaining({ skip_code: "write_outcome_pending" })]));
+    expect(env.ledger).toHaveLength(2);
+  });
+
   it("a created row seen once and then missing from a later read keeps its day pending", async () => {
     const env = setup();
     expect((await env.importOnce(camtOf(M3))).created).toBe(1);
