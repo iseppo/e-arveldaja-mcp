@@ -1913,7 +1913,16 @@ function readAutoBookingConcepts(dir: string, invalid: InvalidRuleFile[]): Accou
   for (const name of readdirSync(subdir).sort()) {
     if (!name.endsWith(".md") || name === "index.md") continue;
     const file = `${AUTO_BOOKING_SUBDIR}/${name}`;
-    const { frontmatter, structuralKeys, problems: parseProblems, unreliableKeys, closed } = parseFrontmatter(readFileSync(resolve(subdir, name), "utf8"));
+    const content = readFileSync(resolve(subdir, name), "utf8");
+    // A plain note (README.md) has no opening fence and does not declare a
+    // rule: it is not a rule file. A file with a fence, or one that declares
+    // itself a SupplierBookingRule, is a rule and must read cleanly.
+    const fenced = content.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0]?.trim() === "---";
+    if (!fenced && !/^type:\s*["']?SupplierBookingRule["']?\s*$/im.test(content)) {
+      process.stderr.write(`WARNING: Ignoring ${file} in the accounting rules bundle: it has no frontmatter and is not a rule.\n`);
+      continue;
+    }
+    const { frontmatter, structuralKeys, problems: parseProblems, unreliableKeys, closed } = parseFrontmatter(content);
     const problems = [...parseProblems];
     for (const key of structuralKeys) {
       if (AUTO_BOOKING_FIELDS.has(key)) problems.push(`"${key}" holds a nested block, not a value`);

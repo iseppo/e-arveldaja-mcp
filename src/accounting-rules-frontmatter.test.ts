@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AccountingRulesInvalidError,
   findAutoBookingRule,
@@ -168,6 +168,22 @@ purchase_article_id: 100
     expect(lookupError("acmewidgets ltd")).toBeInstanceOf(AccountingRulesInvalidError);
     expect(lookupError("acme corp")).toBeInstanceOf(AccountingRulesInvalidError);
     expect(lookupError("unrelated supplier")).toBeInstanceOf(AccountingRulesInvalidError);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("a plain note without a frontmatter fence (README.md) is ignored with a warning", () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const { root } = bundleWith({ "acme.md": VALID_ACME, "README.md": "# Notes\n\nThese rules are for acme.\n" });
+      expect(findAutoBookingRule("acme corp", "saas_subscriptions")).toMatchObject({ purchase_article_id: 100 });
+      expect(stderr.mock.calls.map(call => String(call[0])).join("")).toContain("auto-booking/README.md");
+      rmSync(root, { recursive: true, force: true });
+    } finally { stderr.mockRestore(); }
+  });
+
+  it("an unfenced file that declares itself a rule still blocks", () => {
+    const { root } = bundleWith({ "acme.md": VALID_ACME, "acmewidgets.md": "type: SupplierBookingRule\nmatch: acmewidgets\npurchase_article_id: 501\n" });
+    expect(lookupError("acme corp")).toBeInstanceOf(AccountingRulesInvalidError);
     rmSync(root, { recursive: true, force: true });
   });
 
