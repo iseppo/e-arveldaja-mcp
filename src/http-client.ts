@@ -130,6 +130,42 @@ const API_DOWN_ADVICE =
   "The e-arveldaja API did not answer (timeout, network/TLS error or server error); it may be down or unreachable " +
   "from this machine. This is probably not a credentials problem — retry in a few minutes.";
 const INITIAL_RETRY_DELAY_MS = 1_000;
+/** The longest exponential-backoff wait (1 s, 2 s, 4 s): also the bound on a server's Retry-After. */
+const MAX_RETRY_DELAY_MS = INITIAL_RETRY_DELAY_MS * (2 ** (MAX_RETRIES - 1));
+const BINARY_RESPONSE_MAX_BYTES = 50 * 1024 * 1024; // 50 MB
+
+/**
+ * The wait before retry `attempt`: the backoff, or a longer Retry-After
+ * (delta-seconds or HTTP-date) on 429/503, never above MAX_RETRY_DELAY_MS.
+ */
+function retryDelayMs(attempt: number, response?: Response): number {
+  const backoff = INITIAL_RETRY_DELAY_MS * (2 ** attempt);
+  const header = response && (response.status === 429 || response.status === 503)
+    ? response.headers.get("retry-after")?.trim()
+    : undefined;
+  let requested = NaN;
+  if (header && /^\d+$/.test(header)) requested = Number(header) * 1_000;
+  else if (header) requested = Date.parse(header) - Date.now();
+  return Math.min(MAX_RETRY_DELAY_MS, Number.isFinite(requested) ? Math.max(backoff, requested) : backoff);
+}
+
+/** The body bytes, refusing (and cancelling the stream) once they pass `maxBytes`. */
+async function readBodyBounded(response: Response, maxBytes: number): Promise<Buffer | number> {
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks, total);
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return total;
+    }
+    chunks.push(value);
+  }
+}
 
 export class HttpClient {
   public readonly connectionFingerprint: string;
@@ -467,21 +503,20 @@ export class HttpClient {
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       this.assertRequestAllowed();
 
-      // Fresh auth headers for each attempt (timestamp must be current)
-      const authHeaders = createAuthHeaders(this.config, signingPath);
+      await this.waitForRateLimitTurn();
+      this.assertRequestAllowed();
+      this.assertAuthBrakeOpen(method, path);
 
+      // Fresh auth headers for each attempt, signed after the queue wait so
+      // the timestamp is the send time.
       const headers: Record<string, string> = {
-        ...authHeaders,
+        ...createAuthHeaders(this.config, signingPath),
         Accept: "application/json",
       };
 
       if (body !== undefined) {
         headers["Content-Type"] = "application/json";
       }
-
-      await this.waitForRateLimitTurn();
-      this.assertRequestAllowed();
-      this.assertAuthBrakeOpen(method, path);
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 60_000);
@@ -528,7 +563,7 @@ export class HttpClient {
         if (!response.ok) {
           if (HttpClient.shouldRetryStatus(method, response.status) && attempt < MAX_RETRIES) {
             this.assertRequestAllowed();
-            await HttpClient.sleep(INITIAL_RETRY_DELAY_MS * (2 ** attempt));
+            await HttpClient.sleep(retryDelayMs(attempt, response));
             continue;
           }
 
@@ -581,40 +616,32 @@ export class HttpClient {
         }
 
         // Binary response (e.g. PDF document download) — return as ApiFile-compatible object.
-        // Cap buffered size to prevent OOM if the upstream returns an
-        // unexpectedly large payload. Invoice PDFs are tiny (<1MB); keep a
-        // generous ceiling for occasional legitimate bulk downloads.
-        //
-        // Caveat: against a hostile/buggy upstream the post-buffer check is
-        // reached only AFTER `arrayBuffer()` has already allocated the full
-        // body, so it does not prevent memory pressure from a streamed
-        // 1 GB body lacking a truthful content-length. A real cap requires
-        // streaming the body and aborting once cumulative bytes exceed the
-        // limit. Defensible today because e-arveldaja is a trusted upstream
-        // under HTTPS; treat this as defense-in-depth, not attacker-proof.
-        const BINARY_RESPONSE_MAX_BYTES = 50 * 1024 * 1024; // 50 MB
+        // Capped so an unexpectedly large payload cannot exhaust memory: a
+        // declared content-length is refused up front, and the stream is read
+        // chunk by chunk and cancelled as soon as it passes the ceiling, so a
+        // body without a truthful content-length is never fully buffered.
+        // Invoice PDFs are tiny (<1MB); the ceiling is generous.
+        const tooLarge = (size: number) => new HttpError(
+          `Binary response too large: ${size} bytes exceeds ${BINARY_RESPONSE_MAX_BYTES}-byte ceiling`,
+          response.status,
+          method,
+          path,
+        );
         const contentLengthHeader = response.headers.get("content-length");
         if (contentLengthHeader) {
           const declaredSize = Number(contentLengthHeader);
           if (Number.isFinite(declaredSize) && declaredSize > BINARY_RESPONSE_MAX_BYTES) {
-            throw new HttpError(
-              `Binary response too large: ${declaredSize} bytes exceeds ${BINARY_RESPONSE_MAX_BYTES}-byte ceiling`,
-              response.status,
-              method,
-              path,
-            );
+            throw tooLarge(declaredSize);
           }
         }
-        const arrayBuf = await response.arrayBuffer();
-        if (arrayBuf.byteLength > BINARY_RESPONSE_MAX_BYTES) {
-          throw new HttpError(
-            `Binary response too large: ${arrayBuf.byteLength} bytes exceeds ${BINARY_RESPONSE_MAX_BYTES}-byte ceiling`,
-            response.status,
-            method,
-            path,
-          );
+        let bytes: Buffer | number;
+        try {
+          bytes = await readBodyBounded(response, BINARY_RESPONSE_MAX_BYTES);
+        } catch (bodyError) {
+          throw HttpClient.formatNetworkError(method, path, bodyError);
         }
-        const base64 = Buffer.from(arrayBuf).toString("base64");
+        if (typeof bytes === "number") throw tooLarge(bytes);
+        const base64 = bytes.toString("base64");
         const disposition = response.headers.get("content-disposition") ?? "";
         const nameMatch = disposition.match(/filename="?([^";\n]+)"?/);
         const name = nameMatch?.[1] ?? "document";
