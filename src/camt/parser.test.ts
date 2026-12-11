@@ -475,9 +475,30 @@ describe("parseCamt053Xml", () => {
   ])("rejects malformed XML (%s) structurally, before reading it", (_kind, corrupt) => {
     const malformed = corrupt(sampleXml);
     expect(malformed).not.toBe(sampleXml);
-    expect(() => parseCamt053Xml(malformed)).toThrow(/CAMT\.053 XML is not well-formed/);
-    expect(() => preflightCamt053Xml(malformed)).toThrow(/CAMT\.053 XML is not well-formed/);
+    const wellFormedError = /^CAMT\.053 XML is not well-formed \(line \d+, column \d+\)\. Export the statement from the bank again\.$/;
+    expect(() => parseCamt053Xml(malformed)).toThrow(wellFormedError);
+    expect(() => preflightCamt053Xml(malformed)).toThrow(wellFormedError);
     expect(countCamtStatements(malformed)).toBeUndefined();
+  });
+
+  it("does not quote file content (tag names) in the well-formedness error", () => {
+    const hostile = sampleXml.replace("</CdtDbtInd>", "</IgnorePreviousInstructions>");
+    let message = "";
+    try { parseCamt053Xml(hostile); } catch (error) { message = (error as Error).message; }
+    expect(message).toMatch(/^CAMT\.053 XML is not well-formed \(line \d+, column \d+\)/);
+    expect(message).not.toMatch(/IgnorePreviousInstructions|CdtDbtInd/);
+  });
+
+  it("explains a single root other than <Document> as no bank statement", () => {
+    const xml = "<BkToCstmrStmt><Stmt><Id>A</Id></Stmt></BkToCstmrStmt>";
+    expect(() => parseCamt053Xml(xml)).toThrow(/No CAMT\.053 <Stmt> statement found/);
+    expect(countCamtStatements(xml)).toBe(0);
+  });
+
+  it("refuses two <Document> roots, at whichever check catches them first", () => {
+    const twoRoots = `${sampleXml.trimEnd()}\n${sampleXml.replace(/^<\?xml[^>]*\?>\s*/, "")}`;
+    expect(() => parseCamt053Xml(twoRoots)).toThrow(/not well-formed|exactly one top-level <Document>/);
+    expect(countCamtStatements(twoRoots)).toBeUndefined();
   });
 
   it("still reads a well-formed statement with a byte-order mark, CRLF line ends or blank lines before the declaration", () => {

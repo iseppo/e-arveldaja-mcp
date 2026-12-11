@@ -45,10 +45,19 @@ function parseWellFormedXml(xml: string): unknown {
   // Blank lines before the XML declaration are a common export slip the parser has always read.
   const validation = XMLValidator.validate(xml.replace(/^\uFEFF?\s+/, ""));
   if (validation !== true) {
-    const { msg, line, col } = validation.err;
-    throw new Error(`CAMT.053 XML is not well-formed: ${msg} (line ${line}, column ${col}). Export the statement from the bank again.`);
+    // The validator's own message quotes tag names from the file (untrusted text), so only the
+    // position is reported.
+    const { line, col } = validation.err;
+    throw new Error(`CAMT.053 XML is not well-formed (line ${line}, column ${col}). Export the statement from the bank again.`);
   }
-  return xmlParser.parse(xml);
+  const parsed: unknown = xmlParser.parse(xml);
+  // One top-level element (the XML declaration and other processing instructions aside) and never a
+  // repeated <Document>. A single other root (a lone <Ntry>) is left to the "no <Stmt>" explanation.
+  const roots = parsed !== null && typeof parsed === "object" ? Object.keys(parsed).filter((key) => !key.startsWith("?")) : [];
+  if (roots.length > 1 || Array.isArray((parsed as Record<string, unknown> | null)?.Document)) {
+    throw new Error("CAMT.053 XML must have exactly one top-level <Document> element. Export the statement from the bank again.");
+  }
+  return parsed;
 }
 
 const CAMT_MONEY_REGEX = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
