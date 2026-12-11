@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { takeLhvMcpTip } from "../lhv/lhv-tip.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "crypto";
 import { open, opendir, realpath, stat } from "fs/promises";
@@ -2353,6 +2354,8 @@ async function buildAccountingInboxScanResponse(
 ): Promise<{ content: Array<{ type: "text"; text: string }> }> {
   const prepared = await prepareAccountingInbox(api, runtimeSafetyContext, params);
   const payload = buildPreparedInboxPayload(prepared, runtimeSafetyContext, exposure);
+  // §7: presentation-only LHV MCP pointer, outside the workflow state.
+  const tips = await takeLhvMcpTip(api);
 
   return {
     content: [{
@@ -2368,6 +2371,7 @@ async function buildAccountingInboxScanResponse(
           runtimeSafetyContext,
           { mode: "scan", ...params },
         ),
+        ...(tips !== undefined ? { tips } : {}),
       }),
     }],
   };

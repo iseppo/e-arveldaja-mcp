@@ -47,6 +47,7 @@ import { getActiveNoticesForFlow, type ReleaseFlow } from "../server/release-not
 import { failureResponsePayload } from "../operation-outcome.js";
 import { statementPeriodSchema } from "../tools/camt-import.js";
 import type { LhvStatementPeriod } from "../lhv/statement-adapter.js";
+import { recordLhvMcpStatementUse, takeLhvMcpTip } from "../lhv/lhv-tip.js";
 
 // GUIDED FAÇADE. `process_bank_input` unifies CAMT.053 and Wise import behind one
 // guided-visible tool. It captures the immutable source ONCE under the unified
@@ -356,7 +357,11 @@ export function registerProcessBankInputTool(
           ...(args.statement_period !== undefined ? { statementPeriod: args.statement_period } : {}),
         });
         if (!outcome.ok) return emit(failureResponsePayload(outcome.error), true);
-        return emit(renderCamtImportCompact({ mode: "DRY_RUN", data: outcome.value }));
+        const statement = outcome.value.projection.parsed.statement_metadata;
+        if (statement.source === "lhv_mcp") recordLhvMcpStatementUse(api);
+        // §7: presentation only, after the plan is issued; never on execute.
+        const tips = await takeLhvMcpTip(api, { ibans: [statement.iban], bic: statement.bank_bic });
+        return emit({ ...renderCamtImportCompact({ mode: "DRY_RUN", data: outcome.value }), ...(tips !== undefined ? { tips } : {}) });
       }
       const outcome = await camtOperations.executeImport({
         source, accountsDimensionsId, dateFrom: args.date_from, dateTo: args.date_to, planHandle: args.plan_handle, snapshot,

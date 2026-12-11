@@ -17,6 +17,7 @@ import { LHV_FIXTURE_IBAN, lhvInline, lhvStatement, tallinnInstant, type LhvFixt
 import { todayInTallinn } from "../local-date.js";
 import type { CamtImportCompactPayload, CamtParsePayload } from "../camt/presenter.js";
 import { registerProcessBankInputTool } from "../guided/process-bank-input.js";
+import { readStatementBalances, resetStatementBalanceCache } from "../statement-balance-store.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -179,6 +180,29 @@ describe("LHV MCP statement through process_camt053", () => {
     expect(dry.isError).toBe(true);
     expect(dry.payload.result.category).toBe("lhv_statement_unbalanced");
     expect(dry.text).not.toContain("plan_handle");
+  });
+
+  it("persists the closing balance of a closed range on execute, like a CAMT CLBD", async () => {
+    const rulesDir = join(folder, "rules");
+    const previousRules = process.env.EARVELDAJA_RULES_DIR;
+    process.env.EARVELDAJA_RULES_DIR = rulesDir;
+    resetStatementBalanceCache();
+    try {
+      const { call } = setup();
+      const inline = lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 500 }));
+      const dry = await call({ mode: "dry_run", file_path: inline, accounts_dimensions_id: DIMENSION, statement_period: PERIOD, detail: "full" });
+      const executed = await call({ mode: "execute", file_path: inline, accounts_dimensions_id: DIMENSION, statement_period: PERIOD, detail: "full", plan_handle: dry.payload.result.plan_handle });
+      expect(executed.payload.result.created_count).toBe(2);
+      resetStatementBalanceCache();
+      expect(readStatementBalances()).toEqual([expect.objectContaining({
+        dimensionId: DIMENSION, date: PERIOD.to, closingBalance: 482.32, currency: "EUR", source: "camt",
+      })]);
+    } finally {
+      if (previousRules === undefined) delete process.env.EARVELDAJA_RULES_DIR;
+      else process.env.EARVELDAJA_RULES_DIR = previousRules;
+      resetStatementBalanceCache();
+      rmSync(`${rulesDir}.lock`, { recursive: true, force: true });
+    }
   });
 
   it("refuses a statement for an IBAN that is not the selected bank account", async () => {

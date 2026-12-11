@@ -1,4 +1,5 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import type { LhvMcpTip } from "../lhv/lhv-tip.js";
 import { buildBatchExecutionContract, type BatchExecutionContract } from "../batch-execution.js";
 import { buildWorkflowEnvelope, type WorkflowEnvelope } from "../workflow-response.js";
 import { canonicalRefNumber } from "../ref-number.js";
@@ -173,6 +174,8 @@ export type CamtImportCompactPayload = {
     scope?: OperationSummaryV1["scope"] & { statement_id?: string };
     samples?: CamtCompactSample[];
   };
+  /** Presentation-only LHV MCP pointer, added by the guided façade on prepare. */
+  tips?: LhvMcpTip[];
 };
 
 /** A parse_camt053 entry: free-form text sandbox-wrapped, internal aliases dropped, flags only when set. */

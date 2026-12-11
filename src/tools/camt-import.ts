@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { recordLhvMcpStatementUse, takeLhvMcpTip, type LhvMcpTip } from "../lhv/lhv-tip.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import type { OperationFailure } from "../operation-outcome.js";
@@ -15,7 +16,7 @@ import { readOnly, batch } from "../annotations.js";
 import { remapHiddenGranularWorkflowResult, type RemappedWorkflowEnvelope } from "../workflow-response.js";
 import { createCamtOperations } from "../camt/operations.js";
 import { CamtPreflightRejectedError } from "../camt/executor.js";
-import type { CamtSkipInterAccountLegs } from "../camt/types.js";
+import type { CamtSkipInterAccountLegs, CamtStatementMetadata } from "../camt/types.js";
 import { currentToolProfile, isGuidedProfile } from "../tool-profile.js";
 import {
   importPreflightFailurePayload,
@@ -62,6 +63,8 @@ export type ProcessCamt053Payload<R> = {
   delegated_tool: "parse_camt053" | "import_camt053";
   delegated_args: Record<string, unknown>;
   result: R;
+  /** Presentation-only pointer to the LHV MCP (parse / dry run; never execute). */
+  tips?: LhvMcpTip[];
 };
 
 /** `statement_period` of an LHV MCP statement: the dateFrom/dateTo it was fetched with. */
@@ -76,6 +79,8 @@ const FILE_PATH_DESCRIPTION = "Absolute path/base64 input (a CAMT.053 XML, or an
 interface AdapterResult {
   payload: Record<string, unknown>;
   isError: boolean;
+  /** The statement read (parse / dry run): evidence for the LHV MCP tip only. */
+  statement?: CamtStatementMetadata;
 }
 
 // The operations layer sets `retry` per failure ("never" for a plan rejection,
@@ -130,7 +135,7 @@ export function registerCamtImportTools(
     try {
       const outcome = await operations.parse({ source, ...(statementPeriod !== undefined ? { statementPeriod } : {}) });
       if (!outcome.ok) return { payload: planErrorPayload(outcome.error), isError: true };
-      return { payload: renderCamtParsePayload(outcome.value), isError: false };
+      return { payload: renderCamtParsePayload(outcome.value), isError: false, statement: outcome.value.statement_metadata };
     } catch (error) {
       if (error instanceof CamtPreflightRejectedError) {
         return { payload: importPreflightFailurePayload(error.source, error.rejected), isError: true };
@@ -173,10 +178,11 @@ export function registerCamtImportTools(
           ...skipLegs,
         });
         if (!outcome.ok) return { payload: planErrorPayload(outcome.error), isError: true };
+        const statement = outcome.value.projection.parsed.statement_metadata;
         if (useCompactCamt()) {
-          return { payload: renderCamtImportCompact({ mode: "DRY_RUN", data: outcome.value }), isError: false };
+          return { payload: renderCamtImportCompact({ mode: "DRY_RUN", data: outcome.value }), isError: false, statement };
         }
-        return { payload: renderStandardImport(detail, { mode: "DRY_RUN", ...outcome.value }), isError: false };
+        return { payload: renderStandardImport(detail, { mode: "DRY_RUN", ...outcome.value }), isError: false, statement };
       }
 
       const outcome = await operations.executeImport({
@@ -313,6 +319,11 @@ export function registerCamtImportTools(
       }
 
       const result = remapHiddenGranularWorkflowResult(inner.payload);
+      // §7: added after the plan is issued; never on execute or an error.
+      if (inner.statement?.source === "lhv_mcp") recordLhvMcpStatementUse(api);
+      const tips = selectedMode !== "execute" && !inner.isError && inner.statement !== undefined
+        ? await takeLhvMcpTip(api, { ibans: [inner.statement.iban], bic: inner.statement.bank_bic })
+        : undefined;
       return {
         ...(inner.isError ? { isError: true } : {}),
         content: [{
@@ -323,6 +334,7 @@ export function registerCamtImportTools(
             delegated_tool: delegatedTool,
             delegated_args: delegatedArgs,
             result,
+            ...(tips !== undefined ? { tips } : {}),
           } satisfies ProcessCamt053Payload<unknown>),
         }],
       };

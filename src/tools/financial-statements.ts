@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { takeLhvMcpTip } from "../lhv/lhv-tip.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
@@ -814,6 +815,8 @@ export function registerFinancialStatementTools(
         }),
       };
 
+      // §7: presentation-only LHV MCP pointer.
+      const tips = await takeLhvMcpTip(api);
       return {
         content: [{
           type: "text",
@@ -863,6 +866,7 @@ export function registerFinancialStatementTools(
             summary: monthEndSummary(scan),
             ...cacheClearMetadata(cacheClear),
             ...(warnings.length > 0 && { warnings }),
+            ...(tips !== undefined && { tips }),
           }),
         }],
       };
