@@ -600,6 +600,23 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "write_outcome_pending" })]);
   });
 
+  it("a pending day survives a switch to another credential of the same company", async () => {
+    const credentialA = setup();
+    const credentialB = setup();
+    Object.assign(credentialA.api.journals, { connectionFingerprint: "credential-a", apiBaseUrl: "https://demo-rmp-api.rik.ee/v1" });
+    Object.assign(credentialB.api.journals, { connectionFingerprint: "credential-b", apiBaseUrl: "https://demo-rmp-api.rik.ee/v1" });
+    // Both credentials read the same company's ledger.
+    credentialB.api.transactions.listAll.mockImplementation(async () => credentialA.ledger.map(row => ({ ...row, bank_ref_number: null, bank_account_no: null, type: "C" })));
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    credentialA.api.transactions.create.mockImplementationOnce(async () => {
+      throw new Error("socket hang up");
+    });
+    expect((await credentialA.importOnce(camtInput([movementAsCamtEntry(M1)], day.from, day.to))).created).toBe(0);
+    const mcp = await credentialB.importOnce(lhvOf(day, M1), day);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "write_outcome_pending" })]);
+  });
+
   it("re-reads the ledger before every write: a row of the other source that becomes visible mid-run is not written again", async () => {
     const env = setup();
     // An earlier CAMT import stored M3 (B); the API does not list it until after A's POST.

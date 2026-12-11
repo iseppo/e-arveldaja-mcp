@@ -410,9 +410,17 @@ async function loadCamtJournalSnapshot(api: ApiContext, accountsDimensionsId: nu
   };
 }
 
-/** The in-process key of this connection for §3.10 pending writes. */
-function camtConnectionKey(api: ApiContext): string {
-  return String(api.journals.connectionFingerprint ?? "");
+/**
+ * The in-process key of §3.10 pending writes: the company's bank account (the
+ * statement IBAN) on this API server, not the API credential, so a switch to
+ * another credential of the same company still sees the pending days. Without
+ * an IBAN it falls back to the credential.
+ */
+function camtPendingKey(api: ApiContext, statementIban: string | undefined): string {
+  const iban = statementIban?.replace(/\s+/g, "").toUpperCase();
+  return iban
+    ? `iban\0${String(api.journals.apiBaseUrl ?? "")}\0${iban}`
+    : `connection\0${String(api.journals.connectionFingerprint ?? "")}`;
 }
 
 /**
@@ -433,7 +441,7 @@ export async function buildImportProjection(
 ): Promise<CamtImportProjection> {
   const ledgerTransactions = (await api.transactions.listAll()).filter(isNonVoidTransaction);
   const journalCoverage = await loadCamtJournalSnapshot(api, accountsDimensionsId, freshBankAccounts);
-  const pendingDays = pendingCamtWriteDays(camtConnectionKey(api), accountsDimensionsId, ledgerTransactions);
+  const pendingDays = pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, ledgerTransactions);
   return computeCamtImportProjection({
     pendingDays,
     loaded,
@@ -919,7 +927,7 @@ export async function executeCamtImport(
       ledgerTransactions: external,
       dimension: accountsDimensionsId,
       context: dayContext,
-      pendingDays: pendingCamtWriteDays(camtConnectionKey(api), accountsDimensionsId, ledger),
+      pendingDays: pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, ledger),
       proofs: crossSource.proofs,
     });
     const changedSincePreview = new Set<ParsedCamtEntry>();
@@ -988,7 +996,7 @@ export async function executeCamtImport(
         // fresh read shows it. Recorded before the row lock is released.
         if (classifyMutationFailure(error) === "indeterminate") {
           recordPendingCamtWrite({
-            connection: camtConnectionKey(api),
+            key: camtPendingKey(api, loaded.statement_metadata.iban),
             dimension: accountsDimensionsId,
             date: descriptor.entry.date,
             amount: descriptor.entry.amount,
@@ -1004,7 +1012,7 @@ export async function executeCamtImport(
         // The POST succeeded but its answer does not decode: the row may
         // exist, so its day is pending exactly like an indeterminate write.
         recordPendingCamtWrite({
-          connection: camtConnectionKey(api),
+          key: camtPendingKey(api, loaded.statement_metadata.iban),
           dimension: accountsDimensionsId,
           date: descriptor.entry.date,
           amount: descriptor.entry.amount,

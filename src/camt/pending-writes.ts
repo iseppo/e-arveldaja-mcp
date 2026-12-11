@@ -8,7 +8,8 @@ import type { Transaction } from "./types.js";
 // until a fresh ledger read shows a row equal to the pending payload.
 
 interface PendingWrite {
-  readonly connection: string;
+  /** The company's bank account on its API server (see camtPendingKey), not the credential. */
+  readonly key: string;
   readonly dimension: number;
   readonly date: string;
   readonly amountCents: string;
@@ -18,14 +19,14 @@ interface PendingWrite {
 const pendingWrites: PendingWrite[] = [];
 
 export function recordPendingCamtWrite(write: {
-  readonly connection: string;
+  readonly key: string;
   readonly dimension: number;
   readonly date: string;
   readonly amount: number;
   readonly description: string | undefined;
 }): void {
   pendingWrites.push({
-    connection: write.connection,
+    key: write.key,
     dimension: write.dimension,
     date: write.date,
     amountCents: centsKey(write.amount),
@@ -34,20 +35,20 @@ export function recordPendingCamtWrite(write: {
 }
 
 /**
- * The pending days of this connection and dimension, after clearing every
+ * The pending days of this key and dimension, after clearing every
  * pending write that `ledger` (a fresh read) shows as landed.
  */
-export function pendingCamtWriteDays(connection: string, dimension: number, ledger: readonly Transaction[]): Set<string> {
+export function pendingCamtWriteDays(key: string, dimension: number, ledger: readonly Transaction[]): Set<string> {
   for (let index = pendingWrites.length - 1; index >= 0; index--) {
     const write = pendingWrites[index]!;
-    if (write.connection !== connection || write.dimension !== dimension) continue;
+    if (write.key !== key || write.dimension !== dimension) continue;
     const landed = ledger.some((row) => row.accounts_dimensions_id === dimension && row.is_deleted !== true &&
       row.date === write.date && Number.isFinite(row.amount) && centsKey(row.amount) === write.amountCents &&
       (row.description ?? null) === write.description);
     if (landed) pendingWrites.splice(index, 1);
   }
   return new Set(pendingWrites
-    .filter((write) => write.connection === connection && write.dimension === dimension)
+    .filter((write) => write.key === key && write.dimension === dimension)
     .map((write) => write.date));
 }
 
