@@ -1198,6 +1198,16 @@ export async function runInterAccountMatching(
     });
   }
 
+  // Plan §5, the incoming side: an LHV MCP credit with more than one plausible
+  // outgoing counterpart (e.g. two equal Wise debits to the account) cannot
+  // be paired either; each of those outgoing rows goes to review.
+  const lhvIncomingCounterparts = new Map<number, number>();
+  for (const txIn of incoming) {
+    if (!txIn.id || !isLhvMcpStatementRow(txIn)) continue;
+    lhvIncomingCounterparts.set(txIn.id, outgoing.filter(txOut =>
+      txOut.id && evaluateTransferPair(txOut, txIn, lookups, maxGap).kind === "admitted").length);
+  }
+
   // --- Phase 1: C↔D pair matching ---
   for (let i = 0; i < outgoing.length; i++) {
     const txOut = outgoing[i]!;
@@ -1247,7 +1257,8 @@ export async function runInterAccountMatching(
     // Plan §5: an LHV MCP row carries no instruction id, so nothing can show a
     // lower-scored candidate is the real counterpart. Several plausible
     // counterparts, even with unequal scores, go to review; no one-sided fallback.
-    if (candidates.length > 1 && isLhvMcpStatementRow(txOut)) {
+    const ambiguousLhvIncoming = candidates.filter(candidate => (lhvIncomingCounterparts.get(candidate.txIn.id!) ?? 0) > 1);
+    if ((candidates.length > 1 && isLhvMcpStatementRow(txOut)) || ambiguousLhvIncoming.length > 0) {
       ambiguousPairs.push({
         outgoing_transaction_id: txOut.id,
         amount: txOut.amount,
@@ -1257,7 +1268,9 @@ export async function runInterAccountMatching(
         candidate_incoming_dimension_ids: candidates.map(candidate => candidate.txIn.accounts_dimensions_id),
         confidence: topConfidence,
         code: "instruction_id_unavailable",
-        reason: `Outgoing transaction ${txOut.id} came from an LHV MCP statement, which carries no payment instruction id, and ${candidates.length} incoming transactions could be its other side. Check both statements and confirm the right pair inline.`,
+        reason: ambiguousLhvIncoming.length > 0
+          ? `Incoming transaction ${ambiguousLhvIncoming.map(candidate => candidate.txIn.id).join(", ")} came from an LHV MCP statement, which carries no payment instruction id, and more than one outgoing transaction (${txOut.id} among them) could be its other side. Check both statements and confirm the right pair inline.`
+          : `Outgoing transaction ${txOut.id} came from an LHV MCP statement, which carries no payment instruction id, and ${candidates.length} incoming transactions could be its other side. Check both statements and confirm the right pair inline.`,
       });
       blockedOneSidedTxIds.add(txOut.id);
       for (const candidate of candidates) blockedOneSidedTxIds.add(candidate.txIn.id!);

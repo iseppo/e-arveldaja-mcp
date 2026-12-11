@@ -5652,6 +5652,42 @@ describe("reconcile_inter_account_transfers: LHV InstrId ↔ Wise reference suff
     expect(payload.pairs[0]).toMatchObject({ outgoing_transaction_id: 1, incoming_transaction_id: 11 });
   });
 
+  /** An incoming LHV MCP row from the own Wise account. */
+  function lhvMcpIn(id: number, date = "2026-05-04") {
+    return {
+      id, status: "PROJECT", is_deleted: false, type: "C", amount: 75, cl_currencies_id: "EUR", date,
+      accounts_dimensions_id: 100, bank_account_name: company, bank_account_no: null, bank_ref_number: null, ref_number: null,
+      description: buildCamtDescriptionWithMetadata(company, {
+        date, amount: 75, currency: "EUR", direction: "CRDT", counterparty_name: company,
+        counterparty_iban: WISE_IBAN, bank_reference: `LHVT${id}`, description: company,
+        source: "lhv", settlement_time: `${date}T07:00:00Z`,
+      }),
+    };
+  }
+  /** A Wise debit to the own LHV account as the Wise import stores it. */
+  function wiseOut(id: number, date = "2026-05-04") {
+    return {
+      id, status: "PROJECT", is_deleted: false, type: "C", amount: 75, cl_currencies_id: "EUR", date,
+      accounts_dimensions_id: 300, bank_account_name: company, bank_account_no: LHV_IBAN, ref_number: null,
+      description: `WISE:TRANSFER-${id} ${company} (Sent money) [source_direction=OUT]`,
+    };
+  }
+
+  it("an incoming LHV MCP row with two plausible Wise debits goes to review for both (instruction_id_unavailable)", async () => {
+    const single = await run([wiseOut(21), lhvMcpIn(3)]);
+    expect(single.matched_pairs).toBe(1);
+    expect(single.pairs[0]).toMatchObject({ outgoing_transaction_id: 21, incoming_transaction_id: 3 });
+
+    const payload = await run([wiseOut(21), wiseOut(22), lhvMcpIn(3)]);
+    expect(payload.matched_pairs).toBe(0);
+    expect(payload.pairs).toEqual([]);
+    expect(payload.ambiguous_pairs).toEqual([
+      expect.objectContaining({ outgoing_transaction_id: 21, candidate_incoming_transaction_ids: [3], code: "instruction_id_unavailable" }),
+      expect.objectContaining({ outgoing_transaction_id: 22, candidate_incoming_transaction_ids: [3], code: "instruction_id_unavailable" }),
+    ]);
+    expect(JSON.stringify(payload.one_sided ?? [])).not.toMatch(/"transaction_id":(3|21|22)\b/);
+  });
+
   it("ignores the id on a non-Wise incoming row", async () => {
     const plain = { ...wiseIn(12, "NÄIDE OÜ/68"), description: "Top-up" };
     const payload = await run([lhvOut(1, "68"), wiseIn(11, "NÄIDE OÜ/69"), plain]);
