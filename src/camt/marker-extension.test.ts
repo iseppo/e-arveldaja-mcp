@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { encodeMarkerTime } from "../settlement-time.js";
-import { preflightCamt053Xml } from "./parser.js";
+import { CAMT_SETTLEMENT_TIME_UNREADABLE, preflightCamt053Xml } from "./parser.js";
 import {
   buildDuplicateLookup,
   extractCamtDescriptionMetadata,
@@ -83,6 +83,25 @@ describe("CAMT .08 ValDt/DtTm", () => {
     expect(two).toMatchObject({ booking_date_mismatch: true });
     expect(three!.settlement_time).toBeUndefined();
     expect(renderCamtDescriptionDetailed(three!.description, three!).description).not.toMatch(/ t=/);
+  });
+
+  it("reads a microsecond DtTm (its Tallinn day decides) and holds a DtTm it cannot read, never dropping it", () => {
+    const parsed = preflightCamt053Xml(camt08Xml({
+      from: "2026-03-10", to: "2026-03-10",
+      entries: [
+        // 22:30:00.123000Z is 00:30 on the 11th in Tallinn: a mismatch, not a silent t-less row.
+        { date: "2026-03-10", dtime: "2026-03-10T22:30:00.123000Z", amount: "10.00", direction: "DBIT", ref: "M1", text: "Micro" },
+        { date: "2026-03-10", dtime: "2026-03-10T08:15:30.1234567890Z", amount: "11.00", direction: "DBIT", ref: "M2", text: "Ten digits" },
+        { date: "2026-03-10", dtime: "2026-03-10T08:15:30", amount: "12.00", direction: "DBIT", ref: "M3", text: "No offset" },
+      ],
+    }));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const [micro, tenDigits, noOffset] = parsed.value.entries;
+    expect(micro).toMatchObject({ settlement_time: "2026-03-10T22:30:00.123000Z", booking_date_mismatch: true });
+    expect(encodeMarkerTime(micro!.settlement_time)).toBe(encodeMarkerTime("2026-03-10T22:30:00.123Z"));
+    expect(tenDigits!.hold?.code).toBe(CAMT_SETTLEMENT_TIME_UNREADABLE);
+    expect(noOffset!.hold?.code).toBe(CAMT_SETTLEMENT_TIME_UNREADABLE);
   });
 
   it("marks the legs of a split entry with l=<index>/<count>", () => {

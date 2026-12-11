@@ -3,15 +3,20 @@ import { isStrictDate } from "./strict-date.js";
 // Settlement instants (CAMT `ValDt/DtTm`, LHV MCP `settlementDtime`) and their
 // Europe/Tallinn calendar day, plus the compact `t=` marker encoding. Pure.
 
-const SETTLEMENT_DTIME = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+const SETTLEMENT_DTIME = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 
-/** Milliseconds of an ISO instant with an explicit offset (Z or ±hh:mm), else undefined. */
+/**
+ * Milliseconds of an ISO instant with an explicit offset (Z or ±hh:mm), else
+ * undefined. A fraction of up to 9 digits is truncated to milliseconds
+ * (truncation never moves an instant across a second or a day).
+ */
 export function instantMs(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   const match = SETTLEMENT_DTIME.exec(value);
   if (!match || !isStrictDate(match[1]!)) return undefined;
   if (Number(match[2]) > 23 || Number(match[3]) > 59 || Number(match[4]) > 59) return undefined;
-  const ms = Date.parse(value);
+  const fraction = (match[5] ?? "").slice(0, 3).padEnd(3, "0");
+  const ms = Date.parse(`${match[1]}T${match[2]}:${match[3]}:${match[4]}.${fraction}${match[6]}`);
   return Number.isFinite(ms) ? ms : undefined;
 }
 

@@ -18,6 +18,9 @@ import type {
 
 const XML_DTD_PATTERN = /<!(?:DOCTYPE|ENTITY)/i;
 
+/** Hold code: a ValDt/DtTm is present but cannot be read as an instant. */
+export const CAMT_SETTLEMENT_TIME_UNREADABLE = "camt_settlement_time_unreadable";
+
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: "@_",
@@ -439,12 +442,16 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
     // booking day, else the whole day goes to review (camt_booking_date_mismatch).
     const rawSettlement = textAt(entryNode, ["ValDt", "DtTm"]);
     const settlementMs = instantMs(rawSettlement);
+    // A DtTm that is present but unreadable is never dropped: without it the
+    // booking-date check cannot run, so the row is held (fail-safe).
     const settlement = settlementMs !== undefined && entryDate !== undefined
       ? {
           settlement_time: rawSettlement!,
           ...(tallinnDateOf(settlementMs) !== entryDate ? { booking_date_mismatch: true as const } : {}),
         }
-      : {};
+      : rawSettlement !== undefined && rawSettlement.trim() !== ""
+        ? { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's settlement time (ValDt/DtTm) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } }
+        : {};
 
     const detailNodes = collectTransactionDetails(entryNode);
     const originalAmounts = detailNodes.map((txDetails, detailIndex) => capture(rejected, () =>
