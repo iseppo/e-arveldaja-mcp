@@ -225,14 +225,15 @@ describe("every import order books each movement once", () => {
 });
 
 describe("the day rule (§3.3)", () => {
-  it("a hand-made row holds its day for review with the row listed; an empty day is created", async () => {
+  it("a hand-made row holds its day for review with the row listed, and (no settlement time) the days of its window", async () => {
     const env = setup();
     env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-10", amount: 24.5, cl_currencies_id: "EUR", description: "Hand entry" });
     const result = await env.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11);
-    expect(result.created).toBe(1);
+    expect(result.created).toBe(0);
     expect(result.skipped).toEqual([
       expect.objectContaining({ date: "2026-03-10", skip_code: "cross_source_unreconciled_day", reconciliation: { day: "2026-03-10", unmatched_statement_entries: 2, unmatched_ledger_transaction_ids: [9001] } }),
       expect.objectContaining({ date: "2026-03-10", skip_code: "cross_source_unreconciled_day" }),
+      expect.objectContaining({ date: "2026-03-11", skip_code: "cross_source_unreconciled_day", reconciliation: expect.objectContaining({ unmatched_ledger_transaction_ids: [9001] }) }),
     ]);
   });
 
@@ -640,6 +641,50 @@ describe("a side without a settlement time looks at the next and previous day", 
     expect(env.ledger).toHaveLength(1);
   });
 
+  it("a created row the API lists once and then omits holds the next day's MCP row too (pending window)", async () => {
+    const env = setup();
+    expect((await env.importOnce(camtNoValDt())).created).toBe(1);
+    await env.dryRun(camtNoValDt());
+    const camtRow = env.ledger[0]!;
+    env.api.transactions.listAll.mockImplementation(async () => env.ledger
+      .filter(row => row !== camtRow)
+      .map(row => ({ ...row, bank_ref_number: null, bank_account_no: null, type: "C" })));
+    const second = await mcp(env);
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual([expect.objectContaining({ date: "2026-03-11", skip_code: "write_outcome_pending" })]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it.each(["camt first", "mcp first"])("a split CAMT debit and the same MCP debit on the next day are booked once (%s)", async (order) => {
+    const env = setup();
+    const hundred: CrossSourceMovement = { ...late, id: 971, amount: -100 };
+    const splitCamt = camtInput([{ ...movementAsCamtEntry(hundred), date: "2026-03-10", dtime: undefined, legs: [
+      { amount: "40.00", text: "Leg one", counterparty: SUPPLIER, ref: "SPLIT-LEG-1" },
+      { amount: "60.00", text: "Leg two", counterparty: SUPPLIER, ref: "SPLIT-LEG-2" },
+    ] }], "2026-03-10", "2026-03-10");
+    const lhv = () => env.importOnce(lhvOf(PERIOD_10_11, hundred), PERIOD_10_11);
+    if (order === "camt first") {
+      expect((await env.importOnce(splitCamt)).created).toBe(2);
+      expect((await lhv()).created).toBe(0);
+      expect(env.ledger).toHaveLength(2);
+    } else {
+      expect((await lhv()).created).toBe(1);
+      expect((await env.importOnce(splitCamt)).created).toBe(0);
+      expect(env.ledger).toHaveLength(1);
+    }
+  });
+
+  it("a booking-to-settlement gap of several days is still caught", async () => {
+    const env = setup();
+    const slow: CrossSourceMovement = { ...late, id: 981, dtime: "2026-03-16T09:00:00Z" };
+    const period = { from: "2026-03-13", to: "2026-03-16" };
+    expect((await env.importOnce(camtInput([{ ...movementAsCamtEntry(slow), date: "2026-03-13", dtime: undefined }], period.from, period.to))).created).toBe(1);
+    const second = await env.importOnce(lhvOf(period, slow), period);
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual([expect.objectContaining({ date: "2026-03-16", skip_code: "cross_source_unreconciled_day" })]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
   it("with a settlement time on both sides the exact day rule stays: a row the day before does not hold", async () => {
     const env = setup();
     const earlier: CrossSourceMovement = { ...late, id: 962, dtime: "2026-03-10T08:00:00Z" };
@@ -723,7 +768,7 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(executed.payload.result.execution.execution_report!.stop_reason).toMatchObject({ category: "plan_drift", code: "changed_since_preview" });
   });
 
-  it("a create that times out and lands later holds its day until the row is seen", async () => {
+  it("a create that times out holds its day and window for the rest of the process", async () => {
     const env = setup();
     const period = { from: "2026-03-10", to: "2026-03-11" };
     const input = lhvOf(period, M1, M3);
@@ -737,17 +782,21 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(inFlight).toBeDefined();
     expect(env.ledger).toHaveLength(0);
 
-    // The row has not appeared yet: its day is held, the other day proceeds.
+    // The row has not appeared yet: its day and every day of its window are held.
     const second = await env.dryRun(input, period);
-    expect(second.payload.result.execution.skipped).toEqual([expect.objectContaining({ date: "2026-03-10", skip_code: "write_outcome_pending" })]);
-    expect(second.payload.result.created_count).toBe(1);
+    expect(second.payload.result.execution.skipped).toEqual([
+      expect.objectContaining({ date: "2026-03-10", skip_code: "write_outcome_pending" }),
+      expect.objectContaining({ date: "2026-03-11", skip_code: "write_outcome_pending" }),
+    ]);
+    expect(second.payload.result.created_count).toBe(0);
 
-    // The delayed commit lands: the hold clears and the row is recognised.
+    // The delayed commit lands; with no id it cannot be proven to be that
+    // write, so the days stay held for the rest of the process.
     env.land(inFlight!);
     const third = await env.importOnce(input, period);
-    expect(third.skipped).toEqual([expect.objectContaining({ date: "2026-03-10", duplicate_transaction_ids: [9001] })]);
-    expect(third.created).toBe(1);
-    expect(env.ledger).toHaveLength(2);
+    expect(third.created).toBe(0);
+    expect(third.skipped).toEqual(expect.arrayContaining([expect.objectContaining({ date: "2026-03-11", skip_code: "write_outcome_pending" })]));
+    expect(env.ledger).toHaveLength(1);
   });
 
   it("a create whose answer does not decode is pending: the same movement from the other source is not created", async () => {

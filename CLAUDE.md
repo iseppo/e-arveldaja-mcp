@@ -652,9 +652,12 @@ legitimate identical payments are possible).
   the entry is `cross_source_ambiguous` and the row stays unmatched
   (`camtHeuristicMatchIsNoProof`). Per (dimension, date), any unmatched ledger row holds every new
   entry of that day for review (`cross_source_unreconciled_day`; when one side has
-  no settlement time, an unmatched other-source row of the same amount and
-  direction on day ±1 holds it too: an LHV entry looks at non-LHV rows without
-  `t=`, a CAMT entry without a settlement time only at LHV rows; also
+  no settlement time, any unmatched other-source row of the same direction (any
+  amount, so split legs count) within ±`CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS` (7,
+  the assumed maximum booking-to-settlement gap) holds it too: an LHV entry
+  looks at non-LHV rows without `t=`, a CAMT entry without a settlement time only
+  at LHV rows; a pending write of this process holds every day of its window
+  as `write_outcome_pending`; also
   `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`,
   `write_outcome_pending`; `camt_legacy_row_day` when a P3 match consumed a
   legacy row, which may be a leg stored before `l=`; when that holds another
