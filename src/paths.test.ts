@@ -10,7 +10,7 @@ describe("getProjectRoot", () => {
     expect(source).not.toContain("import.meta.dirname");
   });
 
-  it("derives the root through Node 18 ESM APIs", () => {
+  it("derives the root through import.meta.url and fileURLToPath", () => {
     const sourceUrl = pathToFileURL(resolve(process.cwd(), "src/paths.ts"));
     expect(getProjectRoot(sourceUrl)).toBe(process.cwd());
   });
