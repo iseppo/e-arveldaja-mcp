@@ -29,6 +29,31 @@ describe("shared purchase draft evidence", () => {
     expect(draftReadbackMismatches({ ...draft, number: "01" }, { ...model, number: "1" }, { vatPrice: 24, grossPrice: 124 }, true)).toContain("number");
   });
 
+  it("accepts a server-derived tie at either rounding (RIK's own tie rounding is unobserved), and nothing wider", () => {
+    // base_total_net_price 2.01 USD / 1.2 = 1.675: exact 1.68, binary float 1.67.
+    const usdModel = { ...model, cl_currencies_id: "USD", currency_rate: 1.2, items: [{ ...model.items[0], total_net_price: 2.01 }] };
+    const usdDraft = { ...draft, ...usdModel, net_price: 2.01, vat_price: 0.48, gross_price: 2.49, base_net_price: 1.68, base_vat_price: 0.4, base_gross_price: 2.08,
+      items: [{ ...draft.items[0], total_net_price: 2.01, vat_amount: 0.48, base_total_net_price: 1.68 }] };
+    const usdTotals = { vatPrice: 0.48, grossPrice: 2.49 };
+    const withBase = (value: number) => ({ ...usdDraft, items: [{ ...usdDraft.items[0], base_total_net_price: value }] });
+    expect(draftReadbackMismatches(withBase(1.68), usdModel, usdTotals, true)).toEqual([]);
+    expect(draftReadbackMismatches(withBase(1.67), usdModel, usdTotals, true)).toEqual([]);
+    expect(draftReadbackMismatches(withBase(1.66), usdModel, usdTotals, true)).toEqual(["items[0].base_total_net_price"]);
+    // Net from unit price × quantity 0.15 × 1.5 = 0.225: exact 0.23, binary float 0.22 (no VAT row).
+    const unitModel = { ...model, items: [{ custom_title: "Teenus", purchase_accounts_id: 5000, unit_net_price: 0.15, amount: 1.5, vat_rate_dropdown: "0" }] };
+    const unitDraft = (net: number) => ({ ...unitModel, id: 9, status: "PROJECT", net_price: net, vat_price: 0, gross_price: net, base_net_price: net, base_vat_price: 0, base_gross_price: net,
+      items: [{ ...unitModel.items[0], cl_fringe_benefits_id: 1, total_net_price: net, vat_amount: 0, vat_rate: 0, base_total_net_price: net }] });
+    expect(draftReadbackMismatches(unitDraft(0.23), unitModel, { vatPrice: 0, grossPrice: 0.23 }, true)).toEqual([]);
+    expect(draftReadbackMismatches(unitDraft(0.22), unitModel, { vatPrice: 0, grossPrice: 0.22 }, true)).toEqual([]);
+    expect(draftReadbackMismatches(unitDraft(0.21), unitModel, { vatPrice: 0, grossPrice: 0.21 }, true)).toEqual(expect.arrayContaining(["net_price", "items[0].total_net_price"]));
+    // An unsent unit price read back as net / quantity 2.01 / 1.2 = 1.675.
+    const qtyModel = { ...model, items: [{ ...model.items[0], total_net_price: 2.01, amount: 1.2, vat_rate_dropdown: "0" }] };
+    const qtyDraft = (unit: number) => ({ ...qtyModel, id: 10, status: "PROJECT", net_price: 2.01, vat_price: 0, gross_price: 2.01, base_net_price: 2.01, base_vat_price: 0, base_gross_price: 2.01,
+      items: [{ ...qtyModel.items[0], cl_fringe_benefits_id: 1, unit_net_price: unit, vat_amount: 0, vat_rate: 0, base_total_net_price: 2.01 }] });
+    for (const unit of [1.68, 1.67]) expect(draftReadbackMismatches(qtyDraft(unit), qtyModel, { vatPrice: 0, grossPrice: 2.01 }, true)).toEqual([]);
+    expect(draftReadbackMismatches(qtyDraft(1.66), qtyModel, { vatPrice: 0, grossPrice: 2.01 }, true)).toEqual(["items[0].unit_net_price"]);
+  });
+
   it("accepts the API clearing the VAT account and article on a 0% row, and nothing wider", () => {
     const zeroModel = { ...model, items: [{ custom_title: "Workspace", purchase_accounts_id: 5140, total_net_price: 13.6, vat_rate_dropdown: "0", reversed_vat_id: 1, vat_accounts_id: 1510, cl_vat_articles_id: 1 }] };
     const zeroDraft = { ...zeroModel, id: 8, status: "PROJECT", net_price: 13.6, vat_price: 0, gross_price: 13.6, base_net_price: 13.6, base_vat_price: 0, base_gross_price: 13.6,

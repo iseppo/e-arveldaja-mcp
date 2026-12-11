@@ -1,4 +1,4 @@
-import type { Account, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
+import type { Account, CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem } from "../types/api.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
 import { normalizeItemsForNonVat, predictPurchaseItemAmounts, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
 import { applyPurchaseItemStructuralDefaults, classifyNonVatInvoiceForm } from "../tools/purchase-vat-defaults.js";
@@ -69,17 +69,33 @@ const READBACK_HEADER_DEFAULTS: Readonly<Record<string, readonly unknown[]>> = {
   term_days: [0], currency_rate: [1], paid_in_cash: [false], overdue_charge: [0],
 };
 
-function readbackFieldMatches(key: string, expected: unknown, actual: unknown, defaults: readonly unknown[]): boolean {
+function readbackFieldMatches(key: string, expected: unknown, actual: unknown, defaults: readonly unknown[], alternatives: readonly unknown[]): boolean {
   if (isAbsent(expected)) return isAbsent(actual) || defaults.some((entry) => sameValue(key, entry, actual));
-  return !isAbsent(actual) && sameValue(key, expected, actual);
+  return !isAbsent(actual) && [expected, ...alternatives].some((entry) => sameValue(key, entry, actual));
 }
 
 /** Fields of `actual` or `expected`, minus those allowed to differ, that do not match. */
 function recordMismatches(
   expected: Record<string, unknown>, actual: Record<string, unknown>, allowed: ReadonlySet<string>, defaultsOf: (key: string) => readonly unknown[],
+  alternativesOf: (key: string) => readonly unknown[] = () => [],
 ): string[] {
   const keys = [...new Set([...Object.keys(expected), ...Object.keys(actual)])].filter((key) => !allowed.has(key));
-  return keys.filter((key) => !readbackFieldMatches(key, expected[key], actual[key], defaultsOf(key)));
+  return keys.filter((key) => !readbackFieldMatches(key, expected[key], actual[key], defaultsOf(key), alternativesOf(key)));
+}
+
+/**
+ * Item net/VAT at binary-float rounding (roundMoney(unit × quantity), roundMoney(net × rate / 100)). How RIK rounds
+ * an exact half-cent tie is not observed live, so a server-derived amount may read back at either rounding; on any
+ * other input both predictions are equal.
+ */
+function floatItemAmounts(items: readonly PurchaseInvoiceItem[]): Array<{ net: number; vat: number }> {
+  return items.map(item => {
+    const net = item.total_net_price ?? (item.unit_net_price !== undefined ? roundMoney(item.unit_net_price * (item.amount ?? 1)) : 0);
+    const vat = item.project_no_vat_gross_price != null
+      ? roundMoney(item.project_no_vat_gross_price - net)
+      : roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
+    return { net, vat };
+  });
 }
 
 /**
@@ -101,6 +117,8 @@ export function draftReadbackMismatches(
     : normalized;
   const amounts = predictPurchaseItemAmounts(expectedItems);
   const expectedNet = roundMoney(amounts.reduce((sum, entry) => sum + entry.net, 0));
+  const floatAmounts = floatItemAmounts(expectedItems);
+  const floatNet = roundMoney(floatAmounts.reduce((sum, entry) => sum + entry.net, 0));
   const expectedVat = preview.ok ? preview.vat : totals.vatPrice;
   const expectedGross = preview.ok ? preview.gross : totals.grossPrice;
   const base = preview.ok ? preview.base : undefined;
@@ -118,7 +136,8 @@ export function draftReadbackMismatches(
     payment_type: (modelHeader as Record<string, unknown>).payment_type ?? draft.payment_type,
   };
   const fields = recordMismatches(expectedHeader, draftHeader as Record<string, unknown>, READBACK_HEADER_ALLOWED_TO_DIFFER,
-    (key) => READBACK_HEADER_DEFAULTS[key] ?? []);
+    (key) => READBACK_HEADER_DEFAULTS[key] ?? [],
+    (key) => (key === "net_price" || (key === "base_net_price" && model.base_net_price == null && base === undefined) ? [floatNet] : []));
 
   const items = draftItems ?? [];
   if (items.length !== expectedItems.length) return [...fields, "items"];
@@ -167,8 +186,14 @@ export function draftReadbackMismatches(
     };
     // Not sent: the API leaves it empty or echoes the predicted value (live 2026-10-18: unit_net_price reads back null).
     const defaults = (field: string) => (field === "project_no_vat_gross_price" ? [roundMoney(net + vat)]
-      : field === "unit_net_price" ? [roundMoneyExact([net], [item.amount ?? 1])] : []);
-    for (const key of recordMismatches(expected, actual, READBACK_ITEM_ALLOWED_TO_DIFFER, defaults)) fields.push(`items[${index}].${key}`);
+      : field === "unit_net_price" ? [roundMoneyExact([net], [item.amount ?? 1]), roundMoney(net / (item.amount ?? 1))] : []);
+    // A server-derived amount may read back at the float rounding of a tie (floatItemAmounts).
+    const float = floatAmounts[index]!;
+    const alternatives = (field: string) => (field === "total_net_price" ? [float.net]
+      : field === "vat_amount" && !residueIgnored && !foldedNulls ? [float.vat]
+      : field === "base_total_net_price" && item.base_total_net_price == null ? [roundMoney(net / rate), roundMoney(float.net / rate), roundMoneyExact([float.net], [rate])]
+      : []);
+    for (const key of recordMismatches(expected, actual, READBACK_ITEM_ALLOWED_TO_DIFFER, defaults, alternatives)) fields.push(`items[${index}].${key}`);
   });
   return fields;
 }
