@@ -8,7 +8,9 @@ import type { Transaction } from "./types.js";
 // A record is kept for the rest of the process: its day is pending whenever a
 // fresh list read does not show its row (the API list can lag a POST, and a
 // row seen once can be missing from a later read). A record without an id
-// takes the id of the first row equal to its payload that a read shows.
+// takes the id of the first row equal to its payload that a read shows and
+// that the last read before the POST did not list (an older look-alike row
+// never stands in for it); without that snapshot it stays pending.
 
 interface PendingWrite {
   /** The company's bank account on its API server (see camtPendingKey), not the credential. */
@@ -21,6 +23,8 @@ interface PendingWrite {
   transactionId?: number;
   /** The execute run that wrote it: that run does not hold its own day (see pendingCamtWriteDays). */
   readonly run?: object;
+  /** Ids the last list read before the POST showed: never adopted by a record without an id. */
+  readonly idsBefore?: ReadonlySet<number>;
 }
 
 const pendingWrites: PendingWrite[] = [];
@@ -33,8 +37,10 @@ export function recordPendingCamtWrite(write: {
   readonly description: string | undefined;
   readonly transactionId?: number;
   readonly run?: object;
+  readonly idsBefore?: ReadonlySet<number>;
 }): void {
   pendingWrites.push({
+    ...(write.idsBefore !== undefined ? { idsBefore: write.idsBefore } : {}),
     ...(write.transactionId !== undefined ? { transactionId: write.transactionId } : {}),
     ...(write.run !== undefined ? { run: write.run } : {}),
     key: write.key,
@@ -64,8 +70,9 @@ export function pendingCamtWriteDays(
   const mine = pendingWrites.filter((write) => write.key === key && write.dimension === dimension);
   const claimed = new Set(mine.flatMap((write) => write.transactionId !== undefined ? [write.transactionId] : []));
   for (const write of mine) {
-    if (write.transactionId !== undefined) continue;
-    const row = ledger.find((candidate) => candidate.id !== undefined && !claimed.has(candidate.id) &&
+    if (write.transactionId !== undefined || write.idsBefore === undefined) continue;
+    const idsBefore = write.idsBefore;
+    const row = ledger.find((candidate) => candidate.id !== undefined && !claimed.has(candidate.id) && !idsBefore.has(candidate.id) &&
       candidate.accounts_dimensions_id === dimension && candidate.is_deleted !== true &&
       candidate.date === write.date && Number.isFinite(candidate.amount) && centsKey(candidate.amount) === write.amountCents &&
       (candidate.description ?? null) === write.description);

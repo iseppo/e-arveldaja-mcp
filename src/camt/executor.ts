@@ -867,10 +867,13 @@ export async function executeCamtImport(
   const createdThisRun: Transaction[] = [];
   /** Tags this run's pending records: they do not hold its own later rows. */
   const runToken = {};
+  /** The ids of the last fresh list read (the one before each POST). */
+  let lastListedIds: ReadonlySet<number> = new Set();
   const loadFreshRunState = async (): Promise<FreshRunState | { readonly error_code: string }> => {
     api.transactions.invalidateListCache();
     const listed = (await api.transactions.listAll()).filter(isNonVoidTransaction);
     const listedIds = new Set(listed.map(row => row.id));
+    lastListedIds = new Set(listed.flatMap(row => row.id !== undefined ? [row.id] : []));
     const ledger = [...listed, ...createdThisRun.filter(row => row.id === -1 || !listedIds.has(row.id))];
     const lookup = buildDuplicateLookup(ledger, accountsDimensionsId);
     const entries = projection.parsed.entries;
@@ -1003,6 +1006,7 @@ export async function executeCamtImport(
             date: descriptor.entry.date,
             amount: descriptor.entry.amount,
             description: descriptor.payload.description,
+            idsBefore: lastListedIds,
           });
         }
         throw error;
@@ -1019,6 +1023,7 @@ export async function executeCamtImport(
           date: descriptor.entry.date,
           amount: descriptor.entry.amount,
           description: descriptor.payload.description,
+          idsBefore: lastListedIds,
         });
         throw error;
       }
@@ -1044,7 +1049,7 @@ export async function executeCamtImport(
         date: descriptor.entry.date,
         amount: descriptor.entry.amount,
         description: descriptor.payload.description,
-        ...(knownId > 0 ? { transactionId: knownId } : {}),
+        ...(knownId > 0 ? { transactionId: knownId } : { idsBefore: lastListedIds }),
         run: runToken,
       });
       if (typeof createdId === "number" && Number.isSafeInteger(createdId) && createdId > 0) {

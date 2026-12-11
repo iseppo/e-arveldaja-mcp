@@ -660,7 +660,8 @@ legitimate identical payments are possible).
   in-process pending set (`src/camt/pending-writes.ts`, keyed by the API server +
   statement IBAN, not the credential), kept for the rest of the process: the day
   is pending whenever a fresh list read does not show the row's id (a record
-  without an id adopts the id of the first row equal to its payload). MCP rows never set `clients_id`; acknowledgements never
+  without an id adopts the id of the first row equal to its payload that the
+  last read before the POST did not list; an older look-alike never clears it). MCP rows never set `clients_id`; acknowledgements never
   apply to them; `accounting_inbox` does not read them. The one-time LHV MCP tip
   (`src/lhv/lhv-tip.ts`) is presentation only, never on execute.
   **Threat model:** the day rule, the pre-write re-check and the pending set are
