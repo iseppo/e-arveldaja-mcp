@@ -758,6 +758,9 @@ export function legacyTruncatedCamtMarkerHint(
     "and re-import the statement (after owner approval) to get a verifiable marker.";
 }
 
+/** The bank reference shape the LHV MCP adapter writes (`LHVT<accountsTransactionId>`). */
+const LHV_MCP_BANK_REFERENCE = /^LHVT\d+$/i;
+
 function directBankReferenceLookupKey(transaction: Pick<Transaction, "bank_ref_number">): string | undefined {
   return bankReferenceLookupKey(transaction.bank_ref_number ?? undefined);
 }
@@ -859,6 +862,16 @@ export function addToDuplicateLookup(
   const markerReferenceKey = dimensionScopedBankReferenceLookupKey(markerBankReferenceLookupKey(metadata), selectedDimensionId);
   if (markerReferenceKey) pushToMap(lookup.byMarkerReference, markerReferenceKey, transaction);
 
+  // P1 through a direct reference needs a verified source scope: a row whose
+  // marker does not verify claims an unverified source (`src=lhv` may have been
+  // removed), and a marker-less row with an LHV MCP reference (`LHVT<id>`) may
+  // be an LHV row whose marker was removed. Neither is indexed here; such a
+  // row stays unmatched, so the day rule holds its day for review.
+  if (
+    !isTrustedCamtDescriptionMetadata(transaction, metadata) &&
+    ((transaction.description ?? "").includes(CAMT_DESCRIPTION_METADATA_PREFIX) ||
+      LHV_MCP_BANK_REFERENCE.test(normalizeOptionalReference(transaction.bank_ref_number ?? undefined) ?? ""))
+  ) return;
   const directBankRefKey = dimensionScopedBankReferenceLookupKey(
     scopedDirectBankReferenceLookupKey(transaction),
     selectedDimensionId,

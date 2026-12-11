@@ -284,6 +284,30 @@ describe("the day rule (§3.3)", () => {
     expect(result.skipped.map(row => row.skip_code)).toEqual(["camt_booking_date_mismatch", "camt_booking_date_mismatch"]);
   });
 
+  it.each([
+    ["its src=lhv removed", (description: string) => description.replace(" src=lhv", "")],
+    ["its whole marker removed", (description: string) => description.replace(/\n\[e-arveldaja-mcp:camt [^\]]+\]$/, "")],
+  ])("a stored LHV row with %s never lends its direct LHVT reference to a CAMT entry (P1 needs a verified marker)", async (_name, damage) => {
+    const env = setup();
+    // This ledger keeps the direct bank reference on read-back.
+    env.api.transactions.listAll.mockImplementation(async () =>
+      env.ledger.map(row => ({ ...row, bank_account_no: null, type: "C" })));
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    const a: CrossSourceMovement = { ...M1, id: 1 };
+    expect((await env.importOnce(lhvOf(day, a), day)).created).toBe(1);
+    expect(env.ledger[0]!.bank_ref_number).toBe("LHVT1");
+    env.ledger[0]!.description = damage(String(env.ledger[0]!.description));
+    expect(env.ledger[0]!.description).not.toMatch(/src=lhv/);
+    const camt = await env.importOnce(camtInput([
+      movementAsCamtEntry(a),
+      { ...movementAsCamtEntry({ ...M1, id: 2, amount: -3, text: "Unrelated" }), ref: "LHVT1" },
+    ], day.from, day.to));
+    expect(camt.created).toBe(0);
+    expect(camt.skipped.map(row => row.duplicate_transaction_ids)).toEqual([[], []]);
+    expect(camt.skipped.map(row => row.skip_code)).toEqual(["cross_source_unreconciled_day", "cross_source_unreconciled_day"]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
   it("a camt.053.001.02 file carries no settlement time, so its markers have no t=", async () => {
     const env = setup();
     await env.importOnce(`base64:${Buffer.from(fixtureCamtXml({ iban: LHV_FIXTURE_IBAN })).toString("base64")}`);
