@@ -4,6 +4,7 @@ import { assertRealDate, capture, reject } from "./preflight.js";
 import { normalizeOptionalReference } from "./duplicate-identity.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 import { instantMs, tallinnDateOf } from "../settlement-time.js";
+import { isStrictDate } from "../strict-date.js";
 import type {
   CamtLegacyIdentity,
   CamtParseResult,
@@ -17,6 +18,22 @@ import type {
 // audit, or environment module.
 
 const XML_DTD_PATTERN = /<!(?:DOCTYPE|ENTITY)/i;
+
+/**
+ * A date-only value date (ValDt/Dt, no DtTm): another day than BookgDt is a
+ * booking-date mismatch (the movement may belong to that day in the other
+ * source); one that is not a date is held like an unreadable DtTm.
+ */
+function valueDateCheck(
+  rawValueDate: string | undefined,
+  entryDate: string | undefined,
+): { booking_date_mismatch?: true; hold?: { code: string; note: string } } {
+  if (rawValueDate === undefined || rawValueDate.trim() === "" || entryDate === undefined) return {};
+  if (!isStrictDate(rawValueDate.trim())) {
+    return { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's value date (ValDt/Dt) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } };
+  }
+  return rawValueDate.trim() !== entryDate ? { booking_date_mismatch: true } : {};
+}
 
 /** Hold code: a ValDt/DtTm is present but cannot be read as an instant. */
 export const CAMT_SETTLEMENT_TIME_UNREADABLE = "camt_settlement_time_unreadable";
@@ -451,7 +468,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         }
       : rawSettlement !== undefined && rawSettlement.trim() !== ""
         ? { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's settlement time (ValDt/DtTm) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } }
-        : {};
+        : valueDateCheck(textAt(entryNode, ["ValDt", "Dt"]), entryDate);
 
     const detailNodes = collectTransactionDetails(entryNode);
     const originalAmounts = detailNodes.map((txDetails, detailIndex) => capture(rejected, () =>

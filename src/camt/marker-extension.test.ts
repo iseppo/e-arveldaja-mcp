@@ -104,6 +104,28 @@ describe("CAMT .08 ValDt/DtTm", () => {
     expect(noOffset!.hold?.code).toBe(CAMT_SETTLEMENT_TIME_UNREADABLE);
   });
 
+  it("a date-only ValDt/Dt on another day than BookgDt is a booking-date mismatch; an unreadable one holds the row", () => {
+    const xml = camt08Xml({
+      from: "2026-03-10", to: "2026-03-10",
+      entries: [
+        { date: "2026-03-10", amount: "10.00", direction: "DBIT", ref: "V1", text: "Same day" },
+        { date: "2026-03-10", amount: "11.00", direction: "DBIT", ref: "V2", text: "Next day" },
+        { date: "2026-03-10", amount: "12.00", direction: "DBIT", ref: "V3", text: "Garbled" },
+      ],
+    });
+    const valueDates = ["2026-03-10", "2026-03-11", "10.03.2026"];
+    let index = 0;
+    const withValueDates = xml.replace(/(<BookgDt><Dt>2026-03-10<\/Dt><\/BookgDt>)/g, (match) => `${match}<ValDt><Dt>${valueDates[index++]}</Dt></ValDt>`);
+    const parsed = preflightCamt053Xml(withValueDates);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const [same, next, garbled] = parsed.value.entries;
+    expect(same!.booking_date_mismatch).toBeUndefined();
+    expect(same!.hold).toBeUndefined();
+    expect(next).toMatchObject({ booking_date_mismatch: true });
+    expect(garbled!.hold?.code).toBe(CAMT_SETTLEMENT_TIME_UNREADABLE);
+  });
+
   it("marks the legs of a split entry with l=<index>/<count>", () => {
     const parsed = preflightCamt053Xml(camt08Xml({
       from: "2026-03-10", to: "2026-03-10",
