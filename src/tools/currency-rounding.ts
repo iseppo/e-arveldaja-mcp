@@ -6,7 +6,7 @@ import { toMcpJson } from "../mcp-json.js";
 import type { ApiContext } from "./crud-tools.js";
 import { mutate } from "../annotations.js";
 import { logAudit } from "../audit-log.js";
-import { roundMoney, roundTo } from "../money.js";
+import { roundMoney, roundMoneyExact, roundTo } from "../money.js";
 import {
   DEFAULT_FX_GAIN_ACCOUNT,
   DEFAULT_FX_LOSS_ACCOUNT,
@@ -667,7 +667,7 @@ export function registerCurrencyRoundingTools(
           // base_net + base_vat ≈ base_gross stays consistent for VAT
           // invoices with multi-line / mixed-rate items.
           if (full.net_price !== undefined && full.net_price !== null) {
-            proposedBaseNetPrice = roundMoney(full.net_price / proposedCurrencyRate);
+            proposedBaseNetPrice = roundMoneyExact([full.net_price], [proposedCurrencyRate]);
             // Derive base_vat as the residual against the pinned base_gross
             // (paidEur) so base_net + base_vat == base_gross to the cent.
             // Rounding net, vat, and gross independently could leave the trio
@@ -676,7 +676,7 @@ export function registerCurrencyRoundingTools(
               proposedBaseVatPrice = roundMoney(proposedBaseGrossPrice - proposedBaseNetPrice);
             }
           } else if (full.vat_price !== undefined && full.vat_price !== null) {
-            proposedBaseVatPrice = roundMoney(full.vat_price / proposedCurrencyRate);
+            proposedBaseVatPrice = roundMoneyExact([full.vat_price], [proposedCurrencyRate]);
             // Mirror the net-present branch: pin base_net as the residual so the
             // patched trio still reconciles (base_net + base_vat == base_gross).
             // Without this, execute mode would patch base_gross/base_vat but

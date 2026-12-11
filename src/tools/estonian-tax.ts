@@ -9,7 +9,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { type ApiContext, coerceId } from "./crud-tools.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
 import { computeAllBalances, sumCategory, type AccountBalance } from "./financial-statements.js";
-import { roundMoney } from "../money.js";
+import { roundMoney, roundMoneyExact } from "../money.js";
 import { toCents } from "../money-cents.js";
 import { create, readOnly } from "../annotations.js";
 import {
@@ -326,7 +326,7 @@ export async function computeOwnerExpenseJournalProjection(
   // directly: an unrounded caller vat_amount would otherwise be posted
   // verbatim while the balance guard below rounds only the sum, letting a
   // sub-cent-unbalanced journal reach the API.
-  const grossVat = roundMoney(vat_amount ?? net_amount * vat_rate);
+  const grossVat = vat_amount !== undefined ? roundMoney(vat_amount) : roundMoneyExact([net_amount, vat_rate]);
   const accounts = await api.readonly.getAccounts();
   // An account with dimensions takes entries only on one of its dimensions:
   // never post such an account without one (live 2026-10-31: the default 2110

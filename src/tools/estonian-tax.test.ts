@@ -3572,6 +3572,14 @@ describe("bookOwnerExpenseReimbursement (shared core)", () => {
     expect(vi.mocked(api.journals.create)).toHaveBeenCalledTimes(2);
   });
 
+  it("computes the VAT from the decimal operands (2.50 × 0.09 = 0.225 → 0.23; the float product gave 0.22)", async () => {
+    const api = makeApi([], makeStandardAccounts(), { vatRegistered: true });
+    await bookOwnerExpenseReimbursement(api, { ...bookingParams, net_amount: 2.5, vat_rate: 0.09 });
+    const postings = vi.mocked(api.journals.create).mock.calls[0][0].postings as Array<{ type: string; amount: number }>;
+    expect(postings.filter(posting => posting.type === "D").map(posting => posting.amount).sort()).toEqual([0.23, 2.5]);
+    expect(postings.find(posting => posting.type === "C")!.amount).toBe(2.73);
+  });
+
   it("core surfaces the same validation errors as the tool", async () => {
     const coreApi = makeApi([], makeStandardAccounts(), { vatRegistered: false });
     const result = await bookOwnerExpenseReimbursement(coreApi, {

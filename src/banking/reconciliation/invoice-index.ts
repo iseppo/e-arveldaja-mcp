@@ -1,4 +1,4 @@
-import { roundMoney } from "../../money.js";
+import { roundMoneyExact } from "../../money.js";
 
 // ---------------------------------------------------------------------------
 // Invoice index for O(1) candidate narrowing by ref_number and amount.
@@ -22,7 +22,7 @@ export function getComparableBaseInvoiceAmount(invoice: MatchableInvoiceAmounts)
   // e-arveldaja currency_rate is FOREIGN units per 1 EUR (ECB convention,
   // e.g. USD 1.08), so the EUR base is gross / rate.
   if (invoice.currency_rate != null && invoice.currency_rate > 0) {
-    return roundMoney(invoice.gross_price / invoice.currency_rate);
+    return roundMoneyExact([invoice.gross_price], [invoice.currency_rate]);
   }
   return invoice.gross_price;
 }

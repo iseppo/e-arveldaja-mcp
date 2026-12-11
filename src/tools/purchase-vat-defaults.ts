@@ -5,7 +5,7 @@ import { log } from "../logger.js";
 import { DEFAULT_VAT_ACCOUNT } from "../accounting-defaults.js";
 import { validateItemDimensions } from "../account-validation.js";
 import { toolError } from "../tool-error.js";
-import { parseVatRateDropdown, roundMoney } from "../money.js";
+import { parseVatRateDropdown, roundMoney, roundMoneyExact } from "../money.js";
 
 const VAT_REGISTERED_FALLBACK = {
   vat_accounts_id: DEFAULT_VAT_ACCOUNT,
@@ -152,17 +152,17 @@ export function proveNonDeductibleInvoice(
       return { ok: false, reason: `items[${index}].vat_amount must not be supplied for the non-deductible form` };
     }
     // b. every amount used is a finite number
-    const net = row.total_net_price ?? (isFiniteNumber(row.unit_net_price) ? roundMoney(row.unit_net_price * (row.amount ?? 1)) : undefined);
+    const net = row.total_net_price ?? (isFiniteNumber(row.unit_net_price) ? roundMoneyExact([row.unit_net_price, row.amount ?? 1]) : undefined);
     const override = row.project_no_vat_gross_price ?? null;
     if (!isFiniteNumber(net) || (override !== null && !isFiniteNumber(override))) {
       return { ok: false, reason: `items[${index}] has a non-finite amount` };
     }
     const vat = options.intended
-      ? (override !== null ? roundMoney(override - net) : roundMoney(net * r / 100))
+      ? (override !== null ? roundMoney(override - net) : roundMoneyExact([net, r], [100]))
       : row.vat_amount;
     if (!isFiniteNumber(vat)) return { ok: false, reason: `items[${index}].vat_amount is not a finite number` };
     // c. per row: VAT cent-exact to net × rate; only the last row may be one cent off
-    const offBy = Math.abs(toCents(vat) - toCents(roundMoney(net * r / 100)));
+    const offBy = Math.abs(toCents(vat) - toCents(roundMoneyExact([net, r], [100])));
     if (index < rows.length - 1 ? offBy !== 0 : offBy > 1) {
       return { ok: false, reason: `items[${index}] VAT ${vat} is not net ${net} × ${rate}%` };
     }
@@ -227,10 +227,10 @@ export function reverseChargeRegisterRefusal(
   const chargedVat = roundMoney(items.reduce((sum, item) => {
     if (isReverseChargeItem(item)) return sum;
     if (typeof item.vat_amount === "number") return sum + item.vat_amount;
-    const net = item.total_net_price ?? roundMoney((item.unit_net_price ?? 0) * (item.amount ?? 1));
+    const net = item.total_net_price ?? roundMoneyExact([item.unit_net_price ?? 0, item.amount ?? 1]);
     return sum + (item.project_no_vat_gross_price != null
       ? roundMoney(item.project_no_vat_gross_price - net)
-      : roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100));
+      : roundMoneyExact([net, parseVatRateDropdown(item.vat_rate_dropdown)], [100]));
   }, 0));
   const invoiceVat = invoice.vat_price ?? 0;
   if (Math.abs(roundMoney(invoiceVat - chargedVat)) > roundMoney(0.01 * items.length) + 1e-9) {
