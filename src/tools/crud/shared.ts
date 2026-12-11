@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { isRecord } from "../../record-utils.js";
 import { isStrictDate } from "../../strict-date.js";
+import { decimalFraction } from "../../money.js";
+import { exactCents, toCents } from "../../money-cents.js";
 import type { ClientsApi } from "../../api/clients.api.js";
 import type { ProductsApi } from "../../api/products.api.js";
 import type { JournalsApi } from "../../api/journals.api.js";
@@ -125,6 +127,17 @@ export function parsePostings(input: unknown): Posting[] {
     if (posting.type !== "D" && posting.type !== "C") {
       throw new Error(`"postings" item ${index + 1} has invalid type "${String(posting.type)}" (expected "D" or "C")`);
     }
+    // Ledger amounts are whole cents; a sub-cent amount is refused, never
+    // silently rounded, so the caller decides which cent the line gets.
+    for (const field of ["amount", "base_amount"] as const) {
+      const value = posting[field];
+      if (typeof value !== "number") continue;
+      try {
+        exactCents(value);
+      } catch {
+        throw new Error(`"postings" item ${index + 1} field "${field}" has more than 2 decimals (${value}). Postings are booked in whole cents: round it and keep debits equal to credits.`);
+      }
+    }
   });
 
   return postings as unknown as Posting[];
@@ -140,7 +153,7 @@ export function validatePostingsBalanced(postings: Posting[]): string | undefine
   let debitCents = 0;
   let creditCents = 0;
   for (const posting of postings) {
-    const cents = Math.round((posting.base_amount ?? posting.amount) * 100);
+    const cents = toCents(posting.base_amount ?? posting.amount);
     if (posting.type === "D") debitCents += cents;
     else creditCents += cents;
   }
@@ -173,14 +186,6 @@ export function parseTransactionDistributions(input: unknown): TransactionDistri
   });
 
   return distributions as unknown as TransactionDistribution[];
-}
-
-function decimalFraction(value: number): [bigint, bigint] {
-  const [coefficient, exponent = "0"] = String(value).split("e");
-  const decimals = coefficient!.split(".")[1]?.length ?? 0;
-  const integer = BigInt(coefficient!.replace(".", ""));
-  const scale = decimals - Number(exponent);
-  return scale < 0 ? [integer * 10n ** BigInt(-scale), 1n] : [integer, 10n ** BigInt(scale)];
 }
 
 function roundedFraction(numerator: bigint, denominator: bigint): number {

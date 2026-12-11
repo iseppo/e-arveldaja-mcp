@@ -4177,6 +4177,32 @@ describe("create_journal remediation", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("refuses sub-cent posting amounts at input and balances on whole cents", async () => {
+    const { parsePostings, validatePostingsBalanced } = await import("./crud/shared.js");
+    expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1.005 }, { accounts_id: 1020, type: "C", amount: 1 }]))
+      .toThrow(/"postings" item 1 field "amount" has more than 2 decimals \(1\.005\)/);
+    expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1, base_amount: 0.905 }]))
+      .toThrow(/field "base_amount" has more than 2 decimals/);
+    expect(parsePostings([{ accounts_id: 4000, type: "D", amount: "12.34" }, { accounts_id: 1020, type: "C", amount: 0.1 + 0.2 }]))
+      .toHaveLength(2);
+    // A caller that bypasses parsePostings is still balanced on canonical cents.
+    expect(validatePostingsBalanced([{ accounts_id: 4000, type: "D", amount: 1.005 } as never, { accounts_id: 1020, type: "C", amount: 1 } as never]))
+      .toMatch(/unbalanced: debit 1\.01 != credit 1\.00/);
+    expect(validatePostingsBalanced([{ accounts_id: 4000, type: "D", amount: 0.1 + 0.2 } as never, { accounts_id: 1020, type: "C", amount: 0.3 } as never]))
+      .toBeUndefined();
+  });
+
+  it("create_journal refuses a sub-cent posting before any write", async () => {
+    const create = vi.fn();
+    const { handler } = getCrudToolHarness("create_journal", {
+      readonly: { getAccounts: vi.fn().mockResolvedValue(accounts) },
+      journals: { create },
+    });
+    await expect(handler({ effective_date: "2026-07-01", postings: [{ accounts_id: 4000, type: "D", amount: 1.005 }, { accounts_id: 1020, type: "C", amount: 1 }] }))
+      .rejects.toThrow(/more than 2 decimals/);
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("balances mixed-currency postings on EUR base amounts", async () => {
     const { validatePostingsBalanced } = await import("./crud/shared.js");
     const usdDebit = { accounts_id: 4000, type: "D", amount: 100, base_amount: 90 } as never;
