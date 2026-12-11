@@ -6345,3 +6345,26 @@ describe("Lightyear CSV syntax", () => {
       .toThrow(/CSV syntax error at line 2: quote inside an unquoted field/);
   });
 });
+
+describe("Lightyear numeric cells", () => {
+  const statementWithQuantity = (quantity: string) => buildStatementCsv([
+    ["01/03/2026 10:00:00", "OR-NUM", "AAPL", "US0378331005", "Buy", quantity, "USD", "100.00", "1,234.50", "", "0", "1,234.50", ""],
+  ]);
+
+  it.each(["12junk", "1,2,3", "1,23", "12,3456", "1.2.3", "1,234.5x", "--1", "1 000", "0x10", ","])(
+    "refuses the malformed number %s instead of reading its prefix",
+    token => {
+      expect(() => lightyearInvestments.parseAccountStatement(statementWithQuantity(token)))
+        .toThrow(`Unparseable numeric value: "${token}"`);
+    },
+  );
+
+  it.each([
+    ["12", 12], ["-3", -3], ["+3", 3], ["1,234,567.89", 1234567.89], ["0.000123", 0.000123],
+    [".995", 0.995], ["5.", 5], [" 7.5 ", 7.5], ["1.5e-3", 0.0015], ["", 0],
+  ] as const)("reads %s as %d", (token, expected) => {
+    const [row] = lightyearInvestments.parseAccountStatement(statementWithQuantity(token));
+    expect(row!.quantity).toBe(expected);
+    expect(row!.gross_amount).toBe(1234.5);
+  });
+});

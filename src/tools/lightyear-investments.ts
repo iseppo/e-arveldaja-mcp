@@ -352,11 +352,16 @@ export type PoolTradeValuation =
     snapshot_digest: string;
   };
 
+// Lightyear exports US-formatted numbers: optional sign, digits with optional
+// comma thousands groups (`1,234,567`), optional dot decimals (`.995` too) and
+// an optional exponent, as parseFloat always accepted. The whole cell must
+// match: `12junk` or `1,2,3` is refused, never read as 12 or 123.
+const LIGHTYEAR_NUMBER_RE = /^[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
 function parseNumber(s: string): number {
   if (!s || s.trim() === "") return 0;
-  // Lightyear exports US-formatted numbers (thousands separator = comma,
-  // decimal = dot). Strip commas before parseFloat.
-  const parsed = parseFloat(s.replace(/,/g, ""));
+  const text = s.trim();
+  const parsed = LIGHTYEAR_NUMBER_RE.test(text) ? Number(text.replace(/,/g, "")) : NaN;
   if (!Number.isFinite(parsed)) {
     throw new Error(`Unparseable numeric value: "${s}"`);
   }
