@@ -3,6 +3,7 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  AccountingRulesInvalidError,
   findAutoBookingRule,
   normalizeAutoBookingRuleMatch,
   parseRuleFileContent,
@@ -106,6 +107,91 @@ notes: |
     const text = readFileSync(result.path, "utf8");
     expect(text).toContain('match: "quote \\"inside\\": x"');
     expect(text).toContain(`reason: "it's: apostrophe"`);
+    rmSync(root, { recursive: true, force: true });
+  });
+});
+
+describe("malformed rule files are invalid, not absent", () => {
+  const VALID_ACME = `---
+type: SupplierBookingRule
+match: acme
+category: saas_subscriptions
+purchase_article_id: 100
+---
+`;
+
+  function bundleWith(files: Record<string, string>): { root: string } {
+    const { root, bundleDir } = useBundle();
+    mkdirSync(join(bundleDir, "auto-booking"), { recursive: true });
+    for (const [name, content] of Object.entries(files)) {
+      writeFileSync(join(bundleDir, "auto-booking", name), content, "utf-8");
+    }
+    return { root };
+  }
+
+  function lookupError(counterparty: string): unknown {
+    try {
+      findAutoBookingRule(counterparty, "saas_subscriptions");
+      return undefined;
+    } catch (error) {
+      return error;
+    }
+  }
+
+  it.each([
+    ["an unclosed quote", "match: acmewidgets\nreason: \"never closed\npurchase_article_id: 501\n"],
+    ["a malformed single-quoted value", "match: acmewidgets\nreason: 'it's'\npurchase_article_id: 501\n"],
+    ["a booking field with nested content", "match: acmewidgets\npurchase_account_id:\n  value: 1510\npurchase_article_id: 501\n"],
+    ["a booking field with list content", "match: acmewidgets\npurchase_account_id:\n- 1510\npurchase_article_id: 501\n"],
+    ["a non-integer booking id", "match: acmewidgets\npurchase_account_id: 15x10\npurchase_article_id: 501\n"],
+    ["a rule with no booking field", "match: acmewidgets\nreason: nothing to book\n"],
+  ])("a specific rule with %s never lets the generic rule apply", (_label, fields) => {
+    const { root } = bundleWith({
+      "acme.md": VALID_ACME,
+      "acmewidgets.md": `---\ntype: SupplierBookingRule\ncategory: saas_subscriptions\n${fields}---\n`,
+    });
+    const error = lookupError("acmewidgets ltd");
+    expect(error).toBeInstanceOf(AccountingRulesInvalidError);
+    expect((error as AccountingRulesInvalidError).code).toBe("accounting_rules_invalid");
+    expect((error as Error).message).toContain("acmewidgets.md");
+    // A counterparty the broken rule cannot match keeps the valid rule.
+    expect(findAutoBookingRule("acme corp", "saas_subscriptions")).toMatchObject({ purchase_article_id: 100 });
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["a duplicate key", "---\nmatch: acmewidgets\nmatch: other\npurchase_article_id: 501\n---\n"],
+    ["a case-colliding key", "---\nmatch: acmewidgets\nMatch: acme\npurchase_article_id: 501\n---\n"],
+    ["no closing fence", "---\nmatch: acmewidgets\npurchase_article_id: 501\n"],
+  ])("a rule file with %s blocks every lookup (its match is unknown)", (_label, content) => {
+    const { root } = bundleWith({ "acme.md": VALID_ACME, "acmewidgets.md": content });
+    expect(lookupError("acmewidgets ltd")).toBeInstanceOf(AccountingRulesInvalidError);
+    expect(lookupError("acme corp")).toBeInstanceOf(AccountingRulesInvalidError);
+    expect(lookupError("unrelated supplier")).toBeInstanceOf(AccountingRulesInvalidError);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("an unknown nested structure is ignored, not an error", () => {
+    const { root } = bundleWith({
+      "acme.md": `---\ntype: SupplierBookingRule\nmatch: acme\ncategory: saas_subscriptions\npurchase_article_id: 100\nextra:\n  note: hi\ntags:\n- a\n---\n`,
+    });
+    expect(findAutoBookingRule("acme corp", "saas_subscriptions")).toMatchObject({ purchase_article_id: 100 });
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("recovers once the broken file is fixed", () => {
+    const { root } = bundleWith({ "acme.md": VALID_ACME, "acmewidgets.md": "---\nmatch: acmewidgets\nmatch: x\n---\n" });
+    expect(lookupError("acme corp")).toBeInstanceOf(AccountingRulesInvalidError);
+    writeFileSync(join(process.env.EARVELDAJA_RULES_DIR!, "auto-booking", "acmewidgets.md"),
+      "---\ntype: SupplierBookingRule\nmatch: acmewidgets\ncategory: saas_subscriptions\npurchase_article_id: 501\n---\n", "utf-8");
+    resetAccountingRulesCache();
+    expect(findAutoBookingRule("acmewidgets ltd", "saas_subscriptions")).toMatchObject({ purchase_article_id: 501 });
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("every file the previous writer produced is still valid", () => {
+    const { root } = bundleWith(Object.fromEntries(LEGACY_RULE_FRONTMATTER_FIXTURES.map(f => [f.name, f.content])));
+    expect(lookupError("m00 plain supplier ou")).toBeUndefined();
     rmSync(root, { recursive: true, force: true });
   });
 });
