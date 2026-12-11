@@ -1444,6 +1444,29 @@ describe("serializeEnvFile dotenv round-trip (L3)", () => {
     expect(dotenv.parse(out)).toEqual(env);
   });
 
+  // Bytes this serializer writes. Node's util.parseEnv (checked on 22.24) is no drop-in for
+  // dotenv.parse on them: it reads ''quote-wrapped'' as "", keeps the escaped \r literally, and lets an
+  // unclosed leading quote swallow the following lines (the password becomes "unclosed\n\nA_SETTING=").
+  // Stored .env files must keep reading as written, so the reader stays on dotenv.
+  it("writes and reads back the stored format unchanged (fixture of existing .env bytes)", async () => {
+    const dotenv = (await import("dotenv")).default;
+    const env = {
+      EARVELDAJA_SERVER: "live",
+      EARVELDAJA_API_KEY_ID: "kid",
+      EARVELDAJA_API_PUBLIC_VALUE: "'quote-wrapped'",
+      EARVELDAJA_API_PASSWORD: "\"unclosed",
+      A_SETTING: "`unclosed",
+      B_SETTING: "'unclosed",
+      C_SETTING: "cr\r\nlf",
+    };
+    const stored = "# e-arveldaja credentials\n\n# Default connection\nEARVELDAJA_SERVER=live\nEARVELDAJA_API_KEY_ID=kid\n" +
+      "EARVELDAJA_API_PUBLIC_VALUE=''quote-wrapped''\nEARVELDAJA_API_PASSWORD=\"unclosed\n\n" +
+      "A_SETTING=`unclosed\nB_SETTING='unclosed\nC_SETTING=\"cr\\r\\nlf\"\n";
+    expect(serializeEnvFile(env)).toBe(stored);
+    expect(dotenv.parse(stored)).toEqual(env);
+    expect(dotenv.parse(stored.replace(/\n/g, "\r\n"))).toEqual(env);
+  });
+
   it("refuses a value that no dotenv form can represent instead of writing a corrupted file", () => {
     // Contains every quote character AND a real newline next to a literal \n:
     // no candidate form round-trips.
