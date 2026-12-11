@@ -64,7 +64,14 @@ import {
   type LhvStatementPeriod,
 } from "../lhv/statement-adapter.js";
 import { todayInTallinn } from "../local-date.js";
-import { CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT, computeCamtImportProjection } from "./projection.js";
+import {
+  applyCrossSourceMatches,
+  CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT,
+  computeCamtDayHolds,
+  computeCamtImportProjection,
+} from "./projection.js";
+import { pendingCamtWriteDays, recordPendingCamtWrite } from "./pending-writes.js";
+import { classifyMutationFailure } from "../mutation-outcome.js";
 import {
   camtPossibleDuplicateRow,
   camtResultRow,
@@ -404,6 +411,11 @@ async function loadCamtJournalSnapshot(api: ApiContext, accountsDimensionsId: nu
   };
 }
 
+/** The in-process key of this connection for §3.10 pending writes. */
+function camtConnectionKey(api: ApiContext): string {
+  return String(api.journals.connectionFingerprint ?? "");
+}
+
 /**
  * Fetch the ledger and drive the pure projection, injecting the api-backed
  * client resolver and progress reporter. The api I/O lives here (adapter
@@ -422,7 +434,9 @@ export async function buildImportProjection(
 ): Promise<CamtImportProjection> {
   const ledgerTransactions = (await api.transactions.listAll()).filter(isNonVoidTransaction);
   const journalCoverage = await loadCamtJournalSnapshot(api, accountsDimensionsId, freshBankAccounts);
+  const pendingDays = pendingCamtWriteDays(camtConnectionKey(api), accountsDimensionsId, ledgerTransactions);
   return computeCamtImportProjection({
+    pendingDays,
     loaded,
     accountsDimensionsId,
     dateFrom,
@@ -840,6 +854,8 @@ export async function executeCamtImport(
     readonly partial: ReadonlySet<ParsedCamtEntry>;
     readonly coverageContext: ReturnType<typeof buildCamtJournalCoverageContext>;
     readonly bankAccounts: CamtJournalSnapshot["bankAccounts"];
+    /** §3.6: entries whose day or cross-source decision differs on the fresh ledger. */
+    readonly changedSincePreview: ReadonlySet<ParsedCamtEntry>;
   }
   let fresh: FreshRunState | { readonly error_code: string } | undefined;
   const loadFreshRunState = async (): Promise<FreshRunState | { readonly error_code: string }> => {
@@ -873,7 +889,32 @@ export async function executeCamtImport(
       entries,
       ledgerTransactions: ledger,
     });
-    return { lookup, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts };
+    // §3.6: the cross-source matching and the day rule again, on the fresh
+    // ledger, before the first create. A descriptor of the preview whose entry
+    // is now matched, ambiguous or on a held day is not written.
+    const freshParsed = { ...projection.parsed, entries: freshEntries };
+    const crossSource = applyCrossSourceMatches(freshParsed, ledger, accountsDimensionsId);
+    const dayContext = buildCamtJournalCoverageContext({
+      snapshot,
+      dimensionId: accountsDimensionsId,
+      entries: crossSource.parsed.entries,
+      ledgerTransactions: ledger,
+    });
+    const dayHolds = computeCamtDayHolds({
+      parsed: crossSource.parsed,
+      entries: crossSource.parsed.entries.filter(entry => (!dateFrom || entry.date >= dateFrom) && (!dateTo || entry.date <= dateTo)),
+      ledgerTransactions: ledger,
+      dimension: accountsDimensionsId,
+      context: dayContext,
+      pendingDays: pendingCamtWriteDays(camtConnectionKey(api), accountsDimensionsId, ledger),
+    });
+    const changedSincePreview = new Set<ParsedCamtEntry>();
+    crossSource.parsed.entries.forEach((freshEntry, index) => {
+      if (crossSource.proofs.has(freshEntry) || crossSource.ambiguous.has(freshEntry) || dayHolds.has(freshEntry.date)) {
+        changedSincePreview.add(entries[index]!);
+      }
+    });
+    return { lookup, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts, changedSincePreview };
   };
   const executionReport = await executeCamtCommands({
     count: projection.descriptors.length,
@@ -883,7 +924,7 @@ export async function executeCamtImport(
         fresh = await loadFreshRunState();
       }
       if ("error_code" in fresh) return { outcome: "drift", error_code: fresh.error_code };
-      const { lookup, lossyKeys, partial, coverageContext, bankAccounts } = fresh;
+      const { lookup, lossyKeys, partial, coverageContext, bankAccounts, changedSincePreview } = fresh;
       const descriptor = projection.descriptors[index]!;
       // The projection's holds, on the fresh ledger: a lossy key now shared
       // by competing entries, and a stored row with a poisoned marker.
@@ -917,14 +958,33 @@ export async function executeCamtImport(
       // A journal booked elsewhere since the review (manual entry, the other
       // side of an own transfer).
       const coverage = classifyCamtJournalCoverage(descriptor.entry, coverageContext);
-      return coverage.kind !== "none"
-        ? { outcome: "drift", error_code: "journal_coverage_appeared" }
+      if (coverage.kind !== "none") return { outcome: "drift", error_code: "journal_coverage_appeared" };
+      // §3.6: the day rule and the cross-source matching on the fresh ledger
+      // (after the specific checks above, which keep their own codes).
+      return changedSincePreview.has(descriptor.entry)
+        ? { outcome: "drift", error_code: "changed_since_preview" }
         : { outcome: "ready" };
     },
     mutateIndex: async index => {
       const descriptor = projection.descriptors[index]!;
       const direction = descriptor.entry.direction === "CRDT" ? "incoming" : "outgoing";
-      const response = await createBankTransaction(api, descriptor.payload, direction);
+      let response: Awaited<ReturnType<typeof createBankTransaction>>;
+      try {
+        response = await createBankTransaction(api, descriptor.payload, direction);
+      } catch (error) {
+        // §3.10: the row may still land; hold its day in this process until a
+        // fresh read shows it. Recorded before the row lock is released.
+        if (classifyMutationFailure(error) === "indeterminate") {
+          recordPendingCamtWrite({
+            connection: camtConnectionKey(api),
+            dimension: accountsDimensionsId,
+            date: descriptor.entry.date,
+            amount: descriptor.entry.amount,
+            description: descriptor.payload.description,
+          });
+        }
+        throw error;
+      }
       const createdId = decodeApiResponseCritical(response).created_object_id;
       logAudit({
         tool: "import_camt053", action: "IMPORTED", entity_type: "transaction",

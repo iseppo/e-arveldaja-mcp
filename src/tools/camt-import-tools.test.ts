@@ -334,6 +334,25 @@ async function issueCamtPlanHandle(
 
 // A dry run with nothing to create issues no plan: these skip-only fixtures
 // are checked on the preview, which carries the same projection.
+/**
+ * §3.3: a ledger row on the entry's day that no statement entry accounts for
+ * holds every new entry of that day for review. Before the day rule such an
+ * entry was created with a possible-duplicate note.
+ */
+function expectDayHeld(
+  payload: CamtImportFullPayload,
+  ledgerIds: number[],
+  code: string = "cross_source_unreconciled_day",
+): void {
+  expect(payload.created_count).toBe(0);
+  expect(payload.summary.possible_duplicate_count).toBe(0);
+  expect(payload.execution.skipped).toEqual(expect.arrayContaining([expect.objectContaining({
+    duplicate_transaction_ids: [],
+    skip_code: code,
+    reconciliation: expect.objectContaining({ unmatched_ledger_transaction_ids: ledgerIds }),
+  })]));
+}
+
 async function previewZeroCreate(
   handler: ReturnType<typeof setupCamtTool>["handler"],
   baseArgs: Record<string, unknown>,
@@ -842,24 +861,25 @@ describe("camt import tool", () => {
         }],
       });
 
-      const result = await executeGranularWithPlan(handler, {
+      // "ref-void-1" is another reference: never a duplicate skip. The row
+      // stays unmatched on the entry's day, so the day goes to review (§3.3).
+      const result = await previewZeroCreate(handler, {
         file_path: "/tmp/camt.xml",
         accounts_dimensions_id: 7,
       });
       const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
 
-      expect(api.transactions.create).toHaveBeenCalledTimes(1);
+      expect(api.transactions.create).not.toHaveBeenCalled();
       expect(payload).toMatchObject({
-        mode: "EXECUTED",
-        created_count: 1,
-        skipped_count: 0,
-        summary: expect.objectContaining({ created_count: 1, skipped_count: 0 }),
-        sample: [expect.objectContaining({ status: "created", bank_reference: expect.stringMatching(wrapped("REF-VOID-1")) })],
+        mode: "DRY_RUN",
+        created_count: 0,
+        skipped_count: 1,
         execution: expect.objectContaining({
-          mode: "EXECUTED",
-          summary: expect.objectContaining({ created_count: 1, skipped_count: 0 }),
-          results: [expect.objectContaining({ status: "created", bank_reference: expect.stringMatching(wrapped("REF-VOID-1")) })],
-          skipped: [],
+          skipped: [expect.objectContaining({
+            duplicate_transaction_ids: [],
+            skip_code: "cross_source_unreconciled_day",
+            reconciliation: { day: "2026-02-01", unmatched_statement_entries: 1, unmatched_ledger_transaction_ids: [903] },
+          })],
         }),
       });
       // Asserted against the id-bearing fields, NOT a substring of the whole
@@ -1445,13 +1465,8 @@ describe("camt import tool", () => {
       accounts_dimensions_id: 7,
     })).content[0]!.text);
 
-    expect(payload.summary.possible_duplicate_count,
-      "a re-import must not silently book a second transaction").toBe(1);
-    expect(payload.execution.needs_review).toEqual([
-      expect.objectContaining({
-        existing_transactions: [expect.objectContaining({ id: 91 })],
-      }),
-    ]);
+    // A re-import must not silently book a second transaction: the day is held.
+    expectDayHeld(payload, [91]);
   });
 
   // The bank reference repeats across an entry's TxDtls legs, so
@@ -1515,13 +1530,9 @@ describe("camt import tool", () => {
       accounts_dimensions_id: 7,
     })).content[0]!.text);
 
-    expect(payload.summary.possible_duplicate_count,
-      "a same-reference candidate must still reach review when the exact key misses").toBe(1);
-    expect(payload.execution.needs_review).toEqual([
-      expect.objectContaining({
-        existing_transactions: [expect.objectContaining({ id: 92 })],
-      }),
-    ]);
+    // A same-reference candidate must still reach review when the exact key
+    // misses: a split entry's day with rows in the books is held whole (§3.9).
+    expectDayHeld(payload, [92], "camt_split_entry_day");
   });
 
   it("imports both identical legs of one batch entry and skips both on rerun (cardinality)", async () => {
@@ -1576,14 +1587,16 @@ describe("camt import tool", () => {
     expect(payload.summary.created_count).toBe(0);
     expect(payload.summary.skipped_count).toBe(2);
 
-    // Only one leg stored (earlier partial import): the second leg is still new.
+    // Only one leg stored (earlier partial import): one leg is matched, and the
+    // other is held with its split entry's day (§3.9), never booked again.
     mockedReadFile.mockResolvedValue(xml);
     const partial = setupCamtTool({
       existingTransactions: [{ ...createdPayloads[0], id: 9101, status: "PROJECT", is_deleted: false }],
     });
     const partialPayload = parseToolPayload<CamtImportFullPayload>((await partial.handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 })).content[0]!.text);
-    expect(partialPayload.summary.created_count).toBe(1);
-    expect(partialPayload.summary.skipped_count).toBe(1);
+    expect(partialPayload.summary.created_count).toBe(0);
+    expect(partialPayload.summary.skipped_count).toBe(2);
+    expect(partialPayload.execution.skipped.map(row => row.skip_code)).toEqual([undefined, "camt_split_entry_day"]);
   });
 
   it("keeps AddtlNtryInf of a detail-less, ref-less charge so a rerun flags it as a possible duplicate", async () => {
@@ -1616,7 +1629,7 @@ describe("camt import tool", () => {
     mockedReadFile.mockResolvedValue(chargeXml());
     const rerun = setupCamtTool({ existingTransactions: [{ ...created, id: 9301, status: "PROJECT", is_deleted: false }] });
     const payload = parseToolPayload<CamtImportFullPayload>((await rerun.handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 })).content[0]!.text);
-    expect(payload.summary.possible_duplicate_count).toBe(1);
+    expectDayHeld(payload, [9301]);
 
     // A referenced charge stored by an older version (no description) is still
     // skipped by its bank reference.
@@ -1662,18 +1675,18 @@ describe("camt import tool", () => {
 
     // The rerun's only evidence is the description: the capped stored text must still match.
     const rerun = setupCamtTool({ existingTransactions: [{ ...created, id: 9303, status: "PROJECT", is_deleted: false }] });
+    // A ref-less entry has no proof: any row on its day holds it for review (§3.3),
+    // the capped text, the uncapped text of an earlier release and another text alike.
     const payload = parseToolPayload<CamtImportFullPayload>((await rerun.handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 })).content[0]!.text);
-    expect(payload.summary.possible_duplicate_count).toBe(1);
+    expectDayHeld(payload, [9303]);
 
-    // A row an earlier release stored with the full, uncapped text still matches.
     const legacy = setupCamtTool({ existingTransactions: [{ ...created, description: longText, id: 9304, status: "PROJECT", is_deleted: false }] });
     const legacyPayload = parseToolPayload<CamtImportFullPayload>((await legacy.handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 })).content[0]!.text);
-    expect(legacyPayload.summary.possible_duplicate_count).toBe(1);
+    expectDayHeld(legacyPayload, [9304]);
 
-    // A row with another text is not this entry.
     const other = setupCamtTool({ existingTransactions: [{ ...created, description: "Account maintenance fee", id: 9305, status: "PROJECT", is_deleted: false }] });
     const otherPayload = parseToolPayload<CamtImportFullPayload>((await other.handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 })).content[0]!.text);
-    expect(otherPayload.summary.possible_duplicate_count).toBe(0);
+    expectDayHeld(otherPayload, [9305]);
   });
 
   // Guards the ref-less/ref-less shape, for which possible-duplicate review is
@@ -1729,7 +1742,7 @@ describe("camt import tool", () => {
       accounts_dimensions_id: 7,
     })).content[0]!.text);
 
-    expect(payload.summary.possible_duplicate_count).toBe(1);
+    expectDayHeld(payload, [93]);
   });
 
   it("stores CAMT bank metadata in the writable description as an API bug workaround", async () => {
@@ -2002,27 +2015,16 @@ describe("camt import tool", () => {
       ],
     });
 
-    const result = await executeGranularWithPlan(handler, {
+    // Not skipped (an unsigned marker is no proof), and not created beside it:
+    // the unmatched row holds the day (§3.3).
+    const result = await previewZeroCreate(handler, {
       file_path: "/tmp/camt.xml",
       accounts_dimensions_id: 7,
     });
     const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
 
-    expect(api.transactions.create).toHaveBeenCalledTimes(1);
-    expect(payload.created_count).toBe(1);
-    expect(payload.skipped_count).toBe(0);
-    expect(payload.execution.needs_review).toEqual([
-      expect.objectContaining({
-        amount: 10,
-        bank_reference: expect.stringMatching(wrapped("REF-VOID-1")),
-        existing_transactions: [
-          expect.objectContaining({
-            id: 42,
-            match_reasons: expect.arrayContaining(["counterparty_name", "description"]),
-          }),
-        ],
-      }),
-    ]);
+    expect(api.transactions.create).not.toHaveBeenCalled();
+    expectDayHeld(payload, [42]);
   });
 
 
@@ -2140,21 +2142,7 @@ describe("camt import tool", () => {
     });
     const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
 
-    expect(payload.summary.possible_duplicate_count).toBe(1);
-    expect(payload.execution.needs_review).toEqual([
-      expect.objectContaining({
-        existing_transactions: [
-          expect.objectContaining({
-            id: 79,
-            match_reasons: ["counterparty_name"],
-            suggested_patch_missing_fields: expect.objectContaining({
-              // Statement-sourced patch values are sandbox-wrapped at output.
-              bank_ref_number: expect.stringMatching(/^<<UNTRUSTED_OCR_START:[0-9a-f]+>>\nREF-VOID-1\n/),
-            }),
-          }),
-        ],
-      }),
-    ]);
+    expectDayHeld(payload, [79]);
   });
 
   it("includes the persisted CAMT description in dry-run results when metadata changes what will be stored", async () => {
@@ -2251,7 +2239,7 @@ describe("camt import tool", () => {
     expect((await resolveWith([{ id: 46, name: "Acme Holding OÜ", code: "1111 1111" }])).clients_id).toBe(46);
   });
 
-  it("flags likely duplicates against older manual transactions in dry run", async () => {
+  it("holds the day of a likely duplicate of an older manual transaction for review (§3.3)", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(singleEntryXml);
 
@@ -2279,32 +2267,11 @@ describe("camt import tool", () => {
     });
     const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
 
-    expect(payload.summary.possible_duplicate_count).toBe(1);
-    expect(payload.execution.needs_review).toEqual([
-      expect.objectContaining({
-        date: "2026-02-01",
-        amount: 10,
-        recommended_default_action: "link_confirmed_transaction_then_delete_new_project_transaction",
-        existing_transactions: [
-          expect.objectContaining({
-            id: 77,
-            status: "CONFIRMED",
-            match_reasons: expect.arrayContaining(["counterparty_name", "description"]),
-            suggested_patch_missing_fields: expect.objectContaining({
-              // Statement-sourced patch values are sandbox-wrapped at output.
-              bank_ref_number: expect.stringMatching(/^<<UNTRUSTED_OCR_START:[0-9a-f]+>>\nREF-VOID-1\n/),
-            }),
-          }),
-        ],
-      }),
-    ]);
-    expect(payload.possible_duplicate_summary).toEqual(expect.objectContaining({
-      count: 1,
-      default_policy: "link_confirmed_transaction_else_review_status",
-    }));
+    expectDayHeld(payload, [77]);
+    expect(payload.possible_duplicate_summary).toBeUndefined();
   });
 
-  it("keeps likely duplicates in needs_review after execute and includes the new transaction id", async () => {
+  it("creates nothing beside a likely duplicate of an older manual transaction (§3.3)", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(singleEntryXml);
 
@@ -2326,30 +2293,16 @@ describe("camt import tool", () => {
       ],
     });
 
-    const result = await executeGranularWithPlan(handler, {
+    // The dry run issues no plan (nothing to create), so nothing can be executed.
+    const result = await previewZeroCreate(handler, {
       file_path: "/tmp/camt.xml",
       accounts_dimensions_id: 7,
     });
     const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
-
-    expect(payload.execution.results).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        status: "created",
-        api_id: 9001,
-      }),
-    ]));
-    expect(payload.execution.needs_review).toEqual([
-      expect.objectContaining({
-        new_transaction_api_id: 9001,
-        recommended_default_action: "link_confirmed_transaction_then_delete_new_project_transaction",
-        existing_transactions: [
-          expect.objectContaining({ id: 77 }),
-        ],
-      }),
-    ]);
+    expectDayHeld(payload, [77]);
   });
 
-  it("requires status review when the older likely duplicate is still a PROJECT row", async () => {
+  it("holds the day when the older likely duplicate is still a PROJECT row (§3.3)", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(singleEntryXml);
 
@@ -2377,18 +2330,7 @@ describe("camt import tool", () => {
     });
     const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
 
-    expect(payload.execution.needs_review).toEqual([
-      expect.objectContaining({
-        recommended_default_action: "review_status_before_cleanup",
-        recommendation_note: expect.stringContaining("older match is not confirmed"),
-        existing_transactions: [
-          expect.objectContaining({
-            id: 88,
-            status: "PROJECT",
-          }),
-        ],
-      }),
-    ]);
+    expectDayHeld(payload, [88]);
   });
 
   it("keeps separate cache entries for different legal-entity variants with the same normalized stem", async () => {
@@ -2619,16 +2561,10 @@ describe("camt import tool", () => {
     });
     const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
 
-    expect(payload.created_count).toBe(1);
-    expect(payload.skipped_count).toBe(1);
-    expect(payload.sample).toEqual([
-      expect.objectContaining({
-        status: "would_create",
-        amount: 200,
-        bank_reference: expect.stringMatching(wrapped("REF-SPLIT-1")),
-        description: expect.stringMatching(wrapped("Split payment B")),
-      }),
-    ]);
+    // Leg A matches the type D row by bank reference; leg B is never booked
+    // beside it: a split entry's day with rows in the books is held (§3.9).
+    expect(payload.created_count).toBe(0);
+    expect(payload.skipped_count).toBe(2);
     expect(payload.execution.skipped).toEqual([
       expect.objectContaining({
         amount: 100,
@@ -2636,6 +2572,7 @@ describe("camt import tool", () => {
         duplicate_transaction_ids: [501],
         reason: "Existing transaction matched by bank reference",
       }),
+      expect.objectContaining({ amount: 200, skip_code: "camt_split_entry_day" }),
     ]);
   });
 
@@ -2798,12 +2735,12 @@ describe("camt import tool", () => {
     });
     const payload = parseToolPayload<CamtImportFullPayload>((await handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 })).content[0]!.text);
 
-    expect(payload.created_count).toBe(2);
-    // One ledger row can account for one file copy: exactly one is flagged.
-    expect(payload.summary.possible_duplicate_count).toBe(1);
-    expect(payload.execution.needs_review).toEqual([
-      expect.objectContaining({ existing_transactions: [expect.objectContaining({ id: 501 })] }),
-    ]);
+    // Ref-less copies are never proven by a hand-made row: neither copy is
+    // created beside it, and both are held with their day (§3.3).
+    expect(payload.created_count).toBe(0);
+    expect(payload.skipped_count).toBe(2);
+    expect(payload.execution.skipped.map(row => row.skip_code)).toEqual(["cross_source_unreconciled_day", "cross_source_unreconciled_day"]);
+    expect(payload.execution.skipped[0]!.reconciliation).toEqual({ day: "2026-02-04", unmatched_statement_entries: 2, unmatched_ledger_transaction_ids: [501] });
   });
 
   it("re-reads the ledger uncached once before the first write, so a duplicate booked elsewhere since the review still blocks", async () => {
@@ -3404,6 +3341,7 @@ describe("camt plan-bound execution", () => {
     mockedReadFile.mockResolvedValue(singleEntryXml);
     const context = createTestRuntimeSafetyContext();
     const api = createAccountingWorkflowApi({
+      allowWrites: true,
       accountDimensions: [fixtureAccountDimension({ id: 7 })],
       bankAccounts: [fixtureBankAccount({ accounts_dimensions_id: 7 })],
     });

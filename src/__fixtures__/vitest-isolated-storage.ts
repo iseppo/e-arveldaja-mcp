@@ -16,6 +16,7 @@ import { join } from "path";
 import { afterAll, beforeEach } from "vitest";
 import { clearRegistryNameCache } from "../receipts/registry-name-cache.js";
 import { EMTA_KMKR_FORM_URL, EMTA_KMKR_QUERY_URL, resetEmtaKmkrCache } from "../emta-kmkr.js";
+import { resetPendingCamtWritesForTests } from "../camt/pending-writes.js";
 
 const root = mkdtempSync(join(tmpdir(), "earveldaja-test-config-"));
 let counter = 0;
@@ -55,6 +56,8 @@ beforeEach(() => {
   // from one test's fetch stub into the next.
   clearRegistryNameCache();
   resetEmtaKmkrCache();
+  // §3.10 pending bank writes are in-process state: never carried between tests.
+  resetPendingCamtWritesForTests();
 });
 
 afterAll(() => {

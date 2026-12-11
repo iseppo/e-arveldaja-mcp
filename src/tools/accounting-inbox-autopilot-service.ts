@@ -15,6 +15,7 @@ import type { AccountingOperations } from "../accounting-operations.js";
 import type { CamtParseResult } from "../camt/types.js";
 import { journalReviewClause, type CamtImportPreview } from "../camt/presenter.js";
 import { isCamtJournalReviewRow } from "../camt/projection.js";
+import { CAMT_DAY_REVIEW_CODES } from "../camt/day-reconciliation.js";
 import type { WiseImportPreview } from "../wise/presenter.js";
 import { wiseReviewBlocksApproval } from "../wise/types.js";
 
@@ -565,7 +566,41 @@ function summarizeAutopilotToolResult(
                 }
               : {}),
           };
-        })],
+        }),
+        // §3: rows held because their day does not reconcile with the ledger.
+        // Never created; the owner checks the listed ledger rows of that day.
+        ...preview.projection.skipped
+          .filter((row) => row.skip_code !== undefined && CAMT_DAY_REVIEW_CODES.includes(row.skip_code))
+          .map((row) => {
+            const ledgerIds = row.reconciliation?.unmatched_ledger_transaction_ids ?? row.duplicate_transaction_ids;
+            const id = stableReviewId(tool, {
+              category: "camt_day_review",
+              date: row.date,
+              amount: row.amount,
+              bank_reference: row.bank_reference,
+              existing_transactions: ledgerIds.map(id => ({ id })),
+            });
+            const shownIds = ledgerIds.slice(0, 5);
+            const idsLabel = ledgerIds.length > shownIds.length
+              ? `${shownIds.join(", ")}, +${ledgerIds.length - shownIds.length} more`
+              : shownIds.join(", ");
+            return {
+              id,
+              ...toAutopilotFollowUp(
+                tool,
+                `CAMT row ${row.date} ${row.amount} was not created: its day needs reconciliation with the ledger (${row.skip_code})${ledgerIds.length > 0 ? `; unmatched ledger transaction(s) ${idsLabel}` : ""}.`,
+                { recommendation: row.reason },
+                undefined,
+                camtReviewMergeKey({
+                  category: "camt_day_review",
+                  review_code: row.skip_code,
+                  bank_reference: row.bank_reference,
+                  movement_identity: row.movement_identity,
+                  transaction_ids: ledgerIds,
+                }),
+              ),
+            };
+          })],
       };
     }
     case "import_wise_transactions": {

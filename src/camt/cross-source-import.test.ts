@@ -1,0 +1,387 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerCamtImportTools, type CamtPlanErrorPayload, type CamtProcessedImportPayload, type ProcessCamt053Payload } from "../tools/camt-import.js";
+import {
+  createAccountingWorkflowApi,
+  createMockToolServer,
+  fixtureAccountDimension,
+  fixtureBankAccount,
+  fixtureCamtXml,
+  getRegisteredToolHandler,
+} from "../__fixtures__/accounting-workflow.js";
+import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
+import {
+  camt08Xml,
+  LHV_FIXTURE_IBAN,
+  lhvInline,
+  lhvStatement,
+  movementAsCamtEntry,
+  movementAsLhvRow,
+  tallinnInstant,
+  type Camt08FixtureEntry,
+  type CrossSourceMovement,
+  type LhvFixtureRow,
+} from "../__fixtures__/lhv-statement.js";
+import { todayInTallinn } from "../local-date.js";
+import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
+import type { CamtSkippedRow } from "./types.js";
+
+vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+
+// Plan §3: a CAMT file and an LHV MCP statement are interchangeable inputs for
+// the same bank account. Every import order must book each movement once, and
+// every overlapping row must be either matched to a ledger id or held for
+// review. All data is SYNTHETIC; the ledger reads rows back the way the API
+// does (bank_ref_number and bank_account_no null, type "C").
+
+const DIMENSION = 7;
+const SUPPLIER = { name: "Synthetic Supplier OÜ", iban: "EE221010220000000003" };
+const BUYER = { name: "Synthetic Buyer AS", iban: "EE331010220000000004" };
+
+const M1: CrossSourceMovement = { id: 201, dtime: "2026-03-10T08:15:30.120Z", amount: -24.5, text: "Synthetic invoice 1 payment", counterparty: SUPPLIER };
+const M2: CrossSourceMovement = { id: 202, dtime: "2026-03-10T11:00:05Z", amount: 100, text: "Synthetic sale 7", counterparty: BUYER };
+const M3: CrossSourceMovement = { id: 203, dtime: "2026-03-11T09:30:00Z", amount: -5, text: "(..0000) 2026-03-11 11:30 SYNTHETIC SHOP" };
+const M4: CrossSourceMovement = { id: 204, dtime: "2026-03-12T10:00:00Z", amount: -7.25, text: "Synthetic invoice 9 payment", counterparty: SUPPLIER };
+
+type Envelope = ProcessCamt053Payload<CamtProcessedImportPayload & CamtPlanErrorPayload>;
+
+interface ImportOutcome {
+  created: number;
+  skipped: CamtSkippedRow[];
+  dryText: string;
+  executeText?: string;
+}
+
+function setup() {
+  const ledger: Array<Record<string, unknown>> = [];
+  const api = createAccountingWorkflowApi({
+    allowWrites: true,
+    accountDimensions: [fixtureAccountDimension({ id: DIMENSION })],
+    bankAccounts: [fixtureBankAccount({ accounts_dimensions_id: DIMENSION, iban_code: LHV_FIXTURE_IBAN, account_no: LHV_FIXTURE_IBAN })],
+    transactionRows: [],
+  });
+  // Read back as the API does: no direct bank fields, type always "C".
+  api.transactions.listAll.mockImplementation(async () =>
+    ledger.map(row => ({ ...row, bank_ref_number: null, bank_account_no: null, type: "C" })));
+  const land = (payload: Record<string, unknown>) => {
+    const id = 9000 + ledger.length + 1;
+    ledger.push({ ...payload, id, status: "PROJECT", is_deleted: false });
+    return id;
+  };
+  api.transactions.create.mockImplementation(async (payload: Record<string, unknown>) =>
+    ({ code: 200, created_object_id: land(payload), messages: [] }));
+  const server = createMockToolServer();
+  registerCamtImportTools(server, api, createTestRuntimeSafetyContext());
+  const handler = getRegisteredToolHandler(server, "process_camt053");
+  const call = async (args: Record<string, unknown>) => {
+    const response = await handler(args);
+    const text = response.content[0]!.text;
+    return { text, payload: parseToolPayload<Envelope>(text), isError: response.isError === true };
+  };
+  const args = (input: string, period?: { from: string; to: string }) => ({
+    file_path: input, accounts_dimensions_id: DIMENSION, detail: "full",
+    ...(period !== undefined ? { statement_period: period } : {}),
+  });
+  const dryRun = async (input: string, period?: { from: string; to: string }) => {
+    const dry = await call({ mode: "dry_run", ...args(input, period) });
+    expect(dry.isError).toBe(false);
+    return dry;
+  };
+  const execute = async (input: string, period: { from: string; to: string } | undefined, planHandle: string) =>
+    call({ mode: "execute", ...args(input, period), plan_handle: planHandle });
+  /** Dry run, then execute when the dry run has anything to create. */
+  const importOnce = async (input: string, period?: { from: string; to: string }): Promise<ImportOutcome> => {
+    const dry = await dryRun(input, period);
+    const result = dry.payload.result;
+    const outcome: ImportOutcome = { created: 0, skipped: result.execution.skipped, dryText: dry.text };
+    if (result.plan_handle === undefined) return outcome;
+    const executed = await execute(input, period, result.plan_handle);
+    expect(executed.isError).toBe(false);
+    return { ...outcome, created: executed.payload.result.created_count, executeText: executed.text };
+  };
+  return { api, ledger, land, call, dryRun, execute, importOnce };
+}
+
+const camtInput = (entries: Camt08FixtureEntry[], from = "2026-03-10", to = "2026-03-12") =>
+  `base64:${Buffer.from(camt08Xml({ from, to, entries })).toString("base64")}`;
+const camtOf = (...movements: CrossSourceMovement[]) => camtInput(movements.map(movementAsCamtEntry));
+
+const PERIOD_10_11 = { from: "2026-03-10", to: "2026-03-11" };
+const lhvRowsInput = (rows: LhvFixtureRow[], period: { from: string; to: string }) =>
+  lhvInline(lhvStatement({ from: period.from, to: period.to, rows }));
+const lhvOf = (period: { from: string; to: string }, ...movements: CrossSourceMovement[]) =>
+  lhvRowsInput(movements.map(movementAsLhvRow), period);
+
+const isDayReview = (row: CamtSkippedRow) => row.skip_code !== undefined && CAMT_DAY_REVIEW_CODES.includes(row.skip_code);
+
+/** Every overlapping row is accounted for: a ledger id, or a day review. */
+function expectAccountedFor(skipped: CamtSkippedRow[]): void {
+  for (const row of skipped) {
+    expect(row.duplicate_transaction_ids.length > 0 || isDayReview(row), JSON.stringify(row)).toBe(true);
+  }
+}
+
+let folder: string;
+let previousAllowed: string | undefined;
+beforeEach(() => {
+  folder = mkdtempSync(join(tmpdir(), "lhv-cross-"));
+  previousAllowed = process.env.EARVELDAJA_ALLOWED_PATHS;
+  process.env.EARVELDAJA_ALLOWED_PATHS = folder;
+});
+afterEach(() => {
+  if (previousAllowed === undefined) delete process.env.EARVELDAJA_ALLOWED_PATHS;
+  else process.env.EARVELDAJA_ALLOWED_PATHS = previousAllowed;
+  rmSync(folder, { recursive: true, force: true });
+});
+
+describe("every import order books each movement once", () => {
+  it("CAMT → MCP: the MCP rows are proven by their settlement second (P2), nothing created", async () => {
+    const env = setup();
+    expect((await env.importOnce(camtOf(M1, M2, M3))).created).toBe(3);
+    const second = await env.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11);
+    expect(second.created).toBe(0);
+    expect(second.skipped).toHaveLength(3);
+    expect(second.skipped.every(row => row.duplicate_transaction_ids.length === 1 && row.skip_code === undefined)).toBe(true);
+    expect(env.ledger).toHaveLength(3);
+  });
+
+  it("MCP → CAMT: the CAMT entries are proven by their settlement second (P2), nothing created", async () => {
+    const env = setup();
+    expect((await env.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11)).created).toBe(3);
+    const second = await env.importOnce(camtOf(M1, M2, M3));
+    expect(second.created).toBe(0);
+    expect(second.skipped.map(row => row.duplicate_transaction_ids.length)).toEqual([1, 1, 1]);
+    expect(env.ledger).toHaveLength(3);
+  });
+
+  it("CAMT → MCP → CAMT: the third import matches its own rows by bank reference (P1)", async () => {
+    const env = setup();
+    await env.importOnce(camtOf(M1, M2, M3));
+    await env.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11);
+    const third = await env.importOnce(camtOf(M1, M2, M3));
+    expect(third.created).toBe(0);
+    expect(third.skipped.map(row => row.duplicate_transaction_ids)).toEqual([[9001], [9002], [9003]]);
+  });
+
+  it("MCP → MCP: repeating a range that includes today creates nothing twice; today stays provisional", async () => {
+    const env = setup();
+    const today = todayInTallinn();
+    const yesterday = new Date(Date.parse(`${today}T12:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const period = { from: yesterday, to: today };
+    const early: LhvFixtureRow = { id: 401, dtime: tallinnInstant(yesterday, "10:00:00.000"), amount: -4.2 };
+    const todayRow: LhvFixtureRow = { id: 402, dtime: tallinnInstant(today, "00:00:01.000"), amount: -1.1 };
+    const statement = (rows: LhvFixtureRow[]) => lhvInline(lhvStatement({ ...period, rows, today }));
+    const first = await env.importOnce(statement([early, todayRow]), period);
+    expect(first.created).toBe(1);
+    expect(first.skipped).toEqual([expect.objectContaining({ skip_code: "provisional_day" })]);
+    const later: LhvFixtureRow = { id: 403, dtime: tallinnInstant(today, "00:00:02.000"), amount: -2.2 };
+    const second = await env.importOnce(statement([early, todayRow, later]), period);
+    expect(second.created).toBe(0);
+    expect(second.skipped.map(row => row.skip_code ?? "P1")).toEqual(["P1", "provisional_day", "provisional_day"]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("partial overlaps: only the movements the books lack are created, in both directions", async () => {
+    const forward = setup();
+    await forward.importOnce(camtInput([M1, M2].map(movementAsCamtEntry), "2026-03-10", "2026-03-10"));
+    const mcp = await forward.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11);
+    expect(mcp.created).toBe(1);
+    expectAccountedFor(mcp.skipped);
+    expect(forward.ledger).toHaveLength(3);
+
+    const backward = setup();
+    await backward.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11);
+    const camt = await backward.importOnce(camtInput([M3, M4].map(movementAsCamtEntry), "2026-03-11", "2026-03-12"));
+    expect(camt.created).toBe(1);
+    expect(camt.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9003] })]);
+    expect(backward.ledger).toHaveLength(4);
+  });
+});
+
+describe("the day rule (§3.3)", () => {
+  it("a hand-made row holds its day for review with the row listed; an empty day is created", async () => {
+    const env = setup();
+    env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-10", amount: 24.5, cl_currencies_id: "EUR", description: "Hand entry" });
+    const result = await env.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11);
+    expect(result.created).toBe(1);
+    expect(result.skipped).toEqual([
+      expect.objectContaining({ date: "2026-03-10", skip_code: "cross_source_unreconciled_day", reconciliation: { day: "2026-03-10", unmatched_statement_entries: 2, unmatched_ledger_transaction_ids: [9001] } }),
+      expect.objectContaining({ date: "2026-03-10", skip_code: "cross_source_unreconciled_day" }),
+    ]);
+  });
+
+  it("a row of unknown direction (no marker) holds its day the same way", async () => {
+    const env = setup();
+    env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-11", amount: 5, cl_currencies_id: "EUR", description: null });
+    const result = await env.importOnce(camtOf(M1, M2, M3));
+    expect(result.created).toBe(2);
+    expect(result.skipped).toEqual([expect.objectContaining({ date: "2026-03-11", skip_code: "cross_source_unreconciled_day" })]);
+  });
+
+  it("different text at the same second is no proof: review, not created", async () => {
+    const env = setup();
+    await env.importOnce(camtOf(M1));
+    const changed = await env.importOnce(lhvOf({ from: "2026-03-10", to: "2026-03-10" }, { ...M1, text: `${M1.text} (edited)` }), { from: "2026-03-10", to: "2026-03-10" });
+    expect(changed.created).toBe(0);
+    expect(changed.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [], skip_code: "cross_source_unreconciled_day" })]);
+  });
+
+  it("same-second twins: two statement rows against one ledger row, and one against two, go to review", async () => {
+    const twinsInLedger = setup();
+    const twin = (id: number, camtRef: string): CrossSourceMovement => ({ ...M1, id, camtRef });
+    await twinsInLedger.importOnce(camtInput([movementAsCamtEntry(twin(301, "A".repeat(32))), movementAsCamtEntry(twin(302, "B".repeat(32)))], "2026-03-10", "2026-03-10"));
+    expect(twinsInLedger.ledger).toHaveLength(2);
+    const one = await twinsInLedger.importOnce(lhvOf({ from: "2026-03-10", to: "2026-03-10" }, twin(301, "A".repeat(32))), { from: "2026-03-10", to: "2026-03-10" });
+    expect(one.created).toBe(0);
+    expect(one.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_ambiguous" })]);
+
+    const twinsInStatement = setup();
+    await twinsInStatement.importOnce(camtInput([movementAsCamtEntry(twin(301, "A".repeat(32)))], "2026-03-10", "2026-03-10"));
+    const two = await twinsInStatement.importOnce(lhvOf({ from: "2026-03-10", to: "2026-03-10" }, twin(301, "A".repeat(32)), twin(302, "B".repeat(32))), { from: "2026-03-10", to: "2026-03-10" });
+    expect(two.created).toBe(0);
+    expect(two.skipped.map(row => row.skip_code)).toEqual(["cross_source_ambiguous", "cross_source_ambiguous"]);
+  });
+
+  it("source-scoped P1: an LHV reference never matches a CAMT row carrying the same reference text", async () => {
+    const env = setup();
+    // A CAMT entry whose AcctSvcrRef happens to be the LHV reference of another movement.
+    await env.importOnce(camtInput([{ ...movementAsCamtEntry(M1), ref: `LHVT${M2.id}`, amount: "3.00", text: "Other movement" }], "2026-03-10", "2026-03-10"));
+    const result = await env.importOnce(lhvOf({ from: "2026-03-10", to: "2026-03-10" }, M2), { from: "2026-03-10", to: "2026-03-10" });
+    expect(result.created).toBe(0);
+    expect(result.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [], skip_code: "cross_source_unreconciled_day" })]);
+  });
+
+  it("a booking date that is not the settlement day in Tallinn holds the whole day, even on an empty ledger", async () => {
+    const env = setup();
+    const late = { ...movementAsCamtEntry(M1), date: "2026-03-10", dtime: "2026-03-10T22:30:00Z" };
+    const result = await env.importOnce(camtInput([late, movementAsCamtEntry(M2)], "2026-03-10", "2026-03-10"));
+    expect(result.created).toBe(0);
+    expect(result.skipped.map(row => row.skip_code)).toEqual(["camt_booking_date_mismatch", "camt_booking_date_mismatch"]);
+  });
+
+  it("a camt.053.001.02 file carries no settlement time, so its markers have no t=", async () => {
+    const env = setup();
+    await env.importOnce(`base64:${Buffer.from(fixtureCamtXml({ iban: LHV_FIXTURE_IBAN })).toString("base64")}`);
+    expect(env.ledger.length).toBeGreaterThan(0);
+    for (const row of env.ledger) expect(String(row.description)).not.toMatch(/ t=/);
+  });
+});
+
+describe("split CAMT entries (§3.9)", () => {
+  const split = (legs: Array<{ amount: string; text: string; counterparty?: { name: string; iban: string } }>): Camt08FixtureEntry => ({
+    ...movementAsCamtEntry({ ...M2, amount: 100 }),
+    ref: "S".repeat(32),
+    legs: legs.map(leg => ({ amount: leg.amount, text: leg.text, counterparty: leg.counterparty ?? BUYER })),
+  });
+
+  it("€40 + €60 legs against one €100 MCP row: review in both orders, never a second booking", async () => {
+    const camtFirst = setup();
+    expect((await camtFirst.importOnce(camtInput([split([{ amount: "40.00", text: "Leg one" }, { amount: "60.00", text: "Leg two" }])], "2026-03-10", "2026-03-10"))).created).toBe(2);
+    expect(camtFirst.ledger.map(row => / l=(\d\/\d) /.exec(String(row.description))?.[1])).toEqual(["0/2", "1/2"]);
+    const mcp = await camtFirst.importOnce(lhvOf({ from: "2026-03-10", to: "2026-03-10" }, M2), { from: "2026-03-10", to: "2026-03-10" });
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_unreconciled_day", reconciliation: expect.objectContaining({ unmatched_ledger_transaction_ids: [9001, 9002] }) })]);
+
+    const mcpFirst = setup();
+    expect((await mcpFirst.importOnce(lhvOf({ from: "2026-03-10", to: "2026-03-10" }, M2), { from: "2026-03-10", to: "2026-03-10" })).created).toBe(1);
+    const camt = await mcpFirst.importOnce(camtInput([split([{ amount: "40.00", text: "Leg one" }, { amount: "60.00", text: "Leg two" }])], "2026-03-10", "2026-03-10"));
+    expect(camt.created).toBe(0);
+    expect(camt.skipped.map(row => row.skip_code)).toEqual(["camt_split_entry_day", "camt_split_entry_day"]);
+  });
+
+  it("three movements in one second: stored legs of A never prove MCP rows B (€40) and C (€60) that look like them", async () => {
+    const env = setup();
+    await env.importOnce(camtInput([split([{ amount: "40.00", text: "Same text" }, { amount: "60.00", text: "Same text" }])], "2026-03-10", "2026-03-10"));
+    expect(env.ledger).toHaveLength(2);
+    const sameSecond = (id: number, amount: number): CrossSourceMovement => ({ ...M2, id, amount, text: "Same text" });
+    const result = await env.importOnce(
+      lhvOf({ from: "2026-03-10", to: "2026-03-10" }, sameSecond(501, 100), sameSecond(502, 40), sameSecond(503, 60)),
+      { from: "2026-03-10", to: "2026-03-10" },
+    );
+    expect(result.created).toBe(0);
+    expect(result.skipped).toHaveLength(3);
+    expect(result.skipped.every(row => row.duplicate_transaction_ids.length === 0 && row.skip_code === "cross_source_unreconciled_day")).toBe(true);
+    expect(env.ledger).toHaveLength(2);
+  });
+});
+
+describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
+  it("two handles previewed on an empty ledger: executed one after the other, the second creates nothing", async () => {
+    const env = setup();
+    const camt = camtOf(M1);
+    const lhv = lhvOf({ from: "2026-03-10", to: "2026-03-10" }, M1);
+    const camtDry = await env.dryRun(camt);
+    const lhvDry = await env.dryRun(lhv, { from: "2026-03-10", to: "2026-03-10" });
+    expect(camtDry.payload.result.created_count).toBe(1);
+    expect(lhvDry.payload.result.created_count).toBe(1);
+    const first = await env.execute(camt, undefined, camtDry.payload.result.plan_handle!);
+    expect(first.payload.result.created_count).toBe(1);
+    const second = await env.execute(lhv, { from: "2026-03-10", to: "2026-03-10" }, lhvDry.payload.result.plan_handle!);
+    expect(second.isError).toBe(true);
+    expect(second.payload.result.category).toBe("plan_drift");
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("a row of the other source that appears between the execute projection and the locked re-read is changed_since_preview", async () => {
+    const env = setup();
+    const period = { from: "2026-03-10", to: "2026-03-10" };
+    const lhv = lhvOf(period, M1);
+    const dry = await env.dryRun(lhv, period);
+    // The CAMT copy of the same movement lands while this run is in flight:
+    // the execute-time projection still reads the empty ledger, the re-read
+    // under the lock sees the row.
+    const other = setup();
+    await other.importOnce(camtOf(M1));
+    const landed = other.ledger[0]!;
+    let reads = 0;
+    env.api.transactions.listAll.mockImplementation(async () => (reads++ < 1 ? [] : [
+      { ...landed, bank_ref_number: null, bank_account_no: null, type: "C" },
+    ]));
+    const executed = await env.execute(lhv, period, dry.payload.result.plan_handle!);
+    expect(env.api.transactions.create).not.toHaveBeenCalled();
+    expect(executed.payload.result.execution.execution_report!.stop_reason).toMatchObject({ category: "plan_drift", code: "changed_since_preview" });
+  });
+
+  it("a create that times out and lands later holds its day until the row is seen", async () => {
+    const env = setup();
+    const period = { from: "2026-03-10", to: "2026-03-11" };
+    const input = lhvOf(period, M1, M3);
+    let inFlight: Record<string, unknown> | undefined;
+    env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+      inFlight = payload;
+      throw new Error("socket hang up");
+    });
+    const first = await env.importOnce(input, period);
+    expect(first.created).toBe(0);
+    expect(inFlight).toBeDefined();
+    expect(env.ledger).toHaveLength(0);
+
+    // The row has not appeared yet: its day is held, the other day proceeds.
+    const second = await env.dryRun(input, period);
+    expect(second.payload.result.execution.skipped).toEqual([expect.objectContaining({ date: "2026-03-10", skip_code: "write_outcome_pending" })]);
+    expect(second.payload.result.created_count).toBe(1);
+
+    // The delayed commit lands: the hold clears and the row is recognised.
+    env.land(inFlight!);
+    const third = await env.importOnce(input, period);
+    expect(third.skipped).toEqual([expect.objectContaining({ date: "2026-03-10", duplicate_transaction_ids: [9001] })]);
+    expect(third.created).toBe(1);
+    expect(env.ledger).toHaveLength(2);
+  });
+});
+
+describe("MCP-sourced rows", () => {
+  it("never carry a client", async () => {
+    const env = setup();
+    await env.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11);
+    const created = env.api.transactions.create.mock.calls.map(([payload]) => payload as Record<string, unknown>);
+    expect(created).toHaveLength(3);
+    expect(created.every(payload => payload.clients_id === undefined)).toBe(true);
+    expect(env.api.clients.findByCode).not.toHaveBeenCalled();
+    expect(env.api.clients.findByName).not.toHaveBeenCalled();
+  });
+});

@@ -18,7 +18,17 @@ import {
 } from "./duplicate-identity.js";
 import { camtIbanOmissionEvidence, isCamtIbanOmissionEligible } from "./iban-omission.js";
 import {
+  CAMT_DAY_REVIEW_CODES,
+  CROSS_SOURCE_AMBIGUOUS,
+  dayHoldReason,
+  findCrossSourceMatches,
+  findDayHolds,
+  type CamtCrossSourceProof,
+  type CamtDayHold,
+} from "./day-reconciliation.js";
+import {
   buildCamtJournalCoverageContext,
+  type CamtJournalCoverageContext,
   checkCamtDuplicateRegistration,
   classifyCamtJournalCoverage,
   findCamtNativeImportMatch,
@@ -84,17 +94,101 @@ function enrichWithDuplicates(
   };
 }
 
+/**
+ * P2/P3 (§3.2) after P1: an entry proven to be a ledger row of the other
+ * statement source becomes a duplicate of exactly that row; an entry whose
+ * edge is not unique is returned as ambiguous (review).
+ */
+export function applyCrossSourceMatches(
+  parsed: CamtParseResult,
+  ledgerTransactions: readonly Transaction[],
+  selectedDimensionId: number,
+): { parsed: CamtParseResult; proofs: Map<ParsedCamtEntry, CamtCrossSourceProof>; ambiguous: Map<ParsedCamtEntry, number[]> } {
+  const consumed = new Set(parsed.entries.flatMap(entry => entry.duplicate ? entry.duplicate_transaction_ids : []));
+  const result = findCrossSourceMatches({
+    entries: parsed.entries,
+    ledger: ledgerTransactions,
+    dimension: selectedDimensionId,
+    consumed,
+    ...(parsed.statement_metadata.provisional_day !== undefined ? { provisionalDay: parsed.statement_metadata.provisional_day } : {}),
+  });
+  const proofs = new Map<ParsedCamtEntry, CamtCrossSourceProof>();
+  const ambiguous = new Map<ParsedCamtEntry, number[]>();
+  const entries = parsed.entries.map(entry => {
+    const proof = result.matches.get(entry);
+    const ambiguousRows = result.ambiguous.get(entry);
+    const updated = proof ? { ...entry, duplicate: true, duplicate_transaction_ids: [proof.transaction_id] } : entry;
+    if (proof) proofs.set(updated, proof);
+    if (ambiguousRows) ambiguous.set(updated, [...new Set(ambiguousRows)].sort((left, right) => left - right));
+    return updated;
+  });
+  return { parsed: { ...parsed, entries, summary: summarizeEntries(entries) }, proofs, ambiguous };
+}
+
+/**
+ * Ledger rows a statement entry accounts for: its P1/P2/P3 match, the row
+ * e-arveldaja's own bank import created for it, or the row whose registration
+ * journal already books it. Everything else on the entry's day is unmatched.
+ */
+export function camtConsumedLedgerIds(entries: readonly ParsedCamtEntry[], context: CamtJournalCoverageContext): Set<number> {
+  const consumed = new Set<number>();
+  for (const entry of entries) {
+    if (entry.duplicate) {
+      for (const id of entry.duplicate_transaction_ids) consumed.add(id);
+      continue;
+    }
+    const coverage = classifyCamtJournalCoverage(entry, context);
+    const nativeMatch = findCamtNativeImportMatch(entry, coverage, context);
+    if (nativeMatch) {
+      consumed.add(nativeMatch.transaction_id);
+      continue;
+    }
+    if (coverage.kind === "none" || coverage.kind === "review") continue;
+    for (const journalId of coverage.journal_ids) {
+      const journal = context.journalsById.get(journalId);
+      if (journal?.operation_type === "TRANSACTION" && journal.operations_id != null &&
+        context.sameDimensionTransactions.has(journal.operations_id)) {
+        consumed.add(journal.operations_id);
+      }
+    }
+  }
+  return consumed;
+}
+
+/** §3.3: the days of `entries` on which nothing may be created. */
+export function computeCamtDayHolds(input: {
+  readonly parsed: CamtParseResult;
+  readonly entries: readonly ParsedCamtEntry[];
+  readonly ledgerTransactions: readonly Transaction[];
+  readonly dimension: number;
+  readonly context: CamtJournalCoverageContext;
+  readonly pendingDays?: ReadonlySet<string>;
+}): Map<string, CamtDayHold> {
+  return findDayHolds({
+    entries: input.entries,
+    ledger: input.ledgerTransactions,
+    dimension: input.dimension,
+    consumed: camtConsumedLedgerIds(input.parsed.entries, input.context),
+    ...(input.parsed.statement_metadata.provisional_day !== undefined ? { provisionalDay: input.parsed.statement_metadata.provisional_day } : {}),
+    ...(input.pendingDays !== undefined ? { pendingDays: input.pendingDays } : {}),
+  });
+}
+
 const CAMT_DUPLICATE_JOURNAL_CONFLICT = "camt_duplicate_journal_conflict";
 const CAMT_NATIVE_IMPORT_MATCH = "camt_native_import_match";
 const CAMT_PARTIAL_LEGACY_REASON = "Partially imported by a previous release; needs review";
 export const CAMT_MARKER_IDENTITY_UNFIT = "camt_marker_identity_unfit";
 export const CAMT_MARKER_CONFLICT_REVIEW = "camt_marker_conflict_review";
 export const CAMT_LOSSY_IDENTITY_AMBIGUOUS = "camt_lossy_identity_ambiguous";
+/** An LHV MCP row in a currency other than EUR (the adapter's hold). */
+export const LHV_CURRENCY_MISMATCH = "lhv_currency_mismatch";
 /** Skip codes of rows held for review: neither created nor skipped as duplicates. */
 export const CAMT_HOLD_SKIP_CODES: readonly string[] = [
   CAMT_MARKER_IDENTITY_UNFIT,
   CAMT_MARKER_CONFLICT_REVIEW,
   CAMT_LOSSY_IDENTITY_AMBIGUOUS,
+  ...CAMT_DAY_REVIEW_CODES,
+  LHV_CURRENCY_MISMATCH,
 ];
 
 function journalCoverageSkip(entry: ParsedCamtEntry, coverage: Exclude<CamtJournalCoverage, { kind: "none" }>): CamtSkippedRow {
@@ -171,6 +265,8 @@ interface CamtProjectionInput {
   readonly otherStatementOccurrences?: (movementIdentity: string) => number;
   /** SHA-256 of the statement file; bound into each acknowledgement candidate. */
   readonly statementDigest?: string;
+  /** §3.10: days of this connection and dimension with a write of unknown outcome. */
+  readonly pendingDays?: ReadonlySet<string>;
 }
 
 export const CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT = "inter_account_other_side_kept";
@@ -226,6 +322,8 @@ function applyReviewAcknowledgements(
     else if (!source.booksExactly) refused = "camt_ack_journal_mismatch";
     else if ((journalRows.get(journalIds[0]!) ?? 0) > 1 || findClaimingAcknowledgement(records, key)) refused = "camt_ack_journal_already_claimed";
     else if (otherStatementOccurrences === undefined) refused = "camt_ack_needs_inbox_scan";
+    // §3.8: an LHV MCP entry never takes an acknowledgement (no inbox scan covers it).
+    if (source.entry.source === "lhv") refused = "camt_ack_needs_inbox_scan";
     if (refused === undefined && stored.has(camtReviewAcknowledgementKey(key))) {
       skipped[index] = {
         date: row.date,
@@ -256,7 +354,9 @@ function applyReviewAcknowledgements(
 
 export async function computeCamtImportProjection(input: CamtProjectionInput): Promise<CamtImportProjection> {
   const { loaded, accountsDimensionsId, dateFrom, dateTo, ledgerTransactions, resolveClient, reportProgress } = input;
-  const parsed = enrichWithDuplicates(loaded, ledgerTransactions, accountsDimensionsId);
+  const crossSource = applyCrossSourceMatches(
+    enrichWithDuplicates(loaded, ledgerTransactions, accountsDimensionsId), ledgerTransactions, accountsDimensionsId);
+  const parsed = crossSource.parsed;
   const journalCoverage = buildCamtJournalCoverageContext({
     snapshot: input.journalCoverage,
     dimensionId: accountsDimensionsId,
@@ -316,6 +416,30 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       });
       continue;
     }
+    if (entry.hold) {
+      skipped.push({
+        date: entry.date,
+        amount: entry.amount,
+        bank_reference: entry.bank_reference,
+        duplicate_transaction_ids: [],
+        reason: entry.hold.note,
+        skip_code: entry.hold.code,
+      });
+      continue;
+    }
+    const ambiguousRows = crossSource.ambiguous.get(entry);
+    if (ambiguousRows) {
+      skipped.push({
+        date: entry.date,
+        amount: entry.amount,
+        bank_reference: entry.bank_reference,
+        duplicate_transaction_ids: ambiguousRows,
+        reason: `More than one statement entry and ledger row of ${entry.date} could be this movement (transaction ${ambiguousRows.join(", ")}): ` +
+          "same second, amount and text. Not created and not skipped; compare that day with the bank statement.",
+        skip_code: CROSS_SOURCE_AMBIGUOUS,
+      });
+      continue;
+    }
     if (entry.duplicate) {
       // A matched confirmed row is a plain duplicate only when its registration
       // journal books this movement; otherwise surface it, never create it.
@@ -342,12 +466,17 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         });
         continue;
       }
+      const proof = crossSource.proofs.get(entry);
       skipped.push({
         date: entry.date,
         amount: entry.amount,
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: entry.duplicate_transaction_ids,
-        reason: "Existing transaction matched by bank reference",
+        reason: proof === undefined
+          ? "Existing transaction matched by bank reference"
+          : proof.proof === "P2"
+            ? "Existing transaction from the other statement source matched by settlement time, amount, direction and text"
+            : "Existing transaction from a CAMT import matched by amount, direction, counterparty, reference and full text",
       });
       continue;
     }
@@ -448,7 +577,8 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       });
       continue;
     }
-    const clientResolution = await resolveClient(entry, clientCache);
+    // §5: an LHV MCP row never gets a client from its name alone.
+    const clientResolution: ClientResolution = entry.source === "lhv" ? {} : await resolveClient(entry, clientCache);
     const storedDescription = rendering.description;
     const ledgerMatches = findPossibleDuplicateMatches(entry, possibleDuplicateLookup);
     // Cardinality: k matching ledger rows can already account for at most the
@@ -485,10 +615,43 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
 
   applyReviewAcknowledgements(skipped, acknowledgeable, parsed.entries, accountsDimensionsId, input.reviewAcknowledgements ?? [], input.otherStatementOccurrences, input.statementDigest);
 
+  // §3.3: a day whose books hold an unmatched row creates nothing.
+  const dayHolds = computeCamtDayHolds({
+    parsed,
+    entries: filteredEntries,
+    ledgerTransactions,
+    dimension: accountsDimensionsId,
+    context: journalCoverage,
+    ...(input.pendingDays !== undefined ? { pendingDays: input.pendingDays } : {}),
+  });
+  const createdPerDay = new Map<string, number>();
+  for (const descriptor of descriptors) {
+    createdPerDay.set(descriptor.entry.date, (createdPerDay.get(descriptor.entry.date) ?? 0) + 1);
+  }
+  const keptDescriptors = descriptors.filter(descriptor => {
+    const hold = dayHolds.get(descriptor.entry.date);
+    if (!hold) return true;
+    const entry = descriptor.entry;
+    skipped.push({
+      date: entry.date,
+      amount: entry.amount,
+      bank_reference: entry.bank_reference,
+      duplicate_transaction_ids: [],
+      reason: dayHoldReason(hold.code, entry.date, hold.unmatched_ledger_transaction_ids),
+      skip_code: hold.code,
+      reconciliation: {
+        day: entry.date,
+        unmatched_statement_entries: createdPerDay.get(entry.date) ?? 0,
+        unmatched_ledger_transaction_ids: hold.unmatched_ledger_transaction_ids,
+      },
+    });
+    return false;
+  });
+
   return {
     parsed,
     statementMetadata: parsed.statement_metadata,
-    descriptors,
+    descriptors: keptDescriptors,
     skipped,
     repeatedBankReferences,
     totalStatementEntries: parsed.entries.length,

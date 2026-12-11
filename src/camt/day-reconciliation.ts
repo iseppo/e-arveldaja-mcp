@@ -1,0 +1,267 @@
+import { centsKey } from "../money-cents.js";
+import { canonicalRefNumber } from "../ref-number.js";
+import { encodeMarkerTime } from "../settlement-time.js";
+import {
+  bankReferenceLookupKey,
+  extractCamtDescriptionMetadata,
+  isTrustedCamtDescriptionMetadata,
+  markerSafeDescription,
+  normalizeOptionalReference,
+  storedBankAccountNo,
+  stripCamtDescriptionMetadata,
+} from "./duplicate-identity.js";
+import type { ParsedCamtEntry, Transaction } from "./types.js";
+
+// Day-level reconciliation of a statement against the ledger (plan §3). PURE.
+//
+// The unit is (bank dimension, date). Inside a day, a statement entry is
+// skipped only on a unique proof: P1 (same-source bank reference, the existing
+// duplicate lookup), P2 (equal settlement second, amount, direction and
+// byte-identical text, plus IBAN and reference when either side has them) or
+// P3 (an LHV entry against a trusted, non-lossy CAMT marker without `t=`).
+// Then: when ledger rows of the day remain unmatched (L), no entry of that day
+// is created; every one goes to review. A double create needs a stored copy
+// that is unmatched, and such a copy sits in L.
+
+export const CROSS_SOURCE_UNRECONCILED_DAY = "cross_source_unreconciled_day";
+export const CROSS_SOURCE_AMBIGUOUS = "cross_source_ambiguous";
+export const CAMT_BOOKING_DATE_MISMATCH = "camt_booking_date_mismatch";
+export const PROVISIONAL_DAY = "provisional_day";
+export const CAMT_SPLIT_ENTRY_DAY = "camt_split_entry_day";
+export const WRITE_OUTCOME_PENDING = "write_outcome_pending";
+
+export type CamtDayHoldCode =
+  | typeof CROSS_SOURCE_UNRECONCILED_DAY
+  | typeof CAMT_BOOKING_DATE_MISMATCH
+  | typeof PROVISIONAL_DAY
+  | typeof CAMT_SPLIT_ENTRY_DAY
+  | typeof WRITE_OUTCOME_PENDING;
+
+/** Every review code the day rule and the cross-source matching produce. */
+export const CAMT_DAY_REVIEW_CODES: readonly string[] = [
+  CROSS_SOURCE_UNRECONCILED_DAY,
+  CROSS_SOURCE_AMBIGUOUS,
+  CAMT_BOOKING_DATE_MISMATCH,
+  PROVISIONAL_DAY,
+  CAMT_SPLIT_ENTRY_DAY,
+  WRITE_OUTCOME_PENDING,
+];
+
+export interface CamtCrossSourceProof {
+  readonly transaction_id: number;
+  readonly proof: "P2" | "P3";
+}
+
+export interface CamtCrossSourceResult {
+  /** Entries proven to be a ledger row of the other source (both sides of the edge unique). */
+  readonly matches: ReadonlyMap<ParsedCamtEntry, CamtCrossSourceProof>;
+  /** Entries with a P2/P3 edge that is not unique on both sides: review, never created or skipped. */
+  readonly ambiguous: ReadonlyMap<ParsedCamtEntry, number[]>;
+}
+
+export interface CamtDayHold {
+  readonly code: CamtDayHoldCode;
+  /** Live ledger rows of the day no statement entry accounts for. */
+  readonly unmatched_ledger_transaction_ids: number[];
+}
+
+const MIN_CENTS = 1;
+
+function isLiveRow(row: Transaction, dimension: number): row is Transaction & { id: number } {
+  return typeof row.id === "number" && row.id > 0 && row.accounts_dimensions_id === dimension &&
+    row.is_deleted !== true && row.status !== "VOID" &&
+    Number.isFinite(row.amount) && Math.abs(Math.round(row.amount * 100)) >= MIN_CENTS;
+}
+
+function normalizeText(value: string | null | undefined): string {
+  return normalizeOptionalReference(value ?? undefined)?.replace(/\s+/g, " ").toLowerCase() ?? "";
+}
+
+function normalizeIban(value: string | null | undefined): string {
+  return value?.replace(/\s+/g, "").toUpperCase() ?? "";
+}
+
+/** Not a split leg, not on a day that is reviewed whole, and not held: it may take part in P2/P3. */
+function isCrossSourceCandidateEntry(entry: ParsedCamtEntry, provisionalDay: string | undefined): boolean {
+  return !entry.duplicate && entry.leg_count === undefined && entry.booking_date_mismatch !== true &&
+    entry.hold === undefined && entry.date !== provisionalDay;
+}
+
+interface StoredCandidate {
+  readonly row: Transaction & { id: number };
+  readonly source: "lhv" | "camt";
+  readonly time?: string;
+  readonly direction: ParsedCamtEntry["direction"];
+  readonly text: string | undefined;
+  readonly iban: string;
+  readonly ibanOmitted: boolean;
+  readonly referenceKey?: string;
+}
+
+function storedCandidate(row: Transaction & { id: number }): StoredCandidate | undefined {
+  const metadata = extractCamtDescriptionMetadata(row.description);
+  // Only a trusted marker carries evidence; a split leg (`l=`) never does (§3.9).
+  if (metadata.poisoned || metadata.leg !== undefined || metadata.source_direction === undefined) return undefined;
+  if (!isTrustedCamtDescriptionMetadata(row, metadata)) return undefined;
+  return {
+    row,
+    source: metadata.source === "lhv" ? "lhv" : "camt",
+    ...(metadata.time !== undefined ? { time: metadata.time } : {}),
+    direction: metadata.source_direction,
+    text: stripCamtDescriptionMetadata(row.description ?? undefined),
+    iban: normalizeIban(storedBankAccountNo(row)),
+    ibanOmitted: metadata.iban_omitted === true,
+    ...(metadata.bank_ref_number !== undefined || metadata.bank_ref_hash !== undefined
+      ? { referenceKey: bankReferenceLookupKey(metadata.bank_ref_number) ?? metadata.bank_ref_hash }
+      : {}),
+  };
+}
+
+function sameMovement(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
+  const row = stored.row;
+  return row.date === entry.date &&
+    centsKey(row.amount) === centsKey(entry.amount) &&
+    (row.cl_currencies_id || "EUR") === (entry.currency || "EUR") &&
+    stored.direction === entry.direction &&
+    // Byte-identical text: the full statement text was stored, uncut.
+    (stored.text ?? "") === (markerSafeDescription(entry.description) ?? "") &&
+    // A left-out IBAN is unknown, never equal.
+    !stored.ibanOmitted &&
+    stored.iban === normalizeIban(entry.counterparty_iban) &&
+    normalizeText(row.ref_number) === normalizeText(canonicalRefNumber(entry.reference_number).value);
+}
+
+/** P2: equal settlement second plus the movement (cross-source only). */
+function proofP2(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
+  const time = encodeMarkerTime(entry.settlement_time);
+  return time !== undefined && stored.time === time && sameMovement(entry, stored);
+}
+
+/** P3: an LHV entry against a legacy (no `t=`), trusted, non-lossy CAMT marker; the name must agree too. */
+function proofP3(entry: ParsedCamtEntry, stored: StoredCandidate, sharedReference: boolean): boolean {
+  return entry.source === "lhv" && stored.source === "camt" && stored.time === undefined && !sharedReference &&
+    sameMovement(entry, stored) &&
+    normalizeText(stored.row.bank_account_name) === normalizeText(entry.counterparty_name);
+}
+
+/**
+ * P2/P3 edges between statement entries and ledger rows of the other source
+ * on the same dimension and date. An edge is accepted only when it is the one
+ * edge of both its entry and its row; any other entry with an edge is ambiguous.
+ */
+export function findCrossSourceMatches(input: {
+  readonly entries: readonly ParsedCamtEntry[];
+  readonly ledger: readonly Transaction[];
+  readonly dimension: number;
+  /** Ledger rows already accounted for (P1, journals): never a P2/P3 candidate. */
+  readonly consumed: ReadonlySet<number>;
+  readonly provisionalDay?: string;
+}): CamtCrossSourceResult {
+  const candidates = new Map<string, StoredCandidate[]>();
+  const referenceCounts = new Map<string, number>();
+  for (const row of input.ledger) {
+    if (!isLiveRow(row, input.dimension)) continue;
+    const stored = storedCandidate(row);
+    if (!stored) continue;
+    if (stored.referenceKey !== undefined) {
+      const key = `${stored.source}\0${stored.referenceKey}`;
+      referenceCounts.set(key, (referenceCounts.get(key) ?? 0) + 1);
+    }
+    if (input.consumed.has(row.id)) continue;
+    const list = candidates.get(row.date) ?? [];
+    list.push(stored);
+    candidates.set(row.date, list);
+  }
+  const edges: Array<{ entry: ParsedCamtEntry; row: number; proof: "P2" | "P3" }> = [];
+  for (const entry of input.entries) {
+    if (!isCrossSourceCandidateEntry(entry, input.provisionalDay)) continue;
+    const entrySource = entry.source === "lhv" ? "lhv" : "camt";
+    for (const stored of candidates.get(entry.date) ?? []) {
+      if (stored.source === entrySource) continue;
+      // A legacy CAMT reference two stored rows share may be the legs of one split entry.
+      const shared = stored.referenceKey !== undefined && (referenceCounts.get(`${stored.source}\0${stored.referenceKey}`) ?? 0) > 1;
+      if (proofP2(entry, stored)) edges.push({ entry, row: stored.row.id, proof: "P2" });
+      else if (proofP3(entry, stored, shared)) edges.push({ entry, row: stored.row.id, proof: "P3" });
+    }
+  }
+  const entryDegree = new Map<ParsedCamtEntry, number>();
+  const rowDegree = new Map<number, number>();
+  for (const edge of edges) {
+    entryDegree.set(edge.entry, (entryDegree.get(edge.entry) ?? 0) + 1);
+    rowDegree.set(edge.row, (rowDegree.get(edge.row) ?? 0) + 1);
+  }
+  const matches = new Map<ParsedCamtEntry, CamtCrossSourceProof>();
+  const ambiguous = new Map<ParsedCamtEntry, number[]>();
+  for (const edge of edges) {
+    if (entryDegree.get(edge.entry) === 1 && rowDegree.get(edge.row) === 1) {
+      matches.set(edge.entry, { transaction_id: edge.row, proof: edge.proof });
+    } else {
+      const rows = ambiguous.get(edge.entry) ?? [];
+      rows.push(edge.row);
+      ambiguous.set(edge.entry, rows);
+    }
+  }
+  return { matches, ambiguous };
+}
+
+/**
+ * The days on which no statement entry may be created, with the reason and
+ * the unmatched ledger rows. `consumed` = every ledger row a statement entry
+ * accounts for (P1/P2/P3 matches, rows whose registration journal books an
+ * entry). Priority: a pending write, the provisional day, a booking-date
+ * mismatch, a split entry, then unmatched ledger rows.
+ */
+export function findDayHolds(input: {
+  readonly entries: readonly ParsedCamtEntry[];
+  readonly ledger: readonly Transaction[];
+  readonly dimension: number;
+  readonly consumed: ReadonlySet<number>;
+  readonly provisionalDay?: string;
+  readonly pendingDays?: ReadonlySet<string>;
+}): Map<string, CamtDayHold> {
+  const unmatchedByDay = new Map<string, number[]>();
+  const liveDays = new Set<string>();
+  for (const row of input.ledger) {
+    if (!isLiveRow(row, input.dimension)) continue;
+    liveDays.add(row.date);
+    if (input.consumed.has(row.id)) continue;
+    const list = unmatchedByDay.get(row.date) ?? [];
+    list.push(row.id);
+    unmatchedByDay.set(row.date, list);
+  }
+  const splitDays = new Set(input.entries.filter((entry) => entry.leg_count !== undefined).map((entry) => entry.date));
+  const mismatchDays = new Set(input.entries.filter((entry) => entry.booking_date_mismatch === true).map((entry) => entry.date));
+  const holds = new Map<string, CamtDayHold>();
+  for (const day of new Set(input.entries.map((entry) => entry.date))) {
+    const unmatched = [...unmatchedByDay.get(day) ?? []].sort((left, right) => left - right);
+    // A split entry never cross-matches (§3.9): its day is reviewed whenever
+    // the books hold anything on it; on an empty day its legs are created
+    // with their `l=` mark, which keeps them out of every later P2/P3.
+    const code: CamtDayHoldCode | undefined =
+      input.pendingDays?.has(day) ? WRITE_OUTCOME_PENDING
+        : day === input.provisionalDay ? PROVISIONAL_DAY
+          : mismatchDays.has(day) ? CAMT_BOOKING_DATE_MISMATCH
+            : splitDays.has(day) && liveDays.has(day) ? CAMT_SPLIT_ENTRY_DAY
+              : unmatched.length > 0 ? CROSS_SOURCE_UNRECONCILED_DAY
+                : undefined;
+    if (code !== undefined) holds.set(day, { code, unmatched_ledger_transaction_ids: unmatched });
+  }
+  return holds;
+}
+
+export function dayHoldReason(code: CamtDayHoldCode, day: string, ledgerIds: readonly number[]): string {
+  const rows = ledgerIds.length > 0 ? ` Unmatched ledger rows that day: ${ledgerIds.join(", ")}.` : "";
+  switch (code) {
+    case WRITE_OUTCOME_PENDING:
+      return `An earlier write on ${day} in this session ended without a confirmed outcome; the day is held until that row is seen in the ledger. Not created.`;
+    case PROVISIONAL_DAY:
+      return `${day} is today: the bank may still add rows, so only rows matched by their bank reference are recognised. Not created; import this day again tomorrow.`;
+    case CAMT_BOOKING_DATE_MISMATCH:
+      return `A statement entry on ${day} has a booking date that is not the date of its settlement time; the day cannot be reconciled. Not created.${rows}`;
+    case CAMT_SPLIT_ENTRY_DAY:
+      return `${day} holds a statement entry split into several legs and the books already have rows that day; it cannot be reconciled row by row. Not created.${rows}`;
+    case CROSS_SOURCE_UNRECONCILED_DAY:
+      return `The books hold rows on ${day} that no statement entry accounts for (entered by hand, from another statement source or changed); ` +
+        `new rows of that day are not created until the day is reconciled.${rows} Compare that day with the bank statement.`;
+  }
+}
