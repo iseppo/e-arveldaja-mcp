@@ -1,3 +1,4 @@
+import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { centsKey } from "../money-cents.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { encodeMarkerTime } from "../settlement-time.js";
@@ -95,7 +96,28 @@ interface StoredCandidate {
   readonly text: string | undefined;
   readonly iban: string;
   readonly ibanOmitted: boolean;
+  /** The stored text may be a shortened statement text (see storedTextMayBeCut). */
+  readonly textMayBeCut: boolean;
   readonly referenceKey?: string;
+}
+
+const STORED_MARKER_BODY = /(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/;
+
+/**
+ * True unless the stored row provably holds its whole statement text. Every
+ * renderer that shortens a text leaves one of two shapes: the current and the
+ * pre-#9 cut write the shortest complete marker, which is always a compact
+ * (`d=`) form without `instr=`; the frozen V1 renderer cuts the text to fill
+ * the description cap (less at most the whitespace its trimEnd removes). A
+ * V1 cut that ended on a whitespace run is caught by the statement-prefix
+ * check in findCrossSourceMatches.
+ */
+function storedTextMayBeCut(description: string | null | undefined): boolean {
+  if (!description) return true;
+  if (description.length >= TRANSACTION_DESCRIPTION_MAX_LENGTH - 1) return true;
+  const body = STORED_MARKER_BODY.exec(description)?.[1];
+  if (body === undefined) return true;
+  return /(?:^|\s)d=/.test(body) && !/(?:^|\s)instr=/.test(body);
 }
 
 function storedCandidate(row: Transaction & { id: number }): StoredCandidate | undefined {
@@ -111,6 +133,7 @@ function storedCandidate(row: Transaction & { id: number }): StoredCandidate | u
     text: stripCamtDescriptionMetadata(row.description ?? undefined),
     iban: normalizeIban(storedBankAccountNo(row)),
     ibanOmitted: metadata.iban_omitted === true,
+    textMayBeCut: storedTextMayBeCut(row.description),
     ...(metadata.bank_ref_number !== undefined || metadata.bank_ref_hash !== undefined
       ? { referenceKey: bankReferenceLookupKey(metadata.bank_ref_number) ?? metadata.bank_ref_hash }
       : {}),
@@ -118,13 +141,23 @@ function storedCandidate(row: Transaction & { id: number }): StoredCandidate | u
 }
 
 function sameMovement(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
+  // Byte-identical text: the full statement text was stored, uncut.
+  return (stored.text ?? "") === (markerSafeDescription(entry.description) ?? "") && sameMovementButText(entry, stored);
+}
+
+/** The stored text could be this entry's text shortened: the entry's text extends it. */
+function storedTextIsPrefixOf(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
+  const text = markerSafeDescription(entry.description) ?? "";
+  const storedText = stored.text ?? "";
+  return text.length > storedText.length && text.startsWith(storedText) && sameMovementButText(entry, stored);
+}
+
+function sameMovementButText(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
   const row = stored.row;
   return row.date === entry.date &&
     centsKey(row.amount) === centsKey(entry.amount) &&
     (row.cl_currencies_id || "EUR") === (entry.currency || "EUR") &&
     stored.direction === entry.direction &&
-    // Byte-identical text: the full statement text was stored, uncut.
-    (stored.text ?? "") === (markerSafeDescription(entry.description) ?? "") &&
     // A left-out IBAN is unknown, never equal.
     !stored.ibanOmitted &&
     stored.iban === normalizeIban(entry.counterparty_iban) &&
@@ -137,11 +170,17 @@ function proofP2(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
   return time !== undefined && stored.time === time && sameMovement(entry, stored);
 }
 
-/** P3: an LHV entry against a legacy (no `t=`), trusted, non-lossy CAMT marker; the name must agree too. */
-function proofP3(entry: ParsedCamtEntry, stored: StoredCandidate, sharedReference: boolean): boolean {
-  return entry.source === "lhv" && stored.source === "camt" && stored.time === undefined && !sharedReference &&
-    sameMovement(entry, stored) &&
+function isLegacyCamtRowFor(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
+  return entry.source === "lhv" && stored.source === "camt" && stored.time === undefined &&
     normalizeText(stored.row.bank_account_name) === normalizeText(entry.counterparty_name);
+}
+
+/**
+ * P3: an LHV entry against a legacy (no `t=`), trusted, non-lossy CAMT marker
+ * whose stored text is provably the whole statement text; the name must agree too.
+ */
+function proofP3(entry: ParsedCamtEntry, stored: StoredCandidate, sharedReference: boolean): boolean {
+  return isLegacyCamtRowFor(entry, stored) && !sharedReference && !stored.textMayBeCut && sameMovement(entry, stored);
 }
 
 /**
@@ -172,7 +211,9 @@ export function findCrossSourceMatches(input: {
     list.push(stored);
     candidates.set(row.date, list);
   }
-  const edges: Array<{ entry: ParsedCamtEntry; row: number; proof: "P2" | "P3" }> = [];
+  // `blocking`: the entry's text extends the row's stored text, so the row may
+  // be this entry shortened; the edge never proves, it only makes both sides ambiguous.
+  const edges: Array<{ entry: ParsedCamtEntry; row: number; proof: "P2" | "P3"; blocking?: true }> = [];
   for (const entry of input.entries) {
     if (!isCrossSourceCandidateEntry(entry, input.provisionalDay)) continue;
     const entrySource = entry.source === "lhv" ? "lhv" : "camt";
@@ -182,6 +223,9 @@ export function findCrossSourceMatches(input: {
       const shared = stored.referenceKey !== undefined && (referenceCounts.get(`${stored.source}\0${stored.referenceKey}`) ?? 0) > 1;
       if (proofP2(entry, stored)) edges.push({ entry, row: stored.row.id, proof: "P2" });
       else if (proofP3(entry, stored, shared)) edges.push({ entry, row: stored.row.id, proof: "P3" });
+      else if (isLegacyCamtRowFor(entry, stored) && storedTextIsPrefixOf(entry, stored)) {
+        edges.push({ entry, row: stored.row.id, proof: "P3", blocking: true });
+      }
     }
   }
   const entryDegree = new Map<ParsedCamtEntry, number>();
@@ -193,7 +237,7 @@ export function findCrossSourceMatches(input: {
   const matches = new Map<ParsedCamtEntry, CamtCrossSourceProof>();
   const ambiguous = new Map<ParsedCamtEntry, number[]>();
   for (const edge of edges) {
-    if (entryDegree.get(edge.entry) === 1 && rowDegree.get(edge.row) === 1) {
+    if (edge.blocking !== true && entryDegree.get(edge.entry) === 1 && rowDegree.get(edge.row) === 1) {
       matches.set(edge.entry, { transaction_id: edge.row, proof: edge.proof });
     } else {
       const rows = ambiguous.get(edge.entry) ?? [];

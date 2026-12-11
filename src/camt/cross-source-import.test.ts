@@ -29,6 +29,7 @@ import { todayInTallinn } from "../local-date.js";
 import { preflightLhvStatementJson } from "../lhv/statement-adapter.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { preflightCamt053Xml } from "./parser.js";
+import { renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
 import type { CamtSkippedRow } from "./types.js";
 
@@ -288,6 +289,58 @@ describe("the day rule (§3.3)", () => {
     await env.importOnce(`base64:${Buffer.from(fixtureCamtXml({ iban: LHV_FIXTURE_IBAN })).toString("base64")}`);
     expect(env.ledger.length).toBeGreaterThan(0);
     for (const row of env.ledger) expect(String(row.description)).not.toMatch(/ t=/);
+  });
+});
+
+describe("legacy CAMT rows without t= (P3)", () => {
+  const DAY = { from: "2026-03-10", to: "2026-03-10" };
+  const RENT = { name: "Synthetic Landlord OÜ", iban: "EE441010220000000005" };
+  const legacyCamt = (...movements: CrossSourceMovement[]) =>
+    camtInput(movements.map((movement) => ({ ...movementAsCamtEntry(movement), dtime: undefined })), DAY.from, DAY.to);
+
+  it("a whole stored text proves the MCP row (P3); nothing created", async () => {
+    const env = setup();
+    const rent: CrossSourceMovement = { id: 701, dtime: "2026-03-10T09:00:00Z", amount: -10, text: "Rent", counterparty: RENT };
+    expect((await env.importOnce(legacyCamt(rent))).created).toBe(1);
+    expect(String(env.ledger[0]!.description)).not.toMatch(/ t=/);
+    const mcp = await env.importOnce(lhvOf(DAY, rent), DAY);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001] })]);
+  });
+
+  it("a shortened stored text never proves: A (long text, stored cut) and B (its short head) both go to review", async () => {
+    const env = setup();
+    const a: CrossSourceMovement = { id: 711, dtime: "2026-03-10T09:00:00Z", amount: -10, text: `Rent | ${"x".repeat(200)}`, counterparty: RENT };
+    const b: CrossSourceMovement = { ...a, id: 712, dtime: "2026-03-10T10:00:00Z", text: "Rent" };
+    expect((await env.importOnce(legacyCamt(a))).created).toBe(1);
+    const stored = String(env.ledger[0]!.description);
+    expect(stored.startsWith("Rent\n")).toBe(true);
+    const mcp = await env.importOnce(lhvOf(DAY, a, b), DAY);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped).toHaveLength(2);
+    // Neither is skipped as a duplicate: A (the row's possible original) is ambiguous, B holds the day.
+    expect(mcp.skipped.map(row => row.skip_code)).toEqual(["cross_source_ambiguous", "cross_source_unreconciled_day"]);
+    expect(env.ledger).toHaveLength(1);
+    // Without A's long text in the statement the cut row still proves nothing for B.
+    const alone = await env.importOnce(lhvOf(DAY, b), DAY);
+    expect(alone.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [], skip_code: "cross_source_unreconciled_day" })]);
+  });
+
+  it("a V1-era row cut on a whitespace run (long marker, room left) never proves its head: review", async () => {
+    const env = setup();
+    const a: CrossSourceMovement = { id: 721, dtime: "2026-03-10T09:00:00Z", amount: -10, text: `Rent${" ".repeat(60)}tail`, counterparty: RENT };
+    const b: CrossSourceMovement = { ...a, id: 722, dtime: "2026-03-10T10:00:00Z", text: "Rent" };
+    expect((await env.importOnce(legacyCamt(a))).created).toBe(1);
+    // What a release before #64 stored for A: the long marker and the text sliced to fit.
+    const parsed = preflightCamt053Xml(Buffer.from(legacyCamt(a).slice("base64:".length), "base64").toString("utf8"));
+    if (!parsed.ok) throw new Error("fixture");
+    const v1 = renderCamtDescriptionV1(parsed.value.entries[0]!.description, parsed.value.entries[0]!);
+    expect(v1).toMatch(/^Rent\n\[e-arveldaja-mcp:camt br=/);
+    expect(v1!.length).toBeLessThan(148);
+    env.ledger[0]!.description = v1;
+    const mcp = await env.importOnce(lhvOf(DAY, a, b), DAY);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped.map(row => row.skip_code)).toEqual(["cross_source_ambiguous", "cross_source_ambiguous"]);
   });
 });
 
