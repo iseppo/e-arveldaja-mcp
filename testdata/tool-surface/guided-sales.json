@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 39957,
-    "descriptionsBytes": 6208,
-    "inputSchemasBytes": 28879,
+    "toolsListBytes": 40591,
+    "descriptionsBytes": 6306,
+    "inputSchemasBytes": 29415,
     "largestTool": {
       "name": "process_accounting_document",
       "bytes": 5805
@@ -438,7 +438,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Unified bank-statement entry point. Auto-detects CAMT.053 XML vs Wise transaction-history CSV from the file content and imports it. Use mode='prepare' (default) to preview a dry run and get a plan handle, mode='execute' to create the reviewed transactions, or mode='show_details' to page the full per-row result. If the bank account dimension is unique it is resolved automatically; for a Wise CSV only when that account is identified as Wise.",
+      "description": "Unified bank-statement entry point. Auto-detects CAMT.053 XML, an LHV MCP statement (get_account_statement JSON as base64:json:<data>, with statement_period) or a Wise transaction-history CSV from the file content and imports it. Use mode='prepare' (default) to preview a dry run and get a plan handle, mode='execute' to create the reviewed transactions, or mode='show_details' to page the full per-row result. If the bank account dimension is unique it is resolved automatically; for a Wise CSV only when that account is identified as Wise.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -612,6 +612,27 @@
           "skip_jar_transfers": {
             "description": "Wise only: skip Jar (savings pot) transfers (default true).",
             "type": "boolean"
+          },
+          "statement_period": {
+            "additionalProperties": false,
+            "description": "LHV MCP statement only (required there): { from, to } = the dateFrom and dateTo passed to get_account_statement; bound into the plan.",
+            "properties": {
+              "from": {
+                "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              "to": {
+                "description": "dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": "object"
           }
         },
         "type": "object"

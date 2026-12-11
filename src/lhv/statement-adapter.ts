@@ -1,0 +1,365 @@
+import { normalizeOptionalReference } from "../camt/duplicate-identity.js";
+import { summarizeEntries } from "../camt/parser.js";
+import { capture, reject } from "../camt/preflight.js";
+import { isStrictDate } from "../strict-date.js";
+import { stripSandboxMarkers } from "../sandbox-markers.js";
+import type {
+  CamtBalance,
+  CamtParseResult,
+  ImportRejectedField,
+  ParsedCamtEntry,
+} from "../camt/types.js";
+
+// PURE adapter: the LHV MCP `get_account_statement` result (the `statement`
+// object, or the whole `{ statement, success }` answer) → CamtParseResult, so
+// the rows go through the CAMT import pipeline unchanged. No MCP, HTTP,
+// filesystem, audit or environment module. `today` (Europe/Tallinn) is
+// injected by the caller.
+
+/** The bank-input format name of an LHV MCP statement. */
+export const LHV_JSON_FORMAT = "lhv_json" as const;
+
+/** The account currency this adapter supports (non-EUR LHV sub-accounts are out of scope). */
+const LHV_ACCOUNT_CURRENCY = "EUR";
+
+export interface LhvStatementPeriod {
+  readonly from: string;
+  readonly to: string;
+}
+
+export type LhvStatementRefusalCode =
+  | "statement_period_required"
+  | "statement_period_invalid"
+  | "statement_period_not_applicable"
+  | "lhv_statement_has_more"
+  | "lhv_statement_row_outside_period"
+  | "lhv_statement_unbalanced";
+
+/** A whole-statement refusal: nothing is projected and no plan handle is issued. */
+export class LhvStatementRefusedError extends Error {
+  constructor(readonly code: LhvStatementRefusalCode, message: string) {
+    super(message);
+    this.name = "LhvStatementRefusedError";
+  }
+}
+
+export type LhvStatementPreflightResult =
+  | { ok: true; source: "lhv_json"; value: CamtParseResult }
+  | { ok: false; source: "lhv_json"; rejected_fields: ImportRejectedField[] };
+
+type JsonRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): JsonRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : undefined;
+}
+
+/** The statement object of an LHV MCP answer: `{ statement: {...} }` or the statement itself. */
+function statementObject(parsed: unknown): JsonRecord | undefined {
+  const root = asRecord(parsed);
+  if (!root) return undefined;
+  const inner = asRecord(root.statement);
+  const candidate = inner ?? root;
+  return typeof candidate.iban === "string" && Array.isArray(candidate.transactions) && typeof candidate.hasMore === "boolean"
+    ? candidate
+    : undefined;
+}
+
+/**
+ * Strict content probe: the text is a JSON object shaped like an LHV MCP
+ * statement (an `iban` string, a `transactions` array and a `hasMore` boolean,
+ * at the top level or under `statement`). Returns the statement IBAN, else
+ * undefined. Never throws.
+ */
+export function probeLhvStatementJson(text: string): { iban: string } | undefined {
+  const trimmed = text.replace(/^﻿/, "").trimStart();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const statement = statementObject(JSON.parse(trimmed));
+    return statement ? { iban: statement.iban as string } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const SETTLEMENT_DTIME = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** Milliseconds of an ISO instant with an explicit offset (Z or ±hh:mm), else undefined. */
+export function instantMs(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const match = SETTLEMENT_DTIME.exec(value);
+  if (!match || !isStrictDate(match[1]!)) return undefined;
+  if (Number(match[2]) > 23 || Number(match[3]) > 59 || Number(match[4]) > 59) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+const tallinnParts = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Europe/Tallinn",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  fractionalSecondDigits: 3,
+  hourCycle: "h23",
+});
+
+/** `YYYY-MM-DD HH:mm:ss.SSS` of an instant in Europe/Tallinn (real DST rules). */
+export function tallinnLocalTime(ms: number): string {
+  const parts = Object.fromEntries(tallinnParts.formatToParts(new Date(ms)).map(part => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}.${parts.fractionalSecond}`;
+}
+
+/** The Europe/Tallinn calendar date of an instant. */
+export function tallinnDateOf(ms: number): string {
+  return tallinnLocalTime(ms).slice(0, 10);
+}
+
+/** Cents of a JSON money number with at most two decimals, else undefined. */
+function moneyCents(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const cents = Math.round(value * 100);
+  return Math.abs(cents - value * 100) < 1e-6 && Number.isSafeInteger(cents) ? cents : undefined;
+}
+
+function sourceText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = stripSandboxMarkers(value);
+  return text.trim() ? text : undefined;
+}
+
+function shown(value: unknown): unknown {
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+/** Validates `statement_period` against today (Europe/Tallinn). */
+export function validateLhvStatementPeriod(period: LhvStatementPeriod | undefined, today: string): LhvStatementPeriod {
+  if (period === undefined) {
+    throw new LhvStatementRefusedError(
+      "statement_period_required",
+      "An LHV MCP statement needs statement_period { from, to }: the dateFrom and dateTo you passed to get_account_statement.",
+    );
+  }
+  if (!isStrictDate(period.from) || !isStrictDate(period.to) || period.from > period.to || period.to > today) {
+    throw new LhvStatementRefusedError(
+      "statement_period_invalid",
+      `statement_period must satisfy from ≤ to ≤ today (${today}) with real YYYY-MM-DD dates.`,
+    );
+  }
+  return period;
+}
+
+interface LhvBalance {
+  readonly type: string;
+  readonly ms: number;
+  readonly cents: number;
+  readonly currency: string;
+}
+
+function readBalances(statement: JsonRecord, rejected: ImportRejectedField[]): LhvBalance[] {
+  const raw = statement.balances;
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    capture(rejected, () => reject("lhv:statement", "balances", shown(raw), "balances must be an array"));
+    return [];
+  }
+  const balances: LhvBalance[] = [];
+  raw.forEach((item, index) => {
+    const rowId = `lhv:balance:${index + 1}`;
+    const record = asRecord(item);
+    if (!record) {
+      capture(rejected, () => reject(rowId, "balance", shown(item), "A balance must be an object"));
+      return;
+    }
+    const type = typeof record.balanceType === "string" ? record.balanceType : undefined;
+    const ms = instantMs(typeof record.referenceDtime === "string" ? record.referenceDtime : undefined);
+    const cents = moneyCents(record.amount);
+    const currency = typeof record.currency === "string" && /^[A-Z]{3}$/.test(record.currency) ? record.currency : undefined;
+    if (type === undefined) capture(rejected, () => reject(rowId, "balanceType", shown(record.balanceType), "Missing balance type"));
+    if (ms === undefined) capture(rejected, () => reject(rowId, "referenceDtime", shown(record.referenceDtime), "Expected an ISO date-time with an offset"));
+    if (cents === undefined) capture(rejected, () => reject(rowId, "amount", shown(record.amount), "Expected a number with at most two decimals"));
+    if (currency === undefined) capture(rejected, () => reject(rowId, "currency", shown(record.currency), "Expected a three-letter ISO currency code"));
+    if (type !== undefined && ms !== undefined && cents !== undefined && currency !== undefined) {
+      balances.push({ type, ms, cents, currency });
+    }
+  });
+  return balances;
+}
+
+function camtBalance(balance: LhvBalance, date: string): CamtBalance {
+  return {
+    amount: Math.abs(balance.cents) / 100,
+    currency: balance.currency,
+    direction: balance.cents < 0 ? "DBIT" : "CRDT",
+    date,
+  };
+}
+
+function mapTransaction(item: unknown, index: number, rejected: ImportRejectedField[]): ParsedCamtEntry | undefined {
+  const rowId = `lhv:tx:${index + 1}`;
+  const row = asRecord(item);
+  if (!row) {
+    capture(rejected, () => reject(rowId, "transaction", shown(item), "A transaction must be an object"));
+    return undefined;
+  }
+  const rawDirection = row.direction;
+  const direction = rawDirection === "DEBIT" ? "DBIT" : rawDirection === "CREDIT" ? "CRDT" : undefined;
+  if (!direction) capture(rejected, () => reject(rowId, "direction", shown(rawDirection), "direction must be DEBIT or CREDIT"));
+  const settlement = typeof row.settlementDtime === "string" ? row.settlementDtime : undefined;
+  const ms = instantMs(settlement);
+  if (ms === undefined) capture(rejected, () => reject(rowId, "settlementDtime", shown(row.settlementDtime), "Expected an ISO date-time with an offset and at most 3 fraction digits"));
+  const cents = moneyCents(row.amount);
+  if (cents === undefined || cents === 0) {
+    capture(rejected, () => reject(rowId, "amount", shown(row.amount), "Expected a non-zero number with at most two decimals"));
+  } else if (direction && (direction === "DBIT") !== (cents < 0)) {
+    capture(rejected, () => reject(rowId, "amount", shown(row.amount), "The amount sign does not match the direction (DEBIT must be negative, CREDIT positive)"));
+  }
+  const currency = typeof row.currency === "string" && /^[A-Z]{3}$/.test(row.currency) ? row.currency : undefined;
+  if (!currency) capture(rejected, () => reject(rowId, "currency", shown(row.currency), "Expected a three-letter ISO currency code"));
+  const rawId = row.accountsTransactionId;
+  const transactionId = typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId > 0
+    ? String(rawId)
+    : typeof rawId === "string" && /^[1-9]\d{0,17}$/.test(rawId) ? rawId : undefined;
+  if (!transactionId) capture(rejected, () => reject(rowId, "accountsTransactionId", shown(rawId), "Expected a positive integer transaction id"));
+  const rawReference = row.customerReference;
+  if (rawReference !== null && rawReference !== undefined && typeof rawReference !== "string") {
+    capture(rejected, () => reject(rowId, "customerReference", shown(rawReference), "customerReference must be a string or null"));
+  }
+  if (row.description !== null && row.description !== undefined && typeof row.description !== "string") {
+    capture(rejected, () => reject(rowId, "description", shown(row.description), "description must be a string or null"));
+  }
+  const paymentData = row.paymentData;
+  if (paymentData !== null && paymentData !== undefined && !asRecord(paymentData)) {
+    capture(rejected, () => reject(rowId, "paymentData", shown(paymentData), "paymentData must be an object or null"));
+  }
+  if (!direction || ms === undefined || cents === undefined || cents === 0 || (direction === "DBIT") !== (cents < 0) || !currency || !transactionId) {
+    return undefined;
+  }
+
+  // The counterparty: the creditor of an outgoing row, the debtor of an
+  // incoming one. Card rows carry no paymentData (no counterparty).
+  const party = asRecord(asRecord(paymentData)?.[direction === "DBIT" ? "creditor" : "debtor"]);
+  const counterpartyIban = sourceText(party?.accountNo)?.trim();
+  const counterpartyName = sourceText(party?.name)?.trim();
+  const description = sourceText(row.description);
+  const reference = normalizeOptionalReference(sourceText(rawReference));
+  const date = tallinnDateOf(ms);
+  const entry: ParsedCamtEntry = {
+    date,
+    amount: Math.abs(cents) / 100,
+    currency,
+    direction,
+    leg_index: 0,
+    source: "lhv",
+    settlement_time: settlement!,
+    ...(counterpartyName ? { counterparty_name: counterpartyName } : {}),
+    ...(counterpartyIban ? { counterparty_iban: counterpartyIban } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(reference !== undefined ? { reference_number: reference } : {}),
+    bank_reference: `LHVT${transactionId}`,
+    ...(currency !== LHV_ACCOUNT_CURRENCY
+      ? {
+          hold: {
+            code: "lhv_currency_mismatch",
+            note: `${rowId} is in ${currency}, not the account currency ${LHV_ACCOUNT_CURRENCY}; it was not created. Book it by hand from the bank statement.`,
+          },
+        }
+      : {}),
+    duplicate: false,
+    duplicate_transaction_ids: [],
+  };
+  return entry;
+}
+
+/**
+ * Validates an LHV MCP statement and maps it to a CamtParseResult. Malformed
+ * rows are accumulated as rejected fields (like the CAMT preflight); the
+ * whole-statement refusals (period, hasMore, a row outside the period, the
+ * closed-range balance gate) throw LhvStatementRefusedError.
+ */
+export function preflightLhvStatementJson(
+  text: string,
+  period: LhvStatementPeriod | undefined,
+  today: string,
+): LhvStatementPreflightResult {
+  const validPeriod = validateLhvStatementPeriod(period, today);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.replace(/^﻿/, ""));
+  } catch {
+    throw new Error("The LHV statement is not valid JSON.");
+  }
+  const statement = statementObject(parsed);
+  if (!statement) throw new Error("The JSON is not an LHV MCP statement (expected iban, transactions and hasMore).");
+  if (statement.hasMore !== false) {
+    throw new LhvStatementRefusedError(
+      "lhv_statement_has_more",
+      "The LHV statement says hasMore=true: some rows of the range are missing. Fetch shorter date ranges (limit 10000) until hasMore is false, and import each one.",
+    );
+  }
+  const rejected: ImportRejectedField[] = [];
+  const iban = (statement.iban as string).trim();
+  if (!/^[A-Z]{2}\d{2}[A-Z0-9]{1,30}$/.test(iban)) {
+    capture(rejected, () => reject("lhv:statement", "iban", iban, "Expected an IBAN"));
+  }
+  const entries: ParsedCamtEntry[] = [];
+  (statement.transactions as unknown[]).forEach((item, index) => {
+    const entry = mapTransaction(item, index, rejected);
+    if (entry) entries.push(entry);
+  });
+  const balances = readBalances(statement, rejected);
+  if (rejected.length > 0) return { ok: false, source: "lhv_json", rejected_fields: rejected };
+
+  const outside = entries.filter(entry => entry.date < validPeriod.from || entry.date > validPeriod.to).length;
+  if (outside > 0) {
+    throw new LhvStatementRefusedError(
+      "lhv_statement_row_outside_period",
+      `${outside} row(s) of the LHV statement fall outside statement_period ${validPeriod.from}..${validPeriod.to}. Pass the dateFrom and dateTo the statement was fetched with.`,
+    );
+  }
+
+  // Balance gate (closed range): the statement must carry its EUR opening and
+  // closing balances at the expected reference times, and opening + the signed
+  // booked rows must equal the closing balance. This catches a row dropped in
+  // the model-mediated handover. A range ending today is provisional.
+  const provisional = validPeriod.to === today;
+  const starting = balances.filter(balance => balance.type === "STARTING_BALANCE");
+  const final = balances.filter(balance => balance.type === "FINAL_BALANCE");
+  if (!provisional) {
+    const unbalanced = (detail: string) => new LhvStatementRefusedError(
+      "lhv_statement_unbalanced",
+      `The LHV statement for ${validPeriod.from}..${validPeriod.to} cannot be proven complete: ${detail} ` +
+      "Fetch it again with includeBalances: true and pass the whole statement unchanged.",
+    );
+    if (starting.length !== 1 || final.length !== 1) throw unbalanced("it must carry exactly one STARTING_BALANCE and one FINAL_BALANCE.");
+    const [open, close] = [starting[0]!, final[0]!];
+    if (open.currency !== LHV_ACCOUNT_CURRENCY || close.currency !== LHV_ACCOUNT_CURRENCY) throw unbalanced("its balances are not in EUR.");
+    if (tallinnLocalTime(open.ms) !== `${validPeriod.from} 00:00:00.000`) throw unbalanced("the STARTING_BALANCE is not taken at the start of the first day.");
+    if (tallinnLocalTime(close.ms) !== `${validPeriod.to} 23:59:59.999`) throw unbalanced("the FINAL_BALANCE is not taken at the end of the last day.");
+    if (entries.some(entry => entry.currency !== LHV_ACCOUNT_CURRENCY)) throw unbalanced("it has rows that are not in EUR.");
+    const movement = entries.reduce((sum, entry) => sum + (entry.direction === "CRDT" ? 1 : -1) * Math.round(entry.amount * 100), 0);
+    if (open.cents + movement !== close.cents) {
+      throw unbalanced(`opening balance + booked rows ≠ closing balance (difference ${((close.cents - open.cents - movement) / 100).toFixed(2)} EUR).`);
+    }
+  }
+
+  return {
+    ok: true,
+    source: "lhv_json",
+    value: {
+      statement_metadata: {
+        source: "lhv_mcp",
+        iban,
+        currency: LHV_ACCOUNT_CURRENCY,
+        bank_name: "LHV",
+        period: { from: validPeriod.from, to: validPeriod.to },
+        ...(provisional ? { provisional_day: validPeriod.to } : {}),
+        ...(starting.length === 1 ? { opening_balance: camtBalance(starting[0]!, validPeriod.from) } : {}),
+        ...(!provisional && final.length === 1 ? { closing_balance: camtBalance(final[0]!, validPeriod.to) } : {}),
+      },
+      entries,
+      summary: summarizeEntries(entries),
+    },
+  };
+}

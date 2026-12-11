@@ -57,6 +57,13 @@ import {
   type CamtJournalSnapshot,
 } from "./journal-coverage.js";
 import { preflightCamt053Xml } from "./parser.js";
+import {
+  LhvStatementRefusedError,
+  preflightLhvStatementJson,
+  probeLhvStatementJson,
+  type LhvStatementPeriod,
+} from "../lhv/statement-adapter.js";
+import { todayInTallinn } from "../local-date.js";
 import { CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT, computeCamtImportProjection } from "./projection.js";
 import {
   camtPossibleDuplicateRow,
@@ -90,10 +97,38 @@ const CANONICAL_ACCOUNT_IDENTITY_REGEX = /^[A-Z0-9]{1,34}$/;
  * interface still returns OperationOutcome<T>.
  */
 export class CamtPreflightRejectedError extends Error {
-  constructor(readonly source: "camt" | "wise", readonly rejected: ImportRejectedField[]) {
+  constructor(readonly source: "camt" | "wise" | "lhv_json", readonly rejected: ImportRejectedField[]) {
     super("Import preflight failed");
     this.name = "CamtPreflightRejectedError";
   }
+}
+
+/** Extensions the CAMT import accepts: CAMT.053 XML and an LHV MCP statement (`base64:json:` or a `.json` file). */
+export const CAMT_INPUT_EXTENSIONS: readonly string[] = [".xml", ".json"];
+
+export interface BankStatementInputOptions {
+  /** Required for an LHV MCP statement (`lhv_json`); refused for a CAMT.053 file. */
+  readonly statementPeriod?: LhvStatementPeriod;
+  /** Europe/Tallinn today; injectable for tests. */
+  readonly today?: string;
+}
+
+/**
+ * Format detection and parse on ONE captured snapshot: an LHV MCP statement
+ * (strict JSON probe) goes through the LHV adapter, anything else through the
+ * CAMT.053 parser.
+ */
+export function preflightBankStatementText(text: string, options: BankStatementInputOptions = {}): CamtPreflightResult {
+  if (probeLhvStatementJson(text) !== undefined) {
+    return preflightLhvStatementJson(text, options.statementPeriod, options.today ?? todayInTallinn());
+  }
+  if (options.statementPeriod !== undefined) {
+    throw new LhvStatementRefusedError(
+      "statement_period_not_applicable",
+      "statement_period applies to an LHV MCP statement only; this input is a CAMT.053 file (its period is in the file).",
+    );
+  }
+  return preflightCamt053Xml(text);
 }
 
 export async function loadCamt053SnapshotAndPreflight(
@@ -101,6 +136,7 @@ export async function loadCamt053SnapshotAndPreflight(
   runtimeSafetyContext: RuntimeSafetyContext,
   preloadedSnapshot?: FileInputSnapshot,
   planBinding?: unknown,
+  options: BankStatementInputOptions = {},
 ): Promise<{ snapshot: FileInputSnapshot; preflight: CamtPreflightResult }> {
   // ADDITIVE snapshot threading (bank façade): when the caller has already
   // captured the immutable bytes ONCE (under the unified bank_input operation),
@@ -110,10 +146,10 @@ export async function loadCamt053SnapshotAndPreflight(
   const snapshot = preloadedSnapshot ?? await capturePlanBoundFileInputSnapshot(source, planBinding, {
     runtimeSafetyContext,
     operation: FILE_REFERENCE_OPERATIONS.camt,
-    allowedExtensions: [".xml"],
+    allowedExtensions: CAMT_INPUT_EXTENSIONS,
     maxSize: CAMT_MAX_FILE_SIZE,
   });
-  return { snapshot, preflight: preflightCamt053Xml(snapshot.text()) };
+  return { snapshot, preflight: preflightBankStatementText(snapshot.text(), options) };
 }
 
 export async function ensureAccountDimensionExists(
@@ -411,6 +447,7 @@ export function camtNormalizedArgs(
   dateFrom: string | undefined,
   dateTo: string | undefined,
   skipInterAccountLegs: CamtSkipInterAccountLegs = "none",
+  statementPeriod?: LhvStatementPeriod,
 ): PlanRecord {
   return stripUndefinedDeep({
     accounts_dimensions_id: accountsDimensionsId,
@@ -418,6 +455,7 @@ export function camtNormalizedArgs(
     date_to: dateTo,
     // Bound only when set, so a default plan's arguments are unchanged.
     skip_inter_account_legs: skipInterAccountLegs === "none" ? undefined : skipInterAccountLegs,
+    statement_period: statementPeriod === undefined ? undefined : { from: statementPeriod.from, to: statementPeriod.to },
   }) as PlanRecord;
 }
 
@@ -646,6 +684,8 @@ export interface CamtExecuteInput {
   readonly dateTo: string | undefined;
   readonly planHandle: string | undefined;
   readonly skipInterAccountLegs?: CamtSkipInterAccountLegs;
+  /** LHV MCP statement only: the fetched range; bound into the plan. */
+  readonly statementPeriod?: LhvStatementPeriod;
   /** ADDITIVE: pre-captured immutable snapshot (bank façade). When present the
    * execute path uses it as its single immutable re-read instead of capturing
    * under camt_input, so a bank_input file_ref never re-resolves. */
@@ -671,7 +711,7 @@ export async function executeCamtImport(
   const { source, accountsDimensionsId, dateFrom, dateTo, planHandle } = input;
   const preloadedSnapshot = input.snapshot;
   const skipInterAccountLegs = input.skipInterAccountLegs ?? "none";
-  const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs);
+  const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs, input.statementPeriod);
 
   // A plan handle is NOT human approval; the stop gates below stay in force.
   if (typeof planHandle !== "string" || planHandle.length === 0) {
@@ -706,8 +746,10 @@ export async function executeCamtImport(
   try {
     ({ snapshot, preflight } = await loadCamt053SnapshotAndPreflight(
       source, runtimeSafetyContext, preloadedSnapshot, storedSourceBindings(storedPlan.privatePayload)[0],
+      input.statementPeriod !== undefined ? { statementPeriod: input.statementPeriod } : {},
     ));
   } catch (error) {
+    if (error instanceof LhvStatementRefusedError) return { ok: false, code: error.code, message: error.message };
     if (error instanceof FileInputSnapshotError) {
       const { reason, message } = describeSourceReReadFailure(error.code);
       return { ok: false, code: "plan_drift", reason, message: `The CAMT source could not be re-read to match the reviewed plan: ${message}.` };
@@ -719,7 +761,7 @@ export async function executeCamtImport(
 
   try {
     assertFileInputSnapshotIdentity(snapshot, storedPlan.sourceIdentities[0], {
-      allowedExtensions: [".xml"],
+      allowedExtensions: CAMT_INPUT_EXTENSIONS,
       maxSize: CAMT_MAX_FILE_SIZE,
     });
   } catch (error) {

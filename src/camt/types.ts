@@ -16,6 +16,10 @@ export interface CamtBalance {
 }
 
 export interface CamtStatementMetadata {
+  /** Set for an LHV MCP statement (`lhv_json` input); absent for a CAMT.053 file. */
+  source?: "lhv_mcp";
+  /** LHV MCP range ending today: that day is provisional (P1 matches only; the rest is review). */
+  provisional_day?: string;
   statement_id?: string;
   iban: string;
   currency?: string;
@@ -64,6 +68,19 @@ export interface ParsedCamtEntry {
    */
   instruction_id?: string;
   bank_reference?: string;
+  /** "lhv": an LHV MCP statement row (bank_reference `LHVT<id>`); absent = a CAMT.053 entry. */
+  source?: "lhv";
+  /**
+   * The settlement instant (ISO date-time with an offset): LHV MCP
+   * `settlementDtime`, CAMT.053.001.08 `ValDt/DtTm`. Stored in the marker as `t=`.
+   */
+  settlement_time?: string;
+  /** Number of TxDtls legs of the CAMT entry this leg belongs to; set only when > 1 (split entry). */
+  leg_count?: number;
+  /** A CAMT entry whose BookgDt is not the Europe/Tallinn date of its ValDt/DtTm. */
+  booking_date_mismatch?: true;
+  /** A row that must not be created and goes to review (fixed text, positional id). */
+  hold?: { code: string; note: string };
   /**
    * The identity fields an earlier release stored for this leg where they
    * differ from today's (1007fde split multi-currency legs by bare originals
@@ -102,8 +119,8 @@ export interface CamtParseResult {
 }
 
 export type CamtPreflightResult =
-  | { ok: true; source: "camt"; value: CamtParseResult }
-  | { ok: false; source: "camt"; rejected_fields: ImportRejectedField[] };
+  | { ok: true; source: "camt" | "lhv_json"; value: CamtParseResult }
+  | { ok: false; source: "camt" | "lhv_json"; rejected_fields: ImportRejectedField[] };
 
 // --- Duplicate identity / lookups --------------------------------------------
 
@@ -210,6 +227,17 @@ export interface CamtSkippedRow {
   acknowledged_review?: { review_code: string; journal_ids: number[] };
   /** A left-out own-account transfer leg (skip_code `inter_account_other_side_kept`). */
   inter_account_transfer?: CamtInterAccountTransferTag;
+  /**
+   * Day-level reconciliation review (§3): the day, the number of unmatched
+   * statement entries of that day (U) and the unmatched ledger rows (L).
+   */
+  reconciliation?: CamtDayReconciliationNote;
+}
+
+export interface CamtDayReconciliationNote {
+  day: string;
+  unmatched_statement_entries: number;
+  unmatched_ledger_transaction_ids: number[];
 }
 
 export interface CamtImportProjection {

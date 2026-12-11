@@ -8,7 +8,8 @@ import { toMcpJson } from "../mcp-json.js";
 import { getToolExposureConfig, type ToolExposureConfig } from "../config.js";
 import { isGranularTool } from "../tool-catalog.js";
 import { type ApiContext, coerceId } from "./crud-tools.js";
-import type { FileInputSource } from "../file-input-snapshot.js";
+import { echoableSourcePath, type FileInputSource } from "../file-input-snapshot.js";
+import type { LhvStatementPeriod } from "../lhv/statement-adapter.js";
 import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { readOnly, batch } from "../annotations.js";
 import { remapHiddenGranularWorkflowResult, type RemappedWorkflowEnvelope } from "../workflow-response.js";
@@ -63,6 +64,15 @@ export type ProcessCamt053Payload<R> = {
   result: R;
 };
 
+/** `statement_period` of an LHV MCP statement: the dateFrom/dateTo it was fetched with. */
+export const statementPeriodSchema = z.object({
+  from: isoDateString("dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)"),
+  to: isoDateString("dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)"),
+}).strict();
+
+const STATEMENT_PERIOD_DESCRIPTION = "LHV MCP statement only (required there, refused for a CAMT.053 file): { from, to } = the dateFrom and dateTo you passed to get_account_statement. Every row must fall inside it; bound into the plan.";
+const FILE_PATH_DESCRIPTION = "Absolute path/base64 input (a CAMT.053 XML, or an LHV MCP statement as base64:json:<data> or a .json file). Provide exactly one of file_path or file_ref.";
+
 interface AdapterResult {
   payload: Record<string, unknown>;
   isError: boolean;
@@ -116,9 +126,9 @@ export function registerCamtImportTools(
     registerTool(server, name, description, paramsSchema, annotations, cb);
   }
 
-  async function runParse(source: FileInputSource): Promise<AdapterResult> {
+  async function runParse(source: FileInputSource, statementPeriod?: LhvStatementPeriod): Promise<AdapterResult> {
     try {
-      const outcome = await operations.parse({ source });
+      const outcome = await operations.parse({ source, ...(statementPeriod !== undefined ? { statementPeriod } : {}) });
       if (!outcome.ok) return { payload: planErrorPayload(outcome.error), isError: true };
       return { payload: renderCamtParsePayload(outcome.value), isError: false };
     } catch (error) {
@@ -139,9 +149,13 @@ export function registerCamtImportTools(
     plan_handle?: string;
     detail?: "compact" | "full";
     skip_inter_account_legs?: CamtSkipInterAccountLegs;
+    statement_period?: LhvStatementPeriod;
   }): Promise<AdapterResult> {
-    const { file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs } = args;
-    const skipLegs = skip_inter_account_legs !== undefined ? { skipInterAccountLegs: skip_inter_account_legs } : {};
+    const { file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period } = args;
+    const skipLegs = {
+      ...(skip_inter_account_legs !== undefined ? { skipInterAccountLegs: skip_inter_account_legs } : {}),
+      ...(statement_period !== undefined ? { statementPeriod: statement_period } : {}),
+    };
     if (date_from && date_to && date_from > date_to) {
       throw new Error(`date_from ${date_from} must be on or before date_to ${date_to}`);
     }
@@ -201,21 +215,22 @@ export function registerCamtImportTools(
     "parse_camt053",
     "Parse a CAMT.053 bank statement XML file and preview statement metadata, entries, and summary without querying existing transactions.",
     {
-      file_path: z.string().optional().describe("Absolute path/base64 input. Provide exactly one of file_path or file_ref."),
+      file_path: z.string().optional().describe(FILE_PATH_DESCRIPTION),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox CAMT file reference. Provide exactly one of file_path or file_ref."),
+      statement_period: statementPeriodSchema.optional().describe(STATEMENT_PERIOD_DESCRIPTION),
     },
     { ...readOnly, openWorldHint: true, title: "Parse CAMT.053" },
-    async ({ file_path, file_ref }) => toToolResponse(await runParse({
+    async ({ file_path, file_ref, statement_period }) => toToolResponse(await runParse({
       ...(file_path !== undefined ? { file_path } : {}),
       ...(file_ref !== undefined ? { file_ref } : {}),
-    })),
+    }, statement_period)),
   );
 
   maybeRegisterTool(
     "import_camt053",
     "Import CAMT.053 bank-statement XML. DRY RUN by default; execute=true creates non-duplicate transactions.",
     {
-      file_path: z.string().optional().describe("Absolute path/base64 input. Provide exactly one of file_path or file_ref."),
+      file_path: z.string().optional().describe(FILE_PATH_DESCRIPTION),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox CAMT file reference. Provide exactly one of file_path or file_ref."),
       accounts_dimensions_id: coerceId.describe("Bank account dimension ID in e-arveldaja."),
       execute: z.boolean().optional().describe("Actually create transactions (default false = dry run)"),
@@ -224,18 +239,19 @@ export function registerCamtImportTools(
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for execute=true."),
       skip_inter_account_legs: z.enum(["none", "outgoing", "incoming"]).optional().describe("Own-account transfers (counterparty IBAN = another own bank account): leave out this side's outgoing or incoming legs because the other account's statement books them. Default none. Bound into the plan."),
       detail: z.enum(["compact", "full"]).optional().describe("Output detail on standard/full. Default compact: no sample rows, duplicates listed briefly, every held row kept. full = the complete envelope. Presentation only; not part of the reviewed plan."),
+      statement_period: statementPeriodSchema.optional().describe(STATEMENT_PERIOD_DESCRIPTION),
     },
     { ...batch, openWorldHint: true, title: "Import CAMT.053" },
-    async ({ file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs }) =>
-      toToolResponse(await runImport({ file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs })),
+    async ({ file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period }) =>
+      toToolResponse(await runImport({ file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period })),
   );
 
   registerTool(server,
     "process_camt053",
-    "Merged CAMT.053 entry point. Use mode='parse' to inspect a bank statement, mode='dry_run' to preview transaction import, or mode='execute' to create transactions after approval.",
+    "Merged CAMT.053 entry point, also for an LHV MCP statement (get_account_statement result as base64:json:<data> plus statement_period). Use mode='parse' to inspect a bank statement, mode='dry_run' to preview transaction import, or mode='execute' to create transactions after approval.",
     {
       mode: z.enum(["parse", "dry_run", "execute"]).optional().describe("Workflow phase to run. Defaults to parse."),
-      file_path: z.string().optional().describe("Absolute path/base64 input. Provide exactly one of file_path or file_ref."),
+      file_path: z.string().optional().describe(FILE_PATH_DESCRIPTION),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox CAMT file reference. Provide exactly one of file_path or file_ref."),
       accounts_dimensions_id: coerceId.optional().describe("Bank account dimension ID in e-arveldaja. Required for dry_run and execute modes."),
       date_from: isoDateString("Only import entries from this date (YYYY-MM-DD)").optional(),
@@ -243,28 +259,35 @@ export function registerCamtImportTools(
       plan_handle: z.string().optional().describe("Execution-plan handle returned by the reviewed dry run. Required for mode='execute'."),
       skip_inter_account_legs: z.enum(["none", "outgoing", "incoming"]).optional().describe("Own-account transfers (counterparty IBAN = another own bank account): leave out this side's outgoing or incoming legs because the other account's statement books them. Default none. Bound into the plan."),
       detail: z.enum(["compact", "full"]).optional().describe("Output detail on standard/full. Default compact: no sample rows, duplicates listed briefly, every held row kept. full = the complete envelope. Presentation only; not part of the reviewed plan."),
+      statement_period: statementPeriodSchema.optional().describe(STATEMENT_PERIOD_DESCRIPTION),
     },
     { ...batch, openWorldHint: true, title: "Process CAMT.053" },
-    async ({ mode, file_path, file_ref, accounts_dimensions_id, date_from, date_to, plan_handle, detail, skip_inter_account_legs }) => {
+    async ({ mode, file_path, file_ref, accounts_dimensions_id, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period }) => {
       const selectedMode = mode ?? "parse";
       let delegatedTool: ProcessCamt053Payload<unknown>["delegated_tool"];
       let delegatedArgs: Record<string, unknown>;
       let inner: AdapterResult;
 
+      // An inline `base64:` statement is never echoed back (it can be the whole statement).
+      const echoedPath = file_path !== undefined ? echoableSourcePath({ file_path }) : undefined;
       if (selectedMode === "parse") {
         delegatedTool = "parse_camt053";
-        delegatedArgs = { ...(file_path !== undefined ? { file_path } : {}), ...(file_ref !== undefined ? { file_ref } : {}) };
+        delegatedArgs = {
+          ...(echoedPath !== undefined ? { file_path: echoedPath } : {}),
+          ...(file_ref !== undefined ? { file_ref } : {}),
+          ...(statement_period !== undefined ? { statement_period } : {}),
+        };
         inner = await runParse({
           ...(file_path !== undefined ? { file_path } : {}),
           ...(file_ref !== undefined ? { file_ref } : {}),
-        });
+        }, statement_period);
       } else {
         if (accounts_dimensions_id === undefined) {
           throw new Error("accounts_dimensions_id is required when mode is dry_run or execute");
         }
         delegatedTool = "import_camt053";
         delegatedArgs = {
-          ...(file_path !== undefined ? { file_path } : {}),
+          ...(echoedPath !== undefined ? { file_path: echoedPath } : {}),
           ...(file_ref !== undefined ? { file_ref } : {}),
           accounts_dimensions_id,
           execute: selectedMode === "execute",
@@ -273,6 +296,7 @@ export function registerCamtImportTools(
           ...(selectedMode === "execute" && plan_handle !== undefined ? { plan_handle } : {}),
           ...(detail !== undefined ? { detail } : {}),
           ...(skip_inter_account_legs !== undefined ? { skip_inter_account_legs } : {}),
+          ...(statement_period !== undefined ? { statement_period } : {}),
         };
         inner = await runImport({
           ...(file_path !== undefined ? { file_path } : {}),
@@ -284,6 +308,7 @@ export function registerCamtImportTools(
           ...(selectedMode === "execute" && plan_handle !== undefined ? { plan_handle } : {}),
           ...(detail !== undefined ? { detail } : {}),
           ...(skip_inter_account_legs !== undefined ? { skip_inter_account_legs } : {}),
+          ...(statement_period !== undefined ? { statement_period } : {}),
         });
       }
 

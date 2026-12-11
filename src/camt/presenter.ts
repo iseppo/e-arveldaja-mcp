@@ -210,7 +210,7 @@ export function journalReviewClause(count: number): string {
 export type ImportPreflightFailurePayload = {
   error: "Import preflight failed";
   category: "import_preflight_failed";
-  source: "camt" | "wise";
+  source: "camt" | "wise" | "lhv_json";
   rejected_field_count: number;
   rejected_fields_truncated: boolean;
   /** `value` is sandbox-wrapped (absent only for an unreachable undefined). */
@@ -227,7 +227,7 @@ export type ImportPreflightFailurePayload = {
  */
 
 export function importPreflightFailurePayload(
-  source: "camt" | "wise",
+  source: "camt" | "wise" | "lhv_json",
   rejected: ImportRejectedField[],
 ): ImportPreflightFailurePayload {
   return {
