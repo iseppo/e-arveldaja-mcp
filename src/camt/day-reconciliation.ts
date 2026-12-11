@@ -300,6 +300,21 @@ export function findCrossSourceMatches(input: {
  * legs lost), and P3 may have given it to a separate payment that looks like
  * the leg, so nothing else is created that day.
  */
+/**
+ * Days whose books hold a live row of this dimension with a trusted LHV MCP
+ * marker: on such a day a CAMT entry matched to a ledger row only by amount,
+ * direction and name (native import match, journal coverage) is no proof.
+ */
+export function lhvSourcedDays(ledger: readonly Transaction[], dimension: number): Set<string> {
+  const days = new Set<string>();
+  for (const row of ledger) {
+    if (!isLiveRow(row, dimension)) continue;
+    const metadata = extractCamtDescriptionMetadata(row.description);
+    if (!metadata.poisoned && metadata.source === "lhv" && isTrustedCamtDescriptionMetadata(row, metadata)) days.add(row.date);
+  }
+  return days;
+}
+
 export function findDayHolds(input: {
   readonly entries: readonly ParsedCamtEntry[];
   readonly ledger: readonly Transaction[];

@@ -23,6 +23,7 @@ import {
   dayHoldReason,
   findCrossSourceMatches,
   findDayHolds,
+  lhvSourcedDays,
   type CamtCrossSourceProof,
   type CamtDayHold,
 } from "./day-reconciliation.js";
@@ -126,11 +127,26 @@ export function applyCrossSourceMatches(
 }
 
 /**
+ * Cross-source context: an LHV MCP entry, or any entry on a day whose books
+ * hold an LHV MCP row. There a ledger row found only by amount, direction and
+ * name (the native-import match, an own-transfer journal) is no proof of the
+ * movement (§3.2): the entry is reviewed and the row stays unmatched.
+ */
+export function camtHeuristicMatchIsNoProof(entry: ParsedCamtEntry, lhvDays: ReadonlySet<string>): boolean {
+  return entry.source === "lhv" || lhvDays.has(entry.date);
+}
+
+/**
  * Ledger rows a statement entry accounts for: its P1/P2/P3 match, the row
  * e-arveldaja's own bank import created for it, or the row whose registration
- * journal already books it. Everything else on the entry's day is unmatched.
+ * journal already books it (outside cross-source context only for the
+ * amount-based ones). Everything else on the entry's day is unmatched.
  */
-export function camtConsumedLedgerIds(entries: readonly ParsedCamtEntry[], context: CamtJournalCoverageContext): Set<number> {
+export function camtConsumedLedgerIds(
+  entries: readonly ParsedCamtEntry[],
+  context: CamtJournalCoverageContext,
+  lhvDays: ReadonlySet<string> = new Set(),
+): Set<number> {
   const consumed = new Set<number>();
   for (const entry of entries) {
     if (entry.duplicate) {
@@ -138,12 +154,14 @@ export function camtConsumedLedgerIds(entries: readonly ParsedCamtEntry[], conte
       continue;
     }
     const coverage = classifyCamtJournalCoverage(entry, context);
+    const noProof = camtHeuristicMatchIsNoProof(entry, lhvDays);
     const nativeMatch = findCamtNativeImportMatch(entry, coverage, context);
     if (nativeMatch) {
-      consumed.add(nativeMatch.transaction_id);
+      if (!noProof) consumed.add(nativeMatch.transaction_id);
       continue;
     }
     if (coverage.kind === "none" || coverage.kind === "review") continue;
+    if (coverage.kind === "inter_account" && noProof) continue;
     for (const journalId of coverage.journal_ids) {
       const journal = context.journalsById.get(journalId);
       if (journal?.operation_type === "TRANSACTION" && journal.operations_id != null &&
@@ -171,7 +189,7 @@ export function computeCamtDayHolds(input: {
     entries: input.entries,
     ledger: input.ledgerTransactions,
     dimension: input.dimension,
-    consumed: camtConsumedLedgerIds(input.parsed.entries, input.context),
+    consumed: camtConsumedLedgerIds(input.parsed.entries, input.context, lhvSourcedDays(input.ledgerTransactions, input.dimension)),
     ...(input.parsed.statement_metadata.provisional_day !== undefined ? { provisionalDay: input.parsed.statement_metadata.provisional_day } : {}),
     ...(input.pendingDays !== undefined ? { pendingDays: input.pendingDays } : {}),
     legacyMatchDays,
@@ -368,6 +386,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     ledgerTransactions,
   });
   const existingTransactions = ledgerTransactions;
+  const lhvDays = lhvSourcedDays(ledgerTransactions, accountsDimensionsId);
   const filteredEntries = parsed.entries.filter(entry => {
     if (dateFrom && entry.date < dateFrom) return false;
     if (dateTo && entry.date > dateTo) return false;
@@ -525,6 +544,21 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // A row e-arveldaja's own bank import created reads back with no bank
     // reference; its registration journal is then the only scan hit.
     const nativeMatch = findCamtNativeImportMatch(entry, coverage, journalCoverage);
+    const heuristicCoverage = nativeMatch !== undefined || coverage.kind === "inter_account";
+    if (heuristicCoverage && camtHeuristicMatchIsNoProof(entry, lhvDays)) {
+      const ids = nativeMatch ? [nativeMatch.journal_id] : coverage.kind === "inter_account" ? coverage.journal_ids : [];
+      skipped.push({
+        date: entry.date,
+        amount: entry.amount,
+        bank_reference: entry.bank_reference,
+        duplicate_transaction_ids: nativeMatch ? [nativeMatch.transaction_id] : [],
+        journal_ids: ids,
+        reason: `A booked row of ${entry.date} has this amount, direction and counterparty (journal ${ids.join(", ")}), but on a day with rows from ` +
+          "the LHV MCP that is no proof it is this movement. Not created and not skipped; compare that day with the bank statement.",
+        skip_code: CROSS_SOURCE_AMBIGUOUS,
+      });
+      continue;
+    }
     if (nativeMatch) {
       skipped.push({
         date: entry.date,

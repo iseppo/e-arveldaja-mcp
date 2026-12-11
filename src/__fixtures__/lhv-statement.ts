@@ -118,7 +118,7 @@ export interface Camt08FixtureEntry {
   dtime?: string;
   amount: string;
   direction: "CRDT" | "DBIT";
-  /** Entry-level AcctSvcrRef. */
+  /** Entry-level AcctSvcrRef ("" = none). */
   ref: string;
   /** One TxDtls per leg; default one leg of the entry amount. */
   legs?: Camt08FixtureLeg[];
@@ -151,7 +151,7 @@ export function camt08Xml(options: { iban?: string; from: string; to: string; en
         <Sts><Cd>BOOK</Cd></Sts>
         <BookgDt><Dt>${entry.date}</Dt></BookgDt>${entry.dtime ? `
         <ValDt><DtTm>${entry.dtime}</DtTm></ValDt>` : ""}
-        <AcctSvcrRef>${xmlEscape(entry.ref)}</AcctSvcrRef>
+        ${entry.ref ? `<AcctSvcrRef>${xmlEscape(entry.ref)}</AcctSvcrRef>` : ""}
         <NtryDtls>${details}
         </NtryDtls>
       </Ntry>`;

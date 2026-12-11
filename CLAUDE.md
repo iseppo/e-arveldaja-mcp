@@ -646,7 +646,10 @@ legitimate identical payments are possible).
   direction + byte-identical text (+ IBAN/reference), only when no other
   row of that second, amount and direction exists on either side, P3 an LHV entry against a
   trusted, uncut legacy CAMT marker; each edge must be the only one of its entry
-  and its row. Per (dimension, date), any unmatched ledger row holds every new
+  and its row. For an LHV entry, or any entry on a day with a trusted LHV row,
+  the native-import match and an own-transfer (Lane B) journal are no proof:
+  the entry is `cross_source_ambiguous` and the row stays unmatched
+  (`camtHeuristicMatchIsNoProof`). Per (dimension, date), any unmatched ledger row holds every new
   entry of that day for review (`cross_source_unreconciled_day`; also
   `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`,
   `write_outcome_pending`; `camt_legacy_row_day` when a P3 match consumed a

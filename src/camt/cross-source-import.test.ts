@@ -537,6 +537,42 @@ describe("journal labels are source-scoped", () => {
   });
 });
 
+describe("amount-based matches are no proof across sources", () => {
+  it("confirmed ref-less split legs are not taken by unrelated MCP rows of the same amounts and name; the €100 MCP row is not created", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    const alice = { name: "Synthetic Alice" };
+    // A CAMT €100 debit split into €40 and €60 legs to Alice: no AcctSvcrRef, no IBAN.
+    await env.importOnce(camtInput([{ date: day.from, dtime: "2026-03-10T09:00:00Z", amount: "100.00", direction: "DBIT", ref: "", legs: [
+      { amount: "40.00", text: "Leg one", counterparty: alice },
+      { amount: "60.00", text: "Leg two", counterparty: alice },
+    ] }], day.from, day.to));
+    expect(env.ledger).toHaveLength(2);
+    // Each leg confirmed with its own registration journal (no label).
+    const registration = (id: number, operationsId: number, amount: number) => ({
+      id, effective_date: day.from, registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: operationsId,
+      document_number: null,
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount, base_amount: amount, cl_currencies_id: "EUR", is_deleted: false },
+        { accounts_id: 5000, accounts_dimensions_id: null, type: "D", amount, base_amount: amount, cl_currencies_id: "EUR", is_deleted: false },
+      ],
+    });
+    for (const row of env.ledger) row.status = "CONFIRMED";
+    env.api.journals.listAllWithPostings.mockResolvedValue([registration(801, 9001, 40), registration(802, 9002, 60)]);
+    const toAlice = (id: number, amount: number, text: string, dtime: string): LhvFixtureRow =>
+      ({ id, dtime, amount, description: text, counterparty: { name: alice.name } });
+    const mcp = await env.importOnce(lhvRowsInput([
+      toAlice(901, -100, "Original hundred", "2026-03-10T09:00:00Z"),
+      toAlice(902, -40, "Other forty", "2026-03-10T12:00:00Z"),
+      toAlice(903, -60, "Other sixty", "2026-03-10T13:00:00Z"),
+    ], day), day);
+    expect(mcp.created).toBe(0);
+    expect(env.ledger).toHaveLength(2);
+    expect(mcp.skipped).toHaveLength(3);
+    expect(mcp.skipped.every(isDayReview)).toBe(true);
+  });
+});
+
 describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
   it("two handles previewed on an empty ledger: executed one after the other, the second creates nothing", async () => {
     const env = setup();
