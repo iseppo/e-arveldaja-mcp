@@ -54,3 +54,38 @@ describe("parseCSV", () => {
     ]);
   });
 });
+
+describe("parseCSV strict syntax", () => {
+  it("rejects an unterminated quoted field instead of accepting the rest of the file", () => {
+    expect(() => parseCSV('a,b\n1,"2')).toThrow(/CSV syntax error at line 2: unterminated quoted field/);
+    expect(() => parseCSV('a,b\n1,"2\n3,4\n')).toThrow(/line 2: unterminated quoted field/);
+  });
+
+  it("rejects a quote inside an unquoted field", () => {
+    expect(() => parseCSV("a,b\n1,2\"3\"")).toThrow(/CSV syntax error at line 2: quote inside an unquoted field/);
+  });
+
+  it("rejects text after a closing quote", () => {
+    expect(() => parseCSV('a,b\n1,"2"3')).toThrow(/CSV syntax error at line 2: unexpected text after a closing quote/);
+    expect(() => parseCSV('"a" ,b')).toThrow(/line 1: unexpected text after a closing quote/);
+  });
+
+  it("counts lines inside quoted multiline fields when reporting the error line", () => {
+    expect(() => parseCSV('a,b\n1,"x\ny"\n2,3"')).toThrow(/line 4: quote inside an unquoted field/);
+  });
+
+  it("keeps an explicitly empty quoted record", () => {
+    expect(parseCSV('""')).toEqual([[""]]);
+    expect(parseCSV('a\n""')).toEqual([["a"], [""]]);
+    expect(parseCSV('a\n""\n')).toEqual([["a"], [""]]);
+  });
+
+  it("still accepts every well-formed shape", () => {
+    expect(parseCSV('a,"b ""q"", c",""\r\n"x\ny",,z\n')).toEqual([
+      ["a", 'b "q", c', ""],
+      ["x\ny", "", "z"],
+    ]);
+    expect(parseCSV("a,b\n\n1,2")).toEqual([["a", "b"], [""], ["1", "2"]]);
+    expect(parseCSV("007,0012\n")).toEqual([["007", "0012"]]);
+  });
+});

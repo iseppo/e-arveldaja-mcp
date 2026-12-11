@@ -85,6 +85,7 @@ describe("ECB reference rates", () => {
     ["non-decimal value", csv([["2026-10-02", "1.1e2"]])],
     ["date outside the window", csv([["2026-11-30", "1.1225"]])],
     ["missing column", "KEY,TIME_PERIOD\nEXR.D.USD.EUR.SP00.A,2026-10-02\n"],
+    ["malformed CSV (unterminated quote)", `${csv([["2026-10-02", "1.1225"]])}EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2026-10-01,"1.12,A\n`],
   ])("%s is ecb_response_invalid", async (_label, body) => {
     const fetch = fakeFetch(response(body));
     expect(await resolveEcbRate("USD", "2026-10-02", deps(fetch))).toEqual({ ok: false, code: "ecb_response_invalid" });

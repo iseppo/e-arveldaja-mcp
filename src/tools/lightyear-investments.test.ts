@@ -6336,3 +6336,12 @@ describe("Lightyear account overrides never book into equity (A6)", () => {
     expect(api.journals.create).not.toHaveBeenCalled();
   });
 });
+
+describe("Lightyear CSV syntax", () => {
+  it("refuses a malformed statement or capital-gains CSV with the line of the syntax error", () => {
+    expect(() => lightyearInvestments.parseAccountStatement(`${STATEMENT_HEADER}\n01/02/2026 10:00:00,"REF-1,AAPL\n`))
+      .toThrow(/CSV syntax error at line 2: unterminated quoted field/);
+    expect(() => lightyearInvestments.parseCapitalGains(`${CAPITAL_GAINS_LEGACY_HEADER}\n01/02/2026,AAPL,Apple "Inc",US0378331005,US,0,1,100,110,10\n`))
+      .toThrow(/CSV syntax error at line 2: quote inside an unquoted field/);
+  });
+});

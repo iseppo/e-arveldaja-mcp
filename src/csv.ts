@@ -12,10 +12,19 @@ export function parseCSV(content: string, delimiter = ",", maxSize = CSV_MAX_SIZ
   let fields: string[] = [];
   let current = "";
   let inQuotes = false;
+  // The current field was quoted (its closing quote has been read): only a
+  // delimiter or a line end may follow, and `""` still counts as a field.
+  let quotedField = false;
+  let line = 1;
+  let quoteStartLine = 1;
+
+  const syntaxError = (atLine: number, problem: string): Error =>
+    new Error(`CSV syntax error at line ${atLine}: ${problem}. The file is not valid CSV; re-export it from the source.`);
 
   const pushField = () => {
     fields.push(current);
     current = "";
+    quotedField = false;
   };
 
   const pushRow = () => {
@@ -33,27 +42,33 @@ export function parseCSV(content: string, delimiter = ",", maxSize = CSV_MAX_SIZ
           i++;
         } else {
           inQuotes = false;
+          quotedField = true;
         }
       } else {
+        if (ch === "\n" || (ch === "\r" && content[i + 1] !== "\n")) line++;
         current += ch;
       }
-    } else if (ch === '"') {
-      inQuotes = true;
     } else if (ch === delimiter) {
       pushField();
-    } else if (ch === "\r") {
-      if (i + 1 < content.length && content[i + 1] === "\n") {
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && i + 1 < content.length && content[i + 1] === "\n") {
         i++;
       }
       pushRow();
-    } else if (ch === "\n") {
-      pushRow();
+      line++;
+    } else if (quotedField) {
+      throw syntaxError(line, "unexpected text after a closing quote");
+    } else if (ch === '"') {
+      if (current.length > 0) throw syntaxError(line, "quote inside an unquoted field");
+      inQuotes = true;
+      quoteStartLine = line;
     } else {
       current += ch;
     }
   }
 
-  if (current.length > 0 || fields.length > 0) {
+  if (inQuotes) throw syntaxError(quoteStartLine, "unterminated quoted field");
+  if (current.length > 0 || fields.length > 0 || quotedField) {
     pushRow();
   }
 

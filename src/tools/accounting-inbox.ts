@@ -9,7 +9,7 @@ import { canonicalBusinessText, toMcpJson } from "../mcp-json.js";
 import { desandboxText, sandboxExternalText } from "../external-text-renderer.js";
 import { getToolExposureConfig, type ToolExposureConfig } from "../config.js";
 import { currentToolProfile, isGuidedProfile, isProfileUnavailableBlocker, isToolVisibleForProfile, projectActionForCurrentProfile, remapGuidedBankFacade } from "../tool-profile.js";
-import { parseCSV } from "../csv.js";
+import { parseCSV, parseCSVLine } from "../csv.js";
 import { receiptInboxReviewItem } from "../receipts/presenter.js";
 import { EXPECTED_STATEMENT_HEADERS, LIGHTYEAR_MAX_CSV_SIZE, REQUIRED_GAINS_HEADERS } from "./lightyear-investments.js";
 import { lightyearAccountFromFileName } from "../lightyear/usd-pool.js";
@@ -681,7 +681,13 @@ async function analyzeInboxLightyearFiles(
     digested.push({ index, path: file.path, modifiedAt: file.modified_at, digest: `${file.kind}:${account}:${snapshot.identity.digest_sha256}` });
     if (file.kind === "account_statement") {
       accountByIndex.set(index, account);
-      const rows = parseCSV(snapshot.text().replace(/^\uFEFF/, "")).slice(1)
+      let parsed: string[][];
+      try {
+        parsed = parseCSV(snapshot.text().replace(/^\uFEFF/, ""));
+      } catch {
+        continue; // malformed CSV: never supersedes or is superseded; its import reports the error
+      }
+      const rows = parsed.slice(1)
         .map(row => row.slice(0, EXPECTED_STATEMENT_HEADERS.length).map(cell => cell.trim()))
         .filter(row => row.some(cell => cell !== ""));
       rowIdentities.set(index, rows.map(row => JSON.stringify(row)));
@@ -724,7 +730,14 @@ async function detectLightyearCsvFiles(
   const wisePaths = new Set(wiseFiles.map(file => file.path));
   const candidates: LightyearFileCandidate[] = [];
   for (const file of files.filter(candidate => candidate.extension === ".csv" && !wisePaths.has(candidate.path))) {
-    const firstRow = parseCSV((await readFileSnippet(file.path, 2048)).replace(/^\uFEFF/, ""))[0]?.map(header => header.trim()) ?? [];
+    // Only the header line: the 2 KiB snippet can end inside a quoted field.
+    const headerLine = (await readFileSnippet(file.path, 2048)).replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0] ?? "";
+    let firstRow: string[];
+    try {
+      firstRow = parseCSVLine(headerLine).map(header => header.trim());
+    } catch {
+      continue; // not a recognisable Lightyear header
+    }
     const kind = EXPECTED_STATEMENT_HEADERS.every((header, index) => firstRow[index] === header)
       ? "account_statement" as const
       : REQUIRED_GAINS_HEADERS.every(header => firstRow.includes(header))

@@ -116,3 +116,13 @@ describe("Wise account-statement export (live 2026-12-10)", () => {
     expect(result.rejected_fields[0]!.reason).toContain("transaction history");
   });
 });
+
+describe("Wise CSV syntax", () => {
+  it("refuses a malformed CSV with the line of the syntax error", () => {
+    const csv = [
+      '"TransferWise ID",Date,Amount',
+      'TRANSFER-1,01-05-2026,"-10.00',
+    ].join("\n");
+    expect(() => preflightWiseCsv(csv)).toThrow(/CSV syntax error at line 2: unterminated quoted field/);
+  });
+});
