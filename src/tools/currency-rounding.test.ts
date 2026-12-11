@@ -163,8 +163,8 @@ describe("reconcile_currency_rounding", () => {
       invoices: [invoice(120, 2.01, 0.39), invoice(121, null, 2.01)],
       transactionsById: { 220: payment(220), 221: payment(221) },
     });
-    const payload = parseMcpResponse((await handler({ execute: false })).content[0]!.text) as any;
-    const byId = new Map(payload.candidates.map((candidate: any) => [candidate.invoice_id, candidate]));
+    const payload = parseToolPayload<{ candidates: Array<{ invoice_id: number }> }>((await handler({ execute: false })).content[0]!.text);
+    const byId = new Map(payload.candidates.map(candidate => [candidate.invoice_id, candidate]));
     expect(byId.get(120)).toMatchObject({ category: "small_rounding", proposed_currency_rate: 1.2, proposed_base_net_price: 1.68, proposed_base_vat_price: 0.32 });
     expect(byId.get(121)).toMatchObject({ category: "small_rounding", proposed_currency_rate: 1.2, proposed_base_vat_price: 1.68, proposed_base_net_price: 0.32 });
   });
