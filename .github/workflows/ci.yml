@@ -72,13 +72,14 @@ jobs:
           TESSDATA_PREFIX: ${{ runner.temp }}/tessdata
         run: npm run test:integration
 
-  package-smoke-node18:
+  # Packed runtime smoke on the lowest Node.js the package supports (package.json engines).
+  package-smoke-node-floor:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 18
+          node-version: 22.12.0
           cache: npm
       - run: npm ci
       - run: npm run smoke:package
