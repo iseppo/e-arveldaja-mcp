@@ -4,6 +4,7 @@ import { centsKey } from "../money-cents.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
+import { encodeMarkerTime, isMarkerTime } from "../settlement-time.js";
 import { buildCamtDescriptionWithMetadataV1, renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import type {
   CamtPossibleDuplicateMatch,
@@ -42,6 +43,55 @@ export function bankReferenceHash(value: string): string {
 export function bankReferenceLookupKey(value: string | undefined): string | undefined {
   const normalized = normalizeOptionalReference(value);
   return normalized ? bankReferenceHash(normalized) : undefined;
+}
+
+/**
+ * Source scope of a bank-reference key (§3.2 P1): an LHV MCP `LHVT<id>` never
+ * matches a CAMT reference and vice versa. CAMT keys are unchanged, so every
+ * stored CAMT identity keeps its key byte for byte.
+ */
+function sourceScopedReferenceKey(key: string | undefined, source: "lhv" | undefined): string | undefined {
+  return key !== undefined && source === "lhv" ? `lhv\0${key}` : key;
+}
+
+/** The source-scoped bank-reference key of a statement entry. */
+export function entryBankReferenceKey(entry: Pick<ParsedCamtEntry, "bank_reference" | "source">): string | undefined {
+  return sourceScopedReferenceKey(bankReferenceLookupKey(entry.bank_reference), entry.source);
+}
+
+/**
+ * The marker fields beyond the CAMT identity (§3.9, §4): `src=lhv` (an LHV MCP
+ * row), `t=` (settlement second) and `l=<index>/<count>` (a leg of a split
+ * CAMT entry). Each one is covered by `sig` and written only when present, so
+ * every marker without them keeps its signature byte for byte.
+ */
+interface CamtMarkerExtension {
+  readonly source?: "lhv";
+  readonly time?: string;
+  readonly leg?: string;
+}
+
+function camtMarkerExtension(entry: CamtRenderEntry): CamtMarkerExtension {
+  const time = encodeMarkerTime(entry.settlement_time);
+  const leg = entry.leg_count !== undefined && entry.leg_count > 1 ? `${entry.leg_index}/${entry.leg_count}` : undefined;
+  return {
+    ...(entry.source === "lhv" ? { source: "lhv" as const } : {}),
+    ...(time !== undefined ? { time } : {}),
+    ...(leg !== undefined ? { leg } : {}),
+  };
+}
+
+function hasMarkerExtension(extension: CamtMarkerExtension): boolean {
+  return extension.source !== undefined || extension.time !== undefined || extension.leg !== undefined;
+}
+
+/**
+ * The same CAMT entry as a release before `t=`/`l=` stored it: alias identity
+ * only, never for an LHV entry (no LHV row was ever stored without `src=`).
+ */
+function preExtensionIdentity(entry: CamtRenderEntry): Partial<ParsedCamtEntry> | undefined {
+  if (entry.source === "lhv" || (entry.settlement_time === undefined && entry.leg_count === undefined)) return undefined;
+  return { settlement_time: undefined, leg_count: undefined };
 }
 
 /** Bank-reference lookup keys a journal document number can carry, with and without the "BANK:" prefix. */
@@ -130,6 +180,9 @@ function buildCamtEntrySignature(parts: {
   instructionId?: string;
   /** `x=i`: the counterparty IBAN was left out of the marker (bankAccountNo is then absent). */
   ibanOmitted?: boolean;
+  /** `t=` and `l=` (the source is covered by the scoped bankReferenceKey). */
+  time?: string;
+  leg?: string;
 }): string | undefined {
   if (!parts.bankReferenceKey || !parts.date || !parts.type || !Number.isFinite(parts.amount)) {
     return undefined;
@@ -152,6 +205,8 @@ function buildCamtEntrySignature(parts: {
   // Likewise for `x=i`: removing the flag, or adding it to a row that had no
   // IBAN, breaks the sig.
   if (parts.ibanOmitted) signatureParts.push("omit:iban");
+  if (parts.time) signatureParts.push(`t:${parts.time}`);
+  if (parts.leg) signatureParts.push(`l:${parts.leg}`);
   return shortStableHash(JSON.stringify(signatureParts));
 }
 
@@ -165,6 +220,12 @@ export interface CamtDescriptionMetadata {
   instruction_id?: string;
   /** `x=i`: the counterparty IBAN was left out on purpose (signed). */
   iban_omitted?: true;
+  /** `src=lhv`: written by an LHV MCP statement import (absent = CAMT). */
+  source?: "lhv";
+  /** `t=`: the settlement second (encodeMarkerTime). */
+  time?: string;
+  /** `l=<index>/<count>`: a leg of a split CAMT entry. */
+  leg?: string;
   /**
    * Contradictory or malformed identity fields (two references or hashes that
    * differ, a hash that is not the reference's, a bad `b=`, an unknown `x=`,
@@ -178,7 +239,13 @@ export interface CamtDescriptionMetadata {
 
 // A field starts at the start of the marker body or after whitespace, so a
 // value containing `i=` (or `x=i`) is never read as a field of its own.
-const CAMT_MARKER_FIELD = /(?<=^|\s)(bank_ref_number|bank_ref_hash|bank_account_no|entry_sig|source_direction|instr|br|brh|iban|sig|dir|b|h|i|s|d|x)=([^\s\]]*)/g;
+const CAMT_MARKER_FIELD = /(?<=^|\s)(bank_ref_number|bank_ref_hash|bank_account_no|entry_sig|source_direction|instr|src|br|brh|iban|sig|dir|b|h|i|s|d|x|t|l)=([^\s\]]*)/g;
+
+/** `l=<index>/<count>`: 0 ≤ index < count, 2 ≤ count ≤ 999, no leading zeros. */
+function isLegMark(value: string): boolean {
+  const match = /^(0|[1-9]\d{0,2})\/([1-9]\d{0,2})$/.exec(value);
+  return match !== null && Number(match[2]) >= 2 && Number(match[1]) < Number(match[2]);
+}
 
 /** A bank reference `b=` can carry: UPPERCASE hex of even length, 16..64 characters. */
 function isCompactHexReference(reference: string): boolean {
@@ -208,7 +275,19 @@ export function extractCamtDescriptionMetadata(description: string | null | unde
   const hashes = new Set<string>();
   let ibanPresent = false;
   let poisoned = false;
+  const extensionSeen = new Set<string>();
   for (const [, key, value] of match[1]!.matchAll(CAMT_MARKER_FIELD)) {
+    // `src=`, `t=` and `l=`: exactly one well-formed value each, else the
+    // marker is contradictory (poisoned), never a timestamp or leg proof.
+    if (key === "src" || key === "t" || key === "l") {
+      if (extensionSeen.has(key)) poisoned = true;
+      extensionSeen.add(key);
+      if (key === "src" && value === "lhv") metadata.source = "lhv";
+      else if (key === "t" && isMarkerTime(value!)) metadata.time = value;
+      else if (key === "l" && isLegMark(value!)) metadata.leg = value;
+      else poisoned = true;
+      continue;
+    }
     // Presence is significant even when the value is empty: an `x=i` row
     // cannot also claim an IBAN under any spelling.
     if (key === "bank_account_no" || key === "iban" || key === "i") ibanPresent = true;
@@ -282,8 +361,9 @@ export function buildCamtEntrySignatureForParsedEntry(
   legacy = false,
   instructionId?: string,
   ibanOmitted = false,
+  extension: CamtMarkerExtension = {},
 ): string | undefined {
-  const bankReferenceKey = bankReferenceLookupKey(entry.bank_reference);
+  const bankReferenceKey = entryBankReferenceKey(entry);
   return buildCamtEntrySignature({
     bankReferenceKey,
     date: entry.date,
@@ -297,6 +377,7 @@ export function buildCamtEntrySignatureForParsedEntry(
     sourceDirection: legacy ? undefined : entry.direction,
     instructionId: legacy ? undefined : instructionId,
     ibanOmitted: !legacy && ibanOmitted,
+    ...(legacy ? {} : { time: extension.time, leg: extension.leg }),
   });
 }
 
@@ -349,25 +430,40 @@ function camtMarkerForms(entry: CamtRenderEntry, reference: string): { complete:
   };
 }
 
-function camtMarkerFromForm(form: CamtMarkerForm, direction: ParsedCamtEntry["direction"], signature: string, instructionId?: string): string {
+function camtMarkerFromForm(
+  form: CamtMarkerForm,
+  direction: ParsedCamtEntry["direction"],
+  signature: string,
+  instructionId?: string,
+  extension: CamtMarkerExtension = {},
+): string {
   const parts = [
     form.reference,
     form.counterparty,
     `${form.compact ? "d" : "dir"}=${direction}`,
     instructionId ? `instr=${instructionId}` : undefined,
+    extension.source ? `src=${extension.source}` : undefined,
+    extension.time ? `t=${extension.time}` : undefined,
+    extension.leg ? `l=${extension.leg}` : undefined,
     `${form.compact ? "s" : "sig"}=${signature}`,
   ].filter((part): part is string => part !== undefined);
   return `${CAMT_DESCRIPTION_METADATA_PREFIX} ${parts.join(" ")}]`;
 }
 
-function camtMarkerFormLength(form: CamtMarkerForm, entry: CamtRenderEntry, instructionId?: string): number {
-  return camtMarkerFromForm(form, entry.direction, SIGNATURE_PLACEHOLDER, instructionId).length;
+function camtMarkerFormLength(form: CamtMarkerForm, entry: CamtRenderEntry, instructionId?: string, extension: CamtMarkerExtension = {}): number {
+  return camtMarkerFromForm(form, entry.direction, SIGNATURE_PLACEHOLDER, instructionId, extension).length;
 }
 
 /** The form signed over the text it stores. */
-function renderCamtMarkerForm(entry: CamtRenderEntry, form: CamtMarkerForm, storedText: string | undefined, instructionId?: string): string {
-  const signature = buildCamtEntrySignatureForParsedEntry(entry, storedText, false, instructionId, form.ibanOmitted)!;
-  const marker = camtMarkerFromForm(form, entry.direction, signature, instructionId);
+function renderCamtMarkerForm(
+  entry: CamtRenderEntry,
+  form: CamtMarkerForm,
+  storedText: string | undefined,
+  instructionId?: string,
+  extension: CamtMarkerExtension = {},
+): string {
+  const signature = buildCamtEntrySignatureForParsedEntry(entry, storedText, false, instructionId, form.ibanOmitted, extension)!;
+  const marker = camtMarkerFromForm(form, entry.direction, signature, instructionId, extension);
   return storedText ? `${storedText}\n${marker}` : marker;
 }
 
@@ -400,6 +496,7 @@ function camtMarkerIdentity(stored: string): string {
   return JSON.stringify([
     metadata.poisoned, metadata.bank_ref_number, metadata.bank_ref_hash, metadata.bank_account_no,
     metadata.source_direction, metadata.entry_sig !== undefined, metadata.iban_omitted,
+    metadata.source, metadata.time, metadata.leg,
   ]);
 }
 
@@ -501,21 +598,31 @@ function renderCamtDescriptionWithCut(
     return withTruncationReport(v1 === cleanDescription ? capUnmarkedCamtDescription(cleanDescription) : v1, cleanDescription);
   }
   // Every row V1 already stored whole and verifiable stays byte-identical
-  // (`instr=` included as V1 decided).
-  if (v1KeepsFullIdentity(v1, entry, cleanDescription)) return { description: v1 };
+  // (`instr=` included as V1 decided). V1 knows no `src=`/`t=`/`l=`, so an
+  // entry carrying any of them always takes the forms below.
+  const extension = camtMarkerExtension(entry);
+  if (!hasMarkerExtension(extension) && v1KeepsFullIdentity(v1, entry, cleanDescription)) return { description: v1 };
 
+  // `t=` is evidence only (§4): first every form with it and the full text,
+  // then every form without it and the full text, and only then a cut text,
+  // which is no P2/P3 proof either way, so `t=` gives way to the text there.
+  // `src=` and `l=` are identity: never dropped; a marker that cannot carry
+  // them is held.
+  const withoutTime: CamtMarkerExtension = { source: extension.source, leg: extension.leg };
+  const extensions = extension.time !== undefined ? [extension, withoutTime] : [extension];
   const forms = camtMarkerForms(entry, reference);
-  const fullTextFits = (form: CamtMarkerForm, instructionId?: string) =>
-    camtMarkerFormLength(form, entry, instructionId) + (cleanDescription ? cleanDescription.length + 1 : 0) <= TRANSACTION_DESCRIPTION_MAX_LENGTH;
-  const fullTextForm = forms.complete.find((form) => fullTextFits(form)) ??
-    (options.omitCounterpartyIban ? forms.ibanOmitted.find((form) => fullTextFits(form)) : undefined);
-  if (fullTextForm) {
-    const baseline = renderCamtMarkerForm(entry, fullTextForm, cleanDescription);
+  const fullTextFits = (form: CamtMarkerForm, ext: CamtMarkerExtension, instructionId?: string) =>
+    camtMarkerFormLength(form, entry, instructionId, ext) + (cleanDescription ? cleanDescription.length + 1 : 0) <= TRANSACTION_DESCRIPTION_MAX_LENGTH;
+  for (const ext of extensions) {
+    const fullTextForm = forms.complete.find((form) => fullTextFits(form, ext)) ??
+      (options.omitCounterpartyIban ? forms.ibanOmitted.find((form) => fullTextFits(form, ext)) : undefined);
+    if (!fullTextForm) continue;
+    const baseline = renderCamtMarkerForm(entry, fullTextForm, cleanDescription, undefined, ext);
     // `instr=` only on the same form and only while the full text still fits,
     // so it never moves the choice to another form.
     const instructionId = markerInstructionId(entry);
-    const withInstruction = instructionId && fullTextFits(fullTextForm, instructionId)
-      ? renderCamtMarkerForm(entry, fullTextForm, cleanDescription, instructionId)
+    const withInstruction = instructionId && fullTextFits(fullTextForm, ext, instructionId)
+      ? renderCamtMarkerForm(entry, fullTextForm, cleanDescription, instructionId, ext)
       : undefined;
     const keepInstruction = withInstruction !== undefined &&
       extractCamtDescriptionMetadata(withInstruction).instruction_id === instructionId &&
@@ -531,14 +638,14 @@ function renderCamtDescriptionWithCut(
   // the most of it (re-signed over the stored text). The IBAN is never dropped
   // to save a cut it cannot avoid.
   const shortest = forms.complete.reduce((best, form) =>
-    camtMarkerFormLength(form, entry) < camtMarkerFormLength(best, entry) ? form : best);
-  const markerLength = camtMarkerFormLength(shortest, entry);
+    camtMarkerFormLength(form, entry, undefined, withoutTime) < camtMarkerFormLength(best, entry, undefined, withoutTime) ? form : best);
+  const markerLength = camtMarkerFormLength(shortest, entry, undefined, withoutTime);
   // Not even the marker alone fits: hold rather than write a form that drops
   // an identity field the sig covers.
   if (markerLength > TRANSACTION_DESCRIPTION_MAX_LENGTH) return { held: true };
   const budget = TRANSACTION_DESCRIPTION_MAX_LENGTH - markerLength - 1;
   const storedText = budget > 0 && cleanDescription ? cut(cleanDescription, budget) || undefined : undefined;
-  return withTruncationReport(renderCamtMarkerForm(entry, shortest, storedText), cleanDescription);
+  return withTruncationReport(renderCamtMarkerForm(entry, shortest, storedText, undefined, withoutTime), cleanDescription);
 }
 
 /** The full-text C3 (`x=i`) rendering of this entry, whether or not it is eligible today. */
@@ -547,9 +654,13 @@ function renderCamtDescriptionIbanOmitted(description: string | undefined, entry
   if (!reference || !entry.counterparty_iban) return undefined;
   const cleanDescription = markerSafeDescription(description);
   if (buildCamtEntrySignatureForParsedEntry(entry, cleanDescription) === undefined) return undefined;
-  const form = camtMarkerForms(entry, reference).ibanOmitted.find((candidate) =>
-    camtMarkerFormLength(candidate, entry) + (cleanDescription ? cleanDescription.length + 1 : 0) <= TRANSACTION_DESCRIPTION_MAX_LENGTH);
-  return form ? renderCamtMarkerForm(entry, form, cleanDescription) : undefined;
+  const extension = camtMarkerExtension(entry);
+  for (const ext of extension.time !== undefined ? [extension, { source: extension.source, leg: extension.leg }] : [extension]) {
+    const form = camtMarkerForms(entry, reference).ibanOmitted.find((candidate) =>
+      camtMarkerFormLength(candidate, entry, undefined, ext) + (cleanDescription ? cleanDescription.length + 1 : 0) <= TRANSACTION_DESCRIPTION_MAX_LENGTH);
+    if (form) return renderCamtMarkerForm(entry, form, cleanDescription, undefined, ext);
+  }
+  return undefined;
 }
 
 export function buildCamtDescriptionWithMetadata(
@@ -576,9 +687,12 @@ export function isTrustedCamtDescriptionMetadata(
 ): boolean {
   // Before the direct reference: a poisoned marker never verifies.
   if (metadata.poisoned || !metadata.entry_sig) return false;
-  const bankReferenceKey = bankReferenceLookupKey(transaction.bank_ref_number ?? undefined) ??
-    bankReferenceLookupKey(metadata.bank_ref_number) ??
-    metadata.bank_ref_hash;
+  const bankReferenceKey = sourceScopedReferenceKey(
+    bankReferenceLookupKey(transaction.bank_ref_number ?? undefined) ??
+      bankReferenceLookupKey(metadata.bank_ref_number) ??
+      metadata.bank_ref_hash,
+    metadata.source,
+  );
   const expectedSignature = buildCamtEntrySignature({
     bankReferenceKey,
     date: transaction.date,
@@ -595,6 +709,8 @@ export function isTrustedCamtDescriptionMetadata(
     sourceDirection: metadata.source_direction,
     instructionId: metadata.instruction_id,
     ibanOmitted: metadata.iban_omitted === true,
+    time: metadata.time,
+    leg: metadata.leg,
   });
   return expectedSignature !== undefined && expectedSignature === metadata.entry_sig;
 }
@@ -644,6 +760,17 @@ export function legacyTruncatedCamtMarkerHint(
 
 function directBankReferenceLookupKey(transaction: Pick<Transaction, "bank_ref_number">): string | undefined {
   return bankReferenceLookupKey(transaction.bank_ref_number ?? undefined);
+}
+
+/** The direct reference key scoped by the source the row's marker claims (an `src=lhv` row's `LHVT<id>` is LHV-scoped). */
+function scopedDirectBankReferenceLookupKey(transaction: Pick<Transaction, "bank_ref_number" | "description">): string | undefined {
+  return sourceScopedReferenceKey(directBankReferenceLookupKey(transaction), extractCamtDescriptionMetadata(transaction.description).source);
+}
+
+/** storedBankReferenceLookupKey, source-scoped: the key every dedup lookup of this module compares. */
+function storedScopedBankReferenceLookupKey(transaction: Parameters<typeof storedBankReferenceLookupKey>[0]): string | undefined {
+  const key = storedBankReferenceLookupKey(transaction);
+  return sourceScopedReferenceKey(key, key === undefined ? undefined : extractCamtDescriptionMetadata(transaction.description).source);
 }
 
 export function storedBankReferenceLookupKey(transaction: Pick<Transaction,
@@ -733,7 +860,7 @@ export function addToDuplicateLookup(
   if (markerReferenceKey) pushToMap(lookup.byMarkerReference, markerReferenceKey, transaction);
 
   const directBankRefKey = dimensionScopedBankReferenceLookupKey(
-    directBankReferenceLookupKey(transaction),
+    scopedDirectBankReferenceLookupKey(transaction),
     selectedDimensionId,
   );
   if (!directBankRefKey) return;
@@ -770,7 +897,7 @@ function pushToMap<T>(map: Map<string, T[]>, key: string, value: T): void {
 }
 
 function markerBankReferenceLookupKey(metadata: ReturnType<typeof extractCamtDescriptionMetadata>): string | undefined {
-  return bankReferenceLookupKey(metadata.bank_ref_number) ?? metadata.bank_ref_hash;
+  return sourceScopedReferenceKey(bankReferenceLookupKey(metadata.bank_ref_number) ?? metadata.bank_ref_hash, metadata.source);
 }
 
 /**
@@ -809,10 +936,12 @@ export function findMarkerSignatureMatches(
   lookup: DuplicateLookup,
   selectedDimensionId: number,
 ): number[] {
-  const entryReferenceKey = bankReferenceLookupKey(entry.bank_reference);
+  const entryReferenceKey = entryBankReferenceKey(entry);
   if (!entryReferenceKey) return [];
   const cleanDescription = markerSafeDescription(entry.description);
-  const signatures = new Set([
+  const preExtension = preExtensionIdentity(entry);
+  // A CAMT entry with `t=`/`l=` today was stored without them by earlier releases.
+  const signatures = new Set([entry, ...(preExtension ? [{ ...entry, ...preExtension }] : [])].flatMap((entry) => [
     extractCamtDescriptionMetadata(buildCamtDescriptionWithMetadata(entry.description, entry)).entry_sig,
     // What a release before #9 stored for a text that does not fit.
     extractCamtDescriptionMetadata(renderCamtDescriptionLegacyCut(entry.description, entry)).entry_sig,
@@ -821,9 +950,9 @@ export function findMarkerSignatureMatches(
     extractCamtDescriptionMetadata(renderCamtDescriptionV1(entry.description, entry)).entry_sig,
     // The `x=i` rendering, whatever today's ownership evidence says.
     extractCamtDescriptionMetadata(renderCamtDescriptionIbanOmitted(entry.description, entry)).entry_sig,
-    buildCamtEntrySignatureForParsedEntry(entry, cleanDescription),
+    buildCamtEntrySignatureForParsedEntry(entry, cleanDescription, false, undefined, false, camtMarkerExtension(entry)),
     buildCamtEntrySignatureForParsedEntry(entry, cleanDescription, true),
-  ].filter((signature): signature is string => signature !== undefined));
+  ]).filter((signature): signature is string => signature !== undefined));
   const entryIban = normalizePossibleDuplicateIban(entry.counterparty_iban);
   const entryName = normalizeBatchDuplicateKeyPart(entry.counterparty_name);
   const entryRef = normalizeBatchDuplicateKeyPart(canonicalRefNumber(entry.reference_number).value);
@@ -843,7 +972,7 @@ export function findMarkerSignatureMatches(
         storedTextIsRenderedDescription(row.description, cleanDescription) &&
         (!present(row.bank_account_name) || normalizeBatchDuplicateKeyPart(row.bank_account_name ?? undefined) === entryName) &&
         (!present(row.ref_number) || normalizeBatchDuplicateKeyPart(row.ref_number ?? undefined) === entryRef) &&
-        (!present(row.bank_ref_number) || directBankReferenceLookupKey(row) === entryReferenceKey) &&
+        (!present(row.bank_ref_number) || scopedDirectBankReferenceLookupKey(row) === entryReferenceKey) &&
         (!present(row.bank_account_no) || normalizePossibleDuplicateIban(normalizeOptionalReference(row.bank_account_no ?? undefined)) === entryIban) &&
         (metadata.bank_account_no === undefined || normalizePossibleDuplicateIban(metadata.bank_account_no) === entryIban);
       if (corroborated && row.id) matches.add(row.id);
@@ -887,7 +1016,7 @@ export function buildExistingTransactionDuplicateKey(
     "description"
   >,
   selectedDimensionId: number,
-  bankReferenceKey = storedBankReferenceLookupKey(transaction),
+  bankReferenceKey = storedScopedBankReferenceLookupKey(transaction),
 ): string | undefined {
   const scopedBankReferenceKey = dimensionScopedBankReferenceLookupKey(bankReferenceKey, selectedDimensionId);
   if (!scopedBankReferenceKey || !transaction.date || !transaction.type || !Number.isFinite(transaction.amount)) {
@@ -929,7 +1058,7 @@ function existingDuplicateKeysByKind(
 ): { current: string[]; alias: string[]; lossy: Set<string> } {
   const bankReference = normalizeOptionalReference(entry.bank_reference);
   const bankReferenceKey = dimensionScopedBankReferenceLookupKey(
-    bankReferenceLookupKey(bankReference),
+    entryBankReferenceKey(entry),
     selectedDimensionId,
   );
   const variants = bankReference && bankReferenceKey ? currentExistingDuplicateKeys(entry, bankReferenceKey) : [];
@@ -945,7 +1074,8 @@ function existingDuplicateKeysByKind(
   // The nameless key has lost the name, so it is lossy: findLossyIdentityConflicts
   // holds it when another statement entry could own the same row.
   const nameless: Array<Partial<ParsedCamtEntry>> = normalizeOptionalReference(entry.counterparty_name) ? [{ counterparty_name: undefined }] : [];
-  for (const legacy of [...(entry.legacy_identities ?? []), ...nameless]) {
+  const preExtension = preExtensionIdentity(entry);
+  for (const legacy of [...(entry.legacy_identities ?? []), ...nameless, ...(preExtension ? [preExtension] : [])]) {
     const legacyEntry = { ...entry, ...legacy, legacy_identities: undefined };
     const legacyKeys = existingDuplicateKeysByKind(legacyEntry, selectedDimensionId);
     for (const key of [...legacyKeys.current, ...legacyKeys.alias]) {
@@ -966,12 +1096,15 @@ function currentExistingDuplicateKeys(entry: ParsedCamtEntry, bankReferenceKey: 
   const cleanDescription = markerSafeDescription(entry.description);
   const current = renderCamtDescriptionDetailed(entry.description, entry);
   const ibanOmitted = renderCamtDescriptionIbanOmitted(entry.description, entry);
+  // V1 and the pre-#9 cut predate `src=`/`t=`/`l=`: no LHV row was stored so,
+  // and a CAMT entry's pre-extension renderings come from its alias identity.
+  const extended = hasMarkerExtension(camtMarkerExtension(entry));
   const renderings = [
     ...(current.held ? [] : [{ description: current.description, ibanOmitted: false }]),
-    { description: buildCamtDescriptionWithMetadataV1(entry.description, entry), ibanOmitted: false },
+    ...(extended ? [] : [{ description: buildCamtDescriptionWithMetadataV1(entry.description, entry), ibanOmitted: false }]),
     ...(ibanOmitted !== undefined ? [{ description: ibanOmitted, ibanOmitted: true }] : []),
     // A release before #9 cut a text that does not fit from the start.
-    ...(current.held ? [] : [{ description: renderCamtDescriptionLegacyCut(entry.description, entry), ibanOmitted: false }]),
+    ...(current.held || extended ? [] : [{ description: renderCamtDescriptionLegacyCut(entry.description, entry), ibanOmitted: false }]),
   ];
   const lossyByKey = new Map<string, boolean>();
   for (const rendering of renderings) {
@@ -1154,9 +1287,9 @@ export function findPartialLegacyEntries(
     const reference = normalizeOptionalReference(entry.bank_reference);
     if (reference) pushToMap(byReference, reference, entry);
   }
-  for (const [reference, sharing] of byReference) {
+  for (const sharing of byReference.values()) {
     if (sharing.length < 2) continue;
-    const key = dimensionScopedBankReferenceLookupKey(bankReferenceLookupKey(reference), selectedDimensionId);
+    const key = dimensionScopedBankReferenceLookupKey(entryBankReferenceKey(sharing[0]!), selectedDimensionId);
     const explained = new Set(sharing.flatMap((entry) => entry.duplicate_transaction_ids));
     const dates = new Set(sharing.map((entry) => entry.date));
     const unexplained = (key ? lookup.byMarkerReference.get(key) ?? [] : [])
@@ -1182,7 +1315,7 @@ export function findDuplicateTransactionIds(
 
   const bankReference = normalizeOptionalReference(entry.bank_reference);
   const bankReferenceKey = dimensionScopedBankReferenceLookupKey(
-    bankReferenceLookupKey(bankReference),
+    entryBankReferenceKey(entry),
     selectedDimensionId,
   );
   if (!bankReference || !bankReferenceKey || repeatedBankReferences.has(bankReference)) return [];

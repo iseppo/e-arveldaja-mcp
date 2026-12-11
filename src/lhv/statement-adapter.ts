@@ -2,7 +2,10 @@ import { normalizeOptionalReference } from "../camt/duplicate-identity.js";
 import { summarizeEntries } from "../camt/parser.js";
 import { capture, reject } from "../camt/preflight.js";
 import { isStrictDate } from "../strict-date.js";
+import { instantMs, tallinnDateOf, tallinnLocalTime } from "../settlement-time.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
+
+export { instantMs, tallinnDateOf, tallinnLocalTime };
 import type {
   CamtBalance,
   CamtParseResult,
@@ -79,41 +82,6 @@ export function probeLhvStatementJson(text: string): { iban: string } | undefine
   } catch {
     return undefined;
   }
-}
-
-const SETTLEMENT_DTIME = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
-
-/** Milliseconds of an ISO instant with an explicit offset (Z or ±hh:mm), else undefined. */
-export function instantMs(value: string | undefined): number | undefined {
-  if (value === undefined) return undefined;
-  const match = SETTLEMENT_DTIME.exec(value);
-  if (!match || !isStrictDate(match[1]!)) return undefined;
-  if (Number(match[2]) > 23 || Number(match[3]) > 59 || Number(match[4]) > 59) return undefined;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : undefined;
-}
-
-const tallinnParts = new Intl.DateTimeFormat("en-CA", {
-  timeZone: "Europe/Tallinn",
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  fractionalSecondDigits: 3,
-  hourCycle: "h23",
-});
-
-/** `YYYY-MM-DD HH:mm:ss.SSS` of an instant in Europe/Tallinn (real DST rules). */
-export function tallinnLocalTime(ms: number): string {
-  const parts = Object.fromEntries(tallinnParts.formatToParts(new Date(ms)).map(part => [part.type, part.value]));
-  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}.${parts.fractionalSecond}`;
-}
-
-/** The Europe/Tallinn calendar date of an instant. */
-export function tallinnDateOf(ms: number): string {
-  return tallinnLocalTime(ms).slice(0, 10);
 }
 
 /** Cents of a JSON money number with at most two decimals, else undefined. */

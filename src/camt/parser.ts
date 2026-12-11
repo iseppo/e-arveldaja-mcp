@@ -3,6 +3,7 @@ import { roundMoney } from "../money.js";
 import { assertRealDate, capture, reject } from "./preflight.js";
 import { normalizeOptionalReference } from "./duplicate-identity.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
+import { instantMs, tallinnDateOf } from "../settlement-time.js";
 import type {
   CamtLegacyIdentity,
   CamtParseResult,
@@ -432,6 +433,19 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
       return amount;
     });
 
+    // camt.053.001.08 carries the settlement instant in ValDt/DtTm (with an
+    // offset); .02 has none. Only a well-formed instant is kept: it is the `t=`
+    // evidence of cross-source matching, and its Europe/Tallinn day must be the
+    // booking day, else the whole day goes to review (camt_booking_date_mismatch).
+    const rawSettlement = textAt(entryNode, ["ValDt", "DtTm"]);
+    const settlementMs = instantMs(rawSettlement);
+    const settlement = settlementMs !== undefined && entryDate !== undefined
+      ? {
+          settlement_time: rawSettlement!,
+          ...(tallinnDateOf(settlementMs) !== entryDate ? { booking_date_mismatch: true as const } : {}),
+        }
+      : {};
+
     const detailNodes = collectTransactionDetails(entryNode);
     const originalAmounts = detailNodes.map((txDetails, detailIndex) => capture(rejected, () =>
       parseOriginalAmountNode(txDetails, accountCurrency, `${entryRowId}:tx:${detailIndex + 1}`)));
@@ -531,6 +545,8 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         // The previous release stored one row per leg; any of them means this
         // entry was already imported.
         legacy_identities: legs.map(legacyIdentity),
+        ...settlement,
+        leg_count: legs.length,
         review_note: `${entryRowId} mixes leg currencies without an account-currency counter value (CntrValAmt) for every leg, so it is booked as one unsplit row of the entry amount; split it manually if the legs need separate counterparties.`,
         duplicate: false,
         duplicate_transaction_ids: [],
@@ -558,6 +574,8 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         ...(leg.legacyAmount !== leg.amount || leg.description !== leg.ustrd
           ? { legacy_identities: [legacyIdentity(leg)] }
           : {}),
+        ...settlement,
+        ...(legs.length > 1 ? { leg_count: legs.length } : {}),
         duplicate: false,
         duplicate_transaction_ids: [],
       });

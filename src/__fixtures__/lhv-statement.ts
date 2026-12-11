@@ -100,3 +100,108 @@ export function lhvStatement(options: LhvFixtureOptions): Record<string, unknown
 export function lhvInline(statement: Record<string, unknown>): string {
   return `base64:json:${Buffer.from(JSON.stringify(statement), "utf8").toString("base64")}`;
 }
+
+export interface Camt08FixtureLeg {
+  amount: string;
+  counterparty?: { name?: string; iban?: string };
+  text?: string;
+  reference?: string;
+  ref?: string;
+  instrId?: string;
+}
+
+export interface Camt08FixtureEntry {
+  /** BookgDt/Dt. */
+  date: string;
+  /** ValDt/DtTm (omitted when undefined, as in camt.053.001.02). */
+  dtime?: string;
+  amount: string;
+  direction: "CRDT" | "DBIT";
+  /** Entry-level AcctSvcrRef. */
+  ref: string;
+  /** One TxDtls per leg; default one leg of the entry amount. */
+  legs?: Camt08FixtureLeg[];
+  counterparty?: { name?: string; iban?: string };
+  text?: string;
+  reference?: string;
+}
+
+const xmlEscape = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** A SYNTHETIC camt.053.001.08 statement (LHV layout: ValDt/DtTm, Pty-wrapped parties). */
+export function camt08Xml(options: { iban?: string; from: string; to: string; entries: Camt08FixtureEntry[] }): string {
+  const entries = options.entries.map((entry) => {
+    const legs = entry.legs ?? [{ amount: entry.amount, counterparty: entry.counterparty, text: entry.text, reference: entry.reference, ref: entry.ref }];
+    const details = legs.map((leg) => {
+      const party = leg.counterparty === undefined ? { name: "Synthetic Partner OÜ", iban: "EE111010220000000002" } : leg.counterparty;
+      const role = entry.direction === "DBIT" ? "Cdtr" : "Dbtr";
+      return `
+          <TxDtls>
+            <Refs>${leg.ref ? `<AcctSvcrRef>${xmlEscape(leg.ref)}</AcctSvcrRef>` : ""}${leg.instrId ? `<InstrId>${leg.instrId}</InstrId>` : ""}</Refs>
+            <AmtDtls><TxAmt><Amt Ccy="EUR">${leg.amount}</Amt></TxAmt></AmtDtls>
+            <RltdPties>${party.name ? `<${role}><Pty><Nm>${xmlEscape(party.name)}</Nm></Pty></${role}>` : ""}${party.iban ? `<${role}Acct><Id><IBAN>${party.iban}</IBAN></Id></${role}Acct>` : ""}</RltdPties>
+            <RmtInf>${leg.text !== undefined ? `<Ustrd>${xmlEscape(leg.text)}</Ustrd>` : ""}${leg.reference ? `<Strd><CdtrRefInf><Ref>${leg.reference}</Ref></CdtrRefInf></Strd>` : ""}</RmtInf>
+          </TxDtls>`;
+    }).join("");
+    return `
+      <Ntry>
+        <Amt Ccy="EUR">${entry.amount}</Amt>
+        <CdtDbtInd>${entry.direction}</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>${entry.date}</Dt></BookgDt>${entry.dtime ? `
+        <ValDt><DtTm>${entry.dtime}</DtTm></ValDt>` : ""}
+        <AcctSvcrRef>${xmlEscape(entry.ref)}</AcctSvcrRef>
+        <NtryDtls>${details}
+        </NtryDtls>
+      </Ntry>`;
+  }).join("");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">
+  <BkToCstmrStmt>
+    <Stmt>
+      <Id>synthetic-stmt</Id>
+      <FrToDt><FrDtTm>${options.from}T00:00:00</FrDtTm><ToDtTm>${options.to}T23:59:59</ToDtTm></FrToDt>
+      <Acct><Id><IBAN>${options.iban ?? LHV_FIXTURE_IBAN}</IBAN></Id><Ccy>EUR</Ccy></Acct>${entries}
+    </Stmt>
+  </BkToCstmrStmt>
+</Document>`;
+}
+
+/** The same movements as an LHV statement row and a CAMT .08 entry (one source of truth for parity tests). */
+export interface CrossSourceMovement {
+  id: number;
+  /** ISO instant with Z. */
+  dtime: string;
+  /** Signed EUR amount (negative = out). */
+  amount: number;
+  text: string;
+  counterparty?: { name: string; iban: string };
+  reference?: string;
+  /** The CAMT AcctSvcrRef (default a 32-hex string derived from id). */
+  camtRef?: string;
+}
+
+export function movementAsLhvRow(movement: CrossSourceMovement): LhvFixtureRow {
+  return {
+    id: movement.id,
+    dtime: movement.dtime,
+    amount: movement.amount,
+    description: movement.text,
+    customerReference: movement.reference ?? null,
+    counterparty: movement.counterparty ? { name: movement.counterparty.name, accountNo: movement.counterparty.iban } : null,
+  };
+}
+
+export function movementAsCamtEntry(movement: CrossSourceMovement): Camt08FixtureEntry {
+  const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Tallinn" }).format(new Date(movement.dtime));
+  return {
+    date,
+    dtime: movement.dtime,
+    amount: Math.abs(movement.amount).toFixed(2),
+    direction: movement.amount < 0 ? "DBIT" : "CRDT",
+    ref: movement.camtRef ?? movement.id.toString(16).toUpperCase().padStart(32, "A"),
+    counterparty: movement.counterparty ? { name: movement.counterparty.name, iban: movement.counterparty.iban } : {},
+    text: movement.text,
+    ...(movement.reference ? { reference: movement.reference } : {}),
+  };
+}
