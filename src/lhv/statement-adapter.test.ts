@@ -86,6 +86,15 @@ describe("LHV MCP statement adapter", () => {
     }))).toBe("lhv_statement_row_outside_period");
   });
 
+  it("refuses a statement carrying one accountsTransactionId on two rows, even in a provisional range", () => {
+    const yesterday = new Date(Date.parse(`${TODAY}T12:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const copies = [
+      { id: 42, dtime: `${yesterday}T08:00:00Z`, amount: -10, description: "Copy one" },
+      { id: 42, dtime: `${yesterday}T08:00:00Z`, amount: -10, description: "Copy two" },
+    ];
+    expect(refusalCode(() => run({ from: yesterday, to: TODAY, rows: copies }))).toBe("lhv_statement_duplicate_transaction_id");
+  });
+
   it("rejects a sign mismatch and malformed rows as preflight fields", () => {
     const signMismatch = run({ from: "2026-03-10", to: "2026-03-10", rows: [{ id: 1, dtime: "2026-03-10T08:00:00Z", amount: 5, direction: "DEBIT" }] }, undefined);
     expect(signMismatch.ok).toBe(false);

@@ -36,6 +36,7 @@ export type LhvStatementRefusalCode =
   | "statement_period_not_applicable"
   | "lhv_statement_has_more"
   | "lhv_statement_row_outside_period"
+  | "lhv_statement_duplicate_transaction_id"
   | "lhv_statement_unbalanced";
 
 /** A whole-statement refusal: nothing is projected and no plan handle is issued. */
@@ -278,6 +279,21 @@ export function preflightLhvStatementJson(
   });
   const balances = readBalances(statement, rejected);
   if (rejected.length > 0) return { ok: false, source: "lhv_json", rejected_fields: rejected };
+
+  // One accountsTransactionId is one movement: two rows carrying it (equal or
+  // not) cannot both be booked, and which one is right cannot be told.
+  const seenIds = new Set<string>();
+  const repeatedIds = new Set<string>();
+  for (const entry of entries) {
+    if (seenIds.has(entry.bank_reference!)) repeatedIds.add(entry.bank_reference!);
+    seenIds.add(entry.bank_reference!);
+  }
+  if (repeatedIds.size > 0) {
+    throw new LhvStatementRefusedError(
+      "lhv_statement_duplicate_transaction_id",
+      `The LHV statement carries ${repeatedIds.size} accountsTransactionId value(s) on more than one row. Fetch the statement again and pass it unchanged.`,
+    );
+  }
 
   const outside = entries.filter(entry => entry.date < validPeriod.from || entry.date > validPeriod.to).length;
   if (outside > 0) {
