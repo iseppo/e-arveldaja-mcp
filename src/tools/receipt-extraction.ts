@@ -861,6 +861,9 @@ function blankProvenIdentifiers(text: string): string {
   });
 }
 
+const APOSTROPHE_DIGIT_BEFORE_RE = /\d['’ʼ]$/;
+const APOSTROPHE_DIGIT_AFTER_RE = /^['’ʼ]\d/;
+
 /** extractAmountsFromLine before de-duplication: one value per amount token. */
 function extractAmountTokensFromLine(
   line: string,
@@ -878,6 +881,14 @@ function extractAmountTokensFromLine(
     // R9: a complete standalone footnote marker ("[1]") is not an amount.
     if (/^\d{1,2}$/.test(raw) && line[start - 1] === "[" && line[start + raw.length] === "]" &&
       (start < 2 || /\s/.test(line[start - 2]!))) {
+      return false;
+    }
+    // An apostrophe between digits ("2'000", "2’000.50") is a thousands mark
+    // this reader does not resolve (OCR also renders a decimal comma as one).
+    // Neither side is an amount, so the value goes missing and is held instead
+    // of reading as 2 or 0.50.
+    if (APOSTROPHE_DIGIT_BEFORE_RE.test(line.slice(Math.max(0, start - 2), start)) ||
+      APOSTROPHE_DIGIT_AFTER_RE.test(line.slice(start + raw.length, start + raw.length + 2))) {
       return false;
     }
     const next = line.slice(start + raw.length).trimStart();
