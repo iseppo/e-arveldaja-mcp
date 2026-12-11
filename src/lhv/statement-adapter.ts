@@ -202,6 +202,23 @@ function mapTransaction(item: unknown, index: number, rejected: ImportRejectedFi
   if (paymentData !== null && paymentData !== undefined && !asRecord(paymentData)) {
     capture(rejected, () => reject(rowId, "paymentData", shown(paymentData), "paymentData must be an object or null"));
   }
+  // The counterparty fields are read, never guessed: a wrong type would drop
+  // the name or IBAN silently, so it rejects the row.
+  for (const role of ["creditor", "debtor"] as const) {
+    const rawParty = asRecord(paymentData)?.[role];
+    if (rawParty === null || rawParty === undefined) continue;
+    const partyRecord = asRecord(rawParty);
+    if (!partyRecord) {
+      capture(rejected, () => reject(rowId, `paymentData.${role}`, shown(rawParty), `paymentData.${role} must be an object or null`));
+      continue;
+    }
+    for (const field of ["name", "accountNo"] as const) {
+      const value = partyRecord[field];
+      if (value !== null && value !== undefined && typeof value !== "string") {
+        capture(rejected, () => reject(rowId, `paymentData.${role}.${field}`, shown(value), `paymentData.${role}.${field} must be a string or null`));
+      }
+    }
+  }
   if (!direction || ms === undefined || cents === undefined || cents === 0 || (direction === "DBIT") !== (cents < 0) || !currency || !transactionId) {
     return undefined;
   }

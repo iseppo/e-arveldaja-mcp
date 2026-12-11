@@ -113,6 +113,26 @@ describe("LHV MCP statement adapter", () => {
     }
   });
 
+  it("rejects counterparty fields of the wrong type instead of dropping them (a closed, balanced range)", () => {
+    const statement = lhvStatement({ from: "2026-03-10", to: "2026-03-10", opening: 100, rows: [
+      { id: 1, dtime: "2026-03-10T08:00:00Z", amount: -10, counterparty: { name: "Synthetic Partner OÜ", accountNo: "EE111010220000000002" } },
+    ] });
+    const tx = ((statement.statement as Record<string, unknown>).transactions as Array<Record<string, unknown>>)[0]!;
+    const creditor = (tx.paymentData as Record<string, Record<string, unknown>>).creditor!;
+    creditor.name = ["Synthetic Partner OÜ"];
+    creditor.accountNo = ["EE111010220000000002"];
+    const result = preflightLhvStatementJson(JSON.stringify(statement), { from: "2026-03-10", to: "2026-03-10" }, TODAY);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.rejected_fields.map(field => field.field).sort()).toEqual(["paymentData.creditor.accountNo", "paymentData.creditor.name"]);
+    }
+
+    (tx.paymentData as Record<string, unknown>).creditor = "Synthetic Partner OÜ";
+    const notObject = preflightLhvStatementJson(JSON.stringify(statement), { from: "2026-03-10", to: "2026-03-10" }, TODAY);
+    expect(notObject.ok).toBe(false);
+    if (!notObject.ok) expect(notObject.rejected_fields.map(field => field.field)).toEqual(["paymentData.creditor"]);
+  });
+
   it("balance gate: a closed range must balance and carry both balances at the right times", () => {
     const rows = [{ id: 1, dtime: "2026-03-10T08:00:00Z", amount: -5 }, { id: 2, dtime: "2026-03-10T09:00:00Z", amount: 7.25 }];
     expect(run({ from: "2026-03-10", to: "2026-03-10", rows }).ok).toBe(true);
