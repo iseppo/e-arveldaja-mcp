@@ -352,7 +352,33 @@ describe("references and counterparties", () => {
     expect(env.ledger[0]!.ref_number).toBe("E2E-SYNTH-1");
     const mcp = await env.importOnce(lhvOf({ from: "2026-03-10", to: "2026-03-10" }, M1), { from: "2026-03-10", to: "2026-03-10" });
     expect(mcp.created).toBe(0);
-    expect(mcp.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [], skip_code: "cross_source_unreconciled_day" })]);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001], skip_code: "cross_source_ambiguous" })]);
+  });
+
+  it("a stored CAMT EndToEndId never proves an MCP row whose customer reference equals it", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    const a: CrossSourceMovement = { ...M1, id: 801 };
+    const b: CrossSourceMovement = { ...M1, id: 802, reference: "1234561" };
+    const entryA = movementAsCamtEntry(a);
+    // The first import stored only A, its EndToEndId as the reference.
+    await env.importOnce(camtInput([{ ...entryA, legs: [{ amount: entryA.amount, text: a.text, counterparty: SUPPLIER, ref: entryA.ref, endToEndId: "1234561" }] }], day.from, day.to));
+    expect(env.ledger[0]!.ref_number).toBe("1234561");
+    const mcp = await env.importOnce(lhvOf(day, a, b), day);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped.map(row => row.skip_code)).toEqual(["cross_source_ambiguous", "cross_source_ambiguous"]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("a CAMT entry's EndToEndId never proves a stored MCP row whose customer reference equals it", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    const b: CrossSourceMovement = { ...M1, id: 812, reference: "1234561" };
+    expect((await env.importOnce(lhvOf(day, b), day)).created).toBe(1);
+    const entryA = movementAsCamtEntry({ ...M1, id: 811 });
+    const camt = await env.importOnce(camtInput([{ ...entryA, legs: [{ amount: entryA.amount, text: M1.text, counterparty: SUPPLIER, ref: entryA.ref, endToEndId: "1234561" }] }], day.from, day.to));
+    expect(camt.created).toBe(0);
+    expect(camt.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_ambiguous" })]);
   });
 
   it("a transfer between two own companies is an ordinary external row in each company's books", async () => {

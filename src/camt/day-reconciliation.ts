@@ -140,19 +140,20 @@ function storedCandidate(row: Transaction & { id: number }): StoredCandidate | u
   };
 }
 
-function sameMovement(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
+function sameText(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
   // Byte-identical text: the full statement text was stored, uncut.
-  return (stored.text ?? "") === (markerSafeDescription(entry.description) ?? "") && sameMovementButText(entry, stored);
+  return (stored.text ?? "") === (markerSafeDescription(entry.description) ?? "");
 }
 
 /** The stored text could be this entry's text shortened: the entry's text extends it. */
 function storedTextIsPrefixOf(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
   const text = markerSafeDescription(entry.description) ?? "";
   const storedText = stored.text ?? "";
-  return text.length > storedText.length && text.startsWith(storedText) && sameMovementButText(entry, stored);
+  return text.length > storedText.length && text.startsWith(storedText);
 }
 
-function sameMovementButText(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
+/** Date, amount, currency, direction and counterparty IBAN; text and reference are compared apart. */
+function sameMovementCore(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
   const row = stored.row;
   return row.date === entry.date &&
     centsKey(row.amount) === centsKey(entry.amount) &&
@@ -160,19 +161,36 @@ function sameMovementButText(entry: ParsedCamtEntry, stored: StoredCandidate): b
     stored.direction === entry.direction &&
     // A left-out IBAN is unknown, never equal.
     !stored.ibanOmitted &&
-    stored.iban === normalizeIban(entry.counterparty_iban) &&
-    normalizeText(row.ref_number) === normalizeText(canonicalRefNumber(entry.reference_number).value);
+    stored.iban === normalizeIban(entry.counterparty_iban);
+}
+
+/**
+ * How the payment references compare. The CAMT parser falls back to the
+ * EndToEndId when a leg has no structured reference, so a CAMT reference may
+ * be an EndToEndId, which is never compared with an LHV customer reference:
+ * - "agree": equal references (neither side a CAMT entry's EndToEndId fallback);
+ * - "unknown": a CAMT entry's reference is its EndToEndId, or a stored CAMT
+ *   row's reference (possibly one) differs: no proof, but the pair may be one movement;
+ * - "differ": different references, neither possibly an EndToEndId.
+ */
+function referenceRelation(entry: ParsedCamtEntry, stored: StoredCandidate): "agree" | "unknown" | "differ" {
+  if (entry.source !== "lhv" && entry.reference_number !== undefined && entry.reference_number === entry.end_to_end_id) return "unknown";
+  const entryReference = normalizeText(canonicalRefNumber(entry.reference_number).value);
+  const storedReference = normalizeText(stored.row.ref_number);
+  if (entryReference === storedReference) return "agree";
+  return stored.source === "camt" && storedReference !== "" ? "unknown" : "differ";
 }
 
 /** P2: equal settlement second plus the movement (cross-source only). */
 function proofP2(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
   const time = encodeMarkerTime(entry.settlement_time);
-  return time !== undefined && stored.time === time && sameMovement(entry, stored);
+  return time !== undefined && stored.time === time && sameText(entry, stored) && sameMovementCore(entry, stored);
 }
 
 function isLegacyCamtRowFor(entry: ParsedCamtEntry, stored: StoredCandidate): boolean {
   return entry.source === "lhv" && stored.source === "camt" && stored.time === undefined &&
-    normalizeText(stored.row.bank_account_name) === normalizeText(entry.counterparty_name);
+    normalizeText(stored.row.bank_account_name) === normalizeText(entry.counterparty_name) &&
+    sameMovementCore(entry, stored);
 }
 
 /**
@@ -180,7 +198,7 @@ function isLegacyCamtRowFor(entry: ParsedCamtEntry, stored: StoredCandidate): bo
  * whose stored text is provably the whole statement text; the name must agree too.
  */
 function proofP3(entry: ParsedCamtEntry, stored: StoredCandidate, sharedReference: boolean): boolean {
-  return isLegacyCamtRowFor(entry, stored) && !sharedReference && !stored.textMayBeCut && sameMovement(entry, stored);
+  return isLegacyCamtRowFor(entry, stored) && !sharedReference && !stored.textMayBeCut && sameText(entry, stored);
 }
 
 /**
@@ -211,8 +229,9 @@ export function findCrossSourceMatches(input: {
     list.push(stored);
     candidates.set(row.date, list);
   }
-  // `blocking`: the entry's text extends the row's stored text, so the row may
-  // be this entry shortened; the edge never proves, it only makes both sides ambiguous.
+  // `blocking`: the pair may be one movement but nothing proves it (the row's
+  // stored text may be the entry's text shortened, or a reference may be an
+  // EndToEndId); the edge never proves, it only makes both sides ambiguous.
   const edges: Array<{ entry: ParsedCamtEntry; row: number; proof: "P2" | "P3"; blocking?: true }> = [];
   for (const entry of input.entries) {
     if (!isCrossSourceCandidateEntry(entry, input.provisionalDay)) continue;
@@ -221,8 +240,11 @@ export function findCrossSourceMatches(input: {
       if (stored.source === entrySource) continue;
       // A legacy CAMT reference two stored rows share may be the legs of one split entry.
       const shared = stored.referenceKey !== undefined && (referenceCounts.get(`${stored.source}\0${stored.referenceKey}`) ?? 0) > 1;
-      if (proofP2(entry, stored)) edges.push({ entry, row: stored.row.id, proof: "P2" });
-      else if (proofP3(entry, stored, shared)) edges.push({ entry, row: stored.row.id, proof: "P3" });
+      const references = referenceRelation(entry, stored);
+      if (references === "differ") continue;
+      const blocking = references === "unknown" ? { blocking: true as const } : {};
+      if (proofP2(entry, stored)) edges.push({ entry, row: stored.row.id, proof: "P2", ...blocking });
+      else if (proofP3(entry, stored, shared)) edges.push({ entry, row: stored.row.id, proof: "P3", ...blocking });
       else if (isLegacyCamtRowFor(entry, stored) && storedTextIsPrefixOf(entry, stored)) {
         edges.push({ entry, row: stored.row.id, proof: "P3", blocking: true });
       }
