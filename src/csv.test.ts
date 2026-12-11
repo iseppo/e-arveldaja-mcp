@@ -70,6 +70,18 @@ describe("parseCSV strict syntax", () => {
     expect(() => parseCSV('"a" ,b')).toThrow(/line 1: unexpected text after a closing quote/);
   });
 
+  it("rejects a NUL (or any byte) right after a closing quote instead of ending the file there", () => {
+    expect(() => parseCSV('a,b\n1,"2"\u0000x\n3,4')).toThrow(/line 2: unexpected text after a closing quote/);
+    expect(() => parseCSV('1,"2"\u0000')).toThrow(/line 1: unexpected text after a closing quote/);
+  });
+
+  it("reads mixed CRLF, LF and CR record endings, also after a quoted field", () => {
+    expect(parseCSV('a,b\r\n1,"2"\n3,4\r5,"6"\r\n7,8')).toEqual([
+      ["a", "b"], ["1", "2"], ["3", "4"], ["5", "6"], ["7", "8"],
+    ]);
+    expect(() => parseCSV('a\r\n"x\ry"\r1,"2')).toThrow(/line 4: unterminated quoted field/);
+  });
+
   it("counts lines inside quoted multiline fields when reporting the error line", () => {
     expect(() => parseCSV('a,b\n1,"x\ny"\n2,3"')).toThrow(/line 4: quote inside an unquoted field/);
   });
