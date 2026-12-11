@@ -5,7 +5,7 @@
 // second parse and are the same ones the checker holds on.
 
 import type { ParsedDocument } from "../document-parser.js";
-import { documentTextHazards } from "../document-reading-check.js";
+import { documentTextHazards, ocrDominantPages } from "../document-reading-check.js";
 import { buildReadingPacket, type PacketBuildInput, type ReadingPacket } from "../document-reading-packet.js";
 import type { ExtractionConfidenceSignals, PageCoverageGap } from "../invoice-extraction-fallback.js";
 import { blankLeaderLines, type BlankLeaderProof } from "../documents/lost-value-ocr.js";
@@ -65,7 +65,7 @@ export async function readingPacketOf(
 export async function textHazardSignals(parsed: ParsedDocument, currency: string | undefined, filePath: string): Promise<ExtractionConfidenceSignals> {
   // The digest is never read here: the packet only normalizes the lines exactly as the checker sees them.
   const packet = await readingPacketOf(parsed, filePath, "", "");
-  const hazards = documentTextHazards(packet.lines);
+  const hazards = documentTextHazards(packet.lines, undefined, ocrDominantPages(packet));
   const signals: ExtractionConfidenceSignals = {};
   if (hazards.credit_word_present) signals.credit_word_present = true;
   if (hazards.signed_amount_present) signals.signed_amount_present = true;

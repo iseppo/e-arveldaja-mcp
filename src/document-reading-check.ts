@@ -318,16 +318,38 @@ export interface DocumentTextHazards {
   eur_stated: boolean;
 }
 
+/** #65 part 3: the packet pages whose text is mostly OCR (more OCR items than text-layer items). */
+export function ocrDominantPages(packet: Pick<ReadingPacket, "origin">): Set<number> {
+  return new Set(packet.origin.filter((page) => page.ocr_items.length > page.native_items.length).map((page) => page.page));
+}
+
+/**
+ * #65 part 3: OCR reads a table rule or column bar as an em dash ("1 aasta — 30,00 €"). On an OCR page of a document
+ * with no credit word, a lone em dash (whitespace on both sides) before an amount is that glyph, not a minus sign.
+ * Hyphen-minus, the minus sign, an en dash, an attached dash and parentheses stay signs everywhere.
+ */
+function isOcrRuleDash(line: TokenLine, token: MoneyToken, ocrPages: ReadonlySet<number>): boolean {
+  const page = (line as Partial<PacketLine>).page;
+  if (page === undefined || !ocrPages.has(page)) return false;
+  return /(?:^|\s)\u2014\s+$/u.test(line.text.slice(0, token.start)) && !/^\s*[\u2014)\-\u2212\u2013]/u.test(line.text.slice(token.end));
+}
+
 /** The text-only document hazards of §2.4 and A5, from the packet's lines. */
-export function documentTextHazards(lines: ReadonlyArray<TokenLine>, tokensOf: (line: TokenLine) => LineTokens = lineTokens): DocumentTextHazards {
+export function documentTextHazards(
+  lines: ReadonlyArray<TokenLine>,
+  tokensOf: (line: TokenLine) => LineTokens = lineTokens,
+  ocrPages: ReadonlySet<number> = new Set(),
+): DocumentTextHazards {
   const currency = currencyScan(lines, {
     isoCodes: NON_EUR_ISO_CODES,
     wordLikeCodes: WORD_LIKE_ISO_CODES,
     letterSymbols: LETTER_CURRENCY_SYMBOLS,
   });
+  const creditWord = creditWordHits(lines, CREDIT_WORDS).length > 0;
   return {
-    credit_word_present: creditWordHits(lines, CREDIT_WORDS).length > 0,
-    signed_amount_present: lines.some((line) => tokensOf(line).money.some((token) => token.signed)),
+    credit_word_present: creditWord,
+    signed_amount_present: lines.some((line) => tokensOf(line).money.some((token) =>
+      token.signed && (creditWord || !isOcrRuleDash(line, token, ocrPages)))),
     foreign_currency_marker: currency.hits.length > 0,
     eur_stated: currency.eurStated,
   };
@@ -611,7 +633,7 @@ export function checkReading(packet: ReadingPacket, readingInput: unknown, proof
   const resolved = deferRates ? new Map() as ResolvedAmounts : resolveAmountAmbiguity(doc, reading, valueSpans, pending, vatRatesInForceOn(reading.invoice_date));
   for (const field of Object.keys(pending) as Array<typeof PAYLOAD_NUMBER_FIELDS[number]>) if (!resolved.has(field)) hold("ambiguous_amount_token", field);
   const vatZeroNoteProven = checkDocument(doc, reading, ctx, reverseChargeNotePresent, hold, deferRates);
-  const hazards = documentTextHazards(packet.lines, (line) => tokensFor(doc, line as PacketLine));
+  const hazards = documentTextHazards(packet.lines, (line) => tokensFor(doc, line as PacketLine), ocrDominantPages(packet));
   checkAmounts(doc, reading, proof, hazards, hold, deferRates);
   checkDocumentLevel(doc, reading, ctx, hazards, hold);
   checkProof(doc, reading, proof, valueSpans, hold, note, resolved);

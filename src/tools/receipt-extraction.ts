@@ -556,6 +556,64 @@ function explicitAmountConflictCodes(explicit: ExplicitAmountSnapshot, final: Ex
   return codes;
 }
 
+/**
+ * #65 part 3: `read` is `value` with its decimal point lost or moved by OCR
+ * ("6,20" read as "620", "58,92" as "589,2", "1,20 €" as "1200"): the same
+ * digits, 10, 100 or 1000 times larger.
+ */
+function isOcrDecimalShiftOf(read: number, value: number): boolean {
+  if (!(value > 0) || !(read > value)) return false;
+  const valueCents = Math.round(value * 100);
+  const readCents = Math.round(read * 100);
+  return [10, 100, 1000].some(factor => valueCents * factor === readCents);
+}
+
+/**
+ * #65 part 3: on an OCR document, one labelled amount that is a decimal shift
+ * (isOcrDecimalShiftOf) of the final value counts as that value, but only when
+ * the final net + VAT = gross reconciles AND the other two labelled amounts are
+ * printed and equal their final values: two printed amounts confirm the third.
+ * Anything else is left as read (and keeps its conflict codes).
+ */
+function withOcrDecimalShiftRepaired(
+  explicit: ExplicitAmountSnapshot,
+  final: ExplicitAmountSnapshot,
+): { explicit: ExplicitAmountSnapshot; repaired?: { field: "net" | "vat" | "gross"; read: number; value: number } } {
+  const { net, vat, gross } = final;
+  if (net === undefined || vat === undefined || gross === undefined ||
+    Math.abs(roundMoney(net + vat) - gross) > AMOUNT_TRIO_TOLERANCE) return { explicit };
+  const fields = ["net", "vat", "gross"] as const;
+  const matches = (field: typeof fields[number]) =>
+    explicit[field] !== undefined && Math.abs(explicit[field]! - final[field]!) <= AMOUNT_TRIO_TOLERANCE;
+  const shifted = fields.filter(field => explicit[field] !== undefined && isOcrDecimalShiftOf(explicit[field]!, final[field]!));
+  if (shifted.length !== 1) return { explicit };
+  const field = shifted[0]!;
+  if (!fields.filter(other => other !== field).every(matches)) return { explicit };
+  return { explicit: { ...explicit, [field]: final[field] }, repaired: { field, read: explicit[field]!, value: final[field]! } };
+}
+
+/** explicitAmountConflictCodes after the OCR decimal-shift repair (OCR documents only), with its extraction note. */
+function explicitAmountConflictsOf(
+  explicit: ExplicitAmountSnapshot,
+  final: ExplicitAmountSnapshot,
+  ocr: boolean,
+): { codes: string[]; notes: string[] } {
+  const repair = ocr ? withOcrDecimalShiftRepaired(explicit, final) : { explicit };
+  return {
+    codes: explicitAmountConflictCodes(repair.explicit, final),
+    notes: repair.repaired
+      ? [`ocr_decimal_shift_${repair.repaired.field}_${repair.repaired.read}_read_as_${repair.repaired.value}_confirmed_by_net_vat_gross`]
+      : [],
+  };
+}
+
+/** An OCR document: most of its text items come from OCR (they carry a confidence), not from a text layer. */
+function isOcrDominant(textItems: readonly LayoutTextItem[] | undefined): boolean {
+  if (!textItems || textItems.length === 0) return false;
+  const ocrItems = textItems.filter(item => item.confidence !== undefined).length;
+  return ocrItems > textItems.length - ocrItems;
+}
+
 interface LayoutRow {
   pageNum: number;
   y: number;
@@ -1932,6 +1990,10 @@ function buildLayoutCells(rows: readonly LayoutRow[], columnByItem: ReadonlyMap<
       // R8: a number whose adjacent next item is a "%" sign ("24,0" | "%") is a rate.
       const nextItem = row.items.filter(other => other.x > item.x).sort((a, b) => a.x - b.x)[0];
       if (nextItem && /^\s*%/.test(nextItem.text) && nextItem.x - (item.x + item.width) <= Math.max(6, item.height)) continue;
+      // #65 part 3: an OCR word that is only digits led by a zero ("0041") is a
+      // fragment of an identifier the OCR split into words (an IBAN group, a
+      // code), never an amount.
+      if (item.confidence !== undefined && /^0\d+$/.test(text)) continue;
 
       for (const amount of extractAmountsFromLine(text, documentContext)) {
         if (isLikelyYearAmount(amount, text)) continue;
@@ -2085,7 +2147,7 @@ function amountMetadataFromLayout(field: AmountField, cell: LayoutAmountCell): A
   };
 }
 
-function reconcileLayoutAmounts(bindings: ReadonlyMap<AmountField, LayoutAmountCell>): ExtractedAmountsWithMetadata | undefined {
+function reconcileLayoutAmounts(bindings: ReadonlyMap<AmountField, LayoutAmountCell>, ocr: boolean): ExtractedAmountsWithMetadata | undefined {
   const grossBinding = bindings.get("total_gross");
   if (!grossBinding) return undefined;
 
@@ -2144,11 +2206,11 @@ function reconcileLayoutAmounts(bindings: ReadonlyMap<AmountField, LayoutAmountC
 
   const provenance = [netMetadata, vatMetadata, grossMetadata]
     .filter((entry): entry is AmountProvenanceMetadata => entry !== undefined);
-  const explicitAmountConflicts = explicitAmountConflictCodes(explicitAmounts, {
+  const { codes: explicitAmountConflicts, notes } = explicitAmountConflictsOf(explicitAmounts, {
     net: totalNet,
     vat: totalVat,
     gross: totalGross,
-  });
+  }, ocr);
 
   return {
     total_net: totalNet,
@@ -2156,6 +2218,7 @@ function reconcileLayoutAmounts(bindings: ReadonlyMap<AmountField, LayoutAmountC
     total_gross: totalGross,
     vat_explicit: totalVat !== undefined && (vatBinding !== undefined || netBinding !== undefined),
     provenance,
+    ...(notes.length > 0 ? { extraction_notes: notes } : {}),
     ...(explicitAmountConflicts.length > 0 ? { explicit_amount_conflicts: explicitAmountConflicts } : {}),
     ...(explicitAmounts.net !== undefined ? { explicit_net_candidates: [explicitAmounts.net] } : {}),
   };
@@ -2244,7 +2307,7 @@ export function extractAmountsFromLayout(textItems: readonly LayoutTextItem[]): 
     }
   }
 
-  const reconciled = reconcileLayoutAmounts(bindings);
+  const reconciled = reconcileLayoutAmounts(bindings, isOcrDominant(textItems));
   // Without a gross binding the hold flags still travel (merged into the text
   // result by extractAmountsWithMetadata).
   if (!reconciled) return Object.keys(holdFlags).length > 0 ? { provenance: [], ...holdFlags } : undefined;
@@ -2272,9 +2335,12 @@ export function mergeLayoutAmounts(layoutAmounts: ExtractedAmountsWithMetadata, 
   let totalNet = layoutAmounts.total_net;
   let totalVat = layoutAmounts.total_vat;
   const totalGross = preferTextGross ? textAmounts.total_gross : layoutAmounts.total_gross;
-  const extractionNotes: string[] = preferTextGross && layoutAmounts.total_gross !== undefined && textAmounts.total_gross !== undefined
-    ? [`layout_total_gross_${layoutAmounts.total_gross}_disagreed_with_text_total_gross_${textAmounts.total_gross}_text_preferred`]
-    : [];
+  const extractionNotes: string[] = [
+    ...new Set([...(layoutAmounts.extraction_notes ?? []), ...(textAmounts.extraction_notes ?? [])]),
+    ...(preferTextGross && layoutAmounts.total_gross !== undefined && textAmounts.total_gross !== undefined
+      ? [`layout_total_gross_${layoutAmounts.total_gross}_disagreed_with_text_total_gross_${textAmounts.total_gross}_text_preferred`]
+      : []),
+  ];
 
   const addTextField = (field: AmountField, value: number | undefined) => {
     if (value === undefined) return;
@@ -2412,7 +2478,7 @@ function referenceLineOverMax(line: string, overMax: (amount: number | undefined
   return extractAmountsFromLine(valueText).some(amount => overMax(amount) && !isLikelyYearAmount(amount, valueText));
 }
 
-function extractAmountsFromTextWithMetadata(text: string): ExtractedAmountsWithMetadata {
+function extractAmountsFromTextWithMetadata(text: string, ocr = false): ExtractedAmountsWithMetadata {
   const lines = text
     .split(/\r?\n/)
     .map(clampTextLine)
@@ -2432,6 +2498,7 @@ function extractAmountsFromTextWithMetadata(text: string): ExtractedAmountsWithM
   const componentAmounts: number[] = [];
   const netLabelAmounts: number[] = [];
   let bestExplicitGrossCandidate: { amount: number; score: number; lineIndex: number } | undefined;
+  const explicitGrossCandidates: Array<{ amount: number; score: number; lineIndex: number }> = [];
   let vatMetadata: AmountProvenanceMetadata | undefined;
   let netMetadata: AmountProvenanceMetadata | undefined;
   let grossMetadata: AmountProvenanceMetadata | undefined;
@@ -2489,6 +2556,7 @@ function extractAmountsFromTextWithMetadata(text: string): ExtractedAmountsWithM
       // another currency, so it is left to the (demoted) fallback pick.
       !cardholderCurrencyMismatch
     ) {
+      explicitGrossCandidates.push({ amount: classified.pickedGross, score: classified.score, lineIndex });
       if (!bestExplicitGrossCandidate || classified.score > bestExplicitGrossCandidate.score || (classified.score === bestExplicitGrossCandidate.score && classified.pickedGross > bestExplicitGrossCandidate.amount)) {
         bestExplicitGrossCandidate = { amount: classified.pickedGross, score: classified.score, lineIndex };
       }
@@ -2559,6 +2627,23 @@ function extractAmountsFromTextWithMetadata(text: string): ExtractedAmountsWithM
       RECEIPT_COMPONENT_LABEL_RE.test(classified.line.toLowerCase())
     ) {
       componentAmounts.push(classified.pickedGross);
+    }
+  }
+
+  // #65 part 3: on an OCR document a total that is the labelled net + VAT with
+  // its decimal point lost ("Arve summa 620" over "Tasumisele kuulub 6,20",
+  // net 5,00 + VAT 1,20) gives way to the other total label that prints that
+  // sum exactly. Without such a printed total the pick stays (and is held).
+  const grossNotes: string[] = [];
+  if (
+    ocr && bestExplicitGrossCandidate && totalNet !== undefined && totalVat !== undefined &&
+    netFromExplicitLine && vatFromExplicitLine && !vatFromNextLineOnly
+  ) {
+    const sum = roundMoney(totalNet + totalVat);
+    const confirmed = explicitGrossCandidates.find(candidate => Math.abs(candidate.amount - sum) < 0.005);
+    if (confirmed && isOcrDecimalShiftOf(bestExplicitGrossCandidate.amount, sum)) {
+      grossNotes.push(`ocr_decimal_shift_gross_${bestExplicitGrossCandidate.amount}_set_aside_for_labelled_total_${sum}_equal_to_net_plus_vat`);
+      bestExplicitGrossCandidate = confirmed;
     }
   }
 
@@ -2709,11 +2794,12 @@ function extractAmountsFromTextWithMetadata(text: string): ExtractedAmountsWithM
 
   const provenance = [netMetadata, vatMetadata, grossMetadata]
     .filter((entry): entry is AmountProvenanceMetadata => entry !== undefined);
-  const explicitAmountConflicts = explicitAmountConflictCodes(explicitAmounts, {
+  const { codes: explicitAmountConflicts, notes: conflictNotes } = explicitAmountConflictsOf(explicitAmounts, {
     net: totalNet,
     vat: totalVat,
     gross: totalGross,
-  });
+  }, ocr);
+  const notes = [...grossNotes, ...conflictNotes];
 
   return {
     total_net: totalNet,
@@ -2721,6 +2807,7 @@ function extractAmountsFromTextWithMetadata(text: string): ExtractedAmountsWithM
     total_gross: totalGross,
     vat_explicit: totalVat !== undefined && (vatFromExplicitLine || netFromExplicitLine),
     provenance,
+    ...(notes.length > 0 ? { extraction_notes: notes } : {}),
     ...(explicitAmountConflicts.length > 0 ? { explicit_amount_conflicts: explicitAmountConflicts } : {}),
     ...(netLabelAmounts.length > 0 ? { explicit_net_candidates: netLabelAmounts } : {}),
     ...(grossUnlabelled ? { gross_unlabelled: true } : {}),
@@ -2790,7 +2877,7 @@ function withTotalRowTripleNetVat(
 }
 
 export function extractAmountsWithMetadata(text: string, textItems?: readonly LayoutTextItem[]): ExtractedAmountsWithMetadata {
-  const textAmounts = extractAmountsFromTextWithMetadata(text);
+  const textAmounts = extractAmountsFromTextWithMetadata(text, isOcrDominant(textItems));
   if (!textItems || textItems.length === 0) return textAmounts;
   const layoutAmounts = extractAmountsFromLayout(textItems);
   if (!layoutAmounts) return textAmounts;

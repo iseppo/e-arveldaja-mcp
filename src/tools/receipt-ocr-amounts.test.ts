@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { LayoutTextItem } from "../document-identifiers.js";
-import { documentTextHazards } from "../document-reading-check.js";
+import { documentTextHazards, ocrDominantPages } from "../document-reading-check.js";
 import { makePacket } from "../__fixtures__/document-reading/make-packet.js";
 import { CREATION_GATING_EXTRACTION_SIGNALS } from "../invoice-extraction-fallback.js";
 import { extractReceiptFieldsFromText } from "./receipt-extraction.js";
@@ -14,22 +14,23 @@ import { buildExtractionConfidenceSignals } from "./receipt-inbox.js";
 
 interface Row { label?: string; value?: string; extra?: string }
 
-function ocrDocument(rows: readonly Row[], confidence = 0.93): { text: string; items: LayoutTextItem[] } {
+/** `confidence: null` builds the same layout as a text layer (no OCR confidences). */
+function ocrDocument(rows: readonly Row[], confidence: number | null = 0.93): { text: string; items: LayoutTextItem[] } {
   const items: LayoutTextItem[] = [];
   const lines: string[] = [];
   rows.forEach((row, index) => {
     const y = 100 + index * 14;
     const parts: string[] = [];
     if (row.label !== undefined) {
-      items.push({ text: row.label, x: 300, y, width: 120, height: 9, pageNum: 1, confidence });
+      items.push({ text: row.label, x: 300, y, width: 120, height: 9, pageNum: 1, ...(confidence !== null ? { confidence } : {}) });
       parts.push(row.label);
     }
     if (row.value !== undefined) {
-      items.push({ text: row.value, x: 500, y, width: 45, height: 9, pageNum: 1, confidence });
+      items.push({ text: row.value, x: 500, y, width: 45, height: 9, pageNum: 1, ...(confidence !== null ? { confidence } : {}) });
       parts.push(row.value);
     }
     if (row.extra !== undefined) {
-      items.push({ text: row.extra, x: 40, y, width: 200, height: 9, pageNum: 1, confidence });
+      items.push({ text: row.extra, x: 40, y, width: 200, height: 9, pageNum: 1, ...(confidence !== null ? { confidence } : {}) });
       parts.unshift(row.extra);
     }
     lines.push(parts.join("    "));
@@ -42,13 +43,16 @@ const HOLDING_SIGNALS: ReadonlySet<string> = new Set([
   "total_gross_conflict", "amounts_inconsistent", "vat_rate_implausible", "low_ocr_confidence",
 ]);
 
-function read(rows: readonly Row[]) {
-  const { text, items } = ocrDocument(rows);
+/** Extraction + holding signals of an OCR document (`native`: the same layout as a text layer, no confidences). */
+function read(rows: readonly Row[], { native = false }: { native?: boolean } = {}) {
+  const { text, items } = ocrDocument(rows, native ? null : 0.93);
   const fields = extractReceiptFieldsFromText(text, "scan.pdf", { textItems: items });
   const signals = Object.keys(buildExtractionConfidenceSignals(fields, { minOcrConfidence: fields.min_ocr_confidence }))
     .filter(signal => HOLDING_SIGNALS.has(signal));
   // The text hazards are computed on the caller's parse (textHazardSignals); the same lines here.
-  const hazards = documentTextHazards(makePacket(text.split("\n")).lines);
+  const lines = text.split("\n");
+  const packet = makePacket(lines, { items: lines.map(line => ({ text: line, ocr: !native })) });
+  const hazards = documentTextHazards(packet.lines, undefined, ocrDominantPages(packet));
   if (hazards.signed_amount_present) signals.push("signed_amount_present");
   return { fields, signals };
 }
@@ -154,4 +158,105 @@ describe("OCR amount picking: error patterns stay held (#65 part 3)", () => {
       { extra: "KARP 20X20 1 PC KM-ta 24 14,30" },
     ], { gross: 100.75, vat: 19.5 });
   });
+});
+
+const LOST_DECIMAL_GROSS: Row[] = [
+  ...HEADER,
+  { label: "Summa käibemaksuta:", value: "5,00 €" },
+  { label: "Käibemaks 24%:", value: "1,20 €" },
+  { label: "Arve summa:", value: "620 €" },
+  { label: "Tasumisele kuulub:", value: "6,20 €" },
+];
+const LOST_DECIMAL_NET: Row[] = [
+  ...HEADER,
+  { label: "Brutosumma", value: "8,72 €" },
+  { label: "Netosumma", value: "800 €" },
+  { label: "Käibemaks 9%", value: "0,72 €" },
+];
+const TENFOLD_VAT: Row[] = [
+  ...HEADER,
+  { label: "Subtotal", value: "245,50" },
+  { label: "VAT 24%", value: "589,2" },
+  { label: "Total", value: "304,42" },
+];
+
+describe("OCR amount picking: a lost decimal point confirmed by net + VAT = gross (#65 part 3)", () => {
+  it.each([
+    ["the gross (another total label prints net + VAT)", LOST_DECIMAL_GROSS, { net: 5, vat: 1.2, gross: 6.2 }],
+    ["the net (gross and VAT printed)", LOST_DECIMAL_NET, { net: 8, vat: 0.72, gross: 8.72 }],
+    ["the VAT, ten times too large (net and gross printed)", TENFOLD_VAT, { net: 245.5, vat: 58.92, gross: 304.42 }],
+  ])("%s: the right trio, no hold, a note", (_name, rows, trio) => {
+    const { fields, signals } = read(rows);
+    expect({ net: fields.total_net, vat: fields.total_vat, gross: fields.total_gross }).toEqual(trio);
+    expect(signals).toEqual([]);
+    expect(fields.extraction_notes?.some(note => note.startsWith("ocr_decimal_shift_"))).toBe(true);
+  });
+
+  it.each([
+    ["the gross", LOST_DECIMAL_GROSS],
+    ["the net", LOST_DECIMAL_NET],
+    ["the VAT", TENFOLD_VAT],
+  ])("a text-layer document with the same figures for %s stays held (native extraction unchanged)", (_name, rows) => {
+    const { signals } = read(rows, { native: true });
+    expect(signals).not.toEqual([]);
+  });
+
+  it("two shifted amounts are not repaired: one printed amount cannot confirm two", () => {
+    expectNeverWrittenWrong([
+      ...HEADER,
+      { label: "Subtotal", value: "2455" },
+      { label: "VAT 24%", value: "589,2" },
+      { label: "Total", value: "304,42" },
+    ], { gross: 304.42, vat: 58.92 });
+    const { signals } = read([
+      ...HEADER,
+      { label: "Subtotal", value: "2455" },
+      { label: "VAT 24%", value: "589,2" },
+      { label: "Total", value: "304,42" },
+    ]);
+    expect(signals).not.toEqual([]);
+  });
+
+  it("a total that is not a decimal shift of net + VAT keeps the conflict", () => {
+    const { signals } = read([
+      ...HEADER,
+      { label: "Summa käibemaksuta:", value: "5,00 €" },
+      { label: "Käibemaks 24%:", value: "1,20 €" },
+      { label: "Arve summa:", value: "621 €" },
+      { label: "Tasumisele kuulub:", value: "6,20 €" },
+    ]);
+    expect(signals).not.toEqual([]);
+  });
+});
+
+describe("OCR identifier fragments and table rules (#65 part 3)", () => {
+  const PREPAID_TRIO: Row[] = [
+    ...HEADER,
+    { label: "Net Amount:", value: "30.00 EUR" },
+    { label: "VAT (24.0%)", value: "7.20 EUR" },
+    { label: "TOTAL AMOUNT", value: "37.20 EUR" },
+  ];
+
+  it("a zero-led digit word (an IBAN group split by OCR) under a payment label is not an amount", () => {
+    const rows: Row[] = [...PREPAID_TRIO, { extra: "Use these details to pay EUR from" }, { extra: "0041" }];
+    expect(read(rows).signals).toEqual([]);
+    expect(read(rows).fields.total_gross).toBe(37.2);
+  });
+
+  it("an em dash between a line item and its amount on an OCR page is a table rule, not a minus sign", () => {
+    const rows: Row[] = [...PREPAID_TRIO, { extra: "1 aasta — 30.00 EUR" }];
+    expect(read(rows).signals).toEqual([]);
+  });
+
+  it("the same em dash on a text-layer page, or next to a credit word, stays a sign", () => {
+    expect(read([...PREPAID_TRIO, { extra: "1 aasta — 30.00 EUR" }], { native: true }).signals).toContain("signed_amount_present");
+    expect(read([...PREPAID_TRIO, { extra: "Kreeditarve 1 aasta — 30.00 EUR" }]).signals).toContain("signed_amount_present");
+  });
+
+  it.each(["1 aasta - 30.00 EUR", "1 aasta −30.00 EUR", "1 aasta – 30.00 EUR", "1 aasta (30.00) EUR"])(
+    "a hyphen, minus, en dash or parentheses stay signs on an OCR page: %s",
+    (line) => {
+      expect(read([...PREPAID_TRIO, { extra: line }]).signals).toContain("signed_amount_present");
+    },
+  );
 });
