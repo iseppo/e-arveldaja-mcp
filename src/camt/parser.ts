@@ -43,12 +43,14 @@ const xmlParser = new XMLParser({
  */
 function parseWellFormedXml(xml: string): unknown {
   // Blank lines before the XML declaration are a common export slip the parser has always read.
-  const validation = XMLValidator.validate(xml.replace(/^\uFEFF?\s+/, ""));
+  const leading = /^\uFEFF?\s+/.exec(xml)?.[0] ?? "";
+  const validation = XMLValidator.validate(xml.slice(leading.length));
   if (validation !== true) {
-    // The validator's own message quotes tag names from the file (untrusted text), so only the
-    // position is reported.
-    const { line, col } = validation.err;
-    throw new Error(`CAMT.053 XML is not well-formed (line ${line}, column ${col}). Export the statement from the bank again.`);
+    // The validator's message quotes tag names from the file (untrusted text); report only its fixed
+    // error code and the position, counted in the file as given.
+    const { code, line, col } = validation.err;
+    const fileLine = line + (leading.match(/\n/g)?.length ?? 0);
+    throw new Error(`CAMT.053 XML is not well-formed (${code}, line ${fileLine}, column ${col}). Export the statement from the bank again.`);
   }
   const parsed: unknown = xmlParser.parse(xml);
   // One top-level element (the XML declaration and other processing instructions aside) and never a
