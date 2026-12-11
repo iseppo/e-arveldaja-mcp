@@ -31,6 +31,7 @@ import { encodeMarkerTime } from "../settlement-time.js";
 import { preflightCamt053Xml } from "./parser.js";
 import { renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
+import { resetPendingCamtWritesForTests } from "./pending-writes.js";
 import type { CamtSkippedRow } from "./types.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -731,12 +732,28 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "write_outcome_pending" })]);
   });
 
+  it("a created row seen once and then missing from a later read keeps its day pending", async () => {
+    const env = setup();
+    expect((await env.importOnce(camtOf(M3))).created).toBe(1);
+    // A preview while the row is listed.
+    await env.dryRun(camtOf(M3));
+    const camtRow = env.ledger[0]!;
+    // Later reads omit it for a while.
+    env.api.transactions.listAll.mockImplementation(async () => env.ledger
+      .filter(row => row !== camtRow)
+      .map(row => ({ ...row, bank_ref_number: null, bank_account_no: null, type: "C" })));
+    const mcp = await env.importOnce(lhvOf(PERIOD_10_11, M3), PERIOD_10_11);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "write_outcome_pending" })]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
   it("re-reads the ledger before every write: a row of the other source that becomes visible mid-run is not written again", async () => {
     const env = setup();
     // An earlier CAMT import stored M3 (B); the API does not list it until after A's POST.
     expect((await env.importOnce(camtOf(M3))).created).toBe(1);
-    // A read that lists the row clears its pending record (§3.10); only then does it go missing from the list.
-    await env.dryRun(camtOf(M3));
+    // Imported by an earlier server process: this process holds no pending record for it.
+    resetPendingCamtWritesForTests();
     const camtRow = env.ledger[0]!;
     let visible = false;
     env.api.transactions.listAll.mockImplementation(async () => env.ledger

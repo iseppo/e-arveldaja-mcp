@@ -3,11 +3,12 @@ import type { Transaction } from "./types.js";
 
 // §3.10: days with a bank-row create whose outcome is unknown (timeout or
 // network error after the request was sent, or an answer that does not
-// decode), and days with a row created under a known id that a fresh list
-// read does not show yet (the API list can lag a POST). In process only (owner
+// decode), and days with a row created in this process. In process only (owner
 // decision): a restart takes longer than the commit delay it guards against.
-// Any later import in this process touching such a day holds it for review
-// until a fresh ledger read shows a row equal to the pending payload.
+// A record is kept for the rest of the process: its day is pending whenever a
+// fresh list read does not show its row (the API list can lag a POST, and a
+// row seen once can be missing from a later read). A record without an id
+// takes the id of the first row equal to its payload that a read shows.
 
 interface PendingWrite {
   /** The company's bank account on its API server (see camtPendingKey), not the credential. */
@@ -16,8 +17,8 @@ interface PendingWrite {
   readonly date: string;
   readonly amountCents: string;
   readonly description: string | null;
-  /** A created row's id: cleared when a fresh list read shows that id (else by payload). */
-  readonly transactionId?: number;
+  /** The row's id: known from the create, or adopted from the first read that shows the payload. */
+  transactionId?: number;
   /** The execute run that wrote it: that run does not hold its own day (see pendingCamtWriteDays). */
   readonly run?: object;
 }
@@ -44,11 +45,15 @@ export function recordPendingCamtWrite(write: {
   });
 }
 
+function listsRow(ledger: readonly Transaction[], id: number, dimension: number): boolean {
+  return ledger.some((row) => row.id === id && row.accounts_dimensions_id === dimension && row.is_deleted !== true);
+}
+
 /**
- * The pending days of this key and dimension, after clearing every
- * pending write that `ledger` (a fresh API read, never rows merged from memory)
- * shows as landed. `excludeRun`: the writes of that run do not hold a day
- * (the run accounts for its own rows), but they are cleared all the same.
+ * The pending days of this key and dimension on `ledger` (a fresh API read,
+ * never rows merged from memory): every record whose row the read does not
+ * show. `excludeRun`: the writes of that run do not hold a day (the run
+ * accounts for its own rows).
  */
 export function pendingCamtWriteDays(
   key: string,
@@ -56,19 +61,22 @@ export function pendingCamtWriteDays(
   ledger: readonly Transaction[],
   options: { readonly excludeRun?: object } = {},
 ): Set<string> {
-  for (let index = pendingWrites.length - 1; index >= 0; index--) {
-    const write = pendingWrites[index]!;
-    if (write.key !== key || write.dimension !== dimension) continue;
-    const landed = write.transactionId !== undefined
-      ? ledger.some((row) => row.id === write.transactionId && row.accounts_dimensions_id === dimension)
-      : ledger.some((row) => row.accounts_dimensions_id === dimension && row.is_deleted !== true &&
-        row.date === write.date && Number.isFinite(row.amount) && centsKey(row.amount) === write.amountCents &&
-        (row.description ?? null) === write.description);
-    if (landed) pendingWrites.splice(index, 1);
+  const mine = pendingWrites.filter((write) => write.key === key && write.dimension === dimension);
+  const claimed = new Set(mine.flatMap((write) => write.transactionId !== undefined ? [write.transactionId] : []));
+  for (const write of mine) {
+    if (write.transactionId !== undefined) continue;
+    const row = ledger.find((candidate) => candidate.id !== undefined && !claimed.has(candidate.id) &&
+      candidate.accounts_dimensions_id === dimension && candidate.is_deleted !== true &&
+      candidate.date === write.date && Number.isFinite(candidate.amount) && centsKey(candidate.amount) === write.amountCents &&
+      (candidate.description ?? null) === write.description);
+    if (row?.id !== undefined) {
+      write.transactionId = row.id;
+      claimed.add(row.id);
+    }
   }
-  return new Set(pendingWrites
-    .filter((write) => write.key === key && write.dimension === dimension &&
-      (options.excludeRun === undefined || write.run !== options.excludeRun))
+  return new Set(mine
+    .filter((write) => (options.excludeRun === undefined || write.run !== options.excludeRun) &&
+      (write.transactionId === undefined || !listsRow(ledger, write.transactionId, dimension)))
     .map((write) => write.date));
 }
 
