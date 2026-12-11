@@ -260,6 +260,22 @@ describe("OCR identifier fragments and table rules (#65 part 3)", () => {
     expect(read([...HEADER, { label: "Summa km-ta:", value: "0,40" }, { label: "KM 24%:", value: "0,10" }, { label: "Kokku:", value: "050" }]).signals).not.toEqual([]);
   });
 
+  it.each([
+    ["Kokku: 2 000 EUR", 2000], ["Kokku: 1 050 EUR", 1050], ["Kokku: 1\u00A0050 EUR", 1050], ["Kokku: 2\u202F000 EUR", 2000],
+    ["Kokku: 1 050,00 EUR", 1050], ["Kokku: 0,50 EUR", 0.5],
+  ] as const)("a thousands group on a one-item OCR line is part of the amount, never blanked: %s", (line, gross) => {
+    const { fields, signals } = read([...HEADER, { extra: line }]);
+    if (fields.total_gross !== gross) expect(signals, `gross ${fields.total_gross} must be held`).not.toEqual([]);
+    expect([2, 1]).not.toContain(fields.total_gross);
+    expect(fields.total_gross).toBe(gross);
+  });
+
+  it("a thousands-group trio on one-item OCR lines reads and reconciles", () => {
+    const { fields, signals } = read([...HEADER, { extra: "Summa km-ta: 1 612,90" }, { extra: "KM 24%: 387,10" }, { extra: "Tasuda: 2 000 EUR" }]);
+    expect(fields).toMatchObject({ total_net: 1612.9, total_vat: 387.1, total_gross: 2000 });
+    expect(signals).toEqual([]);
+  });
+
   it.each(["Kokku — 51,09", "Summa kokku — 51,09", "Käibemaks 24% — 9,89", "Total — 51,09"])(
     "an em dash before a total or VAT amount stays a sign on an OCR page: %s",
     (line) => {
@@ -351,6 +367,33 @@ describe("field-level OCR confidence gate (#65 part 3 B)", () => {
     expect(weakRead.fields.invoice_date).toBe("2026-05-12");
     expect(weakRead.signals.low_field_ocr_confidence_fields).toEqual(["invoice_date"]);
     expect(readWithWeakWord({}, { dateWords: [[first, 0.95], [second, 0.95]] }).signals.low_field_ocr_confidence).toBeUndefined();
+  });
+
+  it("when the date is printed twice, the weaker word is used", () => {
+    const word = (text: string, x: number, y: number, confidence = 0.95): LayoutTextItem => ({ text, x, y, width: text.length * 6, height: 9, pageNum: 1, confidence });
+    const items = [
+      word("Näidis Kaubandus OÜ", 40, 40), word("Arve nr KX-5521", 40, 60), word("Kuupäev", 40, 74), word("12.05.2026", 120, 74),
+      word("Summa km-ta", 300, 120), word("50,00", 500, 120), word("Käibemaks 24%", 300, 134), word("12,00", 500, 134),
+      word("Kokku EUR", 300, 148), word("62,00", 500, 148), word("Tarne 12.05.2026", 40, 170, 0.3),
+      ...Array.from({ length: 12 }, (_, index) => word(`Rida ${index + 1} kaup`, 40, 200 + index * 12)),
+    ];
+    const text = ["Näidis Kaubandus OÜ", "Arve nr KX-5521", "Kuupäev    12.05.2026", "Summa km-ta    50,00", "Käibemaks 24%    12,00",
+      "Kokku EUR    62,00", "Tarne 12.05.2026", ...Array.from({ length: 12 }, (_, index) => `Rida ${index + 1} kaup`)].join("\n");
+    const fields = extractReceiptFieldsFromText(text, "scan.jpg", { textItems: items });
+    expect(fields.invoice_date).toBe("2026-05-12");
+    expect(fields.low_field_ocr_confidence_fields).toEqual(["invoice_date"]);
+  });
+
+  it("a split date joins only date-like words close together: a weak label or a far column word is left out", () => {
+    // "Kuupäev:" (weak, no digit) before the split date is not part of it.
+    const near = readWithWeakWord({}, { dateWords: [["12.", 0.95], ["05.2026", 0.95]] });
+    expect(near.signals.low_field_ocr_confidence).toBeUndefined();
+    const word = (text: string, x: number, confidence = 0.95): LayoutTextItem => ({ text, x, y: 74, width: text.length * 6, height: 9, pageNum: 1, confidence });
+    const items = [word("Kuupäev:", 40, 0.2), word("12.", 100), word("05.2026", 120), word("2026", 400, 0.2)];
+    const text = "Kuupäev:    12.05.2026";
+    const fields = extractReceiptFieldsFromText(text, "scan.jpg", { textItems: items });
+    const date = (fields.field_provenance ?? []).find(entry => entry.field === "invoice_date");
+    expect(date?.confidence).toBe(0.95);
   });
 
   it("a gross whose OCR word is not located (split over two words) is reported in a note, not held", () => {

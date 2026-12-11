@@ -2487,16 +2487,22 @@ function referenceLineOverMax(line: string, overMax: (amount: number | undefined
   return extractAmountsFromLine(valueText).some(amount => overMax(amount) && !isLikelyYearAmount(amount, valueText));
 }
 
+const OCR_STANDALONE_ZERO_LED_RE =
+  /(?<![\d.,'\u2019])(?<!\d[ \t\u00A0\u202F\u2009])0\d+(?!\d|[.,'\u2019]\d|[ \t\u00A0\u202F\u2009]\d)/g;
+
 function extractAmountsFromTextWithMetadata(text: string, ocr = false): ExtractedAmountsWithMetadata {
   const lines = text
     .split(/\r?\n/)
     .map(clampTextLine)
     .filter(Boolean)
-    // OCR: a zero-led whole number ("0041", "050") is an identifier fragment
-    // or a misread amount, never a printed amount; it is blanked (same length,
-    // line indexes kept) so the value goes missing and is held, as in
-    // buildLayoutCells.
-    .map(line => ocr ? line.replace(/(?<![\d.,])0\d+(?![\d]|[.,]\d)/g, match => " ".repeat(match.length)) : line);
+    // OCR: a standalone zero-led whole number ("0041", "050") is an
+    // identifier fragment or a misread amount, never a printed amount; it is
+    // blanked (same length, line indexes kept) so the value goes missing and
+    // is held, as in buildLayoutCells. A thousands group is not standalone:
+    // a zero-led group after a digit and a space, NBSP, thin space, apostrophe,
+    // dot or comma ("2 000", "1 050", "2'000", "2.000") or before another
+    // digit group ("050 000") is kept.
+    .map(line => ocr ? line.replace(OCR_STANDALONE_ZERO_LED_RE, match => " ".repeat(match.length)) : line);
 
   let totalGross: number | undefined;
   let totalVat: number | undefined;
@@ -3984,19 +3990,32 @@ function findTextItemForStringValue(value: string | undefined, textItems?: reado
 // A date is printed in many forms ("12.05.2026", "12/05/2026", "May 12,
 // 2026"), so the item is found by the printed date that normalizes to the
 // ISO value, not by the ISO string. OCR may split one date over adjacent
-// words on a row ("12." + "05.2026", "May" + "12," + "2026"); the joined run
-// then carries its weakest word's confidence.
+// words on a row ("12." + "05.2026", "May" + "12," + "2026"); a joined run
+// takes only date-like words (a digit or a month name) at most two character
+// widths apart, and carries its weakest word's confidence. When several words
+// print the date, the weakest one is used (fail-closed for the field gate).
 const DATE_TOKEN_RE = new RegExp(`(?:${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})`, "giu");
 
 function textHasDateValue(text: string, value: string): boolean {
   return [...text.matchAll(DATE_TOKEN_RE)].some(match => normalizeDate(match[0]) === value);
 }
 
+function isDateWord(text: string): boolean {
+  return /\d/.test(text) || MONTH_NAME_TO_NUMBER[text.trim().replace(/[.,]$/, "").toLowerCase()] !== undefined;
+}
+
+function weakestItem(items: readonly LayoutTextItem[]): LayoutTextItem | undefined {
+  return items.reduce<LayoutTextItem | undefined>((weakest, item) =>
+    weakest === undefined || (item.confidence ?? 1) < (weakest.confidence ?? 1) ? item : weakest, undefined);
+}
+
 function findTextItemForDateValue(value: string | undefined, textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
   if (!value || !textItems || textItems.length === 0) return undefined;
-  const single = textItems.find(item => textHasDateValue(item.text, value));
-  if (single) return single;
+  const singles = textItems.filter(item => textHasDateValue(item.text, value));
+  if (singles.length > 0) return weakestItem(singles);
+  const runs: LayoutTextItem[] = [];
   for (const [index, first] of textItems.entries()) {
+    if (!isDateWord(first.text)) continue;
     const row = textItems
       .filter((item, other) => other !== index
         && (item.pageNum ?? 1) === (first.pageNum ?? 1)
@@ -4005,20 +4024,23 @@ function findTextItemForDateValue(value: string | undefined, textItems?: readonl
       .sort((left, right) => left.x - right.x);
     const run = [first];
     for (const next of row.slice(0, 3)) {
+      const previous = run.at(-1)!;
+      const charWidth = previous.width / Math.max(1, previous.text.length);
+      if (!isDateWord(next.text) || next.x - (previous.x + previous.width) > 2 * charWidth) break;
       run.push(next);
       const joined = run.map(item => item.text.trim());
       if (!textHasDateValue(joined.join(" "), value) && !textHasDateValue(joined.join(""), value)) continue;
       const confidences = run.map(item => item.confidence).filter((confidence): confidence is number => confidence !== undefined);
-      const last = run.at(-1)!;
-      return {
+      runs.push({
         ...first,
         text: joined.join(" "),
-        width: last.x + last.width - first.x,
+        width: next.x + next.width - first.x,
         ...(confidences.length > 0 ? { confidence: Math.min(...confidences) } : {}),
-      };
+      });
+      break;
     }
   }
-  return undefined;
+  return weakestItem(runs);
 }
 
 function findTextItemForAmountValue(value: number, lineIndex: number | undefined, lines: readonly string[], textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
