@@ -5688,7 +5688,10 @@ describe("apostrophe thousands marks (2'000)", () => {
     text, x, y, width, height: 12, pageNum: 1, ...(confidence !== undefined ? { confidence } : {}),
   });
 
-  it.each(["Kokku: 2'000 EUR", "Kokku: 2’000 EUR", "Kokku: 2’000.50 EUR", "Kokku: 2ʼ000,50 EUR", "Kokku: 1'234'567.00", "Kokku: 2'00 EUR"])(
+  it.each([
+    "Kokku: 2'000 EUR", "Kokku: 2’000 EUR", "Kokku: 2’000.50 EUR", "Kokku: 2ʼ000,50 EUR", "Kokku: 1'234'567.00", "Kokku: 2'00 EUR",
+    "Kokku: 2‘000 EUR", "Kokku: 2′000 EUR", "Kokku: 2`000 EUR", "Kokku: 2´000 EUR", "Kokku: 2 '000 EUR", "Kokku: 2' 000 EUR", "Kokku: 2 ’ 000 EUR",
+  ])(
     "%s yields no amount instead of a fragment",
     line => {
       expect(extractAmountsFromLine(line)).toEqual([]);
@@ -5701,7 +5704,7 @@ describe("apostrophe thousands marks (2'000)", () => {
     expect(extractAmountsFromLine("Kokku: 2 000,00 EUR")).toEqual([2000]);
   });
 
-  it.each(["Kokku: 2'000 EUR", "Kokku: 2’000.50 EUR"])("%s never becomes a labelled gross (text layer)", line => {
+  it.each(["Kokku: 2'000 EUR", "Kokku: 2’000.50 EUR", "Kokku: 2‘000 EUR", "Kokku: 2′000 EUR", "Kokku: 2`000 EUR", "Kokku: 2´000 EUR", "Kokku: 2 '000 EUR", "Kokku: 2' 000 EUR"])("%s never becomes a labelled gross (text layer)", line => {
     const result = extractReceiptFieldsFromText(`Näidis OÜ\n${line}`, "arve.pdf");
     expect(result.total_gross).toBeUndefined();
     const withOtherNumber = extractReceiptFieldsFromText(`Näidis OÜ\nArve nr 5\n${line}`, "arve.pdf");

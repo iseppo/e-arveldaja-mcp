@@ -861,8 +861,10 @@ function blankProvenIdentifiers(text: string): string {
   });
 }
 
-const APOSTROPHE_DIGIT_BEFORE_RE = /\d['’ʼ]$/;
-const APOSTROPHE_DIGIT_AFTER_RE = /^['’ʼ]\d/;
+// Apostrophe-like marks seen as thousands marks (typed, typographic, OCR):
+// ' ’ ‘ ʼ ′ ´ `, with at most one space on either side.
+const APOSTROPHE_DIGIT_BEFORE_RE = /\d\s?['’‘ʼ′´`]\s?$/;
+const APOSTROPHE_DIGIT_AFTER_RE = /^\s?['’‘ʼ′´`]\s?\d/;
 
 /** extractAmountsFromLine before de-duplication: one value per amount token. */
 function extractAmountTokensFromLine(
@@ -887,8 +889,8 @@ function extractAmountTokensFromLine(
     // this reader does not resolve (OCR also renders a decimal comma as one).
     // Neither side is an amount, so the value goes missing and is held instead
     // of reading as 2 or 0.50.
-    if (APOSTROPHE_DIGIT_BEFORE_RE.test(line.slice(Math.max(0, start - 2), start)) ||
-      APOSTROPHE_DIGIT_AFTER_RE.test(line.slice(start + raw.length, start + raw.length + 2))) {
+    if (APOSTROPHE_DIGIT_BEFORE_RE.test(line.slice(Math.max(0, start - 4), start)) ||
+      APOSTROPHE_DIGIT_AFTER_RE.test(line.slice(start + raw.length, start + raw.length + 4))) {
       return false;
     }
     const next = line.slice(start + raw.length).trimStart();
