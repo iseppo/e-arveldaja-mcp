@@ -1,4 +1,5 @@
 import { retainedEarningsAccounts, shareCapitalAccountsTouched } from "../equity-journal-guard.js";
+import { AccountingRulesInvalidError } from "../accounting-rules.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { safeJsonParse, tagNotes } from "../tools/crud-tools.js";
@@ -1058,7 +1059,39 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         transactions: group.transactions,
         owner_counterparties: ownerCounterparties,
       });
-      const resolved = await resolveClassificationSuggestion(api, context, clients, group, classification);
+      let resolved: Awaited<ReturnType<typeof resolveClassificationSuggestion>>;
+      try {
+        resolved = await resolveClassificationSuggestion(api, context, clients, group, classification);
+      } catch (error) {
+        if (!(error instanceof AccountingRulesInvalidError)) throw error;
+        // An unreadable rule file could decide this group: hold it for review
+        // (never fall back to history or a weaker rule); other groups go on.
+        // Apply re-resolves and refuses it before any change.
+        classifiedGroups.push({
+          category: classification.category,
+          apply_mode: "review_only",
+          normalized_counterparty: group.normalized_counterparty,
+          display_counterparty: group.display_counterparty,
+          recurring: classification.recurring,
+          similar_amounts: classification.similar_amounts,
+          total_amount: roundMoney(group.transactions.reduce((sum, transaction) => sum + transaction.amount, 0)),
+          suggested_booking: { source: "fallback", reason: error.message },
+          reasons: classification.reasons,
+          rules_error: error.message,
+          transactions: group.transactions.map(transaction => ({
+            id: transaction.id,
+            type: transaction.type,
+            amount: transaction.amount,
+            date: transaction.date,
+            description: transaction.description ?? undefined,
+            bank_account_name: transaction.bank_account_name ?? undefined,
+            bank_subtype: transaction.bank_subtype,
+            accounts_dimensions_id: transaction.accounts_dimensions_id,
+            clients_id: transaction.clients_id,
+          })),
+        });
+        continue;
+      }
       let applyMode = resolved.applyMode;
       let suggestion = resolved.suggestion;
       // Precedence: statutory category > saved rule > transaction history >

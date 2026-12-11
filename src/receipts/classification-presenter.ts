@@ -265,7 +265,7 @@ export function renderClassificationAnalysisCompact(
       item_id: wrapUntrustedOcr(group.display_counterparty) ?? "",
       code: "needs_review",
       // Unresolved bank history: the reason is server-authored (counts and account ids only).
-      message: `Group classified as ${group.category} needs manual review before booking (apply_mode ${group.apply_mode}).${group.suggested_booking.counterparty_history ? ` ${group.suggested_booking.reason}` : ""}`,
+      message: `Group classified as ${group.category} needs manual review before booking (apply_mode ${group.apply_mode}).${group.suggested_booking.counterparty_history ? ` ${group.suggested_booking.reason}` : ""}${group.rules_error ? ` ${group.rules_error}` : ""}`,
     })),
     "the standard/full profile lists every group; or narrow date_from/date_to to see them here.",
   );

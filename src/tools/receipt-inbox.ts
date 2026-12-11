@@ -157,6 +157,8 @@ export interface ClassifiedTransactionGroupResult {
   suggested_booking: ClassifiedTransactionSuggestion;
   reasons: string[];
   review_guidance?: ReviewGuidance;
+  /** An unreadable saved-rule file could decide this group (it is review-only until fixed). */
+  rules_error?: string;
   transactions: Array<{
     id?: number;
     type: string;
