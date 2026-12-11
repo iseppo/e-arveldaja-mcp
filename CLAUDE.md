@@ -651,8 +651,9 @@ legitimate identical payments are possible).
   `write_outcome_pending`; `camt_legacy_row_day` when a P3 match consumed a
   legacy row, which may be a leg stored before `l=`). Execute re-reads the
   ledger and journals under the row lock before every create and re-runs this
-  on that read, leaving out the run's own rows (`changed_since_preview`). An indeterminate create records its
-  day in an in-process pending set (`src/camt/pending-writes.ts`, keyed by the
+  on that read, leaving out the run's own rows (`changed_since_preview`). An indeterminate create (or one
+  whose answer does not decode), and a created row until a fresh list read shows
+  its id, records its day in an in-process pending set (`src/camt/pending-writes.ts`, keyed by the
   API server + statement IBAN, not the credential) until a fresh read shows the row. MCP rows never set `clients_id`; acknowledgements never
   apply to them; `accounting_inbox` does not read them. The one-time LHV MCP tip
   (`src/lhv/lhv-tip.ts`) is presentation only, never on execute.

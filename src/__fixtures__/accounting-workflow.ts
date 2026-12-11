@@ -26,6 +26,8 @@ export interface MockAccountingWorkflowApi {
     listAll: ReturnType<typeof vi.fn>;
     listAllWithPostings: ReturnType<typeof vi.fn>;
     invalidateListCache: ReturnType<typeof vi.fn>;
+    /** A distinct API server per fixture: each fixture API is its own company (CAMT pending writes key on it). */
+    apiBaseUrl?: string;
   };
   products: Record<string, never>;
   saleInvoices: {
@@ -100,6 +102,8 @@ export function getRegisteredToolHandler(server: MockToolServer, toolName: strin
   return registration[2];
 }
 
+let fixtureApiCount = 0;
+
 export function createAccountingWorkflowApi(options: AccountingWorkflowApiOptions = {}): MockAccountingWorkflowApi & ApiContext {
   const write = (result: unknown) => options.allowWrites
     ? vi.fn().mockResolvedValue(result)
@@ -117,6 +121,7 @@ export function createAccountingWorkflowApi(options: AccountingWorkflowApiOption
       listAll: vi.fn().mockResolvedValue([]),
       listAllWithPostings: vi.fn().mockResolvedValue([]),
       invalidateListCache: vi.fn(),
+      apiBaseUrl: `https://fixture-${++fixtureApiCount}.invalid/v1`,
       ...options.journals,
     },
     products: {},

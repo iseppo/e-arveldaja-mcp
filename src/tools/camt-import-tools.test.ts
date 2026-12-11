@@ -1,4 +1,5 @@
 import { readFile } from "fs/promises";
+import { resetPendingCamtWritesForTests } from "../camt/pending-writes.js";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -3364,6 +3365,9 @@ describe("camt plan-bound execution", () => {
     })).content[0]!.text);
     expect(done.result.mode).toBe("EXECUTED");
     expect(api.transactions.create).toHaveBeenCalledTimes(1);
+    // The mocked ledger never lists that row, so its day stays pending (§3.10);
+    // the checks below are about plan scope, so forget it.
+    resetPendingCamtWritesForTests();
 
     // A CAMT handle consumed under a different domain (Wise/reconciliation) is rejected.
     const handle2 = await issueCamtPlanHandle(inboxImport, { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 });

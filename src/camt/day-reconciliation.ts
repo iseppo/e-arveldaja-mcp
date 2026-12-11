@@ -329,7 +329,7 @@ export function dayHoldReason(code: CamtDayHoldCode, day: string, ledgerIds: rea
   const rows = ledgerIds.length > 0 ? ` Unmatched ledger rows that day: ${ledgerIds.join(", ")}.` : "";
   switch (code) {
     case WRITE_OUTCOME_PENDING:
-      return `An earlier write on ${day} in this session ended without a confirmed outcome; the day is held until that row is seen in the ledger. Not created.`;
+      return `An earlier write on ${day} in this session ended without a confirmed outcome, or its row is not listed by the API yet; the day is held until that row is seen in the ledger. Not created.`;
     case PROVISIONAL_DAY:
       return `${day} is today: the bank may still add rows, so only rows matched by their bank reference are recognised. Not created; import this day again tomorrow.`;
     case CAMT_BOOKING_DATE_MISMATCH:

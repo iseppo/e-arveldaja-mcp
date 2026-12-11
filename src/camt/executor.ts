@@ -865,6 +865,8 @@ export async function executeCamtImport(
     readonly changedSincePreview: ReadonlySet<ParsedCamtEntry>;
   }
   const createdThisRun: Transaction[] = [];
+  /** Tags this run's pending records: they do not hold its own later rows. */
+  const runToken = {};
   const loadFreshRunState = async (): Promise<FreshRunState | { readonly error_code: string }> => {
     api.transactions.invalidateListCache();
     const listed = (await api.transactions.listAll()).filter(isNonVoidTransaction);
@@ -927,7 +929,7 @@ export async function executeCamtImport(
       ledgerTransactions: external,
       dimension: accountsDimensionsId,
       context: dayContext,
-      pendingDays: pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, ledger),
+      pendingDays: pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, listed, { excludeRun: runToken }),
       proofs: crossSource.proofs,
     });
     const changedSincePreview = new Set<ParsedCamtEntry>();
@@ -1033,6 +1035,18 @@ export async function executeCamtImport(
       // Merged into every later fresh read of this run, so a later row sees it
       // even before the API lists it.
       createdThisRun.push({ ...descriptor.payload, id: knownId, status: "PROJECT", accounts_dimensions_id: accountsDimensionsId } as Transaction);
+      // §3.10 beyond this run: until a fresh list read shows the row (by id, or
+      // by payload when no usable id came back), a later import in this process
+      // treats its day as pending; the API list can lag the POST.
+      recordPendingCamtWrite({
+        key: camtPendingKey(api, loaded.statement_metadata.iban),
+        dimension: accountsDimensionsId,
+        date: descriptor.entry.date,
+        amount: descriptor.entry.amount,
+        description: descriptor.payload.description,
+        ...(knownId > 0 ? { transactionId: knownId } : {}),
+        run: runToken,
+      });
       if (typeof createdId === "number" && Number.isSafeInteger(createdId) && createdId > 0) {
         createdApiIdByIndex.set(index, createdId);
         return { outcome: "completed", known_objects: [{ entity_type: "transaction", entity_id: createdId, outcome: "created" }] };

@@ -600,6 +600,27 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "write_outcome_pending" })]);
   });
 
+  it("a created row the API does not list yet holds its day for a later import until its id is listed", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    let created: Record<string, unknown> | undefined;
+    env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+      created = payload;
+      return { code: 200, created_object_id: 512, messages: [] };
+    });
+    expect((await env.importOnce(camtInput([movementAsCamtEntry(M1)], day.from, day.to))).created).toBe(1);
+    expect(env.ledger).toHaveLength(0);
+    // The run has returned; the list still lags the POST.
+    const mcp = await env.importOnce(lhvOf(day, M1), day);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "write_outcome_pending" })]);
+    // Listed at last under its id: the hold clears and the row is recognised.
+    env.ledger.push({ ...created!, id: 512, status: "PROJECT", is_deleted: false });
+    const later = await env.importOnce(lhvOf(day, M1), day);
+    expect(later.created).toBe(0);
+    expect(later.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [512] })]);
+  });
+
   it("a pending day survives a switch to another credential of the same company", async () => {
     const credentialA = setup();
     const credentialB = setup();
@@ -621,6 +642,8 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     const env = setup();
     // An earlier CAMT import stored M3 (B); the API does not list it until after A's POST.
     expect((await env.importOnce(camtOf(M3))).created).toBe(1);
+    // A read that lists the row clears its pending record (§3.10); only then does it go missing from the list.
+    await env.dryRun(camtOf(M3));
     const camtRow = env.ledger[0]!;
     let visible = false;
     env.api.transactions.listAll.mockImplementation(async () => env.ledger
