@@ -1677,9 +1677,12 @@ function stripFrontmatterQuotes(value: string): string {
   if (value.length >= 2) {
     const first = value[0];
     const last = value[value.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return value.slice(1, -1).replace(/\\"/g, '"');
-    }
+    // Double-quoted: only `\"` is an escape. Other backslashes stay literal so
+    // files written before the writer switched backslash values to single
+    // quotes (e.g. `"C:\new"`) keep reading exactly as they always did.
+    if (first === '"' && last === '"') return value.slice(1, -1).replace(/\\"/g, '"');
+    // Single-quoted (YAML): backslashes are literal, `''` is one quote.
+    if (first === "'" && last === "'") return value.slice(1, -1).replace(/''/g, "'");
   }
   return value;
 }
@@ -1705,6 +1708,9 @@ function parseFrontmatter(content: string): ParsedConcept {
       break;
     }
     const line = lines[index]!;
+    // An indented line belongs to the value above it (a nested mapping, list or
+    // block scalar). It must never become a top-level booking field.
+    if (/^\s/.test(line)) continue;
     const separator = line.indexOf(":");
     if (separator === -1) continue;
     const key = line.slice(0, separator).trim().toLowerCase();
@@ -1734,6 +1740,9 @@ function serializeFrontmatterValue(value: string | number): string {
     || /^[>|&*!%@`"'[\]{}?-]/.test(text)
     || YAML_AMBIGUOUS_SCALAR.test(text)
   ) {
+    // A double-quoted YAML scalar treats `\` as an escape, so a value with a
+    // backslash is single-quoted (backslashes literal, `'` doubled).
+    if (text.includes("\\")) return `'${text.replace(/'/g, "''")}'`;
     return `"${text.replace(/"/g, '\\"')}"`;
   }
   return text;
