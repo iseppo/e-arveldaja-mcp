@@ -219,10 +219,21 @@ export function findCrossSourceMatches(input: {
 }): CamtCrossSourceResult {
   const candidates = new Map<string, StoredCandidate[]>();
   const referenceCounts = new Map<string, number>();
+  // P2 needs the movement to be the only one of its second, amount and
+  // direction on both sides; text and references never tell such rows apart.
+  const secondKey = (source: string, date: string, time: string, amount: number, direction: string) =>
+    `${source}\0${date}\0${time}\0${centsKey(amount)}\0${direction}`;
+  const secondCounts = new Map<string, number>();
+  const countSecond = (key: string) => secondCounts.set(key, (secondCounts.get(key) ?? 0) + 1);
+  for (const entry of input.entries) {
+    const time = encodeMarkerTime(entry.settlement_time);
+    if (time !== undefined) countSecond(secondKey(entry.source === "lhv" ? "lhv" : "camt", entry.date, time, entry.amount, entry.direction));
+  }
   for (const row of input.ledger) {
     if (!isLiveRow(row, input.dimension)) continue;
     const stored = storedCandidate(row);
     if (!stored) continue;
+    if (stored.time !== undefined) countSecond(`stored\0${secondKey(stored.source, row.date, stored.time, row.amount, stored.direction)}`);
     if (stored.referenceKey !== undefined) {
       const key = `${stored.source}\0${stored.referenceKey}`;
       referenceCounts.set(key, (referenceCounts.get(key) ?? 0) + 1);
@@ -246,7 +257,11 @@ export function findCrossSourceMatches(input: {
       const references = referenceRelation(entry, stored);
       if (references === "differ") continue;
       const blocking = references === "unknown" ? { blocking: true as const } : {};
-      if (proofP2(entry, stored)) edges.push({ entry, row: stored.row.id, proof: "P2", ...blocking });
+      if (proofP2(entry, stored)) {
+        const crowded = (secondCounts.get(secondKey(entrySource, entry.date, stored.time!, entry.amount, entry.direction)) ?? 0) > 1 ||
+          (secondCounts.get(`stored\0${secondKey(stored.source, stored.row.date, stored.time!, stored.row.amount, stored.direction)}`) ?? 0) > 1;
+        edges.push({ entry, row: stored.row.id, proof: "P2", ...(crowded ? { blocking: true as const } : blocking) });
+      }
       else if (proofP3(entry, stored, shared)) edges.push({ entry, row: stored.row.id, proof: "P3", ...blocking });
       else if (isLegacyCamtRowFor(entry, stored) && storedTextIsPrefixOf(entry, stored)) {
         edges.push({ entry, row: stored.row.id, proof: "P3", blocking: true });

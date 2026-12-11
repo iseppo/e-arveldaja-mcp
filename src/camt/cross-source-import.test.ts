@@ -409,6 +409,24 @@ describe("references and counterparties", () => {
     expect(env.ledger).toHaveLength(1);
   });
 
+  it("two MCP rows of one second, amount and direction never P2-match a stored CAMT row, whatever their texts and references", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    // The interrupted CAMT import stored only A ("Rent"), its EndToEndId as the reference.
+    const camtA: CrossSourceMovement = { ...M1, id: 821, text: "Rent" };
+    const entryA = movementAsCamtEntry(camtA);
+    await env.importOnce(camtInput([{ ...entryA, legs: [{ amount: entryA.amount, text: "Rent", counterparty: SUPPLIER, ref: entryA.ref, endToEndId: "1234561" }] }], day.from, day.to));
+    expect(env.ledger).toHaveLength(1);
+    // LHV shows A under another text, and a distinct B ("Rent", customer reference 1234561) in the same second.
+    const lhvA: CrossSourceMovement = { ...M1, id: 821, text: "Invoice 442" };
+    const lhvB: CrossSourceMovement = { ...M1, id: 822, text: "Rent", reference: "1234561" };
+    const mcp = await env.importOnce(lhvOf(day, lhvA, lhvB), day);
+    expect(mcp.created).toBe(0);
+    expect(env.ledger).toHaveLength(1);
+    expect(mcp.skipped).toHaveLength(2);
+    expect(mcp.skipped.every(isDayReview)).toBe(true);
+  });
+
   it("a CAMT entry's EndToEndId never proves a stored MCP row whose customer reference equals it", async () => {
     const env = setup();
     const day = { from: "2026-03-10", to: "2026-03-10" };

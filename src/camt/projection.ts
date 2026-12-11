@@ -439,7 +439,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: ambiguousRows,
         reason: `More than one statement entry and ledger row of ${entry.date} could be this movement (transaction ${ambiguousRows.join(", ")}): ` +
-          "same second, amount and text. Not created and not skipped; compare that day with the bank statement.",
+          "same amount and direction, and nothing proves which row is which. Not created and not skipped; compare that day with the bank statement.",
         skip_code: CROSS_SOURCE_AMBIGUOUS,
       });
       continue;

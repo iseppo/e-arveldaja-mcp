@@ -643,7 +643,8 @@ legitimate identical payments are possible).
   unique proof: P1 source-scoped bank reference (journal labels too: a label
   counts only for the source of the journal's own marked bank row; a label of
   unknown source never proves an LHV entry), P2 equal `t=` + amount +
-  direction + byte-identical text (+ IBAN/reference), P3 an LHV entry against a
+  direction + byte-identical text (+ IBAN/reference), only when no other
+  row of that second, amount and direction exists on either side, P3 an LHV entry against a
   trusted, uncut legacy CAMT marker; each edge must be the only one of its entry
   and its row. Per (dimension, date), any unmatched ledger row holds every new
   entry of that day for review (`cross_source_unreconciled_day`; also
