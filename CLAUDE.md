@@ -665,7 +665,14 @@ legitimate identical payments are possible).
   in-process. Two server processes importing the same bank account at the same
   time are out of scope (the per-company write lock is in-process); a restart
   clears the pending set, which is accepted because a restart takes longer than
-  the commit delay it guards against.
+  the commit delay it guards against. Hand-editing a stored row's description to
+  remove its import marker (`src=`, `sig=`) is also out of scope: such a row
+  can then be matched as if it came from the other source. Known gap (owner
+  accepted): a V1-era CAMT row whose text was cut on a whitespace run can be
+  P3-matched to a different same-day MCP payment with that head text while the
+  real one is held (`camt_legacy_row_day`); nothing is created twice, and the
+  closing-balance tripwire on the dry run shows the gap (live-checked on a
+  synthetic run: difference = the held row) until the held row is resolved.
 - **Receipt attachment digests**: every successful purchase-invoice document
   upload (receipt batch, PDF / document booking, `attach_document`) records
   `{ sha256, entity_id, … }` in `receipt-attachment-digests.json` in the same
