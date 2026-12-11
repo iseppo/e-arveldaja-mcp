@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   extractRegistryCode,
   extractVatNumber,
@@ -342,10 +343,30 @@ describe("isValidIban (ibantools)", () => {
   });
 });
 
-describe("foreign VAT recognition (jsvat)", () => {
-  it("derives the prefixes from jsvat, with the printed GR / XI aliases and without EE", () => {
-    expect(FOREIGN_VAT_PREFIXES).toEqual(expect.arrayContaining(["DE", "EL", "GR", "CH", "GB", "XI", "EU", "NO"]));
-    expect(FOREIGN_VAT_PREFIXES).not.toContain("EE");
+describe("foreign VAT recognition", () => {
+  it("lists every foreign prefix, with the printed GR / XI aliases and without EE", () => {
+    expect(FOREIGN_VAT_PREFIXES).toEqual([
+      "AD", "AT", "BE", "BG", "BR", "CH", "CY", "CZ", "DE", "DK", "EL", "ES", "EU", "FI", "FR", "GB", "GR", "HR",
+      "HU", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "NO", "PL", "PT", "RO", "RS", "RU", "SE", "SI", "SK", "XI",
+    ]);
+  });
+
+  // Recorded from the jsvat 2.5.4 implementation this table replaced (every country format, cut short,
+  // lengthened, and with `-` `.` `/` inserted). Two deliberate differences, both toward holding more:
+  // a bare number with no country prefix (jsvat read it as an unprefixed Brazilian CNPJ) is no foreign
+  // VAT number, and a punctuated value is read with its punctuation dropped in the same way as the
+  // unpunctuated one (`EST-12345678` like `EST12345678`).
+  it("reads foreign VAT shapes as jsvat 2.5.4 did", () => {
+    const recorded = JSON.parse(
+      readFileSync(new URL("../testdata/foreign-vat-shape-jsvat-2.5.4.json", import.meta.url), "utf8"),
+    ) as Record<string, boolean>;
+    const changed = Object.entries(recorded).filter(([value, expected]) => isForeignVatShape(value) !== expected);
+    const unexplained = changed.filter(([value, expected]) =>
+      !(expected && /^[\d./-]+$/.test(value)) && !(!expected && value.replace(/[-./]/g, "") === "EST12345678"));
+    expect(unexplained).toEqual([]);
+    expect(changed).toHaveLength(64);
+    expect(isForeignVatShape("12345678901234")).toBe(false);
+    expect(isForeignVatShape("BR12345678901234")).toBe(true);
   });
 
   it("recognises a punctuated Swiss UID and a GR-prefixed Greek VAT", () => {
