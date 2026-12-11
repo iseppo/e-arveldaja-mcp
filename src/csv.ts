@@ -57,7 +57,8 @@ export function parseCSV(content: string, delimiter = ",", maxSize = CSV_MAX_SIZ
       pushRow();
       line++;
     } else if (quotedField) {
-      throw syntaxError(line, "unexpected text after a closing quote");
+      // Spaces or tabs may pad a quoted field up to the delimiter or line end.
+      if (ch !== " " && ch !== "\t") throw syntaxError(line, "unexpected text after a closing quote");
     } else if (ch === '"') {
       if (current.length > 0) throw syntaxError(line, "quote inside an unquoted field");
       inQuotes = true;

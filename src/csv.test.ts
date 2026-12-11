@@ -67,7 +67,12 @@ describe("parseCSV strict syntax", () => {
 
   it("rejects text after a closing quote", () => {
     expect(() => parseCSV('a,b\n1,"2"3')).toThrow(/CSV syntax error at line 2: unexpected text after a closing quote/);
-    expect(() => parseCSV('"a" ,b')).toThrow(/line 1: unexpected text after a closing quote/);
+    expect(() => parseCSV('"a" x,b')).toThrow(/line 1: unexpected text after a closing quote/);
+  });
+
+  it("allows spaces or tabs between a closing quote and the delimiter or line end", () => {
+    expect(parseCSV('"a" ,"b"\t\n"c"  \r\n1,2')).toEqual([["a", "b"], ["c"], ["1", "2"]]);
+    expect(parseCSV('"a"  ')).toEqual([["a"]]);
   });
 
   it("rejects a NUL (or any byte) right after a closing quote instead of ending the file there", () => {
