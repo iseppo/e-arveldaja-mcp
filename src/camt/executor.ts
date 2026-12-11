@@ -41,7 +41,6 @@ import {
   type CamtPlanReviewCommand,
 } from "../tools/camt-plan.js";
 import {
-  addToDuplicateLookup,
   buildBatchDuplicateKey,
   buildDuplicateLookup,
   findDuplicateTransactionIds,
@@ -843,11 +842,11 @@ export async function executeCamtImport(
       done.catch(failed);
     });
   };
-  // One UNCACHED ledger and journal read per run, under the lock and before
-  // the first write: a row or journal booked elsewhere (UI, another process)
-  // since the plan review blocks its row. The statement-wide holds (lossy
-  // identities, partial legacy groups) are computed once on it; the per-row
-  // checks then use the in-memory lookup, which every create updates.
+  // §3.6: an UNCACHED ledger and journal read under the lock before EVERY
+  // write: a row or journal booked elsewhere (UI, another process, an earlier
+  // import whose row became visible only now) since the plan review blocks its
+  // row. The rows this run created are merged in, so a row the API does not
+  // list yet still counts.
   interface FreshRunState {
     readonly lookup: ReturnType<typeof buildDuplicateLookup>;
     readonly lossyKeys: ReadonlySet<string>;
@@ -857,10 +856,12 @@ export async function executeCamtImport(
     /** §3.6: entries whose day or cross-source decision differs on the fresh ledger. */
     readonly changedSincePreview: ReadonlySet<ParsedCamtEntry>;
   }
-  let fresh: FreshRunState | { readonly error_code: string } | undefined;
+  const createdThisRun: Transaction[] = [];
   const loadFreshRunState = async (): Promise<FreshRunState | { readonly error_code: string }> => {
     api.transactions.invalidateListCache();
-    const ledger = (await api.transactions.listAll()).filter(isNonVoidTransaction);
+    const listed = (await api.transactions.listAll()).filter(isNonVoidTransaction);
+    const listedIds = new Set(listed.map(row => row.id));
+    const ledger = [...listed, ...createdThisRun.filter(row => row.id === -1 || !listedIds.has(row.id))];
     const lookup = buildDuplicateLookup(ledger, accountsDimensionsId);
     const entries = projection.parsed.entries;
     const lossyKeys = findLossyIdentityConflicts(entries, lookup, accountsDimensionsId);
@@ -890,20 +891,32 @@ export async function executeCamtImport(
       ledgerTransactions: ledger,
     });
     // §3.6: the cross-source matching and the day rule again, on the fresh
-    // ledger, before the first create. A descriptor of the preview whose entry
-    // is now matched, ambiguous or on a held day is not written.
-    const freshParsed = { ...projection.parsed, entries: freshEntries };
-    const crossSource = applyCrossSourceMatches(freshParsed, ledger, accountsDimensionsId);
+    // ledger, before every create. A descriptor of the preview whose entry is
+    // now matched, ambiguous or on a held day is not written. The rows this
+    // run created belong to their own entries, so they are left out here: the
+    // preview's decision is redone on the ledger as it now is apart from them.
+    const ownIds = new Set(createdThisRun.map(row => row.id));
+    const external = ledger.filter(row => !ownIds.has(row.id));
+    const externalLookup = buildDuplicateLookup(external, accountsDimensionsId);
+    const externalEntries = entries.map(entry => {
+      const ids = findDuplicateTransactionIds(
+        entry, externalLookup, projection.repeatedBankReferences, accountsDimensionsId,
+        exactKeyOccurrences.get(buildBatchDuplicateKey(entry)),
+      );
+      return { ...entry, duplicate: ids.length > 0, duplicate_transaction_ids: ids };
+    });
+    const freshParsed = { ...projection.parsed, entries: externalEntries };
+    const crossSource = applyCrossSourceMatches(freshParsed, external, accountsDimensionsId);
     const dayContext = buildCamtJournalCoverageContext({
       snapshot,
       dimensionId: accountsDimensionsId,
       entries: crossSource.parsed.entries,
-      ledgerTransactions: ledger,
+      ledgerTransactions: external,
     });
     const dayHolds = computeCamtDayHolds({
       parsed: crossSource.parsed,
       entries: crossSource.parsed.entries.filter(entry => (!dateFrom || entry.date >= dateFrom) && (!dateTo || entry.date <= dateTo)),
-      ledgerTransactions: ledger,
+      ledgerTransactions: external,
       dimension: accountsDimensionsId,
       context: dayContext,
       pendingDays: pendingCamtWriteDays(camtConnectionKey(api), accountsDimensionsId, ledger),
@@ -920,10 +933,8 @@ export async function executeCamtImport(
   const executionReport = await executeCamtCommands({
     count: projection.descriptors.length,
     prepareIndex: async index => {
-      if (fresh === undefined) {
-        await acquireRowLock();
-        fresh = await loadFreshRunState();
-      }
+      if (releaseRowLock === undefined) await acquireRowLock();
+      const fresh = await loadFreshRunState();
       if ("error_code" in fresh) return { outcome: "drift", error_code: fresh.error_code };
       const { lookup, lossyKeys, partial, coverageContext, bankAccounts, changedSincePreview } = fresh;
       const descriptor = projection.descriptors[index]!;
@@ -997,10 +1008,9 @@ export async function executeCamtImport(
       // The row exists now whether or not a usable id came back; -1 stands in
       // for an unknown id (the lookup only needs a truthy id to hold a key).
       const knownId = typeof createdId === "number" && Number.isSafeInteger(createdId) && createdId > 0 ? createdId : -1;
-      // Indexed into the run's lookup so a later row of this run sees it.
-      if (fresh !== undefined && !("error_code" in fresh)) {
-        addToDuplicateLookup(fresh.lookup, { ...descriptor.payload, id: knownId, status: "PROJECT" } as Transaction, accountsDimensionsId);
-      }
+      // Merged into every later fresh read of this run, so a later row sees it
+      // even before the API lists it.
+      createdThisRun.push({ ...descriptor.payload, id: knownId, status: "PROJECT", accounts_dimensions_id: accountsDimensionsId } as Transaction);
       if (typeof createdId === "number" && Number.isSafeInteger(createdId) && createdId > 0) {
         createdApiIdByIndex.set(index, createdId);
         return { outcome: "completed", known_objects: [{ entity_type: "transaction", entity_id: createdId, outcome: "created" }] };

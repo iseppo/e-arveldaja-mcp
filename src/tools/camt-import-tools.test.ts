@@ -2743,14 +2743,14 @@ describe("camt import tool", () => {
     expect(payload.execution.skipped[0]!.reconciliation).toEqual({ day: "2026-02-04", unmatched_statement_entries: 2, unmatched_ledger_transaction_ids: [501] });
   });
 
-  it("re-reads the ledger uncached once before the first write, so a duplicate booked elsewhere since the review still blocks", async () => {
+  it("re-reads the ledger uncached before every write, so a duplicate booked elsewhere since the review still blocks", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(twoDistinctRefXml());
     const { api, handler } = setupCamtTool();
     const plan_handle = await issueCamtPlanHandle(handler, { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 });
 
-    // Reads: execute-time projection, then the run's one fresh read under the
-    // lock. REF-B is booked elsewhere between the two.
+    // Reads: execute-time projection, then one fresh read under the lock
+    // before each write. REF-B is booked elsewhere after the projection.
     let ledgerReads = 0;
     api.transactions.listAll.mockImplementation(async () => (ledgerReads++ < 1 ? [] : [{
       id: 778, status: "PROJECT", is_deleted: false, accounts_dimensions_id: 7,
@@ -2764,13 +2764,13 @@ describe("camt import tool", () => {
     })).content[0]!.text);
 
     expect(api.transactions.create).toHaveBeenCalledTimes(1);
-    // The run's fresh read drops the 120 s list cache first.
-    expect(api.transactions.invalidateListCache).toHaveBeenCalledTimes(1);
-    expect(ledgerReads).toBe(2);
+    // Each fresh read drops the 120 s list cache first.
+    expect(api.transactions.invalidateListCache).toHaveBeenCalledTimes(2);
+    expect(ledgerReads).toBe(3);
     expect(payload.execution.execution_report!.stop_reason).toMatchObject({ command_id: "camt-create-1", category: "plan_drift" });
   });
 
-  it("reads the ledger and journals a constant number of times however many rows it creates", async () => {
+  it("reads the ledger and journals once more per row it creates (§3.6: a fresh read before every write)", async () => {
     const entry = (index: number) => `
       <Ntry>
         <Amt Ccy="EUR">${10 + index}.00</Amt>
@@ -2807,7 +2807,7 @@ describe("camt import tool", () => {
     };
     const one = await readCounts(1);
     const many = await readCounts(8);
-    expect(many).toEqual(one);
+    expect(many).toEqual({ ledger: one.ledger + 7, journals: one.journals + 7 });
   });
 
   it("still collapses the same bank-referenced entry repeated across the file", async () => {
@@ -3735,7 +3735,8 @@ describe("camt import — journals that already book the movement (F1)", () => {
     const payload = parseToolPayload<CamtImportFullPayload>((await handler({ ...args, execute: true, plan_handle })).content[0]!.text);
 
     expect(api.transactions.create).toHaveBeenCalledTimes(1);
-    expect(api.journals.invalidateListCache).toHaveBeenCalledTimes(1);
+    // One uncached journal read before each of the two writes.
+    expect(api.journals.invalidateListCache).toHaveBeenCalledTimes(2);
     expect(payload.execution.execution_report!.stop_reason).toMatchObject({
       command_id: "camt-create-1", category: "plan_drift", code: "journal_coverage_appeared",
     });

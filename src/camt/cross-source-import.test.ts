@@ -582,6 +582,28 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(third.created).toBe(1);
     expect(env.ledger).toHaveLength(2);
   });
+
+  it("re-reads the ledger before every write: a row of the other source that becomes visible mid-run is not written again", async () => {
+    const env = setup();
+    // An earlier CAMT import stored M3 (B); the API does not list it until after A's POST.
+    expect((await env.importOnce(camtOf(M3))).created).toBe(1);
+    const camtRow = env.ledger[0]!;
+    let visible = false;
+    env.api.transactions.listAll.mockImplementation(async () => env.ledger
+      .filter(row => visible || row !== camtRow)
+      .map(row => ({ ...row, bank_ref_number: null, bank_account_no: null, type: "C" })));
+    env.api.transactions.create.mockImplementation(async (payload: Record<string, unknown>) => {
+      visible = true;
+      return { code: 200, created_object_id: env.land(payload), messages: [] };
+    });
+    const dry = await env.dryRun(lhvOf(PERIOD_10_11, M1, M3), PERIOD_10_11);
+    expect(dry.payload.result.created_count).toBe(2);
+    const executed = await env.execute(lhvOf(PERIOD_10_11, M1, M3), PERIOD_10_11, dry.payload.result.plan_handle!);
+    expect(executed.payload.result.created_count).toBe(1);
+    expect(executed.payload.result.execution.execution_report!.stop_reason).toMatchObject({ category: "plan_drift", code: "changed_since_preview" });
+    // M1 once, M3 once (the CAMT row): nothing booked twice.
+    expect(env.ledger).toHaveLength(2);
+  });
 });
 
 describe("MCP-sourced rows", () => {
