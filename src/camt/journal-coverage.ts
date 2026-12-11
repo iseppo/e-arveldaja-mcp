@@ -8,6 +8,7 @@ import { toUtcDay } from "../date-utils.js";
 import type { AccountDimension, BankAccount, Journal } from "../types/api.js";
 import {
   bankReferenceLookupKey,
+  extractCamtDescriptionMetadata,
   findRepeatedBankReferences,
   journalDocumentReferenceKeys,
   isTrustedCamtDescriptionMetadata,
@@ -199,7 +200,7 @@ function assignInterAccountJournals(
     const candidates = resolvers.flatMap(({ journal, resolver }) => {
       const match = resolver.resolveInterAccount(query, { consume: false });
       return match.status === "matched" && journalBooksEntryExactly(journal.id!, entry, context) &&
-        !contradictsSourceTransaction(journal, bankReferenceLookupKey(entry.bank_reference) ?? input.entryReferenceKeys?.[index], context)
+        !contradictsSourceTransaction(journal, entry, bankReferenceLookupKey(entry.bank_reference) ?? input.entryReferenceKeys?.[index], context)
         ? [{ id: journal.id!, gap: Math.abs(toUtcDay(journal.effective_date) - toUtcDay(entry.date)) / 86_400_000 }]
         : [];
     });
@@ -259,9 +260,25 @@ export function journalBooksEntryExactly(journalId: number, entry: ParsedCamtEnt
   return bankNetCents(journal, context) === (entry.direction === "CRDT" ? 1 : -1) * cents(entry.amount);
 }
 
-/** A same-dimension transaction journal whose source transaction carries another bank reference. */
-function contradictsSourceTransaction(journal: Journal, entryKey: string | undefined, context: CamtJournalCoverageContext): boolean {
+/**
+ * The statement source of a journal's own bank row (a same-dimension
+ * TRANSACTION journal whose row carries a trusted marker): "lhv" for `src=lhv`,
+ * else "camt"; undefined when it cannot be told (a manual journal, an unmarked row).
+ */
+function journalStatementSource(journal: Journal, context: CamtJournalCoverageContext): "lhv" | "camt" | undefined {
+  if (journal.operation_type !== "TRANSACTION" || journal.operations_id == null) return undefined;
+  const source = context.sameDimensionTransactions.get(journal.operations_id);
+  if (!source) return undefined;
+  const metadata = extractCamtDescriptionMetadata(source.description);
+  if (!isTrustedCamtDescriptionMetadata(source, metadata)) return undefined;
+  return metadata.source === "lhv" ? "lhv" : "camt";
+}
+
+/** A same-dimension transaction journal whose source transaction carries another bank reference (or comes from the other statement source). */
+function contradictsSourceTransaction(journal: Journal, entry: ParsedCamtEntry, entryKey: string | undefined, context: CamtJournalCoverageContext): boolean {
   if (!entryKey || journal.operation_type !== "TRANSACTION" || journal.operations_id == null) return false;
+  const journalSource = journalStatementSource(journal, context);
+  if (journalSource !== undefined && journalSource !== (entry.source === "lhv" ? "lhv" : "camt")) return true;
   const source = context.sameDimensionTransactions.get(journal.operations_id);
   const sourceKey = source ? storedBankReferenceLookupKey(source) : undefined;
   if (sourceKey !== undefined && sourceKey !== entryKey) return true;
@@ -300,7 +317,7 @@ export function classifyCamtJournalCoverage(
     reviews.set(code, ids);
   };
   const covers = (journal: Journal) => bankNetCents(journal, context) === expectedNet &&
-    !contradictsSourceTransaction(journal, entryKey, context);
+    !contradictsSourceTransaction(journal, entry, entryKey, context);
 
   // a) Identity: the journal's document number carries this entry's bank reference.
   if (entryKey) {
@@ -308,6 +325,16 @@ export function classifyCamtJournalCoverage(
     for (const journal of context.journals) {
       if (!journalDocumentReferenceKeys(journal.document_number).includes(entryKey)) continue;
       const id = journal.id!;
+      // Labels carry no statement source (§3.2 P1 scoping): a label of the
+      // other source's row is another movement; one whose source cannot be
+      // told never proves an LHV entry.
+      const journalSource = journalStatementSource(journal, context);
+      const entrySource = entry.source === "lhv" ? "lhv" : "camt";
+      if (journalSource !== undefined && journalSource !== entrySource) continue;
+      if (journalSource === undefined && entrySource === "lhv") {
+        review("camt_journal_conflict", id);
+        continue;
+      }
       if (
         context.repeatedBankReferences.has(reference) ||
         (context.identityClaims.get(id)?.size ?? 0) > 1 ||
@@ -372,7 +399,7 @@ export function classifyCamtJournalCoverage(
       transaction.date === entry.date && cents(transaction.amount) === cents(entry.amount) &&
       bankNetCents(journal, context) === -expectedNet &&
       // A row carrying another bank reference is a different movement, not this one booked backwards.
-      !contradictsSourceTransaction(journal, entryKey, context);
+      !contradictsSourceTransaction(journal, entry, entryKey, context);
   }).map((journal) => journal.id!).sort((left, right) => left - right);
   if (invertedIds.length > 0) return { kind: "review", code: "camt_journal_direction_conflict", journal_ids: invertedIds };
   return { kind: "none" };

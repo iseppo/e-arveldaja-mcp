@@ -454,6 +454,47 @@ describe("split CAMT entries (§3.9)", () => {
   });
 });
 
+describe("journal labels are source-scoped", () => {
+  it("BANK:LHVT42/43 labels of CAMT legs never consume them for MCP rows 42/43; the €100 MCP row is not created", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    const entry = movementAsCamtEntry({ ...M2, id: 44, amount: -100, dtime: "2026-03-10T09:00:00Z" });
+    // A CAMT €100 entry split into €40 and €60 legs whose own AcctSvcrRefs read LHVT42 / LHVT43.
+    await env.importOnce(camtInput([{ ...entry, legs: [
+      { amount: "40.00", text: "Leg one", counterparty: SUPPLIER, ref: "LHVT42" },
+      { amount: "60.00", text: "Leg two", counterparty: SUPPLIER, ref: "LHVT43" },
+    ] }], day.from, day.to));
+    expect(env.ledger).toHaveLength(2);
+    // Both legs confirmed, their registration journals labelled with the leg references.
+    const registration = (id: number, operationsId: number, label: string, amount: number) => ({
+      id, effective_date: day.from, registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: operationsId,
+      document_number: label,
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount, base_amount: amount, cl_currencies_id: "EUR", is_deleted: false },
+        { accounts_id: 5000, accounts_dimensions_id: null, type: "D", amount, base_amount: amount, cl_currencies_id: "EUR", is_deleted: false },
+      ],
+    });
+    for (const row of env.ledger) row.status = "CONFIRMED";
+    env.api.journals.listAllWithPostings.mockResolvedValue([
+      registration(801, 9001, "BANK:LHVT42", 40),
+      registration(802, 9002, "BANK:LHVT43", 60),
+    ]);
+    const unrelated = (id: number, amount: number, text: string): CrossSourceMovement =>
+      ({ id, dtime: `2026-03-10T1${id - 40}:00:00Z`, amount, text, counterparty: BUYER });
+    const mcp = await env.importOnce(lhvOf(day,
+      unrelated(42, -40, "Other forty"), unrelated(43, -60, "Other sixty"),
+      { ...M2, id: 44, amount: -100, dtime: "2026-03-10T09:00:00Z", counterparty: SUPPLIER }), day);
+    expect(mcp.created).toBe(0);
+    // No MCP row is taken for a leg; the legs stay unmatched, so the €100 row's day is held.
+    expect(mcp.skipped.map(row => row.duplicate_transaction_ids)).toEqual([[], [], []]);
+    expect(mcp.skipped.find(row => row.amount === 100)).toEqual(expect.objectContaining({
+      skip_code: "cross_source_unreconciled_day",
+      reconciliation: expect.objectContaining({ unmatched_ledger_transaction_ids: [9001, 9002] }),
+    }));
+    expect(env.ledger).toHaveLength(2);
+  });
+});
+
 describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
   it("two handles previewed on an empty ledger: executed one after the other, the second creates nothing", async () => {
     const env = setup();

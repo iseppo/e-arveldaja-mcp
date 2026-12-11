@@ -640,7 +640,9 @@ legitimate identical payments are possible).
   (`lhv_statement_unbalanced`); today is `provisional_day`. Markers carry
   `src=lhv`, `t=` (settlement second, dropped first on a short budget) and
   `l=` (split leg), all under `sig`. A statement entry is skipped only on a
-  unique proof: P1 source-scoped bank reference, P2 equal `t=` + amount +
+  unique proof: P1 source-scoped bank reference (journal labels too: a label
+  counts only for the source of the journal's own marked bank row; a label of
+  unknown source never proves an LHV entry), P2 equal `t=` + amount +
   direction + byte-identical text (+ IBAN/reference), P3 an LHV entry against a
   trusted, uncut legacy CAMT marker; each edge must be the only one of its entry
   and its row. Per (dimension, date), any unmatched ledger row holds every new

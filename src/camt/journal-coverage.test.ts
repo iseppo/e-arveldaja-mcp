@@ -83,6 +83,12 @@ describe("classifyCamtJournalCoverage", () => {
     expect(classify([loanJournal("BANK:REF-LOAN-1")], loanEntry())).toEqual({ kind: "identity", journal_ids: [601] });
   });
 
+  it("1b: a label whose source cannot be told never proves an LHV MCP entry: review, not identity", () => {
+    expect(classify([loanJournal("BANK:LHVT42")], loanEntry({ bank_reference: "LHVT42", source: "lhv" })))
+      .toEqual({ kind: "review", code: "camt_journal_conflict", journal_ids: [601] });
+    expect(classify([loanJournal("BANK:LHVT42")], loanEntry({ bank_reference: "LHVT42" }))).toEqual({ kind: "identity", journal_ids: [601] });
+  });
+
   it("2: bare reference document number → identity skip", () => {
     expect(classify([loanJournal("REF-LOAN-1")], loanEntry())).toEqual({ kind: "identity", journal_ids: [601] });
   });
