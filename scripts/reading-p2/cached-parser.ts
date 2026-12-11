@@ -9,6 +9,15 @@ import { dataPath, readJson, writeJson } from "../reading-p1/common.js";
 export const buildDocumentParserConfig = real.buildDocumentParserConfig;
 export const getDocumentParser = real.getDocumentParser;
 export const analyzeDocumentComplexity = real.analyzeDocumentComplexity;
+// Pass-throughs for the rest of the real module's exports (the lost-value OCR path imports these; without them the
+// hooked import fails with "does not provide an export named …").
+export const parseDocumentTextLayerOnly = real.parseDocumentTextLayerOnly;
+export const LOST_VALUE_OCR_TIMEOUT_MS = real.LOST_VALUE_OCR_TIMEOUT_MS;
+export const lostValueImagesAvailable = real.lostValueImagesAvailable;
+export const LOST_VALUE_RENDER_TIMEOUT_MS = real.LOST_VALUE_RENDER_TIMEOUT_MS;
+export const renderPagePng = real.renderPagePng;
+export const LOST_VALUE_OCR_QUEUE_MAX = real.LOST_VALUE_OCR_QUEUE_MAX;
+export const ocrPng = real.ocrPng;
 
 export async function parseDocument(filePath: string): Promise<real.ParsedDocument> {
   const sha = createHash("sha256").update(readFileSync(filePath)).digest("hex");

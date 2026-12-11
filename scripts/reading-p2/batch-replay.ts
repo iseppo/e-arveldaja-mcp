@@ -9,6 +9,10 @@
 //
 // Usage: npx tsx --import ./scripts/reading-p2/register.mjs scripts/reading-p2/batch-replay.ts --out <name>
 //          [--only 10,h25] [--modes create,create_and_confirm] [--registries down,up,up-down,down-up,error] [--no-digest]
+//          [--scan-variant <variant>]
+// --scan-variant books <data>/scans/<variant>/<id>.{pdf,jpg,png} in place of each document (a document without one is
+// skipped; no packet digest: a scan is not the frozen file). The cached parser keys on the file sha, so a scan gets
+// its own real parse.
 // Registry states: down (no answer), up (the truth supplier's name), up-down / down-up (one state in the dry run, the
 // other in the approved run: a transition between preview and execute), error (every lookup throws).
 // register.mjs serves every parse from the frozen-parse cache (cached-parser.ts): one real parse per file.
@@ -29,7 +33,13 @@ import { loadSnapshot, withoutOwnBooking, type Snapshot } from "../reading-p1/pi
 import type { TruthRecord } from "../reading-p1/truth.js";
 
 type Mode = "create" | "create_and_confirm";
-const DIGEST = !process.argv.includes("--no-digest");
+const SCAN_VARIANT = argValue(process.argv, "--scan-variant");
+if (SCAN_VARIANT !== undefined && !/^[a-z0-9][a-z0-9-]{0,40}$/.test(SCAN_VARIANT)) throw new Error("--scan-variant <name>: lower-case, digits, -");
+const DIGEST = !process.argv.includes("--no-digest") && SCAN_VARIANT === undefined;
+/** The scan of a document in the variant, or undefined when the variant has none. */
+function scanPath(id: string): string | undefined {
+  return ["pdf", "jpg", "jpeg", "png"].map((ext) => dataPath("scans", SCAN_VARIANT!, `${id}.${ext}`)).find((path) => existsSync(path));
+}
 const REGISTRIES = ["down", "up", "up-down", "down-up", "error"] as const;
 type Registry = typeof REGISTRIES[number];
 type Phase = "dry" | "run";
@@ -265,8 +275,10 @@ if (process.argv[1]?.endsWith("/batch-replay.ts")) {
   for (const scope of SCOPES) {
     for (const entry of manifest(scope)) {
       if (only && !only.includes(entry.id)) continue;
+      const path = SCAN_VARIANT === undefined ? entry.path : scanPath(entry.id);
+      if (path === undefined) continue;
       process.stderr.write(`${scope} ${entry.id}\n`);
-      rows.push(...await replayDocument(scope, entry.id, entry.path, modes, registries));
+      rows.push(...await replayDocument(scope, entry.id, path, modes, registries));
     }
   }
   globalThis.fetch = realFetch;
