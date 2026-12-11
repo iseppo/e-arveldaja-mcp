@@ -530,6 +530,10 @@ async function processSingleReceipt(
     if (signals.page_coverage_incomplete) {
       notes.push(`page_coverage_incomplete: ${creationGatingSignalWarning("page_coverage_incomplete", signals)}`);
     }
+    // #65 part 3: name the fields read with low OCR confidence; the signal itself holds creation.
+    if (signals.low_field_ocr_confidence) {
+      notes.push(`low_field_ocr_confidence: ${creationGatingSignalWarning("low_field_ocr_confidence", signals)}`);
+    }
     const selfVatDetected = signals.self_vat_detected === true;
     const selfRegCodeDetected = signals.self_reg_code_detected === true;
     // #1: an echo-only supplier identifier (rationale coordinate_confirmed_echo)

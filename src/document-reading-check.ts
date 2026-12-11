@@ -131,6 +131,7 @@ export const HOLD_CODES = {
   supplier_identifier_echo_unconfirmed: nonContent("1.4"),
   partial_ocr_failure: nonContent("1.4"),
   low_ocr_confidence: nonContent("1.4"),
+  low_field_ocr_confidence: nonContent("1.4"),
   currency_equivalent_ambiguity: nonContent("1.4"),
   self_vat_detected: nonContent("1.4"),
   self_reg_code_detected: nonContent("1.4"),
@@ -168,8 +169,8 @@ export function makeHold(code: HoldCode, field?: ReadingField): Hold {
 // ---------------------------------------------------------------------------
 
 export type SignalName =
-  // page_coverage is the detail of page_coverage_incomplete, not a signal.
-  | Exclude<keyof ExtractionConfidenceSignals, "page_coverage">
+  // page_coverage / low_field_ocr_confidence_fields are details of page_coverage_incomplete / low_field_ocr_confidence.
+  | Exclude<keyof ExtractionConfidenceSignals, "page_coverage" | "low_field_ocr_confidence_fields">
   | "raw_text_missing"
   | "missing_required_fields"
   | "currency_defaulted"
@@ -187,6 +188,7 @@ export const READING_SIGNAL_CLASS = {
   supplier_identifier_echo_unconfirmed: "hazard",
   partial_ocr_failure: "hazard",
   low_ocr_confidence: "hazard",
+  low_field_ocr_confidence: "hazard",
   currency_equivalent_ambiguity: "hazard",
   self_vat_detected: "hazard",
   self_reg_code_detected: "hazard",

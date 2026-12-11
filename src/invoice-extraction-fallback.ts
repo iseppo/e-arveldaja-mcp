@@ -193,6 +193,13 @@ export interface ExtractionConfidenceSignals {
   page_coverage_incomplete?: boolean;
   /** The detail of page_coverage_incomplete (not a signal of its own). */
   page_coverage?: PageCoverageGap;
+  /**
+   * #65 part 3: the OCR word a booked gross, VAT or invoice date was read from has low confidence. Gated in every
+   * mode. `low_field_ocr_confidence_fields` names the fields.
+   */
+  low_field_ocr_confidence?: boolean;
+  /** The detail of low_field_ocr_confidence (not a signal of its own). */
+  low_field_ocr_confidence_fields?: string[];
 }
 
 /** #65: the source pages a parse did not cover. `failed_pages` reported an error; `missing_pages` were not returned. */
@@ -223,6 +230,7 @@ export const CREATION_GATING_EXTRACTION_SIGNALS = [
   "credit_word_present",
   "signed_amount_present",
   "page_coverage_incomplete",
+  "low_field_ocr_confidence",
 ] as const satisfies ReadonlyArray<keyof ExtractionConfidenceSignals>;
 
 /** The gating signals raised only by textHazardSignals on the caller's parse, never by the extraction. */
@@ -252,6 +260,11 @@ export const CREATION_GATING_SIGNAL_WARNINGS: Record<typeof CREATION_GATING_EXTR
   credit_word_present: "The document contains a credit-note or refund word; verify it is a purchase invoice, not a credit note or refund, before booking.",
   signed_amount_present: "The document prints an amount with a minus sign or in parentheses; verify the totals are not a credit or refund before booking.",
   page_coverage_incomplete: "Not every page of the document was read; a later page may hold VAT details, a correction or another document. Read the whole document again before booking.",
+  low_field_ocr_confidence: "The scan or photo was read by OCR, and the gross, VAT or invoice date was read with low confidence; compare it with the document image and enter the verified value before booking.",
+};
+
+const LOW_FIELD_OCR_CONFIDENCE_FIELD_NAMES: Record<string, string> = {
+  total_gross: "gross", total_vat: "VAT", invoice_date: "invoice date",
 };
 
 function pageList(pages: readonly number[]): string {
@@ -265,8 +278,12 @@ function pageList(pages: readonly number[]): string {
  */
 export function creationGatingSignalWarning(
   signal: typeof CREATION_GATING_EXTRACTION_SIGNALS[number],
-  signals: Pick<ExtractionConfidenceSignals, "page_coverage">,
+  signals: Pick<ExtractionConfidenceSignals, "page_coverage" | "low_field_ocr_confidence_fields">,
 ): string {
+  if (signal === "low_field_ocr_confidence" && signals.low_field_ocr_confidence_fields?.length) {
+    const names = signals.low_field_ocr_confidence_fields.map(field => LOW_FIELD_OCR_CONFIDENCE_FIELD_NAMES[field] ?? field);
+    return `The scan or photo was read by OCR, and the ${names.join(", ")} ${names.length === 1 ? "was" : "were"} read with low confidence; compare ${names.length === 1 ? "it" : "them"} with the document image and enter the verified value before booking.`;
+  }
   const gap = signal === "page_coverage_incomplete" ? signals.page_coverage : undefined;
   if (!gap) return CREATION_GATING_SIGNAL_WARNINGS[signal];
   const parts = [

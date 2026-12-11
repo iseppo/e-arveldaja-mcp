@@ -2,9 +2,9 @@ import { describe, it, expect } from "vitest";
 import type { LayoutTextItem } from "../document-identifiers.js";
 import { documentTextHazards, ocrDominantPages } from "../document-reading-check.js";
 import { makePacket } from "../__fixtures__/document-reading/make-packet.js";
-import { CREATION_GATING_EXTRACTION_SIGNALS } from "../invoice-extraction-fallback.js";
-import { extractReceiptFieldsFromText } from "./receipt-extraction.js";
-import { buildExtractionConfidenceSignals } from "./receipt-inbox.js";
+import { CREATION_GATING_EXTRACTION_SIGNALS, creationGatingSignalWarning, summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
+import { LOW_FIELD_OCR_CONFIDENCE_THRESHOLD, LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD, extractReceiptFieldsFromText } from "./receipt-extraction.js";
+import { buildExtractionConfidenceSignals, shouldGateCreation } from "./receipt-inbox.js";
 
 // #65 part 3: the amount-picking error patterns seen on scanned / photographed
 // invoices (OCR text), as SYNTHETIC fixtures (invented suppliers and numbers).
@@ -259,4 +259,73 @@ describe("OCR identifier fragments and table rules (#65 part 3)", () => {
       expect(read([...PREPAID_TRIO, { extra: line }]).signals).toContain("signed_amount_present");
     },
   );
+});
+
+describe("field-level OCR confidence gate (#65 part 3 B)", () => {
+  // One OCR word per value; `conf` overrides the confidence of the named word only. The document minimum stays high
+  // (most words read well), so only the field gate can see the weak word.
+  function readWithWeakWord(weak: Partial<Record<"number" | "date" | "gross" | "vat", number>>) {
+    const word = (text: string, x: number, y: number, confidence = 0.95): LayoutTextItem =>
+      ({ text, x, y, width: text.length * 6, height: 9, pageNum: 1, confidence });
+    const items = [
+      word("Näidis Kaubandus OÜ", 40, 40),
+      word("Arve nr", 40, 60), word("KX-5521", 120, 60, weak.number),
+      word("Kuupäev", 40, 74), word("12.05.2026", 120, 74, weak.date),
+      word("Summa km-ta", 300, 120), word("50,00", 500, 120),
+      word("Käibemaks 24%", 300, 134), word("12,00", 500, 134, weak.vat),
+      word("Kokku EUR", 300, 148), word("62,00", 500, 148, weak.gross),
+      ...Array.from({ length: 12 }, (_, index) => word(`Rida ${index + 1} kaup`, 40, 200 + index * 12)),
+    ];
+    const text = ["Näidis Kaubandus OÜ", "Arve nr    KX-5521", "Kuupäev    12.05.2026", "Summa km-ta    50,00",
+      "Käibemaks 24%    12,00", "Kokku EUR    62,00", ...Array.from({ length: 12 }, (_, index) => `Rida ${index + 1} kaup`)].join("\n");
+    const fields = extractReceiptFieldsFromText(text, "scan.jpg", { textItems: items });
+    const signals = buildExtractionConfidenceSignals(fields, { minOcrConfidence: fields.min_ocr_confidence });
+    return { fields, signals, summary: summarizeInvoiceExtraction(fields, signals) };
+  }
+
+  it("a clean read has no field hold, no number note, and creates", () => {
+    const { fields, signals, summary } = readWithWeakWord({});
+    expect(fields).toMatchObject({ invoice_number: "KX-5521", invoice_date: "2026-05-12", total_gross: 62, total_vat: 12 });
+    expect(signals.low_field_ocr_confidence).toBeUndefined();
+    expect(fields.extraction_notes ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("invoice_number_low_ocr_confidence")]));
+    expect(shouldGateCreation(summary, "create").gate).toBe(false);
+  });
+
+  it.each([
+    ["gross", { gross: 0.6 }, ["total_gross"], "gross was read with low confidence"],
+    ["VAT", { vat: 0.5 }, ["total_vat"], "VAT was read with low confidence"],
+    ["gross and VAT", { gross: 0.6, vat: 0.5 }, ["total_vat", "total_gross"], "VAT, gross were read with low confidence"],
+  ] as const)("a weak %s word holds creation in plain create mode, while the document minimum stays above 0.6", (_name, weak, fieldsHeld, message) => {
+    const { fields, signals, summary } = readWithWeakWord(weak);
+    expect(fields.min_ocr_confidence).toBeGreaterThanOrEqual(0.6);
+    expect(signals.low_ocr_confidence).toBeUndefined();
+    expect(signals.low_field_ocr_confidence).toBe(true);
+    expect([...(signals.low_field_ocr_confidence_fields ?? [])].sort()).toEqual([...fieldsHeld].sort());
+    const gate = shouldGateCreation(summary, "create");
+    expect(gate.gate).toBe(true);
+    expect(gate.reason).toContain("low_field_ocr_confidence");
+    expect(creationGatingSignalWarning("low_field_ocr_confidence", signals)).toContain(message);
+  });
+
+  it("a word at the threshold does not hold", () => {
+    const { signals } = readWithWeakWord({ gross: LOW_FIELD_OCR_CONFIDENCE_THRESHOLD, vat: LOW_FIELD_OCR_CONFIDENCE_THRESHOLD });
+    expect(signals.low_field_ocr_confidence).toBeUndefined();
+  });
+
+  it("a weak invoice-number word is reported in a note, never held (owner rule: one-glyph slips)", () => {
+    const { fields, signals, summary } = readWithWeakWord({ number: 0.45 });
+    expect(signals.low_field_ocr_confidence).toBeUndefined();
+    expect(fields.extraction_notes).toEqual(expect.arrayContaining([expect.stringMatching(/^invoice_number_low_ocr_confidence: .*\(0\.45\).*kept/)]));
+    expect(shouldGateCreation(summary, "create").gate).toBe(false);
+  });
+
+  it("an invoice-number word at the note threshold is not reported", () => {
+    const { fields } = readWithWeakWord({ number: LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD });
+    expect(fields.extraction_notes ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("invoice_number_low_ocr_confidence")]));
+  });
+
+  it("a text-layer document (no OCR confidences) never takes the field gate", () => {
+    const { fields } = read([...HEADER, { label: "Summa km-ta", value: "50,00" }, { label: "Käibemaks 24%", value: "12,00" }, { label: "Kokku", value: "62,00" }], { native: true });
+    expect(fields.low_field_ocr_confidence).toBeUndefined();
+  });
 });

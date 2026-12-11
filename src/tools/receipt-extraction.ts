@@ -336,7 +336,16 @@ export interface ExtractedReceiptFields {
   labelled_amount_over_max?: boolean;
   /** A total (not a remaining-balance) label states a zero amount. */
   zero_total_stated?: boolean;
+  /**
+   * #65 part 3: the OCR word a booked gross, VAT or invoice date was read from has a confidence below
+   * LOW_FIELD_OCR_CONFIDENCE_THRESHOLD; `low_field_ocr_confidence_fields` names the fields. Holds creation.
+   */
+  low_field_ocr_confidence?: boolean;
+  low_field_ocr_confidence_fields?: LowConfidenceOcrField[];
 }
+
+/** The booked fields whose OCR word confidence can hold a document (#65 part 3). */
+export type LowConfidenceOcrField = "total_gross" | "total_vat" | "invoice_date";
 
 interface TransactionGroupClassificationInput {
   normalized_counterparty: string;
@@ -2908,6 +2917,27 @@ interface ExtractReceiptFieldsOptions {
  */
 export const LOW_OCR_CONFIDENCE_THRESHOLD = 0.6;
 
+/**
+ * #65 part 3: below this confidence (0–1) of the OCR word that a booked gross,
+ * VAT or invoice date was read from (its field_provenance item), the document
+ * is held (`low_field_ocr_confidence`), whatever the document minimum. Measured
+ * on 40 scanned and 40 photographed invoices (2026-12-11): the lowest
+ * confidence of any field of an automatically created document was 0.68, the
+ * highest of a misread amount below it 0.61; right amounts sat at >= 0.75
+ * except one at 0.51.
+ */
+export const LOW_FIELD_OCR_CONFIDENCE_THRESHOLD = 0.65;
+
+/**
+ * #65 part 3: below this confidence of the OCR word the invoice number was
+ * read from, the number is reported in a note, never held: supplier, amount
+ * and date identify the invoice, so a one-glyph slip (O/0/Q, I/1, S/5) is no
+ * reason to hold (owner rule). Measured (2026-12-11): below 0.85 are 5 of 8
+ * misread numbers on scans and 5 of 7 on photos, but only 1 of 27 and 3 of 20
+ * right ones; 0.8 reports fewer misreads with the same right ones.
+ */
+export const LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD = 0.85;
+
 export function computeMinOcrConfidence(textItems: readonly LayoutTextItem[] | undefined): number | undefined {
   if (!textItems) return undefined;
   // An OCR item without digits whose every word its own page's text layer already prints
@@ -4782,6 +4812,15 @@ export function extractReceiptFieldsFromText(
     supplierResult.layoutSupplierNameItem,
     supplierResult.layoutSupplierNameRationale,
   );
+  const lowConfidenceFields = fieldProvenance
+    .filter((entry): entry is FieldProvenance & { field: LowConfidenceOcrField; confidence: number } =>
+      (entry.field === "total_gross" || entry.field === "total_vat" || entry.field === "invoice_date") &&
+      entry.confidence !== undefined && entry.confidence < LOW_FIELD_OCR_CONFIDENCE_THRESHOLD)
+    .map(entry => entry.field);
+  const invoiceNumberConfidence = fieldProvenance.find(entry => entry.field === "invoice_number")?.confidence;
+  const invoiceNumberOcrNote = invoiceNumberConfidence !== undefined && invoiceNumberConfidence < LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD
+    ? `invoice_number_low_ocr_confidence: the invoice number was read by OCR with low confidence (${invoiceNumberConfidence.toFixed(2)}). It is kept, because the supplier, amount and date identify the invoice; compare it with the document image, as one character may be misread (O/0/Q, I/1, S/5).`
+    : undefined;
   const {
     provenance: _amountProvenance,
     extraction_notes: amountNotes,
@@ -4817,6 +4856,7 @@ export function extractReceiptFieldsFromText(
     ...(componentConflict && !unsupportedCurrency
       ? [`currency_conflict_${grossOwnCurrency}_${componentConflict}_verify_before_booking`]
       : []),
+    ...(invoiceNumberOcrNote ? [invoiceNumberOcrNote] : []),
   ];
 
   return {
@@ -4843,6 +4883,9 @@ export function extractReceiptFieldsFromText(
     // filled into a name a supplier label or the letterhead already gave are not.
     ...(useIdentityBlock && !sameAsExtractedName ? { supplier_from_footer_block: true } : {}),
     ...(invoice_date_unlabelled ? { invoice_date_unlabelled: true } : {}),
+    ...(lowConfidenceFields.length > 0
+      ? { low_field_ocr_confidence: true, low_field_ocr_confidence_fields: [...new Set(lowConfidenceFields)] }
+      : {}),
   };
 }
 

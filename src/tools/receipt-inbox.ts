@@ -786,6 +786,9 @@ export function buildExtractionConfidenceSignals(
     // The text hazards come from the caller's textHazardSignals, not from the extraction.
     if (!(TEXT_HAZARD_GATING_SIGNALS as readonly string[]).includes(signal) && extracted[signal as keyof typeof extracted]) signals[signal] = true;
   }
+  if (signals.low_field_ocr_confidence && extracted.low_field_ocr_confidence_fields) {
+    signals.low_field_ocr_confidence_fields = [...extracted.low_field_ocr_confidence_fields];
+  }
   if (
     extracted.reg_code_rationale === "coordinate_confirmed_echo" ||
     extracted.vat_no_rationale === "coordinate_confirmed_echo"
