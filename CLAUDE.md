@@ -631,6 +631,32 @@ legitimate identical payments are possible).
   warning is suppressed as an FX mismatch), and on `execute` the per-dimension
   closing balance is persisted to `statement-balances.json` in the accounting
   bundle (bundle mode only; skipped with a note under single-file rules mode).
+- **LHV MCP statements and the day rule** (`src/lhv/statement-adapter.ts`,
+  `src/camt/day-reconciliation.ts`). `process_camt053` / `process_bank_input`
+  accept an LHV MCP `get_account_statement` answer (`base64:json:<data>` or a
+  `.json` file) plus the plan-bound `statement_period`; it is adapted into a
+  `CamtParseResult` (`source: "lhv"` entries, `LHVT<id>` references,
+  `settlement_time`) and runs the CAMT pipeline. A closed range must balance
+  (`lhv_statement_unbalanced`); today is `provisional_day`. Markers carry
+  `src=lhv`, `t=` (settlement second, dropped first on a short budget) and
+  `l=` (split leg), all under `sig`. A statement entry is skipped only on a
+  unique proof: P1 source-scoped bank reference, P2 equal `t=` + amount +
+  direction + byte-identical text (+ IBAN/reference), P3 an LHV entry against a
+  trusted, uncut legacy CAMT marker; each edge must be the only one of its entry
+  and its row. Per (dimension, date), any unmatched ledger row holds every new
+  entry of that day for review (`cross_source_unreconciled_day`; also
+  `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`,
+  `write_outcome_pending`). Execute re-runs this on the fresh ledger read under
+  the row lock (`changed_since_preview`). An indeterminate create records its
+  day in an in-process pending set (`src/camt/pending-writes.ts`) until a fresh
+  read shows the row. MCP rows never set `clients_id`; acknowledgements never
+  apply to them; `accounting_inbox` does not read them. The one-time LHV MCP tip
+  (`src/lhv/lhv-tip.ts`) is presentation only, never on execute.
+  **Threat model:** the day rule, the pre-write re-check and the pending set are
+  in-process. Two server processes importing the same bank account at the same
+  time are out of scope (the per-company write lock is in-process); a restart
+  clears the pending set, which is accepted because a restart takes longer than
+  the commit delay it guards against.
 - **Receipt attachment digests**: every successful purchase-invoice document
   upload (receipt batch, PDF / document booking, `attach_document`) records
   `{ sha256, entity_id, … }` in `receipt-attachment-digests.json` in the same
