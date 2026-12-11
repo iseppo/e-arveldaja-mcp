@@ -2014,6 +2014,23 @@ describe("update_* post-confirmation audit lock", () => {
     expect(update).toHaveBeenCalledTimes(1);
   });
 
+  it("update_purchase_invoice keeps an unchanged unit price × quantity row's stored VAT on a half-cent tie (0.15 × 1.5 = 0.23)", async () => {
+    const update = vi.fn().mockResolvedValue({ code: 200, messages: [] });
+    const stored = [
+      { id: 1, custom_title: "Ordinary", cl_purchase_articles_id: 66, purchase_accounts_id: 7910, total_net_price: 0.23, vat_rate_dropdown: "24", vat_amount: 0.06 },
+      { id: 2, custom_title: "Reverse", cl_purchase_articles_id: 66, purchase_accounts_id: 7910, total_net_price: 50, vat_rate_dropdown: "24", vat_amount: 12, reversed_vat_id: 1 },
+    ];
+    const { handler } = getCrudToolHarness("update_purchase_invoice", {
+      readonly: purchaseUpdateReadonly(),
+      purchaseInvoices: { get: vi.fn().mockResolvedValue({ id: 7, status: "PROJECT", vat_price: 0.08, gross_price: 50.31, items: stored }), update },
+    });
+    // The caller re-sends row 1 as unit price × quantity: the same 0.23 net, so its stored VAT 0.06 counts and
+    // the header VAT 0.08 is within the 2-row 0.02 tolerance (a float 0.22 net would predict 0.05 and refuse).
+    const { total_net_price: _net, ...asUnit } = stored[0]!;
+    await handler({ id: 7, data: { items: [{ ...asUnit, unit_net_price: 0.15, amount: 1.5 }, stored[1]] } });
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
   // GitHub #62: create_purchase_invoice defaults cl_fringe_benefits_id (NOT NULL
   // in the API) but update did not, so the create payload 500'd on update.
   it("update_purchase_invoice defaults cl_fringe_benefits_id/amount on caller items like create does", async () => {

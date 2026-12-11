@@ -152,6 +152,23 @@ describe("reconcile_currency_rounding", () => {
     expect(c.proposed_base_net_price + c.proposed_base_vat_price).toBeCloseTo(17.07, 2);
   });
 
+  it("proposes base net from the decimal operands on a half-cent tie (2.01 USD / 1.2 = 1.675 → 1.68)", async () => {
+    const invoice = (id: number, net: number | null, vat: number | null) => ({
+      id, number: `USD-${id}`, items: [{ custom_title: "Line" }], client_name: "OpenAI", status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+      cl_currencies_id: "USD", net_price: net, vat_price: vat, gross_price: 2.4, base_net_price: 1.7, base_vat_price: 0.33, base_gross_price: 2.03,
+      liability_accounts_id: 2310, liability_accounts_dimensions_id: null, create_date: "2026-05-01", transactions: [id + 100],
+    });
+    const payment = (id: number) => ({ id, status: "CONFIRMED", type: "C", description: OUT_MARKER, amount: 2, cl_currencies_id: "EUR", items: [{ accounts_id: 2310, relation_table: "purchase_invoices", relation_id: id - 100, amount: 2, cl_currencies_id: "EUR" }] });
+    const { handler } = setupTool({
+      invoices: [invoice(120, 2.01, 0.39), invoice(121, null, 2.01)],
+      transactionsById: { 220: payment(220), 221: payment(221) },
+    });
+    const payload = parseMcpResponse((await handler({ execute: false })).content[0]!.text) as any;
+    const byId = new Map(payload.candidates.map((candidate: any) => [candidate.invoice_id, candidate]));
+    expect(byId.get(120)).toMatchObject({ category: "small_rounding", proposed_currency_rate: 1.2, proposed_base_net_price: 1.68, proposed_base_vat_price: 0.32 });
+    expect(byId.get(121)).toMatchObject({ category: "small_rounding", proposed_currency_rate: 1.2, proposed_base_vat_price: 1.68, proposed_base_net_price: 0.32 });
+  });
+
   it("execute-mode small_rounding patch writes the right base_net/base_vat (not gross*rate)", async () => {
     const invoiceUpdate = vi.fn().mockResolvedValue({});
     const { handler } = setupTool({
