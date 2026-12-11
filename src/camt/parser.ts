@@ -35,6 +35,25 @@ function valueDateCheck(
   return rawValueDate.trim() !== entryDate ? { booking_date_mismatch: true } : {};
 }
 
+/**
+ * BookgDt/DtTm (no BookgDt/Dt): with an offset, a Tallinn day other than the
+ * date as written is a booking-date mismatch, and an offset-bearing value that
+ * is not an instant is held. A local DtTm (no offset) is its written date.
+ */
+function bookingDateTimeCheck(
+  rawBookingDateTime: string | undefined,
+  entryDate: string | undefined,
+): { booking_date_mismatch?: true; hold?: { code: string; note: string } } {
+  const value = rawBookingDateTime?.trim();
+  if (value === undefined || value === "" || entryDate === undefined) return {};
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) return {};
+  const ms = instantMs(value);
+  if (ms === undefined) {
+    return { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's booking time (BookgDt/DtTm) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } };
+  }
+  return tallinnDateOf(ms) !== entryDate ? { booking_date_mismatch: true } : {};
+}
+
 /** Hold code: a ValDt/DtTm is present but cannot be read as an instant. */
 export const CAMT_SETTLEMENT_TIME_UNREADABLE = "camt_settlement_time_unreadable";
 
@@ -469,6 +488,16 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
       : rawSettlement !== undefined && rawSettlement.trim() !== ""
         ? { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's settlement time (ValDt/DtTm) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } }
         : valueDateCheck(textAt(entryNode, ["ValDt", "Dt"]), entryDate);
+    // A BookgDt given as a DtTm with an offset is booked on its date as
+    // written; its Europe/Tallinn day must be that day, else the row is held
+    // like a ValDt mismatch (an LHV MCP row dates the movement in Tallinn).
+    const bookingCheck = bookingDateTimeCheck(
+      textAt(entryNode, ["BookgDt", "Dt"]) === undefined ? textAt(entryNode, ["BookgDt", "DtTm"]) : undefined, entryDate);
+    const dayChecks = {
+      ...bookingCheck,
+      ...settlement,
+      ...(bookingCheck.booking_date_mismatch === true ? { booking_date_mismatch: true as const } : {}),
+    };
 
     const detailNodes = collectTransactionDetails(entryNode);
     const originalAmounts = detailNodes.map((txDetails, detailIndex) => capture(rejected, () =>
@@ -569,7 +598,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         // The previous release stored one row per leg; any of them means this
         // entry was already imported.
         legacy_identities: legs.map(legacyIdentity),
-        ...settlement,
+        ...dayChecks,
         leg_count: legs.length,
         review_note: `${entryRowId} mixes leg currencies without an account-currency counter value (CntrValAmt) for every leg, so it is booked as one unsplit row of the entry amount; split it manually if the legs need separate counterparties.`,
         duplicate: false,
@@ -598,7 +627,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         ...(leg.legacyAmount !== leg.amount || leg.description !== leg.ustrd
           ? { legacy_identities: [legacyIdentity(leg)] }
           : {}),
-        ...settlement,
+        ...dayChecks,
         ...(legs.length > 1 ? { leg_count: legs.length } : {}),
         duplicate: false,
         duplicate_transaction_ids: [],

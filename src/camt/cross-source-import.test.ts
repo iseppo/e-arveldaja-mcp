@@ -537,6 +537,45 @@ describe("journal labels are source-scoped", () => {
   });
 });
 
+describe("a CAMT booking date given as a DtTm", () => {
+  const late: CrossSourceMovement = { id: 951, dtime: "2026-03-10T22:30:00Z", amount: -15, text: "Synthetic late payment", counterparty: SUPPLIER };
+  const camtWithBookingDtTm = (bookingDtTm: string) => {
+    const xml = camt08Xml({ from: "2026-03-10", to: "2026-03-11", entries: [{ ...movementAsCamtEntry(late), date: "2026-03-10", dtime: undefined }] })
+      .replace("<BookgDt><Dt>2026-03-10</Dt></BookgDt>", `<BookgDt><DtTm>${bookingDtTm}</DtTm></BookgDt>`);
+    expect(xml).toContain(`<BookgDt><DtTm>${bookingDtTm}</DtTm></BookgDt>`);
+    return `base64:${Buffer.from(xml).toString("base64")}`;
+  };
+
+  it.each(["camt first", "mcp first"])("whose Tallinn day differs from its written date is held, so the movement is booked once (%s)", async (order) => {
+    const env = setup();
+    const camt = camtWithBookingDtTm("2026-03-10T22:30:00Z");
+    const mcp = () => env.importOnce(lhvOf(PERIOD_10_11, late), PERIOD_10_11);
+    const first = order === "camt first" ? await env.importOnce(camt) : await mcp();
+    const second = order === "camt first" ? await mcp() : await env.importOnce(camt);
+    const camtOutcome = order === "camt first" ? first : second;
+    expect(camtOutcome.created).toBe(0);
+    expect(camtOutcome.skipped).toEqual([expect.objectContaining({ skip_code: "camt_booking_date_mismatch" })]);
+    expect(env.ledger).toHaveLength(1);
+    expect(env.ledger[0]!.date).toBe("2026-03-11");
+  });
+
+  it("whose Tallinn day equals its written date, or with no offset, is imported as before", () => {
+    const parse = (input: string) => {
+      const parsed = preflightCamt053Xml(Buffer.from(input.slice("base64:".length), "base64").toString("utf8"));
+      if (!parsed.ok) throw new Error("fixture");
+      return parsed.value.entries[0]!;
+    };
+    const sameDay = parse(camtWithBookingDtTm("2026-03-10T08:00:00Z"));
+    expect(sameDay.booking_date_mismatch).toBeUndefined();
+    expect(sameDay.hold).toBeUndefined();
+    const local = parse(camtWithBookingDtTm("2026-03-10T23:30:00"));
+    expect(local.booking_date_mismatch).toBeUndefined();
+    expect(local.hold).toBeUndefined();
+    // An impossible booking time is refused by the parser before any check.
+    expect(preflightCamt053Xml(Buffer.from(camtWithBookingDtTm("2026-03-10T25:30:00+02:00").slice("base64:".length), "base64").toString("utf8")).ok).toBe(false);
+  });
+});
+
 describe("amount-based matches are no proof across sources", () => {
   it("confirmed ref-less split legs are not taken by unrelated MCP rows of the same amounts and name; the €100 MCP row is not created", async () => {
     const env = setup();
