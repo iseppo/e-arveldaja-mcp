@@ -14,6 +14,7 @@ import {
   unresolvedCompanyReason,
 } from "./company-identity.js";
 import { isValidEstonianRegistryCode, resetEmtaKmkrCache, type EmtaFetch } from "./emta-kmkr.js";
+import { isValidEeRegistryCode } from "./document-identifiers.js";
 import { emtaAnswerHtml, fakeEmtaFetch, LIMITED_ROW } from "./__fixtures__/emta-kmkr.js";
 import { releasedChooseDefaultBundleStorage } from "./__fixtures__/released-rules-storage.js";
 import {
@@ -78,6 +79,20 @@ describe("registry code check digit", () => {
     expect(isValidEstonianRegistryCode("10234958")).toBe(false);
     expect(isValidEstonianRegistryCode("1023495")).toBe(false);
     expect(isValidEstonianRegistryCode("38001010000")).toBe(false);
+  });
+
+  it("uses the same policy as document identifiers: first digit 1, 7, 8 or 9", () => {
+    // Both pass the check digit; neither is a registry code.
+    for (const code of ["00000000", "20000002"]) {
+      expect(isValidEstonianRegistryCode(code)).toBe(false);
+      expect(isValidEeRegistryCode(code)).toBe(false);
+    }
+    for (const code of ["10234957", "70000007", "80000008", "90000009", "10234958"]) {
+      expect(isValidEstonianRegistryCode(code)).toBe(isValidEeRegistryCode(code));
+    }
+    expect(isValidEstonianRegistryCode("70000007")).toBe(true);
+    // Stays strict about the form: no whitespace tolerance on this path.
+    expect(isValidEstonianRegistryCode("1023 4957")).toBe(false);
   });
 });
 

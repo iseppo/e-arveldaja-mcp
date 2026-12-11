@@ -19,6 +19,8 @@
  * "status unknown", never a guess.
  */
 
+import { isValidEeRegistryCode } from "./document-identifiers.js";
+
 export const EMTA_KMKR_ORIGIN = "https://apps.emta.ee";
 export const EMTA_KMKR_FORM_URL = `${EMTA_KMKR_ORIGIN}/saqu/public/kmkrnr?lang=et`;
 export const EMTA_KMKR_QUERY_URL = `${EMTA_KMKR_ORIGIN}/saqu/public/kmkrnr/query`;
@@ -101,17 +103,12 @@ export interface EmtaKmkrDeps {
 }
 
 /**
- * Whether `code` is an Estonian registry code: 8 digits whose last is the
- * check digit (weights 1..7 mod 11; on 10, weights 3..9; on 10 again, 0).
+ * Whether `code` is exactly an Estonian registry code: 8 digits, no spaces,
+ * under the one shared policy of `isValidEeRegistryCode` (first digit 1, 7, 8
+ * or 9 and the mod-11 check digit).
  */
 export function isValidEstonianRegistryCode(code: string): boolean {
-  if (!/^\d{8}$/.test(code)) return false;
-  const digits = [...code].map(Number);
-  const check = (weights: number[]) => digits.slice(0, 7).reduce((sum, digit, index) => sum + digit * weights[index]!, 0) % 11;
-  let value = check([1, 2, 3, 4, 5, 6, 7]);
-  if (value === 10) value = check([3, 4, 5, 6, 7, 8, 9]);
-  if (value === 10) value = 0;
-  return value === digits[7];
+  return /^\d{8}$/.test(code) && isValidEeRegistryCode(code);
 }
 
 /** The VAT number as EMTA expects it (EE + 9 digits, no spaces), or null. */
