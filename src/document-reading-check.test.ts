@@ -27,6 +27,7 @@ import { CREATION_GATING_EXTRACTION_SIGNALS } from "./invoice-extraction-fallbac
 import { detectReverseChargeFromText, extractReceiptFieldsFromText } from "./tools/receipt-extraction.js";
 import { BASE_LINES, buildCase, holdCodes, holdKeys, runCase, type CaseInput } from "./__fixtures__/document-reading/invoice.js";
 import { N1_CASES, N2_CASES, N3_PINS, type NarrowingCase } from "./__fixtures__/document-reading/narrowings.js";
+import { FOREIGN_VAT_EXAMPLES } from "./__fixtures__/foreign-vat-examples.js";
 
 const withLines = (edits: Record<number, string>, extra: string[] = []) =>
   [...BASE_LINES.map((line, index) => edits[index + 1] ?? line), ...extra];
@@ -313,6 +314,12 @@ describe("checkReading: H8 parties", () => {
     "Partner: Kolmas AG    CHE-123.456.789 MWST",
   ])("T-H8-gr-che: an unaccounted third-party %s holds unaccounted_identifier", (line) => {
     expect(codesOf({ lines: withLines({}, [line]) })).toContain("unaccounted_identifier");
+  });
+
+  // Every supported country's VAT number, checksum not valid, printed by a third party on an
+  // otherwise clean invoice is competing identity evidence.
+  it.each(Object.entries(FOREIGN_VAT_EXAMPLES))("T-H8-every-country: an unaccounted third-party %s VAT holds unaccounted_identifier", (_prefix, { valid }) => {
+    expect(codesOf({ lines: withLines({}, [`Partner: Kolmas Ltd    VAT ${valid}`]) })).toContain("unaccounted_identifier");
   });
 
   it("T-H8-iban-bic: IBAN and BIC lines account nothing", () => {
