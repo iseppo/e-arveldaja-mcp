@@ -185,7 +185,7 @@ export type CamtParsedEntryPayload = Omit<ParsedCamtEntry, "legacy_identities" |
 };
 
 /** The parse_camt053 envelope. */
-export type CamtParsePayload = Omit<CamtParseResult, "entries"> & { entries: CamtParsedEntryPayload[] };
+export type CamtParsePayload = Pick<CamtParseResult, "summary" | "statement_metadata"> & { entries: CamtParsedEntryPayload[] };
 
 // OUTPUT layer. This is the only CAMT module that shapes MCP envelopes and
 // applies the OCR/untrusted-text sandbox (wrapUntrustedOcr). The pure
@@ -835,7 +835,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
  */
 export function renderCamtParsePayload(parsed: CamtParseResult): CamtParsePayload {
   return {
-    ...parsed,
+    summary: parsed.summary,
     // statement_id and bank_name originate from the uploaded XML and
     // are attacker-controllable at the same layer as the entries.
     statement_metadata: {

@@ -1,7 +1,7 @@
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { centsKey } from "../money-cents.js";
 import { canonicalRefNumber } from "../ref-number.js";
-import { encodeMarkerTime } from "../settlement-time.js";
+import { encodeMarkerTime, instantMs, tallinnDateOf } from "../settlement-time.js";
 import {
   bankReferenceLookupKey,
   extractCamtDescriptionMetadata,
@@ -222,14 +222,16 @@ export function findCrossSourceMatches(input: {
   const referenceCounts = new Map<string, number>();
   // P2 needs the movement to be the only one of its second, amount and
   // direction on both sides; text and references never tell such rows apart.
+  // A marker second is absolute. A different booking date must not hide a
+  // same-second twin, even when that twin itself goes to date review.
+  const WILDCARD = "*";
   const secondKey = (source: string, date: string, time: string, amount: number, direction: string) =>
-    `${source}\0${date}\0${time}\0${centsKey(amount)}\0${direction}`;
+    `${source}\0${time === WILDCARD ? date : ""}\0${time}\0${centsKey(amount)}\0${direction}`;
   const secondCounts = new Map<string, number>();
   const countSecond = (key: string) => secondCounts.set(key, (secondCounts.get(key) ?? 0) + 1);
   // A row without a settlement time (a date-only ValDt, a legacy or unmarked
   // ledger row) may belong to any second of its day: it counts in every group
   // of that day, amount and direction (WILDCARD; an unknown direction both ways).
-  const WILDCARD = "*";
   for (const entry of input.entries) {
     const time = encodeMarkerTime(entry.settlement_time) ?? WILDCARD;
     countSecond(secondKey(entry.source === "lhv" ? "lhv" : "camt", entry.date, time, entry.amount, entry.direction));
@@ -387,6 +389,12 @@ export function coversSettlementWindow(metadata: CamtStatementMetadata, date: st
   if (!first || !last) return false;
   const start = dayNumber(date) - CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS;
   const end = dayNumber(date) + CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS;
+  // An offset can move a written date outside the window while the actual
+  // instant still cuts into its first or last day in Tallinn.
+  const fromMs = instantMs(from);
+  const toMs = instantMs(to);
+  if ((fromMs !== undefined && dayNumber(tallinnDateOf(fromMs)) >= start) ||
+      (toMs !== undefined && dayNumber(tallinnDateOf(toMs)) <= end)) return false;
   return (dayNumber(first) < start || (dayNumber(first) === start && (from === first || from === `${first}T00:00:00`))) &&
     (dayNumber(last) > end || (dayNumber(last) === end && (to === last || to === `${last}T23:59:59`))) &&
     (metadata.provisional_day === undefined || dayNumber(metadata.provisional_day) > end);

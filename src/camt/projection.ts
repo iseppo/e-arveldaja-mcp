@@ -124,7 +124,7 @@ export function applyCrossSourceMatches(
     // aggregate outside the MCP period. Check the original statement, including
     // entries already held by journal review, before consuming a ledger row.
     if (proof && ((proof.proof === "P3" || entry.source !== "lhv") &&
-        !coversSettlementWindow(parsed.statement_metadata, entry.date) ||
+        (parsed.partial_page || !coversSettlementWindow(parsed.statement_metadata, entry.date)) ||
         proof.proof === "P3" && parsed.entries.some(other => other !== entry && other.date === entry.date))) {
       ambiguous.set(entry, [proof.transaction_id]);
       // Retain the legacy candidate for the whole-day hold, never as a duplicate.

@@ -106,6 +106,8 @@ export type CamtLegacyIdentity = Pick<ParsedCamtEntry,
   "amount" | "description" | "counterparty_name" | "counterparty_iban" | "reference_number" | "bank_reference">;
 
 export interface CamtParseResult {
+  /** Internal: the declared period can span more than this CAMT page. */
+  partial_page?: true;
   statement_metadata: CamtStatementMetadata;
   entries: ParsedCamtEntry[];
   summary: {

@@ -644,7 +644,8 @@ legitimate identical payments are possible).
   counts only for the source of the journal's own marked bank row; a label of
   unknown source never proves an LHV entry), P2 equal `t=` + amount +
   direction + byte-identical text (+ IBAN/reference), only when no other
-  row of that second, amount and direction exists on either side (a row without a
+  row of that second, amount and direction exists on either side, regardless
+  of booking date (a row without a
   settlement time counts in every second of its day, and no other row of that
   amount and direction without a settlement time, matched or not, is within the
   settlement window), P3 an LHV entry against a
@@ -655,7 +656,10 @@ legitimate identical payments are possible).
   blocks P2. Another same-direction LHV entry on a different day in the window
   blocks P3 because the stored row may be a legacy leg of that entry.
   Incoming CAMT P2 and incoming LHV P3 require the statement to cover
-  the full seven days on each side of the match. Any other same-day
+  the full seven days on each side of the match. For CAMT, each declared
+  `MsgPgntn` or `StmtPgntn` must identify page 1 as the last page. Period
+  bounds with an explicit offset must fall strictly outside the window
+  both as written and in Europe/Tallinn. Any other same-day
   statement entry also sends P3 to review even if already held by a journal.
   A reference-free own transfer still checks the journal's statement source.
   An LHV marker whose signature no longer verifies still triggers holds in

@@ -4,6 +4,8 @@
 
 ### Changed
 
+- **CAMT payments with the same settlement second, amount and direction now block a settlement-time match to an LHV row even if booked on different days.** The match also goes to review if the file is part of a multi-page statement or an offset-bearing period boundary falls inside the seven-day window on either side of the payment in Tallinn.
+
 - **A CAMT transfer without a bank reference cannot claim an LHV transfer journal.** This keeps the original payment visible to the seven-day check even if a separate transfer between the same accounts falls closer to the journal date.
 
 - **Short statement periods can send more matches to review.** To match an incoming CAMT payment to an LHV row by settlement time, or an incoming LHV payment to a legacy CAMT row by content, the statement must cover seven complete days on either side of the match. Otherwise the file can omit a split payment that looks like a separate payment. A legacy match also goes to review if the statement contains another payment that day, even when a journal has already flagged that payment.

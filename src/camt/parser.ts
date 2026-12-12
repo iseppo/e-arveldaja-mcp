@@ -383,6 +383,13 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
   }
 
   const statement = statements[0];
+  // The declared period may cover all pages. Only a first and final page
+  // proves complete coverage when either level declares pagination.
+  const partialPage = [
+    valueAt(parsed, ["Document", "BkToCstmrStmt", "GrpHdr", "MsgPgntn"]),
+    valueAt(statement, ["StmtPgntn"]),
+  ].some(page => page !== undefined &&
+    (valueAt(page, ["PgNb"]) !== "1" || valueAt(page, ["LastPgInd"]) !== "true"));
   const accountIban = textAt(statement, ["Acct", "Id", "IBAN"]);
   if (!accountIban) {
     throw new Error("CAMT.053 file is missing statement account IBAN");
@@ -641,6 +648,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
   }
 
   return {
+    ...(partialPage ? { partial_page: true as const } : {}),
     statement_metadata: {
       statement_id: sourceTextAt(statement, ["Id"]),
       iban: accountIban,

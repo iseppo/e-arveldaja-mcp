@@ -787,6 +787,38 @@ describe("a side without a settlement time looks at the next and previous day", 
     expect(env.ledger).toHaveLength(1);
   });
 
+  it("P2 reviews a same-second twin booked on a different day", async () => {
+    const env = setup();
+    const a = { ...late, id: 1001, amount: -100 };
+    const b = { ...a, id: 1002 };
+    expect((await env.importOnce(lhvOf(PERIOD_10_11, a), PERIOD_10_11)).created).toBe(1);
+    const second = await env.importOnce(camtInput([
+      { ...movementAsCamtEntry(a), date: "2026-03-10" }, movementAsCamtEntry(b),
+    ], "2026-03-04", "2026-03-18"));
+    expect(second.created).toBe(0);
+    expect(second.skipped).toContainEqual(expect.objectContaining({
+      date: "2026-03-11", duplicate_transaction_ids: [9001], skip_code: "cross_source_ambiguous",
+    }));
+  });
+
+  it.each([
+    ["an offset start inside the first Tallinn day", "2026-03-04T00:00:00", "2026-03-03T23:00:00Z"],
+    ["an offset end inside the last Tallinn day", "2026-03-18T23:59:59", "2026-03-19T00:15:00+03:00"],
+    ["the last of two statement pages", "</Id>", "</Id><StmtPgntn><PgNb>2</PgNb><LastPgInd>true</LastPgInd></StmtPgntn>"],
+    ["a nonfinal message page", "<Stmt>", "<GrpHdr><MsgPgntn><PgNb>1</PgNb><LastPgInd>false</LastPgInd></MsgPgntn></GrpHdr><Stmt>"],
+  ])("P2 reviews a CAMT twin with %s", async (_case, original, replacement) => {
+    const env = setup();
+    const a = { ...late, id: 1003, amount: -100 };
+    const b = { ...a, id: 1004 };
+    expect((await env.importOnce(lhvOf(PERIOD_10_11, a), PERIOD_10_11)).created).toBe(1);
+    // The omitted portion of the statement can contain A's timeless split.
+    const xml = camt08Xml({ from: "2026-03-04", to: "2026-03-18", entries: [movementAsCamtEntry(b)] })
+      .replace(original, replacement);
+    const second = await env.importOnce(`base64:${Buffer.from(xml).toString("base64")}`);
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001], skip_code: "cross_source_ambiguous" })]);
+  });
+
   it("P2 reviews a CAMT twin when the earlier split booking is outside the file period", async () => {
     const env = setup();
     const a = { ...late, id: 997, amount: -100 };
