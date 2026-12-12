@@ -30,6 +30,7 @@ import {
 import type { ApiContext } from "./shared.js";
 import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import { PURCHASE_INVOICE_PDF_CONFIRM_DOMAIN } from "../../purchase-invoice-confirm-plan.js";
+import { draftFingerprint } from "../../purchase-invoice-draft-fingerprint.js";
 import { PlanStoreError } from "../../plan-store.js";
 import {
   purchaseIntakeDuplicateRefusal,
@@ -457,6 +458,12 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
 
       api.purchaseInvoices.invalidateListCache();
       const draft = await api.purchaseInvoices.get(id);
+      if (recalculate_totals && draft.status !== "PROJECT") {
+        return totalsCorrectionToolError(new PurchaseInvoiceTotalsCorrectionError("correction_invoice_not_project"));
+      }
+      if (draft.id !== id || draft.status !== "PROJECT" || !Number.isSafeInteger(draft.clients_id) || draft.clients_id <= 0) {
+        return toolError({ category: "draft_changed", error: "Could not verify the requested PROJECT draft and supplier.", mutation_occurred: false, automatic_retry_forbidden: true });
+      }
       let isVatReg: boolean;
       try {
         isVatReg = await isCompanyVatRegistered(api, {
@@ -469,7 +476,8 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       }
       // Handle-free: the draft may have been created or edited past the intake
       // scan. A plan handle comes from a create that already scanned it.
-      if (expectedDraftFingerprint === undefined && draft.status === "PROJECT") {
+      if (expectedDraftFingerprint === undefined) {
+        expectedDraftFingerprint = draftFingerprint(draft);
         const duplicates = await scanPurchaseIntakeDuplicates(api, {
           supplierClientId: draft.clients_id, invoiceNumber: draft.number ?? "",
           // A totals correction books the approved gross, not the draft's.
@@ -493,16 +501,13 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
           ? await api.purchaseInvoices.confirmWithTotals(id, isVatReg, {
               recalculateTotals: true,
               approvedCorrection: approved_correction,
+              expectedDraftFingerprint,
               ...chart,
             })
-          : isVatReg
-            ? expectedDraftFingerprint === undefined
-              ? await api.purchaseInvoices.confirmWithTotals(id, isVatReg)
-              : await api.purchaseInvoices.confirmWithTotals(id, isVatReg, { expectedDraftFingerprint })
-            : await api.purchaseInvoices.confirmWithTotals(id, isVatReg, { ...chart, ...(expectedDraftFingerprint === undefined ? {} : { expectedDraftFingerprint }) });
+          : await api.purchaseInvoices.confirmWithTotals(id, isVatReg, { ...chart, expectedDraftFingerprint });
       } catch (error) {
         if (error instanceof PurchaseInvoiceDraftVerificationError) {
-          return toolError({ category: error.code, error: error.message, mutation_occurred: false, automatic_retry_forbidden: true, created_invoice_id: id });
+          return toolError({ category: error.code, error: error.message, mutation_occurred: error.totalsUpdated, automatic_retry_forbidden: true, created_invoice_id: id });
         }
         if (error instanceof PurchaseInvoiceTotalsCorrectionError) {
           return totalsCorrectionToolError(error);

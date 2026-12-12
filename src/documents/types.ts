@@ -76,6 +76,7 @@ export interface PrepareAccountingDocumentInput {
 
 /** Compact extraction summary — carries NO raw OCR text. */
 export interface DocumentExtraction {
+  readonly image_source?: true;
   readonly source_sha256: string;
   readonly page_count: number;
   readonly min_ocr_confidence?: number;

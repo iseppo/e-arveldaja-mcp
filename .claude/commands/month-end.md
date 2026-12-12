@@ -51,19 +51,23 @@ If the user says they recently changed data in the e-arveldaja web UI or asks fo
 
 ## Step 1: Run the checklist
 
+Verify the fiscal-year start from the closing records or with the owner. Check the target month and each earlier month back to the verified fiscal-year start, including months in the previous calendar year. For example, a January 2026 close for a December–November year must include December 2025. Any earlier draft, unknown start or gap in coverage blocks the close.
+
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `month_end_close_checklist`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
 Call `month_end_close_checklist` with `month`: the YYYY-MM value. Overdue and due-before-month-end lists show at most 10 rows (`truncated`); report their `count` and `total`.
 
-`earlier_unconfirmed_in_year` lists unconfirmed journals from earlier months of the same year (count, oldest date, IDs). Report them with the blockers: they are not in the ledger either.
+`earlier_unconfirmed_in_year` lists unconfirmed journals from earlier months of the same calendar year (count, oldest date, IDs). Report them with the blockers. Even when the count is zero, repeat `month_end_close_checklist` for the earlier fiscal months to cover the full period and recover any truncated IDs.
 
 `emta_cit_double_expense` flags a dividend income tax that e-arveldaja's EMTA prepayment import may have expensed again on 5830 (the import books every JTM payment to 5830). Leave the EMTA import entry as it is. A `matched_dividend_tax` finding carries a `proposed_correction` (D dividend tax liability / C 5830, not booked). When its `dividend_tax_journal_ids` is empty, no 89xx expense was found: first read the journal that credited the liability, and propose the correction only when that journal debited 89xx and the owner confirms the JTM was that dividend tax. Then show the correction, and after the owner approves book it with `create_journal` and offer `confirm_journal`. An `open_liability_only` finding has no correction: ask the owner whether the payment was dividend tax, and propose nothing unless they confirm it.
+
+For `accrual_without_payout`, ask the owner whether this JTM was dividend tax (TSD annex 7) given the missing prior-month payout. For `liability_ambiguous`, show `ambiguous_liability_accounts` and ask which account holds the accrual. Neither finding authorizes a correction. Withhold any proposal until the evidence is reconciled and the check is repeated.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `run_accounting_report`, and none of these is advertised: `month_end_close_checklist`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
-Call `run_accounting_report` with `report`: `month_end` and `month`: the YYYY-MM value. Compact output cuts long lists (`truncated`): report the `count` values, and call again with `detail: "full"` when you need every row.
+Call `run_accounting_report` with `report`: `month_end` and `month`: the YYYY-MM value. Compact output cuts long lists (`truncated`): report the `count` values, and call again with `detail: "full"` when you need every row. Even full detail omits earlier months' drafts. For each earlier fiscal month, repeat `month_end` and check its `unconfirmed_journals.count`.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->
 
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
@@ -180,18 +184,20 @@ Call `run_accounting_report` with report="trial_balance", `date_from`: YYYY-MM-0
 
 Verify total debits = total credits. Treat sub-cent rounding deltas (under 0.01 EUR) as acceptable in multi-currency books; a difference of 0.01 EUR or more is a blocker that needs investigation.
 
+Use the fiscal-year start verified in Step 1 for YTD P&L. Use YYYY-01-01 only for a calendar fiscal year. The run data's `calendar_year_date_from` gives only the calendar boundary. If the start is unresolved, withhold YTD figures and keep the close blocked.
+
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `month_end_close_checklist`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
-Call `compute_profit_and_loss` with `date_from`: YYYY-01-01 and `date_to`: the last day of the month.
+Call `compute_profit_and_loss` with `date_from`: the verified fiscal-year start and `date_to`: the last day of the month.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `run_accounting_report`, and none of these is advertised: `month_end_close_checklist`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
-Call `run_accounting_report` with report="profit_and_loss", `date_from`: YYYY-01-01 and `date_to`: the last day of the month.
+Call `run_accounting_report` with report="profit_and_loss", `date_from`: the verified fiscal-year start and `date_to`: the last day of the month.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->
 
-Use the actual fiscal-year start as `date_from` (YYYY-01-01 only for a calendar fiscal year; the run data's `calendar_year_date_from` is the calendar-year start, not the fiscal one). Show YTD P&L: total revenue, total expenses, net profit.
+Show YTD P&L with total revenue, total expenses and net profit.
 
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `month_end_close_checklist`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
@@ -230,12 +236,14 @@ Capability condition for `limited-vat`: inspect the connected MCP server's adver
 , OR an applicable Step 4b VAT check left a blocker
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:limited-vat -->. Missing documents, suspicious duplicate matches and overdue items are WARNINGS.
 
+Earlier unconfirmed journals (`earlier_unconfirmed_in_year.count` above zero or drafts found in earlier monthly checks), incomplete earlier-month coverage or an unresolved fiscal start also mean HAS BLOCKERS, even with `ready_to_close: true`. Include earlier drafts in the blocker count without double counting.
+
 If blockers exist, list specific actions needed. Offer to help fix them.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:year-end -->
 Capability condition for `year-end`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `prepare_year_end_close`, `save_annual_report_account_rule`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
 
-Whenever the checklist returns `year_end_hint`, mention it; normally this is the last two months of the resolved financial year. In the last month of the financial year, offer the year-end readiness check next: `prepare_year_end_close` with `year` (the year the financial year ends in). Show the unresolved items, the accrual review and `native_year_end_close`. e-arveldaja's annual report ("Majandusaasta aruanne" in e-arveldaja) books the closing entries itself: tell the owner to use it and not to book them by hand; if `native_year_end_close` lists `possible_duplicate_journal_ids`, show them for correction. The proposed journals are a fallback only: if the owner confirms the annual report is prepared outside e-arveldaja, re-run the preview with `annual_report_outside_e_arveldaja: true` and the same options, and after explicit approval pass its single-use `plan_handle`, the same year/options/flag and `confirm: true` to `execute_year_end_close`. A `plan_drift` refusal requires a fresh preview and approval. The created journals (`created_journals`, numbered `YEC-…`) are drafts: read each back with `get_journal`, compare its postings with the approved preview, and offer `confirm_journal` for each one separately after the owner approves it. If a later preview or execute reports the close as already existing and those journals are still drafts, continue with the same readback and confirmation; do not create the close again. The financial year comes from e-arveldaja's own close titles ("periood: …"): a long first year, or a year not ending 31 December (later years follow the pattern of the latest such close). If the preview refuses with `financial_period_start_required`, show the earliest revenue/expense date and the result before 1 January, ask the owner when the first financial year started, and re-run with `period_start`; with `financial_period_end_required`, ask when that financial year ended and re-run with `period_end`. Pass the same `period_start`/`period_end` to `execute_year_end_close` and `generate_annual_report_data`.
+Whenever the checklist returns `year_end_hint`, mention it; normally this is the last two months of the resolved financial year. In the last month of the financial year, offer the year-end readiness check next: `prepare_year_end_close` with `year` (the year the financial year ends in). For a known first non-calendar financial year, include `period_end` in the initial preview. Show the unresolved items, the accrual review and `native_year_end_close`. e-arveldaja's annual report ("Majandusaasta aruanne" in e-arveldaja) books the closing entries itself: tell the owner to use it and not to book them by hand; if `native_year_end_close` lists `possible_duplicate_journal_ids`, show them for correction. The proposed journals are a fallback only: if the owner confirms the annual report is prepared outside e-arveldaja, re-run the preview with `annual_report_outside_e_arveldaja: true` and the same options, and after explicit approval pass its single-use `plan_handle`, the same year/options/flag and `confirm: true` to `execute_year_end_close`. A `plan_drift` refusal requires a fresh preview and approval. The created journals (`created_journals`, numbered `YEC-…`) are drafts: read each back with `get_journal`, compare its postings with the approved preview, and offer `confirm_journal` for each one separately after the owner approves it. If a later preview or execute reports the close as already existing and those journals are still drafts, continue with the same readback and confirmation; do not create the close again. The financial year comes from e-arveldaja's own close titles ("periood: …"): a long first year, or a year not ending 31 December (later years follow the pattern of the latest such close). If the preview refuses with `financial_period_start_required`, show `earliest_profit_and_loss_posting_date` and `profit_and_loss_before_year_start` with the actual cutoff in the refusal (for a 30 November year-end this can be 1 December of the previous year), ask the owner when the first financial year started, and re-run with `period_start`; with `financial_period_end_required`, ask when that financial year ended and re-run with `period_end`. Pass the same `period_start`/`period_end` to `execute_year_end_close` and `generate_annual_report_data`.
 
 If the annual report's cash flow lists `cash_flow_account_reviews` (a 24xx debt account), show the owner its `explanation` and journals and ask per account. Short version: **Põhitegevus** — tavaline ärivõlg (grupi-/sidusettevõtte arve, omaniku makstud kulud); võlg tekib arvest või kulust. **Finantseerimine** — laen (ka intressita omanikulaen); raha tuleb ilma arveta ja makstakse tagasi. **Segu** — reegel kehtib kogu kontole, seega ära vali suurema osa järgi: jäta konto ülevaatusse, kuni laen ja ärivõlg on eri kontodel. After the owner chooses, save it with `save_annual_report_account_rule` (`rule_type: "cash_flow_category"`, the `account_id`, `value: "operating"` or `"financing"`; an `updated` result shows the old → new value) and re-run `generate_annual_report_data`. Edit the rules file by hand only if that call is refused.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:year-end -->

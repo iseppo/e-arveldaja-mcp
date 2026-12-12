@@ -39,7 +39,9 @@ The tool nests its payload under `result`.
 Show `result.total_unconfirmed`, `result.total_unmatched`, `result.category_counts`, and `result.groups`. For each group show `category`, `display_counterparty`, `apply_mode`, reasons, `suggested_booking`, `review_guidance` when present, and the transaction IDs, dates, amounts, and descriptions.
 <!-- E_ARVELDAJA_FEATURE_END:standard -->
 <!-- E_ARVELDAJA_FEATURE_START:guided -->
-Show the compact `result.summary`: `counts` (unmatched transactions, groups, auto-bookable vs review-only), `samples` (category, counterparty, `apply_mode`), and `warnings` (review-only groups — never dropped). When at least one group is auto-bookable, `result.summary.next_action` is the ready-to-send `mode: "dry_run_apply"` call: its `args.classifications_json.groups` holds every auto-bookable group (category, `apply_mode`, sandboxed counterparty, `suggested_booking.purchase_article_id`, and the transaction ids, amounts, and dates). Review-only groups are not in it. With no `next_action` and a `classifications_too_large` warning, there are too many auto-bookable groups to inline: re-run this step with the same `accounts_dimensions_id` and a narrower `date_from` / `date_to` range you choose. With no `next_action` and no such warning, nothing is auto-bookable — go to step 2 for the review-only groups.
+Show the compact `result.summary`: `counts` (unmatched transactions, groups, auto-bookable vs review-only), `samples` (category, counterparty, `apply_mode`), and `warnings` (including review-only groups). When at least one group is auto-bookable, `result.summary.next_action` is the ready-to-send `mode: "dry_run_apply"` call: its `args.classifications_json.groups` holds every auto-bookable group (category, `apply_mode`, sandboxed counterparty, `suggested_booking.purchase_article_id`, and the transaction ids, amounts, and dates). Review-only groups are not in it. With no `next_action` and a `classifications_too_large` warning, there are too many auto-bookable groups to inline: re-run this step with the same `accounts_dimensions_id` and a narrower `date_from` / `date_to` range you choose. With no `next_action` and no such warning, nothing is auto-bookable — go to step 2 for the review-only groups.
+
+Warnings such as `needs_review` and `history_distribution` show at most three examples per category. On `*_more`, `warnings_truncated` or missing evidence, retrieve omitted details before approval. Narrow the date range and repeat the dry run for each slice, or use the `standard` or `full` profile. Hold any group whose effects or history remain unclear.
 <!-- E_ARVELDAJA_FEATURE_END:guided -->
 
 ### Step 2: Explain what can be applied and choose the groups
@@ -96,7 +98,7 @@ Read the result:
 - Treat `result.execution` as the canonical batch payload when present: `result.execution.summary`, `result.execution.results`, `result.execution.skipped`, `result.execution.errors`, and `result.execution.audit_reference`.
 
 Group the result by status:
-- `result.execution.results` entries with `status="dry_run_preview"`: would create purchase invoices and link transactions, but nothing has been created yet
+- `result.execution.results` entries with `status="dry_run_preview"` show planned effects only. `direct_confirmation: true` confirms transactions against the proposed account without creating an invoice. Other auto-bookable groups would create purchase invoices and link transactions.
 - `result.execution.skipped`: review-only or no longer applicable
 - `result.execution.errors`: exact blocking errors
 <!-- E_ARVELDAJA_FEATURE_END:standard -->
@@ -139,17 +141,19 @@ Call `classify_bank_transactions` again:
 - `classifications_json`: EXACTLY the object that was dry-run in step 3
 - `plan_handle`: the handle from that dry run (required; consumed once)
 
-If execute returns `plan_drift`, `plan_handle_required`, or another `plan_*` error, nothing was applied: re-run the dry run, compare its complete effects with the existing approval, and obtain approval for changed or newly exposed effects.
+Only an explicit preflight refusal before any write (for example, `plan_handle_required` when no handle was supplied) establishes that nothing was applied. A `plan_drift` or other `plan_*` failure can occur after earlier writes. Before any retry, reconcile every selected transaction, supplier, retained invoice, client change and bank link against current records, including failed groups. Report completed and uncertain effects. Hold unresolved outcomes for review and never replay the original batch. Reclassify and dry-run only the outstanding work, then obtain approval for changed or newly exposed effects.
 
 <!-- E_ARVELDAJA_FEATURE_START:standard -->
 Report:
 - `result.execution.summary.applied`
 - `result.execution.summary.skipped`
 - `result.execution.summary.failed`
-- per group in `result.execution.results[]`: `created_invoice_ids` and `linked_transaction_ids`
+- check both `result.execution.results[]` and `result.execution.errors[]` for `created_invoice_ids`, `linked_transaction_ids`, `partial_mutations` and notes. A failed group can retain successful bookings even with no `partial_mutations`.
 - which groups still need manual review
 - mention that side effects can be reviewed via `result.execution.audit_reference`
 <!-- E_ARVELDAJA_FEATURE_END:standard -->
 <!-- E_ARVELDAJA_FEATURE_START:guided -->
+On `classification_apply_failed` or partial execution, inspect the affected transactions and invoices with `search_accounting_records` and `inspect_accounting_record`. If the summary omits IDs and a write cannot be reconciled, stop and request a full record review. Never infer zero writes from a failed count.
+
 Report the applied / skipped / failed counts and every warning or blocker from `result.summary`, including which effects already happened before a partial failure. The counts are per group: before calling the classification complete, account for every selected transaction, and report each `transaction_not_booked` warning (a row skipped inside an applied group) as still unresolved. `counts.transactions_not_booked` is the total; when the response budget drops some of those warnings (`warnings_truncated`), read the remaining selected transactions as its notice says and report every one still PROJECT. If this classification came from an Accounting Inbox workflow, continue with `continue_accounting_workflow` using `action: "next"`, the saved `workflow_handle`, and the completed item's `item_id` when one is available. For a standalone classification, report the result here. Run a fresh inbox scan only if the user wants to continue across the workspace.
 <!-- E_ARVELDAJA_FEATURE_END:guided -->

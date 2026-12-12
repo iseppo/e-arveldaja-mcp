@@ -51,7 +51,7 @@ export function findBestTransactionMatch(
   return { candidate: best, ambiguous: false, topConfidence: best.confidence, tiedCount: 1 };
 }
 
-export function findDuplicateInvoice(
+export function findDuplicateInvoices(
   invoices: PurchaseInvoice[],
   clientsId: number,
   invoiceNumber: string,
@@ -59,66 +59,48 @@ export function findDuplicateInvoice(
   grossPrice: number,
   /** The receipt's currency (default EUR): amount/date rules compare same-currency invoices only. */
   currency?: string,
-): InvoiceDuplicateMatch | undefined {
+): InvoiceDuplicateMatch[] {
   const normalizedNumber = normalizeInvoiceNumberForComparison(invoiceNumber);
-
-  const sameNumber = invoices.find(invoice =>
-    invoice.clients_id === clientsId &&
-    !isInvalidatedPurchaseInvoice(invoice) &&
-    normalizeInvoiceNumberForComparison(invoice.number) === normalizedNumber
-  );
-  if (sameNumber?.id) {
-    return {
-      reason: "supplier_invoice_number",
-      invoice_id: sameNumber.id,
-      invoice_number: sameNumber.number,
-      create_date: sameNumber.create_date,
-      gross_price: sameNumber.gross_price,
-    };
-  }
-
   const receiptCurrency = (currency ?? "EUR").trim().toUpperCase();
-  const sameCurrency = invoices.filter(invoice => (invoice.cl_currencies_id ?? "EUR").trim().toUpperCase() === receiptCurrency);
-  const sameAmountDate = sameCurrency.find(invoice =>
-    invoice.clients_id === clientsId &&
-    !isInvalidatedPurchaseInvoice(invoice) &&
-    invoice.create_date === createDate &&
-    Math.abs((invoice.gross_price ?? 0) - grossPrice) < 0.01 &&
-    (!invoice.number?.trim() || !normalizedNumber)
-  );
-  if (sameAmountDate?.id) {
-    return {
-      reason: "supplier_amount_date",
-      invoice_id: sameAmountDate.id,
-      invoice_number: sameAmountDate.number,
-      create_date: sameAmountDate.create_date,
-      gross_price: sameAmountDate.gross_price,
-    };
+  const matches = new Map<number, InvoiceDuplicateMatch>();
+  const add = (invoice: PurchaseInvoice, reason: InvoiceDuplicateMatch["reason"]) => {
+    if (!invoice.id || matches.has(invoice.id)) return;
+    matches.set(invoice.id, {
+      reason, invoice_id: invoice.id, invoice_number: invoice.number,
+      create_date: invoice.create_date, gross_price: invoice.gross_price,
+    });
+  };
+  const sameCurrency: PurchaseInvoice[] = [];
+  for (const invoice of invoices) {
+    if (invoice.clients_id !== clientsId || isInvalidatedPurchaseInvoice(invoice)) continue;
+    if (normalizedNumber && normalizeInvoiceNumberForComparison(invoice.number) === normalizedNumber) {
+      add(invoice, "supplier_invoice_number");
+      continue;
+    }
+    if ((invoice.cl_currencies_id ?? "EUR").trim().toUpperCase() !== receiptCurrency) continue;
+    sameCurrency.push(invoice);
+    if (invoice.create_date === createDate && Math.abs((invoice.gross_price ?? 0) - grossPrice) < 0.01 &&
+        (!invoice.number?.trim() || !normalizedNumber)) add(invoice, "supplier_amount_date");
   }
-
-  // Same supplier + gross + date window with a DIFFERENT non-blank number (a
-  // phone photo read as INV-1023 of the e-mailed INV-1O23): the reading path's
-  // rule (detectDuplicatePurchaseInvoice), so every intake surface agrees. A
-  // review hint only — callers never skip on it.
-  // Same currency only, as the create-time scanner (scanPurchaseIntakeDuplicates).
-  const otherNumber = otherNumberAmountDateMatches(sameCurrency, clientsId, invoiceNumber, grossPrice, createDate)[0];
-  if (otherNumber?.id) {
-    return {
-      reason: "supplier_amount_date_other_number",
-      invoice_id: otherNumber.id,
-      invoice_number: otherNumber.number,
-      create_date: otherNumber.create_date,
-      gross_price: otherNumber.gross_price,
-    };
+  // An older number hit can coexist with the real duplicate under a
+  // different or missing number. Use the same window as the create guard.
+  for (const invoice of otherNumberAmountDateMatches(sameCurrency, clientsId, invoiceNumber, grossPrice, createDate)) {
+    add(invoice, "supplier_amount_date_other_number");
   }
+  return [...matches.values()];
+}
 
-  return undefined;
+/** Only a unique candidate may support a likely-already-booked decision. */
+export function findDuplicateInvoice(...args: Parameters<typeof findDuplicateInvoices>): InvoiceDuplicateMatch | undefined {
+  const matches = findDuplicateInvoices(...args);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**
  * Live invoices of the supplier with the same gross and a nearby date
  * (detectDuplicatePurchaseInvoice's candidate_same_amount_date_matches) whose
- * non-blank number differs from a non-blank, non-placeholder `invoiceNumber`.
+ * number differs from a non-blank, non-placeholder `invoiceNumber`. A missing
+ * ledger number is also a possible duplicate and needs manual review.
  * AUTO- numbers are extractor/auto-booking placeholders and never match, on
  * either side.
  */
@@ -136,7 +118,7 @@ export function otherNumberAmountDateMatches(
   const ids = new Set(found.candidate_same_amount_date_matches.items.map(item => item.id));
   return invoices.filter(invoice => {
     const number = normalizeInvoiceNumberForComparison(invoice.number);
-    return invoice.id !== undefined && ids.has(invoice.id) && number.length > 0 && number !== normalizedNumber &&
+    return invoice.id !== undefined && ids.has(invoice.id) && number !== normalizedNumber &&
       !(invoice.number ?? "").trim().toUpperCase().startsWith("AUTO-");
   });
 }
@@ -184,9 +166,9 @@ export function findAlreadyBookedCandidates(
 ): AlreadyBookedCandidate[] {
   const { invoice_number: invoiceNumber, invoice_date: invoiceDate, total_gross: gross } = extracted;
   if (resolvedClientId !== undefined && invoiceNumber && invoiceDate && gross !== undefined) {
-    const match = findDuplicateInvoice(invoices, resolvedClientId, invoiceNumber, invoiceDate, gross, extracted.currency);
-    if (match) {
-      return [{ invoice_id: match.invoice_id, reason: match.reason, ...(match.gross_price !== undefined ? { gross_price: match.gross_price } : {}) }];
+    const matches = findDuplicateInvoices(invoices, resolvedClientId, invoiceNumber, invoiceDate, gross, extracted.currency);
+    if (matches.length) {
+      return matches.map(({ invoice_id, reason, gross_price }) => ({ invoice_id, reason, ...(gross_price !== undefined ? { gross_price } : {}) }));
     }
   }
   if (!invoiceNumber) return [];

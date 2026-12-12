@@ -22,8 +22,10 @@ export async function withPurchaseInvoiceLock<T>(
 }
 
 export type PurchaseIntakeDuplicateScan = {
-  kind: "number" | "amount_date" | "amount_date_other_number";
+  kind: "number" | "amount_date" | "amount_date_other_number" | "mixed";
   invoiceIds: number[];
+  /** Numbered input held because an existing amount/date match lacks a number. */
+  existingBlankNumberIds?: number[];
   comparisonUnavailable?: Array<"gross_price" | "invoice_date">;
 };
 
@@ -53,7 +55,24 @@ export function purchaseIntakeDuplicateRefusal(
       next_action: "Supply the original document comparison values and review again before creating." };
   }
   const ids = duplicates.invoiceIds;
-  if (ids.length === 0 || (duplicates.kind !== "amount_date" && allowDuplicate === true)) return undefined;
+  if (ids.length === 0) return undefined;
+  if (duplicates.kind === "mixed") {
+    return {
+      error: "Both an invoice number match and a separate amount/date match require review.",
+      category: "possible_duplicate_purchase_invoice",
+      existing_invoice_ids: ids,
+      next_action: `Check every match (${ids.join(", ")}) against the original documents. A reused invoice number does not resolve the separate amount/date match.`,
+    };
+  }
+  if (duplicates.existingBlankNumberIds?.length) {
+    return {
+      error: "An existing purchase invoice with a blank invoice number matches the supplier, gross and nearby date.",
+      category: "possible_duplicate_purchase_invoice",
+      existing_invoice_ids: ids,
+      next_action: `Compare every match (${ids.join(", ")}) with the original documents. Manually reconcile the existing records with a blank invoice number (${duplicates.existingBlankNumberIds.join(", ")}) before proceeding. A number override cannot clear this hold.`,
+    };
+  }
+  if (duplicates.kind !== "amount_date" && allowDuplicate === true) return undefined;
   if (duplicates.kind === "amount_date_other_number") {
     return {
       error: "A live purchase invoice of the same supplier with the same gross and a date within 7 days already exists under a different invoice number",
@@ -106,7 +125,9 @@ export async function scanPurchaseIntakeDuplicates(
     .filter(row => candidate.excludeInvoiceId === undefined || row.id !== candidate.excludeInvoiceId);
   // An absent number has no exact-number match. Keep the existing amount/date
   // window and currency, rather than inventing a number or comparing FX sums.
-  const eligible = numbered ? rows : rows.filter(row => (row.cl_currencies_id ?? "EUR") === (candidate.currency ?? "EUR"));
+  const currency = (candidate.currency ?? "EUR").trim().toUpperCase();
+  const sameCurrency = rows.filter(row => (row.cl_currencies_id ?? "EUR").trim().toUpperCase() === currency);
+  const eligible = numbered ? rows : sameCurrency;
   const result = detectDuplicatePurchaseInvoice(eligible, {
     clients_id: candidate.supplierClientId,
     ...(numbered ? { invoice_number: candidate.invoiceNumber } : {
@@ -116,21 +137,27 @@ export async function scanPurchaseIntakeDuplicates(
   });
   const matches = result[numbered ? "candidate_invoice_number_matches" : "candidate_same_amount_date_matches"] as { items: Array<{ id?: number }> };
   const invoiceIds = matches.items.flatMap(row => row.id === undefined ? [] : [row.id]);
-  // No exact-number match: same supplier + currency + gross + nearby date under
-  // another non-blank number (INV-1O23 vs INV-1023) is the reading path's
-  // duplicate too. The gross is the supplied one, else the one the totals
+  // Even when a supplier reuses a number, a separate same-amount match
+  // under another or missing number may be the actual duplicate.
+  // The gross is the supplied one, else the one the totals
   // rules derive from the items (createAndSetTotals writes that); a signed
   // credit-note gross is compared as signed. AUTO- placeholders never match.
-  if (numbered && invoiceIds.length === 0 && !candidate.invoiceNumber.trim().toUpperCase().startsWith("AUTO-")) {
+  if (numbered && !candidate.invoiceNumber.trim().toUpperCase().startsWith("AUTO-")) {
     const gross = candidate.grossPrice ?? candidate.derivedGrossPrice;
     const unavailable: Array<"gross_price" | "invoice_date"> = [];
     const zeroCompares = candidate.zeroGrossIsValue === true && candidate.grossPrice === 0;
     if (typeof gross !== "number" || !Number.isFinite(gross) || (gross === 0 && !zeroCompares)) unavailable.push("gross_price");
     if (typeof candidate.invoiceDate !== "string" || !isStrictDate(candidate.invoiceDate)) unavailable.push("invoice_date");
-    if (unavailable.length) return { kind: "amount_date_other_number", invoiceIds: [], comparisonUnavailable: unavailable };
-    const sameCurrency = rows.filter(row => (row.cl_currencies_id ?? "EUR") === (candidate.currency ?? "EUR"));
+    if (unavailable.length) return { kind: "amount_date_other_number", invoiceIds, comparisonUnavailable: unavailable };
     const other = otherNumberAmountDateMatches(sameCurrency, candidate.supplierClientId, candidate.invoiceNumber, gross!, candidate.invoiceDate!);
-    if (other.length > 0) return { kind: "amount_date_other_number", invoiceIds: other.map(row => row.id!) };
+    if (other.length > 0) {
+      const blankIds = other.filter(row => !normalizeInvoiceNumberForComparison(row.number)).map(row => row.id!);
+      return {
+        kind: invoiceIds.length ? "mixed" : blankIds.length ? "amount_date" : "amount_date_other_number",
+        ...(!invoiceIds.length && blankIds.length ? { existingBlankNumberIds: blankIds } : {}),
+        invoiceIds: [...invoiceIds, ...other.map(row => row.id!)],
+      };
+    }
   }
   return { kind: numbered ? "number" : "amount_date", invoiceIds };
 }

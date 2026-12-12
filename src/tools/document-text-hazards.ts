@@ -10,6 +10,16 @@ import { buildReadingPacket, type PacketBuildInput, type ReadingPacket } from ".
 import type { ExtractionConfidenceSignals, PageCoverageGap } from "../invoice-extraction-fallback.js";
 import { blankLeaderLines, type BlankLeaderProof } from "../documents/lost-value-ocr.js";
 
+/** An OCR logo on an otherwise digital invoice does not warrant sending the whole document. */
+export function isInvoiceImage(parsed: ParsedDocument, fileName: string): boolean {
+  return /\.(?:png|jpe?g)$/i.test(fileName) ||
+    !!parsed.complexity?.pages.some(page => page.fullPageImage) ||
+    !!parsed.result?.pages.some(page => {
+      const items = page.textItems ?? [];
+      return items.filter(item => item.confidence !== undefined).length > items.length / 2;
+    });
+}
+
 /** The packet input of one parse, the same mapping the reading harness uses (OCR item = one with a confidence). */
 export function packetInputFromParse(parsed: ParsedDocument, sourceSha256: string, parserVersion: string): PacketBuildInput {
   const complexityByPage = new Map((parsed.complexity?.pages ?? []).map((page) => [page.pageNumber, page]));

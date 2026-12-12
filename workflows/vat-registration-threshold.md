@@ -30,15 +30,16 @@ Official EMTA sources:
 
 ## Workflow
 
-1. Call `check_vat_registration_threshold` for the requested year.
-2. If the user mentioned finance, insurance, real estate, exempt services, or incidental transactions, pass those amounts in the matching arguments:
+1. Call `check_vat_registration_threshold` for the requested year. For periods before {{E_ARVELDAJA_VAT:SCOPE_EFFECTIVE_DATE}}, report historical turnover as evidence only. Withhold a threshold conclusion until the rules for that period are verified.
+2. First establish the source of each amount. If the user mentioned finance, insurance, real estate, exempt services, or incidental transactions, pass those amounts in the matching arguments:
    - `financial_turnover`
    - `insurance_turnover`
    - `real_estate_turnover`
    - `exempt_social_turnover`
    - `incidental_excluded_turnover`
-   - `taxable_turnover_adjustment`
-3. Set `manual_bucket_source` (it describes the amounts above, it is not one) carefully:
+
+   Track `taxable_turnover_adjustment` separately. The source flag applies only to the five buckets above.
+3. One `manual_bucket_source` applies to all manual buckets together. If sources are mixed or unknown, keep separate subtotals by source and reconcile each amount against the confirmed invoices with the owner. Never combine mixed sources under one flag or add totals from separate runs that each include the same invoice base. Withhold a conclusion until the amounts can be represented without double counting. For a single source:
    - use `outside_sale_invoices` when the manual bucket amounts are not already included in confirmed sale invoices
    - use `included_in_sale_invoices` when the manual bucket amounts are a reclassification of confirmed sale-invoice turnover; this prevents double counting
 4. Review `status`:
@@ -61,7 +62,7 @@ Summarize:
 - ordinary sale-invoice turnover after any manual bucket reclassification
 - finance, insurance, and real-estate turnover that would count if not incidental
 - turnover explicitly not counted
-- threshold total and excess/remaining amount
+- threshold total and excess/remaining amount only when the period and source classification are resolved
 - the specific manual review questions that decide the result
 
 Do not create, update, confirm, send, or delete records in this workflow.

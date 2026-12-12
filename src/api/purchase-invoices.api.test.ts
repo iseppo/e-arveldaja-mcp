@@ -244,6 +244,46 @@ describe("H05 correction approval", () => {
     expect(patch).toHaveBeenNthCalledWith(2, "/purchase_invoices/1/register", {});
   });
 
+  it.each([
+    ["supplier", { clients_id: 99 }],
+    ["number", { number: "B" }],
+    ["date", { create_date: "2026-03-02" }],
+  ])("requires a fresh correction preview after %s changes before the duplicate scan", async (_label, change) => {
+    const reviewed = h05Invoice({ clients_id: 7, number: "A" });
+    const scanned = { ...reviewed, ...change };
+    const get = vi.fn().mockResolvedValueOnce(reviewed).mockResolvedValueOnce(scanned)
+      .mockResolvedValue({ ...scanned, gross_price: 124, vat_price: 24, base_gross_price: 124, base_vat_price: 24 });
+    const { api, patch } = h05Api(get);
+    const approvedCorrection = await api.previewTotalsCorrection(1, true);
+    await expect(api.confirmWithTotals(1, true, {
+      recalculateTotals: true, approvedCorrection, expectedDraftFingerprint: draftFingerprint(scanned as never),
+    })).rejects.toMatchObject({ code: "correction_preview_mismatch" });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it.each(["before", "after", "row", "base", "stable"])("checks the scanned identity %s totals correction", async phase => {
+    const invoice = { ...h05Invoice(), modified_at: "2026-03-01T10:00:00Z" };
+    const corrected = { ...invoice, gross_price: 124, vat_price: 24, base_gross_price: 124, base_vat_price: 24, modified_at: "2026-03-01T10:01:00Z" };
+    const get = vi.fn().mockResolvedValueOnce(invoice)
+      .mockResolvedValueOnce(phase === "before" ? { ...invoice, clients_id: 99 } : invoice)
+      .mockResolvedValue(phase === "after" ? { ...corrected, number: "NEW" }
+        : phase === "base" ? { ...corrected, base_gross_price: 123.99 }
+        : phase === "row" ? { ...corrected, items: [{ ...corrected.items[0], purchase_accounts_id: 999 }] } : corrected);
+    const { api, patch } = h05Api(get);
+    const approvedCorrection = await api.previewTotalsCorrection(1, true);
+    const result = api.confirmWithTotals(1, true, {
+      recalculateTotals: true, approvedCorrection, expectedDraftFingerprint: draftFingerprint(invoice as never),
+    });
+    if (phase === "stable") {
+      await result;
+      expect(patch).toHaveBeenLastCalledWith("/purchase_invoices/1/register", {});
+    } else {
+      await expect(result).rejects.toMatchObject({ code: "draft_changed", totalsUpdated: phase !== "before" });
+      expect(patch).toHaveBeenCalledTimes(phase === "before" ? 0 : 1);
+      expect(patch).not.toHaveBeenCalledWith("/purchase_invoices/1/register", {});
+    }
+  });
+
   it("registers without a totals update when the approved correction is a no-op", async () => {
     const invoice = h05Invoice({ vat_price: 24, gross_price: 124 });
     const get = vi.fn().mockResolvedValue(invoice);

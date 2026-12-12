@@ -529,6 +529,23 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
           message: `The payment may already be booked by journal(s) ${postingIds.join(", ")}; book this document separately only if it is a different payment.`,
         };
       }
+      if (duplicateIds.length && row.supplier_resolution?.client?.id !== undefined) {
+        const reasons = new Map(row.already_booked_candidates?.map(candidate => [candidate.invoice_id, candidate.reason]));
+        const numberIds = duplicateIds.filter(id => reasons.get(id) === "supplier_invoice_number");
+        const amountIds = duplicateIds.filter(id => reasons.get(id)?.startsWith("supplier_amount_date"));
+        const matches = [
+          ...(numberIds.length ? [`invoice number (${numberIds.join(", ")})`] : []),
+          ...(amountIds.length ? [`amount and nearby date (${amountIds.join(", ")})`] : []),
+        ];
+        const detail = numberIds.length + amountIds.length === duplicateIds.length
+          ? `match by ${matches.join(" and ")}`
+          : `may match (${duplicateIds.join(", ")})`;
+        return {
+          item_id: itemId,
+          code: "possible_duplicate_invoice",
+          message: `Purchase invoices from the same supplier ${detail}. Review every match before booking or skipping.`,
+        };
+      }
       return duplicateIds.length > 0
         ? {
           item_id: itemId,

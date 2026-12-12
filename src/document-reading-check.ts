@@ -327,7 +327,7 @@ export function ocrDominantPages(packet: Pick<ReadingPacket, "origin">): Set<num
 
 // A total, gross or VAT label: a dash before such an amount stays a sign hazard.
 const TOTAL_OR_VAT_LABEL_RE =
-  /kokku(?!võt)|kogusumma|summa|total|tasuda|tasumis|maksta|maksmisele|bruto|to\s+pay|payable|amount\s+due|käibemaks|\bkm\b|\bvat\b|\btax\b|\bmva\b|\bmoms\b|\balv\b/iu;
+  /kokku(?!võt)|kogusumma|summa|total|tasuda|tasumis|maksta|maksmisele|bruto|\bgross\b|to\s+pay|payable|(?:amount|balance)\s+due|käibemaks|\bkm\b|\bvat\b|\btax\b|\bmva\b|\bmoms\b|\balv\b/iu;
 
 /**
  * #65 part 3: OCR reads a table rule or column bar as an em dash ("1 aasta — 30,00 €"). On an OCR page of a document
@@ -1100,6 +1100,8 @@ export const PROOF_QUESTIONS = [
   "- \"competitors\": every OTHER value of the same type in the document, each as {line, quote} (for example other dates, other numbers such as customer/order/reference/tax ids, other parties, other amounts such as prepayment/deposit/subtotal/previous debt), each quote copied from the line whose id you give;",
   "- \"why_this_one\": one sentence on why your value, and not a competitor, fills this role;",
   "- \"verdict\": \"confirm\" or \"problem\". Several bank accounts that all belong to the supplier are not a problem.",
+  "Limits per field are 32 competitors, 200 characters per quote and 300 characters for why_this_one. The whole proof must fit in 24 KiB of UTF-8 JSON.",
+  "If complete evidence exceeds a limit, mark the affected verdict problem and explain the overflow in why_this_one. Never confirm incomplete evidence. Stop for manual review without booking if a valid proof cannot fit.",
   "For gross, list every printed amount larger than your gross as a competitor, including a number that is larger only when its comma or point is read as a thousands separator (1,500; 250,750).",
   "answers has exactly these 15 keys: doc_type, invoice_date, invoice_number, due_date, supplier_name, supplier_reg, supplier_vat, supplier_iban, buyer_name, buyer_reg, buyer_vat, currency, net, vat, gross.",
 ].join("\n");

@@ -1,4 +1,4 @@
-import type { Journal } from "./types/api.js";
+import type { Journal, Posting } from "./types/api.js";
 import { roundMoney } from "./money.js";
 import { isOpeningBalanceJournal } from "./opening-balance-journal.js";
 import { verifiedPostingEurAmount } from "./tools/financial-statements.js";
@@ -267,31 +267,42 @@ export function resolveFinancialPeriod(input: {
   if (nativeStarts.length === 1) return { from: nativeStarts[0]!, to: yearEnd, source: "native_close" };
   if (periodStart !== undefined) return { from: periodStart, to: yearEnd, source: "period_start" };
 
-  // Long-first-year detection: registered revenue/expense postings before
-  // 1 January that a long first year could hold (within 18 months), and no
-  // sign that an earlier financial year was closed.
-  const earliestAllowed = earliestPeriodStart(year);
+  checkFirstYearStart(year, yearStart, yearEnd, journals, accounts, evidence);
+  return { from: yearStart, to: yearEnd, source: "calendar" };
+}
+
+/** Before defaulting to twelve months, check for unexplained postings in the preceding six. */
+function checkFirstYearStart(
+  year: number, yearStart: string, yearEnd: string, journals: Journal[],
+  accounts: FinancialPeriodAccounts, evidence: NativePeriodEvidence[],
+): void {
+  const earliestAllowed = earliestStartFor(yearEnd);
+  if (evidence.some((entry) => entry.to < yearStart)) return;
   let earliest: string | null = null;
-  // Postings older than 18 months before the year end belong to an earlier
-  // financial year, so the books already hold more than one year: calendar.
-  let olderPostings = false;
-  let resultBeforeYear = 0;
+  const candidates: Array<{ journal: Journal; postings: Posting[] }> = [];
   for (const journal of journals) {
     if (journal.is_deleted || journal.registered !== true || isOpeningBalanceJournal(journal) || journal.effective_date >= yearStart) continue;
     const postings = (journal.postings ?? []).filter((posting) => !posting.is_deleted && accounts.profitAndLoss.has(posting.accounts_id));
     if (postings.length === 0) continue;
-    if (journal.effective_date < earliestAllowed) {
-      olderPostings = true;
-      continue;
-    }
+    // Older postings prove the books already hold more than one year.
+    if (journal.effective_date < earliestAllowed) return;
     if (earliest === null || journal.effective_date < earliest) earliest = journal.effective_date;
-    for (const posting of postings) {
-      const amount = verifiedPostingEurAmount(posting, journal);
-      resultBeforeYear += posting.type === "C" ? amount : posting.type === "D" ? -amount : 0;
-    }
+    candidates.push({ journal, postings });
   }
-  const earlierNativeClose = evidence.some((entry) => entry.to < yearStart);
-  if (earliest !== null && !olderPostings && !earlierNativeClose && !hasEarlierYearClose(journals, year, accounts)) {
+  if (earliest === null) return;
+  const earlierClose = yearEnd.endsWith("-12-31")
+    ? hasEarlierYearClose(journals, year, accounts)
+    : journals.some(j => !j.is_deleted && j.registered === true && !isOpeningBalanceJournal(j) &&
+      j.effective_date === dayBefore(yearStart) && isResultEntryShape(j, accounts));
+  if (!earlierClose) {
+    // Only the unresolved first-year diagnostic needs these EUR amounts.
+    let resultBeforeYear = 0;
+    for (const { journal, postings } of candidates) {
+      for (const posting of postings) {
+        const amount = verifiedPostingEurAmount(posting, journal);
+        resultBeforeYear += posting.type === "C" ? amount : posting.type === "D" ? -amount : 0;
+      }
+    }
     throw new FinancialPeriodError(
       "financial_period_start_required",
       `Revenue/expense postings exist before ${yearStart} and no earlier financial year is closed: ${year} may be a long first financial year. ` +
@@ -302,13 +313,11 @@ export function resolveFinancialPeriod(input: {
         profit_and_loss_before_year_start: roundMoney(resultBeforeYear),
         earliest_allowed_period_start: earliestAllowed,
       },
-      `If the company's first financial year runs to 31.12.${year}, pass period_start = the day that financial year started ` +
+      `If the company's first financial year runs to ${yearEnd}, pass period_start = the day that financial year started ` +
         `(normally the business-register entry date; on or before the earliest posting ${earliest}). ` +
-        `If the months before ${yearStart} were a separate short financial year ${year - 1}, close it first (year: ${year - 1}), ` +
-        `which clears this check, or pass period_start = ${yearStart}.`,
+        `If the earlier postings belong to a separate period ending ${dayBefore(yearStart)}, verify that with the owner before passing period_start = ${yearStart}.`,
     );
   }
-  return { from: yearStart, to: yearEnd, source: "calendar" };
 }
 
 /**
@@ -401,6 +410,7 @@ function resolveNonCalendarPeriod(input: {
         "Check period_start and period_end with the owner; the months of that earlier year would be counted twice.",
       );
     }
+    if (periodStart === undefined) checkFirstYearStart(year, from, periodEnd, journals, accounts, all);
     return { from, to: periodEnd, source: "period_end" };
   }
 

@@ -1,0 +1,51 @@
+import { describe, expect, it } from "vitest";
+import { buildWorkflowPromptSourceText } from "./workflow-prompt-source.js";
+
+describe.each(["standard", "guided", "guided-sales", "full"] as const)("inbox and close on %s", toolProfile => {
+  const render = (slug: Parameters<typeof buildWorkflowPromptSourceText>[0], month = "2026-04") =>
+    buildWorkflowPromptSourceText(slug, slug === "month-end" ? { month } : {}, undefined, {
+      toolProfile, setupMode: false,
+      toolExposure: {
+        enableLightyear: true, enableTaxTools: true, enableReferenceAdmin: true,
+        enableAnnualReport: true, enableSales: true, enableProducts: true,
+        exposeGranularTools: false, exposeSetupTools: false,
+      },
+    });
+
+  it("checks incomplete scans, review coverage and overlap limits before proceeding", () => {
+    const body = render("accounting-inbox");
+    for (const field of ["prepared_inbox.scan.truncated", "autopilot.review_page.complete",
+      "autopilot.review_page.total", "prepared_inbox.camt_overlap.budget_exceeded"]) {
+      expect(body).toContain(field);
+    }
+    expect(body).toContain("Keep affected bookings on hold");
+    expect(body).toMatch(/workflow_action_v1. without a handle.*workflow\.recommended_next_action/);
+  });
+
+  it("preserves resolver input and checks weak OCR even for a ready plan", () => {
+    const prepare = render("prepare-accounting-review-action");
+    for (const prompt of [prepare, render("resolve-accounting-review")]) {
+      expect(prompt).toContain("resolver_input");
+      expect(prompt).toMatch(/review_type.*group.*classification_group.*item/);
+      expect(prompt).not.toContain("or a direct review item payload");
+    }
+    expect(prepare).toMatch(/ready_for_approval.*low_field_ocr_confidence_warning.*original receipt image.*discard the plan.*prepare_action.*booking_preview/);
+  });
+
+  it("blocks earlier drafts even if the single month passed and uses the fiscal start", () => {
+    const body = render("month-end", "2026-01");
+    const checklist = body.split("## Step 1:")[1]!.split("## Step 2:")[0]!;
+    expect(checklist).toMatch(/each earlier month back to the verified fiscal-year start.*previous calendar year/);
+    expect(body).toMatch(/drafts found in earlier monthly checks.*HAS BLOCKERS.*ready_to_close: true/);
+    expect(body).toContain("the verified fiscal-year start");
+    expect(body).not.toContain("`date_from`: YYYY-01-01");
+    if (toolProfile.startsWith("guided")) {
+      expect(checklist).toContain("repeat `month_end`");
+    } else {
+      expect(checklist).toContain("repeat `month_end_close_checklist`");
+      expect(body).toMatch(/earlier_unconfirmed_in_year\.count.*HAS BLOCKERS.*ready_to_close: true/);
+      expect(body).toMatch(/accrual_without_payout.*liability_ambiguous.*Withhold any proposal/);
+      expect(body).toMatch(/period_end.*initial preview.*profit_and_loss_before_year_start.*actual cutoff/);
+    }
+  });
+});

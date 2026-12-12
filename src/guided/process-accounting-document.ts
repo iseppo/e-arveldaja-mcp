@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
+import { recommendVision, visionOptions, visionImages, visionPreview, visionFailure, type VisionRequest } from "../vision-review.js";
 import { isStrictDate } from "../strict-date.js";
 import { batch, create as createAnnotation } from "../annotations.js";
 import { capUntrustedText, MAX_UNTRUSTED_TEXT_CHARS, toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
@@ -213,6 +214,7 @@ function renderPreview(preview: AccountingDocumentPreview) {
 }
 
 interface DocArgs {
+  vision?: VisionRequest;
   mode?: "prepare" | "create" | "confirm" | "read" | "verify";
   document_reading?: unknown;
   proof?: unknown;
@@ -398,6 +400,7 @@ export function registerProcessAccountingDocumentTool(
   const { elicit } = deps;
   const operations = createAccountingDocumentOperations(api, runtimeSafetyContext);
   const reading = deps.documentReading ?? documentReadingEnabled();
+  const visual = visionOptions();
   const readingOperations = reading ? createReadingDocumentOperations(api, runtimeSafetyContext, deps.blankLeaderProof) : undefined;
   const readingShape: Record<string, z.ZodTypeAny> = reading
     ? {
@@ -411,7 +414,7 @@ export function registerProcessAccountingDocumentTool(
 
   registerTool(server,
     "process_accounting_document",
-    reading ? LEGACY_DESCRIPTION + READING_DESCRIPTION : LEGACY_DESCRIPTION,
+    (reading ? LEGACY_DESCRIPTION + READING_DESCRIPTION : LEGACY_DESCRIPTION) + visual.description,
     {
       mode: (reading ? z.enum(["prepare", "create", "confirm", "read", "verify"]) : z.enum(["prepare", "create", "confirm"])).optional().describe("Workflow phase. Defaults to prepare (preview)."),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox receipt_input file reference. Provide exactly one of file_ref or file_path."),
@@ -439,10 +442,15 @@ export function registerProcessAccountingDocumentTool(
       block_on_duplicate: z.boolean().optional().describe("Booking-binding prepare + mode='create': refuse creation when the cash outflow looks like an already-booked duplicate (default false: warn only)."),
       allow_duplicate_invoice_number: z.boolean().optional().describe("Booking-binding prepare + mode='create': explicit acknowledgement that the supplier reuses this invoice number (e.g. across years) — an existing live invoice with the same supplier and number becomes a warning instead of a blocker (default false). Bound into the plan; pass the SAME value at create."),
       ...readingShape,
+      ...visual.shape,
     },
     { ...createAnnotation, ...batch, openWorldHint: true, title: "Process Accounting Document" },
     async (args: DocArgs) => {
       const mode = args.mode ?? "prepare";
+      if (args.vision && (!visual.enabled || mode !== "prepare" ||
+          Object.keys(args).some(key => !["vision", "mode", "file_ref", "file_path"].includes(key)))) {
+        return visionFailure("vision_preview_only");
+      }
       if (args.item_title !== undefined && mode !== "verify") {
         return textResult({ error: "item_title is taken only by mode='verify' on a verified reading", category: "reading_args_refused", retry: "never", mutation_occurred: false }, true);
       }
@@ -556,6 +564,10 @@ export function registerProcessAccountingDocumentTool(
         throw error;
       }
 
+      if (args.vision?.action === "images") return visionImages(snapshot, args.vision.source_sha256);
+      if (args.vision?.action === "compare" && args.vision.source_sha256 !== snapshot.identity.digest_sha256) {
+        return visionFailure("vision_source_changed");
+      }
       if (mode === "create" && readingOperations?.ownsHandle(args.plan_handle)) {
         const refused = [...READING_REFUSED_ARGS, ...READING_CREATE_REFUSED_ARGS].filter(key => args[key] !== undefined);
         if (refused.length > 0) {
@@ -703,6 +715,12 @@ export function registerProcessAccountingDocumentTool(
           ...(booking !== undefined ? { booking } : {}),
         });
         if (!outcome.ok) return textResult(failureResponsePayload(outcome.error), true);
+        if (args.vision) {
+          const extraction = outcome.value.extraction;
+          if (extraction.confidence_signals.page_coverage_incomplete) return visionFailure("vision_incomplete_document");
+          return visionPreview(args.vision, extraction.source_sha256, extraction.page_count, { ...extraction.fields },
+            recommendVision(extraction.image_source === true, extraction.confidence_signals));
+        }
 
         // Capability-aware supplier elicitation: when the supplier is ambiguous
         // and no override was supplied, offer the bounded choice as a form. On an

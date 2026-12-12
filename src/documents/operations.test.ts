@@ -972,6 +972,21 @@ describe("AccountingDocumentOperations.create", () => {
     expect(created.value.duplicateInvoiceAcknowledged).toEqual({ kind: "amount_date_other_number", existingInvoiceIds: [779] });
   });
 
+  it.each(["blank", "mixed"])("a number override cannot lift a %s ledger match at prepare or create", async kind => {
+    const { path, sha256, api, ops } = createSetup();
+    const nearby = { id: 779, clients_id: 4242, number: kind === "blank" ? "" : "INV-l", status: "CONFIRMED", create_date: "2026-06-12", gross_price: 12 };
+    const rows = kind === "blank" ? [nearby] : [nearby, { ...nearby, id: 777, number: "INV-1", create_date: "2025-06-01" }];
+    const planHandle = await prepareBookingHandle(ops, path, { allowDuplicateInvoiceNumber: true });
+    api.purchaseInvoices.listAll.mockResolvedValue(rows);
+    const preview = await ops.prepare({ source: { file_path: path }, booking: { ...bookingFields(), allowDuplicateInvoiceNumber: true } });
+    if (!preview.ok) throw new Error("prepare failed");
+    expect(preview.value.planHandle).toBeUndefined();
+    expect(preview.value.blockers).toContainEqual(expect.objectContaining({ code: "possible_duplicate_purchase_invoice" }));
+    const result = await ops.create({ ...baseCreateInput(path, sha256), planHandle, allowDuplicateInvoiceNumber: true });
+    expect(result).toMatchObject({ ok: false, error: { code: "possible_duplicate_purchase_invoice" } });
+    expectNoWrites(api);
+  });
+
   it("does not block on an invalidated same supplier+number invoice (finding 7)", async () => {
     const { path, api, ops } = createSetup();
     api.purchaseInvoices.listAll.mockResolvedValue([

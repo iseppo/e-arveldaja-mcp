@@ -50,7 +50,7 @@ export interface PurchaseInvoiceTotalsCorrectionPreview {
 }
 
 export class PurchaseInvoiceDraftVerificationError extends Error {
-  constructor(public readonly code: "draft_changed" | "draft_readback_unavailable", options?: ErrorOptions) {
+  constructor(public readonly code: "draft_changed" | "draft_readback_unavailable", options?: ErrorOptions, public readonly totalsUpdated = false) {
     super(code === "draft_changed" ? "The purchase invoice differs from the reviewed PROJECT draft." : "The reviewed purchase invoice could not be read fresh.", options);
     this.name = "PurchaseInvoiceDraftVerificationError";
   }
@@ -869,6 +869,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
 
     const digestSnapshot = {
       invoice_id: id,
+      draft_fingerprint: draftFingerprint(invoice),
       is_vat_registered: isVatRegistered,
       status: invoice.status,
       net_price: invoice.net_price,
@@ -945,16 +946,41 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
 
     const invoice = await this.getFreshInvoice(id);
     const freshPreview = this.buildTotalsCorrectionPreview(id, invoice, isVatRegistered, options.accounts);
+    // Check both snapshots: the duplicate scan may already have seen a
+    // different draft from the one whose totals the user approved.
+    if (options.expectedDraftFingerprint !== undefined &&
+        (invoice.id !== id || draftFingerprint(invoice) !== options.expectedDraftFingerprint)) {
+      throw new PurchaseInvoiceDraftVerificationError("draft_changed");
+    }
     if (canonicalCorrectionJson(options.approvedCorrection) !== canonicalCorrectionJson(freshPreview)) {
       throw new PurchaseInvoiceTotalsCorrectionError("correction_preview_mismatch");
     }
-
     if (freshPreview.correction_required) {
-      await this.update(id, {
+      const correction = {
         vat_price: freshPreview.proposed_vat_price,
         gross_price: freshPreview.proposed_gross_price,
         items: invoice.items?.map(applyPurchaseItemStructuralDefaults),
-      });
+      };
+      await this.update(id, correction);
+      if (options.expectedDraftFingerprint !== undefined) {
+        // The PATCH changes the fingerprint. Recheck the scanned identity and
+        // approved totals on the corrected draft immediately before register.
+        let corrected: PurchaseInvoice;
+        try { corrected = await this.getFreshInvoice(id); }
+        catch (cause) { throw new PurchaseInvoiceDraftVerificationError("draft_readback_unavailable", { cause }, true); }
+        // A correction is EUR-only. Any base amounts returned by the server
+        // must mirror the corrected totals. Only this PATCH can move modified_at.
+        const expected = {
+          ...invoice, ...correction, modified_at: undefined,
+          ...(invoice.base_vat_price != null || corrected.base_vat_price != null ? { base_vat_price: correction.vat_price } : {}),
+          ...(invoice.base_gross_price != null || corrected.base_gross_price != null ? { base_gross_price: correction.gross_price } : {}),
+        };
+        const actual = { ...corrected, modified_at: undefined, items: corrected.items?.map(applyPurchaseItemStructuralDefaults) };
+        if (corrected.status !== "PROJECT" || draftFingerprint(actual) !== draftFingerprint(expected)) {
+          throw new PurchaseInvoiceDraftVerificationError("draft_changed", undefined, true);
+        }
+        return this.confirm(id);
+      }
     }
     return this.confirm(id, { expectedDraftFingerprint: options.expectedDraftFingerprint });
   }

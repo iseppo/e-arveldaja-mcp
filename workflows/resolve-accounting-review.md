@@ -4,7 +4,7 @@ Take one accounting review item and turn it into the next concrete step with the
 
 ## Arguments
 
-- `review_item_json`: JSON object from `autopilot.needs_accountant_review[*].resolver_input` or a direct review item payload
+- `review_item_json` must retain the entire `autopilot.needs_accountant_review[*].resolver_input` object, including `review_type`, any source and identifiers, and the nested `group` for `classification_group` or `item` for receipts and CAMT. If only a raw row is available, retrieve its matching resolver input before continuing. Never send a bare `code` or classification to `resolve_review`.
 
 ## Workflow
 

@@ -3,6 +3,7 @@ import { registerPurchaseInvoiceTools, type CreatePurchaseInvoicePayload, type P
 import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
 import { logAudit } from "../../audit-log.js";
 import type { PurchaseInvoice } from "../../types/api.js";
+import { PurchaseInvoicesApi } from "../../api/purchase-invoices.api.js";
 
 vi.mock("../../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -53,6 +54,22 @@ function createArgs(changes: Record<string, unknown> = {}) {
 beforeEach(() => vi.mocked(logAudit).mockClear());
 
 describe("create_purchase_invoice duplicate guard (Astra D2)", () => {
+  it("holds a numbered invoice against an earlier blank even with an override", async () => {
+    const w = harness([{ ...LEDGER_INVOICE, number: " ", cl_currencies_id: "eur" }]);
+    const result = await w.create(createArgs({ allow_duplicate_invoice_number: true }));
+    expect(parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text))
+      .toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: [501] });
+    expect(w.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it("does not let a reused number mask a separate nearby match", async () => {
+    const old = { ...LEDGER_INVOICE, id: 498, number: "INV-1023", create_date: "2025-11-12" };
+    const w = harness([old, LEDGER_INVOICE]);
+    const result = await w.create(createArgs({ allow_duplicate_invoice_number: true }));
+    expect(parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text))
+      .toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: [498, 501] });
+    expect(w.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+  });
   it("refuses the same supplier, gross and nearby date under a misread number", async () => {
     const w = harness([LEDGER_INVOICE]);
     const result = await w.create(createArgs());
@@ -116,6 +133,30 @@ describe("confirm_purchase_invoice handle-free duplicate guard (Astra D2)", () =
     id: 600, clients_id: 42, number: "INV-1023", create_date: "2026-11-12", gross_price: 240, vat_price: 46.45,
     cl_currencies_id: "EUR", status: "PROJECT", items: [],
   };
+
+  it.each([{ status: undefined }, { status: "CONFIRMED" }, { id: 999 }, { clients_id: undefined }])("requires a verified PROJECT draft %j", async change => {
+    const w = harness([], { ...DRAFT, ...change });
+    const result = await w.confirm({ id: 600 });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("draft_changed");
+    expect(w.api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+  });
+
+  it("refuses registration when the draft changed into a duplicate after the scan", async () => {
+    const initial = { ...DRAFT, number: "ORIG", gross_price: 124 };
+    const get = vi.fn().mockResolvedValueOnce(initial).mockResolvedValue({ ...DRAFT, number: LEDGER_INVOICE.number });
+    const patch = vi.fn();
+    const purchaseInvoices = new PurchaseInvoicesApi({ cacheNamespace: "scan-drift", get, patch } as never);
+    vi.spyOn(purchaseInvoices, "listAll").mockResolvedValue([initial, LEDGER_INVOICE] as PurchaseInvoice[]);
+    const server = { registerTool: vi.fn() };
+    registerPurchaseInvoiceTools(server as never, { purchaseInvoices, readonly: harness([]).api.readonly } as never);
+    const confirm = server.registerTool.mock.calls.find(([name]) => name === "confirm_purchase_invoice")![2] as (args: { id: number }) => Promise<Result>;
+    const result = await confirm({ id: 600 });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("draft_changed");
+    expect(purchaseInvoices.listAll).toHaveBeenCalledOnce();
+    expect(patch).not.toHaveBeenCalled();
+  });
 
   it("refuses a draft that duplicates a live invoice, without writing", async () => {
     const w = harness([LEDGER_INVOICE, DRAFT], DRAFT);

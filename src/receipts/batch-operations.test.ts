@@ -394,6 +394,29 @@ beforeEach(() => {
   primeExtraction();
 });
 
+it("routes scans to individual review before writes when invoice vision is enabled", async () => {
+  const { api, spies } = makeApi();
+  const ops = makeOperations(api);
+  vi.mocked(parseDocument).mockResolvedValue({ text: "ignored", pageCount: 1, complexity: {
+    pages: [{ pageNumber: 1, fullPageImage: true }] } } as never);
+  const preview = () => ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+  vi.stubEnv("EARVELDAJA_INVOICE_VISION", "0");
+  try {
+    const before = await preview();
+    if (!before.ok) throw new Error("preview failed");
+    expect(before.value.results[0]?.status).toBe("dry_run_preview");
+    vi.stubEnv("EARVELDAJA_INVOICE_VISION", "1");
+    const after = await preview();
+    if (!after.ok) throw new Error("preview failed");
+    expect(after.value.results[0]?.status).toBe("needs_review");
+    expect(after.value.results[0]?.notes.join(" ")).toContain("vision");
+    const stale = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false,
+      approvedManifest: before.value.manifest, planHandle: before.value.planHandles!.create });
+    expect(stale.ok).toBe(false);
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  } finally { vi.unstubAllEnvs(); }
+});
+
 it.each(["history", "phrase", "local_rule"] as const)("R7: batch create uses regional reverse charge and preserves explicit rules (%s)", async source => {
   const fields = extractReceiptFieldsFromText("ignored", "receipt.pdf");
   vi.mocked(extractReceiptFieldsFromText).mockReturnValue({ ...fields, total_net: 100, total_vat: 0, total_gross: 100, raw_text: "Reverse charge applies" });
@@ -1375,7 +1398,7 @@ describe("receipt batch — unresolved supplier duplicate check (live smoke 0.29
 
   const booked = {
     id: 5501110, number: "60E2BBAF-0027", clients_id: 2010417, client_name: "Anthropic",
-    status: "CONFIRMED", create_date: "2026-09-20", journal_date: "2026-09-20", gross_price: 90,
+    status: "CONFIRMED", create_date: "2026-09-20", journal_date: "2026-09-20", gross_price: 90, cl_currencies_id: "EUR",
   };
 
   it("routes to needs_review with duplicate_candidates when another client already has the number", async () => {
@@ -1447,6 +1470,18 @@ describe("receipt batch — unresolved supplier duplicate check (live smoke 0.29
     expect(outcome.value.results[0]!.duplicate_candidates).toBeUndefined();
   });
 
+  it("an apparent exact number on a scan still needs visual verification", async () => {
+    const { api } = apiWithInvoices([{ ...booked, id: 900, number: "INV-1", clients_id: 7, client_name: "Supplier OU", create_date: "2026-03-20", gross_price: 124 }]);
+    vi.mocked(parseDocument).mockResolvedValue({ text: "ignored", pageCount: 1, complexity: {
+      pages: [{ pageNumber: 1, fullPageImage: true }] } } as never);
+    vi.stubEnv("EARVELDAJA_INVOICE_VISION", "1");
+    try {
+      const outcome = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!outcome.ok) throw new Error("runBatch failed");
+      expect(outcome.value.results[0]!.status).toBe("needs_review");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("keeps the resolved-supplier exact match as skipped_duplicate", async () => {
     const { api } = apiWithInvoices([{ ...booked, id: 900, number: "INV-1", clients_id: 7, client_name: "Supplier OU", create_date: "2026-03-20", gross_price: 124 }]);
     const outcome = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
@@ -1474,12 +1509,99 @@ describe("receipt batch — unresolved supplier duplicate check (live smoke 0.29
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["", false], ["", true], ["INV-2", false], ["INV-2", true],
+  ] as const)("reviews competing number and amount hits (number %s, reversed %s)", async (number, reversed) => {
+    const supplier = { ...booked, clients_id: 7, client_name: "Supplier OU" };
+    const rows = [
+      { ...supplier, id: 901, number: "INV-1", create_date: "2025-03-20", gross_price: 98 },
+      { ...supplier, id: 902, number, create_date: "2026-03-20", gross_price: 124 },
+    ];
+    const { api, spies } = apiWithInvoices(reversed ? rows.reverse() : rows);
+    const ops = makeOperations(api);
+    const preview = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!preview.ok) throw new Error("runBatch failed");
+    const executed = await ops.runBatch({
+      ...baseRun, executionMode: "create", dryRun: false,
+      approvedManifest: preview.value.manifest, planHandle: preview.value.planHandles?.create,
+    });
+    if (!executed.ok) throw new Error("runBatch failed");
+    for (const result of [preview.value.results[0]!, executed.value.results[0]!]) {
+      expect(result.status).toBe("needs_review");
+      expect(result.duplicate_candidates?.map(row => row.invoice_id).sort()).toEqual([901, 902]);
+    }
+    for (const result of [preview.value, executed.value]) {
+      const { summary } = renderReceiptBatchCompact({
+        result, executionMode: result.executionMode, accountsDimensionsId: 7, workflowFolderPath: "/receipts",
+      });
+      const message = summary.warnings?.find(w => w.code === "possible_duplicate_invoice")?.message;
+      expect(message).toContain("same supplier");
+      expect(message).toContain("invoice number (901)");
+      expect(message).toContain("amount and nearby date (902)");
+      expect(message).not.toContain("another client");
+    }
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["reused last year", { create_date: "2025-03-20", gross_price: 98 }],
+    ["different date", { create_date: "2026-03-19" }],
+    ["one cent difference", { gross_price: 123.99 }],
+    ["missing gross", { gross_price: undefined }],
+    ["different currency", { cl_currencies_id: "USD" }],
+    ["missing currency", { cl_currencies_id: undefined }],
+  ] as const)("reviews a sole number match with %s in preview and execution", async (_label, change) => {
+    const { api, spies } = apiWithInvoices([{
+      ...booked, id: 901, clients_id: 7, client_name: "Supplier OU", number: "INV-1", create_date: "2026-03-20", gross_price: 124, ...change,
+    }]);
+    const ops = makeOperations(api);
+    const preview = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!preview.ok) throw new Error("runBatch failed");
+    const executed = await ops.runBatch({
+      ...baseRun, executionMode: "create", dryRun: false,
+      approvedManifest: preview.value.manifest, planHandle: preview.value.planHandles?.create,
+    });
+    if (!executed.ok) throw new Error("runBatch failed");
+    for (const result of [preview.value.results[0]!, executed.value.results[0]!]) {
+      expect(result.status).toBe("needs_review");
+      expect(result.duplicate_match?.invoice_id).toBe(901);
+    }
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it("skips an unambiguous duplicate", async () => {
+    const { api, spies } = apiWithInvoices([{
+      ...booked, id: 901, clients_id: 7, client_name: "Supplier OU", number: "INV-1", create_date: "2026-03-20", gross_price: 124,
+    }]);
+    const preview = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!preview.ok) throw new Error("runBatch failed");
+    expect(preview.value.results[0]!.status).toBe("skipped_duplicate");
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
   it("a same-gross invoice under another number in another currency is no hold", async () => {
     const { api } = apiWithInvoices([{ ...booked, id: 902, number: "INV-I", clients_id: 7, client_name: "Supplier OU", create_date: "2026-03-18", gross_price: 124, cl_currencies_id: "USD" }]);
     const outcome = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!outcome.ok) throw new Error("runBatch failed");
     expect(outcome.value.results[0]!.status).toBe("dry_run_preview");
     expect(outcome.value.results[0]!.duplicate_match).toBeUndefined();
+  });
+
+  it.each(["2026-03-20", "2026-03-19"])("a blank ledger number leaves the same supplier and amount in review (%s)", async date => {
+    const { api, spies } = apiWithInvoices([{
+      ...booked, id: 903, number: " ", clients_id: 7, client_name: "Supplier OU", create_date: date, gross_price: 124,
+    }]);
+    const ops = makeOperations(api);
+    const preview = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!preview.ok) throw new Error("runBatch failed");
+    expect(preview.value.results[0]).toMatchObject({ status: "needs_review", duplicate_match: { invoice_id: 903 } });
+    const executed = await ops.runBatch({
+      ...baseRun, executionMode: "create", dryRun: false,
+      approvedManifest: preview.value.manifest, planHandle: preview.value.planHandles?.create,
+    });
+    if (!executed.ok) throw new Error("runBatch failed");
+    expect(executed.value.results[0]!.status).toBe("needs_review");
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
   });
 
   it("creates a EUR receipt despite a blank-number USD draft with the same supplier, gross and date", async () => {
@@ -1595,7 +1717,7 @@ describe("receipt batch — supplier from a footer identity block (Telia live mi
   };
   const booked = {
     id: 9001, number: "NS0001234", clients_id: 77, client_name: "Näidis Side AS", status: "CONFIRMED",
-    create_date: "2026-03-20", journal_date: "2026-03-20", gross_price: 124,
+    create_date: "2026-03-20", journal_date: "2026-03-20", gross_price: 124, cl_currencies_id: "EUR",
   };
 
   beforeEach(async () => {
@@ -1608,7 +1730,13 @@ describe("receipt batch — supplier from a footer identity block (Telia live mi
     vi.mocked(parseDocument).mockResolvedValue(document as never);
   });
 
-  it("resolves the existing client and skips the already-booked invoice as a duplicate", async () => {
+  it.each([false, true])("resolves the footer client and skips only with corroborated currency (printed: %s)", async printed => {
+    if (printed) {
+      vi.mocked(parseDocument).mockResolvedValue(documentWith(
+        ["Näidis Side AS", "Tänav 1, 10111 Tallinn", "Registrikood 10000018", "KMKR number EE100000010"],
+        [{ text: "EUR", x: 565, y: 550, width: 23, height: 13 }],
+      ) as never);
+    }
     const { api, spies } = makeApi();
     const typed = api as unknown as { clients: { listAll: ReturnType<typeof vi.fn> }; purchaseInvoices: { listAll: ReturnType<typeof vi.fn> } };
     typed.clients.listAll.mockResolvedValue([client]);
@@ -1618,7 +1746,7 @@ describe("receipt batch — supplier from a footer identity block (Telia live mi
     const result = outcome.value.results[0]!;
     expect(result.extracted?.supplier_reg_code).toBe("10000018");
     expect(result.supplier_resolution?.client?.id).toBe(77);
-    expect(result.status).toBe("skipped_duplicate");
+    expect(result.status).toBe(printed ? "skipped_duplicate" : "needs_review");
     expect(result.duplicate_match?.invoice_id).toBe(9001);
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
   });
@@ -2447,7 +2575,7 @@ describe("receipt batch — journal already references the invoice number (Messe
     journalsOf(api).listAll!.mockRejectedValue(new Error("page cap reached"));
     (api as { purchaseInvoices: { listAll: ReturnType<typeof vi.fn> } }).purchaseInvoices.listAll.mockResolvedValue([{
       id: 901, number: "EE1966453", clients_id: 7, client_name: "Supplier OU", status: "CONFIRMED",
-      create_date: "2026-09-23", journal_date: "2026-09-23", gross_price: 155,
+      create_date: "2026-09-23", journal_date: "2026-09-23", gross_price: 155, cl_currencies_id: "EUR",
     }]);
     const outcome = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!outcome.ok) throw new Error("runBatch failed");
@@ -2572,6 +2700,23 @@ describe("receipt batch — a cut-short invoice number is held, never booked (Co
 
   // #65: page 1 alone validates (supplier, number, date, totals); page 2 failed or was not returned.
   for (const page2 of ["error", "missing"] as const) {
+    it.each([true, false])(`page 2 ${page2} keeps an exact invoice match in review (booking suggestion: %s)`, async (suggestion) => {
+      vi.mocked(parseDocument).mockResolvedValue(twoPageParse(page2));
+      if (!suggestion) vi.mocked(suggestBookingInternal).mockResolvedValue(undefined);
+      const { api, spies } = apiWithJournals([]);
+      (api as { purchaseInvoices: { listAll: ReturnType<typeof vi.fn> } }).purchaseInvoices.listAll.mockResolvedValue([{
+        id: 901, number: "AB1234", clients_id: 7, client_name: "Supplier OU", status: "CONFIRMED",
+        create_date: "2026-03-20", journal_date: "2026-03-20", gross_price: 124,
+      }]);
+      const result = await runMode(api, "create");
+      expect(result.status).toBe("needs_review");
+      expect(result.llm_fallback?.confidence_signals).toContain("page_coverage_incomplete");
+      expect(result.notes?.some(note => note.includes("page 2"))).toBe(true);
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+      expect(spies.uploadDocument).not.toHaveBeenCalled();
+      expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+    });
+
     it.each(["dry_run", "create", "create_and_confirm"] as const)(
       `page 2 ${page2} × %s → needs_review with page_coverage_incomplete naming page 2, zero writes`,
       async (mode) => {
@@ -2629,9 +2774,9 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     "e.pdf": { invoice_number: "INV-E", total_gross: 50, description: "A-service" },
     "f.pdf": { invoice_number: "INV-F", total_gross: 50, description: "A-service" },
   };
-  type Existing = { id: number; clients_id: number; number: string; create_date: string; gross_price: number; status: string; is_deleted: boolean; base_document_files_id: number | null };
+  type Existing = { id: number; clients_id: number; number: string; create_date: string; gross_price: number; cl_currencies_id?: string; status: string; is_deleted: boolean; base_document_files_id: number | null };
   const invoice801 = (): Existing => ({ id: 801, clients_id: 7, number: "INV-A", create_date: "2026-03-20", gross_price: 50, status: "CONFIRMED", is_deleted: false, base_document_files_id: 9801 });
-  const invoice802 = (): Existing => ({ id: 802, clients_id: 7, number: "INV-B", create_date: "2026-03-20", gross_price: 60, status: "CONFIRMED", is_deleted: false, base_document_files_id: null });
+  const invoice802 = (): Existing => ({ id: 802, clients_id: 7, number: "INV-B", create_date: "2026-03-20", gross_price: 60, cl_currencies_id: "EUR", status: "CONFIRMED", is_deleted: false, base_document_files_id: null });
 
   function primeFolder(names: string[], bytes: Record<string, string> = {}) {
     vi.mocked(readdir).mockResolvedValue(names.map(name => ({ name, isFile: () => true })) as never);
@@ -2938,6 +3083,7 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     ["another invoice number", { ...invoice802(), number: "INV-B9" }],
     ["another invoice date", { ...invoice802(), create_date: "2026-03-21" }],
     ["another gross (number match only)", { ...invoice802(), gross_price: 61 }],
+    ["another currency", { ...invoice802(), cl_currencies_id: "USD" }],
   ])("same supplier with %s is not likely already booked", async (_label, existing) => {
     primeFolder(["b.pdf"]);
     const { api } = apiWith([existing], () => undefined);

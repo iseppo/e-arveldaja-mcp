@@ -3310,7 +3310,7 @@ export function registerAccountingInboxTools(
     "resolve_accounting_review_item",
     "Resolve one accounting review item into recommendation, questions, and next workflow/tool.",
     {
-      review_item_json: jsonObjectInput.describe("Object from autopilot.needs_accountant_review[*].resolver_input or from a direct execution.needs_review / groups review item."),
+      review_item_json: jsonObjectInput.describe("Complete autopilot.needs_accountant_review[*].resolver_input with review_type and the nested item or classification group."),
     },
     { ...readOnly, title: "Resolve Accounting Review Item" },
     async ({ review_item_json }) => {
@@ -3325,7 +3325,7 @@ export function registerAccountingInboxTools(
     "prepare_accounting_review_action",
     "Prepare the concrete approval action for one resolved accounting review item.",
     {
-      review_item_json: jsonObjectInput.describe("Object from autopilot.needs_accountant_review[*].resolver_input or a direct review item payload."),
+      review_item_json: jsonObjectInput.describe("Complete autopilot.needs_accountant_review[*].resolver_input with review_type and the nested item or classification group."),
       save_as_rule: z.boolean().optional().describe("Prefer preparing save_auto_booking_rule when appropriate."),
       rule_override_json: jsonObjectInput.optional().describe("Optional explicit rule fields for save_auto_booking_rule."),
     },

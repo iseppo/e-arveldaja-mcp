@@ -135,6 +135,17 @@ describe("resolveFinancialPeriod, non-calendar financial year (B2.2)", () => {
   const run = (journals: Journal[], year: number, periods: { periodStart?: string; periodEnd?: string } = {}) =>
     resolveFinancialPeriod({ year, journals, accounts, ...periods });
 
+  it("only values prior foreign postings when they could belong to a long first year", () => {
+    const revenue = makeJournal("2025-10-10", [makePosting(1020, "D", 120), makePosting(3100, "C", 120)],
+      { id: 21, cl_currencies_id: "USD" });
+    const periods = { periodEnd: "2026-11-30" };
+    const expected = { from: "2025-12-01", to: "2026-11-30", source: "period_end" };
+    expect(() => run([revenue], 2026, periods)).toThrow(/posting_eur_amount_unverified/);
+    expect(run([revenue, closeNov2025], 2026, periods)).toEqual(expected);
+    expect(run([revenue, { ...closeNov2025, title: undefined }], 2026, periods)).toEqual(expected);
+    expect(run([revenue, dec2024Expense], 2026, periods)).toEqual(expected);
+  });
+
   it("takes the native period, then its pattern for later years", () => {
     expect(run([closeNov2025], 2025)).toEqual({ from: "2024-12-01", to: "2025-11-30", source: "native_close" });
     expect(run([closeNov2025], 2026)).toEqual({ from: "2025-12-01", to: "2026-11-30", source: "native_pattern" });

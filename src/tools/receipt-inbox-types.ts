@@ -105,7 +105,7 @@ export interface AlreadyBookedCandidate {
   gross_price?: number;
 }
 
-/** A live purchase invoice of ANY supplier whose number equals the receipt's. */
+/** A live purchase invoice matching the number or competing on supplier, amount and date. */
 export interface InvoiceNumberCandidate {
   invoice_id: number;
   invoice_number: string;

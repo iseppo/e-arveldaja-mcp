@@ -158,7 +158,7 @@ describe("recommend_workflow", () => {
     expect(JSON.stringify(payload.workflow)).not.toContain("<describe the user's accounting goal>");
   });
 
-  it("recommends company overview with the real balance-sheet date argument", async () => {
+  it("recommends company overview starting with monthly draft checks", async () => {
     const { handler } = getRecommendWorkflowHarness();
 
     const result = await handler({ goal: "financial overview dashboard" });
@@ -168,14 +168,14 @@ describe("recommend_workflow", () => {
       id: "company-overview",
     });
     expect(payload.next_actions[0]).toMatchObject({
-      tool: "compute_balance_sheet",
-      args: { date_to: "<YYYY-MM-DD>" },
+      tool: "month_end_close_checklist",
+      args: { month: "<YYYY-MM>" },
     });
     expect(payload.next_actions[0].args).not.toHaveProperty("as_of_date");
     expect(payload.workflow.recommended_next_action).toMatchObject({
       kind: "tool_call",
-      tool: "compute_balance_sheet",
-      args: { date_to: "<YYYY-MM-DD>" },
+      tool: "month_end_close_checklist",
+      args: { month: "<YYYY-MM>" },
     });
   });
 
@@ -443,12 +443,12 @@ describe("recommend_workflow", () => {
     expect(payload.next_actions.map(action => action.tool)).toEqual(["month_end_close_checklist"]);
   });
 
-  it("routes company overview on guided-sales to run_accounting_report balance_sheet", async () => {
+  it("routes company overview on guided-sales to run_accounting_report month_end", async () => {
     const payload = await callOnProfile("guided-sales", { goal: "financial overview dashboard" });
     expect(payload.recommended_workflow.id).toBe("company-overview");
     expect(payload.next_actions).toEqual([expect.objectContaining({
       tool: "run_accounting_report",
-      args: { report: "balance_sheet", date_to: "<YYYY-MM-DD>" },
+      args: { report: "month_end", month: "<YYYY-MM>" },
     })]);
   });
 
@@ -460,7 +460,7 @@ describe("recommend_workflow", () => {
       tool: "process_bank_input",
       args: { file_path: "<absolute CAMT.053 XML path>", accounts_dimensions_id: "<bank dimension id>" },
     });
-    expect(payload.raw.required_inputs).toEqual(["absolute CAMT.053 XML path", "optional bank account dimension id"]);
+    expect(payload.raw.required_inputs).toEqual(["absolute CAMT.053 XML path or matching inbox file_ref", "optional bank account dimension id"]);
   });
 
   it("names credential tools only when they are registered (setup mode vs configured)", async () => {

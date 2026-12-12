@@ -134,6 +134,6 @@ registration, then retry — do not work around the gate.
 
 ## Step 7: Report
 
-Show created supplier: client ID, name, registry code, country, and any additional fields set.
+Call `get_client` with the returned `id`. Compare the stored name, registry code, country, supplier flag and other approved fields with the submitted values. Report the created ID, verified fields and any differences. Label fields you cannot verify as submitted only.
 
-The supplier is now available for use when booking purchase invoices.
+If the read fails or the supplier identity or status differs, stop before booking and check the existing record. Never repeat creation to recover from a failed read.

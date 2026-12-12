@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isCanonicalStoreHandle } from "./handle-store-core.js";
 import type { ToolExposureConfig } from "./config.js";
 import { renderVatMetadataTokens } from "./estonian-tax-rules.js";
 import { toolMeta } from "./tool-catalog.js";
@@ -143,6 +144,10 @@ function optionalAbsolutePath(description: string) {
     .describe(description);
 }
 
+function optionalFileReference(description: string) {
+  return z.string().refine(isCanonicalStoreHandle, "Expected an inbox file reference").optional().describe(description);
+}
+
 function optionalDate(description: string) {
   return parsedString(parseIsoDate, "a real date in YYYY-MM-DD format")
     .optional()
@@ -274,7 +279,7 @@ const PROMPT_DEFINITIONS = [
     slug: "resolve-accounting-review",
     description: "FIRST PASS of a two-step review flow. Calls `continue_accounting_workflow` with action='resolve_review' to surface the recommendation, compliance basis, unresolved questions, and suggested workflow.",
     argsSchema: {
-      review_item_json: jsonObject("JSON object from autopilot.needs_accountant_review[*].resolver_input or a direct review item payload"),
+      review_item_json: jsonObject("Complete autopilot.needs_accountant_review[*].resolver_input object with review_type and the nested item or classification group"),
     },
     setupOptions: undefined,
     featurePredicate: enabled,
@@ -286,7 +291,7 @@ const PROMPT_DEFINITIONS = [
     slug: "prepare-accounting-review-action",
     description: "SECOND PASS of the review flow: continue_accounting_workflow action='prepare_action' emits a concrete proposed_action for explicit approval.",
     argsSchema: {
-      review_item_json: jsonObject("JSON object from autopilot.needs_accountant_review[*].resolver_input or a direct review item payload"),
+      review_item_json: jsonObject("Complete autopilot.needs_accountant_review[*].resolver_input object with review_type and the nested item or classification group"),
       save_as_rule: parsedString(parseExactBoolean, "exactly true or false").optional()
         .describe("Optional hint to prepare a save_auto_booking_rule action when the treatment is stable"),
       rule_override_json: optionalJsonObject("Optional JSON object with explicit rule fields such as purchase_article_id, purchase_account_id, liability_account_id, vat_rate_dropdown, reversed_vat_id, reason, match, or category"),
@@ -334,7 +339,8 @@ const PROMPT_DEFINITIONS = [
     slug: "import-camt",
     description: "Parse a CAMT.053 statement, preview imported bank transactions, and only create them after approval.",
     argsSchema: {
-      file_path: absolutePath("Absolute path to the CAMT.053 XML file"),
+      file_path: optionalAbsolutePath("Absolute path to the CAMT.053 XML file"),
+      file_ref: optionalFileReference("Statement file reference from the accounting inbox"),
       accounts_dimensions_id: optionalPositiveId("Optional bank-account dimension ID (integer dimension id, not the account number); if omitted, a unique bank account is resolved automatically or you are asked to confirm one"),
       date_from: optionalDate("Optional statement-entry lower bound (YYYY-MM-DD)"),
       date_to: optionalDate("Optional statement-entry upper bound (YYYY-MM-DD)"),
@@ -352,7 +358,8 @@ const PROMPT_DEFINITIONS = [
     slug: "import-wise",
     description: "Preview Wise CSV import results (fees, skipped duplicates) before creating any bank transactions.",
     argsSchema: {
-      file_path: absolutePath("Absolute path to the regular Wise transaction-history.csv export"),
+      file_path: optionalAbsolutePath("Absolute path to the regular Wise transaction-history.csv export"),
+      file_ref: optionalFileReference("Statement file reference from the accounting inbox"),
       accounts_dimensions_id: optionalPositiveId("Optional bank-account dimension ID of the Wise account (integer dimension id, not the account number); if omitted, a unique Wise account is resolved automatically or you are asked to confirm one"),
       fee_account_dimensions_id: optionalPositiveId("Optional dimension ID of the Wise fee expense account (normally an 8610 dimension); auto-detected when unique"),
       inter_account_dimension_id: optionalPositiveId("Optional other own bank account dimension for Wise inter-account transfers; fallback for transfer rows without own-account evidence; with 3+ bank accounts such rows are held (not imported) until it is given"),
@@ -448,8 +455,10 @@ const PROMPT_DEFINITIONS = [
     slug: "lightyear-booking",
     description: "Book Lightyear investment trades and distributions into e-arveldaja journals. Parses CSV exports, pairs FX conversions, matches capital gains, and creates journal entries.",
     argsSchema: {
-      file_path: absolutePath("Absolute path to Lightyear AccountStatement CSV file"),
-      capital_gains_path: optionalAbsolutePath("Absolute path to Lightyear CapitalGainsStatement CSV (required for sells)"),
+      file_path: optionalAbsolutePath("Absolute path to Lightyear AccountStatement CSV file"),
+      file_ref: optionalFileReference("Statement file reference from the accounting inbox"),
+      capital_gains_path: optionalAbsolutePath("Absolute path to Lightyear CapitalGainsStatement CSV for sells"),
+      capital_gains_file_ref: optionalFileReference("Capital gains file reference from the accounting inbox"),
       investment_account: positiveId("Investment asset account number (e.g. 1550)"),
       broker_account: positiveId("Broker cash account number (e.g. 1120)"),
       income_account: optionalPositiveId("Dividend income account (dividends from shares → 8330); Interest and fund Distribution rows use the tool's interest_account (8400) and fund_distribution_account (8320)"),

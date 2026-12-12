@@ -10,7 +10,7 @@
       "bytes": 6583
     },
     "serverInstructionsBytes": 762,
-    "promptMetadataBytes": 11746,
+    "promptMetadataBytes": 12228,
     "resourceMetadataBytes": 3251
   },
   "serverInstructions": "Setup mode:\n- No API credentials are configured, so e-arveldaja API-dependent tools and resources return setup guidance.\n- Local file-analysis tools such as accounting_inbox, extract_pdf_invoice, validate_invoice_data, parse_lightyear_statement, parse_lightyear_capital_gains, receipt_batch (mode=\"scan\") remain available.\n- Call get_setup_instructions for the exact credential setup steps.\n- list_connections returns the currently configured connections (0 until credentials are added).\n- Workflow prompts remain listed for discovery, but API-backed workflows require credentials and will tell you to run setup first.\n- Audit logs remain human-readable Markdown under logs/, but no audit log file exists until a configured connection performs a mutating action.",
@@ -6588,7 +6588,7 @@
     {
       "arguments": [
         {
-          "description": "JSON object from autopilot.needs_accountant_review[*].resolver_input or a direct review item payload",
+          "description": "Complete autopilot.needs_accountant_review[*].resolver_input object with review_type and the nested item or classification group",
           "name": "review_item_json",
           "required": true
         }
@@ -6600,7 +6600,7 @@
     {
       "arguments": [
         {
-          "description": "JSON object from autopilot.needs_accountant_review[*].resolver_input or a direct review item payload",
+          "description": "Complete autopilot.needs_accountant_review[*].resolver_input object with review_type and the nested item or classification group",
           "name": "review_item_json",
           "required": true
         },
@@ -6663,7 +6663,12 @@
         {
           "description": "Absolute path to the CAMT.053 XML file",
           "name": "file_path",
-          "required": true
+          "required": false
+        },
+        {
+          "description": "Statement file reference from the accounting inbox",
+          "name": "file_ref",
+          "required": false
         },
         {
           "description": "Optional bank-account dimension ID (integer dimension id, not the account number); if omitted, a unique bank account is resolved automatically or you are asked to confirm one",
@@ -6690,7 +6695,12 @@
         {
           "description": "Absolute path to the regular Wise transaction-history.csv export",
           "name": "file_path",
-          "required": true
+          "required": false
+        },
+        {
+          "description": "Statement file reference from the accounting inbox",
+          "name": "file_ref",
+          "required": false
         },
         {
           "description": "Optional bank-account dimension ID of the Wise account (integer dimension id, not the account number); if omitted, a unique Wise account is resolved automatically or you are asked to confirm one",
@@ -6805,11 +6815,21 @@
         {
           "description": "Absolute path to Lightyear AccountStatement CSV file",
           "name": "file_path",
-          "required": true
+          "required": false
         },
         {
-          "description": "Absolute path to Lightyear CapitalGainsStatement CSV (required for sells)",
+          "description": "Statement file reference from the accounting inbox",
+          "name": "file_ref",
+          "required": false
+        },
+        {
+          "description": "Absolute path to Lightyear CapitalGainsStatement CSV for sells",
           "name": "capital_gains_path",
+          "required": false
+        },
+        {
+          "description": "Capital gains file reference from the accounting inbox",
+          "name": "capital_gains_file_ref",
           "required": false
         },
         {

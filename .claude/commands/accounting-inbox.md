@@ -53,7 +53,10 @@ Treat the tool response as the first-pass source of truth:
 - `autopilot.next_recommended_action`
 - `autopilot.next_question`
 - `autopilot.user_summary`
-- on the guided profiles, `workflow` (compact `workflow_action_v2`): `next_action` shows the next call when one is available, and `blockers` lists open items. Keep the `workflow_handle` when following a step into another tool. To move past an item, call `continue_accounting_workflow` with `action: "next"`, the saved handle and that item's `item_id`. A handle is never approval.
+- when `workflow.contract` is `workflow_action_v2` and a `workflow_handle` is returned: `next_action` shows the next call when one is available, and `blockers` lists open items. Keep the `workflow_handle` when following a step into another tool. To move past an item, call `continue_accounting_workflow` with `action: "next"`, the saved handle and that item's `item_id`. A handle is never approval.
+- a guided response can fall back to `workflow_action_v1` without a handle. Follow `workflow.recommended_next_action` in v1. Never reuse a previous handle or request handle-based navigation without one.
+
+Check coverage before drawing conclusions. If `prepared_inbox.scan.truncated` is true, `autopilot.review_page.complete` is false or the returned review list is shorter than `autopilot.review_page.total`, report the partial scan or review. If `prepared_inbox.camt_overlap.budget_exceeded` is true, CAMT duplicate and overlap checks are incomplete even if counts are zero. Keep affected bookings on hold. Re-run the dry run on smaller folders, reconcile coverage and compare overlapping statements across folders before proceeding.
 
 ### Step 2: Explain the plan in plain language
 
@@ -102,7 +105,7 @@ If `autopilot.next_question` is present, use it as the first follow-up question 
 
 The autopilot already ran the safe default dry-run steps, but those inbox previews mint no execution handle (`plan_handle`), so they cannot be executed or approved as they are.
 - do not repeat a preview only to re-read it; continue from the next unresolved item
-- to carry out a step, run its owning tool's own preview (the call that returns the `plan_handle`) unless that handle was already supplied: follow `workflow.recommended_next_action` on standard/full and `workflow.next_action` on guided
+- to carry out a step, run its owning tool's own preview (the call that returns the `plan_handle`) unless that handle was already supplied: follow `workflow.recommended_next_action` on standard/full and `workflow.next_action` on guided v2. Use the v1 fallback above whenever returned.
 - show that concrete preview's plan, and pass its `plan_handle` to the execute call only after the user approves that plan
 - use more specific workflows only for focused follow-up
 - do not run any mutating mode (`create`, `execute`, `create_and_confirm`, …) without explicit approval
@@ -121,7 +124,7 @@ If live defaults are unavailable because credentials are not configured:
 
 ### Step 6: Summarize status clearly
 
-After each pass, group the outcome as:
+After each pass, disclose any coverage gaps and outstanding checks before summarizing. Never describe a partial scan as complete. Group the outcome as follows.
 - done automatically
 - needs one decision
 - needs accountant review

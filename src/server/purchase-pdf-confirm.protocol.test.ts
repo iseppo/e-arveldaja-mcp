@@ -201,7 +201,7 @@ describe("PDF plan failure ownership and consume guards", () => {
   });
   it("does not resurrect a handle after a register result is unknown", async () => {
     const w = directWorld();
-    const id = w.fake.seed({ number: "unknown", vat_price: 0, gross_price: 0 }, []);
+    const id = w.fake.seed({ clients_id: 42, number: "unknown", vat_price: 0, gross_price: 0 }, []);
     const handle = issuePurchaseInvoiceConfirmPlan(w.runtime, w.fake.state.invoices.get(id) as any);
     w.fake.patch.mockRejectedValueOnce(new Error("register network result unknown"));
     await expect(w.handler("confirm_purchase_invoice")({ id, plan_handle: handle })).rejects.toThrow();

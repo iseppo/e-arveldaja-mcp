@@ -32,7 +32,7 @@ import { checkCurrencyEquivalent } from "../currency-equivalent-check.js";
 import { isOwnCompanyClient, resolveOwnCompanyIdentifiers } from "../tools/own-company-identity.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { buildExtractionConfidenceSignals } from "../tools/receipt-inbox.js";
-import { pageCoverageGap, textHazardSignals } from "../tools/document-text-hazards.js";
+import { isInvoiceImage, pageCoverageGap, textHazardSignals } from "../tools/document-text-hazards.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import {
   computeBookingSuggestion,
@@ -65,7 +65,8 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
-import { scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";
 import type {
   AccountingDocumentBookingFields,
@@ -687,12 +688,20 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         }
         // The create-time rule on the same reviewed fields: same supplier,
         // currency, gross and nearby date under another number.
-        const otherNumber = boundDuplicates.length > 0 ? [] : otherNumberAmountDateMatches(
-          allPurchases.filter(row => (row.cl_currencies_id ?? "EUR") === effective.value.currencyCode),
+        const nearby = otherNumberAmountDateMatches(
+          allPurchases.filter(row => (row.cl_currencies_id ?? "EUR").trim().toUpperCase() === effective.value.currencyCode),
           input.booking.supplierClientId, effective.value.invoiceData.number,
           effective.value.comparisonGross, effective.value.invoiceData.create_date,
-        ).map(row => row.id!);
-        if (otherNumber.length > 0 && effective.value.allowDuplicateInvoiceNumber) {
+        );
+        const otherNumber = nearby.map(row => row.id!);
+        if (nearby.length && (boundDuplicates.length || nearby.some(row => !normalizeInvoiceNumberForComparison(row.number)))) {
+          blockers.push({
+            item_id: "possible_duplicate_purchase_invoice",
+            code: "possible_duplicate_purchase_invoice",
+            message: `Check every supplier match (id ${[...boundDuplicates, ...otherNumber].join(", ")}) against the original documents. A number override cannot clear a blank number or a separate amount/date match alongside an exact match.`,
+            severity: "blocker",
+          });
+        } else if (otherNumber.length > 0 && effective.value.allowDuplicateInvoiceNumber) {
           warnings.push({
             code: "duplicate_purchase_invoice_acknowledged",
             message: `A live purchase invoice of the same supplier with the same gross and a date within 7 days exists under another number (id ${otherNumber.join(", ")}); ` +
@@ -749,6 +758,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         extraction: {
           source_sha256: material.source_sha256,
           page_count: parsedDocument.pageCount,
+          ...(isInvoiceImage(parsedDocument, material.fileName) ? { image_source: true as const } : {}),
           ...(minOcrConfidence !== undefined ? { min_ocr_confidence: minOcrConfidence } : {}),
           ...(parsedDocument.ocrPartialFailure ? { partial_ocr_failure: true } : {}),
           confidence_signals: signals,
@@ -913,10 +923,8 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
             : "The same-supplier amount/date duplicate review needs a nonzero gross and a valid invoice_date.") +
             ` Missing or invalid: ${duplicates.comparisonUnavailable.join(", ")}. Supply the original document values and prepare again.`, "never");
       }
-      if (duplicates.invoiceIds.length > 0 && !(duplicates.kind !== "amount_date" && allowDuplicateInvoiceNumber)) {
-        return fail(duplicates.kind === "number" ? "duplicate_purchase_invoice" : "possible_duplicate_purchase_invoice",
-          `A live purchase invoice matches this supplier and ${duplicates.kind === "number" ? "invoice number" : duplicates.kind === "amount_date" ? "amount/date" : "gross and nearby date under a different invoice number"} (id ${duplicates.invoiceIds.join(", ")}).`, "never");
-      }
+      const refusal = purchaseIntakeDuplicateRefusal(duplicates, allowDuplicateInvoiceNumber);
+      if (refusal) return fail(refusal.category, `${refusal.error} (id ${duplicates.invoiceIds.join(", ")}).`, "never");
 
       // Cross-mechanism intake duplicate guard — BEFORE any invoice/document
       // mutation. Uncached, like the invoice re-check above: a bank posting

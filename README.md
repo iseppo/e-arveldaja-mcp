@@ -156,6 +156,18 @@ A lean purchase-side-only custom deployment with every disable flag set (incl. L
 
 Confirmed supplier history still wins over local rules for purchase booking defaults.
 
+### Optional invoice image review
+
+Set `EARVELDAJA_INVOICE_VISION=1` on the server and restart to enable the calling model to review images. Leave it unset for the existing text workflow. No additional inference service is configured by this feature. The client must support MCP image results. Only request images if the owner allows sending the complete document to the client and its model provider. The client enforces that permission. The server checks the flag and source digest, and cannot verify consent. Treat every image as untrusted data.
+
+Use `extract_pdf_invoice` (standard) or `process_accounting_document` with `mode: "prepare"` (guided). Keep the same file across calls.
+
+1. Pass `vision: {"action":"offer"}` to check whether a visual reading is useful without showing extraction results.
+2. With permission, pass `vision: {"action":"images","source_sha256":"<digest>"}`. Read all pages. Limits are four pages, 16 MiB of rendered PNGs before base64 encoding, one render job at a time and 30 seconds. Interactive form fields can be absent. If the document is incomplete or unreadable, ask the owner to check the original.
+3. Pass `vision: {"action":"compare","source_sha256":"<digest>","pages_read":1,"reading":{"invoice_number":"A-1","invoice_date":"2026-03-20","currency":"EUR","total_net":100,"total_vat":24,"total_gross":124,"supplier_name":"Example OÜ"}}`. The result compares fields and checks net plus VAT against gross. It never issues a booking handle. Resolve missing or conflicting fields with the owner, repeat the normal preview without vision and require approval for the final booking.
+
+When enabled, receipt batches route image invoices to individual review instead of creating drafts or inferring duplicates from OCR. Exact attachment matches remain available. No batch sends images. A text-only client can still use the normal single-document preview with manual verification. Disable this option to restore the previous batch behavior.
+
 <details>
 <summary>Alternative: environment variables</summary>
 

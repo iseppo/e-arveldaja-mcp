@@ -276,7 +276,8 @@ describe("OCR identifier fragments and table rules (#65 part 3)", () => {
     expect(signals).toEqual([]);
   });
 
-  it.each(["Kokku — 51,09", "Summa kokku — 51,09", "Käibemaks 24% — 9,89", "Total — 51,09"])(
+  it.each(["Kokku — 51,09", "Summa kokku — 51,09", "Käibemaks 24% — 9,89", "Total — 51,09",
+    "Gross amount EUR — 62,00", "Balance due — 62,00"])(
     "an em dash before a total or VAT amount stays a sign on an OCR page: %s",
     (line) => {
       expect(read([...HEADER, { extra: line }]).signals).toContain("signed_amount_present");
@@ -369,19 +370,59 @@ describe("field-level OCR confidence gate (#65 part 3 B)", () => {
     expect(readWithWeakWord({}, { dateWords: [[first, 0.95], [second, 0.95]] }).signals.low_field_ocr_confidence).toBeUndefined();
   });
 
-  it("when the date is printed twice, the weaker word is used", () => {
+  it.each([
+    "single", "split", "separators", "attached comma", "detached comma", "year leading comma", "split year", "split digits",
+    "compact comma", "label and split year", "Estonian split year", "Estonian split month",
+    "Estonian weak month fragment", "label with month", "split month first",
+    "Estonian joined label", "joined label and partial month",
+  ])("when the date is printed twice, the weaker copy is used (%s)", (format) => {
     const word = (text: string, x: number, y: number, confidence = 0.95): LayoutTextItem => ({ text, x, y, width: text.length * 6, height: 9, pageNum: 1, confidence });
+    const invoiceDate = format === "single" ? [word("12.05.2026", 120, 74)]
+      : format === "attached comma" ? [word("May", 120, 74), word("12,", 144, 74, 0.3), word("2026", 168, 74)]
+      : format === "detached comma" ? [word("May", 120, 74), word("12", 144, 74, 0.3), word(",", 156, 74), word("2026", 168, 74)]
+      : format === "year leading comma" ? [word("May", 120, 74), word("12", 144, 74, 0.3), word(",2026", 156, 74)]
+      : format === "compact comma" ? [word("May 12,2026", 120, 74, 0.3)]
+      : format === "label and split year" ? [word("Date: May 12, 20", 120, 74), word("26", 216, 74, 0.3)]
+      : format === "Estonian split year" ? [word("12.", 120, 74), word("mai", 144, 74), word("20", 168, 74), word("26", 180, 74, 0.3)]
+      : format === "Estonian split month" ? [word("12.", 120, 74), word("ma", 144, 74), word("i", 156, 74), word("2026", 168, 74, 0.3)]
+      : format === "Estonian weak month fragment" ? [word("12.", 120, 74), word("m", 144, 74), word("ai", 150, 74, 0.3), word("2026", 168, 74)]
+      : format === "label with month" ? [word("Date: May", 120, 74), word("12,", 180, 74), word("2026", 204, 74, 0.3)]
+      : format === "split month first" ? [word("Ma", 120, 74), word("y", 132, 74, 0.3), word("12,", 144, 74), word("2026", 168, 74)]
+      : format === "Estonian joined label" ? [word("Kuupäev 12.", 40, 74), word("ma", 112, 74), word("i", 124, 74), word("2026", 136, 74, 0.3)]
+      : format === "joined label and partial month" ? [word("Date: Ma", 40, 74), word("y", 88, 74), word("12,", 100, 74), word("2026", 124, 74, 0.3)]
+      : format === "split year" ? [word("May", 120, 74), word("12,", 144, 74, 0.3), word("20", 168, 74), word("26", 180, 74)]
+      : format === "split digits" ? [word("May", 120, 74), word("1", 144, 74), word("2", 150, 74), word(",", 156, 74), word("2", 168, 74), word("0", 174, 74), word("2", 180, 74), word("6", 186, 74, 0.3)]
+      : format === "split" ? [word("12.", 120, 74), word("05.2026", 142, 74, 0.3)]
+      : [word("12", 120, 74), word(".", 132, 74), word("05", 138, 74, 0.3), word(".", 150, 74), word("2026", 156, 74)];
     const items = [
-      word("Näidis Kaubandus OÜ", 40, 40), word("Arve nr KX-5521", 40, 60), word("Kuupäev", 40, 74), word("12.05.2026", 120, 74),
+      word("Näidis Kaubandus OÜ", 40, 40), word("Arve nr KX-5521", 40, 60),
+      ...(format.includes("joined label") ? [] : [word("Kuupäev", 40, 74)]),
+      ...invoiceDate,
       word("Summa km-ta", 300, 120), word("50,00", 500, 120), word("Käibemaks 24%", 300, 134), word("12,00", 500, 134),
-      word("Kokku EUR", 300, 148), word("62,00", 500, 148), word("Tarne 12.05.2026", 40, 170, 0.3),
+      word("Kokku EUR", 300, 148), word("62,00", 500, 148), word("Tarne 12.05.2026", 40, 170, format === "single" ? 0.3 : 0.95),
       ...Array.from({ length: 12 }, (_, index) => word(`Rida ${index + 1} kaup`, 40, 200 + index * 12)),
     ];
-    const text = ["Näidis Kaubandus OÜ", "Arve nr KX-5521", "Kuupäev    12.05.2026", "Summa km-ta    50,00", "Käibemaks 24%    12,00",
+    const printed = format === "single" || format === "split" || format === "separators" ? "12.05.2026"
+      : format.startsWith("Estonian") ? "12. mai 2026" : "May 12, 2026";
+    const text = ["Näidis Kaubandus OÜ", "Arve nr KX-5521", `Kuupäev    ${printed}`, "Summa km-ta    50,00", "Käibemaks 24%    12,00",
       "Kokku EUR    62,00", "Tarne 12.05.2026", ...Array.from({ length: 12 }, (_, index) => `Rida ${index + 1} kaup`)].join("\n");
     const fields = extractReceiptFieldsFromText(text, "scan.jpg", { textItems: items });
     expect(fields.invoice_date).toBe("2026-05-12");
+    expect(fields.field_provenance?.find(entry => entry.field === "invoice_date")?.confidence).toBe(0.3);
     expect(fields.low_field_ocr_confidence_fields).toEqual(["invoice_date"]);
+    const signals = buildExtractionConfidenceSignals(fields, { minOcrConfidence: fields.min_ocr_confidence });
+    expect(shouldGateCreation(summarizeInvoiceExtraction(fields, signals), "create").gate).toBe(true);
+  });
+
+  it.each([["12.05.20", "20"], ["12.", "05.", "20", "20"]])("does not stop at a two-digit year in a split 2020 date (%s)", (...parts) => {
+    let x = 120;
+    const textItems = parts.map((text, index) => {
+      const item = { text, x, y: 74, width: text.length * 6, height: 9, pageNum: 1, confidence: index === parts.length - 1 ? 0.3 : 0.95 };
+      x += item.width;
+      return item;
+    });
+    const fields = extractReceiptFieldsFromText("Kuupäev 12.05.2020", "scan.jpg", { textItems });
+    expect(fields.field_provenance?.find(entry => entry.field === "invoice_date")?.confidence).toBe(0.3);
   });
 
   it("a split date joins only date-like words close together: a weak label or a far column word is left out", () => {

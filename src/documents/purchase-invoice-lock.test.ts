@@ -56,6 +56,22 @@ describe("purchase intake FIFO", () => {
       .toEqual({ kind: "amount_date_other_number", invoiceIds: [11] });
   });
 
+  it.each([false, true])("a numbered document facing a blank ledger number stays held with actionable guidance (override %s)", async override => {
+    const api = apiFor("blank-ledger");
+    api.purchaseInvoices.listAll.mockResolvedValue([
+      { id: 11, clients_id: 4242, number: " ", gross_price: 124, create_date: "2026-03-12" },
+      { id: 12, clients_id: 4242, number: "INV-2", gross_price: 124, create_date: "2026-03-15" },
+    ]);
+    const scan = await scanPurchaseIntakeDuplicates(api, {
+      supplierClientId: 4242, invoiceNumber: "INV-1", grossPrice: 124, invoiceDate: "2026-03-15",
+    });
+    const refusal = purchaseIntakeDuplicateRefusal(scan, override);
+    expect(refusal?.existing_invoice_ids).toEqual([11, 12]);
+    expect(refusal?.next_action).toContain("blank invoice number");
+    expect(refusal?.next_action).toContain("original documents");
+    expect(refusal?.next_action).not.toContain("enter the invoice number");
+  });
+
   it("an AUTO- placeholder number never takes the other-number amount/date match", async () => {
     const api = apiFor("auto-number");
     api.purchaseInvoices.listAll.mockResolvedValue([
@@ -96,11 +112,11 @@ describe("purchase intake FIFO", () => {
       .toEqual({ kind: "amount_date_other_number", invoiceIds: [], comparisonUnavailable: ["invoice_date"] });
   });
 
-  it("nonblank exact-number scans do not require amount/date comparison inputs", async () => {
+  it("a reused number cannot mask an unavailable amount/date comparison", async () => {
     const api = apiFor("number-only");
     api.purchaseInvoices.listAll.mockResolvedValue([{ id: 9, clients_id: 4242, number: "A-17", status: "PROJECT" }]);
     expect(await scanPurchaseIntakeDuplicates(api, { supplierClientId: 4242, invoiceNumber: " A-17 " }))
-      .toEqual({ kind: "number", invoiceIds: [9] });
+      .toEqual({ kind: "amount_date_other_number", invoiceIds: [9], comparisonUnavailable: ["gross_price", "invoice_date"] });
   });
 });
 

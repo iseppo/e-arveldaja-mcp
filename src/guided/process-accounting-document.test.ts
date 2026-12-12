@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerProcessAccountingDocumentTool, type ProcessAccountingDocumentDeps, type ProcessAccountingDocumentPreviewPayload } from "./process-accounting-document.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
+import type { VisionPreviewPayload } from "../vision-review.js";
 import type { ElicitOutcome, Elicitor } from "../elicitation.js";
 import { parseDocument } from "../document-parser.js";
 import { createAccountingWorkflowApi, fixtureAccount, fixtureClient } from "../__fixtures__/accounting-workflow.js";
@@ -96,6 +97,41 @@ describe("process_accounting_document", () => {
     items: [{ custom_title: "Teenus", cl_purchase_articles_id: 1, purchase_accounts_id: 5000, total_net_price: 10, vat_rate_dropdown: "20" }],
     vat_price: 2,
     gross_price: 12,
+  });
+
+  it("a visual correction requires a separate booking preview and the corrected number is bound to the draft", async () => {
+    vi.stubEnv("EARVELDAJA_INVOICE_VISION", "1");
+    try {
+      const { path, sha256 } = writeTempPdf();
+      const create = vi.fn().mockResolvedValue({ id: 90001, status: "SAVED" });
+      const { handler, api } = setup({
+        clientRows: [supplier()],
+        accounts: [fixtureAccount({ id: 5000, name_est: "Teenused" }), fixtureAccount({ id: 1510, name_est: "Sisendkm", is_vat_account: true })],
+        clients: { get: vi.fn().mockResolvedValue(supplier()) },
+        purchaseInvoices: { listAll: vi.fn().mockResolvedValue([]), get: vi.fn(), createAndSetTotals: create,
+          confirm: vi.fn(), confirmWithTotals: vi.fn(), uploadDocument: vi.fn().mockResolvedValue({}) },
+      });
+      const request = { file_path: path, mode: "prepare" };
+      const corrected = { ...bookingArgs(), invoice_number: "INV-Q" };
+      const comparison = await handler({ ...request, vision: {
+        action: "compare", source_sha256: sha256, pages_read: 1, reading: { invoice_number: corrected.invoice_number },
+      } });
+      const payload = parseToolPayload<VisionPreviewPayload>(comparison.content[0]!.text);
+      expect(payload.status).toBe("owner_review_required");
+      expect([...payload.differences, ...payload.missing]).toContain("invoice_number");
+      expect(payload).not.toHaveProperty("plan_handle");
+      expect(create).not.toHaveBeenCalled();
+      const prepared = parseToolPayload<ProcessAccountingDocumentPreviewPayload>((await handler({ ...request, ...corrected })).content[0]!.text);
+      expect(prepared.summary.status).toBe("ready_for_approval");
+      expect(prepared.summary.booking_review).toMatchObject({ invoice_number: "INV-Q" });
+      expect(create).not.toHaveBeenCalled();
+      const result = await handler({ ...request, ...corrected, mode: "create", source_sha256: sha256, plan_handle: prepared.summary.plan_handle });
+      expect(result.isError).not.toBe(true);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0]?.[0]).toMatchObject({ number: "INV-Q" });
+      expect(api.purchaseInvoices.confirm).not.toHaveBeenCalled();
+      expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("a booking-binding prepare that resolves to needs_input issues NO plan handle", async () => {

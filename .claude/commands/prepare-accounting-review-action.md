@@ -28,7 +28,7 @@ Turn a resolved accounting review item into the next concrete action, such as cl
 
 ## Arguments
 
-- `review_item_json`: JSON object from `autopilot.needs_accountant_review[*].resolver_input` or a direct review item payload
+- `review_item_json` must retain the entire `autopilot.needs_accountant_review[*].resolver_input` object, including `review_type`, any source and identifiers, and the nested `group` for `classification_group` or `item` for receipts and CAMT. If only a raw row is available, retrieve its matching resolver input before continuing. The only direct-row exception here is a CAMT journal acknowledgement as described below.
 - Optional `save_as_rule`
 - Optional `rule_override_json`
 
@@ -87,7 +87,7 @@ Choose input-VAT deduction only when full VAT registration applies to the expens
 Steps:
 
 1. Call `action: "prepare_action"`. A receipt held with `page_coverage_incomplete` returns that error and no plan: re-read the whole document and review the fresh result first; answers never clear it. With `status="needs_answers"`, ask only the `unresolved_questions`; `missing_answers` names the `owner_expense` field for each answer (`question_answers.<question_id>` for a review question). Add the answers to `item.owner_expense` and call `prepare_action` again with the updated item.
-2. With `status="ready_for_approval"`, show `proposed_action.booking_preview` (date, amounts, VAT split, accounts, postings) and ask for explicit approval.
+2. With `status="ready_for_approval"`, check `low_field_ocr_confidence_warning` even when a plan handle exists. Before requesting approval, verify each flagged value against the original receipt image (gross, VAT and invoice date if unspecified). If verification is impossible, keep the receipt on hold. If anything changes, discard the plan, update the answers, run `prepare_action` again and verify the new preview. Only then show `proposed_action.booking_preview` (date, amounts, VAT split, accounts, postings) and ask for explicit approval.
 3. After approval, call `continue_accounting_workflow` with `action: "execute_review_action"`, the same `review_item_json`, and the returned `plan_handle`. This creates the journal as an unconfirmed draft. Until registration, the expense and owner debt remain outside the ledger. A `plan_drift` error requires a fresh preparation and review. If the outcome is uncertain, inspect the live journals before preparing again. The plan handle is single-use. A freshly approved execution can return an existing document-numbered journal with `journal_entry.booking_status: "duplicate"`; report the existing record.
 4. Take the journal id from `journal_entry.api_response.created_object_id` and read the journal back.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->

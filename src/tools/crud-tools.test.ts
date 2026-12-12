@@ -2392,12 +2392,12 @@ describe("H05 correction tool inventory and workflow", () => {
     });
   });
 
-  it("default confirmation uses two arguments and retains the empty audit details", async () => {
+  it("default confirmation binds the scanned draft and retains the empty audit details", async () => {
     const { api, handler } = getCrudToolHarness("confirm_purchase_invoice");
 
     await handler({ id: 7 });
 
-    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledWith(7, true);
+    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledWith(7, true, { expectedDraftFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({
       tool: "confirm_purchase_invoice",
       action: "CONFIRMED",
@@ -2433,6 +2433,7 @@ describe("H05 correction tool inventory and workflow", () => {
     expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledWith(7, true, {
       recalculateTotals: true,
       approvedCorrection: h05Approval,
+      expectedDraftFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
     expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({
       details: { recalculate_totals: true, approval_digest: h05Approval.approval_digest },
@@ -2534,11 +2535,12 @@ describe("H05 correction tool inventory and workflow", () => {
       error,
       next_action: nextAction,
     });
-    expect(invoiceGet).toHaveBeenCalledTimes(4);
+    // A non-draft is now refused on the first confirm read, before the scan.
+    expect(invoiceGet).toHaveBeenCalledTimes(code === "correction_invoice_not_project" ? 3 : 4);
     expect(invoiceGet).toHaveBeenNthCalledWith(1, "/purchase_invoices/7");
     expect(invoiceGet).toHaveBeenNthCalledWith(2, "/purchase_invoices/7");
     expect(invoiceGet).toHaveBeenNthCalledWith(3, "/purchase_invoices/7");
-    expect(invoiceGet).toHaveBeenNthCalledWith(4, "/purchase_invoices/7");
+    if (code !== "correction_invoice_not_project") expect(invoiceGet).toHaveBeenNthCalledWith(4, "/purchase_invoices/7");
     expect(patch).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
   });

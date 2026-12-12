@@ -40,7 +40,7 @@ afterEach(() => {
 function harness(tool: string, date = "2026-10-31") {
   const createAndSetTotals = vi.fn().mockResolvedValue({ id: 1 });
   const confirmWithTotals = vi.fn().mockResolvedValue({ code: 200 });
-  const draft = { id: 1, status: "PROJECT", create_date: date, journal_date: date, items: [] };
+  const draft = { ...purchase, id: 1, status: "PROJECT", create_date: date, journal_date: date };
   const api = {
     readonly: {
       getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }),
@@ -173,7 +173,7 @@ describe("T5 historical purchase VAT review", () => {
 
   it("refuses a deductible historical draft when the owner reviewed it as non-deductible", async () => {
     const fake = fakeEarveldaja({ vatNumber: "EE123456789" });
-    const id = fake.seed({ create_date: "2026-10-31", journal_date: "2026-10-31", vat_price: 24, gross_price: 124 }, [
+    const id = fake.seed({ clients_id: purchase.clients_id, number: purchase.number, create_date: "2026-10-31", journal_date: "2026-10-31", vat_price: 24, gross_price: 124 }, [
       { ...purchase.items[0], purchase_accounts_id: 6000, vat_accounts_id: 1510, cl_vat_articles_id: 1 },
     ]);
     const server = { registerTool: vi.fn() };
@@ -187,7 +187,7 @@ describe("T5 historical purchase VAT review", () => {
 
   it("confirms the unchanged approved totals correction for a historical non-deductible draft", async () => {
     const fake = fakeEarveldaja({ vatNumber: "EE123456789" });
-    const id = fake.seed({ create_date: "2026-10-31", journal_date: "2026-10-31", vat_price: 0, gross_price: 123 }, [{
+    const id = fake.seed({ clients_id: purchase.clients_id, number: purchase.number, create_date: "2026-10-31", journal_date: "2026-10-31", vat_price: 0, gross_price: 123 }, [{
       custom_title: "October cleaning", purchase_accounts_id: 6000, amount: 1,
       total_net_price: 124, project_no_vat_gross_price: 124, vat_rate_dropdown: "-", cl_vat_articles_id: 11,
     }]);

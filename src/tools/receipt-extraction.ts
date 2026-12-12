@@ -3991,18 +3991,54 @@ function findTextItemForStringValue(value: string | undefined, textItems?: reado
 // 2026"), so the item is found by the printed date that normalizes to the
 // ISO value, not by the ISO string. OCR may split one date over adjacent
 // words on a row ("12." + "05.2026", "May" + "12," + "2026"); a joined run
-// takes only date-like words (a digit or a month name) at most two character
+// takes only date-like words and their separators at most two character
 // widths apart, and carries its weakest word's confidence. When several words
 // print the date, the weakest one is used (fail-closed for the field gate).
 const DATE_TOKEN_RE = new RegExp(`(?:${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})`, "giu");
 
 function textHasDateValue(text: string, value: string): boolean {
-  return [...text.matchAll(DATE_TOKEN_RE)].some(match => normalizeDate(match[0]) === value);
+  const printed = text.replace(/(\d)\s*,\s*(?=\d{4}\b)/g, "$1, ");
+  return [...printed.matchAll(DATE_TOKEN_RE)].some(match => normalizeDate(match[0]) === value);
 }
 
-function isDateWord(text: string): boolean {
-  return /\d/.test(text) || MONTH_NAME_TO_NUMBER[text.trim().replace(/[.,]$/, "").toLowerCase()] !== undefined;
+// Restore word boundaries after joining OCR fragments, including "12" +
+// ",2026" and "12," + "20" + "26". Never apply this to whole document text.
+const COMPACT_MONTH_FIRST = new RegExp(`^(${TEXTUAL_MONTH_SOURCE})(\\d{1,2},?)(\\d{4})$`, "u");
+const COMPACT_DAY_FIRST = new RegExp(`^(\\d{1,2}\\.?)(${TEXTUAL_MONTH_SOURCE})(\\d{4})$`, "u");
+
+// Strip only a leading label attached to a date fragment, never a separate
+// label item (its OCR confidence is unrelated to the date).
+function dateFragment(text: string): string {
+  return text.trim().replace(/^(?:(?:arve\s*)?kuupäev|arve\s*kpv|(?:invoice\s*|issue\s*)?date)(?:\s*[:\-]\s*|\s+)(?=\S)/iu, "");
 }
+
+function joinedDateText(run: readonly LayoutTextItem[], value: string): string | undefined {
+  const words = run.map((item, index) => index === 0 ? dateFragment(item.text) : item.text.trim());
+  const printed = words.join(" ").replace(/ +([.,/-])/g, "$1");
+  if (textHasDateValue(printed, value)) return printed;
+  const joined = words.join("");
+  if (textHasDateValue(joined, value)) return joined;
+  const restored = joined.replace(/\s/g, "")
+    .replace(COMPACT_MONTH_FIRST, "$1 $2 $3")
+    .replace(COMPACT_DAY_FIRST, "$1 $2 $3");
+  return textHasDateValue(restored, value) ? restored : undefined;
+}
+
+function isDateWord(text: string, months: readonly string[], first = false): boolean {
+  if (/\d/.test(text)) return true;
+  // OCR can split "mai" into "ma" + "i", or keep "Date: May" together.
+  // Only admit fragments of the target month. joinedDateText still has to
+  // recover the entire date before any confidence is used.
+  const fragment = (first ? dateFragment(text) : text.trim()).toLowerCase().replace(/[.,]$/, "");
+  if (!fragment) return false;
+  return months.some(month => first
+    ? month.startsWith(fragment) || fragment.endsWith(" " + month)
+    : month.includes(fragment));
+}
+
+// "12.05.20" already normalizes to 2020. Keep that evidence, but also check
+// whether adjacent digits complete a four-digit year with weaker confidence.
+const SHORT_YEAR_END = /\d{1,2}[./]\d{1,2}[./]\d{2}$/;
 
 function weakestItem(items: readonly LayoutTextItem[]): LayoutTextItem | undefined {
   return items.reduce<LayoutTextItem | undefined>((weakest, item) =>
@@ -4011,11 +4047,15 @@ function weakestItem(items: readonly LayoutTextItem[]): LayoutTextItem | undefin
 
 function findTextItemForDateValue(value: string | undefined, textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
   if (!value || !textItems || textItems.length === 0) return undefined;
-  const singles = textItems.filter(item => textHasDateValue(item.text, value));
-  if (singles.length > 0) return weakestItem(singles);
-  const runs: LayoutTextItem[] = [];
+  const singles = new Set(textItems.filter(item => textHasDateValue(item.text, value)));
+  // A confident single (e.g. delivery date) must not mask a weak split invoice date.
+  // Native-only documents have no weaker OCR words to look for.
+  if (singles.size && !textItems.some(item => item.confidence !== undefined)) return weakestItem([...singles]);
+  const runs: LayoutTextItem[] = [...singles];
+  const monthNumber = Number(value.slice(5, 7));
+  const months = Object.keys(MONTH_NAME_TO_NUMBER).filter(name => MONTH_NAME_TO_NUMBER[name] === monthNumber);
   for (const [index, first] of textItems.entries()) {
-    if (!isDateWord(first.text)) continue;
+    if (singles.has(first) ? !SHORT_YEAR_END.test(first.text.trim()) : !isDateWord(first.text, months, true)) continue;
     const row = textItems
       .filter((item, other) => other !== index
         && (item.pageNum ?? 1) === (first.pageNum ?? 1)
@@ -4023,21 +4063,31 @@ function findTextItemForDateValue(value: string | undefined, textItems?: readonl
         && item.x > first.x)
       .sort((left, right) => left.x - right.x);
     const run = [first];
-    for (const next of row.slice(0, 3)) {
+    let yearSuffix = singles.has(first) ? value.slice(2, 4) : "";
+    // Bound a run even when the day, month name and year split into characters.
+    for (const next of row.slice(0, 16)) {
       const previous = run.at(-1)!;
       const charWidth = previous.width / Math.max(1, previous.text.length);
-      if (!isDateWord(next.text) || next.x - (previous.x + previous.width) > 2 * charWidth) break;
+      const separator = /^[.,/-]$/.test(next.text.trim());
+      if (yearSuffix) {
+        const digits = next.text.trim();
+        if (!digits || !yearSuffix.startsWith(digits)) break;
+        yearSuffix = yearSuffix.slice(digits.length);
+      }
+      if (singles.has(next) || (!separator && !isDateWord(next.text, months)) || next.x - (previous.x + previous.width) > 2 * charWidth) break;
       run.push(next);
-      const joined = run.map(item => item.text.trim());
-      if (!textHasDateValue(joined.join(" "), value) && !textHasDateValue(joined.join(""), value)) continue;
+      if (separator || yearSuffix) continue;
+      const printed = joinedDateText(run, value);
+      if (!printed) continue;
       const confidences = run.map(item => item.confidence).filter((confidence): confidence is number => confidence !== undefined);
       runs.push({
         ...first,
-        text: joined.join(" "),
+        text: printed,
         width: next.x + next.width - first.x,
         ...(confidences.length > 0 ? { confidence: Math.min(...confidences) } : {}),
       });
-      break;
+      if (!SHORT_YEAR_END.test(printed)) break;
+      yearSuffix = value.slice(2, 4);
     }
   }
   return weakestItem(runs);

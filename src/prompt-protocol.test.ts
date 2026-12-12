@@ -46,13 +46,15 @@ const EXPECTED_PROTOCOL_ARGUMENTS: Record<string, Record<string, boolean>> = {
     date_to: false,
   },
   "import-camt": {
-    file_path: true,
+    file_path: false,
+    file_ref: false,
     accounts_dimensions_id: false,
     date_from: false,
     date_to: false,
   },
   "import-wise": {
-    file_path: true,
+    file_path: false,
+    file_ref: false,
     accounts_dimensions_id: false,
     fee_account_dimensions_id: false,
     inter_account_dimension_id: false,
@@ -74,8 +76,10 @@ const EXPECTED_PROTOCOL_ARGUMENTS: Record<string, Record<string, boolean>> = {
   "new-supplier": { identifier: true },
   "company-overview": {},
   "lightyear-booking": {
-    file_path: true,
+    file_path: false,
+    file_ref: false,
     capital_gains_path: false,
+    capital_gains_file_ref: false,
     investment_account: true,
     broker_account: true,
     income_account: false,
@@ -131,6 +135,15 @@ afterEach(async () => {
 });
 
 describe("MCP prompt protocol", () => {
+  it.each(["import-camt", "import-wise", "lightyear-booking"])("accepts an inbox reference without a path for %s", async name => {
+    const client = await linkedPromptClient();
+    const args: Record<string, string> = { file_ref: "A".repeat(43) };
+    if (name === "lightyear-booking") Object.assign(args, { investment_account: "1550", broker_account: "1120", capital_gains_file_ref: "B".repeat(42) + "A" });
+    const result = await client.getPrompt({ name, arguments: args });
+    expect(JSON.stringify(result.messages)).toContain(args.file_ref);
+    await expect(client.getPrompt({ name, arguments: { ...args, file_ref: "not-a-reference" } })).rejects.toMatchObject({ code: -32602 });
+  });
+
   it.each([
     { name: "accounting-inbox", arguments: { bank_account_dimension_id: 1 } },
     { name: "accounting-inbox", arguments: { bank_account_dimension_id: null } },

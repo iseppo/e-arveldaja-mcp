@@ -2844,6 +2844,20 @@ describe("non-calendar financial year (1.12–30.11)", () => {
     return (name: string) => (server.registerTool.mock.calls.find(([n]) => n === name)![2]) as (a: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
   };
 
+  it("requires a start for an ambiguous long first non-calendar year before offering a close", async () => {
+    const journals = [revenue(8001, "2025-10-10", 100), revenue(8002, "2026-03-10", 100)];
+    const args = { year: 2026, period_end: "2026-11-30", ...FALLBACK };
+    const refusal = await prepare(journals, args);
+    expect(refusal.error_code).toBe("financial_period_start_required");
+    expect(refusal.plan_handle).toBeUndefined();
+    expect(refusal.details).toMatchObject({ earliest_profit_and_loss_posting_date: "2025-10-10", profit_and_loss_before_year_start: 100 });
+    await expect(buildAnnualReportData(createApi(journals), 2026, undefined, args.period_end))
+      .rejects.toMatchObject({ error_code: "financial_period_start_required" });
+    const complete = await prepare(journals, { ...args, period_start: "2025-10-01" });
+    expect(complete.current_year_result.net_profit).toBe(200);
+    expect(complete.plan_handle).toBeTruthy();
+  });
+
   it("year 2025 is the native period 1.12.2024–30.11.2025 and already closed", async () => {
     const preview = await prepare(books(), { year: 2025 });
     expect(preview.period).toEqual({ from: "2024-12-01", to: "2025-11-30", source: "native_close" });

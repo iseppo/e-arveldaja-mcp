@@ -113,4 +113,4 @@ State clearly that the MCP server must be restarted before newly stored or chang
 
 After restart, recommend:
 - call `list_connections`
-- if at least one connection is present, continue with the desired workflow
+- verify the active connection name and intended demo or live server, then confirm the intended company in an authenticated read before continuing. If the company or environment is wrong or uncertain, stop and resolve it with the owner.
