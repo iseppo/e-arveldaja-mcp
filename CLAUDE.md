@@ -655,8 +655,12 @@ legitimate identical payments are possible).
   CAMT split in the window with no settlement time or the same settlement second
   blocks P2. Another same-direction LHV entry on a different day in the window
   blocks P3 because the stored row may be a legacy leg of that entry.
-  Incoming CAMT P2 and incoming LHV P3 require the statement to cover
-  the full seven days on each side of the match. For CAMT, each declared
+  Incoming CAMT P2 requires seven full days on each side of the match.
+  Incoming LHV P3 needs eight because old CAMT rows retain only the written
+  booking date, which can differ from the Tallinn date by one day. Allow
+  this extra day when checking LHV entries against timeless ledger rows
+  and when a date mismatch could hide a competing CAMT booking.
+  For CAMT, each declared
   `MsgPgntn` or `StmtPgntn` must identify page 1 as the last page. Period
   bounds with an explicit offset must fall strictly outside the window
   both as written and in Europe/Tallinn. Any other same-day

@@ -330,7 +330,7 @@ describe("legacy CAMT rows without t= (P3)", () => {
     const rent: CrossSourceMovement = { id: 701, dtime: "2026-03-10T09:00:00Z", amount: -10, text: "Rent", counterparty: RENT };
     expect((await env.importOnce(legacyCamt(rent))).created).toBe(1);
     expect(String(env.ledger[0]!.description)).not.toMatch(/ t=/);
-    const full = { from: "2026-03-03", to: "2026-03-17" };
+    const full = { from: "2026-03-02", to: "2026-03-18" };
     const mcp = await env.importOnce(lhvOf(full, rent), full);
     expect(mcp.created).toBe(0);
     expect(mcp.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001] })]);
@@ -729,6 +729,29 @@ describe("a side without a settlement time looks at the next and previous day", 
     expect(env.ledger).toHaveLength(1);
   });
 
+  it.each(["A alone", "A and B", "B alone in a seven-day window"])("a legacy UTC booking holds the LHV import at the Tallinn boundary with %s", async (scenario) => {
+    const env = setup();
+    // The old release retained only March 3 from 2026-03-03T22:30:00Z.
+    // In Tallinn this was March 4 at 00:30, exactly seven days before A settled.
+    const a = { ...late, text: "Rent" };
+    const b = { ...a, id: 1007, dtime: "2026-03-03T09:00:00Z" };
+    const old = camtInput([{ ...movementAsCamtEntry(a), date: "2026-03-03", dtime: undefined }], "2026-03-03", "2026-03-03");
+    expect((await env.importOnce(old)).created).toBe(1);
+    const parsed = preflightCamt053Xml(Buffer.from(old.slice("base64:".length), "base64").toString("utf8"));
+    if (!parsed.ok) throw new Error("fixture");
+    const entry = parsed.value.entries[0]!;
+    env.ledger[0]!.description = renderCamtDescriptionV1(entry.description, entry);
+    const period = scenario === "B alone in a seven-day window"
+      ? { from: "2026-02-24", to: "2026-03-10" }
+      : { from: "2026-02-23", to: "2026-03-11" };
+    const rows = scenario === "A alone" ? [a] : scenario === "A and B" ? [b, a] : [b];
+    const second = await env.importOnce(lhvOf(period, ...rows), period);
+    expect(second.created).toBe(0);
+    expect(second.skipped).toHaveLength(rows.length);
+    expect(second.skipped.every(isDayReview)).toBe(true);
+    expect(env.ledger).toHaveLength(1);
+  });
+
   it("a created row the API lists once and then omits holds the next day's MCP row too (pending window)", async () => {
     const env = setup();
     expect((await env.importOnce(camtNoValDt())).created).toBe(1);
@@ -795,6 +818,26 @@ describe("a side without a settlement time looks at the next and previous day", 
     const second = await env.importOnce(camtInput([
       { ...movementAsCamtEntry(a), date: "2026-03-10" }, movementAsCamtEntry(b),
     ], "2026-03-04", "2026-03-18"));
+    expect(second.created).toBe(0);
+    expect(second.skipped).toContainEqual(expect.objectContaining({
+      date: "2026-03-11", duplicate_transaction_ids: [9001], skip_code: "cross_source_ambiguous",
+    }));
+  });
+
+  it.each(["timed split", "timeless payment"])("P2 reviews a twin when a %s was booked seven days earlier in Tallinn", async (kind) => {
+    const env = setup();
+    const a = { ...late, id: 1005, amount: -100 };
+    const b = { ...a, id: 1006 };
+    expect((await env.importOnce(lhvOf(PERIOD_10_11, a), PERIOD_10_11)).created).toBe(1);
+    const earlier = { ...movementAsCamtEntry(a), date: "2026-03-03" };
+    const booking = kind === "timed split" ? { ...earlier, legs: [
+      { amount: "40.00", text: "Leg one", counterparty: SUPPLIER, ref: "SPLIT-LEG-1" },
+      { amount: "60.00", text: "Leg two", counterparty: SUPPLIER, ref: "SPLIT-LEG-2" },
+    ] } : { ...earlier, dtime: undefined };
+    // March 4 at 00:30 in Tallinn, exactly seven days before A and B settle.
+    const xml = camt08Xml({ from: "2026-03-01", to: "2026-03-21", entries: [booking, movementAsCamtEntry(b)] })
+      .replace("<BookgDt><Dt>2026-03-03</Dt></BookgDt>", "<BookgDt><DtTm>2026-03-03T22:30:00Z</DtTm></BookgDt>");
+    const second = await env.importOnce(`base64:${Buffer.from(xml).toString("base64")}`);
     expect(second.created).toBe(0);
     expect(second.skipped).toContainEqual(expect.objectContaining({
       date: "2026-03-11", duplicate_transaction_ids: [9001], skip_code: "cross_source_ambiguous",
