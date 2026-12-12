@@ -654,6 +654,10 @@ legitimate identical payments are possible).
   CAMT split in the window with no settlement time or the same settlement second
   blocks P2. Another same-direction LHV entry on a different day in the window
   blocks P3 because the stored row may be a legacy leg of that entry.
+  Incoming CAMT P2 and incoming LHV P3 require the statement to cover
+  the full seven days on each side of the match. Any other same-day
+  statement entry also sends P3 to review even if already held by a journal.
+  A reference-free own transfer still checks the journal's statement source.
   An LHV marker whose signature no longer verifies still triggers holds in
   the settlement window and its journal label forces review for either source.
   For an LHV entry, or any entry on a day with a row claiming LHV origin,

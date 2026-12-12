@@ -20,8 +20,8 @@ import { camtIbanOmissionEvidence, isCamtIbanOmissionEligible } from "./iban-omi
 import {
   CAMT_DAY_REVIEW_CODES,
   CAMT_LEGACY_ROW_DAY,
-  CAMT_SPLIT_ENTRY_DAY,
   CROSS_SOURCE_AMBIGUOUS,
+  coversSettlementWindow,
   dayHoldReason,
   findCrossSourceMatches,
   findDayHolds,
@@ -120,6 +120,17 @@ export function applyCrossSourceMatches(
   const entries = parsed.entries.map(entry => {
     const proof = result.matches.get(entry);
     const ambiguousRows = result.ambiguous.get(entry);
+    // A second CAMT booking can fall outside the file, or an older CAMT leg's
+    // aggregate outside the MCP period. Check the original statement, including
+    // entries already held by journal review, before consuming a ledger row.
+    if (proof && ((proof.proof === "P3" || entry.source !== "lhv") &&
+        !coversSettlementWindow(parsed.statement_metadata, entry.date) ||
+        proof.proof === "P3" && parsed.entries.some(other => other !== entry && other.date === entry.date))) {
+      ambiguous.set(entry, [proof.transaction_id]);
+      // Retain the legacy candidate for the whole-day hold, never as a duplicate.
+      if (proof.proof === "P3") proofs.set(entry, proof);
+      return entry;
+    }
     const updated = proof ? { ...entry, duplicate: true, duplicate_transaction_ids: [proof.transaction_id] } : entry;
     if (proof) proofs.set(updated, proof);
     if (ambiguousRows) ambiguous.set(updated, [...new Set(ambiguousRows)].sort((left, right) => left - right));
@@ -388,8 +399,6 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     ledgerTransactions,
   });
   const existingTransactions = ledgerTransactions;
-  /** Indexes in `skipped` of rows skipped on a P3 proof (see the day holds below). */
-  const legacyProofRows = new Set<number>();
   const lhvDays = lhvSourcedDays(ledgerTransactions, accountsDimensionsId);
   const filteredEntries = parsed.entries.filter(entry => {
     if (dateFrom && entry.date < dateFrom) return false;
@@ -456,14 +465,16 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     }
     const ambiguousRows = crossSource.ambiguous.get(entry);
     if (ambiguousRows) {
+      const legacy = crossSource.proofs.get(entry)?.proof === "P3";
       skipped.push({
         date: entry.date,
         amount: entry.amount,
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: ambiguousRows,
-        reason: `More than one statement entry and ledger row of ${entry.date} could be this movement (transaction ${ambiguousRows.join(", ")}): ` +
-          "same amount and direction, and nothing proves which row is which. Not created and not skipped; compare that day with the bank statement.",
-        skip_code: CROSS_SOURCE_AMBIGUOUS,
+        reason: `The statement does not uniquely identify this movement (transaction ${ambiguousRows.join(", ")}). ` +
+          (legacy ? "An older CAMT row could be one leg of a split payment. " : "") +
+          "Not created or counted as booked. Compare the full settlement window with the bank statement.",
+        skip_code: legacy ? CAMT_LEGACY_ROW_DAY : CROSS_SOURCE_AMBIGUOUS,
       });
       continue;
     }
@@ -494,7 +505,6 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         continue;
       }
       const proof = crossSource.proofs.get(entry);
-      if (proof?.proof === "P3") legacyProofRows.add(skipped.length);
       skipped.push({
         date: entry.date,
         amount: entry.amount,
@@ -691,26 +701,6 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     });
     return false;
   });
-  // A day whose other entry is held because the legacy row may be a split leg
-  // (or because the day has a split entry): the P3 match itself is no proof
-  // there either, so it is reviewed, not skipped as booked.
-  const legacyHeldDays = new Set(descriptors
-    .filter(descriptor => {
-      const code = dayHolds.get(descriptor.entry.date)?.code;
-      return code === CAMT_LEGACY_ROW_DAY || code === CAMT_SPLIT_ENTRY_DAY;
-    })
-    .map(descriptor => descriptor.entry.date));
-  for (const index of legacyProofRows) {
-    const row = skipped[index]!;
-    if (!legacyHeldDays.has(row.date)) continue;
-    skipped[index] = {
-      ...row,
-      reason: `Matched to a row an earlier release stored without a settlement time (transaction ${row.duplicate_transaction_ids.join(", ")}), ` +
-        `but another entry of ${row.date} is held because that row may be one leg of a split entry, so the match is no proof. ` +
-        "Not created and not skipped; compare that day with the bank statement.",
-      skip_code: CAMT_LEGACY_ROW_DAY,
-    };
-  }
 
   return {
     parsed,

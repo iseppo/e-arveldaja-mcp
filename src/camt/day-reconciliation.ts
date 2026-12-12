@@ -11,7 +11,8 @@ import {
   storedBankAccountNo,
   stripCamtDescriptionMetadata,
 } from "./duplicate-identity.js";
-import type { ParsedCamtEntry, Transaction } from "./types.js";
+import { camtDateDay } from "./parser.js";
+import type { CamtStatementMetadata, ParsedCamtEntry, Transaction } from "./types.js";
 
 // Day-level reconciliation of a statement against the ledger (plan §3). PURE.
 //
@@ -376,6 +377,19 @@ function dayNumber(date: string): number {
 
 export function withinSettlementWindow(left: string, right: string): boolean {
   return Math.abs(dayNumber(left) - dayNumber(right)) <= CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS;
+}
+
+/** A missing, partial or provisional boundary day can hide a competing movement. */
+export function coversSettlementWindow(metadata: CamtStatementMetadata, date: string): boolean {
+  const { from, to } = metadata.period;
+  const first = camtDateDay(from);
+  const last = camtDateDay(to);
+  if (!first || !last) return false;
+  const start = dayNumber(date) - CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS;
+  const end = dayNumber(date) + CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS;
+  return (dayNumber(first) < start || (dayNumber(first) === start && (from === first || from === `${first}T00:00:00`))) &&
+    (dayNumber(last) > end || (dayNumber(last) === end && (to === last || to === `${last}T23:59:59`))) &&
+    (metadata.provisional_day === undefined || dayNumber(metadata.provisional_day) > end);
 }
 
 /**

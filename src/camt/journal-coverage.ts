@@ -277,9 +277,12 @@ function journalStatementSource(journal: Journal, context: CamtJournalCoverageCo
 
 /** A same-dimension transaction journal whose source transaction carries another bank reference (or comes from the other statement source). */
 function contradictsSourceTransaction(journal: Journal, entry: ParsedCamtEntry, entryKey: string | undefined, context: CamtJournalCoverageContext): boolean {
-  if (!entryKey || journal.operation_type !== "TRANSACTION" || journal.operations_id == null) return false;
+  if (journal.operation_type !== "TRANSACTION" || journal.operations_id == null) return false;
+  // Even a reference-free own transfer must not consume the other source's
+  // row and release a neighbouring booking date from its settlement hold.
   const journalSource = journalStatementSource(journal, context);
   if (journalSource !== undefined && journalSource !== (entry.source === "lhv" ? "lhv" : "camt")) return true;
+  if (!entryKey) return false;
   const source = context.sameDimensionTransactions.get(journal.operations_id);
   const sourceKey = source ? storedBankReferenceLookupKey(source) : undefined;
   if (sourceKey !== undefined && sourceKey !== entryKey) return true;

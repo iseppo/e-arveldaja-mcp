@@ -4,6 +4,10 @@
 
 ### Changed
 
+- **A CAMT transfer without a bank reference cannot claim an LHV transfer journal.** This keeps the original payment visible to the seven-day check even if a separate transfer between the same accounts falls closer to the journal date.
+
+- **Short statement periods can send more matches to review.** To match an incoming CAMT payment to an LHV row by settlement time, or an incoming LHV payment to a legacy CAMT row by content, the statement must cover seven complete days on either side of the match. Otherwise the file can omit a split payment that looks like a separate payment. A legacy match also goes to review if the statement contains another payment that day, even when a journal has already flagged that payment.
+
 - **An LHV marker still protects a payment if the API omits a field on read-back.** When the signature cannot be verified, the import keeps the same-day and seven-day safeguards and sends a matching journal label to review.
 
 - **Split payments go to review when a match could hide a second booking.** Within seven days, a CAMT split in the same direction with no settlement time or the same settlement second blocks a settlement-time match even when the leg amounts differ from the total. An LHV payment in the same direction on another day in that window blocks a legacy match because the older row could be one leg of that payment.

@@ -174,9 +174,10 @@ describe("every import order books each movement once", () => {
   it("MCP → CAMT: the CAMT entries are proven by their settlement second (P2), nothing created", async () => {
     const env = setup();
     expect((await env.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11)).created).toBe(3);
-    const second = await env.importOnce(camtOf(M1, M2, M3));
+    const second = await env.importOnce(camtInput([M1, M2, M3].map(movementAsCamtEntry), "2026-03-03", "2026-03-18"));
     expect(second.created).toBe(0);
     expect(second.skipped.map(row => row.duplicate_transaction_ids.length)).toEqual([1, 1, 1]);
+    expect(second.skipped.every(row => row.skip_code === undefined)).toBe(true);
     expect(env.ledger).toHaveLength(3);
   });
 
@@ -329,9 +330,11 @@ describe("legacy CAMT rows without t= (P3)", () => {
     const rent: CrossSourceMovement = { id: 701, dtime: "2026-03-10T09:00:00Z", amount: -10, text: "Rent", counterparty: RENT };
     expect((await env.importOnce(legacyCamt(rent))).created).toBe(1);
     expect(String(env.ledger[0]!.description)).not.toMatch(/ t=/);
-    const mcp = await env.importOnce(lhvOf(DAY, rent), DAY);
+    const full = { from: "2026-03-03", to: "2026-03-17" };
+    const mcp = await env.importOnce(lhvOf(full, rent), full);
     expect(mcp.created).toBe(0);
     expect(mcp.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001] })]);
+    expect(mcp.skipped[0]!.skip_code).toBeUndefined();
   });
 
   it("a shortened stored text never proves: A (long text, stored cut) and B (its short head) both go to review", async () => {
@@ -370,6 +373,37 @@ describe("legacy CAMT rows without t= (P3)", () => {
     ]));
     expect(mcp.skipped.every(isDayReview)).toBe(true);
     expect(env.ledger).toHaveLength(1);
+  });
+
+  it("P3 reviews a legacy leg when its next-day aggregate is outside the LHV period", async () => {
+    const env = setup();
+    const leg = { ...M2, id: 737, amount: 40, text: "Leg one" };
+    expect((await env.importOnce(legacyCamt(leg))).created).toBe(1);
+    const separate = { ...leg, id: 738 };
+    const second = await env.importOnce(lhvOf(DAY, separate), DAY);
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001], skip_code: "camt_legacy_row_day" })]);
+  });
+
+  it("P3 reviews a legacy leg even when a journal already holds its same-day aggregate", async () => {
+    const env = setup();
+    const leg = { ...M2, id: 739, amount: 40, text: "Leg one" };
+    expect((await env.importOnce(legacyCamt(leg))).created).toBe(1);
+    env.api.journals.listAllWithPostings.mockResolvedValue([{
+      id: 802, effective_date: DAY.from, registered: true, is_deleted: false, document_number: "BANK:LHVT202",
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "D", amount: 100, base_amount: 100, cl_currencies_id: "EUR", is_deleted: false },
+        { accounts_id: 5000, accounts_dimensions_id: null, type: "C", amount: 100, base_amount: 100, cl_currencies_id: "EUR", is_deleted: false },
+      ],
+    }]);
+    const full = { from: "2026-03-03", to: "2026-03-17" };
+    const separate = { ...leg, id: 740 };
+    const second = await env.importOnce(lhvOf(full, M2, separate), full);
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual(expect.arrayContaining([
+      expect.objectContaining({ amount: 100, review_code: "camt_journal_conflict" }),
+      expect.objectContaining({ amount: 40, duplicate_transaction_ids: [9001], skip_code: "camt_legacy_row_day" }),
+    ]));
   });
 
   it("P3 cannot consume a surviving legacy leg when its aggregate settles the next day", async () => {
@@ -753,6 +787,21 @@ describe("a side without a settlement time looks at the next and previous day", 
     expect(env.ledger).toHaveLength(1);
   });
 
+  it("P2 reviews a CAMT twin when the earlier split booking is outside the file period", async () => {
+    const env = setup();
+    const a = { ...late, id: 997, amount: -100 };
+    const b = { ...a, id: 998 };
+    expect((await env.importOnce(lhvOf(PERIOD_10_11, a), PERIOD_10_11)).created).toBe(1);
+    // A's timeless legs were booked March 10. Only B is in this file.
+    const second = await env.importOnce(camtInput([movementAsCamtEntry(b)], "2026-03-11", "2026-03-11"));
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001], skip_code: "cross_source_ambiguous" })]);
+    const partial = camt08Xml({ from: "2026-03-04", to: "2026-03-18", entries: [movementAsCamtEntry(b)] })
+      .replace("2026-03-04T00:00:00", "2026-03-04T12:00:00");
+    const boundary = await env.importOnce(`base64:${Buffer.from(partial).toString("base64")}`);
+    expect(boundary.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_ambiguous" })]);
+  });
+
   it("P2 cannot assign a booked aggregate to its twin while timeless split legs are in the window", async () => {
     const env = setup();
     const a = { ...late, id: 995, amount: -100 };
@@ -1079,6 +1128,39 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
 });
 
 describe("MCP-sourced rows", () => {
+  it("a reference-free CAMT transfer on another day cannot consume an LHV transfer journal", async () => {
+    const env = setup();
+    const other = { name: "Synthetic own account", iban: BUYER.iban };
+    env.api.readonly.getBankAccounts.mockResolvedValue([
+      fixtureBankAccount({ accounts_dimensions_id: DIMENSION, iban_code: LHV_FIXTURE_IBAN, account_no: LHV_FIXTURE_IBAN }),
+      fixtureBankAccount({ id: 8, accounts_dimensions_id: 8, iban_code: other.iban, account_no: other.iban }),
+    ]);
+    env.api.readonly.getAccountDimensions.mockResolvedValue([fixtureAccountDimension({ id: DIMENSION }), fixtureAccountDimension({ id: 8 })]);
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    const a = { ...M1, id: 42, amount: -10, counterparty: other };
+    expect((await env.importOnce(lhvOf(day, a), day)).created).toBe(1);
+    env.ledger[0]!.status = "CONFIRMED";
+    env.api.journals.listAllWithPostings.mockResolvedValue([{
+      id: 801, effective_date: day.from, registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 9001,
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount: 10, base_amount: 10, cl_currencies_id: "EUR", is_deleted: false },
+        { accounts_id: 1020, accounts_dimensions_id: 8, type: "D", amount: 10, base_amount: 10, cl_currencies_id: "EUR", is_deleted: false },
+      ],
+    }]);
+    // Only the second transfer is within one day of the journal. The first
+    // needs the seven-day hold because CAMT gives no settlement time.
+    const second = await env.importOnce(camtInput([
+      { ...movementAsCamtEntry(a), date: "2026-03-07", dtime: undefined, ref: "ABCD" },
+      { ...movementAsCamtEntry(a), date: "2026-03-11", dtime: undefined, ref: "", text: "Other transfer" },
+    ], "2026-03-07", "2026-03-11"));
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual(expect.arrayContaining([
+      expect.objectContaining({ date: "2026-03-07", skip_code: "cross_source_unreconciled_day" }),
+      expect.objectContaining({ date: "2026-03-11", review_code: "camt_journal_conflict" }),
+    ]));
+    expect(env.ledger).toHaveLength(1);
+  });
+
   it("never carry a client", async () => {
     const env = setup();
     await env.importOnce(lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11);
