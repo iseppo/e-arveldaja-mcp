@@ -606,7 +606,9 @@ describe("a CAMT booking date given as a DtTm", () => {
 describe("a side without a settlement time looks at the next and previous day", () => {
   const late: CrossSourceMovement = { id: 961, dtime: "2026-03-10T22:30:00Z", amount: -10, text: "Synthetic late debit", counterparty: SUPPLIER };
   // The CAMT file has only BookgDt/Dt 2026-03-10 (no ValDt); the LHV MCP dates it 2026-03-11 (Tallinn).
-  const camtNoValDt = () => camtInput([{ ...movementAsCamtEntry(late), date: "2026-03-10", dtime: undefined }], "2026-03-10", "2026-03-10");
+  const camtNoValDtOf = (movement: CrossSourceMovement) =>
+    camtInput([{ ...movementAsCamtEntry(movement), date: "2026-03-10", dtime: undefined }], "2026-03-10", "2026-03-10");
+  const camtNoValDt = () => camtNoValDtOf(late);
   const mcp = (env: ReturnType<typeof setup>) => env.importOnce(lhvOf(PERIOD_10_11, late), PERIOD_10_11);
 
   it("CAMT first: the MCP row of the next day is held, not created", async () => {
@@ -682,6 +684,33 @@ describe("a side without a settlement time looks at the next and previous day", 
     const second = await env.importOnce(lhvOf(period, slow), period);
     expect(second.created).toBe(0);
     expect(second.skipped).toEqual([expect.objectContaining({ date: "2026-03-16", skip_code: "cross_source_unreconciled_day" })]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("a P2 match is no proof while a same-amount entry without a settlement time is in the window", async () => {
+    const env = setup();
+    const a: CrossSourceMovement = { ...late, id: 991 };
+    const b: CrossSourceMovement = { ...late, id: 992 };
+    // The LHV MCP booked A; B's POST was rejected.
+    expect((await env.importOnce(lhvOf(PERIOD_10_11, a), PERIOD_10_11)).created).toBe(1);
+    // CAMT: A on March 10 without ValDt, B on March 11 with its settlement time, distinct references.
+    const camt = camtInput([{ ...movementAsCamtEntry(a), date: "2026-03-10", dtime: undefined }, movementAsCamtEntry(b)], "2026-03-10", "2026-03-11");
+    const second = await env.importOnce(camt);
+    expect(second.created).toBe(0);
+    expect(second.skipped.every(isDayReview)).toBe(true);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("a P3 match is no proof while another same-amount row is in the window", async () => {
+    const env = setup();
+    const a: CrossSourceMovement = { ...late, id: 993 };
+    // CAMT booked A on March 10 (no settlement time).
+    expect((await env.importOnce(camtNoValDtOf(a))).created).toBe(1);
+    // LHV: a distinct matching payment B on March 10, and A itself on March 11 (Tallinn).
+    const b: CrossSourceMovement = { ...a, id: 994, dtime: "2026-03-10T09:00:00Z" };
+    const second = await env.importOnce(lhvOf(PERIOD_10_11, b, a), PERIOD_10_11);
+    expect(second.created).toBe(0);
+    expect(second.skipped.every(isDayReview)).toBe(true);
     expect(env.ledger).toHaveLength(1);
   });
 

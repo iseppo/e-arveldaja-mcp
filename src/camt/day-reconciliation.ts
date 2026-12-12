@@ -282,6 +282,30 @@ export function findCrossSourceMatches(input: {
       }
     }
   }
+  // A row without a settlement time can be dated anywhere in the settlement
+  // window, so it may be the movement an edge claims: a P2 edge is no proof
+  // while another row of that amount and direction without a settlement time
+  // (a statement entry or a ledger row, matched or not) is in the window; a
+  // P3 edge (its stored row has none) while any other such row is.
+  const others: Array<{ readonly entry?: ParsedCamtEntry; readonly row?: number; readonly date: string; readonly cents: string;
+    readonly direction: ParsedCamtEntry["direction"] | undefined; readonly timed: boolean }> = [
+    ...input.entries.map((entry) => ({ entry, date: entry.date, cents: centsKey(entry.amount), direction: entry.direction,
+      timed: encodeMarkerTime(entry.settlement_time) !== undefined })),
+    ...input.ledger.filter((row) => isLiveRow(row, input.dimension) && Number.isFinite(row.amount)).map((row) => {
+      const metadata = extractCamtDescriptionMetadata(row.description);
+      const trusted = !metadata.poisoned && isTrustedCamtDescriptionMetadata(row, metadata);
+      return { row: row.id!, date: row.date, cents: centsKey(row.amount),
+        direction: metadata.poisoned ? undefined : metadata.source_direction, timed: trusted && metadata.time !== undefined };
+    }),
+  ];
+  for (const edge of edges) {
+    if (edge.blocking === true) continue;
+    const cents = centsKey(edge.entry.amount);
+    const contested = others.some((other) => other.entry !== edge.entry && other.row !== edge.row &&
+      other.cents === cents && (other.direction === undefined || other.direction === edge.entry.direction) &&
+      (edge.proof === "P3" || !other.timed) && withinSettlementWindow(other.date, edge.entry.date));
+    if (contested) edge.blocking = true;
+  }
   const entryDegree = new Map<ParsedCamtEntry, number>();
   const rowDegree = new Map<number, number>();
   for (const edge of edges) {

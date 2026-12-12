@@ -645,8 +645,11 @@ legitimate identical payments are possible).
   unknown source never proves an LHV entry), P2 equal `t=` + amount +
   direction + byte-identical text (+ IBAN/reference), only when no other
   row of that second, amount and direction exists on either side (a row without a
-  settlement time counts in every second of its day), P3 an LHV entry against a
-  trusted, uncut legacy CAMT marker; each edge must be the only one of its entry
+  settlement time counts in every second of its day, and no other row of that
+  amount and direction without a settlement time, matched or not, is within the
+  settlement window), P3 an LHV entry against a
+  trusted, uncut legacy CAMT marker (only when no other row of that amount and
+  direction, matched or not, is within the settlement window); each edge must be the only one of its entry
   and its row. For an LHV entry, or any entry on a day with a trusted LHV row,
   the native-import match and an own-transfer (Lane B) journal are no proof:
   the entry is `cross_source_ambiguous` and the row stays unmatched
