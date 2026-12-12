@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AccountDimension, BankAccount, Journal, Transaction } from "../types/api.js";
+import type { AccountDimension, BankAccount, Client, Journal, Transaction } from "../types/api.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import {
@@ -27,16 +27,21 @@ import { logAudit } from "../audit-log.js";
 import { reportProgress } from "../progress.js";
 import { clearRuntimeCaches } from "../cache-control.js";
 import { isNonVoidTransaction } from "../transaction-status.js";
+import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
+import { journalBankDirection } from "../bank-transaction-journal-direction.js";
+import { findRegistrationJournal } from "../banking/receipt-ledger-check.js";
+import { wiseActivityConflictKey } from "./activity-identity.js";
+import type { ReviewedActivity } from "./activity.js";
 import { createBankTransaction } from "../bank-transaction-create.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
-import { isMutationIndeterminate } from "../mutation-outcome.js";
+import { isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
 import { BookingGuard } from "../booking-guard.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { buildBankDimensionCandidates } from "../resolution/bank-account-resolution.js";
 import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
 import { selectClientByName } from "../camt/executor.js";
 import { isLiveClient } from "../api/clients.api.js";
-import { normalizeCompanyName } from "../company-name.js";
+import { companyIdentityKey, normalizeCompanyName, sameCompanyIdentity } from "../company-name.js";
 import { roundMoney } from "../money.js";
 import {
   ecbProvenanceFingerprint,
@@ -51,6 +56,7 @@ import {
   bankIdentitiesByDimension,
   bookedAmountForWiseRow,
   classifyWiseOwnTransfer,
+  counterpartyNameForWiseRow,
   isJarTransfer,
   isPositiveSafeInteger,
   isWiseClientName,
@@ -64,17 +70,21 @@ import {
   sourceDirectionForWiseDirection,
   uniqueActivePostingDimensions,
   validateWiseDateRange,
+  wiseCardClientEvidence,
   wiseExternalEndpointIsForeign,
   wiseRowAmounts,
   wiseRowDate,
 } from "./preflight.js";
 import {
+  activityJournalConflict,
   approvalDigest,
   buildWiseSideJournalIndex,
   canonicalPlanJson,
   createdTransactionMatchesApprovedPayload,
   exactStateMatches,
+  journalClaimsActivityId,
   journalLabelledWithWiseId,
+  dimensionNetEurCents,
   knownWiseLabelsFor,
   labelledAsSameTransferFee,
   labelledWithOtherWiseId,
@@ -170,6 +180,9 @@ export type WiseFailure =
   | { kind: "plan_drift"; detail: string; reason?: SourceReReadFailureReason }
   | { kind: "ownership_reapproval_required" }
   | { kind: "wise_client_not_found" }
+  | { kind: "wise_activity_account_mismatch" }
+  | { kind: "wise_activity_csv_conflict" }
+  | { kind: "wise_activity_review_required" }
   | { kind: "wise_dimension_not_bank_account" };
 
 export type WiseRunResult =
@@ -210,6 +223,8 @@ function notOwnConflictReview(row: WiseRow, reason: string, decision: WiseTransf
 
 export interface WiseRunInput {
   readonly source: FileInputSource;
+  readonly reviewedActivity?: ReviewedActivity;
+  readonly approvedWiseIds?: readonly string[];
   readonly accountsDimensionsId: number;
   readonly feeAccountDimensionsId: number | undefined;
   readonly feeAccountRelationId: number | undefined;
@@ -248,6 +263,128 @@ export interface WisePrepareRunInput extends WiseRunInput {
   readonly mintPlanHandle?: boolean;
 }
 
+// Signed tags alone cannot settle a disagreement with a confirmed posting.
+function reviewedMovementAgrees(row: WiseRow, tx: Transaction, bank: AccountDimension, journals: Journal[]): boolean {
+  const incoming = normalizeWiseDirection(row.direction) === "IN";
+  const direction = incoming ? "incoming" : "outgoing";
+  if (!isPositiveSafeInteger(tx.id) || tx.accounts_dimensions_id !== bank.id ||
+      tx.amount !== row.sourceAmount || (tx.cl_currencies_id ?? "EUR") !== "EUR" ||
+      tx.date !== wiseRowDate(row) || tx.bank_account_name !== counterpartyNameForWiseRow(row) ||
+      signedBankTransactionDirection(tx) !== direction) return false;
+  const registration = findRegistrationJournal(journals, tx.id);
+  if (journals.some(j => !j.is_deleted && j !== registration[0] && journalClaimsActivityId(j, row.id))) return false;
+  if (tx.status === "PROJECT") return registration.length === 0;
+  if (tx.status !== "CONFIRMED") return false;
+  return registration.length === 1 && registration[0]!.effective_date === tx.date &&
+    journalBankDirection(tx, registration, bank.accounts_id) === direction &&
+    dimensionNetEurCents(registration[0]!, tx.accounts_dimensions_id) === (incoming ? 1 : -1) * Math.round(tx.amount * 100);
+}
+
+const reviewedTag = /^\s*WISE:\s*(\S+)\s+\[wise_reviewed\](?:\s|$)/i;
+function reviewedKey(tx: Transaction): string | undefined {
+  const tag = reviewedTag.exec(tx.description ?? "")?.[1];
+  return tag && wiseActivityConflictKey(tag);
+}
+
+// The legacy CSV matcher can accept a currency-only match and then create a
+// separate fee. A manually verified draft may already include that fee.
+// Check even non-completed rows so a subsequent reversal is never silent.
+function conflictsWithReviewedDraft(rows: WiseRow[], transactions: Transaction[], bank: AccountDimension, journals: Journal[]): boolean {
+  const drafts = new Map<string, Transaction>();
+  const repeated = new Set<string>();
+  for (const tx of transactions) {
+    const key = reviewedKey(tx);
+    if (!key) continue;
+    if (drafts.has(key)) repeated.add(key);
+    drafts.set(key, tx);
+  }
+  if (!drafts.size) return false;
+  for (const row of rows) {
+    const key = wiseActivityConflictKey(row.id);
+    if (!key) continue;
+    const tx = drafts.get(key);
+    if (!tx) continue;
+    if (row.id !== key || !tx.description?.startsWith("WISE:" + key + " [wise_reviewed]")) return true;
+    const direction = normalizeWiseDirection(row.direction);
+    if (repeated.has(row.id) || row.status !== "COMPLETED" ||
+        (direction !== "IN" && direction !== "OUT") || isJarTransfer(row) ||
+        row.sourceFeeAmount || row.targetFeeAmount || row.sourceCurrency !== "EUR" || row.targetCurrency !== "EUR" ||
+        row.sourceAmount !== row.targetAmount || !reviewedMovementAgrees(row, tx, bank, journals)) return true;
+    repeated.add(row.id);
+  }
+  return false;
+}
+
+// Activity is not a statement. Even a verified manual payment is draft-only.
+// The CSV path can tolerate a tag-only skip or an advisory lookalike. Here
+// require a unique, signed match and hold an unlabelled movement within a day.
+function activityConflict(row: WiseRow, transactions: Transaction[], bank: AccountDimension, journals: Journal[]): boolean {
+  let matches = 0;
+  const date = wiseRowDate(row);
+  for (const tx of transactions) {
+    const tag = /^\s*WISE:\s*(?:FEE:\s*)?(\S+)/i.exec(tx.description ?? "")?.[1];
+    if (tag && wiseActivityConflictKey(tag) === row.id) {
+      if (++matches > 1 || tx.description?.split(" ", 1)[0] !== `WISE:${row.id}` ||
+          !reviewedMovementAgrees(row, tx, bank, journals)) return true;
+    } else if (tx.accounts_dimensions_id === bank.id &&
+        !/^WISE:(?:CARD_TRANSACTION|TRANSFER)-[1-9]\d{0,18} (?:.* )?\[source_direction=(?:IN|OUT)\]$/.test(tx.description ?? "") &&
+        Math.abs(Date.parse(tx.date) - Date.parse(date)) <= 86_400_000 &&
+        [tx.amount, tx.base_amount].some(n => n !== undefined && Math.round(n * 100) === Math.round(row.sourceAmount * 100))) return true;
+  }
+  return false;
+}
+
+const currencies = new Set(Intl.supportedValuesOf("currency"));
+function isWiseEuroAccount(accounts: BankAccount[], dimension: AccountDimension, companyName: string): boolean {
+  const matches = accounts.filter(account => account.accounts_dimensions_id === dimension.id);
+  const bank = matches[0];
+  if (!bank || matches.length !== 1) return false;
+  if (bank.beneficiary_name?.trim() && !sameCompanyIdentity(bank.beneficiary_name, companyName)) return false;
+  const wise = /\b(?:transfer)?wise\b/i;
+  if (bank.bank_name?.trim() && !wise.test(bank.bank_name)) return false;
+  const labels = [bank.account_name_est, bank.account_name_eng, dimension.title_est, dimension.title_eng];
+  // Some dimensions omit the currency. Only an explicit EUR label can substitute.
+  if (dimension.cl_currencies_id == null ? !labels.some(name => /\bEUR\b/i.test(name ?? ""))
+    : dimension.cl_currencies_id !== "EUR") return false;
+  for (const name of [...labels, bank.bank_name]) {
+    if (name?.toUpperCase().split(/[^A-Z]+/).some(token => token !== "EUR" && currencies.has(token))) return false;
+    if (/\b(?:dollar(?:s|it|id)?|pounds?|sterling|nael(?:a|ad)?)\b/i.test(name ?? "")) return false;
+  }
+  const bic = bank.swift_code?.trim();
+  if (bic) return /^TRWI[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?$/i.test(bic);
+  return [bank.bank_name, ...labels].some(name => wise.test(name ?? ""));
+}
+
+async function lookupPaymentClient(api: ApiContext, name: string, activityClients?: readonly Client[]): Promise<WiseClientResolution> {
+  // findByName filters raw substrings first and misses e.g. "AS Vendor"
+  // when the payment says "Vendor AS". Check the entire activity snapshot
+  // for normalized matches, retaining substring ambiguity for weaker hits.
+  const normalized = normalizeCompanyName(name);
+  let selected: Client | undefined;
+  if (activityClients) {
+    const identity = companyIdentityKey(name);
+    const lower = name.toLowerCase();
+    const live = activityClients.filter(isLiveClient);
+    const exact = live.filter(c => normalizeCompanyName(c.name) === normalized ||
+      (identity !== "" && companyIdentityKey(c.name) === identity));
+    if (exact.length > 1) return { ambiguous: true };
+    selected = exact[0];
+    if (!selected) return live.filter(c => c.name.toLowerCase().includes(lower)).length > 1 ? { ambiguous: true } : {};
+    // Never strip a contradictory legal form to establish identity. Without
+    // a stated form, keep the original substring requirement as well.
+    if (identity ? companyIdentityKey(selected.name) !== identity : !selected.name.toLowerCase().includes(lower)) {
+      return { ambiguous: true };
+    }
+  } else {
+    const resolution = selectClientByName(normalized, (await api.clients.findByName(name)).filter(isLiveClient));
+    if (resolution.exact_match_count > 1) return { ambiguous: true };
+    if (resolution.match_type === "exact_name") selected = resolution.selected;
+  }
+  return selected?.id !== undefined
+    ? { clients_id: selected.id, match_type: "exact_name", matched_client_name: selected.name, matched_client_code: selected.code ?? null }
+    : {};
+}
+
 /**
  * Shared dry-run / execute orchestration. All api I/O (file capture, ledger,
  * bank, invoice, journal, purchase-invoice reads, mutations, audit, execution
@@ -283,39 +420,70 @@ async function runWiseImport(
   validateWiseDateRange(date_from, date_to);
 
   const skipJars = skip_jar_transfers !== false;
-  let inputSnapshot: FileInputSnapshot;
-  try {
-    // ADDITIVE snapshot threading (bank façade): reuse the pre-captured immutable
-    // bytes when present so a bank_input file_ref is never re-resolved under
-    // wise_input and the source is read only once. The granular path passes no
-    // snapshot and captures internally under wise_input — byte-identical.
-    inputSnapshot = input.snapshot ?? await capturePlanBoundFileInputSnapshot({
-      ...(source.file_path !== undefined ? { file_path: source.file_path } : {}),
-      ...(source.file_ref !== undefined ? { file_ref: source.file_ref } : {}),
-    }, storedSourceBindings(storedWisePlan?.privatePayload)[0], {
-      runtimeSafetyContext,
-      operation: FILE_REFERENCE_OPERATIONS.wise,
-      allowedExtensions: [".csv"],
-      maxSize: WISE_MAX_FILE_SIZE,
-    });
-  } catch (error) {
-    // On execute the handle is already burned; a source that cannot be
-    // re-read to match the reviewed plan is drift, not a fresh failure.
-    if (executeRequested && error instanceof FileInputSnapshotError) {
-      const { reason, message } = describeSourceReReadFailure(error.code);
-      return { ok: false, failure: { kind: "plan_drift", reason, detail: `the Wise source could not be re-read to match the reviewed plan: ${message}` } };
-    }
-    throw error;
+  const activity = input.reviewedActivity;
+  let inputSnapshot: FileInputSnapshot | undefined;
+  let rawCsvSha256: string | undefined;
+  let rows: WiseRow[];
+  let sourceIdentity: WiseImportRenderData["sourceIdentity"];
+  if (storedWisePlan && (storedWisePlan.sourceIdentities[0]?.source_kind === "wise_mcp_reviewed") !== !!activity) {
+    return { ok: false, failure: { kind: "plan_drift", detail: "the Wise source kind changed" } };
   }
-  const csvBytes = inputSnapshot.bytes();
-  const csv = csvBytes.toString("utf8");
-  const rawCsvSha256 = sha256(csvBytes);
-  // Preflight before the cache clear, every API read, progress report, audit
-  // entry, and mutation. A valid digest over a malformed CSV fails here and
-  // never hands back a replacement digest.
-  const preflight = preflightWiseCsv(csv);
-  if (!preflight.ok) return { ok: false, failure: { kind: "preflight", rejected: preflight.rejected_fields } };
-  const rows = preflight.rows;
+  if (activity) {
+    rows = activity.rows.map(row => ({ ...row }));
+    if (input.snapshot || source.file_path !== undefined || source.file_ref !== undefined ||
+        [fee_account_dimensions_id, fee_account_relation_id, inter_account_dimension_id, date_from, date_to,
+          confirm_own_transfer_ids, journalized_transfer_ids, acknowledged_journal_holds, counterpart_overrides].some(v => v !== undefined) ||
+        !skipJars || !rows.length || new Set(rows.map(r => r.id)).size !== rows.length ||
+        new Set(rows.map(r => r.rowIndex)).size !== rows.length ||
+        rows.some(r => !/^(?:CARD_TRANSACTION|TRANSFER)-[1-9]\d{0,18}$/.test(r.id) ||
+          r.status !== "COMPLETED" || !["IN", "OUT"].includes(r.direction) ||
+          r.sourceCurrency !== "EUR" || r.targetCurrency !== "EUR" || r.sourceFeeAmount !== 0 || r.targetFeeAmount !== 0 ||
+          r.sourceAmount !== r.targetAmount || !Number.isFinite(r.sourceAmount) || r.sourceAmount <= 0 || isJarTransfer(r) ||
+          (isWiseTransferCandidate(r) && !not_own_transfer_ids?.includes(r.id)))) {
+      return { ok: false, failure: { kind: "wise_activity_review_required" } };
+    }
+    sourceIdentity = {
+      source_kind: "wise_mcp_reviewed", profile_id: activity.profileId, balance_id: activity.balanceId,
+      digest_sha256: activity.digest, rows_sha256: sha256(canonicalPlanJson(rows)),
+    };
+    if (storedWisePlan && !exactStateMatches(sourceIdentity, storedWisePlan.sourceIdentities[0])) {
+      return { ok: false, failure: { kind: "plan_drift", detail: "the reviewed activity changed" } };
+    }
+  } else {
+    try {
+      // ADDITIVE snapshot threading (bank façade): reuse the pre-captured immutable
+      // bytes when present so a bank_input file_ref is never re-resolved under
+      // wise_input and the source is read only once. The granular path passes no
+      // snapshot and captures internally under wise_input — byte-identical.
+      inputSnapshot = input.snapshot ?? await capturePlanBoundFileInputSnapshot({
+        ...(source.file_path !== undefined ? { file_path: source.file_path } : {}),
+        ...(source.file_ref !== undefined ? { file_ref: source.file_ref } : {}),
+      }, storedSourceBindings(storedWisePlan?.privatePayload)[0], {
+        runtimeSafetyContext,
+        operation: FILE_REFERENCE_OPERATIONS.wise,
+        allowedExtensions: [".csv"],
+        maxSize: WISE_MAX_FILE_SIZE,
+      });
+    } catch (error) {
+      // On execute the handle is already burned; a source that cannot be
+      // re-read to match the reviewed plan is drift, not a fresh failure.
+      if (executeRequested && error instanceof FileInputSnapshotError) {
+        const { reason, message } = describeSourceReReadFailure(error.code);
+        return { ok: false, failure: { kind: "plan_drift", reason, detail: `the Wise source could not be re-read to match the reviewed plan: ${message}` } };
+      }
+      throw error;
+    }
+    const csvBytes = inputSnapshot.bytes();
+    const csv = csvBytes.toString("utf8");
+    sourceIdentity = inputSnapshot.identity;
+    rawCsvSha256 = sha256(csvBytes);
+    // Preflight before the cache clear, every API read, progress report, audit
+    // entry, and mutation. A valid digest over a malformed CSV fails here and
+    // never hands back a replacement digest.
+    const preflight = preflightWiseCsv(csv);
+    if (!preflight.ok) return { ok: false, failure: { kind: "preflight", rejected: preflight.rejected_fields } };
+    rows = preflight.rows;
+  }
   // Planning is always side-effect free: this branch only compiles command
   // payloads. Approved execution consumes them after the digest gate below.
   clearRuntimeCaches();
@@ -403,7 +571,9 @@ async function runWiseImport(
     return { ok: false, failure: { kind: "wise_dimension_not_bank_account" } };
   }
 
-  // Journals are read for every transfer CSV (counterpart evidence, Lane B and
+  const wiseBank = postingDimensionsSnapshot.get(accounts_dimensions_id)!;
+  // Read journal evidence before any activity or reviewed skip.
+  // Journals are also read for every transfer CSV (counterpart evidence, Lane B and
   // the Wise-side holds), and when a confirmed untagged row on the Wise account
   // shares a date with a statement row: its registration journal may prove its
   // direction (wise_untagged_ledger_unique). Otherwise they are read after the
@@ -413,18 +583,35 @@ async function runWiseImport(
   const untaggedLookalikePossible = existingTx.some(tx =>
     tx.status === "CONFIRMED" && tx.accounts_dimensions_id === accounts_dimensions_id &&
     !tx.description?.startsWith("WISE:") && eligibleDates.has(tx.date));
-  const journalsReadUpFront = hintedRows.length > 0 || untaggedLookalikePossible;
+  const csvIds = new Set(rows.map(row => row.id));
+  const reviewedCsvMatch = (tx: Transaction) => csvIds.has(reviewedKey(tx) ?? "");
+  const journalsReadUpFront = !!activity || hintedRows.length > 0 || untaggedLookalikePossible || existingTx.some(reviewedCsvMatch);
   let journalSnapshot: Journal[] = journalsReadUpFront
     ? await api.journals.listAllWithPostings()
     : [];
 
   let invoiceInfoSnapshot: Awaited<ReturnType<typeof api.readonly.getInvoiceInfo>> | undefined;
+  if (!activity && conflictsWithReviewedDraft(rows, existingTx, wiseBank, journalSnapshot)) {
+    return { ok: false, failure: { kind: "wise_activity_csv_conflict" } };
+  }
+  if (activity) {
+    invoiceInfoSnapshot = await api.readonly.getInvoiceInfo();
+    const legalName = invoiceInfoSnapshot.invoice_company_name ?? undefined;
+    if (!sameCompanyIdentity(activity.companyName, legalName) ||
+        !isWiseEuroAccount(bankAccountsSnapshot, postingDimensionsSnapshot.get(accounts_dimensions_id)!, activity.companyName)) {
+      return { ok: false, failure: { kind: "wise_activity_account_mismatch" } };
+    }
+    if (rows.some(row => !wiseExternalEndpointIsForeign(row, identityDimensions, normalizeWiseCompanyName(legalName), legalName) ||
+        activityConflict(row, existingTx, wiseBank, journalSnapshot))) {
+      return { ok: false, failure: { kind: "wise_activity_review_required" } };
+    }
+  }
   let autoDetectedInterAccountDimId: number | undefined;
   const otherDimensions = new Set([...configuredDimensions].filter(id => id !== accounts_dimensions_id));
   const bankAccountLookups = buildBankAccountLookups(bankAccountsSnapshot, accountDimensionsSnapshot);
   const transferDecisions = new Map<WiseRow, WiseTransferDecision>();
   if (hintedRows.length > 0) {
-    invoiceInfoSnapshot = await api.readonly.getInvoiceInfo();
+    invoiceInfoSnapshot ??= await api.readonly.getInvoiceInfo();
     const wiseDimensionId = accounts_dimensions_id;
     const otherBankDimensions = [...bankDimensionIds].filter(id => id !== wiseDimensionId);
     autoDetectedInterAccountDimId = otherBankDimensions.length === 1 ? otherBankDimensions[0] : undefined;
@@ -569,6 +756,7 @@ async function runWiseImport(
   // resolved id joins the create payload and so binds the digest.
   const clientResolutions = new Map<WiseRow, WiseClientResolution>();
   const clientResolutionsByName = new Map<string, WiseClientResolution>();
+  const activityClients = activity ? await api.clients.listAll() : undefined;
   const historyCandidates = new Map<WiseRow, number>();
   for (const row of eligible) {
     if (!wiseRowNeedsClientResolution(transferDecisions.get(row))) continue;
@@ -587,21 +775,21 @@ async function runWiseImport(
     const cacheKey = name.trim().replace(/\s+/g, " ").toLowerCase();
     let resolution = clientResolutionsByName.get(cacheKey);
     if (resolution === undefined) {
-      // Exact normalized name only (owner decision): CAMT's single substring
-      // match is not taken here, since a Wise row has no registry code to
-      // veto a similar but different client ("Seppo" vs "Indrek Seppo").
-      const { selected, match_type, exact_match_count } = selectClientByName(normalizedName, (await api.clients.findByName(name)).filter(isLiveClient));
-      resolution = selected?.id !== undefined && match_type === "exact_name"
-        ? { clients_id: selected.id, match_type, matched_client_name: selected.name }
-        : exact_match_count > 1 ? { ambiguous: true } : {};
+      resolution = await lookupPaymentClient(api, name, activityClients);
       clientResolutionsByName.set(cacheKey, resolution);
+    }
+    if (activity && resolution.ambiguous) {
+      return { ok: false, failure: { kind: "wise_activity_review_required" } };
     }
     // No exact-name client (and no exact-name ambiguity): an outgoing card row
     // may take the client its earlier confirmed payments to the merchant
     // consistently carry. Per row, never cached by name: it depends on the
     // row's date.
     if (resolution.clients_id === undefined && resolution.ambiguous !== true) {
-      const historyClientsId = resolveWiseCardClientFromHistory(row, existingTx, accounts_dimensions_id);
+      const { clients_id: historyClientsId, ambiguous } = wiseCardClientEvidence(row, existingTx, accounts_dimensions_id);
+      if (activity && ambiguous) {
+        return { ok: false, failure: { kind: "wise_activity_review_required" } };
+      }
       if (historyClientsId !== undefined) {
         historyCandidates.set(row, historyClientsId);
         continue;
@@ -614,12 +802,14 @@ async function runWiseImport(
   // The resulting clients_id joins the create payload and so the digest: a
   // client deactivated after review drops it at execute, which is plan drift.
   if (historyCandidates.size > 0) {
-    api.clients.invalidateListCache();
-    const currentClients = await api.clients.listAll();
+    if (!activityClients) api.clients.invalidateListCache();
+    const currentClients = activityClients ?? await api.clients.listAll();
     for (const [row, clientsId] of historyCandidates) {
       const client = currentClients.find(candidate => candidate.id === clientsId);
       const live = client !== undefined && isLiveClient(client);
-      clientResolutions.set(row, live ? { clients_id: clientsId, match_type: "confirmed_history", matched_client_name: client.name } : {});
+      clientResolutions.set(row, live ? {
+        clients_id: clientsId, match_type: "confirmed_history", matched_client_name: client.name, matched_client_code: client.code ?? null,
+      } : {});
     }
   }
 
@@ -629,6 +819,7 @@ async function runWiseImport(
   const allPurchaseInvoices = hasPaymentCandidates ? await purchaseInvoicesApi.listAll() : [];
 
   const projectionInput = {
+    reviewedActivity: !!activity,
     eligible,
     allRows: rows,
     accountsDimensionsId: accounts_dimensions_id,
@@ -713,12 +904,26 @@ async function runWiseImport(
   const ownershipReviews = projected.ownershipReviews;
   const invoiceFixCandidates = projected.invoiceFixCandidates;
   const alreadyJournalized = projected.alreadyJournalized;
+  if (activity) {
+    const index = buildWiseSideJournalIndex(journalSnapshot, accounts_dimensions_id);
+    for (const command of [...commands, ...alreadyJournalized]) {
+      if ("action" in command && command.action !== "main_create") continue;
+      if (activityJournalConflict(command, journalSnapshot, index, accounts_dimensions_id)) {
+        return { ok: false, failure: { kind: "wise_activity_review_required" } };
+      }
+    }
+  }
+  if (activity && (ownershipReviews.length || invoiceFixCandidates.length ||
+      commands.some(command => command.action !== "main_create" || command.booked_currency !== "EUR") ||
+      (executeRequested && !orderedIdsEqual([...(input.approvedWiseIds ?? [])], commands.map(command => command.wise_id))))) {
+    return { ok: false, failure: { kind: "wise_activity_review_required" } };
+  }
   // Rows held because their counterpart is unresolved or contradicted. Info
   // only: the other rows proceed (no whole-plan block).
   const counterpartHoldReviews = ownershipReviews.filter(review => review.counterpart_candidate_dimension_ids !== undefined);
 
   const canonicalPlanningArgs = {
-    source_identity: inputSnapshot.identity,
+    source_identity: sourceIdentity,
     accounts_dimensions_id,
     fee_account_dimensions_id,
     fee_account_relation_id,
@@ -754,7 +959,10 @@ async function runWiseImport(
         domain: WISE_APPROVAL_DOMAIN,
         version: WISE_COMMAND_VERSION,
         connection_fingerprint: api.transactions.connectionFingerprint,
-        raw_csv_sha256: rawCsvSha256,
+        ...(activity ? {
+          reviewed_activity_sha256: sourceIdentity.digest_sha256,
+          reviewed_clients: eligible.map(row => ({ wise_id: row.id, resolution: clientResolutions.get(row) ?? null })),
+        } : { raw_csv_sha256: rawCsvSha256 }),
         planning_args: canonicalPlanningArgs,
         commands,
         already_journalized: alreadyJournalized.map(assertion => ({
@@ -796,7 +1004,7 @@ async function runWiseImport(
   if (!executeRequested && mintPlanHandle && commands.length > 0 && approvedCommandDigest !== undefined) {
     const planInput: ExecutionPlanInput = {
       normalizedArgs: stripUndefinedDeep(canonicalPlanningArgs) as PlanRecord,
-      sourceIdentities: [stripUndefinedDeep({ ...inputSnapshot.identity }) as PlanRecord],
+      sourceIdentities: [stripUndefinedDeep({ ...sourceIdentity }) as PlanRecord],
       liveSnapshot: stripUndefinedDeep({ connection_fingerprint: api.transactions.connectionFingerprint }),
       commands: commands.map((command, index) => ({
         id: wisePlanCommandId(index),
@@ -825,7 +1033,7 @@ async function runWiseImport(
         approved_transfer_ids: [...approvedTransferIds],
         unverified_ownership_ids: [...unverifiedOwnershipIds],
         normalized_args: canonicalPlanJson(canonicalPlanningArgs),
-        source_paths: [planBoundFileReference(source, inputSnapshot, input.sourceOperation ?? FILE_REFERENCE_OPERATIONS.wise)],
+        ...(inputSnapshot ? { source_paths: [planBoundFileReference(source, inputSnapshot, input.sourceOperation ?? FILE_REFERENCE_OPERATIONS.wise)] } : {}),
         ...(fxKeys.length > 0 ? { fx_outcomes: fxOutcomes as unknown as PlanData } : {}),
       },
     };
@@ -844,7 +1052,7 @@ async function runWiseImport(
       return { ok: false, failure: { kind: "ownership_reapproval_required" } };
     }
     try {
-      assertFileInputSnapshotIdentity(inputSnapshot, storedWisePlan.sourceIdentities[0], {
+      if (inputSnapshot) assertFileInputSnapshotIdentity(inputSnapshot, storedWisePlan.sourceIdentities[0], {
         allowedExtensions: [".csv"],
         maxSize: WISE_MAX_FILE_SIZE,
       });
@@ -996,16 +1204,18 @@ async function runWiseImport(
       // history and the live client list give, on the same fresh read as the
       // create: a payment confirmed or a client deactivated after the execute
       // projection stops the row before anything is written.
-      const guardHistoryClient = async (command: MainCreateCommand, freshTransactions: Transaction[]): Promise<void> => {
+      const guardHistoryClient = async (command: MainCreateCommand, freshTransactions: Transaction[], currentClients?: readonly Client[]): Promise<void> => {
         const row = rowsByIndex.get(command.row_index);
         if (row === undefined || clientResolutions.get(row)?.match_type !== "confirmed_history") return;
         const approved = command.create_payload.clients_id;
         const resolved = resolveWiseCardClientFromHistory(row, freshTransactions.filter(isNonVoidTransaction), accounts_dimensions_id);
         let live = false;
         if (resolved !== undefined && resolved === approved) {
-          api.clients.invalidateListCache();
-          const client = (await api.clients.listAll()).find(candidate => candidate.id === resolved);
-          live = client !== undefined && isLiveClient(client);
+          if (!currentClients) api.clients.invalidateListCache();
+          const client = (currentClients ?? await api.clients.listAll()).find(candidate => candidate.id === resolved);
+          live = client !== undefined && isLiveClient(client) &&
+            (!activity || (client.name === clientResolutions.get(row)?.matched_client_name &&
+              (client.code ?? null) === clientResolutions.get(row)?.matched_client_code));
         }
         if (resolved !== approved || !live) {
           blockedRows.add(command.row_index);
@@ -1019,14 +1229,51 @@ async function runWiseImport(
       const createLeg = async (command: MainCreateCommand | FeeCreateCommand, legKind: "main" | "fee"): Promise<number> => {
         clearRuntimeCaches();
         const freshTransactions = await api.transactions.listAll();
+        if (!activity && conflictsWithReviewedDraft(rows, freshTransactions.filter(isNonVoidTransaction), wiseBank,
+          freshTransactions.some(reviewedCsvMatch) ? await api.journals.listAllWithPostings() : [])) {
+          throw new Error("A conflicting reviewed Wise draft appeared before creation. Reconcile it against the CSV.");
+        }
+        if (activity) {
+          const ownDrafts = new Set(runtimeIds.values());
+          const prior = freshTransactions.filter(tx => isNonVoidTransaction(tx) && (tx.id === undefined || !ownDrafts.has(tx.id)));
+          if (!exactStateMatches(prior, existingTx) ||
+              !exactStateMatches(await api.readonly.getAccountDimensions(), accountDimensionsSnapshot) ||
+              !exactStateMatches(await api.readonly.getBankAccounts(), bankAccountsSnapshot) ||
+              !exactStateMatches(await api.readonly.getInvoiceInfo(), invoiceInfoSnapshot)) {
+            throw new Error("The Wise ledger or account changed before draft creation. Review the remaining payments again.");
+          }
+        }
         if (transactionCommandExists(command, freshTransactions)) {
           throw new Error("Stale transaction precondition: an equivalent Wise transaction appeared before create");
         }
-        if (command.action === "main_create") await guardHistoryClient(command, freshTransactions);
+        if (!activity && command.action === "main_create") await guardHistoryClient(command, freshTransactions);
         await guardWiseLeg(command, legKind, freshTransactions);
+        if (activity) {
+          const row = rowsByIndex.get(command.row_index)!;
+          const name = row.direction === "IN" ? row.sourceName : row.targetName;
+          clearRuntimeCaches();
+          const freshClients = await api.clients.listAll();
+          if (command.action === "main_create") await guardHistoryClient(command, freshTransactions, freshClients);
+          const live = await lookupPaymentClient(api, name, freshClients);
+          if (!exactStateMatches(live, clientResolutionsByName.get(name.trim().replace(/\s+/g, " ").toLowerCase()))) {
+            throw new Error("The selected Wise counterparty changed or became ambiguous before creation. Review the payment again.");
+          }
+          // Both cards and transfers must still have the full journal snapshot
+          // that passed activityJournalConflict, regardless of CSV exemptions.
+          clearRuntimeCaches();
+          if (!exactStateMatches(await api.journals.listAllWithPostings(), journalSnapshot)) {
+            throw new Error("The Wise journals changed before draft creation. Review the remaining payments again.");
+          }
+        }
         const result = await createBankTransaction(api, command.create_payload, command.source_direction === "IN" ? "incoming" : "outgoing");
-        const apiId = result.created_object_id;
-        if (apiId === undefined) throw new Error(`Wise ${legKind === "main" ? "transaction" : "fee"} creation returned no object ID`);
+        const apiId = result?.created_object_id;
+        if (!isPositiveSafeInteger(apiId)) {
+          throw new MutationIndeterminateError({
+            operation: "create", entity: "transactions", businessKey: command.row_key,
+            affectedCaches: ["transactions"], cause: new Error("Wise creation returned no usable object ID"),
+            nextAction: "Verify the bank transaction before retrying the import.",
+          });
+        }
         runtimeIds.set(command.row_key, apiId);
         return apiId;
       };
@@ -1089,6 +1336,7 @@ async function runWiseImport(
               type: command.source_direction === "IN" ? "D" : "C",
               source_direction: command.source_direction,
               wise_id: command.wise_id,
+              ...(activity ? { source_kind: sourceIdentity.source_kind, source_digest: sourceIdentity.digest_sha256 } : {}),
               ...(command.fx !== undefined ? { currency_rate: command.fx.rate, eur_amount: command.fx.eur_amount } : {}),
               approved_command_digest: approvedCommandDigest,
               command_version: WISE_COMMAND_VERSION,
@@ -1397,7 +1645,7 @@ async function runWiseImport(
     mode,
     executeRequested,
     source,
-    sourceIdentity: inputSnapshot.identity,
+    sourceIdentity,
     accountsDimensionsId: accounts_dimensions_id,
     totalCsvRows: rows.length,
     eligibleCount: eligible.length,

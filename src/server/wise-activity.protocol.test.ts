@@ -1,0 +1,121 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { describe, expect, it, vi } from "vitest";
+import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
+import { registerWiseImportTools } from "../tools/wise-import.js";
+import { registerProcessBankInputTool } from "../guided/process-bank-input.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
+import type { WiseActivityPayload } from "../wise/activity-handler.js";
+
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("../cache-control.js", () => ({ clearRuntimeCaches: vi.fn() }));
+
+function selection() {
+  const payment = {
+    id: "id1=", type: "CARD_PAYMENT", resource: { type: "CARD_TRANSACTION", id: "123" },
+    title: "Paid <strong>Store</strong>", status: "COMPLETED", primaryAmount: "12 EUR", visibleOn: "2026-03-02T00:00:00Z",
+    verified: { wise_id: "CARD_TRANSACTION-123", direction: "OUT", amount_eur: "12.00", booking_date: "2026-03-02",
+      counterparty: "Store", fee_free_third_party_settled_on_balance: true },
+  };
+  return {
+    profileId: 1, balanceId: 2, companyName: "Example OÜ", date_from: "2026-03-01", date_to: "2026-03-31",
+    incomingIds: [], outgoingIds: ["id1=", "id2="],
+    activities: [payment, { ...payment, id: "id2=", resource: { type: "CARD_TRANSACTION", id: "124" },
+      primaryAmount: "10 USD", secondaryAmount: "12 EUR", verified: undefined }],
+  };
+}
+
+describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed Wise payments", name => {
+  it("holds unsupported rows, binds the entire selection, and creates only an approved draft once", async () => {
+    const server = new McpServer({ name: "test", version: "1" });
+    const create = vi.fn().mockResolvedValue({ created_object_id: 9001 });
+    const confirm = vi.fn();
+    const update = vi.fn();
+    const api = {
+      clients: { listAll: async () => [{ id: 88, name: "Store AS" }] },
+      readonly: {
+        getAccountDimensions: async () => [{ id: 5, accounts_id: 1010, title_est: "Wise", is_deleted: false }],
+        getBankAccounts: async () => [{ accounts_dimensions_id: 5, account_name_est: "Wise EUR", cl_currencies_id: "EUR" }],
+        getInvoiceInfo: async () => ({ invoice_company_name: "Example OÜ" }),
+      },
+      journals: { listAllWithPostings: async () => [] },
+      transactions: { connectionFingerprint: "synthetic", listAll: async () => [], create, confirm, update },
+    };
+    const register = name === "process_bank_input" ? registerProcessBankInputTool : registerWiseImportTools;
+    register(server, api as never, createTestRuntimeSafetyContext());
+    const client = new Client({ name: "test", version: "1" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), server.connect(st)]);
+    try {
+      const call = (extra: object = {}) => client.callTool({ name,
+        arguments: { accounts_dimensions_id: 5, wise_activity: selection(), ...extra } });
+      const read = async (extra: object = {}) => {
+        const result = await call(extra);
+        expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+        return parseToolPayload<WiseActivityPayload>((result.content as Array<{text: string}>)[0]!.text);
+      };
+      expect((await call({ file_path: "/tmp/unused.csv" })).isError).toBe(true);
+      expect((await call({ confirm_own_transfer_ids: ["TRANSFER-1"] })).isError).toBe(true);
+      const unverified = selection();
+      delete unverified.activities[0]!.verified;
+      expect((await read({ wise_activity: unverified })).plan_handle).toBeUndefined();
+      const incoming = {
+        ...unverified, incomingIds: ["id3="], activities: [...unverified.activities, {
+          id: "id3=", type: "TRANSFER", status: "COMPLETED", resource: { type: "TRANSFER", id: "987" },
+          title: "From <strong>Buyer AS</strong>", visibleOn: "2026-03-03T22:32:10Z",
+          primaryAmount: "<positive>+ 22.50 EUR</positive>",
+          verified: { wise_id: "TRANSFER-987", amount_eur: "22.50", booking_date: "2026-03-04",
+            counterparty: "Buyer AS", direction: "IN", fee_free_third_party_settled_on_balance: true },
+        }],
+      };
+      const transfer = await read({ wise_activity: incoming });
+      expect(transfer.held).toHaveLength(2);
+      expect(transfer.drafts).toMatchObject([{ wise_id: "TRANSFER-987", booking_date: "2026-03-04",
+        amount_eur: 22.5, direction: "IN", counterparty: expect.stringContaining("Buyer AS") }]);
+      expect(transfer.plan_handle).toBeTruthy();
+      const prepare = async () => {
+        const result = await read();
+        expect(result.held).toMatchObject([{ index: 1 }]);
+        expect(result.drafts).toMatchObject([{ wise_id: "CARD_TRANSACTION-123", amount_eur: 12, direction: "OUT" }]);
+        expect(result.drafts).toMatchObject([{ clients_id: 88, client_match: "exact_name",
+          matched_client_name: expect.stringMatching(/UNTRUSTED_OCR_START[\s\S]*Store AS/) }]);
+        expect(result.plan_handle).toBeTruthy();
+        expect(result.approved_command_digest).toBeTruthy();
+        return {
+          ...(name === "process_bank_input" ? { mode: "execute" } : { execute: true }),
+          plan_handle: result.plan_handle, approved_command_digest: result.approved_command_digest,
+          approved_wise_ids: ["CARD_TRANSACTION-123"],
+        };
+      };
+      const first = await prepare();
+      expect((await call({ ...first, approved_wise_ids: ["CARD_TRANSACTION-124"] })).isError).toBe(true);
+      const changed = selection();
+      changed.activities[1]!.primaryAmount = "99 USD";
+      expect((await call({ ...await prepare(), wise_activity: changed })).isError).toBe(true);
+      const approved = await prepare();
+      expect(create).not.toHaveBeenCalled();
+      expect((await read(approved)).created).toMatchObject([{ wise_id: "CARD_TRANSACTION-123", api_id: 9001 }]);
+      expect((await call(approved)).isError).toBe(true);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0]![0]).toMatchObject({ type: "C", description: expect.stringContaining("WISE:CARD_TRANSACTION-123 [wise_reviewed]") });
+      create.mockResolvedValueOnce({ code: 200, messages: [] });
+      const approveIncoming = {
+        ...(name === "process_bank_input" ? { mode: "execute" } : { execute: true }),
+        wise_activity: incoming, plan_handle: transfer.plan_handle,
+        approved_command_digest: transfer.approved_command_digest, approved_wise_ids: ["TRANSFER-987"],
+      };
+      const uncertain = await read(approveIncoming);
+      expect(uncertain.created).toEqual([]);
+      expect(uncertain.skipped).toMatchObject([{ wise_id: "TRANSFER-987", kind: "error", reason: expect.stringContaining("Outcome unknown") }]);
+      expect(uncertain.next_step).toContain("before retrying");
+      expect((await call(approveIncoming)).isError).toBe(true);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      await Promise.allSettled([client.close(), server.close()]);
+    }
+  });
+});

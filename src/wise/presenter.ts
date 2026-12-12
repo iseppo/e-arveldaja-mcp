@@ -121,7 +121,7 @@ export type WiseImportFullPayload = {
   mode: "DRY_RUN" | "EXECUTED";
   source_file_ref?: string;
   source_file?: string;
-  source_identity?: FileInputIdentity;
+  source_identity?: WiseSourceIdentity;
   source_resubmission_required?: true;
   summary: WiseImportSummary;
   workflow: WorkflowEnvelope;
@@ -182,6 +182,18 @@ type SimpleWiseFailureKind = Exclude<WiseFailure["kind"], "preflight" | "plan_st
 
 /** The fixed non-mutating envelope payload of each data-less failure kind. */
 const SIMPLE_WISE_FAILURES: Readonly<Record<SimpleWiseFailureKind, WiseFailurePayload>> = {
+  wise_activity_csv_conflict: {
+    error: "The Wise CSV conflicts with a previously reviewed fileless draft. Compare the original with the stored payment and any fees before importing.",
+    category: "wise_activity_csv_conflict", code: "wise_activity_csv_conflict", retry: "never", mutation_occurred: false,
+  },
+  wise_activity_account_mismatch: {
+    error: "The active company or the selected Wise EUR bank dimension could not be verified. Check the legal name and account before a new preview.",
+    category: "wise_activity_account_mismatch", code: "wise_activity_account_mismatch", retry: "never", mutation_occurred: false,
+  },
+  wise_activity_review_required: {
+    error: "The activity batch cannot safely create only approved third-party EUR drafts. Check the source, selected IDs, existing transactions and ownership with the owner. Use the regular Wise CSV for unresolved entries.",
+    category: "wise_activity_review_required", code: "wise_activity_review_required", retry: "never", mutation_occurred: false,
+  },
   digest_mismatch: {
     error: "The Wise command approval digest does not match the current mutation plan.",
     category: "digest_mismatch",
@@ -307,11 +319,19 @@ export function renderWiseFailure(failure: WiseFailure) {
 
 // --- Render data -------------------------------------------------------------
 
+export type WiseSourceIdentity = FileInputIdentity | {
+  source_kind: "wise_mcp_reviewed";
+  digest_sha256: string;
+  profile_id: number;
+  balance_id: number;
+  rows_sha256: string;
+};
+
 export interface WiseImportRenderData {
   mode: "DRY_RUN" | "EXECUTED";
   executeRequested: boolean;
   source: FileInputSource;
-  sourceIdentity: FileInputIdentity;
+  sourceIdentity: WiseSourceIdentity;
   accountsDimensionsId: number;
   totalCsvRows: number;
   eligibleCount: number;

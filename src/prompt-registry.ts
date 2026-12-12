@@ -356,8 +356,9 @@ const PROMPT_DEFINITIONS = [
   {
     name: "import-wise",
     slug: "import-wise",
-    description: "Preview Wise CSV import results (fees, skipped duplicates) before creating any bank transactions.",
+    description: "Review Wise activity (wise_mcp), draft independently verified EUR payments (wise_drafts), or preview a Wise CSV import.",
     argsSchema: {
+      source: z.enum(["wise_mcp", "wise_drafts", "csv_file"]).optional().describe("wise_mcp for read-only review, wise_drafts for verified EUR drafts, csv_file for regular Wise CSV import."),
       file_path: optionalAbsolutePath("Absolute path to the regular Wise transaction-history.csv export"),
       file_ref: optionalFileReference("Statement file reference from the accounting inbox"),
       accounts_dimensions_id: optionalPositiveId("Optional bank-account dimension ID of the Wise account (integer dimension id, not the account number); if omitted, a unique Wise account is resolved automatically or you are asked to confirm one"),

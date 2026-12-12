@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { registerPrompt } from "./mcp-compat.js";
 import { registerPrompts } from "./prompts.js";
+import { TOOL_SURFACE_SETUP_INFO } from "./__fixtures__/tool-surface.js";
 import {
   CURRENT_VAT_RATES_DISPLAY,
   ESTONIAN_VAT_METADATA,
@@ -53,6 +54,7 @@ const EXPECTED_PROTOCOL_ARGUMENTS: Record<string, Record<string, boolean>> = {
     date_to: false,
   },
   "import-wise": {
+    source: false,
     file_path: false,
     file_ref: false,
     accounts_dimensions_id: false,
@@ -96,9 +98,10 @@ const EXPECTED_PROTOCOL_ARGUMENTS: Record<string, Record<string, boolean>> = {
 const clients: Client[] = [];
 const servers: McpServer[] = [];
 
-async function linkedPromptClient(options: { enableSales?: boolean; internalFailure?: boolean } = {}): Promise<Client> {
+async function linkedPromptClient(options: { enableSales?: boolean; internalFailure?: boolean; setup?: boolean } = {}): Promise<Client> {
   const server = new McpServer({ name: "prompt-protocol-test", version: "1.0.0" });
   registerPrompts(server, {
+    ...(options.setup ? { setupInfo: TOOL_SURFACE_SETUP_INFO } : {}),
     toolExposure: {
       enableLightyear: true,
       exposeGranularTools: false,
@@ -135,6 +138,38 @@ afterEach(async () => {
 });
 
 describe("MCP prompt protocol", () => {
+  it.each([
+    ["2026-03-29", "2026-03-28T22:00:00.000Z", "2026-03-29T20:59:59.999Z"],
+    ["2026-10-25", "2026-10-24T21:00:00.000Z", "2026-10-25T21:59:59.999Z"],
+  ])("routes Wise MCP to a read-only Tallinn day on %s", async (day, since, until) => {
+    const client = await linkedPromptClient();
+    const result = await client.getPrompt({ name: "import-wise", arguments: { source: "wise_mcp", date_from: day, date_to: day } });
+    const body = JSON.stringify(result.messages);
+    expect(body).toContain("wise_list_activities");
+    expect(body).toContain(since);
+    expect(body).toContain(until);
+    expect(body).not.toMatch(/import_wise_transactions|process_bank_input|plan_handle|# Import Wise Transactions/);
+    const csv = await client.getPrompt({ name: "import-wise", arguments: { file_path: "/tmp/example.csv" } });
+    expect(JSON.stringify(csv.messages)).not.toContain("wise_list_activities");
+  });
+
+  it("refuses Wise review mixed with booking options or an invalid period", async () => {
+    const client = await linkedPromptClient();
+    const invalid: Record<string, string>[] = [{ file_path: "/tmp/example.csv" }, { file_ref: "A".repeat(43) }, { skip_jar_transfers: "false" },
+      { accounts_dimensions_id: "1" }, { date_from: "2026-09-10", date_to: "2026-09-01" }];
+    for (const extra of invalid) {
+      await expect(client.getPrompt({ name: "import-wise", arguments: { source: "wise_mcp", ...extra } }))
+        .rejects.toMatchObject({ code: -32602 });
+    }
+  });
+
+  it("allows only the explicit Wise review to skip local credential setup", async () => {
+    const client = await linkedPromptClient({ setup: true });
+    const get = async (source: string) => JSON.stringify((await client.getPrompt({ name: "import-wise", arguments: { source } })).messages);
+    expect(await get("wise_mcp")).toContain("wise_list_transfer_payments");
+    expect(await get("csv_file")).toContain("get_setup_instructions");
+  });
+
   it.each(["import-camt", "import-wise", "lightyear-booking"])("accepts an inbox reference without a path for %s", async name => {
     const client = await linkedPromptClient();
     const args: Record<string, string> = { file_ref: "A".repeat(43) };

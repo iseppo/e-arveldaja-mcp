@@ -1,4 +1,6 @@
 import { readFileSync } from "fs";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { todayInTallinn } from "./local-date.js";
 import { resolve } from "path";
 import { getProjectRoot } from "./paths.js";
 import { renderPromptSurface, renderRuntimeFeatureSections } from "./prompt-surface.js";
@@ -12,7 +14,7 @@ import {
   type WorkflowPromptSlug,
 } from "./prompt-registry.js";
 import { renderVatMetadataTokens } from "./estonian-tax-rules.js";
-import { parseStrictMonth } from "./strict-date.js";
+import { isStrictDate, parseStrictMonth } from "./strict-date.js";
 import { getMonthLastDay } from "./date-utils.js";
 
 export function workflowPromptSourcePath(slug: WorkflowPromptSlug): string {
@@ -94,6 +96,46 @@ export function buildWorkflowRunData(args: unknown): {
   };
 }
 
+// Resolve each boundary separately. A Tallinn calendar day can last 23 or 25 hours.
+function tallinnMidnight(day: string): number {
+  const utc = Date.parse(day + "T00:00:00Z");
+  for (const hours of [2, 3]) {
+    const instant = utc - hours * 3_600_000;
+    if (todayInTallinn(new Date(instant)) === day && todayInTallinn(new Date(instant - 1)) !== day) return instant;
+  }
+  throw new McpError(ErrorCode.InvalidParams, "Unsupported Tallinn date for Wise activity review");
+}
+
+function wiseWorkflow(body: string, data: ReturnType<typeof buildWorkflowRunData>): string {
+  const args = data.arguments;
+  const source = ownDataValue(args, "source");
+  const drafts = body.indexOf("\n# Draft verified Wise payments\n");
+  const csv = body.indexOf("\n# Import Wise Transactions\n");
+  if (!body.startsWith("# Review Wise activity\n") || drafts < 0 || csv <= drafts) throw new Error("Missing Wise workflow section");
+  if (source !== "wise_mcp" && source !== "wise_drafts") {
+    return source === "csv_file" || ownDataValue(args, "file_path") || ownDataValue(args, "file_ref")
+      ? body.slice(csv + 1) : body;
+  }
+  const allowed = ["source", "date_from", "date_to"];
+  if (source === "wise_drafts") allowed.push("accounts_dimensions_id");
+  if (Object.keys(args).some(key => !allowed.includes(key))) {
+    throw new McpError(ErrorCode.InvalidParams, "Fileless Wise requests cannot include CSV import arguments");
+  }
+  const from = ownDataValue(args, "date_from");
+  const to = ownDataValue(args, "date_to");
+  if (typeof from === "string" && typeof to === "string") {
+    if (!isStrictDate(from) || !isStrictDate(to) || from > to || to === "9999-12-31") {
+      throw new McpError(ErrorCode.InvalidParams, "Invalid Wise activity date range");
+    }
+    const tomorrow = new Date(Date.parse(to + "T00:00:00Z") + 86_400_000).toISOString().slice(0, 10);
+    data.derived.wise_window = {
+      since: new Date(tallinnMidnight(from)).toISOString(),
+      until: new Date(tallinnMidnight(tomorrow) - 1).toISOString(),
+    };
+  }
+  return source === "wise_drafts" ? body.slice(drafts + 1, csv).trimEnd() : body.slice(0, drafts).trimEnd();
+}
+
 export function buildWorkflowPromptSourceText(
   slug: WorkflowPromptSlug,
   args: unknown,
@@ -115,9 +157,10 @@ export function buildWorkflowPromptSourceText(
       enabled: promptVariantEnabled(variant, hasTool),
     })),
   ).replace(/\n{3,}/g, "\n\n");
+  const data = buildWorkflowRunData(args);
   const trustedBody = `Canonical workflow source: ${workflowPromptSourcePath(slug)}
 
-${workflowBody}
+${slug === "import-wise" ? wiseWorkflow(workflowBody, data) : workflowBody}
 `;
-  return renderPromptSurface(trustedBody, buildWorkflowRunData(args));
+  return renderPromptSurface(trustedBody, data);
 }

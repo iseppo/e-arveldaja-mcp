@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { activityInputs, handleWiseActivity } from "../wise/activity-handler.js";
 import { registerTool } from "../mcp-compat.js";
 import { isStrictDate } from "../strict-date.js";
 import { batch } from "../annotations.js";
@@ -71,7 +72,8 @@ export function registerWiseImportTools(
   registerTool(server, "import_wise_transactions",
     "Import Wise transaction-history CSV rows. Direct-call contract: DRY RUN by default; execute=true creates rows; each created bank row carries the API type of its true direction (incoming IN → type D, outgoing OUT → type C) and source_direction records that same flow; fees are separate outgoing (type C) transactions; inter-account transfers avoid double-counting confirmed counterpart journals.",
     {
-      file_path: z.string().optional().describe("Absolute path/base64 Wise CSV input. Provide exactly one of file_path or file_ref."),
+      ...activityInputs,
+      file_path: z.string().optional().describe("Absolute path/base64 Wise CSV input. For CSV provide exactly one of file_path or file_ref."),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox Wise CSV reference. Provide exactly one of file_path or file_ref."),
       accounts_dimensions_id: coerceId.describe("Bank account dimension ID for the Wise account in e-arveldaja. Must be the dimension of a configured bank account; otherwise refused with wise_dimension_not_bank_account before any write."),
       fee_account_dimensions_id: z.number().optional().describe("Account dimension ID for the Wise fee expense account."),
@@ -106,25 +108,27 @@ export function registerWiseImportTools(
       skip_jar_transfers: z.boolean().optional().describe("Skip Jar (savings pot) transfers — internal movements within Wise (default true)"),
     },
     { ...batch, openWorldHint: true, title: "Import Wise Transactions" },
-    async ({
-      file_path,
-      file_ref,
-      accounts_dimensions_id,
-      fee_account_dimensions_id,
-      fee_account_relation_id,
-      inter_account_dimension_id,
-      confirm_own_transfer_ids,
-      not_own_transfer_ids,
-      journalized_transfer_ids,
-      acknowledged_journal_holds,
-      counterpart_overrides,
-      approved_command_digest,
-      plan_handle,
-      execute,
-      date_from,
-      date_to,
-      skip_jar_transfers,
-    }) => {
+    async args => {
+      if (args.wise_activity || args.approved_wise_ids) return handleWiseActivity(operations, args, args.execute === true);
+      const {
+        file_path,
+        file_ref,
+        accounts_dimensions_id,
+        fee_account_dimensions_id,
+        fee_account_relation_id,
+        inter_account_dimension_id,
+        confirm_own_transfer_ids,
+        not_own_transfer_ids,
+        journalized_transfer_ids,
+        acknowledged_journal_holds,
+        counterpart_overrides,
+        approved_command_digest,
+        plan_handle,
+        execute,
+        date_from,
+        date_to,
+        skip_jar_transfers,
+      } = args;
       // Digest input-format gate, checked before any file read, ledger read,
       // cache flush, plan consume, or mutation.
       const digestRejection = wiseDigestInputRejection(approved_command_digest, execute === true);

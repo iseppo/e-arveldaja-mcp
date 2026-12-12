@@ -157,7 +157,9 @@ export interface WiseClientResolution {
   clients_id?: number;
   match_type?: "exact_name" | "confirmed_history";
   matched_client_name?: string;
-  /** Several clients have exactly this normalized name: clients_id stays null. */
+  /** Internal identity evidence for activity approval, never copied into a payment payload. */
+  matched_client_code?: string | null;
+  /** Multiple normalized matches, or unresolved competing candidates for an activity. */
   ambiguous?: true;
 }
 

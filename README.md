@@ -204,7 +204,7 @@ The server includes 16 built-in workflow prompts that any MCP client can discove
 | `book-invoice` | Book a purchase invoice from PDF: extract, validate, resolve supplier, preview, create, upload, confirm |
 | `receipt-batch` | Scan receipts and create/upload PROJECT purchase invoices through `receipt_batch`, then optionally confirm after separate approval |
 | `import-camt` | Parse CAMT.053 XML, preview imported bank transactions through `process_camt053`, then create after approval |
-| `import-wise` | Preview Wise CSV import results, fees, duplicates, and Jar skips before execution |
+| `import-wise` | Review Wise MCP activity, draft verified EUR payments or preview a CSV import with fees, duplicates and Jar skips |
 | `classify-unmatched` | Group unmatched bank transactions, preview suggested booking actions, then apply after approval |
 | `reconcile-bank` | Match bank transactions through `reconcile_bank_transactions`, then auto-confirm or review manually |
 | `month-end-close` | Blockers, missing docs, duplicates, trial balance, P&L, balance sheet |
@@ -266,6 +266,28 @@ Download your bank statement as a CAMT.053 XML file (supported by LHV, Swedbank,
 > "Import bank transactions from my LHV statement XML into e-arveldaja"
 
 The assistant will parse the ISO 20022 XML, create bank transactions with correct amounts and counterparties, detect duplicates by bank reference, and handle batched entries and mixed currencies. Dry run by default.
+
+### Review Wise activity without a file
+
+Connect [Wise MCP](https://docs.wise.com/mcp/wise-mcp) in the same assistant as e-arveldaja. Ask, for example,
+
+> "Review last week's Wise transfers and show the current EUR balance for my company. Don't book anything."
+
+You can also ask how a transfer was paid for or when Wise estimates it will arrive. Neither answer proves delivery.
+
+The assistant uses Wise MCP directly. In the `import-wise` prompt, set `source=wise_mcp` for read-only review. Optional `date_from` and `date_to` are inclusive Tallinn dates. Wise exposes up to 90 days of activity and current balances. Activity amounts are formatted for display, and the feed cannot establish signed statement movements or historical closing balances.
+
+### Draft verified Wise payments without a file
+
+> "Prepare drafts for the fee-free EUR payments I verify from last week’s Wise activity."
+
+Use `import-wise` with `source=wise_drafts` for up to 40 selected activities. The assistant checks the company, EUR balance and direction against separate Wise reads. Verify each payment against the original Wise record, including the booking date, amount, counterparty and absence of fees. Then review and approve the proposed drafts separately. The assistant rechecks the source before execution.
+
+Only completed third-party EUR transfers and outgoing EUR card payments qualify. This route creates unconfirmed drafts. Use the regular CSV for foreign currency, fees, transfers between your own accounts and full imports.
+
+The selected e-arveldaja bank dimension must specify EUR in its currency field or, if that field is absent, in the account or dimension name. Conflicting bank or beneficiary details, ambiguous client matches and possible duplicate entries stop the preview. If a create response lacks a usable transaction ID, the batch stops. Check the bank records before retrying.
+
+The client supplies the selection and verification. The server cannot independently confirm the owner's checks or fetch Wise again. It checks consistency, binds the selection to the preview and rechecks the accounting records before writing. Keep the `[wise_reviewed]` marker on the bank row. A conflicting later CSV stops the import so you can reconcile the draft before booking any fee.
 
 ### Import Wise bank transactions
 

@@ -1,6 +1,6 @@
 {
   "by_code": {
-    "ANY": 1519,
+    "ANY": 1518,
     "UNTYPED_PAYLOAD": 178
   },
   "errors": {
@@ -285,9 +285,6 @@
     "src/wise/compact-routing.test.ts": {
       "ANY": 2
     },
-    "src/wise/operations.test.ts": {
-      "ANY": 1
-    },
     "src/workflow-page.test.ts": {
       "ANY": 7
     },
@@ -298,6 +295,6 @@
       "ANY": 9
     }
   },
-  "total": 1697,
+  "total": 1696,
   "version": 1
 }

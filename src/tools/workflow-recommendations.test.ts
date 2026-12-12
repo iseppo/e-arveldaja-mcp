@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { parseMcpResponse } from "../mcp-json.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { toolResponseEnvelope } from "../tool-response.js";
-import { registerWorkflowRecommendationTools } from "./workflow-recommendations.js";
+import { registerWorkflowRecommendationTools, type CompactWorkflow } from "./workflow-recommendations.js";
 import type { ToolExposureConfig } from "../config.js";
 import { ESTONIAN_VAT_METADATA, VAT_REGISTRATION_THRESHOLD_DISPLAY } from "../estonian-tax-rules.js";
 import { runWithToolProfile, type ToolProfile } from "../tool-profile.js";
@@ -376,7 +376,6 @@ describe("recommend_workflow", () => {
     }]);
     expect(payload.next_actions).not.toContainEqual(expect.objectContaining({ tool: "limited_vat" }));
   });
-  interface CompactWorkflow { id: string; prompt: string; default_mode: string; primary_tools: string[]; required_inputs: string[] }
   interface RecommendPayload {
     available_workflows: CompactWorkflow[];
     recommended_workflow: CompactWorkflow;
@@ -389,6 +388,70 @@ describe("recommend_workflow", () => {
     const result = await runWithToolProfile(profile, () => handler(args));
     return parseMcpResponse(result.content[0]!.text) as RecommendPayload;
   }
+
+  it.each(["Draft verified Wise payments without a CSV", "Koosta Wise MCP kaudu mustandid",
+    "Prepare Wise drafts", "Koosta Wise'i mustandid"])("routes explicit Wise drafts for %s", async goal => {
+    const result = await callOnProfile("guided", { goal });
+    expect(result.recommended_workflow).toMatchObject({ prompt_arguments: { source: "wise_drafts" }, default_mode: "dry_run" });
+    expect(result.next_actions).toEqual([]);
+  });
+
+  it.each([
+    ["guided", "Import a bank statement from Wise MCP"],
+    ["guided", "Ära koosta Wise MCP kaudu mustandeid"],
+    ["standard", "Show Wise activity without drafts"],
+    ["guided-sales", "Vaata Wise’i kontojääki"],
+    ["standard", "Check my Wise balances"],
+    ["full", "Show recent Wise activity"],
+    ["guided", "Vaata Wise'i tehinguid ilma failita"],
+    ["standard", "Import Wise transactions without a CSV"],
+    ["full", "Vaata Wise MCP kaudu viimase kuu tehinguid"],
+    ["guided", "Show my last Wise transactions"],
+    ["standard", "Wise’i konto väljavõte ilma failita"],
+    ["standard", "Wise konto jäägid"],
+    ["guided", "Wise'i hiljutised maksed"],
+    ["guided", "Check my Wise account without downloading a CSV"],
+    ["standard", "Wise'i kontotehingud"],
+    ["standard", "wiseMCP activity"],
+    ["guided", "Näita Wise'i ülekandeid"],
+    ["guided", "Millal jõuab Wise'i ülekanne kohale?"],
+    ["standard", "Look up Wise transfer 1234"],
+    ["full", "when will my Wise transfer arrive?"],
+    ["standard", "Was my Wise transfer funded?"],
+    ["standard", "Wise transfer funding for 1234"],
+    ["guided", "Wise'i ülekande rahastamine"],
+    ["guided", "Wise MCP without using a CSV export"],
+    ["standard", "Wise activity, no CSV"],
+  ] as const)("recommends only the read-only Wise prompt on %s for %s", async (profile, goal) => {
+    const payload = await callOnProfile(profile, { goal });
+    expect(payload).toMatchObject({
+      recommended_workflow: {
+        id: "import-wise", prompt: "import-wise", prompt_arguments: { source: "wise_mcp" },
+        default_mode: "read_only", primary_tools: [], summary: expect.stringContaining("CSV"),
+      },
+      next_actions: [],
+      raw: { primary_tools: [], next_actions: [] },
+      workflow: {
+        recommended_next_action: { kind: "review_item", approval_required: false, recommendation: expect.stringContaining("wise_mcp") },
+        approval_previews: [],
+      },
+    });
+    expect(JSON.stringify(payload)).not.toMatch(/import_wise_transactions|process_bank_input|"tool":/);
+  });
+
+  it.each([
+    ["guided", "Review Wise activity in transaction-history.csv"],
+    ["standard", "Import Wise CSV in e-arveldaja MCP"],
+    ["guided", "Import Wise CSV without using Wise MCP"],
+    ["standard", "Impordi Wise'i maksed CSV failist e-arveldaja MCP kaudu"],
+    ["standard", "Import recent Wise payments"],
+    ["guided", "Import Wise transfers from last month"],
+  ] as const)("preserves Wise CSV preview on %s for %s", async (profile, goal) => {
+    const payload = await callOnProfile(profile, { goal });
+    expect(payload.recommended_workflow).toMatchObject({ id: "import-wise", default_mode: "dry_run" });
+    expect(payload.recommended_workflow).not.toHaveProperty("prompt_arguments");
+    expect(payload.next_actions[0]?.tool).toBe(profile === "guided" ? "process_bank_input" : "import_wise_transactions");
+  });
 
   it.each(["guided", "guided-sales", "standard", "full"] as const)(
     "lists exactly the workflows whose prompt is registered on %s, naming only registered tools",

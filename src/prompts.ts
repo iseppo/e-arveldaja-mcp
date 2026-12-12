@@ -80,7 +80,10 @@ function renderRegisteredPrompt(
   hasTool: PromptToolAvailability,
   toolProfile?: ToolProfile,
 ): PromptResult {
-  if (setupInfo && definition.setupOptions) {
+  // The client uses its own Wise connection for this read-only route.
+  const wiseReview = definition.slug === "import-wise" && typeof args === "object" && args !== null &&
+    "source" in args && args.source === "wise_mcp";
+  if (setupInfo && definition.setupOptions && !wiseReview) {
     return promptText(buildSetupModePromptText(
       definition.name,
       setupInfo,

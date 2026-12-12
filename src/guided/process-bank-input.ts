@@ -24,6 +24,7 @@ import {
   renderCamtImportCompact,
 } from "../camt/presenter.js";
 import { createWiseOperations } from "../wise/operations.js";
+import { activityInputs, handleWiseActivity, type ActivityArgs } from "../wise/activity-handler.js";
 import { WiseOperationFailedError, type WiseRunInput } from "../wise/executor.js";
 import { SHA256_HEX } from "../wise/projection.js";
 import {
@@ -315,7 +316,7 @@ export function registerProcessBankInputTool(
     return { ok: true, value };
   }
 
-  interface BankArgs {
+  interface BankArgs extends ActivityArgs {
     mode?: "prepare" | "execute" | "show_details";
     file_path?: string;
     file_ref?: string;
@@ -418,6 +419,7 @@ export function registerProcessBankInputTool(
     "process_bank_input",
     "Unified bank-statement entry point. Auto-detects CAMT.053 XML vs Wise transaction-history CSV from the file content and imports it. Use mode='prepare' (default) to preview a dry run and get a plan handle, mode='execute' to create the reviewed transactions, or mode='show_details' to page the full per-row result. If the bank account dimension is unique it is resolved automatically; for a Wise CSV only when that account is identified as Wise.",
     {
+      ...activityInputs,
       mode: z.enum(["prepare", "execute", "show_details"]).optional().describe("Workflow phase. Defaults to prepare (dry-run preview)."),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox bank_input file reference. Provide exactly one of file_ref or file_path."),
       file_path: z.string().optional().describe("Advanced: absolute path / base64 input. Provide exactly one of file_ref or file_path."),
@@ -442,6 +444,10 @@ export function registerProcessBankInputTool(
     { ...batch, openWorldHint: true, title: "Process Bank Input" },
     async (args: BankArgs) => {
       const mode = args.mode ?? "prepare";
+      if (args.wise_activity || args.approved_wise_ids) {
+        if (mode === "show_details") return textResult({ category: "wise_activity_arguments_invalid", mutation_occurred: false }, true);
+        return handleWiseActivity(wiseOperations, args, mode === "execute");
+      }
 
       if (mode === "show_details") {
         if (args.operation_handle === undefined) {

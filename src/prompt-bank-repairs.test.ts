@@ -7,6 +7,48 @@ function render(slug: "import-wise" | "reconcile-bank" | "lightyear-booking", to
 }
 
 describe("bank workflow approval and execution checks", () => {
+  it.each(["standard", "full", "guided", "guided-sales"] as const)("separates Wise MCP review from CSV import on %s", profile => {
+    const review = buildWorkflowPromptSourceText("import-wise", { source: "wise_mcp" }, undefined, { toolProfile: profile });
+    const csv = buildWorkflowPromptSourceText("import-wise", { source: "csv_file" }, undefined, { toolProfile: profile });
+    expect(review).toContain("# Review Wise activity");
+    expect(review).toMatch(/wise_list_profiles.*profileId/);
+    expect(review).toMatch(/wise_list_activities.*90 days/);
+    expect(review).toMatch(/Europe\/Tallinn.*UTC/);
+    expect(review).toMatch(/hasMore.*nextCursor.*notice/);
+    expect(review).toMatch(/wise_list_multi_currency_accounts.*visible.*unavailable/);
+    expect(review).toMatch(/activityType.*TRANSFER.*resource\.id.*transferId/);
+    expect(review).toMatch(/wise_list_transfer_payments.*chargebacks.*payout/);
+    expect(review).toMatch(/wise_get_transfer_delivery_estimate.*stale.*cancelled/);
+    expect(review).toMatch(/display strings.*Never.*CSV/);
+    expect(review).toContain("Stop after the review");
+    expect(review).not.toMatch(/import_wise_transactions|process_bank_input|execute: true/);
+    expect(csv).toContain("transaction-history.csv");
+    expect(csv).not.toContain("wise_activity");
+    expect(review).not.toContain("wise_activity");
+  });
+
+  it.each(["standard", "full", "guided", "guided-sales"] as const)("limits Wise drafts to verified payments on %s", profile => {
+    const draft = buildWorkflowPromptSourceText("import-wise", { source: "wise_drafts" }, undefined, { toolProfile: profile });
+    expect(draft).toContain("# Draft verified Wise payments");
+    expect(draft).not.toMatch(/# Import Wise Transactions|# Review Wise activity|confirm_own_transfer_ids/);
+    expect(draft).toMatch(/wise_list_activities.*INCOMING.*OUTGOING/);
+    expect(draft).toMatch(/incomingIds.*outgoingIds/);
+    expect(draft).toMatch(/independently.*original Wise record/);
+    expect(draft).toContain("fee_free_third_party_settled_on_balance");
+    expect(draft).toMatch(/wise_activity.*accounts_dimensions_id/);
+    expect(draft).toMatch(/zero-based.*index/);
+    expect(draft).toMatch(/explicit owner approval.*draft/i);
+    expect(draft).toMatch(/plan_handle.*approved_command_digest.*approved_wise_ids.*order/);
+    expect(draft).toContain("Never confirm");
+    if (profile.startsWith("guided")) {
+      expect(draft).toMatch(/process_bank_input.*mode: "prepare".*mode: "execute"/);
+      expect(draft).not.toContain("import_wise_transactions");
+    } else {
+      expect(draft).toMatch(/import_wise_transactions.*execute: false.*execute: true/);
+      expect(draft).not.toContain("process_bank_input");
+    }
+  });
+
   it.each(["standard", "full", "guided", "guided-sales"] as const)("retires superseded Wise approvals on %s", profile => {
     const wise = render("import-wise", profile);
     expect(wise).toContain("discard the superseded handle and digest");

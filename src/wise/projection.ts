@@ -14,6 +14,7 @@ import { canonicalRefNumber } from "../ref-number.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH, weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 import { isNonVoidTransaction, isProjectTransaction } from "../transaction-status.js";
 import { bankReferenceLookupKey, journalDocumentReferenceKeys } from "../camt/duplicate-identity.js";
+import { wiseActivityConflictKey } from "./activity-identity.js";
 import { buildInterAccountJournalIndex, normalizeReference, UNKNOWN_JOURNAL_ID, type BankAccountLookups } from "../tools/inter-account-utils.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { sameCompanyIdentity } from "../company-name.js";
@@ -340,6 +341,7 @@ export { canonicalPlanJson };
 // --- Pure command building ---------------------------------------------------
 
 export interface WiseProjectionInput {
+  readonly reviewedActivity?: boolean;
   readonly eligible: WiseRow[];
   /** Every row of the parsed statement, before the status, Jar and date
    * filters. Automatic matches (wise_transfer_journal_unique_legacy,
@@ -645,6 +647,39 @@ export function buildWiseSideJournalIndex(journals: readonly Journal[], wiseDim:
     }
   }
   return { byDay, undated, all };
+}
+
+export function journalClaimsActivityId(journal: Journal, wiseId: string): boolean {
+  const label = journal.document_number?.trim().replace(/^BANK:\s*/i, "") ?? "";
+  return wiseActivityConflictKey(label) === wiseId || journalLabelledWithWiseId(journal, wiseId);
+}
+
+// Fileless verification cannot distinguish two movements from a document
+// number like INV-123. Only exclude the exact journal that proves coverage.
+// Any other label for this resource (including fees and split legs) conflicts
+// even outside the amount/date window used for unlabelled movements.
+export function activityJournalConflict(
+  command: MainCreateCommand | WiseAlreadyJournalizedAssertion,
+  journals: readonly Journal[],
+  index: WiseSideJournalIndex,
+  dimension: number,
+): boolean {
+  const covered = "existing_journal_id" in command
+    ? journals.find(journal => !journal.is_deleted && journal.id === command.existing_journal_id)
+    : undefined;
+  if ("existing_journal_id" in command && (!covered || covered.effective_date !== command.date ||
+      dimensionNetEurCents(covered, dimension) !== (command.source_direction === "IN" ? 1 : -1) * cents(command.booked_amount))) return true;
+  for (const journal of journals) {
+    if (journal.is_deleted || journal === covered) continue;
+    if (journalClaimsActivityId(journal, command.wise_id)) return true;
+    // The indexed evidence below omits journals without a record ID.
+    if (journal.id === undefined && journal.registered && withinOneDay(journal.effective_date, command.date) &&
+        journal.postings?.some(p => !p.is_deleted && p.accounts_dimensions_id === dimension)) return true;
+  }
+  const evidence = wiseLegEvidence(index, {
+    date: command.date, direction: command.source_direction, currency: command.booked_currency, amounts: [command.booked_amount],
+  }, journal => journal === covered);
+  return evidence.certain.length > 0 || evidence.uncertain.length > 0;
 }
 
 /** A pending Wise bank leg of a statement row: its main movement (gross, and
@@ -1033,6 +1068,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
 
     // Build description
     const narrativeParts: string[] = [];
+    if (input.reviewedActivity) narrativeParts.push("[wise_reviewed]");
     if (counterpartyName) narrativeParts.push(counterpartyName);
     if (row.category && row.category !== "General") narrativeParts.push(`(${row.category})`);
     if (oppositeSide.currency !== transactionCurrency) {

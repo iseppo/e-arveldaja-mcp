@@ -742,13 +742,22 @@ export function resolveWiseCardClientFromHistory(
   existingTx: readonly Transaction[],
   accountsDimensionsId: number,
 ): number | undefined {
+  return wiseCardClientEvidence(row, existingTx, accountsDimensionsId).clients_id;
+}
+
+/** Activity review must distinguish conflicting names or client IDs from absent history. */
+export function wiseCardClientEvidence(
+  row: WiseRow,
+  existingTx: readonly Transaction[],
+  accountsDimensionsId: number,
+): { clients_id?: number; ambiguous?: boolean } {
   const merchant = normalizeCompanyName(row.targetName);
   if (
     !row.id.startsWith("CARD_TRANSACTION-") ||
     sourceDirectionForWiseDirection(row.direction) !== "OUT" ||
     !merchant ||
     row.targetName.length >= WISE_BANK_ACCOUNT_NAME_MAX_LENGTH
-  ) return undefined;
+  ) return {};
   const date = wiseRowDate(row);
   const matching = existingTx.filter(tx =>
     tx.status === "CONFIRMED" &&
@@ -760,11 +769,14 @@ export function resolveWiseCardClientFromHistory(
     normalizeCompanyName(tx.bank_account_name) === merchant);
   const clients = new Set(matching.map(tx => tx.clients_id));
   const [clientsId] = clients;
+  const identity = companyIdentityKey(row.targetName);
+  const ambiguous = [...clients].filter(isPositiveSafeInteger).length > 1 ||
+    (!!identity && matching.some(tx => companyIdentityKey(tx.bank_account_name) !== identity));
   if (
     clients.size !== 1 || !isPositiveSafeInteger(clientsId) ||
     matching.some(tx => (tx.bank_account_name ?? "").length >= WISE_BANK_ACCOUNT_NAME_MAX_LENGTH)
-  ) return undefined;
-  return clientsId;
+  ) return { ambiguous };
+  return { clients_id: clientsId, ambiguous };
 }
 
 export function stripWisePrefix(description?: string | null): string {

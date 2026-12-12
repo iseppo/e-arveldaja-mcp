@@ -1,8 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createWiseOperations } from "./operations.js";
+import { baseInput, reviewedInput, setup } from "../__fixtures__/wise-operations.js";
 import { WiseOperationFailedError } from "./executor.js";
-import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
-import { wiseEcbDeps } from "../__fixtures__/wise-ecb.js";
+import { makeJournal, makePosting } from "../__fixtures__/accounting.js";
 
 // The typed Wise operations are exercised through narrow api/plan ports — NOT a
 // mock McpServer. This pins prepare (zero mutations, issue plan) → execute
@@ -37,52 +36,264 @@ function oneRowCsv(): string {
 // hint (base64:csv:<b64>).
 const inline = (csv: string): string => `base64:csv:${Buffer.from(csv, "utf8").toString("base64")}`;
 
-function setup() {
-  const create = vi.fn().mockResolvedValue({ created_object_id: 9001 });
-  const api = {
-    clients: {
-      listAll: vi.fn().mockResolvedValue([{ id: 77, name: "Wise" }]),
-      findByName: vi.fn().mockResolvedValue([]),
-    },
-    readonly: {
-      // The Wise account (dimension 5) is a linked bank account.
-      getAccountDimensions: vi.fn().mockResolvedValue([
-        { id: 5, accounts_id: 1010, title_est: "Wise", is_deleted: false },
-        { id: 9, accounts_id: 8610, title_est: "Muud finantskulud", is_deleted: false },
-      ]),
-      getBankAccounts: vi.fn().mockResolvedValue([{ accounts_dimensions_id: 5, account_name_est: "Wise EUR" }]),
-      getInvoiceInfo: vi.fn().mockResolvedValue({}),
-    },
-    journals: { listAllWithPostings: vi.fn().mockResolvedValue([]) },
-    transactions: {
-      connectionFingerprint: "wise-ops-test",
-      listAll: vi.fn().mockResolvedValue([]),
-      create,
-      update: vi.fn().mockResolvedValue({}),
-      confirm: vi.fn().mockResolvedValue({}),
-    },
-    purchaseInvoices: undefined,
-  } as any;
-  const runtimeSafetyContext = createTestRuntimeSafetyContext();
-  const operations = createWiseOperations(api, runtimeSafetyContext, { ecb: wiseEcbDeps() });
-  return { api, operations, runtimeSafetyContext };
-}
-
-const baseInput = (source: string) => ({
-  source: { file_path: source },
-  accountsDimensionsId: 5,
-  feeAccountDimensionsId: undefined,
-  feeAccountRelationId: undefined,
-  interAccountDimensionId: undefined,
-  confirmOwnTransferIds: undefined,
-  approvedCommandDigest: undefined,
-  dateFrom: undefined,
-  dateTo: undefined,
-  skipJarTransfers: undefined,
-});
-
 describe("WiseOperations", () => {
+  it.each(["consistent", "fee", "amount", "party", "status", "direction"] as const)(
+    "checks a later CSV against a fileless draft before planning any follow-on leg (%s)", async kind => {
+      const { api, operations } = setup();
+      api.transactions.listAll.mockResolvedValue([{ id: 7, accounts_dimensions_id: 5, date: "2026-01-10",
+        description: "WISE:CARD_TRANSACTION-123 [wise_reviewed] Store [source_direction=OUT]",
+        bank_account_name: "Store", cl_currencies_id: "EUR", status: "PROJECT", amount: 12 }]);
+      const amount = kind === "fee" ? "11.90" : kind === "amount" ? "13" : "12";
+      const csv = CSV_HEADER + "\n" + [
+        "CARD_TRANSACTION-123", kind === "status" ? "REFUNDED" : "COMPLETED", kind === "direction" ? "IN" : "OUT",
+        "2026-01-10 10:00:00", "2026-01-10 10:00:00", kind === "fee" ? "0.10" : "0", "EUR", "0", "EUR",
+        "Example OÜ", amount, "EUR", kind === "party" ? "Other" : "Store", amount, "EUR", "1", "", "", "", "General", "",
+      ].join(",");
+      const result = await operations.prepare(baseInput(inline(csv)));
+      if (kind === "consistent") {
+        expect(result.ok && result.value.commands).toEqual([]);
+        expect(result.ok && result.value.skipped[0]?.kind).toBe("already_imported");
+      } else {
+        expect(!result.ok && result.error.code).toBe("wise_activity_csv_conflict");
+      }
+      expect(api.transactions.create).not.toHaveBeenCalled();
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+    });
   beforeEach(() => mockedLogAudit.mockClear());
+
+  it("binds independently reviewed activity to a single-use EUR draft without confirming", async () => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    const input = reviewedInput();
+    const dry = await operations.prepare(input);
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.sourceIdentity).toMatchObject({ source_kind: "wise_mcp_reviewed", profile_id: 31, balance_id: 49 });
+    expect(dry.value.commands.map(command => command.action)).toEqual(["main_create"]);
+    const execute = { ...input, approvedWiseIds: ["TRANSFER-101"], planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest };
+    const result = await operations.execute(execute);
+    expect(result.ok && result.value.created[0]?.api_id).toBe(9001);
+    await expect(operations.execute(execute)).rejects.toBeInstanceOf(WiseOperationFailedError);
+    expect(api.transactions.create).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+    expect(api.transactions.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["profile", "balance", "digest", "row", "csv", "csv_plan"] as const)("rejects an activity source swap (%s)", async kind => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    const input = reviewedInput();
+    const file = baseInput(inline(oneRowCsv()));
+    const dry = await operations.prepare(kind === "csv_plan" ? file : input);
+    if (!dry.ok) throw new Error(dry.error.code);
+    if (kind === "profile") input.reviewedActivity.profileId++;
+    if (kind === "balance") input.reviewedActivity.balanceId++;
+    if (kind === "digest") input.reviewedActivity.digest = "b".repeat(64);
+    if (kind === "row") input.reviewedActivity.rows[0]!.note = "new evidence";
+    await expect(operations.execute({
+      ...(kind === "csv" ? file : input),
+      approvedCommandDigest: dry.value.approvedCommandDigest, planHandle: dry.value.planHandle,
+    })).rejects.toMatchObject({ failure: { kind: "plan_drift" } });
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["company", "bank", "foreign", "fee", "own", "override", "duplicate", "missing_ownership"] as const)(
+    "refuses an unsafe activity batch before minting a plan (%s)", async kind => {
+      const { api, operations, runtimeSafetyContext } = setup();
+      const issue = vi.spyOn(runtimeSafetyContext.planStore, "issue");
+      api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: kind === "company" ? "Example AS" : "Example OÜ" });
+      if (kind === "bank") api.readonly.getBankAccounts.mockResolvedValue([{ accounts_dimensions_id: 5, bank_name: "LHV", swift_code: "LHVBEE22" }]);
+      const input = reviewedInput();
+      const row = input.reviewedActivity.rows[0]!;
+      if (kind === "foreign") row.targetCurrency = "USD";
+      if (kind === "fee") row.sourceFeeAmount = 2;
+      if (kind === "own") row.targetName = "Example OÜ";
+      if (kind === "duplicate") input.reviewedActivity.rows.push({ ...row, rowIndex: 1 });
+      if (kind === "missing_ownership") input.notOwnTransferIds = [];
+      const dry = await operations.prepare({ ...input, ...(kind === "override" ? { confirmOwnTransferIds: [row.id] } : {}) });
+      expect(!dry.ok && dry.error.code).toBe(kind === "company" || kind === "bank" ? "wise_activity_account_mismatch" : "wise_activity_review_required");
+      expect(issue).not.toHaveBeenCalled();
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+
+  it("does not create if an untagged transaction arrives after activity approval checks", async () => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    const input = reviewedInput();
+    const dry = await operations.prepare(input);
+    if (!dry.ok) throw new Error(dry.error.code);
+    api.transactions.listAll.mockResolvedValueOnce([]).mockResolvedValue([{ id: 33, status: "PROJECT", accounts_dimensions_id: 5, amount: 30, date: "2026-03-01" }]);
+    const execution = await operations.execute({ ...input, approvedWiseIds: ["TRANSFER-101"], planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest });
+    expect(execution.ok && execution.value.skipped.some(skip => skip.kind === "error")).toBe(true);
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["wrong_amount", "wrong_sign", "fee", "foreign_leg", "no_tag", "unsigned", "duplicate_tag", "wrong_account", "card_lookalike", "malformed_tag"])(
+    "holds conflicting or unproven ledger evidence (%s)", async kind => {
+      const { api, operations } = setup();
+      api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+      const input = reviewedInput();
+      if (kind === "card_lookalike") {
+        input.reviewedActivity.rows[0]!.id = "CARD_TRANSACTION-101";
+        input.notOwnTransferIds = [];
+      }
+      const tx = {
+        id: 33, status: "PROJECT", accounts_dimensions_id: kind === "wrong_account" ? 9 : 5,
+        amount: kind === "wrong_amount" ? 45 : 30, date: "2026-03-01", cl_currencies_id: "EUR",
+        description: kind === "no_tag" || kind === "card_lookalike" ? "Manual entry"
+          : kind === "unsigned" ? "WISE:TRANSFER-101 Vendor"
+          : kind === "malformed_tag" ? "WISE:TRANSFER-101\tVendor [source_direction=OUT]"
+          : kind === "foreign_leg" ? "WISE:TRANSFER-101:GBP Vendor [source_direction=OUT]"
+          : kind === "fee" ? "WISE:FEE:TRANSFER-101 fee [source_direction=OUT]"
+          : `WISE:TRANSFER-101 Vendor [source_direction=${kind === "wrong_sign" ? "IN" : "OUT"}]`,
+      };
+      api.transactions.listAll.mockResolvedValue(kind === "duplicate_tag" ? [tx, { ...tx, id: 34 }] : [tx]);
+      const dry = await operations.prepare(input);
+      expect(!dry.ok && dry.error.code).toBe("wise_activity_review_required");
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+
+  it.each(["inactive", "ambiguous", "replaced", "renamed", "now_matching"])("checks live client identity immediately before draft creation (%s)", async kind => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    const vendor = { id: 8, name: "Vendor AS" };
+    const first = kind === "now_matching" ? [] : [vendor];
+    const second = kind === "inactive" ? [{ ...vendor, is_active: false }]
+      : kind === "ambiguous" ? [vendor, { ...vendor, id: 10 }]
+      : kind === "replaced" ? [{ ...vendor, id: 11 }]
+      : kind === "renamed" ? [{ ...vendor, name: "Vendor OÜ" }]
+      : [vendor];
+    api.clients.listAll.mockResolvedValueOnce(first).mockResolvedValueOnce(first).mockResolvedValue(second);
+    const input = reviewedInput();
+    const dry = await operations.prepare(input);
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.commands).toHaveLength(1);
+    const execution = await operations.execute({ ...input, approvedWiseIds: ["TRANSFER-101"], planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest });
+    expect(api.transactions.create).not.toHaveBeenCalled();
+    expect(api.transactions.update).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+    expect(execution.ok && execution.value.skipped.some(skip => skip.kind === "error")).toBe(true);
+  });
+
+  it.each(["2026-02-28", "2026-03-01", "2026-03-02"])("holds a card with an unlabelled Wise journal on %s", async date => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    const input = reviewedInput();
+    input.reviewedActivity.rows[0]!.id = "CARD_TRANSACTION-101";
+    input.notOwnTransferIds = [];
+    api.journals.listAllWithPostings.mockResolvedValue([makeJournal(date, [
+      makePosting(1010, "C", 30, undefined, { accounts_dimensions_id: 5 }), makePosting(5000, "D", 30),
+    ], { id: 700 })]);
+    const result = await operations.prepare(input);
+    expect(!result.ok && result.error.code).toBe("wise_activity_review_required");
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["WISE:CARD_TRANSACTION-101:", "WISE:CARD_TRANSACTION-000101", "WISE:"])(
+    "holds a same-amount draft with malformed markup %s", async tag => {
+      const { api, operations } = setup();
+      api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+      const input = reviewedInput();
+      input.reviewedActivity.rows[0]!.id = "CARD_TRANSACTION-101";
+      input.notOwnTransferIds = [];
+      api.transactions.listAll.mockResolvedValue([{
+        id: 33, status: "PROJECT", accounts_dimensions_id: 5, amount: 30, date: "2026-03-01", cl_currencies_id: "EUR",
+        description: tag + " Vendor [source_direction=OUT]",
+      }]);
+      const dry = await operations.prepare(input);
+      expect(!dry.ok && dry.error.code).toBe("wise_activity_review_required");
+    });
+
+  it.each([
+    { account_name_est: "Wise US dollars", swift_code: "TRWIBEB1" },
+    { account_name_est: "Wise", swift_code: "TRWIBEB1" },
+    { account_name_est: "Wise EUR", bank_name: "LHV Pank AS" },
+    { account_name_est: "Wise EUR", bank_name: "Wise USD" },
+    { account_name_est: "Wise EUR", account_name_eng: "US dollars" },
+    { account_name_est: "Wise EUR", beneficiary_name: "Different OÜ" },
+    { account_name_est: "Wise EUR", swift_code: "TRWI" },
+  ])("holds missing or inconsistent Wise EUR account evidence %o", async bank => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    api.readonly.getBankAccounts.mockResolvedValue([{ accounts_dimensions_id: 5, ...bank }]);
+    const dry = await operations.prepare(reviewedInput());
+    expect(!dry.ok && dry.error.code).toBe("wise_activity_account_mismatch");
+  });
+
+  it("accepts a Wise account with matching beneficiary and explicit dimension currency", async () => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    api.readonly.getAccountDimensions.mockResolvedValue([{ id: 5, accounts_id: 1010, title_est: "Wise", cl_currencies_id: "EUR" }]);
+    api.readonly.getBankAccounts.mockResolvedValue([{ accounts_dimensions_id: 5, account_name_est: "Wise",
+      bank_name: "Wise Europe SA", swift_code: "TRWIBEB1XXX", beneficiary_name: "OÜ Example" }]);
+    const dry = await operations.prepare(reviewedInput());
+    expect(dry.ok && dry.value.planHandle).toBeTruthy();
+  });
+
+  it.each([undefined, null, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "stops the batch if a create succeeds without a usable ID (%s)", async id => {
+      const { api, operations } = setup();
+      api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+      api.transactions.create.mockResolvedValue({ code: 200, created_object_id: id });
+      const input = reviewedInput();
+      input.reviewedActivity.rows.push({ ...input.reviewedActivity.rows[0]!, rowIndex: 1, id: "TRANSFER-102", sourceAmount: 42, targetAmount: 42 });
+      input.notOwnTransferIds.push("TRANSFER-102");
+      const dry = await operations.prepare(input);
+      if (!dry.ok) throw new Error(dry.error.code);
+      expect(dry.value.commands).toHaveLength(2);
+      const result = await operations.execute({ ...input, approvedWiseIds: input.notOwnTransferIds,
+        planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest });
+      expect(api.transactions.create).toHaveBeenCalledTimes(1);
+      if (!result.ok) throw new Error(result.error.code);
+      expect(result.value.created).toEqual([]);
+      expect(result.value.skipped.map(s => s.reason)).toEqual([
+        expect.stringContaining("Outcome unknown"), expect.stringContaining("Not attempted"),
+      ]);
+    });
+
+  it("refuses a Wise account whose name contradicts EUR even without a currency field", async () => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    api.readonly.getBankAccounts.mockResolvedValue([{ accounts_dimensions_id: 5, account_name_est: "Wise USD", swift_code: "TRWIBEB1" }]);
+    const dry = await operations.prepare(reviewedInput());
+    expect(!dry.ok && dry.error.code).toBe("wise_activity_account_mismatch");
+  });
+
+  it("binds the matched client name even when an edited name still normalizes to the same ID", async () => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    api.clients.listAll.mockResolvedValue([{ id: 8, name: "Vendor AS" }]);
+    const input = reviewedInput();
+    const dry = await operations.prepare(input);
+    if (!dry.ok) throw new Error(dry.error.code);
+    api.clients.listAll.mockResolvedValue([{ id: 8, name: "AS Vendor" }]);
+    await expect(operations.execute({ ...input, approvedWiseIds: ["TRANSFER-101"], planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest }))
+      .rejects.toMatchObject({ failure: { kind: "plan_drift" } });
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it("recognizes the same verified movement imported by CSV", async () => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    api.transactions.listAll.mockResolvedValue([{
+      id: 33, status: "PROJECT", accounts_dimensions_id: 5, amount: 30, date: "2026-03-01", cl_currencies_id: "EUR",
+      bank_account_name: "Vendor AS", description: "WISE:TRANSFER-101 Vendor AS [source_direction=OUT]",
+    }]);
+    const dry = await operations.prepare(reviewedInput());
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.skipped).toHaveLength(1);
+    expect(dry.value.planHandle).toBeUndefined();
+  });
+
+  it.each([[], ["TRANSFER-11"], ["TRANSFER-101", "TRANSFER-101"]])("requires exact ordered approval for the planned IDs (%s)", async (...approvedWiseIds) => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    const input = reviewedInput();
+    const dry = await operations.prepare(input);
+    if (!dry.ok) throw new Error(dry.error.code);
+    const execution = await operations.execute({ ...input, approvedWiseIds, planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest });
+    expect(!execution.ok && execution.error.code).toBe("wise_activity_review_required");
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
 
   it("prepare projects one command + digest + plan handle with ZERO mutations", async () => {
     const { api, operations } = setup();
@@ -184,7 +395,7 @@ describe("WiseOperations", () => {
       return { created_object_id: id };
     });
     api.transactions.listAll.mockImplementation(async () => [...live]);
-    api.transactions.get = vi.fn(async (id: number) => live.find(tx => tx.id === id));
+    api.transactions.get.mockImplementation(async (id: number) => live.find(tx => tx.id === id));
 
     const outcome = await operations.execute({
       ...input,

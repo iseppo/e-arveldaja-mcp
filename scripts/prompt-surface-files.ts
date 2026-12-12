@@ -88,6 +88,7 @@ export const MAXIMUM_VALID_PROMPT_ARGUMENTS: Readonly<Record<WorkflowPromptName,
     date_to: "9999-12-31",
   }),
   "import-wise": Object.freeze({
+    source: "csv_file",
     file_path: MAX_PATH,
     file_ref: "A".repeat(43),
     accounts_dimensions_id: MAX_ID,

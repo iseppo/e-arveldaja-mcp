@@ -14,11 +14,12 @@ import {
   VAT_REGISTRATION_THRESHOLD_EUR,
 } from "../estonian-tax-rules.js";
 
-type RiskMode = "automatic" | "confirm_once" | "dry_run" | "accountant_review";
+type RiskMode = "automatic" | "confirm_once" | "dry_run" | "accountant_review" | "read_only";
 
 interface WorkflowGuide {
   id: string;
   prompt: string;
+  prompt_arguments?: Record<string, string>;
   title: string;
   summary: string;
   when_to_use: string[];
@@ -251,7 +252,7 @@ const WORKFLOWS: WorkflowGuide[] = [
     id: "import-wise",
     prompt: "import-wise",
     title: "Import Wise Transactions",
-    summary: "Import regular Wise transaction-history CSV exports with fee splitting and transfer safeguards.",
+    summary: "Import regular Wise transaction-history CSV exports with fee splitting and transfer safeguards. Use source=wise_mcp for read-only Wise MCP review.",
     when_to_use: ["Wise CSV", "transaction-history.csv", "Wise fees", "Wise bank account"],
     required_inputs: ["absolute Wise transaction-history.csv path or matching inbox file_ref", "optional Wise bank account dimension id (discover with list_account_dimensions when omitted)", "optional fee expense dimension id"],
     primary_tools: ["import_wise_transactions", "process_bank_input"],
@@ -422,6 +423,49 @@ const WORKFLOWS: WorkflowGuide[] = [
   },
 ];
 
+// The client uses its own Wise connection. No e-arveldaja tool can fetch
+// activities or turn display amounts into an authoritative statement.
+const WISE_REVIEW: WorkflowGuide = {
+  id: "import-wise",
+  prompt: "import-wise",
+  prompt_arguments: { source: "wise_mcp" },
+  title: "Review Wise activity and balances",
+  summary: "Use the connected Wise MCP for read-only review. Full imports require the regular Wise transaction-history CSV.",
+  when_to_use: ["Wise MCP", "recent Wise activity", "current Wise balances", "transfer lookup, funding records or arrival estimates"],
+  required_inputs: ["connected Wise MCP", "intended Wise profile", "date range for activities"],
+  primary_tools: [],
+  risk_policy: { default_mode: "read_only", interrupt_when: ["ambiguous profile", "incomplete coverage", "booking requested"] },
+  next_actions: [],
+  keywords: [],
+};
+
+const WISE_DRAFTS: WorkflowGuide = {
+  ...WISE_REVIEW,
+  prompt_arguments: { source: "wise_drafts" },
+  when_to_use: ["explicit request to prepare verified Wise drafts"],
+  title: "Preview verified Wise payments as drafts",
+  summary: "Only independently verified, fee-free third-party EUR payments qualify. Review and approve the exact drafts before creation.",
+  required_inputs: [...WISE_REVIEW.required_inputs, "selected EUR balance and bank dimension", "owner-verified payment details"],
+  risk_policy: { default_mode: "dry_run", interrupt_when: ["missing independent verification", "ledger conflict", "missing final approval"] },
+};
+
+function wantsWiseReview(goal: string): boolean {
+  // Use Unicode word starts so Estonian "ülekanne" is a single word.
+  const words = " " + goal.replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+  if (!/ wise(?:mcp|i|is|ist)? /.test(words)) return false;
+  // A named export wins even if the request also mentions the MCP client.
+  const positive = words
+    .replace(/ (?:without|no)(?: using| downloading)?(?: an?)?(?: wise)? (?:csv(?: file| export)?|file|export)(?= )/g, " ")
+    .replace(/ (?:ilma csv(?: failita)?|failita|csvta|ekspordita)(?= )/g, " ");
+  if (/ (?:csv|file|export|fail\p{L}*) /u.test(positive)) return false;
+  if (positive !== words || / (?:mcp|wisemcp|fileless|drafts?|mustand\p{L}*) /u.test(words)) return true;
+  if (/ (?:import|impordi|book|kanna raamatupidamisse)/.test(words)) return false;
+  if (/ (?:activity|activities|balances?) | (?:konto)?(?:saldo|jää[gk]|tehing|liikumis)/.test(words)) return true;
+  if (/ (?:transfer|ülekan)/.test(words) && / (?:arriv|deliver|eta |fund|status|jõu|saabu|laeku|rahasta|olek|millal)/.test(words)) return true;
+  return / (?:recent|last|show|view|list|review|check|look up|lookup|find|vaata|näita|otsi|hiljutis|viimas)/.test(words)
+    && / (?:transaction|transfer|payment|makse|ülekan)/.test(words);
+}
+
 function normalizeGoal(goal: string | undefined): string {
   return (goal ?? "").toLowerCase().replace(/[_-]+/g, " ").trim();
 }
@@ -457,10 +501,13 @@ function scoreWorkflow(workflow: WorkflowGuide, goal: string): number {
   return score;
 }
 
-function compactWorkflow(workflow: WorkflowGuide): Record<string, unknown> {
+export type CompactWorkflow = ReturnType<typeof compactWorkflow>;
+
+function compactWorkflow(workflow: WorkflowGuide) {
   return {
     id: workflow.id,
     prompt: workflow.prompt,
+    ...(workflow.prompt_arguments ? { prompt_arguments: workflow.prompt_arguments } : {}),
     title: workflow.title,
     summary: workflow.summary,
     when_to_use: workflow.when_to_use,
@@ -538,7 +585,12 @@ export function registerWorkflowRecommendationTools(
         .map(workflow => surfaceWorkflow(workflow, enabledPrompts, hasTool, surface.toolProfile))
         .filter((workflow): workflow is WorkflowGuide => workflow !== null);
       const normalizedGoal = normalizeGoal(goal);
-      const ranked = visibleWorkflows
+      // Keep CSV actions and other booking suggestions out of fileless review.
+      const reviewWise = enabledPrompts.has(WISE_REVIEW.prompt) && wantsWiseReview(normalizedGoal);
+      const draftWise = reviewWise && /(?:^|\s)(?:drafts?|mustand\p{L}*)(?:[^\p{L}]|$)/u.test(normalizedGoal) &&
+        /(?:^|\s)(?:prepare|create|make|draft|koosta|loo|valmista)\s/.test(normalizedGoal) &&
+        !/(?:^|\s)(?:no|never|don['’]t|do not|without drafts|ära|mitte|ilma mustanditeta)(?:\s|$)/u.test(normalizedGoal);
+      const ranked = reviewWise ? [{ workflow: draftWise ? WISE_DRAFTS : WISE_REVIEW, score: 1 }] : visibleWorkflows
         .map(workflow => ({ workflow, score: scoreWorkflow(workflow, normalizedGoal) }))
         .sort((a, b) => b.score - a.score || a.workflow.id.localeCompare(b.workflow.id));
 
@@ -586,6 +638,15 @@ export function registerWorkflowRecommendationTools(
           workflow: buildWorkflowEnvelope({
             summary: `Recommended ${best.title}: ${best.summary}`,
             recommended_step: best.next_actions[0],
+            fallback_actions: reviewWise ? [{
+              kind: "review_item",
+              label: "Review Wise in the connected client",
+              recommendation: draftWise
+                ? "Use the import-wise prompt with source=wise_drafts. Verify every payment separately before preview."
+                : "Use the import-wise prompt with source=wise_mcp. Verify the intended profile and report any gaps.",
+              why: "Activity display amounts cannot support accounting entries.",
+              approval_required: false,
+            }] : [],
           }),
         },
       });
