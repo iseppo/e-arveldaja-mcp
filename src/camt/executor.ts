@@ -56,7 +56,7 @@ import {
   classifyCamtJournalCoverage,
   type CamtJournalSnapshot,
 } from "./journal-coverage.js";
-import { preflightCamt053Xml } from "./parser.js";
+import { camtTallinnDay, preflightCamt053Xml } from "./parser.js";
 import {
   LhvStatementRefusedError,
   preflightLhvStatementJson,
@@ -441,19 +441,27 @@ export async function crossSourceBalanceGate(
   if (!closing || !closing.date) {
     return { pass: false, reason: "The statement has no closing balance (its range ends today or the bank gave none), so new rows cannot be checked against it. Not created; import a closed period." };
   }
-  if ((closing.currency ?? "EUR") !== "EUR") {
-    return { pass: false, reason: "The statement's closing balance is not in EUR, so new rows cannot be checked against it. Not created." };
+  const { period, currency } = loaded.statement_metadata;
+  const from = camtTallinnDay(period.from);
+  const end = closing.date;
+  if (loaded.partial_page || loaded.ambiguous_close || closing.amount < 0 ||
+      (closing.direction !== "DBIT" && closing.direction !== "CRDT") ||
+      end >= todayInTallinn() || (period.to !== undefined && camtTallinnDay(period.to) !== end) ||
+      loaded.entries.some(entry => entry.date > end || (from !== undefined && entry.date < from))) {
+    return { pass: false, reason: "A complete past range with one signed closing balance on its last Tallinn day is required. Not created." };
+  }
+  if (closing.currency !== "EUR" || currency !== "EUR" || loaded.entries.some(entry => entry.currency !== "EUR")) {
+    return { pass: false, reason: "The statement account, entries and closing balance must all be in EUR. Not created." };
   }
   const pendingCents = descriptors.reduce((sum, descriptor) =>
     sum + (descriptor.entry.direction === "CRDT" ? 1 : -1) * Math.round(descriptor.entry.amount * 100), 0);
   try {
     const dimension = (await api.readonly.getAccountDimensions()).find(entry => entry.id === accountsDimensionsId && !entry.is_deleted);
     if (!dimension) return { pass: false, reason: "The bank dimension could not be read, so the balance check cannot run. Not created." };
-    const direction = closing.direction === "DBIT" ? "DBIT" : closing.direction === "CRDT" ? "CRDT" : undefined;
     const check = await checkStatementClosingBalance(api, {
       dimensionId: accountsDimensionsId,
       accountId: dimension.accounts_id,
-      closing: { amount: closing.amount, ...(direction ? { direction } : {}), date: closing.date, currency: "EUR" },
+      closing: { amount: closing.amount, direction: closing.direction, date: closing.date, currency: "EUR" },
       fallbackDate: closing.date,
       pendingImportAmount: pendingCents / 100,
     }, { tolerance: 0, strict: true });

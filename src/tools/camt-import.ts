@@ -73,8 +73,8 @@ export const statementPeriodSchema = z.object({
   to: isoDateString("dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)"),
 }).strict();
 
-const STATEMENT_PERIOD_DESCRIPTION = "LHV MCP statement only (required there, refused for a CAMT.053 file): { from, to } = the dateFrom and dateTo you passed to get_account_statement. Every row must fall inside it; bound into the plan.";
-const FILE_PATH_DESCRIPTION = "Absolute path/base64 input (a CAMT.053 XML, or an LHV MCP statement as base64:json:<data> or a .json file). Provide exactly one of file_path or file_ref.";
+const STATEMENT_PERIOD_DESCRIPTION = "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.";
+const FILE_PATH_DESCRIPTION = "Absolute path or base64 (CAMT XML or LHV MCP .json / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.";
 
 interface AdapterResult {
   payload: Record<string, unknown>;
@@ -219,7 +219,7 @@ export function registerCamtImportTools(
 
   maybeRegisterTool(
     "parse_camt053",
-    "Parse a CAMT.053 bank statement XML file and preview statement metadata, entries, and summary without querying existing transactions.",
+    "Preview CAMT.053 XML or LHV MCP JSON metadata and entries without checking the ledger.",
     {
       file_path: z.string().optional().describe(FILE_PATH_DESCRIPTION),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox CAMT file reference. Provide exactly one of file_path or file_ref."),
@@ -234,7 +234,7 @@ export function registerCamtImportTools(
 
   maybeRegisterTool(
     "import_camt053",
-    "Import CAMT.053 bank-statement XML. DRY RUN by default; execute=true creates non-duplicate transactions.",
+    "Import CAMT.053 XML or LHV MCP JSON. DRY RUN by default. Ask the owner about holds and obtain approval before execute=true.",
     {
       file_path: z.string().optional().describe(FILE_PATH_DESCRIPTION),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox CAMT file reference. Provide exactly one of file_path or file_ref."),
@@ -254,7 +254,7 @@ export function registerCamtImportTools(
 
   registerTool(server,
     "process_camt053",
-    "Merged CAMT.053 entry point, also for an LHV MCP statement (get_account_statement result as base64:json:<data> plus statement_period). Use mode='parse' to inspect a bank statement, mode='dry_run' to preview transaction import, or mode='execute' to create transactions after approval.",
+    "Process CAMT.053 XML or LHV MCP JSON. Use mode='parse' to inspect. Run mode='dry_run' first, ask the owner about held rows and use mode='execute' only after approval.",
     {
       mode: z.enum(["parse", "dry_run", "execute"]).optional().describe("Workflow phase to run. Defaults to parse."),
       file_path: z.string().optional().describe(FILE_PATH_DESCRIPTION),

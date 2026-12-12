@@ -126,6 +126,12 @@ export function camtDateDay(value: string | undefined): string | undefined {
   }
 }
 
+/** Validated CAMT dates without an offset already name a local calendar day. */
+export function camtTallinnDay(value: string | undefined): string | undefined {
+  const ms = instantMs(value);
+  return ms === undefined ? value?.slice(0, 10) : tallinnDateOf(ms);
+}
+
 function parseCurrency(value: unknown, row: string, field: string): string {
   const text = String(value ?? "").trim().toUpperCase();
   return CURRENCY_REGEX.test(text)
@@ -435,6 +441,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         : reject(rowId, "balance_direction", rawDirection, "CAMT direction must be CRDT or DBIT"));
     return {
       code: balanceCode,
+      localDate: camtTallinnDay(rawDate),
       balance: amount && {
         amount: amount.amount,
         currency: amount.currency,
@@ -445,7 +452,8 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
   });
 
   const openingBalance = balances.find(balance => balance.code === "OPBD")?.balance;
-  const closingBalance = balances.find(balance => balance.code === "CLBD")?.balance;
+  const closes = balances.filter(balance => balance.code === "CLBD");
+  const closingBalance = closes[0]?.balance;
 
   const entries: ParsedCamtEntry[] = [];
   for (const [entryIndex, entryNode] of asArray(valueAt(statement, ["Ntry"])).entries()) {
@@ -569,6 +577,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         description: ustrd ?? (txDetails === undefined ? sourceTextAt(entryNode, ["AddtlNtryInf"]) : undefined),
         reference_number: normalizeOptionalReference(structuredRef) ??
           normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "EndToEndId"])),
+        ...(normalizeOptionalReference(structuredRef) ? { structured_reference: true as const } : {}),
         end_to_end_id: normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "EndToEndId"])),
         instruction_id: normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "InstrId"])),
         bank_reference: normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "AcctSvcrRef"]) ?? sourceTextAt(entryNode, ["AcctSvcrRef"])),
@@ -628,6 +637,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         counterparty_reg_code: leg.counterparty_reg_code,
         description: leg.description,
         reference_number: leg.reference_number,
+        ...(leg.structured_reference ? { structured_reference: true as const } : {}),
         end_to_end_id: leg.end_to_end_id,
         instruction_id: leg.instruction_id,
         bank_reference: leg.bank_reference,
@@ -649,6 +659,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
 
   return {
     ...(partialPage ? { partial_page: true as const } : {}),
+    ...(closes.length > 1 || closes[0]?.localDate !== closingBalance?.date ? { ambiguous_close: true as const } : {}),
     statement_metadata: {
       statement_id: sourceTextAt(statement, ["Id"]),
       iban: accountIban,

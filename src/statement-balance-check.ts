@@ -72,6 +72,15 @@ export async function checkStatementClosingBalance(
   // Booked side: opening fold + confirmed postings on the account, filtered to
   // the dimension, D-account signed, raw-accumulated then rounded once.
   const { opening, journals: allJournals } = await loadJournalsWithOpeningBalance(api);
+  // listAccountDimensionPostings falls back to face value and drops the currency.
+  // A strict comparison must prove the EUR amount before that projection.
+  if (opts?.strict && allJournals.some(journal =>
+    journal.registered && !journal.is_deleted && journal.effective_date <= balanceDate &&
+    journal.postings?.some(p => !p.is_deleted && p.accounts_id === input.accountId &&
+      p.accounts_dimensions_id === input.dimensionId && p.base_amount == null &&
+      (p.cl_currencies_id ?? journal.cl_currencies_id ?? BASE_CURRENCY) !== BASE_CURRENCY))) {
+    throw new Error("A foreign bank posting has no EUR base amount.");
+  }
   const rows = listAccountDimensionPostings(allJournals, input.accountId, { dateTo: balanceDate })
     .filter(row => row.accounts_dimensions_id === input.dimensionId);
   let bookedRaw = 0;
@@ -93,6 +102,9 @@ export async function checkStatementClosingBalance(
     if (!isProjectTransaction(tx)) continue;
     if (tx.accounts_dimensions_id !== input.dimensionId) continue;
     if (tx.date > balanceDate) continue;
+    if (opts?.strict && tx.base_amount == null && (tx.cl_currencies_id ?? BASE_CURRENCY) !== BASE_CURRENCY) {
+      throw new Error("A foreign bank draft has no EUR base amount.");
+    }
     const amount = tx.base_amount ?? tx.amount;
     const direction = bankTransactionDirection(tx);
     if (direction === "incoming") unconfirmedRaw += amount;

@@ -5646,6 +5646,21 @@ describe("reconcile_inter_account_transfers: LHV InstrId ↔ Wise reference suff
     expect(JSON.stringify(payload.one_sided ?? [])).not.toMatch(/"transaction_id":(1|11|12)\b/);
   });
 
+  it.each(["CAMT first", "MCP first"])("holds both Wise mirrors before a competing debit can consume one (%s)", async order => {
+    const debits = [lhvOut(1, undefined, "2026-05-06"), lhvMcpOut(2)];
+    const payload = await run([
+      ...(order === "CAMT first" ? debits : debits.reverse()),
+      wiseIn(11, "NÄIDE OÜ/69", "2026-05-05"),
+      wiseIn(12, "NÄIDE OÜ/68"),
+    ]);
+    expect(payload.pairs).toEqual([]);
+    expect(payload.one_sided ?? []).toEqual([]);
+    expect(payload.ambiguous_pairs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ outgoing_transaction_id: 1, candidate_incoming_transaction_ids: [11], code: "instruction_id_unavailable" }),
+      expect.objectContaining({ outgoing_transaction_id: 2, candidate_incoming_transaction_ids: [12, 11], code: "instruction_id_unavailable" }),
+    ]));
+  });
+
   it("an LHV MCP row with one plausible Wise leg pairs as before", async () => {
     const payload = await run([lhvMcpOut(1), wiseIn(11, "NÄIDE OÜ/69")]);
     expect(payload.matched_pairs).toBe(1);

@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 130,
-    "toolsListBytes": 171707,
-    "descriptionsBytes": 28666,
-    "inputSchemasBytes": 111711,
+    "toolsListBytes": 171550,
+    "descriptionsBytes": 28549,
+    "inputSchemasBytes": 111671,
     "largestTool": {
       "name": "prepare_dividend_package",
       "bytes": 6583
@@ -5769,7 +5769,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Merged CAMT.053 entry point, also for an LHV MCP statement (get_account_statement result as base64:json:<data> plus statement_period). Use mode='parse' to inspect a bank statement, mode='dry_run' to preview transaction import, or mode='execute' to create transactions after approval.",
+      "description": "Process CAMT.053 XML or LHV MCP JSON. Use mode='parse' to inspect. Run mode='dry_run' first, ask the owner about held rows and use mode='execute' only after approval.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -5802,7 +5802,7 @@
             "type": "string"
           },
           "file_path": {
-            "description": "Absolute path/base64 input (a CAMT.053 XML, or an LHV MCP statement as base64:json:<data> or a .json file). Provide exactly one of file_path or file_ref.",
+            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {
@@ -5833,7 +5833,7 @@
           },
           "statement_period": {
             "additionalProperties": false,
-            "description": "LHV MCP statement only (required there, refused for a CAMT.053 file): { from, to } = the dateFrom and dateTo you passed to get_account_statement. Every row must fall inside it; bound into the plan.",
+            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.",
             "properties": {
               "from": {
                 "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",

@@ -259,7 +259,7 @@ The assistant will parse the ISO 20022 XML, create bank transactions with correc
 
 > "Import my LHV transactions for November into e-arveldaja"
 
-The assistant reads the statement through the LHV MCP and imports it the same way. CAMT files and the LHV MCP can be mixed: a movement already in the books is recognised, and a day the import cannot reconcile for certain (for example one with a hand-made bank row) is held for your review instead of being booked twice. Today's rows are imported the next day.
+The assistant fetches the requested dates through yesterday in Tallinn and shows a dry run for approval. CAMT files and LHV MCP statements can overlap. The importer skips unique exact matches across sources and flags ambiguous rows for review. New rows must bring the books to the statement's closing balance to the cent. A range ending today creates nothing. Ask again tomorrow for today's rows.
 
 ### Import Wise bank transactions
 

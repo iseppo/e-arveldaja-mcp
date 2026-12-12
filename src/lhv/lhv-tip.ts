@@ -18,11 +18,11 @@ const TIP: LhvMcpTip = Object.freeze({
   message:
     "This bank account is at LHV. Its statement can be read directly through the LHV MCP: see https://lhv.ai, " +
     "or say \"Set up lhv.ai/skill.md\" to the AI assistant, and approve statement reading (statements:read). " +
-    "CAMT files and the MCP can be mixed: rows already in the books are recognised, the rest are held for review.",
+    "Fetch through yesterday in Tallinn. You can mix CAMT and MCP imports. Review ambiguous rows and any closing balance difference.",
   message_et:
     "See pangakonto on LHV-s. Konto väljavõtet saab lugeda otse LHV MCP kaudu: vaata https://lhv.ai " +
     "või ütle tehisaru assistendile \"Set up lhv.ai/skill.md\" ja luba väljavõtte lugemine (statements:read). " +
-    "CAMT-faile ja MCP-d võib segamini kasutada: raamatupidamises juba olevad read tuntakse ära, ülejäänud jäävad ülevaatusse.",
+    "Küsi väljavõtet kuni eilseni Tallinna aja järgi. Võid kasutada nii CAMT-faile kui ka MCP-d. Kontrolli ebaselgeid ridu ja lõppsaldo erinevust.",
 }) as LhvMcpTip;
 
 /** An Estonian IBAN of LHV (bank code 77). */

@@ -1,6 +1,6 @@
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { centsKey } from "../money-cents.js";
-import { canonicalRefNumber } from "../ref-number.js";
+import { canonicalRefNumber, REF_NUMBER_MAX_LENGTH } from "../ref-number.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import {
   extractCamtDescriptionMetadata,
@@ -18,9 +18,8 @@ import type { ParsedCamtEntry, Transaction } from "./types.js";
 // amount, direction, payment reference and byte-identical text (settlement
 // second too when both sides have one), with no other statement entry or
 // ledger row sharing that key. Anything else that would be created passes the
-// closing-balance gate (executor) or goes to review. A duplicate can slip
-// through only if a different missing movement of exactly the same signed
-// amount offsets it in the same period.
+// closing-balance gate (executor) or goes to review. An equal offset from
+// missing movements can still mask a duplicate.
 
 export const CROSS_SOURCE_AMBIGUOUS = "cross_source_ambiguous";
 export const CROSS_SOURCE_BALANCE_GATE = "cross_source_balance_gate";
@@ -51,8 +50,8 @@ export interface CamtCrossSourceProof {
 
 export interface CamtCrossSourceAmbiguity {
   readonly ids: number[];
-  /** key: the exact key is shared; split_entry: a split CAMT entry; split_legs: stored split legs on its day. */
-  readonly kind: "key" | "split_entry" | "split_legs";
+  /** Reason the row cannot safely be counted as booked or created. */
+  readonly kind: "key" | "split_entry" | "split_legs" | "after_close" | "opposite_replays";
 }
 
 export interface CamtCrossSourceResult {
@@ -138,8 +137,15 @@ function storedTextMayBeCut(description: string | null | undefined): boolean {
  */
 function mayProveOtherSource(row: Transaction & { id: number }, entrySource: "lhv" | "camt"): boolean {
   if (storedTextMayBeCut(row.description)) return false;
-  if (!STORED_MARKER_BODY.test(row.description ?? "")) return true;
   const metadata = extractCamtDescriptionMetadata(row.description);
+  // Confirmed rows also undergo the registration-journal check. PROJECT
+  // rows have no journal, and the API's type cannot prove direction.
+  if (row.status === "PROJECT" && !metadata.source_direction) return false;
+  // Older CAMT markers never distinguished a payment reference from an
+  // EndToEndId. Even LHV rows may have been shortened at the storage cap.
+  if (row.ref_number && !metadata.paymentReference &&
+      (metadata.source !== "lhv" || row.ref_number.length >= REF_NUMBER_MAX_LENGTH)) return false;
+  if (!STORED_MARKER_BODY.test(row.description ?? "") && !metadata.entry_sig && !metadata.source_direction && !metadata.poisoned) return true;
   if (metadata.poisoned || metadata.leg !== undefined || !isTrustedCamtDescriptionMetadata(row, metadata)) return false;
   return rowSource(row) !== entrySource;
 }
@@ -150,7 +156,7 @@ function normalizeReference(value: string | null | undefined): string {
 
 /** The payment reference: never a CAMT EndToEndId fallback (treated as no reference). */
 function entryReference(entry: ParsedCamtEntry): string {
-  if (entry.source !== "lhv" && entry.reference_number !== undefined && entry.reference_number === entry.end_to_end_id) return "";
+  if (entry.source !== "lhv" && !entry.structured_reference && entry.reference_number === entry.end_to_end_id) return "";
   return normalizeReference(entry.reference_number);
 }
 
@@ -175,6 +181,7 @@ function rowKeys(row: Transaction & { id: number }): string[] {
  * never matches (review).
  */
 export function findCrossSourceMatches(input: {
+  readonly closingDate?: string;
   readonly entries: readonly ParsedCamtEntry[];
   readonly ledger: readonly Transaction[];
   readonly dimension: number;
@@ -222,6 +229,8 @@ export function findCrossSourceMatches(input: {
     const entryTime = encodeMarkerTime(entry.settlement_time);
     const candidates = keyRows.filter((row) => {
       if (input.consumed.has(row.id) || !mayProveOtherSource(row, entrySource)) return false;
+      if (row.cl_currencies_id !== entry.currency) return false;
+      if (entryReference(entry) && canonicalRefNumber(entry.reference_number).truncated) return false;
       // A stored text another statement entry of the movement extends may be
       // that entry's text cut short: no proof for either.
       const storedText = stripCamtDescriptionMetadata(row.description ?? undefined) ?? "";
@@ -236,6 +245,53 @@ export function findCrossSourceMatches(input: {
       matches.set(entry, { transaction_id: only.id, proof: "exact" });
     } else {
       ambiguous.set(entry, { ids: ids(keyRows), kind: "key" });
+    }
+  }
+  // Two cases where a correct closing balance cannot rule out a replay:
+  // a later-dated posting is outside the balance, and duplicate debits and
+  // credits can cancel. Amount alone never proves a match.
+  const close = input.closingDate;
+  if (close) {
+    const accounted = new Set([...input.consumed, ...Array.from(matches.values(), proof => proof.transaction_id)]);
+    const byDay = new Map<number, Array<Transaction & { id: number }>>();
+    for (const row of input.ledger) {
+      if (!isLiveRow(row, input.dimension) || accounted.has(row.id)) continue;
+      const key = dayNumber(row.date);
+      const rows = byDay.get(key) ?? [];
+      rows.push(row);
+      byDay.set(key, rows);
+    }
+    const overlaps = new Map<ParsedCamtEntry, number[]>();
+    for (const entry of input.entries) {
+      if (entry.duplicate || entry.hold || matches.has(entry) || ambiguous.has(entry)) continue;
+      const possible: Array<Transaction & { id: number }> = [];
+      const day = dayNumber(entry.date);
+      const cents = Math.round(entry.amount * 100);
+      for (let offset = -CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS; offset <= CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS; offset++) {
+        const smaller: typeof possible = [];
+        let total = 0;
+        for (const row of byDay.get(day + offset) ?? []) {
+          const amount = Math.round(row.amount * 100);
+          if (amount > cents || rowSource(row) === (entry.source ?? "camt")) continue;
+          const { source_direction, time, leg } = extractCamtDescriptionMetadata(row.description);
+          if (source_direction && source_direction !== entry.direction) continue;
+          if (amount === cents) possible.push(row);
+          // Legacy and reference-less CAMT splits can lack a leg marker.
+          else if (entry.source === "lhv" && (leg || !time)) {
+            smaller.push(row);
+            total += amount;
+          }
+        }
+        if (total >= cents) possible.push(...smaller);
+      }
+      if (possible.some(row => row.date > close)) {
+        ambiguous.set(entry, { ids: ids(possible), kind: "after_close" });
+      } else if (possible.length) {
+        overlaps.set(entry, ids(possible));
+      }
+    }
+    if (new Set(Array.from(overlaps.keys(), entry => entry.direction)).size > 1) {
+      for (const [entry, rows] of overlaps) ambiguous.set(entry, { ids: rows, kind: "opposite_replays" });
     }
   }
   return { matches, ambiguous };

@@ -111,7 +111,10 @@ export function applyCrossSourceMatches(
   const ambiguous = new Map<ParsedCamtEntry, CamtCrossSourceAmbiguity>();
   if (!crossSource) return { parsed, proofs, ambiguous };
   const consumed = new Set(parsed.entries.flatMap(entry => entry.duplicate ? entry.duplicate_transaction_ids : []));
-  const result = findCrossSourceMatches({ entries: parsed.entries, ledger: ledgerTransactions, dimension: selectedDimensionId, consumed });
+  const result = findCrossSourceMatches({
+    entries: parsed.entries, ledger: ledgerTransactions, dimension: selectedDimensionId, consumed,
+    closingDate: parsed.statement_metadata.closing_balance?.date,
+  });
   const entries = parsed.entries.map(entry => {
     const proof = result.matches.get(entry);
     const ambiguousRows = result.ambiguous.get(entry);
@@ -401,11 +404,15 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         amount: entry.amount,
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: ambiguity.ids,
-        reason: ambiguity.kind === "split_entry"
+        reason: ambiguity.kind === "after_close"
+          ? `Possible booking after the closing date (candidates: ${list}). Check a statement covering both dates before importing.`
+          : ambiguity.kind === "opposite_replays"
+          ? `Possible duplicate of transaction ${list}. Possible duplicate credits and debits can cancel in the closing balance. Compare both sides before importing.`
+          : ambiguity.kind === "split_entry"
           ? `This statement entry is split into ${entry.leg_count} legs, which never match rows of the other statement source. Not created or counted as booked; compare it with the bank statement.`
           : ambiguity.kind === "split_legs"
             ? `The books hold split legs of a CAMT entry on ${entry.date} (transaction ${list}); this movement may be their total, which never matches a leg. Not created or counted as booked; compare the day with the bank statement.`
-            : `More than one statement entry or ledger row has this date, amount, direction, reference and text${list ? ` (transaction ${list})` : ""}. ` +
+            : `No unique verified match for this statement row${list ? ` (transaction ${list})` : ""}. ` +
               "Not created or counted as booked; compare it with the bank statement.",
         skip_code: ambiguity.kind === "split_entry" ? CAMT_SPLIT_ENTRY_DAY : CROSS_SOURCE_AMBIGUOUS,
       });

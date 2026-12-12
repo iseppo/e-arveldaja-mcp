@@ -1207,6 +1207,17 @@ export async function runInterAccountMatching(
     lhvIncomingCounterparts.set(txIn.id, outgoing.filter(txOut =>
       txOut.id && evaluateTransferPair(txOut, txIn, lookups, maxGap).kind === "admitted").length);
   }
+  // Reserve every plausible mirror of an ambiguous MCP debit before pairing.
+  // Otherwise a competing debit can consume one, making the rest look unique.
+  const ambiguousLhvDebitByMirror = new Map<number, number>();
+  for (const txOut of outgoing) {
+    if (!txOut.id || !isLhvMcpStatementRow(txOut)) continue;
+    const mirrors = incoming.filter(txIn =>
+      txIn.id && evaluateTransferPair(txOut, txIn, lookups, maxGap).kind === "admitted");
+    if (mirrors.length > 1) {
+      for (const mirror of mirrors) ambiguousLhvDebitByMirror.set(mirror.id!, txOut.id);
+    }
+  }
 
   // --- Phase 1: C↔D pair matching ---
   for (let i = 0; i < outgoing.length; i++) {
@@ -1258,7 +1269,8 @@ export async function runInterAccountMatching(
     // lower-scored candidate is the real counterpart. Several plausible
     // counterparts, even with unequal scores, go to review; no one-sided fallback.
     const ambiguousLhvIncoming = candidates.filter(candidate => (lhvIncomingCounterparts.get(candidate.txIn.id!) ?? 0) > 1);
-    if ((candidates.length > 1 && isLhvMcpStatementRow(txOut)) || ambiguousLhvIncoming.length > 0) {
+    const reserved = candidates.find(candidate => ambiguousLhvDebitByMirror.has(candidate.txIn.id!));
+    if (reserved || ambiguousLhvIncoming.length > 0) {
       ambiguousPairs.push({
         outgoing_transaction_id: txOut.id,
         amount: txOut.amount,
@@ -1270,7 +1282,7 @@ export async function runInterAccountMatching(
         code: "instruction_id_unavailable",
         reason: ambiguousLhvIncoming.length > 0
           ? `Incoming transaction ${ambiguousLhvIncoming.map(candidate => candidate.txIn.id).join(", ")} came from an LHV MCP statement, which carries no payment instruction id, and more than one outgoing transaction (${txOut.id} among them) could be its other side. Check both statements and confirm the right pair inline.`
-          : `Outgoing transaction ${txOut.id} came from an LHV MCP statement, which carries no payment instruction id, and ${candidates.length} incoming transactions could be its other side. Check both statements and confirm the right pair inline.`,
+          : `Incoming transaction ${reserved!.txIn.id} is one of several possible mirrors of LHV MCP debit ${ambiguousLhvDebitByMirror.get(reserved!.txIn.id!)}. The statement has no payment instruction id. Check both statements and confirm the right pair inline.`,
       });
       blockedOneSidedTxIds.add(txOut.id);
       for (const candidate of candidates) blockedOneSidedTxIds.add(candidate.txIn.id!);

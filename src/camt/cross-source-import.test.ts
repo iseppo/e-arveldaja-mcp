@@ -291,6 +291,24 @@ describe("replay of the live shape (synthetic)", () => {
 });
 
 describe("the exact match", () => {
+  it("holds opposite replays even when their changed narratives net to zero", async () => {
+    const env = setup();
+    const pair = [{ ...M1, amount: -20 }, { ...M2, amount: 20 }];
+    expect((await env.importOnce(env.lhvOf(DAY_10, ...pair), DAY_10)).created).toBe(2);
+    const replay = await env.importOnce(env.camtOf(...pair.map(row => ({ ...row, text: row.text + " changed" }))));
+    expect(replay.created).toBe(0);
+    expect(replay.skipped.filter(isReview)).toHaveLength(2);
+  });
+
+  it("holds a possible later booking outside the closing balance", async () => {
+    const env = setup();
+    expect((await env.importOnce(env.lhvOf(PERIOD_10_11, M3), PERIOD_10_11)).created).toBe(1);
+    const earlier = { ...M3, dtime: "2026-03-10T09:30:00Z" };
+    const replay = await env.importOnce(env.camtFor([{ ...movementAsCamtEntry(earlier), dtime: undefined }], DAY_10.from, DAY_10.to, [earlier]));
+    expect(replay.created).toBe(0);
+    expect(replay.skipped.filter(isReview)).toHaveLength(1);
+  });
+
   it("different text is no match: the MCP row would book the movement twice, so the balance stops it", async () => {
     const env = setup();
     await env.importOnce(env.camtFor([movementAsCamtEntry(M1)], "2026-03-10", "2026-03-10", [M1]));
@@ -331,6 +349,53 @@ describe("the exact match", () => {
     const two = await twinsInStatement.importOnce(twinsInStatement.lhvOf(DAY_10, twin(301, "A".repeat(32)), twin(302, "B".repeat(32))), DAY_10);
     expect(two.created).toBe(0);
     expect(two.skipped.map(row => row.skip_code)).toEqual(["cross_source_ambiguous", "cross_source_ambiguous"]);
+  });
+
+  it("one unsigned PROJECT row cannot prove two opposite statement directions", async () => {
+    const env = setup();
+    env.land({ accounts_dimensions_id: DIMENSION, date: DAY_10.from, amount: 10, description: "X", cl_currencies_id: "EUR" });
+    const result = await env.importOnce(env.lhvOf(DAY_10, { ...M1, amount: 10, text: "X" }, { ...M2, amount: -10, text: "X" }), DAY_10);
+    expect(result.skipped.map(row => row.skip_code)).toEqual(["cross_source_ambiguous", "cross_source_ambiguous"]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("a stored CAMT EndToEndId cannot prove an LHV customer reference", async () => {
+    const env = setup();
+    const entry = movementAsCamtEntry(M1);
+    await env.importOnce(env.camtFor([{ ...entry, legs: [{ ...entry, endToEndId: "1234561" }] }], DAY_10.from, DAY_10.to, [M1]));
+    const result = await env.importOnce(env.lhvOf(DAY_10, { ...M1, reference: "1234561" }), DAY_10);
+    expect(result.skipped[0]?.skip_code).toBe("cross_source_ambiguous");
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("a structured payment reference equal to EndToEndId still proves a payment reference", async () => {
+    const env = setup();
+    const movement = { ...M1, reference: "1234561" };
+    await env.importOnce(env.lhvOf(DAY_10, movement), DAY_10);
+    const entry = movementAsCamtEntry(movement);
+    const result = await env.importOnce(env.camtFor([{ ...entry, legs: [{ ...entry, endToEndId: movement.reference }] }], DAY_10.from, DAY_10.to));
+    expect(isBookedAs(result.skipped[0]!, 9001)).toBe(true);
+  });
+
+  it.each(["camt", "lhv"])("a capped reference stored by %s cannot prove another reference with the same prefix", async source => {
+    const env = setup();
+    const stored = { ...M1, reference: "123456789012345678901" };
+    const other = { ...M1, reference: "123456789012345678902" };
+    if (source === "camt") await env.importOnce(env.camtOf(stored));
+    else await env.importOnce(env.lhvOf(DAY_10, stored), DAY_10);
+    const result = source === "camt" ? await env.importOnce(env.lhvOf(DAY_10, other), DAY_10) : await env.importOnce(env.camtOf(other));
+    expect(result.skipped[0]?.skip_code).toBe("cross_source_ambiguous");
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("the same face amount in another currency is no proof", async () => {
+    const env = setup();
+    await env.importOnce(env.lhvOf(DAY_10, M1), DAY_10);
+    const xml = camt08Xml({ ...DAY_10, entries: [movementAsCamtEntry(M1)], closing: M1.amount });
+    const input = xml.replace('<Ntry>\n        <Amt Ccy="EUR">', '<Ntry>\n        <Amt Ccy="USD">');
+    const result = await env.importOnce(`base64:${Buffer.from(input).toString("base64")}`);
+    expect(result.skipped[0]?.skip_code).toBe("cross_source_ambiguous");
+    expect(env.ledger).toHaveLength(1);
   });
 
   it("an equal payment reference matches; a CAMT EndToEndId is never taken for one", async () => {
@@ -482,6 +547,17 @@ describe("split CAMT entries (§3.9)", () => {
     expect(result.skipped).toHaveLength(3);
     expect(result.skipped.every(row => row.skip_code === "cross_source_ambiguous")).toBe(true);
     expect(env.ledger).toHaveLength(2);
+  });
+
+  it.each(["", "BANK123"])("holds a split posted after the aggregate's close (reference %s)", async ref => {
+    const env = setup();
+    const later = { ...movementAsCamtEntry(M2), ref, date: PERIOD_10_11.to, dtime: undefined, legs: [
+      { amount: "40.00", text: "First" }, { amount: "60.00", text: "Second" },
+    ] };
+    expect((await env.importOnce(env.camtFor([later], later.date, later.date, [M2]))).created).toBe(2);
+    const replay = await env.importOnce(env.lhvOf(DAY_10, M2), DAY_10);
+    expect(replay.created).toBe(0);
+    expect(replay.skipped[0]?.skip_code).toBe("cross_source_ambiguous");
   });
 
   it.each(["camt first", "mcp first"])("a split CAMT debit and the same MCP debit on the next day are booked once (%s)", async (order) => {
@@ -660,7 +736,7 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(env.ledger).toHaveLength(1);
   });
 
-  it("a row of the other source that appears between the execute projection and the locked re-read is changed_since_preview", async () => {
+  it.each([false, true])("a row of the other source appearing under the lock stops execution (after close: %s)", async afterClose => {
     const env = setup();
     const lhv = env.lhvOf(DAY_10, M1);
     const dry = await env.dryRun(lhv, DAY_10);
@@ -669,7 +745,9 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     // the empty ledger, the re-read under the lock sees the row.
     const other = setup();
     await other.importOnce(other.camtOf(M1));
-    const landed = other.ledger[0]!;
+    const landed = afterClose
+      ? { ...other.ledger[0]!, date: PERIOD_10_11.to, description: "Later booking" }
+      : other.ledger[0]!;
     let reads = 0;
     env.api.transactions.listAll.mockImplementation(async () => (reads++ < 2 ? [] : [
       { ...landed, bank_ref_number: null, bank_account_no: null, type: "C" },
@@ -888,5 +966,67 @@ describe("CAMT-only imports keep their behaviour", () => {
       expect.objectContaining({ duplicate_transaction_ids: [9001] }),
       expect.objectContaining({ skip_code: "cross_source_balance_gate" }),
     ]);
+  });
+});
+
+describe("cross-source closing evidence", () => {
+  const inline = (xml: string) => `base64:${Buffer.from(xml).toString("base64")}`;
+
+  it("does not turn a missing CLBD sign into permission to repeat a credit", async () => {
+    const env = setup();
+    const debit = { ...M1, amount: -30 };
+    const credit = { ...M2, amount: 20 };
+    await env.importOnce(env.lhvOf(DAY_10, debit, credit), DAY_10);
+    const xml = camt08Xml({ ...DAY_10, closing: -10, entries: [
+      movementAsCamtEntry(debit), movementAsCamtEntry({ ...credit, text: "Other narrative" }),
+    ] }).replace("<CdtDbtInd>DBIT</CdtDbtInd>", "");
+    expect((await env.importOnce(inline(xml))).created).toBe(0);
+    expect(env.ledger).toHaveLength(2);
+  });
+
+  it.each([
+    ["today", (xml: string) => xml.replace("<ToDtTm>2026-03-10", "<ToDtTm>" + todayInTallinn())
+      .replace("<Dt><Dt>2026-03-10", "<Dt><Dt>" + todayInTallinn())],
+    ["conflicting CLBD", (xml: string) => xml.replace(/<Bal>.*?<\/Bal>/, bal => bal + bal.replace("110.00", "109.00"))],
+    ["a partial page", (xml: string) => xml.replace("<Stmt>", "<Stmt><StmtPgntn><PgNb>2</PgNb><LastPgInd>true</LastPgInd></StmtPgntn>")],
+    ["a different end day in Tallinn", (xml: string) => xml.replace("T23:59:59</ToDtTm>", "T23:59:59Z</ToDtTm>")],
+    ["a stale close", (xml: string) => xml.replace("<Dt><Dt>2026-03-10", "<Dt><Dt>2026-03-09").replace("110.00", "10.00")],
+    ["a foreign entry", (xml: string) => xml.replace('<Amt Ccy="EUR">10.00', '<Amt Ccy="USD">10.00')],
+  ] as const)("holds a CAMT statement with %s", async (_, modify) => {
+    const env = setup();
+    await env.importOnce(env.lhvOf(DAY_10, M2), DAY_10);
+    const extra = movementAsCamtEntry({ ...M2, id: 405, amount: 10 });
+    const xml = camt08Xml({ ...DAY_10, closing: 110, entries: [extra] });
+    const result = await env.importOnce(inline(modify(xml)));
+    expect(result.created).toBe(0);
+    expect(result.skipped[0]?.skip_code).toBe("cross_source_balance_gate");
+  });
+
+  it("does not count foreign drafts without a base amount as euros", async () => {
+    const env = setup();
+    env.land({ accounts_dimensions_id: DIMENSION, date: DAY_10.from, amount: 10, cl_currencies_id: "USD",
+      description: "WISE:synthetic [source_direction=IN]" });
+    const statement = lhvStatement({ ...DAY_10, rows: [movementAsLhvRow(M2)], opening: 10 });
+    expect((await env.importOnce(lhvInline(statement), DAY_10)).created).toBe(0);
+  });
+
+  it("does not count foreign journal postings without a base amount as euros", async () => {
+    const env = setup();
+    env.api.journals.listAllWithPostings.mockResolvedValue([{
+      id: 401, effective_date: "2026-03-09", registered: true, is_deleted: false, cl_currencies_id: "USD",
+      postings: [{ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "D", amount: 10 }],
+    }]);
+    const statement = lhvStatement({ ...DAY_10, rows: [movementAsLhvRow(M2)], opening: 10 });
+    const result = await env.importOnce(lhvInline(statement), DAY_10);
+    expect(result.created).toBe(0);
+    expect(result.skipped[0]?.reason).toContain("no EUR base amount");
+  });
+
+  it("allows a past signed CLBD without a separate period declaration", async () => {
+    const env = setup();
+    await env.importOnce(env.lhvOf(DAY_10, M2), DAY_10);
+    const xml = camt08Xml({ ...DAY_10, closing: 75.5, entries: [movementAsCamtEntry(M1)] })
+      .replace(/<FrToDt>.*?<\/FrToDt>/, "");
+    expect((await env.importOnce(inline(xml))).created).toBe(1);
   });
 });

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { roundMoney } from "../money.js";
 import { centsKey } from "../money-cents.js";
-import { canonicalRefNumber } from "../ref-number.js";
+import { canonicalRefNumber, REF_NUMBER_MAX_LENGTH } from "../ref-number.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { encodeMarkerTime, isMarkerTime } from "../settlement-time.js";
@@ -67,6 +67,7 @@ export function entryBankReferenceKey(entry: Pick<ParsedCamtEntry, "bank_referen
  */
 interface CamtMarkerExtension {
   readonly source?: "lhv";
+  readonly paymentReference?: true;
   readonly time?: string;
   readonly leg?: string;
 }
@@ -180,7 +181,8 @@ function buildCamtEntrySignature(parts: {
   instructionId?: string;
   /** `x=i`: the counterparty IBAN was left out of the marker (bankAccountNo is then absent). */
   ibanOmitted?: boolean;
-  /** `t=` and `l=` (the source is covered by the scoped bankReferenceKey). */
+  /** `r=`, `t=` and `l=` (the source is covered by the scoped bankReferenceKey). */
+  paymentReference?: true;
   time?: string;
   leg?: string;
 }): string | undefined {
@@ -207,6 +209,7 @@ function buildCamtEntrySignature(parts: {
   if (parts.ibanOmitted) signatureParts.push("omit:iban");
   if (parts.time) signatureParts.push(`t:${parts.time}`);
   if (parts.leg) signatureParts.push(`l:${parts.leg}`);
+  if (parts.paymentReference) signatureParts.push("r:p");
   return shortStableHash(JSON.stringify(signatureParts));
 }
 
@@ -222,6 +225,8 @@ export interface CamtDescriptionMetadata {
   iban_omitted?: true;
   /** `src=lhv`: written by an LHV MCP statement import (absent = CAMT). */
   source?: "lhv";
+  /** `r=p`: the stored reference is a complete payment reference. */
+  paymentReference?: true;
   /** `t=`: the settlement second (encodeMarkerTime). */
   time?: string;
   /** `l=<index>/<count>`: a leg of a split CAMT entry. */
@@ -239,7 +244,7 @@ export interface CamtDescriptionMetadata {
 
 // A field starts at the start of the marker body or after whitespace, so a
 // value containing `i=` (or `x=i`) is never read as a field of its own.
-const CAMT_MARKER_FIELD = /(?<=^|\s)(bank_ref_number|bank_ref_hash|bank_account_no|entry_sig|source_direction|instr|src|br|brh|iban|sig|dir|b|h|i|s|d|x|t|l)=([^\s\]]*)/g;
+const CAMT_MARKER_FIELD = /(?<=^|\s)(bank_ref_number|bank_ref_hash|bank_account_no|entry_sig|source_direction|instr|src|br|brh|iban|sig|dir|b|h|i|s|d|x|t|l|r)=([^\s\]]*)/g;
 
 /** `l=<index>/<count>`: 0 ≤ index < count, 2 ≤ count ≤ 999, no leading zeros. */
 function isLegMark(value: string): boolean {
@@ -277,12 +282,13 @@ export function extractCamtDescriptionMetadata(description: string | null | unde
   let poisoned = false;
   const extensionSeen = new Set<string>();
   for (const [, key, value] of match[1]!.matchAll(CAMT_MARKER_FIELD)) {
-    // `src=`, `t=` and `l=`: exactly one well-formed value each, else the
+    // `src=`, `r=`, `t=` and `l=`: exactly one well-formed value each, else the
     // marker is contradictory (poisoned), never a timestamp or leg proof.
-    if (key === "src" || key === "t" || key === "l") {
+    if (key === "src" || key === "t" || key === "l" || key === "r") {
       if (extensionSeen.has(key)) poisoned = true;
       extensionSeen.add(key);
       if (key === "src" && value === "lhv") metadata.source = "lhv";
+      else if (key === "r" && value === "p") metadata.paymentReference = true;
       else if (key === "t" && isMarkerTime(value!)) metadata.time = value;
       else if (key === "l" && isLegMark(value!)) metadata.leg = value;
       else poisoned = true;
@@ -377,7 +383,7 @@ export function buildCamtEntrySignatureForParsedEntry(
     sourceDirection: legacy ? undefined : entry.direction,
     instructionId: legacy ? undefined : instructionId,
     ibanOmitted: !legacy && ibanOmitted,
-    ...(legacy ? {} : { time: extension.time, leg: extension.leg }),
+    ...(legacy ? {} : { time: extension.time, leg: extension.leg, paymentReference: extension.paymentReference }),
   });
 }
 
@@ -445,6 +451,7 @@ function camtMarkerFromForm(
     extension.source ? `src=${extension.source}` : undefined,
     extension.time ? `t=${extension.time}` : undefined,
     extension.leg ? `l=${extension.leg}` : undefined,
+    extension.paymentReference ? "r=p" : undefined,
     `${form.compact ? "s" : "sig"}=${signature}`,
   ].filter((part): part is string => part !== undefined);
   return `${CAMT_DESCRIPTION_METADATA_PREFIX} ${parts.join(" ")}]`;
@@ -462,6 +469,16 @@ function renderCamtMarkerForm(
   instructionId?: string,
   extension: CamtMarkerExtension = {},
 ): string {
+  // Only spend spare bytes. Never shorten the text, lose an instruction,
+  // or make a previously importable marker unfit for this optional proof.
+  const ref = canonicalRefNumber(entry.reference_number);
+  if ((entry.structured_reference || (entry.source === "lhv" && ref.value?.length === REF_NUMBER_MAX_LENGTH)) &&
+      ref.value && !ref.truncated && storedText === markerSafeDescription(entry.description)) {
+    const proof = { ...extension, paymentReference: true as const };
+    if (camtMarkerFormLength(form, entry, instructionId, proof) + (storedText ? storedText.length + 1 : 0) <= TRANSACTION_DESCRIPTION_MAX_LENGTH) {
+      extension = proof;
+    }
+  }
   const signature = buildCamtEntrySignatureForParsedEntry(entry, storedText, false, instructionId, form.ibanOmitted, extension)!;
   const marker = camtMarkerFromForm(form, entry.direction, signature, instructionId, extension);
   return storedText ? `${storedText}\n${marker}` : marker;
@@ -597,11 +614,11 @@ function renderCamtDescriptionWithCut(
   if (!reference || buildCamtEntrySignatureForParsedEntry(entry, cleanDescription) === undefined) {
     return withTruncationReport(v1 === cleanDescription ? capUnmarkedCamtDescription(cleanDescription) : v1, cleanDescription);
   }
-  // Every row V1 already stored whole and verifiable stays byte-identical
-  // (`instr=` included as V1 decided). V1 knows no `src=`/`t=`/`l=`, so an
+  // Every non-extended row V1 stored whole and verifiable stays byte-identical
+  // (`instr=` included as V1 decided). V1 knows no `src=`/`t=`/`l=`/`r=`, so an
   // entry carrying any of them always takes the forms below.
   const extension = camtMarkerExtension(entry);
-  if (!hasMarkerExtension(extension) && v1KeepsFullIdentity(v1, entry, cleanDescription)) return { description: v1 };
+  if (!entry.structured_reference && !hasMarkerExtension(extension) && v1KeepsFullIdentity(v1, entry, cleanDescription)) return { description: v1 };
 
   // `t=` is evidence only (§4): first every form with it and the full text,
   // then every form without it and the full text, and only then a cut text,
@@ -711,6 +728,7 @@ export function isTrustedCamtDescriptionMetadata(
     ibanOmitted: metadata.iban_omitted === true,
     time: metadata.time,
     leg: metadata.leg,
+    paymentReference: metadata.paymentReference,
   });
   return expectedSignature !== undefined && expectedSignature === metadata.entry_sig;
 }

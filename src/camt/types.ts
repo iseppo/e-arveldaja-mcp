@@ -59,6 +59,8 @@ export interface ParsedCamtEntry {
   counterparty_reg_code?: string;
   description?: string;
   reference_number?: string;
+  /** CAMT CdtrRefInf/Ref was supplied, even when equal to EndToEndId. */
+  structured_reference?: true;
   end_to_end_id?: string;
   /**
    * The payment's Refs/InstrId. An LHV own-account DBIT carries a short
@@ -108,6 +110,8 @@ export type CamtLegacyIdentity = Pick<ParsedCamtEntry,
 export interface CamtParseResult {
   /** Internal: the declared period can span more than this CAMT page. */
   partial_page?: true;
+  /** Internal: the first CLBD is not unique or its date shifts in Tallinn. */
+  ambiguous_close?: true;
   statement_metadata: CamtStatementMetadata;
   entries: ParsedCamtEntry[];
   summary: {
