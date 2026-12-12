@@ -372,6 +372,19 @@ describe("legacy CAMT rows without t= (P3)", () => {
     expect(env.ledger).toHaveLength(1);
   });
 
+  it("P3 cannot consume a surviving legacy leg when its aggregate settles the next day", async () => {
+    const env = setup();
+    const leg: CrossSourceMovement = { id: 734, dtime: "2026-03-10T09:00:00Z", amount: 40, text: "Leg one", counterparty: BUYER };
+    expect((await env.importOnce(legacyCamt(leg))).created).toBe(1);
+    const separate = { ...leg, id: 735 };
+    const aggregate = { ...leg, id: 736, dtime: "2026-03-11T09:00:00Z", amount: 100, text: "Batch 7" };
+    const second = await env.importOnce(lhvOf(PERIOD_10_11, separate, aggregate), PERIOD_10_11);
+    expect(second.created).toBe(0);
+    expect(second.skipped).toHaveLength(2);
+    expect(second.skipped.every(isDayReview)).toBe(true);
+    expect(env.ledger).toHaveLength(1);
+  });
+
   it("a V1-era row cut on a whitespace run (long marker, room left) never proves its head: review", async () => {
     const env = setup();
     const a: CrossSourceMovement = { id: 721, dtime: "2026-03-10T09:00:00Z", amount: -10, text: `Rent${" ".repeat(60)}tail`, counterparty: RENT };
@@ -631,6 +644,45 @@ describe("a side without a settlement time looks at the next and previous day", 
     expect(env.ledger).toHaveLength(1);
   });
 
+  it("an intact LHV marker with a missing read-back name still holds a neighbouring CAMT booking", async () => {
+    const env = setup();
+    expect((await mcp(env)).created).toBe(1);
+    expect(env.ledger[0]!.bank_account_name).toBe(SUPPLIER.name);
+    env.api.transactions.listAll.mockImplementation(async () => env.ledger.map(row =>
+      ({ ...row, bank_ref_number: null, bank_account_no: null, bank_account_name: null, type: "C" })));
+    const second = await env.importOnce(camtNoValDt());
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_unreconciled_day" })]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("an intact LHV marker with a missing name cannot lend its journal label to a CAMT twin", async () => {
+    const env = setup();
+    const day = { from: "2026-03-10", to: "2026-03-10" };
+    const a = { ...M1, id: 42, amount: -10 };
+    expect((await env.importOnce(lhvOf(day, a), day)).created).toBe(1);
+    env.ledger[0]!.status = "CONFIRMED";
+    env.ledger[0]!.bank_account_name = null;
+    env.api.journals.listAllWithPostings.mockResolvedValue([{
+      id: 801, effective_date: "2026-03-12", registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 9001,
+      document_number: "BANK:LHVT42",
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount: 10, base_amount: 10, cl_currencies_id: "EUR", is_deleted: false },
+        { accounts_id: 5000, accounts_dimensions_id: null, type: "D", amount: 10, base_amount: 10, cl_currencies_id: "EUR", is_deleted: false },
+      ],
+    }]);
+    const second = await env.importOnce(camtInput([
+      { ...movementAsCamtEntry(a), ref: "ABCD" },
+      { ...movementAsCamtEntry({ ...a, id: 43, text: "Other payment" }), ref: "LHVT42" },
+    ], day.from, day.to));
+    expect(second.created).toBe(0);
+    expect(second.skipped).toEqual(expect.arrayContaining([
+      expect.objectContaining({ bank_reference: expect.stringContaining("LHVT42"), review_code: "camt_journal_conflict" }),
+      expect.objectContaining({ bank_reference: expect.stringContaining("ABCD"), skip_code: "cross_source_unreconciled_day" }),
+    ]));
+    expect(env.ledger).toHaveLength(1);
+  });
+
   it("a row an earlier release booked on the BookgDt date holds the MCP row of the next day", async () => {
     const env = setup();
     expect((await env.importOnce(camtNoValDt())).created).toBe(1);
@@ -697,6 +749,22 @@ describe("a side without a settlement time looks at the next and previous day", 
     const camt = camtInput([{ ...movementAsCamtEntry(a), date: "2026-03-10", dtime: undefined }, movementAsCamtEntry(b)], "2026-03-10", "2026-03-11");
     const second = await env.importOnce(camt);
     expect(second.created).toBe(0);
+    expect(second.skipped.every(isDayReview)).toBe(true);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("P2 cannot assign a booked aggregate to its twin while timeless split legs are in the window", async () => {
+    const env = setup();
+    const a = { ...late, id: 995, amount: -100 };
+    const b = { ...a, id: 996 };
+    expect((await env.importOnce(lhvOf(PERIOD_10_11, a), PERIOD_10_11)).created).toBe(1);
+    const split = { ...movementAsCamtEntry(a), date: "2026-03-10", dtime: undefined, legs: [
+      { amount: "40.00", text: "Leg one", counterparty: SUPPLIER, ref: "SPLIT-LEG-1" },
+      { amount: "60.00", text: "Leg two", counterparty: SUPPLIER, ref: "SPLIT-LEG-2" },
+    ] };
+    const second = await env.importOnce(camtInput([split, movementAsCamtEntry(b)], "2026-03-10", "2026-03-11"));
+    expect(second.created).toBe(0);
+    expect(second.skipped).toHaveLength(3);
     expect(second.skipped.every(isDayReview)).toBe(true);
     expect(env.ledger).toHaveLength(1);
   });

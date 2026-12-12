@@ -263,14 +263,15 @@ export function journalBooksEntryExactly(journalId: number, entry: ParsedCamtEnt
 /**
  * The statement source of a journal's own bank row (a same-dimension
  * TRANSACTION journal whose row carries a trusted marker): "lhv" for `src=lhv`,
- * else "camt"; undefined when it cannot be told (a manual journal, an unmarked row).
+ * else "camt". An unverifiable LHV claim bars both sources from using its label.
+ * Undefined when it cannot be told (a manual journal, an unmarked row).
  */
-function journalStatementSource(journal: Journal, context: CamtJournalCoverageContext): "lhv" | "camt" | undefined {
+function journalStatementSource(journal: Journal, context: CamtJournalCoverageContext): "lhv" | "camt" | "unverified_lhv" | undefined {
   if (journal.operation_type !== "TRANSACTION" || journal.operations_id == null) return undefined;
   const source = context.sameDimensionTransactions.get(journal.operations_id);
   if (!source) return undefined;
   const metadata = extractCamtDescriptionMetadata(source.description);
-  if (!isTrustedCamtDescriptionMetadata(source, metadata)) return undefined;
+  if (!isTrustedCamtDescriptionMetadata(source, metadata)) return metadata.source === "lhv" ? "unverified_lhv" : undefined;
   return metadata.source === "lhv" ? "lhv" : "camt";
 }
 
@@ -330,11 +331,11 @@ export function classifyCamtJournalCoverage(
       // told never proves an LHV entry.
       const journalSource = journalStatementSource(journal, context);
       const entrySource = entry.source === "lhv" ? "lhv" : "camt";
-      if (journalSource !== undefined && journalSource !== entrySource) continue;
-      if (journalSource === undefined && entrySource === "lhv") {
+      if (journalSource === "unverified_lhv" || (journalSource === undefined && entrySource === "lhv")) {
         review("camt_journal_conflict", id);
         continue;
       }
+      if (journalSource !== undefined && journalSource !== entrySource) continue;
       if (
         context.repeatedBankReferences.has(reference) ||
         (context.identityClaims.get(id)?.size ?? 0) > 1 ||

@@ -650,7 +650,13 @@ legitimate identical payments are possible).
   settlement window), P3 an LHV entry against a
   trusted, uncut legacy CAMT marker (only when no other row of that amount and
   direction, matched or not, is within the settlement window); each edge must be the only one of its entry
-  and its row. For an LHV entry, or any entry on a day with a trusted LHV row,
+  and its row. Split legs can differ in amount from their aggregate. A same-direction
+  CAMT split in the window with no settlement time or the same settlement second
+  blocks P2. Another same-direction LHV entry on a different day in the window
+  blocks P3 because the stored row may be a legacy leg of that entry.
+  An LHV marker whose signature no longer verifies still triggers holds in
+  the settlement window and its journal label forces review for either source.
+  For an LHV entry, or any entry on a day with a row claiming LHV origin,
   the native-import match and an own-transfer (Lane B) journal are no proof:
   the entry is `cross_source_ambiguous` and the row stays unmatched
   (`camtHeuristicMatchIsNoProof`). Per (dimension, date), any unmatched ledger row holds every new

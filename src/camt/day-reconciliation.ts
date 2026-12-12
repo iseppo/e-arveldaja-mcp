@@ -301,9 +301,19 @@ export function findCrossSourceMatches(input: {
   for (const edge of edges) {
     if (edge.blocking === true) continue;
     const cents = centsKey(edge.entry.amount);
-    const contested = others.some((other) => other.entry !== edge.entry && other.row !== edge.row &&
-      other.cents === cents && (other.direction === undefined || other.direction === edge.entry.direction) &&
-      (edge.proof === "P3" || !other.timed) && withinSettlementWindow(other.date, edge.entry.date));
+    const contested = others.some((other) => {
+      if (other.entry === edge.entry || other.row === edge.row ||
+        (other.direction !== undefined && other.direction !== edge.entry.direction)) return false;
+      // A split leg need not equal its aggregate. P2 could take the aggregate
+      // for a twin, or P3 could take a legacy leg for a separate payment.
+      // Same-day legacy aggregates already hold the match via camt_legacy_row_day.
+      const possibleSplit = edge.proof === "P2"
+        ? other.entry?.leg_count !== undefined && (!other.timed ||
+          encodeMarkerTime(other.entry.settlement_time) === encodeMarkerTime(edge.entry.settlement_time))
+        : other.entry?.source === "lhv" && other.date !== edge.entry.date;
+      const lookAlike = other.cents === cents && (edge.proof === "P3" || !other.timed);
+      return (possibleSplit || lookAlike) && withinSettlementWindow(other.date, edge.entry.date);
+    });
     if (contested) edge.blocking = true;
   }
   const entryDegree = new Map<ParsedCamtEntry, number>();
@@ -339,7 +349,7 @@ export function findCrossSourceMatches(input: {
  * the leg, so nothing else is created that day.
  */
 /**
- * Days whose books hold a live row of this dimension with a trusted LHV MCP
+ * Days whose books hold a live row of this dimension claiming an LHV MCP
  * marker: on such a day a CAMT entry matched to a ledger row only by amount,
  * direction and name (native import match, journal coverage) is no proof.
  */
@@ -348,7 +358,7 @@ export function lhvSourcedDays(ledger: readonly Transaction[], dimension: number
   for (const row of ledger) {
     if (!isLiveRow(row, dimension)) continue;
     const metadata = extractCamtDescriptionMetadata(row.description);
-    if (!metadata.poisoned && metadata.source === "lhv" && isTrustedCamtDescriptionMetadata(row, metadata)) days.add(row.date);
+    if (metadata.source === "lhv") days.add(row.date);
   }
   return days;
 }
@@ -383,7 +393,9 @@ function mayBeSameMovementOnAnotherDay(entry: ParsedCamtEntry, row: Transaction)
   if (entry.source === "lhv") {
     return rowSource !== "lhv" && rowTime === undefined;
   }
-  return rowSource === "lhv" && encodeMarkerTime(entry.settlement_time) === undefined;
+  // A missing read-back field can break the signature. The source claim
+  // still warrants a hold, even though it cannot establish a match.
+  return metadata.source === "lhv" && encodeMarkerTime(entry.settlement_time) === undefined;
 }
 
 export function findDayHolds(input: {
