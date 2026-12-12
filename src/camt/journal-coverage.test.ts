@@ -587,30 +587,18 @@ describe("a row e-arveldaja's own bank import created (camt_native_import_match)
     expect(projection.skipped[0]!.review_note).not.toContain("that row is booked wrongly");
   });
 
-  // No direction conflict in any of these. The ledger row is not this entry,
-  // so on the entry's own day it is unmatched and the day rule (§3.3) holds
-  // the entry for review; on another day the entry is created.
   it.each([
-    ["a PROJECT row", [native({ status: "PROJECT" })], [registration("D", 42.5)], "day_review"],
-    ["another date", [native({ date: "2026-03-10" })], [registration("D", 42.5, { effective_date: "2026-03-10" })], "created"],
-    ["another amount", [native({ amount: 42.49 })], [registration("D", 42.49)], "day_review"],
-    ["a journal debiting another bank amount", [native()], [registration("D", 10)], "day_review"],
-    ["a manual ENTRY journal", [native()], [registration("D", 42.5, { operation_type: "ENTRY" })], "day_review"],
+    ["a PROJECT row", [native({ status: "PROJECT" })], [registration("D", 42.5)]],
+    ["another date", [native({ date: "2026-03-10" })], [registration("D", 42.5, { effective_date: "2026-03-10" })]],
+    ["another amount", [native({ amount: 42.49 })], [registration("D", 42.49)]],
+    ["a journal debiting another bank amount", [native()], [registration("D", 10)]],
+    ["a manual ENTRY journal", [native()], [registration("D", 42.5, { operation_type: "ENTRY" })]],
     // Live 2026-10-26: a same-day, same-amount movement the other way, with its own bank reference.
-    ["a row carrying another bank reference", [native({ bank_ref_number: "OTHER-REF" })], [registration("D", 42.5)], "day_review"],
-  ])("an inverted journal of %s is no direction conflict", async (_name, ledger, journals, outcome) => {
+    ["a row carrying another bank reference", [native({ bank_ref_number: "OTHER-REF" })], [registration("D", 42.5)]],
+  ])("an inverted journal of %s is no direction conflict → created", async (_name, ledger, journals) => {
     const projection = await project(ledger as Transaction[], journals as Journal[]);
-    expect(projection.skipped.some(row => row.review_code !== undefined)).toBe(false);
-    if (outcome === "created") {
-      expect(projection.skipped).toEqual([]);
-      expect(projection.descriptors).toHaveLength(1);
-    } else {
-      expect(projection.descriptors).toHaveLength(0);
-      expect(projection.skipped).toEqual([expect.objectContaining({
-        skip_code: "cross_source_unreconciled_day",
-        reconciliation: { day: outgoing.date, unmatched_statement_entries: 1, unmatched_ledger_transaction_ids: [9300] },
-      })]);
-    }
+    expect(projection.skipped).toEqual([]);
+    expect(projection.descriptors).toHaveLength(1);
   });
 
   it("the inverted-journal review reaches the plan fingerprint", async () => {
@@ -673,9 +661,7 @@ describe("a row e-arveldaja's own bank import created (camt_native_import_match)
   it("a non-EUR entry is never auto-skipped", async () => {
     const usd = { ...outgoing, currency: "USD" };
     const projection = await project([native({ cl_currencies_id: "USD" })], [registration("C", 42.5)], [usd]);
-    expect(projection.skipped.some(row => row.skip_code === "camt_native_import_match")).toBe(false);
-    // Not created either: the unmatched row on its day holds it (§3.3).
-    expect(projection.descriptors).toHaveLength(0);
+    expect(projection.skipped.some(row => row.skip_code !== undefined)).toBe(false);
   });
 
   it("the native-match skip reaches the plan fingerprint", async () => {

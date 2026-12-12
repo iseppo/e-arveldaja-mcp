@@ -56,7 +56,12 @@ export async function checkStatementClosingBalance(
     /** Signed (incoming +) amount of rows not yet created, e.g. a dry-run import. */
     pendingImportAmount?: number;
   },
-  opts?: { tolerance?: number },
+  /**
+   * `strict`: an incomplete comparison (non-EUR closing, an opening balance
+   * without a dimension, a PROJECT row of unknown direction) is NOT within
+   * tolerance, instead of skipped. The cross-source balance gate uses it.
+   */
+  opts?: { tolerance?: number; strict?: boolean },
 ): Promise<StatementBalanceCheck> {
   const tolerance = opts?.tolerance ?? STATEMENT_BALANCE_TOLERANCE_EUR;
   const balanceDate = input.closing.date ?? input.fallbackDate;
@@ -139,7 +144,7 @@ export async function checkStatementClosingBalance(
   const withinTolerance =
     reconcilable && !openingDimensionUnmapped && excludedIndeterminateDirection === 0
       ? eurosWithinTolerance(expectedBalance, statementClosing, toleranceCents)
-      : true;
+      : opts?.strict !== true;
 
   if (!reconcilable) {
     notes.push(

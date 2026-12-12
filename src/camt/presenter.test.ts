@@ -69,6 +69,7 @@ function makeData(rows: number, errorCount = 0): CamtImportRenderData {
     statementMetadata: parsed.statement_metadata,
     descriptors,
     skipped: [],
+    crossSourceMode: false,
     repeatedBankReferences: new Set<string>(),
     totalStatementEntries: rows,
     eligibleEntries: rows,

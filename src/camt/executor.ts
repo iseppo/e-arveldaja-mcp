@@ -13,6 +13,7 @@ import { createBankTransaction } from "../bank-transaction-create.js";
 import { decodeApiResponseCritical } from "../api/critical-codecs.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { checkStatementClosingBalance } from "../statement-balance-check.js";
+import { CROSS_SOURCE_BALANCE_GATE, isCrossSourceSituation } from "./day-reconciliation.js";
 import { appendStatementBalance, getStatementBalanceIdentityWarning, readStatementBalances } from "../statement-balance-store.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
 import {
@@ -81,6 +82,7 @@ import { hasRetainedCamtStatement, retainedCamtMovementOccurrences } from "./sta
 import type {
   CamtBalance,
   CamtImportProjection,
+  CamtCreateDescriptor,
   CamtParseResult,
   CamtPreflightResult,
   CamtSkipInterAccountLegs,
@@ -424,6 +426,74 @@ function camtPendingKey(api: ApiContext, statementIban: string | undefined): str
 }
 
 /**
+ * §3 balance gate (cross-source situations): the statement's would-be creates
+ * are allowed only when the closing balance equals the expected ledger balance
+ * at its date plus their signed sum, to the cent. No closing balance (the range
+ * ends today), a non-EUR one or an unreadable ledger is no pass.
+ */
+export async function crossSourceBalanceGate(
+  api: ApiContext,
+  loaded: CamtParseResult,
+  accountsDimensionsId: number,
+  descriptors: readonly CamtCreateDescriptor[],
+): Promise<{ readonly pass: true } | { readonly pass: false; readonly reason: string }> {
+  const closing = loaded.statement_metadata.closing_balance;
+  if (!closing || !closing.date) {
+    return { pass: false, reason: "The statement has no closing balance (its range ends today or the bank gave none), so new rows cannot be checked against it. Not created; import a closed period." };
+  }
+  if ((closing.currency ?? "EUR") !== "EUR") {
+    return { pass: false, reason: "The statement's closing balance is not in EUR, so new rows cannot be checked against it. Not created." };
+  }
+  const pendingCents = descriptors.reduce((sum, descriptor) =>
+    sum + (descriptor.entry.direction === "CRDT" ? 1 : -1) * Math.round(descriptor.entry.amount * 100), 0);
+  try {
+    const dimension = (await api.readonly.getAccountDimensions()).find(entry => entry.id === accountsDimensionsId && !entry.is_deleted);
+    if (!dimension) return { pass: false, reason: "The bank dimension could not be read, so the balance check cannot run. Not created." };
+    const direction = closing.direction === "DBIT" ? "DBIT" : closing.direction === "CRDT" ? "CRDT" : undefined;
+    const check = await checkStatementClosingBalance(api, {
+      dimensionId: accountsDimensionsId,
+      accountId: dimension.accounts_id,
+      closing: { amount: closing.amount, ...(direction ? { direction } : {}), date: closing.date, currency: "EUR" },
+      fallbackDate: closing.date,
+      pendingImportAmount: pendingCents / 100,
+    }, { tolerance: 0, strict: true });
+    // Strict: a PROJECT row of unknown direction or an opening balance
+    // without a dimension leaves the expected balance incomplete: no pass.
+    if (check.within_tolerance) return { pass: true };
+    if (Math.round(check.difference * 100) === 0) {
+      return { pass: false, reason: "The balance check is incomplete (a draft bank row of unknown direction, or an opening balance without a dimension), so new rows cannot be checked against the closing balance. Not created; compare the period with the bank statement." };
+    }
+    return {
+      pass: false,
+      reason: `The balance does not reconcile: the statement's closing balance ${check.statement_closing_balance.toFixed(2)} on ${check.balance_date} ` +
+        `differs from the books plus the new rows (${check.expected_balance.toFixed(2)}) by ${check.difference.toFixed(2)}. ` +
+        "Nothing new was created: a row the books already hold may be in the list, or one is missing. Compare the period with the bank statement.",
+    };
+  } catch (error) {
+    return { pass: false, reason: `The balance check could not run (${(error as Error).message}). Not created.` };
+  }
+}
+
+/** Moves every create of a projection that failed the balance gate to review. */
+function applyCrossSourceBalanceGate(projection: CamtImportProjection, reason: string): CamtImportProjection {
+  return {
+    ...projection,
+    descriptors: [],
+    skipped: [
+      ...projection.skipped,
+      ...projection.descriptors.map(descriptor => ({
+        date: descriptor.entry.date,
+        amount: descriptor.entry.amount,
+        bank_reference: descriptor.entry.bank_reference,
+        duplicate_transaction_ids: [],
+        reason,
+        skip_code: CROSS_SOURCE_BALANCE_GATE,
+      })),
+    ],
+  };
+}
+
+/**
  * Fetch the ledger and drive the pure projection, injecting the api-backed
  * client resolver and progress reporter. The api I/O lives here (adapter
  * layer); the shape-building stays pure in projection.ts.
@@ -442,7 +512,7 @@ export async function buildImportProjection(
   const ledgerTransactions = (await api.transactions.listAll()).filter(isNonVoidTransaction);
   const journalCoverage = await loadCamtJournalSnapshot(api, accountsDimensionsId, freshBankAccounts);
   const pendingDays = pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, ledgerTransactions);
-  return computeCamtImportProjection({
+  const projection = await computeCamtImportProjection({
     pendingDays,
     loaded,
     accountsDimensionsId,
@@ -459,6 +529,9 @@ export async function buildImportProjection(
       ? { otherStatementOccurrences: (identity: string) => retainedCamtMovementOccurrences(identity, statementDigest) }
       : {}),
   });
+  if (!projection.crossSourceMode || projection.descriptors.length === 0) return projection;
+  const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, projection.descriptors);
+  return gate.pass ? projection : applyCrossSourceBalanceGate(projection, gate.reason);
 }
 
 // --- Plan input (planner) ----------------------------------------------------
@@ -863,6 +936,7 @@ export async function executeCamtImport(
     readonly bankAccounts: CamtJournalSnapshot["bankAccounts"];
     /** §3.6: entries whose day or cross-source decision differs on the fresh ledger. */
     readonly changedSincePreview: ReadonlySet<ParsedCamtEntry>;
+    readonly crossSourceMode: boolean;
   }
   const createdThisRun: Transaction[] = [];
   /** Tags this run's pending records: they do not hold its own later rows. */
@@ -916,21 +990,14 @@ export async function executeCamtImport(
       return { ...entry, duplicate: ids.length > 0, duplicate_transaction_ids: ids };
     });
     const freshParsed = { ...projection.parsed, entries: externalEntries };
-    const crossSource = applyCrossSourceMatches(freshParsed, external, accountsDimensionsId);
-    const dayContext = buildCamtJournalCoverageContext({
-      snapshot,
-      dimensionId: accountsDimensionsId,
-      entries: crossSource.parsed.entries,
-      ledgerTransactions: external,
-    });
+    // LHV MCP rows that appeared in range since the preview make it cross-source too.
+    const crossSourceMode = projection.crossSourceMode ||
+      isCrossSourceSituation(entries, external, accountsDimensionsId, projection.statementMetadata.period);
+    const crossSource = applyCrossSourceMatches(freshParsed, external, accountsDimensionsId, crossSourceMode);
     const dayHolds = computeCamtDayHolds({
       parsed: crossSource.parsed,
       entries: crossSource.parsed.entries.filter(entry => (!dateFrom || entry.date >= dateFrom) && (!dateTo || entry.date <= dateTo)),
-      ledgerTransactions: external,
-      dimension: accountsDimensionsId,
-      context: dayContext,
       pendingDays: pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, listed, { excludeRun: runToken }),
-      proofs: crossSource.proofs,
     });
     const changedSincePreview = new Set<ParsedCamtEntry>();
     crossSource.parsed.entries.forEach((freshEntry, index) => {
@@ -938,7 +1005,7 @@ export async function executeCamtImport(
         changedSincePreview.add(entries[index]!);
       }
     });
-    return { lookup, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts, changedSincePreview };
+    return { lookup, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts, changedSincePreview, crossSourceMode };
   };
   const executionReport = await executeCamtCommands({
     count: projection.descriptors.length,
@@ -946,7 +1013,7 @@ export async function executeCamtImport(
       if (releaseRowLock === undefined) await acquireRowLock();
       const fresh = await loadFreshRunState();
       if ("error_code" in fresh) return { outcome: "drift", error_code: fresh.error_code };
-      const { lookup, lossyKeys, partial, coverageContext, bankAccounts, changedSincePreview } = fresh;
+      const { lookup, lossyKeys, partial, coverageContext, bankAccounts, changedSincePreview, crossSourceMode } = fresh;
       const descriptor = projection.descriptors[index]!;
       // The projection's holds, on the fresh ledger: a lossy key now shared
       // by competing entries, and a stored row with a poisoned marker.
@@ -981,11 +1048,17 @@ export async function executeCamtImport(
       // side of an own transfer).
       const coverage = classifyCamtJournalCoverage(descriptor.entry, coverageContext);
       if (coverage.kind !== "none") return { outcome: "drift", error_code: "journal_coverage_appeared" };
-      // §3.6: the day rule and the cross-source matching on the fresh ledger
+      // §3.6: the day holds and the cross-source matching on the fresh ledger
       // (after the specific checks above, which keep their own codes).
-      return changedSincePreview.has(descriptor.entry)
-        ? { outcome: "drift", error_code: "changed_since_preview" }
-        : { outcome: "ready" };
+      if (changedSincePreview.has(descriptor.entry)) return { outcome: "drift", error_code: "changed_since_preview" };
+      // §3 balance gate, under the lock before every write: the fresh books
+      // (rows this run created included) plus the rows still to create must
+      // equal the closing balance. A row of this plan not created stops it.
+      if (crossSourceMode) {
+        const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, projection.descriptors.slice(index));
+        if (!gate.pass) return { outcome: "drift", error_code: CROSS_SOURCE_BALANCE_GATE };
+      }
+      return { outcome: "ready" };
     },
     mutateIndex: async index => {
       const descriptor = projection.descriptors[index]!;

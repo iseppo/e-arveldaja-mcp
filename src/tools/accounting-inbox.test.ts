@@ -940,7 +940,7 @@ describe("accounting_inbox (scan mode)", () => {
     });
   });
 
-  it("keeps each CAMT row held by its day as a separate review follow-up (§3.3)", async () => {
+  it("keeps each CAMT possible duplicate as a separate review follow-up with its own resolver payload", async () => {
     const workspace = await createAccountingWorkflowWorkspace({ includeCamt: false, includeWise: false, includeReceipts: false });
     workspacesToClean.push(workspace);
 
@@ -1033,25 +1033,37 @@ describe("accounting_inbox (scan mode)", () => {
     const result = await autopilotHandler({ workspace_path: workspace });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
 
-    // Nothing to create, so no step waits on pending CAMT changes.
-    // Each day holds an unmatched hand-made row, so each entry is held for
-    // review (no longer created with a possible-duplicate note).
-    const dayFollowUps = payload.autopilot.needs_accountant_review.filter((item: any) => item.source === "import_camt053");
-    expect(dayFollowUps).toHaveLength(2);
-    expect(dayFollowUps).toEqual(expect.arrayContaining([
+    expect(payload.autopilot.skipped_steps).toEqual(expect.arrayContaining([
       expect.objectContaining({
-        id: expect.any(String),
-        summary: expect.stringMatching(/CAMT row 2026-02-01 10 was not created: .*cross_source_unreconciled_day.*unmatched ledger transaction\(s\) 77\./),
-      }),
-      expect.objectContaining({
-        id: expect.any(String),
-        summary: expect.stringMatching(/CAMT row 2026-02-02 20 was not created: .*cross_source_unreconciled_day.*unmatched ledger transaction\(s\) 88\./),
+        tool: "classify_unmatched_transactions",
+        summary: expect.stringContaining("pending changes"),
       }),
     ]));
-    expect(new Set(dayFollowUps.map((item: { id: string }) => item.id)).size).toBe(2);
+    const duplicateFollowUps = payload.autopilot.needs_accountant_review.filter((item: any) => item.source === "import_camt053");
+    expect(duplicateFollowUps).toHaveLength(2);
+    expect(duplicateFollowUps).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        resolver_input: expect.objectContaining({
+          review_type: "camt_possible_duplicate",
+          item: expect.objectContaining({
+            date: "2026-02-01",
+            amount: 10,
+          }),
+        }),
+      }),
+      expect.objectContaining({
+        resolver_input: expect.objectContaining({
+          review_type: "camt_possible_duplicate",
+          item: expect.objectContaining({
+            date: "2026-02-02",
+            amount: 20,
+          }),
+        }),
+      }),
+    ]));
   });
 
-  it("does not truncate CAMT day-review items when there are more than five", async () => {
+  it("does not truncate CAMT possible duplicate review items when there are more than five", async () => {
     const workspace = await createAccountingWorkflowWorkspace({ includeCamt: false, includeWise: false, includeReceipts: false });
     workspacesToClean.push(workspace);
 
@@ -2478,7 +2490,7 @@ ${entryXml}
     }
   });
 
-  it("CAMT day-review followup summary truncates more than 5 ledger IDs with +N more suffix", async () => {
+  it("CAMT followup summary truncates more than 5 existing IDs with +N more suffix", async () => {
     const workspace = await createAccountingWorkflowWorkspace({ includeCamt: false, includeWise: false, includeReceipts: false });
     workspacesToClean.push(workspace);
 

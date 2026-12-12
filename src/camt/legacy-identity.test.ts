@@ -97,13 +97,12 @@ describe("CAMT re-import against rows stored by the previous release", () => {
     expect(fresh.descriptors[0]!.entry.review_note).toMatch(/camt:ntry:1/);
   });
 
-  it("keeps the new split amounts; the leg a partial new-version ledger lacks goes to review, never re-created (§3.9)", async () => {
+  it("keeps the new split amounts and books only the leg a partial new-version ledger lacks", async () => {
     const xml = wrap(ntry("185.00", "R1", leg("100.00", "USD", "90.00") + leg("100.00", "USD", "95.00")));
     const fresh = await project(xml, []);
     expect(fresh.descriptors.map(d => d.payload.amount)).toEqual([90, 95]);
     const partial = await project(xml, toLedger(fresh).slice(0, 1));
-    expect(partial.descriptors).toEqual([]);
-    expect(partial.skipped.map(row => [row.amount, row.skip_code])).toEqual([[90, undefined], [95, "camt_split_entry_day"]]);
+    expect(partial.descriptors.map(d => d.payload.amount)).toEqual([95]);
   });
 
   it("books the second detail-less charge the old release dropped as an in-batch duplicate", async () => {
@@ -144,16 +143,10 @@ describe("CAMT re-import against rows stored by the previous release", () => {
       expect(rerun.skipped[1]!.review_note).toMatch(partialNote);
     });
 
-    it("leaves entries of other days to import normally; an entry of the same day is held with it (§3.9)", async () => {
-      const otherDay = ntry("5.00", "R3", leg("5.00", "EUR")).replace("2026-02-04", "2026-02-05");
-      const xml = wrap(ntry("185.00", "R1", leg("100.00", "USD", "90.00") + leg("100.00", "USD", "95.00")) + otherDay);
+    it("leaves other entries of the statement to import normally", async () => {
+      const xml = wrap(ntry("185.00", "R1", leg("100.00", "USD", "90.00") + leg("100.00", "USD", "95.00")) + ntry("5.00", "R3", leg("5.00", "EUR")));
       const rerun = await project(xml, [oldStoredRow(1, { amount: 92.5, name: "Supplier OÜ", ref: "R1" })]);
       expect(rerun.descriptors.map(d => d.payload.amount)).toEqual([5]);
-
-      const sameDay = wrap(ntry("185.00", "R1", leg("100.00", "USD", "90.00") + leg("100.00", "USD", "95.00")) + ntry("5.00", "R3", leg("5.00", "EUR")));
-      const held = await project(sameDay, [oldStoredRow(1, { amount: 92.5, name: "Supplier OÜ", ref: "R1" })]);
-      expect(held.descriptors).toEqual([]);
-      expect(held.skipped.find(row => row.amount === 5)).toMatchObject({ skip_code: "camt_split_entry_day" });
     });
   });
 });
@@ -355,17 +348,10 @@ describe("CAMT re-import against API-read-back rows whose marker sig fails (F3)"
   describe("does not skip without corroboration", () => {
     const xml = wrap(crdt({ ...E682, ref: "NEW-REF-682" }));
     const entry = () => parse(xml)[0]!;
-    // Not skipped as a duplicate, and (§3.3) not created either: the stored
-    // row stays unmatched on the entry's day, so the day goes to review.
     const expectNotSkipped = async (ledger: Transaction[]) => {
       const rerun = await projectEntries(xml, ledger);
-      expect(rerun.descriptors).toHaveLength(0);
+      expect(rerun.descriptors).toHaveLength(1);
       expect(skippedAsDuplicate(rerun)).toHaveLength(0);
-      const sameDay = ledger.filter(row => row.date === entry().date).map(row => row.id);
-      expect(rerun.skipped).toEqual([expect.objectContaining({
-        skip_code: "cross_source_unreconciled_day",
-        reconciliation: expect.objectContaining({ unmatched_ledger_transaction_ids: sameDay }),
-      })]);
       return rerun;
     };
 
@@ -383,7 +369,8 @@ describe("CAMT re-import against API-read-back rows whose marker sig fails (F3)"
 
     it("a copied marker with an edited description", async () => {
       const description = currentRow(0, entry()).description!.replace("EXAMPLE", "EXAMPLX");
-      await expectNotSkipped([apiRow(9006, entry(), description)]);
+      const rerun = await expectNotSkipped([apiRow(9006, entry(), description)]);
+      expect(rerun.descriptors[0]!.possibleDuplicateMatches.map(m => m.id)).toEqual([9006]);
     });
 
     it("stored text shorter than the description without being the renderer's cut", async () => {
@@ -501,15 +488,11 @@ describe("CAMT re-import against rows a pre-<Pty> release imported from camt.053
     ["another bank reference", { ref: "PTY-REF-0002" }],
     ["another amount", { amount: "25.01" }],
     ["another creditor IBAN", { iban: "EE382200221020145685" }],
-  ])("never takes a different movement for the stored row (%s); the unmatched row holds the day (§3.3)", async (_name, change) => {
+  ])("still books a different movement (%s)", async (_name, change) => {
     const ledger = await oldLedger();
     const rerun = await project(statement(true, movement(true, change)), ledger);
-    expect(rerun.descriptors).toHaveLength(0);
-    expect(rerun.skipped).toEqual([expect.objectContaining({
-      duplicate_transaction_ids: [],
-      skip_code: "cross_source_unreconciled_day",
-      reconciliation: expect.objectContaining({ unmatched_ledger_transaction_ids: [ledger[0]!.id] }),
-    })]);
+    expect(rerun.descriptors).toHaveLength(1);
+    expect(rerun.skipped).toHaveLength(0);
   });
 
   it("does not take a row stored under another creditor name as the same movement", async () => {

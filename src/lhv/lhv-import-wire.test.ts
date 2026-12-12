@@ -78,7 +78,7 @@ afterEach(() => {
 describe("LHV MCP statement through process_camt053", () => {
   it("inline base64:json: dry run → execute creates the rows; the inline bytes never appear in any response", async () => {
     const { api, call } = setup();
-    const inline = lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS }));
+    const inline = lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 0 }));
     const encoded = inline.slice("base64:json:".length);
     const parse = await call({ mode: "parse", file_path: inline, statement_period: PERIOD });
     expect(parse.isError).toBe(false);
@@ -110,29 +110,18 @@ describe("LHV MCP statement through process_camt053", () => {
     expect(dry.payload.delegated_args).not.toHaveProperty("file_path");
   });
 
-  it("binds statement_period: same bytes with another period, or other bytes with the same period, is plan_drift", async () => {
+  it("binds statement_period: other bytes with the same period, or the same bytes with another period, is refused", async () => {
     const { api, call } = setup();
-    // A range ending today has no balance gate, so the same bytes are valid under two periods.
-    const today = todayInTallinn();
-    const yesterday = new Date(Date.parse(`${today}T12:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
-    const dayBefore = new Date(Date.parse(`${today}T12:00:00Z`) - 2 * 86_400_000).toISOString().slice(0, 10);
-    const rows: LhvFixtureRow[] = [{ id: 301, dtime: tallinnInstant(yesterday, "10:00:00.000"), amount: -4.2 }];
-    const inline = lhvInline(lhvStatement({ from: yesterday, to: today, rows, today }));
-    const reviewed = { from: yesterday, to: today };
-    const dry = await call({ mode: "dry_run", file_path: inline, accounts_dimensions_id: DIMENSION, statement_period: reviewed });
-    expect(dry.payload.result.created_count).toBe(1);
-    const otherPeriod = await call({ mode: "execute", file_path: inline, accounts_dimensions_id: DIMENSION, statement_period: { from: dayBefore, to: today }, plan_handle: dry.payload.result.plan_handle });
-    expect(otherPeriod.isError).toBe(true);
-    expect(otherPeriod.payload.result.category).toBe("plan_drift");
-
-    const dry2 = await call({ mode: "dry_run", file_path: inline, accounts_dimensions_id: DIMENSION, statement_period: reviewed });
-    const changed = lhvInline(lhvStatement({ from: yesterday, to: today, rows: [{ ...rows[0]!, description: "Changed text" }], today }));
-    const otherBytes = await call({ mode: "execute", file_path: changed, accounts_dimensions_id: DIMENSION, statement_period: reviewed, plan_handle: dry2.payload.result.plan_handle });
+    const inline = lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 0 }));
+    const dry = await call({ mode: "dry_run", file_path: inline, accounts_dimensions_id: DIMENSION, statement_period: PERIOD });
+    expect(dry.payload.result.created_count).toBe(2);
+    const changed = lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: [{ ...ROWS[0]!, description: "Changed text" }, ROWS[1]!], opening: 0 }));
+    const otherBytes = await call({ mode: "execute", file_path: changed, accounts_dimensions_id: DIMENSION, statement_period: PERIOD, plan_handle: dry.payload.result.plan_handle });
     expect(otherBytes.isError).toBe(true);
     expect(otherBytes.payload.result.category).toBe("plan_drift");
 
     // A closed range is bound to its balances: another period is refused outright.
-    const closed = lhvInline(lhvStatement({ from: "2026-03-09", to: "2026-03-10", rows: ROWS }));
+    const closed = lhvInline(lhvStatement({ from: "2026-03-09", to: "2026-03-10", rows: ROWS, opening: 0 }));
     const dry3 = await call({ mode: "dry_run", file_path: closed, accounts_dimensions_id: DIMENSION, statement_period: { from: "2026-03-09", to: "2026-03-10" } });
     const narrowed = await call({ mode: "execute", file_path: closed, accounts_dimensions_id: DIMENSION, statement_period: PERIOD, plan_handle: dry3.payload.result.plan_handle });
     expect(narrowed.isError).toBe(true);
@@ -140,10 +129,22 @@ describe("LHV MCP statement through process_camt053", () => {
     expect(api.transactions.create).not.toHaveBeenCalled();
   });
 
+  it("a range ending today (no closing balance) creates nothing: the rows go to review", async () => {
+    const { api, call } = setup();
+    const today = todayInTallinn();
+    const yesterday = new Date(Date.parse(`${today}T12:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    const rows: LhvFixtureRow[] = [{ id: 301, dtime: tallinnInstant(yesterday, "10:00:00.000"), amount: -4.2 }];
+    const dry = await call({ mode: "dry_run", file_path: lhvInline(lhvStatement({ from: yesterday, to: today, rows, today })), accounts_dimensions_id: DIMENSION, statement_period: { from: yesterday, to: today }, detail: "full" });
+    expect(dry.isError).toBe(false);
+    expect(dry.payload.result.created_count).toBe(0);
+    expect(dry.text).toContain("cross_source_balance_gate");
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
+
   it("round trip through a .json path and an inbox-style file_ref", async () => {
     const { api, context, call } = setup();
     const path = join(folder, "lhv-statement.json");
-    writeFileSync(path, JSON.stringify(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS })));
+    writeFileSync(path, JSON.stringify(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 0 })));
     const dry = await call({ mode: "dry_run", file_path: path, accounts_dimensions_id: DIMENSION, statement_period: PERIOD });
     expect(dry.payload.result.created_count).toBe(2);
     expect(dry.payload.delegated_args.file_path).toBe(path);
@@ -151,7 +152,7 @@ describe("LHV MCP statement through process_camt053", () => {
     expect(executed.payload.result.created_count).toBe(2);
 
     const refPath = join(folder, "lhv-statement-2.json");
-    writeFileSync(refPath, JSON.stringify(lhvStatement({ from: "2026-03-11", to: "2026-03-11", rows: [{ id: 201, dtime: "2026-03-11T09:00:00Z", amount: -1.5 }] })));
+    writeFileSync(refPath, JSON.stringify(lhvStatement({ from: "2026-03-11", to: "2026-03-11", rows: [{ id: 201, dtime: "2026-03-11T09:00:00Z", amount: -1.5 }], opening: -17.68 })));
     const file_ref = context.fileReferenceStore.issue({ canonicalPath: refPath, kind: "file", operation: "camt_input" });
     const refDry = await call({ mode: "dry_run", file_ref, accounts_dimensions_id: DIMENSION, statement_period: { from: "2026-03-11", to: "2026-03-11" } });
     expect(refDry.payload.result.created_count).toBe(1);
@@ -162,7 +163,7 @@ describe("LHV MCP statement through process_camt053", () => {
 
   it("refuses an LHV statement without statement_period and a CAMT file with one", async () => {
     const { call } = setup();
-    const missing = await call({ mode: "dry_run", file_path: lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS })), accounts_dimensions_id: DIMENSION });
+    const missing = await call({ mode: "dry_run", file_path: lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 0 })), accounts_dimensions_id: DIMENSION });
     expect(missing.isError).toBe(true);
     expect(missing.payload.result.category).toBe("statement_period_required");
     const camt = await call({ mode: "dry_run", file_path: `base64:${Buffer.from(fixtureCamtXml({ iban: LHV_FIXTURE_IBAN })).toString("base64")}`, accounts_dimensions_id: DIMENSION, statement_period: PERIOD });
@@ -189,13 +190,13 @@ describe("LHV MCP statement through process_camt053", () => {
     resetStatementBalanceCache();
     try {
       const { call } = setup();
-      const inline = lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 500 }));
+      const inline = lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 0 }));
       const dry = await call({ mode: "dry_run", file_path: inline, accounts_dimensions_id: DIMENSION, statement_period: PERIOD, detail: "full" });
       const executed = await call({ mode: "execute", file_path: inline, accounts_dimensions_id: DIMENSION, statement_period: PERIOD, detail: "full", plan_handle: dry.payload.result.plan_handle });
       expect(executed.payload.result.created_count).toBe(2);
       resetStatementBalanceCache();
       expect(readStatementBalances()).toEqual([expect.objectContaining({
-        dimensionId: DIMENSION, date: PERIOD.to, closingBalance: 482.32, currency: "EUR", source: "camt",
+        dimensionId: DIMENSION, date: PERIOD.to, closingBalance: -17.68, currency: "EUR", source: "camt",
       })]);
     } finally {
       if (previousRules === undefined) delete process.env.EARVELDAJA_RULES_DIR;
@@ -219,7 +220,7 @@ describe("LHV MCP statement through process_camt053", () => {
     const server = createMockToolServer();
     registerProcessBankInputTool(server, api, context, {});
     const handler = getRegisteredToolHandler(server, "process_bank_input");
-    const inline = lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS }));
+    const inline = lhvInline(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 0 }));
     const prepare = await handler({ mode: "prepare", file_path: inline, statement_period: PERIOD });
     const text = prepare.content[0]!.text;
     expect(prepare.isError).not.toBe(true);

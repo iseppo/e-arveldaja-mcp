@@ -130,7 +130,14 @@ export interface Camt08FixtureEntry {
 const xmlEscape = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 /** A SYNTHETIC camt.053.001.08 statement (LHV layout: ValDt/DtTm, Pty-wrapped parties). */
-export function camt08Xml(options: { iban?: string; from: string; to: string; entries: Camt08FixtureEntry[] }): string {
+export function camt08Xml(options: {
+  iban?: string;
+  from: string;
+  to: string;
+  entries: Camt08FixtureEntry[];
+  /** Signed EUR closing balance (CLBD dated `to`); none by default. */
+  closing?: number;
+}): string {
   const entries = options.entries.map((entry) => {
     const legs = entry.legs ?? [{ amount: entry.amount, counterparty: entry.counterparty, text: entry.text, reference: entry.reference, ref: entry.ref }];
     const details = legs.map((leg) => {
@@ -156,13 +163,15 @@ export function camt08Xml(options: { iban?: string; from: string; to: string; en
         </NtryDtls>
       </Ntry>`;
   }).join("");
+  const closing = options.closing === undefined ? "" : `
+      <Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="EUR">${Math.abs(options.closing).toFixed(2)}</Amt><CdtDbtInd>${options.closing < 0 ? "DBIT" : "CRDT"}</CdtDbtInd><Dt><Dt>${options.to}</Dt></Dt></Bal>`;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">
   <BkToCstmrStmt>
     <Stmt>
       <Id>synthetic-stmt</Id>
       <FrToDt><FrDtTm>${options.from}T00:00:00</FrDtTm><ToDtTm>${options.to}T23:59:59</ToDtTm></FrToDt>
-      <Acct><Id><IBAN>${options.iban ?? LHV_FIXTURE_IBAN}</IBAN></Id><Ccy>EUR</Ccy></Acct>${entries}
+      <Acct><Id><IBAN>${options.iban ?? LHV_FIXTURE_IBAN}</IBAN></Id><Ccy>EUR</Ccy></Acct>${closing}${entries}
     </Stmt>
   </BkToCstmrStmt>
 </Document>`;

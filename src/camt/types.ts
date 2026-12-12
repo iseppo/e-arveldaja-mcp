@@ -247,6 +247,8 @@ export interface CamtImportProjection {
   statementMetadata: CamtStatementMetadata;
   descriptors: CamtCreateDescriptor[];
   skipped: CamtSkippedRow[];
+  /** §3: the statement is an LHV MCP statement or the books hold LHV MCP rows in range (exact match + balance gate). */
+  crossSourceMode: boolean;
   repeatedBankReferences: Set<string>;
   totalStatementEntries: number;
   eligibleEntries: number;

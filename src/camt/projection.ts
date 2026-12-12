@@ -19,19 +19,18 @@ import {
 import { camtIbanOmissionEvidence, isCamtIbanOmissionEligible } from "./iban-omission.js";
 import {
   CAMT_DAY_REVIEW_CODES,
-  CAMT_LEGACY_ROW_DAY,
+  CAMT_SPLIT_ENTRY_DAY,
   CROSS_SOURCE_AMBIGUOUS,
-  coversSettlementWindow,
   dayHoldReason,
   findCrossSourceMatches,
   findDayHolds,
-  lhvSourcedDays,
+  isCrossSourceSituation,
+  type CamtCrossSourceAmbiguity,
   type CamtCrossSourceProof,
   type CamtDayHold,
 } from "./day-reconciliation.js";
 import {
   buildCamtJournalCoverageContext,
-  type CamtJournalCoverageContext,
   checkCamtDuplicateRegistration,
   classifyCamtJournalCoverage,
   findCamtNativeImportMatch,
@@ -98,116 +97,45 @@ function enrichWithDuplicates(
 }
 
 /**
- * P2/P3 (§3.2) after P1: an entry proven to be a ledger row of the other
- * statement source becomes a duplicate of exactly that row; an entry whose
- * edge is not unique is returned as ambiguous (review).
+ * Rule 1 (§3.2) after P1, in a cross-source situation only: an entry exactly
+ * and uniquely matched to a ledger row of the other source becomes a
+ * duplicate of that row; one a row could be but not uniquely is ambiguous.
  */
 export function applyCrossSourceMatches(
   parsed: CamtParseResult,
   ledgerTransactions: readonly Transaction[],
   selectedDimensionId: number,
-): { parsed: CamtParseResult; proofs: Map<ParsedCamtEntry, CamtCrossSourceProof>; ambiguous: Map<ParsedCamtEntry, number[]> } {
-  const consumed = new Set(parsed.entries.flatMap(entry => entry.duplicate ? entry.duplicate_transaction_ids : []));
-  const result = findCrossSourceMatches({
-    entries: parsed.entries,
-    ledger: ledgerTransactions,
-    dimension: selectedDimensionId,
-    consumed,
-    ...(parsed.statement_metadata.provisional_day !== undefined ? { provisionalDay: parsed.statement_metadata.provisional_day } : {}),
-  });
+  crossSource: boolean,
+): { parsed: CamtParseResult; proofs: Map<ParsedCamtEntry, CamtCrossSourceProof>; ambiguous: Map<ParsedCamtEntry, CamtCrossSourceAmbiguity> } {
   const proofs = new Map<ParsedCamtEntry, CamtCrossSourceProof>();
-  const ambiguous = new Map<ParsedCamtEntry, number[]>();
+  const ambiguous = new Map<ParsedCamtEntry, CamtCrossSourceAmbiguity>();
+  if (!crossSource) return { parsed, proofs, ambiguous };
+  const consumed = new Set(parsed.entries.flatMap(entry => entry.duplicate ? entry.duplicate_transaction_ids : []));
+  const result = findCrossSourceMatches({ entries: parsed.entries, ledger: ledgerTransactions, dimension: selectedDimensionId, consumed });
   const entries = parsed.entries.map(entry => {
     const proof = result.matches.get(entry);
     const ambiguousRows = result.ambiguous.get(entry);
-    // A second CAMT booking can fall outside the file, or an older CAMT leg's
-    // aggregate outside the MCP period. Check the original statement, including
-    // entries already held by journal review, before consuming a ledger row.
-    if (proof && ((proof.proof === "P3" || entry.source !== "lhv") &&
-        (parsed.partial_page || !coversSettlementWindow(parsed.statement_metadata, entry.date)) ||
-        proof.proof === "P3" && parsed.entries.some(other => other !== entry && other.date === entry.date))) {
-      ambiguous.set(entry, [proof.transaction_id]);
-      // Retain the legacy candidate for the whole-day hold, never as a duplicate.
-      if (proof.proof === "P3") proofs.set(entry, proof);
-      return entry;
-    }
     const updated = proof ? { ...entry, duplicate: true, duplicate_transaction_ids: [proof.transaction_id] } : entry;
     if (proof) proofs.set(updated, proof);
-    if (ambiguousRows) ambiguous.set(updated, [...new Set(ambiguousRows)].sort((left, right) => left - right));
+    if (ambiguousRows) ambiguous.set(updated, ambiguousRows);
     return updated;
   });
   return { parsed: { ...parsed, entries, summary: summarizeEntries(entries) }, proofs, ambiguous };
-}
-
-/**
- * Cross-source context: an LHV MCP entry, or any entry on a day whose books
- * hold an LHV MCP row. There a ledger row found only by amount, direction and
- * name (the native-import match, an own-transfer journal) is no proof of the
- * movement (§3.2): the entry is reviewed and the row stays unmatched.
- */
-export function camtHeuristicMatchIsNoProof(entry: ParsedCamtEntry, lhvDays: ReadonlySet<string>): boolean {
-  return entry.source === "lhv" || lhvDays.has(entry.date);
-}
-
-/**
- * Ledger rows a statement entry accounts for: its P1/P2/P3 match, the row
- * e-arveldaja's own bank import created for it, or the row whose registration
- * journal already books it (outside cross-source context only for the
- * amount-based ones). Everything else on the entry's day is unmatched.
- */
-export function camtConsumedLedgerIds(
-  entries: readonly ParsedCamtEntry[],
-  context: CamtJournalCoverageContext,
-  lhvDays: ReadonlySet<string> = new Set(),
-): Set<number> {
-  const consumed = new Set<number>();
-  for (const entry of entries) {
-    if (entry.duplicate) {
-      for (const id of entry.duplicate_transaction_ids) consumed.add(id);
-      continue;
-    }
-    const coverage = classifyCamtJournalCoverage(entry, context);
-    const noProof = camtHeuristicMatchIsNoProof(entry, lhvDays);
-    const nativeMatch = findCamtNativeImportMatch(entry, coverage, context);
-    if (nativeMatch) {
-      if (!noProof) consumed.add(nativeMatch.transaction_id);
-      continue;
-    }
-    if (coverage.kind === "none" || coverage.kind === "review") continue;
-    if (coverage.kind === "inter_account" && noProof) continue;
-    for (const journalId of coverage.journal_ids) {
-      const journal = context.journalsById.get(journalId);
-      if (journal?.operation_type === "TRANSACTION" && journal.operations_id != null &&
-        context.sameDimensionTransactions.has(journal.operations_id)) {
-        consumed.add(journal.operations_id);
-      }
-    }
-  }
-  return consumed;
 }
 
 /** §3.3: the days of `entries` on which nothing may be created. */
 export function computeCamtDayHolds(input: {
   readonly parsed: CamtParseResult;
   readonly entries: readonly ParsedCamtEntry[];
-  readonly ledgerTransactions: readonly Transaction[];
-  readonly dimension: number;
-  readonly context: CamtJournalCoverageContext;
   readonly pendingDays?: ReadonlySet<string>;
-  /** The cross-source proofs of `parsed` (P3 days hold, see findDayHolds). */
-  readonly proofs: ReadonlyMap<ParsedCamtEntry, CamtCrossSourceProof>;
 }): Map<string, CamtDayHold> {
-  const legacyMatchDays = new Set([...input.proofs].filter(([, proof]) => proof.proof === "P3").map(([entry]) => entry.date));
   return findDayHolds({
     entries: input.entries,
-    ledger: input.ledgerTransactions,
-    dimension: input.dimension,
-    consumed: camtConsumedLedgerIds(input.parsed.entries, input.context, lhvSourcedDays(input.ledgerTransactions, input.dimension)),
     ...(input.parsed.statement_metadata.provisional_day !== undefined ? { provisionalDay: input.parsed.statement_metadata.provisional_day } : {}),
     ...(input.pendingDays !== undefined ? { pendingDays: input.pendingDays } : {}),
-    legacyMatchDays,
   });
 }
+
 
 const CAMT_DUPLICATE_JOURNAL_CONFLICT = "camt_duplicate_journal_conflict";
 const CAMT_NATIVE_IMPORT_MATCH = "camt_native_import_match";
@@ -389,8 +317,11 @@ function applyReviewAcknowledgements(
 
 export async function computeCamtImportProjection(input: CamtProjectionInput): Promise<CamtImportProjection> {
   const { loaded, accountsDimensionsId, dateFrom, dateTo, ledgerTransactions, resolveClient, reportProgress } = input;
+  // §3: the exact match and (executor) the balance gate apply only when the
+  // statement is an LHV MCP statement or the books hold LHV MCP rows near its dates.
+  const crossSourceMode = isCrossSourceSituation(loaded.entries, ledgerTransactions, accountsDimensionsId, loaded.statement_metadata.period);
   const crossSource = applyCrossSourceMatches(
-    enrichWithDuplicates(loaded, ledgerTransactions, accountsDimensionsId), ledgerTransactions, accountsDimensionsId);
+    enrichWithDuplicates(loaded, ledgerTransactions, accountsDimensionsId), ledgerTransactions, accountsDimensionsId, crossSourceMode);
   const parsed = crossSource.parsed;
   const journalCoverage = buildCamtJournalCoverageContext({
     snapshot: input.journalCoverage,
@@ -399,7 +330,6 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     ledgerTransactions,
   });
   const existingTransactions = ledgerTransactions;
-  const lhvDays = lhvSourcedDays(ledgerTransactions, accountsDimensionsId);
   const filteredEntries = parsed.entries.filter(entry => {
     if (dateFrom && entry.date < dateFrom) return false;
     if (dateTo && entry.date > dateTo) return false;
@@ -463,18 +393,21 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       });
       continue;
     }
-    const ambiguousRows = crossSource.ambiguous.get(entry);
-    if (ambiguousRows) {
-      const legacy = crossSource.proofs.get(entry)?.proof === "P3";
+    const ambiguity = crossSource.ambiguous.get(entry);
+    if (ambiguity) {
+      const list = ambiguity.ids.join(", ");
       skipped.push({
         date: entry.date,
         amount: entry.amount,
         bank_reference: entry.bank_reference,
-        duplicate_transaction_ids: ambiguousRows,
-        reason: `The statement does not uniquely identify this movement (transaction ${ambiguousRows.join(", ")}). ` +
-          (legacy ? "An older CAMT row could be one leg of a split payment. " : "") +
-          "Not created or counted as booked. Compare the full settlement window with the bank statement.",
-        skip_code: legacy ? CAMT_LEGACY_ROW_DAY : CROSS_SOURCE_AMBIGUOUS,
+        duplicate_transaction_ids: ambiguity.ids,
+        reason: ambiguity.kind === "split_entry"
+          ? `This statement entry is split into ${entry.leg_count} legs, which never match rows of the other statement source. Not created or counted as booked; compare it with the bank statement.`
+          : ambiguity.kind === "split_legs"
+            ? `The books hold split legs of a CAMT entry on ${entry.date} (transaction ${list}); this movement may be their total, which never matches a leg. Not created or counted as booked; compare the day with the bank statement.`
+            : `More than one statement entry or ledger row has this date, amount, direction, reference and text${list ? ` (transaction ${list})` : ""}. ` +
+              "Not created or counted as booked; compare it with the bank statement.",
+        skip_code: ambiguity.kind === "split_entry" ? CAMT_SPLIT_ENTRY_DAY : CROSS_SOURCE_AMBIGUOUS,
       });
       continue;
     }
@@ -512,9 +445,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         duplicate_transaction_ids: entry.duplicate_transaction_ids,
         reason: proof === undefined
           ? "Existing transaction matched by bank reference"
-          : proof.proof === "P2"
-            ? "Existing transaction from the other statement source matched by settlement time, amount, direction and text"
-            : "Existing transaction from a CAMT import matched by amount, direction, counterparty, reference and full text",
+          : "Existing transaction from the other statement source matched by date, amount, direction, payment reference and full text",
       });
       continue;
     }
@@ -559,8 +490,9 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // A row e-arveldaja's own bank import created reads back with no bank
     // reference; its registration journal is then the only scan hit.
     const nativeMatch = findCamtNativeImportMatch(entry, coverage, journalCoverage);
-    const heuristicCoverage = nativeMatch !== undefined || coverage.kind === "inter_account";
-    if (heuristicCoverage && camtHeuristicMatchIsNoProof(entry, lhvDays)) {
+    // Across sources a row found only by amount, direction and name (the
+    // native-import match, an own-transfer journal) is no proof: review.
+    if (crossSourceMode && (nativeMatch !== undefined || coverage.kind === "inter_account")) {
       const ids = nativeMatch ? [nativeMatch.journal_id] : coverage.kind === "inter_account" ? coverage.journal_ids : [];
       skipped.push({
         date: entry.date,
@@ -568,8 +500,8 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: nativeMatch ? [nativeMatch.transaction_id] : [],
         journal_ids: ids,
-        reason: `A booked row of ${entry.date} has this amount, direction and counterparty (journal ${ids.join(", ")}), but on a day with rows from ` +
-          "the LHV MCP that is no proof it is this movement. Not created and not skipped; compare that day with the bank statement.",
+        reason: `A booked row of ${entry.date} has this amount, direction and counterparty (journal ${ids.join(", ")}), but across statement sources ` +
+          "that is no proof it is this movement. Not created and not skipped; compare it with the bank statement.",
         skip_code: CROSS_SOURCE_AMBIGUOUS,
       });
       continue;
@@ -668,15 +600,11 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
 
   applyReviewAcknowledgements(skipped, acknowledgeable, parsed.entries, accountsDimensionsId, input.reviewAcknowledgements ?? [], input.otherStatementOccurrences, input.statementDigest);
 
-  // §3.3: a day whose books hold an unmatched row creates nothing.
+  // §3.3/§3.10: a pending write, the provisional day or a booking-date mismatch creates nothing that day.
   const dayHolds = computeCamtDayHolds({
     parsed,
     entries: filteredEntries,
-    ledgerTransactions,
-    dimension: accountsDimensionsId,
-    context: journalCoverage,
     ...(input.pendingDays !== undefined ? { pendingDays: input.pendingDays } : {}),
-    proofs: crossSource.proofs,
   });
   const createdPerDay = new Map<string, number>();
   for (const descriptor of descriptors) {
@@ -691,7 +619,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       amount: entry.amount,
       bank_reference: entry.bank_reference,
       duplicate_transaction_ids: [],
-      reason: dayHoldReason(hold.code, entry.date, hold.unmatched_ledger_transaction_ids),
+      reason: dayHoldReason(hold.code, entry.date),
       skip_code: hold.code,
       reconciliation: {
         day: entry.date,
@@ -707,6 +635,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     statementMetadata: parsed.statement_metadata,
     descriptors: keptDescriptors,
     skipped,
+    crossSourceMode,
     repeatedBankReferences,
     totalStatementEntries: parsed.entries.length,
     eligibleEntries: filteredEntries.length,
