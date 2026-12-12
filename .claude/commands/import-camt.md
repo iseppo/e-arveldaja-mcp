@@ -58,15 +58,14 @@ When the LHV MCP is connected (its `get_account_statement` tool is in your tool 
 - Rows from the LHV MCP never get a client; reconciliation sets it from the matched invoice. `accounting_inbox` does not read MCP statements: use this workflow for them.
 - A `tips` entry with `id: "lhv_mcp_available"` is a one-time pointer to the LHV MCP. Pass it on to the user only when no LHV tools are in your tool list; it changes nothing in the plan.
 
-CAMT files and MCP statements can be mixed and overlap. A row already in the books is skipped with its transaction ID. A row is created only when nothing else is left unexplained on its day. Otherwise every new row of that day is held for review, also for CAMT-only users when the day holds a hand-made row:
-- `cross_source_unreconciled_day`: the books hold rows that day that no statement row accounts for (`reconciliation.unmatched_ledger_transaction_ids`, hand-made, from another source, or edited).
-- `cross_source_ambiguous`: a row matches several stored rows (same-second twins).
-- `camt_split_entry_day`: a CAMT entry split into several legs, on a day that already has rows in the books.
-- `camt_legacy_row_day`: a row was matched to one an older release stored, which may be one part of a split entry; nothing else that day is created.
+CAMT files and MCP statements can be mixed and overlap. A row already in the books is skipped with its transaction ID: the same source by bank reference, the other source only by one exact match (date, amount, direction, payment reference and full text). When an MCP statement is imported, or the books hold MCP rows near a CAMT file's dates, new rows are created only if the closed range's closing balance equals the books plus those rows to the cent; otherwise all of them are held:
+- `cross_source_balance_gate`: the balance does not reconcile (the reason names the difference), or the range ends today (no closing balance).
+- `cross_source_ambiguous`: more than one stored or statement row has that key, or a split CAMT entry's legs are stored that day.
+- `camt_split_entry_day`: a CAMT entry split into legs, which never match MCP rows.
 - `camt_booking_date_mismatch`: a CAMT booking date that is not the settlement day.
-- `write_outcome_pending`: an earlier write that day in this server process ended without a known outcome; check the ledger for it.
+- `write_outcome_pending`: an earlier write near that day in this server process ended without a known outcome; check the ledger for it.
 - `changed_since_preview` at execute: the books changed after the preview; nothing was written for that row, so run a fresh dry run.
-Compare that day with the bank statement. When a movement is really missing from the books, offer to create it inline after approval<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
+Compare the period with the bank statement. When a movement is really missing from the books, offer to create it inline after approval<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
  (`create_transaction` as for a held row above)
@@ -193,7 +192,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
 `result.execution.held` rows with those `skip_code`s or a partial-legacy `review_note`
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->)
-- rows held for day reconciliation (`cross_source_unreconciled_day`, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_legacy_row_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`), with the unmatched ledger transaction IDs of each day
+- rows held by the cross-source checks (`cross_source_balance_gate` with its difference, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`)
 - rows created with a review note (unsplit entries: <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 

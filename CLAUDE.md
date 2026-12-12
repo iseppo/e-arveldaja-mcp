@@ -631,80 +631,60 @@ legitimate identical payments are possible).
   warning is suppressed as an FX mismatch), and on `execute` the per-dimension
   closing balance is persisted to `statement-balances.json` in the accounting
   bundle (bundle mode only; skipped with a note under single-file rules mode).
-- **LHV MCP statements and the day rule** (`src/lhv/statement-adapter.ts`,
-  `src/camt/day-reconciliation.ts`). `process_camt053` / `process_bank_input`
-  accept an LHV MCP `get_account_statement` answer (`base64:json:<data>` or a
-  `.json` file) plus the plan-bound `statement_period`; it is adapted into a
+- **LHV MCP statements: exact match + balance gate** (`src/lhv/statement-adapter.ts`,
+  `src/camt/day-reconciliation.ts`, `crossSourceBalanceGate` in
+  `src/camt/executor.ts`). `process_camt053` / `process_bank_input` accept an
+  LHV MCP `get_account_statement` answer (`base64:json:<data>` or a `.json`
+  file) plus the plan-bound `statement_period`; it is adapted into a
   `CamtParseResult` (`source: "lhv"` entries, `LHVT<id>` references,
   `settlement_time`) and runs the CAMT pipeline. A closed range must balance
   (`lhv_statement_unbalanced`); today is `provisional_day`. Markers carry
   `src=lhv`, `t=` (settlement second, dropped first on a short budget) and
-  `l=` (split leg), all under `sig`. A statement entry is skipped only on a
-  unique proof: P1 source-scoped bank reference (journal labels too: a label
-  counts only for the source of the journal's own marked bank row; a label of
-  unknown source never proves an LHV entry), P2 equal `t=` + amount +
-  direction + byte-identical text (+ IBAN/reference), only when no other
-  row of that second, amount and direction exists on either side, regardless
-  of booking date (a row without a
-  settlement time counts in every second of its day, and no other row of that
-  amount and direction without a settlement time, matched or not, is within the
-  settlement window), P3 an LHV entry against a
-  trusted, uncut legacy CAMT marker (only when no other row of that amount and
-  direction, matched or not, is within the settlement window); each edge must be the only one of its entry
-  and its row. Split legs can differ in amount from their aggregate. A same-direction
-  CAMT split in the window with no settlement time or the same settlement second
-  blocks P2. Another same-direction LHV entry on a different day in the window
-  blocks P3 because the stored row may be a legacy leg of that entry.
-  Incoming CAMT P2 requires seven full days on each side of the match.
-  Incoming LHV P3 needs eight because old CAMT rows retain only the written
-  booking date, which can differ from the Tallinn date by one day. Allow
-  this extra day when checking LHV entries against timeless ledger rows
-  and when a date mismatch could hide a competing CAMT booking.
-  For CAMT, each declared
-  `MsgPgntn` or `StmtPgntn` must identify page 1 as the last page. Period
-  bounds with an explicit offset must fall strictly outside the window
-  both as written and in Europe/Tallinn. Any other same-day
-  statement entry also sends P3 to review even if already held by a journal.
-  A reference-free own transfer still checks the journal's statement source.
-  An LHV marker whose signature no longer verifies still triggers holds in
-  the settlement window and its journal label forces review for either source.
-  For an LHV entry, or any entry on a day with a row claiming LHV origin,
-  the native-import match and an own-transfer (Lane B) journal are no proof:
-  the entry is `cross_source_ambiguous` and the row stays unmatched
-  (`camtHeuristicMatchIsNoProof`). Per (dimension, date), any unmatched ledger row holds every new
-  entry of that day for review (`cross_source_unreconciled_day`; when one side has
-  no settlement time, any unmatched other-source row of the same direction (any
-  amount, so split legs count) within ±`CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS` (7,
-  the assumed maximum booking-to-settlement gap) holds it too: an LHV entry
-  looks at non-LHV rows without `t=`, a CAMT entry without a settlement time only
-  at LHV rows; a pending write of this process holds every day of its window
-  as `write_outcome_pending`; also
-  `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`,
-  `write_outcome_pending`; `camt_legacy_row_day` when a P3 match consumed a
-  legacy row, which may be a leg stored before `l=`; when that holds another
-  entry of the day, the P3-matched entry is reviewed with the same code too). Execute re-reads the
-  ledger and journals under the row lock before every create and re-runs this
-  on that read, leaving out the run's own rows (`changed_since_preview`). Every create (also an
-  indeterminate one, or one whose answer does not decode) records its day in an
-  in-process pending set (`src/camt/pending-writes.ts`, keyed by the API server +
-  statement IBAN, not the credential), kept for the rest of the process: the day
-  is pending whenever a fresh list read does not show the row's id; a record
-  without an id (timeout, undecodable answer) stays pending for the whole
-  process, since no row can be proven to be its row. MCP rows never set `clients_id`; acknowledgements never
-  apply to them; `accounting_inbox` does not read them. The one-time LHV MCP tip
-  (`src/lhv/lhv-tip.ts`) is presentation only, never on execute.
-  **Threat model:** the day rule, the pre-write re-check and the pending set are
-  in-process. Two server processes importing the same bank account at the same
-  time are out of scope (the per-company write lock is in-process); a restart
-  clears the pending set, which is accepted because a restart takes longer than
-  the commit delay it guards against. Hand-editing a stored row's description to
-  remove its import marker (`src=`, `sig=`) is also out of scope: such a row
-  can then be matched as if it came from the other source. Known gap (owner
-  accepted): a V1-era CAMT row whose text was cut on a whitespace run can be
-  P3-matched to a different same-day MCP payment with that head text while the
-  real one is held (`camt_legacy_row_day`); nothing is created twice, and the
-  closing-balance tripwire on the dry run shows the gap (live-checked on a
-  synthetic run: difference = the held row) until the held row is resolved.
+  `l=` (split leg), all under `sig`. **Cross-source situation**
+  (`isCrossSourceSituation`): the statement is an LHV MCP statement, or the
+  books hold a row claiming LHV origin on the dimension within the statement's
+  dates/period ±`CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS` (7). Otherwise (CAMT-only)
+  the import behaves as before this feature. In a cross-source situation:
+  (1) after P1 (source-scoped bank reference; journal labels count only for
+  the source of the journal's own marked row), an entry is already booked when
+  exactly one unmatched ledger row of the other source (or an unmarked row) has
+  the same date, amount, direction, payment reference (LHV customerReference ⇔
+  CAMT viitenumber, both empty = equal, a CAMT EndToEndId fallback counts as no
+  reference) and byte-identical text, the settlement seconds agree when both
+  sides have one, and no other statement entry or ledger row shares that key.
+  Candidates exclude split legs (`l=`), untrusted/poisoned markers and possibly
+  cut texts (a description at the cap without `t=`, or a stored text another
+  entry of that date and amount extends). A shared key is `cross_source_ambiguous`;
+  a split CAMT entry is `camt_split_entry_day`; an entry of the other source on a
+  day with stored split legs of its direction is `cross_source_ambiguous`. The
+  native-import match and an own-transfer journal are no proof there (review);
+  journal coverage reviews stay. (2) Balance gate: the remaining creates happen
+  only when the statement's closing balance equals `checkStatementClosingBalance`
+  (booked + PROJECT rows, opening fold; `strict`: a PROJECT row of unknown
+  direction, an opening without a dimension or a non-EUR balance fails) plus
+  their signed sum, to the cent; otherwise every create becomes
+  `cross_source_balance_gate` (reason names the difference). No closing balance
+  (range ends today) → no creates. (3) Execute re-reads the ledger and journals
+  under the row lock before every create, re-runs (1) on that read leaving out
+  the run's own rows (`changed_since_preview`) and re-runs the gate with the
+  rows still to create (drift `cross_source_balance_gate`). Day holds in every
+  mode: `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`.
+  Every create (also an indeterminate one, or one whose answer does not decode)
+  records its day in an in-process pending set (`src/camt/pending-writes.ts`,
+  keyed by the API server + statement IBAN, not the credential), kept for the
+  rest of the process: days within the settlement window of a record are
+  pending whenever a fresh list read does not show its id; a record without an
+  id stays pending for the whole process. MCP rows never set `clients_id`;
+  acknowledgements never apply to them; `accounting_inbox` does not read them.
+  The one-time LHV MCP tip (`src/lhv/lhv-tip.ts`) is presentation only, never
+  on execute. **Residual risk (owner accepted 2026-12-12):** a duplicate can
+  only slip through if a different movement missing from the books — typically
+  one the same import holds for review — offsets it with exactly the same
+  signed amount (or total) in the same period. **Threat model:** the re-check
+  and the pending set are in-process. Two server processes importing the same
+  bank account at the same time are out of scope (the per-company write lock is
+  in-process); a restart clears the pending set. Hand-editing a stored row's
+  description to remove its import marker is also out of scope.
 - **Receipt attachment digests**: every successful purchase-invoice document
   upload (receipt batch, PDF / document booking, `attach_document`) records
   `{ sha256, entity_id, … }` in `receipt-attachment-digests.json` in the same
