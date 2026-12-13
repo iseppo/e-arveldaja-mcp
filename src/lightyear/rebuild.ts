@@ -390,6 +390,16 @@ export function compareWithBooks(
   scope: CompareScope,
   statementTransfers: ReadonlyArray<{ month: string; cents: number }> = [],
 ): CompareResult {
+  // This simulation has individual journal numbers and fee-exclusive purchases.
+  // Check whole months even for a comparison ending before the month-end entry.
+  for (const journal of liveJournals) {
+    const number = journal.document_number?.trim();
+    if (journal.is_deleted || !number?.startsWith("LY:MONTH:")) continue;
+    const month = number.slice(-7);
+    if (!/^\d{4}-\d{2}$/.test(month) || (month >= scope.from.slice(0, 7) && month <= scope.to.slice(0, 7))) {
+      throw new Error("Per-trade comparison cannot reconcile monthly Lightyear journals. Compare the archived monthly summary with the statement and ledger before drawing conclusions about missing trades.");
+    }
+  }
   const cells = new Map<string, AccountMonthDiff>();
   const cell = (posting: ScopedPosting, month: string) => {
     const id = `${posting.accounts_id}|${posting.accounts_dimensions_id ?? ""}|${month}`;

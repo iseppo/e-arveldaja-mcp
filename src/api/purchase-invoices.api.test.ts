@@ -54,6 +54,22 @@ function h05Api(get: ReturnType<typeof vi.fn>) {
 describe("reviewed PDF draft register guard", () => {
   beforeEach(() => cache.invalidate());
   it.each([
+    ["phantom USD VAT", true, { cl_currencies_id: "USD", currency_rate: 1.25, base_net_price: 50, base_vat_price: 30, base_gross_price: 80 }, { base_total_net_price: 80 }],
+    ["wrong USD row", true, { cl_currencies_id: "USD", currency_rate: 1.25, base_net_price: 80, base_vat_price: 0, base_gross_price: 80 }, { base_total_net_price: 8000 }],
+    ["wrong USD gross", true, { cl_currencies_id: "USD", currency_rate: 1.25, base_net_price: 8000, base_vat_price: 0, base_gross_price: 8000 }, { base_total_net_price: 8000 }],
+    ["reverse rates", true, {}, { reversed_vat_id: 1, vat_rate_dropdown: "24", vat_rate: 999, vat_amount: 999 }],
+    ["folded rates", false, { gross_price: 1099, base_gross_price: 1099 }, { vat_rate_dropdown: "24", vat_rate: 0, vat_amount: 999 }],
+    ["folded zero rate", false, { gross_price: 1099, base_gross_price: 1099 }, { vat_rate_dropdown: "0", vat_amount: 999 }],
+    ["reverse VAT", true, {}, { reversed_vat_id: 1, vat_amount: -999, project_no_vat_gross_price: 550 }],
+    ["folded VAT", false, { gross_price: 1099, base_gross_price: 1099 }, { vat_rate_dropdown: "24", vat_amount: 999 }],
+  ] as const)("blocks contradictory %s before register", async (_label, registered, header, line) => {
+    const invoice = h05Invoice({ net_price: 100, gross_price: 100, vat_price: 0, base_gross_price: 100, base_vat_price: 0,
+      ...header, items: [{ ...h05Invoice().items[0], vat_rate_dropdown: "0", vat_amount: 0, ...line }] });
+    const { api, patch } = h05Api(vi.fn().mockResolvedValue(invoice));
+    await expect(api.confirmWithTotals(1, registered)).rejects.toThrow();
+    expect(patch).not.toHaveBeenCalled();
+  });
+  it.each([
     { clients_id: 99 }, { notes: "changed" }, { gross_price: 777 },
     { currency_rate: 2 }, { future_material_field: "changed" },
     { status: "CONFIRMED" }, { id: 2 },
@@ -217,7 +233,12 @@ describe("H05 default preservation", () => {
     ["mixed ordinary + reverse charge", true, h05Invoice({ net_price: 150, vat_price: 24, gross_price: 174, base_net_price: 150, base_vat_price: 24, base_gross_price: 174, items: [
       { ...h05Invoice().items[0], vat_amount: 24 }, { ...h05Invoice().items[0], id: 12, total_net_price: 50, vat_amount: 12, reversed_vat_id: 1 },
     ] })],
-    ["non-EUR", true, h05Invoice({ cl_currencies_id: "USD", currency_rate: 0.92 })],
+    ["non-EUR", true, h05Invoice({ cl_currencies_id: "USD", currency_rate: 1.25, base_net_price: 80, base_vat_price: 19.19, base_gross_price: 99.19 })],
+    ["actual EUR settlement with a six-decimal rate", true, h05Invoice({
+      cl_currencies_id: "USD", currency_rate: 1.111111, net_price: 100000, gross_price: 100000, vat_price: 0,
+      base_gross_price: 90000, base_net_price: 90000, base_vat_price: 0,
+      items: [{ ...h05Invoice().items[0], total_net_price: 100000, vat_amount: 0, vat_rate_dropdown: "0", base_total_net_price: 90000 }],
+    })],
   ])("registers %s after one fresh read, without rewriting totals", async (_label, isVatRegistered, invoice) => {
     const get = vi.fn().mockResolvedValue(invoice);
     const { api, patch } = h05Api(get);
@@ -349,6 +370,44 @@ describe("H05 correction approval", () => {
       items: invoice.items.map(item => ({ ...item, cl_fringe_benefits_id: 1 })),
     });
     expect(patch).toHaveBeenNthCalledWith(2, "/purchase_invoices/1/register", {});
+  });
+
+  it.each([{ payment_status: "PAID" }, { transactions: [72] }, { settlements: [11] }, { journals: [10] }])(
+    "holds a linked or paid draft before the correction PATCH %j", async change => {
+      const invoice = h05Invoice();
+      const { api, patch } = h05Api(vi.fn().mockResolvedValueOnce(invoice).mockResolvedValue({ ...invoice, ...change }));
+      const approvedCorrection = await api.previewTotalsCorrection(1, true);
+      await expect(api.confirmWithTotals(1, true, { recalculateTotals: true, approvedCorrection })).rejects.toThrow();
+      expect(patch).not.toHaveBeenCalled();
+    });
+
+  it.each([{ payment_status: "PAID" }, { transactions: [72] }, { settlements: [11] }, { journals: [10] }])(
+    "does not register when the totals PATCH acquires a link %j", async change => {
+      const invoice = h05Invoice();
+      const get = vi.fn().mockResolvedValueOnce(invoice).mockResolvedValueOnce(invoice)
+        .mockResolvedValue({ ...invoice, vat_price: 24, gross_price: 124, base_vat_price: 24, base_gross_price: 124, ...change });
+      const { api, patch } = h05Api(get);
+      const approvedCorrection = await api.previewTotalsCorrection(1, true);
+      await expect(api.confirmWithTotals(1, true, { recalculateTotals: true, approvedCorrection }))
+        .rejects.toMatchObject({ code: "draft_changed", totalsUpdated: true });
+      expect(patch).toHaveBeenCalledTimes(1);
+    });
+
+  it.each([true, null, "false"])("never offers or registers an inactive draft with deletion flag %j", async is_deleted => {
+    const invoice = h05Invoice({ is_deleted });
+    const { api, patch } = h05Api(vi.fn().mockResolvedValue(invoice));
+    await expect(api.previewTotalsCorrection(1, true)).rejects.toMatchObject({ code: "draft_changed" });
+    await expect(api.confirmWithTotals(1, true, { expectedDraftFingerprint: draftFingerprint(invoice) }))
+      .rejects.toMatchObject({ code: "draft_changed" });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("holds changed payment links on the final registration read without a correction", async () => {
+    const invoice = h05Invoice({ vat_price: 24, gross_price: 124, base_vat_price: 24, base_gross_price: 124 });
+    const { api, patch } = h05Api(vi.fn().mockResolvedValueOnce(invoice).mockResolvedValue({ ...invoice, transactions: [72] }));
+    await expect(api.confirmWithTotals(1, true, { expectedDraftFingerprint: draftFingerprint(invoice) }))
+      .rejects.toMatchObject({ code: "draft_changed" });
+    expect(patch).not.toHaveBeenCalled();
   });
 
   it("holds a refused correction readback even without a separate duplicate-scan fingerprint", async () => {
@@ -732,6 +791,15 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
     expect(body.base_vat_price).toBe(0);
   });
 
+  it("verifies the same decimal half-cent conversion on the stored row as in the preview", async () => {
+    const { api, patch } = makeCreateApi([{ id: 1, total_net_price: 2.01, vat_amount: 0, base_total_net_price: 1.68 }]);
+    await api.createAndSetTotals({
+      ...baseData, cl_currencies_id: "USD", currency_rate: 1.2,
+      items: [{ custom_title: "SaaS", amount: 1, total_net_price: 2.01, vat_rate_dropdown: "0" }],
+    }, 0, 2.01, true);
+    expect(totalsPatch(patch).base_gross_price).toBe(1.68);
+  });
+
   it("auto-derives a VAT invoice's base trio from the rate and keeps it reconciled", async () => {
     const { api, patch } = makeCreateApi([{ id: 1, total_net_price: 100, vat_amount: 24 }]);
     await api.createAndSetTotals({
@@ -911,6 +979,20 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
   it("refuses a contradictory EUR row mirror before sending a draft", async () => {
     await expectRefusedBeforeCreate({ ...baseData, items: [item(100, "24", { base_total_net_price: 101 })] },
       24, 124, true, "purchase_totals_mismatch");
+  });
+
+  it("uses decimal half-up when the quoted rate gives exactly half a euro cent", () => {
+    const preview = previewPurchaseInvoiceTotals({
+      ...baseData, cl_currencies_id: "USD", currency_rate: 1.2, items: [item(2.01, "0")],
+    }, 0, 2.01, true);
+    expect(preview).toMatchObject({ ok: true, base: { net: 1.68, vat: 0, gross: 1.68 } });
+  });
+
+  it.each([[50, 30, 80], [80, 0, 8000]])("refuses a contradictory foreign base split or row (%s/%s/%s)", async (net, vat, row) => {
+    await expectRefusedBeforeCreate({
+      ...baseData, cl_currencies_id: "USD", currency_rate: 1.25, items: [item(100, "0", { base_total_net_price: row })],
+      base_net_price: net, base_vat_price: vat, base_gross_price: 80,
+    }, 0, 100, true, "purchase_totals_mismatch");
   });
 
   it("refuses EUR base amounts with the wrong sign even when the trio balances", async () => {

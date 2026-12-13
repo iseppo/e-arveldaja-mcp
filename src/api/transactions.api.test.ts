@@ -23,6 +23,7 @@ interface PatchCall {
   path: string;
   body: unknown;
 }
+const unpaid = { gross_price: 1488, cl_currencies_id: "EUR", status: "CONFIRMED", payment_status: "" };
 
 function makeClient(options: {
   getById?: (path: string) => unknown;
@@ -37,7 +38,8 @@ function makeClient(options: {
     get: vi.fn(async (path: string) => {
       const raw = options.getById?.(path);
       const value = path.startsWith("/transactions/") && raw && typeof raw === "object"
-        ? { status: "PROJECT", ...raw } : raw;
+        ? { status: "PROJECT", cl_currencies_id: "EUR", amount: 1488, ...raw }
+        : raw && typeof raw === "object" ? { ...unpaid, ...raw } : raw;
       return writtenClients.has(path) && value && typeof value === "object"
         ? { ...value, clients_id: writtenClients.get(path) }
         : value;
@@ -60,6 +62,110 @@ describe("TransactionsApi.confirm", () => {
   beforeEach(() => cache.invalidate());
 
   const unsigned = { id: 1, amount: 25, clients_id: 7, description: "Payment\n[e-arveldaja-mcp:camt iban=EE123]" };
+  it.each([
+    ["overpayment", "NOT_PAID", 30, [80]],
+    ["split overpayment", "", 30, [15, 15.01]],
+    ["unknown status", "UNKNOWN", 100, [80]],
+    ["no status", undefined, 100, [80]],
+    ["no total", null, undefined, [80]],
+  ] as const)("holds an invoice allocation with %s before client update", async (_case, payment_status, gross_price, amounts) => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount: 80, clients_id: null, cl_currencies_id: "EUR" }
+      : { id: 8, clients_id: 7, gross_price, payment_status } });
+    await expect(new TransactionsApi(client).confirm(1, amounts.map(amount => ({ related_table: "purchase_invoices", related_id: 8, amount }))))
+      .rejects.toMatchObject({ category: "transaction_material_drift", changed_fields: ["open_balance_unproven"] });
+    expect(patchCalls).toEqual([]);
+  });
+  it.each([
+    ["USD", 100, true], ["USD", 100.01, false], ["EUR", 80, true], ["EUR", 80.01, false], ["GBP", 10, false],
+  ] as const)("checks USD invoice distributions in %s for %s", async (currency, amount, allowed) => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount, clients_id: 7, cl_currencies_id: currency }
+      : { id: 8, clients_id: 7, cl_currencies_id: "USD", currency_rate: 1.25, gross_price: 100, base_gross_price: 80, payment_status: null } });
+    const call = new TransactionsApi(client).confirm(1, [{ related_table: "purchase_invoices", related_id: 8, amount }]);
+    if (allowed) await call;
+    else await expect(call).rejects.toMatchObject({ changed_fields: ["open_balance_unproven"] });
+    expect(patchCalls).toHaveLength(allowed ? 1 : 0);
+  });
+
+  it.each([
+    ["draft", {}, { status: "PROJECT" }],
+    ["void", {}, { status: "VOID" }],
+    ["unknown status", {}, { status: undefined }],
+    ["cash", {}, { paid_in_cash: true }],
+    ["unproven invoice rate", {}, { cl_currencies_id: "USD", gross_price: 100, base_gross_price: 80 }],
+    ["wrong invoice base", {}, { cl_currencies_id: "USD", currency_rate: 2, gross_price: 10, base_gross_price: 100 }],
+    ["missing currency", { cl_currencies_id: undefined }, {}],
+    ["unverified invoice currency", {}, { cl_currencies_id: undefined, base_gross_price: 80 }],
+    ["foreign nominal equal to EUR invoice", { cl_currencies_id: "GBP", currency_rate: 0.8, base_amount: 100 }, {}],
+    ["inconsistent foreign bank base", { cl_currencies_id: "GBP", currency_rate: 0.8, base_amount: 80 }, {}],
+    ["inconsistent euro bank base", { base_amount: 100 }, {}],
+  ] as const)("holds %s before either client or registration write", async (_label, bank, invoice) => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount: 80, clients_id: null, ...bank }
+      : { id: 8, clients_id: 7, gross_price: 80, payment_status: null, ...invoice } });
+    await expect(new TransactionsApi(client).confirm(1, [{ related_table: "purchase_invoices", related_id: 8, amount: 80 }]))
+      .rejects.toMatchObject({ category: "transaction_material_drift" });
+    expect(patchCalls).toEqual([]);
+  });
+
+  it.each(["purchase_invoices", "sale_invoices"])("checks deletion before changing the client or registering %s", async table => {
+    for (const is_deleted of [true, "false", 1, null]) {
+      const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+        ? { id: 1, amount: 80, clients_id: null }
+        : { id: 8, clients_id: 7, gross_price: 80, status: "CONFIRMED", payment_status: "NOT_PAID", is_deleted } });
+      await expect(new TransactionsApi(client).confirm(1, [{ related_table: table, related_id: 8, amount: 80 }]))
+        .rejects.toMatchObject({ category: "transaction_material_drift", changed_fields: ["is_deleted"], register_attempted: false });
+      expect(patchCalls).toEqual([]);
+    }
+  });
+
+  it.each([["EUR", true], ["GBP", false]] as const)("checks the units of a GBP split across EUR and %s", async (second, accepted) => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount: 80, cl_currencies_id: "GBP", currency_rate: 0.8, base_amount: 100, clients_id: null }
+      : { id: Number(path.split("/").pop()), clients_id: 7, gross_price: 50, cl_currencies_id: path.endsWith("/8") ? "EUR" : second } });
+    const call = new TransactionsApi(client).confirm(1, [8, 9].map(related_id => ({ related_table: "purchase_invoices", related_id, amount: 50 })));
+    if (accepted) await call;
+    else await expect(call).rejects.toMatchObject({ category: "transaction_material_drift" });
+    expect(patchCalls).toHaveLength(accepted ? 2 : 0);
+  });
+
+  it.each(["EUR", "GBP"])("caps a split across two unpaid invoices at the %s bank amount", async currency => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount: 80, cl_currencies_id: currency, clients_id: null }
+      : { id: Number(path.split("/").pop()), clients_id: 7, gross_price: 50, cl_currencies_id: currency } });
+    await expect(new TransactionsApi(client).confirm(1, [8, 9].map(related_id => ({ related_table: "purchase_invoices", related_id, amount: 50 }))))
+      .rejects.toMatchObject({ category: "transaction_material_drift" });
+    expect(patchCalls).toEqual([]);
+  });
+
+  it("accepts a verified six-decimal Wise settlement rate for an EUR allocation", async () => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount: 90000, clients_id: 7 }
+      : { id: 8, clients_id: 7, cl_currencies_id: "USD", gross_price: 100000, base_gross_price: 90000, currency_rate: 1.111111 } });
+    await new TransactionsApi(client).confirm(1, [{ related_table: "purchase_invoices", related_id: 8, amount: 90000 }]);
+    expect(patchCalls.map(p => p.path)).toEqual(["/transactions/1/register"]);
+  });
+
+  it.each(["PARTIALLY_PAID", "PAID"])("blocks invoice %s when there is no proven open balance", async payment_status => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount: 80, clients_id: 7 }
+      : { id: 8, clients_id: 7, gross_price: 100, payment_status, transactions: [101] } });
+    await expect(new TransactionsApi(client).confirm(1, [{ related_table: "purchase_invoices", related_id: 8, amount: 80 }]))
+      .rejects.toMatchObject({ category: "transaction_material_drift", changed_fields: ["open_balance_unproven"] });
+    expect(patchCalls).toEqual([]);
+  });
+
+  it.each(["transactions", "settlements"])("blocks changed invoice %s even with unchanged payment status", async field => {
+    let reads = 0;
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount: 80, clients_id: 7 }
+      : { id: 8, clients_id: 7, gross_price: 100, payment_status: "", [field]: ++reads === 1 ? [] : [101] } });
+    const api = new TransactionsApi(client);
+    await expect(api.confirm(1, [{ related_table: "purchase_invoices", related_id: 8, amount: 80 }]))
+      .rejects.toMatchObject({ category: "transaction_material_drift", changed_fields: [field] });
+    expect(patchCalls).toEqual([]);
+  });
   it.each(["accounts", "purchase_invoices"] as const)("allows a statement-checked manual %s confirmation without trusting the unsigned marker", async table => {
     const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
       ? unsigned : { id: Number(path.split("/").pop()), clients_id: 7 } });
@@ -228,14 +334,14 @@ describe("TransactionsApi.confirm", () => {
     ["before rollback", { status: "CONFIRMED" }],
     ["before rollback", { amount: 99 }],
   ] as const)("preserves changes %s (%j)", async (phase, edit) => {
-    const tx = { id: 3, clients_id: null as number | null, status: "PROJECT", amount: 10, is_deleted: false };
+    const tx = { id: 3, clients_id: null as number | null, status: "PROJECT", amount: 10, is_deleted: false, cl_currencies_id: "EUR" };
     const patches: string[] = [];
     const client = {
       cacheNamespace: "test",
       get: async (path: string) => {
         if (path === "/transactions/3") return { ...tx };
         if (phase === "before client update") Object.assign(tx, edit);
-        return { id: 88, clients_id: 42 };
+        return { ...unpaid, id: 88, clients_id: 42 };
       },
       patch: async (path: string, body: { clients_id: number | null }) => {
         patches.push(path);
@@ -1137,15 +1243,15 @@ describe("TransactionsApi.confirm reads the live client before registering", () 
 
   it("F4 concurrent auto-fix confirms never register under another invocation's client", async () => {
     const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-    const live = { id: 5, status: "PROJECT", clients_id: null as number | null };
+    const live = { id: 5, status: "PROJECT", clients_id: null as number | null, cl_currencies_id: "EUR", amount: 1000 };
     const registered: Array<{ invoice: number; journalClient: number | null }> = [];
     const client = {
       cacheNamespace: "test",
       get: vi.fn(async (path: string) => {
         await sleep(2);
         if (path === "/transactions/5") return { ...live };
-        if (path === "/sale_invoices/1") return { id: 1, clients_id: 42 };
-        if (path === "/sale_invoices/2") return { id: 2, clients_id: 99 };
+        if (path === "/sale_invoices/1") return { ...unpaid, id: 1, clients_id: 42 };
+        if (path === "/sale_invoices/2") return { ...unpaid, id: 2, clients_id: 99 };
         return undefined;
       }),
       post: vi.fn(),
@@ -1248,9 +1354,9 @@ describe("TransactionsApi.confirm reads the live client before registering", () 
         if (path === "/transactions/6") {
           txReads++;
           // First read: no client. After our update: another writer set 99.
-          return { id: 6, status: "PROJECT", clients_id: txReads <= 2 ? null : 99 };
+          return { id: 6, status: "PROJECT", clients_id: txReads <= 2 ? null : 99, cl_currencies_id: "EUR", amount: 1000 };
         }
-        if (path === "/sale_invoices/1") return { id: 1, clients_id: 42 };
+        if (path === "/sale_invoices/1") return { ...unpaid, id: 1, clients_id: 42 };
         return undefined;
       }),
       post: vi.fn(),
@@ -1284,7 +1390,7 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
   const IN = "WISE:TEST-IN capital [source_direction=IN]";
   function setup(description: string, extra: Record<string, unknown> = {}) {
     const { client, patchCalls } = makeClient({
-      getById: path => ({ id: Number(path.split("/").pop()), status: "PROJECT", clients_id: 7, date: "2026-06-12", cl_currencies_id: "EUR", description, ...extra }),
+      getById: path => ({ id: Number(path.split("/").pop()), status: path.startsWith("/transactions/") ? "PROJECT" : "CONFIRMED", clients_id: 7, date: "2026-06-12", cl_currencies_id: "EUR", description, ...extra }),
     });
     // Registered retained earnings 415.19.
     const context = {

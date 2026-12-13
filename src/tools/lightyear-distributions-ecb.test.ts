@@ -116,6 +116,33 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     mockedReadFileCapped.mockReset();
   });
 
+  it.each([
+    ["income_account", "Dividend"], ["interest_account", "Interest"], ["reward_account", "Reward"],
+    ["fund_distribution_account", "Distribution"], ["tax_account", "Dividend"], ["fee_account", "Dividend"],
+  ])("holds a broker account reused as %s", async (role, type) => {
+    const row = [...EUR_DIVIDEND];
+    row[4] = type;
+    if (role === "tax_account" || role === "fee_account") {
+      row[11] = "9.00";
+      row[role === "tax_account" ? 12 : 10] = "1.00";
+    }
+    loadStatement([row]);
+    const env = setup();
+    const dry = await env.run({ dry_run: true, [role]: 1120 });
+    expect(dry.payload.error).toBe("Account validation failed");
+    expect(dry.payload.plan_handle).toBeUndefined();
+    expect(env.create).not.toHaveBeenCalled();
+  });
+
+  it("holds an income credit that would cancel its own withheld tax", async () => {
+    loadStatement([NVDA_DIVIDEND]);
+    const env = setup();
+    const dry = await env.run({ dry_run: true, fx_source: "ecb", tax_account: 8330 });
+    expect(dry.payload.error).toBe("Account validation failed");
+    expect(dry.payload.plan_handle).toBeUndefined();
+    expect(env.create).not.toHaveBeenCalled();
+  });
+
   it("books the NVDA dividend and the ICSUSSDP distribution to the cent at the same-day ECB rate", async () => {
     loadStatement([ICSUSSDP_DISTRIBUTION, NVDA_DIVIDEND]);
     const env = setup();

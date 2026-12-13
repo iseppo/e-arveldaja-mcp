@@ -71,9 +71,9 @@ function storeView(store: ReturnType<typeof createUsdPoolStore>) {
 const withGains = { capital_gains_file: GAINS_PATH };
 
 const buy = (ts: string, ref: string, gross: string, fee = "0"): string[] =>
-  [ts, ref, "NVDA", "US67066G1040", "Buy", "1", "USD", "1", gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
+  [ts, ref, "NVDA", "US67066G1040", "Buy", "1", "USD", (Number(gross) - Number(fee)).toFixed(2), gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
 const sell = (ts: string, ref: string, gross: string, fee: string): string[] =>
-  [ts, ref, "AMD", "US0079031078", "Sell", "1", "USD", "1", gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
+  [ts, ref, "AMD", "US0079031078", "Sell", "1", "USD", gross, gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
 /** The capital-gains row a pool sell matches by identity (exact statement time, ticker, quantity). */
 const gain = (ts: string, cost: string, proceeds: string): string[] =>
   [ts, "AMD", "AMD", "US0079031078", "United States", "equity", "0", "1", cost, proceeds, (Number(proceeds) - Number(cost)).toFixed(2)];
@@ -432,6 +432,55 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
   const S_GAIN = gain("10/04/2026 10:00:00", "70.00", "80.08");
   const B = buy("20/04/2026 10:00:00", "OR-TESTFCB", "150.00");
   const fcTool = (options: Parameters<typeof setupPoolTool>[2] = {}) => tradesTool({ pool: [OPENING], fetch: rateFetch("1.25"), ...options });
+
+  it("holds contradictory retained sale proceeds before valuing a dependent buy", async () => {
+    load([S, B], [gain("10/04/2026 10:00:00", "5000.00", "9000.00")]);
+    const tool = fcTool();
+    const dry = await tool.run(withGains);
+    expect(dry.payload.created).toBe(0);
+    expect(reviewCode(dry.payload, S[1]!)).toBe("pool_sell_proceeds_conflict");
+    expect(tool.create).not.toHaveBeenCalled();
+  });
+
+  it("holds a conversion charging its fee in the wrong direction", async () => {
+    const ts = "10/04/2026 10:00:00";
+    const pair = convIn(ts, "CN-REVERSE", "101.00", "81.10", "0.30");
+    pair[0]![8] = "-80.50";
+    load([buy(ts, "OR-REVERSE", "101.00", "1.00"), ...pair]);
+    const tool = fcTool();
+    const dry = await tool.run();
+    expect(dry.payload.created).toBe(0);
+    expect(reviewCode(dry.payload, "OR-REVERSE")).toBe("conversion_amount_conflict");
+  });
+
+  it.each(["valid", "nonreciprocal", "missing", "fractional", "tax", "fee", "contradiction", "different_time", "different_day"])(
+    "values a USD balance buy with a rounding-invariant small conversion (%s)", async mode => {
+      const ts = "20/04/2026 10:00:00";
+      const legs = convIn(ts, "CN-TINY", "0.01", "0.01");
+      legs[0]![9] = "1.12070";
+      legs[1]![9] = "0.89229";
+      if (mode === "nonreciprocal") legs[1]![9] = "0.95";
+      if (mode === "missing") legs[1]![9] = "0";
+      if (mode === "fractional") legs[1]![8] = legs[1]![11] = "0.011";
+      if (mode === "tax") legs[1]![12] = "0.01";
+      if (mode === "fee") { legs[0]![8] = "-0.02"; legs[0]![10] = "0.01"; }
+      if (mode === "contradiction") { legs[0]![9] = "1.6"; legs[1]![9] = "0.625"; }
+      if (mode === "different_time") legs[0]![0] = "20/04/2026 09:59:59";
+      if (mode === "different_day") legs[0]![0] = legs[1]![0] = "19/04/2026 23:59:59";
+      load([buy(mode === "different_day" ? "20/04/2026 00:00:01" : ts, "OR-TINY", "100.01", "0.10"), ...legs]);
+      const env = fcTool();
+      const dry = await env.run({ dry_run: true });
+      if (mode === "valid") {
+        expect(dry.payload.created).toBe(1);
+        const { exec } = await env.book();
+        expect(exec.payload.created).toBe(1);
+        expect(poolTotals(env, 10000, 9000)).toEqual({ usd: 0, eur: 0 });
+        expect(journal(env, "OR-TINY")).toContainEqual({ accounts_id: 1120, type: "C", amount: 90.01 });
+      } else {
+        expect(dry.payload.created).toBe(0);
+        expect(env.create).not.toHaveBeenCalled();
+      }
+    });
 
   it("the S/B fixture books: sell €80 in, buy relieves €127.50", async () => {
     load([S, B], [S_GAIN]);
@@ -795,13 +844,18 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(env.create).not.toHaveBeenCalled();
   });
 
-  it.each(["date", "currency", "list currency", "postings", "two candidates", "wrong detail id", "valid"])("only suggests a uniquely proven recovery of an ambiguous EUR booking (%s)", async mode => {
+  it.each(["date", "currency", "list currency", "list date", "list postings", "postings", "two candidates", "wrong detail id", "valid"])("only suggests a uniquely proven recovery of an ambiguous EUR booking (%s)", async mode => {
     load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
     const env = tradesTool();
     env.create.mockImplementationOnce(async payload => {
       const row = structuredClone({ ...payload, id: 700, registered: false, is_deleted: false }) as Journal;
       if (mode === "date") row.effective_date = "2026-07-11";
       if (mode === "currency") row.cl_currencies_id = "USD";
+      if (mode === "list date" || mode === "list postings") {
+        env.api.journals.get.mockResolvedValueOnce(structuredClone(row));
+        if (mode === "list date") row.effective_date = "2026-07-11";
+        else row.postings![0]!.amount += 1;
+      }
       if (mode === "list currency") {
         env.api.journals.get.mockResolvedValueOnce({ ...row, cl_currencies_id: undefined });
         row.cl_currencies_id = "USD";
@@ -1192,7 +1246,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
           const net = 100 + Math.floor(random() * 50000);
           const fee = Math.floor(random() * 50);
           rows.push(sell(ts, `OR-TESTR${sequence}S${step}`, money(net + fee), money(fee)));
-          gains.push(gain(ts, money(Math.floor(net * 0.8)), money(net)));
+          gains.push(gain(ts, money(Math.floor(net * 0.8)), money(Math.round((net + fee) / Number(rates[`2026-04-${day}`])))));
           usd += net;
         } else {
           // The last step spends whatever is left, so the pool must close at exactly 0 / €0.

@@ -15,6 +15,7 @@ import {
   type UsdPoolCheckpoint,
   type UsdPoolSnapshot,
   type UsdPoolStore,
+  type ValidateUsdPoolParams,
 } from "./usd-pool.js";
 import {
   fxReason,
@@ -160,6 +161,7 @@ function buyInvestmentCents(trade: InvestmentTrade, ecbCents: number):
  * that cannot be valued keeps a review reason and stops every later one.
  */
 export async function valuePoolTrades(params: {
+  verifyMixedHistory?: ValidateUsdPoolParams["verifyMixedHistory"];
   api: ApiContext;
   store: UsdPoolStore;
   key: PoolKey | null;
@@ -230,6 +232,7 @@ export async function valuePoolTrades(params: {
     const orders = open.map(subject => eventOrder(subject.ref, subject.ts));
     const until = orders.reduce((latest, order) => compareOrder(order, latest) > 0 ? order : latest);
     const validated = await validateUsdPool({
+      verifyMixedHistory: params.verifyMixedHistory,
       api: params.api, store: params.store, key, until, newRecords: orders, statement: { ...statement, period: params.period },
       plannedRefs: new Set(subjects.map(subject => subject.ref)),
       requireRegistered: false,

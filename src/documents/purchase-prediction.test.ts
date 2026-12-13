@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import * as purchase from "../api/purchase-invoices.api.js";
+import * as purchase from "../purchase-invoice-totals.js";
 import { runCase } from "../__fixtures__/document-reading/invoice.js";
 import { readingApi, SUPPLIER_ID } from "../__fixtures__/document-reading/verified-draft.js";
 import { draftReadbackMismatches } from "./purchase-draft-verification.js";

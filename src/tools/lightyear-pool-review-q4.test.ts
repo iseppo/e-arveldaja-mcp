@@ -30,7 +30,7 @@ function tradesTool(options: Parameters<typeof setupPoolTool>[2] = {}) {
 }
 
 const buy = (ts: string, ref: string, gross: string, fee = "0"): string[] =>
-  [ts, ref, "NVDA", "US67066G1040", "Buy", "1", "USD", "1", gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
+  [ts, ref, "NVDA", "US67066G1040", "Buy", "1", "USD", (Number(gross) - Number(fee)).toFixed(2), gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
 /** EUR→USD conversion legs (no fee): EUR −eur, USD +usd. */
 const eurLegOut = (ts: string, ref: string, eur: string, usd: string): string[] =>
   [ts, ref, "", "", "Conversion", "0", "EUR", "0", `-${eur}`, String(Number(usd) / Number(eur)), "0", `-${eur}`, "0"];
@@ -156,7 +156,7 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
 
     it("a sell kept in USD whose gains cost basis has no exact cent value is held before the projection; the later pool buy stops", async () => {
       statementRows = [
-        ["14/04/2026 10:00:00", "OR-TESTCOST1", "AMD", "US0079031078", "Sell", "1", "USD", "1", "30.00", "0", "0", "30.00", "0"],
+        ["14/04/2026 10:00:00", "OR-TESTCOST1", "AMD", "US0079031078", "Sell", "1", "USD", "30", "30.00", "0", "0", "30.00", "0"],
         buy("14/04/2026 12:00:00", "OR-TESTCOST2", "1.00"),
       ];
       gainsRows = [["14/04/2026 10:00:00", "AMD", "AMD", "US0079031078", "United States", "equity", "0", "1", "100000000000000000", "10.00", "-99999999999999990"]];

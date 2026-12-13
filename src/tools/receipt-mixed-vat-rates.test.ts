@@ -217,20 +217,20 @@ describe("a proven mixed-rate receipt is booked one item per rate (#5c)", () => 
         const vat = items.reduce((sum, item) => sum + item.vat_amount, 0);
         stored = { ...body, id: 5555801, status: "PROJECT", base_document_files_id: null, net_price: 162.45, vat_price: Math.round(vat * 100) / 100, gross_price: Math.round((162.45 + vat) * 100) / 100, currency_rate: 1, items, transactions: [], journals: [], settlements: [] };
         stored.base_net_price = stored.net_price; stored.base_vat_price = stored.vat_price; stored.base_gross_price = stored.gross_price;
-        return { created_object_id: 5555801 };
+        return { code: 201, messages: [], created_object_id: 5555801 };
       }),
       get: vi.fn(async (path: string) => {
         if (path.endsWith("/document_user")) return { name: "arve.pdf", contents: Buffer.from("synthetic").toString("base64") };
         if (path === "/purchase_invoices") return { current_page: 1, total_pages: 1, items: [] };
         return structuredClone(stored);
       }),
-      request: vi.fn(async (path: string, init: { body: Body }) => { writes.push({ method: "PUT", path, body: init.body }); stored.base_document_files_id = 9705200; return {}; }),
+      request: vi.fn(async (path: string, init: { body: Body }) => { writes.push({ method: "PUT", path, body: init.body }); stored.base_document_files_id = 9705200; return { code: 200, messages: [] }; }),
       patch: vi.fn(async (path: string, body: Body) => {
         writes.push({ method: "PATCH", path, body: structuredClone(body) });
-        if (path.endsWith("/register")) { stored.status = "CONFIRMED"; return {}; }
-        if (path.endsWith("/invalidate")) { stored.status = "VOID"; return {}; }
+        if (path.endsWith("/register")) { stored.status = "CONFIRMED"; return { code: 200, messages: [] }; }
+        if (path.endsWith("/invalidate")) { stored.status = "VOID"; return { code: 200, messages: [] }; }
         stored = { ...stored, vat_price: body.vat_price, gross_price: body.gross_price, base_vat_price: body.vat_price, base_gross_price: body.gross_price, items: readItems(body.items) };
-        return {};
+        return { code: 200, messages: [] };
       }),
     };
     const purchaseInvoices = new PurchaseInvoicesApi(client as never);

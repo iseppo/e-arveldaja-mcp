@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { withOwnedFileLock } from "./file-lock.js";
+import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts } from "./lightyear/journal-evidence.js";
 import { poolConnectionIdentity } from "./lightyear/connection-identity.js";
 import { MutationIndeterminateError, classifyMutationFailure } from "./mutation-outcome.js";
 import { roundMoney } from "./money.js";
@@ -139,7 +140,7 @@ export interface CreateOnceOptions {
   assertCreateAllowed?: () => void;
   /** Check alternative historical identifiers on the locked, fresh pre-create
    * snapshot only. Never adopt a legacy entry as recovery for a new POST. */
-  findLegacyDuplicate?: (journals: readonly Journal[]) => Journal | undefined;
+  findLegacyDuplicate?: (journals: readonly Journal[]) => Journal | undefined | Promise<Journal | undefined>;
   /** Liveness used for the pre-create dedup check (default `not_deleted`). */
   liveness?: Liveness;
   /** Attempt to confirm/register the created journal (default true). */
@@ -331,7 +332,7 @@ export class BookingGuard {
       const journals = await this.api.journals.listAll();
       const existing = BookingGuard.findKeyInJournals(journals, key, liveness);
       if (existing) return { status: "duplicate", journal_id: existing.journal_id };
-      const legacy = opts?.findLegacyDuplicate?.(journals);
+      const legacy = await opts?.findLegacyDuplicate?.(journals);
       if (legacy) {
         if (legacy.id == null) throw new Error("Cannot verify a matching legacy journal without an ID.");
         return { status: "duplicate", journal_id: legacy.id };
@@ -348,7 +349,9 @@ export class BookingGuard {
       try {
         created = await this.api.journals.create(stamped);
         journalId = created.created_object_id;
-        if (journalId == null) createAmbiguity = new Error("Create response did not contain created_object_id.");
+        if (journalId == null || !Number.isSafeInteger(journalId) || journalId <= 0) {
+          createAmbiguity = new Error("Create response did not contain a valid created_object_id.");
+        }
       } catch (error) {
         if (!isAmbiguousMutation(error)) throw error;
         createAmbiguity = error;
@@ -358,7 +361,7 @@ export class BookingGuard {
         try {
           this.api.journals.invalidateListCache();
           const found = BookingGuard.findKeyInJournals(
-            await this.api.journals.listAll(), key, liveness,
+            await this.api.journals.listAll(), key, liveness, true,
           );
           if (!found) {
             throw BookingGuard.indeterminate("create", businessKey, createAmbiguity);
@@ -375,20 +378,39 @@ export class BookingGuard {
         }
       }
 
-      if (journalId == null) throw BookingGuard.indeterminate("create", businessKey, createAmbiguity);
-
-      if (recoveredFrom && opts?.validateRecovered) {
-        opts.onRecoveryCandidate?.(journalId);
-        this.api.journals.invalidateListCache();
-        let detail: Journal;
+      if (journalId == null || !Number.isSafeInteger(journalId) || journalId <= 0) {
+        throw BookingGuard.indeterminate("create", businessKey, createAmbiguity);
+      }
+      const expectedId = journalId;
+      const matchesWrite = (detail: Journal, registration: "registered" | "draft", listed?: Journal) => {
+        if (!stamped.postings?.length) {
+          return detail?.id === expectedId && !detail.is_deleted && detail.document_number === businessKey &&
+            detail.effective_date === stamped.effective_date && detail.registered === (registration === "registered") &&
+            detail.postings?.length === 0;
+        }
+        const expected = {
+          journal_id: expectedId, document_number: businessKey, title: stamped.title, effective_date: stamped.effective_date,
+          postings: canonicalPoolPostings(stamped.postings, stamped), registration, broker: null,
+        };
+        return (!listed || !listedJournalConflicts(listed, expected)) && checkJournalDetail(detail, expected) === "ok";
+      };
+      if (recoveredFrom) {
+        opts?.onRecoveryCandidate?.(journalId);
+        let detail = recoveredFrom;
         try {
-          detail = await this.api.journals.get(journalId);
+          if (stamped.postings?.length || opts?.validateRecovered) {
+            this.api.journals.invalidateListCache();
+            detail = await this.api.journals.get(journalId);
+          }
         } catch (error) {
           // A failed readback, even a 404, is not a definitive POST rejection.
           throw BookingGuard.indeterminate("create", businessKey, error, journalId);
         }
-        const problem = detail?.id !== journalId ? "journal_id_changed" : opts.validateRecovered(detail, recoveredFrom);
+        const problem = detail?.id !== journalId ? "journal_id_changed" : opts?.validateRecovered?.(detail, recoveredFrom);
         if (problem !== undefined) throw new RecoveredJournalRejectedError(journalId, businessKey, problem);
+        if (!matchesWrite(detail, registered ? "registered" : "draft", recoveredFrom)) {
+          throw new RecoveredJournalRejectedError(journalId, businessKey, "Recovered journal differs from the reviewed entry.");
+        }
       }
 
       if (!registered && wantConfirm) {
@@ -403,7 +425,7 @@ export class BookingGuard {
           try {
             this.api.journals.invalidateListCache();
             const verified = await this.api.journals.get(journalId);
-            if (verified?.registered !== true) {
+            if (!matchesWrite(verified, "registered")) {
               throw BookingGuard.indeterminate("confirm", businessKey, error, journalId);
             }
             registered = true;
@@ -459,21 +481,23 @@ export class BookingGuard {
    * Scan a raw journal array for the first journal carrying
    * `key`'s document_number. Used by the verify-then-retry path against a
    * freshly-fetched snapshot, applying the requested liveness without
-   * disturbing the in-memory index. Lightyear requires a unique live match.
+   * disturbing the in-memory index. Recovery requires a unique live match.
    */
   private static findKeyInJournals(
     journals: readonly Journal[],
     key: DocKey,
     liveness: Liveness = "not_deleted",
+    recovering = false,
   ): (ExistingArtifact & { listed: Journal }) | undefined {
     const target = formatDocNumber(key);
-    const unique = key.ns === "LY" || key.ns === "LY-FX";
+    const lightyear = key.ns === "LY" || key.ns === "LY-FX";
+    const unique = lightyear || recovering || key.ns === "PKM";
     let found: (ExistingArtifact & { listed: Journal }) | undefined;
     for (const j of journals) {
       const k = parseDocNumber(unique ? j.document_number?.trim() : j.document_number);
       if (!k || formatDocNumber(k) !== target) continue;
-      if (j.id == null) {
-        if (unique && !j.is_deleted) throw new Error("Cannot verify a matching Lightyear journal without an ID.");
+      if (j.id == null || !Number.isSafeInteger(j.id) || j.id <= 0) {
+        if (!j.is_deleted) throw new Error(lightyear ? "Cannot verify a matching Lightyear journal without an ID." : "Cannot verify a matching journal without a valid ID.");
         continue;
       }
       const artifact = {
@@ -485,7 +509,7 @@ export class BookingGuard {
       };
       if (!passesLiveness(artifact, liveness)) continue;
       if (!unique) return artifact;
-      if (found) throw new Error("Multiple live Lightyear journals claim this document number.");
+      if (found) throw new Error(lightyear ? "Multiple live Lightyear journals claim this document number." : "Multiple live journals claim this document number.");
       found = artifact;
     }
     return found;

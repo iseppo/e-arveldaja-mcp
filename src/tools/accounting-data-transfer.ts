@@ -36,6 +36,8 @@ import { camtReviewAcknowledgementStore, CAMT_REVIEW_ACKNOWLEDGEMENT_FILE } from
 import { limitedVatStore, LIMITED_VAT_STORE_FILE } from "../company-vat-status.js";
 import { LockBusyError } from "../file-lock.js";
 import { defaultUsdPoolStore, poolKeyId, rebindUsdPoolRecords, revaluationRecoveryTargets, usdPoolRecordKey, USD_POOL_STORE_FILE, UsdPoolRebindError, withUsdHistoryLock, type UsdPoolRecord } from "../lightyear/usd-pool.js";
+import { tradeHistory, validateTradeHistory, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { mixedEventsMatch } from "../lightyear/mixed-event-integrity.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -57,6 +59,7 @@ export const STATE_STORE_FILES = [
   CAMT_REVIEW_ACKNOWLEDGEMENT_FILE,
   LIMITED_VAT_STORE_FILE,
   "lightyear-usd-pool.json",
+  "lightyear-trade-history.json",
 ] as const;
 export type StateStoreFile = typeof STATE_STORE_FILES[number];
 const STATE_STORE_LABELS: Record<StateStoreFile, string> = {
@@ -65,6 +68,7 @@ const STATE_STORE_LABELS: Record<StateStoreFile, string> = {
   "camt-review-acknowledgements.json": "CAMT review acknowledgements (camt-review-acknowledgements.json)",
   "limited-vat.json": "Limited-VAT settings (limited-vat.json)",
   "lightyear-usd-pool.json": "Lightyear USD pool records",
+  "lightyear-trade-history.json": "Lightyear trade history",
 };
 /** Minimal per-store record shape: the fields each store keys or reads by. */
 function stateRecordShapeOk(name: StateStoreFile, r: Record<string, unknown>): boolean {
@@ -74,6 +78,7 @@ function stateRecordShapeOk(name: StateStoreFile, r: Record<string, unknown>): b
     case "camt-review-acknowledgements.json": return Object.keys(r).length > 0;
     case "limited-vat.json": return typeof r.key === "string" && typeof r.kind === "string";
     case "lightyear-usd-pool.json": return r.record === "event" || r.record === "checkpoint";
+    case "lightyear-trade-history.json": return typeof r.reference === "string" && Array.isArray(r.postings);
   }
 }
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -497,7 +502,7 @@ function parseStateContent(name: StateStoreFile, content: string): Record<string
     throw new TransferRefusal("import_file_invalid", `${name} in the export is not valid JSON.`);
   }
   if (!Array.isArray(parsed)) throw new TransferRefusal("import_file_invalid", `${name} in the export is not a JSON array.`);
-  return parsed.map((record, index) => {
+  const rows = parsed.map((record, index) => {
     if (typeof record !== "object" || record === null || Array.isArray(record)) {
       throw new TransferRefusal("import_file_invalid", `${name} record ${index} is not an object.`);
     }
@@ -507,6 +512,14 @@ function parseStateContent(name: StateStoreFile, content: string): Record<string
     }
     return stripStamp(value);
   });
+  if (name === "lightyear-trade-history.json") {
+    try {
+      validateTradeHistory(rows as unknown as TradeHistoryRow[]);
+    } catch {
+      throw new TransferRefusal("import_file_invalid", "Invalid Lightyear trade history. Check the original company export.");
+    }
+  }
+  return rows;
 }
 
 /** Parse and strictly validate an export file's text. */
@@ -731,6 +744,18 @@ function buildImportPlan(
       }
     }
   }
+  const historyName = "lightyear-trade-history.json";
+  if (plan.stateWrites.some(w => w.name === USD_POOL_STORE_FILE || w.name === historyName)) {
+    const resulting = (name: StateStoreFile) => plan.stateWrites.find(w => w.name === name)?.records ?? readOwnStateRecords(dir, name).own;
+    try {
+      const history = validateTradeHistory(resulting(historyName) as unknown as TradeHistoryRow[]);
+      if (!mixedEventsMatch(resulting(USD_POOL_STORE_FILE) as unknown as UsdPoolRecord[], history)) {
+        throw new Error("Missing or altered monthly USD events.");
+      }
+    } catch {
+      throw new TransferRefusal("trade_history_conflict", "Monthly trade history and USD movements do not match. Reconcile both stores and import them together.");
+    }
+  }
   return plan;
 }
 
@@ -755,6 +780,7 @@ function resetStateCaches(): void {
   camtReviewAcknowledgementStore.reset();
   limitedVatStore.reset();
   defaultUsdPoolStore.reset();
+  tradeHistory.reset();
 }
 
 interface ImportArgs {
@@ -798,6 +824,9 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
   const stateNames = new Set(doc.files.filter(f => f.kind === "state").map(f => f.path));
   const applyRuleFiles = [...new Set(args.apply_rule_files ?? [])].sort();
   const replaceStateStores = [...new Set(args.replace_state_stores ?? [])].sort();
+  if (replaceStateStores.includes("lightyear-trade-history.json")) {
+    return refuse("trade_history_conflict", "Lightyear trade history can only be imported into an empty store. Reconcile existing bookings before migration.");
+  }
   const unknownRule = applyRuleFiles.find(rel => !ruleNames.has(rel));
   if (unknownRule) return refuse("unknown_file", `apply_rule_files names ${JSON.stringify(unknownRule)}, which is not a rule file in this export.`);
   const unknownState = replaceStateStores.find(name => !stateNames.has(name));
@@ -825,6 +854,11 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
   };
   const touchedRules = [...ruleNames].filter(rel => rel !== "index.md" && rel !== "log.md");
   const touchedState = [...stateNames] as StateStoreFile[];
+  if (stateNames.has(USD_POOL_STORE_FILE) || stateNames.has("lightyear-trade-history.json")) {
+    for (const name of [USD_POOL_STORE_FILE, "lightyear-trade-history.json"] as const) {
+      if (!touchedState.includes(name)) touchedState.push(name);
+    }
+  }
   // Read once per locked pass. A first rule write migrates all legacy
   // concepts, so even an edit to a different legacy rule needs a new review.
   const localSnapshot = () => {
@@ -908,7 +942,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
         `Before importing, migrate the local legacy rules into the active bundle (${plan.legacyMigration.concept_count} concept files). ` +
         (plan.legacyMigration.archive_if_absent ? "The original will be renamed with a .migrated suffix if possible." : "A .migrated archive already exists, so the original will remain in place."),
       ] : [])],
-      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. For state_store_exists, replace_state_stores replaces this company's records. It cannot override a server mismatch, conflicting USD history in the export or a conflict with a pending journal attempt. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
+      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. For state_store_exists, replace_state_stores replaces this company's records except Lightyear trade history, which requires an empty destination. It cannot override a server mismatch, conflicting USD history in the export or a conflict with a pending journal attempt. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
     };
     return respond(payload);
   }
@@ -948,7 +982,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
     });
     // Booking holds this lock across the live reads and the subsequent
     // intent write. Revalidate the snapshot only after that sequence ends.
-    outcome = touchedState.includes(USD_POOL_STORE_FILE)
+    outcome = touchedState.includes(USD_POOL_STORE_FILE) || touchedState.includes("lightyear-trade-history.json")
       ? await withUsdHistoryLock(getBundleRecordIdentity().stableIdentity, async () => apply())
       : apply();
   } catch (error) {

@@ -12,6 +12,7 @@ import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinked
 import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { withPurchaseInvoiceLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
+import { registeredMaterialFingerprint } from "../purchase-invoice-draft-fingerprint.js";
 import { InvoiceCreationError, type CreatedDraftCleanup } from "../api/purchase-invoices.api.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { accountBindingRefusal, type AccountBindingRefusal } from "../banking/account-binding-refusal.js";
@@ -1643,6 +1644,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           createdInvoiceIds.push(invoiceId);
           let observedInvoiceStatus = invoiceClassificationStatus(invoice.status);
           const intendedInvoiceFingerprint = draftFingerprint(invoice);
+          const registeredMaterial = registeredMaterialFingerprint(invoice);
           const approvedClientTransition = approvedSnapshot.clients_id !== supplierId ? { from: approvedSnapshot.clients_id, to: supplierId } : undefined;
           logAudit({
             tool: "apply_transaction_classifications", action: "CREATED", entity_type: "purchase_invoice",
@@ -1748,7 +1750,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             }
             const freshInvoice = await api.purchaseInvoices.get(invoiceId);
             observedInvoiceStatus = invoiceClassificationStatus(freshInvoice.status);
-            if (freshInvoice.status !== "CONFIRMED" || draftFingerprint(freshInvoice) !== intendedInvoiceFingerprint) {
+            if (freshInvoice.status !== "CONFIRMED" || registeredMaterialFingerprint(freshInvoice) !== registeredMaterial) {
               throw new TransactionMaterialDriftError(transaction.id!, ["purchase_invoice_material"]);
             }
             await api.transactions.confirm(transaction.id!, [{

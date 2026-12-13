@@ -223,6 +223,51 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
     expect(env.create).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    [true, false], [false, true], [false, undefined], [true, undefined],
+  ] as const)("holds uncertain registration on same-date retry (list %s, detail %s)", async (list, detail) => {
+    const env = setup();
+    await env.book();
+    const current = env.ledger.get(9001)!;
+    current.registered = detail;
+    env.api.journals.listAll.mockResolvedValue([...JOURNALS, { ...current, registered: list }]);
+    const { payload } = await env.run({ dry_run: true });
+    expect(payload).toMatchObject({ status: "review", review_reason: { code: "fx_revaluation_conflict" } });
+    if (detail !== true) expect(payload.blocked_journal_ids).toEqual([9001]);
+    expect(payload.pending_duplicate_journals).toBeUndefined();
+    expect(payload.pending_duplicate_journal_ids).toBeUndefined();
+    expect(payload.next_actions).toBeUndefined();
+    expect(payload.plan_handle).toBeUndefined();
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("allows an abbreviated listing with explicit detail registration %s", async registered => {
+    const env = setup();
+    await env.book();
+    const current = env.ledger.get(9001)!;
+    current.registered = registered;
+    env.api.journals.listAll.mockResolvedValue([...JOURNALS, { ...current, registered: undefined }]);
+    const { payload } = await env.run({ dry_run: true });
+    expect(payload.status).toBe("already_booked");
+    expect(payload.pending_duplicate_journal_ids).toEqual(registered ? undefined : [9001]);
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
+  it.each(["currency", "date", "postings"])("holds a same-date retry when the listing alone contradicts the checkpoint (%s)", async mode => {
+    const env = setup();
+    await env.book();
+    const listed = structuredClone(env.ledger.get(9001)!);
+    if (mode === "currency") listed.cl_currencies_id = "USD";
+    if (mode === "date") listed.effective_date = "2026-10-29";
+    if (mode === "postings") listed.postings![0]!.amount += 1;
+    env.api.journals.listAll.mockResolvedValue([...JOURNALS, listed]);
+    const retry = await env.run({ dry_run: true });
+    expect(retry.payload).toMatchObject({ status: "review", review_reason: { code: "fx_revaluation_conflict" }, blocked_journal_ids: [9001] });
+    expect(retry.payload.plan_handle).toBeUndefined();
+    expect(retry.payload.next_actions).toBeUndefined();
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
   it("a same-date retry validates earlier pool journals", async () => {
     const env = setup();
     await env.book();
@@ -281,6 +326,21 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
   it("a journal with the revaluation number but no checkpoint → fx_revaluation_conflict", async () => {
     const dry = await setup({ journals: [...JOURNALS, journal(700, DOC, 99)] }).run({ dry_run: true });
     expect(dry.payload.review_reason?.code).toBe("fx_revaluation_conflict");
+  });
+
+  it.each(["buy", "distribution", "checkpoint"])("rejects duplicated live %s numbers during pool replay", async kind => {
+    const env = setup();
+    const id = kind === "buy" ? 503 : kind === "distribution" ? 501 : 9001;
+    if (kind === "checkpoint") {
+      await env.book();
+      env.ledger.get(id)!.registered = true;
+    }
+    const original = env.ledger.get(id)!;
+    env.ledger.set(9991, { ...original, id: 9991 });
+    const { payload } = await env.run({ dry_run: true, as_of: "2026-10-31" });
+    expect(payload.status).toBe("review");
+    expect(payload.review_reason?.code).toBe(kind === "checkpoint" ? "usd_pool_chain_broken" : "usd_pool_event_mismatch");
+    expect(payload.plan_handle).toBeUndefined();
   });
 
   it("an unregistered (draft) pool journal blocks: usd_pool_event_unregistered", async () => {

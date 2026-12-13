@@ -491,6 +491,77 @@ describe("limited_vat adoption of a lone hand-booked PKM journal", () => {
   });
   const bookingRecords = () => (readLimitedVatRecords() ?? []).filter(record => record.kind === "booking");
 
+  it.each(["wrong ID", "missing ID", "renamed", "deleted", "currency", "foreign line", "stale listing"])(
+    "does not adopt or re-create a listed PKM journal with %s", async change => {
+      const state = baseState({ journals: [handJournal(12)] });
+      const { call, api } = setup(state);
+      await setLimited(call);
+      const original = state.journals[0]!;
+      const detail = structuredClone(original);
+      if (change === "wrong ID") detail.id = 777;
+      if (change === "missing ID") original.id = detail.id = undefined;
+      if (change === "renamed") detail.document_number = "unrelated";
+      if (change === "deleted") detail.is_deleted = true;
+      if (change === "currency") detail.cl_currencies_id = "USD";
+      if (change === "foreign line") Object.assign(detail.postings![0]!, { cl_currencies_id: "USD", amount: 15, base_amount: 12 });
+      if (change === "stale listing") original.registered = false;
+      const get = vi.spyOn(api.journals, "get").mockResolvedValue(detail);
+      const result = await call(args);
+      expect(result.result.isError).toBe(true);
+      expect(result.text).toContain("limited_vat_journal_conflict");
+      if (change === "missing ID") expect(get).not.toHaveBeenCalled();
+      expect(state.writes).toEqual([]);
+      expect(bookingRecords()).toEqual([]);
+    });
+
+  it.each(["wrong ID", "renamed", "currency", "foreign line", "unavailable", "control"])(
+    "checks a recovered PKM journal again after registration (%s)", async change => {
+      const state = baseState();
+      const { call, api } = setup(state);
+      await setLimited(call);
+      const dry = parseToolPayload<LimitedVatMonthPayload>((await call(args)).text);
+      vi.spyOn(api.journals, "create").mockImplementation(async data => {
+        state.writes.push("create:" + data.document_number);
+        state.journals.push({ ...data, id: 777, registered: false } as Journal);
+        throw new Error("socket hang up");
+      });
+      vi.spyOn(api.journals, "get").mockImplementation(async () => {
+        const detail = structuredClone(state.journals[0]!);
+        if (detail.registered) {
+          if (change === "wrong ID") detail.id = 778;
+          if (change === "renamed") detail.document_number = "unrelated";
+          if (change === "currency") detail.cl_currencies_id = "USD";
+          if (change === "foreign line") Object.assign(detail.postings![0]!, { cl_currencies_id: "USD", amount: 15, base_amount: 12 });
+          if (change === "unavailable") throw new Error("no reply");
+        }
+        return detail;
+      });
+      const result = await call({ ...args, execute: true, plan_handle: dry.plan_handle });
+      expect(state.writes).toEqual(["create:PKM-2026-03", "confirm:777"]);
+      if (change === "control") {
+        expect(bookingRecords()).toHaveLength(1);
+        return;
+      }
+      expect(result.result.isError).toBe(true);
+      expect(result.text).toContain("limited_vat_journal_conflict");
+      expect(result.text).not.toContain("Nothing was written.");
+      expect(bookingRecords()).toEqual([]);
+    });
+
+  it("holds a month when its previously recorded PKM journal disappears", async () => {
+    const state = baseState({ journals: [handJournal(12)] });
+    const { call } = setup(state);
+    await setLimited(call);
+    const dry = parseToolPayload<LimitedVatMonthPayload>((await call(args)).text);
+    await call({ ...args, execute: true, plan_handle: dry.plan_handle });
+    state.journals[0]!.document_number = "other";
+    const result = await call(args);
+    expect(result.result.isError).toBe(true);
+    expect(result.text).toContain("limited_vat_journal_conflict");
+    expect(bookingRecords()).toHaveLength(1);
+    expect(state.writes).toEqual([]);
+  });
+
   it("a journal equal to the month: dry run offers adoption, execute stores its record and writes no journal", async () => {
     const state = baseState({ journals: [handJournal(12)] });
     const { call } = setup(state);

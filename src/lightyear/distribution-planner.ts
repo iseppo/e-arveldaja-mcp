@@ -8,7 +8,7 @@ import { loadPoolRecords, poolHoldsForOrdinaryRows, statementEventHold } from ".
 import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
 import { toPoolStatementRows } from "./statement-events.js";
 import { poolSourceDigest } from "./pool-statement.js";
-import type { Account } from "../types/api.js";
+import type { Account, Journal } from "../types/api.js";
 import {
   computeDistributionsProjection,
   findConflictedDistributionReferences,
@@ -35,6 +35,7 @@ import {
  */
 async function routeDistributionPool(params: {
   api: ApiContext;
+  journals: readonly Journal[];
   store: UsdPoolStore;
   key: PoolKey | null;
   rows: readonly AccountStatementRow[];
@@ -57,7 +58,7 @@ async function routeDistributionPool(params: {
     const openingOrder = view.opening ? checkpointOrder("opening", view.opening.as_of) : null;
     const rowsByIndex = new Map(params.rows.map(row => [row.row_index, row]));
     const poolRows = toPoolStatementRows(params.rows);
-    const failure = await checkDistributionCheckpoints(params.api, key, view);
+    const failure = await checkDistributionCheckpoints(params.api, key, view, params.journals);
     const logged = statementReferences(loaded.records);
     for (const d of candidates) {
       const ts = lightyearTimestampSeconds(rowsByIndex.get(d.row_index)?.date ?? "");
@@ -123,7 +124,7 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   const existing = resolveExistingRefs(guard.journals, input.distributions.map(d => ({ reference: d.reference, date: d.date })));
   // Already-booked references are duplicates: they never route into the pool.
   const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference));
-  const pool = await routeDistributionPool({ api, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });
+  const pool = await routeDistributionPool({ api, journals: guard.journals, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });
   const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(pool.distributions
     .filter(d => !pool.poolEvents.has(d.row_index) && isBookableDistribution(d))
     .map(d => d.reference)));

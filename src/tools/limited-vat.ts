@@ -12,6 +12,7 @@ import { roundMoney } from "../money.js";
 import { findAccountByName } from "../account-resolution.js";
 import { resolveBundleStorePath } from "../accounting-rules.js";
 import { BookingGuard, RecoveredJournalRejectedError } from "../booking-guard.js";
+import { canonicalPoolPostings, checkJournalDetail, isEurJournal, listedJournalConflicts } from "../lightyear/journal-evidence.js";
 import { standardVatRateOn, LIMITED_TAXPAYER_RULES, type TaxRuleReference } from "../estonian-tax-rules.js";
 import { buildLimitedVatGuidance, type LimitedVatGuidance } from "../limited-vat-guidance.js";
 import {
@@ -41,7 +42,6 @@ import {
   linkedPaymentAmount,
   isMonthCandidate,
   kmdFigures,
-  limitedVatJournalProblem,
   monthBounds,
   paymentDeadline,
   postingSignature,
@@ -576,10 +576,25 @@ async function buildMonth(
     });
   }
   const journals = await api.journals.listAll();
-  const familyIds = journals
-    .filter(journal => journal.is_deleted !== true && typeof journal.document_number === "string" && journal.document_number.startsWith(`PKM-${month}`))
-    .map(journal => journal.id!);
-  const family = await Promise.all(familyIds.map(id => api.journals.get(id)));
+  const familyNumber = new RegExp(`^PKM-${month}(?:-P\\d+)?$`);
+  const listed = journals.filter(j => !j.is_deleted && familyNumber.test(j.document_number?.trim() ?? ""));
+  const conflict = () => ({ error: refuse("limited_vat_journal_conflict",
+    "The listed VAT journal and its detail must agree on ID, number, status, date and EUR postings. Verify the original journal before continuing.", { month }) });
+  if (listed.some(j => !Number.isSafeInteger(j.id) || j.id! <= 0 || j.document_number !== j.document_number?.trim())) return conflict();
+  // A changed document number or deleted detail must not disappear during
+  // month filtering and make an existing VAT liability look unbooked.
+  const family = await Promise.all(listed.map(j => api.journals.get(j.id!)));
+  for (const [index, detail] of family.entries()) {
+    const row = listed[index]!;
+    if (!detail || detail.id !== row.id || detail.document_number !== row.document_number || detail.is_deleted ||
+        !isEurJournal(detail) || !Array.isArray(detail.postings) || !detail.postings.length) return conflict();
+    try {
+      if (listedJournalConflicts(row, {
+        journal_id: detail.id!, document_number: detail.document_number!, effective_date: to,
+        registration: "registered", postings: canonicalPoolPostings(detail.postings, detail), broker: null,
+      })) return conflict();
+    } catch { return conflict(); }
+  }
   const state = resolveLimitedVatMonthState(month, computation, family, records, liability);
   const postings = state.kind === "new" || state.kind === "delta" ? buildLimitedVatPostings(state.invoices, liability) : [];
   const notes: string[] = [];
@@ -806,13 +821,24 @@ async function handleMonth(api: ApiContext, ctx: RuntimeSafetyContext, args: Mon
     throw error;
   }
   const journalId = booking.journal_id;
-  if (booking.status === "duplicate" || booking.recovered === true) {
+  // Verify the exact entry after registration, including the recovered and
+  // concurrent-create paths, before binding the month to this journal.
+  try {
     api.journals.invalidateListCache();
-    const existing = await api.journals.get(journalId);
-    const problem = limitedVatJournalProblem(existing, to);
-    if (problem || postingSignature(existing.postings ?? []).join() !== expected.join()) {
-      return refuse("limited_vat_journal_conflict", `Journal ${journalId} already carries ${state.document_number} but ${problem ?? "has different postings"}; nothing was recorded.`, { journal_ids: [journalId] });
+    const listed = (await api.journals.listAll()).filter(j => !j.is_deleted && j.document_number?.trim() === state.document_number);
+    const evidence = {
+      journal_id: journalId, document_number: state.document_number, effective_date: to,
+      registration: "registered" as const, postings: canonicalPoolPostings(build.postings), broker: null,
+    };
+    if (!Number.isSafeInteger(journalId) || journalId <= 0 || listed.length !== 1 ||
+        listedJournalConflicts(listed[0]!, evidence) ||
+        checkJournalDetail(await api.journals.get(journalId), evidence) !== "ok") {
+      throw new Error("Unverified VAT journal");
     }
+  } catch {
+    return refuse("limited_vat_journal_conflict",
+      `Could not verify journal ${journalId} against ${state.document_number} and the approved EUR postings.`,
+      { journal_ids: [journalId], note: "The journal may already be registered. No local booking record was saved. Check it before retrying." });
   }
   const bookingRecord: LimitedVatStoreRecord = {
     kind: "booking",

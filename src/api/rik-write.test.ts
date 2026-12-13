@@ -81,6 +81,27 @@ afterEach(() => {
   readonlyCache.invalidate();
 });
 
+it.each([null, { name: "document", contents: "AAAA" }, { code: 409, messages: ["rejected"] }, { code: 200, messages: 1 }])(
+  "treats a contradictory mutation response as unknown and evicts cached state (%j)", async body => {
+    const api = fixture();
+    api.dispatch.mockResolvedValueOnce(body as unknown as typeof api.response);
+    cache.set("wire:/clients:list", 1);
+    await expect(api.clients.update(7, { name: "New" })).rejects.toBeInstanceOf(MutationIndeterminateError);
+    expect(cache.get("wire:/clients:list")).toBeUndefined();
+    expect(api.dispatch).toHaveBeenCalledOnce();
+  });
+
+it("refuses to cache an incomplete chart even when the last page omits total_items", async () => {
+  const api = fixture();
+  api.get.mockResolvedValueOnce({ current_page: 1, total_pages: 2, total_items: 3, items: [{ id: 31 }] })
+    .mockResolvedValueOnce({ current_page: 2, total_pages: 2, items: [{ id: 32 }] })
+    .mockResolvedValueOnce({ current_page: 1, total_pages: 1, total_items: 2, items: [{ id: 31 }] })
+    .mockResolvedValueOnce([{ id: 31 }, { id: 32 }]);
+  await expect(api.reference.getAccountDimensions()).rejects.toThrow(/total_items/);
+  await expect(api.reference.getAccountDimensions()).rejects.toThrow(/total_items/);
+  await expect(api.reference.getAccountDimensions()).resolves.toHaveLength(2);
+});
+
 it.each(["no string conversion", "throwing status", "throwing message"])("preserves uncertainty on %s", async mode => {
   const api = fixture();
   const failure: unknown = mode === "no string conversion" ? Object.create(null)
@@ -93,6 +114,18 @@ it.each(["no string conversion", "throwing status", "throwing message"])("preser
   await expect(result).rejects.toMatchObject({ businessKey: "/clients:create", mutationMayHaveOccurred: true });
   expect(cache.get("wire:/clients:list")).toBeUndefined();
   expect(api.dispatch).toHaveBeenCalledOnce();
+});
+
+it.each([202, 206, 207, 299])("does not claim registration on code %i", async code => {
+  const api = fixture();
+  api.response.code = code;
+  await expect(api.journals.confirm(7)).rejects.toMatchObject({ category: "mutation_indeterminate" });
+});
+
+it("rejects a malformed POST identifier at the shared boundary", async () => {
+  const api = fixture();
+  Object.assign(api.response, { code: 201, created_object_id: 0 });
+  await expect(api.journals.create({})).rejects.toMatchObject({ category: "mutation_indeterminate" });
 });
 
 describe.each(contracts)("RIK %s %s", (method, path, body, affected, invoke) => {

@@ -871,7 +871,7 @@ describe("process_receipt_batch rollback handling", () => {
     expect(api.purchaseInvoices.getDocument).toHaveBeenCalledWith(9001);
     expect(uploadedDocument?.contents).toBe(Buffer.from("receipt pdf").toString("base64"));
     expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledWith(9001, true, {
-      expectedDraftFingerprint: draftFingerprint(storedInvoice),
+      expectedDraftFingerprint: draftFingerprint(await api.purchaseInvoices.get.mock.results[0]!.value),
     });
   });
 

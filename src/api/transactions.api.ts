@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
+import { exactCents } from "../money-cents.js";
+import { settlementRateAgrees } from "../money.js";
+import { isUnpaidPaymentStatus } from "../banking/reconciliation/match-score.js";
 import type { HttpClient } from "../http-client.js";
 import { HttpError, type HttpMethod } from "../http-client.js";
 import type { Transaction, TransactionDistribution, PurchaseInvoice, SaleInvoice, ApiResponse } from "../types/api.js";
@@ -16,18 +19,79 @@ import {
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import type { AccountDistributionGuard, EquityBankApproval, EquityBankTransaction } from "../equity-journal-policy.js";
 
+/** A foreign bank row can be allocated in its own currency or the verified
+ * EUR base. Its distribution has no per-line unit and cannot mix the two. */
+function bankAllocationFits(bank: BankTransactionMaterialSnapshot, invoices: Iterable<LinkedInvoiceMaterialSnapshot>, rows: TransactionDistribution[]): boolean {
+  const units = new Set(Array.from(invoices, inv => inv.cl_currencies_id));
+  if (!units.size) return true;
+  if (bank.amount == null || !bank.cl_currencies_id) return false;
+  try {
+    let remaining: number = exactCents(bank.amount);
+    const usesBase = bank.cl_currencies_id !== "EUR" && units.has("EUR");
+    if (bank.cl_currencies_id === "EUR") {
+      if (bank.currency_rate != null && bank.currency_rate !== 1) return false;
+      if (bank.base_amount != null && remaining !== exactCents(bank.base_amount)) return false;
+    } else {
+      if (bank.base_amount != null && !settlementRateAgrees(bank.amount, bank.base_amount, bank.currency_rate)) return false;
+      if (usesBase) {
+        if (units.size !== 1 || bank.base_amount == null ||
+            rows.some(row => row.related_table !== "purchase_invoices" && row.related_table !== "sale_invoices")) return false;
+        remaining = exactCents(bank.base_amount);
+      }
+    }
+    for (const row of rows) {
+      const cents = exactCents(row.amount);
+      if (cents <= 0 || cents > remaining) return false;
+      remaining -= cents;
+    }
+    return !usesBase || remaining === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Repeated allocations to one invoice consume the same balance. Compare
+ * like currencies, using only the actual EUR base for a cross-currency link. */
+function allocationFits(invoice: LinkedInvoiceMaterialSnapshot, rows: TransactionDistribution[], bank: BankTransactionMaterialSnapshot): boolean {
+  const nominal = invoice.cl_currencies_id;
+  const currency = bank.cl_currencies_id;
+  if (!nominal || !currency) return false;
+  if (nominal === "EUR") {
+    if (invoice.currency_rate != null && invoice.currency_rate !== 1) return false;
+  } else if (invoice.base_gross_price != null && (invoice.gross_price == null ||
+      !settlementRateAgrees(invoice.gross_price, invoice.base_gross_price, invoice.currency_rate))) return false;
+  const gross = nominal === "EUR" ? invoice.gross_price ?? invoice.base_gross_price :
+    nominal === currency ? invoice.gross_price : currency === "EUR" ? invoice.base_gross_price : null;
+  if (gross == null || gross <= 0) return false;
+  try {
+    let remaining: number = exactCents(gross);
+    if (nominal === "EUR" && invoice.base_gross_price != null && remaining !== exactCents(invoice.base_gross_price)) return false;
+    for (const row of rows) {
+      if (row.related_table !== invoice.table || row.related_id !== invoice.id) continue;
+      const cents = exactCents(row.amount);
+      if (cents <= 0 || cents > remaining) return false;
+      remaining -= cents;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface TransactionConfirmOptions {
   /** Manual confirmation only, after checking the original statement. */
   camtReviewDigest?: string;
   /** Bank row used for the manual inter-account duplicate scan under this lock. */
   camtScanSnapshot?: BankTransactionMaterialSnapshot;
   /** A removed bank link must not turn a reviewed transfer into an ordinary GL row. */
-  camtBankMap?: readonly { dimensionId: number; accountId: number }[];
+  camtBankMap?: readonly { dimensionId: number; accountId: number; bankId?: number; accountNo: string; iban: string }[];
   autoFixClientsId?: boolean;
   reassignClientToInvoice?: boolean;
   expectedTransaction?: BankTransactionMaterialSnapshot;
   expectedLinkedInvoices?: ExpectedLinkedInvoices;
   approvedClientTransition?: { readonly from: number | null; readonly to: number };
+  /** Manual invoice link. Validate the selected client and row before changing either. */
+  requestedInvoiceClient?: { readonly baseline: BankTransactionMaterialSnapshot; readonly id: number };
   /** Owner approval for equity `accounts` rows (confirm_transaction only); see setAccountDistributionGuard. */
   equityApproval?: EquityBankApproval;
   /**
@@ -270,7 +334,8 @@ export class TransactionsApi extends BaseResource<Transaction> {
 
   /** Shared identity/material check for inferred and plan-bound invoice links. */
   private async readLinkedInvoice(
-    id: number, table: InvoiceTable, invoiceId: number, expected?: LinkedInvoiceMaterialSnapshot,
+    id: number, table: InvoiceTable, invoiceId: number, body: TransactionDistribution[], bank: BankTransactionMaterialSnapshot,
+    expected?: LinkedInvoiceMaterialSnapshot,
     written?: { from: number | null; to: number },
   ): Promise<LinkedInvoiceMaterialSnapshot> {
     const key = `${table}:${invoiceId}` as const;
@@ -283,12 +348,18 @@ export class TransactionsApi extends BaseResource<Transaction> {
     const changed = expected ? changedLinkedInvoiceFields(expected, invoice) : snapshot.invalid.map(field => field.field);
     if (snapshot.id !== invoiceId && !changed.includes("id")) changed.push("id");
     if (changed.length) throw new TransactionMaterialDriftError(id, changed, key, written);
+    // RIK returns linked IDs but no outstanding amount. The face amount
+    // cannot justify another allocation after a payment or settlement.
+    if (snapshot.status !== "CONFIRMED" || snapshot.paid_in_cash || !isUnpaidPaymentStatus(invoice.payment_status) ||
+        snapshot.transactions?.length || snapshot.settlements?.length || !allocationFits(snapshot, body, bank)) {
+      throw new TransactionMaterialDriftError(id, ["open_balance_unproven"], key, written);
+    }
     return snapshot;
   }
 
   /** Retain client-less invoices in the final check even though they cannot pin a client. */
   private async resolveLinkedInvoiceClients(
-    id: number, body: TransactionDistribution[],
+    id: number, body: TransactionDistribution[], bank: BankTransactionMaterialSnapshot,
     snapshots: Map<`${InvoiceTable}:${number}`, LinkedInvoiceMaterialSnapshot>,
     written?: { from: number | null; to: number },
   ): Promise<LinkedInvoiceClient[]> {
@@ -298,11 +369,14 @@ export class TransactionsApi extends BaseResource<Transaction> {
       if (!dist.related_id || !Number.isSafeInteger(dist.related_id) || dist.related_id < 1) throw new TransactionMaterialDriftError(id, ["invoice_link"], null, written);
       const key = `${dist.related_table}:${dist.related_id}` as const;
       if (snapshots.has(key)) continue;
-      const invoice = await this.readLinkedInvoice(id, dist.related_table, dist.related_id, undefined, written);
+      const invoice = await this.readLinkedInvoice(id, dist.related_table, dist.related_id, body, bank, undefined, written);
       snapshots.set(key, invoice);
       const clientsId = invoice.clients_id;
       if (typeof clientsId !== "number") continue;
       resolved.push({ table: dist.related_table, id: dist.related_id, clientsId });
+    }
+    if (!bankAllocationFits(bank, snapshots.values(), body)) {
+      throw new TransactionMaterialDriftError(id, ["open_balance_unproven"], null, written);
     }
     return resolved;
   }
@@ -423,6 +497,10 @@ export class TransactionsApi extends BaseResource<Transaction> {
     }
     if (tx) {
       const snapshots = new Map<`${InvoiceTable}:${number}`, LinkedInvoiceMaterialSnapshot>();
+      const request = options?.requestedInvoiceClient;
+      if (request && (!hasInvoiceDistribution || !compareBankTransactionMaterial(request.baseline, tx).ok)) {
+        throw new TransactionMaterialDriftError(id, ["before_client_write"]);
+      }
       // Only a manually approved, unchanged row may proceed without a valid
       // marker. Keep it invalid for all automatic and client-write paths.
       const current = snapshotBankTransaction(tx);
@@ -443,7 +521,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       }
       // Resolve the intended client before asking for an equity exception.
       // The guard must see both identities before even the first client PATCH.
-      const invoices = hasInvoiceDistribution ? await this.resolveLinkedInvoiceClients(id, body, snapshots, explicitWrite) : [];
+      const invoices = hasInvoiceDistribution ? await this.resolveLinkedInvoiceClients(id, body, current, snapshots, explicitWrite) : [];
       const invoiceClientsIds = [...new Set(invoices.map(r => r.clientsId))];
       if (invoiceClientsIds.length > 1) {
         throw new LinkedInvoiceClientsAmbiguousError({
@@ -451,6 +529,13 @@ export class TransactionsApi extends BaseResource<Transaction> {
         });
       }
       const invoice = invoices[0];
+      if (request && (!invoice || invoices.length !== snapshots.size)) throw new TransactionMaterialDriftError(id, ["clients_id"]);
+      if (request && invoice && invoice.clientsId !== request.id) {
+        throw new LinkedInvoiceClientMismatchError({
+          transactionId: id, transactionClientsId: request.id,
+          invoiceTable: invoice.table, invoiceId: invoice.id, invoiceClientsId: invoice.clientsId,
+        });
+      }
       if (manualCamt) {
         if (invoices.length !== snapshots.size || (invoice && invoice.clientsId !== tx.clients_id)) throw new CamtReviewRequired(id);
         const digest = createHash("sha256").update(canonicalPlanJson([
@@ -471,6 +556,9 @@ export class TransactionsApi extends BaseResource<Transaction> {
       await this.guardAccountDistributions(id, { ...tx, ...(manualCamt ? { description: null } : {}), target_client_id: invoice?.clientsId }, body, options, equityLock);
       if (baseline && invoice && invoice.clientsId !== tx.clients_id) {
         // The invoice and equity reads can overlap an edit by another writer.
+        for (const approved of snapshots.values()) {
+          await this.readLinkedInvoice(id, approved.table, approved.id, body, current, approved);
+        }
         cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
         const before = await this.get(id);
         if (!before || !compareBankTransactionMaterial(baseline, before).ok) {
@@ -485,7 +573,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
         const written = clientWrite ?? explicitWrite;
         try {
           for (const approved of snapshots.values()) {
-            await this.readLinkedInvoice(id, approved.table, approved.id, approved, written);
+            await this.readLinkedInvoice(id, approved.table, approved.id, body, current, approved, written);
           }
           cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
           const live = await this.get(id);
@@ -608,13 +696,16 @@ export class TransactionsApi extends BaseResource<Transaction> {
     if (!approvedInvoices || Object.keys(approvedInvoices).length !== links.size) return drift(["expectedLinkedInvoices"]);
     const readInvoices = async (): Promise<number[]> => {
       const clients = new Set<number>();
+      const invoices: LinkedInvoiceMaterialSnapshot[] = [];
       for (const [key, link] of links) {
         const approved = approvedInvoices[key];
         if (!approved || approved.table !== link.table || approved.id !== link.id) return drift(["expectedLinkedInvoices"], key);
-        const fresh = await this.readLinkedInvoice(id, link.table, link.id, approved, written);
+        const fresh = await this.readLinkedInvoice(id, link.table, link.id, body, expected, approved, written);
+        invoices.push(fresh);
         if (typeof fresh.clients_id !== "number") return drift(["clients_id"], key);
         clients.add(fresh.clients_id);
       }
+      if (!bankAllocationFits(expected, invoices, body)) return drift(["open_balance_unproven"]);
       if (clients.size > 1) return drift(["invoice_clients_ambiguous"]);
       return [...clients];
     };

@@ -38,8 +38,11 @@ function source() {
   return { path, sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
-function world() {
-  const fake = fakeEarveldaja();
+function world(numericStrings = false) {
+  const fake = fakeEarveldaja(numericStrings ? { onGet: draft => ({
+    ...draft, net_price: "100.00", vat_price: "24.00", gross_price: "124.00",
+    items: [{ ...draft.items[0], total_net_price: "100.00", vat_amount: "24.00" }],
+  }) } : {});
   const api = readingApi({ withHistory: false });
   // Keep unrelated company/client/ledger fixtures, but use the real API
   // classes over an HTTP double for every purchase write, readback and proof.
@@ -136,8 +139,8 @@ describe("non-deductible VAT through real API entry points", () => {
     expect(w.fake.accountReads()).toHaveLength(2);
   });
 
-  it.each([false, true])("verified reading creates a confirm handle; chart changed=%s is checked at register", async changed => {
-    const w = world();
+  it.each([[false, false], [true, false], [false, true]])("verified reading checks chart change=%s and decimal strings=%s at register", async (changed, strings) => {
+    const w = world(strings);
     const file = source();
     const ops = createReadingDocumentOperations(w.api, w.runtime);
     const { reading, proof } = readingFor(packetFor(file.sha256));
@@ -170,8 +173,8 @@ describe("non-deductible VAT through real API entry points", () => {
     expect(w.fake.totalsPatches()[0]!.body).toMatchObject({ vat_price: 24 });
   });
 
-  it.each(["unchanged", "vat", "account"])("legacy prepare → create → confirm (%s)", async tamper => {
-    const w = world();
+  it.each(["unchanged", "strings", "vat", "account"])("legacy prepare → create → confirm (%s)", async tamper => {
+    const w = world(tamper === "strings");
     const file = source();
     const ops = createAccountingDocumentOperations(w.api, w.runtime);
     const prepared = await ops.prepare({ source: { file_path: file.path }, booking: booking() });
@@ -188,8 +191,9 @@ describe("non-deductible VAT through real API entry points", () => {
     if (tamper === "vat") draft.vat_price = 0;
     if (tamper === "account") draft.items[0].vat_accounts_id = 1510;
     const confirmed = await ops.confirmDraft(plan);
-    expect(confirmed).toMatchObject(tamper === "unchanged" ? { ok: true } : { ok: false, error: { code: "draft_changed" } });
-    expect(w.fake.registers()).toHaveLength(tamper === "unchanged" ? 1 : 0);
+    const unchanged = tamper === "unchanged" || tamper === "strings";
+    expect(confirmed).toMatchObject(unchanged ? { ok: true } : { ok: false, error: { code: "draft_changed" } });
+    expect(w.fake.registers()).toHaveLength(unchanged ? 1 : 0);
   });
 });
 

@@ -13,7 +13,7 @@ function fixture() {
   let tx: Transaction = { id: 1, status: "PROJECT", type: "C", amount: 108, base_amount: 100,
     currency_rate: 1.08, cl_currencies_id: "USD", date: "2026-10-18", clients_id: 7,
     accounts_id: 1020, accounts_dimensions_id: 9, ref_number: "REF1" };
-  let invoice: any = { id: 51, clients_id: 42, gross_price: 100, cl_currencies_id: "EUR", bank_ref_number: "REF1" };
+  let invoice: any = { id: 51, clients_id: 42, status: "CONFIRMED", gross_price: 100, cl_currencies_id: "EUR", payment_status: null, bank_ref_number: "REF1" };
   let invoiceReads = 0;
   const afterInvoiceRead = vi.fn();
   const afterClientWrite = vi.fn();
@@ -41,6 +41,23 @@ function fixture() {
     changeTx: (patch: Partial<Transaction>) => { tx = { ...tx, ...patch }; },
     changeInvoice: (patch: any) => { invoice = { ...invoice, ...patch }; } };
 }
+
+it.each([true, "false", 1, null])("refuses registration after invoice deletion flag changes to %j", async is_deleted => {
+  const f = fixture();
+  f.afterClientWrite.mockImplementation(() => f.changeInvoice({ is_deleted }));
+  await expect(f.run()).rejects.toMatchObject({
+    category: "transaction_material_drift", register_attempted: false, mutation_occurred: true,
+    client_update: { from: 7, to: 42, outcome: "updated" },
+  });
+  expect(f.http.patch.mock.calls.map(([path]: string[]) => path)).toEqual(["/transactions/1"]);
+});
+
+it("blocks a reviewed allocation over the full unpaid amount before a client change", async () => {
+  const f = fixture();
+  await expect(f.api.confirm(1, [{ related_table: "purchase_invoices", related_id: 51, amount: 100.01 }], f.options))
+    .rejects.toMatchObject({ changed_fields: ["open_balance_unproven"] });
+  expect(f.http.patch).not.toHaveBeenCalled();
+});
 
 it.each(["payer", "invoice", "readback"] as const)("rechecks the ordinary linked confirm after awaiting %s", async scenario => {
   const f = fixture();

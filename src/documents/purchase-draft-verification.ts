@@ -1,10 +1,11 @@
 import type { Account, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
+import { invoiceDeletionClear } from "../purchase-invoice-status.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
-import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
+import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals } from "../purchase-invoice-totals.js";
 import { expectedPurchaseItems } from "./expected-purchase-items.js";
 import { applyPurchaseItemStructuralDefaults, classifyNonVatInvoiceForm } from "../tools/purchase-vat-defaults.js";
 import { parseVatRateDropdown, roundMoney } from "../money.js";
-import { asNumber, chargedVatAgrees, numericPurchaseDraft, READBACK_MONEY_FIELDS, READBACK_NUMERIC_FIELDS, samePurchaseCents, verifiedPurchaseNets } from "../purchase-invoice-readback-numbers.js";
+import { asNumber, chargedVatAgrees, numericPurchaseDraft, purchaseVatResidueAllowed, READBACK_MONEY_FIELDS, READBACK_NUMERIC_FIELDS, samePurchaseCents, verifiedPurchaseNets } from "../purchase-invoice-readback-numbers.js";
 
 /** sha256 of the canonical created draft (§5.5): what the owner approved and confirm compares before register. */
 export { draftFingerprint } from "../purchase-invoice-draft-fingerprint.js";
@@ -80,6 +81,7 @@ export function draftReadbackMismatches(
   draft: PurchaseInvoice, model: CreatePurchaseInvoiceData, totals: { vatPrice?: number; grossPrice?: number }, isVatRegistered: boolean,
   accounts?: readonly Account[],
 ): string[] {
+  if (!invoiceDeletionClear(draft)) return ["is_deleted"];
   const preview = previewPurchaseInvoiceTotals(model, totals.vatPrice, totals.grossPrice, isVatRegistered, accounts);
   const nonDeductible = !isVatRegistered && classifyNonVatInvoiceForm(model.items, accounts) === "non_deductible";
   const normalized = normalizeItemsForNonVat(model.items, isVatRegistered, totals.grossPrice, nonDeductible);
@@ -136,9 +138,8 @@ export function draftReadbackMismatches(
     // API ignores the residue's project_no_vat_gross_price, reads it back empty and keeps the item VAT at net × rate
     // (115.94); the invoice VAT stays the approved one (checked on the header). Only the last row carries the residue.
     const unabsorbedVat = roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
-    // The gap is bounded by the totals rule's own tolerance (a reverse-charge row skips that rule upstream).
     const residueIgnored = isVatRegistered && preview.ok && preview.lastItemGross !== undefined && index === expectedItems.length - 1
-      && Math.abs(unabsorbedVat - vat) <= 0.01 * expectedItems.length + 1e-9
+      && purchaseVatResidueAllowed(expectedItems, unabsorbedVat - vat)
       && isAbsent(actual.project_no_vat_gross_price) && sameValue("vat_amount", unabsorbedVat, actual.vat_amount);
     const expected: Record<string, unknown> = {
       ...item, total_net_price: net, vat_amount: vat,

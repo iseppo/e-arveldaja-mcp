@@ -7,6 +7,7 @@ import type { Journal } from "../types/api.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { checkpointOrder, compareOrder, endOfDaySeconds, eventOrder } from "./pool-order.js";
 import {
+  conflictsWithLoggedEvent,
   lightyearAccountFromFileName,
   insertPoolEvent,
   poolFrontier,
@@ -357,6 +358,28 @@ describe("validateUsdPool", () => {
 
 describe("recoverUsdPoolIntents", () => {
   const intent = (): UsdPoolEvent => ({ ...event("OR-1", "2026-10-19", "buy_relief", -905, -805, 0, -35796), journal_id: null, state: "intent" });
+
+  it.each(["date", "first date", "postings", "first postings", "currency"])("keeps the first ID when the list contradicts matching detail (%s)", async mode => {
+    const stored = memoryUsdPoolStore([intent()]);
+    const matching = journal(77, "LY:OR-1", -35796);
+    const conflicting = structuredClone(matching);
+    if (mode.endsWith("date")) conflicting.effective_date = "2026-10-02";
+    if (mode.endsWith("postings")) conflicting.postings![0]!.amount += 1;
+    if (mode === "currency") conflicting.cl_currencies_id = "USD";
+    const api = poolApi([matching]);
+    const first = mode.startsWith("first") ? new Map([["LY:OR-1", conflicting]]) : undefined;
+    if (!first) api.journals.listAll.mockResolvedValueOnce([conflicting]);
+    expect(await recoverUsdPoolIntents(api, stored, KEY, first)).toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome" });
+    expect(stored.records).toEqual([{ ...intent(), journal_id: 77 }]);
+  });
+
+  it("checks visible postings independently of an omitted list date", () => {
+    const logged = { ...intent(), state: "committed" as const, journal_id: 77 };
+    const listed = journal(77, "LY:OR-1", -35796, { effective_date: undefined });
+    expect(conflictsWithLoggedEvent(logged, listed, "list")).toBe(false);
+    listed.postings![0]!.amount += 1;
+    expect(conflictsWithLoggedEvent(logged, listed, "list")).toBe(true);
+  });
 
   it("a journal found with the intended postings is committed without a second create", async () => {
     const store = memoryUsdPoolStore([opening(10000, 9000), intent()]);

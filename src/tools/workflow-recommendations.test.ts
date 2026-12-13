@@ -210,6 +210,29 @@ describe("recommend_workflow", () => {
     expect(payload.recommended_workflow.summary).toContain(ESTONIAN_VAT_METADATA.verified_at);
   });
 
+  it.each(["", " failita", " ilma CSV-ta", " without a file", " ilma väljavõtteta", " fileless"])(
+    "starts a monthly Lightyear import with the host connector when no file is specified%s", async suffix => {
+    const { handler } = getRecommendWorkflowHarness();
+    const result = await handler({ goal: "Tee Lightyeari novembri koondkanne" + suffix });
+    const payload = parseMcpResponse(result.content[0]!.text) as {
+      recommended_workflow: { id: string };
+      next_actions?: { args?: { file_path?: string } }[];
+      workflow: unknown;
+    };
+    expect(payload.recommended_workflow.id).toBe("lightyear-booking");
+    expect(payload.next_actions?.[0]?.args?.file_path).toBeUndefined();
+    expect(JSON.stringify(payload.workflow)).toContain("listActivity");
+  });
+
+  it.each(["Vaata Lightyeari dividende ilma CSV-ta", "Check Lightyear interest without a file", "Näita Lightyeari saldot"])(
+    "keeps a read-only request independent of ledger and file inputs: %s", async goal => {
+      const { handler } = getRecommendWorkflowHarness();
+      const result = await handler({ goal });
+      const payload = parseMcpResponse(result.content[0]!.text) as { next_actions?: unknown[]; workflow: unknown };
+      expect(payload.next_actions ?? []).toHaveLength(0);
+      expect(JSON.stringify(payload.workflow)).toContain("read-only");
+    });
+
   it("uses file_path for the Lightyear statement next action (M25)", async () => {
     const { handler } = getRecommendWorkflowHarness();
 

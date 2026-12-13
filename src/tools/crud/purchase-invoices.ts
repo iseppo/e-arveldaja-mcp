@@ -19,15 +19,13 @@ import {
   getPurchaseArticlesWithVat,
   hasVatAccountFields,
   refuseNonVatItemsWithVatFields,
-  reverseChargeRegisterRefusal,
 } from "../purchase-vat-defaults.js";
+import { purchaseBaseAmountAgrees, purchaseBaseEditAgrees, reverseChargeRegisterRefusal } from "../../purchase-invoice-policy.js";
 import type { CreatePurchaseInvoiceData, PurchaseInvoiceItem } from "../../types/api.js";
 import {
   PurchaseInvoiceTotalsCorrectionError,
   PurchaseInvoiceDraftVerificationError,
   purchaseItemsAllZeroPriceRefusal,
-  purchaseBaseAmountAgrees,
-  purchaseBaseTotalsAgree,
   type PurchaseInvoiceTotalsCorrectionPreview,
 } from "../../api/purchase-invoices.api.js";
 import type { ApiContext } from "./shared.js";
@@ -42,6 +40,7 @@ import {
   type PurchaseIntakeDuplicateRefusal,
 } from "../../documents/purchase-invoice-lock.js";
 import { isCompanyVatRegistered, PurchaseVatHistoricalReviewError } from "../../company-vat-status.js";
+import { isStrictDate } from "../../strict-date.js";
 import {
   coerceId,
   idParam,
@@ -157,7 +156,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       let isVatReg: boolean;
       try {
         isVatReg = await isCompanyVatRegistered(api, {
-          purchaseDate: params.create_date,
+          purchaseDate: params.create_date, freshVatInfo: true,
           preRegistrationVatDeductionApproved: params.pre_registration_vat_deduction_approved,
         });
       } catch (error) {
@@ -294,19 +293,23 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       }
       return toolError({ error: "Invalid update fields", details: updateErrors });
     }
-    if (["base_net_price", "base_vat_price", "base_gross_price"].some(field => Object.hasOwn(parsed, field))) {
-      const merged = { ...current, ...parsed };
-      if (!purchaseBaseTotalsAgree(merged.base_net_price, merged.base_vat_price, merged.base_gross_price)) {
-        return toolError({
-          category: "manual_review_required", code: "purchase_totals_mismatch",
-          error: "Provide EUR base amounts where net plus VAT equals gross to the cent.",
-        });
-      }
-    }
+    const storedDraft = numericPurchaseDraft(current);
     // Caller-supplied draft items get the same validation and VAT defaulting as
     // create_purchase_invoice (non-VAT field refusal, VAT defaults, dimensions).
     // Drafts: the VAT status decides every write (unknown status throws: nothing is written).
-    const draftVatReg = isDraft ? await isCompanyVatRegistered(api) : undefined;
+    let draftVatReg: boolean | undefined;
+    if (isDraft) {
+      const purchaseDate = Object.hasOwn(parsed, "create_date") ? parsed.create_date : current.create_date;
+      if (purchaseDate !== undefined && (typeof purchaseDate !== "string" || !isStrictDate(purchaseDate))) {
+        return toolError({ error: "Provide a valid purchase create_date in YYYY-MM-DD format.", mutation_occurred: false });
+      }
+      try {
+        draftVatReg = await isCompanyVatRegistered(api, { purchaseDate, freshVatInfo: true });
+      } catch (error) {
+        if (error instanceof PurchaseVatHistoricalReviewError) return toolError(error);
+        throw error;
+      }
+    }
     const callerSuppliedItems = parsed.items !== undefined;
     if (parsed.items !== undefined && isDraft) {
       const isVatReg = draftVatReg!;
@@ -331,6 +334,18 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       }
       parsed.items = items;
     }
+    // A changed nominal header can invalidate unchanged EUR mirrors.
+    const baseFields = ["base_net_price", "base_vat_price", "base_gross_price"] as const;
+    const editsNominal = ["cl_currencies_id", "currency_rate", "net_price", "vat_price", "gross_price"]
+      .some(field => Object.hasOwn(parsed, field));
+    if (baseFields.some(field => Object.hasOwn(parsed, field) || (editsNominal && storedDraft[field] != null))) {
+      if (draftVatReg === undefined || !purchaseBaseEditAgrees({ ...storedDraft, ...parsed }, draftVatReg)) {
+        return toolError({
+          category: "manual_review_required", code: "purchase_totals_mismatch",
+          error: "Check the EUR base amounts against the merged draft's currency, signs and totals.",
+        });
+      }
+    }
     // The API rejects a metadata-only PATCH with "Products/services are
     // missing" — every update must carry the full item list. When the caller
     // changes header fields (notes, dates, bank refs) and omits items, re-send
@@ -350,7 +365,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       // Changing only the currency also changes the meaning of re-sent row amounts.
       if (callerSuppliedItems || parsed.cl_currencies_id !== undefined) {
         const currency = typeof parsed.cl_currencies_id === "string" ? parsed.cl_currencies_id : current.cl_currencies_id;
-        const rows = callerSuppliedItems ? parsed.items as PurchaseInvoiceItem[] : numericPurchaseDraft(current).items;
+        const rows = callerSuppliedItems ? parsed.items as PurchaseInvoiceItem[] : storedDraft.items;
         if (rows?.some(row => !purchaseBaseAmountAgrees(currency, row.base_total_net_price, purchaseItemNet(row)))) {
           return toolError({
             category: "manual_review_required", code: "purchase_totals_mismatch",
@@ -362,18 +377,19 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       // row's VAT is predicted (a copied vat_amount may be stale).
       const gateItems = callerSuppliedItems
         ? (parsed.items as PurchaseInvoiceItem[]).map(item => {
-            const stored = item.id !== undefined ? current.items?.find(row => row.id === item.id) : undefined;
+            const stored = item.id !== undefined ? storedDraft.items?.find(row => row.id === item.id) : undefined;
             // Effective net, as the gate predicts it: unit price × quantity when total_net_price is absent.
             const unchanged = stored !== undefined
               && purchaseItemNet(stored) === purchaseItemNet(item)
               && (stored.vat_rate_dropdown ?? null) === (item.vat_rate_dropdown ?? null)
+              && (stored.reversed_vat_id ?? null) === (item.reversed_vat_id ?? null)
               && (stored.project_no_vat_gross_price ?? null) === (item.project_no_vat_gross_price ?? null);
             const { vat_amount: _copied, ...rest } = item;
             return unchanged ? { ...rest, vat_amount: stored.vat_amount } : rest;
           })
-        : parsed.items as PurchaseInvoiceItem[];
+        : storedDraft.items;
       const refusal = reverseChargeRegisterRefusal({
-        vat_price: parsed.vat_price !== undefined ? parsed.vat_price as number | null : current.vat_price,
+        vat_price: parsed.vat_price !== undefined ? parsed.vat_price as number | null : storedDraft.vat_price,
         items: gateItems,
       }, draftVatReg);
       if (refusal !== undefined) {
@@ -417,7 +433,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         api.purchaseInvoices.invalidateListCache();
         const draft = await api.purchaseInvoices.get(id);
         const isVatReg = await isCompanyVatRegistered(api, {
-          purchaseDate: draft.create_date,
+          purchaseDate: draft.create_date, freshVatInfo: true,
           preRegistrationVatDeductionApproved: pre_registration_vat_deduction_approved,
         });
         // Non-VAT: the fresh chart for the non-deductible proof (GitHub #63).
@@ -489,7 +505,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       let isVatReg: boolean;
       try {
         isVatReg = await isCompanyVatRegistered(api, {
-          purchaseDate: draft.create_date,
+          purchaseDate: draft.create_date, freshVatInfo: true,
           preRegistrationVatDeductionApproved: pre_registration_vat_deduction_approved,
         });
       } catch (error) {

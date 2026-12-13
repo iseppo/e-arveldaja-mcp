@@ -13,7 +13,7 @@ User-facing phases:
 
 ## Arguments
 
-- `folder_path`: absolute path to the receipt folder. If Accounting Inbox supplied a `file_ref` for the folder, use that instead and keep it unchanged through preview and execution.
+- Supply exactly one folder source. If neither is available ask for one. `folder_path` is the absolute path to the receipt folder. If Accounting Inbox supplied a `file_ref` for the folder, use that instead and keep it unchanged through preview and execution.
 - Optional `accounts_dimensions_id`: bank account dimension ID used for bank transaction matching
 - Optional `date_from` / `date_to`: receipt modified-date filter in `YYYY-MM-DD`
 
@@ -116,7 +116,7 @@ Recurring review reasons to recognize and explain plainly:
 
 State clearly that `mode: "dry_run"` is only a preview.
 
-Ask for approval before running `receipt_batch` with `mode: "create"`.
+Ask for approval of the selected receipt_batch mode. Identify the mode and its exact effects on the approval card.
 The approval card must include:
 - source folder
 - files that would create PROJECT purchase invoices
@@ -124,7 +124,7 @@ The approval card must include:
 - files still needing review or failed OCR
 - for each `prepared_booking.ocr_decimal_shift_notes` entry, the receipt, field, original OCR amount and corrected amount. Check the printed net, VAT and gross before asking for approval
 - side effects: any listed new suppliers with their verified identity, then create and upload PROJECT purchase invoices
-- what is explicitly not included yet: invoice confirmation and bank transaction confirmation
+- For `mode`: `create`, exclude invoice confirmation and bank transaction confirmation. For create_and_confirm, include both and any client changes explicitly.
 
 `mode: "create"` creates suppliers when needed and creates/uploads PROJECT purchase invoices, leaving them unconfirmed. The approval must include any supplier creation shown in the plan.
 
@@ -147,7 +147,7 @@ If the user does not explicitly approve, stop.
 ### Step 4: Execute
 
 Call `receipt_batch` again:
-- `mode`: `create`
+- `mode`: the approved mode only (`create` or `create_and_confirm`), with its matching plan handle
 - `folder_path` or `file_ref`: exactly the source used in the dry run
 - `accounts_dimensions_id`: the confirmed or provided dimension ID
 - include any `date_from` / `date_to` or `transaction_date_from` / `transaction_date_to` filters exactly as in the dry run

@@ -20,6 +20,7 @@ export type FxReviewCode =
   | "ambiguous_rate"
   | "invalid_conversion_pair"
   | "conversion_amount_conflict"
+  | "conversion_tax_conflict"
   | "conversion_fee_conflict"
   | "trade_amount_conflict"
   | "trade_fee_unresolved"
@@ -31,8 +32,11 @@ export type FxReviewCode =
   | "reference_journal_date_mismatch"
   | "legacy_check_incomplete"
   | "portfolio_arithmetic_overflow"
+  | "portfolio_missing_position"
   | "usd_pool_funded"
+  | "micro_sale_carrying_value"
   | "pool_sell_gains_unmatched"
+  | "pool_sell_proceeds_conflict"
   | "fx_revaluation_conflict"
   | FxFailureCode
   | "fx_rate_unbound"
@@ -48,6 +52,7 @@ export type FxPairResolution =
   | { ok: false; reason: FxReviewReason };
 
 export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
+  pool_sell_proceeds_conflict: "The broker FIFO proceeds conflict with the USD sale at the ECB rate. Verify the account, sale and original gains report before booking this sale or later USD movements.",
   invalid_net_amount: "The conversion pair has missing or invalid net amount evidence.",
   missing_rate: "The conversion pair has no exchange-rate evidence.",
   invalid_rate: "The conversion pair contains an invalid exchange rate.",
@@ -56,6 +61,7 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   ambiguous_rate: "Multiple exchange rates fit equally well and cannot be selected deterministically.",
   invalid_conversion_pair: "The conversion reference does not contain one unambiguous EUR/foreign row pair.",
   conversion_amount_conflict: "The conversion gross, net, sign, or fee arithmetic is inconsistent.",
+  conversion_tax_conflict: "This conversion includes tax. Review both currency legs against the statement before booking.",
   conversion_fee_conflict: "The conversion fee cannot be attributed and converted to EUR unambiguously.",
   trade_amount_conflict: "The trade gross, net, or fee arithmetic is inconsistent.",
   trade_fee_unresolved: "The foreign-currency trade fee has no proven EUR conversion.",
@@ -67,8 +73,10 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   reference_journal_date_mismatch: "A journal numbered with this row's bare Lightyear reference exists within a day of the row's date but not on it (e.g. on the settlement day); it may be this row's booking. Its amounts are not checked. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
   legacy_check_incomplete: "The legacy-booking check for this row could not verify all journal amounts or exceeded its request budget. An existing booking under another document number cannot be ruled out. Not booked automatically — check the broker account for this date and amount, or rerun with a shorter statement.",
   portfolio_arithmetic_overflow: "The portfolio arithmetic exceeds the supported exact bounds.",
+  portfolio_missing_position: "This sale exceeds the holdings shown for this security. Check opening quantities and missing purchases before relying on this estimate.",
   usd_pool_funded: "This USD trade is settled through the USD held at Lightyear (a sale kept in USD, or a buy paid partly or fully from USD already there); book_lightyear_trades values it from the ECB rate and the USD pool.",
-  pool_sell_gains_unmatched: "This USD sale kept in USD has no capital-gains row with the same date and time, ticker and quantity (or more than one), so its cost basis is unknown; it is not booked, and every later USD pool booking waits for it. First supply the capital-gains statement that holds this sale's row (capital_gains_file) and re-run. Only if no such row exists: book the sale by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" with the same capital_gains_file, dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
+  micro_sale_carrying_value: "Review the carrying value manually and supply verified opening holdings in cost_basis for fifo or weighted_average before booking a sale under the micro abridged cost method. Lightyear’s fee-exclusive gains statement cannot establish it. Later USD pool entries must wait for any unrecorded USD sale.",
+  pool_sell_gains_unmatched: "This USD sale kept in USD has no capital-gains row with the same date and time, ticker and quantity (or more than one), so its cost basis is unknown; it is not booked, and every later USD pool booking waits for it. If using calculated FIFO or weighted average, supply reconciled cost_basis instead of a gains file. For broker FIFO only: First supply the capital-gains statement that holds this sale's row (capital_gains_file) and re-run. Only if no such row exists: book the sale by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" with the same capital_gains_file, dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
   fx_revaluation_conflict: "A journal with this revaluation's document number already exists but does not match the USD pool's checkpoint for the date; nothing is booked. Check the journal by hand.",
   ecb_rate_unavailable: "No ECB reference rate could be read for this day (no publication within 7 days, or the ECB data API did not answer); nothing is guessed. Retry the dry run later.",
   ecb_rate_not_final: "The ECB reference rate for this day is not final yet (today or later); retry the dry run on a later day.",
@@ -351,6 +359,10 @@ export function validateConversionAmounts(
   if (!isFinitePositive(eurNet) || !isFinitePositive(foreignNet)) {
     return fxReason("invalid_net_amount");
   }
+  if ([eurConv.fee, foreignConv.fee].some(fee => fee > 0 && moneyToSafeCents(fee) === null)) {
+    return fxReason("conversion_fee_conflict");
+  }
+  if (eurConv.tax_amount !== 0 || foreignConv.tax_amount !== 0) return fxReason("conversion_tax_conflict");
   if (
     !isFinitePositive(eurGross) ||
     !isFinitePositive(foreignGross) ||
@@ -359,8 +371,8 @@ export function validateConversionAmounts(
     Math.sign(eurConv.gross_amount) !== Math.sign(eurConv.net_amount) ||
     Math.sign(foreignConv.gross_amount) !== Math.sign(foreignConv.net_amount) ||
     Math.sign(eurConv.net_amount) === Math.sign(foreignConv.net_amount) ||
-    !agreesToCent(Math.abs(eurGross - eurNet), eurConv.fee) ||
-    !agreesToCent(Math.abs(foreignGross - foreignNet), foreignConv.fee)
+    !conversionFeeMatches(eurGross, eurNet, eurConv.fee) ||
+    !conversionFeeMatches(foreignGross, foreignNet, foreignConv.fee)
   ) {
     return fxReason("conversion_amount_conflict");
   }
@@ -368,4 +380,12 @@ export function validateConversionAmounts(
     return fxReason("conversion_fee_conflict");
   }
   return null;
+}
+
+function conversionFeeMatches(gross: number, net: number, fee: number): boolean {
+  // Both magnitudes are positive even on an outgoing leg. A fee reduces
+  // what gets exchanged, never the gross debit. Keep the existing rounding
+  // tolerance for fee-free sub-cent evidence evaluated by the legacy matcher.
+  return fee === 0 ? gross >= net && agreesToCent(gross - net, 0) :
+    gross > net && hasExactRoundedMoneyBalance(gross, net, 0, fee);
 }

@@ -33,9 +33,9 @@ const ACCOUNTS: RebuildAccounts = {
 const TOOL_ACCOUNTS = { investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
 
 const buy = (ts: string, ref: string, gross: string, fee = "0", ccy = "USD"): string[] =>
-  [ts, ref, "NVDA", "US67066G1040", "Buy", "1", ccy, "1", gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
+  [ts, ref, "NVDA", "US67066G1040", "Buy", "1", ccy, (Number(gross) - Number(fee)).toFixed(2), gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
 const sell = (ts: string, ref: string, gross: string, fee: string): string[] =>
-  [ts, ref, "AMD", "US0079031078", "Sell", "1", "USD", "1", gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
+  [ts, ref, "AMD", "US0079031078", "Sell", "1", "USD", gross, gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
 const gain = (ts: string, cost: string, proceeds: string): string[] =>
   [ts, "AMD", "AMD", "US0079031078", "United States", "equity", "0", "1", cost, proceeds, (Number(proceeds) - Number(cost)).toFixed(2)];
 const dividend = (ts: string, ref: string, net: string): string[] => [ts, ref, "AMD", "US0079031078", "Dividend", "0", "USD", "0", net, "0", "0", net, "0"];
@@ -160,7 +160,7 @@ describe("simulateLightyearYear (plan Q5)", () => {
     ...convOut("25/04/2026 10:00:00", "CN-TESTQ4GC2", "100.00", "0.35", "85.01"),
     buy("27/04/2026 10:00:00", "OR-TESTQ4GB3", "99.80", "0.10"),
   ];
-  const APRIL_GAINS = ["10/04/2026 10:00:00", "17/04/2026 14:10:12", "21/04/2026 10:00:00", "22/04/2026 10:00:00", "24/04/2026 10:00:00"].map(ts => gain(ts, "60.00", "85.00"));
+  const APRIL_GAINS = ["10/04/2026 10:00:00", "17/04/2026 14:10:12", "21/04/2026 10:00:00", "22/04/2026 10:00:00", "24/04/2026 10:00:00"].map((ts, i) => gain(ts, "60.00", i === 0 ? "170.17" : "85.00"));
   const APRIL_RATES = { "2026-04-10": "1.1706", "2026-04-17": "1.1797", "2026-04-21": "1.1767", "2026-04-22": "1.1733", "2026-04-24": "1.1712", "2026-04-27": "1.1749" };
   // 0.37 USD / €0.31 at 1.1935 (the stored opening rate recomputes the EUR value).
   const APRIL_OPENING: RebuildOpening = { as_of: "2026-03-31", usd_cents: 37, eur_cents: 31, rate: "1.1935" };
@@ -338,6 +338,14 @@ describe("compareWithBooks (plan Q5)", () => {
     ({ id, document_number: documentNumber, effective_date: date, registered: true, is_deleted: false, postings, ...extra });
   const proposed = (documentNumber: string, date: string, postings: ReturnType<typeof posting>[]): ProposedJournal =>
     ({ document_number: documentNumber, date, source: "trade", journal_free: false, postings: canonicalPoolPostings(postings) });
+
+  it("never reports monthly members as missing per-trade journals", () => {
+    const lines = [posting(1550, "D", 100), posting(1120, "C", 100, 7)];
+    const grouped = live(1, "LY:MONTH:ACCT:2026-03", "2026-03-31", lines, { registered: false });
+    const proposal = proposed("LY:OR-TESTCEQ", "2026-03-10", lines);
+    expect(() => compareWithBooks([proposal], [grouped], scope)).toThrow(/monthly/i);
+    expect(compareWithBooks([proposal], [{ ...grouped, is_deleted: true }], scope).byRef.proposed_only).toEqual(["LY:OR-TESTCEQ"]);
+  });
 
   it("classifies equal, different, proposed-only and books-only journals, transfers and drafts", () => {
     const buyLines = [posting(1550, "D", 100), posting(1120, "C", 100, 7)];

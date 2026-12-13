@@ -15,6 +15,25 @@ export function roundedFraction(numerator: bigint, denominator: bigint): number 
   return numerator < 0n && result !== 0 ? -result : result;
 }
 
+/** Divide foreign units by units per EUR, rounding only the final cents. */
+export function quotedEuroAmount(amount: number, rate: number): number | undefined {
+  if (!Number.isFinite(amount) || !Number.isFinite(rate) || rate <= 0) return undefined;
+  const [a, aScale] = decimalFraction(amount);
+  const [r, rScale] = decimalFraction(rate);
+  try {
+    return roundedFraction(a * rScale, r * aScale);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Wise settlement amounts can determine the six-decimal rate in reverse. */
+export function settlementRateAgrees(amount: number, base: number, rate: number | null | undefined): boolean {
+  if (rate == null || !Number.isFinite(rate) || rate <= 0 || !Number.isFinite(base)) return false;
+  return quotedEuroAmount(amount, rate) === base ||
+    (Number.isFinite(amount / base) && roundTo(amount / base, 6) === rate);
+}
+
 /** Multiply before rounding. Binary 3 × 1.005 falls just below the half cent. */
 export function roundedProduct(amount: number, price: number): number {
   const [a, aScale] = decimalFraction(amount);

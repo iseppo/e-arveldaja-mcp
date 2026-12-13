@@ -2,11 +2,25 @@
 
 ## [Unreleased]
 
+- Lightyear checks position continuity across purchases and sales, the investment account and dimension, fund execution dates, FX timing and duplicate revaluation evidence. The guide explains when to check foreign dividend withholding.
+- Bank confirmations and invoice corrections recheck invoice eligibility, currency amounts and payment links. Journal recovery checks the registered entry against the reviewed request.
+- Updated monthly export selection, receipt approval, Wise CSV review and bank matching guidance for each profile.
+
 ### Added
+
+- **Lightyear MCP.** The assistant can fetch monthly activity for review and prepare an approved monthly trade draft without downloads when opening holdings and currency conversions reconcile. The workflow explains exactly when to supply a CSV, including purchases from a retained USD balance.
+
+- **Lightyear sales and monthly journals.** Choose FIFO or moving weighted average by ISIN using reconciled opening quantities and carrying values. The trade preview shows the cost removed on each sale and the remaining lots. Use `monthly_mixed` for one draft per closed month, including EUR and USD trades and related conversions. Keep the itemised breakdown. Distributions and transfers remain separate.
+- **Lightyear mixed statements.** Review individual drafts by month, account and dimension with `monthly_register`. Choose the reporting method for purchases, including those paid from existing USD. The micro abridged cost method requires reconciled holdings for sales. A uniquely linked fee-free top-up can now proceed when both exchange-rate directions yield the same cents.
+
+- **Lightyear monthly purchases.** Preview a single month-end draft for a full month of direct EUR purchases of listed equities. Review each order and choose the applicable EFS reporting method. The micro abridged cost method includes direct purchase fees in the investment. Fair-value accounting expenses them. Keep the detailed summary with the original statement. Subsequent sales need a carrying-value review.
 
 - **Wise MCP.** Connect Wise MCP separately in the same assistant to review activities and current balances. After verification and approval, prepare up to 40 unconfirmed drafts for completed, fee-free third-party EUR transfers and outgoing EUR card payments. Use CSV for fees, currency exchange, transfers between company accounts and full imports.
 
 ### Changed
+
+- Lightyear checks prior journals, opening positions, account mapping, FX legs and USD valuation before carrying balances forward. A documented change to closing positions requires its own adjustment reference.
+- Bank and purchase invoice registration stop for review on inconsistent totals, uncertain prior payments or incomplete confirmation evidence.
 
 - A failed document upload retry now preserves the uncertainty of an earlier lost response. Check the stored document before uploading again.
 
@@ -16,6 +30,8 @@
 - **Internal structure.** Receipt, invoice, Wise and Lightyear processing now run in separate modules. Tool names and profile membership are unchanged. Builds check for circular dependencies and unintended links to tool registration. CI and release checks use the same pinned English and Estonian OCR models.
 
 ### Fixed
+
+- **Booking checks.** Purchase invoice registration now applies the same VAT and amount checks in both document workflows and the API. Lightyear recovery checks contradictory list entries before relying on journal details. Company exports include trade history to prevent duplicate bookings after migration. Import requires an empty destination or identical trade history.
 
 - **Transfers between company accounts.** A conflicting IBAN holds both plausible legs for review even when a fee explains a small difference. An uncertain attempt to restore the client is reported as unknown. Check the transaction before retrying.
 - **Account selection.** The server rejects incomplete or inconsistent reference pages before caching the list or selecting a sole sub-account.

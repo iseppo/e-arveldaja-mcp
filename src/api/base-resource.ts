@@ -218,6 +218,7 @@ export class BaseResource<T> {
     let totalPages = 1;
     let pinnedTotalPages: number | undefined;
     const observed: PaginatedResponse<T>[] = [];
+    let pinnedTotalItems: number | undefined;
 
     try {
       do {
@@ -237,7 +238,8 @@ export class BaseResource<T> {
         const response = await this.fetchPage(pageParams, page, this.listCacheKey(pageParams), pinnedTotalPages, observed, deadline);
         observed.push(response);
         pinnedTotalPages ??= response.total_pages;
-        appendPage(response, pinnedTotalPages, seenIds, allItems);
+        pinnedTotalItems ??= response.total_items;
+        appendPage(response, pinnedTotalPages, seenIds, allItems, pinnedTotalItems);
         if (allItems.length > maxItems) {
           throw new Error(
             `${this.basePath}: item count (${allItems.length}) exceeds limit of ${maxItems}. ` +

@@ -116,11 +116,6 @@ function parsedString<T>(parser: StringParser<T>, requirement: string) {
   });
 }
 
-function positiveId(description: string) {
-  return parsedString(parsePositiveInteger, "a canonical positive integer")
-    .describe(description);
-}
-
 function optionalPositiveId(description: string) {
   return parsedString(parsePositiveInteger, "a canonical positive integer")
     .optional()
@@ -321,7 +316,8 @@ const PROMPT_DEFINITIONS = [
     slug: "receipt-batch",
     description: "Scan a receipt folder, preview auto-bookable results, and only create purchase invoices after explicit approval.",
     argsSchema: {
-      folder_path: absolutePath("Absolute path to the receipt folder"),
+      folder_path: optionalAbsolutePath("Absolute path to the receipt folder. Omit when using file_ref."),
+      file_ref: optionalFileReference("Receipt folder reference from Accounting Inbox"),
       accounts_dimensions_id: optionalPositiveId("Optional bank-account dimension ID (the integer id of the bank account's dimension, not the account number) used for bank transaction matching; if omitted, the workflow proposes one and asks you to confirm it"),
       date_from: optionalDate("Optional receipt modified-date lower bound (YYYY-MM-DD)"),
       date_to: optionalDate("Optional receipt modified-date upper bound (YYYY-MM-DD)"),
@@ -370,7 +366,7 @@ const PROMPT_DEFINITIONS = [
         .describe("Skip Jar transfers (default true)"),
     },
     setupOptions: {
-      note: "Wise import preview and execution both depend on live e-arveldaja account and transaction data, so this workflow stays blocked until credentials are configured.",
+      note: "A connected Wise MCP can show activity independently. Import previews and writes require live e-arveldaja credentials.",
     },
     featurePredicate: enabled,
     requiredTools: ["import_wise_transactions", "process_bank_input"],
@@ -454,14 +450,16 @@ const PROMPT_DEFINITIONS = [
   {
     name: "lightyear-booking",
     slug: "lightyear-booking",
-    description: "Book Lightyear investment trades and distributions into e-arveldaja journals. Parses CSV exports, pairs FX conversions, matches capital gains, and creates journal entries.",
+    description: "Book Lightyear investment trades and distributions into e-arveldaja journals. Use connected Lightyear activity for eligible monthly trades or original CSV exports.",
     argsSchema: {
+      source: z.enum(["auto", "lightyear_mcp", "csv_file"]).optional().describe("Default auto uses authorised connected activity for monthly trades unless a file is supplied."),
+      month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional().describe("Closed calendar month YYYY-MM for the Lightyear import."),
       file_path: optionalAbsolutePath("Absolute path to Lightyear AccountStatement CSV file"),
       file_ref: optionalFileReference("Statement file reference from the accounting inbox"),
-      capital_gains_path: optionalAbsolutePath("Absolute path to Lightyear CapitalGainsStatement CSV for sells"),
+      capital_gains_path: optionalAbsolutePath("Absolute path to Lightyear CapitalGainsStatement CSV for broker FIFO sales only"),
       capital_gains_file_ref: optionalFileReference("Capital gains file reference from the accounting inbox"),
-      investment_account: positiveId("Investment asset account number (e.g. 1550)"),
-      broker_account: positiveId("Broker cash account number (e.g. 1120)"),
+      investment_account: optionalPositiveId("Investment account required for trade drafts (e.g. 1550)"),
+      broker_account: optionalPositiveId("Broker cash account required for booking (e.g. 1120)"),
       income_account: optionalPositiveId("Dividend income account (dividends from shares → 8330); Interest and fund Distribution rows use the tool's interest_account (8400) and fund_distribution_account (8320)"),
       gain_loss_account: optionalPositiveId("Realized gain account for sell gains (default: auto-detect 'Tulu aktsiatelt ja osadelt', standard 8330)"),
       loss_account: optionalPositiveId("Realized loss account for sell losses (default: auto-detect 'Kulu aktsiatelt ja osadelt', standard 8335)"),

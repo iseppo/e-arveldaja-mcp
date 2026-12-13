@@ -16,6 +16,8 @@ import type { PoolConversion } from "./trade-valuation.js";
 import { isStrictDate } from "../strict-date.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import { statementDay } from "./conversion-reservations.js";
+import type { MonthlySummary } from "./monthly-buys.js";
+import { CostBasisError, type CostBasisLedger, type CostBasisSummary, type OrderCostBasis } from "./cost-basis.js";
 
 /**
  * Match sell trades to capital gains entries by date + ticker + quantity + proceeds.
@@ -98,7 +100,8 @@ export function matchSellsToCapitalGains(
 
   // A sell kept in USD is valued at ECB, not Lightyear's rate (plan D3): it
   // matches its gains row by identity — the exact statement date and time,
-  // ticker, quantity and no conflicting ISIN — never by proceeds. Decided first
+  // ticker, quantity and no conflicting ISIN. The planner checks proceeds
+  // against the ECB rate before admitting the sale into the pool. Decided first
   // and only for the row's sole same-day owner, so no proceeds match and no
   // statement order decides whose cost basis it is.
   for (const sell of sells) {
@@ -274,10 +277,18 @@ export interface TradeResultPool {
 }
 
 export interface TradeCommand {
+  conversion_reference?: string;
+  position_checkpoint?: import("./cost-basis.js").PositionCheckpoint;
+  prior_orders_sha256?: string;
+  mixed?: import("./monthly-mixed.js").MixedMonth;
+  cost_basis?: OrderCostBasis;
+  reporting_method?: MonthlySummary["reporting_method"];
+  monthly?: MonthlySummary;
+  isin?: string;
   reference: string;
   date: string;
   ticker: string;
-  tradeType: "Buy" | "Sell" | "Conversion";
+  tradeType: "Buy" | "Sell" | "Conversion" | "Mixed";
   title: string;
   postings: LyPosting[];
   resultRow: TradeResultRow;
@@ -296,6 +307,7 @@ type PlannedTradeRow =
   | { kind: "result"; row: TradeResultRow };
 
 export interface TradesProjection {
+  cost_basis?: CostBasisSummary;
   planned: PlannedTradeRow[];
   commands: TradeCommand[];
   duplicates: Array<{ reference: string; ticker: string; date: string }>;
@@ -310,6 +322,8 @@ export interface TradesProjection {
 }
 
 interface TradesProjectionParams {
+  ledger?: CostBasisLedger;
+  reporting_method?: MonthlySummary["reporting_method"];
   trades: InvestmentTrade[];
   gainsMap: Map<string, CapitalGainsRow>;
   existingRefs: Set<string>;
@@ -377,6 +391,7 @@ export function poolCommandReadiness(
   existingRefs: ReadonlySet<string>,
   ownRefCandidates: ReadonlyMap<string, number[]>,
   gainsMap: ReadonlyMap<string, CapitalGainsRow>,
+  useLedger = false,
 ): { pool: InvestmentTrade[]; held: Map<string, FxReviewCode> } {
   const { byRef, conflictedRefs } = groupUnbookedTradesByReference(trades, existingRefs);
   const held = new Map<string, FxReviewCode>();
@@ -386,8 +401,8 @@ export function poolCommandReadiness(
     if (!pooled) continue;
     if (conflictedRefs.has(reference)) held.set(reference, "reference_conflict");
     else if (ownRefCandidates.has(reference)) held.set(reference, "reference_journal_date_mismatch");
-    else if (pooled.pool!.kind === "sell_in" && !gainsMap.has(reference)) held.set(reference, "pool_sell_gains_unmatched");
-    else if (pooled.pool!.kind === "sell_in" && moneyToSafeCents(gainsMap.get(reference)!.cost_basis_eur) === null) held.set(reference, "trade_amount_conflict");
+    else if (!useLedger && pooled.pool!.kind === "sell_in" && !gainsMap.has(reference)) held.set(reference, "pool_sell_gains_unmatched");
+    else if (!useLedger && pooled.pool!.kind === "sell_in" && moneyToSafeCents(gainsMap.get(reference)!.cost_basis_eur) === null) held.set(reference, "trade_amount_conflict");
     kept.push(pooled);
   }
   return { pool: kept, held };
@@ -553,6 +568,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
   const planned: PlannedTradeRow[] = [];
   const commands: TradeCommand[] = [];
 
+  const capitalize = params.reporting_method === "efs_micro_abridged_cost";
   const brokerDim = broker_dimension_id ? { accounts_dimensions_id: broker_dimension_id } : {};
   const investmentDim = investment_dimension_id ? { accounts_dimensions_id: investment_dimension_id } : {};
 
@@ -574,6 +590,15 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       } });
       continue;
     }
+    if (capitalize && trade.type === "Sell" && !params.ledger) {
+      const reason = fxReason("micro_sale_carrying_value");
+      if (trade.fx_review_reason?.code !== reason.code) warnings.push(fxReviewWarning(trade.reference, reason));
+      planned.push({ kind: "result", row: {
+        reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
+        eur_amount: 0, status: "skipped", skip_reason: reason.message,
+      } });
+      continue;
+    }
     const readiness = bookingReadiness(trade);
     if (readiness.kind === "review_required") {
       if (trade.fx_review_reason === null) {
@@ -588,6 +613,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
 
     const tradeFeeEur = readiness.converted_trade_fee_eur;
     const postings: LyPosting[] = [];
+    const disposal = trade.type === "Sell" ? params.ledger?.book(trade) : undefined;
 
     const valuation = trade.pool?.valuation;
     if (trade.pool && valuation && params.poolKey && params.fxAccount !== undefined) {
@@ -598,9 +624,9 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       const poolUsd = cents(pool.pool_usd_cents);
       if (valuation.kind === "sell_in") {
         // Sell kept in USD (plan Q3): D broker net at ECB, D fee at ECB, C investment
-        // at the gains row's cost basis; the gain/loss is the balancing figure.
-        const gainEntry = gainsMap.get(trade.reference)!;
-        const costCents = moneyToSafeCents(gainEntry.cost_basis_eur);
+        // at the reconciled carrying value or broker basis. Gain/loss balances the journal.
+        const gainEntry = gainsMap.get(trade.reference);
+        const costCents = disposal?.carrying_cents ?? (gainEntry ? moneyToSafeCents(gainEntry.cost_basis_eur) : null);
         const gainCents = costCents === null ? null : valuation.consideration_eur_cents - costCents;
         if (costCents === null || gainCents === null) {
           planned.push({ kind: "result", row: {
@@ -612,10 +638,10 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         postings.push({ accounts_id: broker_account, ...brokerDim, type: "D", amount: cents(valuation.net_eur_cents) });
         if (valuation.fee_eur_cents > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: cents(valuation.fee_eur_cents) });
         if (gainCents < 0) postings.push({ accounts_id: lossAccount, type: "D", amount: cents(-gainCents) });
-        postings.push({ accounts_id: investment_account, ...investmentDim, type: "C", amount: cents(costCents) });
+        if (costCents > 0) postings.push({ accounts_id: investment_account, ...investmentDim, type: "C", amount: cents(costCents) });
         if (gainCents > 0) postings.push({ accounts_id: gainAccount, type: "C", amount: cents(gainCents) });
         const gainLoss = cents(gainCents);
-        const lightyearGainLoss = roundMoney(gainEntry.capital_gains_eur);
+        const lightyearGainLoss = gainEntry ? roundMoney(gainEntry.capital_gains_eur) : gainLoss;
         const resultRow: TradeResultRow = {
           reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
           eur_amount: cents(valuation.consideration_eur_cents), status: "would_create", cost_basis: cents(costCents), gain_loss: gainLoss,
@@ -625,11 +651,11 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         const poolRecord = {
           kind: "sell_in", usd_cents: pool.pool_usd_cents, eur_fixed_cents: valuation.net_eur_cents, fx_eur_cents: 0,
           ecb: { ...ecb, series: valuation.ecb.series },
-          gains_match: { date: gainEntry.date, quantity: gainEntry.quantity, cost_basis_cents: costCents },
+          ...(gainEntry ? { gains_match: { date: gainEntry.date, quantity: gainEntry.quantity, cost_basis_cents: costCents } } : { disposal }),
           pool_snapshot_digest: valuation.snapshot_digest,
         } as unknown as PlanRecord;
         commands.push({
-          reference: trade.reference, date: trade.date, ticker: trade.ticker, tradeType: "Sell",
+          reference: trade.reference, date: trade.date, ticker: trade.ticker, isin: trade.isin, tradeType: "Sell",
           title: `Lightyear Sell: ${trade.quantity.toFixed(6)} ${trade.ticker} (${poolUsd.toFixed(2)} ${trade.ccy} jääb USD-sse, ECB ${ecb.rate}) kasum/kahjum ${gainLoss >= 0 ? "+" : ""}${gainLoss} EUR`,
           postings, resultRow,
           auditSummary: `Lightyear Sell kept in USD: ${trade.ticker} ${trade.quantity} @ ${cents(valuation.consideration_eur_cents)} EUR (ECB), gain/loss ${gainLoss} EUR`,
@@ -654,8 +680,9 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       }
       // Buy (generalised C4): D investment / D trade fee / D conversion fee / ±FX / C broker =
       // EUR cash out (dealt conversion incl. its fee) + pool relief.
-      postings.push({ accounts_id: investment_account, ...investmentDim, type: "D", amount: cents(valuation.investment_eur_cents) });
-      if (valuation.fee_eur_cents > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: cents(valuation.fee_eur_cents) });
+      postings.push({ accounts_id: investment_account, ...investmentDim, type: "D", amount: cents(capitalize ? valuation.total_eur_cents : valuation.investment_eur_cents) });
+      params.ledger?.book(trade, postings[0]!.amount);
+      if (!capitalize && valuation.fee_eur_cents > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: cents(valuation.fee_eur_cents) });
       if (valuation.fx_fee_eur_cents > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: cents(valuation.fx_fee_eur_cents) });
       if (valuation.fx_eur_cents > 0) postings.push({ accounts_id: params.fxAccount, type: "D", amount: cents(valuation.fx_eur_cents) });
       if (valuation.fx_eur_cents < 0) postings.push({ accounts_id: params.fxAccount, type: "C", amount: cents(-valuation.fx_eur_cents) });
@@ -690,7 +717,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         pool_snapshot_digest: valuation.snapshot_digest,
       } as unknown as PlanRecord;
       commands.push({
-        reference: trade.reference, date: trade.date, ticker: trade.ticker, tradeType: "Buy",
+        reference: trade.reference, date: trade.date, ticker: trade.ticker, isin: trade.isin, tradeType: "Buy",
         title, postings, resultRow,
         auditSummary: `Lightyear Buy: ${trade.ticker} ${trade.quantity} @ ${cents(valuation.total_eur_cents)} EUR (${poolUsd} USD from the USD pool)`,
         auditDetails: {
@@ -705,6 +732,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         pool: poolRecord,
         poolEvent: {
           record: "event", pool_key: params.poolKey, ref: trade.reference, ts: pool.ts, kind: "buy_relief",
+          ...(params.reporting_method ? { reporting_method: params.reporting_method } : {}),
           usd_cents: -pool.pool_usd_cents, eur_cents: -valuation.relief_eur_cents,
           document_number: `LY:${trade.reference}`, journal_broker_net_cents: -valuation.broker_credit_cents,
         },
@@ -714,24 +742,14 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     }
 
     if (trade.type === "Buy") {
-      // `eur_amount` already contains the trade fee — for an FX buy it is the EUR
-      // conversion leg's net, i.e. the euros that became the trade's gross, and
-      // that gross paid for the shares AND the fee; for a EUR buy it is the gross
-      // itself. So the fee is subtracted out rather than added on: the investment
-      // account carries the share consideration alone.
-      //
-      // The fee is EXPENSED, not capitalised, for three reasons that agree: RTJ 3
-      // expenses transaction costs on financial assets measured at fair value
-      // through profit or loss (which is where exchange-quoted equities land); the
-      // sell path already expenses its own trade fee to the same account; and
-      // Lightyear's capital-gains report relieves cost at a fee-EXCLUSIVE
-      // `Cost Basis (EUR)` (its `Fees (EUR)` column carries only the sell fee), so
-      // capitalising here would strand the fee on the investment account forever.
-      const investmentCostEur = roundMoney(trade.eur_amount - tradeFeeEur);
+      // EUR gross and the paired FX leg’s EUR net both include the order fee.
+      // Conversion fees remain separate expenses under either reporting method.
+      const investmentCostEur = capitalize ? trade.eur_amount : roundMoney(trade.eur_amount - tradeFeeEur);
       const totalCashOutEur = roundMoney(trade.eur_amount + trade.fx_fee_eur);
       postings.push({ accounts_id: investment_account, ...investmentDim, type: "D", amount: investmentCostEur });
+      params.ledger?.book(trade, investmentCostEur);
       if (trade.fx_fee_eur > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: trade.fx_fee_eur });
-      if (tradeFeeEur > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: tradeFeeEur });
+      if (!capitalize && tradeFeeEur > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: tradeFeeEur });
       postings.push({ accounts_id: broker_account, ...brokerDim, type: "C", amount: totalCashOutEur });
       const fxInfo = trade.fx_rate ? ` (${trade.ccy} FX ${trade.fx_rate})` : "";
       const title = `Lightyear Buy: ${trade.quantity.toFixed(6)} ${trade.ticker}${fxInfo}`;
@@ -740,7 +758,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         eur_amount: trade.eur_amount, status: "would_create",
       };
       commands.push({
-        reference: trade.reference, date: trade.date, ticker: trade.ticker, tradeType: "Buy",
+        reference: trade.reference, date: trade.date, ticker: trade.ticker, isin: trade.isin, tradeType: "Buy",
         title, postings, resultRow,
         auditSummary: `Lightyear Buy: ${trade.ticker} ${trade.quantity} @ ${trade.eur_amount} EUR`,
         auditDetails: {
@@ -795,7 +813,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         eur_amount: proceeds, status: "would_create", cost_basis: proceeds, gain_loss: 0,
       };
       commands.push({
-        reference: trade.reference, date: trade.date, ticker: trade.ticker, tradeType: "Sell",
+        reference: trade.reference, date: trade.date, ticker: trade.ticker, isin: trade.isin, tradeType: "Sell",
         title, postings, resultRow,
         auditSummary: `Lightyear cash-equivalent sell: ${trade.ticker} ${trade.quantity} @ ${proceeds} EUR`,
         auditDetails: {
@@ -811,12 +829,12 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       continue;
     }
 
-    if (!gainEntry || moneyToSafeCents(gainEntry.cost_basis_eur) === null) {
+    if (!disposal && (!gainEntry || moneyToSafeCents(gainEntry.cost_basis_eur) === null)) {
       planned.push({ kind: "result", row: {
         reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
         eur_amount: trade.eur_amount, status: "skipped",
         skip_reason: gainEntry ? "Unsafe FIFO cost basis. Review the capital gains file before booking."
-          : "No capital gains data. Provide capital_gains_file to book sells with correct cost basis.",
+          : "Sale needs a cost basis. Supply reconciled opening holdings in cost_basis for calculated FIFO or weighted_average, or capital_gains_file for broker FIFO only.",
       } });
       continue;
     }
@@ -824,20 +842,20 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     // The broker account receives the cash the statement shows: a EUR sell's
     // net (gross − trade fee), an FX sell's EUR conversion leg (already net of
     // both fees). The fees are expensed, the investment account is relieved at
-    // Lightyear's FIFO cost basis, and the realised gain/loss is the balancing
+    // its reconciled carrying value or broker FIFO basis, and the realised gain/loss is the balancing
     // figure — so any FX-rate gap to Lightyear's own `Capital Gains (EUR)` lands
     // in the gain rather than overstating or shorting the broker balance.
-    const costBasis = roundMoney(gainEntry.cost_basis_eur);
+    const costBasis = disposal ? disposal.carrying_cents / 100 : roundMoney(gainEntry!.cost_basis_eur);
     const cashEur = roundMoney(normalizedCurrency(trade.ccy) === "EUR" ? trade.eur_amount - tradeFeeEur : trade.eur_amount);
     const proceeds = roundMoney(cashEur + tradeFeeEur + trade.fx_fee_eur);
     const gainLoss = roundMoney(proceeds - costBasis);
     postings.push({ accounts_id: broker_account, ...brokerDim, type: "D", amount: cashEur });
-    postings.push({ accounts_id: investment_account, ...investmentDim, type: "C", amount: costBasis });
+    if (costBasis > 0) postings.push({ accounts_id: investment_account, ...investmentDim, type: "C", amount: costBasis });
     if (gainLoss > 0) postings.push({ accounts_id: gainAccount, type: "C", amount: gainLoss });
     else if (gainLoss < 0) postings.push({ accounts_id: lossAccount, type: "D", amount: Math.abs(gainLoss) });
     if (trade.fx_fee_eur > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: trade.fx_fee_eur });
     if (tradeFeeEur > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: tradeFeeEur });
-    const lightyearGainLoss = roundMoney(gainEntry.capital_gains_eur);
+    const lightyearGainLoss = gainEntry ? roundMoney(gainEntry.capital_gains_eur) : gainLoss;
     const fxInfo = trade.fx_rate ? ` (${trade.ccy} FX ${trade.fx_rate})` : "";
     const title = `Lightyear Sell: ${trade.quantity.toFixed(6)} ${trade.ticker}${fxInfo} kasum/kahjum ${gainLoss >= 0 ? "+" : ""}${gainLoss} EUR`;
     const resultRow: TradeResultRow = {
@@ -846,7 +864,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       ...(lightyearGainLoss !== gainLoss ? { lightyear_capital_gains_eur: lightyearGainLoss } : {}),
     };
     commands.push({
-      reference: trade.reference, date: trade.date, ticker: trade.ticker, tradeType: "Sell",
+      reference: trade.reference, date: trade.date, ticker: trade.ticker, isin: trade.isin, tradeType: "Sell",
       title, postings, resultRow,
       auditSummary: `Lightyear Sell: ${trade.ticker} ${trade.quantity} @ ${proceeds} EUR, gain/loss ${gainLoss} EUR`,
       auditDetails: {
@@ -863,17 +881,47 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
   }
 
   mergeConversionRows(planned, newTrades, conversionPlannedRows(params, warnings, duplicates));
+  if (params.ledger) {
+    const hold = planned.find(entry => entry.kind === "result");
+    if (hold?.kind === "result") {
+      throw new CostBasisError("Resolve the held statement event before carrying positions forward. " + (hold.row.skip_reason ?? "Review the statement."));
+    }
+  }
   commands.splice(0, commands.length, ...planned.flatMap(row => row.kind === "command" ? [row.command] : []));
 
+  const linked = new Map(newTrades.map(t => [t.reference, t.conversion_ref ?? t.pool?.conversion_ref]));
+  for (const command of commands) {
+    const conversion = linked.get(command.reference);
+    if (command.tradeType !== "Conversion" && conversion) {
+      command.conversion_reference = conversion;
+      command.reviewProjection = { ...command.reviewProjection, conversion_reference: conversion };
+    }
+  }
+
+  if (params.reporting_method) for (const command of commands) {
+    if (command.tradeType === "Conversion") continue;
+    command.reporting_method = params.reporting_method;
+    if (params.ledger) {
+      const basis = params.ledger.evidence.get(command.reference);
+      if (!basis) throw new CostBasisError("An order has no carrying value evidence.");
+      command.cost_basis = basis;
+      command.reviewProjection = { ...command.reviewProjection, cost_basis_detail: basis, isin: command.isin! };
+      command.auditDetails.cost_basis_detail = basis;
+    }
+    if (command.tradeType === "Buy" || command.cost_basis) command.title += " [" + params.reporting_method + "]";
+    command.reviewProjection = { ...command.reviewProjection, reporting_method: params.reporting_method };
+    command.auditDetails.reporting_method = params.reporting_method;
+  }
   const skippedSells = planned.filter(p => p.kind === "result" && p.row.status === "skipped" && p.row.type === "Sell");
-  if (skippedSells.length > 0 && params.gainsRows === null) {
+  if (!capitalize && skippedSells.length > 0 && params.gainsRows === null) {
     warnings.push(
-      `${skippedSells.length} sell trade(s) skipped — provide capital_gains_file to book non-cash-equivalent sells with correct cost basis (the gain/loss accounts default to 8330/8335).`,
+      `${skippedSells.length} sell trade(s) skipped — use reconciled cost_basis for calculated FIFO or weighted_average. For broker FIFO only, provide capital_gains_file for the same account and period.`,
     );
   }
 
   return {
     planned, commands, duplicates, warnings,
+    ...(params.ledger ? { cost_basis: params.ledger.finish() } : {}),
     accounts: { investment: investment_account, broker: broker_account, gain: gainAccount, loss: lossAccount, fee: feeAccount },
     totalTrades: trades.length,
     newEntries: newTrades.length,

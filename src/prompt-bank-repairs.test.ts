@@ -23,7 +23,8 @@ describe("bank workflow approval and execution checks", () => {
     expect(review).toContain("Stop after the review");
     expect(review).not.toMatch(/import_wise_transactions|process_bank_input|execute: true/);
     expect(csv).toContain("transaction-history.csv");
-    expect(csv).not.toContain("wise_activity");
+    expect(csv).toContain("wise_activity_csv_conflict");
+    expect(csv.replaceAll("wise_activity_csv_conflict", "")).not.toContain("wise_activity");
     expect(review).not.toContain("wise_activity");
   });
 

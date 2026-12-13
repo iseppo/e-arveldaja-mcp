@@ -224,10 +224,11 @@ function h16Pair(options: {
   // directions leaves the rate resolution identical.
   const tradeGross = tradeType === "Buy" ? usdGross : cents(Number(usdGross) + Number(tradeFee));
   const tradeNet = options.tradeNet ?? cents(Number(tradeGross) - Number(tradeFee));
+  const price = String(Number(tradeType === "Buy" ? tradeNet : tradeGross) / 10);
   return [
     [`${date} 13:40:29`, conversionReference, "", "", "Conversion", "", "EUR", "", `${eurSign}${eurGross}`, rates[0], eurFee, `${eurSign}1126.28`, ""],
     [`${date} 13:40:29`, conversionReference, "", "", "Conversion", "", "USD", "", `${usdSign}${usdGross}`, rates[1], usdFee, `${usdSign}1303.22`, ""],
-    [`${date} 08:51:32`, tradeReference, "AAPL", "US0378331005", tradeType, "10", "USD", "130.78", tradeGross, "", tradeFee, tradeNet, ""],
+    [`${date} 08:51:32`, tradeReference, "AAPL", "US0378331005", tradeType, "10", "USD", price, tradeGross, "", tradeFee, tradeNet, ""],
   ];
 }
 
@@ -265,6 +266,24 @@ function h16LegacyCrossKindRows(trades: string[][] = [[
   ];
 }
 
+// Keep a live draft ledger so the production create path can re-list and
+// verify the actual journal detail before suggesting confirmation.
+function draftLedger(journals: unknown[], createImpl?: ReturnType<typeof vi.fn>) {
+  const drafts = new Map<number, object>();
+  return {
+    listAll: vi.fn(async () => [...journals, ...drafts.values()]),
+    get: vi.fn(async (id: number) => drafts.get(id)),
+    create: vi.fn(async (payload: object) => {
+      const reply = createImpl ? await (createImpl as (arg: object) => Promise<{ created_object_id: number }>)(payload)
+        : { created_object_id: 9001 + drafts.size };
+      if (reply.created_object_id) drafts.set(reply.created_object_id, {
+        ...structuredClone(payload), id: reply.created_object_id, registered: false, is_deleted: false,
+      });
+      return reply;
+    }),
+  };
+}
+
 function setupLightyearTool(
   toolName: "parse_lightyear_statement" | "parse_lightyear_capital_gains" | "book_lightyear_trades" | "book_lightyear_distributions" | "lightyear_portfolio_summary",
   options: {
@@ -295,6 +314,7 @@ function setupLightyearTool(
       invalidateListCache: vi.fn(),
       listAll: vi.fn().mockResolvedValue(options.journals ?? []),
       create,
+      ...(toolName === "book_lightyear_trades" ? draftLedger(options.journals ?? [], options.createImpl) : {}),
     },
   } as any;
 
@@ -386,6 +406,9 @@ describe("lightyear investments tools", () => {
     const trades = toolMetadataText(setupLightyearTool("book_lightyear_trades").options);
     expect(trades).toContain("capital_gains_file");
     expect(trades).toContain("cost basis");
+    const overview = toolMetadataText(setupLightyearTool("lightyear_portfolio_summary").options);
+    expect(overview).toContain("weighted_average");
+    expect(overview).not.toContain("Bookings use Lightyear's FIFO cost basis");
     expect(trades).toContain("dry_run");
     expect(trades).not.toContain("base64 payload");
     expect(trades).not.toContain("stored as LY");
@@ -902,7 +925,7 @@ describe("lightyear investments tools", () => {
     // proceeds 1005, basis 900) is A's by time but B's by proceeds; GB (11:00, 1006,
     // basis 800). The proceeds pass is greedy, so A must not depend on what it left.
     const sell = (ref: string, ts: string, usd: string) =>
-      [ts, ref, "AMD", "US0079031078", "Sell", "10", "USD", "110", usd, "", "0", usd, ""];
+      [ts, ref, "AMD", "US0079031078", "Sell", "10", "USD", String(Number(usd) / 10), usd, "", "0", usd, ""];
     const conv = (ref: string, ts: string, eur: string, usd: string) => [
       [ts, ref, "EUR", "", "Conversion", "", "EUR", "", eur, "1.1", "", eur, ""],
       [ts, ref, "USD", "", "Conversion", "", "USD", "", `-${usd}`, "0.90909", "0", `-${usd}`, ""],
@@ -3858,7 +3881,7 @@ describe("H16 Lightyear handler provenance", () => {
     expect((payload.unhandled?.rows ?? []).filter((row: any) => row.type === "Conversion")).toHaveLength(2);
   });
 
-  it("H16 legacy-cross-kind preserves huge rounded-cent extraction, consumption, and booking", async () => {
+  it("H16 keeps extraction and conversion ownership but holds a trade above the unambiguous monetary limit", async () => {
     const csv = buildStatementCsv(h16LegacyCrossKindRows());
     mockedReadFile.mockResolvedValue(csv);
     const parsed = setupLightyearTool("parse_lightyear_statement");
@@ -3872,7 +3895,7 @@ describe("H16 Lightyear handler provenance", () => {
       total_invested_eur: 35575111755115.99,
       total_sold_eur: 0,
     });
-    expect(parsePayload.warnings ?? []).not.toContainEqual(expect.stringContaining("FX review"));
+    expect(parsePayload.warnings).toContainEqual(expect.stringContaining("FX review [trade_amount_conflict]"));
     expect((parsePayload.unhandled?.rows ?? []).filter((row: any) => row.type === "Conversion")).toHaveLength(0);
 
     const created: any[] = [];
@@ -3889,14 +3912,11 @@ describe("H16 Lightyear handler provenance", () => {
     });
     const bookPayload = parseMcpResponse(bookResult.content[0]!.text) as any;
 
-    expect(bookPayload.created).toBe(1);
-    expect(bookPayload.skipped).toBe(0);
-    expect(bookPayload.warnings).toBeUndefined();
-    expect(created[0].postings).toEqual([
-      { accounts_id: 1550, type: "D", amount: 35575111755115.99 },
-      { accounts_id: 1120, type: "C", amount: 35575111755115.99 },
-    ]);
-    expect(vi.mocked(logAudit)).toHaveBeenCalledTimes(1);
+    expect(bookPayload.created).toBe(0);
+    expect(bookPayload.skipped).toBe(1);
+    expect(bookPayload.results[0].skip_reason).toBe(H16_MESSAGES.trade_amount_conflict);
+    expect(create).not.toHaveBeenCalled();
+    expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -4138,7 +4158,7 @@ describe("H16 Lightyear handler provenance", () => {
 
   it.each([
     // The buy is larger than the conversion in the same second: an N:1 pool-funded buy.
-    ["foreign gross mismatch", (rows: string[][]) => { rows[2]![8] = "1400"; rows[2]![11] = "1398"; return rows; }],
+    ["foreign gross mismatch", (rows: string[][]) => { rows[2]![7] = "139.8"; rows[2]![8] = "1400"; rows[2]![11] = "1398"; return rows; }],
   ])("H16 %s is never a 1:1 pair: the USD buy is left to the pool and held for review", async (_label, mutate) => {
     const rows = mutate(h16Pair().map(row => [...row]));
     mockedReadFile.mockResolvedValue(buildStatementCsv(rows));
@@ -4321,7 +4341,7 @@ describe("H18 bounded proceeds tolerance", () => {
   function h18StatementSell(reference: string, proceeds: string): string[] {
     return [
       "10/11/2025 08:51:32", reference, "AAPL", "US0378331005", "Sell", "10",
-      "EUR", "999", proceeds, "", "0", proceeds, "",
+      "EUR", String(Number(proceeds) / 10), proceeds, "", "0", proceeds, "",
     ];
   }
 
@@ -4563,7 +4583,7 @@ describe("M26 intrinsic portfolio outcomes", () => {
       type,
       quantity,
       options.currency ?? "EUR",
-      String(Number(gross) / Number(quantity)),
+      String(Number(type === "Buy" ? net : gross) / Number(quantity)),
       gross,
       "",
       fee,
@@ -4623,6 +4643,20 @@ describe("M26 intrinsic portfolio outcomes", () => {
     const response = await run.handler({ file_path: "/tmp/lightyear.csv" });
     return parseMcpResponse(response.content[0]!.text) as any;
   };
+
+  it("keeps distinct securities with the same symbol separate and flags missing opening holdings", async () => {
+    const a = { ticker: "ABC", isin: "US0079031078" };
+    const rows = [
+      eurTrade({ ...a, reference: "OR-ONE", gross: "10" }),
+      eurTrade({ ticker: "ABC", isin: "US67066G1040", reference: "OR-TWO", gross: "30" }),
+      eurTrade({ ...a, reference: "OR-OUT", type: "Sell", gross: "40", date: "11/11/2025 09:00:00" }),
+    ];
+    const both = await runPortfolio(rows);
+    expect(both.totals).toMatchObject({ total_remaining_cost_eur: 30, total_realized_gain_loss_eur: 30 });
+    const missing = await runPortfolio([rows[2]!]);
+    expect(missing.review_required[0].review_reason.code).toBe("portfolio_missing_position");
+    expect(missing.active_holdings).toEqual([]);
+  });
 
   const runDryBook = async (rows: string[][], gainsRows?: string[][]): Promise<any> => {
     mockedReadFile.mockReset();
@@ -5177,15 +5211,12 @@ const PLAN_DIV_CSV = () => buildStatementCsv([
 ]);
 
 function planApi(journals: unknown[] = [], createImpl?: ReturnType<typeof vi.fn>) {
-  const create = createImpl ?? vi.fn().mockResolvedValue({ created_object_id: 9001 });
   return {
     readonly: { getAccounts: vi.fn().mockResolvedValue(PLAN_ACCOUNTS), getAccountDimensions: vi.fn().mockResolvedValue([]) },
     journals: {
       connectionFingerprint: "lightyear-plan-connection",
       invalidateListCache: vi.fn(),
-      listAll: vi.fn().mockResolvedValue(journals),
-      create,
-      get: vi.fn(),
+      ...draftLedger(journals, createImpl),
       confirm: vi.fn().mockResolvedValue({}),
     },
   } as any;
@@ -5414,14 +5445,13 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
   it("trades execute stops after the first command when a later command's precondition drifts mid-execution", async () => {
     mockedReadFile.mockResolvedValue(PLAN_TWO_BUY_CSV());
     const context = createTestRuntimeSafetyContext();
-    let ledger: unknown[] = [];
+    const ledger: unknown[] = [];
     const create = vi.fn(async () => {
       // Booking OR-PLAN-A simulates a concurrent insert making OR-PLAN-B a duplicate.
-      ledger = [{ id: 777, is_deleted: false, document_number: "LY:OR-PLAN-B", effective_date: "2026-03-11" }];
+      ledger.push({ id: 777, is_deleted: false, document_number: "LY:OR-PLAN-B", effective_date: "2026-03-11" });
       return { created_object_id: 9001 };
     });
-    const api = planApi([], create);
-    api.journals.listAll.mockImplementation(async () => ledger);
+    const api = planApi(ledger, create);
     const handler = registerBookingHandler(context, api, "book_lightyear_trades");
     const plan_handle = await issueTradesHandle(handler, { file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120 });
 
@@ -6159,9 +6189,16 @@ describe("Lightyear CSV text with planted sandbox delimiters (F-IMPORT-SOURCE-MA
 
   it("strips planted delimiters so the booked journal equals the clean one", async () => {
     const planted = await bookOnce(plantedRow);
-    const clean = await bookOnce(cleanRow);
-    expect(JSON.stringify(planted.creates)).not.toContain("UNTRUSTED_OCR");
-    expect(planted.creates).toEqual(clean.creates);
+    // The second mock ledger needs its own durable order history, too.
+    vi.stubEnv("EARVELDAJA_RULES_DIR", `${process.env.EARVELDAJA_CONFIG_DIR}/clean-ledger`);
+    try {
+      const clean = await bookOnce(cleanRow);
+      expect(planted.creates).toHaveLength(1);
+      expect(JSON.stringify(planted.creates)).not.toContain("UNTRUSTED_OCR");
+      expect(planted.creates).toEqual(clean.creates);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("a re-import of the planted file dedups against the journal the new code stored", async () => {

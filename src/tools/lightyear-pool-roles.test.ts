@@ -53,9 +53,9 @@ function reviewCode(payload: LightyearTradesPayload, reference: string): string 
 }
 
 const buy = (ts: string, ref: string, gross: string, fee = "0"): string[] =>
-  [ts, ref, "AMD", "US0079031078", "Buy", "1", "USD", "1", gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
+  [ts, ref, "AMD", "US0079031078", "Buy", "1", "USD", (Number(gross) - Number(fee)).toFixed(2), gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
 const sell = (ts: string, ref: string, gross: string, fee: string): string[] =>
-  [ts, ref, "AMD", "US0079031078", "Sell", "1", "USD", "1", gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
+  [ts, ref, "AMD", "US0079031078", "Sell", "1", "USD", gross, gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
 /** EUR→USD conversion: EUR leg −eurGross (fee on the EUR leg), USD leg +usd. */
 const convIn = (ts: string, ref: string, usd: string, eurGross: string, eurFee = "0"): string[][] => {
   const eurNet = (Number(eurGross) - Number(eurFee)).toFixed(2);

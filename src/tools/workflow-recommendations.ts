@@ -406,9 +406,9 @@ const WORKFLOWS: WorkflowGuide[] = [
     id: "lightyear-booking",
     prompt: "lightyear-booking",
     title: "Lightyear Booking",
-    summary: "Book Lightyear trades and distributions from CSV exports after dry-run review.",
+    summary: "Use connected Lightyear activity for eligible monthly trades or CSV exports for trades and income after dry-run review.",
     when_to_use: ["Lightyear account statement", "investment trades", "dividends", "capital gains", "broker CSV"],
-    required_inputs: ["Lightyear AccountStatement CSV", "investment account", "broker cash account", "optional capital gains CSV", "booking accounts"],
+    required_inputs: ["Connected Lightyear MCP activity or Lightyear AccountStatement CSV (one complete calendar month for a monthly journal)", "investment account", "broker cash account", "reconciled opening holdings for MCP and calculated FIFO or weighted average, or Capital Gains CSV for broker FIFO sales", "booking accounts"],
     primary_tools: ["parse_lightyear_statement", "parse_lightyear_capital_gains", "lightyear_portfolio_summary", "book_lightyear_trades", "book_lightyear_distributions", "book_lightyear_fx_revaluation"],
     risk_policy: {
       default_mode: "dry_run",
@@ -417,7 +417,7 @@ const WORKFLOWS: WorkflowGuide[] = [
     next_actions: [{
       tool: "parse_lightyear_statement",
       args: { file_path: "<absolute Lightyear AccountStatement CSV path>" },
-      why: "Parse the statement first so trades, distributions, FX warnings, and skipped entries are visible before booking.",
+      why: "For authorised monthly trades without a file, use lightyear-booking with listAccounts and listActivity, passing mcp_activity instead of file_path. Otherwise parse the statement first so trades, distributions, FX warnings, and skipped entries are visible before booking.",
     }],
     keywords: ["lightyear", "investment", "investments", "trades", "dividend", "dividends", "distribution", "capital gains", "broker", "portfolio", "csv"],
   },
@@ -449,14 +449,19 @@ const WISE_DRAFTS: WorkflowGuide = {
   risk_policy: { default_mode: "dry_run", interrupt_when: ["missing independent verification", "ledger conflict", "missing final approval"] },
 };
 
+function withoutNegatedFiles(words: string): string {
+  return words
+    .replace(/ (?:without|no)(?: using| downloading)?(?: an?)?(?: wise| lightyear)? (?:csv(?: file| export)?|file|export|statement)(?= )/g, " ")
+    .replace(/ (?:ilma )?(?:csv(?: failita| ta)?|failita|csvta|ekspordita|väljavõtteta|fileless)(?= )/g,
+      phrase => phrase === " csv" ? phrase : " ");
+}
+
 function wantsWiseReview(goal: string): boolean {
   // Use Unicode word starts so Estonian "ülekanne" is a single word.
   const words = " " + goal.replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
   if (!/ wise(?:mcp|i|is|ist)? /.test(words)) return false;
   // A named export wins even if the request also mentions the MCP client.
-  const positive = words
-    .replace(/ (?:without|no)(?: using| downloading)?(?: an?)?(?: wise)? (?:csv(?: file| export)?|file|export)(?= )/g, " ")
-    .replace(/ (?:ilma csv(?: failita)?|failita|csvta|ekspordita)(?= )/g, " ");
+  const positive = withoutNegatedFiles(words);
   if (/ (?:csv|file|export|fail\p{L}*) /u.test(positive)) return false;
   if (positive !== words || / (?:mcp|wisemcp|fileless|drafts?|mustand\p{L}*) /u.test(words)) return true;
   if (/ (?:import|impordi|book|kanna raamatupidamisse)/.test(words)) return false;
@@ -621,7 +626,17 @@ export function registerWorkflowRecommendationTools(
         });
       }
 
-      const best = ranked[0]!.workflow;
+      const selected = ranked[0]!.workflow;
+      const request = withoutNegatedFiles(" " + normalizedGoal.replace(/[^\p{L}\p{N}]+/gu, " ") + " ");
+      const connected = selected.id === "lightyear-booking" && !/csv|file|fail|statement|väljavõt|offline/.test(request);
+      const lightyearReview = connected && / (?:view|review|show|check|list|vaata|näita|kontrolli|saldo|balance)/.test(request)
+        && !/ (?:book|import|draft|kirjenda|koondkan|raamatupidamis|mustand)/.test(request);
+      const lightyearAuto = connected && !/dividend|intress|interest|distribution/.test(request);
+      const best: WorkflowGuide = lightyearReview ? {
+        ...selected, title: "Review Lightyear activity or balances", summary: "Use the connected Lightyear account for a read-only check.",
+        prompt_arguments: { source: "lightyear_mcp" }, required_inputs: ["authorised Lightyear account"],
+        primary_tools: [], next_actions: [], risk_policy: { default_mode: "read_only", interrupt_when: ["ambiguous account"] },
+      } : lightyearAuto ? { ...selected, next_actions: [] } : selected;
       return toolResponse({
         action: "recommended",
         entity: "workflow",
@@ -638,7 +653,19 @@ export function registerWorkflowRecommendationTools(
           workflow: buildWorkflowEnvelope({
             summary: `Recommended ${best.title}: ${best.summary}`,
             recommended_step: best.next_actions[0],
-            fallback_actions: reviewWise ? [{
+            fallback_actions: lightyearReview ? [{
+              kind: "review_item",
+              label: "Review Lightyear in the connected client",
+              recommendation: "Use listAccounts and the requested read-only balance or activity tools. No draft or ledger accounts needed.",
+              why: "Only the requested account data is needed.",
+              approval_required: false,
+            }] : lightyearAuto ? [{
+              kind: "review_item",
+              label: "Choose the Lightyear account and month",
+              recommendation: "Use lightyear-booking with source=auto. For authorised connected imports read listAccounts and all listActivity pages, then pass mcp_activity to parse_lightyear_statement.",
+              why: "Check coverage before asking for a missing statement.",
+              approval_required: false,
+            }] : reviewWise ? [{
               kind: "review_item",
               label: "Review Wise in the connected client",
               recommendation: draftWise

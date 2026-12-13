@@ -2,6 +2,7 @@ import type { PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js"
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { orderReferencesFromNotes } from "../order-reference-note.js";
+import { invoiceDeletionClear } from "../purchase-invoice-status.js";
 
 export type InvoiceTable = "sale_invoices" | "purchase_invoices";
 export interface MaterialInvalid { readonly field: string; readonly reason: string; readonly value_repr: string }
@@ -44,6 +45,8 @@ export interface LinkedInvoiceMaterialSnapshot {
   readonly bank_ref_number: string | null; readonly bank_account_no: string | null;
   readonly create_date: string | null; readonly journal_date: string | null;
   readonly status: string | null; readonly payment_status: string | null;
+  readonly transactions: readonly number[] | null;
+  readonly settlements: readonly number[] | null;
   readonly gross_price: number | null; readonly base_gross_price: number | null;
   readonly cl_currencies_id: string | null; readonly currency_rate: number | null;
   readonly ledger_accounts_id: number | null; readonly ledger_accounts_dimensions_id: number | null;
@@ -172,6 +175,15 @@ export function snapshotLinkedInvoice(table: InvoiceTable, invoice: SaleInvoice 
   const n = normalizer(invalid);
   const row = invoice as unknown as Record<string, unknown>;
   const sale = table === "sale_invoices";
+  if (!invoiceDeletionClear(invoice)) n.bad("is_deleted", invoice.is_deleted, invoice.is_deleted === true ? "deleted" : "wrong_type");
+  function links(field: "transactions" | "settlements"): number[] | null {
+    const ids = invoice[field];
+    if (ids == null) return null;
+    if (!Array.isArray(ids) || ids.some(id => !Number.isSafeInteger(id) || id <= 0) || new Set(ids).size !== ids.length) {
+      return n.bad(field, ids, "invalid_links");
+    }
+    return [...ids].sort((a, b) => a - b);
+  }
   return {
     contract: "linked_invoice_material_v1", table, id: n.number(invoice.id, "id", true) ?? 0,
     clients_id: n.number(invoice.clients_id, "clients_id", true), client_name: n.text(invoice.client_name, "client_name"),
@@ -179,6 +191,7 @@ export function snapshotLinkedInvoice(table: InvoiceTable, invoice: SaleInvoice 
     bank_ref_number: n.text(invoice.bank_ref_number, "bank_ref_number"), bank_account_no: n.text(sale ? null : row.bank_account_no, "bank_account_no"),
     create_date: n.date(invoice.create_date, "create_date"), journal_date: n.date(invoice.journal_date, "journal_date"),
     status: n.text(invoice.status, "status"), payment_status: n.text(invoice.payment_status, "payment_status"),
+    transactions: links("transactions"), settlements: links("settlements"),
     gross_price: n.number(invoice.gross_price, "gross_price"), base_gross_price: n.number(invoice.base_gross_price, "base_gross_price"),
     cl_currencies_id: n.currency(invoice.cl_currencies_id, "cl_currencies_id"), currency_rate: n.number(invoice.currency_rate, "currency_rate"),
     ledger_accounts_id: n.number(row[sale ? "receivable_accounts_id" : "liability_accounts_id"], "ledger_accounts_id", true),
@@ -193,7 +206,7 @@ export function snapshotLinkedInvoice(table: InvoiceTable, invoice: SaleInvoice 
 
 export function changedLinkedInvoiceFields(expected: LinkedInvoiceMaterialSnapshot, fresh: SaleInvoice | PurchaseInvoice): string[] {
   const actual = snapshotLinkedInvoice(expected.table, fresh);
-  const fields = (Object.keys(expected) as Array<keyof LinkedInvoiceMaterialSnapshot>).filter(key => JSON.stringify(expected[key]) !== JSON.stringify(actual[key]));
+  const fields = (Object.keys(actual) as Array<keyof LinkedInvoiceMaterialSnapshot>).filter(key => JSON.stringify(expected[key]) !== JSON.stringify(actual[key]));
   if (expected.invalid.length || actual.invalid.length || expected.id <= 0) fields.push("invalid");
   return [...new Set(fields)];
 }
@@ -209,9 +222,13 @@ export class TransactionMaterialDriftError extends Error {
   readonly known_objects: readonly { entity_type: "transaction"; entity_id: number; outcome: "updated" }[];
   readonly client_update: { from: number | null; to: number; outcome: "updated" } | null;
   readonly observed_status?: "PROJECT" | "CONFIRMED" | "VOID" | "UNKNOWN";
+  readonly next_action?: string;
   constructor(readonly transaction_id: number, readonly changed_fields: readonly string[], readonly invoice_key: `${InvoiceTable}:${number}` | null = null, transition?: { from: number | null; to: number }, observed?: Transaction) {
     super(`Transaction ${transaction_id} material changed before registration; obtain a fresh review.`);
     this.name = "TransactionMaterialDriftError";
+    if (changed_fields.includes("open_balance_unproven")) {
+      this.next_action = "The allocation exceeds the proven unpaid amount or the remaining balance is unknown. Check the currency, invoice total, payments and settlements in e-arveldaja before allocating.";
+    }
     if (observed) {
       const status = observed.id === transaction_id && !observed.is_deleted ? observed.status : undefined;
       this.observed_status = status === "PROJECT" || status === "CONFIRMED" || status === "VOID" ? status : "UNKNOWN";

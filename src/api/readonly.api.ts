@@ -58,6 +58,7 @@ async function readonlyCachedGetAll<T>(client: RikReader, path: string): Promise
     // Cache only a complete walk with a stable page count.
     const start = validatePage<T>(first, 1);
     const observed = [start];
+    let pinnedTotalItems = start.total_items;
     const seenIds = new Set<string>();
     allItems = [];
     appendPage(start, start.total_pages, seenIds, allItems);
@@ -69,7 +70,8 @@ async function readonlyCachedGetAll<T>(client: RikReader, path: string): Promise
       if (next.total_pages === 1 && validated.items.length === 0) {
         await verifyPageReset(observed, page, n => client.get(path, n === 1 ? undefined : { page: n }));
       }
-      appendPage(validated, start.total_pages, seenIds, allItems);
+      pinnedTotalItems ??= validated.total_items;
+      appendPage(validated, start.total_pages, seenIds, allItems, pinnedTotalItems);
       observed.push(validated);
     }
   }

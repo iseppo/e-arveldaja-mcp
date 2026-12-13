@@ -737,10 +737,11 @@ pipeline.
 ### Cache Invalidation
 All mutating API methods (`create`, `update`, `delete`, `confirm`, `deactivate`, `uploadDocument`, `deleteDocument`) call `cache.invalidate(this.basePath)` after a successful API call, ensuring stale data is never served from cache.
 
-### Lightyear Investment CSV
+### Lightyear investments
+- For authorised monthly trades without a file, the host reads listAccounts and all unfiltered listActivity pages, including late settlements. Pass mcp_activity to parse_lightyear_statement. Only eligible, owner-reconciled monthly_mixed trades can use this source. Reread before execution. Use the original statement for income, retained USD, ambiguous links and incomplete data. Never reconstruct CSV or reuse MCP fingerprints as broker references.
 - **BRICEKSP** (IE000GWTNRJ7): money market cash fund, always excluded from trades
 - **FX pairing**: Foreign currency trades (e.g., USD) are paired with CN-xxx Conversion entries by date + amount match. Consumed conversions are tracked to prevent double-matching.
-- **Sells require capital gains file**: Cost basis comes from the FIFO capital gains CSV. Sells without cost basis data are skipped with a warning.
+- **Sales** use reconciled opening holdings and complete source evidence with explicit FIFO or moving weighted average per ISIN. Legacy fee-expensed sales use the broker FIFO CSV. Keep disposal method, purchase fee treatment and USD cash valuation distinct. Monthly mixed journals retain per-order membership, postings and linked pool events.
 - **Duplicate detection**: Journal `document_number` field stores `LY:{reference}` (e.g., `LY:OR-EVN9C76R7A`). A distribution row with no reference match but a non-`LY:` journal debiting the broker account/dimension with its net EUR amount within ±1 day goes to review (`possible_existing_journal`, `candidate_journal_ids`) — legacy hand bookings used generic numbers such as `reward`
 - **Dry run default**: `book_lightyear_trades`, `book_lightyear_distributions` and `book_lightyear_fx_revaluation` default to `dry_run=true`
 

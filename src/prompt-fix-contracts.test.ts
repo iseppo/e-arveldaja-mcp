@@ -77,6 +77,47 @@ describe("P01/P03-P08 rendered business instructions", () => {
       if (profile === "guided") expect(body).toContain('`detail: "full"`');
     });
   }
+  it("separates prompt inputs from later approval choices", () => {
+    const schema = (name: string) => z.object(PROMPT_REGISTRY.find(p => p.name === name)!.argsSchema!);
+    expect(schema("lightyear-booking").safeParse({ source: "lightyear_mcp" }).success).toBe(true);
+    const ref = "A".repeat(43);
+    expect(schema("receipt-batch").parse({ file_ref: ref })).toEqual({ file_ref: ref });
+  });
+  it("distinguishes monthly exports and final USD previews", () => {
+    expect(render("accounting-inbox", "standard")).toContain("exact monthly Lightyear export");
+    const ly = render("lightyear-booking", "standard");
+    expect(ly).toContain("final trade preview");
+    expect(ly).toContain("TSD lisa 7");
+    expect(ly).toContain("60 seconds");
+  });
+  it("keeps the approved effects consistent with the guided profile", () => {
+    const receipts = render("receipt-batch", "guided");
+    expect(receipts).not.toContain("- `mode`: `create`\n");
+    expect(receipts).toContain("approved mode");
+    const bank = render("reconcile-bank", "guided");
+    expect(bank).not.toContain("If approved, confirm the transaction with exactly those distributions.");
+    expect(bank).toContain("Show the proposed split");
+    expect(render("reconcile-bank", "standard")).toContain("If approved, confirm the transaction with exactly those distributions.");
+  });
+  it("distinguishes reference candidates from manual decisions", () => {
+    expect(render("reconcile-bank", "standard")).toContain("For candidates excluded from that plan");
+  });
+  it("resolves CSV warnings within each import workflow", () => {
+    const wise = render("import-wise", "standard").split("# Import Wise Transactions")[1]!;
+    expect(wise).toContain("For `wise_activity_csv_conflict`");
+    expect(wise).not.toContain("Only the last three");
+    expect(wise).toContain("Tool-only");
+    expect(render("import-camt", "standard")).toContain("Tool-only");
+  });
+
+  it("asks only for missing Lightyear reports and distinguishes the two FIFO paths", () => {
+    const body = render("lightyear-booking", "standard");
+    for (const phrase of ["listAccounts", "listActivity", "bookedTime", "mcp_activity", "eligible_for_mixed_draft", "adjustment_id", "No download", "AccountStatement-LY-", "LightyearCapitalGainsStatement-",
+      "broker FIFO only", "USD opening exception", "weighted_average", "closing_lots", "Do not trim", "superseded"]) {
+      expect(body).toContain(phrase);
+    }
+  });
+
   it("Lightyear WAC is analytical, not FIFO control", () => {
     const body = render("lightyear-booking", "standard");
     expect(body).toContain("WAC EUR 20 but FIFO EUR 30");

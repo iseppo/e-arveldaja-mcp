@@ -14,6 +14,7 @@ import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, n
 import { journalReferenceKey } from "../journal-reference-scan.js";
 import { withPurchaseDocumentLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
+import { registeredMaterialFingerprint } from "../purchase-invoice-draft-fingerprint.js";
 import { MutationIndeterminateError, describeMutationCause, classifyMutationFailure } from "../mutation-outcome.js";
 import { HttpError } from "../http-client.js";
 import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
@@ -814,6 +815,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
     } catch (error) { return heldCreated(["purchase_invoice_or_document_read_unavailable"], error); }
   }
   const intendedInvoiceFingerprint = draftFingerprint(createdInvoice);
+  const registeredMaterial = registeredMaterialFingerprint(createdInvoice);
   if (canAutoLink) {
     try { const drift = await checkApprovedBank(); if (drift) return heldCreated(drift); }
     catch (error) { return heldCreated(["transaction_read_unavailable"], error); }
@@ -866,7 +868,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
       const drift = await checkApprovedBank();
       if (drift) return heldCreated(drift);
       const freshInvoice = await api.purchaseInvoices.get(createdInvoice.id);
-      if (freshInvoice.status !== "CONFIRMED" || draftFingerprint(freshInvoice) !== intendedInvoiceFingerprint) {
+      if (freshInvoice.status !== "CONFIRMED" || registeredMaterialFingerprint(freshInvoice) !== registeredMaterial) {
         createdInvoice = { ...createdInvoice, status: freshInvoice.status };
         return heldCreated(["purchase_invoice_material"]);
       }

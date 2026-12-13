@@ -53,7 +53,7 @@ function harness(tool: string, date = "2026-10-31") {
       getAccountDimensions: vi.fn().mockResolvedValue([]),
     },
     purchaseInvoices: {
-      createAndSetTotals, confirmWithTotals,
+      createAndSetTotals, confirmWithTotals, update: vi.fn().mockResolvedValue({ id: 1 }),
       get: vi.fn().mockResolvedValue(draft), invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]),
     },
   };
@@ -78,6 +78,20 @@ describe("T5 historical purchase VAT review", () => {
     expect(JSON.stringify(result)).toContain("purchase_vat_historical_review_required");
     expect(JSON.stringify(result)).toContain("2026-11-01");
     expect(createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["2026-10-31", { items: purchase.items }, true],
+    ["2026-11-01", { create_date: "2026-10-31" }, true],
+    ["2026-10-31", { create_date: "2026-11-01", items: purchase.items }, false],
+  ] as const)("uses the merged purchase date on edit (%s → %j)", async (date, data, held) => {
+    const { api, handler } = harness("update_purchase_invoice", date);
+    const result = await handler({ id: 1, data });
+    expect(api.purchaseInvoices.update).toHaveBeenCalledTimes(held ? 0 : 1);
+    if (held) {
+      expect(JSON.stringify(result)).toContain("purchase_vat_historical_review_required");
+      expect(api.readonly.getPurchaseArticles).not.toHaveBeenCalled();
+    }
   });
 
   it("holds an existing pre-registration draft before registration", async () => {

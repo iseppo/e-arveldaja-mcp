@@ -1,4 +1,4 @@
-import { predictPurchaseItemAmounts, type PurchaseInvoiceTotalsResolution } from "../api/purchase-invoices.api.js";
+import { predictPurchaseItemAmounts, type PurchaseInvoiceTotalsResolution } from "../purchase-invoice-totals.js";
 import type { PurchaseInvoiceItem } from "../types/api.js";
 
 /** Mirror the last-row adjustment without changing the caller's approved model. */

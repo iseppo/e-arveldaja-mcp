@@ -51,7 +51,7 @@ import {
   type DuplicatePostingSuspect,
   renderDuplicatePostingSuspects,
 } from "../../bank-posting-duplicate-guard.js";
-import type { Transaction } from "../../types/api.js";
+import type { BankAccount, Transaction } from "../../types/api.js";
 import type { ApiContext } from "./shared.js";
 import { ProtectedEquityDistributionError, evaluateJournalRemoval, withEquityLock } from "../../equity-journal-policy.js";
 import {
@@ -505,7 +505,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     const interAccountWarnings: string[] = [];
     const interAccountExtra: Record<string, unknown> = {};
     let camtScanSnapshot: ReturnType<typeof snapshotBankTransaction> | undefined;
-    let camtBankMap: { dimensionId: number; accountId: number }[] | undefined;
+    let camtBankMap: { dimensionId: number; accountId: number; bankId?: number; accountNo: string; iban: string }[] | undefined;
     let incomplete = false;
     let repeatedTarget = false;
     const consolidate = "Prepare one consolidated distribution per bank dimension and review the full amount against the journals and both statements before requesting a new CAMT digest.";
@@ -532,16 +532,28 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       // Validation can fill the only dimension of a GL account.
       const interAccountRows = dist.filter(d => d.related_table === "accounts" && typeof d.related_sub_id === "number");
       if (!interAccountRows.length) return;
-      const bankDims = await resolveBankDimensionsSafe(camt_review_digest ? { readonly: {
-        getBankAccounts: () => api.readonly.getBankAccounts({ fresh: true }),
+      let banks: BankAccount[] = [];
+      const bankDims = await resolveBankDimensionsSafe({ readonly: {
+        getBankAccounts: async () => {
+          banks = await api.readonly.getBankAccounts(camt_review_digest ? { fresh: true } : undefined);
+          return banks;
+        },
         getAccountDimensions: async () => accountDimensions,
-      } } : api);
+      } });
       const ownDimensionIds = new Set(bankDims.dimensions.map(d => d.dimensionId));
-      camtBankMap = bankDims.dimensions.map(({ dimensionId, accountId }) => ({ dimensionId, accountId }))
-        .sort((a, b) => a.dimensionId - b.dimensionId);
+      const normalize = (value?: string) => typeof value === "string" ? value.replace(/\s/g, "").toUpperCase() : "";
+      camtBankMap = bankDims.dimensions.map(({ dimensionId, accountId }) => {
+        const links = banks.filter(bank => bank.accounts_dimensions_id === dimensionId);
+        const bank = links[0];
+        const accountNo = normalize(bank?.account_no);
+        const iban = normalize(bank?.iban_code);
+        if (links.length !== 1 || !bank?.id || !Number.isSafeInteger(bank.id) || bank.id < 1 || (!accountNo && !iban)) incomplete = true;
+        return { dimensionId, accountId, bankId: bank?.id, accountNo, iban };
+      }).sort((a, b) => a.dimensionId - b.dimensionId);
+      if (new Set(camtBankMap.map(d => d.bankId)).size !== camtBankMap.length) incomplete = true;
       // In the manual CAMT path an absent link cannot prove that a
       // dimension is not a bank, even when it uses a different GL account.
-      incomplete = interAccountRows.some(row => !ownDimensionIds.has(row.related_sub_id!));
+      incomplete ||= interAccountRows.some(row => !ownDimensionIds.has(row.related_sub_id!));
       if (camt_review_digest && incomplete) return scanUnavailable();
       const transferRows = interAccountRows.filter(d => ownDimensionIds.has(d.related_sub_id!));
       if (!bankDims.scanAvailable) {
@@ -567,8 +579,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             api.journals.invalidateListCache();
           }
           const tx = await api.transactions.get(id);
+          const source = camtBankMap.find(d => d.dimensionId === tx.accounts_dimensions_id);
+          if (!source || (tx.bank_accounts_id != null && source.bankId !== tx.bank_accounts_id) ||
+              (tx.accounts_id != null && source.accountId !== tx.accounts_id)) incomplete = true;
           if (camt_review_digest) {
-            if (tx.id !== id || !ownDimensionIds.has(tx.accounts_dimensions_id) || !isStrictDate(tx.date) ||
+            if (incomplete || tx.id !== id || !isStrictDate(tx.date) ||
                 !Number.isFinite(tx.amount) || tx.amount <= 0 ||
                 transferRows.some(row => row.related_sub_id === tx.accounts_dimensions_id ||
                   !Number.isFinite(row.amount) || row.amount <= 0 ||
@@ -662,6 +677,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       const refusal = await checkInterAccount();
       if (refusal) return refusal;
       let baseline: ReturnType<typeof clientWriteBaseline> | undefined;
+      let requestedInvoiceClient: { baseline: ReturnType<typeof clientWriteBaseline>; id: number } | undefined;
       const clientWriteEvidence = (rollback: "skipped" | "restored" | "unknown" | "failed") =>
         baseline && clients_id && baseline.clients_id !== clients_id ? {
           transaction_id: id, register_attempted: false, mutation_occurred: true, mutation_may_have_occurred: true,
@@ -708,7 +724,13 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           if (error instanceof TransactionMaterialDriftError || error instanceof CamtReviewRequired) return toolError(error);
           throw error;
         }
-        if (baseline.clients_id !== clients_id) {
+        if (dist?.some(d => d.related_table === "sale_invoices" || d.related_table === "purchase_invoices")) {
+          // Use the invoice-aware transition inside TransactionsApi.confirm.
+          // It verifies payability, amounts and client before the first PATCH
+          // and owns any rollback. This wrapper has not made a client write.
+          requestedInvoiceClient = { baseline, id: clients_id };
+          baseline = undefined;
+        } else if (baseline.clients_id !== clients_id) {
           await api.transactions.update(id, { clients_id } as Partial<Transaction>);
           api.transactions.invalidateListCache();
           const fresh = await api.transactions.get(id).catch(() => undefined);
@@ -726,12 +748,13 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       try {
         // Only pass options on the opt-in path so the default call shape stays
         // exactly what it was.
-        const confirmed = reassign_client_to_invoice === true || passEquityApproval || baseline !== undefined || camt_review_digest
+        const confirmed = reassign_client_to_invoice === true || passEquityApproval || baseline !== undefined || requestedInvoiceClient || camt_review_digest
           ? await api.transactions.confirm(id, dist, {
             ...(camt_review_digest ? { camtReviewDigest: camt_review_digest } : {}),
             ...(camtScanSnapshot ? { camtScanSnapshot } : {}),
             ...(camtBankMap ? { camtBankMap } : {}),
             ...(reassign_client_to_invoice === true ? { reassignClientToInvoice: true } : {}),
+            ...(requestedInvoiceClient ? { requestedInvoiceClient, reassignClientToInvoice: replace_client === true } : {}),
             // A replaced client is bound: register only while the approved client is still on the row.
             ...(baseline !== undefined ? { expectedClientsId: clients_id, clientWriteBaseline: baseline } : {}),
             ...(passEquityApproval ? {
@@ -745,6 +768,10 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             } : {}),
           })
           : await api.transactions.confirm(id, dist);
+        if (requestedInvoiceClient && requestedInvoiceClient.baseline.clients_id !== requestedInvoiceClient.id) {
+          clientsIdBefore = requestedInvoiceClient.baseline.clients_id;
+          clientsIdAfter = requestedInvoiceClient.id;
+        }
         return { confirmed };
       } catch (error) {
         if (error instanceof CamtReviewRequired) return toolError({

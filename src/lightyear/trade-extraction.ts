@@ -23,6 +23,7 @@ import type { PoolPairing } from "./pool-statement.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { collectTradeReservedConversionRefs, rawStatementDatePrefix, statementDay } from "./conversion-reservations.js";
+import { validOrderAmounts } from "./cost-basis.js";
 
 export interface InvestmentTrade {
   row_index: number;
@@ -218,7 +219,7 @@ export function lightyearFundingTickers(skipSet: ReadonlySet<string>): Set<strin
   return new Set([...KNOWN_CASH_EQUIVALENT_TICKERS].filter(ticker => skipSet.has(ticker)));
 }
 
-const FUNDING_WINDOW_SECONDS = 60;
+export const FUNDING_WINDOW_SECONDS = 60;
 
 export function fxReviewWarning(
   tradeReference: string,
@@ -515,12 +516,38 @@ export function extractTrades(rows: AccountStatementRow[], options: TradeExtract
     for (const ref of fundedConversionRefs) consumedConversions.add(ref);
   }
 
+  // Keep the original reservation even when the price or tax is wrong.
+  // Releasing a paired conversion here could fund another order. A held
+  // pool order also has to block the later movements that depend on it.
+  const invalidOrders = new Set(rows.filter(row => (row.type === "Buy" || row.type === "Sell") &&
+    !validOrderAmounts(row)).map(row => row.reference));
+  for (const trade of trades) {
+    if (!invalidOrders.has(trade.reference) || (trade.fx_review_reason && !trade.pool)) continue;
+    trade.fx_review_reason = fxReason("trade_amount_conflict");
+    fxWarnings.push({ reference: trade.reference, ticker: trade.ticker, text: fxReviewWarning(trade.reference, trade.fx_review_reason) });
+  }
   // Sort by date ascending
   trades.sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime));
   return {
     trades, warnings: fxWarnings, consumedConversionRefs: consumedConversions, fundedConversionRefs,
     poolPairing: { trades: poolTradeState, conversions: conversionPairing, fundedConversions: fundedConversionRefs },
   };
+}
+
+function orientationImmaterial(eur: AccountStatementRow, usd: AccountStatementRow): boolean {
+  // Only for a uniquely paired top-up of a pool-funded purchase. The
+  // statement supplies both amounts. No fee or other value may depend on
+  // choosing a quote direction. Check both five-decimal reciprocal quotes.
+  const e = -eur.net_amount, u = usd.net_amount;
+  const ec = moneyToSafeCents(e), uc = moneyToSafeCents(u);
+  if (eur.fee !== 0 || usd.fee !== 0 || eur.tax_amount !== 0 || usd.tax_amount !== 0 ||
+      eur.gross_amount !== -e || usd.gross_amount !== u || e <= 0 || u <= 0 ||
+      ec === null || uc === null || ec / 100 !== e || uc / 100 !== u) return false;
+  const a = eur.fx_rate, b = usd.fx_rate;
+  if (!(a > 0 && b > 0) || a === b || (a - 1) * (b - 1) >= 0 ||
+      Math.abs(a * b - 1) > (a + b) * 0.00001) return false;
+  return [a, b].every(r => moneyToSafeCents(u * r) === ec && moneyToSafeCents(u / r) === ec &&
+    moneyToSafeCents(e * r) === uc && moneyToSafeCents(e / r) === uc);
 }
 
 /**
@@ -596,17 +623,24 @@ function poolTradePass(
     const foreignConv = foreignRows[0]!;
     const conversionFailure = validateConversionAmounts(eurConv, foreignConv);
     if (conversionFailure) { markPool(entry, funded, conversionFailure); continue; }
+    if (lightyearTimestampSeconds(eurConv.date) !== candidate.ts || statementDay(foreignConv.date) !== entry.trade.date) {
+      markPool(entry, funded, fxReason("invalid_conversion_pair"));
+      continue;
+    }
     // A fee on the receiving USD leg leaves only the USD net to pay the buy, while the pool part and the
     // EUR fee are figured from the gross: held, never funded (astra review 2026-11-04 #1).
     if (foreignConv.fee !== 0) { markPool(entry, funded, fxReason("conversion_fee_conflict")); continue; }
     const resolution = resolveFxPair(Math.abs(eurConv.net_amount), Math.abs(foreignConv.net_amount), [eurConv.fx_rate, foreignConv.fx_rate]);
-    if (!resolution.ok) { markPool(entry, funded, resolution.reason); continue; }
-    const fxFee = fxFeeToEur(eurConv, foreignConv, resolution);
+    if (!resolution.ok && !(resolution.reason.code === "ambiguous_orientation" && orientationImmaterial(eurConv, foreignConv))) {
+      markPool(entry, funded, resolution.reason);
+      continue;
+    }
+    const fxFee = resolution.ok ? fxFeeToEur(eurConv, foreignConv, resolution) : 0;
     const convEurCents = moneyToSafeCents(Math.abs(eurConv.net_amount));
     if (fxFee === null || convEurCents === null) { markPool(entry, funded, fxReason("conversion_fee_conflict")); continue; }
     entry.trade.eur_amount = Math.abs(eurConv.net_amount);
-    entry.trade.fx_rate = resolution.rate;
-    entry.trade.fx_orientation = resolution.orientation;
+    entry.trade.fx_rate = resolution.ok ? resolution.rate : null;
+    entry.trade.fx_orientation = resolution.ok ? resolution.orientation : null;
     entry.trade.fx_fee_eur = fxFee;
     entry.trade.conversion_ref = candidate.ref;
     entry.trade.conversion_row_indexes = [eurConv.row_index, foreignConv.row_index];

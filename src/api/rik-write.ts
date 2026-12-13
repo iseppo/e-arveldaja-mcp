@@ -62,6 +62,12 @@ async function attempt(client: HttpClient, wire: WireRequest, invalidate: Invali
   let response: ApiResponse;
   try {
     response = await dispatch(client, wire);
+    if (!response || !(response.code === 200 || response.code === 204 || (wire.method === "POST" && response.code === 201)) ||
+        (wire.method === "POST" && response.created_object_id != null &&
+          (!Number.isSafeInteger(response.created_object_id) || response.created_object_id <= 0)) ||
+        (response.messages !== undefined && !Array.isArray(response.messages))) {
+      throw new Error("Unrecognized RIK write response. Verify the result before retrying.");
+    }
   } catch (error) {
     const status = classifyMutationFailure(error);
     if (status === "indeterminate") caches.forEach(invalidate);

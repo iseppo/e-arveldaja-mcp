@@ -15,6 +15,8 @@ export interface AccountStatementRow {
   isin: string;
   type: "Buy" | "Sell" | "Conversion" | "Deposit" | "Withdrawal" | "Distribution" | "Dividend" | "Interest" | "Reward";
   quantity: number;
+  /** Preserve fractional shares without first rounding them through a JS number. */
+  quantity_text?: string;
   ccy: string;
   price_per_share: number;
   gross_amount: number;
@@ -150,6 +152,7 @@ export function parseAccountStatement(csv: string): AccountStatementRow[] {
       isin: stripSandboxMarkers(fields[3]!),
       type: validateLightyearType(fields[4]!),
       quantity: numberAt(5),
+      quantity_text: fields[5]!.trim().replace(/,/g, ""),
       ccy: fields[6]!,
       price_per_share: numberAt(7),
       gross_amount: numberAt(8),

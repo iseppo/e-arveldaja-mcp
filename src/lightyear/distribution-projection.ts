@@ -9,6 +9,7 @@ import { stripUndefinedDeep } from "../plan-canonicalization.js";
 // ---- Distributions projection ----------------------------------------------
 
 export interface DistributionCommand {
+  conversion_reference?: string;
   reference: string;
   date: string;
   title: string;
@@ -292,6 +293,8 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
       : `Lightyear tulu: ${dist.type === "Reward" ? "boonus" : "intress"}`;
     commands.push({
       reference: dist.reference,
+      ...(dist.fx_provenance?.source === "statement_conversion"
+        ? { conversion_reference: dist.fx_provenance.conversion_reference } : {}),
       date: dist.date,
       title,
       postings,

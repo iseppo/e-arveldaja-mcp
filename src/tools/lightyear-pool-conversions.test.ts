@@ -61,9 +61,9 @@ function tradesTool(options: Parameters<typeof setupPoolTool>[2] = {}) {
 }
 
 const buy = (ts: string, ref: string, gross: string, fee = "0"): string[] =>
-  [ts, ref, "NVDA", "US67066G1040", "Buy", "1", "USD", "1", gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
+  [ts, ref, "NVDA", "US67066G1040", "Buy", "1", "USD", (Number(gross) - Number(fee)).toFixed(2), gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
 const sell = (ts: string, ref: string, gross: string, fee: string): string[] =>
-  [ts, ref, "AMD", "US0079031078", "Sell", "1", "USD", "1", gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
+  [ts, ref, "AMD", "US0079031078", "Sell", "1", "USD", gross, gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
 const gain = (ts: string, cost: string, proceeds: string): string[] =>
   [ts, "AMD", "AMD", "US0079031078", "United States", "equity", "0", "1", cost, proceeds, (Number(proceeds) - Number(cost)).toFixed(2)];
 /** USD→EUR conversion, fee on the USD leg: USD −usdGross / fee / −net, EUR +eur. */
@@ -122,6 +122,23 @@ describe("book_lightyear_trades — USD→EUR conversions relieve the pool (plan
       "utf8",
     ));
   });
+
+  it.each([["EUR", true], ["EUR", false], ["USD", true], ["USD", false]] as const)(
+    "holds conversions with tax on the %s leg (paired %s)", async (currency, paired) => {
+      const ts = "12/04/2026 20:35:07";
+      const cn = paired ? "CN-PAIRED" : "CN-SINGLE";
+      const ref = paired ? "OR-PAIRED" : cn;
+      const legs = paired ? convIn(ts, cn, "100", "80") : convOut(ts, cn, "200.18", "0.70", "170.12");
+      legs.find(row => row[6] === currency)![12] = "0.01";
+      load(paired ? [...legs, buy(ts, ref, "100")] : legs);
+      const env = tradesTool({ pool: [opening(20018, 17101)] });
+      const { dry } = await env.book();
+      expect(resultFor(dry.payload, ref)?.status).toBe("skipped");
+      expect(reviewCode(dry.payload, ref)).toBe("conversion_tax_conflict");
+      expect(env.create).not.toHaveBeenCalled();
+      expect(poolEvents(env)).toEqual([]);
+    },
+  );
 
   it("keeps the logged conversion's recovery advice on a bare-reference date mismatch", async () => {
     load(convOut("12/04/2026 20:35:07", "CN-TESTQ4C1", "200.18", "0.70", "170.12"));
@@ -363,7 +380,7 @@ describe("book_lightyear_trades — USD→EUR conversions relieve the pool (plan
       buy("24/04/2026 18:56:00", "OR-TESTQ4GB2", "99.90", "0.10"),
       ...convOut("25/04/2026 10:00:00", "CN-TESTQ4GC2", "100.00", "0.35", "85.01"),
       buy("27/04/2026 10:00:00", "OR-TESTQ4GB3", "99.80", "0.10"),
-    ], ["10/04/2026 10:00:00", "17/04/2026 14:10:12", "21/04/2026 10:00:00", "22/04/2026 10:00:00", "24/04/2026 10:00:00"].map(ts => gain(ts, "60.00", "85.00")));
+    ], ["10/04/2026 10:00:00", "17/04/2026 14:10:12", "21/04/2026 10:00:00", "22/04/2026 10:00:00", "24/04/2026 10:00:00"].map((ts, i) => gain(ts, "60.00", i === 0 ? "170.17" : "85.00")));
     const env = tradesTool({
       pool: [start, poolDistribution("DD-TESTQ4G1", "2026-04-02T10:00:00Z", 60, 52, 601, undefined, sourceDigestOf(statementRows, "DD-TESTQ4G1")), poolDistribution("DD-TESTQ4G2", "2026-04-06T10:00:00Z", 21, 18, 602, undefined, sourceDigestOf(statementRows, "DD-TESTQ4G2"))],
       journals: [poolJournal(601, "DD-TESTQ4G1", 52), poolJournal(602, "DD-TESTQ4G2", 18)],

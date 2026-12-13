@@ -1,9 +1,14 @@
+import type { ValidateUsdPoolParams } from "./usd-pool.js";
+import type { MonthlySummary } from "./monthly-buys.js";
+import { CostBasisLedger, CostBasisError, type CostBasisInput } from "./cost-basis.js";
 import type { ApiContext } from "../tools/crud-tools.js";
-import { conflictsWithLoggedEvent, eventJournalGuidance, poolKeyId, statementReferences, USD_POOL_REVIEW_MESSAGES, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
+import { conflictsWithLoggedEvent, eventJournalGuidance, poolKeyId, statementReferences, usdCentsToEurCents, USD_POOL_REVIEW_MESSAGES, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
 import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
-import { fxOutcomeKey, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
   computeTradesProjection,
+  IDENTITY_PROCEEDS_RELATIVE_BOUND,
+  withinProceedsTolerance,
   matchSellsToCapitalGains,
   poolCommandReadiness,
   type TradesProjection,
@@ -19,6 +24,9 @@ import { poolHoldsForOrdinaryRows } from "./pool-records.js";
 
 /** Inputs of one trades run after its files are read (shared by book_lightyear_trades and the Q5 rebuild). */
 export interface LightyearTradesPlanInput {
+  verifyMixedHistory?: ValidateUsdPoolParams["verifyMixedHistory"];
+  cost_basis?: CostBasisInput;
+  reporting_method?: MonthlySummary["reporting_method"];
   api: ApiContext;
   store: UsdPoolStore;
   rows: AccountStatementRow[];
@@ -41,6 +49,10 @@ export interface LightyearTradesPlanInput {
 /** The trades projection of one run: existing-journal checks, FIFO match, USD-pool valuation, journals. */
 export async function planLightyearTrades(input: LightyearTradesPlanInput): Promise<{ projection: TradesProjection; fxOutcomes: FrozenFxOutcomes; guard: BookingGuard }> {
   const { api, rows, skipSet, fundingTickers, gainsRows, frozen } = input;
+  if (input.cost_basis !== undefined && (!input.reporting_method || gainsRows !== null)) {
+    throw new CostBasisError("Select the reporting method and supply reconciled opening lots without a broker gains file.");
+  }
+  const ledger = input.cost_basis === undefined ? undefined : new CostBasisLedger(input.cost_basis, input.period, rows, skipSet);
   const extraction = extractTrades(rows, { fundingTickers });
   const trades = extraction.trades.filter(t => !skipSet.has(t.ticker));
   const gainsWarnings: string[] = [];
@@ -52,7 +64,15 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     ...statementConversions.map(c => ({ reference: c.reference, date: c.date })),
   ]);
   const existingRefs = existing.refs;
-  const gainsMap = gainsRows === null ? new Map<string, CapitalGainsRow>() : matchSellsToCapitalGains(trades.filter(t => t.type === "Sell"), gainsRows, gainsWarnings, existingRefs);
+  if (ledger && trades.some(t => existingRefs.has(t.reference))) {
+    throw new CostBasisError("The statement contains earlier bookings. Reconcile them and restart with the following period's opening positions.");
+  }
+  const micro = input.reporting_method === "efs_micro_abridged_cost";
+  if (micro && guard.journals.some(j => !j.is_deleted && /^(?:LY:)?OR-/i.test(j.document_number?.trim() ?? "") &&
+      !j.title?.endsWith("[efs_micro_abridged_cost]"))) {
+    gainsWarnings.push("Earlier Lightyear orders do not show the micro cost method. Reconcile their purchase fees and carrying values before approving these entries. Earlier journals are not adjusted automatically.");
+  }
+  const gainsMap = micro || gainsRows === null ? new Map<string, CapitalGainsRow>() : matchSellsToCapitalGains(trades.filter(t => t.type === "Sell"), gainsRows, gainsWarnings, existingRefs);
   const journalsByDay = indexJournalsByDay(guard.journals);
   const ownRefCandidates = findOwnRefDateMismatches(
     journalsByDay, trades, t => t.reference, t => !existingRefs.has(t.reference), existing.journalIds,
@@ -67,12 +87,34 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   // ones for skipped tickers and already-booked references, and count them.
   const suppressedWarnings = { already_booked: 0, skipped_ticker: 0 };
   // Value the USD-pool trades still to book (ECB rates frozen at the dry run, pool projection).
-  const readiness = poolCommandReadiness(trades, existingRefs, ownRefCandidates, gainsMap);
+  // Pool valuation needs settlement amounts only. For a ledger-backed sale
+  // the entire plan fails if its investment carrying amount cannot be proved.
+  const readiness = poolCommandReadiness(trades, existingRefs, ownRefCandidates, gainsMap, ledger !== undefined);
   const poolTrades = readiness.pool;
+  // A held USD sale must never fund a later purchase in the simulated pool.
+  if (micro) for (const trade of poolTrades) {
+    if (readiness.held.get(trade.reference) === "pool_sell_gains_unmatched") {
+      readiness.held.set(trade.reference, "micro_sale_carrying_value");
+    }
+  }
   const fxOutcomes = frozen ?? (poolTrades.length > 0
     ? await resolveFrozenFxOutcomes(new Set(poolTrades.map(t => fxOutcomeKey("USD", t.date))), input.ecb)
     : {});
+  // The timestamp identifies a candidate, but only the frozen ECB valuation
+  // lets us corroborate its EUR proceeds. A rejected inflow cannot fund a buy.
+  for (const trade of poolTrades) {
+    if (trade.pool?.kind !== "sell_in" || readiness.held.has(trade.reference) || ledger) continue;
+    const outcome = replayFrozenFx(fxOutcomes, "USD", trade.date);
+    if (!outcome.ok) continue; // valuation will report the specific rate error
+    const gross = usdCentsToEurCents(trade.pool.gross_usd_cents, outcome.rate.rate);
+    const gain = gainsMap.get(trade.reference);
+    if (!gain || gross === null || gain.proceeds_eur <= 0 ||
+        !withinProceedsTolerance(gross / 100, gain.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND)) {
+      readiness.held.set(trade.reference, "pool_sell_proceeds_conflict");
+    }
+  }
   await valuePoolTrades({
+    verifyMixedHistory: input.verifyMixedHistory,
     api, store: input.store, key: input.poolKey, rows, extraction, pool: poolTrades, fundingTickers, fxOutcomes, inLock: input.inLock, held: readiness.held,
     period: input.period, conversions, heldConversions,
   });
@@ -128,7 +170,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     }
   }
   const projection = computeTradesProjection({
-    trades, gainsMap, existingRefs, ownRefCandidates, loggedIds,
+    trades, gainsMap, existingRefs, ownRefCandidates, loggedIds, reporting_method: input.reporting_method, ledger,
     seedWarnings: [...relevantFxWarnings.map(warning => warning.text), ...gainsWarnings],
     gainsRows,
     ...input.accounts, poolKey: input.poolKey, conversions,

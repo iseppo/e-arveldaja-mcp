@@ -234,6 +234,22 @@ describe("accounting_data_transfer export → import", () => {
     expect(defaultUsdPoolStore.read()).toEqual([updated]);
   });
 
+  it("refuses monthly USD deltas imported without the corresponding verified trade history", async () => {
+    useMachine("a", "fp-old");
+    const opening = usdOpening();
+    const orphan: UsdPoolEvent = {
+      record: "event", kind: "buy_relief", pool_key: opening.pool_key, ts: endOfDaySeconds("2026-01-03"), ref: "OR-BUY",
+      usd_cents: -5000, eur_cents: -4800, journal_broker_net_cents: -4800, journal_id: 100, document_number: "LY:MONTH:ABC:2026-01",
+      state: "committed", recorded_at: "2026-02-01T00:00:00Z", effective_date: "2026-01-31", mixed_title: "Lightyear 2026-01 trades",
+      source_digest: "0".repeat(64), postings: [{ accounts_id: 1020, accounts_dimensions_id: 5, type: "C", amount_cents: 4800 }],
+    };
+    defaultUsdPoolStore.upsert([opening, orphan]);
+    const file_path = await exportFrom(ACME);
+    useMachine("b", "fp-new");
+    expect((await dryRun(ACME, { file_path })).text).toContain("trade_history_conflict");
+    expect(defaultUsdPoolStore.read()).toEqual([]);
+  });
+
   it("retains unresolved USD intents and their nested checkpoint after rotation", async () => {
     useMachine("a", "fp-old");
     const opening = usdOpening();
@@ -485,6 +501,30 @@ describe("accounting_data_transfer export → import", () => {
     expect(plan.held).toContainEqual({ path: "limited-vat.json", code: "state_store_server_mismatch" });
     await tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
     expect(readLimitedVatRecords()).toEqual([limitedStatus]);
+  });
+
+  it("moves Lightyear source membership to an empty company store but never replaces local trade history", async () => {
+    useMachine("a", "fp-old");
+    seedSource();
+    const name = "lightyear-trade-history.json";
+    const trade = { reference: "OR-ONE", date: "2024-02-02", kind: "Buy", ticker: "AMD", isin: "US0079031078", journal_id: 712,
+      postings: [{ accounts_id: 1120, accounts_dimensions_id: null, type: "C", amount_cents: 500 },
+        { accounts_id: 1550, accounts_dimensions_id: null, type: "D", amount_cents: 500 }] };
+    const seed = (id: string, ref: string) => writeFileSync(resolve(resolveActiveRulesBundle()!.dir, name),
+      JSON.stringify([{ ...trade, reference: ref, connectionIdentity: id }]));
+    seed("fp-old", trade.reference);
+    const file_path = await exportFrom(ACME);
+    useMachine("b", "fp-new");
+    const { tool, text } = await dryRun(ACME, { file_path });
+    const preview = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect(preview.state_stores).toContainEqual(expect.objectContaining({ name, action: "write", imported_records: 1 }));
+    await tool.call({ mode: "import", file_path, execute: true, plan_handle: preview.plan_handle });
+    const path = resolve(resolveActiveRulesBundle()!.dir, name);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([{ ...trade, connectionIdentity: "fp-new" }]);
+    seed("fp-new", "OR-LOCAL");
+    const refused = await dryRun(ACME, { file_path, replace_state_stores: [name] });
+    expect(refused.result.isError).toBe(true);
+    expect(readFileSync(path, "utf8")).toContain("OR-LOCAL");
   });
 
   it("round-trips rules, the USD pool and limited-VAT settings into a fresh config dir under a new API key", async () => {

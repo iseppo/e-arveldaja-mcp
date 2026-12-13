@@ -10,6 +10,12 @@
  */
 const NON_LIVE_PURCHASE_INVOICE_STATUSES: ReadonlySet<string> = new Set(["VOID", "INVALIDATED", "DELETED"]);
 
+/** Before writing, only an omitted flag or explicit false proves the
+ * deletion field does not contradict a live invoice status. */
+export function invoiceDeletionClear(invoice: { is_deleted?: unknown }): boolean {
+  return invoice.is_deleted === undefined || invoice.is_deleted === false;
+}
+
 export function isInvalidatedPurchaseInvoice(invoice: { status?: string | null; is_deleted?: boolean | null }): boolean {
   return invoice.is_deleted === true ||
     (typeof invoice.status === "string" && NON_LIVE_PURCHASE_INVOICE_STATUSES.has(invoice.status.toUpperCase()));

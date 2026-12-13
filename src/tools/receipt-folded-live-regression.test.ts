@@ -28,18 +28,18 @@ function transport(gross: number, options: { clearGrossOverride?: boolean; rejec
   const cleanup = new HttpError("Synthetic deletion rejection", options.rejectDelete === "unknown" ? "network" : 409, "DELETE", "/purchase_invoices/5555767");
   const normalize = (row: any) => ({ ...row, id: 10908706, total_net_price: row.total_net_price, base_total_net_price: row.total_net_price, unit_net_price: null, project_no_vat_gross_price: options.clearGrossOverride ? null : gross, cl_vat_articles_id: null, vat_accounts_id: null, vat_accounts_dimensions_id: null, vat_rate_dropdown: "-", vat_rate: null, vat_amount: null });
   const client: any = { cacheNamespace: `receipt-live-${Math.random()}`, connectionFingerprint: "receipt-live", apiBaseUrl: "https://fake.invalid",
-    post: vi.fn(async (path: string, body: any) => { writes.push({ path, body: structuredClone(body) }); stored = { ...body, id: 5555767, status: "PROJECT", base_document_files_id: null, net_price: body.items[0].total_net_price, vat_price: 0, gross_price: 0, base_net_price: 0, base_vat_price: 0, base_gross_price: 0, currency_rate: 1, items: body.items.map(normalize), transactions: [], journals: [], settlements: [] }; return { created_object_id: 5555767 }; }),
+    post: vi.fn(async (path: string, body: any) => { writes.push({ path, body: structuredClone(body) }); stored = { ...body, id: 5555767, status: "PROJECT", base_document_files_id: null, net_price: body.items[0].total_net_price, vat_price: 0, gross_price: 0, base_net_price: 0, base_vat_price: 0, base_gross_price: 0, currency_rate: 1, items: body.items.map(normalize), transactions: [], journals: [], settlements: [] }; return { code: 201, messages: [], created_object_id: 5555767 }; }),
     get: vi.fn(async (path: string) => { if (path.endsWith("/document_user")) return { name: "receipt.pdf", contents: options.documentContents ?? snapshot.bytes.toString("base64") }; if (path === "/purchase_invoices") return { current_page: 1, total_pages: 1, items: [] }; const value = structuredClone(stored); reads.push(value); return value; }),
-    request: vi.fn(async (path: string, init: any) => { writes.push({ path, body: structuredClone(init.body) }); stored.base_document_files_id = 9705134; return {}; }),
+    request: vi.fn(async (path: string, init: any) => { writes.push({ path, body: structuredClone(init.body) }); stored.base_document_files_id = 9705134; return { code: 200, messages: [] }; }),
     patch: vi.fn(async (path: string, body: any) => {
       writes.push({ path, body: structuredClone(body) });
       // Live 2026-11-30: an unregistered draft cannot be invalidated (409 "Object not registered.").
-      if (path.endsWith("/invalidate")) { if (stored.status === "PROJECT") throw new HttpError("Object not registered.", 409, "PATCH", path); stored.status = "VOID"; return {}; }
-      if (path.endsWith("/register")) { stored.status = "CONFIRMED"; return {}; }
+      if (path.endsWith("/invalidate")) { if (stored.status === "PROJECT") throw new HttpError("Object not registered.", 409, "PATCH", path); stored.status = "VOID"; return { code: 200, messages: [] }; }
+      if (path.endsWith("/register")) { stored.status = "CONFIRMED"; return { code: 200, messages: [] }; }
       if (options.rejectPatch || body.vat_price !== 0 || body.gross_price !== body.items[0].total_net_price) throw followUp;
-      stored = { ...stored, ...body, base_net_price: body.gross_price, base_vat_price: 0, base_gross_price: body.gross_price, items: body.items.map(normalize) }; return {};
+      stored = { ...stored, ...body, base_net_price: body.gross_price, base_vat_price: 0, base_gross_price: body.gross_price, items: body.items.map(normalize) }; return { code: 200, messages: [] };
     }),
-    delete: vi.fn(async (path: string) => { writes.push({ path: `DELETE ${path}`, body: undefined }); if (options.rejectDelete) throw cleanup; stored = { ...stored, deleted: true }; return {}; }),
+    delete: vi.fn(async (path: string) => { writes.push({ path: `DELETE ${path}`, body: undefined }); if (options.rejectDelete) throw cleanup; stored = { ...stored, deleted: true }; return { code: 200, messages: [] }; }),
   };
   const purchaseInvoices = new PurchaseInvoicesApi(client);
   const upload = vi.spyOn(purchaseInvoices, "uploadDocument");

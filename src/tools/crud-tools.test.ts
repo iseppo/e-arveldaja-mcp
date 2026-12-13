@@ -1296,7 +1296,7 @@ describe("confirm_transaction", () => {
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
 
-  it("rolls back a temporary clients_id if confirm fails", async () => {
+  it("delegates the invoice client selection without a preliminary PATCH if confirm fails", async () => {
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: {
         get: vi.fn().mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: null }).mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 99 }),
@@ -1312,11 +1312,10 @@ describe("confirm_transaction", () => {
     })).rejects.toThrow("confirm failed");
 
     expect(api.transactions.get).toHaveBeenCalledWith(1);
-    expect(api.transactions.update).toHaveBeenNthCalledWith(1, 1, { clients_id: 99 });
+    expect(api.transactions.update).not.toHaveBeenCalled();
     expect(api.transactions.confirm).toHaveBeenCalledWith(1, [
       { related_table: "sale_invoices", related_id: 321, amount: 12 },
-    ], { expectedClientsId: 99, clientWriteBaseline: expect.objectContaining({ clients_id: null }) });
-    expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: null });
+    ], { requestedInvoiceClient: { id: 99, baseline: expect.objectContaining({ clients_id: null }) }, reassignClientToInvoice: false });
   });
 
   it.each([
@@ -1699,7 +1698,7 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   });
 
-  it("surfaces an invoice client mismatch after a replacement and restores the previous client", async () => {
+  it("checks an invoice client mismatch without a preliminary client write", async () => {
     const mismatch = new LinkedInvoiceClientMismatchError({
       transactionId: 1, transactionClientsId: 42, invoiceTable: "sale_invoices", invoiceId: 77, invoiceClientsId: 99,
     });
@@ -1715,7 +1714,7 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     }) as { isError?: boolean; content: Array<{ text: string }> };
     expect(result.isError).toBe(true);
     expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ category: "linked_invoice_client_mismatch" });
-    expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: 17 });
+    expect(api.transactions.update).not.toHaveBeenCalled();
   });
 });
 
@@ -1724,8 +1723,8 @@ describe("C3 replace_client under the transaction confirm lock (Astra full2 C1)"
 
   // Simulated RIK: one PROJECT row with client 17. Every request takes a timer tick,
   // a client PATCH on a CONFIRMED row is refused, and register records the live client.
-  function simulatedRik(options?: { invoice?: "wrong_client" | "wrong_id" | "unavailable"; failRead?: number; refuseRegister?: boolean; concurrentClient?: number }) {
-    const row = { id: 1, status: "PROJECT", clients_id: 17 as number | null, date: "2026-06-12", cl_currencies_id: "EUR", description: "Payment" };
+  function simulatedRik(options?: { invoice?: "wrong_client" | "wrong_id" | "unavailable" | "void"; failRead?: number; refuseRegister?: boolean; concurrentClient?: number }) {
+    const row = { id: 1, status: "PROJECT", clients_id: 17 as number | null, amount: 1000, date: "2026-06-12", cl_currencies_id: "EUR", description: "Payment" };
     const registeredWith: Array<number | null> = [];
     const tick = () => new Promise(resolve => setTimeout(resolve, 1));
     let reads = 0;
@@ -1736,7 +1735,8 @@ describe("C3 replace_client under the transaction confirm lock (Astra full2 C1)"
         await tick();
         if (path === "/sale_invoices/77") {
           if (options?.invoice === "unavailable") throw new HttpError("unavailable", "network", "GET", path);
-          return { id: options?.invoice === "wrong_id" ? 78 : 77, clients_id: options?.invoice === "wrong_client" ? 93 : 42 };
+          return { id: options?.invoice === "wrong_id" ? 78 : 77, clients_id: options?.invoice === "wrong_client" ? 93 : 42,
+            status: options?.invoice === "void" ? "VOID" : "CONFIRMED", payment_status: "", gross_price: 1000, cl_currencies_id: "EUR" };
         }
         if (++reads === options?.failRead) throw new HttpError("unavailable", "network", "GET", path);
         return { ...row };
@@ -1787,19 +1787,31 @@ describe("C3 replace_client under the transaction confirm lock (Astra full2 C1)"
     expect(rik.registeredWith).toEqual([]);
   });
 
-  it("restores an explicit client replacement on linked invoice client mismatch through TransactionsApi", async () => {
+  it("leaves the client untouched on linked invoice client mismatch through TransactionsApi", async () => {
     const rik = simulatedRik({ invoice: "wrong_client" });
     const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions });
     const res = await handler({ id: 1, clients_id: 42, replace_client: true,
       distributions: [{ related_table: "sale_invoices", related_id: 77, amount: 1000 }] }) as { content: Array<{ text: string }> };
     expect(parseToolPayload<Record<string, unknown>>(res.content[0]!.text)).toMatchObject({
-      category: "linked_invoice_client_mismatch", client_update: { from: 17, to: 42 }, rollback: "restored", register_attempted: false,
+      category: "linked_invoice_client_mismatch",
     });
     expect(rik.row.clients_id).toBe(17);
     expect(rik.registeredWith).toEqual([]);
   });
 
-  it.each([{ invoice: "wrong_id" }, { invoice: "unavailable" }, { failRead: 2 }, { failRead: 3 }, { failRead: 4 }] as const)(
+  it.each([{ invoice: "void" }, { invoice: "wrong_id" }, { invoice: "unavailable" }, { failRead: 2 }, { failRead: 3 }] as const)(
+    "validates the invoice and transaction before replacing an explicit client %j", async options => {
+      const rik = simulatedRik(options);
+      const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions });
+      const run = handler({ id: 1, clients_id: 42, replace_client: true,
+        distributions: [{ related_table: "sale_invoices", related_id: 77, amount: 1000 }] });
+      const result = await run.catch((error: unknown) => error);
+      if (!(result instanceof HttpError)) expect(result).toMatchObject({ isError: true });
+      expect(rik.row.clients_id).toBe(17);
+      expect(rik.registeredWith).toEqual([]);
+    });
+
+  it.each([{ failRead: 4 }] as const)(
     "keeps the explicit client write visible after failed verification %j", async options => {
       const rik = simulatedRik(options);
       const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions });
@@ -2118,6 +2130,49 @@ describe("update_* post-confirmation audit lock", () => {
     expect(update).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["folded EUR", "EUR", 0, 124, 124, true],
+    ["wrong EUR mirrors", "EUR", 24, 124, 125, false],
+    ["wrong FX sign", "USD", 24, 124, -100, false],
+    ["wrong FX split", "USD", 24, 124, 100, false],
+    ["numeric readback", "USD", 24, 124, 99.2, true],
+  ] as const)("checks stored base mirrors and signs on partial updates (%s)", async (_name, currency, vat, gross, baseGross, accepted) => {
+    const update = vi.fn().mockResolvedValue({ id: 7 });
+    const { handler } = getCrudToolHarness("update_purchase_invoice", {
+      readonly: { ...purchaseUpdateReadonly(), getVatInfo: vi.fn().mockResolvedValue({ vat_number: vat ? "EE123456789" : null }) },
+      purchaseInvoices: { update, get: vi.fn().mockResolvedValue({
+        id: 7, status: "PROJECT", cl_currencies_id: currency, net_price: 100, vat_price: vat, gross_price: gross,
+        currency_rate: currency === "EUR" ? 1 : 1.25,
+        base_net_price: currency === "EUR" ? 100 : baseGross < 0 ? -80 : "80.00",
+        base_vat_price: currency === "EUR" ? baseGross === 125 ? 25 : vat : baseGross < 0 ? -20 : baseGross === 100 ? "20.00" : "19.20",
+        items: [{ custom_title: "A", total_net_price: 100, vat_rate_dropdown: vat ? "24" : "-", vat_amount: 24,
+          project_no_vat_gross_price: 124 }],
+      }) },
+    });
+    await handler({ id: 7, data: { base_gross_price: baseGross } });
+    expect(update).toHaveBeenCalledTimes(accepted ? 1 : 0);
+  });
+
+  it.each([
+    ["USD", { cl_currencies_id: "EUR", currency_rate: 1 }, false],
+    ["USD", { cl_currencies_id: "EUR", currency_rate: 1, base_net_price: 100, base_vat_price: 24, base_gross_price: 124 }, true],
+    ["EUR", { vat_price: 20, gross_price: 120 }, false],
+    ["USD", { gross_price: -124 }, false],
+  ] as const)("rechecks stored header bases after a nominal edit (%s, %j)", async (currency, data, accepted) => {
+    const update = vi.fn().mockResolvedValue({ id: 7 });
+    const { handler } = getCrudToolHarness("update_purchase_invoice", {
+      purchaseInvoices: { update, get: vi.fn().mockResolvedValue({
+        id: 7, status: "PROJECT", cl_currencies_id: currency, net_price: 100, vat_price: 24, gross_price: 124,
+        base_net_price: currency === "EUR" ? 100 : 80, base_vat_price: currency === "EUR" ? 24 : 19.2,
+        base_gross_price: currency === "EUR" ? 124 : 99.2,
+        items: [{ custom_title: "A", total_net_price: 100, vat_rate_dropdown: "24", vat_amount: 24 }],
+      }) },
+    });
+    const response = await handler({ id: 7, data });
+    expect(update).toHaveBeenCalledTimes(accepted ? 1 : 0);
+    if (!accepted) expect(JSON.stringify(response)).toContain("purchase_totals_mismatch");
+  });
+
   it("update_purchase_invoice re-sends existing items when the caller omits them (PATCH requires items)", async () => {
     const existingItems = [{ custom_title: "Item A", total_net_price: 100 }];
     const updateMock = vi.fn().mockResolvedValue({ id: 7, status: "PROJECT" });
@@ -2163,6 +2218,31 @@ describe("update_* post-confirmation audit lock", () => {
     expect(refused.content[0]!.text).toContain("reverse_charge_update_refused");
     await handler({ id: 7, data: { notes: "header only" } });
     expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["all reversed", ["reverse"], 0.01, false],
+    ["reverse last", ["ordinary", "reverse"], 23.99, false],
+    ["two cents for one charged row", ["reverse", "ordinary"], 24.02, false],
+    ["residue already on line", ["reverse", "adjusted"], 23.98, false],
+    ["malformed stored VAT", ["reverse", "malformed"], 24, false],
+    ["ordinary last", ["reverse", "ordinary"], 23.99, true],
+    ["decimal strings", ["reverse", "strings"], 24, true],
+  ] as const)("checks the charged-row residue on partial updates (%s)", async (_label, kinds, vat_price, accepted) => {
+    const items = kinds.map((kind, index) => ({
+      id: index + 1, custom_title: kind, vat_rate_dropdown: "24",
+      total_net_price: kind === "strings" ? "100.00" : 100,
+      vat_amount: kind === "strings" ? "24.00" : kind === "adjusted" ? 23.99 : kind === "malformed" ? "24x" : 24,
+      ...(kind === "reverse" ? { reversed_vat_id: 1 } : {}),
+    }));
+    const update = vi.fn().mockResolvedValue({ id: 7 });
+    const { handler } = getCrudToolHarness("update_purchase_invoice", {
+      purchaseInvoices: { get: vi.fn().mockResolvedValue({ id: 7, status: "PROJECT", items }), update },
+    });
+    const response = await handler({ id: 7, data: { vat_price } });
+    expect(update).toHaveBeenCalledTimes(accepted ? 1 : 0);
+    if (!accepted) expect(JSON.stringify(response)).toContain("reverse_charge_update_refused");
+    if (accepted) expect(update.mock.calls[0]![1].items).toMatchObject(items);
   });
 
   it("update_purchase_invoice predicts the VAT of a caller-edited row instead of trusting its copied vat_amount", async () => {
@@ -4026,6 +4106,10 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
   function camtHarness(distributions = args.distributions) {
     const row = { status: "PROJECT", description: "[e-arveldaja-mcp:camt iban=EE123]", cl_currencies_id: "EUR" };
     const { api, handler } = interAccountHarness([bookedTransfer], row);
+    api.readonly.getBankAccounts.mockResolvedValue([
+      { id: 1, accounts_dimensions_id: 100, account_no: "EE111" },
+      { id: 2, accounts_dimensions_id: 200, account_no: "EE222" },
+    ]);
     const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const real = new TransactionsApi({
       cacheNamespace: "manual-camt", get: () => api.transactions.get(31), patch,
@@ -4037,6 +4121,28 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
     };
     return { api, patch, call };
   }
+
+  it.each([{ bank_accounts_id: 2 }, { accounts_id: 1030 }])("withholds CAMT approval for an inconsistent source %j", async fields => {
+    const { api, call, patch } = camtHarness();
+    api.journals.listAllWithPostings.mockResolvedValue([]);
+    api.transactions.get.mockResolvedValue({ ...await api.transactions.get(31), ...fields });
+    expect((await call()).camt_review_digest).toBeUndefined();
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it.each(["bank identity", "IBAN", "ambiguous link"])("rechecks the CAMT %s under the same GL dimension", async change => {
+    const { api, patch, call } = camtHarness();
+    api.journals.listAllWithPostings.mockResolvedValue([]);
+    const source = { id: 1, accounts_dimensions_id: 100, account_no: "EE111" };
+    const target = { id: 2, accounts_dimensions_id: 200, account_no: "EE222" };
+    api.readonly.getBankAccounts.mockResolvedValue([source, target]);
+    const first = await call();
+    expect(first.camt_review_digest).toBeDefined();
+    api.readonly.getBankAccounts.mockResolvedValue([source, change === "IBAN" ? { ...target, account_no: "EE333" } :
+      change === "bank identity" ? { ...target, id: 3 } : target, ...(change === "ambiguous link" ? [{ ...target, id: 4 }] : [])]);
+    await call(first.camt_review_digest);
+    expect(patch).not.toHaveBeenCalled();
+  });
 
   it("holds repeated CAMT target dimensions that would hide the full mirror amount", async () => {
     const { call, patch } = camtHarness([200, 300].map(amount => ({ ...args.distributions[0]!, amount })));

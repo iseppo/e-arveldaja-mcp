@@ -9,6 +9,7 @@ export interface ApiResponse {
 export interface PaginatedResponse<T> {
   current_page: number;
   total_pages: number;
+  total_items?: number;
   items: T[];
 }
 
@@ -364,6 +365,7 @@ export interface PurchaseInvoiceItem {
 }
 
 export interface PurchaseInvoice {
+  is_deleted?: boolean;
   id?: number;
   base_document_files_id?: number | null;
   bank_payment_orders_id?: number | null;

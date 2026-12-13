@@ -214,7 +214,7 @@ The server includes 16 built-in workflow prompts that any MCP client can discove
 | `month-end-close` | Blockers, missing docs, duplicates, trial balance, P&L, balance sheet |
 | `new-supplier` | Create supplier with Estonian business registry lookup |
 | `company-overview` | Financial dashboard: balance sheet, P&L, receivables, payables |
-| `lightyear-booking` | Book Lightyear investment trades and distributions from CSV |
+| `lightyear-booking` | Review monthly trades through Lightyear MCP or book trades and distributions from CSV |
 | `setup-credentials` | Verify and import API credentials from `apikey.txt` into `.env` storage |
 | `setup-e-arveldaja` | Explain how to configure API credentials when running in setup mode |
 
@@ -247,13 +247,21 @@ If invoice creation succeeds but a later step like document upload or confirmati
 
 ### Book Lightyear investment trades and income
 
-Download your Lightyear account statement CSV and capital gains report, then:
+For a monthly trade import without a file, the assistant uses the connected Lightyear MCP when authorised. No download is needed for a balance check or a complete month of eligible EUR trades and trades with individually matched USD conversions. Verify the account, opening holdings, coverage and FX links before approval. For retained USD movements, uncertain matches, income, individual bookings or missing activity, use the original **Account Statement CSV**. For one monthly journal, export exactly one closed calendar month. For sale valuation, add the **Capital Gains CSV (FIFO)** only when using the broker’s cost basis. Initial USD setup requires a statement from account inception. Reopening past an unmatched USD sale can also require the gains report. Calculated FIFO and moving weighted average both use reconciled opening holdings instead. See [which files to download and when, in Estonian](docs/lightyear-uleminek.md).
 
 > "Create e-arveldaja journal entries from these Lightyear CSVs"
 
-The assistant will parse the trades, pair foreign currency conversions, calculate capital gains from the FIFO report, and create journal entries with the correct securities accounts. A sell debits the broker account with the cash the statement shows, credits the investment at Lightyear's FIFO cost basis, and books the gain or loss as the difference. Dividends, fund distributions, and cash interest are also imported from the account statement CSV, each to its own income account (8330, 8320 and 8400 by default).
+Choose oldest lots first (FIFO) or moving weighted average by ISIN using `cost_basis.method` (`fifo` or `weighted_average`). Both require reconciled opening quantities and EUR carrying values, including prior valuation adjustments. If the company expenses fees and its books agree with the Lightyear FIFO report, you can still supply that report instead of opening lots. A sale credits the investment at the selected carrying amount. Dividends, fund distributions, and cash interest are also imported from the account statement CSV, each to its own income account (8330, 8320 and 8400 by default).
 
-To check a year of existing Lightyear bookings against what the tools would book now, run the read-only comparison script from the project directory:
+To request a monthly purchase draft, try “Preview February's EUR equity purchases as one month-end entry. Show the individual orders and how their fees are booked.” Provide the complete original export for one closed month, the Lightyear account and the company's reporting method. This optional mode accepts only direct EUR purchases of listed equities. A mixed month, overlapping orders or a revised statement needs review. Keep the statement and itemised summary with the journal. Check the carrying amount manually before selling those holdings.
+
+Under [EFS RTJ 3, paragraphs 9–12](https://www.fin.ee/finantspoliitika-valissuhted/arvestusvaldkond/raamatupidamise-toimkond), a micro-enterprise using the micro abridged report includes direct purchase fees in acquisition cost. For listed shares measured at fair value, fees are expensed. Confirm the applicable policy before using the default individual workflow, which expenses fees. [Accounting Act §§ 6–7 and 11](https://www.riigiteataja.ee/akt/110072025003.pdf) require timely documentation and traceability. The tool supports a monthly summary with dated detail. It offers no annual shortcut.
+
+For mixed statements, ask “Show my Lightyear trades by month, including purchases paid from existing dollars.” Use `book_lightyear_trades` with `monthly_register: true` and the confirmed top-level `reporting_method`. This keeps individual drafts and shows planned totals by account and dimension. For a single draft, use `monthly_mixed` instead with one complete closed month and a confirmed reconciliation. Retain the detailed order and currency breakdown returned in `mixed_summary`. The micro abridged cost method capitalises direct purchase fees and needs reconciled lots to process sales. Check distributions and transfers separately.
+
+You can switch at a month boundary after reconciling earlier entries. See the [mid-year transition checklist in Estonian](docs/lightyear-uleminek.md).
+
+To check a year of individual Lightyear bookings against what the tools would book now, run the read-only comparison script from the project directory. It stops if the period includes a monthly purchase journal:
 
 ```bash
 npm run lightyear:rebuild-compare -- --statement AccountStatement-LY-<ACCOUNT>-2026-01-01_2026-10-30_en.csv \

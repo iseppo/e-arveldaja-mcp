@@ -1,0 +1,146 @@
+import { describe, expect, it, vi } from "vitest";
+import { setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { parseActivity } from "../lightyear/mcp-activity.js";
+import type { LightyearTradesPayload } from "./lightyear-investments.js";
+
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+
+const amount = (amount: number, currency = "EUR") => ({ amount, currency });
+const time = "2026-02-28T17:00:00.123Z";
+const fill = (currency = "EUR") => ({
+  type: "ORDER", state: "COMPLETE", time, bookedTime: "2026-03-02T07:00:00Z", instrumentId: "asset",
+  amount: amount(-101,currency),
+  details: { side:"BUY", filledQuantity:1, fillTime:time, averagePrice:amount(100,currency),
+    totalCostOrProceeds:amount(101,currency), valueExcludingFees:amount(100,currency),
+    fees:{ EXECUTION_FEE: amount(1,currency) }, conversions:[] },
+});
+const conversion = {
+  type:"CONVERSION", state:"COMPLETE", time:"2026-02-28T16:59:59Z", bookedTime:"2026-03-01T10:00:00Z",
+  amount:amount(101,"USD"),details:{ fromAmount:amount(81),toAmount:amount(101,"USD"),rate:1.25,fee:amount(.20) },
+};
+function activity(items: unknown[] = [fill()], currency = "EUR") {
+  return { account_id:"acct-example", month:"2026-02", booked_through:new Date().toISOString().slice(0, 10), reconciled:true,
+    pages:[{ page:0, response:{ hasMore:false, items, instruments:{ asset:{ type:"COMMON_STOCK", currency, symbol:"AMD", isin:"US0079031078" } } } }] };
+}
+const sign = { complete_statement_confirmed:true, balances_and_fees_reconciled:true, reconciliation_id:"FEB-OPEN" };
+const args = {
+  file_path:undefined, investment_account:1550, broker_account:1120, fee_account:8335, gain_loss_account:8330, loss_account:8335, fx_account:8500,
+  lightyear_account:"TESTACCT1", reporting_method:"efs_micro_abridged_cost",
+  monthly_mixed:{ ...sign, month:"2026-02" }, cost_basis:{ ...sign, method:"fifo", as_of:"2026-01-31", lots:[] },
+};
+const trades = () => setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", args);
+describe("host supplied Lightyear activity", () => {
+  it("holds unexplained order or conversion tax and pending prior orders", () => {
+    const taxed = { ...conversion, details: { ...conversion.details, taxAmount: amount(1) } };
+    expect(parseActivity(activity([fill("USD"), taxed], "USD"))).toBeUndefined();
+    expect(parseActivity(activity([{ ...fill(), details: { ...fill().details, taxAmount: amount(1) } }]))).toBeUndefined();
+    const pending = { ...fill(), state:"PENDING", time:"2026-01-30T00:00:00Z", details:{} };
+    expect(parseActivity(activity([pending, fill()]))).toBeUndefined();
+  });
+
+  it.each(["CANCELLED", "REJECTED", "EXPIRED"])("ignores only unfilled %s orders", state => {
+    const canceled = (details: unknown) => ({ ...fill(), state, amount: undefined, details });
+    for (const details of [{}, { filledQuantity: 0, fees: { commission: amount(0) }, conversions: [] }]) {
+      expect(parseActivity(activity([fill(), canceled(details)]))?.evidence.ignored_unfilled).toBe(1);
+    }
+    for (const details of [{ filledQuantity: "1" }, { filledQuantity: -1 }, { fillTime: time },
+        { fees: { commission: amount(0.01) } }, { conversions: [{}] }, { totalCostOrProceeds: amount(5) }]) {
+      expect(parseActivity(activity([fill(), canceled(details)]))).toBeUndefined();
+    }
+    expect(parseActivity(activity([fill(), { ...canceled({ filledQuantity: 1 }), time: "2026-01-30T12:00:00Z" }]))).toBeUndefined();
+  });
+
+  it.each(["SAVINGS_DEPOSIT", "SAVINGS_WITHDRAWAL"])("recognises unfilled cancelled %s sweeps", type => {
+    const sweep = { ...fill(), type, state: "CANCELLED", amount: undefined,
+      details: { filledQuantity: 0, fees: {}, conversions: [] } };
+    expect(parseActivity(activity([sweep, fill()]))?.evidence.ignored_unfilled).toBe(1);
+    expect(parseActivity(activity([{ ...sweep, details: { filledQuantity: 1 } }, fill()]))).toBeUndefined();
+  });
+
+  it.each(["SAVINGS_DEPOSIT", "SAVINGS_WITHDRAWAL"])("uses %s execution month and rechecks it on execute", async type => {
+    const buy = type === "SAVINGS_DEPOSIT";
+    const usd = (n: number) => amount(n, "USD");
+    const input = (fillTime: string) => {
+      const sweep = { ...fill(), instrumentId: "sweep", type, time: "2026-01-30T12:00:00Z",
+        amount: usd(buy ? -80 : 80), details: { side: buy ? "BUY" : "SELL", filledQuantity: 80,
+          averagePrice: usd(1), totalCostOrProceeds: usd(80), valueExcludingFees: usd(80), fees: {}, conversions: [], fillTime } };
+      const data = activity([sweep, fill()]);
+      Object.assign(data.pages[0]!.response.instruments, {
+        sweep: { type: "FUND", currency: "USD", symbol: "ICSUSSDP", isin: "IE00B44QSF52" },
+      });
+      return data;
+    };
+    const tool = trades();
+    const prev = await tool.run({ mcp_activity: input("2026-01-31T12:00:00Z") });
+    expect(prev.payload.plan_handle).toBeDefined();
+    const mcp_activity = input(time);
+    expect(parseActivity(mcp_activity)?.evidence).toMatchObject({ outside_month: 0, eligible_for_mixed_draft: false });
+    expect(parseActivity(input("2026-03-03T11:00:00Z"))).toBeUndefined();
+    expect((await tool.run({ mcp_activity, dry_run: false, plan_handle: prev.payload.plan_handle })).result.isError).toBe(true);
+    expect(tool.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["2026-02-28T22:00:00Z", "2026-02-28T14:00:00Z"])("requires CSV for a same-amount conversion at %s far from the fill", async when => {
+    const mcp_activity = activity([fill("USD"), { ...conversion, time: when }], "USD");
+    expect(parseActivity(mcp_activity)?.evidence.eligible_for_mixed_draft).toBe(false);
+    expect(parseActivity(mcp_activity)?.evidence.note).toContain("60 seconds");
+    expect((await trades().run({ mcp_activity })).payload.plan_handle).toBeUndefined();
+  });
+
+  it("checks order chronology before excluding rows outside the execution month", async () => {
+    const tool = trades();
+    for (const fillTime of ["2026-01-31T12:00:00Z", "2026-03-03T12:00:00Z"]) {
+      const bad = { ...fill(), details: { ...fill().details, fillTime } };
+      expect((await tool.run({ mcp_activity: activity([fill(), bad]) })).payload.plan_handle).toBeUndefined();
+    }
+    const valid = { ...fill(), time: "2026-01-31T12:00:00Z" };
+    expect(parseActivity(activity([valid]))?.evidence.trade_count).toBe(1);
+  });
+
+  it.each(["EUR","USD"])("books only the reconciled %s month once, including a late settlement",async ccy => {
+    const tool = trades();
+    const mcp_activity = activity(ccy === "EUR" ? [fill()] : [fill("USD"),conversion],ccy);
+    const {dry, exec} = await tool.book({mcp_activity});
+    expect(dry.payload.plan_handle, JSON.stringify(dry.payload)).toBeDefined();
+    expect(exec.payload.mixed_summary,JSON.stringify(exec.payload)).toMatchObject({source:"lightyear_mcp",journal_id:9001});
+    expect(exec.payload.cost_basis?.closing_lots[0]?.carrying_cents).toBe(ccy === "EUR" ? 10100 : 8080);
+    expect((await tool.run({mcp_activity})).payload.plan_handle).toBeUndefined();
+    expect(tool.created).toHaveLength(1);
+  });
+
+  it("uses execution time for review and requires CSV for a retained USD purchase",async () => {
+    const mcp_activity = activity([fill("USD")],"USD");
+    const parser = setupPoolTool<{mcp_activity:NonNullable<ReturnType<typeof parseActivity>>["evidence"]}>("parse_lightyear_statement",{file_path:undefined});
+    const result = await parser.run({mcp_activity});
+    expect(result.payload.mcp_activity).toMatchObject({trade_count:1,eligible_for_mixed_draft:false});
+    expect((await trades().run({mcp_activity})).payload.plan_handle).toBeUndefined();
+  });
+
+  it("rejects missing pages, inconsistent money, unsupported movements, repeats and file mixing", async () => {
+    const tool = trades();
+    const broken = activity();
+    broken.pages[0]!.response.hasMore = true;
+    for (const candidate of [broken,activity([fill(),fill()]),activity([{...fill(), amount:amount(-99)}]),
+        activity([{...fill(),type:"STOCK_TRANSFER"}]),activity([{...fill(),state:"PENDING"}]),
+        {...activity(),booked_through:"2026-02-28"},{...activity(),reconciled:undefined}]) {
+      expect((await tool.run({mcp_activity:candidate})).payload.plan_handle).toBeUndefined();
+    }
+    expect((await tool.run({mcp_activity:activity(),file_path:"/tmp/anything.csv"})).payload.plan_handle).toBeUndefined();
+    expect(tool.create).not.toHaveBeenCalled();
+  });
+
+  it("does not issue a plan from an apparently complete month without later settlement coverage", async () => {
+    const mcp_activity = { ...activity([{ ...fill(), bookedTime: time }]), booked_through: "2026-02-28" };
+    expect(parseActivity(mcp_activity)?.evidence.eligible_for_mixed_draft).toBe(false);
+    expect((await trades().run({mcp_activity})).payload.plan_handle).toBeUndefined();
+  });
+
+  it("binds the source account and all economic inputs to approval",async () => {
+    const tool = trades();
+    const dry = await tool.run({mcp_activity:activity()});
+    expect(dry.payload.plan_handle).toBeDefined();
+    const result = await tool.run({dry_run:false, plan_handle:dry.payload.plan_handle, mcp_activity:{...activity(),account_id:"other"}});
+    expect(result.result.isError).toBe(true);
+    expect(tool.create).not.toHaveBeenCalled();
+  });
+});

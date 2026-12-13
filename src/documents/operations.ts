@@ -50,12 +50,12 @@ import {
   collectNonVatItemErrors,
   getPurchaseArticlesWithVat,
   hasVatAccountFields,
-  nonVatRegisterRefusal,
-  reverseChargeRegisterRefusal,
 } from "../tools/purchase-vat-defaults.js";
 import { parsePurchaseInvoiceItems, tagNotes } from "../tools/crud/shared.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
-import { InvoiceCreationError, previewPurchaseInvoiceTotals, purchaseDraftTotalsAgree } from "../api/purchase-invoices.api.js";
+import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
+import { previewPurchaseInvoiceTotals } from "../purchase-invoice-totals.js";
+import { purchaseRegistrationRefusal } from "../purchase-invoice-policy.js";
 import { createWithFollowUpAudit } from "./purchase-creation-audit.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import { logAudit } from "../audit-log.js";
@@ -1075,27 +1075,24 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
 
     // GitHub #63 (P4): a non-VAT draft is read fresh; one carrying a VAT account
     // registers only when the non-deductible proof accepts it on a fresh chart.
-    const confirmVatReg = await isCompanyVatRegistered(this.api, { purchaseDate: draft.create_date });
-    const reverseChargeRefusal = reverseChargeRegisterRefusal(draft, confirmVatReg);
-    if (reverseChargeRefusal !== undefined) {
-      return fail("reverse_charge_register_refused",
-        `Purchase invoice ${invoiceId} is not registered: ${reverseChargeRefusal}. Fix the rows in e-arveldaja or recreate the draft.`, "never");
-    }
-    if (!confirmVatReg) {
-      if ((draft.items ?? []).some(hasVatAccountFields)) {
-        const refusal = nonVatRegisterRefusal(draft, await this.api.readonly.getAccounts({ fresh: true }));
-        if (refusal !== undefined) {
-          return fail("nonvat_form_unproven",
-            `Purchase invoice ${invoiceId} is not registered: its VAT-account rows are not a proven non-deductible form (${refusal}). Fix it in e-arveldaja or recreate it.`,
-            "never");
-        }
-      }
-    }
+    const confirmVatReg = await isCompanyVatRegistered(this.api, { purchaseDate: draft.create_date, freshVatInfo: true });
+    const chart = !confirmVatReg && draft.items?.some(hasVatAccountFields)
+      ? await this.api.readonly.getAccounts({ fresh: true }) : undefined;
 
     // Prerequisite lookups may await: compare once more at the register boundary.
     const latest = await readReviewedDraft();
     if (!latest) return fail("draft_changed", "The draft changed after the confirmation review or could not be read; review the existing draft again before confirming it.", "never");
-    if (!purchaseDraftTotalsAgree(latest, confirmVatReg)) {
+    const refusal = purchaseRegistrationRefusal(latest, confirmVatReg, chart);
+    if (refusal?.code === "reverse_charge_register_refused") {
+      return fail(refusal.code,
+        `Purchase invoice ${invoiceId} is not registered: ${refusal.reason}. Fix the rows in e-arveldaja or recreate the draft.`, "never");
+    }
+    if (refusal?.code === "nonvat_form_unproven") {
+      return fail(refusal.code,
+        `Purchase invoice ${invoiceId} is not registered: its VAT-account rows are not a proven non-deductible form (${refusal.reason}). Fix it in e-arveldaja or recreate it.`,
+        "never");
+    }
+    if (refusal) {
       return fail("purchase_totals_mismatch", "Check the existing draft's line amounts, VAT and base totals against the document before confirming.", "never");
     }
     // Register via the same API confirm_purchase_invoice uses (PATCH .../register).

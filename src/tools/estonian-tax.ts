@@ -801,6 +801,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
 
   registerTool(server, "prepare_dividend_package",
     `Calculate dividend CIT (${currentCitRate().formatted} from ${CIT_RATE_TIMELINE[CIT_RATE_TIMELINE.length - 1].from}; earlier dates date-gated) and create draft journal entries. ` +
+    "Standard calculation before foreign tax credits or exemptions. If the company received foreign dividends, reconcile TSD Annex 7 before approving any journal. " +
     "Only the NET dividend debits retained earnings; the CIT books as income-tax expense (P&L 'Tulumaks', Kulud 8900–8999). " +
     "ÄS § 157 lg 1 starts from the owner's APPROVED annual report: pass approved_report_year and, from that report's balance sheet, " +
     "approved_retained_earnings = line 'Eelmiste perioodide jaotamata kasum (kahjum)' and approved_profit_for_year = line 'Aruandeaasta kasum (kahjum)'. " +

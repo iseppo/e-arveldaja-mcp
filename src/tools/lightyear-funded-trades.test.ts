@@ -455,9 +455,9 @@ describe("book_lightyear_trades — buys paid from the USD pool (C4, generalised
       const cents = (value: number) => (value / 100).toFixed(2);
       loadStatement([
         ["19/10/2026 14:43:15", "OR-TESTSWR", "ICSUSSDP", "IE00B44QSF52", "Sell", cents(poolCents), "USD", "1", cents(poolCents), "0", "0", cents(poolCents), "0"],
-        ["19/10/2026 14:43:48", "CN-TESTR", "", "", "Conversion", "0", "EUR", "0", `-${cents(convEur + feeEur)}`, String(convUsd / convEur), cents(feeEur), `-${cents(convEur)}`, "0"],
-        ["19/10/2026 14:43:48", "CN-TESTR", "", "", "Conversion", "0", "USD", "0", cents(convUsd), String(convEur / convUsd), "0", cents(convUsd), "0"],
-        ["19/10/2026 14:43:49", "OR-TESTBR", "NVDA", "US67066G1040", "Buy", "1", "USD", cents(grossCents - tradeFee), cents(grossCents), "0", cents(tradeFee), cents(grossCents - tradeFee), "0"],
+        ["19/10/2026 14:43:48", "CN-TESTR" + i, "", "", "Conversion", "0", "EUR", "0", `-${cents(convEur + feeEur)}`, String(convUsd / convEur), cents(feeEur), `-${cents(convEur)}`, "0"],
+        ["19/10/2026 14:43:48", "CN-TESTR" + i, "", "", "Conversion", "0", "USD", "0", cents(convUsd), String(convEur / convUsd), "0", cents(convUsd), "0"],
+        ["19/10/2026 14:43:49", "OR-TESTBR" + i, "NVDA", "US67066G1040", "Buy", "1", "USD", cents(grossCents - tradeFee), cents(grossCents), "0", cents(tradeFee), cents(grossCents - tradeFee), "0"],
       ]);
       const env = setup({ pool: [opening(10000, 8900, "1.1236")] });
       const { dry } = await env.book();

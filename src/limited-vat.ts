@@ -524,9 +524,13 @@ export function resolveLimitedVatMonthState(
   const family = journals.filter(journal =>
     journal.is_deleted !== true && typeof journal.document_number === "string" &&
     (journal.document_number === main || new RegExp(`^${main}-P\\d+$`).test(journal.document_number)));
-  if (family.length === 0) return { kind: "new", document_number: main, invoices: computation.included };
   const journalIds = family.map(journal => journal.id!).sort((a, b) => a - b);
   const bookings = records.filter((record): record is LimitedVatBookingRecord => record.kind === "booking" && record.month === month);
+  if (new Set(journalIds).size !== family.length || new Set(family.map(j => j.document_number)).size !== family.length ||
+      bookings.some(record => !family.some(j => j.id === record.journal_id && j.document_number === record.document_number))) {
+    return { kind: "conflict", journal_ids: journalIds, reason: "A recorded VAT journal is missing or changed, or multiple journals claim the same number. Reconcile the original entries first." };
+  }
+  if (family.length === 0) return { kind: "new", document_number: main, invoices: computation.included };
   const full = postingSignature(buildLimitedVatPostings(computation.included, liabilityAccount));
   const bookedIds = new Set<number>();
   const recordedSignatures: string[][] = [];

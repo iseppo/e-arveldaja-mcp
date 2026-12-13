@@ -11,6 +11,7 @@ import { reviewProjectionWithPostings } from "./review-postings.js";
 export function tradesFingerprint(projection: TradesProjection, normalizedArgs: PlanRecord): string {
   return canonicalPlanJson({
     normalized_args: normalizedArgs,
+    ...(projection.cost_basis ? { cost_basis: projection.cost_basis } : {}),
     accounts: projection.accounts,
     commands: projection.commands.map((command, index) => ({
       id: lightyearTradeCommandId(index),
@@ -18,6 +19,12 @@ export function tradesFingerprint(projection: TradesProjection, normalizedArgs: 
       type: command.tradeType,
       title: command.title,
       postings: command.postings,
+      ...(command.prior_orders_sha256 ? { prior_orders_sha256: command.prior_orders_sha256 } : {}),
+      ...(command.position_checkpoint ? { position_checkpoint: command.position_checkpoint } : {}),
+      ...(command.conversion_reference ? { conversion_reference: command.conversion_reference } : {}),
+      ...(command.monthly ? { monthly_summary: command.monthly } : {}),
+      ...(command.mixed ? { mixed: command.mixed } : {}),
+      ...(command.cost_basis ? { cost_basis: command.cost_basis } : {}),
       ...(command.pool ? { pool: command.pool } : {}),
     })),
     skipped: projection.planned

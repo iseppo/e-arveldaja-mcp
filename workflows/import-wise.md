@@ -32,13 +32,13 @@ Use `process_bank_input` with `mode: "prepare"` for preview and `mode: "execute"
 
 For `wise_activity_review_required`, use the zero-based index when provided to identify the first conflicting activity. The entire selection is paused. If the message names a Wise payment and purchase invoice, check their amounts and currencies with the owner. The first pair shown may be one of several possible matches. Check the original movement and ledger with the owner. Prepare a new selection only after resolving the conflict.
 
+# Import Wise Transactions
+
 For `wise_activity_csv_conflict`, compare the named CSV row and Wise ID against the reviewed payment, including the date, party, currency, direction, amount and fees. The check covers the entire file even when using date filters. It holds every leg and alias of the conflicting ID. The preview can still plan unrelated eligible rows. If none remain, the import reports the conflict without a plan. Ask the owner to resolve any incorrect ledger entry through the appropriate approved correction workflow. Never remove the review marker or edit the export to bypass the hold. Preview the original CSV again.
 
 For `wise_movement_requires_review`, check both balances and any fees on the neutral or zero-principal movement within the selected dates. The importer excludes these legs. For `wise_imported_row_no_longer_completed`, check the listed transactions against the original payment, refund and fees before proposing any adjustment. For `wise_leg_unconfirmed`, inspect the existing draft and its registration history with the owner before confirming a fee or reconciling an own-account transfer. Never recreate the payment to retry a confirmation.
 
 These three reviews and `wise_activity_csv_conflict` stay visible as separate follow-ups. Approval covers only the listed commands. If a reviewed draft conflicts during execution, check which legs were already created before resuming. Unrelated IDs can still proceed.
-
-# Import Wise Transactions
 
 Preview Wise transaction import results, including fee rows and skipped duplicates, before creating anything.
 
@@ -50,7 +50,7 @@ User-facing phases:
 
 ## Arguments
 
-Use exactly one statement source. If missing or ambiguous, ask the owner before proceeding.
+Prompt `source` selects wise_mcp, wise_drafts or csv_file. For CSV use exactly one statement source. If missing or ambiguous, ask the owner before proceeding.
 
 - `file_path` (or `file_ref`): the regular Wise `transaction-history.csv`. A `file_ref` must come from `accounting_inbox` for this tool: a reference issued for another tool or input kind is refused with `file_input_reference_mismatch`, an expired one with `file_input_reference_expired`, an unknown one with `file_input_reference_invalid`, and one from another runtime scope with `file_input_reference_scope_mismatch`; all are `retry: never` and read nothing. A `file_ref` that expires between the reviewed dry run and execute is not a problem: execute re-reads the file the plan reviewed (a `plan_drift` names its `reason`). Use the matching reference from a fresh `accounting_inbox` run, or pass `file_path`.
 - Optional `accounts_dimensions_id`: bank account dimension ID for the Wise account. It must be the account dimension of a bank account in e-arveldaja (bank account → account dimension); any other dimension (unlinked, deleted or duplicated) is refused with `wise_dimension_not_bank_account` before anything is read or written, also for a CSV without transfers and on execute with an older handle. Link the Wise account as a bank account, or pass the Wise bank account's dimension.
@@ -58,6 +58,9 @@ Use exactly one statement source. If missing or ambiguous, ask the owner before 
 - Optional `inter_account_dimension_id`: other bank account dimension for Wise inter-account transfers. Each transfer row's counterpart is resolved on its own: own-account evidence on another bank (a bank row of the same movement, within one day, whose description, IBAN or counterparty marks it as the own Wise transfer, that is not already attributed to another Wise ID, and, when confirmed, whose registration journal moves this amount on the Wise account) decides first; `inter_account_dimension_id` is the fallback for rows without evidence; and when the company has exactly one other bank account, that account is used for rows without evidence. A row whose counterpart cannot be determined (no conclusive evidence and several other bank accounts, or the given id is not another configured bank account) is held with `wise_transfer_dimensions_unverified` (when bank rows that may be the movement were found but do not prove the account, `evidence_transaction_ids` names them), and a row whose evidence contradicts the given id (or points at two banks) is held with `wise_transfer_counterpart_conflict` (`evidence_transaction_ids` names the bank rows). A held row is not imported (skip reason starts with `Held for review`); the other rows keep their plan, `plan_handle` and digest. A company whose only bank account is Wise is not affected. Import the other banks' statements before the Wise CSV: a row with neither evidence nor a contradiction is treated as an own transfer to `inter_account_dimension_id` (or the only other bank), subject to the ownership rules in Step 3 (a named third party becomes a payment; an unverified row imports unconfirmed).
 - Optional `date_from` / `date_to`: transaction-date filter in `YYYY-MM-DD`
 - Optional `skip_jar_transfers`: defaults to `true`
+
+Tool-only decisions after preview. Do not pass these as initial prompt arguments.
+
 - Optional `confirm_own_transfer_ids` / `not_own_transfer_ids`: exact Wise IDs, passed only after the owner decided a transfer is (or is not) an own-account transfer (Step 3). Never decide on the owner's behalf.
   An owner-confirmed third-party payment with no candidate own-account evidence on any bank does not need `inter_account_dimension_id`, even when several other banks are configured.
 - Optional `journalized_transfer_ids`: `{ wise_id, journal_id }` pairs, passed only after the owner chose a candidate journal for a `wise_transfer_journal_ambiguous` review (Step 3)
@@ -139,7 +142,7 @@ For the full list, preview the same CSV with `import_wise_transactions`, `execut
 - `wise_transfer_journal_ambiguous` (Step 3) also carries `required_acknowledgement_ids`: the candidates plus any other journal behind the hold.
 - `wise_fee_journal_existing_elsewhere`: a pending fee (for example a card fee left by an interrupted import, or a fee-only retry) is held because a journal on the Wise account may already book it (`required_acknowledgement_ids`). If one of them books this fee, nothing more is needed.
 
-Only the last three are releasable (Step 3, acknowledgement re-preview); the compact preview names `required_acknowledgement_ids` in the warning message.
+Step 3 lists all four acknowledgement cases, including `wise_exact_label_possible_double_booking` below. For eligible holds, the compact preview names `required_acknowledgement_ids` in the warning message.
 
 **Automatic matches.** Some rows are skipped automatically, and there is no flag to turn this off. Their skip reason names the stored transaction or journal (in `skipped_details`, read the per-row `records` for the ids):
 - `wise_untagged_ledger_unique`: a confirmed transaction without a `WISE:` tag is the only stored row of this movement on this Wise account.

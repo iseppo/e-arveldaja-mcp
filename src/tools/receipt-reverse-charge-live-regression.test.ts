@@ -44,21 +44,21 @@ function reverseChargeTransport() {
       stored = { ...body, id: 900, status: "PROJECT", base_document_files_id: null,
         net_price: 90, vat_price: 0, gross_price: 0, base_net_price: 90, base_vat_price: 0, base_gross_price: 0,
         currency_rate: 1, items: body.items.map(normalize) };
-      return { created_object_id: 900 };
+      return { code: 201, messages: [], created_object_id: 900 };
     }),
     get: vi.fn(async (path: string) => {
       if (path === "/purchase_invoices") return { current_page: 1, total_pages: 1, items: [] };
       if (path.endsWith("/document_user")) return { name: "receipt.pdf", contents: bytes.toString("base64") };
       return structuredClone(stored);
     }),
-    request: vi.fn(async () => { stored.base_document_files_id = 100; return {}; }),
+    request: vi.fn(async () => { stored.base_document_files_id = 100; return { code: 200, messages: [] }; }),
     patch: vi.fn(async (path: string, body: Partial<PurchaseInvoice>) => {
       writes.push({ path, body: structuredClone(body) });
-      if (path.endsWith("/register")) { stored.status = "CONFIRMED"; return {}; }
-      if (path.endsWith("/invalidate")) { stored.status = "VOID"; return {}; }
+      if (path.endsWith("/register")) { stored.status = "CONFIRMED"; return { code: 200, messages: [] }; }
+      if (path.endsWith("/invalidate")) { stored.status = "VOID"; return { code: 200, messages: [] }; }
       stored = { ...stored, ...body, base_net_price: 90, base_vat_price: body.vat_price, base_gross_price: body.gross_price,
         items: body.items?.map(normalize) ?? stored.items };
-      return {};
+      return { code: 200, messages: [] };
     }),
   };
   const api = {

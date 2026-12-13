@@ -71,6 +71,11 @@ export function foldedPurchaseGross(items: readonly PurchaseInvoiceItem[]): numb
     // RIK may return zero instead of null on a folded "-" row. In this
     // shape the explicit gross is the sole source of informational VAT.
     const placeholder = item.vat_rate_dropdown === "-" && item.vat_amount === 0;
+    const rate = item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown);
+    if (!Number.isFinite(rate) || rate < 0 ||
+        (item.vat_rate_dropdown != null && rate !== parseVatRateDropdown(item.vat_rate_dropdown)) ||
+        (rate === 0 && item.vat_rate_dropdown != null && item.vat_rate_dropdown !== "-" && !samePurchaseCents(gross, net)) ||
+        (rate > 0 && Math.abs(roundMoney(gross - net - roundMoney(net * rate / 100))) > 0.01)) return undefined;
     if ((!placeholder && item.vat_amount != null && !samePurchaseCents(gross, net + roundMoney(item.vat_amount))) ||
         net * roundMoney(gross - net) < 0) return undefined;
     total += gross;
@@ -78,16 +83,34 @@ export function foldedPurchaseGross(items: readonly PurchaseInvoiceItem[]): numb
   return roundMoney(total);
 }
 
+/** Only supplier-charged lines contribute to the rounding allowance.
+ * The final physical row must itself be a charged row for any nonzero residue. */
+export function purchaseVatResidueAllowed(items: readonly PurchaseInvoiceItem[], residue: number): boolean {
+  if (!Number.isFinite(residue)) return false;
+  const cents = Math.round(roundMoney(residue) * 100);
+  if (cents === 0) return true;
+  const last = items.at(-1);
+  return last != null && last.reversed_vat_id == null &&
+    (last.vat_rate ?? parseVatRateDropdown(last.vat_rate_dropdown)) > 0 &&
+    Math.abs(cents) <= items.filter(item => item.reversed_vat_id == null).length;
+}
+
 /** Check the actual charged amounts independently of the payload predictor.
  * Reverse charge is self-assessed. RIK may leave a supplier rounding residue
  * on the header only when the last row still carries its calculated VAT. */
 export function chargedVatAgrees(items: readonly PurchaseInvoiceItem[], headerVat: number | null | undefined): boolean {
   let charged = 0;
-  const ordinaryRows = items.filter(item => item.reversed_vat_id == null).length;
-  for (const item of items) {
-    if (item.reversed_vat_id != null) continue;
+  for (const [index, item] of items.entries()) {
     const net = purchaseItemNet(item);
     const rate = item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown);
+    if (item.reversed_vat_id != null) {
+      const vat = item.vat_amount ?? 0;
+      if (net == null || !Number.isFinite(rate) || rate < 0 ||
+          (item.vat_rate_dropdown != null && rate !== parseVatRateDropdown(item.vat_rate_dropdown)) ||
+          (vat !== 0 && !samePurchaseCents(vat, net * rate / 100)) ||
+          (item.project_no_vat_gross_price != null && !samePurchaseCents(item.project_no_vat_gross_price, net + vat))) return false;
+      continue;
+    }
     if (net == null || !Number.isFinite(rate) || rate < 0 ||
         (item.vat_rate_dropdown != null && rate !== parseVatRateDropdown(item.vat_rate_dropdown)) ||
         (item.vat_amount == null && rate !== 0)) return false;
@@ -97,7 +120,7 @@ export function chargedVatAgrees(items: readonly PurchaseInvoiceItem[], headerVa
     // residue. Never let a matching header legitimize a wrong line rate.
     const expected = roundMoney(net * rate / 100);
     if (!samePurchaseCents(vat, expected) &&
-        (rate === 0 || item !== items.at(-1) || Math.abs(roundMoney(vat - expected)) > ordinaryRows / 100)) return false;
+        (index !== items.length - 1 || !purchaseVatResidueAllowed(items, vat - expected))) return false;
     if (item.project_no_vat_gross_price != null &&
         (net == null || !samePurchaseCents(item.project_no_vat_gross_price, net + vat))) return false;
     charged += roundMoney(vat);
@@ -108,11 +131,10 @@ export function chargedVatAgrees(items: readonly PurchaseInvoiceItem[], headerVa
   const residue = roundMoney(headerVat - roundMoney(charged));
   const rate = last?.vat_rate ?? parseVatRateDropdown(last?.vat_rate_dropdown);
   const net = last && purchaseItemNet(last);
-  return last != null && last.reversed_vat_id == null && last.project_no_vat_gross_price == null &&
-    rate > 0 && net != null && last.vat_amount != null &&
+  return last != null && purchaseVatResidueAllowed(items, residue) && last.project_no_vat_gross_price == null &&
+    net != null && last.vat_amount != null &&
     samePurchaseCents(last.vat_amount, net * rate / 100) &&
-    net * roundMoney(last.vat_amount + residue) >= 0 &&
-    Math.abs(residue) <= ordinaryRows / 100;
+    net * roundMoney(last.vat_amount + residue) >= 0;
 }
 
 // Normalise only declared numeric fields for arithmetic. Keep raw values in

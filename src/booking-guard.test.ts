@@ -565,6 +565,51 @@ describe("H06-C cross-process create-once", () => {
     expect(guard.find({ ns: "FX", id: "no-id" }, "any")?.journal_id).not.toBe(-1);
   });
 
+  it.each(["wrong number", "two candidates", "wrong currency", "different status", "matching"])(
+    "independently validates recovered PKM content with a custom validator: %s", async scenario => {
+      const { api, confirm, create, listAll, get } = setup();
+      const guard = await BookingGuard.load(api);
+      const postings = [bankPosting(3, "D", 20), bankPosting(4, "C", 20)];
+      const candidate = journal({ id: 79, registered: false, document_number: "PKM-2026-01", postings });
+      create.mockRejectedValueOnce(networkError());
+      listAll.mockResolvedValueOnce([]).mockResolvedValueOnce(scenario === "two candidates"
+        ? [candidate, { ...candidate, id: 80 }] : [candidate]);
+      get.mockResolvedValueOnce({ ...candidate,
+        ...(scenario === "wrong number" ? { document_number: "other" } : {}),
+        ...(scenario === "wrong currency" ? { cl_currencies_id: "USD" } : {}),
+        ...(scenario === "different status" ? { registered: true } : {}),
+      });
+      const result = guard.createJournalOnce({ ns: "PKM", id: "2026-01" },
+        { effective_date: "2026-01-01", postings }, { validateRecovered: () => undefined });
+      if (scenario === "matching") {
+        await expect(result).resolves.toMatchObject({ registered: true, recovered: true });
+        expect(confirm).toHaveBeenCalledWith(79);
+      } else {
+        await expect(result).rejects.toThrow();
+        expect(confirm).not.toHaveBeenCalled();
+      }
+    });
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])("never registers an invalid returned journal ID %s", async id => {
+    const { api, confirm } = setup({ createResult: { created_object_id: id } });
+    const guard = await BookingGuard.load(api);
+    await expect(guard.createJournalOnce({ ns: "FX", id: "bad" }, { effective_date: "2026-01-01", postings: [] }))
+      .rejects.toMatchObject({ category: "mutation_indeterminate" });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it.each([{ id: 500 }, { is_deleted: true }, { document_number: "other" },
+    { effective_date: "2026-01-02" }, { postings: [bankPosting(3, "D", 10)] }])(
+    "rejects inconsistent recovery evidence %j", async change => {
+      const { api, confirm, get } = setup({ createResult: { created_object_id: 66 } });
+      const guard = await BookingGuard.load(api);
+      confirm.mockRejectedValueOnce(networkError());
+      const postings = [bankPosting(3, "D", 20), bankPosting(4, "C", 20)];
+      get.mockResolvedValueOnce(journal({ id: 66, document_number: "FX:confirm", postings, ...change }));
+      await expect(guard.createJournalOnce({ ns: "FX", id: "confirm" }, { effective_date: "2026-01-01", postings }))
+        .rejects.toMatchObject({ category: "mutation_indeterminate", operation: "confirm" });
+    });
+
   it.each(["raw", "structured"])("H06-C verifies exact-id %s confirm ambiguity", async kind => {
     const { api, create, confirm, get, invalidateListCache } = setup({ createResult: { created_object_id: 66 } });
     const guard = await BookingGuard.load(api);

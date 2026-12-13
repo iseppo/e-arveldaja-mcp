@@ -51,6 +51,10 @@ export function validatePage<T>(response: unknown, requestedPage: number, pinned
       `items must be an array; received ${describeMetadataValue(page.items)}`,
     );
   }
+  if (page.total_items !== undefined && (!Number.isSafeInteger(page.total_items) ||
+    page.total_items < page.items.length || (page.total_pages === 1 && requestedPage === 1 && page.total_items !== page.items.length))) {
+    throw new PaginationMetadataError(requestedPage, "invalid or inconsistent total_items");
+  }
   if (page.current_page !== requestedPage) {
     throw new PaginationMetadataError(
       requestedPage,
@@ -82,8 +86,14 @@ export function validatePage<T>(response: unknown, requestedPage: number, pinned
 
 export function appendPage<T>(
   response: PaginatedResponse<T>, pinnedTotalPages: number, seenIds: Set<string>, allItems: T[],
+  pinnedTotalItems = response.total_items,
 ): void {
   const page = response.current_page;
+  const count = allItems.length + response.items.length;
+  if (pinnedTotalItems !== undefined && ((response.total_items !== undefined && pinnedTotalItems !== response.total_items) ||
+    count > pinnedTotalItems || (page === pinnedTotalPages && count !== pinnedTotalItems))) {
+    throw new UnstablePageError(page, "total_items changed or disagrees with returned rows");
+  }
   if (response.total_pages !== pinnedTotalPages) {
     throw new UnstablePageError(
       page,
@@ -113,7 +123,7 @@ export async function verifyPageReset<T>(
     if (Date.now() > deadline) throw new PaginationMetadataError(requestedPage, "pagination timed out during terminal page verification");
     const page = previous.current_page;
     const fresh = validatePage<T>(await read(page), page, requestedPage);
-    if (fresh.total_pages !== previous.total_pages || !isDeepStrictEqual(fresh.items, previous.items)) {
+    if (fresh.total_pages !== previous.total_pages || fresh.total_items !== previous.total_items || !isDeepStrictEqual(fresh.items, previous.items)) {
       throw new UnstablePageError(requestedPage, `page ${page} changed, restart from page 1`);
     }
   }

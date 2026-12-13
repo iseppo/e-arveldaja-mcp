@@ -8,8 +8,8 @@ import { getBundleRecordIdentity } from "../accounting-rules.js";
 import { createConnectionScopedBundleStore, type ConnectionScopedBundleStore, type ConditionalConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { isNotFoundHttpError } from "../http-client.js";
 import type { ApiContext } from "../tools/crud-tools.js";
-import type { Journal, Posting } from "../types/api.js";
-import { verifiedPostingEurAmount } from "../account-postings.js";
+import type { Journal } from "../types/api.js";
+import { checkJournalDetail, listedJournalConflicts, type JournalCheck, type JournalExpectation, type PoolPosting } from "./journal-evidence.js";
 import {
   checkMixedSeconds,
   checkStatementCompleteness,
@@ -73,6 +73,11 @@ export interface UsdPoolCheckpoint {
 }
 
 export interface UsdPoolEvent {
+  /** Shared draft identity for a month. Member timestamps still order the USD ledger. */
+  mixed_title?: string;
+  mixed_zero_evidence?: ConversionEvidence;
+  /** Explicit fee policy of a reviewed buy, retained even on recovered intents. */
+  reporting_method?: "efs_micro_abridged_cost" | "efs_fair_value";
   record: "event";
   pool_key: PoolKey;
   ref: string;
@@ -101,13 +106,7 @@ export interface UsdPoolEvent {
 
 export type UsdPoolRecord = UsdPoolEvent | UsdPoolCheckpoint;
 
-/** One journal posting in canonical form: integer cents, explicit null dimension. */
-export interface PoolPosting {
-  accounts_id: number;
-  accounts_dimensions_id: number | null;
-  type: "D" | "C";
-  amount_cents: number;
-}
+export { canonicalPoolPostings, isEurJournal, journalBrokerNetCents, type PoolPosting } from "./journal-evidence.js";
 
 /** A statement leg of a conversion, as normalized for journal-free evidence (amounts signed as on the statement). */
 export interface ConversionLegEvidence {
@@ -147,6 +146,7 @@ export type UsdPoolReviewCode =
   | "usd_pool_target_mismatch"
   | "usd_pool_checkpoint_missing"
   | "usd_pool_chain_broken"
+  | "usd_pool_month_not_effective"
   | "usd_pool_backdated_event"
   | "usd_pool_uncertain_outcome"
   | "usd_pool_event_mismatch"
@@ -176,6 +176,7 @@ export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
   usd_pool_target_mismatch: "This Lightyear account already has a USD pool on another broker account/dimension; nothing is booked to a second pool.",
   usd_pool_checkpoint_missing: "The USD pool has no approved opening checkpoint yet; run book_lightyear_fx_revaluation with mode \"opening\" first.",
   usd_pool_chain_broken: "A journal the USD pool's history depends on was edited, deleted or no longer matches the pool log, so the carrying value cannot be proven.",
+  usd_pool_month_not_effective: "These USD movements are booked together at month end. Choose that month-end date or a later date for the USD valuation.",
   usd_pool_backdated_event: "A later buy relief, USD→EUR conversion or checkpoint is already committed in the USD pool; booking this earlier event would change it. Nothing is booked.",
   usd_pool_uncertain_outcome: "An earlier pool booking has an uncertain outcome (intent without commit). Check the journal and preview again using the original account and statement.",
   usd_pool_event_mismatch: "The recorded USD pool journal is missing or no longer matches the approved entry.",
@@ -456,38 +457,7 @@ export function relieveCents(state: { usd_cents: number; eur_cents: number }, sp
   return Number.isSafeInteger(relief) ? { ok: true, value: relief } : { ok: false, code: "usd_pool_insufficient" };
 }
 
-// ---- canonical postings and journal-free evidence ----------------------------------
-
-function comparePostings(a: PoolPosting, b: PoolPosting): number {
-  return a.accounts_id - b.accounts_id
-    || (a.accounts_dimensions_id ?? -1) - (b.accounts_dimensions_id ?? -1)
-    || (a.type < b.type ? -1 : a.type > b.type ? 1 : 0)
-    || a.amount_cents - b.amount_cents;
-}
-
-/** The sorted posting multiset of a command or a live journal (deleted postings dropped). */
-export function canonicalPoolPostings(
-  postings: ReadonlyArray<Omit<Posting, "type"> & { type?: string }>,
-  journal: Pick<Journal, "id" | "cl_currencies_id"> = {},
-): PoolPosting[] {
-  return postings
-    .filter(posting => posting.is_deleted !== true)
-    .map(posting => ({
-      accounts_id: posting.accounts_id,
-      accounts_dimensions_id: posting.accounts_dimensions_id ?? null,
-      type: posting.type as "D" | "C",
-      // Generated commands are EUR. Live reads also need the journal currency.
-      amount_cents: Math.round(verifiedPostingEurAmount(posting, journal) * 100),
-    }))
-    .sort(comparePostings);
-}
-
-function samePostings(a: readonly PoolPosting[], b: readonly PoolPosting[]): boolean {
-  if (a.length !== b.length) return false;
-  const left = [...a].sort(comparePostings);
-  const right = [...b].sort(comparePostings);
-  return left.every((posting, index) => comparePostings(posting, right[index]!) === 0);
-}
+// ---- journal-free evidence --------------------------------------------------------
 
 export function conversionEvidenceDigest(evidence: ConversionEvidence): string {
   return createHash("sha256").update(JSON.stringify([
@@ -563,25 +533,27 @@ function journalFreeEventProven(
 
 // ---- journals -------------------------------------------------------------------
 
-/** Net broker-dimension posting of a journal in EUR cents (D positive, C negative). */
-export function journalBrokerNetCents(journal: Journal, key: Pick<PoolKey, "broker_account" | "broker_dimension_id">): number {
-  let total = 0;
-  for (const posting of journal.postings ?? []) {
-    if (posting.is_deleted === true || posting.accounts_id !== key.broker_account) continue;
-    if (key.broker_dimension_id !== null && posting.accounts_dimensions_id !== key.broker_dimension_id) continue;
-    const cents = Math.round(verifiedPostingEurAmount(posting, journal) * 100);
-    total += posting.type === "C" ? -cents : cents;
-  }
-  return total;
-}
-
 const MAX_POOL_JOURNAL_READS = 500;
 
 class JournalReader {
   private readonly cache = new Map<number, Journal | null>();
+  private readonly listed = new Map<string, Journal | null>();
   private reads = 0;
 
-  constructor(private readonly api: ApiContext) {}
+  constructor(private readonly api: ApiContext, journals: readonly Journal[]) {
+    for (const journal of journals) {
+      const number = journal.document_number?.trim();
+      if (!number || journal.is_deleted === true) continue;
+      // null preserves ambiguity even when a third matching row appears.
+      this.listed.set(number, this.listed.has(number) ? null : journal);
+    }
+  }
+
+  agreesWithList(expected: JournalExpectation, detail: Journal): boolean {
+    const listed = expected.document_number && this.listed.get(expected.document_number);
+    return !!listed && !listedJournalConflicts(listed, expected) &&
+      (listed.registered === undefined || listed.registered === detail.registered);
+  }
 
   /** null = the journal is gone (404). Throws on an unavailable read. */
   async get(id: number): Promise<Journal | null> {
@@ -599,70 +571,46 @@ class JournalReader {
   }
 }
 
-/** "postings": the live journal's posting multiset differs from the stored one, or the record has none (r1 #6). */
-type JournalCheck = "ok" | "mismatch" | "postings" | "unregistered";
-
-/** LY commands generate EUR postings. A foreign nominal amount cannot
- * match a reviewed entry just because its base amount equals that entry.
- * The API can omit EUR defaults. Any explicit currency evidence must agree. */
-export function isEurJournal(journal: Journal): boolean {
-  if (journal.postings != null && !Array.isArray(journal.postings)) return false;
-  const eur = (currency?: string, rate?: number | null) =>
-    (currency == null || currency === "EUR") && (rate == null || Number(rate) === 1);
-  return eur(journal.cl_currencies_id, journal.currency_rate) &&
-    (journal.postings ?? []).every(p => p != null && (p.is_deleted === true || (eur(p.cl_currencies_id, p.currency_rate) &&
-      (p.base_amount == null || Number(p.base_amount) === Number(p.amount)))));
+function eventExpectation(event: UsdPoolEvent, journalId: number | null, registration: JournalExpectation["registration"]): JournalExpectation {
+  return {
+    journal_id: journalId, document_number: event.document_number, effective_date: event.effective_date,
+    ...(event.mixed_title ? { title: event.mixed_title } : {}),
+    postings: event.postings, broker: { key: event.pool_key, netCents: event.journal_broker_net_cents }, registration,
+  };
 }
 
-/** The live journal still equals the pool record: number, broker net and the whole posting multiset. */
-export function journalMatchesPoolRecord(
-  journal: Journal,
-  key: Pick<PoolKey, "broker_account" | "broker_dimension_id">,
-  expect: { document_number: string | null; broker_net_cents: number; postings: readonly PoolPosting[] | undefined; effective_date: string | undefined },
-): "ok" | "mismatch" | "postings" {
-  if (journal.is_deleted === true || journal.document_number !== expect.document_number) return "mismatch";
-  // A journal-backed record without its approved date proves nothing about when it counts (review r2 #2).
-  if (typeof expect.effective_date !== "string" || String(journal.effective_date ?? "").slice(0, 10) !== expect.effective_date) return "mismatch";
-  try {
-    if (!isEurJournal(journal)) return "postings";
-    if (journalBrokerNetCents(journal, key) !== expect.broker_net_cents) return "mismatch";
-    if (!Array.isArray(expect.postings) || !samePostings(canonicalPoolPostings(journal.postings ?? [], journal), expect.postings)) return "postings";
-  } catch {
-    // Missing EUR evidence on either side cannot commit an intent or validate a replay.
-    return "postings";
-  }
-  return "ok";
-}
-
-/** A list row can omit postings or date. Reject any visible conflict there,
- * then require all evidence from the detail before offering a draft. */
 export function conflictsWithLoggedEvent(event: UsdPoolEvent, journal: Journal, source: "list" | "detail"): boolean {
-  if (journal.id !== event.journal_id || journal.is_deleted || journal.document_number !== event.document_number) return true;
-  if (source === "list") {
-    if (!isEurJournal(journal)) return true;
-    if (!event.effective_date || !journal.effective_date) return false;
-    if (String(journal.effective_date).slice(0, 10) !== event.effective_date) return true;
-    if (!event.postings || !journal.postings?.length) return false;
-  }
-  return journalMatchesPoolRecord(journal, event.pool_key, {
-    document_number: event.document_number, broker_net_cents: event.journal_broker_net_cents,
-    effective_date: event.effective_date, postings: event.postings,
-  }) !== "ok";
+  const expected = eventExpectation(event, event.journal_id, "either");
+  return source === "list" ? listedJournalConflicts(journal, expected) : checkJournalDetail(journal, expected) !== "ok";
 }
 
-async function checkLoggedJournal(
-  reader: JournalReader,
-  key: PoolKey,
-  expect: { journal_id: number | null; document_number: string | null; broker_net_cents: number; postings: readonly PoolPosting[] | undefined; effective_date: string | undefined },
-  requireRegistered: boolean,
-): Promise<JournalCheck> {
-  if (expect.journal_id === null) return "mismatch";
-  const journal = await reader.get(expect.journal_id);
-  if (!journal || journal.id !== expect.journal_id) return "mismatch";
-  const match = journalMatchesPoolRecord(journal, key, expect);
-  if (match !== "ok") return match;
-  if (requireRegistered && journal.registered !== true) return "unregistered";
-  return "ok";
+async function checkLoggedJournal(reader: JournalReader, expected: JournalExpectation): Promise<JournalCheck> {
+  if (expected.journal_id === null) return "mismatch";
+  const journal = await reader.get(expected.journal_id);
+  if (!journal) return "mismatch";
+  const check = checkJournalDetail(journal, expected);
+  return check === "ok" && !reader.agreesWithList(expected, journal) ? "mismatch" : check;
+}
+
+/** A new opening removes earlier events from future replay. Verify every
+ * active monthly journal before allowing that boundary to move. */
+export async function checkMixedMonthsBeforeReopening(
+  api: ApiContext, view: PoolRecordsView, journals: readonly Journal[],
+): Promise<UsdPoolFailure | null> {
+  const reader = new JournalReader(api, journals);
+  const opening = view.opening && orderOf(view.opening);
+  try {
+    for (const event of view.events) {
+      if (!event.mixed_title || (opening && compareOrder(orderOf(event), opening) <= 0)) continue;
+      const expected = eventExpectation(event, event.journal_id, "registered");
+      if (await checkLoggedJournal(reader, expected) !== "ok") {
+        return { ok: false, code: "usd_pool_chain_broken", detail: event.document_number };
+      }
+    }
+    return null;
+  } catch {
+    return { ok: false, code: "usd_pool_validation_unavailable" };
+  }
 }
 
 async function checkCheckpointJournal(
@@ -673,10 +621,10 @@ async function checkCheckpointJournal(
   if (original?.id === record.journal_id && original.is_deleted === true && original.document_number === record.document_number) {
     return deletedCheckpointFailure(record.journal_id);
   }
-  const check = await checkLoggedJournal(reader, key, {
-    journal_id: record.journal_id, document_number: record.document_number, broker_net_cents: record.fx_cents,
-    postings: record.postings, effective_date: record.effective_date,
-  }, requireRegistered);
+  const check = await checkLoggedJournal(reader, {
+    journal_id: record.journal_id, document_number: record.document_number, broker: { key, netCents: record.fx_cents },
+    postings: record.postings, effective_date: record.effective_date, registration: requireRegistered ? "registered" : "either",
+  });
   if (check === "unregistered") return { ok: false, code: "usd_pool_event_unregistered", detail: record.document_number ?? undefined };
   if (check !== "ok" || record.fx_cents === 0) return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number ?? undefined };
   return null;
@@ -684,8 +632,10 @@ async function checkCheckpointJournal(
 
 /** Distributions can precede an opening and do not replay carrying value. Still
  * check the active revaluations even when a prior run cleared the last intent. */
-export async function checkDistributionCheckpoints(api: ApiContext, key: PoolKey, view: PoolRecordsView): Promise<UsdPoolFailure | null> {
-  const reader = new JournalReader(api);
+export async function checkDistributionCheckpoints(
+  api: ApiContext, key: PoolKey, view: PoolRecordsView, journals: readonly Journal[],
+): Promise<UsdPoolFailure | null> {
+  const reader = new JournalReader(api, journals);
   try {
     for (const record of view.checkpoints) {
       if (record.kind !== "revaluation" || (view.opening && compareOrder(orderOf(record), orderOf(view.opening)) <= 0)) continue;
@@ -768,6 +718,9 @@ export async function recoverUsdPoolIntents(
       } : {}),
     };
   };
+  // A monthly number can cover different orders on a revised statement.
+  // Never infer its ID from the number alone or resolve only some members.
+  if (intents.some(e => e.mixed_title && (e.journal_id === null || duplicateCandidates))) return uncertain();
   const committed = revaluationRecoveryTargets([...intents, ...checkpoints]);
   if (!committed) return uncertain();
   let journals: Journal[];
@@ -789,7 +742,7 @@ export async function recoverUsdPoolIntents(
   } catch {
     return uncertain();
   }
-  const reader = new JournalReader(api);
+  const reader = new JournalReader(api, journals);
   const upserts: UsdPoolRecord[] = [];
   const removals: string[] = [];
   let recovered = 0;
@@ -807,7 +760,7 @@ export async function recoverUsdPoolIntents(
       continue;
     }
     const first = duplicateCandidates?.get(intent.document_number);
-    if (first && (matches.length !== 1 || first.id !== matches[0]?.id || !isEurJournal(first))) {
+    if (first && (matches.length !== 1 || first.id !== matches[0]?.id)) {
       unresolved = true;
       continue;
     }
@@ -853,8 +806,12 @@ export async function recoverUsdPoolIntents(
         candidates.add(journalId);
         store.upsert([{ ...intent, journal_id: journalId }]);
       }
-      if (!isEurJournal(matches[0]!)) { unresolved = true; continue; }
-      check = await checkLoggedJournal(reader, key, { journal_id: journalId, document_number: intent.document_number, broker_net_cents: intent.journal_broker_net_cents, postings: intent.postings, effective_date: intent.effective_date }, false);
+      const expected = eventExpectation(intent, journalId, "either");
+      if ((first && listedJournalConflicts(first, expected)) || listedJournalConflicts(matches[0]!, expected)) {
+        unresolved = true;
+        continue;
+      }
+      check = await checkLoggedJournal(reader, expected);
     } catch {
       unresolved = true;
       continue;
@@ -891,6 +848,7 @@ export async function recoverUsdPoolIntents(
 export type { StatementPoolEvent } from "./pool-statement.js";
 
 export interface ValidateUsdPoolParams {
+  verifyMixedHistory?: (records: readonly UsdPoolRecord[]) => boolean;
   api: ApiContext;
   store: UsdPoolStore;
   key: PoolKey;
@@ -962,6 +920,10 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
   if (findTargetMismatch(records, key)) return { ok: false, code: "usd_pool_target_mismatch" };
   const view = poolRecordsFor(records, key);
   if (view.intents.length > 0) return { ok: false, code: "usd_pool_uncertain_outcome" };
+  if (params.verifyMixedHistory ? !params.verifyMixedHistory(records) :
+      records.some(e => e.record === "event" && (e.mixed_title || e.mixed_zero_evidence || /^LY:MONTH:/i.test(e.document_number)))) {
+    return { ok: false, code: "usd_pool_chain_broken", detail: "Reconcile the monthly trade history and USD movements together." };
+  }
   const opening = view.opening;
   if (!opening || opening.approved !== true) return { ok: false, code: "usd_pool_checkpoint_missing" };
 
@@ -981,7 +943,7 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
   } catch {
     return { ok: false, code: "usd_pool_validation_unavailable" };
   }
-  const reader = new JournalReader(api);
+  const reader = new JournalReader(api, liveJournals);
 
   if (!checkpointValueRecomputes(opening) || !Array.isArray(opening.postings) || opening.postings.length !== 0) {
     return { ok: false, code: "usd_pool_chain_broken", detail: `opening:${opening.as_of}` };
@@ -1000,9 +962,19 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
   let eur = opening.eur_cents;
   let base = opening;
   let eventsSinceBase: UsdPoolEvent[] = [];
+  let latestMonthlyDate = "";
   try {
     for (let index = 0; index < chain.length; index++) {
       const record = chain[index]!;
+      if (record.record === "event" && record.mixed_title && record.effective_date && record.effective_date > latestMonthlyDate) {
+        latestMonthlyDate = record.effective_date;
+      }
+      if (latestMonthlyDate && until.rank === 1 && latestMonthlyDate > statementDayOf(until.ts)) {
+        return { ok: false, code: "usd_pool_month_not_effective", detail: latestMonthlyDate };
+      }
+      if (record.record === "checkpoint" && latestMonthlyDate > record.as_of) {
+        return { ok: false, code: "usd_pool_chain_broken", detail: "Check the valuation dated before the monthly journal " + latestMonthlyDate + "." };
+      }
       if (record.record === "event") {
         // Every statement-derived event carries its source rows' digest; there is no legacy exception (review r2 #1).
         if (record.kind !== "revaluation" && typeof record.source_digest !== "string") {
@@ -1018,7 +990,13 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
           eventsSinceBase.push(record);
           continue;
         }
-        const check = await checkLoggedJournal(reader, key, { journal_id: record.journal_id, document_number: record.document_number, broker_net_cents: record.journal_broker_net_cents, postings: record.postings, effective_date: record.effective_date }, requireRegistered);
+        if (record.mixed_zero_evidence && (!record.mixed_title || !journalFreeEventProven({
+          ...record, document_number: "LY:" + record.ref, journal_id: null, postings: [], journal_broker_net_cents: 0,
+          source_evidence: record.mixed_zero_evidence,
+        }, { usd_cents: usd, eur_cents: eur }, { rows: params.statement.rows, covers }, liveNumbers))) {
+          return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number };
+        }
+        const check = await checkLoggedJournal(reader, eventExpectation(record, record.journal_id, requireRegistered ? "registered" : "either"));
         if (check === "postings" || check === "mismatch") {
           return {
             ok: false, code: check === "postings" || index < lastCheckpointIndex ? "usd_pool_chain_broken" : "usd_pool_event_mismatch",

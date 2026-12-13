@@ -30,13 +30,13 @@ async function salesFixture(failureMode: string, responseId?: unknown, existing 
    expect(clients.find(c=>c.id===body.clients_id)).toMatchObject({name:'New Buyer OÜ',code:'17133416',cl_code_country:'EST',is_deleted:false});
    const id=500+committed.length;
    committed.push({ id, status:'PROJECT', ...body });
-   if(committed.length>1)return {created_object_id:id};
+   if(committed.length>1)return {code:201,messages:[],created_object_id:id};
    if(failureMode==='network')throw new HttpError('response lost after backend commit', 'network', 'POST', '/sale_invoices');
    if(failureMode==='generic')throw new Error('unknown POST result');
    if(failureMode==='500'||failureMode==='408')throw new HttpError('ambiguous backend failure',Number(failureMode),'POST','/sale_invoices');
    if(failureMode==='indeterminate')throw new MutationIndeterminateError({operation:'create',entity:'sale_invoice',businessKey:'invoice intent',affectedCaches:['/sale_invoices'],cause:new Error('unknown commit'),nextAction:'Read invoices'});
-   if(failureMode==='decoder')return {get created_object_id(){throw new Error('response decoder failed after commit');}};
-   return {created_object_id:responseId};
+   if(failureMode==='decoder')return {code:201,messages:[],get created_object_id(){throw new Error('response decoder failed after commit');}};
+   return {code:201,messages:[],created_object_id:responseId};
   });
   const namespace = `control-probe-${Math.random()}`;
   const http:any = { post, getCacheNamespace:()=> namespace, get: vi.fn(async (path:string) => path === '/sale_invoices' ? {current_page:1,total_pages:1,items:committed} : committed.find(i=>path === `/sale_invoices/${i.id}`)) };
