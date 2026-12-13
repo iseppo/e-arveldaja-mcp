@@ -3,7 +3,7 @@ import type { PurchaseInvoice, Transaction } from "../types/api.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import type { InvoiceSummaryForMatching } from "./receipt-extraction.js";
 import { scoreTransactionToInvoice } from "./receipt-extraction.js";
-import { detectDuplicatePurchaseInvoice } from "./document-audit.js";
+import { detectDuplicatePurchaseInvoice } from "../documents/duplicate-evidence.js";
 import type { ExtractedReceiptFields } from "./receipt-extraction.js";
 import type { AlreadyBookedCandidate, InvoiceDuplicateMatch, InvoiceNumberCandidate, TransactionMatchCandidate } from "./receipt-inbox-types.js";
 

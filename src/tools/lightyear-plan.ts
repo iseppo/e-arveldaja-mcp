@@ -1,12 +1,7 @@
-import { canonicalPlanJson, stripUndefinedDeep } from "./camt-plan.js";
 import {
   type PlanExecutionCommandSpec,
   type PlanReviewCommand,
 } from "./plan-module-core.js";
-
-// Re-export the shared canonicalization helpers so the Lightyear tool can import
-// everything plan-related from one module.
-export { canonicalPlanJson, stripUndefinedDeep };
 
 // Two distinct plan domains bind a reviewed Lightyear dry run to its execute.
 // A trades handle must be rejected for a distributions execute and vice-versa

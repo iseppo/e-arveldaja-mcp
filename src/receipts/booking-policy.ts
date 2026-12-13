@@ -1,0 +1,136 @@
+import { reverseChargeSuggestion } from "../reverse-charge.js";
+import { CREATION_GATING_EXTRACTION_SIGNALS, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
+import { detectReverseChargeFromText, type BookingSuggestion, type ExtractedReceiptFields } from "../tools/receipt-extraction.js";
+import type { ReceiptBatchExecutionMode } from "../tools/receipt-inbox-types.js";
+import type { SupplierResolution } from "../tools/supplier-resolution.js";
+
+export function supplierCountryNeedsReview(supplierResolution: SupplierResolution): boolean {
+  return !supplierResolution.client &&
+    !!supplierResolution.preview_client &&
+    !supplierResolution.preview_client.cl_code_country;
+}
+
+export function shouldGateCreation(
+  summary: InvoiceExtractionFallback,
+  executionMode: ReceiptBatchExecutionMode,
+): { gate: boolean; reason: string } {
+  const foreignDefaultUnverified = summary.confidence_signals.includes(
+    "foreign_reverse_charge_default_unverified",
+  );
+  // #4: an echo-only supplier identifier may be a buyer code misread from a
+  // supplier-column reference line — booking a purchase invoice against it would
+  // book to the wrong (or the active) company. Gate creation in every mode (like
+  // foreign_reverse_charge_default_unverified) so the operator verifies the
+  // supplier first, matching the "route to review before booking" intent; a bare
+  // medium signal would not block plain `create` mode.
+  const supplierIdentifierEchoUnconfirmed = summary.confidence_signals.includes(
+    "supplier_identifier_echo_unconfirmed",
+  );
+  // Layout and text gross disagreed: the payable amount itself is unverified, so
+  // a note alone is not enough — gate creation in every mode.
+  const totalGrossConflict = summary.confidence_signals.includes("total_gross_conflict");
+  // Supplier history / a candidate payment contradicts the currency picked from
+  // a two-currency document (F-CURRENCY-EQUIVALENT): never book either currency
+  // automatically.
+  const currencyEquivalentAmbiguity = summary.confidence_signals.includes("currency_equivalent_ambiguity");
+  // The extracted VAT matches no rate in force on the invoice date (a misread,
+  // or a mixed-rate document a single synthetic item cannot book): gate in every
+  // mode, like total_gross_conflict.
+  const vatRateImplausible = summary.confidence_signals.includes("vat_rate_implausible");
+  // Several documents in one file, a document addressed to another company, or
+  // an amount without positive label evidence (unlabelled / over-max / stated
+  // zero total): gate in every mode.
+  const extractionHold = CREATION_GATING_EXTRACTION_SIGNALS.some(signal => summary.confidence_signals.includes(signal));
+  const confirmModeNeedsHighConfidence =
+    executionMode === "create_and_confirm" && summary.confidence !== "high";
+  const gate = summary.confidence === "low" ||
+    foreignDefaultUnverified ||
+    supplierIdentifierEchoUnconfirmed ||
+    totalGrossConflict ||
+    currencyEquivalentAmbiguity ||
+    vatRateImplausible ||
+    extractionHold ||
+    confirmModeNeedsHighConfidence;
+  return {
+    gate,
+    reason: summary.confidence_signals.join(", ") || "low confidence",
+  };
+}
+
+/**
+ * Auto-detect reverse-charge VAT and apply it to a booking suggestion (#18).
+ *
+ * Precedence:
+ *  1. Keep explicit local-rule options. Supplier history keeps its rate/asset
+ *     class, while the supplier VAT prefix (then country) decides KMD row 6/7.
+ *  2. Otherwise, an explicit reverse-charge phrase in OCR text wins
+ *     (`reverse charge`, `pöördmaksustamine`, `Steuerschuldnerschaft des
+ *     Leistungsempfängers`, …).
+ *  3. Otherwise, when the active company is VAT-registered AND the
+ *     resolved supplier is foreign (`cl_code_country !== "EST"`), apply
+ *     reverse-charge as a service-invoice default. False positives push
+ *     the result onto a reviewer; false negatives miscode VAT silently.
+ *
+ * The chosen reason is recorded on `bookingSuggestion.reverse_charge_reason`
+ * and a human-readable note is appended for the review surface.
+ */
+export function applyReverseChargeAutoDetection(
+  bookingSuggestion: BookingSuggestion,
+  extracted: ExtractedReceiptFields,
+  supplierResolution: SupplierResolution,
+  isVatRegistered: boolean,
+  notes: string[],
+): void {
+  const supplier = supplierResolution.client ?? supplierResolution.preview_client;
+  const applyRegion = (id: number): string => {
+    const reverse = reverseChargeSuggestion(id, supplier, extracted.supplier_vat_no);
+    bookingSuggestion.item.reversed_vat_id = reverse.id;
+    return reverse.note;
+  };
+  // Case 1: history / local rule already decided.
+  if (bookingSuggestion.item.reversed_vat_id !== undefined &&
+      bookingSuggestion.item.reversed_vat_id !== null) {
+    if (!isVatRegistered) {
+      // A company that is not fully VAT-registered (none / limited taxpayer)
+      // never books a reverse-charge input leg, even when older bookings of
+      // this supplier carried one.
+      bookingSuggestion.item.reversed_vat_id = null;
+      bookingSuggestion.reverse_charge_reason = "none";
+      notes.push("Reverse charge from supplier history was not applied: the company is not fully VAT-registered (no input-VAT deduction).");
+      return;
+    }
+    // Local-rule values are owner choices, not automatic suggestions.
+    if (bookingSuggestion.source !== "local_rules") {
+      notes.push(applyRegion(bookingSuggestion.item.reversed_vat_id));
+    }
+    bookingSuggestion.reverse_charge_reason = "supplier_history";
+    return;
+  }
+
+  // Case 2: phrase match. Like the foreign default, only meaningful for a
+  // VAT-registered company (reverse charge is self-assessed input/output VAT).
+  if (isVatRegistered && detectReverseChargeFromText(extracted.raw_text)) {
+    const regionNote = applyRegion(1);
+    bookingSuggestion.reverse_charge_reason = "phrase_match";
+    notes.push(
+      `Reverse-charge VAT auto-applied from explicit phrase in invoice text (#18). ${regionNote} Verify the booking before confirming.`,
+    );
+    return;
+  }
+
+  // Case 3: foreign-supplier default. Requires (a) a VAT-registered active
+  // company — without VAT registration the field has no effect — and (b) a
+  // supplier whose resolved country is not Estonia.
+  const supplierCountry =
+    supplierResolution.client?.cl_code_country ?? supplierResolution.preview_client?.cl_code_country;
+  if (isVatRegistered && supplierCountry && supplierCountry !== "EST") {
+    const regionNote = applyRegion(1);
+    bookingSuggestion.reverse_charge_reason = "foreign_supplier_default";
+    notes.push(
+      `Reverse-charge VAT auto-applied as foreign-supplier default (supplier country: ${supplierCountry}). ${regionNote} Override if the invoice is for goods imports rather than services (#18).`,
+    );
+    return;
+  }
+
+  bookingSuggestion.reverse_charge_reason = "none";
+}

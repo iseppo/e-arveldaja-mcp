@@ -992,11 +992,20 @@ presenter exports. After removing loose typing, run `npm run typecheck:tests:upd
 A change that alters a tool's output shape also exports or updates that payload's type (in the producing
 presenter/tool module) in the same commit, so producer types appear where output changes, not only where tests are added.
 
+Before splitting a test file, reduce its existing `ANY` and `UNTYPED_PAYLOAD` counts where nonzero. Extracted files must need zero new allowances.
+
 Unit tests use **vitest**:
 ```bash
 npm run test              # vitest run (all unit tests)
 npm run test:watch        # vitest in watch mode
-npm run test:integration  # integration tests (requires API credentials)
+```
+
+Default integration tests use the built server and synthetic inputs. Only the optional live tests require API credentials and `EARVELDAJA_INTEGRATION_TEST=true`. The OCR check downloads pinned models on first use and verifies both files on every run. For disconnected runs, pass a preloaded directory to the script.
+
+```bash
+npm run build &&
+  TESSDATA_PREFIX=$(bash scripts/prepare-tessdata.sh) &&
+  EARVELDAJA_INTEGRATION_TEST=false TESSDATA_PREFIX="$TESSDATA_PREFIX" npm run test:integration
 ```
 
 Manual testing via MCP client connection:

@@ -4,6 +4,9 @@ import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
 import { logAudit } from "../../audit-log.js";
 import type { PurchaseInvoice } from "../../types/api.js";
 import { PurchaseInvoicesApi } from "../../api/purchase-invoices.api.js";
+import { createTestRuntimeSafetyContext } from "../../__fixtures__/runtime-safety.js";
+import { issuePurchaseInvoiceConfirmPlan } from "../../purchase-invoice-confirm-plan.js";
+import { withPurchaseInvoiceLock } from "../../documents/purchase-invoice-lock.js";
 
 vi.mock("../../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -181,6 +184,96 @@ describe("confirm_purchase_invoice handle-free duplicate guard (Astra D2)", () =
     const result = await w.confirm({ id: 600 });
     expect(result.isError).toBeUndefined();
     expect(w.api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { number: "INV-1023", gross_price: 0, ledger: [{ ...LEDGER_INVOICE, gross_price: 0 }], override: false, ids: [501] },
+    { number: " ", gross_price: 240, ledger: [LEDGER_INVOICE], override: true, ids: [501] },
+    { number: "INV-1023", gross_price: 240, ledger: [{ ...LEDGER_INVOICE, number: "" }], override: true, ids: [501] },
+    { number: "INV-1023", gross_price: 240, ledger: [
+      LEDGER_INVOICE, { ...LEDGER_INVOICE, id: 502, number: "INV-1023", gross_price: 90 },
+    ], override: true, ids: [502, 501] },
+  ])("holds numbered zero or non-overridable matches for $number / $ids", async ({ number, gross_price, ledger, override, ids }) => {
+    const draft = { ...DRAFT, number, gross_price };
+    const w = harness([draft, ...ledger], draft);
+    const result = await w.confirm({ id: 600, allow_duplicate_invoice_number: override });
+    expect(parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text))
+      .toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: ids, mutation_occurred: false });
+    expect(w.api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 0, -240])("requires a positive gross for blank references (%s)", async gross_price => {
+    const w = harness([], { ...DRAFT, number: " ", gross_price });
+    const result = await w.confirm({ id: 600, allow_duplicate_invoice_number: true });
+    expect(result.content[0]!.text).toContain("purchase_duplicate_comparison_required");
+    expect(w.api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+  });
+});
+
+describe("confirmation scan and first write boundary", () => {
+  const draft: PurchaseInvoice = {
+    id: 600, status: "PROJECT", clients_id: 42, client_name: "Supplier", number: "A",
+    create_date: "2026-11-12", journal_date: "2026-11-12", term_days: 0, cl_currencies_id: "EUR",
+    gross_price: 120, vat_price: 20, net_price: 100,
+    items: [{ custom_title: "Service", amount: 1, total_net_price: 100, vat_amount: 24, vat_rate_dropdown: "24" }],
+  };
+  function setup() {
+    const runtime = createTestRuntimeSafetyContext();
+    const patch = vi.fn();
+    const get = vi.fn().mockResolvedValue(draft);
+    const purchaseInvoices = new PurchaseInvoicesApi({ cacheNamespace: "confirm-scan", get, patch } as never);
+    const list = vi.spyOn(purchaseInvoices, "listAll").mockResolvedValue([draft]);
+    const server = { registerTool: vi.fn() };
+    registerPurchaseInvoiceTools(server as never, { purchaseInvoices, readonly: harness([]).api.readonly } as never, runtime);
+    const confirm = server.registerTool.mock.calls.find(([name]) => name === "confirm_purchase_invoice")![2] as
+      (args: Record<string, unknown>) => Promise<Result>;
+    function expectNoWrites() {
+      // Both totals updates and /register use PATCH. confirm() itself also performs the final read.
+      expect(patch).not.toHaveBeenCalled();
+    }
+    return { runtime, get, purchaseInvoices, list, confirm, expectNoWrites };
+  }
+
+  it("scans after acquiring the lock and refuses a different number matching only the corrected gross", async () => {
+    const w = setup();
+    const approved_correction = await w.purchaseInvoices.previewTotalsCorrection(600, true);
+    expect(approved_correction.proposed_gross_price).toBe(124);
+    const invalidate = vi.spyOn(w.purchaseInvoices, "invalidateListCache");
+    let pending!: Promise<Result>;
+    await withPurchaseInvoiceLock(w, async () => {
+      pending = w.confirm({ id: 600, recalculate_totals: true, approved_correction });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(invalidate).not.toHaveBeenCalled();
+      expect(w.list).not.toHaveBeenCalled();
+      w.list.mockResolvedValue([draft, { ...draft, id: 601, number: "B", gross_price: 124 }]);
+    });
+    const result = await pending;
+    expect(invalidate).toHaveBeenCalledBefore(w.list);
+    expect(parseToolPayload<PurchaseInvoiceDuplicateRefusalPayload>(result.content[0]!.text))
+      .toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: [601] });
+    w.expectNoWrites();
+  });
+
+  it.each(["before scan", "after scan"])("rejects correction drift %s", async when => {
+    const w = setup();
+    const approved_correction = await w.purchaseInvoices.previewTotalsCorrection(600, true);
+    if (when === "after scan") w.get.mockResolvedValueOnce(draft);
+    w.get.mockResolvedValue({ ...draft, number: "changed" });
+    const result = await w.confirm({ id: 600, recalculate_totals: true, approved_correction });
+    expect(result.content[0]!.text).toContain(when === "after scan" ? "draft_changed" : "correction_preview_mismatch");
+    expect(w.list).toHaveBeenCalledOnce();
+    w.expectNoWrites();
+  });
+
+  it("consumes the reviewed fingerprint, skips the scan and refuses a changed draft", async () => {
+    const w = setup();
+    const plan_handle = issuePurchaseInvoiceConfirmPlan(w.runtime, draft);
+    w.get.mockResolvedValue({ ...draft, number: "changed" });
+    const result = await w.confirm({ id: 600, plan_handle });
+    expect(result.content[0]!.text).toContain("draft_changed");
+    expect(() => w.runtime.planStore.consume(plan_handle, "purchase_invoice_pdf_confirm")).toThrow();
+    expect(w.list).not.toHaveBeenCalled();
+    w.expectNoWrites();
   });
 });
 

@@ -23,7 +23,7 @@ import { isStrictDate } from "../strict-date.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { loadProvenBankDirection } from "../bank-transaction-journal-direction.js";
 import { toolError } from "../tool-error.js";
-import { canonicalPlanJson } from "./camt-plan.js";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { ExecutionPlanInput, PlanData, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 

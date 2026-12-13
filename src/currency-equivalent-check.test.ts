@@ -6,7 +6,7 @@ import {
 } from "./currency-equivalent-check.js";
 import { detectCurrencyEquivalentAmbiguity, extractReceiptFieldsFromText } from "./tools/receipt-extraction.js";
 import { summarizeInvoiceExtraction } from "./invoice-extraction-fallback.js";
-import { shouldGateCreation } from "./tools/receipt-inbox.js";
+import { shouldGateCreation } from "./receipts/booking-policy.js";
 import type { PurchaseInvoice, Transaction } from "./types/api.js";
 
 // Anonymised synthetic documents. (a) a USD invoice that prints its EUR

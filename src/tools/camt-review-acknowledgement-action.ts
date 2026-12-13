@@ -5,7 +5,7 @@ import { recordAt, stringAt } from "../record-utils.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { ApiContext } from "./crud-tools.js";
-import { canonicalPlanJson } from "./camt-plan.js";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
 import {
   checkCamtAcknowledgementCandidate,
   parseCamtReviewAcknowledgementCandidate,

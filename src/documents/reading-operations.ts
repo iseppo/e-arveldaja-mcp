@@ -48,13 +48,13 @@ import {
   type ExtractedReceiptFields,
 } from "../tools/receipt-extraction.js";
 import { orderReferenceNoteLine } from "../order-reference-note.js";
-import { buildExtractionConfidenceSignals } from "../tools/receipt-inbox.js";
+import { buildExtractionConfidenceSignals } from "../receipts/extraction-signals.js";
 import { summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
 import { resolveOwnCompanyIdentifiers, type OwnCompanyIdentifiers } from "../tools/own-company-identity.js";
 import { computeBookingSuggestion, textItemsWithPageNums, type BookingSuggestionCore } from "../tools/pdf-workflow.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
-import { detectDuplicatePurchaseInvoice } from "../tools/document-audit.js";
+import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
 import { checkJournalReferences } from "../journal-reference-scan.js";
 import { checkIntakeCashDuplicates } from "../bank-posting-duplicate-guard.js";
@@ -66,13 +66,13 @@ import {
   reverseChargeRegisterRefusal,
   normalizeVatRate,
 } from "../tools/purchase-vat-defaults.js";
-import { parsePurchaseInvoiceItems } from "../tools/crud-tools.js";
+import { parsePurchaseInvoiceItems } from "../tools/crud/shared.js";
 import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import { desandboxAllStrings, desandboxText } from "../external-text-renderer.js";
 import { logAudit } from "../audit-log.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
-import { canonicalPlanJson } from "../tools/camt-plan.js";
-import { isAmbiguousPostCreateFailure } from "../tools/receipt-inbox.js";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
+import { isAmbiguousPostCreateFailure } from "./create-outcome.js";
 import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
 import { uploadSourceDocumentOrDelete } from "../tools/pdf-workflow.js";
 import { assertFileInputSnapshotIdentity, FileInputSnapshotError, planBoundFileReference } from "../file-input-snapshot.js";

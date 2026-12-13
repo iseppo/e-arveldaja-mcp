@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { PurchaseInvoice } from "./types/api.js";
-import { canonicalPlanJson, stripUndefinedDeep } from "./tools/camt-plan.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "./plan-canonicalization.js";
 
 // Registration fills status and ledger/payment links. Every other field,
 // including future material fields, belongs to the reviewed draft.

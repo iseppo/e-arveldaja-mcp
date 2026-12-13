@@ -1,5 +1,5 @@
 import type { Account, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
-import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import { normalizeItemsForNonVat, predictPurchaseItemAmounts, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
 import { applyPurchaseItemStructuralDefaults, classifyNonVatInvoiceForm } from "../tools/purchase-vat-defaults.js";
 import { parseVatRateDropdown, roundMoney } from "../money.js";

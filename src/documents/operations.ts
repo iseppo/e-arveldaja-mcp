@@ -32,7 +32,7 @@ import { checkCurrencyEquivalent } from "../currency-equivalent-check.js";
 import { decimalShiftWarning } from "../ocr-decimal-shift.js";
 import { isOwnCompanyClient, resolveOwnCompanyIdentifiers } from "../tools/own-company-identity.js";
 import { normalizeCompanyName } from "../company-name.js";
-import { buildExtractionConfidenceSignals } from "../tools/receipt-inbox.js";
+import { buildExtractionConfidenceSignals } from "../receipts/extraction-signals.js";
 import { isInvoiceImage, pageCoverageGap, textHazardSignals } from "../tools/document-text-hazards.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import {
@@ -43,7 +43,7 @@ import {
   uploadSourceDocumentOrDelete,
   validateInvoiceData,
 } from "../tools/pdf-workflow.js";
-import { detectDuplicatePurchaseInvoice } from "../tools/document-audit.js";
+import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import {
   checkIntakeCashDuplicates,
@@ -57,13 +57,13 @@ import {
   nonVatRegisterRefusal,
   reverseChargeRegisterRefusal,
 } from "../tools/purchase-vat-defaults.js";
-import { parsePurchaseInvoiceItems, tagNotes } from "../tools/crud-tools.js";
+import { parsePurchaseInvoiceItems, tagNotes } from "../tools/crud/shared.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
 import { InvoiceCreationError, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import { logAudit } from "../audit-log.js";
 import { desandboxAllStrings, desandboxText } from "../external-text-renderer.js";
-import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";

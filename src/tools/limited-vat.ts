@@ -58,7 +58,7 @@ import {
   type SupplierClassification,
 } from "../limited-vat.js";
 import { readFrozenFxOutcomes, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
-import { canonicalPlanJson } from "./camt-plan.js";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { ExecutionPlanInput, PlanData, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { ApiContext } from "./crud-tools.js";

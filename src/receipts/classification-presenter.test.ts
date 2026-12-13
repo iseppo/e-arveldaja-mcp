@@ -10,7 +10,7 @@ import type {
   UnmatchedAnalysisResult,
 } from "./classification-operations.js";
 import { mcpPayloadBytes, RESPONSE_BUDGETS } from "../response-budget.js";
-import { extractClassificationGroups } from "../tools/receipt-inbox.js";
+import { extractClassificationGroups } from "./classification-policy.js";
 import { canonicalBusinessText } from "../mcp-json.js";
 import { runWithToolProfile } from "../tool-profile.js";
 

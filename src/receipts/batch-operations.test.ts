@@ -405,10 +405,30 @@ it("a purchase-classified file with an uncertain owner journal stays on hold", a
   const hold = { code: "owner_expense_booking_uncertain", message: "Reconcile the journals before retrying." } as const;
   vi.mocked(ownerReceiptHold).mockResolvedValueOnce(hold);
   const { api, spies } = makeApi();
-  const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+  const { ops, context } = makeOperationsWithContext(api);
+  const issue = vi.spyOn(context.planStore, "issue");
+  const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
   expect(dry.ok && dry.value.results[0]).toMatchObject({
     classification: "purchase_invoice", status: "needs_review", owner_receipt_hold: hold,
   });
+  expect(issue.mock.calls.map(([, plan]) => plan.reviews)).toEqual([[], []]);
+  expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+});
+
+it("keeps conflicting gross amounts out of both proposed receipt effects", async () => {
+  vi.mocked(summarizeInvoiceExtraction).mockReturnValue({
+    raw_text_available: true, recommended: true, confidence: "medium",
+    confidence_signals: ["total_gross_conflict"], reason: "conflicting totals",
+    missing_required_fields: [], missing_optional_fields: [], guidance: "",
+  });
+  const { api, spies } = makeApi();
+  const { ops, context } = makeOperationsWithContext(api);
+  const issue = vi.spyOn(context.planStore, "issue");
+  const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+  if (!dry.ok) throw new Error(dry.error.code);
+  expect(dry.value.results[0]?.status).toBe("needs_review");
+  expect(dry.value.results[0]?.notes.join(" ")).toContain("total_gross_conflict");
+  expect(issue.mock.calls.map(([, plan]) => plan.reviews)).toEqual([[], []]);
   expect(spies.createAndSetTotals).not.toHaveBeenCalled();
 });
 

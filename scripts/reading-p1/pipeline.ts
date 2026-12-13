@@ -17,7 +17,7 @@ import { vatRatesInForceOn } from "../../src/estonian-tax-rules.js";
 import { findJournalsReferencingDocument } from "../../src/journal-reference-scan.js";
 import { normalizeInvoiceNumberForComparison } from "../../src/purchase-invoice-status.js";
 import { predictPurchaseItemAmounts, previewPurchaseInvoiceTotals } from "../../src/api/purchase-invoices.api.js";
-import { detectDuplicatePurchaseInvoice } from "../../src/tools/document-audit.js";
+import { detectDuplicatePurchaseInvoice } from "../../src/documents/duplicate-evidence.js";
 import { applyPurchaseVatDefaults } from "../../src/tools/purchase-vat-defaults.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../../src/tools/receipt-inbox-matching.js";
 import type {

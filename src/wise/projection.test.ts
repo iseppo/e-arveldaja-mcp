@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { describe, it, expect } from "vitest";
 import { preflightWiseCsv } from "./preflight.js";
-import { eurAmountAtRate, projectWiseCommands, wiseFxKeys, wisePlanReviewProjection } from "./projection.js";
+import { approvalDigest, eurAmountAtRate, exactStateMatches, projectWiseCommands, wiseFxKeys, wisePlanReviewProjection } from "./projection.js";
 import { BookingGuard } from "../booking-guard.js";
 import type { AccountDimension, BankAccount, Journal, Transaction } from "../types/api.js";
 import type { WiseRow, WiseTransferDecision } from "./types.js";
@@ -8,6 +9,14 @@ import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
 import type { EcbRateRecord, FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { roundMoney } from "../money.js";
+
+it("keeps undefined properties as null in Wise approval and state comparisons", () => {
+  const snapshot = { z: 1, a: { note: undefined } };
+  const expected = createHash("sha256").update('{"a":{"note":null},"z":1}').digest("hex");
+  expect(approvalDigest(snapshot)).toBe(expected);
+  expect(exactStateMatches(snapshot, { a: { note: null }, z: 1 })).toBe(true);
+  expect(exactStateMatches(snapshot, { a: {}, z: 1 })).toBe(false);
+});
 
 const HEADER = `ID,Status,Direction,"Created on","Finished on","Source fee amount","Source fee currency","Target fee amount","Target fee currency","Source name","Source amount (after fees)","Source currency","Target name","Target amount (after fees)","Target currency","Exchange rate",Reference,Batch,"Created by",Category,Note`;
 const WISE = 100;

@@ -12,7 +12,7 @@ import { LIMITED_VAT_STORE_FILE, isCompanyVatRegistered, limitedVatStore, readLi
 import { LIMITED_ROW, emtaAnswerHtml, fakeEmtaFetch } from "../__fixtures__/emta-kmkr.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { resolveBundleStorePath } from "../accounting-rules.js";
-import { applyReverseChargeAutoDetection } from "./receipt-inbox.js";
+import { applyReverseChargeAutoDetection } from "../receipts/booking-policy.js";
 import type { ApiContext } from "./crud-tools.js";
 import type { Account, Client, Journal, PurchaseInvoice, Transaction } from "../types/api.js";
 import type { EcbFetch } from "../fx/ecb-rates.js";

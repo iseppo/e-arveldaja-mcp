@@ -1,6 +1,6 @@
 import type { ApiContext } from "./crud/shared.js";
 import type { Client } from "../types/api.js";
-import { deriveOwnCompanyRegistryCode } from "./receipt-inbox.js";
+import { deriveOwnCompanyRegistryCode } from "../company-registry-code.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { sameCompanyIdentity } from "../company-name.js";
 

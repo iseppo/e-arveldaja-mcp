@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ARIREGISTER_AUTOCOMPLETE_TELIA } from "../__fixtures__/ariregister-autocomplete.js";
-import { buildExtractionConfidenceSignals } from "../tools/receipt-inbox.js";
+import { buildExtractionConfidenceSignals } from "./extraction-signals.js";
 import type { ExtractedReceiptFields } from "../tools/receipt-extraction.js";
 import { clearRegistryNameCache } from "./registry-name-cache.js";
 import {

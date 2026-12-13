@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { cappedWarnings } from "./operation-summary.js";
 import { renderApplyClassificationsFull } from "./receipts/classification-presenter.js";
 import { matchSupplier } from "./resolution/supplier-default-resolution.js";
-import { detectDuplicatePurchaseInvoice } from "./tools/document-audit.js";
+import { detectDuplicatePurchaseInvoice } from "./documents/duplicate-evidence.js";
 import { buildWorkflowPromptSourceText as render } from "./workflow-prompt-source.js";
 
 describe("receipt prompt decisions match the actual tool responses", () => {

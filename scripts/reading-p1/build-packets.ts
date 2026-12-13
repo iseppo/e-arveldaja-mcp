@@ -20,7 +20,7 @@ import {
   extractReceiptFieldsFromText,
   inferSupplierCountry,
 } from "../../src/tools/receipt-extraction.js";
-import { buildExtractionConfidenceSignals } from "../../src/tools/receipt-inbox.js";
+import { buildExtractionConfidenceSignals } from "../../src/receipts/extraction-signals.js";
 import { textItemsWithPageNums } from "../../src/tools/pdf-workflow.js";
 import { REPO_ROOT, argValue, dataPath, manifest, readJson, sha256Hex, writeJson, type SetName } from "./common.js";
 

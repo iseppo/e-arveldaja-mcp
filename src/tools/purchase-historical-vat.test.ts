@@ -12,7 +12,7 @@ import { createAccountingWorkflowApi } from "../__fixtures__/accounting-workflow
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { createClassificationOperations } from "../receipts/classification-operations.js";
-import * as receiptInbox from "./receipt-inbox.js";
+import * as classificationResolution from "../receipts/classification-resolution.js";
 import { prepareReceiptInvoiceItems } from "./receipt-inbox-booking.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { ToolResponseEnvelopeOptions } from "../tool-response.js";
@@ -114,17 +114,20 @@ describe("T5 historical purchase VAT review", () => {
     expect(JSON.stringify(projection)).not.toContain("create_purchase_invoice");
   });
 
-  it("holds classification before supplier resolution can create a client", async () => {
+  it.each([
+    { date: "2026-10-31", held: true },
+    { date: "2026-11-01", held: false },
+  ])("creates a supplier only after approval and historical VAT review ($date)", async ({ date, held }) => {
     const transaction = withSignedCamtMarker({ id: 42, type: "C", status: "PROJECT", amount: 25,
-      date: "2026-10-31", cl_currencies_id: "EUR", accounts_dimensions_id: 100, bank_account_name: "New supplier", description: "Service" }, "DBIT");
+      date, cl_currencies_id: "EUR", accounts_dimensions_id: 100, bank_account_name: "New supplier", description: "Service" }, "DBIT");
     const api = createAccountingWorkflowApi({ allowWrites: true, transactionRows: [transaction], transactionDetails: { 42: transaction },
       accountDimensions: [{ id: 100, accounts_id: 1020, is_deleted: false }],
       accounts: [{ id: 5000, name_est: "Kulud", account_type_est: "Kulud" }],
       purchaseArticles: [{ id: 501, accounts_id: 5000, name_est: "Service", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
     });
-    vi.spyOn(receiptInbox, "resolveSupplierFromTransaction").mockImplementation(async (_api, _clients, _tx, execute) => {
+    const resolveSupplier = vi.spyOn(classificationResolution, "resolveSupplierFromTransaction").mockImplementation(async (_api, _clients, _tx, execute) => {
       if (execute) await api.clients.create({ name: "New supplier" });
-      return { found: true, created: execute, client: { id: 7, name: "New supplier" } as never };
+      return { found: execute, created: execute, client: { id: execute ? 7 : undefined, name: "New supplier" } as never };
     });
     const operations = createClassificationOperations(api as never, createTestRuntimeSafetyContext(), value => value ?? undefined);
     const groups = [{ category: "bank_fees", apply_mode: "purchase_invoice", normalized_counterparty: "new supplier",
@@ -133,7 +136,20 @@ describe("T5 historical purchase VAT review", () => {
       reasons: [], transactions: [transaction] }];
     const preview = await operations.applyClassifications({ classificationsJson: { groups } });
     if (!preview.ok || !preview.value.planHandle) throw new Error("Missing classification preview");
+    const calls = () => resolveSupplier.mock.calls.map(([, , tx, execute, category]) => [tx.id, execute, category]);
+    const read = [42, false, "bank_fees"];
+    expect(calls()).toEqual(held ? [read] : [read, read]);
+    expect(api.clients.create).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
     const outcome = await operations.applyClassifications({ classificationsJson: { groups }, execute: true, planHandle: preview.value.planHandle });
+    // Both passes fingerprint the supplier read-only. The mutation loop
+    // re-resolves after VAT review and materializes only after booking equality.
+    if (!held) {
+      expect(calls(), JSON.stringify(outcome)).toEqual([read, read, read, read, [42, true, "bank_fees"]]);
+      expect(api.clients.create).toHaveBeenCalledTimes(1);
+      return;
+    }
+    expect(calls()).toEqual([read, read]);
     expect(JSON.stringify(outcome)).toContain("purchase_vat_historical_review_required");
     expect(api.clients.create).not.toHaveBeenCalled();
     expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();

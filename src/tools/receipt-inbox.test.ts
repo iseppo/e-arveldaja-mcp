@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { fixturePurchaseReadback } from "../__fixtures__/purchase-readback.js";
 import { draftFingerprint } from "../purchase-invoice-draft-fingerprint.js";
+import { deriveOwnCompanyRegistryCode } from "../company-registry-code.js";
 import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { readFile } from "fs/promises";
 import { validateFilePath } from "../file-validation.js";
@@ -14,23 +15,16 @@ import {
   scoreTransactionToInvoice,
   suggestBookingInternal,
 } from "./receipt-extraction.js";
+import { applyReverseChargeAutoDetection, shouldGateCreation, supplierCountryNeedsReview } from "../receipts/booking-policy.js";
+import { buildExtractionConfidenceSignals, detectSelfRegCodeOnly, detectSelfVatOnly } from "../receipts/extraction-signals.js";
+import { buildReferencedInvoiceForPaymentReceipt, selectBatchBankTransactions } from "../receipts/payment-matching.js";
+import { buildClassificationSuggestion } from "../receipts/classification-policy.js";
 import {
-  applyReverseChargeAutoDetection,
-  buildClassificationSuggestion,
-  buildDryRunCreatedInvoicePreview,
-  buildReferencedInvoiceForPaymentReceipt,
-  deriveOwnCompanyRegistryCode,
-  detectSelfVatOnly,
-  detectSelfRegCodeOnly,
   resolveClassificationSuggestion,
   resolveSupplierFromTransaction,
-  selectBatchBankTransactions,
-  shouldGateCreation,
-  buildExtractionConfidenceSignals,
-  supplierCountryNeedsReview,
-} from "./receipt-inbox.js";
+} from "../receipts/classification-resolution.js";
 import { CREATION_GATING_EXTRACTION_SIGNALS, TEXT_HAZARD_GATING_SIGNALS, summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
-import { createAndMaybeMatchPurchaseInvoice } from "./receipt-inbox-booking.js";
+import { buildDryRunCreatedInvoicePreview, createAndMaybeMatchPurchaseInvoice } from "./receipt-inbox-booking.js";
 import { sha256Hex } from "./receipt-inbox-files.js";
 import type { ReceiptFileSnapshot } from "./receipt-inbox-types.js";
 import { findBestTransactionMatch } from "./receipt-inbox-matching.js";
@@ -1115,6 +1109,16 @@ describe("deriveOwnCompanyRegistryCode (#22)", () => {
       is_deleted: overrides.is_deleted ?? false,
     }) as Parameters<typeof deriveOwnCompanyRegistryCode>[0][number];
 
+  it("prefers an active VAT match over a unique name and ignores deleted clients", () => {
+    const clients = [
+      makeClient({ id: 1, name: "Example", code: "11111111", invoice_vat_no: "EE102809963", is_deleted: true }),
+      makeClient({ id: 2, name: "Example", code: "22222222" }),
+      makeClient({ id: 3, name: "Other", code: "33333333", invoice_vat_no: "EE102809963" }),
+    ];
+    expect(deriveOwnCompanyRegistryCode(clients, "EE102809963", "Example")).toBe("33333333");
+    expect(deriveOwnCompanyRegistryCode(clients, undefined, "Example")).toBe("22222222");
+  });
+
   it("derives reg code from a client matching by VAT", () => {
     const clients = [makeClient({ id: 100, name: "Seppo AI OÜ", code: "17133416", invoice_vat_no: "EE102809963" })];
     expect(deriveOwnCompanyRegistryCode(clients, "EE102809963", "Seppo AI OÜ")).toBe("17133416");
@@ -2044,7 +2048,7 @@ describe("invalidated-status + invoice-number normalization in receipt duplicate
   });
 
   it("payment-receipt cross-reference does not link to a VOID invoice", async () => {
-    const { buildReferencedInvoiceForPaymentReceipt } = await import("./receipt-inbox.js");
+    const { buildReferencedInvoiceForPaymentReceipt } = await import("../receipts/payment-matching.js");
     expect(buildReferencedInvoiceForPaymentReceipt("INV-2024-01", [inv({ status: "VOID" })], { client_id: 7 })?.matched).toBe(false);
     expect(buildReferencedInvoiceForPaymentReceipt("INV-2024-01", [inv({})], { client_id: 7 })?.matched).toBe(true);
   });
@@ -2057,14 +2061,14 @@ describe("direction-aware grouping and batch bank selection (bank-review MAJOR-2
   }) as any;
 
   it("groups by (counterparty, direction) so a refund never shares a group with charges", async () => {
-    const { groupTransactionsByCounterparty } = await import("./receipt-inbox.js");
+    const { groupTransactionsByCounterparty } = await import("../receipts/classification-policy.js");
     const groups = groupTransactionsByCounterparty([tx({ id: 1 }), tx({ id: 2, type: "D", description: "WISE:IN-2 refund [source_direction=IN]" }), tx({ id: 3 })]);
     expect(groups.map(group => group.transactions.map(t => t.id).sort())).toEqual(expect.arrayContaining([[1, 3], [2]]));
     expect(groups).toHaveLength(2);
   });
 
   it("selects batch bank rows by signed direction, not the stored type", async () => {
-    const { selectBatchBankTransactions } = await import("./receipt-inbox.js");
+    const { selectBatchBankTransactions } = await import("../receipts/payment-matching.js");
     const rows = [
       tx({ id: 1 }),
       tx({ id: 2, description: "WISE:IN-1 customer [source_direction=IN]" }),
@@ -2080,7 +2084,7 @@ describe("direction-aware grouping and batch bank selection (bank-review MAJOR-2
 
 describe("applyReverseChargeAutoDetection — phrase path requires VAT registration (MINOR)", () => {
   it("does not set reversed_vat_id from a phrase for a non-VAT-registered company", async () => {
-    const { applyReverseChargeAutoDetection } = await import("./receipt-inbox.js");
+    const { applyReverseChargeAutoDetection } = await import("../receipts/booking-policy.js");
     const suggestion = { source: "keyword_match", item: { custom_title: "x" } } as any;
     const notes: string[] = [];
     applyReverseChargeAutoDetection(suggestion, { raw_text: "Reverse charge applies" } as any, { found: false, created: false } as any, false, notes);

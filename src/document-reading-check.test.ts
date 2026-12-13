@@ -719,10 +719,10 @@ describe("checkReading: self_vat_detected accounted for by the reading (live 202
 
 describe("signal classes (§1.4)", () => {
   const fallbackSource = readFileSync(join(process.cwd(), "src/invoice-extraction-fallback.ts"), "utf8");
-  const inboxSource = readFileSync(join(process.cwd(), "src/tools/receipt-inbox.ts"), "utf8");
+  const policySource = readFileSync(join(process.cwd(), "src/receipts/booking-policy.ts"), "utf8");
   const pushedLiterals = (source: string, list: string) =>
     [...source.matchAll(new RegExp(`${list}\\.push\\(\\s*"([a-z_]+)"\\s*\\)`, "g"))].map((m) => m[1]!);
-  const gateFn = inboxSource.slice(inboxSource.indexOf("export function shouldGateCreation"), inboxSource.indexOf("export function shouldGateCreation") + 4000);
+  const gateFn = policySource.split("export function shouldGateCreation")[1]?.split("\nexport ")[0] ?? "";
   const gateLiterals = [...gateFn.matchAll(/confidence_signals\.includes\(\s*"([a-z_]+)"/g)].map((m) => m[1]!);
 
   const classed = (signal: string) => (READING_SIGNAL_CLASS as Record<string, string>)[signal];

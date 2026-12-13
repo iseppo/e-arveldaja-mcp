@@ -5,7 +5,8 @@ import { makePacket } from "../__fixtures__/document-reading/make-packet.js";
 import { decimalShiftNotes } from "../ocr-decimal-shift.js";
 import { CREATION_GATING_EXTRACTION_SIGNALS, creationGatingSignalWarning, summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
 import { LOW_FIELD_OCR_CONFIDENCE_THRESHOLD, LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD, extractAmountsFromLine, extractReceiptFieldsFromText } from "./receipt-extraction.js";
-import { buildExtractionConfidenceSignals, shouldGateCreation } from "./receipt-inbox.js";
+import { buildExtractionConfidenceSignals } from "../receipts/extraction-signals.js";
+import { shouldGateCreation } from "../receipts/booking-policy.js";
 
 // #65 part 3: the amount-picking error patterns seen on scanned / photographed
 // invoices (OCR text), as SYNTHETIC fixtures (invented suppliers and numbers).

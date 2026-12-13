@@ -27,7 +27,7 @@ import type {
   InterAccountPreview,
 } from "./banking/reconciliation/types.js";
 import { validateReceiptFolderPath } from "./tools/receipt-inbox-files.js";
-import { loadOwnCompanyIdentity } from "./tools/receipt-inbox.js";
+import { loadOwnCompanyIdentity } from "./receipts/own-company-read.js";
 
 // Typed facade over the PR4-9 domain operations for the Accounting Inbox
 // dry-run pipeline. It replaces the former captured-MCP-handler round-trip: the

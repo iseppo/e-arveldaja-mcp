@@ -1,5 +1,5 @@
+import { canonicalPlanJson } from "../../plan-canonicalization.js";
 import {
-  canonicalPlanJson,
   reconClientUpdateCommandId,
   reconInvoiceConfirmCommandId,
   reconTransferConfirmCommandId,

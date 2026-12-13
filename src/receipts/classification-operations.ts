@@ -1,11 +1,11 @@
 import { retainedEarningsAccounts, shareCapitalAccountsTouched } from "../equity-journal-guard.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ApiContext } from "../tools/crud-tools.js";
-import { safeJsonParse, tagNotes } from "../tools/crud-tools.js";
+import { safeJsonParse, tagNotes } from "../tools/crud/shared.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { ExecutionPlanInput, PlanData, PlanRecord } from "../plan-store.js";
-import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem, SaleInvoice, Transaction } from "../types/api.js";
 import { roundMoney } from "../money.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
@@ -64,10 +64,8 @@ import {
 } from "../tools/receipt-extraction.js";
 import { buildClassificationReviewGuidance } from "../estonian-accounting-guidance.js";
 import { DEFAULT_ACCOUNTS_RECEIVABLE, DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
-// Shared classify helpers stay in receipt-inbox.ts (several are exported for the
-// pure-unit tests). Importing them here forms the same runtime-safe body-only
-// import cycle that batch-operations.ts already relies on: every cross-reference
-// is used only inside function bodies, never at module-evaluation time.
+import { isAmbiguousPostCreateFailure } from "../documents/create-outcome.js";
+import { resolveClassificationSuggestion, resolveSupplierFromTransaction } from "./classification-resolution.js";
 import {
   type ClassifiedTransactionGroupResult,
   type ClassifiedTransactionSuggestion,
@@ -75,18 +73,17 @@ import {
   type PartialClassificationStatus,
   type TransactionGroup,
   type ExistingInvoiceMatch,
+} from "./classification-types.js";
+import {
   buildOwnerCounterpartySet,
   existingInvoiceMatch,
   extractClassificationGroups,
   findExistingInvoiceMatch,
   groupTransactionsByCounterparty,
   invoiceClassificationStatus,
-  isAmbiguousPostCreateFailure,
-  resolveClassificationSuggestion,
-  resolveSupplierFromTransaction,
   shouldProcessExpenseAsPurchaseInvoice,
   transactionClassificationStatus,
-} from "../tools/receipt-inbox.js";
+} from "./classification-policy.js";
 
 // Typed classification operations. The interface references NO MCP types — inputs
 // and results are plain typed data and the operation returns UNWRAPPED domain

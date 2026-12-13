@@ -1,5 +1,5 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import { detectDuplicatePurchaseInvoice } from "../tools/document-audit.js";
+import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { isStrictDate } from "../strict-date.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";

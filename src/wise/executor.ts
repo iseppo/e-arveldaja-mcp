@@ -21,7 +21,7 @@ import {
   type PlanRecord,
   type StoredExecutionPlan,
 } from "../plan-store.js";
-import { stripUndefinedDeep } from "../tools/camt-plan.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import { isRecord } from "../record-utils.js";
 import { logAudit } from "../audit-log.js";
 import { reportProgress } from "../progress.js";
@@ -79,7 +79,6 @@ import {
   activityJournalConflict,
   approvalDigest,
   buildWiseSideJournalIndex,
-  canonicalPlanJson,
   createdTransactionMatchesApprovedPayload,
   exactStateMatches,
   journalClaimsActivityId,

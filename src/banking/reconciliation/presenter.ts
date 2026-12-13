@@ -15,10 +15,10 @@ import { cappedWarnings, createOperationSummary, type OperationSummaryV1 } from 
 import { currentToolProfile, isToolVisibleForProfile } from "../../tool-profile.js";
 import type { CompactReviewItem, CompactWarning } from "../../operation-outcome.js";
 import { createPublicOperationResultDetail, type PublicOperationResultDetail } from "../../operation-result-store.js";
+import { stripUndefinedDeep } from "../../plan-canonicalization.js";
 import {
   reconClientUpdateCommandId,
   reconInvoiceConfirmCommandId,
-  stripUndefinedDeep,
   RECON_UPDATE_CLIENT_CATEGORY,
   RECON_CONFIRM_INVOICE_CATEGORY,
   type ReconciliationReviewCommand,

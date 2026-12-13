@@ -5,7 +5,7 @@ import { getGlobalConfigDir, writePrivateFile } from "./config.js";
 import { isValidEstonianRegistryCode, lookupEmtaKmkrCached, normalizeEstonianVatNumber, type EmtaKmkrDeps } from "./emta-kmkr.js";
 import { withBundleLock, type AccountingRulesCompany } from "./accounting-rules.js";
 import type { ApiContext } from "./tools/crud-tools.js";
-import { deriveOwnCompanyRegistryCode } from "./tools/receipt-inbox.js";
+import { deriveOwnCompanyRegistryCode } from "./company-registry-code.js";
 import { log } from "./logger.js";
 
 /**

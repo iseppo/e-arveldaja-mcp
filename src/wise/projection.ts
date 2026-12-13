@@ -7,7 +7,7 @@ import type { AccountDimension, Journal, PurchaseInvoice, Transaction } from "..
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { PlanData } from "../plan-store.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
-import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
+import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import { roundMoney, roundTo } from "../money.js";
 import type { BookingGuard } from "../booking-guard.js";
 import { canonicalRefNumber } from "../ref-number.js";
@@ -335,8 +335,6 @@ export function wiseFxKeys(commands: readonly WiseImportCommand[]): string[] {
 export function orderedIdsEqual(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
-
-export { canonicalPlanJson };
 
 // --- Pure command building ---------------------------------------------------
 

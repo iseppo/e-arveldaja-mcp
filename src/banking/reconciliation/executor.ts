@@ -33,10 +33,10 @@ import {
   type DuplicatePostingScanResult,
   type DuplicatePostingSuspect,
 } from "../../bank-posting-duplicate-guard.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../../plan-canonicalization.js";
 import {
   BANK_RECONCILIATION_PLAN_DOMAIN,
   buildReconciliationExecutionPlanInput,
-  canonicalPlanJson,
   executeReconciliationCommands,
   reconClientUpdateCommandId,
   reconInvoiceConfirmCommandId,
@@ -48,7 +48,6 @@ import {
   RECON_DELETE_DUPLICATE_CATEGORY,
   RECON_DELETE_PROPOSED_MIRROR_CATEGORY,
   RECON_UPDATE_CLIENT_CATEGORY,
-  stripUndefinedDeep,
   type ReconciliationExecutionCommand,
 } from "../../tools/bank-reconciliation-plan.js";
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";

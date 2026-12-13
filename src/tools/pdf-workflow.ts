@@ -17,7 +17,7 @@ import { isCompanyVatRegistered, resolveCompanyVatStatus } from "../company-vat-
 import { limitedVatPointOfUseNote, type SupplierFacts } from "../limited-vat.js";
 import { reverseChargeSuggestion } from "../reverse-charge.js";
 import { LIMITED_VAT_GUIDANCE_VERIFIED_AT, LIMITED_VAT_NUMBER_CHECK_URL } from "../limited-vat-guidance.js";
-import { type ApiContext, parseJsonObjectArray, parsePurchaseInvoiceItems, jsonObjectArrayInput, coerceId, tagNotes } from "./crud-tools.js";
+import { type ApiContext, parseJsonObjectArray, parsePurchaseInvoiceItems, jsonObjectArrayInput, coerceId, tagNotes } from "./crud/shared.js";
 import type { Client, PurchaseInvoice, CreatePurchaseInvoiceData, PurchaseInvoiceItem } from "../types/api.js";
 import { InvoiceCreationError, previewPurchaseInvoiceTotals, type CreatedDraftCleanup } from "../api/purchase-invoices.api.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
@@ -41,7 +41,7 @@ import { computeMinOcrConfidence, mixedVatRateLinesText, detectCurrencyEquivalen
 import { resolveSupplierInternal, type SupplierResolution } from "./supplier-resolution.js";
 import { isOwnCompanyClient, resolveOwnCompanyIdentifiers, type OwnCompanyIdentifiers } from "./own-company-identity.js";
 import { normalizeCompanyName } from "../company-name.js";
-import { buildExtractionConfidenceSignals } from "./receipt-inbox.js";
+import { buildExtractionConfidenceSignals } from "../receipts/extraction-signals.js";
 import { buyerEvidenceUnreadable, isInvoiceImage, pageCoverageGap, textHazardSignals } from "./document-text-hazards.js";
 import {
   detectVatDeductionNotes,

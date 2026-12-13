@@ -31,14 +31,13 @@ import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { type ApiContext } from "../tools/crud-tools.js";
 import { readCamtReviewAcknowledgements } from "./review-acknowledgement-store.js";
 import { type RuntimeSafetyContext } from "../runtime-safety-context.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import {
   buildCamtExecutionPlanInput,
   camtPlanCommandId,
-  canonicalPlanJson,
   CAMT_CREATE_CATEGORY,
   CAMT_PLAN_DOMAIN,
   executeCamtCommands,
-  stripUndefinedDeep,
   type CamtPlanReviewCommand,
 } from "../tools/camt-plan.js";
 import {

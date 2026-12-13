@@ -11,7 +11,7 @@ import { isRecord } from "../record-utils.js";
 import { resolveSupplierInternal } from "../tools/supplier-resolution.js";
 import { resolveOwnCompanyIdentifiers } from "../tools/own-company-identity.js";
 import { decodeApiResponseCritical, decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
-import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import { validateOptionalStrictDateRange } from "../strict-date.js";
 import { validateSaleInvoiceItemDimensions } from "../account-validation.js";
 import { totalWithAbsoluteDiscount, parseSaleInvoiceItems, prepareSaleInvoiceItemsForHeaderUpdate, saleInvoiceItemTitleErrors, tagNotes, validateUpdateFields } from "../tools/crud/shared.js";

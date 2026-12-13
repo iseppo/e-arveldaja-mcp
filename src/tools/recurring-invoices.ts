@@ -17,7 +17,7 @@ import { batch } from "../annotations.js";
 import { logAudit } from "../audit-log.js";
 import { isStrictDate, parseStrictDate, parseStrictMonth } from "../strict-date.js";
 import { getMonthLastDay } from "../date-utils.js";
-import { canonicalPlanJson } from "./camt-plan.js";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord } from "../plan-store.js";
 import { toolError } from "../tool-error.js";

@@ -336,6 +336,12 @@ export async function smokePackedRuntime({ root, nodeExecutable = process.execPa
   const temp = await mkdtemp(resolve(tmpdir(), "e-arveldaja-pack-smoke-"));
   try {
     await run("npm", ["run", "build"], { cwd: root, timeoutMs: 120_000 });
+    // The minimum-runtime smoke job cannot load Babel 8. CI and release
+    // builds on development Node versions check the exact tree being packed.
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    if ((major === 22 && minor >= 18) || (major === 24 && minor >= 11) || major > 24) {
+      await run("npm", ["run", "check:architecture"], { cwd: root, timeoutMs: 120_000 });
+    }
     const packed = JSON.parse(
       (await run("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", temp], { cwd: root, timeoutMs: 120_000 })).stdout,
     )[0];

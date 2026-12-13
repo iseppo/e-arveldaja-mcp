@@ -5,7 +5,7 @@ import type {
   CredentialRemoveProjection,
 } from "./config.js";
 import type { ExecutionPlanInput } from "./plan-store.js";
-import { canonicalPlanJson } from "./tools/camt-plan.js";
+import { canonicalPlanJson } from "./plan-canonicalization.js";
 
 // Two distinct plan domains. Because they differ, a handle issued for one
 // operation is automatically rejected (plan_domain_mismatch) when replayed

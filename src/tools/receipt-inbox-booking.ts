@@ -17,7 +17,7 @@ import { MutationIndeterminateError, describeMutationCause, classifyMutationFail
 import { HttpError } from "../http-client.js";
 import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import type { CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem, Transaction } from "../types/api.js";
-import { type ApiContext, tagNotes } from "./crud-tools.js";
+import { type ApiContext, tagNotes } from "./crud/shared.js";
 import { applyPurchaseVatDefaults, normalizeVatRate } from "./purchase-vat-defaults.js";
 import type { BookingSuggestion, ExtractedReceiptFields, InvoiceSummaryForMatching } from "./receipt-extraction.js";
 import { amountConsistencyIssues, computeTermDays, extractOrderReferences, extractPaymentReferences, snapVatRate } from "./receipt-extraction.js";

@@ -3,7 +3,7 @@ import { logAudit } from "../audit-log.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import type { PurchaseInvoiceItem } from "../types/api.js";
 import type { ExtractedReceiptFields } from "./receipt-extraction.js";
-import { buildExtractionConfidenceSignals } from "./receipt-inbox.js";
+import { buildExtractionConfidenceSignals } from "../receipts/extraction-signals.js";
 import {
   applyPurchaseVatDefaultsAndValidateDimensions,
   collectNonVatItemErrors,

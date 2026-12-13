@@ -71,7 +71,7 @@ export type ReconcileBankTransactionsPayload<R extends ReconcileBankTransactions
 // plan_handle_required kind arrives as an OperationOutcome error reprojected below.
 
 // Re-exported for the pure-helper consumers that still import through this
-// module (analyze-unconfirmed.ts, receipt-inbox.ts, the reconciliation test's
+// module (analyze-unconfirmed.ts, the reconciliation test's
 // `matchScore`). The definitions now live in the pure ../banking/reconciliation/*
 // modules.
 export { buildInvoiceIndex, getIndexedCandidates } from "../banking/reconciliation/invoice-index.js";

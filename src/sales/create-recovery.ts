@@ -10,7 +10,7 @@ import { withOwnedFileLock } from "../file-lock.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord } from "../plan-store.js";
-import { canonicalPlanJson } from "../tools/camt-plan.js";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { OperationRecoveryContext } from "../operation-outcome.js";
 
 export interface SaleCreateScope {

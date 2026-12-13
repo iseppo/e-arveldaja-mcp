@@ -53,7 +53,7 @@ vi.mock("./banking/reconciliation/operations.js", () => ({
   })),
 }));
 vi.mock("./tools/receipt-inbox-files.js", () => ({ validateReceiptFolderPath }));
-vi.mock("./tools/receipt-inbox.js", () => ({ loadOwnCompanyIdentity }));
+vi.mock("./receipts/own-company-read.js", () => ({ loadOwnCompanyIdentity }));
 
 import { createAccountingOperations } from "./accounting-operations.js";
 import { wrapUntrustedOcr } from "./mcp-json.js";

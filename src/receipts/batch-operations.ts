@@ -4,7 +4,7 @@ import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationO
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { ExecutionPlanInput, PlanData, PlanRecord } from "../plan-store.js";
-import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import type { Account, PurchaseInvoiceItem, Transaction } from "../types/api.js";
 import { reportProgress } from "../progress.js";
@@ -59,7 +59,7 @@ import {
   scanReceiptFolderInternal,
 } from "../tools/receipt-inbox-files.js";
 import { findAlreadyBookedCandidates, findDuplicateInvoices, findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
-import { matchesPurchaseAmountDate } from "../tools/document-audit.js";
+import { matchesPurchaseAmountDate } from "../documents/duplicate-evidence.js";
 import { decimalShiftNotes } from "../ocr-decimal-shift.js";
 import { loadOwnIbans } from "../tools/own-company-identity.js";
 import { createAndMaybeMatchPurchaseInvoice, prepareReceiptInvoiceItems } from "../tools/receipt-inbox-booking.js";
@@ -69,22 +69,11 @@ import { companyVatStatusFromInfo, requireKnownCompanyVatStatus } from "../compa
 import { limitedVatPointOfUseNote } from "../limited-vat.js";
 import { isInvoiceImage, textHazardSignals } from "../tools/document-text-hazards.js";
 import { groupByDigest } from "../file-digest-groups.js";
-// These pure guards + rule-target resolvers stay in receipt-inbox.ts (several
-// are exported for pdf-workflow / own-company-identity / unit tests, and the
-// rule-target resolvers are shared with the classification path). Importing them
-// here forms a runtime-safe cycle with receipt-inbox.ts: every cross-reference
-// is used only inside function bodies, never at module-evaluation time.
-import {
-  applyReverseChargeAutoDetection,
-  buildReferencedInvoiceForPaymentReceipt,
-  buildExtractionConfidenceSignals,
-  deriveOwnCompanyRegistryCode,
-  resolveAutoBookingRuleTargets,
-  resolveMergedPurchaseAccountDimension,
-  selectBatchBankTransactions,
-  shouldGateCreation,
-  supplierCountryNeedsReview,
-} from "../tools/receipt-inbox.js";
+import { deriveOwnCompanyRegistryCode } from "../company-registry-code.js";
+import { applyReverseChargeAutoDetection, shouldGateCreation, supplierCountryNeedsReview } from "./booking-policy.js";
+import { buildExtractionConfidenceSignals } from "./extraction-signals.js";
+import { buildReferencedInvoiceForPaymentReceipt, selectBatchBankTransactions } from "./payment-matching.js";
+import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
 import type {
   ReceiptBatchResult,
   ReceiptBatchRunInput,

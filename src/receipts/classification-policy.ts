@@ -1,0 +1,420 @@
+import type { Account, Client, PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
+import { bankTransactionDirection } from "../bank-transaction-direction.js";
+import type { getPurchaseArticlesWithVat } from "../tools/purchase-vat-defaults.js";
+import { sameCompanyIdentity } from "../company-name.js";
+import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
+import {
+  type BookingSuggestion,
+  type TransactionClassificationCategory,
+  CATEGORY_KEYWORD_MAP,
+  findAccountByKeywords,
+  findPurchaseArticleByKeywords,
+  normalizeCounterpartyName,
+  scoreTransactionToInvoice,
+} from "../tools/receipt-extraction.js";
+import { getInvoiceMatchEligibility, matchScore } from "../banking/reconciliation/match-score.js";
+import { documentReferenceOnTransaction, invoiceNumbersNamedInText, labelledNumberOnInvoice } from "../banking/reconciliation/document-reference.js";
+import type { AccountingAutoBookingRule } from "../accounting-rules.js";
+import { DEFAULT_LIABILITY_ACCOUNT, EMTA_PREPAYMENT_ACCOUNT } from "../accounting-defaults.js";
+import type {
+  ClassifiedTransactionGroupResult,
+  ClassifiedTransactionSuggestion,
+  ExistingInvoiceMatch,
+  PartialClassificationStatus,
+  TransactionGroup,
+} from "./classification-types.js";
+
+const POSSIBLE_MATCH_THRESHOLD = 70;
+
+export function invoiceClassificationStatus(status: unknown): PartialClassificationStatus {
+  return status === "PROJECT" || status === "CONFIRMED" ? status : "UNKNOWN";
+}
+
+export function transactionClassificationStatus(
+  transaction: Pick<Transaction, "status" | "is_deleted">,
+): PartialClassificationStatus {
+  if (transaction.is_deleted === true) return "UNKNOWN";
+  return transaction.status === "PROJECT" ||
+    transaction.status === "CONFIRMED" ||
+    transaction.status === "VOID"
+    ? transaction.status
+    : "UNKNOWN";
+}
+
+export function shouldProcessExpenseAsPurchaseInvoice(classification: TransactionClassificationCategory): boolean {
+  return classification === "saas_subscriptions" ||
+    classification === "bank_fees" ||
+    classification === "card_purchases";
+}
+
+export function buildOwnerCounterpartySet(clients: Client[]): Set<string> {
+  const owners = clients.filter(client =>
+    !client.is_deleted &&
+    client.is_physical_entity &&
+    (client.is_related_party || client.is_associate_company || client.is_parent_company_group)
+  );
+  return new Set(owners.map(client => normalizeCounterpartyName(client.name)).filter(Boolean));
+}
+
+export function groupTransactionsByCounterparty(transactions: Transaction[]): TransactionGroup[] {
+  const groups = new Map<string, TransactionGroup>();
+
+  for (const transaction of transactions) {
+    const displayCounterparty = transaction.bank_account_name?.trim() ||
+      transaction.description?.trim() ||
+      "Unknown";
+    const normalizedCounterparty = normalizeCounterpartyName(displayCounterparty) || `transaction-${transaction.id ?? displayCounterparty}`;
+    // Keyed by counterparty AND direction: a supplier's refund must never share
+    // a group (and so a classification / apply decision) with its charges.
+    const groupKey = `${normalizedCounterparty}\u0000${bankTransactionDirection(transaction)}`;
+    const group = groups.get(groupKey);
+    if (group) {
+      group.transactions.push(transaction);
+    } else {
+      groups.set(groupKey, {
+        normalized_counterparty: normalizedCounterparty,
+        display_counterparty: displayCounterparty,
+        transactions: [transaction],
+      });
+    }
+  }
+
+  return [...groups.values()].sort((a, b) => a.display_counterparty.localeCompare(b.display_counterparty));
+}
+
+function buildSuggestionFromBookingHistory(bookingSuggestion: BookingSuggestion): ClassifiedTransactionSuggestion {
+  return {
+    purchase_article_id: bookingSuggestion.item.cl_purchase_articles_id,
+    purchase_article_name: bookingSuggestion.suggested_purchase_article?.name,
+    purchase_account_id: bookingSuggestion.item.purchase_accounts_id ?? bookingSuggestion.suggested_account?.id,
+    purchase_account_name: bookingSuggestion.suggested_account
+      ? `${bookingSuggestion.suggested_account.id} ${bookingSuggestion.suggested_account.name_est}`
+      : undefined,
+    purchase_account_dimensions_id: bookingSuggestion.item.purchase_accounts_dimensions_id ?? undefined,
+    liability_account_id: bookingSuggestion.suggested_liability_account_id ?? DEFAULT_LIABILITY_ACCOUNT,
+    vat_rate_dropdown: bookingSuggestion.item.vat_rate_dropdown ?? undefined,
+    reversed_vat_id: bookingSuggestion.item.reversed_vat_id ?? undefined,
+    source: bookingSuggestion.source,
+    matched_invoice_id: bookingSuggestion.matched_invoice_id,
+    matched_invoice_number: bookingSuggestion.matched_invoice_number,
+    reason: bookingSuggestion.matched_invoice_number
+      ? `Defaulted from confirmed supplier invoice ${bookingSuggestion.matched_invoice_number}.`
+      : "Defaulted from the most recent confirmed supplier invoice.",
+  };
+}
+
+function buildSuggestionFromRule(
+  purchaseArticlesWithVat: Awaited<ReturnType<typeof getPurchaseArticlesWithVat>>,
+  accounts: Account[],
+  rule: AccountingAutoBookingRule,
+  baseSuggestion?: ClassifiedTransactionSuggestion,
+): ClassifiedTransactionSuggestion {
+  const { article, account } = resolveAutoBookingRuleTargets(purchaseArticlesWithVat, accounts, rule);
+  const purchaseArticleId = article?.id ?? rule.purchase_article_id ?? baseSuggestion?.purchase_article_id;
+  const purchaseAccountId = account?.id ?? article?.accounts_id ?? rule.purchase_account_id ?? baseSuggestion?.purchase_account_id;
+  const purchaseAccountDimensionsId = resolveMergedPurchaseAccountDimension(
+    baseSuggestion?.purchase_account_dimensions_id,
+    baseSuggestion?.purchase_account_id,
+    purchaseAccountId,
+    rule.purchase_account_dimensions_id,
+  );
+
+  return {
+    purchase_article_id: purchaseArticleId,
+    purchase_article_name: article?.name_est ?? article?.name_eng ?? baseSuggestion?.purchase_article_name,
+    purchase_account_id: purchaseAccountId,
+    purchase_account_name: account
+      ? `${account.id} ${account.name_est}`
+      : baseSuggestion?.purchase_account_name,
+    purchase_account_dimensions_id: purchaseAccountDimensionsId,
+    liability_account_id: rule.liability_account_id ?? baseSuggestion?.liability_account_id ?? DEFAULT_LIABILITY_ACCOUNT,
+    vat_rate_dropdown: rule.vat_rate_dropdown ?? baseSuggestion?.vat_rate_dropdown,
+    reversed_vat_id: rule.reversed_vat_id ?? baseSuggestion?.reversed_vat_id,
+    source: "local_rules",
+    matched_invoice_id: baseSuggestion?.matched_invoice_id,
+    matched_invoice_number: baseSuggestion?.matched_invoice_number,
+    reason: rule.reason ?? baseSuggestion?.reason ?? "Defaulted from local accounting-rules.md counterparty rule.",
+  };
+}
+
+/**
+ * Resolve the EMTA prepayment account (ettemaksukonto) in a company's chart.
+ * The exact id wins; otherwise we look for an account that specifically names
+ * the prepayment account, but never a known non-asset account (liability/
+ * equity/revenue/expense) and never a clearing/intermediate ("vahekonto")
+ * account — so we never fall onto a customer/supplier prepayment or a
+ * tax-liability/clearing account that merely contains the word "ettemaks".
+ * Among the survivors an EMTA/tolliamet-named account is preferred over chart
+ * order; a generic prepayment account is only accepted when it is the single
+ * unambiguous candidate.
+ */
+function findEmtaPrepaymentAccount(accounts: Account[]): Account | undefined {
+  const byId = accounts.find(candidate => candidate.id === EMTA_PREPAYMENT_ACCOUNT);
+  if (byId) {
+    return byId;
+  }
+
+  const candidates = accounts.filter(candidate => {
+    if (candidate.is_fixed_asset) {
+      return false;
+    }
+    const name = `${candidate.name_est ?? ""} ${candidate.name_eng ?? ""}`.toLowerCase();
+    if (!/ettemaksukonto|prepayment account/.test(name)) {
+      return false;
+    }
+    // Never a clearing / intermediate account.
+    if (/vahekonto|clearing|suspense/.test(name)) {
+      return false;
+    }
+    // Reject known non-asset account types; an empty/unknown type is allowed
+    // through (it might be an asset whose type label is localised differently).
+    const type = `${candidate.account_type_est ?? ""} ${candidate.account_type_eng ?? ""}`.toLowerCase();
+    if (/kohustus|liabilit|omakapital|equity|tulu|revenue|income|kulu|expense/.test(type)) {
+      return false;
+    }
+    return true;
+  });
+
+  const namesTaxAuthority = (account: Account) =>
+    /emta|tolliamet|tax authority|etcb/.test(`${account.name_est ?? ""} ${account.name_eng ?? ""}`.toLowerCase());
+
+  const emtaNamed = candidates.filter(namesTaxAuthority);
+  if (emtaNamed.length > 0) {
+    return emtaNamed[0];
+  }
+  // Only trust a generic prepayment account when there is exactly one.
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+/**
+ * Some transaction categories must always post to one specific GL account,
+ * regardless of supplier history or saved auto-booking rules — otherwise a past
+ * (mis-)booking or a saved rule for the same counterparty could silently
+ * re-book the payment to the wrong account. A transfer to EMTA is the canonical
+ * case: it tops up the EMTA prepayment account (ettemaksukonto, an asset) and
+ * the tax-expense entries that draw it down are created by e-arveldaja from the
+ * EMTA prepayment-account statement, so the payment must never be booked as a
+ * tax expense or a purchase invoice. Returns undefined for categories that have
+ * no fixed account.
+ */
+function buildForcedCategorySuggestion(
+  category: TransactionClassificationCategory,
+  accounts: Account[],
+  manualReviewReason?: string,
+): ClassifiedTransactionSuggestion | undefined {
+  if (category !== "tax_payments") {
+    return undefined;
+  }
+
+  const account = findEmtaPrepaymentAccount(accounts);
+  const reasonParts = [
+    "Transfer to EMTA — book to the EMTA prepayment account (ettemaksukonto). " +
+      "The tax-expense entries that draw it down are created separately in e-arveldaja " +
+      "from the EMTA prepayment-account statement (Aruandlus → EMTA ettemaksukonto kanded). " +
+      "Do not create a purchase invoice for this payment.",
+  ];
+  if (!account) {
+    reasonParts.push(
+      `Could not locate the EMTA prepayment account (expected id ${EMTA_PREPAYMENT_ACCOUNT}) in this company's chart — set the contra account manually.`,
+    );
+  }
+  if (manualReviewReason) {
+    reasonParts.push(manualReviewReason);
+  }
+
+  return {
+    purchase_article_id: undefined,
+    purchase_article_name: undefined,
+    purchase_account_id: account?.id,
+    purchase_account_name: account ? `${account.id} ${account.name_est}` : undefined,
+    liability_account_id: DEFAULT_LIABILITY_ACCOUNT,
+    source: "category_default",
+    reason: reasonParts.join(" "),
+  };
+}
+
+export function buildClassificationSuggestion(
+  purchaseArticlesWithVat: Awaited<ReturnType<typeof getPurchaseArticlesWithVat>>,
+  accounts: Account[],
+  category: TransactionClassificationCategory,
+  normalizedCounterparty: string,
+  options?: {
+    bookingSuggestion?: BookingSuggestion;
+    autoBookingRule?: AccountingAutoBookingRule;
+    manualReviewReason?: string;
+  },
+): ClassifiedTransactionSuggestion {
+  // Statutory fixed-account categories (e.g. EMTA tax payments) take precedence
+  // over supplier history AND saved auto-booking rules.
+  const forced = buildForcedCategorySuggestion(category, accounts, options?.manualReviewReason);
+  if (forced) {
+    return forced;
+  }
+
+  if (options?.bookingSuggestion?.source === "supplier_history") {
+    return buildSuggestionFromBookingHistory(options.bookingSuggestion);
+  }
+
+  let articleKeywords = ["muu", "other", "general"];
+  let accountKeywords = ["muu", "general", "kulud"];
+  let reason = "Fallback booking suggestion from generic expense keywords.";
+
+  if (category === "saas_subscriptions") {
+    const saasEntry = CATEGORY_KEYWORD_MAP.find(entry => entry.category === "saas_subscriptions")!;
+    articleKeywords = saasEntry.classificationArticleKeywords ?? saasEntry.articleKeywords;
+    accountKeywords = saasEntry.classificationAccountKeywords ?? saasEntry.accountKeywords;
+    reason = "Recurring similar payments to the same counterparty suggest a subscription or SaaS vendor.";
+  } else if (category === "bank_fees") {
+    const bankEntry = CATEGORY_KEYWORD_MAP.find(entry => entry.category === "bank_fees")!;
+    articleKeywords = bankEntry.classificationArticleKeywords ?? bankEntry.articleKeywords;
+    accountKeywords = bankEntry.classificationAccountKeywords ?? bankEntry.accountKeywords;
+    reason = "Counterparty and description patterns match bank service fees.";
+  } else if (category === "salary_payroll") {
+    articleKeywords = ["salary", "palk", "payroll"];
+    accountKeywords = ["salary", "palk", "payroll"];
+    reason = "Recurring transfers to a person-like counterparty look like payroll.";
+  } else if (category === "owner_transfers") {
+    articleKeywords = ["owner", "laen", "shareholder"];
+    accountKeywords = ["owner", "shareholder", "loan", "laen"];
+    reason = "Counterparty matches a known owner or related physical person.";
+  } else if (category === "card_purchases") {
+    if (/(bolt|uber)/i.test(normalizedCounterparty)) {
+      const transportEntry = CATEGORY_KEYWORD_MAP.find(entry => entry.pattern.test("bolt"))!;
+      articleKeywords = transportEntry.classificationArticleKeywords ?? transportEntry.articleKeywords;
+      accountKeywords = transportEntry.classificationAccountKeywords ?? transportEntry.accountKeywords;
+      reason = "Bolt/Uber patterns usually map to travel or transport expenses.";
+    } else if (/(wolt)/i.test(normalizedCounterparty)) {
+      const foodEntry = CATEGORY_KEYWORD_MAP.find(entry => entry.pattern.test("wolt"))!;
+      articleKeywords = foodEntry.classificationArticleKeywords ?? foodEntry.articleKeywords;
+      accountKeywords = foodEntry.classificationAccountKeywords ?? foodEntry.accountKeywords;
+      reason = "Wolt-like payments usually map to food or representation expenses.";
+    } else {
+      const officeEntry = CATEGORY_KEYWORD_MAP.find(entry => entry.category === "unknown" && entry.pattern.test("office"))!;
+      articleKeywords = officeEntry.classificationArticleKeywords ?? ["office", ...officeEntry.articleKeywords, "general", "muu"];
+      accountKeywords = officeEntry.classificationAccountKeywords ?? ["office", ...officeEntry.accountKeywords, "general", "muu"];
+      reason = "Card purchase with no invoice match; suggested booking uses broad operating expense defaults.";
+    }
+  } else if (category === "revenue_without_invoice") {
+    articleKeywords = ["sale", "revenue", "income"];
+    accountKeywords = ["sale", "revenue", "income"];
+    reason = "Incoming payment without a sale invoice needs manual sales-side follow-up.";
+  }
+
+  const article = findPurchaseArticleByKeywords(purchaseArticlesWithVat, articleKeywords)
+    ?? findPurchaseArticleByKeywords(purchaseArticlesWithVat, ["muu", "other", "general"]);
+  const account = article?.accounts_id
+    ? accounts.find(candidate => candidate.id === article.accounts_id)
+    : findAccountByKeywords(accounts, accountKeywords);
+
+  const defaultSuggestion: ClassifiedTransactionSuggestion = {
+    purchase_article_id: article?.id,
+    purchase_article_name: article?.name_est ?? article?.name_eng,
+    purchase_account_id: account?.id ?? article?.accounts_id,
+    purchase_account_name: account ? `${account.id} ${account.name_est}` : undefined,
+    liability_account_id: DEFAULT_LIABILITY_ACCOUNT,
+    source: article ? "keyword_match" : "fallback",
+    reason: options?.manualReviewReason ? `${reason} ${options.manualReviewReason}` : reason,
+  };
+
+  if (options?.autoBookingRule) {
+    return buildSuggestionFromRule(purchaseArticlesWithVat, accounts, options.autoBookingRule, defaultSuggestion);
+  }
+
+  return defaultSuggestion;
+}
+
+export function findExistingInvoiceMatch(tx: Transaction, openSales: SaleInvoice[], openPurchases: PurchaseInvoice[]): ExistingInvoiceMatch | undefined {
+  if (tx.type !== "D" && tx.type !== "C") return undefined;
+  const { allowSaleInvoices, allowPurchaseInvoices } = getInvoiceMatchEligibility(tx);
+  const identity = (invoice_type: ExistingInvoiceMatch["invoice_type"], invoice: { id?: number; number?: string | null }) => ({
+    invoice_type,
+    ...(invoice.id !== undefined ? { invoice_id: invoice.id } : {}),
+    ...(invoice.number ? { invoice_number: invoice.number } : {}),
+  });
+
+  if (allowSaleInvoices) {
+    for (const invoice of openSales) {
+      const { confidence, reasons } = scoreTransactionToInvoice(tx, invoice);
+      if (confidence >= POSSIBLE_MATCH_THRESHOLD) {
+        return { ...identity("sale_invoice", invoice), matched_by: "match_score", match_reasons: reasons };
+      }
+    }
+  }
+
+  if (allowPurchaseInvoices) {
+    const namedNumbers = invoiceNumbersNamedInText(tx.description);
+    for (const invoice of openPurchases) {
+      const { confidence, reasons } = scoreTransactionToInvoice(tx, invoice);
+      if (confidence >= POSSIBLE_MATCH_THRESHOLD) {
+        return { ...identity("purchase_invoice", invoice), matched_by: "match_score", match_reasons: reasons };
+      }
+      if (mayPayPartialResidual(tx, invoice)) return { ...identity("purchase_invoice", invoice), matched_by: "partial_payment_residual" };
+      // Reconcile's document-reference candidate: exact amount plus the
+      // invoice's number or order/cart reference in the bank description.
+      // A labelled short number needs same-client evidence in both paths.
+      if (matchScore(tx, invoice, tx.amount).reasons.includes("exact_amount")) {
+        const reference = documentReferenceOnTransaction(tx.description, invoice) ?? labelledNumberOnInvoice(namedNumbers, tx, invoice);
+        if (reference !== undefined) {
+          return { ...identity("purchase_invoice", invoice), matched_by: "document_reference", matched_reference: reference };
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
+export function existingInvoiceMatch(tx: Transaction, openSales: SaleInvoice[], openPurchases: PurchaseInvoice[]): boolean {
+  return findExistingInvoiceMatch(tx, openSales, openPurchases) !== undefined;
+}
+
+/**
+ * True when `tx` may be a residual payment on the same supplier's PARTIALLY_PAID
+ * invoice. The list data carries no remaining balance, so any smaller
+ * same-currency payment to that supplier counts — booking it as a new expense
+ * invoice would double the expense while the original payable stays open.
+ */
+function mayPayPartialResidual(tx: Transaction, invoice: PurchaseInvoice): boolean {
+  if (invoice.payment_status !== "PARTIALLY_PAID") return false;
+  const txCurrency = (tx.cl_currencies_id ?? "EUR").trim().toUpperCase();
+  const invoiceCurrency = (invoice.cl_currencies_id ?? "EUR").trim().toUpperCase();
+  if (txCurrency !== invoiceCurrency) return false;
+  if (!(Math.abs(tx.amount) < (invoice.gross_price ?? 0))) return false;
+  if (tx.clients_id && invoice.clients_id && tx.clients_id === invoice.clients_id) return true;
+  const txIban = (tx.bank_account_no ?? "").replace(/\s/g, "").toUpperCase();
+  const invoiceIban = (invoice.bank_account_no ?? "").replace(/\s/g, "").toUpperCase();
+  if (txIban && txIban === invoiceIban) return true;
+  // Name-only: the same legal person, and no identifier pointing elsewhere
+  // ("ABC OÜ" paid from another client/IBAN is not "ABC Ehitus OÜ").
+  if (tx.clients_id && invoice.clients_id) return false;
+  if (txIban && invoiceIban) return false;
+  return sameCompanyIdentity(tx.bank_account_name, invoice.client_name);
+}
+
+function validateClassificationGroup(item: unknown, index: number): void {
+  if (!item || typeof item !== "object") {
+    throw new Error(`classifications_json[${index}] must be an object`);
+  }
+  const obj = item as Record<string, unknown>;
+  if (typeof obj.category !== "string") {
+    throw new Error(`classifications_json[${index}] missing required field "category"`);
+  }
+  if (!Array.isArray(obj.transactions)) {
+    throw new Error(`classifications_json[${index}] missing required field "transactions" (array)`);
+  }
+}
+
+export function extractClassificationGroups(payload: unknown): ClassifiedTransactionGroupResult[] {
+  let groups: unknown[];
+  if (Array.isArray(payload)) {
+    groups = payload;
+  } else if (payload && typeof payload === "object" && "groups" in payload && Array.isArray((payload as { groups?: unknown[] }).groups)) {
+    groups = (payload as { groups: unknown[] }).groups;
+  } else {
+    throw new Error("classifications_json must be a JSON array of groups or an object with a groups array");
+  }
+  for (let i = 0; i < groups.length; i++) {
+    validateClassificationGroup(groups[i], i);
+  }
+  return groups as ClassifiedTransactionGroupResult[];
+}

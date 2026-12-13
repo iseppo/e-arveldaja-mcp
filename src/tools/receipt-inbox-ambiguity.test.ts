@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { HttpError } from "../http-client.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
-import { isAmbiguousPostCreateFailure } from "./receipt-inbox.js";
+import { isAmbiguousPostCreateFailure } from "../documents/create-outcome.js";
 
 describe("isAmbiguousPostCreateFailure", () => {
   it.each(["network", 408, 500, 503] as const)("treats an HTTP %s outcome as ambiguous", status => {

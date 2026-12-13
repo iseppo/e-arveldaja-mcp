@@ -31,7 +31,7 @@ import {
   type OwnerExpenseJournalProjection,
   type OwnerExpenseReimbursementParams,
 } from "./estonian-tax.js";
-import { canonicalPlanJson, stripUndefinedDeep } from "./camt-plan.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import { camtContainmentIdentity, camtDuplicateStructuredCorroborators, camtMovementIdentity, storedBankReferenceLookupKey } from "../camt/duplicate-identity.js";
 import { recordRetainedCamtStatements } from "../camt/statement-context.js";

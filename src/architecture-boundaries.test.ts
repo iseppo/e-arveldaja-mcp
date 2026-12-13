@@ -1,5 +1,7 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join } from "node:path";
+import { parse } from "@babel/parser";
+import { memberName, moduleFiles, unwrap, walk } from "../scripts/architecture-ast.js";
 import { describe, expect, it } from "vitest";
 
 // Architecture guard (Task 19, Step 4). Two source-scanning assertions over
@@ -18,36 +20,47 @@ import { describe, expect, it } from "vitest";
 
 const SOURCE_ROOT = join(process.cwd(), "src");
 
-function productionSourceFiles(directory: string): string[] {
-  return readdirSync(directory).flatMap((entry) => {
-    const path = join(directory, entry);
-    if (statSync(path).isDirectory()) return productionSourceFiles(path);
-    return path.endsWith(".ts") && !path.endsWith(".test.ts") ? [path] : [];
+// Direct calls only. Tracking aliases would require binding analysis.
+function transactionCalls(file: string, source: string): string[] {
+  const { program } = parse(source, { sourceType: "module", sourceFilename: file, plugins: ["typescript"] });
+  const calls: string[] = [];
+  walk(program, node => {
+    if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return;
+    const callee = unwrap(node.callee);
+    if (callee.type !== "MemberExpression" && callee.type !== "OptionalMemberExpression") return;
+    if (memberName(callee) !== "create") return;
+    const receiver = unwrap(callee.object);
+    if (memberName(receiver) === "transactions" || (receiver.type === "Identifier" && receiver.name === "transactions")) {
+      calls.push(file);
+    }
   });
-}
-
-// Remove line and block comments and string/template literals so a bare mention
-// of an identifier inside prose or a literal cannot register as a real call.
-function stripCommentsAndStrings(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/\/\/[^\n]*/g, " ")
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(/'(?:\\.|[^'\\])*'/g, "''")
-    .replace(/`(?:\\.|[^`\\])*`/g, "``");
+  return calls;
 }
 
 describe("architecture boundary — transactions.create is funnelled through createBankTransaction", () => {
   it("has exactly one production call site: src/bank-transaction-create.ts", () => {
-    const callSites = productionSourceFiles(SOURCE_ROOT)
-      .filter((path) => {
-        const code = stripCommentsAndStrings(readFileSync(path, "utf8"));
-        return /\.transactions\.create\s*\(/.test(code);
-      })
-      .map((path) => relative(process.cwd(), path).split("\\").join("/"))
-      .sort();
+    const calls = moduleFiles(SOURCE_ROOT, ".ts")
+      .flatMap(file => transactionCalls(file, readFileSync(join(SOURCE_ROOT, file), "utf8")));
+    expect(calls).toEqual(["bank-transaction-create.ts"]);
+  });
 
-    expect(callSites).toEqual(["src/bank-transaction-create.ts"]);
+  it("counts every direct call, including optional and computed literals", () => {
+    expect(transactionCalls("example.ts", "api.transactions.create(); api.transactions.create()")).toHaveLength(2);
+    for (const expression of [
+      "api?.transactions?.create?.()", "api['transactions'][`create`]()",
+      "(api.transactions! as Tx).create()", "transactions.create()", "`${api.transactions.create()}`",
+    ]) expect(transactionCalls("example.ts", expression), expression).toHaveLength(1);
+  });
+
+  it("ignores mentions, computed variables and types, and fails on invalid source", () => {
+    expect(transactionCalls("example.ts", `
+      // api.transactions.create()
+      /* api.transactions.create() */
+      const example = "api.transactions.create()";
+      api[transactions][create]();
+      type Fn = typeof api.transactions.create;
+    `)).toEqual([]);
+    expect(() => transactionCalls("broken.ts", "const =")).toThrow();
   });
 });
 
@@ -83,7 +96,7 @@ interface ImportRecord {
 }
 
 // Blank comments while KEEPING string, template and regex literals intact, so module specifiers survive
-// (blanking literals, as stripCommentsAndStrings does, turned every `from "node:fs"` into `from ""` and
+// (blanking literals turned every `from "node:fs"` into `from ""` and
 // made this guard vacuous). A single-pass lexer: `//` inside a string or regex is not a comment.
 function stripComments(source: string): string {
   let out = "";

@@ -19,9 +19,9 @@ import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtim
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
 import type { PlanExecutionReport } from "../plan-execution.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import {
   buildLightyearExecutionPlanInput,
-  canonicalPlanJson,
   executeLightyearCommands,
   LIGHTYEAR_DISTRIBUTION_CREATE_CATEGORY,
   LIGHTYEAR_DISTRIBUTIONS_PLAN_DOMAIN,
@@ -32,7 +32,6 @@ import {
   lightyearDistributionCommandId,
   lightyearFxRevaluationCommandId,
   lightyearTradeCommandId,
-  stripUndefinedDeep,
   type LightyearExecutionCommand,
   type LightyearPlanReviewCommand,
 } from "./lightyear-plan.js";

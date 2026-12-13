@@ -1,6 +1,14 @@
 # Architecture Diagram
 
+## Server lifetime and dependencies
+
+Run one server instance per process. A server may switch between configured companies. Audit and accounting-rule lookups use the invocation's connection snapshot and generation. Switching away and back interrupts the invocation too. Restart the process to replace the server.
+
+Keep registration at the edge. Operations import domain helpers directly and must not reach tool registrars through intermediate modules or dynamic imports. Check cycles in the emitted static runtime imports and re-exports after a clean build. Type-only imports disappear at build time. Remove retired cycle allowances when breaking a cycle and keep new dependencies acyclic.
+
 ## Public tool catalog and profiles
+
+See the [generated standard-profile snapshot](testdata/tool-surface/standard.json) for the exposed tools.
 
 `src/tool-catalog.ts` is the exhaustive metadata authority for the full MCP tool surface. Every public registration carries its `ToolMeta` through `registerTool`; `PublicToolRegistrar` validates uniqueness, catalog coverage, reference integrity, and destructive-annotation parity, then filters only the real top-level server. Internal Accounting Inbox capture servers therefore continue to receive the full handler set.
 
@@ -15,7 +23,7 @@ graph TB
     subgraph Server["MCP Server (Node.js + TypeScript)"]
         Entry["index.ts → server/create-server.ts\nMCP entry point + bootstrap"]
 
-        subgraph Tools["tools/ — 125 standard-profile tools"]
+        subgraph Tools["tools/ — MCP tools"]
             CRUD["crud-tools.ts\nBasic CRUD"]
             PDF["pdf-workflow.ts\nInvoice PDF"]
             OCR["receipt-extraction.ts\nReceipt OCR"]

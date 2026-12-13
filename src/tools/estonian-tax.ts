@@ -76,7 +76,7 @@ import { todayInTallinn } from "../local-date.js";
 import { isStrictDate } from "../strict-date.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord, StoredExecutionPlan, PlanStoreErrorCode } from "../plan-store.js";
-import { canonicalPlanJson, stripUndefinedDeep } from "./camt-plan.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 
 const DIVIDEND_PLAN_DOMAIN = "dividend_package";
 

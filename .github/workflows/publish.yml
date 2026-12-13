@@ -65,7 +65,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - id: tessdata
+        uses: ./.github/actions/prepare-tessdata
+
       - name: Release gate
+        env:
+          TESSDATA_PREFIX: ${{ steps.tessdata.outputs.prefix }}
+          EARVELDAJA_INTEGRATION_TEST: "false"
         run: npm run release:check
 
       - name: Publish to npm (skipped when this version is already published)
