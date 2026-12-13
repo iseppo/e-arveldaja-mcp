@@ -38,7 +38,7 @@ export interface LightyearTradesPlanInput {
 }
 
 /** The trades projection of one run: existing-journal checks, FIFO match, USD-pool valuation, journals. */
-export async function planLightyearTrades(input: LightyearTradesPlanInput): Promise<{ projection: TradesProjection; fxOutcomes: FrozenFxOutcomes }> {
+export async function planLightyearTrades(input: LightyearTradesPlanInput): Promise<{ projection: TradesProjection; fxOutcomes: FrozenFxOutcomes; guard: BookingGuard }> {
   const { api, rows, skipSet, fundingTickers, gainsRows, frozen } = input;
   const extraction = extractTrades(rows, { fundingTickers });
   const trades = extraction.trades.filter(t => !skipSet.has(t.ticker));
@@ -109,5 +109,5 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   if (usdPoolOpening) projection.usdPoolOpening = usdPoolOpening;
   const poolRows = toPoolStatementRows(rows);
   for (const command of projection.commands) if (command.poolEvent) command.poolEvent = withPoolSource(command.poolEvent, poolRows);
-  return { projection, fxOutcomes };
+  return { projection, fxOutcomes, guard };
 }

@@ -18,21 +18,29 @@ import {
 
 export type CreatedDraftCleanup = "deleted" | "invalidated" | "failed" | "unknown";
 
+export function draftDeletionFailure(id: number, error: unknown): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  if (classifyMutationFailure(error) === "indeterminate") {
+    return `Automatic deletion outcome is unknown: ${reason}. Check invoice ${id} with a fresh read before any retry. Do not repeat deletion or creation automatically.`;
+  }
+  return `Automatic deletion was refused: ${reason}. Check invoice ${id} with a fresh read before any retry. Only if it remains an unconfirmed draft and the owner approves, use delete_purchase_invoice (id ${id}).`;
+}
+
 export class InvoiceCreationError extends Error {
   readonly cleanup: CreatedDraftCleanup;
   readonly cleanupError?: unknown;
-  /** Set when the created draft could not be removed automatically: delete it before any retry. */
+  /** Reconcile an uncertain deletion before proposing another mutation. */
   readonly next_actions?: Array<{ tool: string; args: Record<string, unknown>; why: string }>;
   constructor(message: string, public readonly invoiceId: number, options?: ErrorOptions & { cleanup?: CreatedDraftCleanup; cleanupError?: unknown }) {
     super(message, options);
     this.name = "InvoiceCreationError";
     this.cleanup = options?.cleanup ?? "unknown";
     this.cleanupError = options?.cleanupError;
-    if (this.cleanup === "failed" || this.cleanup === "unknown") {
+    if (this.cleanup === "unknown" || this.cleanup === "failed") {
       this.next_actions = [{
-        tool: "delete_purchase_invoice",
+        tool: "get_purchase_invoice",
         args: { id: invoiceId },
-        why: `Unconfirmed draft ${invoiceId} is still in e-arveldaja. Check it with get_purchase_invoice, then delete it before any new attempt.`,
+        why: `Check invoice ${invoiceId} with a fresh read before any retry. Verify its status and attachments with the owner before proposing any changes.`,
       }];
     }
   }
@@ -638,6 +646,17 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
     return super.update(id, data);
   }
 
+  override async delete(id: number): Promise<ApiResponse> {
+    try {
+      return await super.delete(id);
+    } catch (error) {
+      // Even a definitive refusal can mean another operator registered the
+      // draft since our last GET. Recovery must read its current status.
+      this.invalidateItemCache(id);
+      throw error;
+    }
+  }
+
   /**
    * Create a purchase invoice and set invoice-level totals.
    * The API does not auto-compute vat_price/gross_price at invoice level,
@@ -759,11 +778,9 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
     try {
       await this.delete(id);
     } catch (deleteError) {
-      const deleteMessage = deleteError instanceof Error ? deleteError.message : String(deleteError);
       throw new InvoiceCreationError(
         `Purchase invoice ${id} was created but follow-up failed: ${followUpMessage}. ` +
-        `Automatic deletion of the unconfirmed draft also failed: ${deleteMessage}. ` +
-        `Delete draft ${id} with delete_purchase_invoice before any new attempt.`,
+        draftDeletionFailure(id, deleteError),
         id,
         { cause: error, cleanup: classifyMutationFailure(deleteError) === "indeterminate" ? "unknown" : "failed", cleanupError: deleteError },
       );
@@ -776,18 +793,14 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
     );
   }
 
-  /**
-   * Removes a draft this server created after a later step failed: an unregistered
-   * (PROJECT) draft is deleted, a registered one is invalidated. Status is read fresh.
-   */
-  async discardCreatedInvoice(id: number): Promise<"deleted" | "invalidated"> {
+  /** Automatic cleanup is limited to the unregistered draft. Never reverse a registration. */
+  async discardCreatedInvoice(id: number): Promise<"deleted"> {
     const current = await this.getFreshInvoice(id);
-    if (current.status === "PROJECT") {
-      await this.delete(id);
-      return "deleted";
+    if (current.id !== id || current.status !== "PROJECT") {
+      throw new PurchaseInvoiceDraftVerificationError("draft_changed");
     }
-    await this.invalidate(id);
-    return "invalidated";
+    await this.delete(id);
+    return "deleted";
   }
 
   /**

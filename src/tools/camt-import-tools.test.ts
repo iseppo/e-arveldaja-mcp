@@ -3538,6 +3538,33 @@ describe("camt import — statement closing-balance tripwire", () => {
     expect(readStatementBalances()?.[0]).toMatchObject({ currency: "USD", closingBalance: amount });
   });
 
+  it("reports an unavailable EUR comparison in guided mode and saves only the observed close on execute", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
+    mockedReadFile.mockResolvedValue(camtXmlWithClosingBalance());
+    const { api, handler } = setupCamtTool({ existingTransactions: [{
+      id: 122, date: "2026-01-22", accounts_dimensions_id: 7, amount: 25, cl_currencies_id: "USD", status: "PROJECT", type: "C",
+    }] });
+    api.transactions.create.mockResolvedValue({ created_object_id: 9001 });
+    const params = { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 };
+    const dry = await createCamtOperations(api, createTestRuntimeSafetyContext()).prepareImport({
+      source: { file_path: params.file_path }, accountsDimensionsId: 7, dateFrom: undefined, dateTo: undefined,
+    });
+    if (!dry.ok) throw new Error("prepare failed");
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: dry.value });
+    expect(summary.warnings).toContainEqual(expect.objectContaining({ code: "closing_balance_unverified", message: expect.stringMatching(/EUR valuation/i) }));
+    dry.value.statementBalanceCheck!.notes.push("Statement history unavailable.");
+    expect(renderCamtImportCompact({ mode: "DRY_RUN", data: dry.value }).summary.warnings)
+      .toContainEqual(expect.objectContaining({ message: expect.stringContaining("Statement history unavailable.") }));
+    expect(readStatementBalances()).toEqual([]);
+    const preview = parseToolPayload<CamtImportFullPayload>((await handler(params)).content[0]!.text);
+    const result = await handler({ ...params, execute: true, plan_handle: preview.plan_handle });
+    const check = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text).statement_balance_check!;
+    expect(check).toMatchObject({ persisted: true, statement_closing_balance: 12, comparison_unavailable: true });
+    expect(check).not.toHaveProperty("within_tolerance");
+    resetStatementBalanceCache();
+    expect(readStatementBalances()?.[0]).toMatchObject({ currency: "EUR", closingBalance: 12 });
+  });
+
   it("surfaces the closing-balance check on the dry run without persisting it", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(camtXmlWithClosingBalance());

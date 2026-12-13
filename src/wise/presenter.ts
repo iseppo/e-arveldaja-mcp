@@ -1,4 +1,5 @@
 import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
+import { ambiguousInvoiceMessage } from "./invoice-presentation.js";
 import { buildBatchExecutionContract, type BatchExecutionContract } from "../batch-execution.js";
 import { buildWorkflowEnvelope, type WorkflowEnvelope } from "../workflow-response.js";
 import { toolError } from "../tool-error.js";
@@ -98,13 +99,13 @@ type WisePublicInvoiceFix = Pick<WiseInvoiceFixCandidate,
   | "wise_currency_rate" | "invoice_id" | "invoice_number" | "invoice_currency" | "invoice_gross"
   | "current_base_gross" | "current_currency_rate" | "category" | "proposed_action" | "result"
 > & {
-  proposed_correction: { currency_rate: number; base_gross_price: number } | { gross_price: number };
+  proposed_correction?: WiseInvoiceFixCandidate["proposed_correction"];
 };
 
 function publicInvoiceFix(c: WiseInvoiceFixCandidate): WisePublicInvoiceFix {
-  const correction = c.proposed_correction;
+  const correction = c.result === "ambiguous_skipped" ? undefined : c.proposed_correction;
   const action = c.result === "ambiguous_skipped"
-    ? `Ambiguous match — multiple unpaid invoices for ${wrapUntrustedOcr(c.supplier_name) ?? ""} match Wise row ${c.wise_id}; resolve manually before applying.`
+    ? `Wise row ${c.wise_id} for ${wrapUntrustedOcr(c.supplier_name) ?? ""}. ${ambiguousInvoiceMessage(c.invoice_id)}`
     : c.proposed_action;
   return {
     wise_id: c.wise_id,
@@ -122,7 +123,7 @@ function publicInvoiceFix(c: WiseInvoiceFixCandidate): WisePublicInvoiceFix {
     current_currency_rate: c.current_currency_rate,
     category: c.category,
     proposed_action: action,
-    proposed_correction: "currency_rate" in correction
+    proposed_correction: !correction ? undefined : "currency_rate" in correction
       ? { currency_rate: correction.currency_rate, base_gross_price: correction.base_gross_price }
       : { gross_price: correction.gross_price },
     result: c.result,
@@ -495,8 +496,7 @@ export function renderWiseImportFull(data: WiseImportRenderData): { content: Arr
         total: invoiceFixCandidates.length,
         foreign_currency_lock: invoiceFixCandidates.filter(f => f.category === "foreign_currency_lock").length,
         eur_legacy_autofix: invoiceFixCandidates.filter(f => f.category === "eur_legacy_autofix").length,
-        // Advisory only: the import never modifies a confirmed invoice; each
-        // candidate carries its proposed_correction for a deliberate manual fix.
+        // Only unambiguous candidates carry a proposed correction.
         advisory_only: true,
         // `supplier_name` is the raw Wise counterparty (targetName/sourceName)
         // CSV column — sandbox-wrap it at the output boundary so a tampered
@@ -877,8 +877,11 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
   // the lean surface does not drop them. proposed_action is server-built from
   // numbers and the invoice number wrapped by the shared invoice display adapter.
   for (const fix of data.invoiceFixCandidates) {
-    if (fix.result !== "advisory") continue;
-    warnings.push({ item_id: fix.wise_id, code: "wise_invoice_currency_advisory", message: fix.proposed_action });
+    if (fix.result === "ambiguous_skipped") {
+      warnings.push({ item_id: fix.wise_id, code: "wise_invoice_currency_ambiguous", message: ambiguousInvoiceMessage(fix.invoice_id) });
+    } else if (fix.result === "advisory") {
+      warnings.push({ item_id: fix.wise_id, code: "wise_invoice_currency_advisory", message: fix.proposed_action });
+    }
   }
   // Automatic matches name the stored row / journal and how to undo them;
   // there is no flag to switch them off.

@@ -62,30 +62,30 @@ export function buildDryRunCreatedInvoicePreview(invoiceNumber: string) {
   };
 }
 
-/** Removes a created invoice after a later step failed: an unconfirmed draft is deleted, a registered one invalidated. */
+/** Deletes an unconfirmed draft only. Preserve the underlying cleanup error for review. */
 export async function discardAndReport(
   api: ApiContext,
   invoice: Pick<PurchaseInvoice, "id">,
   notes: string[],
   messages: {
     reason: string;
-    onDiscarded: (invoiceId: number, outcome: "deleted" | "invalidated") => string;
+    onDiscarded: (invoiceId: number, outcome: "deleted") => string;
     onDiscardFailed: (invoiceId: number, failureMessage: string) => string;
   },
-): Promise<string | undefined> {
+): Promise<{ error: unknown } | undefined> {
   if (!invoice.id) return undefined;
   try {
     const outcome = await api.purchaseInvoices.discardCreatedInvoice(invoice.id);
     // A deleted draft leaves no trace in e-arveldaja: the local audit log is the record.
-    logAudit({ tool: "process_receipt_batch", action: outcome === "deleted" ? "DELETED" : "INVALIDATED", entity_type: "purchase_invoice", entity_id: invoice.id,
-      summary: `Created receipt invoice ${outcome === "deleted" ? "deleted (unconfirmed draft)" : "invalidated"} after ${messages.reason}.`,
+    logAudit({ tool: "process_receipt_batch", action: "DELETED", entity_type: "purchase_invoice", entity_id: invoice.id,
+      summary: `Created receipt invoice deleted (unconfirmed draft) after ${messages.reason}.`,
       details: { follow_up_failed: true, reason: messages.reason } });
     notes.push(messages.onDiscarded(invoice.id, outcome));
     return undefined;
   } catch (discardError) {
     const failureMessage = discardError instanceof Error ? discardError.message : String(discardError);
     notes.push(messages.onDiscardFailed(invoice.id, failureMessage));
-    return failureMessage;
+    return { error: discardError };
   }
 }
 
@@ -322,7 +322,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
   consumedTransactionIds: Set<number>,
   /** During a batch mutation pass, null means no bank link was approved for this file. */
   approvedBankTransactionId?: number | null,
-): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable" | "owner_receipt_hold">> {
+): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "possible_duplicate_postings" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable" | "owner_receipt_hold">> {
   const file = snapshot.file;
   // The inbox dir-entry name is untrusted (control chars, odd bytes): upload and
   // audit it only in sanitized form.
@@ -400,7 +400,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // journal ids.
   const grossTotal = prepared.grossTotal;
   const invoiceDate = extracted.invoice_date;
-  const appendIntakeDuplicateNotes = async (): Promise<number[]> => {
+  const appendIntakeDuplicateNotes = async () => {
     const duplicateScan = await checkIntakeCashDuplicates(api, {
       grossAmountEur: grossTotal,
       invoiceDate,
@@ -414,7 +414,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
     } else if (!duplicateScan.scan_available && duplicateScan.scan_note) {
       notes.push(duplicateScan.scan_note);
     }
-    return [...new Set(duplicateScan.suspects.map(suspect => suspect.journal_id))];
+    return duplicateScan.suspects.map(({ journal_id, dimension_id, amount }) => ({ journal_id, dimension_id, amount }));
   };
   // A live journal whose document_number or title carries this invoice number
   // (e.g. a manual prepayment journal `ETR1:EE1966453`) may already book this
@@ -435,7 +435,8 @@ export async function createAndMaybeMatchPurchaseInvoice(
   };
   // Both scans run before any hold so a held row reports both id lists.
   const holdIfAlreadyBooked = async () => {
-    const suspects = await appendIntakeDuplicateNotes();
+    const postings = await appendIntakeDuplicateNotes();
+    const suspects = [...new Set(postings.map(s => s.journal_id))];
     const { hits: referencing, unavailable: referenceScanUnavailable } = await findReferencingJournals();
     if (suspects.length === 0 && referencing.length === 0 && !referenceScanUnavailable) return undefined;
     if (suspects.length > 0) {
@@ -462,7 +463,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
     return {
       notes,
       status: "needs_review" as const,
-      ...(suspects.length > 0 ? { possible_duplicate_journal_ids: suspects } : {}),
+      ...(suspects.length > 0 ? { possible_duplicate_journal_ids: suspects, possible_duplicate_postings: postings } : {}),
       ...(referenceScanUnavailable ? { journal_reference_scan_unavailable: true } : {}),
       ...(referencingIds.length > 0
         ? {
@@ -624,11 +625,11 @@ export async function createAndMaybeMatchPurchaseInvoice(
 
     const discardFailure = await discardAndReport(api, createdInvoice, notes, {
       reason,
-      onDiscarded: (invoiceId, outcome) => `${outcome === "deleted" ? "Deleted unconfirmed" : "Invalidated"} created purchase invoice ${invoiceId} because ${reason}: ${wrappedMessage}.`,
+      onDiscarded: invoiceId => `Deleted unconfirmed created purchase invoice ${invoiceId} because ${reason}: ${wrappedMessage}.`,
       onDiscardFailed: (invoiceId, failedMessage) =>
-        `Created purchase invoice ${invoiceId} could not be removed after ${reason}: ${wrappedMessage}. ` +
-        `Automatic cleanup also failed: ${wrapUntrustedOcr(failedMessage) ?? failedMessage}. ` +
-        `Check it with get_purchase_invoice; delete it with delete_purchase_invoice if it is unconfirmed (invalidate_purchase_invoice if confirmed).`,
+        `Purchase invoice ${invoiceId} needs review after ${reason}: ${wrappedMessage}. ` +
+        `Deletion was not confirmed: ${wrapUntrustedOcr(failedMessage) ?? failedMessage}. ` +
+        "Check the invoice status and attachments with a fresh read before any new plan. Automatic retry is forbidden.",
     });
     if (!discardFailure) {
       return {
@@ -637,22 +638,21 @@ export async function createAndMaybeMatchPurchaseInvoice(
         error: message,
       };
     }
+    const cleanupError = discardFailure.error;
+    const creation_partial: NonNullable<ReceiptBatchFileResult["creation_partial"]> = {
+      created_invoice_id: createdInvoice.id, mutation_occurred: true, automatic_retry_forbidden: true,
+      cleanup: cleanupError instanceof PurchaseInvoiceDraftVerificationError || classifyMutationFailure(cleanupError) === "definitive"
+        ? "failed" : "unknown",
+      follow_up: describe(error), cleanup_error: describe(cleanupError),
+    };
     return {
-      notes,
-      status: "failed" as const,
-      error: `${message}; automatic cleanup failed: ${discardFailure}`,
-      created_invoice: {
-        id: createdInvoice.id,
-        number: createdInvoice.number,
-        status: createdInvoice.status,
-        confirmed: false,
-        uploaded_document: uploadedDocument,
-      },
+      notes, status: "needs_review" as const, creation_partial,
+      created_invoice: { id: createdInvoice.id, number: createdInvoice.number },
     };
   };
 
   // Keep duplicate scans, create/readback, upload and upload-failure cleanup in
-  // one FIFO. A waiter must not mistake a soon-to-be-invalidated draft for the
+  // one FIFO. A waiter must not mistake a soon-to-be-deleted draft for the
   // completed intake of the first writer.
   const creationOutcome = await withPurchaseDocumentLock(api, snapshot.sha256, async ownerHold => {
     if (ownerHold) return { notes: [...notes, ownerHold.message], status: "needs_review" as const, owner_receipt_hold: ownerHold };

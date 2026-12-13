@@ -142,18 +142,19 @@ describe("uploadSourceDocumentOrDelete", () => {
     const mock = api(async () => { throw new Error("upload failed"); }, async () => { throw new Error("delete timed out"); });
     const failure = await uploadSourceDocumentOrDelete(mock as never, 7, "a.pdf", "QQ==", "process_accounting_document");
     expect(failure).toContain("delete timed out");
-    expect(failure).toContain("delete_purchase_invoice (id 7)");
+    expect(failure).toContain("deletion outcome is unknown");
+    expect(failure).toContain("fresh");
+    expect(failure).not.toContain("Delete it");
     expect(mock.purchaseInvoices.uploadDocument.mock.calls).toEqual([[7, "a.pdf", "QQ=="]]);
     expect(mock.purchaseInvoices.delete.mock.calls).toEqual([[7]]);
     expect(mock.purchaseInvoices.invalidate).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
   });
 
-  it("reports both failures and names delete_purchase_invoice when the deletion also fails", async () => {
+  it("reports both errors without assuming an unknown thrown value means the draft survived", async () => {
     const mock = api(async () => { throw new Error("boom"); }, async () => { throw "nope"; });
     expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf"))
-      .toBe("Purchase invoice 5 was created but source document upload failed: boom. Automatic deletion of the unconfirmed draft also failed: nope. " +
-        "Delete it with delete_purchase_invoice (id 5) before any new attempt.");
+      .toMatch(/invoice 5.*boom.*deletion outcome is unknown.*nope.*fresh/);
     expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   });
 });

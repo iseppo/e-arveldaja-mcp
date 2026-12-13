@@ -1,4 +1,5 @@
 import type { InvoiceExtractionFallback } from "./invoice-extraction-fallback.js";
+import { describeIntakePostings } from "./documents/duplicate-evidence.js";
 import { classifyExpenseForVat } from "./estonian-tax-rules.js";
 import { capUntrustedText, wrapUntrustedOcr } from "./mcp-json.js";
 import { currentToolProfile, isToolVisibleForProfile } from "./tool-profile.js";
@@ -205,6 +206,7 @@ export function buildReceiptReviewGuidance(params: {
   llmFallback?: InvoiceExtractionFallback;
   /** Journals that may already book this receipt's cash outflow (receipt_batch hold). */
   possibleDuplicateJournalIds?: readonly number[];
+  possibleDuplicatePostings?: readonly { journal_id: number; amount: number | null }[];
   /** Live journals already referencing this receipt's invoice number (receipt_batch hold). */
   referencingJournalIds?: readonly number[];
   /** The journal reference scan was unavailable twice (receipt_batch hold). */
@@ -216,6 +218,7 @@ export function buildReceiptReviewGuidance(params: {
     params.notes.join(" "),
   );
   const missingFields = params.llmFallback?.missing_required_fields ?? [];
+  const postingEvidence = describeIntakePostings(params.possibleDuplicatePostings ?? []);
 
   if (params.referencingJournalIds && params.referencingJournalIds.length > 0) {
     const ids = params.referencingJournalIds.join(", ");
@@ -225,7 +228,7 @@ export function buildReceiptReviewGuidance(params: {
     return {
       recommendation: `Recommendation: do not create this invoice. Journal(s) ${ids} already reference this document's invoice number, so it may already be booked. ` +
         "If so, attach the document to that journal (attach_document entity_type=journal on the standard surface, or in the e-arveldaja UI) instead of creating an invoice." +
-        (cashIds !== undefined ? ` The same cash outflow may also be booked by journal(s) ${cashIds}.` : ""),
+        (postingEvidence ? ` ${postingEvidence}` : cashIds !== undefined ? ` The same cash outflow may also be booked by journal(s) ${cashIds}.` : ""),
       compliance_basis: [BASIS_RPS_DOCUMENT],
       follow_up_questions: [
         `Is journal ${ids} this document's booking?`,
@@ -236,11 +239,11 @@ export function buildReceiptReviewGuidance(params: {
   if (params.possibleDuplicateJournalIds && params.possibleDuplicateJournalIds.length > 0) {
     const ids = params.possibleDuplicateJournalIds.join(", ");
     return {
-      recommendation: `Recommendation: do not create this invoice yet. The same cash outflow may already be booked by journal(s) ${ids}. ` +
+      recommendation: `Recommendation: do not create this invoice yet. ${postingEvidence || `The same cash outflow may already be booked by journal(s) ${ids}.`} ` +
         "If that journal is this payment, attach the document to it instead; if this is a separate payment, book this one document on its own (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface).",
       compliance_basis: [BASIS_RPS_DOCUMENT],
       follow_up_questions: [
-        `Is journal ${ids} the payment for this document, or a separate payment of the same amount?`,
+        `After checking the EUR values, does any posting in journal(s) ${ids} pay for this document?`,
       ],
     };
   }

@@ -413,7 +413,7 @@ export interface WiseInvoiceFixCandidate {
   proposed_action: string;
   /** The correction the operator may apply by hand. Advisory only: the Wise
    * import never modifies a confirmed purchase invoice. */
-  proposed_correction: { currency_rate: number; base_gross_price: number } | { gross_price: number };
+  proposed_correction?: { currency_rate: number; base_gross_price: number } | { gross_price: number };
   result?: "advisory" | "ambiguous_skipped";
   current_object_state: PurchaseInvoice;
 }

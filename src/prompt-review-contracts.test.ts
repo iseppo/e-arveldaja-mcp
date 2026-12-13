@@ -64,11 +64,14 @@ describe("CAMT and reference instructions follow the public response/API", () =>
     const text = body("import-wise", profile);
     expect(text).toContain("only the invoice FX advice shown in the response");
     expect(text).toContain("Import approval never authorizes an invoice change");
+    expect(text).toContain("multiple payments can match one invoice");
     expect(text).not.toContain("each advisory invoice FX correction");
     if (profile.startsWith("guided")) {
       expect(text).toContain("summary.counts.invoice_currency_fixes");
       expect(text).toContain("including ambiguous matches");
       expect(text).toContain("wise_invoice_currency_advisory");
+      expect(text).toContain("wise_invoice_currency_ambiguous");
+      expect(text).toContain("match the payment manually");
       expect(text).toContain("Do not infer missing corrections");
       expect(text).toContain("Neither plan pages nor operation details");
       expect(text).not.toContain("import_wise_transactions");

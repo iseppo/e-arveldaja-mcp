@@ -13,7 +13,7 @@ import { type ApiContext, parsePurchaseInvoiceItems, jsonObjectArrayInput, coerc
 import type { Client, PurchaseInvoice, CreatePurchaseInvoiceData } from "../types/api.js";
 import { InvoiceCreationError, previewPurchaseInvoiceTotals, type CreatedDraftCleanup } from "../api/purchase-invoices.api.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
-import { hasIntakePostingSuspects } from "../documents/duplicate-evidence.js";
+import { describeIntakePostings, hasIntakePostingSuspects } from "../documents/duplicate-evidence.js";
 import { draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { issuePurchaseInvoiceConfirmPlan } from "../purchase-invoice-confirm-plan.js";
 import { applyPurchaseVatDefaultsAndValidateDimensions, getPurchaseArticlesWithVat, refuseNonVatItemsWithVatFields } from "./purchase-vat-defaults.js";
@@ -667,7 +667,7 @@ export type CreatePurchaseInvoiceFromPdfFailurePayload = {
   mutation_occurred?: boolean;
   automatic_retry_forbidden?: true;
   next_action?: string;
-  details?: string[] | Array<{ journal_id: number; journal_title: string; date: string; amount: number | null }>;
+  details?: string[] | Array<{ journal_id: number; journal_title: string; date: string; amount: number | null; dimension_id: number | null }>;
   existing_invoice_ids?: number[];
   conflicting_journal_ids?: number[];
   invoice_id?: number;
@@ -858,7 +858,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       const journalReferenceScan = await checkJournalReferences(api, [params.invoice_number]);
 
       if (params.block_on_duplicate === true && hasIntakePostingSuspects(duplicateScan)) {
-        const journalIds = duplicateScan.suspects.map(s => s.journal_id);
+        const journalIds = [...new Set(duplicateScan.suspects.map(s => s.journal_id))];
         return toolError({
           error: "Possible duplicate bank posting",
           category: "possible_duplicate_posting",
@@ -868,8 +868,9 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
             journal_title: wrapUntrustedOcr(s.journal_title) ?? "",
             date: s.date,
             amount: s.amount,
+            dimension_id: s.dimension_id,
           })),
-          next_action: `Verify journal(s) ${journalIds.join(", ")} before creating this purchase invoice. Keep it held while any of them may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed journal is a different movement and the owner explicitly approves the separate booking.`,
+          next_action: `${describeIntakePostings(duplicateScan.suspects)} Keep this invoice held while any listed posting may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed posting is a different movement and the owner explicitly approves the separate booking.`,
         } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
 
@@ -899,7 +900,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
 
       const uploadFailure = await uploadSourceDocumentOrDelete(api, result.id, documentUpload.fileName, documentUpload.contentsBase64, "create_purchase_invoice_from_pdf");
       if (uploadFailure !== undefined) {
-        return toolError({ error: uploadFailure, invoice_id: result.id } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+        return toolError({ error: uploadFailure, invoice_id: result.id, mutation_occurred: true, retry: "never", automatic_retry_forbidden: true } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
 
       logDocumentPurchaseInvoiceAudit({

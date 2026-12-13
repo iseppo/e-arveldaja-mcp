@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { withOwnedFileLock } from "./file-lock.js";
+import { poolConnectionIdentity } from "./lightyear/connection-identity.js";
 import { MutationIndeterminateError, classifyMutationFailure } from "./mutation-outcome.js";
 import { roundMoney } from "./money.js";
 import {
@@ -312,7 +313,11 @@ export class BookingGuard {
     payload: Omit<Partial<Journal>, "document_number">,
     opts?: CreateOnceOptions,
   ): Promise<CreateOnceResult> {
-    return withBookingKeyLock(this.api.journals.connectionFingerprint, key, async () => {
+    const fingerprint = this.api.journals.connectionFingerprint;
+    // Ordinary LY commands need the same cross-key exclusion as pool commands,
+    // including commands with no pool lock at all.
+    const scope = key.ns === "LY" || key.ns === "LY-FX" ? poolConnectionIdentity(fingerprint) : fingerprint;
+    return withBookingKeyLock(scope, key, async () => {
       const liveness = opts?.liveness ?? "not_deleted";
       const wantConfirm = opts?.confirm !== false;
       const businessKey = formatDocNumber(key);

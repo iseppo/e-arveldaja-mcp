@@ -4817,6 +4817,7 @@ describe("wise import tool", () => {
       expect(payload.invoice_currency_fixes!.candidates).toHaveLength(2);
       for (const candidate of payload.invoice_currency_fixes!.candidates) {
         expect(candidate.result).toBe("ambiguous_skipped");
+        expect(candidate).not.toHaveProperty("proposed_correction");
         // The ambiguous prose must wrap the raw counterparty, not relay it.
         expect(candidate.proposed_action).toContain("UNTRUSTED_OCR_START:");
         expect(candidate.proposed_action).toContain(evil);

@@ -2,6 +2,17 @@ import type { checkIntakeCashDuplicates } from "../bank-posting-duplicate-guard.
 import type { PurchaseInvoice } from "../types/api.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 
+/** One journal can have both a verified match and an unvalued movement. */
+export function describeIntakePostings(rows: readonly { journal_id: number; amount: number | null }[]): string {
+  const ids = (verified: boolean) => [...new Set(rows.filter(row => (row.amount !== null) === verified).map(row => row.journal_id))].join(", ");
+  const matches = ids(true);
+  const unknown = ids(false);
+  return [
+    matches && `Journal(s) ${matches} have a matching EUR amount. Verify the payment identity.`,
+    unknown && `Journal(s) ${unknown} have an outflow with no verified EUR amount (amount null). Check the valuation before booking.`,
+  ].filter(Boolean).join(" ");
+}
+
 /** A false result can also mean unavailable or skipped. Keep those notes on the scan. */
 export function hasIntakePostingSuspects(scan: Awaited<ReturnType<typeof checkIntakeCashDuplicates>>): boolean {
   return scan.scan_available === true && !scan.skipped_no_eur_amount && scan.suspects.length > 0;

@@ -631,8 +631,12 @@ function summarizeAutopilotToolResult(
       const invoiceFixFollowUps: AutopilotFollowUp[] = preview.invoiceFixCandidates.map(fix => ({
         id: wiseReviewId("wise_invoice_currency_advisory", fix.wise_id, String(fix.invoice_id)),
         source: tool,
-        summary: `Wise row ${fix.wise_id} settles invoice ${fix.invoice_number}: ${fix.proposed_action}`,
-        recommendation: "Advisory only: the Wise import does not change the invoice. Apply the correction by hand if it is right.",
+        summary: fix.result === "ambiguous_skipped"
+          ? `Wise row ${fix.wise_id} has an ambiguous match with invoice ID ${fix.invoice_id} (${fix.invoice_number}). The payment or invoice has multiple possible matches.`
+          : `Wise row ${fix.wise_id} may match invoice ${fix.invoice_number}: ${fix.proposed_action}`,
+        recommendation: fix.result === "ambiguous_skipped"
+          ? "Ask the owner to match this payment manually before making any changes. No correction is proposed."
+          : "Advisory only: the Wise import does not change the invoice. Apply the correction by hand if it is right.",
       }));
       return {
         summary: `Wise dry run would create ${created} transaction(s), skip ${skipped}, and report ${errorCount} error(s).`,

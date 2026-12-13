@@ -1,6 +1,7 @@
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { PurchaseInvoiceItem } from "../types/api.js";
 import { logAudit } from "../audit-log.js";
+import { draftDeletionFailure } from "../api/purchase-invoices.api.js";
 import { log } from "../logger.js";
 import { recordReceiptAttachmentDigest, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
 
@@ -33,9 +34,8 @@ export async function uploadSourceDocumentOrDelete(
     try {
       await api.purchaseInvoices.delete(invoiceId);
     } catch (deleteError: unknown) {
-      const deleteMessage = deleteError instanceof Error ? deleteError.message : String(deleteError);
       return `Purchase invoice ${invoiceId} was created but source document upload failed: ${message}. ` +
-        `Automatic deletion of the unconfirmed draft also failed: ${deleteMessage}. Delete it with delete_purchase_invoice (id ${invoiceId}) before any new attempt.`;
+        draftDeletionFailure(invoiceId, deleteError);
     }
     // A deleted draft leaves no trace in e-arveldaja: the local audit log is the record.
     logAudit({ tool, action: "DELETED", entity_type: "purchase_invoice", entity_id: invoiceId,

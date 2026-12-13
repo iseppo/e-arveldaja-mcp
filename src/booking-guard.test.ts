@@ -16,6 +16,7 @@ import {
 import { HttpError } from "./http-client.js";
 import { MutationIndeterminateError } from "./mutation-outcome.js";
 import { withOwnedFileLock } from "./file-lock.js";
+import { initAccountingRulesConnection } from "./accounting-rules.js";
 import type { ApiContext } from "./tools/crud-tools.js";
 import type { Journal, Posting } from "./types/api.js";
 
@@ -224,6 +225,26 @@ describe("BookingGuard Lane A — find", () => {
 // ---- Lane A: createJournalOnce -----------------------------------------
 
 describe("BookingGuard Lane A — createJournalOnce", () => {
+  it.each(["LY", "LY-FX"] as const)("serializes %s across verified credentials of the same ledger", async ns => {
+    const { api, create } = setup({ createImpl: async () => {
+      await new Promise(resolve => setTimeout(resolve, 70));
+      return { created_object_id: 7 };
+    } });
+    const first = api.journals.connectionFingerprint;
+    const second = "rotated";
+    initAccountingRulesConnection(() => ({ name: "test", stableIdentity: first, company: { key: "server-company", fingerprints: [first, second] } }));
+    try {
+      const guards = await Promise.all([first, second].map(connectionFingerprint => BookingGuard.load({
+        ...api, journals: { ...api.journals, connectionFingerprint },
+      } as ApiContext)));
+      const results = await Promise.all(guards.map(g => g.createJournalOnce({ ns, id: "shared" },
+        { effective_date: "2026-01-01", postings: [] }, { confirm: false })));
+      expect(create).toHaveBeenCalledOnce();
+      expect(results.map(r => r.status).sort()).toEqual(["created", "duplicate"]);
+    } finally {
+      initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" }));
+    }
+  });
   it("creates, stamps the document_number, confirms, and records", async () => {
     const { api, create, confirm } = setup({ createResult: { created_object_id: 555 } });
     const guard = await BookingGuard.load(api);

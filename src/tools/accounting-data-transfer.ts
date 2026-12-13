@@ -34,7 +34,7 @@ import { resetStatementBalanceCache } from "../statement-balance-store.js";
 import { receiptAttachmentDigestStore, RECEIPT_ATTACHMENT_DIGEST_FILE } from "../receipts/attachment-digest-store.js";
 import { camtReviewAcknowledgementStore, CAMT_REVIEW_ACKNOWLEDGEMENT_FILE } from "../camt/review-acknowledgement-store.js";
 import { limitedVatStore, LIMITED_VAT_STORE_FILE } from "../company-vat-status.js";
-import { defaultUsdPoolStore, rebindUsdPoolRecords, revaluationRecoveryTargets, usdPoolRecordKey, USD_POOL_STORE_FILE, type UsdPoolRecord } from "../lightyear/usd-pool.js";
+import { defaultUsdPoolStore, rebindUsdPoolRecords, revaluationRecoveryTargets, usdPoolRecordKey, USD_POOL_STORE_FILE, UsdPoolRebindError, withUsdHistoryLock, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -413,11 +413,17 @@ export interface ImportStateStorePlan {
   hold?: "state_store_exists" | "state_store_server_mismatch" | "usd_pool_identity_conflict";
   archive_file?: string;
   retained_intents?: number;
+  conflict?: {
+    reason: UsdPoolRebindError["reason"] | "pending_attempt" | "checkpoint_conflict" | "invalid_history";
+    source: "local" | "export" | "combined";
+    record_number?: number;
+  };
   imported_records: number;
   local_records: number;
 }
 
 interface ImportPlan {
+  legacyMigration?: { concept_count: number; archive_if_absent: boolean };
   rules: ImportRuleFilePlan[];
   state: ImportStateStorePlan[];
   ruleWrites: Array<{ rel: string; content: string }>;
@@ -433,7 +439,7 @@ export interface AccountingDataImportPreviewPayload {
   source: { exported_at: string; server: string; company: { name?: string; registry_code: string | null }; identity_basis: string };
   rule_files: ImportRuleFilePlan[];
   state_stores: ImportStateStorePlan[];
-  will_write: { rule_files: string[]; state_stores: StateStoreFile[] };
+  will_write: { rule_files: string[]; state_stores: StateStoreFile[]; legacy_migration?: ImportPlan["legacyMigration"] };
   held: Array<{ path: string; code: ImportHoldCode }>;
   diffs_truncated?: true;
   notes: string[];
@@ -539,45 +545,60 @@ function planUsdPool(
   const name = USD_POOL_STORE_FILE;
   const base = { name, imported_records: incoming.length, local_records: local.length } as const;
   const identity = getBundleRecordIdentity().stableIdentity;
-  const hold = () => {
-    plan.state.push({ ...base, status: local.length ? "differs" : "new", action: "held", hold: "usd_pool_identity_conflict" });
+  type Conflict = NonNullable<ImportStateStorePlan["conflict"]>;
+  const hold = (conflict: Conflict) => {
+    plan.state.push({ ...base, status: local.length ? "differs" : "new", action: "held", hold: "usd_pool_identity_conflict", conflict });
   };
+  const invalid = (source: Conflict["source"], error: unknown, index?: number) => hold(error instanceof UsdPoolRebindError
+    ? { source, reason: error.reason, record_number: (index ?? error.recordIndex) + 1 }
+    : { source, reason: "invalid_history" });
   const own = local as unknown as UsdPoolRecord[];
   let imported: UsdPoolRecord[];
   try {
     imported = rebindUsdPoolRecords(incoming as unknown as UsdPoolRecord[], identity);
-  } catch {
-    return hold();
+  } catch (error) {
+    return invalid("export", error);
   }
   const records = imported.map(row => ({ ...row }));
   let current: UsdPoolRecord[] | undefined;
   try {
     current = identity.startsWith("company:") ? rebindUsdPoolRecords(own, identity) : own;
-  } catch {
+  } catch (error) {
     // A conflicting destination cannot even be read by the booking store.
     // Allow recovery only from a separately reviewed, non-empty replacement.
-    if (!replace || !records.length) return hold();
+    if (!replace || !records.length) return invalid("local", error);
   }
   const byKey = new Map(imported.map(row => [usdPoolRecordKey(row), row]));
   let retained = 0;
   try {
-    for (const row of own) {
+    const previous: UsdPoolRecord[] = [];
+    for (const [index, row] of own.entries()) {
+      let normalized: UsdPoolRecord;
+      try {
+        // Even stores still scoped to an individual key must rebind any
+        // pending attempt before comparing it with the incoming history.
+        normalized = !current || (row.record === "event" && row.state === "intent")
+          ? rebindUsdPoolRecords([row], identity)[0]!
+          : current[index]!;
+      } catch (error) {
+        return invalid("local", error, index);
+      }
+      previous.push(normalized);
       if (row.record !== "event" || row.state !== "intent") continue;
-      const intent = rebindUsdPoolRecords([row], identity)[0]!;
+      const intent = normalized;
       const key = usdPoolRecordKey(intent);
       const existing = byKey.get(key);
       if (existing) {
-        if (canonicalPlanJson(existing) !== canonicalPlanJson(intent)) return hold();
+        if (canonicalPlanJson(existing) !== canonicalPlanJson(intent)) return hold({ source: "local", reason: "pending_attempt", record_number: index + 1 });
         continue;
       }
       byKey.set(key, intent);
       records.push({ ...intent });
       retained++;
     }
-    const previous = current ?? own.map(row => rebindUsdPoolRecords([row], identity)[0]!);
-    if (!revaluationRecoveryTargets(records, previous)) return hold();
-  } catch {
-    return hold();
+    if (!revaluationRecoveryTargets(records, previous)) return hold({ source: "combined", reason: "checkpoint_conflict" });
+  } catch (error) {
+    return invalid("combined", error);
   }
   if (!local.length) {
     if (records.length) plan.stateWrites.push({ name, records });
@@ -602,8 +623,21 @@ function planUsdPool(
 
 function usdPoolNotes(plan: ImportPlan): string[] {
   const store = plan.state.find(s => s.name === USD_POOL_STORE_FILE);
-  if (store?.hold === "usd_pool_identity_conflict") {
-    return ["The Lightyear USD pool is held. Review the competing histories and unresolved journal attempts. To recover, preview a reconciled export with lightyear-usd-pool.json in replace_state_stores. A conflict in the export or with a pending attempt still blocks that store."];
+  if (store?.conflict) {
+    const { source, reason, record_number } = store.conflict;
+    const problem = {
+      multiple_histories: "Multiple histories describe one account. Verify which history agrees with the journals.",
+      duplicate_record: "Two records share a key. Verify the source history before exporting again.",
+      invalid_pool_key: "The account identity is invalid. Check the broker account and dimension.",
+      checkpoint_mismatch: "The checkpoint belongs to a different account. Check the event and checkpoint together.",
+      pending_attempt: "A pending journal attempt differs from the export. Verify the journal and recover the attempt first.",
+      checkpoint_conflict: "A pending revaluation conflicts with a checkpoint. Verify the journal ID, date and postings before recovery.",
+      invalid_history: "The history could not be validated. Check the source records before retrying.",
+    }[reason];
+    const remedy = source === "local" && (reason === "multiple_histories" || reason === "duplicate_record")
+      ? " Preview a verified replacement export with lightyear-usd-pool.json in replace_state_stores."
+      : "";
+    return [`Lightyear USD pool held. ${problem} Check ${source} history${record_number ? ` record ${record_number}` : ""}.${remedy}`];
   }
   return store?.archive_file
     ? [`The replacement saves this company's previous USD pool records to a private archive in the rules directory (${store.archive_file}). It retains ${store.retained_intents} additional pending journal attempts for recovery. Check the selected history before approving.`]
@@ -785,9 +819,16 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
     } catch {
       throw new TransferRefusal("legacy_rules_unavailable", "Cannot migrate the active legacy rules. Check for unreadable or conflicting rules. Migration requires a regular bundle directory without links or special files.");
     }
+    const archiveAvailable = !!legacy && !existsSync(bundle.legacyFile + ".migrated");
     return {
-      digest: localDigest(bundle.dir, touchedRules, touchedState, legacy?.digest),
-      build: () => buildImportPlan(bundle.dir, doc, new Set(applyRuleFiles), new Set(replaceStateStores), serverMismatch, legacy),
+      digest: localDigest(bundle.dir, touchedRules, touchedState, legacy && `${legacy.digest}:${archiveAvailable}`),
+      build: () => {
+        const plan = buildImportPlan(bundle.dir, doc, new Set(applyRuleFiles), new Set(replaceStateStores), serverMismatch, legacy);
+        if (legacy && plan.ruleWrites.length) {
+          plan.legacyMigration = { concept_count: legacy.concepts.size, archive_if_absent: archiveAvailable };
+        }
+        return plan;
+      },
     };
   };
   const fileDigest = sha256(text);
@@ -844,11 +885,15 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
       },
       rule_files: plan.rules,
       state_stores: plan.state,
-      will_write: { rule_files: plan.ruleWrites.map(w => w.rel), state_stores: plan.stateWrites.map(w => w.name) },
+      will_write: { rule_files: plan.ruleWrites.map(w => w.rel), state_stores: plan.stateWrites.map(w => w.name),
+        ...(plan.legacyMigration ? { legacy_migration: plan.legacyMigration } : {}) },
       held,
       ...(truncated ? { diffs_truncated: true as const } : {}),
-      notes: [...notes, ...usdPoolNotes(plan)],
-      next_step_summary: "Show the owner what would be written and what is held. A held rule file is written only when named in apply_rule_files (the imported file then replaces the local one); a held state store only when named in replace_state_stores (this company's records in it are replaced). Change those lists by running the dry run again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
+      notes: [...notes, ...usdPoolNotes(plan), ...(plan.legacyMigration ? [
+        `Before importing, migrate the local legacy rules into the active bundle (${plan.legacyMigration.concept_count} concept files). ` +
+        (plan.legacyMigration.archive_if_absent ? "The original will be renamed with a .migrated suffix if possible." : "A .migrated archive already exists, so the original will remain in place."),
+      ] : [])],
+      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. For state_store_exists, replace_state_stores replaces this company's records. It cannot override a server mismatch or an unresolved USD pool conflict. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
     };
     return respond(payload);
   }
@@ -869,7 +914,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
   }
   let outcome: { plan: ImportPlan } | { drift: true };
   try {
-    outcome = withBundleLock(bundle.dir, () => {
+    const apply = () => withBundleLock(bundle.dir, () => {
       const snapshot = localSnapshot();
       if (snapshot.digest !== bound?.local_digest) return { drift: true as const };
       const plan = snapshot.build();
@@ -882,6 +927,11 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
       }
       return { plan };
     });
+    // Booking holds this lock across the live reads and the subsequent
+    // intent write. Revalidate the snapshot only after that sequence ends.
+    outcome = touchedState.includes(USD_POOL_STORE_FILE)
+      ? await withUsdHistoryLock(getBundleRecordIdentity().stableIdentity, async () => apply())
+      : apply();
   } catch (error) {
     resetStateCaches();
     if (error instanceof TransferRefusal) return refuse(error.code, error.message);

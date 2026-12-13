@@ -14,12 +14,12 @@ export async function loadPoolRecords(
   store: UsdPoolStore,
   key: PoolKey,
   inLock: boolean,
-): Promise<{ ok: true; records: ReturnType<UsdPoolStore["read"]> & object } | { ok: false; code: UsdPoolReviewCode }> {
+): Promise<{ ok: true; records: ReturnType<UsdPoolStore["read"]> & object } | { ok: false; code: UsdPoolReviewCode; detail?: string }> {
   if (store.read() === null) return { ok: false, code: "usd_pool_unavailable" };
   const recovered = inLock
     ? await recoverUsdPoolIntents(api, store, key)
     : await withUsdPoolLock(key, store, () => recoverUsdPoolIntents(api, store, key));
-  if (!recovered.ok) return { ok: false, code: recovered.code };
+  if (!recovered.ok) return recovered;
   const records = store.read();
   if (records === null) return { ok: false, code: "usd_pool_unavailable" };
   if (findTargetMismatch(records, key)) return { ok: false, code: "usd_pool_target_mismatch" };

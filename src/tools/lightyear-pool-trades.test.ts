@@ -21,7 +21,7 @@ import type { Journal } from "../types/api.js";
 import type { EcbFetch } from "../fx/ecb-rates.js";
 import { ecbResponse } from "../__fixtures__/lightyear-pool-harness.js";
 import { createUsdPoolStore, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
-import type { LightyearTradesPayload } from "./lightyear-investments.js";
+import type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-investments.js";
 import { parseCapitalGains } from "../lightyear/csv.js";
 import { BookingGuard } from "../booking-guard.js";
 
@@ -328,6 +328,28 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_prerequisite_failed");
   });
 
+  it("holds a distribution read back under a different id on execution and retry", async () => {
+    load([["01/04/2026 10:00:00", "DD-TESTDATE1", "AMD", "US0079031078", "Dividend", "0", "USD", "0", "100.00", "0", "0", "100.00", "0"]]);
+    const dist = setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions",
+      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610, fx_source: "ecb" },
+      { pool: [OPENING], fetch: rateFetch("1.25") });
+    const get = dist.api.journals.get.getMockImplementation()!;
+    dist.api.journals.get.mockImplementation(async id => ({ ...await get(id), id: 9999 }));
+    const { exec } = await dist.book();
+    const retry = await dist.book();
+    for (const { payload } of [exec, retry.dry, retry.exec]) {
+      expect(payload.blocked_journal_ids).toEqual([9001]);
+      expect(payload.pending_duplicate_journal_ids).toBeUndefined();
+      expect(payload.next_actions).toBeUndefined();
+    }
+    expect(dist.create).toHaveBeenCalledOnce();
+    dist.api.journals.get.mockImplementation(get);
+    const recovered = await dist.run({ dry_run: true });
+    expect(recovered.payload.pending_duplicate_journal_ids).toEqual([9001]);
+    expect(dist.store.records.find(row => row.record === "event")).toMatchObject({ state: "committed", journal_id: 9001 });
+    expect(dist.create).toHaveBeenCalledOnce();
+  });
+
   it("a logged pool journal moved to another effective date breaks the pool for later commands", async () => {
     // Opening 100 USD / €90 (Mar 31); the Apr 1 distribution logs +100 USD / €80. Its journal moved to Jun 1
     // must not still fund an Apr 20 purchase as if it were dated Apr 1.
@@ -612,8 +634,23 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(exec.payload.note).toMatch(/9001.*review/i);
     const retry = await env.book(withGains);
     expect(retry.exec.payload.pending_duplicate_journal_ids ?? []).not.toContain(9001);
+    expect(retry.exec.payload.blocked_journals).toMatchObject([{ journal_id: 9001, confirmation_blocked: true }]);
+    expect(retry.dry.payload.blocked_journal_ids).toEqual([9001]);
     expect(retry.exec.payload.note).toMatch(/9001.*review/i);
     expect(poolEvents(env)).toMatchObject([{ ref: "OR-TESTFCS", state: "intent" }]);
+  });
+
+  it("recovers a last trade's deferred booking even with no new pool commands", async () => {
+    load([S], [S_GAIN]);
+    const env = fcTool();
+    env.api.journals.get.mockRejectedValueOnce(new Error("momentary read failure"));
+    const { exec } = await env.book(withGains);
+    expect(exec.payload.blocked_journal_ids).toEqual([9001]);
+    const retry = await env.run({ ...withGains, dry_run: true });
+    expect(retry.payload.pending_duplicate_journal_ids).toEqual([9001]);
+    expect(retry.payload.next_actions).toBeUndefined();
+    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
+    expect(env.create).toHaveBeenCalledOnce();
   });
 
   it("T-FC2: a commit failure after the sell's journal is recovered on the next run without a second journal", async () => {

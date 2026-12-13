@@ -571,7 +571,8 @@ export async function runStatementBalanceCheck(
   const currency = closing.currency ?? "EUR";
   // The statement is authoritative for its own currency. Its observed close
   // can be saved without claiming the EUR ledger agrees with it.
-  let foreignClosing: StatementBalanceCheckResult["foreignClosing"];
+  let observedClosing: StatementBalanceCheckResult["observedClosing"];
+  let comparisonUnavailable = false;
   const notes: string[] = [];
   let check: StatementBalanceCheckResult["check"];
   try {
@@ -579,15 +580,15 @@ export async function runStatementBalanceCheck(
     // binding was validated upstream; this is a defensive re-read.
     const dimensions = await api.readonly.getAccountDimensions();
     const dimension = dimensions.find(entry => entry.id === accountsDimensionsId && !entry.is_deleted);
-    if (!dimension) return undefined;
+    if (!dimension) return { persisted: false, comparisonUnavailable: true, notes: ["Check the bank dimension before reconciling this statement."] };
     const direction = closing.direction === "DBIT" ? "DBIT" : closing.direction === "CRDT" ? "CRDT" : undefined;
+    observedClosing = {
+      dimension_id: accountsDimensionsId,
+      statement_currency: currency,
+      statement_closing_balance: roundMoney(direction === "DBIT" ? -Math.abs(closing.amount) : closing.amount),
+      balance_date: balanceDate,
+    };
     if (currency !== "EUR") {
-      foreignClosing = {
-        dimension_id: accountsDimensionsId,
-        statement_currency: currency,
-        statement_closing_balance: roundMoney(direction === "DBIT" ? -Math.abs(closing.amount) : closing.amount),
-        balance_date: balanceDate,
-      };
       notes.push(`FX reconciliation skipped. The statement closes in ${currency} and the ledger is in EUR.`);
     } else {
       check = await checkStatementClosingBalance(api, {
@@ -599,7 +600,10 @@ export async function runStatementBalanceCheck(
       });
     }
   } catch (error) {
-    return { persisted: false, notes: [`closing-balance check could not run: ${(error as Error).message}`] };
+    comparisonUnavailable = true;
+    notes.push(error instanceof Error && /^(transaction|posting)_eur_amount_unverified:/.test(error.message)
+      ? "Closing balance unverified. Check the EUR valuation of the bank postings and draft transactions before reconciling."
+      : "Closing balance unverified. Check the bank dimension and ledger availability, then repeat the comparison.");
   }
 
   // Dry-run suppression: the dry run reconciles BEFORE the statement's own
@@ -624,7 +628,7 @@ export async function runStatementBalanceCheck(
   }
 
   let persisted = false;
-  const observation = foreignClosing ?? check;
+  const observation = check ?? observedClosing;
   if (persist && observation) {
     try {
       const history = readStatementBalances();
@@ -653,7 +657,8 @@ export async function runStatementBalanceCheck(
     }
   }
 
-  return { check, ...(foreignClosing ? { foreignClosing } : {}), persisted, notes };
+  return { check, ...(!check && observedClosing ? { observedClosing } : {}),
+    ...(comparisonUnavailable ? { comparisonUnavailable: true } : {}), persisted, notes };
 }
 
 // --- Execute path ------------------------------------------------------------

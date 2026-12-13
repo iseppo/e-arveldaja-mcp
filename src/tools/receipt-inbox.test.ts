@@ -385,7 +385,10 @@ describe("createAndMaybeMatchPurchaseInvoice", () => {
       effective_date: "2026-03-22",
       registered: true,
       is_deleted: false,
-      postings: [{ accounts_id: 1020, type: "C", amount: 100, accounts_dimensions_id: 5001, is_deleted: false }],
+      postings: [
+        { accounts_id: 1020, type: "C", amount: 100, accounts_dimensions_id: 5001, is_deleted: false },
+        { accounts_id: 1020, type: "C", amount: 85, cl_currencies_id: "USD", accounts_dimensions_id: 5002, is_deleted: false },
+      ],
     };
     const api = {
       journals: { listAllWithPostings: vi.fn().mockResolvedValue([duplicateJournal]) },
@@ -417,6 +420,8 @@ describe("createAndMaybeMatchPurchaseInvoice", () => {
     expect(result.notes).toEqual(expect.arrayContaining([
       expect.stringContaining("POSSIBLE duplicate"),
       expect.stringContaining("Held: this cash outflow may already be booked by journal(s) 321."),
+      expect.stringContaining("no verified EUR amount"),
+      expect.stringContaining("100 € outflow"),
     ]));
   });
 

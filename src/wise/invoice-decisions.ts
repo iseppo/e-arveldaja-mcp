@@ -21,6 +21,8 @@ export function decideWiseInvoiceFixes(
   // invoices are CONFIRMED, so the import never modifies them — it reports the
   // proposed correction for the operator to apply deliberately.
   const invoiceFixCandidates: WiseInvoiceDecision[] = [];
+  // An invoice needing no change can still be the one this payment belongs to.
+  const alreadyAligned = new Set<WiseInvoiceDecision>();
 
   const paymentRows = eligible.filter(r => sourceDirectionForWiseDirection(r.direction) === "OUT" && bookedAmountForWiseRow(r) > 0);
   const unpaidInvoices: PurchaseInvoice[] = allPurchaseInvoices.filter(inv =>
@@ -57,20 +59,21 @@ export function decideWiseInvoiceFixes(
       const invGross = inv.gross_price;
       if (invGross === undefined || invGross === null) continue;
 
-      if (isForeignCardPayment && invCurrency === targetCurrency && Math.abs(invGross - targetAmount) < 0.01) {
+      // Preserve the open sub-cent window. Allow for subtraction error at
+      // the boundary (10.01 - 10 can be just below one cent).
+      const roundingError = Number.EPSILON * Math.max(Math.abs(invGross), targetAmount, 1);
+      if (isForeignCardPayment && invCurrency === targetCurrency &&
+          Math.abs(invGross - targetAmount) + roundingError < 0.01) {
         // e-arveldaja currency_rate is FOREIGN units per 1 EUR (ECB
         // convention): the EUR-funded card payment's rate is target / source.
         const wiseRate = roundTo(targetAmount / sourceAmount, 6);
         const proposedBaseGross = roundMoney(sourceAmount);
-        // Idempotency: skip when the invoice already carries the Wise
-        // settlement values (within 1 cent for base_gross and 6dp for
-        // rate) so a re-imported CSV does not re-update the same row.
+        // Compare at the precision of the proposed values.
         const currentBaseGross = inv.base_gross_price ?? undefined;
         const currentRate = inv.currency_rate ?? undefined;
-        const baseGrossMatches = currentBaseGross !== undefined && Math.abs(roundMoney(currentBaseGross) - proposedBaseGross) < 0.01;
-        const rateMatches = currentRate !== undefined && Math.abs(roundTo(currentRate, 6) - wiseRate) < 1e-6;
-        if (baseGrossMatches && rateMatches) continue;
-        invoiceFixCandidates.push({
+        const baseGrossMatches = currentBaseGross !== undefined && roundMoney(currentBaseGross) === proposedBaseGross;
+        const rateMatches = currentRate !== undefined && roundTo(currentRate, 6) === wiseRate;
+        const candidate: WiseInvoiceDecision = {
           row_index: row.rowIndex,
           wise_id: row.id,
           date,
@@ -88,7 +91,9 @@ export function decideWiseInvoiceFixes(
           category: "foreign_currency_lock",
           proposed_correction: { currency_rate: wiseRate, base_gross_price: proposedBaseGross },
           current_object_state: inv,
-        });
+        };
+        invoiceFixCandidates.push(candidate);
+        if (baseGrossMatches && rateMatches) alreadyAligned.add(candidate);
       } else {
         // sourceAmount is only a EUR figure when the row was FUNDED in EUR — the
         // sibling foreign_currency_lock branch establishes that via
@@ -99,8 +104,8 @@ export function decideWiseInvoiceFixes(
         // proposes overwriting a confirmed invoice's gross_price with a
         // foreign-currency number relabelled EUR (source_amount_eur, rate 1).
         const eurDiff = roundMoney(invGross - sourceAmount);
-        if (sourceCurrency === "EUR" && invCurrency === "EUR" && eurDiff !== 0 && Math.abs(eurDiff) < 0.10) {
-          invoiceFixCandidates.push({
+        if (sourceCurrency === "EUR" && invCurrency === "EUR" && Math.abs(eurDiff) < 0.10) {
+          const candidate: WiseInvoiceDecision = {
             row_index: row.rowIndex,
             wise_id: row.id,
             date,
@@ -119,23 +124,26 @@ export function decideWiseInvoiceFixes(
             difference: eurDiff,
             proposed_correction: { gross_price: roundMoney(sourceAmount) },
             current_object_state: inv,
-          });
+          };
+          invoiceFixCandidates.push(candidate);
+          if (eurDiff === 0) alreadyAligned.add(candidate);
         }
       }
     }
   }
 
-  // Ambiguity guard: when one Wise row matches multiple unpaid invoices for the
-  // same supplier+amount+date window, do not pick — flag both as
-  // ambiguous_skipped and let the operator resolve manually. The
-  // supplier-name OCR wrap for the ambiguous prose lives in the presenter.
+  // Only advise on a one-to-one match, counting aligned alternatives on
+  // both sides before dropping already-correct single matches.
   const candidatesByWiseId = new Map<string, number>();
+  const candidatesByInvoiceId = new Map<number, number>();
   for (const fix of invoiceFixCandidates) {
     candidatesByWiseId.set(fix.wise_id, (candidatesByWiseId.get(fix.wise_id) ?? 0) + 1);
+    candidatesByInvoiceId.set(fix.invoice_id, (candidatesByInvoiceId.get(fix.invoice_id) ?? 0) + 1);
   }
   for (const fix of invoiceFixCandidates) {
-    fix.result = (candidatesByWiseId.get(fix.wise_id) ?? 0) > 1 ? "ambiguous_skipped" : "advisory";
+    const unique = candidatesByWiseId.get(fix.wise_id) === 1 && candidatesByInvoiceId.get(fix.invoice_id) === 1;
+    fix.result = unique ? "advisory" : "ambiguous_skipped";
   }
 
-  return invoiceFixCandidates;
+  return invoiceFixCandidates.filter(fix => fix.result === "ambiguous_skipped" || !alreadyAligned.has(fix));
 }

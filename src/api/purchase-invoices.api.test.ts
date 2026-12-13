@@ -430,7 +430,7 @@ describe("PurchaseInvoicesApi.createAndSetTotals", () => {
     });
     const del = vi.fn().mockImplementation(onDelete);
     const api = new PurchaseInvoicesApi({ cacheNamespace: "test", post, get, patch, delete: del } as any);
-    return { api, post, patch, del };
+    return { api, post, patch, del, get };
   }
 
   it("deletes the unconfirmed draft (never invalidates it) when follow-up totals repair fails", async () => {
@@ -450,19 +450,36 @@ describe("PurchaseInvoicesApi.createAndSetTotals", () => {
     expect(patch).not.toHaveBeenCalledWith("/purchase_invoices/17/invalidate", {});
   });
 
+  it("requires a fresh read before any retry after an indeterminate draft deletion", async () => {
+    const { api, del } = followUpApi(async () => { throw new HttpError("timeout", "network", "DELETE", "/purchase_invoices/17"); });
+    const failure = await api.createAndSetTotals(followUpData, 24, 124, true).catch((error: unknown) => error) as InvoiceCreationError;
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(failure.cleanup).toBe("unknown");
+    expect(failure.message).toMatch(/deletion outcome is unknown.*fresh/);
+    expect(failure.next_actions).toEqual([expect.objectContaining({ tool: "get_purchase_invoice", args: { id: 17 } })]);
+  });
+
+  it("does not serve a cached draft after an external confirmation and a refused DELETE", async () => {
+    const { api, get } = followUpApi(async () => { throw new HttpError("confirmed", 409, "DELETE", "/purchase_invoices/17"); });
+    await expect(api.createAndSetTotals(followUpData, 24, 124, true)).rejects.toMatchObject({ cleanup: "failed" });
+    get.mockResolvedValue({ id: 17, status: "CONFIRMED" });
+    await expect(api.get(17)).resolves.toMatchObject({ status: "CONFIRMED" });
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
   it("names delete_purchase_invoice for the draft when the automatic deletion fails", async () => {
     const { api, del } = followUpApi(async () => { throw new HttpError("delete refused", 409, "DELETE", "/purchase_invoices/17"); });
 
     const failure = await api.createAndSetTotals(followUpData, 24, 124, true).catch((error: unknown) => error) as InvoiceCreationError;
     expect(del).toHaveBeenCalledTimes(1);
     expect(failure).toMatchObject({ invoiceId: 17, cleanup: "failed" });
-    expect(failure.message).toContain("Delete draft 17 with delete_purchase_invoice");
+    expect(failure.message).toContain("owner approves, use delete_purchase_invoice (id 17)");
     expect(failure.next_actions).toEqual([
-      expect.objectContaining({ tool: "delete_purchase_invoice", args: { id: 17 } }),
+      expect.objectContaining({ tool: "get_purchase_invoice", args: { id: 17 } }),
     ]);
     // The generic tool-error serializer (create_purchase_invoice rethrows) carries the field to the caller.
     const text = (toolError(failure).content[0] as { text: string }).text;
-    expect(text).toMatch(/next_actions\[1\][^\n]*\n\s*delete_purchase_invoice,17,/);
+    expect(text).toMatch(/next_actions\[1\][^\n]*\n\s*get_purchase_invoice,17,/);
   });
 });
 
@@ -477,12 +494,12 @@ describe("PurchaseInvoicesApi.discardCreatedInvoice", () => {
     expect(fake.invalidations()).toEqual([]);
   });
 
-  it("invalidates a registered invoice instead of deleting it", async () => {
+  it("leaves a registered invoice untouched after external confirmation", async () => {
     const fake = fakeEarveldaja();
     const id = fake.seed({ clients_id: 10, number: "PI-D2" }, []);
     fake.state.invoices.get(id)!.status = "CONFIRMED";
-    await expect(fake.purchaseInvoices.discardCreatedInvoice(id)).resolves.toBe("invalidated");
-    expect(fake.invalidations().map((call) => call.path)).toEqual([`/purchase_invoices/${id}/invalidate`]);
+    await expect(fake.purchaseInvoices.discardCreatedInvoice(id)).rejects.toMatchObject({ code: "draft_changed" });
+    expect(fake.invalidations()).toEqual([]);
     expect(fake.deletions()).toEqual([]);
   });
 });

@@ -1203,7 +1203,10 @@ describe("receipt batch typed operation", () => {
     mocked.readonly.getAccountDimensions = vi.fn().mockResolvedValue([{ id: 5001, accounts_id: 1020, title_est: "LHV EUR" }]);
     const suspect = {
       id: 556, title: "Tasumine", effective_date: "2026-03-20", registered: true, is_deleted: false,
-      postings: [{ accounts_id: 1020, type: "C", amount: 124, accounts_dimensions_id: 5001, is_deleted: false }],
+      postings: [
+        { accounts_id: 1020, type: "C", amount: 124, accounts_dimensions_id: 5001, is_deleted: false },
+        { accounts_id: 1020, type: "C", amount: 77, cl_currencies_id: "USD", accounts_dimensions_id: 5002, is_deleted: false },
+      ],
     };
     // Emulate the journals list cache: a read is served from the cache until
     // invalidateListCache drops it. The suspect is booked right after the second
@@ -1230,6 +1233,12 @@ describe("receipt batch typed operation", () => {
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     expect(result.status).toBe("needs_review");
     expect(result.possible_duplicate_journal_ids).toEqual([556]);
+    expect(result.possible_duplicate_postings).toEqual([
+      { journal_id: 556, dimension_id: 5001, amount: 124 },
+      { journal_id: 556, dimension_id: 5002, amount: null },
+    ]);
+    expect(result.review_guidance?.recommendation).toContain("no verified EUR amount");
+    expect(result.review_guidance?.follow_up_questions?.join(" ")).not.toContain("same amount");
     expect(result.review_guidance?.recommendation).toContain("556");
     expect(outcome.value.summary.possible_duplicate_review).toBe(1);
     // Invalidation order: projection drop, projection scan, pre-create drop, pre-create scan.

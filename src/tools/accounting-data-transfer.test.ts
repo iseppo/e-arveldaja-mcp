@@ -28,6 +28,7 @@ import {
 } from "../accounting-rules.js";
 import { limitedVatStore, readLimitedVatRecords, type LimitedVatStoreRecord } from "../company-vat-status.js";
 import { checkpointOrder, endOfDaySeconds } from "../lightyear/pool-order.js";
+import { withUsdPoolLock } from "../lightyear/usd-pool.js";
 import { defaultUsdPoolStore, poolConnectionIdentity, poolRecordsFor, validateUsdPool, type UsdPoolCheckpoint, type UsdPoolEvent } from "../lightyear/usd-pool.js";
 import { recordCompanyIdentity, resetCompanyIdentityState } from "../company-identity.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -168,6 +169,8 @@ describe("accounting_data_transfer export → import", () => {
     const plan = parseToolPayload<AccountingDataImportPreviewPayload>(text);
     expect(plan.held).toContainEqual({ path: "annual-report/cash-flow-category.md", code: "rule_file_differs" });
     expect(plan.rule_files.find(row => row.path === "annual-report/cash-flow-category.md")?.diff?.rows_only_local).toHaveLength(1);
+    expect(plan.notes.join(" ")).toMatch(/migrate.*legacy.*\.migrated/i);
+    expect(plan.will_write).toMatchObject({ legacy_migration: { concept_count: 1 } });
     expect(readFileSync(source, "utf8")).toBe(legacyRules);
     const executed = await tool.call({ mode: "import", file_path, execute: true, plan_handle: plan.plan_handle });
     expect(executed.result.isError).toBeFalsy();
@@ -175,6 +178,26 @@ describe("accounting_data_transfer export → import", () => {
     expect(getCashFlowCategoryRule(2420)).toBe("operating");
     expect(readLimitedVatRecords()).toEqual([limitedStatus]);
     expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Zone Media AS"))?.purchase_account_id).toBe(5230);
+  });
+
+  it("requires another preview when the legacy archive destination changes", async () => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const file_path = await exportFrom(ACME);
+    const dir = useMachine("b", "fp-b");
+    process.env.EARVELDAJA_RULES_DIR = join(dir, "bundle");
+    limitedVatStore.upsert([limitedStatus]);
+    const source = join(dir, "accounting-rules.md");
+    writeFileSync(source, legacyRules);
+    const { tool, text } = await dryRun(ACME, { file_path });
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    writeFileSync(source + ".migrated", "previous archive");
+    const result = await tool.call({ mode: "import", file_path, execute: true, plan_handle: plan.plan_handle });
+    expect(result.text).toContain("plan_drift");
+    expect(readFileSync(source, "utf8")).toBe(legacyRules);
+    expect(readFileSync(source + ".migrated", "utf8")).toBe("previous archive");
+    const next = await dryRun(ACME, { file_path });
+    expect(next.text).toContain("original will remain in place");
   });
 
   it("holds a changed legacy source even when the file replacement was approved", async () => {
@@ -254,6 +277,25 @@ describe("accounting_data_transfer export → import", () => {
     expect(readdirSync(target)).toEqual([]);
   });
 
+  it("waits for a booking and rechecks the approved history before importing", async () => {
+    useMachine("a", "fp-a");
+    defaultUsdPoolStore.upsert([usdOpening()]);
+    const file_path = await exportFrom(ACME);
+    useMachine("b", "fp-b");
+    const local = { ...usdOpening(), eur_cents: 7812 };
+    const { tool, text } = await dryRun(ACME, { file_path });
+    const { plan_handle } = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    const execute = () => tool.call({ mode: "import", file_path, execute: true, plan_handle });
+    let result!: ReturnType<typeof execute>;
+    await withUsdPoolLock(local.pool_key, defaultUsdPoolStore, async () => {
+      result = execute();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      defaultUsdPoolStore.upsert([local]);
+    });
+    expect((await result).text).toContain("plan_drift");
+    expect(defaultUsdPoolStore.read()).toEqual([local]);
+  });
+
   it("holds only the conflicting USD pool even with explicit replacement", async () => {
     useMachine("a", "fp-a");
     seedSource();
@@ -269,6 +311,9 @@ describe("accounting_data_transfer export → import", () => {
     const dry = await dryRun(ACME, args);
     const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
     expect(plan.held).toContainEqual({ path: "lightyear-usd-pool.json", code: "usd_pool_identity_conflict" });
+    expect(plan.state_stores.find(row => row.name === "lightyear-usd-pool.json"))
+      .toMatchObject({ conflict: { reason: "multiple_histories", source: "export", record_number: 2 } });
+    expect(plan.next_step_summary).toContain("cannot override");
     const executed = await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
     expect(executed.result.isError).toBeFalsy();
     expect(defaultUsdPoolStore.read()).toEqual([]);
@@ -371,6 +416,7 @@ describe("accounting_data_transfer export → import", () => {
     defaultUsdPoolStore.upsert([pending]);
     const dry = await dryRun(ACME, args);
     const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
+    expect(plan.notes.join(" ")).toMatch(/pending journal attempt.*record 1/i);
     expect(plan.held).toContainEqual({ path: "lightyear-usd-pool.json", code: "usd_pool_identity_conflict" });
     await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
     expect(defaultUsdPoolStore.read()).toEqual([pending]);

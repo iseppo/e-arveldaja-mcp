@@ -233,7 +233,8 @@ export interface CamtImportProjection {
 
 export interface StatementBalanceCheckResult {
   check?: StatementBalanceCheck;
-  foreignClosing?: Pick<StatementBalanceCheck, "dimension_id" | "statement_closing_balance" | "balance_date"> & {
+  comparisonUnavailable?: true;
+  observedClosing?: Pick<StatementBalanceCheck, "dimension_id" | "statement_closing_balance" | "balance_date"> & {
     statement_currency: string;
   };
   persisted: boolean;

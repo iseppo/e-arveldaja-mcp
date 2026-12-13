@@ -227,6 +227,18 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
     expect(env.created).toHaveLength(1);
   });
 
+  it.each(["balance", "rate", "usd"])("holds a same-date draft inconsistent with replay or stored valuation (%s)", async mode => {
+    const env = setup();
+    await env.book();
+    const cp = checkpointsOf(env.store.records)[0]!;
+    if (mode === "balance") env.store.upsert([opening(10000, 8903, "1.1232")]);
+    else env.store.upsert([{ ...cp, ...(mode === "rate" ? { rate: "1.15" } : { usd_cents: 10001 }) }]);
+    const retry = await env.run({ dry_run: true });
+    expect(retry.payload).toMatchObject({ status: "review", blocked_journal_ids: [9001] });
+    expect(retry.payload.pending_duplicate_journals).toBeUndefined();
+    expect(retry.payload.next_actions).toBeUndefined();
+  });
+
   it("a same-date retry still requires statement coverage since the preceding checkpoint", async () => {
     const env = setup();
     await env.book();
@@ -320,11 +332,33 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
     const exec = await env.run({ dry_run: false, plan_handle: dry.payload.plan_handle });
     expect(exec.payload.status).toBe("created");
     expect(exec.payload.usd_pool_notes?.[0]).toContain("usd_pool_commit_deferred");
+    expect(exec.payload.blocked_journal_ids).toEqual([9001]);
     expect(checkpointsOf(env.store.records)).toEqual([]);
     const retry = await env.run({ dry_run: true });
     expect(retry.payload.status).toBe("already_booked");
+    expect(retry.payload.pending_duplicate_journals).toMatchObject([{ journal_id: 9001, postings: [{ amount: 0.54 }, { amount: 0.54 }] }]);
+    expect(retry.payload.next_actions).toBeUndefined();
+    expect(retry.payload.note).toMatch(/approval/i);
+    env.ledger.get(9001)!.registered = true;
+    expect((await env.run()).payload.pending_duplicate_journals).toBeUndefined();
     expect(checkpointsOf(env.store.records)).toEqual([expect.objectContaining({ journal_id: 9001, fx_cents: 54 })]);
     expect(env.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a changed FX draft visible as blocked while recovery cannot verify it", async () => {
+    const env = setup();
+    const get = env.api.journals.get.getMockImplementation()!;
+    env.api.journals.get.mockImplementation(async id => {
+      const current = await get(id);
+      return id === 9001 ? { ...current, effective_date: "2026-11-01" } : current;
+    });
+    await env.book();
+    const retry = await env.run();
+    expect(retry.payload.status).toBe("review");
+    expect(retry.payload.blocked_journal_ids).toEqual([9001]);
+    expect(retry.payload.pending_duplicate_journal_ids).toBeUndefined();
+    expect(retry.payload.next_actions).toBeUndefined();
+    expect(env.create).toHaveBeenCalledOnce();
   });
 
   it("two Lightyear accounts get two document numbers", async () => {

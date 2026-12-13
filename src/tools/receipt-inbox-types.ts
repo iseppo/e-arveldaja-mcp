@@ -141,6 +141,8 @@ export interface ReceiptBatchFileResult {
   already_booked_candidates?: AlreadyBookedCandidate[];
   /** Journals that may already book this receipt's cash outflow; the row is held as needs_review. */
   possible_duplicate_journal_ids?: number[];
+  /** One journal may have both a matching EUR amount and another posting with unknown valuation. */
+  possible_duplicate_postings?: Array<{ journal_id: number; dimension_id: number | null; amount: number | null }>;
   /** Live journals whose document_number or title already carries this invoice number; the row is held as needs_review. */
   referencing_journal_ids?: number[];
   /** The journal reference scan was unavailable twice, so the row is held as needs_review (re-run, or book it on its own). */

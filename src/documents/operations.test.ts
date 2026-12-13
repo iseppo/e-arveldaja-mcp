@@ -478,16 +478,17 @@ describe("AccountingDocumentOperations.create", () => {
     expect(repeated.ok && repeated.value.blockers.map(b => b.code)).toContain("buyer_ownership_unverified");
   });
 
-  it("blocks a bank posting matching the derived EUR gross before guided create", async () => {
+  it.each(["EUR", "USD"])("blocks a %s bank posting before guided create and explains the valuation", async currency => {
     const { path, sha256, api, ops } = createSetup();
     const booking = { grossPrice: undefined, blockOnDuplicate: true };
     const handle = await prepareBookingHandle(ops, path, booking);
     api.readonly.getBankAccounts.mockResolvedValue([{ account_name_est: "LHV", account_no: "1", accounts_dimensions_id: 5001 }]);
     api.readonly.getAccountDimensions.mockResolvedValue([{ id: 5001, accounts_id: 1020, title_est: "LHV EUR" }]);
     api.journals.listAllWithPostings.mockResolvedValue([{ id: 555, effective_date: "2026-06-15", registered: true,
-      postings: [{ accounts_id: 1020, type: "C", amount: 12, accounts_dimensions_id: 5001, is_deleted: false }] }]);
+      postings: [{ accounts_id: 1020, type: "C", cl_currencies_id: currency, amount: 12, accounts_dimensions_id: 5001, is_deleted: false }] }]);
     const outcome = await ops.create({ ...baseCreateInput(path, sha256), ...booking, planHandle: handle });
     expect(outcome).toMatchObject({ ok: false, error: { code: "possible_duplicate_posting", message: expect.stringContaining("555") } });
+    if (!outcome.ok) expect(outcome.error.message).toContain(currency === "USD" ? "no verified EUR amount" : "matching EUR amount");
     expectNoWrites(api);
   });
 

@@ -1,4 +1,5 @@
 import type { HttpClient } from "../http-client.js";
+import { isDeepStrictEqual } from "node:util";
 import type { ApiFile, ApiResponse, PaginatedResponse } from "../types/api.js";
 import { Cache } from "../cache.js";
 import { log } from "../logger.js";
@@ -125,7 +126,9 @@ function validatePage<T>(response: unknown, requestedPage: number, pinnedLastPag
     !Number.isInteger(page.total_pages) ||
     (page.total_pages as number) < requestedPage
   ) {
-    throw new PaginationMetadataError(
+    const ErrorType = pinnedLastPage !== undefined && Number.isInteger(page.total_pages) && Number(page.total_pages) > 0
+      ? UnstablePageError : PaginationMetadataError;
+    throw new ErrorType(
       requestedPage,
       `total_pages must be a positive integer at least ${requestedPage}; received ${describeMetadataValue(page.total_pages)}`,
     );
@@ -275,7 +278,12 @@ export class BaseResource<T> {
       : undefined;
     const announced = previous?.current_page === requestedPage - 1 && previous.total_pages === requestedPage
       && Array.isArray(previous.items) && previous.items.length > 0;
-    return this.fetchPage(params, requestedPage, cacheKey, announced ? requestedPage : undefined);
+    try {
+      return await this.fetchPage(params, requestedPage, cacheKey, announced ? requestedPage : undefined, previous ? [previous] : []);
+    } catch (error) {
+      if (error instanceof UnstablePageError) this.invalidateListCache();
+      throw error;
+    }
   }
 
   /** Live (cache-bypassing) page read; the validated page is written back to the per-page cache. */
@@ -284,12 +292,27 @@ export class BaseResource<T> {
     requestedPage: number,
     cacheKey = this.listCacheKey(params),
     pinnedLastPage?: number,
+    observed: readonly PaginatedResponse<T>[] = [],
+    deadline = Infinity,
   ): Promise<PaginatedResponse<T>> {
     validateRequestedPage(requestedPage);
     const gen = cache.generation;
     const result = await this.client.get<PaginatedResponse<T>>(this.basePath, params as Record<string, string | number>);
     try {
       const validated = validatePage<T>(result, requestedPage, pinnedLastPage);
+      // An empty final page with a reset count can also mean a deletion
+      // shifted a row across any earlier boundary. Check the entire walk,
+      // or the preceding page for a single manual request, before caching.
+      if (requestedPage > 1 && result.total_pages === 1 && validated.items.length === 0) {
+        for (const previous of observed) {
+          if (Date.now() > deadline) throw new PaginationMetadataError(requestedPage, "pagination timed out during terminal page verification");
+          const page = previous.current_page;
+          const fresh = validatePage<T>(await this.client.get(this.basePath, { ...params, page }), page, pinnedLastPage);
+          if (fresh.total_pages !== previous.total_pages || !isDeepStrictEqual(fresh.items, previous.items)) {
+            throw new UnstablePageError(requestedPage, `page ${page} changed, restart from page 1`);
+          }
+        }
+      }
       cache.setIfSameGeneration(cacheKey, validated, gen, 120);
       return validated;
     } catch (error) {
@@ -363,6 +386,7 @@ export class BaseResource<T> {
     let page = 1;
     let totalPages = 1;
     let pinnedTotalPages: number | undefined;
+    const observed: PaginatedResponse<T>[] = [];
 
     try {
       do {
@@ -379,7 +403,8 @@ export class BaseResource<T> {
           );
         }
         const pageParams = { ...params, page };
-        const response = await this.fetchPage(pageParams, page, this.listCacheKey(pageParams), pinnedTotalPages);
+        const response = await this.fetchPage(pageParams, page, this.listCacheKey(pageParams), pinnedTotalPages, observed, deadline);
+        observed.push(response);
         if (pinnedTotalPages === undefined) {
           pinnedTotalPages = response.total_pages;
         } else if (response.total_pages !== pinnedTotalPages) {

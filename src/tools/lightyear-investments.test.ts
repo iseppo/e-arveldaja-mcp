@@ -6082,6 +6082,7 @@ describe("loadPendingDuplicateJournals", () => {
   });
 
   it.each([
+    [{ id: 8 }, "journal_id_changed"],
     [{ registered: true }, "registered_since_listing"],
     [{ is_deleted: true }, "deleted_since_listing"],
     [{ document_number: "LY:OR-9" }, "reference_changed"],

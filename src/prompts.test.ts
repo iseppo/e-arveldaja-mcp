@@ -638,6 +638,11 @@ describe("registerPrompts", () => {
     expect(guided).toContain("summary.plan_handle");
     expect(guided).not.toContain("process_camt053");
     expect(guided).not.toContain("confirm_transaction");
+    for (const prompt of [text, guided]) {
+      expect(prompt).toContain("camt_client_code_ambiguous");
+      expect(prompt).toContain("closing_balance_unverified");
+      expect(prompt).toContain("without reimporting booked rows");
+    }
   });
 
   it("keeps import-wise aligned with fee account handling and dry-run fields", async () => {

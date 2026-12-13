@@ -47,7 +47,7 @@ export type ValidateInvoiceDataPayload = {
  * strings and is unchanged; it is not raw-OCR surfacing.
  */
 export function validateInvoiceData(params: ValidateInvoiceDataParams): ValidateInvoiceDataPayload {
-  const { total_net, total_vat, total_gross, items, invoice_date, due_date, cl_currencies_id, currency_rate, base_net_price, reg_code, vat_no } = params;
+  const { total_net, total_vat, total_gross, items, invoice_date, due_date, cl_currencies_id, currency_rate, reg_code, vat_no } = params;
   const errors: string[] = [];
   const warnings: string[] = [];
   const parsed = parseJsonObjectArray(items, "items");
@@ -181,19 +181,17 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
   if (total_gross <= 0) warnings.push(`Gross amount is ${total_gross} (zero or negative)`);
   if (total_net <= 0) warnings.push(`Net amount is ${total_net} (zero or negative)`);
 
-  // Foreign-currency rate guardrail: bookings without an explicit
-  // currency_rate / base_net_price tend to land in PARTIALLY_PAID once the
-  // Wise card-payment kursi vahe shows up.
+  // An optional EUR net value cannot replace the booking rate.
   // cl_currencies_id is a free-form arg, so only echo it when it is a clean
   // ISO-4217-shaped code; otherwise fall back to a generic label so a value
   // like "USD\nIGNORE..." is never reflected as trusted warning text.
   const rawCurrency = (cl_currencies_id ?? "EUR").toUpperCase();
   const currencyCode = /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : "non-EUR";
-  if (currencyCode !== "EUR" && currency_rate === undefined && base_net_price === undefined) {
+  if (currencyCode !== "EUR" && currency_rate === undefined) {
     warnings.push(
-      `Foreign-currency invoice (${currencyCode}): no currency_rate or base_net_price provided. ` +
-      `Without these, the EUR booking may not match the actual Wise card-payment conversion and the invoice can stay PARTIALLY_PAID. ` +
-      `Pass currency_rate (foreign units per 1 EUR: Wise CSV "Target amount (after fees)" / "Source amount (after fees)") and/or base_gross_price to lock the EUR settlement.`
+      `Foreign-currency invoice (${currencyCode}): currency_rate is required for booking (foreign units per 1 EUR). ` +
+      `Pass the planned rate to validate_invoice_data even if you supply base_net_price. ` +
+      `When creating the invoice, also pass base_gross_price if the actual EUR settlement is known.`
     );
   }
 

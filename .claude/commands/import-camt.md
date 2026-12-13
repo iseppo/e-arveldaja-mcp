@@ -186,6 +186,8 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
 `result.statement_balance_check`
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->)
+- For `camt_client_code_ambiguous`, the entry is held. Check which active client owns the registry code, resolve the conflicting client records with the owner and preview again. Never choose by list order.
+- Report the import outcome separately from reconciliation. A foreign-currency statement close is informational because the ledger is in EUR. For `closing_balance_unverified` or `comparison_unavailable`, explain why the comparison failed and what to check. A saved statement balance alone does not prove that the ledger agrees. Repeat the comparison after resolving the issue without reimporting booked rows.
 - side effect: PROJECT (draft/unconfirmed) bank transactions created in e-arveldaja
 
 If the user does not explicitly approve, stop. The plan handle is not approval — never treat holding it as permission to execute.

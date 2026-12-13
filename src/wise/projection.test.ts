@@ -75,10 +75,47 @@ it("keeps invoice decisions ordered across both boundaries and groups by Wise ID
   expect(out.invoiceFixCandidates.map(fix => [fix.invoice_id, fix.result, fix.proposed_correction])).toEqual([
     [1, "ambiguous_skipped", { currency_rate: 1.143545, base_gross_price: 33.23 }],
     [4, "ambiguous_skipped", { gross_price: 33.23 }],
+    [7, "ambiguous_skipped", { gross_price: 33.23 }],
     [8, "ambiguous_skipped", { gross_price: 33.23 }],
+    [11, "ambiguous_skipped", { currency_rate: 1.143545, base_gross_price: 33.23 }],
   ]);
   for (const fix of out.invoiceFixCandidates) expect(fix.current_object_state).toBe(allPurchaseInvoices[fix.invoice_id - 1]);
   expect(project(rows, [], { allPurchaseInvoices: allPurchaseInvoices.slice(0, 1) }).invoiceFixCandidates[0]?.result).toBe("advisory");
+});
+
+it("includes already settled amounts in ambiguity checks and compares cents and six-place rates exactly", () => {
+  const row = { ...rowsOf(splitCard)[1]!, sourceAmount: 8, targetAmount: 10 };
+  const exact = {
+    id: 1, number: "A", client_name: "Hoster", create_date: "2026-07-05", status: "CONFIRMED",
+    cl_currencies_id: "USD", gross_price: 10, base_gross_price: 8, currency_rate: 1.25,
+  } as PurchaseInvoice;
+  const matches = (...allPurchaseInvoices: PurchaseInvoice[]) =>
+    project([row], [], { allPurchaseInvoices }).invoiceFixCandidates.map(f => [f.invoice_id, f.result]);
+  expect(matches(exact)).toEqual([]);
+  expect(matches(exact, { ...exact, id: 2, base_gross_price: 9 })).toEqual([[1, "ambiguous_skipped"], [2, "ambiguous_skipped"]]);
+  const eur = { ...exact, cl_currencies_id: "EUR", gross_price: 8 };
+  expect(matches(eur)).toEqual([]);
+  expect(matches(eur, { ...eur, id: 2, gross_price: 8.05 })).toEqual([[1, "ambiguous_skipped"], [2, "ambiguous_skipped"]]);
+  expect(matches({ ...exact, gross_price: 10.01, base_gross_price: 9 })).toEqual([]);
+  expect(matches({ ...exact, base_gross_price: 8.01 })).toEqual([[1, "advisory"]]);
+  expect(matches({ ...exact, currency_rate: 1.250001 })).toEqual([[1, "advisory"]]);
+});
+
+it("holds both payments when one invoice matches an exact and a nearby Wise payment", () => {
+  const rows = [8, 8.05].map((amount, index) => ({
+    ...rowsOf(splitCard)[1]!, rowIndex: index, id: "CARD_TRANSACTION-" + (101 + index),
+    sourceAmount: amount, targetAmount: amount, targetCurrency: "EUR", exchangeRate: 1,
+  }));
+  const invoice = {
+    id: 21, number: "B", client_name: "Hoster", create_date: "2026-07-05", status: "CONFIRMED",
+    cl_currencies_id: "EUR", gross_price: 8,
+  } as PurchaseInvoice;
+  const out = project(rows, [], { allPurchaseInvoices: [invoice] });
+  expect(out.commands).toEqual(project(rows, []).commands);
+  expect(out.invoiceFixCandidates.map(f => [f.wise_id, f.invoice_id, f.result])).toEqual([
+    ["CARD_TRANSACTION-101", 21, "ambiguous_skipped"],
+    ["CARD_TRANSACTION-102", 21, "ambiguous_skipped"],
+  ]);
 });
 
 it("binds command wrappers to the module, command identity, field and exact multiline text", async () => {

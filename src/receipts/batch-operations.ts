@@ -1044,7 +1044,7 @@ async function processSingleReceipt(
       ...(created.possible_duplicate_journal_ids || created.referencing_journal_ids || created.journal_reference_scan_unavailable
         ? {
             ...(created.possible_duplicate_journal_ids
-              ? { possible_duplicate_journal_ids: created.possible_duplicate_journal_ids }
+              ? { possible_duplicate_journal_ids: created.possible_duplicate_journal_ids, possible_duplicate_postings: created.possible_duplicate_postings }
               : {}),
             ...(created.referencing_journal_ids
               ? {
@@ -1058,6 +1058,7 @@ async function processSingleReceipt(
               notes: created.notes,
               extracted,
               possibleDuplicateJournalIds: created.possible_duplicate_journal_ids,
+              possibleDuplicatePostings: created.possible_duplicate_postings,
               referencingJournalIds: created.referencing_journal_ids,
               journalReferenceScanUnavailable: created.journal_reference_scan_unavailable,
             }),

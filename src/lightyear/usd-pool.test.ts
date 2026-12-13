@@ -18,6 +18,8 @@ import {
   usdCentsToEurCents,
   validateUsdPool,
   withUsdPoolLock,
+  withUsdHistoryLock,
+  createUsdPoolStore,
   type ConversionEvidence,
   type PoolKey,
   type StatementPoolEvent,
@@ -350,6 +352,19 @@ describe("recoverUsdPoolIntents", () => {
     expect(store.records.find(r => r.record === "event")).toMatchObject({ state: "committed", journal_id: 77 });
   });
 
+  it("an identical journal returned for another ID cannot recover or validate an event", async () => {
+    const api = poolApi([journal(77, "LY:OR-1", -35796)]);
+    api.journals.get.mockResolvedValue(journal(78, "LY:OR-1", -35796));
+    const store = memoryUsdPoolStore([opening(10000, 9000), intent()]);
+    expect(await recoverUsdPoolIntents(api, store, KEY)).toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome" });
+    expect(store.records[1]).toEqual(intent());
+    store.upsert([{ ...intent(), state: "committed", journal_id: 77 }]);
+    expect(await validateUsdPool({
+      api, store, key: KEY, until: checkpointOrder("revaluation", "2026-10-30"),
+      newRecords: [], statement: NO_STATEMENT, requireRegistered: false,
+    })).toMatchObject({ ok: false, code: "usd_pool_event_mismatch" });
+  });
+
   it("no journal → the intent is dropped", async () => {
     const store = memoryUsdPoolStore([opening(10000, 9000), intent()]);
     expect(await recoverUsdPoolIntents(poolApi([]), store, KEY)).toMatchObject({ ok: true });
@@ -401,7 +416,7 @@ describe("recoverUsdPoolIntents", () => {
     expect(reval.records.some(r => r.record === "checkpoint" && r.kind === "revaluation")).toBe(false);
   });
 
-  it.each(["new", "amount", "journal", "two intents", "already committed", "missing journal"])("revaluation recovery checks checkpoint ownership (%s)", async scenario => {
+  it.each(["new", "amount", "journal", "two intents", "already committed", "missing journal", "deleted journal"])("revaluation recovery checks checkpoint ownership (%s)", async scenario => {
     const checkpoint: UsdPoolCheckpoint = {
       record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-30", ts: endOfDaySeconds("2026-10-30"),
       usd_cents: 10000, eur_cents: 8951, fx_cents: 54, journal_id: null, document_number: "LY-FX:CHZELUU:USD:2026-10-30",
@@ -419,7 +434,12 @@ describe("recoverUsdPoolIntents", () => {
         eur_cents: scenario === "amount" ? 8100 : 8951, recorded_at: "committed" }]);
     }
     const before = structuredClone(store.records);
-    const result = await recoverUsdPoolIntents(poolApi(scenario === "missing journal" ? [] : [journal(5, "LY-FX:CHZELUU:USD:2026-10-30", 54)]), store, KEY);
+    const result = await recoverUsdPoolIntents(poolApi(scenario === "missing journal" ? [] : [journal(5, "LY-FX:CHZELUU:USD:2026-10-30", 54, { is_deleted: scenario === "deleted journal" })]), store, KEY);
+    if (scenario === "deleted journal") {
+      expect(store.records).toEqual(before.filter(r => r.record === "checkpoint"));
+      expect(result).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
+      return;
+    }
     if (scenario !== "new" && scenario !== "already committed") {
       expect(result).toEqual({ ok: false, code: "usd_pool_uncertain_outcome" });
       expect(store.records).toEqual(before);
@@ -465,6 +485,24 @@ describe("recoverUsdPoolIntents — checkpoint write failure (review wpc 2)", ()
 });
 
 describe("withUsdPoolLock", () => {
+  it("a history replacement excludes all real pools of its company until cache reset", async () => {
+    const identity = "company:fixture-history";
+    const store = createUsdPoolStore();
+    const reset = vi.spyOn(store, "reset");
+    const order: string[] = [];
+    let booking!: Promise<void>;
+    await withUsdHistoryLock(identity, async () => {
+      booking = withUsdPoolLock({ ...KEY, connection_fingerprint: identity }, store, async () => { order.push("booking"); });
+      await withUsdHistoryLock("company:another-server", async () => { order.push("other"); });
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(reset).not.toHaveBeenCalled();
+      order.push("import");
+    });
+    await booking;
+    expect(order).toEqual(["other", "import", "booking"]);
+    expect(reset).toHaveBeenCalledOnce();
+  });
+
   it("serializes critical sections on one pool", async () => {
     process.env.EARVELDAJA_LOCK_DIR = mkdtempSync(join(tmpdir(), "usd-pool-lock-"));
     const order: string[] = [];

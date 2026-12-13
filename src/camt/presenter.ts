@@ -133,6 +133,7 @@ export type CamtDescriptionTruncatedRow = {
 
 /** The closing-balance tripwire: the check's fields when one ran, plus persistence and notes. */
 export type CamtStatementBalanceCheckPayload = Partial<StatementBalanceCheck> & {
+  comparison_unavailable?: true;
   statement_currency?: string;
   persisted: boolean;
   notes?: string[];
@@ -493,7 +494,8 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
         const sbc = input.statementBalanceCheck;
         const combinedNotes = [...(sbc.check?.notes ?? []), ...sbc.notes];
         return {
-          ...(sbc.foreignClosing ?? sbc.check ?? {}),
+          ...(sbc.observedClosing ?? sbc.check ?? {}),
+          ...(sbc.comparisonUnavailable ? { comparison_unavailable: true as const } : {}),
           persisted: sbc.persisted,
           ...(combinedNotes.length > 0 ? { notes: combinedNotes } : {}),
         };
@@ -718,10 +720,12 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
 
   const warnings: CompactWarning[] = (data.statementBalanceCheck?.check?.warnings ?? [])
     .map(message => ({ code: "closing_balance", message }));
-  if (data.statementBalanceCheck?.foreignClosing) {
-    const { foreignClosing, notes } = data.statementBalanceCheck;
+  if (data.statementBalanceCheck?.comparisonUnavailable) {
+    warnings.push({ code: "closing_balance_unverified", message: data.statementBalanceCheck.notes.join(" ") });
+  } else if (data.statementBalanceCheck?.observedClosing) {
+    const { observedClosing, notes } = data.statementBalanceCheck;
     warnings.push({ code: "closing_balance", message:
-      `Statement close ${foreignClosing.statement_closing_balance} ${foreignClosing.statement_currency} on ${foreignClosing.balance_date}. ` +
+      `Statement close ${observedClosing.statement_closing_balance} ${observedClosing.statement_currency} on ${observedClosing.balance_date}. ` +
       notes.join(" ") });
   }
   const pageHint = (section: "commands" | "exclusions"): string => dryRun && data.planHandle !== undefined

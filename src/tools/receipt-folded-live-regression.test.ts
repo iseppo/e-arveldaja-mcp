@@ -298,6 +298,27 @@ describe("strict live folded null equivalence", () => {
 });
 
 describe("known receipt POST followed by failed totals", () => {
+  it.each(["confirmed", "unknown"] as const)("holds after a rejected upload and %s cleanup without recommending a mutation", async scenario => {
+    const fake = transport(12.99, { rejectDelete: "unknown" });
+    fake.upload.mockImplementationOnce(async () => {
+      if (scenario === "confirmed") fake.edit({ status: "CONFIRMED" });
+      throw new HttpError("upload refused", 409, "PUT", "/purchase_invoices/5555767/document_user");
+    });
+    const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, source(), supplier, suggestion, [], "create", false, new Set());
+    expect(fake.read().status).toBe(scenario === "confirmed" ? "CONFIRMED" : "PROJECT");
+    expect(fake.writes.some(w => w.path.endsWith("/invalidate"))).toBe(false);
+    expect(fake.client.delete).toHaveBeenCalledTimes(scenario === "confirmed" ? 0 : 1);
+    expect(result).toMatchObject({ status: "needs_review", creation_partial: {
+      created_invoice_id: 5555767, mutation_occurred: true, automatic_retry_forbidden: true,
+      cleanup: scenario === "confirmed" ? "failed" : "unknown", follow_up: { status: 409, method: "PUT" },
+    } });
+    if (scenario === "unknown") expect(result.creation_partial?.cleanup_error).toMatchObject({ status: "network", method: "DELETE" });
+    expect(result.created_invoice?.confirmed).toBeUndefined();
+    expect(result.created_invoice?.status).toBeUndefined();
+    expect(result.notes.join(" ")).toContain("fresh");
+    expect(result.notes.join(" ")).not.toMatch(/delete_purchase_invoice|invalidate_purchase_invoice/);
+  });
+
   it.each(amounts)("replays the original retained draft NET%s VAT%s GROSS%s", async (net, vat, gross) => {
     const fake = transport(gross, { rejectDelete: true });
     const error = await fake.purchaseInvoices.createAndSetTotals({ clients_id: 1702927, client_name: "Delfi Meedia AS", number: "ORIGINAL-FAILED", create_date: "2026-10-19", journal_date: "2026-10-19", liability_accounts_id: 2310, items: [{ ...suggestion.item, total_net_price: net, vat_rate_dropdown: "-", cl_vat_articles_id: 11 }] } as any, vat, gross, false).catch(e => e);

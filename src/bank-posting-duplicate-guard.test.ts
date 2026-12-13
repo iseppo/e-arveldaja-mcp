@@ -311,6 +311,23 @@ describe("checkIntakeCashDuplicates", () => {
     expect(result.suspects[0]).toMatchObject({ journal_id: 42, journal_title: "Manual Wise payment" });
   });
 
+  it.each([1020, 1030])("keeps both a missing valuation and a verified split on account %i in either order", async account => {
+    const rows = [
+      { ...posting(1020, "C", 85, 5001), cl_currencies_id: "USD" },
+      posting(account, "C", 60, 5002), posting(account, "C", 40, 5002),
+    ];
+    for (const reverse of [false, true]) {
+      const api = makeApi({
+        getBankAccounts: vi.fn().mockResolvedValue(reverse ? [...bankAccounts].reverse() : bankAccounts),
+        getAccountDimensions: vi.fn().mockResolvedValue([accountDimensions[0], { ...accountDimensions[1], accounts_id: account }]),
+        listAllWithPostings: vi.fn().mockResolvedValue([journal({ postings: reverse ? [...rows].reverse() : rows })]),
+      });
+      const result = await checkIntakeCashDuplicates(api, { grossAmountEur: 100, invoiceDate: baseCandidate.date });
+      expect(result.suspects.map(s => [s.dimension_id, s.amount])).toEqual(expect.arrayContaining([[5001, null], [5002, 100]]));
+      expect(result.suspects).toHaveLength(2);
+    }
+  });
+
   it("does not merge-duplicate a suspect that matches under more than one bank account's scan", async () => {
     const journals = [
       journal({

@@ -1,5 +1,6 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { toolError } from "../tool-error.js";
+import { describeIntakePostings } from "../documents/duplicate-evidence.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { roundMoney } from "../money.js";
 import { decimalShiftWarning } from "../ocr-decimal-shift.js";
@@ -171,6 +172,7 @@ export function receiptReference(row: PublicReceiptRow): PublicReceiptRow {
       : {}),
     ...(row.already_booked_candidates !== undefined ? { already_booked_candidates: row.already_booked_candidates } : {}),
     ...(row.possible_duplicate_journal_ids !== undefined ? { possible_duplicate_journal_ids: row.possible_duplicate_journal_ids } : {}),
+    ...(row.possible_duplicate_postings !== undefined ? { possible_duplicate_postings: row.possible_duplicate_postings } : {}),
     ...(row.referencing_journal_ids !== undefined ? { referencing_journal_ids: row.referencing_journal_ids } : {}),
     ...(row.journal_reference_scan_unavailable ? { journal_reference_scan_unavailable: true } : {}),
     ...(row.duplicate_file_of !== undefined ? { duplicate_file_of: row.duplicate_file_of } : {}),
@@ -514,6 +516,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
         return { item_id: itemId, code, message };
       }
       const postingIds = row.possible_duplicate_journal_ids ?? [];
+      const evidence = describeIntakePostings(row.possible_duplicate_postings ?? []);
       const referencingIds = row.referencing_journal_ids ?? [];
       if (row.exclusion_changed_after_review) {
         return {
@@ -526,21 +529,21 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
         return {
           item_id: itemId,
           code: "invoice_referenced_by_journal",
-          message: `Journal(s) ${referencingIds.join(", ")} already reference this invoice number, so it may already be booked there; ask the user whether that journal is this document's booking: if it is, do not book it again (the document belongs on that journal); if not, book this document on its own.`,
+          message: `Journal(s) ${referencingIds.join(", ")} already reference this invoice number, so ask the user whether that journal is this document's booking. ${evidence ? evidence + " " : ""}Book separately only after ruling out all possible duplicates.`,
         };
       }
       if (row.journal_reference_scan_unavailable) {
         return {
           item_id: itemId,
           code: "journal_reference_scan_unavailable",
-          message: "The journal list could not be read, so journals that may already book this invoice number were not checked; re-run the batch or book this document on its own.",
+          message: `The journal list could not be read. Please re-run the batch to check the invoice number. ${evidence}`.trim(),
         };
       }
       if (postingIds.length > 0) {
         return {
           item_id: itemId,
           code: "possible_duplicate_posting",
-          message: `The payment may already be booked by journal(s) ${postingIds.join(", ")}; book this document separately only if it is a different payment.`,
+          message: `${evidence || `The payment may already be booked by journal(s) ${postingIds.join(", ")}.`} Book this document separately only if it is a different payment.`,
         };
       }
       if (duplicateIds.length && row.supplier_resolution?.client?.id !== undefined) {

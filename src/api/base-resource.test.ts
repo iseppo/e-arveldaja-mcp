@@ -453,11 +453,13 @@ describe("BaseResource", () => {
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }], 1, 3))
         .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3))
-        .mockResolvedValueOnce(paginated([], 3, 1));
+        .mockResolvedValueOnce(paginated([], 3, 1))
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }], 1, 3))
+        .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3));
 
       const items = await resource.listAll();
       expect(items).toEqual([{ id: 1, name: "a" }, { id: 2, name: "b" }]);
-      expect(client.get).toHaveBeenCalledTimes(3);
+      expect(client.get).toHaveBeenCalledTimes(5);
     });
 
     it.each([
@@ -585,12 +587,59 @@ describe("BaseResource", () => {
   });
 
   describe("M02 traversal stability", () => {
+    it("detects an earlier deletion even if the page before the empty terminal stayed unchanged", async () => {
+      const client = makeClient();
+      const resource = new BaseResource<Item>(client, "/items");
+      const first = paginated([{ id: 1, name: "deleted" }], 1, 3);
+      const shifted = paginated([{ id: 2, name: "survivor" }], 1, 3);
+      let firstReads = 0;
+      vi.mocked(client.get).mockImplementation(async (_path, params) => {
+        switch (params?.page) {
+          case 1: return firstReads++ === 0 ? first : shifted;
+          case 2: return paginated([{ id: 3, name: "last" }], 2, 3);
+          default: return paginated([], 3, 1);
+        }
+      });
+      expect((await resource.listAll()).map(item => item.id)).toEqual([2, 3]);
+    });
+
+    it("restarts when a later page has moved past the end", async () => {
+      const client = makeClient();
+      const resource = new BaseResource<Item>(client, "/items");
+      vi.mocked(client.get)
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "old" }], 1, 3))
+        .mockResolvedValueOnce(paginated([], 2, 1))
+        .mockResolvedValueOnce(paginated([{ id: 2, name: "new" }], 1, 1));
+      expect(await resource.listAll()).toEqual([{ id: 2, name: "new" }]);
+    });
+
+    it.each(["walk", "manual"])("checks for a delete shift before accepting a reset terminal page (%s)", async mode => {
+      const client = makeClient();
+      const resource = new BaseResource<Item>(client, "/items");
+      const current = paginated([{ id: 2, name: "shifted" }], 1, 2);
+      vi.mocked(client.get)
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "deleted" }], 1, 2))
+        .mockResolvedValueOnce(paginated([], 2, 1))
+        .mockResolvedValueOnce(current)
+        .mockResolvedValueOnce(current)
+        .mockResolvedValueOnce(paginated([], 2, 1))
+        .mockResolvedValueOnce(current);
+      if (mode === "walk") {
+        expect(await resource.listAll()).toEqual(current.items);
+      } else {
+        await resource.list();
+        await expect(resource.list({ page: 2 })).rejects.toThrow(/restart/i);
+        expect((await resource.list()).items).toEqual(current.items);
+      }
+    });
+
     it("uses a default first page as evidence for an empty second page", async () => {
       const client = makeClient();
       const resource = new BaseResource<Item>(client, "/items");
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "last" }], 1, 2))
-        .mockResolvedValueOnce(paginated([], 2, 1));
+        .mockResolvedValueOnce(paginated([], 2, 1))
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "last" }], 1, 2));
       await resource.list();
       expect(await resource.list({ page: 2 })).toMatchObject({ items: [], current_page: 2, total_pages: 2 });
     });
@@ -600,7 +649,9 @@ describe("BaseResource", () => {
       const resource = new BaseResource<Item>(client, "/items");
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "last" }], 37, 38))
-        .mockResolvedValue(paginated([], 38, 1));
+        .mockResolvedValueOnce(paginated([], 38, 1))
+        .mockResolvedValueOnce(paginated([], 38, 1))
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "last" }], 37, 38));
       await resource.list({ page: 37, clients_id: 7 });
       await expect(resource.list({ page: 38, clients_id: 8 })).rejects.toThrow("total_pages");
       expect(await resource.list({ page: 38, clients_id: 7 })).toMatchObject({ items: [], current_page: 38, total_pages: 38 });

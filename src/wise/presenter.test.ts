@@ -151,6 +151,7 @@ describe("renderWiseImportCompact", () => {
     expect(summary.counts?.invoice_currency_fixes).toBe(2);
     expect(summary.warnings).toEqual([
       { item_id: "WISE-0", code: "wise_invoice_currency_advisory", message: advisory.proposed_action },
+      { item_id: "WISE-0", code: "wise_invoice_currency_ambiguous", message: expect.stringMatching(/701.*manually/) },
     ]);
     data.commands = [];
     Object.assign(data.invoiceFixCandidates[0], { internal_note: "internal only" });
@@ -163,7 +164,9 @@ describe("renderWiseImportCompact", () => {
       "category", "proposed_action", "proposed_correction", "result",
     ]);
     expect(first.proposed_correction).toEqual({ currency_rate: 1.171646, base_gross_price: 17.07 });
-    expect(second.proposed_action).toContain("resolve manually before applying.");
+    expect(second.proposed_action).toContain("manually");
+    expect(second.proposed_action).not.toContain("one of multiple possible invoices");
+    expect(second).not.toHaveProperty("proposed_correction");
     expect(second.proposed_action).not.toContain(second.supplier_name);
   });
 

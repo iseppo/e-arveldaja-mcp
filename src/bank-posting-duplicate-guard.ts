@@ -178,19 +178,21 @@ export function findDuplicatePostingsInJournals(
   const suspects: DuplicatePostingSuspect[] = [];
   // Same-direction rows per journal + dimension, for one payment split into several postings.
   const groups = new Map<string, { first: typeof rows[number]; count: number; total: number }>();
+  const groupsWithSuspect = new Set<string>();
   for (const row of rows) {
     if (row.type !== candidate.direction) continue;
     if (candidate.excludeJournalIds?.has(row.journal_id)) continue;
     // Missing valuation means this movement cannot be ruled out. Keep it
     // on review without substituting its nominal amount or discarding matches.
+    const groupKey = `${row.journal_id}:${row.accounts_dimensions_id}`;
     if (row.amount !== null) {
-      const groupKey = `${row.journal_id}:${row.accounts_dimensions_id}`;
       const group = groups.get(groupKey) ?? { first: row, count: 0, total: 0 };
       group.count++;
       group.total += row.amount;
       groups.set(groupKey, group);
       if (Math.abs(row.amount - candidate.amount) > tolerance + 1e-9) continue;
     }
+    groupsWithSuspect.add(groupKey);
     suspects.push({
       journal_id: row.journal_id,
       journal_title: row.journal_title,
@@ -204,13 +206,11 @@ export function findDuplicatePostingsInJournals(
       ...(row.operations_id !== undefined ? { operations_id: row.operations_id } : {}),
     });
   }
-  const suspectJournalIds = new Set(suspects.map(s => s.journal_id));
-  for (const { first, count, total } of groups.values()) {
-    if (count < 2 || suspectJournalIds.has(first.journal_id)) continue;
-    // A group with a missing value already has a suspect above.
+  for (const [key, { first, count, total }] of groups) {
+    // Never call a partial sum a match. Other dimensions remain independent.
+    if (count < 2 || groupsWithSuspect.has(key)) continue;
     const sum = roundMoney(total);
     if (Math.abs(sum - candidate.amount) > tolerance + 1e-9) continue;
-    suspectJournalIds.add(first.journal_id);
     suspects.push({
       journal_id: first.journal_id,
       journal_title: first.journal_title,
@@ -440,7 +440,7 @@ export async function checkIntakeCashDuplicates(
         && postings.every(posting => accountIds.includes(posting.accounts_id));
     };
     const journals = (await api.journals.listAllWithPostings()).filter(journal => !isOwnTransfer(journal));
-    const seenJournalIds = new Set<number>();
+    const seenPostings = new Set<string>();
     const suspects: DuplicatePostingSuspect[] = [];
     for (const accountId of accountIds) {
       const candidate: DuplicatePostingCandidate = {
@@ -451,8 +451,9 @@ export async function checkIntakeCashDuplicates(
         date: input.invoiceDate,
       };
       for (const suspect of findDuplicatePostingsInJournals(journals, candidate, { windowDays })) {
-        if (seenJournalIds.has(suspect.journal_id)) continue;
-        seenJournalIds.add(suspect.journal_id);
+        const key = `${accountId}:${suspect.journal_id}:${suspect.dimension_id}:${suspect.amount}`;
+        if (seenPostings.has(key)) continue;
+        seenPostings.add(key);
         suspects.push(suspect);
       }
     }

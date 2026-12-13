@@ -39,7 +39,7 @@ import { computeBookingSuggestion } from "./booking-suggestion.js";
 import { parsedBuyerMismatch, textItemsWithPageNums } from "./buyer-evidence.js";
 import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrDelete } from "./source-document-operations.js";
 import { validateInvoiceData } from "./invoice-validation.js";
-import { detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
+import { describeIntakePostings, detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import {
   checkIntakeCashDuplicates,
@@ -542,6 +542,9 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       // Blockers / warnings surfaced compactly.
       const blockers: CompactReviewItem[] = [];
       const warnings: CompactWarning[] = [];
+      if (hasIntakePostingSuspects(intakeScan)) {
+        warnings.push({ code: "possible_duplicate_posting", message: describeIntakePostings(intakeScan.suspects) });
+      }
       const repair = decimalShiftWarning(extracted);
       if (repair) warnings.push(repair);
       let supplierIdentifierAcknowledged: SupplierIdentifierAcknowledgement | undefined;
@@ -924,7 +927,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         invoiceDate: input.invoiceDate,
       });
       if (blockOnDuplicate && hasIntakePostingSuspects(duplicateScan)) {
-        return fail("possible_duplicate_posting", `Possible duplicate bank posting: journal(s) ${duplicateScan.suspects.map(s => s.journal_id).join(", ")}.`, "never");
+        return fail("possible_duplicate_posting", `Possible duplicate bank posting. ${describeIntakePostings(duplicateScan.suspects)}`, "never");
       }
       // Advisory only (never blocks; block_on_duplicate stays scoped to bank
       // postings): a live journal already referencing the reviewed number.

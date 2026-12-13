@@ -975,9 +975,13 @@ describe("runAccountingInboxDryRunPipeline", () => {
       expect.stringContaining("wise_transfer_ownership_unverified"),
       expect.stringContaining("wise_transfer_dimensions_unverified"),
       expect.stringContaining("Advisory, not applied"),
-      "Wise row TRANSFER-4 settles invoice INV-43: Original advice 43",
-      "Wise row TRANSFER-4 settles invoice INV-44: Original advice 44",
+      expect.stringMatching(/TRANSFER-4.*ambiguous.*43/i),
+      expect.stringMatching(/TRANSFER-4.*ambiguous.*44/i),
     ]);
+    for (const followUp of first.needs_accountant_review.slice(-2)) {
+      expect(followUp.recommendation).toContain("manually");
+      expect(JSON.stringify(followUp)).not.toMatch(/settles invoice|Original advice|apply the correction/i);
+    }
     const ids = first.needs_accountant_review.map(item => item.id);
     expect(new Set(ids).size).toBe(5);
     expect(ids.every(id => typeof id === "string" && id.startsWith("import_wise_transactions:"))).toBe(true);

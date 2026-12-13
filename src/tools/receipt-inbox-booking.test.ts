@@ -226,14 +226,15 @@ describe("discardAndReport audit trail", () => {
     onDiscardFailed: (id: number, message: string) => `failed ${id}: ${message}`,
   };
 
-  it.each(["deleted", "invalidated"] as const)("records a %s discard in the local audit log", async outcome => {
+  it("records a deleted draft in the local audit log", async () => {
+    const outcome = "deleted";
     vi.mocked(logAudit).mockClear();
     const api = { purchaseInvoices: { discardCreatedInvoice: vi.fn().mockResolvedValue(outcome) } } as never;
     const notes: string[] = [];
     expect(await discardAndReport(api, { id: 9101 }, notes, messages)).toBeUndefined();
     expect(notes).toEqual([`${outcome} 9101`]);
     expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
-      tool: "process_receipt_batch", action: outcome === "deleted" ? "DELETED" : "INVALIDATED", entity_type: "purchase_invoice", entity_id: 9101,
+      tool: "process_receipt_batch", action: "DELETED", entity_type: "purchase_invoice", entity_id: 9101,
     }));
   });
 
@@ -241,7 +242,7 @@ describe("discardAndReport audit trail", () => {
     vi.mocked(logAudit).mockClear();
     const api = { purchaseInvoices: { discardCreatedInvoice: vi.fn().mockRejectedValue(new Error("refused")) } } as never;
     const notes: string[] = [];
-    expect(await discardAndReport(api, { id: 9102 }, notes, messages)).toBe("refused");
+    expect(await discardAndReport(api, { id: 9102 }, notes, messages)).toEqual({ error: new Error("refused") });
     expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   });
 });

@@ -196,6 +196,7 @@ function renderPreview(preview: AccountingDocumentPreview) {
               journal_title: wrapUntrustedOcr(s.journal_title) ?? "",
               date: s.date,
               amount: s.amount,
+              dimension_id: s.dimension_id,
             })),
           }
         : {}),
@@ -845,6 +846,7 @@ export function registerProcessAccountingDocumentTool(
                 journal_title: wrapUntrustedOcr(s.journal_title) ?? "",
                 date: s.date,
                 amount: s.amount,
+                dimension_id: s.dimension_id,
               })),
             }
           : {}),

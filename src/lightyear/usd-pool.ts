@@ -220,47 +220,56 @@ export function usdPoolRecordKey(record: UsdPoolRecord): string {
 
 export type UsdPoolStore = ConnectionScopedBundleStore<UsdPoolRecord>;
 
-/** A verified company has one pool and lock across its API keys. */
-export function poolConnectionIdentity(fingerprint: string): string {
-  const identity = getBundleRecordIdentity();
-  return identity.acceptedIdentities.includes(fingerprint) ? identity.stableIdentity : fingerprint;
+export { poolConnectionIdentity } from "./connection-identity.js";
+
+export class UsdPoolRebindError extends Error {
+  constructor(
+    readonly reason: "invalid_pool_key" | "multiple_histories" | "duplicate_record" | "checkpoint_mismatch",
+    readonly recordIndex: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "UsdPoolRebindError";
+  }
 }
 
 /** Call only on ownership-filtered rows or after import's company/server checks. */
 export function rebindUsdPoolRecords(records: readonly UsdPoolRecord[], identity: string): UsdPoolRecord[] {
   const sources = new Map<string, string>();
   const keys = new Set<string>();
-  return records.map(record => {
-    const original = record.pool_key;
+  return records.map((record, index) => {
+    const original = record?.pool_key;
     if (!original || typeof original.connection_fingerprint !== "string" || !original.connection_fingerprint ||
         typeof original.lightyear_account !== "string" || !/^[A-Z0-9]{3,32}$/.test(original.lightyear_account) ||
         original.currency !== "USD" || !Number.isSafeInteger(original.broker_account) ||
         (original.broker_dimension_id !== null && !Number.isSafeInteger(original.broker_dimension_id))) {
-      throw new Error("Invalid Lightyear USD pool key.");
+      throw new UsdPoolRebindError("invalid_pool_key", index, "Invalid Lightyear USD pool key.");
     }
     const pool_key = { ...original, connection_fingerprint: identity };
     const target = poolKeyId(pool_key);
     const previous = sources.get(target);
     if (previous !== undefined && previous !== original.connection_fingerprint) {
-      throw new Error("Multiple Lightyear histories map to the same USD pool. Reconcile them before continuing.");
+      throw new UsdPoolRebindError("multiple_histories", index, "Multiple Lightyear histories map to the same USD pool. Reconcile them before continuing.");
     }
     sources.set(target, original.connection_fingerprint);
     const rebound = { ...record, pool_key };
     if (rebound.record === "event" && rebound.checkpoint !== undefined) {
       if (!rebound.checkpoint?.pool_key || !samePool(rebound.checkpoint.pool_key, original)) {
-        throw new Error("The Lightyear event checkpoint belongs to a different USD pool.");
+        throw new UsdPoolRebindError("checkpoint_mismatch", index, "The Lightyear event checkpoint belongs to a different USD pool.");
       }
       rebound.checkpoint = { ...rebound.checkpoint, pool_key };
     }
     const key = usdPoolRecordKey(rebound);
-    if (keys.has(key)) throw new Error("Duplicate Lightyear USD pool record. Reconcile the history before continuing.");
+    if (keys.has(key)) throw new UsdPoolRebindError("duplicate_record", index, "Duplicate Lightyear USD pool record. Reconcile the history before continuing.");
     keys.add(key);
     return rebound;
   });
 }
 
+const bundleStores = new WeakSet<UsdPoolStore>();
+
 export function createUsdPoolStore(): UsdPoolStore {
-  return createConnectionScopedBundleStore<UsdPoolRecord>({
+  const store = createConnectionScopedBundleStore<UsdPoolRecord>({
     fileName: USD_POOL_STORE_FILE,
     label: "Lightyear USD pool records",
     maxEntries: 4000,
@@ -272,6 +281,8 @@ export function createUsdPoolStore(): UsdPoolStore {
         : [...records];
     },
   });
+  bundleStores.add(store);
+  return store;
 }
 
 /** Process-wide store (bundle-backed). */
@@ -293,6 +304,14 @@ export function statementPeriodFromFileName(name: string | undefined): { from: s
   return match ? { from: match[1]!, to: match[2]! } : null;
 }
 
+/** Both import and booking must take this lock BEFORE any pool or bundle lock.
+ * The identity is the company stamp (server + registry code) for verified keys. */
+export function withUsdHistoryLock<T>(identity: string, fn: () => Promise<T>): Promise<T> {
+  const lockDir = process.env.EARVELDAJA_LOCK_DIR ?? resolve(tmpdir(), "e-arveldaja-mcp-locks");
+  const digest = createHash("sha256").update(`usd-history\u0000${identity}`).digest("hex");
+  return withOwnedFileLock(resolve(lockDir, `${digest}.lock`), fn, { timeoutMs: 30_000, pollMs: 25 });
+}
+
 /**
  * Serialize one pool across processes. The store's read cache is dropped once the
  * lock is held: another process may have committed records since this one last
@@ -301,10 +320,11 @@ export function statementPeriodFromFileName(name: string | undefined): { from: s
 export async function withUsdPoolLock<T>(key: PoolKey, store: UsdPoolStore, fn: () => Promise<T>): Promise<T> {
   const lockDir = process.env.EARVELDAJA_LOCK_DIR ?? resolve(tmpdir(), "e-arveldaja-mcp-locks");
   const digest = createHash("sha256").update(`usd-pool\u0000${poolKeyId(key)}`).digest("hex");
-  return withOwnedFileLock(resolve(lockDir, `${digest}.lock`), () => {
+  const run = () => withOwnedFileLock(resolve(lockDir, `${digest}.lock`), () => {
     store.reset();
     return fn();
   }, { timeoutMs: 30_000, pollMs: 25 });
+  return bundleStores.has(store) ? withUsdHistoryLock(key.connection_fingerprint, run) : run();
 }
 
 function orderOf(record: UsdPoolRecord): PoolOrder {
@@ -568,7 +588,7 @@ async function checkLoggedJournal(
 ): Promise<JournalCheck> {
   if (expect.journal_id === null) return "mismatch";
   const journal = await reader.get(expect.journal_id);
-  if (!journal) return "mismatch";
+  if (!journal || journal.id !== expect.journal_id) return "mismatch";
   const match = journalMatchesPoolRecord(journal, key, expect);
   if (match !== "ok") return match;
   if (requireRegistered && journal.registered !== true) return "unregistered";
@@ -622,7 +642,11 @@ export function revaluationRecoveryTargets(
  * dropped; anything else → usd_pool_uncertain_outcome (the pool stays blocked).
  * Read-only on the API. Call inside {@link withUsdPoolLock}.
  */
-export async function recoverUsdPoolIntents(api: ApiContext, store: UsdPoolStore, key: PoolKey): Promise<UsdPoolResult<{ committed: number; dropped: number }>> {
+export async function recoverUsdPoolIntents(
+  api: ApiContext, store: UsdPoolStore, key: PoolKey,
+  /** A duplicate-only preview may verify just its listed journals, never drop an absent attempt. */
+  duplicateIds?: ReadonlyMap<string, number>,
+): Promise<UsdPoolResult<{ committed: number; dropped: number }>> {
   const records = store.read();
   if (records === null) return { ok: false, code: "usd_pool_unavailable" };
   const { intents, checkpoints } = poolRecordsFor(records, key);
@@ -642,17 +666,37 @@ export async function recoverUsdPoolIntents(api: ApiContext, store: UsdPoolStore
   let recovered = 0;
   let dropped = 0;
   let unresolved = false;
+  let deletedCheckpointId: number | undefined;
   for (const intent of intents) {
+    if (duplicateIds && (intent.kind === "revaluation" || !duplicateIds.has(intent.document_number))) continue;
     const existing = intent.kind === "revaluation" && intent.checkpoint
       ? committed.get(usdPoolRecordKey(intent.checkpoint)) : undefined;
-    const matches = journals.filter(j => j.document_number === intent.document_number && j.is_deleted !== true && j.id != null);
+    const matches = journals.filter(j => j.document_number === intent.document_number && j.is_deleted !== true);
+    if (duplicateIds && (matches.length !== 1 || duplicateIds.get(intent.document_number) !== matches[0]?.id)) {
+      unresolved = true;
+      continue;
+    }
     if (matches.length === 0) {
-      if (existing) { unresolved = true; continue; }
+      if (existing) {
+        // The checkpoint already owns this attempt. Only positive deletion
+        // evidence releases its redundant intent for reviewed history repair.
+        // Keep the checkpoint: the broken chain must still block booking.
+        const id = existing.journal_id!;
+        const original = await reader.get(id).catch(() => null);
+        if (original?.id !== id || original.is_deleted !== true ||
+            original.document_number !== intent.document_number || existing.document_number !== intent.document_number ||
+            existing.effective_date !== intent.effective_date || existing.fx_cents !== intent.journal_broker_net_cents ||
+            !isDeepStrictEqual(existing.postings, intent.postings)) {
+          unresolved = true;
+          continue;
+        }
+        deletedCheckpointId = id;
+      }
       removals.push(usdPoolRecordKey(intent));
       dropped++;
       continue;
     }
-    if (matches.length !== 1) { unresolved = true; continue; }
+    if (matches.length !== 1 || matches[0]!.id == null) { unresolved = true; continue; }
     // A journal exists: committing needs the approved effective date (a pre-fix intent has none; it stays, review r2 #2).
     if (typeof intent.effective_date !== "string"
       || (intent.kind === "revaluation" && intent.checkpoint?.effective_date !== intent.effective_date)) { unresolved = true; continue; }
@@ -687,6 +731,10 @@ export async function recoverUsdPoolIntents(api: ApiContext, store: UsdPoolStore
     return { ok: false, code: "usd_pool_uncertain_outcome" };
   }
   if (unresolved) return { ok: false, code: "usd_pool_uncertain_outcome" };
+  if (deletedCheckpointId !== undefined) return {
+    ok: false, code: "usd_pool_chain_broken",
+    detail: `Journal ${deletedCheckpointId} was deleted. Its checkpoint remains. Reconcile the ledger and restore reviewed pool history via accounting_data_transfer before retrying.`,
+  };
   return { ok: true, value: { committed: recovered, dropped } };
 }
 
