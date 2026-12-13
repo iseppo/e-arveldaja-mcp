@@ -13,6 +13,8 @@ Think in five phases, even though the tool work below is more detailed:
 4. Show one approval card.
 5. Create, upload, confirm, and report only after approval.
 
+If a key detail is unreadable, explain the specific gap. Under Raamatupidamise seadus § 7 (1)–(2), source evidence generally needs to show when the transaction happened, what it was for and the relevant figures. For example, “I can read the amount, but the description is cut off. We need to document what was bought. Can you provide the full invoice?” A failed scan alone does not establish that the invoice is defective. Check additional invoice and VAT requirements separately.
+
 Keep the user's view compact. Do not show every extracted field unless it changes the booking decision.
 
 If a warning or extraction note starts with `ocr_decimal_shift`, show the field, original OCR amount and corrected amount on the approval card. Check the printed net, VAT and gross before requesting approval. If any amount remains uncertain, ask the owner to verify it.

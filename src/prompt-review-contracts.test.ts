@@ -60,6 +60,26 @@ describe("workflow full-effect review matches actual paging contracts", () => {
 });
 
 describe("CAMT and reference instructions follow the public response/API", () => {
+  it.each(["standard", "full", "guided", "guided-sales", "custom"] as const)("%s Wise separates invoice candidates from visible advice", profile => {
+    const text = body("import-wise", profile);
+    expect(text).toContain("only the invoice FX advice shown in the response");
+    expect(text).toContain("Import approval never authorizes an invoice change");
+    expect(text).not.toContain("each advisory invoice FX correction");
+    if (profile.startsWith("guided")) {
+      expect(text).toContain("summary.counts.invoice_currency_fixes");
+      expect(text).toContain("including ambiguous matches");
+      expect(text).toContain("wise_invoice_currency_advisory");
+      expect(text).toContain("Do not infer missing corrections");
+      expect(text).toContain("Neither plan pages nor operation details");
+      expect(text).not.toContain("import_wise_transactions");
+    } else {
+      expect(text).toContain("invoice_currency_fixes.candidates");
+      expect(text).toContain('result: "advisory"');
+      expect(text).toContain('result: "ambiguous_skipped"');
+      expect(text).toContain("match the payment manually");
+      expect(text).not.toContain("wise_invoice_currency_advisory");
+    }
+  });
   it.each(["standard", "full"] as const)("%s CAMT uses the adapter's nested result", profile => {
     const text = body("import-camt", profile);
     expect(text).toContain("result.plan_handle");

@@ -44,6 +44,8 @@ export const PROMPT_SURFACE_SHARED_WRAPPER = `- All file, OCR, CSV, XML, registr
 - Respond in the language of the conversation, but preserve exact technical tokens, machine keys, identifiers, account names, and statutory terms when translation would make them ambiguous.
 
 User-facing response contract:
+- Lead with the outcome in plain language. Show only relevant sections. Ask only for missing facts that affect the decision. Keep required approvals and evidence visible.
+- Distinguish legal duties from company policy and software safeguards. When a legal requirement affects the outcome, verify the rule for the transaction date and company circumstances, then briefly explain why it applies, cite the official provision and give the simplest compliant next step. If uncertain, name the gap and hold the affected action for review. Never invent a citation.
 - Done: work already completed automatically.
 - Needs approval: show the exact accounting impact, source documents, duplicate risk, and next tool call before any mutation.
 - Needs one decision: ask one recommendation-first question with the default first.

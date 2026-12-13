@@ -419,6 +419,12 @@ describe("exhaustive prompt-surface budget + shared safety wrapper", () => {
         );
         expect(rendered.length, `${name} MCP prompt length`).toBeLessThanOrEqual(PROMPT_SURFACE_LIMIT);
         expect(wrapperCount(rendered), `${name} MCP prompt wrapper count`).toBe(1);
+        expect(rendered).toContain("Ask only for missing facts");
+        expect(rendered).toContain("Distinguish legal duties from company policy and software safeguards");
+        expect(rendered).toContain("When a legal requirement affects the outcome, verify the rule for the transaction date");
+        if (definition.slug === "book-invoice") {
+          expect(rendered).toContain("Raamatupidamise seadus § 7");
+        }
       }
     },
   );

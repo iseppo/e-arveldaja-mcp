@@ -3,15 +3,25 @@
 **Implementation sequence after three Fable critiques and the Astra review · 13 December 2026**
 Baseline `f851231d` plus the audit fix. All paths refer to the repository root or, for TypeScript modules, to `src/`. Line numbers locate the baseline. Use the symbol names as code moves.
 
-## First milestone handoff
+## Implementation handoff
 
-Keep the audit fix separate when committing. The working tree includes 1a–1c, 4a–4b, 2a–2d, 5a and 7b. The instructions below retain the original baseline and acceptance criteria for review. The remaining production work starts at 3a. Keep 3c conditional and revisit investment, parser and CAMT changes only alongside feature work.
+The implementation covers steps 0–7, including the originally deferred receipt, Lightyear and CAMT work. The audit correction, Wise fixtures and first milestone are in `3153660e`, `80f81844` and `4fb80555`. The sequence below records the original design and acceptance criteria.
 
-The clean build now has 297 production modules and 1,557 static edges. The seven-module receipt cycle is gone. Both receipt operations have zero reachable registrars. The two remaining cyclic groups are CAMT and Lightyear. The two document operations still reach `tools/pdf-workflow.ts` pending 3b. Reproduce this with `npm run build && npm run check:architecture`. The two remaining groups and the PDF paths are recorded in `scripts/architecture-baseline.json`.
+- Receipt candidate discovery stays in the parser with adjudication separate. Document workflows share invoice predictions and the identical cash-suspicion predicate. Distinct evidence policies remain independent.
+- Wise decisions are separate from presentation. Fee holds and frozen FX replay use named operations within the projection. See [Lightyear module ownership](2026-12-13-lightyear-ownership.md) for the investment split.
+- The graph check found 331 modules, 1,709 edges, no cycles and no reachable registrars from nine checked roots. Six tool snapshots matched byte for byte. All 14 response fixture sizes were unchanged. A comparison against `4fb80555` matched 720 receipt, 132 CAMT and 144 Lightyear cases.
+- Node 22 release checks passed with 11,357 unit tests, one macOS-only skip and 26 synthetic integration tests. Packed smoke checks also passed on Node 18 and 24. Three separately enabled live integration tests passed. Additional read-only checks covered invoice lookup, duplicate evidence, bank classification and profile consistency. No eligible EUR draft was available for a live correction preview. Write and recovery paths used synthetic data. No live Wise or Lightyear imports were performed.
+- Review workflow prompts at each checkpoint as described in [ARCHITECTURE.md](../../../ARCHITECTURE.md#workflow-prompt-pipeline). Preserve explicit approvals, explain relevant rules and keep the question to the user focused on the missing evidence or decision.
+
+### First milestone history
+
+The first milestone covered 1a–1c, 4a–4b, 2a–2d, 5a and 7b.
+
+At that checkpoint the graph had 297 modules and 1,557 edges. CAMT and Lightyear still had cycles, and both document operations reached PDF registration.
 
 A source comparison with `f851231d` found 35 moved functions with identical text, including 30 from the receipt registrar, three from document audit and two from CAMT. The six checked-in MCP profiles were unchanged. This establishes the intended stopping point for milestone review.
 
-### Verification record
+### First milestone verification
 
 - On Node 22.24.0, `release:check` passed metadata validation, clean compilation, architecture checks, test type checking, 11,309 unit tests, 26 synthetic integration tests and the packed-server smoke test. One unit and three integration tests were skipped. Live accounting was disabled.
 - All six tool-profile snapshots matched byte for byte. All 14 response fixture sizes were unchanged. The unit suite also checked the stored response data.
@@ -20,7 +30,7 @@ A source comparison with `f851231d` found 35 moved functions with identical text
 
 Keep one TypeScript server distributed over stdio. One server per process remains the operating assumption because connection callbacks and some caches have process lifetime. Before supporting two embedded servers, give each instance its own state and test alternating two companies at index zero. There is no current requirement to do that. Keep the existing plan engine, approval rules, connection generations, bank transaction entry point, locks and storage formats. No new framework, packages, services or broad folder rename.
 
-### Sequence and review budgets
+## Original sequence and review budgets
 
 | Order | Work | Prerequisite | Decision to proceed |
 |---|---|---|---|
@@ -124,7 +134,7 @@ Exercise both `confirm_purchase_invoice` branches at `tools/crud/purchase-invoic
 
 **Milestone exit.** Rebuild the graph. The seven-member cycle must be gone and neither receipt operation may reach a tool registrar, even indirectly. The two other groups can remain unchanged. Reject a new indirect path through the extracted helpers. Check that the PDF-specific path from document operations is still recorded for step 3b. Stop here for a cost and feature-priority review.
 
-**2e · Deferred.** If extraction rules change, begin with a small keyword/article and term-day module. Handle amount-candidate discovery and adjudication in separate medium slices after recording parser order and Estonian and English cases. Test OCR noise, competing dates and totals, currency ambiguity, cross-field conflicts and refusal signals. No OCR engine or heuristic replacement in that move.
+**2e · Implemented.** If extraction rules change, begin with a small keyword/article and term-day module. Handle amount-candidate discovery and adjudication in separate medium slices after recording parser order and Estonian and English cases. Test OCR noise, competing dates and totals, currency ambiguity, cross-field conflicts and refusal signals. No OCR engine or heuristic replacement in that move.
 
 ## Comparison tests before decision changes
 
@@ -139,7 +149,20 @@ For 3a compare only prediction inputs, rows and cents, plus existing API tests. 
 
 ## 3 · Purchase decisions after the first milestone
 
-The six callers of purchaseInvoices.createAndSetTotals are tools/pdf-workflow.ts, documents/operations.ts, documents/reading-operations.ts, tools/crud/purchase-invoices.ts, tools/receipt-inbox-booking.ts and receipts/classification-operations.ts. Record a table of actual differences before extraction. Include expected request lines, VAT status, origin of non-deductible classification, whether accounts are supplied, item rounding, duplicate evidence, locking, attachment handling and post-write outcomes. Test only applicable flows for each fixture. A different warning policy can be intentional.
+### Purchase creation contracts before extraction
+
+All six paths submit invoice lines and the caller’s VAT status to `createAndSetTotals`. Keep rounding in the API and compare the last-line adjustment independently against the prediction. Preserve the supplied chart for explicit non-deductible rows and the existing four-argument path for receipt and classification creates.
+
+| Caller | Inputs and proof | Duplicate check and outcome |
+|---|---|---|
+| PDF workflow | Model lines, supplied VAT/gross, chart | Document lock and intake scan, upload and readback before confirmation |
+| Guided documents | Model lines, guided VAT/gross, chart | Document lock, intake scan and unavailable-value handling, attachment and draft verification |
+| Reviewed reading | Reviewed booking, effective chart and signed totals | Recheck accepted and heuristic keys under the document lock. Preserve the source binding and uncertain-create marker |
+| Direct CRUD | Supplied rows, totals and chart | Invoice lock, explicit zero counts, limited duplicate override and audit. No attachment required |
+| Receipt booking | Prepared items and extracted totals, chart at readback | Document lock, owner holds and fresh scan. Preserve attachment, readback and payment match results |
+| Bank classification | Projected lines, derived VAT and transaction gross, chart at readback | Invoice lock, duplicate and ledger checks, verified draft before matching. No uploaded document |
+
+Keep cleanup and partial failures local to each workflow. Never infer confirmation authority from a successful prediction.
 
 **3a · Medium.** Compare `documents/reading-operations.ts:606–612` and `documents/purchase-draft-verification.ts:96–102`. Extract only the common residual calculation and prediction into `documents/expected-purchase-items.ts`. Accept normalized items and the existing preview, return a fresh list and predictions. Keep error and fallback decisions with callers. Reading supplies its non-deductible flag and draft verification classifies model items with accounts.
 
@@ -195,13 +218,13 @@ Finally move `projectWiseCommand`, the HMAC display wrapper and both prefix cons
 
 Use named parameters for each region. Keep one executor loop, existing lock coverage, per-leg guards and post-write journal rechecks. Require drift after approval consumption to prevent writes and an uncertain result to stop subsequent writes. If the interface needs the whole closure, stop after characterization and reconsider the boundary.
 
-## 6 · Lightyear when investment work resumes
+## 6 · Lightyear
 
 **6a · Small.** Move `PoolOrder`, `compareOrder`, `eventOrder`, `checkpointOrder` and its dependency `endOfDaySeconds` from `lightyear/usd-pool.ts` to an import-free `lightyear/pool-order.ts`. Keep record-specific `orderOf` and `poolFrontier` with the pool. Permit the type-only `UsdPoolResult` edge. Require zero runtime imports from pool-statement to usd-pool, remove the cycle exception and prove same-second and checkpoint order unchanged. Redirect `lightyear/pool-statement.ts`, `lightyear/rebuild.ts`, `tools/lightyear-investments.ts` and `__fixtures__/lightyear-pool-harness.ts` to the order module directly. Leave record types in the pool and remove forwarding exports.
 
 **6b · Medium.** Move CSV types, headers, timestamp parsing and row parsers into Lightyear CSV modules. Update `tools/accounting-inbox.ts:14`, `lightyear/rebuild.ts:30–41` and `__fixtures__/lightyear-pool-harness.ts:9` including `lightyearTimestampSeconds`. Test single-digit dates, blank and invalid dates, separators, quoted newlines, FIFO ownership and duplicate rows.
 
-**6c · Deferred, one medium PR per responsibility.** Before moving code, expand the following proposed map with all callers, mocks, types and captured dependencies. Stop if a move would change pending approvals or require a data migration.
+**6c · Implemented by responsibility.** Before moving code, expand the following proposed map with all callers, mocks, types and captured dependencies. Stop if a move would change pending approvals or require a data migration.
 
 | Proposed owner | Symbols | Consumers |
 |---|---|---|
@@ -219,7 +242,7 @@ Redirect rebuild directly to these modules. Preserve distinct plan domains, sour
 
 **7b · Small per workflow or documentation change.** Share pinned eng/est OCR asset preparation, cache and SHA checks from `.github/workflows/ci.yml` with `publish.yml` before the release suite. Pass the verified `TESSDATA_PREFIX` to the test step itself. Keep one source for the pins and use it in the local gate below when available. Account for Node 22 CI, Node 24 publishing and the existing minimum-runtime job. Check cold and warm runs and a wrong checksum without publishing. Replace the stale tool count in ARCHITECTURE.md with a link to the generated snapshot. Correct the integration-test instructions in CLAUDE.md. Document single-instance lifecycle and the dependency rules. For future test moves, reduce the file’s existing ANY and untyped payload counts first and require zero new allowances in extracted files.
 
-**7c · Small, deferred.** When CAMT next changes, break duplicate-identity ↔ marker-render-v1 by extracting the minimum shared definitions into a leaf. Preserve legacy marker bytes, truncation and parsing against historical fixtures. No marker upgrade in the move.
+**7c · Implemented.** When CAMT next changes, break duplicate-identity ↔ marker-render-v1 by extracting the minimum shared definitions into a leaf. Preserve legacy marker bytes, truncation and parsing against historical fixtures. No marker upgrade in the move.
 
 ## Merge and rollback checklist
 
