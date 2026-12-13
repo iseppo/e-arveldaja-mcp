@@ -62,7 +62,11 @@ async function attempt(client: HttpClient, wire: WireRequest, invalidate: Invali
   let response: ApiResponse;
   try {
     response = await dispatch(client, wire);
-    if (!response || !(response.code === 200 || response.code === 204 || (wire.method === "POST" && response.code === 201)) ||
+    // Live RIK answers a successful write with HTTP 200 and body code 0
+    // (2026-12-14: {"code":0,"created_object_id":…,"messages":["Outgoing payment has been saved."]}).
+    // 204 is the client's own empty-body answer; 200/201 are kept as transport-style codes.
+    if (!response || !(response.code === 0 || response.code === 200 || response.code === 204 ||
+        (wire.method === "POST" && response.code === 201)) ||
         (wire.method === "POST" && response.created_object_id != null &&
           (!Number.isSafeInteger(response.created_object_id) || response.created_object_id <= 0)) ||
         (response.messages !== undefined && !Array.isArray(response.messages))) {

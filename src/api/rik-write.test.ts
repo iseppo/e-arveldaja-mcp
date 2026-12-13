@@ -81,6 +81,16 @@ afterEach(() => {
   readonlyCache.invalidate();
 });
 
+it("accepts live RIK success bodies (HTTP 200, code 0) on create, update and delete", async () => {
+  const api = fixture();
+  api.dispatch.mockResolvedValueOnce({ code: 0, created_object_id: 14624112, messages: ["Outgoing payment has been saved."] } as unknown as typeof api.response);
+  await expect(api.clients.create({ name: "New" } as never)).resolves.toMatchObject({ code: 0, created_object_id: 14624112 });
+  api.dispatch.mockResolvedValueOnce({ code: 0, messages: ["Saved."] } as unknown as typeof api.response);
+  await expect(api.clients.update(7, { name: "New" })).resolves.toMatchObject({ code: 0 });
+  api.dispatch.mockResolvedValueOnce({ code: 0, messages: [] } as unknown as typeof api.response);
+  await expect(api.clients.delete(7)).resolves.toBeDefined();
+});
+
 it.each([null, { name: "document", contents: "AAAA" }, { code: 409, messages: ["rejected"] }, { code: 200, messages: 1 }])(
   "treats a contradictory mutation response as unknown and evicts cached state (%j)", async body => {
     const api = fixture();
