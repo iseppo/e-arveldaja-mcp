@@ -1,5 +1,5 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import { checkDistributionCheckpoints, poolFrontier, poolKeyId, poolRecordsFor, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
+import { checkDistributionCheckpoints, eventJournalGuidance, poolFrontier, poolKeyId, poolRecordsFor, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
 import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
 import { isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
 import type { PendingPoolEvent } from "./projection-types.js";
@@ -58,13 +58,16 @@ async function routeDistributionPool(params: {
     const rowsByIndex = new Map(params.rows.map(row => [row.row_index, row]));
     const poolRows = toPoolStatementRows(params.rows);
     const failure = await checkDistributionCheckpoints(params.api, key, view);
+    const loggedIds = new Map(view.events.filter(e => e.kind === "distribution_in").map(e => [e.ref, e.journal_id]));
     for (const d of candidates) {
       const ts = lightyearTimestampSeconds(rowsByIndex.get(d.row_index)?.date ?? "");
       if (ts === null) { review.set(d.row_index, fxReason("invalid_date")); continue; }
       const order = eventOrder(d.reference, ts);
       if (frontier !== null && compareOrder(order, frontier.order) <= 0) {
         const beforeOpening = openingOrder !== null && compareOrder(order, openingOrder) <= 0;
-        review.set(d.row_index, fxReason(beforeOpening ? "usd_pool_before_opening" : "usd_pool_backdated_event"));
+        const id = loggedIds.get(d.reference);
+        review.set(d.row_index, fxReason(beforeOpening ? "usd_pool_before_opening" : "usd_pool_backdated_event",
+          !beforeOpening && id != null ? eventJournalGuidance(id) : undefined));
         continue;
       }
       if (failure) {

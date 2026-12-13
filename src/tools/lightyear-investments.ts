@@ -1169,7 +1169,7 @@ interface FxRevaluationCommand {
 }
 
 type FxRevaluationEvaluation =
-  | { kind: "review"; code: FxReviewCode; detail?: string; deletedCheckpointId?: number }
+  | { kind: "review"; code: FxReviewCode; detail?: string; deletedCheckpointId?: number; externalDetail?: boolean }
   | { kind: "already_booked"; checkpoint: UsdPoolCheckpoint; draft?: LightyearPendingDuplicateJournal }
   | { kind: "opening"; checkpoint: UsdPoolCheckpoint; replay: OpeningReplaySummary; supersedes: string | null; barrier: PoolBarrier | null }
   | { kind: "checkpoint_only"; checkpoint: UsdPoolCheckpoint; carrying_eur_cents: number; snapshot_digest: string }
@@ -2210,7 +2210,12 @@ export function registerLightyearTools(
           statement: { ...statementPoolEvents(rows, tradeExtraction, distributionExtraction, fundingTickers), period },
           requireRegistered: true,
         });
-        if (!validated.ok) return review(validated.code, validated.detail, validated.deletedCheckpointId);
+        if (!validated.ok) {
+          return done({
+            kind: "review", code: validated.code, detail: validated.detail, deletedCheckpointId: validated.deletedCheckpointId,
+            externalDetail: !validated.eventJournalIssue && validated.deletedCheckpointId === undefined,
+          });
+        }
         const snapshotState = validated.value;
         const base = snapshotState.base;
         if (!statementCoversPoolSince(period, rows, base, as_of)) return review("usd_pool_statement_gap");
@@ -2284,7 +2289,10 @@ export function registerLightyearTools(
           ...(checkpoint?.document_number ? { document_number: checkpoint.document_number } : {}),
           ...(checkpoint?.journal_id ? { journal_id: checkpoint.journal_id } : {}),
           ...(evaluation.kind === "journal" ? { postings: evaluation.command.postings } : {}),
-          ...(evaluation.kind === "review" ? { review_reason: { code: evaluation.code, message: FX_REVIEW_MESSAGES[evaluation.code], ...(evaluation.detail !== undefined ? { detail: evaluation.detail } : {}) } } : {}),
+          ...(evaluation.kind === "review" ? { review_reason: {
+            code: evaluation.code, message: FX_REVIEW_MESSAGES[evaluation.code],
+            ...(evaluation.detail !== undefined ? { detail: evaluation.externalDetail ? sandboxExternalText(evaluation.detail) : evaluation.detail } : {}),
+          } } : {}),
           ...extra,
         };
       };

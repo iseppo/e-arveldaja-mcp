@@ -1,6 +1,7 @@
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import {
   conversionLegsFromRows,
+  eventJournalGuidance,
   poolFrontier,
   poolKeyId,
   poolRecordsFor,
@@ -227,7 +228,7 @@ export async function valuePoolTrades(params: {
       plannedRefs: new Set(subjects.map(subject => subject.ref)),
       requireRegistered: false,
     });
-    if (!validated.ok) return reviewAll(validated.code, validated.deletedCheckpointId !== undefined ? validated.detail : undefined);
+    if (!validated.ok) return reviewAll(validated.code, validated.eventJournalIssue || validated.deletedCheckpointId !== undefined ? validated.detail : undefined);
     snapshot = validated.value;
     // The statement must cover the whole interval from the last checkpoint through the last pool command.
     const lastDay = open.reduce((latest, subject) => subject.date > latest ? subject.date : latest, open[0]!.date);
@@ -270,10 +271,17 @@ export async function valuePoolTrades(params: {
     return { ref: conversion.reference, ts: conversion.ts, usd_delta_cents: -conversion.usd_gross_cents, eur: "relief" as const, ...(blocked !== undefined ? { blocked } : {}) };
   });
   const emptySnapshot = (): UsdPoolSnapshot => ({ pool_key: key, opening: view.opening!, base: view.opening!, events: [], snapshot_digest: "" });
+  // A retry of the logged relief itself is held before replay. Identify only
+  // its own journal, without inferring deletion from a missing duplicate.
+  const loggedIds = new Map(view.events.map(event => [event.ref, event.journal_id]));
+  const projectedReason = (ref: string, code: FxReviewCode) => {
+    const id = loggedIds.get(ref);
+    return fxReason(code, code === "usd_pool_backdated_event" && id != null ? eventJournalGuidance(id) : undefined);
+  };
   for (const projected of projectPool(snapshot ?? emptySnapshot(), [...tradeCommands, ...conversionCommands])) {
     const conversion = conversionByRef.get(projected.ref);
     if (conversion) {
-      if (!projected.ok) { conversion.review_reason = fxReason(projected.code as FxReviewCode); continue; }
+      if (!projected.ok) { conversion.review_reason = projectedReason(projected.ref, projected.code as FxReviewCode); continue; }
       const relief = projected.relief_eur_cents!;
       conversion.valuation = {
         relief_eur_cents: relief,
@@ -287,7 +295,7 @@ export async function valuePoolTrades(params: {
     }
     const entry = prepared.get(projected.ref)!;
     const trade = entry.trade;
-    if (!projected.ok) { trade.fx_review_reason = fxReason(projected.code as FxReviewCode); continue; }
+    if (!projected.ok) { trade.fx_review_reason = projectedReason(projected.ref, projected.code as FxReviewCode); continue; }
     const tradePool = trade.pool!;
     const ecb = entry.ecb!;
     const ecbCents = entry.ecbCents!;

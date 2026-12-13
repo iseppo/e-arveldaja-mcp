@@ -11,7 +11,7 @@ import { FX_REVIEW_MESSAGES, fxReason, moneyToSafeCents, normalizedCurrency, typ
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
 import type { UsdPoolOpeningDecision } from "./pool-barrier.js";
-import { conversionEvidenceDigest, type ConversionEvidence, type PoolKey } from "./usd-pool.js";
+import { conversionEvidenceDigest, eventJournalGuidance, type ConversionEvidence, type PoolKey } from "./usd-pool.js";
 import type { PoolConversion } from "./trade-valuation.js";
 import { isStrictDate } from "../strict-date.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
@@ -315,6 +315,7 @@ interface TradesProjectionParams {
   existingRefs: Set<string>;
   /** reference → bare-reference journals dated a day off the trade (findOwnRefDateMismatches). */
   ownRefCandidates?: ReadonlyMap<string, number[]>;
+  loggedIds?: ReadonlyMap<string, number>;
   seedWarnings: string[];
   gainsRows: readonly CapitalGainsRow[] | null;
   investment_account: number;
@@ -392,6 +393,14 @@ export function poolCommandReadiness(
   return { pool: kept, held };
 }
 
+function dateMismatchReason(params: TradesProjectionParams, ref: string) {
+  const id = params.loggedIds?.get(ref);
+  return id === undefined ? fxReason("reference_journal_date_mismatch") : {
+    code: "reference_journal_date_mismatch" as const,
+    message: `A bare reference appears on another date. ${eventJournalGuidance(id)}`,
+  };
+}
+
 /**
  * Planned rows of the run's conversion_out conversions (plan Q4): D fee, ±FX,
  * one broker line `EUR net − relief`. Fee 0 and FX 0 books no journal: a
@@ -411,7 +420,7 @@ function conversionPlannedRows(
     const push = (row: PlannedTradeRow) => rows.push({ ts: conversion.ts, ref: conversion.reference, row });
     const ownIds = params.ownRefCandidates?.get(conversion.reference);
     if (ownIds) {
-      const reason = fxReason("reference_journal_date_mismatch");
+      const reason = dateMismatchReason(params, conversion.reference);
       warnings.push(`${fxReviewWarning(conversion.reference, reason)} Candidate journal id(s): ${ownIds.join(", ")}.`);
       push({ kind: "result", row: { ...base, eur_amount: 0, status: "skipped", skip_reason: reason.message, candidate_journal_ids: ownIds } });
       continue;
@@ -557,7 +566,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     }
     const ownRefIds = params.ownRefCandidates?.get(trade.reference);
     if (ownRefIds) {
-      const reason = fxReason("reference_journal_date_mismatch");
+      const reason = dateMismatchReason(params, trade.reference);
       warnings.push(`${fxReviewWarning(trade.reference, reason)} Candidate journal id(s): ${ownRefIds.join(", ")}.`);
       planned.push({ kind: "result", row: {
         reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,

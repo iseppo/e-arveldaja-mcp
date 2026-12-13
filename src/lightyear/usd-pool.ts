@@ -178,7 +178,7 @@ export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
   usd_pool_chain_broken: "A journal the USD pool's history depends on was edited, deleted or no longer matches the pool log, so the carrying value cannot be proven.",
   usd_pool_backdated_event: "A later buy relief, USD→EUR conversion or checkpoint is already committed in the USD pool; booking this earlier event would change it. Nothing is booked.",
   usd_pool_uncertain_outcome: "An earlier pool booking has an uncertain outcome (intent without commit) that recovery could not resolve; check the journal and retry.",
-  usd_pool_event_mismatch: "A journal logged in the USD pool was edited or deleted after logging.",
+  usd_pool_event_mismatch: "The recorded USD pool journal is missing or no longer matches the approved entry.",
   usd_pool_event_unregistered: "A journal logged in the USD pool is still an unregistered draft; confirm it before revaluing.",
   usd_pool_prerequisite_unbooked: "A USD pool event on the statement (a retained USD distribution, a USD sale kept in USD, a buy paid from USD at Lightyear or a USD→EUR conversion) is not logged in the USD pool yet. If it is not booked at all, book it with these tools first. If the detail says it was booked outside the pool log (by hand), it can no longer be logged, and this and every later pool booking is refused: to unblock, keep that hand booking and then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
   usd_pool_unsupported_event: "The statement holds a USD movement this tool does not book into the pool (a EUR→USD conversion with no trade, a USD deposit, withdrawal or fee, or a distribution whose conversion is reserved by a trade); this and every later pool booking is refused — booking it by hand alone does not clear it. To unblock: book this movement by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
@@ -200,8 +200,16 @@ export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
   usd_pool_row_unplaceable: "A USD row of the statement has no valid date and time, so its place in the USD pool's history is unknown; no pool booking or revaluation is made from this statement.",
 };
 
-export type UsdPoolFailure = { ok: false; code: UsdPoolReviewCode; detail?: string; deletedCheckpointId?: number };
+export type UsdPoolFailure = { ok: false; code: UsdPoolReviewCode; detail?: string; deletedCheckpointId?: number; eventJournalIssue?: true };
 export type UsdPoolResult<T> = { ok: true; value: T } | UsdPoolFailure;
+
+/** Pool references and document numbers may contain arbitrary CSV text. */
+export function eventJournalGuidance(id: number): string {
+  const source = Number.isSafeInteger(id) && id > 0
+    ? `Journal ${id} is recorded in USD pool history. Check it with get_journal against the approved posting.`
+    : "The recorded USD pool journal ID is invalid. Stop for manual reconciliation.";
+  return `${source} Do not recreate or confirm it, reopen the pool or edit history manually. Reconcile this and all later postings. If history needs repair, preview a verified export from before this event via accounting_data_transfer with lightyear-usd-pool.json in replace_state_stores. Obtain separate owner approval before restoring. Without verified history, stop for manual reconciliation.`;
+}
 
 export function deletedCheckpointFailure(id: number): UsdPoolFailure {
   return {
@@ -909,11 +917,13 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
           continue;
         }
         const check = await checkLoggedJournal(reader, key, { journal_id: record.journal_id, document_number: record.document_number, broker_net_cents: record.journal_broker_net_cents, postings: record.postings, effective_date: record.effective_date }, requireRegistered);
-        if (check === "postings") return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number };
-        if (check !== "ok") {
-          if (index < lastCheckpointIndex && check === "mismatch") return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number };
-          return { ok: false, code: check === "unregistered" ? "usd_pool_event_unregistered" : "usd_pool_event_mismatch", detail: record.document_number };
+        if (check === "postings" || check === "mismatch") {
+          return {
+            ok: false, code: check === "postings" || index < lastCheckpointIndex ? "usd_pool_chain_broken" : "usd_pool_event_mismatch",
+            eventJournalIssue: true, detail: eventJournalGuidance(record.journal_id),
+          };
         }
+        if (check === "unregistered") return { ok: false, code: "usd_pool_event_unregistered", detail: record.document_number };
         usd += record.usd_cents;
         eur += record.eur_cents;
         eventsSinceBase.push(record);

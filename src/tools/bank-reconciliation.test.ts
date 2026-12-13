@@ -1970,6 +1970,55 @@ describe("reconcile_inter_account_transfers", () => {
       expect(api.transactions.delete).not.toHaveBeenCalled();
     });
 
+    function unrelatedSignedRows(iban: string | null) {
+      const supplier = camtSigned({
+        ...outAtoB, amount: 700, bank_account_no: iban, bank_account_name: "Supplier AS", clients_id: 5,
+        description: "[e-arveldaja-mcp:camt dir=DBIT]",
+      });
+      const receipt = camtSigned({
+        ...customerIntoC, amount: 700, accounts_dimensions_id: 22, bank_account_no: "EE11AAAA",
+        bank_account_name: "Test OÜ", clients_id: null, description: "[e-arveldaja-mcp:camt dir=CRDT]",
+      });
+      return { supplier, receipt };
+    }
+
+    it.each(["outgoing", "incoming"] as const)("never pairs a supplier debit with an independent own-account receipt, keeping %s", async keep => {
+      const args = keep === "incoming" ? { keep_side: keep } : {};
+      for (const iban of ["EE471000001020145685", null]) {
+        const { supplier, receipt } = unrelatedSignedRows(iban);
+        const { handler, api } = setupInterAccountTool({
+          transactions: [supplier, receipt], bankAccounts: threeAccounts.slice(0, 2), companyName: "Test OÜ",
+        });
+        const dry = parseToolPayload<ReconInterAccountPayload>((await handler(args)).content[0]!.text);
+        const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler, args)).content[0]!.text);
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+        for (const call of api.transactions.confirm.mock.calls) expect(call[0]).toBe(receipt.id);
+        for (const call of api.transactions.update.mock.calls) expect(call[0]).toBe(receipt.id);
+        expect(dry.matched_pairs).toBe(0);
+        expect(done.matched_pairs).toBe(0);
+      }
+    });
+
+    it.each(["outgoing", "incoming"] as const)("skips an earlier supplier debit and pairs only the genuine reciprocal CAMT rows, keeping %s", async keep => {
+      const args = keep === "incoming" ? { keep_side: keep } : {};
+      const { supplier, receipt } = unrelatedSignedRows("EE471000001020145685");
+      const transfer = camtSigned({ ...outAtoB, id: 3, amount: 700, description: "[e-arveldaja-mcp:camt dir=DBIT]" });
+      const { handler, api } = setupInterAccountTool({
+        transactions: [supplier, receipt, transfer], bankAccounts: threeAccounts.slice(0, 2), companyName: "Test OÜ",
+      });
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler(args)).content[0]!.text);
+      const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler, args)).content[0]!.text);
+      for (const payload of [dry, done]) {
+        expect(payload.pairs).toMatchObject([{ outgoing_transaction_id: 3, incoming_transaction_id: 2 }]);
+        expect(payload.ambiguous_refless ?? []).toEqual([]);
+      }
+      const kept = keep === "incoming" ? receipt.id : transfer.id;
+      expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+      expect(api.transactions.confirm.mock.calls[0][0]).toBe(kept);
+      expect(api.transactions.delete).toHaveBeenCalledExactlyOnceWith(keep === "incoming" ? transfer.id : receipt.id);
+      for (const call of api.transactions.update.mock.calls) expect(call[0]).toBe(kept);
+    });
+
     it("pairs an incoming row named as the company from an unregistered IBAN only when the source names its account", async () => {
       // An unregistered IBAN under the company's own name (a provider's pooled
       // payout IBAN) is the mirror only because the outgoing leg names the

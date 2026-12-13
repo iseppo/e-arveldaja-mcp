@@ -14,6 +14,7 @@ import { CAMT_PLAN_DOMAIN } from "../tools/camt-plan.js";
 import type { PlanExecutionReport } from "../plan-execution.js";
 import {
   buildPossibleDuplicateRecommendationNote,
+  BLANK_PROJECT_MATCH,
   camtMovementIdentity,
   determinePossibleDuplicateAction,
 } from "./duplicate-identity.js";
@@ -310,7 +311,9 @@ export function camtPossibleDuplicateRow(descriptor: CamtCreateDescriptor, newAp
     ...(newApiId !== undefined ? { new_transaction_api_id: newApiId } : {}),
     existing_transactions: descriptor.possibleDuplicateMatches,
     recommended_default_action: recommendedDefaultAction,
-    recommendation_note: buildPossibleDuplicateRecommendationNote(recommendedDefaultAction),
+    recommendation_note: descriptor.possibleDuplicateMatches.some(match => match.match_reasons.includes(BLANK_PROJECT_MATCH))
+      ? "A blank draft has the same date and amount. Compare the number of charges with the statement before approval. Do not patch or delete a draft on this evidence alone."
+      : buildPossibleDuplicateRecommendationNote(recommendedDefaultAction),
   };
 }
 
@@ -742,6 +745,12 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
       ? "nothing will be written; to see them all, re-run process_bank_input mode='prepare' with a narrower date_from/date_to, or use process_camt053 on the standard/full profile."
       : `re-run the preview and page its plan ${section} with get_execution_plan_page.`;
   const moreHint = pageHint("exclusions");
+  const blankDraftReviews = data.possibleDuplicates.filter(row =>
+    row.existing_transactions.some(match => match.match_reasons.includes(BLANK_PROJECT_MATCH)));
+  if (blankDraftReviews.length) {
+    warnings.push({ code: BLANK_PROJECT_MATCH, message:
+      `${blankDraftReviews.length} possible duplicate(s) match blank drafts by date and amount. Compare the number of charges with the statement before approval. Do not patch or delete a draft on this evidence alone.` });
+  }
   warnings.push(...cappedWarnings("camt_allocation_unverified", allocationReviews.map(row => ({
     code: "camt_allocation_unverified",
     message: `${row.date} ${row.amount} — ${row.reason}`,

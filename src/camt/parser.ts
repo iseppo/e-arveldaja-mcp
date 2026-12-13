@@ -530,10 +530,10 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         counterparty_iban: extractIban(account),
         counterparty_reg_code: extractOrgIdByScheme(party, "COID"),
         ustrd,
-        // An entry with no transaction details (e.g. a bank charge) carries its
-        // narrative only in AddtlNtryInf; without it a ref-less charge has no
-        // description to corroborate a rerun's possible-duplicate match.
-        description: ustrd ?? (txDetails === undefined ? sourceTextAt(entryNode, ["AddtlNtryInf"]) : undefined),
+        // A charge can have TxDtls but no remittance. A batch's entry-level
+        // narrative does not identify any one of its individual legs.
+        description: ustrd ?? sourceTextAt(txDetails, ["AddtlTxInf"]) ??
+          (detailNodes.length === 1 ? sourceTextAt(entryNode, ["AddtlNtryInf"]) : undefined),
         reference_number: normalizeOptionalReference(structuredRef) ??
           normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "EndToEndId"])),
         end_to_end_id: normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "EndToEndId"])),
@@ -541,8 +541,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         bank_reference: normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "AcctSvcrRef"]) ?? sourceTextAt(entryNode, ["AcctSvcrRef"])),
       };
     });
-    // Rows stored by 1007fde and earlier carry the bare-original split and no
-    // AddtlNtryInf description; keep them recognisable as this same entry.
+    // Older rows can carry the bare-original split and only Ustrd text.
     const legacyIdentity = (leg: typeof legs[number]): CamtLegacyIdentity => ({
       amount: leg.legacyAmount,
       description: leg.ustrd,

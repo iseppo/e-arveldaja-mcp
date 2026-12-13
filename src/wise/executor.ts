@@ -89,6 +89,7 @@ import {
   labelledAsSameTransferFee,
   labelledWithOtherWiseId,
   matchWiseLegTag,
+  nonTransferFeeJournalIds,
   otherWiseRegistration,
   orderedIdsEqual,
   projectWiseCommands,
@@ -1198,8 +1199,8 @@ async function runWiseImport(
       // journals unchanged since the reviewed snapshot (so execute is never
       // stricter than the preview, and an acknowledgement holds only while its
       // journals are unchanged). A block or a failed read skips the rest of
-      // that row; other rows proceed. Card rows are not transfer rows: they
-      // never re-read journals.
+      // that row; other rows proceed. Non-transfer fees repeat the fee pass
+      // on fresh journals before both creation and confirmation.
       const holdCheckByRow = new Map(projected.holdCheckRows.map(check => [check.row_index, check]));
       const rowsByIndex = new Map(eligible.map(row => [row.rowIndex, row]));
       const wiseLabels = knownWiseLabelsFor(rows, existingTx);
@@ -1211,6 +1212,21 @@ async function runWiseImport(
         const leg = check?.legs[legKind];
         const row = rowsByIndex.get(command.row_index);
         if (check === undefined || leg === undefined || row === undefined) return undefined;
+        if (check.nonTransferFee) {
+          const current = new Map(freshJournals.map(journal => [journal.id, journal]));
+          const unchanged = (id: number) => current.has(id) && exactStateMatches(current.get(id), snapshotJournals.get(id));
+          const acknowledged = new Set(check.acknowledged_ids ?? []);
+          for (const id of acknowledged) {
+            if (!unchanged(id)) return `journal ${id} changed or disappeared after the fee acknowledgement. Review the fee again.`;
+          }
+          const { legId, mainJournalIds } = check.nonTransferFee;
+          const ids = nonTransferFeeJournalIds(row, legId, leg.leg, new Set(mainJournalIds.filter(unchanged)), {
+            journalSnapshot: freshJournals, existingTx: freshTransactions.filter(isNonVoidTransaction),
+            accountsDimensionsId: command.wise_dimension_id, knownWiseLabels: wiseLabels,
+            wiseSideIndex: buildWiseSideJournalIndex(freshJournals, command.wise_dimension_id),
+          }).filter(id => !acknowledged.has(id));
+          return ids.length ? `journal ${ids.join(", ")} may already book this Wise fee. Review the fee again.` : undefined;
+        }
         const createdHere = new Set(runtimeIds.values());
         const exempt = (journal: Journal | undefined, coverage: ReadonlySet<number>) => journal?.id !== undefined && (
           coverage.has(journal.id) ||
@@ -1479,7 +1495,6 @@ async function runWiseImport(
               throw new Error(`Stale created transaction precondition: fee transaction ${apiId} is missing or changed before confirmation`);
             }
             await recheckDrafts(command, freshTransactions);
-            await guardWiseLeg(command, "fee", freshTransactions);
             // A non-EUR fee is confirmed with the server's own EUR base
             // amount (distribution amounts are base EUR), read back after the
             // create; it must equal the plan's round(fee / rate, 2) to the
@@ -1500,6 +1515,7 @@ async function runWiseImport(
               }
               distribution = (distribution ?? []).map(entry => ({ ...entry, amount: roundMoney(baseAmount) }));
             }
+            await guardWiseLeg(command, "fee", freshTransactions);
             await api.transactions.confirm(apiId, distribution);
             successfulCommands.add(command.row_key);
             logAudit({

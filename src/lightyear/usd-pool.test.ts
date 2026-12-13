@@ -209,7 +209,7 @@ describe("validateUsdPool", () => {
     const { effective_date: _omitted, ...undated } = event("DD-APR", "2026-04-01", "distribution_in", 10000, 8000, 1);
     for (const day of ["2026-06-01", "2026-04-01"]) {
       expect(await base([opening(10000, 9000, "2026-03-31"), undated], [journal(1, "LY:DD-APR", 8000, { effective_date: day })], { until: april, newRecords: [april] }))
-        .toEqual({ ok: false, code: "usd_pool_event_mismatch", detail: "LY:DD-APR" });
+        .toMatchObject({ ok: false, code: "usd_pool_event_mismatch", detail: expect.stringMatching(/Journal 1.*get_journal.*accounting_data_transfer/) });
     }
     const reval: UsdPoolCheckpoint = {
       record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-15", ts: endOfDaySeconds("2026-10-15"),
@@ -267,7 +267,9 @@ describe("validateUsdPool", () => {
     const good = [journal(1, "LY:IN-1", 686), journal(9, "LY-FX:CHZELUU:USD:2026-10-15", 14)];
     expect((await base(records, good)).ok).toBe(true);
     expect(await base(records, [good[1]!])).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
-    expect(await base(records, [journal(1, "LY:IN-1", 690), good[1]!])).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
+    expect(await base(records, [journal(1, "LY:IN-1", 690), good[1]!])).toMatchObject({
+      ok: false, code: "usd_pool_chain_broken", detail: expect.stringMatching(/Journal 1.*get_journal.*accounting_data_transfer/),
+    });
     expect(await base(records, [good[0]!])).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
     expect(await base(records, [good[0]!, { ...good[1]!, is_deleted: true }])).toMatchObject({
       ok: false, code: "usd_pool_chain_broken", detail: expect.stringMatching(/Journal 9 was deleted.*accounting_data_transfer/),

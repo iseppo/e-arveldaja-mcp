@@ -291,6 +291,18 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
   it("an edited pool journal → usd_pool_event_mismatch", async () => {
     const dry = await setup({ journals: [journal(501, "LY:IN-TESTFUND01", 600), journal(502, "LY:DD-TESTNVDA01", 116), journal(503, "LY:OR-TESTBUY001", -35796)] }).run({ dry_run: true });
     expect(dry.payload.review_reason?.code).toBe("usd_pool_event_mismatch");
+    expect(dry.payload.review_reason?.detail).toMatch(/Journal 501.*get_journal.*accounting_data_transfer/);
+  });
+
+  it("uses only the numeric event journal ID for broken history guidance", async () => {
+    const pool = structuredClone(POOL);
+    pool[1]!.document_number = "untrusted-pool-text";
+    const env = setup({ pool });
+    const { payload } = await env.run();
+    expect(payload.review_reason?.detail).toMatch(/Journal 501.*get_journal.*accounting_data_transfer/);
+    expect(JSON.stringify(payload)).not.toContain("untrusted-pool-text");
+    expect(payload.plan_handle).toBeUndefined();
+    expect(env.create).not.toHaveBeenCalled();
   });
 
   it("a checkpoint after the date → usd_pool_checkpoint_after_date", async () => {

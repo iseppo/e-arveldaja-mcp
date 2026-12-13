@@ -3,7 +3,7 @@ import { registerPurchaseInvoiceTools, type CreatePurchaseInvoicePayload, type P
 import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
 import { logAudit } from "../../audit-log.js";
 import type { PurchaseInvoice } from "../../types/api.js";
-import { PurchaseInvoicesApi } from "../../api/purchase-invoices.api.js";
+import { InvoiceCreationError, PurchaseInvoicesApi } from "../../api/purchase-invoices.api.js";
 import { createTestRuntimeSafetyContext } from "../../__fixtures__/runtime-safety.js";
 import { issuePurchaseInvoiceConfirmPlan } from "../../purchase-invoice-confirm-plan.js";
 import { withPurchaseInvoiceLock } from "../../documents/purchase-invoice-lock.js";
@@ -55,6 +55,20 @@ function createArgs(changes: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => vi.mocked(logAudit).mockClear());
+
+it.each(["failed", "unknown", "deleted"] as const)("audits the known CRUD creation after follow-up failure (%s)", async cleanup => {
+  const w = harness([]);
+  const failure = new InvoiceCreationError("private upstream text", 17, { cleanup });
+  w.api.purchaseInvoices.createAndSetTotals.mockRejectedValueOnce(failure);
+  await expect(w.create(createArgs())).rejects.toBe(failure);
+  const entries = vi.mocked(logAudit).mock.calls.map(([entry]) => entry);
+  expect(entries.map(entry => entry.action)).toEqual(cleanup === "deleted" ? ["CREATED", "DELETED"] : ["CREATED"]);
+  for (const entry of entries) expect(entry).toMatchObject({
+    tool: "create_purchase_invoice", entity_type: "purchase_invoice", entity_id: 17,
+    details: { follow_up_failed: true, cleanup, automatic_retry_forbidden: true },
+  });
+  expect(JSON.stringify(entries)).not.toMatch(/private upstream text|Supplier OÜ|INV-1023/);
+});
 
 describe("create_purchase_invoice duplicate guard (Astra D2)", () => {
   it("holds a numbered invoice against an earlier blank even with an override", async () => {

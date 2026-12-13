@@ -485,7 +485,7 @@ export function camtPlanFingerprint(projection: CamtImportProjection, normalized
     })),
     possible_duplicates: projection.descriptors.map((descriptor, index) => ({
       id: camtPlanCommandId(index),
-      existing_transaction_ids: descriptor.possibleDuplicateMatches.map(match => match.id),
+      matches: descriptor.possibleDuplicateMatches.map(({ id, status, match_reasons }) => ({ id, status, match_reasons })),
     })),
   });
 }
@@ -553,6 +553,7 @@ export function issueCamtPlan(
         date: d.entry.date,
         amount: d.entry.amount,
         existing_transaction_ids: d.possibleDuplicateMatches.map(match => match.id),
+        matches: d.possibleDuplicateMatches.map(({ id, status, match_reasons }) => ({ id, status, match_reasons })),
       })),
   });
   return runtimeSafetyContext.planStore.issue(CAMT_PLAN_DOMAIN, planInput);
@@ -922,7 +923,8 @@ export async function executeCamtImport(
       const current = matches.length >= (descriptor.refLessOccurrence ?? 1) ? matches : [];
       if (current.length !== descriptor.possibleDuplicateMatches.length ||
           current.some((row, i) => row.id !== descriptor.possibleDuplicateMatches[i]?.id ||
-            row.status !== descriptor.possibleDuplicateMatches[i]?.status)) {
+            row.status !== descriptor.possibleDuplicateMatches[i]?.status ||
+            row.match_reasons.join("|") !== descriptor.possibleDuplicateMatches[i]?.match_reasons.join("|"))) {
         return { outcome: "drift", error_code: "possible_duplicate_changed" };
       }
       // An `x=i` row needs fresh proof that its counterparty is still not an

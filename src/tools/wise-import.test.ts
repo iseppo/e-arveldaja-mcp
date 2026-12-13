@@ -3872,11 +3872,11 @@ describe("wise import tool", () => {
       setup.api.readonly.getInvoiceInfo,
     ]) expect(read).toHaveBeenCalledTimes(1);
     expect(setup.api.transactions.listAll).toHaveBeenCalledTimes(6);
-    // The re-plan, the Wise-side guard before the transfer create, and the
-    // inter-account confirm re-check.
-    expect(setup.api.journals.listAllWithPostings).toHaveBeenCalledTimes(3);
+    // Re-plan, the card fee create and confirm, the transfer create and
+    // the inter-account confirmation each need a fresh journal snapshot.
+    expect(setup.api.journals.listAllWithPostings).toHaveBeenCalledTimes(5);
     expect(setup.api.purchaseInvoices!.listAll).toHaveBeenCalledTimes(1);
-    expect(mockedClearRuntimeCaches).toHaveBeenCalledTimes(7);
+    expect(mockedClearRuntimeCaches).toHaveBeenCalledTimes(9);
     const runtimeObjectIds = new Set([9710, 9711, 9712, 9811, 9812]);
     const numericLeaves: number[] = [];
     const runtimeIdKeys: string[] = [];
@@ -7217,7 +7217,7 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
       })]));
     });
 
-    it("a card-only CSV never re-reads journals in the write loop", async () => {
+    it("a card-only CSV without fees never re-reads journals in the write loop", async () => {
       mockedReadFile.mockResolvedValue(buildCsvRows([cardPaymentValues("2026-02-05")]));
       const setup = setupWiseTool([], undefined, transferOptions());
       await runApprovedWiseImport(setup, transferArgs);
@@ -9306,6 +9306,51 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
       { is_deleted: false, accounts_id: 1010, accounts_dimensions_id: 5, type: "C", amount: 1.2, base_amount: 1.2, cl_currencies_id: "EUR" },
     ],
   };
+
+  it.each([1, 2])("a manual fee journal after card create #%i stops the next fee write", async count => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));
+    const setup = setupWiseTool([]);
+    setup.api.journals.listAllWithPostings.mockImplementation(async () =>
+      setup.api.transactions.create.mock.calls.length >= count ? [manualFeeJournal] : []);
+    const { executed } = await runApprovedWiseImport(setup, args);
+    expect(setup.api.transactions.create).toHaveBeenCalledTimes(count);
+    expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+    expect(executed.execution.errors).toEqual([expect.objectContaining({
+      wise_id: "FEE:CARD_TRANSACTION-9101", reason: expect.stringMatching(/Stale Wise-side precondition: journal 950/),
+    })]);
+  });
+
+  it("leaves a created card fee unconfirmed if journals cannot be re-read", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));
+    const setup = setupWiseTool([]);
+    setup.api.journals.listAllWithPostings.mockImplementation(async () => {
+      if (setup.api.transactions.create.mock.calls.length >= 2) throw new Error("journals unavailable");
+      return [];
+    });
+    const { executed } = await runApprovedWiseImport(setup, args);
+    expect(setup.api.transactions.create).toHaveBeenCalledTimes(2);
+    expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+    expect(executed.execution.errors).toEqual([expect.objectContaining({
+      wise_id: "FEE:CARD_TRANSACTION-9101", reason: expect.stringMatching(/Wise-side journal re-check failed/),
+    })]);
+  });
+
+  it.each(["unchanged", "changed", "new label", "removed"])("rechecks released card fee journals before confirmation (%s)", async mode => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));
+    const setup = setupWiseTool([], undefined, { journals: [manualFeeJournal] });
+    const original = [manualFeeJournal];
+    const after = mode === "new label"
+      ? [...original, { ...manualFeeJournal, id: 951, effective_date: "2026-03-01", document_number: "WISE:FEE:CARD_TRANSACTION-9101" }]
+      : mode === "changed" ? [{ ...manualFeeJournal, effective_date: "2026-03-01" }] : mode === "removed" ? [] : original;
+    setup.api.journals.listAllWithPostings.mockImplementation(async () =>
+      setup.api.transactions.create.mock.calls.length >= 2 ? after : original);
+    const { executed } = await runApprovedWiseImport(setup, {
+      ...args, acknowledged_journal_holds: [{ wise_id: "CARD_TRANSACTION-9101", journal_ids: [950] }],
+    });
+    expect(setup.api.transactions.create).toHaveBeenCalledTimes(2);
+    expect(setup.api.transactions.confirm).toHaveBeenCalledTimes(mode === "unchanged" ? 1 : 0);
+    expect(executed.execution.errors).toHaveLength(mode === "unchanged" ? 0 : 1);
+  });
 
   it("a fee-only retry reads the journals and does not book a fee a manual journal already books", async () => {
     mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));

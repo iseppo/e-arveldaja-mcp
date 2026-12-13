@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseDocument } from "../document-parser.js";
 import { logAudit } from "../audit-log.js";
+import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { bookingDrift, createReadingDocumentOperations, deferredBookingDrift, draftReadbackMismatches, historyTitleNotPrinted, itemTitleHasDate, READING_CONFIRM_DOMAIN, READING_PLAN_DOMAIN, resolveItemsSource, titleWordsMatch } from "./reading-operations.js";
@@ -215,6 +216,23 @@ describe("reading create", () => {
     if (!outcome.ok) throw new Error(outcome.error.message);
     expect(outcome.value.booking).toMatchObject({ liability_accounts_id: 2310 });
     expect(outcome.value.payableAccount).toEqual({ liability_accounts_id: 2310, history_liability_accounts_id: 2350, departs_from_history: true });
+  });
+
+  it.each(["failed", "unknown", "deleted"] as const)("audits the known verified reading creation after follow-up failure (%s)", async cleanup => {
+    const w = world();
+    const file = writePdf("%PDF private A-17");
+    const verify = await verified(w, file);
+    w.createAndSetTotals.mockRejectedValueOnce(new InvoiceCreationError("private upstream text", 17, { cleanup }));
+    const outcome = await create(w, file, verify.planHandle!);
+    expect(outcome).toMatchObject({ ok: false, error: { code: "invoice_creation_failed" } });
+    expect(w.api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+    const entries = vi.mocked(logAudit).mock.calls.map(([entry]) => entry);
+    expect(entries.map(entry => entry.action)).toEqual(cleanup === "deleted" ? ["CREATED", "DELETED"] : ["CREATED"]);
+    for (const entry of entries) expect(entry).toMatchObject({
+      tool: "process_accounting_document", entity_type: "purchase_invoice", entity_id: 17,
+      details: { follow_up_failed: true, cleanup, automatic_retry_forbidden: true },
+    });
+    expect(JSON.stringify(entries)).not.toContain("private");
   });
 
   it("a clean reading creates one draft, uploads the document, audits the reading path and binds a confirm handle", async () => {

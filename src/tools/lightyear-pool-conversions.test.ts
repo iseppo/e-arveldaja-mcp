@@ -123,6 +123,18 @@ describe("book_lightyear_trades — USD→EUR conversions relieve the pool (plan
     ));
   });
 
+  it("keeps the logged conversion's recovery advice on a bare-reference date mismatch", async () => {
+    load(convOut("12/04/2026 20:35:07", "CN-TESTQ4C1", "200.18", "0.70", "170.12"));
+    const env = tradesTool({ pool: [opening(20018, 17101)] });
+    await env.book();
+    Object.assign(env.ledger.get(9001)!, { effective_date: "2026-04-13", document_number: "CN-TESTQ4C1" });
+    const { dry } = await env.book();
+    expect(reviewCode(dry.payload, "CN-TESTQ4C1")).toBe("reference_journal_date_mismatch");
+    expect(resultFor(dry.payload, "CN-TESTQ4C1")?.skip_reason).toMatch(/Journal 9001.*accounting_data_transfer/);
+    expect(dry.payload.warnings?.join(" ")).not.toContain("create_journal");
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["1 (loss, full relief)", opening(20018, 17101), convOut("12/04/2026 20:35:07", "CN-TESTQ4C1", "200.18", "0.70", "170.12"),
       [{ accounts_id: 8335, type: "D", amount: 0.6 }, { accounts_id: 8500, type: "D", amount: 0.29 }, { accounts_id: 1120, type: "C", amount: 0.89 }], { usd: 0, eur: 0 }],

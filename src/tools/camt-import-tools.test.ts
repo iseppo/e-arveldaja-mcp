@@ -2726,6 +2726,70 @@ describe("camt import tool", () => {
 </Document>`;
   }
 
+  const feeEntry = (detail = "<AddtlTxInf>Teenustasu</AddtlTxInf>", parent = "Konto tasu") => `
+    <Ntry><Amt Ccy="EUR">3.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><BookgDt><Dt>2026-02-02</Dt></BookgDt>
+      <NtryDtls><TxDtls><Amt Ccy="EUR">3.00</Amt>${detail}</TxDtls></NtryDtls>
+      <AddtlNtryInf>${parent}</AddtlNtryInf></Ntry>`;
+  const feeArgs = { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 };
+  const blankFee = { id: 781, status: "PROJECT", is_deleted: false, accounts_dimensions_id: 7, type: "C",
+    amount: 3, date: "2026-02-02", cl_currencies_id: "EUR", description: null };
+
+  it.each([
+    [feeEntry(), "Teenustasu"],
+    [feeEntry(""), "Konto tasu"],
+    [feeEntry("<RmtInf><Ustrd>Memo</Ustrd></RmtInf><AddtlTxInf>Teenustasu</AddtlTxInf>"), "Memo"],
+  ])("retains the single fee narrative for rerun review (#%#)", async (entry, expected) => {
+    mockedResolveFileInput.mockResolvedValue({ path: feeArgs.file_path });
+    mockedReadFile.mockResolvedValue(repeatedEntryXml(entry, 1));
+    const first = setupCamtTool({ allowWrites: true });
+    await executeGranularWithPlan(first.handler, feeArgs);
+    const created = first.api.transactions.create.mock.calls[0]![0] as Record<string, unknown>;
+    expect(created.description).toBe(expected);
+    const rerun = setupCamtTool({ existingTransactions: [{ ...created, id: 779, status: "PROJECT" }] });
+    const preview = parseToolPayload<CamtImportFullPayload>((await rerun.handler(feeArgs)).content[0]!.text);
+    expect(preview.summary).toMatchObject({ possible_duplicate_count: 1, skipped_count: 0 });
+  });
+
+  it.each([feeEntry(), feeEntry("", "")])("reviews a blank legacy fee without collapsing repeated payments (#%#)", async entry => {
+    mockedResolveFileInput.mockResolvedValue({ path: feeArgs.file_path });
+    mockedReadFile.mockResolvedValue(repeatedEntryXml(entry, 2));
+    const { api, handler } = setupCamtTool({ allowWrites: true, existingTransactions: [
+      blankFee, { ...blankFee, id: 782, cl_currencies_id: "USD" }, { ...blankFee, id: 783, accounts_dimensions_id: 9 },
+      { ...blankFee, id: 784, date: "2026-02-01" }, { ...blankFee, id: 785, amount: 4 },
+      { ...blankFee, id: 786, bank_ref_number: "OTHER" }, { ...blankFee, id: 787, description: "different fee" },
+    ] });
+    const preview = parseToolPayload<CamtImportFullPayload>((await handler(feeArgs)).content[0]!.text);
+    expect(preview.summary).toMatchObject({ possible_duplicate_count: 1, created_count: 2, skipped_count: 0 });
+    expect(preview.execution.needs_review).toMatchObject([{ existing_transactions: [
+      { id: 781, match_reasons: ["blank_project_same_date_amount"], suggested_patch_missing_fields: {} },
+    ] }]);
+    const executed = parseToolPayload<CamtImportFullPayload>((await handler({ ...feeArgs, plan_handle: preview.plan_handle, execute: true })).content[0]!.text);
+    expect(executed.execution.execution_report?.status).toBe("completed");
+    expect(api.transactions.create).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([null, "Teenustasu"])("stops a detailed fee when a draft appears under lock (%s)", async description => {
+    mockedResolveFileInput.mockResolvedValue({ path: feeArgs.file_path });
+    mockedReadFile.mockResolvedValue(repeatedEntryXml(feeEntry(), 1));
+    const { api, handler } = setupCamtTool({ allowWrites: true });
+    const plan_handle = await issueCamtPlanHandle(handler, feeArgs);
+    api.transactions.listAll.mockResolvedValueOnce([]).mockResolvedValue([{ ...blankFee, description }]);
+    const response = await handler({ ...feeArgs, execute: true, plan_handle });
+    expect(api.transactions.create).not.toHaveBeenCalled();
+    expect(parseToolPayload<CamtImportFullPayload>(response.content[0]!.text).execution.execution_report?.status).toBe("plan_drift");
+  });
+
+  it("stops if an approved blank candidate gains a corroborating narrative under lock", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: feeArgs.file_path });
+    mockedReadFile.mockResolvedValue(repeatedEntryXml(feeEntry(), 1));
+    const { api, handler } = setupCamtTool({ allowWrites: true, existingTransactions: [blankFee] });
+    const plan_handle = await issueCamtPlanHandle(handler, feeArgs);
+    api.transactions.listAll.mockResolvedValueOnce([blankFee]).mockResolvedValue([{ ...blankFee, description: "Teenustasu" }]);
+    const response = await handler({ ...feeArgs, execute: true, plan_handle });
+    expect(api.transactions.create).not.toHaveBeenCalled();
+    expect(parseToolPayload<CamtImportFullPayload>(response.content[0]!.text).execution.execution_report?.status).toBe("plan_drift");
+  });
+
   const refLessEntry = `
       <Ntry>
         <Amt Ccy="EUR">50.00</Amt>

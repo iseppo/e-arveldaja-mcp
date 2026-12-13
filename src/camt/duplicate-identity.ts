@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { centsKey, exactCents } from "../money-cents.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { normalizeCompanyName } from "../company-name.js";
+import { isProjectTransaction } from "../transaction-status.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { buildCamtDescriptionWithMetadataV1, renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import type {
@@ -1133,6 +1134,8 @@ export function camtDuplicateStructuredCorroborators(
   return reasons;
 }
 
+export const BLANK_PROJECT_MATCH = "blank_project_same_date_amount";
+
 export function findPossibleDuplicateMatches(
   entry: ParsedCamtEntry,
   lookup: PossibleDuplicateLookup,
@@ -1183,6 +1186,14 @@ export function findPossibleDuplicateMatches(
       if (entryDescription && (entryDescription === storedDescription || entryStoredDescription === storedDescription)) {
         matchReasons.push("description");
       }
+      // Earlier imports could discard both fee narratives. The lookup already
+      // scopes date, compatible type, amount, currency and bank dimension.
+      // A blank draft is review evidence only, never grounds to patch or skip.
+      const blankDraft = !entry.bank_reference && !entryReference && !entryIban && !entryCounterparty &&
+        isProjectTransaction(transaction) && !transaction.description?.trim() && !directBankReferenceLookupKey(transaction) &&
+        !normalizeOptionalReference(transaction.ref_number ?? undefined) && !existingBankAccountNo &&
+        !normalizeOptionalReference(transaction.bank_account_name ?? undefined) && !transaction.clients_id;
+      if (blankDraft) matchReasons.push(BLANK_PROJECT_MATCH);
       return {
         id: transaction.id ?? 0,
         status: transaction.status,
@@ -1190,7 +1201,7 @@ export function findPossibleDuplicateMatches(
         description: transaction.description,
         ref_number: transaction.ref_number,
         match_reasons: matchReasons,
-        suggested_patch_missing_fields: {
+        suggested_patch_missing_fields: blankDraft ? {} : {
           ...(!directBankReferenceLookupKey(transaction) && entry.bank_reference
             ? { bank_ref_number: entry.bank_reference }
             : {}),

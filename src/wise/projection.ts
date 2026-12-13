@@ -273,7 +273,7 @@ export interface WiseProjectionOutput {
   /** True when a fee row still needs booking but the fee dimension / Wise
    * client were not supplied: resolve them and project again. */
   feeResolutionRequired: boolean;
-  /** Transfer rows that keep commands after the hold pass, with each pending
+  /** Transfers and non-transfer fees that keep commands after the hold pass, with each pending
    * Wise leg and its proven coverage: execute re-checks exactly these. */
   holdCheckRows: WiseHoldCheckRow[];
   /** Rows released by acknowledged_journal_holds, with the journals the
@@ -290,6 +290,7 @@ export interface WiseHoldCheckLeg {
 }
 
 export interface WiseHoldCheckRow {
+  readonly nonTransferFee?: { legId: string; mainJournalIds: number[] };
   readonly row_index: number;
   readonly wise_id: string;
   readonly legs: { readonly main?: WiseHoldCheckLeg; readonly fee?: WiseHoldCheckLeg };
@@ -2144,7 +2145,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   applyWiseFeeHolds(
     { eligible, transferDecisions, legIdOf, existingTx, journalSnapshot, accountsDimensionsId,
       knownWiseLabels, wiseSideIndex, alreadyJournalized, registrationJournalIds, acknowledgedIds },
-    { commands, created, acknowledgedHolds, holdRow, skipped, heldCodes, reviewRows, ownershipReviews },
+    { commands, created, acknowledgedHolds, holdRow, skipped, heldCodes, reviewRows, ownershipReviews, holdCheckRows },
   );
 
   // FX is last so a prior hold retains its own review.
@@ -2263,15 +2264,43 @@ type FeeEvidence = WisePassRows & Pick<WiseProjectionInput,
   acknowledgedIds: ReadonlyMap<string, ReadonlySet<number>>;
 };
 
-type FeeEffects = WisePassEffects & Pick<WiseProjectionOutput, "skipped" | "ownershipReviews"> & {
+type FeeEffects = WisePassEffects & Pick<WiseProjectionOutput, "skipped" | "ownershipReviews" | "holdCheckRows"> & {
   heldCodes: Map<WiseRow, WiseTransferReview["code"]>;
   reviewRows: Map<WiseTransferReview, number>;
 };
 
+/** Use identical journal evidence at preview, fee creation and confirmation. */
+export function nonTransferFeeJournalIds(
+  row: WiseRow, legId: string, feeLeg: WiseLeg, ownJournals: ReadonlySet<number>,
+  { journalSnapshot, wiseSideIndex, knownWiseLabels, existingTx, accountsDimensionsId }:
+    Pick<FeeEvidence, "journalSnapshot" | "wiseSideIndex" | "knownWiseLabels" | "existingTx" | "accountsDimensionsId">,
+): number[] {
+  const taggedWiseRegistration = (journal: Journal) => journal.operation_type === "TRANSACTION" && existingTx.some(tx =>
+    tx.id === journal.operations_id && tx.accounts_dimensions_id === accountsDimensionsId && tx.description?.startsWith("WISE:"));
+  // A split ID's generated leg (FEE:<id>:<CCY>) is also matched by the unsuffixed fee reference
+  // (WISE:FEE:<id>): it cannot say which leg's fee it books, so every fee leg of the ID is held (Astra rr1 C2).
+  const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])
+    .flatMap(reference => bankReferenceLookupKey(reference) ?? []);
+  const labelledAsThisFee = (journal: Journal) =>
+    journalDocumentReferenceKeys(journal.document_number).some(key => feeKeys.includes(key)) || labelledAsSameTransferFee(journal, row);
+  // The row's own proven main coverage books the payment, not the fee: it is no amount
+  // evidence (Astra full2 C2). A fee label on it still holds, through identityIds below.
+  const amountEvidence = wiseLegEvidence(wiseSideIndex, feeLeg, journal =>
+    !labelledAsThisFee(journal) && (
+      labelledWithOtherWiseId(journal, row, knownWiseLabels) || taggedWiseRegistration(journal) ||
+      (journal.id !== undefined && ownJournals.has(journal.id))));
+  const identityIds = journalSnapshot
+    .filter(journal => journal.id !== undefined && !journal.is_deleted && (
+      labelledAsThisFee(journal) ||
+      (journalLabelledWithWiseId(journal, row.id) && !ownJournals.has(journal.id))))
+    .map(journal => journal.id!);
+  return sortedUniqueIds(amountEvidence.certain, amountEvidence.uncertain, identityIds);
+}
+
 function applyWiseFeeHolds(
   { eligible, transferDecisions, legIdOf, existingTx, journalSnapshot, accountsDimensionsId,
     knownWiseLabels, wiseSideIndex, alreadyJournalized, registrationJournalIds, acknowledgedIds }: FeeEvidence,
-  { commands, created, acknowledgedHolds, holdRow, skipped, heldCodes, reviewRows, ownershipReviews }: FeeEffects,
+  { commands, created, acknowledgedHolds, holdRow, skipped, heldCodes, reviewRows, ownershipReviews, holdCheckRows }: FeeEffects,
 ): void {
   // --- Fee pass (C2): a non-transfer row whose fee command survives (e.g. a
   // fee-only retry after an interrupted import) is held when a journal on the
@@ -2279,40 +2308,28 @@ function applyWiseFeeHolds(
   // day, or one labelled with the fee's or the row's Wise ID. Journals of
   // another Wise ID, registration journals of stored WISE:-tagged rows and the
   // row's own exact-label or main registration journal book other movements.
-  const taggedWiseRegistration = (journal: Journal) => journal.operation_type === "TRANSACTION" && existingTx.some(tx =>
-    tx.id === journal.operations_id && tx.accounts_dimensions_id === accountsDimensionsId && tx.description?.startsWith("WISE:"));
   for (const row of eligible) {
     if (transferDecisions.get(row) !== undefined) continue;
     const feeCommand = commands.find(command => command.row_index === row.rowIndex && command.action === "fee_create_and_confirm");
     const feeLeg = feeCommand === undefined ? undefined : wiseFeeLeg(row);
     if (feeCommand === undefined || feeLeg === undefined) continue;
     const legId = legIdOf(row);
-    // A split ID's generated leg (FEE:<id>:<CCY>) is also matched by the unsuffixed fee reference
-    // (WISE:FEE:<id>): it cannot say which leg's fee it books, so every fee leg of the ID is held (Astra rr1 C2).
-    const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])
-      .flatMap(reference => bankReferenceLookupKey(reference) ?? []);
-    const labelledAsThisFee = (journal: Journal) =>
-      journalDocumentReferenceKeys(journal.document_number).some(key => feeKeys.includes(key)) || labelledAsSameTransferFee(journal, row);
     const ownJournals = new Set<number>([
       ...alreadyJournalized.filter(assertion => assertion.row_index === row.rowIndex).map(assertion => assertion.existing_journal_id),
       ...existingTx.filter(tx => tx.description?.split(" ")[0] === `WISE:${legId}`).flatMap(registrationJournalIds),
     ]);
-    // The row's own proven main coverage books the payment, not the fee: it is no amount
-    // evidence (Astra full2 C2). A fee label on it still holds, through identityIds below.
-    const amountEvidence = wiseLegEvidence(wiseSideIndex, feeLeg, journal =>
-      !labelledAsThisFee(journal) && (
-        labelledWithOtherWiseId(journal, row, knownWiseLabels) || taggedWiseRegistration(journal) ||
-        (journal.id !== undefined && ownJournals.has(journal.id))));
-    const identityIds = journalSnapshot
-      .filter(journal => journal.id !== undefined && !journal.is_deleted && (
-        labelledAsThisFee(journal) ||
-        (journalLabelledWithWiseId(journal, row.id) && !ownJournals.has(journal.id))))
-      .map(journal => journal.id!);
-    const evidenceIds = sortedUniqueIds(amountEvidence.certain, amountEvidence.uncertain, identityIds);
-    if (evidenceIds.length === 0) continue;
+    const evidenceIds = nonTransferFeeJournalIds(row, legId, feeLeg, ownJournals, {
+      existingTx, journalSnapshot, accountsDimensionsId, knownWiseLabels, wiseSideIndex,
+    });
     const acknowledged = acknowledgedIds.get(row.id);
-    if (acknowledged !== undefined && evidenceIds.every(id => acknowledged.has(id))) {
-      acknowledgedHolds.push({ wise_id: row.id, journal_ids: evidenceIds });
+    if (evidenceIds.length === 0 || evidenceIds.every(id => acknowledged?.has(id))) {
+      if (evidenceIds.length) acknowledgedHolds.push({ wise_id: row.id, journal_ids: evidenceIds });
+      holdCheckRows.push({
+        row_index: row.rowIndex, wise_id: row.id,
+        nonTransferFee: { legId, mainJournalIds: [...ownJournals] },
+        legs: { fee: { leg: feeLeg, coverage: [] } },
+        ...(evidenceIds.length ? { acknowledged_ids: evidenceIds } : {}),
+      });
       continue;
     }
     const review: WiseTransferReview = {

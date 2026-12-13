@@ -324,9 +324,9 @@ export function inferOneSidedTransfer(
 }
 
 /**
- * Positive evidence that `mirror` came from `source`'s account, so it may be
- * deleted as that transfer's mirror leg: its counterparty IBAN is the source
- * account's, or (with no IBAN) the payer is the company itself — same name AND
+ * Positive evidence that `mirror` came from or went to `source`'s account:
+ * its counterparty IBAN is the source account's, or (with no IBAN) the
+ * counterparty is the company itself — same name AND
  * same legal form. A row from any other registered own account, or from a
  * third party, is never a mirror of this source, whatever its name says. A
  * bare row (no IBAN, no name), a merely similar name, or an own account's
@@ -505,16 +505,10 @@ export function evaluateTransferPair(
   const inAccountIban = dimensionToIban.get(txIn.accounts_dimensions_id) ?? "";
   const outAccountIban = dimensionToIban.get(txOut.accounts_dimensions_id) ?? "";
 
-  // A counterparty IBAN naming a *different* own account contradicts this
-  // pairing, and an incoming row from a known third-party IBAN is a real
-  // receipt, not a transfer mirror leg — pairing would delete it.
-  // An IBAN may back several own accounts, so veto only when none of them
-  // is the candidate's account.
-  const outCounterpartyDims = outCounterpartyIban ? ownIbanToDimension.get(outCounterpartyIban) : undefined;
-  const inCounterpartyDims = inCounterpartyIban ? ownIbanToDimension.get(inCounterpartyIban) : undefined;
-  if (outCounterpartyDims && !outCounterpartyDims.has(txIn.accounts_dimensions_id)) return { kind: "rejected" };
-  if (inCounterpartyDims && !inCounterpartyDims.has(txOut.accounts_dimensions_id)) return { kind: "rejected" };
-  if (!hasMirrorOwnOriginEvidence(txIn, txOut, lookups)) return { kind: "rejected" };
+  // Either leg may be deleted. A receipt naming the paying account cannot
+  // establish that an equal debit on that account went to our company.
+  if (!hasMirrorOwnOriginEvidence(txIn, txOut, lookups) ||
+      !hasMirrorOwnOriginEvidence(txOut, txIn, lookups)) return { kind: "rejected" };
 
   const hasOutgoingIbanMatchesIncomingAccount =
     Boolean(outCounterpartyIban && outCounterpartyIban === inAccountIban);

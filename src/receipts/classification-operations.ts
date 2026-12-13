@@ -15,6 +15,7 @@ import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { accountBindingRefusal, type AccountBindingRefusal } from "../banking/account-binding-refusal.js";
 import { reportProgress } from "../progress.js";
 import { logAudit } from "../audit-log.js";
+import { createWithFollowUpAudit } from "../documents/purchase-creation-audit.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { isNotFoundHttpError } from "../http-client.js";
@@ -1583,11 +1584,11 @@ class ClassificationOperationsImpl implements ClassificationOperations {
               notes.push(`Transaction ${transaction.id} held by fresh ledger coverage scan after waiting.`);
               return undefined;
             }
-            return api.purchaseInvoices.createAndSetTotals(
-            invoiceModel,
-            deriveAutoBookedVatPrice(grossAmount, vatConfig),
-            grossAmount,
-            isVatRegistered,
+            return createWithFollowUpAudit(api.purchaseInvoices, "apply_transaction_classifications",
+              invoiceModel,
+              deriveAutoBookedVatPrice(grossAmount, vatConfig),
+              grossAmount,
+              isVatRegistered,
             );
           });
           if (!invoice) continue;

@@ -66,6 +66,7 @@ Present which rows would create transactions, which are skipped, and the review 
 - **Possible duplicates**: handle them as below.
 
 For possible duplicates, the default recommendation is:
+- For `blank_project_same_date_amount`, a draft lacks a reference, counterparty and description. Check how many charges the statement and ledger each contain before approval. Repeated fees may be genuine. Never confirm, enrich or delete a draft on date and amount alone. Approval still creates every planned row.
 - possible duplicates are planned creates: approval creates them as PROJECT rows (there is no per-row exclusion), so if the older matched transaction is already confirmed, keep it by default and, after execute, remove the new row with `cleanup_camt_possible_duplicate` for each pair where the owner keeps the older row
 - when keep/delete IDs are known, use `cleanup_camt_possible_duplicate` to enrich the kept transaction and delete the newly imported duplicate. It refuses unless both rows match on dimension, date, signed direction, currency and amount; a refusal is final for that pair, so present its reason and never delete the row another way
 <!-- E_ARVELDAJA_FEATURE_START:standard -->

@@ -76,6 +76,7 @@ import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 import { isAmbiguousPostCreateFailure } from "./create-outcome.js";
 import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
+import { createWithFollowUpAudit } from "./purchase-creation-audit.js";
 import { documentCreationFailure, uploadSourceDocumentOrDelete } from "./source-document-operations.js";
 import { assertFileInputSnapshotIdentity, FileInputSnapshotError, planBoundFileReference } from "../file-input-snapshot.js";
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
@@ -1258,7 +1259,8 @@ class ReadingDocumentOperations {
         const { invoiceData } = booking.effective;
         let created;
         try {
-          created = await this.api.purchaseInvoices.createAndSetTotals(invoiceData, booking.vatPrice, booking.grossPrice, isVatReg, booking.effective.accounts);
+          created = await createWithFollowUpAudit(this.api.purchaseInvoices, "process_accounting_document",
+            invoiceData, booking.vatPrice, booking.grossPrice, isVatReg, booking.effective.accounts);
         } catch (error: unknown) {
           if (error instanceof InvoiceCreationError) {
             return documentCreationFailure("invoice_creation_failed", error);

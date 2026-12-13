@@ -1,4 +1,6 @@
 import { HttpError } from "../http-client.js";
+import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
+import { logAudit } from "../audit-log.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -32,6 +34,7 @@ import { toolMetadataText } from "../__fixtures__/tool-metadata.js";
 import { textHazardSignals } from "./document-text-hazards.js";
 import { LEADER_CELL_LINES, TEXT_HAZARD_EXPECTED, parseOfLines, textHazardParse, twoPageParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
 
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 vi.mock("../file-validation.js", async () => ({
   ...await vi.importActual<typeof import("../file-validation.js")>("../file-validation.js"),
   resolveFileInput: vi.fn(),
@@ -1344,6 +1347,24 @@ describe("pdf workflow tools", () => {
         ...overrides,
       };
     }
+
+    it.each(["failed", "unknown", "deleted"] as const)("audits the known PDF creation after follow-up failure (%s)", async cleanup => {
+      const filePath = createTempInvoiceFile("private.pdf", "%PDF-pdf-bytes");
+      mockedResolveFileInput.mockResolvedValue({ path: filePath });
+      const { handler } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", {
+        purchaseInvoices: { createAndSetTotals: vi.fn().mockRejectedValue(new InvoiceCreationError("private upstream text", 17, { cleanup })) },
+      });
+      vi.mocked(logAudit).mockClear();
+      const result = await handler(baseArgs(filePath));
+      expect(parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(result.content[0]!.text)).toMatchObject({ cleanup, invoice_id: 17 });
+      const entries = vi.mocked(logAudit).mock.calls.map(([entry]) => entry);
+      expect(entries.map(entry => entry.action)).toEqual(cleanup === "deleted" ? ["CREATED", "DELETED"] : ["CREATED"]);
+      for (const entry of entries) expect(entry).toMatchObject({
+        tool: "create_purchase_invoice_from_pdf", entity_type: "purchase_invoice", entity_id: 17,
+        details: { follow_up_failed: true, cleanup, automatic_retry_forbidden: true },
+      });
+      expect(JSON.stringify(entries)).not.toContain("private");
+    });
 
     it("matching pre-existing journal: invoice still created, warnings name the journal (title wrapped)", async () => {
       const filePath = createTempInvoiceFile("dup.pdf", "%PDF-pdf-bytes");

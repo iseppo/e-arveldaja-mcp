@@ -5,6 +5,7 @@ import { toMcpJson } from "../../mcp-json.js";
 import { desandboxAllStrings, renderExternalEntity } from "../../external-text-renderer.js";
 import { readOnly, create, mutate, destructive } from "../../annotations.js";
 import { logAudit } from "../../audit-log.js";
+import { createWithFollowUpAudit } from "../../documents/purchase-creation-audit.js";
 import { toolError } from "../../tool-error.js";
 import { decodeInvoiceStatusCritical } from "../../api/critical-codecs.js";
 import { toolResponse } from "../../tool-response.js";
@@ -221,7 +222,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       const duplicateRefusal = purchaseIntakeDuplicateRefusal(duplicates, params.allow_duplicate_invoice_number);
       if (duplicateRefusal) return toolError(duplicateRefusal satisfies PurchaseInvoiceDuplicateRefusalPayload);
       const overrideIds = duplicates.invoiceIds;
-      const result = await api.purchaseInvoices.createAndSetTotals(
+      const result = await createWithFollowUpAudit(api.purchaseInvoices, "create_purchase_invoice",
         invoiceData,
         params.vat_price,
         params.gross_price,

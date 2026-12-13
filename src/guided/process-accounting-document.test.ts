@@ -13,6 +13,7 @@ import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.j
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
+import { logAudit } from "../audit-log.js";
 import { installLegacyDraftReadback } from "../__fixtures__/document-reading/legacy-draft.js";
 import { cacheRegistryName, clearRegistryNameCache } from "../receipts/registry-name-cache.js";
 
@@ -662,17 +663,9 @@ describe("process_accounting_document", () => {
     }));
   }
 
-  it("reports mutation_occurred and the orphaned invoice id when the create fails AFTER the invoice exists", async () => {
+  it.each(["unknown", "failed", "deleted"] as const)("audits the known guided creation after follow-up failure (%s)", async cleanup => {
     const { path, sha256 } = writeTempPdf();
-    // InvoiceCreationError is thrown only once the invoice exists — here the
-    // follow-up totals PATCH failed AND automatic invalidation failed too, so
-    // an ACTIVE draft with wrong invoice-level totals remains in e-arveldaja.
-    // The response is the operator's only record: the plan handle is already
-    // burned, so claiming "nothing was written" strands the draft.
-    const creationError = new InvoiceCreationError(
-      "Purchase invoice 90001 was created but follow-up failed: totals rejected. Automatic invalidation also failed: gateway timeout",
-      90_001,
-    );
+    const creationError = new InvoiceCreationError("private upstream text", 90_001, { cleanup });
     const { handler } = setup({
       clientRows: [supplier()],
       accounts: [fixtureAccount({ id: 5000, name_est: "Teenused" }), fixtureAccount({ id: 1510, name_est: "Sisendkm", is_vat_account: true })],
@@ -696,10 +689,22 @@ describe("process_accounting_document", () => {
     }));
 
     expect(failed.category).toBe("invoice_creation_failed");
-    expect(failed).toMatchObject({ created_invoice_id: 90_001, cleanup: "unknown", automatic_retry_forbidden: true,
-      next_actions: [{ args: { id: 90_001 } }] });
+    expect(failed).toMatchObject({ created_invoice_id: 90_001, cleanup, automatic_retry_forbidden: true });
     expect(failed.mutation_occurred).toBe(true);
-    expect(failed.mutated_objects).toEqual([{ type: "purchase_invoice", id: 90_001 }]);
+    if (cleanup === "deleted") {
+      expect(failed.mutated_objects).toBeUndefined();
+      expect(failed.next_actions).toBeUndefined();
+    } else {
+      expect(failed.next_actions).toMatchObject([{ args: { id: 90_001 } }]);
+      expect(failed.mutated_objects).toEqual([{ type: "purchase_invoice", id: 90_001 }]);
+    }
+    const entries = vi.mocked(logAudit).mock.calls.map(([entry]) => entry);
+    expect(entries.map(entry => entry.action)).toEqual(cleanup === "deleted" ? ["CREATED", "DELETED"] : ["CREATED"]);
+    for (const entry of entries) expect(entry).toMatchObject({
+      tool: "process_accounting_document", entity_type: "purchase_invoice", entity_id: 90_001,
+      details: { follow_up_failed: true, cleanup, automatic_retry_forbidden: true },
+    });
+    expect(JSON.stringify(entries)).not.toContain("private");
     // The operation layer's retry signal reaches the caller instead of being dropped.
     expect(failed.retry).toBe("never");
   });

@@ -56,6 +56,7 @@ import {
 import { parsePurchaseInvoiceItems, tagNotes } from "../tools/crud/shared.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
 import { InvoiceCreationError, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
+import { createWithFollowUpAudit } from "./purchase-creation-audit.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import { logAudit } from "../audit-log.js";
 import { desandboxAllStrings, desandboxText } from "../external-text-renderer.js";
@@ -935,7 +936,8 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
 
       let result;
       try {
-        result = await this.api.purchaseInvoices.createAndSetTotals(invoiceData, input.vatPrice, input.grossPrice, isVatReg, accounts);
+        result = await createWithFollowUpAudit(this.api.purchaseInvoices, "process_accounting_document",
+          invoiceData, input.vatPrice, input.grossPrice, isVatReg, accounts);
       } catch (error: unknown) {
         if (error instanceof InvoiceCreationError) {
           return documentCreationFailure("invoice_creation_failed", error);

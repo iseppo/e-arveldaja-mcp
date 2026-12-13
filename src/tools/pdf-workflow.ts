@@ -12,6 +12,7 @@ import { isCompanyVatRegistered } from "../company-vat-status.js";
 import { type ApiContext, parsePurchaseInvoiceItems, jsonObjectArrayInput, coerceId, tagNotes } from "./crud/shared.js";
 import type { Client, PurchaseInvoice, CreatePurchaseInvoiceData } from "../types/api.js";
 import { InvoiceCreationError, previewPurchaseInvoiceTotals, type CreatedDraftCleanup } from "../api/purchase-invoices.api.js";
+import { createWithFollowUpAudit } from "../documents/purchase-creation-audit.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { describeIntakePostings, hasIntakePostingSuspects } from "../documents/duplicate-evidence.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
@@ -876,7 +877,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
 
       let result;
       try {
-        result = await api.purchaseInvoices.createAndSetTotals(
+        result = await createWithFollowUpAudit(api.purchaseInvoices, "create_purchase_invoice_from_pdf",
           invoiceData,
           params.vat_price,
           params.gross_price,

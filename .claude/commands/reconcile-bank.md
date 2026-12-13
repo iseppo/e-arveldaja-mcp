@@ -261,6 +261,8 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 
 For transfers between your own bank accounts (counterparty matches company name or IBAN matches another own account), use the merged inter-account modes — never confirm both legs of a transfer by hand.
 
+Check both sides before approving a pair. The outgoing payment must be to the company and the incoming payment must be from it. Leave a supplier payment or customer receipt separate even when its date and amount match the transfer.
+
 Call `reconcile_bank_transactions` with `mode: "inter_account_dry_run"` (add `target_accounts_dimensions_id` when there are 3+ bank accounts and the IBAN is missing). By default a matched pair keeps the outgoing leg; when the owner prefers the incoming account's row (for example its statement carries the better description), add `keep_side: "incoming"`.
 
 For a foreign-currency pair, both legs need an explicit EUR `base_amount` agreeing with any supplied `currency_rate`. Missing or conflicting EUR evidence is a `conflicting_transfer_amounts` review; do not substitute nominal currency or calculate a replacement from the rate alone.

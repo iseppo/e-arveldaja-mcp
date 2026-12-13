@@ -8,6 +8,7 @@ import { buildCamtDescriptionWithMetadata } from "../camt/duplicate-identity.js"
 import { buildCamtDescriptionWithMetadataV1 } from "../camt/marker-render-v1.js";
 import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { logAudit } from "../audit-log.js";
+import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
 import {
   BANK_CLASSIFICATION_PLAN_DOMAIN,
   CLASSIFICATION_REVIEW_CHUNK_SIZE,
@@ -508,6 +509,24 @@ describe("classification operations — untrusted counterparty in notes", () => 
     expect(supplierNote).toContain(INJECTION);
     // Only the untrusted span is fenced — the sentence around it stays readable.
     expect(supplierNote!.startsWith("Dry run: transaction")).toBe(true);
+  });
+
+  it.each(["failed", "unknown", "deleted"] as const)("audits the known classification creation after follow-up failure (%s)", async cleanup => {
+    const { api, operations } = makeSaasOperations();
+    const planHandle = await dryRunHandle(operations, [saasGroup()]);
+    vi.mocked(logAudit).mockClear();
+    api.purchaseInvoices.createAndSetTotals.mockRejectedValueOnce(new InvoiceCreationError("private upstream text", 17, { cleanup }));
+    const outcome = await operations.applyClassifications({
+      classificationsJson: { groups: [saasGroup()] }, execute: true, planHandle,
+    });
+    expect(outcome).toMatchObject({ ok: true, value: { results: [{ status: "failed" }] } });
+    const entries = vi.mocked(logAudit).mock.calls.map(([entry]) => entry);
+    expect(entries.map(entry => entry.action)).toEqual(cleanup === "deleted" ? ["CREATED", "DELETED"] : ["CREATED"]);
+    for (const entry of entries) expect(entry).toMatchObject({
+      tool: "apply_transaction_classifications", entity_type: "purchase_invoice", entity_id: 17,
+      details: { follow_up_failed: true, cleanup, automatic_retry_forbidden: true },
+    });
+    expect(JSON.stringify(entries)).not.toContain("private");
   });
 
   it("sandboxes an upstream error body echoed into the per-group failure note", async () => {

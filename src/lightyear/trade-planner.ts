@@ -1,5 +1,5 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import type { PoolKey, UsdPoolStore } from "./usd-pool.js";
+import { eventJournalGuidance, journalMatchesPoolRecord, poolRecordsFor, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
 import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
 import { fxOutcomeKey, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
@@ -99,8 +99,29 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     const heldCode = readiness.held.get(trade.reference);
     if (trade.fx_review_reason !== null && heldCode !== "reference_conflict" && heldCode !== "reference_journal_date_mismatch") relevantFxWarnings.push({ reference: trade.reference, ticker: trade.ticker, text: fxReviewWarning(trade.reference, trade.fx_review_reason, trade.conversion_ref ?? undefined) });
   }
+  // Prefixed duplicates bypass valuation, and bare-reference date conflicts
+  // override its warning. Keep the original journal visible in either case.
+  const loggedIds = new Map<string, number>();
+  const key = input.poolKey;
+  if (key && (ownRefCandidates.size || existingRefs.size)) {
+    const journals = new Map(guard.journals.map(j => [j.id, j]));
+    for (const event of poolRecordsFor(input.store.read() ?? [], key).events) {
+      if (event.journal_id === null) continue;
+      if (ownRefCandidates.has(event.ref)) loggedIds.set(event.ref, event.journal_id);
+      if (!existingRefs.has(event.ref)) continue;
+      const current = journals.get(event.journal_id);
+      if (!current || current.is_deleted || current.document_number !== event.document_number ||
+          (event.effective_date && current.effective_date && String(current.effective_date).slice(0, 10) !== event.effective_date) ||
+          (event.effective_date && event.postings && current.effective_date && current.postings?.length && journalMatchesPoolRecord(current, key, {
+            document_number: event.document_number, broker_net_cents: event.journal_broker_net_cents,
+            postings: event.postings, effective_date: event.effective_date,
+          }) !== "ok")) {
+        gainsWarnings.push(eventJournalGuidance(event.journal_id));
+      }
+    }
+  }
   const projection = computeTradesProjection({
-    trades, gainsMap, existingRefs, ownRefCandidates,
+    trades, gainsMap, existingRefs, ownRefCandidates, loggedIds,
     seedWarnings: [...relevantFxWarnings.map(warning => warning.text), ...gainsWarnings],
     gainsRows,
     ...input.accounts, poolKey: input.poolKey, conversions,

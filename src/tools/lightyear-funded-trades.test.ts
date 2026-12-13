@@ -360,6 +360,51 @@ describe("book_lightyear_trades — buys paid from the USD pool (C4, generalised
     const edited = [poolJournal(501, "IN-TESTFUND01", 600), poolJournal(502, "DD-TESTNVDA01", 116)];
     const dry = await setup({ journals: edited }).run({ dry_run: true });
     expect(reviewCode(dry.payload, "OR-TESTBUY001")).toBe("usd_pool_event_mismatch");
+    expect(resultFor(dry.payload, "OR-TESTBUY001")?.skip_reason).toMatch(/Journal 501.*get_journal.*accounting_data_transfer/);
+  });
+
+  it("does not infer an edited duplicate from a missing legacy event date", async () => {
+    loadStatement(oneDollarBuy(1));
+    const env = setup({ pool: [opening(300, 100, "3")] });
+    await env.book();
+    const event = env.store.records.find(record => record.record === "event")!;
+    delete event.effective_date;
+    const { payload } = await env.run({ dry_run: true });
+    expect(payload.duplicates_skipped).toBe(1);
+    expect(payload.warnings?.join(" ") ?? "").not.toContain("accounting_data_transfer");
+  });
+
+  it.each(["bare", "prefixed"])("retains recovery steps on a logged buy with an edited date (%s)", async mode => {
+    loadStatement(oneDollarBuy(1));
+    const env = setup({ pool: [opening(300, 100, "3")] });
+    await env.book();
+    const journal = env.ledger.get(9001)!;
+    journal.effective_date = "2026-10-22";
+    if (mode === "bare") journal.document_number = "OR-TESTB1";
+    const { dry } = await env.book();
+    if (mode === "bare") {
+      expect(reviewCode(dry.payload, "OR-TESTB1")).toBe("reference_journal_date_mismatch");
+      expect(resultFor(dry.payload, "OR-TESTB1")?.skip_reason).toMatch(/Journal 9001.*accounting_data_transfer/);
+    } else expect(dry.payload.duplicates_skipped).toBe(1);
+    expect(dry.payload.warnings?.join(" ")).toMatch(/Journal 9001.*get_journal.*accounting_data_transfer/);
+    expect(dry.payload.warnings?.join(" ")).not.toContain("create_journal");
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
+  it("a deleted buy stays held on backdated retries with its original journal and repair steps", async () => {
+    loadStatement(oneDollarBuy(1));
+    const env = setup({ pool: [opening(300, 100, "3")] });
+    await env.book();
+    env.ledger.get(9001)!.is_deleted = true;
+    const before = structuredClone(env.store.records);
+    const { dry, exec } = await env.book();
+    for (const { payload } of [dry, exec]) {
+      expect(reviewCode(payload, "OR-TESTB1")).toBe("usd_pool_backdated_event");
+      expect(resultFor(payload, "OR-TESTB1")?.skip_reason).toMatch(/Journal 9001.*get_journal.*accounting_data_transfer/);
+      expect(payload.next_actions).toBeUndefined();
+    }
+    expect(env.create).toHaveBeenCalledOnce();
+    expect(env.store.records).toEqual(before);
   });
 
   it("a pool event booked between dry run and execute → plan_drift, nothing created", async () => {

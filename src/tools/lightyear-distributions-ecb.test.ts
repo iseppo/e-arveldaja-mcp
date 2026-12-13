@@ -315,6 +315,20 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     expect(store.records).toHaveLength(1);
   });
 
+  it("names the deleted dividend's own journal when a later relief blocks the retry", async () => {
+    loadStatement([NVDA_DIVIDEND]);
+    const env = setup();
+    const dry = await env.run({ fx_source: "ecb", dry_run: true });
+    await env.run({ fx_source: "ecb", dry_run: false, plan_handle: dry.payload.plan_handle });
+    const event = env.store.records[0] as UsdPoolEvent;
+    env.store.upsert([{ ...event, ref: "OR-BUY", kind: "buy_relief", ts: event.ts + 3600, journal_id: 9002, document_number: "LY:OR-BUY" }]);
+    const retry = await env.run({ fx_source: "ecb", dry_run: true });
+    expect(retry.payload.results[0]).toMatchObject({ status: "manual_review", review_reason: {
+      code: "usd_pool_backdated_event", message: expect.stringMatching(/Journal 9001.*accounting_data_transfer/),
+    } });
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
   it("a deleted revaluation holds USD dividends on both previews and execute after intent recovery", async () => {
     loadStatement([NVDA_DIVIDEND]);
     const key = { connection_fingerprint: "lightyear-ecb-test-connection", lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null, currency: "USD" as const };
