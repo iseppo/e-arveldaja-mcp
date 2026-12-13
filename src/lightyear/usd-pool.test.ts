@@ -269,6 +269,9 @@ describe("validateUsdPool", () => {
     expect(await base(records, [good[1]!])).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
     expect(await base(records, [journal(1, "LY:IN-1", 690), good[1]!])).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
     expect(await base(records, [good[0]!])).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
+    expect(await base(records, [good[0]!, { ...good[1]!, is_deleted: true }])).toMatchObject({
+      ok: false, code: "usd_pool_chain_broken", detail: expect.stringMatching(/Journal 9 was deleted.*accounting_data_transfer/),
+    });
   });
 
   it("a stored checkpoint that differs from the replay breaks the chain", async () => {

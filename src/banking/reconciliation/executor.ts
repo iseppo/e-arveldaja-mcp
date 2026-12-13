@@ -453,12 +453,13 @@ export async function runSuggestMatches(
       // Cross-mechanism duplicate guard (Task 3): read-only annotation.
       const suggestDim = suggestDimById.get(tx.accounts_dimensions_id);
       let possibleDuplicatePostings: DuplicatePostingSuspect[] | undefined;
-      if (suggestDim && tx.date) {
+      const eur = positiveEurAmount(tx);
+      if (suggestDim && tx.date && eur.ok) {
         const scan = await annotateDistinctSourceReferences(
           await findDuplicateBankPostings(api, {
             accountId: suggestDim.accountId,
             dimensionId: suggestDim.dimensionId,
-            amount: tx.base_amount ?? tx.amount,
+            amount: eur.value,
             direction: bankPostingSideForInvoiceMatch(tx, bestMatch.type),
             date: tx.date,
           }),
@@ -474,6 +475,9 @@ export async function runSuggestMatches(
       // assignment overwriting the last, so a row carrying several problems
       // (a third-party payer on a partially-paid invoice) reports all of them.
       const manualReviewNotes: string[] = [];
+      if (!eur.ok) {
+        manualReviewNotes.push(`Duplicate posting scan skipped (${eur.reason}). Verify the EUR valuation and check for existing postings before confirmation.`);
+      }
       if (tx.clients_id != null && bestMatch.clients_id != null && bestMatch.clients_id !== tx.clients_id) {
         manualReviewNotes.push(
           `Payer client ${tx.clients_id} differs from the matched ${bestMatch.type}'s client ${bestMatch.clients_id}; `

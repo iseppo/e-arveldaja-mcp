@@ -76,7 +76,7 @@ import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 import { isAmbiguousPostCreateFailure } from "./create-outcome.js";
 import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
-import { uploadSourceDocumentOrDelete } from "./source-document-operations.js";
+import { documentCreationFailure, uploadSourceDocumentOrDelete } from "./source-document-operations.js";
 import { assertFileInputSnapshotIdentity, FileInputSnapshotError, planBoundFileReference } from "../file-input-snapshot.js";
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { todayInTallinn } from "../local-date.js";
@@ -1261,7 +1261,7 @@ class ReadingDocumentOperations {
           created = await this.api.purchaseInvoices.createAndSetTotals(invoiceData, booking.vatPrice, booking.grossPrice, isVatReg, booking.effective.accounts);
         } catch (error: unknown) {
           if (error instanceof InvoiceCreationError) {
-            return fail("invoice_creation_failed", error.message, "never", { mutationOccurred: true, mutatedObjects: [{ type: "purchase_invoice", id: error.invoiceId }] });
+            return documentCreationFailure("invoice_creation_failed", error);
           }
           if (isAmbiguousPostCreateFailure(error)) {
             const marker = this.addMarker(key, {
@@ -1279,9 +1279,9 @@ class ReadingDocumentOperations {
           });
           return fail("invoice_id_missing", "Purchase invoice was created but no invoice ID was returned.", "never", { mutationOccurred: true });
         }
-        const uploadFailure = await uploadSourceDocumentOrDelete(this.api, created.id, material.fileName, material.contentsBase64, "process_accounting_document");
+        const uploadFailure = await uploadSourceDocumentOrDelete(this.api, created.id, material.fileName, material.contentsBase64, "process_accounting_document", draftFingerprint(created));
         if (uploadFailure !== undefined) {
-          return fail("document_upload_failed", uploadFailure, "never", { mutationOccurred: true, mutatedObjects: [{ type: "purchase_invoice", id: created.id }] });
+          return documentCreationFailure("document_upload_failed", uploadFailure);
         }
         logAudit({
           tool: "process_accounting_document", action: "CREATED", entity_type: "purchase_invoice", entity_id: created.id,

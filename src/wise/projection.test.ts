@@ -92,6 +92,7 @@ it("includes already settled amounts in ambiguity checks and compares cents and 
   const matches = (...allPurchaseInvoices: PurchaseInvoice[]) =>
     project([row], [], { allPurchaseInvoices }).invoiceFixCandidates.map(f => [f.invoice_id, f.result]);
   expect(matches(exact)).toEqual([]);
+  expect(matches(exact, { ...exact, id: 2 })).toEqual([]);
   expect(matches(exact, { ...exact, id: 2, base_gross_price: 9 })).toEqual([[1, "ambiguous_skipped"], [2, "ambiguous_skipped"]]);
   const eur = { ...exact, cl_currencies_id: "EUR", gross_price: 8 };
   expect(matches(eur)).toEqual([]);
@@ -99,6 +100,29 @@ it("includes already settled amounts in ambiguity checks and compares cents and 
   expect(matches({ ...exact, gross_price: 10.01, base_gross_price: 9 })).toEqual([]);
   expect(matches({ ...exact, base_gross_price: 8.01 })).toEqual([[1, "advisory"]]);
   expect(matches({ ...exact, currency_rate: 1.250001 })).toEqual([[1, "advisory"]]);
+});
+
+it("drops only fully aligned invoice groups and keeps indirect alternatives in mixed groups", () => {
+  const row = { ...rowsOf(splitCard)[1]!, sourceAmount: 8, targetAmount: 8, targetCurrency: "EUR", exchangeRate: 1 };
+  const later = { ...row, rowIndex: 2, id: "CARD_TRANSACTION-9002", finishedOn: "2026-07-10 10:00:00" };
+  const invoice = {
+    id: 1, number: "A", client_name: "Hoster", create_date: "2026-07-05", status: "CONFIRMED",
+    cl_currencies_id: "EUR", gross_price: 8,
+  } as PurchaseInvoice;
+  const exact = [invoice, { ...invoice, id: 2 }];
+  for (const rows of [[row], [row, later]]) {
+    expect(project(rows, [], { allPurchaseInvoices: exact }).invoiceFixCandidates).toEqual([]);
+  }
+  const other = { ...row, rowIndex: 3, id: "CARD_TRANSACTION-9003", targetName: "Other" };
+  const out = project([row, later, other], [], { allPurchaseInvoices: [
+    invoice, { ...invoice, id: 2, create_date: "2026-06-30" },
+    { ...invoice, id: 3, create_date: "2026-07-15", gross_price: 8.04 },
+    ...exact.map(inv => ({ ...inv, id: inv.id! + 3, client_name: "Other" })),
+  ] });
+  expect(out.invoiceFixCandidates.map(f => [f.row_index, f.invoice_id, f.result])).toEqual([
+    [1, 1, "ambiguous_skipped"], [1, 2, "ambiguous_skipped"],
+    [2, 1, "ambiguous_skipped"], [2, 3, "ambiguous_skipped"],
+  ]);
 });
 
 it("holds both payments when one invoice matches an exact and a nearby Wise payment", () => {

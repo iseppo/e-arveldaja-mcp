@@ -1600,7 +1600,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       ["01/03/2026", "BAD-H17-NUM", "", "", "Dividend", "0", "USD", "0", token, "0", "0", "1", "0"],
     ]));
     const { api, handler } = setupLightyearTool("book_lightyear_distributions");
-    await expect(handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false })).rejects.toThrow("Unparseable numeric value");
+    await expect(handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false })).rejects.toThrow(/^Account Statement CSV row 2, column 9 \(Gross Amount\): Unparseable numeric value\.$/);
     expect(api.readonly.getAccounts).not.toHaveBeenCalled();
     expect(api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -4523,7 +4523,7 @@ describe("H18 bounded proceeds tolerance", () => {
         broker_account: 1120,
         gain_loss_account: 8320,
         dry_run: false,
-      })).rejects.toThrow(`Unparseable numeric value: "${token}"`);
+      })).rejects.toThrow(/^Capital Gains CSV row 2, column 10 \(Proceeds \(EUR\)\): Unparseable numeric value\.$/);
       expect(run.api.journals.create).not.toHaveBeenCalled();
       expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
     },

@@ -37,7 +37,7 @@ import { isInvoiceImage, pageCoverageGap, textHazardSignals } from "../tools/doc
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import { computeBookingSuggestion } from "./booking-suggestion.js";
 import { parsedBuyerMismatch, textItemsWithPageNums } from "./buyer-evidence.js";
-import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrDelete } from "./source-document-operations.js";
+import { logDocumentPurchaseInvoiceAudit, documentCreationFailure, uploadSourceDocumentOrDelete } from "./source-document-operations.js";
 import { validateInvoiceData } from "./invoice-validation.js";
 import { describeIntakePostings, detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
@@ -938,13 +938,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         result = await this.api.purchaseInvoices.createAndSetTotals(invoiceData, input.vatPrice, input.grossPrice, isVatReg, accounts);
       } catch (error: unknown) {
         if (error instanceof InvoiceCreationError) {
-          // Thrown only AFTER the invoice existed (it carries the id). The
-          // unconfirmed draft was deleted automatically unless error.cleanup
-          // says the deletion failed (then the message names the draft to delete).
-          return fail("invoice_creation_failed", error.message, "never", {
-            mutationOccurred: true,
-            mutatedObjects: [{ type: "purchase_invoice", id: error.invoiceId }],
-          });
+          return documentCreationFailure("invoice_creation_failed", error);
         }
         throw error;
       }
@@ -956,13 +950,10 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         });
       }
 
-      // APPROVAL ONE (create + upload). Upload failure invalidates the draft.
-      const uploadFailure = await uploadSourceDocumentOrDelete(this.api, result.id, material.fileName, material.contentsBase64, "process_accounting_document");
+      // APPROVAL ONE (create + upload). An uncertain upload holds the invoice for review.
+      const uploadFailure = await uploadSourceDocumentOrDelete(this.api, result.id, material.fileName, material.contentsBase64, "process_accounting_document", draftFingerprint(result));
       if (uploadFailure !== undefined) {
-        return fail("document_upload_failed", uploadFailure, "never", {
-          mutationOccurred: true,
-          mutatedObjects: [{ type: "purchase_invoice", id: result.id }],
-        });
+        return documentCreationFailure("document_upload_failed", uploadFailure);
       }
 
       logDocumentPurchaseInvoiceAudit({
@@ -1078,7 +1069,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       } catch { return undefined; }
     };
     const draft = await readReviewedDraft();
-    if (!draft) return fail("draft_changed", "The reviewed draft changed or could not be read. Review the existing invoice in e-arveldaja or use get_purchase_invoice and explicitly confirm it after a new review; do not create it again.", "never");
+    if (!draft) return fail("draft_changed", `The reviewed draft changed or could not be read. Check invoice ${invoiceId} in e-arveldaja or use inspect_accounting_record (entity "purchase_invoices", id ${invoiceId}). Obtain fresh approval before confirming. Do not create it again.`, "never");
 
     // GitHub #63 (P4): a non-VAT draft is read fresh; one carrying a VAT account
     // registers only when the non-deductible proof accepts it on a fresh chart.

@@ -633,6 +633,19 @@ describe("BaseResource", () => {
       }
     });
 
+    it("verifies the preceding filtered page live for a cold terminal request", async () => {
+      const client = makeClient();
+      const resource = new BaseResource<Item>(client, "/items");
+      vi.mocked(client.get)
+        .mockResolvedValueOnce(paginated([], 38, 1))
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "last" }], 37, 38));
+      const expected = { items: [], current_page: 38, total_pages: 38 };
+      expect(await resource.list({ page: 38, clients_id: 7 })).toMatchObject(expected);
+      expect(client.get).toHaveBeenNthCalledWith(2, "/items", { page: 37, clients_id: 7 });
+      expect(await resource.list({ page: 38, clients_id: 7 })).toMatchObject(expected);
+      expect(client.get).toHaveBeenCalledTimes(2);
+    });
+
     it("uses a default first page as evidence for an empty second page", async () => {
       const client = makeClient();
       const resource = new BaseResource<Item>(client, "/items");
@@ -650,6 +663,7 @@ describe("BaseResource", () => {
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "last" }], 37, 38))
         .mockResolvedValueOnce(paginated([], 38, 1))
+        .mockResolvedValueOnce(paginated([{ id: 2, name: "different filter" }], 37, 37))
         .mockResolvedValueOnce(paginated([], 38, 1))
         .mockResolvedValueOnce(paginated([{ id: 1, name: "last" }], 37, 38));
       await resource.list({ page: 37, clients_id: 7 });

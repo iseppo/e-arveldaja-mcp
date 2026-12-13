@@ -199,9 +199,28 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
     const recordsBefore = structuredClone(env.store.records);
     const retry = await env.run({ dry_run: true, expected_usd_holding: 120 });
     expect(retry.payload).toMatchObject({ status: "review", review_reason: { code: "usd_pool_quantity_mismatch" } });
+    expect(retry.payload.blocked_journal_ids).toBeUndefined();
+    expect(retry.payload.note).toContain("Resolve the review");
     expect(retry.payload.plan_handle).toBeUndefined();
     expect(env.created).toHaveLength(createdBefore);
     expect(env.store.records).toEqual(recordsBefore);
+  });
+
+  it("keeps deletion guidance on every retry without offering the deleted ID for confirmation", async () => {
+    const env = setup();
+    await env.book();
+    env.ledger.get(9001)!.is_deleted = true;
+    const before = structuredClone(env.store.records);
+    for (let i = 0; i < 2; i++) {
+      const { payload } = await env.run();
+      expect(payload).toMatchObject({ status: "review", review_reason: {
+        code: "usd_pool_chain_broken", detail: expect.stringMatching(/Journal 9001 was deleted.*accounting_data_transfer/),
+      } });
+      expect(payload.blocked_journal_ids).toBeUndefined();
+      expect(payload.plan_handle).toBeUndefined();
+    }
+    expect(env.store.records).toEqual(before);
+    expect(env.create).toHaveBeenCalledOnce();
   });
 
   it("a same-date retry validates earlier pool journals", async () => {
@@ -242,10 +261,13 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
   it("a same-date retry still requires statement coverage since the preceding checkpoint", async () => {
     const env = setup();
     await env.book();
+    env.ledger.get(9001)!.registered = true;
     const late = "/tmp/AccountStatement-LY-TESTACCT1-2026-10-05_2026-10-30_en.csv";
     mockedResolveFileInput.mockResolvedValue({ path: late });
     const retry = await env.run({ dry_run: true, file_path: late });
     expect(retry.payload).toMatchObject({ status: "review", review_reason: { code: "usd_pool_statement_gap" } });
+    expect(retry.payload.blocked_journal_ids).toBeUndefined();
+    expect(retry.payload.note).toContain("Resolve the review");
     expect(retry.payload.plan_handle).toBeUndefined();
     expect(env.created).toHaveLength(1);
   });
@@ -356,6 +378,8 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
     const retry = await env.run();
     expect(retry.payload.status).toBe("review");
     expect(retry.payload.blocked_journal_ids).toEqual([9001]);
+    expect(retry.payload.blocked_journals).toMatchObject([{ effective_date: "2026-11-01", approved_effective_date: "2026-10-30" }]);
+    expect(retry.payload.note).toMatch(/Resolve the review.*9001/);
     expect(retry.payload.pending_duplicate_journal_ids).toBeUndefined();
     expect(retry.payload.next_actions).toBeUndefined();
     expect(env.create).toHaveBeenCalledOnce();

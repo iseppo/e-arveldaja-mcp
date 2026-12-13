@@ -3339,6 +3339,38 @@ ${entryXml}
   });
 
   type HeldOwnerExpensePayload = { plan_handle?: string; error_code?: string };
+  it.each([
+    ["buyer_not_active_company", "Aktiivne OÜ", ["Teine Ettevõte OÜ"]],
+    ["buyer_ambiguous", "Teine Ettevõte OÜ", ["Teine Ettevõte OÜ", "Kolmas OÜ"]],
+    ["buyer_ownership_unverified", undefined, ["Teine Ettevõte OÜ"]],
+  ] as const)("rechecks owner receipt buyer at prepare and execute without caller hints (%s)", async (code, active, buyer) => {
+    const { handler, api, runtime } = ownerExpenseContinuationSetup();
+    const review_item_json = ownerExpenseBookingItem({ vat_rate: 0.24 });
+    const receipt = (lines: readonly string[]) => twoPageParse("ok", [
+      "Bolt Taxi", "Arve nr 2026-15", "Arve saaja:", ...lines, "Kuupäev 01.06.2026",
+      "Summa km-ta 100,00", "Käibemaks 24,00", "Kokku 124,00 EUR", "Makseviis: kaart",
+    ]);
+    mockedParseDocument.mockResolvedValue(receipt(["Teine Ettevõte OÜ"]));
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Teine Ettevõte OÜ" });
+    api.readonly.getVatInfo.mockResolvedValue({ tax_refnumber: "123456" });
+    const prepare = async () => parseToolPayload<HeldOwnerExpensePayload>(
+      (await handler({ action: "prepare_action", review_item_json })).content[0]!.text);
+    const ready = await prepare();
+    expect(ready.plan_handle).toBeTruthy();
+    mockedParseDocument.mockResolvedValue(receipt(buyer));
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: active });
+    const held = await prepare();
+    const executed = parseToolPayload<HeldOwnerExpensePayload>((await handler({
+      action: "execute_review_action", review_item_json, plan_handle: ready.plan_handle,
+    })).content[0]!.text);
+    expect.soft(held.error_code).toBe(code);
+    expect.soft(held.plan_handle).toBeUndefined();
+    expect.soft(executed.error_code).toBe(code);
+    expect.soft(runtime.planStore.activeCount).toBe(0);
+    expect.soft(api.journals.create).not.toHaveBeenCalled();
+    expect(api.readonly.getInvoiceInfo).toHaveBeenCalledWith({ fresh: true });
+    expect(api.readonly.getVatInfo).toHaveBeenCalledWith({ fresh: true });
+  });
   it.each(["accounting_inbox", "receipt_batch", "full"])("binds the %s owner receipt reference to the original batch bytes", async tool => {
     const workspace = await createAccountingWorkflowWorkspace({ includeCamt: false, includeWise: false, includeReceipts: false });
     workspacesToClean.push(workspace);

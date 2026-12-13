@@ -304,6 +304,7 @@ describe("renderReceiptBatchCompact — dry_run", () => {
     const { summary } = renderReceiptBatchCompact(compactInput(batch));
     const warning = summary.warnings?.find(w => w.code === "possible_duplicate_posting");
     expect(warning?.message).toContain("28427570, 28427571");
+    expect(warning?.message).toContain("without block_on_duplicate");
     expect(warning?.message).toContain("28427571 have an outflow with no verified EUR amount");
     expect(String(warning?.item_id)).toMatch(OCR);
     expect(summary.warnings?.some(w => w.code === "needs_review")).toBe(false);
@@ -491,6 +492,28 @@ describe("known receipt creation followed by failed follow-up", () => {
     expect(compact.summary.blockers?.[0]).toMatchObject({ item_id: "receipt-creation-0", code: "receipt_creation_partial", creation_partial: { mutation_may_have_occurred: true, automatic_retry_forbidden: true } });
     expect(JSON.stringify(compact)).not.toContain("Re-preview before retrying"); expect(JSON.stringify(compact)).not.toContain("Invoice undefined");
     expect(compact.summary.blockers?.[0]?.message).toContain("Reconcile");
+  });
+  it("keeps every affected invoice ID and cleanup outcome when detailed blockers are trimmed", () => {
+    const extraRows = Array.from({ length: 60 }, (_, i) => fileResult(i, "needs_review", {
+      creation_partial: { created_invoice_id: 1000 + i, mutation_occurred: true, automatic_retry_forbidden: true,
+        cleanup: i % 2 ? "unknown" : "deleted", follow_up: { name: "Error", message: "failed" } },
+    }));
+    const batch = makeBatch(0, { executionMode: "create", dryRun: false, extraRows });
+    const { summary } = renderReceiptBatchCompact(compactInput(batch));
+    const recovery = summary.blockers?.[0];
+    expect(recovery?.code).toBe("receipt_recovery_summary");
+    expect(recovery?.message).toContain("Never retry automatically");
+    expect(summary.counts?.omitted_blocker_details).toBe(60);
+    for (let i = 0; i < 60; i++) expect(recovery?.message).toContain(`${1000 + i} ${i % 2 ? "unknown" : "deleted"}`);
+  });
+
+  it.each(["deleted", "failed"] as const)("reports partial cleanup %s without pre-booking advice", cleanup => {
+    const batch = makeBatch(0, { executionMode: "create", dryRun: false, extraRows: [fileResult(1, "needs_review", {
+      creation_partial: { created_invoice_id: 9, mutation_occurred: true, automatic_retry_forbidden: true, cleanup, follow_up: { name: "Error", message: "failed" } },
+    })] });
+    const compact = renderReceiptBatchCompact(compactInput(batch));
+    expect(JSON.stringify(compact)).not.toContain("manual review before booking");
+    if (cleanup === "deleted") expect(compact.summary.blockers?.[0]?.message).toMatch(/draft.*deleted.*new preview/i);
   });
   it.each(["failed", "invalidated", "unknown"] as const)("retains recovery for cleanup %s through every output", cleanup => {
     const partial: any = { created_invoice_id: 5555767, mutation_occurred: true, automatic_retry_forbidden: true, cleanup,

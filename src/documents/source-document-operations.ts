@@ -1,25 +1,30 @@
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { PurchaseInvoiceItem } from "../types/api.js";
 import { logAudit } from "../audit-log.js";
-import { draftDeletionFailure } from "../api/purchase-invoices.api.js";
+import { classifyMutationFailure } from "../mutation-outcome.js";
+import { plainFailureOutcome } from "../operation-outcome.js";
+import { InvoiceCreationError, draftCleanupStatus, draftDeletionFailure } from "../api/purchase-invoices.api.js";
 import { log } from "../logger.js";
 import { recordReceiptAttachmentDigest, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
 
-/**
- * Upload the source document to a just-created draft purchase invoice. On an
- * upload failure the unconfirmed draft is deleted (invalidate is refused for an
- * unregistered draft) and the failure message returned (naming whether the
- * automatic deletion also failed); undefined means the document was uploaded.
- * Shared by create_purchase_invoice_from_pdf and process_accounting_document,
- * which wrap the message in their own error shape.
- */
+export function documentCreationFailure(code: "invoice_creation_failed" | "document_upload_failed", failure: InvoiceCreationError) {
+  const { invoiceId, cleanup, next_actions } = failure;
+  return plainFailureOutcome<never>(code, failure.message, "never", {
+    mutationOccurred: true,
+    invoiceCleanup: { invoiceId, cleanup, next_actions },
+    ...(cleanup === "deleted" ? {} : { mutatedObjects: [{ type: "purchase_invoice", id: invoiceId }] }),
+  });
+}
+
+/** Only a definitive upload refusal permits cleanup of a freshly verified draft. */
 export async function uploadSourceDocumentOrDelete(
   api: ApiContext,
   invoiceId: number,
   fileName: string,
   contentsBase64: string,
   tool: string,
-): Promise<string | undefined> {
+  expectedFingerprint: string,
+): Promise<InvoiceCreationError | undefined> {
   try {
     await api.purchaseInvoices.uploadDocument(invoiceId, fileName, contentsBase64);
     // #4(b): remember which bytes this invoice carries (a hint; a store failure never fails the upload).
@@ -31,17 +36,35 @@ export async function uploadSourceDocumentOrDelete(
     return undefined;
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
+    // The success audit pair is unreachable on these paths. Keep the known
+    // creation and outcome without logging filenames, bytes or upstream text.
+    const auditCreation = (cleanup: InvoiceCreationError["cleanup"]) => {
+      logAudit({ tool, action: "CREATED", entity_type: "purchase_invoice", entity_id: invoiceId,
+        summary: "Purchase invoice created. Source document upload was not confirmed.",
+        details: { upload: cleanup === "not_attempted" ? "unknown" : "refused", cleanup, automatic_retry_forbidden: true } });
+    };
+    if (classifyMutationFailure(error) === "indeterminate") {
+      auditCreation("not_attempted");
+      return new InvoiceCreationError(
+        `Purchase invoice ${invoiceId} was created but the upload outcome is unknown: ${message}. No deletion attempted. Check the invoice and its attachments before any new plan.`,
+        invoiceId, { cause: error, cleanup: "not_attempted" });
+    }
     try {
-      await api.purchaseInvoices.delete(invoiceId);
+      await api.purchaseInvoices.discardCreatedInvoice(invoiceId, expectedFingerprint);
     } catch (deleteError: unknown) {
-      return `Purchase invoice ${invoiceId} was created but source document upload failed: ${message}. ` +
-        draftDeletionFailure(invoiceId, deleteError);
+      const cleanup = draftCleanupStatus(deleteError);
+      auditCreation(cleanup);
+      return new InvoiceCreationError(
+        `Purchase invoice ${invoiceId} was created but source document upload failed: ${message}. ` + draftDeletionFailure(invoiceId, deleteError),
+        invoiceId, { cause: error, cleanup, cleanupError: deleteError });
     }
     // A deleted draft leaves no trace in e-arveldaja: the local audit log is the record.
+    auditCreation("deleted");
     logAudit({ tool, action: "DELETED", entity_type: "purchase_invoice", entity_id: invoiceId,
       summary: "Created unconfirmed draft deleted after the source document upload failed.",
-      details: { file_name: fileName, follow_up_failed: true } });
-    return `Purchase invoice ${invoiceId} was created but source document upload failed and the unconfirmed draft was deleted: ${message}`;
+      details: { follow_up_failed: true } });
+    return new InvoiceCreationError(`Purchase invoice ${invoiceId} was created but source document upload failed and the unconfirmed draft was deleted: ${message}`,
+      invoiceId, { cause: error, cleanup: "deleted" });
   }
 }
 

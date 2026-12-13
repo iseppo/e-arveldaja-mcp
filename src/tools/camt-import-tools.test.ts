@@ -10,6 +10,8 @@ import { reportProgress } from "../progress.js";
 import { logAudit } from "../audit-log.js";
 import { registerCamtImportTools } from "./camt-import.js";
 import { createCamtOperations } from "../camt/operations.js";
+import { runStatementBalanceCheck } from "../camt/executor.js";
+import { HttpError } from "../http-client.js";
 import {
   renderCamtImportCompact,
   type CamtImportFullPayload,
@@ -3527,6 +3529,13 @@ describe("camt import — statement closing-balance tripwire", () => {
     const preview = parseToolPayload<CamtImportFullPayload>((await handler(params)).content[0]!.text);
     expect(preview.statement_balance_check).toMatchObject({ statement_closing_balance: amount, statement_currency: "USD", persisted: false });
     expect(preview.statement_balance_check).not.toHaveProperty("difference");
+    const dry = await createCamtOperations(api, createTestRuntimeSafetyContext()).prepareImport({
+      source: { file_path: params.file_path }, accountsDimensionsId: 7, dateFrom: undefined, dateTo: undefined,
+    });
+    if (!dry.ok) throw new Error("prepare failed");
+    const codes = renderCamtImportCompact({ mode: "DRY_RUN", data: dry.value }).summary.warnings?.map(row => row.code) ?? [];
+    expect(codes).toContain("closing_balance_fx_skipped");
+    expect(codes).not.toContain("closing_balance");
     expect(readStatementBalances()).toEqual([]);
     const result = await handler({ ...params, execute: true, plan_handle: preview.plan_handle });
     const check = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text).statement_balance_check!;
@@ -3536,6 +3545,30 @@ describe("camt import — statement closing-balance tripwire", () => {
     expect(check.notes?.join(" ")).toMatch(/FX reconciliation skipped/i);
     resetStatementBalanceCache();
     expect(readStatementBalances()?.[0]).toMatchObject({ currency: "USD", closingBalance: amount });
+  });
+
+  it.each([
+    [new HttpError("private upstream failure", 503, "GET", "/journals"), "HTTP 503"],
+    [new Error("Data exceeds 50 pages (private details)"), "incomplete pagination"],
+    [new Error("posting_eur_amount_unverified: private text"), "ledger read or validation failure"],
+  ] as const)("classifies a failed comparison without copying upstream text (%s)", async (error, expected) => {
+    const { api } = setupCamtTool();
+    api.readonly.getAccountDimensions.mockRejectedValueOnce(error);
+    const check = await runStatementBalanceCheck(api, { amount: 10, currency: "EUR", date: "2026-02-28" }, undefined, 7, false, false);
+    expect(check?.notes.join(" ")).toContain(expected);
+    expect(check?.notes.join(" ")).not.toContain("private");
+  });
+
+  it("identifies the unvalued ledger posting in the statement comparison", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
+    mockedReadFile.mockResolvedValue(camtXmlWithClosingBalance());
+    const { handler } = setupCamtTool({ journals: [{
+      id: 501, registered: true, effective_date: "2026-01-01", cl_currencies_id: "USD",
+      postings: [{ type: "C", accounts_id: 1020, accounts_dimensions_id: 7, amount: 30 }],
+    }] });
+    const result = await handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 });
+    expect(parseToolPayload<CamtImportFullPayload>(result.content[0]!.text).statement_balance_check?.notes?.join(" "))
+      .toContain("Journal 501, account 1020");
   });
 
   it("reports an unavailable EUR comparison in guided mode and saves only the observed close on execute", async () => {
@@ -3552,6 +3585,7 @@ describe("camt import — statement closing-balance tripwire", () => {
     if (!dry.ok) throw new Error("prepare failed");
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: dry.value });
     expect(summary.warnings).toContainEqual(expect.objectContaining({ code: "closing_balance_unverified", message: expect.stringMatching(/EUR valuation/i) }));
+    expect(summary.warnings).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/Transaction 122.*foreign_eur_base_unavailable/) }));
     dry.value.statementBalanceCheck!.notes.push("Statement history unavailable.");
     expect(renderCamtImportCompact({ mode: "DRY_RUN", data: dry.value }).summary.warnings)
       .toContainEqual(expect.objectContaining({ message: expect.stringContaining("Statement history unavailable.") }));
@@ -3970,10 +4004,34 @@ describe("camt import — deactivated clients are never auto-selected (#12)", ()
       const result = await handler(clientArgs);
       expect(parseToolPayload<CamtImportFullPayload>(result.content[0]!.text).created_count).toBe(0);
       expect(result.content[0]!.text).toContain("camt_client_code_ambiguous");
+      const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
+      expect(payload.execution.skipped[0]).toMatchObject({
+        registry_code: expect.stringMatching(wrapped("12345678")),
+        candidate_client_ids: [7, 8],
+      });
+      const dry = await createCamtOperations(api, createTestRuntimeSafetyContext()).prepareImport({
+        source: { file_path: clientArgs.file_path }, accountsDimensionsId: 7, dateFrom: undefined, dateTo: undefined,
+      });
+      if (!dry.ok) throw new Error("prepare failed");
+      expect(renderCamtImportCompact({ mode: "DRY_RUN", data: dry.value }).summary.warnings)
+        .toContainEqual(expect.objectContaining({ code: "camt_client_code_ambiguous", message: expect.stringMatching(/UNTRUSTED_OCR_START.*12345678.*7, 8/s) }));
     }
     api.clients.listAll.mockResolvedValue([{ ...b, is_active: false }, a]);
     const preview = parseToolPayload<CamtImportFullPayload>((await handler(clientArgs)).content[0]!.text);
     expect(preview.sample[0]).toMatchObject({ clients_id: 7, client_match: "reg_code" });
+  });
+
+  it("holds a possible numeric check-digit formatting difference without merging two registries", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: clientArgs.file_path });
+    mockedReadFile.mockResolvedValue(withCode);
+    const { api, handler } = setupCamtTool();
+    api.clients.listAll.mockResolvedValue([{ id: 8, name: "Vendor OÜ", code: "1234567-8" }]);
+    const preview = parseToolPayload<CamtImportFullPayload>((await handler(clientArgs)).content[0]!.text);
+    expect(preview.execution.skipped[0]).toMatchObject({ skip_code: "camt_client_code_ambiguous", candidate_client_ids: [8] });
+    expect(preview.created_count).toBe(0);
+    mockedReadFile.mockResolvedValue(withCode.replace(">12345678<", ">1234567-8<"));
+    const exact = parseToolPayload<CamtImportFullPayload>((await handler(clientArgs)).content[0]!.text);
+    expect(exact.sample[0]).toMatchObject({ clients_id: 8 });
   });
 
   it("rejects a second active code match that appears after approval before any create", async () => {

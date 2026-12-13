@@ -4526,6 +4526,16 @@ describe("exact-match confirm duplicate-posting guard", () => {
     expect(payload.results[0]!.possible_duplicate_postings).toBeUndefined();
   });
 
+  it("does not compare an unvalued foreign payment to EUR journals in suggest mode", async () => {
+    const { handler } = setupGuardAutoConfirm({
+      journals: [duplicateJournal], toolName: "reconcile_transactions",
+      tx: { ...matchingTx, cl_currencies_id: "USD" }, sale: { ...matchingSale, cl_currencies_id: "USD" },
+    });
+    const suggest = parseToolPayload<ReconSuggestPayload>((await handler({ min_confidence: 50 })).content[0]!.text);
+    expect(suggest.matches[0]!.possible_duplicate_postings).toBeUndefined();
+    expect(suggest.matches[0]!.manual_review_required).toContain("foreign_eur_base_unavailable");
+  });
+
   it("suggest mode echoes possible_duplicate_postings on the match row; merged tool forwards the flag", async () => {
     const { handler } = setupGuardAutoConfirm({ journals: [duplicateJournal], toolName: "reconcile_transactions" });
     const suggest = parseToolPayload<ReconSuggestPayload>((await handler({ min_confidence: 50 })).content[0]!.text);

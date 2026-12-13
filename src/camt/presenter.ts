@@ -95,6 +95,8 @@ export type CamtJournalReviewItem = {
 };
 
 export type CamtBatchReviewItem = {
+  registry_code?: string;
+  candidate_client_ids?: number[];
   code: typeof CAMT_UNSPLIT_ENTRY | typeof CAMT_LEGACY_AMOUNT_MISMATCH | typeof CAMT_CLIENT_CODE_AMBIGUOUS | "camt_partial_legacy_import" | "camt_allocation_unverified";
   duplicate_transaction_ids: number[];
   date: string;
@@ -385,6 +387,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     }));
   const sanitizedSkipped = projection.skipped.map(row => ({
     ...row,
+    registry_code: wrapUntrustedOcr(row.registry_code),
     bank_reference: wrapUntrustedOcr(row.bank_reference),
   }));
   const sanitizedPossibleDuplicates = input.possibleDuplicates.map(duplicate => ({
@@ -430,6 +433,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     return [{
       code, date: row.date, amount: row.amount, duplicate_transaction_ids: row.duplicate_transaction_ids,
       bank_reference: row.bank_reference, review_note: row.review_note,
+      registry_code: row.registry_code, candidate_client_ids: row.candidate_client_ids,
     }];
   });
   const needsReview = [...sanitizedPossibleDuplicates, ...journalReviews, ...batchReviews];
@@ -526,6 +530,8 @@ export type CamtSlimDuplicateRow = {
 
 /** A held (not created, not a plain duplicate) row in the slim envelope. */
 export type CamtSlimSkippedRow = {
+  registry_code?: string;
+  candidate_client_ids?: number[];
   i: number;
   date: string;
   amount: number;
@@ -588,6 +594,7 @@ export function renderCamtImportSlim(input: CamtImportRenderInput): CamtImportSl
     heldByCode[code] = (heldByCode[code] ?? 0) + 1;
     held.push({
       i, date: row.date, amount: row.amount,
+      ...(row.registry_code !== undefined ? { registry_code: wrapUntrustedOcr(row.registry_code), candidate_client_ids: row.candidate_client_ids } : {}),
       ...(bankReference !== undefined ? { bank_reference: bankReference } : {}),
       reason: row.reason,
       ...(row.skip_code !== undefined ? { skip_code: row.skip_code } : {}),
@@ -721,10 +728,11 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   const warnings: CompactWarning[] = (data.statementBalanceCheck?.check?.warnings ?? [])
     .map(message => ({ code: "closing_balance", message }));
   if (data.statementBalanceCheck?.comparisonUnavailable) {
-    warnings.push({ code: "closing_balance_unverified", message: data.statementBalanceCheck.notes.join(" ") });
+    const { check, notes } = data.statementBalanceCheck;
+    warnings.push({ code: "closing_balance_unverified", message: [...(check?.notes ?? []), ...notes].join(" ") });
   } else if (data.statementBalanceCheck?.observedClosing) {
     const { observedClosing, notes } = data.statementBalanceCheck;
-    warnings.push({ code: "closing_balance", message:
+    warnings.push({ code: "closing_balance_fx_skipped", message:
       `Statement close ${observedClosing.statement_closing_balance} ${observedClosing.statement_currency} on ${observedClosing.balance_date}. ` +
       notes.join(" ") });
   }
@@ -767,7 +775,6 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   }), moreHint));
 
   const holdWarning: Record<string, string> = {
-    [CAMT_CLIENT_CODE_AMBIGUOUS]: "row(s) held because a registry code does not identify one active client. Check client records and preview again.",
     [CAMT_LEGACY_AMOUNT_MISMATCH]: "existing transaction(s) have incorrect batch amounts. Check the allocation against the statement before confirming drafts. Correct only with owner approval.",
     [CAMT_UNSPLIT_ENTRY]: "batch(es) held because leg values, directions or totals could not be verified. Compare the payments with the statement and ledger before booking missing rows.",
     [CAMT_MARKER_IDENTITY_UNFIT]: "row(s) not created: the bank reference and counterparty account are too long for a verifiable import marker. Next: book them by hand from the bank statement.",
@@ -775,6 +782,13 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     [CAMT_LOSSY_IDENTITY_AMBIGUOUS]: "row(s) not created: a stored row with a shortened description, a left-out IBAN or a left-out counterparty name matches more than one statement entry. Next: compare the ledger with the bank statement and create only the missing rows manually.",
   };
   for (const code of CAMT_HOLD_SKIP_CODES) {
+    if (code === CAMT_CLIENT_CODE_AMBIGUOUS) {
+      warnings.push(...cappedWarnings(code, heldRows.filter(row => row.skip_code === code).map(row => ({
+        code,
+        message: `${row.date} ${row.amount} held. Registry code ${wrapUntrustedOcr(row.registry_code) ?? "unknown"}, candidate client IDs: ${row.candidate_client_ids?.join(", ") || "unavailable"}. ${row.reason}`,
+      })), moreHint));
+      continue;
+    }
     const count = heldRows.filter(row => row.skip_code === code).length;
     if (count > 0) warnings.push({ code, message: `${count} ${holdWarning[code]}` });
   }
@@ -828,7 +842,8 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   const status = compactImportStatus({
     dryRun,
     zeroWrite,
-    reviews: journalReviews.length + partialLegacy.length + heldRows.length + allocationReviews.length > 0,
+    reviews: journalReviews.length + partialLegacy.length + heldRows.length + allocationReviews.length > 0
+      || data.statementBalanceCheck?.comparisonUnavailable === true,
     reviewsBlockApproval: false,
     failed: data.errorCount > 0,
   });
@@ -868,7 +883,13 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     samples,
     ...(dryRun && data.planHandle !== undefined ? { plan_handle: data.planHandle } : {}),
     ...(details ? { details } : {}),
-  }, { budget: "batch", measureEnvelope: "summary", warningHints: { camt_unsplit_entry: pageHint("commands") } });
+  }, {
+    budget: "batch", measureEnvelope: "summary",
+    warningHints: {
+      camt_unsplit_entry: heldRows.some(row => row.skip_code === CAMT_UNSPLIT_ENTRY)
+        ? pageHint("exclusions") : pageHint("commands"),
+    },
+  });
 
   return { summary } as CamtImportCompactPayload;
 }

@@ -105,7 +105,7 @@ type WisePublicInvoiceFix = Pick<WiseInvoiceFixCandidate,
 function publicInvoiceFix(c: WiseInvoiceFixCandidate): WisePublicInvoiceFix {
   const correction = c.result === "ambiguous_skipped" ? undefined : c.proposed_correction;
   const action = c.result === "ambiguous_skipped"
-    ? `Wise row ${c.wise_id} for ${wrapUntrustedOcr(c.supplier_name) ?? ""}. ${ambiguousInvoiceMessage(c.invoice_id)}`
+    ? `Wise row ${c.wise_id} for ${wrapUntrustedOcr(c.supplier_name) ?? ""}. ${ambiguousInvoiceMessage(c)}`
     : c.proposed_action;
   return {
     wise_id: c.wise_id,
@@ -878,7 +878,7 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
   // numbers and the invoice number wrapped by the shared invoice display adapter.
   for (const fix of data.invoiceFixCandidates) {
     if (fix.result === "ambiguous_skipped") {
-      warnings.push({ item_id: fix.wise_id, code: "wise_invoice_currency_ambiguous", message: ambiguousInvoiceMessage(fix.invoice_id) });
+      warnings.push({ item_id: fix.wise_id, code: "wise_invoice_currency_ambiguous", message: ambiguousInvoiceMessage(fix) });
     } else if (fix.result === "advisory") {
       warnings.push({ item_id: fix.wise_id, code: "wise_invoice_currency_advisory", message: fix.proposed_action });
     }
@@ -1051,6 +1051,7 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     ? `${baseMessage} The statement was supplied inline, so it is not echoed back: add the same file_path (or file_ref) to the next call alongside the approval artifacts.`
     : baseMessage;
 
+  const invoiceHint = "Run a fresh standard or full import_wise_transactions preview (execute: false) with the same CSV, Wise dimension and filters. Read invoice_currency_fixes.candidates.";
   const summary = createOperationSummary({
     status,
     message,
@@ -1063,7 +1064,13 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     ...(nextAction ? { next_action: nextAction } : {}),
     ...(dryRun && data.planHandle !== undefined ? { plan_handle: data.planHandle } : {}),
     ...(details ? { details } : {}),
-  }, { budget: "batch", measureEnvelope: "summary" });
+  }, {
+    budget: "batch", measureEnvelope: "summary",
+    warningHints: {
+      wise_invoice_currency_ambiguous: invoiceHint,
+      wise_invoice_currency_advisory: invoiceHint,
+    },
+  });
 
   return { summary };
 }

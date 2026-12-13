@@ -178,15 +178,15 @@ export async function valuePoolTrades(params: {
   const { pool } = params;
   let conversions = params.conversions;
   if (pool.length === 0 && conversions.length === 0) return;
-  const reviewAll = (code: FxReviewCode) => {
-    for (const trade of pool) trade.fx_review_reason = fxReason(code);
-    for (const conversion of conversions) conversion.review_reason = fxReason(code);
+  const reviewAll = (code: FxReviewCode, guidance?: string) => {
+    for (const trade of pool) trade.fx_review_reason = fxReason(code, guidance);
+    for (const conversion of conversions) conversion.review_reason = fxReason(code, guidance);
   };
   // No pool key or store: a pool-affecting trade is a review, never booked unlogged (FC3).
   if (params.key === null) return reviewAll("usd_pool_account_unknown");
   const key = params.key;
   const loaded = await loadPoolRecords(params.api, params.store, key, params.inLock);
-  if (!loaded.ok) return reviewAll(loaded.code);
+  if (!loaded.ok) return reviewAll(loaded.code, loaded.deletedCheckpointId !== undefined ? loaded.detail : undefined);
   const view = poolRecordsFor(loaded.records, key);
   // A journal-free conversion has no LY: journal to mark it booked: its committed pool event does.
   const recordedFree = new Set(view.events.filter(event => event.state === "committed" && event.journal_id === null && event.kind === "conversion_out").map(event => event.ref));
@@ -227,7 +227,7 @@ export async function valuePoolTrades(params: {
       plannedRefs: new Set(subjects.map(subject => subject.ref)),
       requireRegistered: false,
     });
-    if (!validated.ok) return reviewAll(validated.code);
+    if (!validated.ok) return reviewAll(validated.code, validated.deletedCheckpointId !== undefined ? validated.detail : undefined);
     snapshot = validated.value;
     // The statement must cover the whole interval from the last checkpoint through the last pool command.
     const lastDay = open.reduce((latest, subject) => subject.date > latest ? subject.date : latest, open[0]!.date);

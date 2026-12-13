@@ -539,14 +539,6 @@ function impactLine(count: number | undefined, singular: string, plural = `${sin
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
-function invoiceCurrencyFixImpact(preview: Record<string, unknown>): string | undefined {
-  const fixes = recordAt(preview, "invoice_currency_fixes");
-  if (!fixes) return undefined;
-  const candidates = arrayAt(fixes, "candidates");
-  const count = numberAt(fixes, "total") ?? candidates?.length;
-  return impactLine(count, "invoice FX update");
-}
-
 function receiptSignalCounts(preview: Record<string, unknown>): { partialOcrFailure: number; lowOcrConfidence: number } {
   let partialOcrFailure = 0;
   let lowOcrConfidence = 0;
@@ -628,10 +620,9 @@ const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
         (numberAt(preview, "blocking_review_count") ?? numberAt(preview, "needs_review") ?? 0)),
     }),
     canApprove: counts => counts.commandCount > 0 && counts.errorCount <= 0 && counts.reviewCount <= 0,
-    buildImpact: (counts, preview) => [
+    buildImpact: (counts) => [
       impactLine(counts.created, "bank transaction"),
       impactLine(counts.skipped, "skipped row"),
-      invoiceCurrencyFixImpact(preview),
       counts.separateFollowUpCount > 0 ? `Reconcile ${counts.separateFollowUpCount} Wise follow-up${counts.separateFollowUpCount === 1 ? "" : "s"} separately. This approval excludes ${counts.separateFollowUpCount === 1 ? "it" : "them"}.` : undefined,
       counts.nonBlockingReviewCount > 0
         ? `${counts.nonBlockingReviewCount} transfer(s) will be imported as unconfirmed ordinary rows; to book one as an own transfer, re-run the preview with it in confirm_own_transfer_ids`

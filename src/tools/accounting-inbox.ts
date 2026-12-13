@@ -19,7 +19,7 @@ import { batch, mutate, readOnly } from "../annotations.js";
 import { getAllowedRoots, isPathWithinRoot, resolveFilePath } from "../file-validation.js";
 import { logAudit } from "../audit-log.js";
 import { roundMoney } from "../money.js";
-import { creationGatingSignalWarning } from "../invoice-extraction-fallback.js";
+import { creationGatingSignalWarning, WRONG_COMPANY_SIGNALS } from "../invoice-extraction-fallback.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { loadProvenBankDirection } from "../bank-transaction-journal-direction.js";
 import type { AccountDimension, BankAccount, Transaction } from "../types/api.js";
@@ -75,7 +75,8 @@ import {
 import { INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE, materializeSnapshot } from "../documents/operations.js";
 import { parseDocument } from "../document-parser.js";
 import { decimalShiftWarning } from "../ocr-decimal-shift.js";
-import { pageCoverageGap } from "./document-text-hazards.js";
+import { buyerEvidenceUnreadable, pageCoverageGap } from "./document-text-hazards.js";
+import { resolveOwnCompanyIdentifiers } from "./own-company-identity.js";
 import { extractReceiptFieldsFromText } from "./receipt-extraction.js";
 import { CAMT_MAX_FILE_SIZE, normalizeAccountIdentity } from "../camt/executor.js";
 import { camtDateDay, countCamtStatements, preflightCamt053Xml } from "../camt/parser.js";
@@ -2935,7 +2936,7 @@ function ownerExpenseLowFieldOcrWarning(reviewItem: Record<string, unknown>): st
 const OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE = "This receipt was held because not every page of its document was read (page_coverage_incomplete). Answering the VAT or business-use questions does not clear that. Re-read the whole document (rerun receipt_batch on the complete file) and review the fresh result before preparing an owner-expense journal. Nothing was prepared or written.";
 
 async function checkOwnerExpenseReceipt(
-  reviewItem: Record<string, unknown>, runtime: RuntimeSafetyContext, approved?: ExecutionPlanInput,
+  api: ApiContext, reviewItem: Record<string, unknown>, runtime: RuntimeSafetyContext, approved?: ExecutionPlanInput,
 ): Promise<{ identity: PlanRecord; digest: string; binding: PlanRecord; evidence: OwnerReceiptEvidence; warning?: string; decimalWarning?: string } | { error: CallToolResult }> {
   const file = recordAt(recordAt(reviewItem, "item") ?? {}, "file") ?? {};
   const ref = stringAt(file, "file_ref");
@@ -2975,10 +2976,20 @@ async function checkOwnerExpenseReceipt(
       if (!parsed.result?.pages?.length || parsed.ocrPartialFailure || pageCoverageGap(parsed)) {
         return { error: ownerExpenseError("page_coverage_incomplete", OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE) };
       }
+      // Rebuild buyer evidence from the bound receipt on both passes. Caller
+      // answers and the reimbursement classification cannot clear a buyer hold.
+      api.clients.invalidateListCache();
+      const clients = await api.clients.listAll().catch(() => []);
+      const own = await resolveOwnCompanyIdentifiers(api, clients, { fresh: true });
       const extracted = extractReceiptFieldsFromText(parsed.text, material.fileName, {
+        ...own,
         textItems: parsed.result.pages.flatMap(page =>
           (page.textItems ?? []).map(item => ({ ...item, pageNum: page.pageNum }))),
       });
+      const buyerHold = buyerEvidenceUnreadable(parsed) ? "buyer_ownership_unverified"
+        : WRONG_COMPANY_SIGNALS.find(signal => extracted[signal] === true);
+      if (buyerHold) return { error: ownerExpenseError(buyerHold,
+        `${creationGatingSignalWarning(buyerHold, extracted)} Nothing was booked.`) };
       if (extracted.currency_issue) {
         return { error: ownerExpenseError("foreign_currency_unsupported",
           extracted.currency_issue === "conflict"
@@ -3135,7 +3146,7 @@ async function buildOwnerExpenseContinuationPrepareResponse(
   if (exceedsCarCap(answers, projected.projection)) return needsAnswers([{
     field: "deductible_vat_amount", question: "For an M1 car with private use, enter no more than 50% of the receipt VAT. Apply any further limits before approval.",
   }]);
-  const receipt = await checkOwnerExpenseReceipt(reviewItem, runtimeSafetyContext);
+  const receipt = await checkOwnerExpenseReceipt(api, reviewItem, runtimeSafetyContext);
   if ("error" in receipt) return receipt.error;
   const mismatches = ownerExpenseReceiptMismatches(receipt.evidence, projected.projection);
   if (mismatches.includes("currency")) return ownerExpenseError("foreign_currency_unsupported",
@@ -3246,7 +3257,7 @@ async function buildOwnerExpenseExecuteResponse(
     const code = (error as { code?: string }).code ?? "plan_handle_invalid";
     return ownerExpenseError(code, "The reviewed owner-expense execution plan could not be consumed.");
   }
-  const receipt = await checkOwnerExpenseReceipt(reviewItem, runtimeSafetyContext, storedPlan);
+  const receipt = await checkOwnerExpenseReceipt(api, reviewItem, runtimeSafetyContext, storedPlan);
   if ("error" in receipt) return receipt.error;
   const answers = await readOwnerExpenseAnswers(api, reviewItem, questions);
   if (answers.missing.length || answers.blocked.length) {

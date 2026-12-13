@@ -22,7 +22,7 @@ export function decideWiseInvoiceFixes(
   // proposed correction for the operator to apply deliberately.
   const invoiceFixCandidates: WiseInvoiceDecision[] = [];
   // An invoice needing no change can still be the one this payment belongs to.
-  const alreadyAligned = new Set<WiseInvoiceDecision>();
+  const relevant = new Set<WiseInvoiceDecision>();
 
   const paymentRows = eligible.filter(r => sourceDirectionForWiseDirection(r.direction) === "OUT" && bookedAmountForWiseRow(r) > 0);
   const unpaidInvoices: PurchaseInvoice[] = allPurchaseInvoices.filter(inv =>
@@ -93,7 +93,7 @@ export function decideWiseInvoiceFixes(
           current_object_state: inv,
         };
         invoiceFixCandidates.push(candidate);
-        if (baseGrossMatches && rateMatches) alreadyAligned.add(candidate);
+        if (!baseGrossMatches || !rateMatches) relevant.add(candidate);
       } else {
         // sourceAmount is only a EUR figure when the row was FUNDED in EUR — the
         // sibling foreign_currency_lock branch establishes that via
@@ -126,24 +126,35 @@ export function decideWiseInvoiceFixes(
             current_object_state: inv,
           };
           invoiceFixCandidates.push(candidate);
-          if (eurDiff === 0) alreadyAligned.add(candidate);
+          if (eurDiff !== 0) relevant.add(candidate);
         }
       }
     }
   }
 
-  // Only advise on a one-to-one match, counting aligned alternatives on
-  // both sides before dropping already-correct single matches.
-  const candidatesByWiseId = new Map<string, number>();
-  const candidatesByInvoiceId = new Map<number, number>();
+  // Wise IDs are strings, invoice IDs are numbers. Count both sides before
+  // dropping anything so even an aligned alternative prevents advice.
+  const byId = new Map<string | number, WiseInvoiceDecision[]>();
+  if (!relevant.size) return [];
   for (const fix of invoiceFixCandidates) {
-    candidatesByWiseId.set(fix.wise_id, (candidatesByWiseId.get(fix.wise_id) ?? 0) + 1);
-    candidatesByInvoiceId.set(fix.invoice_id, (candidatesByInvoiceId.get(fix.invoice_id) ?? 0) + 1);
+    for (const id of [fix.wise_id, fix.invoice_id]) {
+      const matches = byId.get(id) ?? [];
+      matches.push(fix);
+      byId.set(id, matches);
+    }
   }
   for (const fix of invoiceFixCandidates) {
-    const unique = candidatesByWiseId.get(fix.wise_id) === 1 && candidatesByInvoiceId.get(fix.invoice_id) === 1;
+    const unique = byId.get(fix.wise_id)?.length === 1 && byId.get(fix.invoice_id)?.length === 1;
     fix.result = unique ? "advisory" : "ambiguous_skipped";
   }
 
-  return invoiceFixCandidates.filter(fix => fix.result === "ambiguous_skipped" || !alreadyAligned.has(fix));
+  // Follow every link from a possible correction. Set iteration visits new
+  // additions too. Consume each bucket once, then restore input order.
+  for (const fix of relevant) {
+    for (const id of [fix.wise_id, fix.invoice_id]) {
+      for (const match of byId.get(id) ?? []) relevant.add(match);
+      byId.delete(id);
+    }
+  }
+  return invoiceFixCandidates.filter(fix => relevant.has(fix));
 }

@@ -231,7 +231,7 @@ describe("discardAndReport audit trail", () => {
     vi.mocked(logAudit).mockClear();
     const api = { purchaseInvoices: { discardCreatedInvoice: vi.fn().mockResolvedValue(outcome) } } as never;
     const notes: string[] = [];
-    expect(await discardAndReport(api, { id: 9101 }, notes, messages)).toBeUndefined();
+    expect(await discardAndReport(api, { id: 9101 }, "expected", notes, messages)).toBeUndefined();
     expect(notes).toEqual([`${outcome} 9101`]);
     expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
       tool: "process_receipt_batch", action: "DELETED", entity_type: "purchase_invoice", entity_id: 9101,
@@ -242,7 +242,7 @@ describe("discardAndReport audit trail", () => {
     vi.mocked(logAudit).mockClear();
     const api = { purchaseInvoices: { discardCreatedInvoice: vi.fn().mockRejectedValue(new Error("refused")) } } as never;
     const notes: string[] = [];
-    expect(await discardAndReport(api, { id: 9102 }, notes, messages)).toEqual({ error: new Error("refused") });
+    expect(await discardAndReport(api, { id: 9102 }, "expected", notes, messages)).toEqual({ error: new Error("refused") });
     expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   });
 });

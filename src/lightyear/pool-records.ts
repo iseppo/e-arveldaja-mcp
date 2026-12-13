@@ -4,7 +4,7 @@ import {
   recoverUsdPoolIntents,
   withUsdPoolLock,
   type PoolKey,
-  type UsdPoolReviewCode,
+  type UsdPoolFailure,
   type UsdPoolStore,
 } from "./usd-pool.js";
 
@@ -14,7 +14,7 @@ export async function loadPoolRecords(
   store: UsdPoolStore,
   key: PoolKey,
   inLock: boolean,
-): Promise<{ ok: true; records: ReturnType<UsdPoolStore["read"]> & object } | { ok: false; code: UsdPoolReviewCode; detail?: string }> {
+): Promise<{ ok: true; records: ReturnType<UsdPoolStore["read"]> & object } | UsdPoolFailure> {
   if (store.read() === null) return { ok: false, code: "usd_pool_unavailable" };
   const recovered = inLock
     ? await recoverUsdPoolIntents(api, store, key)

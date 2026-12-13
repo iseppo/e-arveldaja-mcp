@@ -102,6 +102,33 @@ describe('public sales recovery controls', () => {
   expect(f.post).not.toHaveBeenCalled();
  });
 
+ it("preserves an earlier same-buyer release when another service is adopted", async () => {
+  const f = await salesFixture("network", undefined, true);
+  const a = { mode: "prepare", action: "create", payload: f.payload };
+  const b = { ...a, payload: { ...f.payload, items: [{ ...f.payload.items[0], custom_title: "Training" }] } };
+  const loseResponse = async (args: typeof a | typeof b) => {
+   const prepared = f.parse(await f.handler(args));
+   expect(prepared.status).toBe("ready_for_approval");
+   const failed = f.parse(await f.handler({ ...args, mode: "execute", plan_handle: prepared.plan_handle }));
+   return failed.recovery.marker;
+  };
+  const first = await loseResponse(a);
+  const delayed = f.committed.pop();
+  expect(f.parse(await f.handler({ ...a, release_indeterminate: first })).status).toBe("recovery_released");
+  f.post.mockImplementationOnce(async (_path, body) => {
+   f.committed.push({ ...body, id: 501, status: "PROJECT" });
+   throw new HttpError("response lost", "network", "POST", "/sale_invoices");
+  });
+  const second = await loseResponse(b);
+  expect(f.parse(await f.handler({ ...b, release_indeterminate: second, adopt_invoice_id: 501 })).status).toBe("recovery_adopted");
+  expect(f.parse(await f.handler(a)).status).toBe("ready_for_approval");
+  f.committed.push(delayed);
+  const retry = f.parse(await f.handler(a));
+  expect(retry.category).toBe("sale_invoice_create_indeterminate");
+  expect(retry.recovery.marker).toBe(first);
+  expect(f.post).toHaveBeenCalledTimes(2);
+ });
+
  it("checks all overlapping releases when an inline retry has no explicit buyer ID", async () => {
   const f = await salesFixture('network', undefined, true);
   f.clients.push({ ...f.clients[0], id: 78 });

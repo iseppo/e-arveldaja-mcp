@@ -145,13 +145,14 @@ describe("renderWiseImportCompact", () => {
     };
     data.invoiceFixCandidates = [
       { ...advisory, result: "advisory" },
-      { ...advisory, invoice_id: 701, result: "ambiguous_skipped" },
+      { ...advisory, invoice_id: 701, invoice_number: wrapUntrustedOcr("USD-701")!, result: "ambiguous_skipped",
+        current_object_state: { number: "USD-701", create_date: "2026-01-31" } as never },
     ];
     const { summary } = renderWiseImportCompact({ data });
     expect(summary.counts?.invoice_currency_fixes).toBe(2);
     expect(summary.warnings).toEqual([
       { item_id: "WISE-0", code: "wise_invoice_currency_advisory", message: advisory.proposed_action },
-      { item_id: "WISE-0", code: "wise_invoice_currency_ambiguous", message: expect.stringMatching(/701.*manually/) },
+      { item_id: "WISE-0", code: "wise_invoice_currency_ambiguous", message: expect.stringMatching(/701.*UNTRUSTED_OCR_START.*USD-701.*UNTRUSTED_OCR_END.*20\.00 USD.*2026-01-31.*2026-02-01.*manually/s) },
     ]);
     data.commands = [];
     Object.assign(data.invoiceFixCandidates[0], { internal_note: "internal only" });
@@ -168,6 +169,23 @@ describe("renderWiseImportCompact", () => {
     expect(second.proposed_action).not.toContain("one of multiple possible invoices");
     expect(second).not.toHaveProperty("proposed_correction");
     expect(second.proposed_action).not.toContain(second.supplier_name);
+  });
+
+  it("routes truncated invoice warnings to the full CSV preview for both codes", () => {
+    const data = makeData(1);
+    data.invoiceFixCandidates = Array.from({ length: 300 }, (_, i) => ({
+      row_index: i, wise_id: "WISE-" + i, date: "2026-02-01", supplier_name: "Vendor",
+      target_amount: 20, target_currency: "USD", source_amount_eur: 17.07, wise_currency_rate: 1.171646,
+      invoice_id: i, invoice_number: "USD-" + i, invoice_currency: "USD", invoice_gross: 20,
+      category: "foreign_currency_lock", result: i % 2 ? "advisory" : "ambiguous_skipped",
+      proposed_action: "Advisory, not applied: review this invoice.", current_object_state: {} as never,
+    }));
+    const { summary } = renderWiseImportCompact({ data });
+    const notice = summary.warnings?.find(w => w.code === "warnings_truncated")?.message;
+    expect(notice).toContain("wise_invoice_currency_ambiguous");
+    expect(notice).toContain("wise_invoice_currency_advisory");
+    expect(notice).toContain("invoice_currency_fixes.candidates");
+    expect(notice).not.toContain("get_execution_plan_page");
   });
 
   it("carries the statement identity: Wise dimension account + OCR-wrapped source file", () => {

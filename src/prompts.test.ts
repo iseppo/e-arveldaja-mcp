@@ -920,7 +920,7 @@ describe("registerPrompts", () => {
     expect(text).toContain("Extraction and validation use `cl_currencies_id`; booking uses `currency`");
     expect(text).toContain("For non-EUR invoices, include `currency`, `currency_rate`, and, when known, `base_gross_price`");
     expect(text).toContain("candidate_invoice_number_matches");
-    expect(text).toContain("If source document upload fails after invoice creation, the tool deletes the unconfirmed draft");
+    expect(text).toContain("If the upload is refused, the tool checks for a PROJECT draft before attempting deletion");
     expect(text).toContain("auto_create: false");
     expect(text).toContain("auto_create: true");
     expect(text).toContain("calendar-day difference between `invoice_date` and `due_date`");
@@ -974,7 +974,8 @@ describe("registerPrompts", () => {
     expect(text).toContain("when `payable_account.departs_from_history` is true, name the history account and get the user's explicit choice before approval");
     // Failed-upload cleanup is reported as attempted, not guaranteed.
     expect(text).not.toContain("the draft invoice is invalidated.");
-    expect(text).toContain("that deletion can fail too");
+    expect(text).toContain('Only `cleanup: "deleted"` confirms deletion');
+    expect(text).toContain("Never repeat deletion or creation automatically");
   });
 
   it("puts validation evidence and material-warning acknowledgement on the book-invoice approval card (P09)", () => {

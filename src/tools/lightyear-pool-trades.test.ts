@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
+import { LockBusyError } from "../file-lock.js";
 import { readFileCapped } from "../bounded-read.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import {
@@ -561,6 +562,16 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(env.create).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("date-only matches cannot reserve a FIFO row shared with a booked sale (reverse=%s)", async reverse => {
+    const rows = [eurSale("OR-A", "10/07/2026"), eurSale("OR-B", "10/07/2026 11:00:00")];
+    load(reverse ? rows.reverse() : rows, [gain("10/7/2026", "950", "1000")]);
+    const env = tradesTool({ journals: [{ id: 7, document_number: "LY:OR-B", effective_date: "2026-07-10", registered: true } as Journal] });
+    const { dry } = await env.book(withGains);
+    expect(resultFor(dry.payload, "OR-A")?.status).toBe("skipped");
+    expect(dry.payload.warnings?.join(" ")).toMatch(/Ambiguous FIFO/);
+    expect(env.create).not.toHaveBeenCalled();
+  });
+
   it("holds a FIFO row with two eligible owners and no exact timestamp", async () => {
     load([eurSale("OR-A", "10/07/2026 09:59:00"), eurSale("OR-B")], [gain("10/07/2026 10:01:00", "950", "1000")]);
     const env = tradesTool();
@@ -646,6 +657,10 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     env.api.journals.get.mockRejectedValueOnce(new Error("momentary read failure"));
     const { exec } = await env.book(withGains);
     expect(exec.payload.blocked_journal_ids).toEqual([9001]);
+    vi.spyOn(env.store, "reset").mockImplementationOnce(() => { throw new LockBusyError("test", 0); });
+    const busy = await env.run({ ...withGains, dry_run: true });
+    expect(busy.payload).toMatchObject({ category: "lock_busy", retry: "safe", mutation_occurred: false });
+    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
     const retry = await env.run({ ...withGains, dry_run: true });
     expect(retry.payload.pending_duplicate_journal_ids).toEqual([9001]);
     expect(retry.payload.next_actions).toBeUndefined();

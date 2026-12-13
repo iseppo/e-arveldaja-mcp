@@ -104,8 +104,8 @@ export const MIN_FX_RATE = 1e-4;
 // below half a cent and decimal -> Number -> integer-cent recovery is unambiguous.
 export const MAX_UNAMBIGUOUS_MONEY_CENTS = 1_000_000_000_000_000;
 
-export function fxReason(code: FxReviewCode): FxReviewReason {
-  return { code, message: FX_REVIEW_MESSAGES[code] };
+export function fxReason(code: FxReviewCode, guidance?: string): FxReviewReason {
+  return { code, message: FX_REVIEW_MESSAGES[code] + (guidance ? " " + guidance : "") };
 }
 
 export function normalizedCurrency(currency: string): string {

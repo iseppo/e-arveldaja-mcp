@@ -1,3 +1,4 @@
+import { runWithToolProfile } from "../tool-profile.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InvoiceCreationError, PurchaseInvoicesApi, previewPurchaseInvoiceTotals } from "./purchase-invoices.api.js";
 import { toolError } from "../tool-error.js";
@@ -464,7 +465,25 @@ describe("PurchaseInvoicesApi.createAndSetTotals", () => {
     await expect(api.createAndSetTotals(followUpData, 24, 124, true)).rejects.toMatchObject({ cleanup: "failed" });
     get.mockResolvedValue({ id: 17, status: "CONFIRMED" });
     await expect(api.get(17)).resolves.toMatchObject({ status: "CONFIRMED" });
-    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledTimes(3); // after create, before DELETE, after refusal
+  });
+
+  it.each(["guided", "guided-sales"] as const)("offers visible inspection after refused deletion on %s", async profile => {
+    const { api } = followUpApi(async () => { throw new HttpError("refused", 409, "DELETE", "/purchase_invoices/17"); });
+    const error = await runWithToolProfile(profile, () => api.createAndSetTotals(followUpData, 24, 124, true).catch(e => e));
+    expect(error.next_actions).toMatchObject([{ tool: "inspect_accounting_record", args: { entity: "purchase_invoices", id: 17 } }]);
+    expect(error.message).toContain("e-arveldaja");
+    expect(error.message).not.toContain("delete_purchase_invoice");
+  });
+
+  it("never deletes an externally confirmed draft after a rejected totals repair", async () => {
+    const { api, patch, get, del } = followUpApi(async () => ({}));
+    patch.mockImplementationOnce(async () => {
+      get.mockResolvedValue({ id: 17, status: "CONFIRMED" });
+      throw new HttpError("refused", 409, "PATCH", "/purchase_invoices/17");
+    });
+    await expect(api.createAndSetTotals(followUpData, 24, 124, true)).rejects.toMatchObject({ cleanup: "failed" });
+    expect(del).not.toHaveBeenCalled();
   });
 
   it("names delete_purchase_invoice for the draft when the automatic deletion fails", async () => {
@@ -486,12 +505,30 @@ describe("PurchaseInvoicesApi.createAndSetTotals", () => {
 describe("PurchaseInvoicesApi.discardCreatedInvoice", () => {
   beforeEach(() => resetApiCaches());
 
+  it.each([{ notes: "owner edit" }, { base_document_files_id: 79 }])("preserves a changed PROJECT draft %j", async change => {
+    const fake = fakeEarveldaja();
+    const id = fake.seed({ clients_id: 10, number: "PI-D3" }, []);
+    const expected = draftFingerprint(await fake.purchaseInvoices.get(id));
+    Object.assign(fake.state.invoices.get(id)!, change);
+    await expect(fake.purchaseInvoices.discardCreatedInvoice(id, expected)).rejects.toMatchObject({ code: "draft_changed" });
+    expect(fake.deletions()).toEqual([]);
+  });
+
   it("deletes an unregistered (PROJECT) draft and never invalidates it", async () => {
     const fake = fakeEarveldaja();
     const id = fake.seed({ clients_id: 10, number: "PI-D1" }, []);
     await expect(fake.purchaseInvoices.discardCreatedInvoice(id)).resolves.toBe("deleted");
     expect(fake.deletions().map((call) => call.path)).toEqual([`/purchase_invoices/${id}`]);
     expect(fake.invalidations()).toEqual([]);
+  });
+
+  it("preserves a replacement attachment after a rejected registration", async () => {
+    const fake = fakeEarveldaja();
+    const id = fake.seed({ clients_id: 10, number: "PI-D4", base_document_files_id: 79 }, []);
+    const expected = draftFingerprint(await fake.purchaseInvoices.get(id));
+    Object.assign(fake.state.invoices.get(id)!, { base_document_files_id: 80 });
+    await expect(fake.purchaseInvoices.discardCreatedInvoice(id, expected, 79)).rejects.toMatchObject({ code: "draft_changed" });
+    expect(fake.deletions()).toEqual([]);
   });
 
   it("leaves a registered invoice untouched after external confirmation", async () => {
@@ -509,7 +546,7 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
 
   function makeCreateApi(apiItems: Array<Record<string, unknown>>) {
     const post = vi.fn().mockResolvedValue({ code: 200, created_object_id: 21, messages: [] });
-    const get = vi.fn().mockResolvedValue({ id: 21, items: apiItems });
+    const get = vi.fn().mockResolvedValue({ id: 21, status: "PROJECT", items: apiItems });
     const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const del = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const api = new PurchaseInvoicesApi({ cacheNamespace: "ct", post, get, patch, delete: del } as any);
@@ -689,7 +726,7 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
 
   function makeCreateApi(apiItems: Array<Record<string, unknown>>) {
     const post = vi.fn().mockResolvedValue({ code: 200, created_object_id: 31, messages: [] });
-    const get = vi.fn().mockResolvedValue({ id: 31, items: apiItems });
+    const get = vi.fn().mockResolvedValue({ id: 31, status: "PROJECT", items: apiItems });
     const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const del = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const api = new PurchaseInvoicesApi({ cacheNamespace: "pv", post, get, patch, delete: del } as any);

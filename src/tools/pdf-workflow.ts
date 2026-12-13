@@ -14,7 +14,7 @@ import type { Client, PurchaseInvoice, CreatePurchaseInvoiceData } from "../type
 import { InvoiceCreationError, previewPurchaseInvoiceTotals, type CreatedDraftCleanup } from "../api/purchase-invoices.api.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { describeIntakePostings, hasIntakePostingSuspects } from "../documents/duplicate-evidence.js";
-import { draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
+import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { issuePurchaseInvoiceConfirmPlan } from "../purchase-invoice-confirm-plan.js";
 import { applyPurchaseVatDefaultsAndValidateDimensions, getPurchaseArticlesWithVat, refuseNonVatItemsWithVatFields } from "./purchase-vat-defaults.js";
 import { isStrictDate } from "../strict-date.js";
@@ -898,9 +898,10 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
         return toolError({ error: "Purchase invoice was created but no invoice ID was returned." } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
 
-      const uploadFailure = await uploadSourceDocumentOrDelete(api, result.id, documentUpload.fileName, documentUpload.contentsBase64, "create_purchase_invoice_from_pdf");
+      const uploadFailure = await uploadSourceDocumentOrDelete(api, result.id, documentUpload.fileName, documentUpload.contentsBase64, "create_purchase_invoice_from_pdf", draftFingerprint(result));
       if (uploadFailure !== undefined) {
-        return toolError({ error: uploadFailure, invoice_id: result.id, mutation_occurred: true, retry: "never", automatic_retry_forbidden: true } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+        return toolError({ error: uploadFailure.message, invoice_id: result.id, created_invoice_id: result.id, mutation_occurred: true, retry: "never", automatic_retry_forbidden: true,
+          cleanup: uploadFailure.cleanup, ...(uploadFailure.next_actions ? { next_actions: uploadFailure.next_actions } : {}) } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
 
       logDocumentPurchaseInvoiceAudit({

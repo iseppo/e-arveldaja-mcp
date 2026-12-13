@@ -994,7 +994,12 @@ async function runWiseImport(
       }
     }
   }
-  if (activity && (ownershipReviews.length || invoiceFixCandidates.length ||
+  const firstInvoiceMatch = invoiceFixCandidates[0];
+  if (activity && firstInvoiceMatch) {
+    const { row_index, wise_id, invoice_id } = firstInvoiceMatch;
+    return activityHold(row_index, `Wise payment ${wise_id} matching purchase invoice ID ${invoice_id} (${invoiceFixCandidates.length} candidate pair(s) in this selection). Check the invoice amount and currency with the owner`);
+  }
+  if (activity && (ownershipReviews.length ||
       commands.some(command => command.action !== "main_create" || command.booked_currency !== "EUR") ||
       (executeRequested && !orderedIdsEqual([...(input.approvedWiseIds ?? [])], commands.map(command => command.wise_id))))) {
     return { ok: false, failure: { kind: "wise_activity_review_required" } };

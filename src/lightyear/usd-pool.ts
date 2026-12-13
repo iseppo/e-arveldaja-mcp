@@ -200,7 +200,15 @@ export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
   usd_pool_row_unplaceable: "A USD row of the statement has no valid date and time, so its place in the USD pool's history is unknown; no pool booking or revaluation is made from this statement.",
 };
 
-export type UsdPoolResult<T> = { ok: true; value: T } | { ok: false; code: UsdPoolReviewCode; detail?: string };
+export type UsdPoolFailure = { ok: false; code: UsdPoolReviewCode; detail?: string; deletedCheckpointId?: number };
+export type UsdPoolResult<T> = { ok: true; value: T } | UsdPoolFailure;
+
+export function deletedCheckpointFailure(id: number): UsdPoolFailure {
+  return {
+    ok: false, code: "usd_pool_chain_broken", deletedCheckpointId: id,
+    detail: `Journal ${id} was deleted. Its checkpoint remains. Reconcile all later postings. Preview a verified export from before that checkpoint via accounting_data_transfer with lightyear-usd-pool.json in replace_state_stores. Obtain separate owner approval before restoring. Without verified history, stop for manual reconciliation. Do not recreate the journal or edit the pool manually.`,
+  };
+}
 
 export const USD_POOL_STORE_FILE = "lightyear-usd-pool.json";
 
@@ -595,6 +603,39 @@ async function checkLoggedJournal(
   return "ok";
 }
 
+async function checkCheckpointJournal(
+  reader: JournalReader, key: PoolKey, record: UsdPoolCheckpoint, requireRegistered: boolean,
+): Promise<UsdPoolFailure | null> {
+  if (record.journal_id === null) return null;
+  const original = await reader.get(record.journal_id);
+  if (original?.id === record.journal_id && original.is_deleted === true && original.document_number === record.document_number) {
+    return deletedCheckpointFailure(record.journal_id);
+  }
+  const check = await checkLoggedJournal(reader, key, {
+    journal_id: record.journal_id, document_number: record.document_number, broker_net_cents: record.fx_cents,
+    postings: record.postings, effective_date: record.effective_date,
+  }, requireRegistered);
+  if (check === "unregistered") return { ok: false, code: "usd_pool_event_unregistered", detail: record.document_number ?? undefined };
+  if (check !== "ok" || record.fx_cents === 0) return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number ?? undefined };
+  return null;
+}
+
+/** Distributions can precede an opening and do not replay carrying value. Still
+ * check the active revaluations even when a prior run cleared the last intent. */
+export async function checkDistributionCheckpoints(api: ApiContext, key: PoolKey, view: PoolRecordsView): Promise<UsdPoolFailure | null> {
+  const reader = new JournalReader(api);
+  try {
+    for (const record of view.checkpoints) {
+      if (record.kind !== "revaluation" || (view.opening && compareOrder(orderOf(record), orderOf(view.opening)) <= 0)) continue;
+      const failure = await checkCheckpointJournal(reader, key, record, false);
+      if (failure) return failure;
+    }
+    return null;
+  } catch {
+    return { ok: false, code: "usd_pool_validation_unavailable" };
+  }
+}
+
 // ---- recovery -------------------------------------------------------------------
 
 /** Revaluation intents occupy an event key but commit a checkpoint key.
@@ -731,10 +772,7 @@ export async function recoverUsdPoolIntents(
     return { ok: false, code: "usd_pool_uncertain_outcome" };
   }
   if (unresolved) return { ok: false, code: "usd_pool_uncertain_outcome" };
-  if (deletedCheckpointId !== undefined) return {
-    ok: false, code: "usd_pool_chain_broken",
-    detail: `Journal ${deletedCheckpointId} was deleted. Its checkpoint remains. Reconcile the ledger and restore reviewed pool history via accounting_data_transfer before retrying.`,
-  };
+  if (deletedCheckpointId !== undefined) return deletedCheckpointFailure(deletedCheckpointId);
   return { ok: true, value: { committed: recovered, dropped } };
 }
 
@@ -882,9 +920,8 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
         continue;
       }
       if (record.journal_id !== null) {
-        const check = await checkLoggedJournal(reader, key, { journal_id: record.journal_id, document_number: record.document_number, broker_net_cents: record.fx_cents, postings: record.postings, effective_date: record.effective_date }, requireRegistered);
-        if (check === "unregistered") return { ok: false, code: "usd_pool_event_unregistered", detail: record.document_number ?? undefined };
-        if (check !== "ok" || record.fx_cents === 0) return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number ?? undefined };
+        const failure = await checkCheckpointJournal(reader, key, record, requireRegistered);
+        if (failure) return failure;
       } else if (record.fx_cents !== 0 || !checkpointValueRecomputes(record) || !Array.isArray(record.postings) || record.postings.length !== 0) {
         return { ok: false, code: "usd_pool_chain_broken", detail: `revaluation:${record.as_of}` };
       }

@@ -37,14 +37,14 @@ export interface CapitalGainsRow {
   capital_gains_eur: number;
 }
 
-function parseNumber(s: string, required = false): number {
-  const value = s.trim();
+function parseNumber(label: string, fields: string[], column: number, row: number, header: string, required = false): number {
+  const value = fields[column]!.trim();
   if (!required && value === "") return 0;
   // Validate grouping before removing separators. A decimal comma or a
   // partially readable amount cannot be interpreted as a different price.
   const parsed = Number(value.replace(/,/g, ""));
   if (!/^[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) || !Number.isFinite(parsed)) {
-    throw new Error(`Unparseable numeric value: "${s}"`);
+    throw new Error(`${label} CSV row ${row}, column ${column + 1} (${header}): Unparseable numeric value.`);
   }
   return parsed;
 }
@@ -138,6 +138,7 @@ export function parseAccountStatement(csv: string): AccountStatementRow[] {
       throw new Error(`Account Statement CSV row ${i + 1}: expected ${allRows[0]!.length} columns, got ${fields.length}`);
     }
 
+    const numberAt = (column: number) => parseNumber("Account Statement", fields, column, i + 1, EXPECTED_STATEMENT_HEADERS[column]!);
     rows.push({
       row_index: i - 1,
       date: fields[0]!,
@@ -148,14 +149,14 @@ export function parseAccountStatement(csv: string): AccountStatementRow[] {
       ticker: stripSandboxMarkers(fields[2]!),
       isin: stripSandboxMarkers(fields[3]!),
       type: validateLightyearType(fields[4]!),
-      quantity: parseNumber(fields[5]!),
+      quantity: numberAt(5),
       ccy: fields[6]!,
-      price_per_share: parseNumber(fields[7]!),
-      gross_amount: parseNumber(fields[8]!),
-      fx_rate: parseNumber(fields[9]!),
-      fee: parseNumber(fields[10]!),
-      net_amount: parseNumber(fields[11]!),
-      tax_amount: parseNumber(fields[12]!),
+      price_per_share: numberAt(7),
+      gross_amount: numberAt(8),
+      fx_rate: numberAt(9),
+      fee: numberAt(10),
+      net_amount: numberAt(11),
+      tax_amount: numberAt(12),
     });
   }
   return rows;
@@ -195,10 +196,11 @@ export function parseCapitalGains(csv: string): CapitalGainsRow[] {
     // decision robust to format drift.
     const rawName = stripSandboxMarkers(fields[headerIndex.Name]!);
     const name = rawName.length > 128 ? rawName.slice(0, 128) + "…" : rawName;
-    const cost = parseNumber(fields[headerIndex["Cost Basis (EUR)"]]!, true);
-    const proceeds = parseNumber(fields[headerIndex["Proceeds (EUR)"]]!, true);
-    const profit = parseNumber(fields[headerIndex["Capital Gains (EUR)"]]!, true);
-    const quantity = parseNumber(fields[headerIndex.Quantity]!, true);
+    const numberAt = (header: keyof typeof headerIndex) => parseNumber("Capital Gains", fields, headerIndex[header], i + 1, header, header !== "Fees (EUR)");
+    const cost = numberAt("Cost Basis (EUR)");
+    const proceeds = numberAt("Proceeds (EUR)");
+    const profit = numberAt("Capital Gains (EUR)");
+    const quantity = numberAt("Quantity");
     // The gains export is fee-exclusive. Allow one cent for independent
     // rounding of the three figures, before any statement FX adjustment.
     if (cost < 0 || proceeds < 0 || quantity <= 0 ||
@@ -211,7 +213,7 @@ export function parseCapitalGains(csv: string): CapitalGainsRow[] {
       name,
       isin: stripSandboxMarkers(fields[headerIndex.ISIN]!),
       country: stripSandboxMarkers(fields[headerIndex.Country]!),
-      fees_eur: parseNumber(fields[headerIndex["Fees (EUR)"]]!),
+      fees_eur: numberAt("Fees (EUR)"),
       quantity,
       cost_basis_eur: cost,
       proceeds_eur: proceeds,

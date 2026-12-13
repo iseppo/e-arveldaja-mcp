@@ -515,6 +515,8 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       skipped.push({
         date: entry.date, amount: entry.amount, currency: entry.currency, bank_reference: entry.bank_reference,
         duplicate_transaction_ids: [], reason: note, review_note: note, skip_code: CAMT_CLIENT_CODE_AMBIGUOUS,
+        registry_code: entry.counterparty_reg_code,
+        candidate_client_ids: [...new Set(clientResolution.candidate_client_ids)].sort((a, b) => a - b),
       });
       continue;
     }

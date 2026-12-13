@@ -13,6 +13,8 @@ import { createBankTransaction } from "../bank-transaction-create.js";
 import { decodeApiResponseCritical } from "../api/critical-codecs.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { checkStatementClosingBalance } from "../statement-balance-check.js";
+import { EurValuationError } from "../account-postings.js";
+import { HttpError } from "../http-client.js";
 import { roundMoney } from "../money.js";
 import { appendStatementBalance, getStatementBalanceIdentityWarning, readStatementBalances } from "../statement-balance-store.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
@@ -276,8 +278,11 @@ function indexRegistryCodes(rows: readonly Client[]): Map<string, ClientResoluti
     const prior = index.get(key);
     if (!isLiveClient(row)) {
       if (!prior) index.set(key, { match_type: "deactivated_only" });
-    } else if (!row.id || (prior && prior.match_type !== "deactivated_only" && prior.clients_id !== row.id)) {
-      index.set(key, { match_type: "ambiguous_code" });
+    } else if (!row.id || !Number.isSafeInteger(row.id) || row.id < 1 ||
+      (prior && prior.match_type !== "deactivated_only" && prior.clients_id !== row.id)) {
+      const ids = prior?.candidate_client_ids ?? (prior?.clients_id ? [prior.clients_id] : []);
+      if (row.id && Number.isSafeInteger(row.id) && row.id > 0) ids.push(row.id);
+      index.set(key, { match_type: "ambiguous_code", candidate_client_ids: ids });
     } else {
       index.set(key, { match_type: "reg_code", clients_id: row.id, matched_client_name: row.name });
     }
@@ -293,6 +298,16 @@ async function resolveClientForEntry(
   const key = registryKey(entry.counterparty_reg_code);
   if (key) cache.byCode ??= indexRegistryCodes(await api.clients.listAll());
   const codeHit = key ? cache.byCode?.get(key) : undefined;
+  // COID does not establish a jurisdiction. A possible check-digit separator
+  // warrants review, never automatic linkage across differently formatted IDs.
+  const alternate = key && /^\d{7}-?\d$/.test(key)
+    ? key.includes("-") ? key.replace("-", "") : `${key.slice(0, 7)}-${key.slice(7)}`
+    : undefined;
+  const similar = alternate ? cache.byCode?.get(alternate) : undefined;
+  if (similar && similar.match_type !== "deactivated_only") {
+    const ids = [codeHit, similar].flatMap(hit => hit?.candidate_client_ids ?? (hit?.clients_id ? [hit.clients_id] : []));
+    return { match_type: "ambiguous_code", candidate_client_ids: ids };
+  }
   if (codeHit?.match_type === "reg_code" || codeHit?.match_type === "ambiguous_code") return codeHit;
   const deactivatedCodeHit = codeHit?.match_type === "deactivated_only";
   const unresolved = (): ClientResolution => deactivatedCodeHit ? { match_type: "deactivated_only" } : {};
@@ -464,6 +479,8 @@ export function camtPlanFingerprint(projection: CamtImportProjection, normalized
       journal_ids: row.journal_ids,
       review_code: row.review_code,
       skip_code: row.skip_code,
+      registry_code: row.registry_code,
+      candidate_client_ids: row.candidate_client_ids,
       acknowledged_review: row.acknowledged_review,
     })),
     possible_duplicates: projection.descriptors.map((descriptor, index) => ({
@@ -527,6 +544,8 @@ export function issueCamtPlan(
       journal_ids: row.journal_ids,
       review_code: row.review_code,
       skip_code: row.skip_code,
+      registry_code: row.registry_code,
+      candidate_client_ids: row.candidate_client_ids,
     })),
     reviews: projection.descriptors
       .filter(d => d.possibleDuplicateMatches.length > 0)
@@ -598,12 +617,19 @@ export async function runStatementBalanceCheck(
         fallbackDate: balanceDate,
         ...(!isExecute && pendingImportAmount !== undefined ? { pendingImportAmount } : {}),
       });
+      comparisonUnavailable = check.within_tolerance === null;
     }
   } catch (error) {
     comparisonUnavailable = true;
-    notes.push(error instanceof Error && /^(transaction|posting)_eur_amount_unverified:/.test(error.message)
-      ? "Closing balance unverified. Check the EUR valuation of the bank postings and draft transactions before reconciling."
-      : "Closing balance unverified. Check the bank dimension and ledger availability, then repeat the comparison.");
+    if (error instanceof EurValuationError) {
+      notes.push(`Closing balance unverified. ${error.detail} Check the EUR valuation before reconciling.`);
+    } else {
+      const cause = error instanceof HttpError
+        ? Number.isInteger(error.status) ? `HTTP ${error.status}` : "network error"
+        : error instanceof Error && /^(?:Pagination page |Data exceeds \d+ pages |[^:\n]+: (?:pagination timed out|item count \(\d+\) exceeds limit))/.test(error.message)
+          ? "incomplete pagination" : "ledger read or validation failure";
+      notes.push(`Closing balance unverified (${cause}). Check that the full ledger can be read, then repeat the comparison.`);
+    }
   }
 
   // Dry-run suppression: the dry run reconciles BEFORE the statement's own

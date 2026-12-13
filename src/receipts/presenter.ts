@@ -508,7 +508,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
   // OCR / supplier text is embedded in the message.
   const warnings: CompactWarning[] = cappedWarnings(
     "needs_review",
-    results.filter(candidate => candidate.status === "needs_review" || candidate.owner_receipt_hold).map(row => {
+    results.filter(candidate => (candidate.status === "needs_review" && !candidate.creation_partial) || candidate.owner_receipt_hold).map(row => {
       const duplicateIds = (row.duplicate_candidates ?? []).map(candidate => candidate.invoice_id);
       const itemId = wrapUntrustedOcr(row.file.name) ?? "";
       if (row.owner_receipt_hold) {
@@ -599,17 +599,20 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     });
   }
 
-  // Blockers are NEVER hidden: processing failures and (for create_and_confirm)
-  // created-but-not-confirmed invoices both surface here.
+  // Keep per-invoice detail where it fits. A compact recovery list below
+  // replaces oversized sets so later writes are never silently dropped.
   const blockers: Array<CompactReviewItem & { creation_partial?: ReceiptBatchFileResult["creation_partial"] }> = [];
   if (missingFileReference) blockers.push({
     item_id: "receipt-manifest", code: "file_reference_capacity_exceeded", severity: "blocker", message: RESCAN_RECEIPTS,
   });
+  const recoveryStart = blockers.length;
   for (const [index, row] of results.entries()) {
     if (!row.creation_partial) continue;
     const partial = sanitizeReceiptResultForOutput(row).creation_partial!;
     blockers.push({ item_id: partial.created_invoice_id !== undefined ? `invoice-${partial.created_invoice_id}` : `receipt-creation-${index}`, code: "receipt_creation_partial", severity: "blocker",
-      message: partial.created_invoice_id !== undefined
+      message: partial.cleanup === "deleted"
+        ? `Draft ${partial.created_invoice_id} was deleted after follow-up failed. Resolve the failure and obtain a new preview and approval. Automatic retry is forbidden.`
+        : partial.created_invoice_id !== undefined
         ? `Invoice ${partial.created_invoice_id} was created but follow-up failed; cleanup ${partial.cleanup}. Inspect this known invoice before any new preview. Automatic retry is forbidden.`
         : "Receipt creation may have committed, but no invoice ID is known. Reconcile supplier, invoice number, date and gross against live invoices before a new preview. Automatic retry is forbidden.",
       creation_partial: partial,
@@ -621,6 +624,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     blockers.push({ item_id: `invoice-${row.created_invoice?.id}`, code: partial.category, severity: "blocker",
       message: `Invoice ${row.created_invoice?.id} retained unlinked; transaction ${partial.transaction_id} held (${partial.changed_fields.join(", ")}). ${partial.client_update ? `Client changed from ${partial.client_update.from} to ${partial.client_update.to}.` : partial.mutation_may_have_occurred ? "Client update may have occurred." : "No bank client update occurred."} Fresh review required; do not retry automatically.` });
   }
+  const recoveryEnd = blockers.length;
   if (!dryRun && summary.failed > 0) {
     blockers.push({
       item_id: "receipt-batch",
@@ -705,7 +709,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
       }
     : undefined;
 
-  const operationSummary = createOperationSummary({
+  const summaryInput = {
     status,
     message,
     counts,
@@ -719,7 +723,41 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     // separately approved create_and_confirm resends next_action.args with
     // mode "create_and_confirm" and plan_handles.create_and_confirm instead.
     ...(canApprove && result.planHandles !== undefined ? { plan_handles: { ...result.planHandles } } : {}),
-  }, { budget: "batch", measureEnvelope: "summary" });
+  };
+  const options = { budget: "batch", measureEnvelope: "summary" } as const;
+  const operationSummary = createOperationSummary(summaryInput, options);
+  if ((operationSummary.blockers?.length ?? 0) < blockers.length) {
+    const recovery: string[] = [];
+    for (const [index, row] of results.entries()) {
+      if (row.creation_partial) {
+        const partial = row.creation_partial;
+        recovery.push(`${partial.created_invoice_id ?? `row ${index + 1} (ID unknown)`} ${partial.cleanup}`);
+      }
+      if (row.bank_partial) {
+        recovery.push(`${row.created_invoice?.id ?? `row ${index + 1}`} unlinked, check transaction ${row.bank_partial.transaction_id} and client`);
+      }
+    }
+    // Bound even a synthetic result larger than an inline approval manifest.
+    let list = "";
+    let shown = 0;
+    for (const item of recovery) {
+      if (list.length + item.length > 11000) break;
+      list += (shown ? ", " : "") + item;
+      shown++;
+    }
+    const omitted = recovery.length - shown;
+    const compact: CompactReviewItem = {
+      code: "receipt_recovery_summary", item_id: "receipt-batch", severity: "blocker",
+      message: `Never retry automatically. ${recovery.length} detailed blockers abbreviated. Invoice IDs and outcomes: ${list}. ` +
+        (omitted ? `${omitted} further outcomes omitted. ` : "") +
+        "Check the live invoices and attachments against the approved manifest. Reconcile unknown IDs by supplier, number, date and gross. Deleted drafts need a new preview and approval.",
+    };
+    const other = [...blockers.slice(0, recoveryStart), ...blockers.slice(recoveryEnd)];
+    return { summary: createOperationSummary({
+      ...summaryInput, counts: { ...counts, omitted_blocker_details: recovery.length, omitted_recovery_rows: omitted },
+      blockers: [compact, ...other],
+    }, options) };
+  }
 
   return { summary: operationSummary };
 }

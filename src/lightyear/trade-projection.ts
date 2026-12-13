@@ -63,7 +63,8 @@ export function withinProceedsTolerance(
  * figures and keep the H18 tolerance.
  */
 function sameSellIdentity(gain: CapitalGainsRow, sell: InvestmentTrade): boolean {
-  return gain.date.trim() === sell.datetime.trim() && gain.ticker === sell.ticker &&
+  // Two date-only strings agree on the day, never on a specific execution time.
+  return gain.date.trim() === sell.datetime.trim() && lightyearTimestampSeconds(gain.date) !== null && gain.ticker === sell.ticker &&
     Math.abs(gain.quantity - sell.quantity) < 0.000001 && !conflictingIsin(gain, sell);
 }
 

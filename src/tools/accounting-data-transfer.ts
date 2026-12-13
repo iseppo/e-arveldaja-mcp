@@ -34,7 +34,8 @@ import { resetStatementBalanceCache } from "../statement-balance-store.js";
 import { receiptAttachmentDigestStore, RECEIPT_ATTACHMENT_DIGEST_FILE } from "../receipts/attachment-digest-store.js";
 import { camtReviewAcknowledgementStore, CAMT_REVIEW_ACKNOWLEDGEMENT_FILE } from "../camt/review-acknowledgement-store.js";
 import { limitedVatStore, LIMITED_VAT_STORE_FILE } from "../company-vat-status.js";
-import { defaultUsdPoolStore, rebindUsdPoolRecords, revaluationRecoveryTargets, usdPoolRecordKey, USD_POOL_STORE_FILE, UsdPoolRebindError, withUsdHistoryLock, type UsdPoolRecord } from "../lightyear/usd-pool.js";
+import { LockBusyError } from "../file-lock.js";
+import { defaultUsdPoolStore, poolKeyId, rebindUsdPoolRecords, revaluationRecoveryTargets, usdPoolRecordKey, USD_POOL_STORE_FILE, UsdPoolRebindError, withUsdHistoryLock, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -414,7 +415,7 @@ export interface ImportStateStorePlan {
   archive_file?: string;
   retained_intents?: number;
   conflict?: {
-    reason: UsdPoolRebindError["reason"] | "pending_attempt" | "checkpoint_conflict" | "invalid_history";
+    reason: UsdPoolRebindError["reason"] | "pending_attempt" | "checkpoint_conflict" | "target_mismatch" | "invalid_history";
     source: "local" | "export" | "combined";
     record_number?: number;
   };
@@ -596,6 +597,19 @@ function planUsdPool(
       records.push({ ...intent });
       retained++;
     }
+    // All incoming and retained USD rows now share the destination identity.
+    // Booking requires one broker target per Lightyear account.
+    const targets = new Map<string, string>();
+    for (const [index, { pool_key }] of records.entries()) {
+      const target = poolKeyId(pool_key);
+      const prior = targets.get(pool_key.lightyear_account);
+      if (prior !== undefined && prior !== target) {
+        return hold(index < imported.length
+          ? { source: "export", reason: "target_mismatch", record_number: index + 1 }
+          : { source: "combined", reason: "target_mismatch" });
+      }
+      targets.set(pool_key.lightyear_account, target);
+    }
     if (!revaluationRecoveryTargets(records, previous)) return hold({ source: "combined", reason: "checkpoint_conflict" });
   } catch (error) {
     return invalid("combined", error);
@@ -633,9 +647,10 @@ function usdPoolNotes(plan: ImportPlan): string[] {
       pending_attempt: "A pending journal attempt differs from the export. Verify the journal and recover the attempt first.",
       checkpoint_conflict: "A pending revaluation conflicts with a checkpoint. Verify the journal ID, date and postings before recovery.",
       invalid_history: "The history could not be validated. Check the source records before retrying.",
+      target_mismatch: "One Lightyear account maps to different broker targets. Reconcile the account, dimension and pending journal attempts before importing.",
     }[reason];
     const remedy = source === "local" && (reason === "multiple_histories" || reason === "duplicate_record")
-      ? " Preview a verified replacement export with lightyear-usd-pool.json in replace_state_stores."
+      ? " Preview a verified export containing non-empty USD history with lightyear-usd-pool.json in replace_state_stores."
       : "";
     return [`Lightyear USD pool held. ${problem} Check ${source} history${record_number ? ` record ${record_number}` : ""}.${remedy}`];
   }
@@ -893,28 +908,32 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
         `Before importing, migrate the local legacy rules into the active bundle (${plan.legacyMigration.concept_count} concept files). ` +
         (plan.legacyMigration.archive_if_absent ? "The original will be renamed with a .migrated suffix if possible." : "A .migrated archive already exists, so the original will remain in place."),
       ] : [])],
-      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. For state_store_exists, replace_state_stores replaces this company's records. It cannot override a server mismatch or an unresolved USD pool conflict. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
+      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. For state_store_exists, replace_state_stores replaces this company's records. It cannot override a server mismatch, conflicting USD history in the export or a conflict with a pending journal attempt. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
     };
     return respond(payload);
   }
 
-  if (!args.plan_handle) return refuse("plan_handle_required", "execute: true needs the plan_handle from the import dry run.");
-  let stored;
-  try {
-    stored = ctx.planStore.consume(args.plan_handle, ACCOUNTING_DATA_IMPORT_DOMAIN);
-  } catch (error) {
-    return refuse((error as { code?: string }).code ?? "plan_handle_invalid", "The reviewed import plan could not be consumed.");
-  }
-  if (canonicalPlanJson(stored.normalizedArgs) !== canonicalPlanJson(normalizedArgs)) {
-    return refuse("plan_drift", "file_path, apply_rule_files or replace_state_stores differ from the approved dry run.");
-  }
-  const bound = stored.privatePayload as { file_digest?: unknown; local_digest?: unknown } | null;
-  if (bound?.file_digest !== fileDigest) {
-    return refuse("plan_drift", "The import file changed after the dry run. Run the dry run again.");
-  }
+  const handle = args.plan_handle;
+  if (!handle) return refuse("plan_handle_required", "execute: true needs the plan_handle from the import dry run.");
   let outcome: { plan: ImportPlan } | { drift: true };
+  let started = false;
   try {
     const apply = () => withBundleLock(bundle.dir, () => {
+      // Wait for both locks before consuming the one-shot approval.
+      started = true;
+      let stored;
+      try {
+        stored = ctx.planStore.consume(handle, ACCOUNTING_DATA_IMPORT_DOMAIN);
+      } catch (error) {
+        throw new TransferRefusal((error as { code?: string }).code ?? "plan_handle_invalid", "The reviewed import plan could not be consumed.");
+      }
+      if (canonicalPlanJson(stored.normalizedArgs) !== canonicalPlanJson(normalizedArgs)) {
+        throw new TransferRefusal("plan_drift", "file_path, apply_rule_files or replace_state_stores differ from the approved dry run.");
+      }
+      const bound = stored.privatePayload as { file_digest?: unknown; local_digest?: unknown } | null;
+      if (bound?.file_digest !== fileDigest) {
+        throw new TransferRefusal("plan_drift", "The import file changed after the dry run. Run the dry run again.");
+      }
       const snapshot = localSnapshot();
       if (snapshot.digest !== bound?.local_digest) return { drift: true as const };
       const plan = snapshot.build();
@@ -934,6 +953,9 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
       : apply();
   } catch (error) {
     resetStateCaches();
+    if (!started && error instanceof LockBusyError) {
+      return refuse("lock_busy", "Another operation is using this company’s records. Retry with the same plan_handle once it finishes. If approval expires, preview again.");
+    }
     if (error instanceof TransferRefusal) return refuse(error.code, error.message);
     throw error;
   }

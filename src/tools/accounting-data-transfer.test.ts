@@ -29,6 +29,8 @@ import {
 import { limitedVatStore, readLimitedVatRecords, type LimitedVatStoreRecord } from "../company-vat-status.js";
 import { checkpointOrder, endOfDaySeconds } from "../lightyear/pool-order.js";
 import { withUsdPoolLock } from "../lightyear/usd-pool.js";
+import * as usdPool from "../lightyear/usd-pool.js";
+import { LockBusyError } from "../file-lock.js";
 import { defaultUsdPoolStore, poolConnectionIdentity, poolRecordsFor, validateUsdPool, type UsdPoolCheckpoint, type UsdPoolEvent } from "../lightyear/usd-pool.js";
 import { recordCompanyIdentity, resetCompanyIdentityState } from "../company-identity.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -277,6 +279,27 @@ describe("accounting_data_transfer export → import", () => {
     expect(readdirSync(target)).toEqual([]);
   });
 
+  it("keeps the approved import available when a booking holds the lock", async () => {
+    useMachine("a", "fp-a");
+    defaultUsdPoolStore.upsert([usdOpening()]);
+    const file_path = await exportFrom(ACME);
+    useMachine("b", "fp-b");
+    const { tool, text } = await dryRun(ACME, { file_path });
+    const { plan_handle } = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    const execute = () => tool.call({ mode: "import", file_path, execute: true, plan_handle });
+    const lock = vi.spyOn(usdPool, "withUsdHistoryLock").mockRejectedValueOnce(new LockBusyError("/private/history", 30000));
+    try {
+      const busy = await execute();
+      expect(busy.text).toContain("lock_busy");
+      expect(busy.text).toContain("same plan_handle");
+      expect(busy.text).not.toContain("/private/history");
+      expect(defaultUsdPoolStore.read()).toEqual([]);
+    } finally {
+      lock.mockRestore();
+    }
+    expect(parseToolPayload<{ status: string }>((await execute()).text).status).toBe("imported");
+  });
+
   it("waits for a booking and rechecks the approved history before importing", async () => {
     useMachine("a", "fp-a");
     defaultUsdPoolStore.upsert([usdOpening()]);
@@ -345,6 +368,9 @@ describe("accounting_data_transfer export → import", () => {
     writeFileSync(path, JSON.stringify(local));
     const held = await dryRun(ACME, { file_path });
     expect(parseToolPayload<AccountingDataImportPreviewPayload>(held.text).held).toContainEqual({ path: name, code: "usd_pool_identity_conflict" });
+    const guidance = parseToolPayload<AccountingDataImportPreviewPayload>(held.text);
+    expect(guidance.notes.join(" ")).toContain("non-empty");
+    expect(guidance.next_step_summary).not.toContain("an unresolved USD pool conflict");
     const args = { file_path, replace_state_stores: [name] };
     const dry = await dryRun(ACME, args);
     const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
@@ -400,6 +426,28 @@ describe("accounting_data_transfer export → import", () => {
       else expect(defaultUsdPoolStore.read()).toEqual(before);
     },
   );
+
+  it.each(["export", "local"] as const)("holds conflicting broker targets from the %s history", async source => {
+    useMachine("a", "fp-a");
+    const opening = usdOpening();
+    const pending: UsdPoolEvent = {
+      record: "event", kind: "distribution_in", pool_key: { ...opening.pool_key, broker_dimension_id: 6 },
+      ts: opening.ts + 1, ref: "REF", usd_cents: 50, eur_cents: 45, journal_broker_net_cents: 45,
+      journal_id: null, document_number: "LY:REF", state: "intent", recorded_at: "2026-01-03T00:00:00Z",
+    };
+    defaultUsdPoolStore.upsert(source === "export" ? [opening, pending] : [opening]);
+    const name = "lightyear-usd-pool.json";
+    const args = { file_path: await exportFrom(ACME), replace_state_stores: [name] };
+    useMachine("b", "fp-b");
+    if (source === "local") defaultUsdPoolStore.upsert([{ ...pending, pool_key: { ...usdOpening().pool_key, broker_dimension_id: 6 } }]);
+    const before = defaultUsdPoolStore.read();
+    const dry = await dryRun(ACME, args);
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
+    expect(plan.held).toContainEqual({ path: name, code: "usd_pool_identity_conflict" });
+    expect(plan.notes.join(" ")).toContain("broker targets");
+    await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
+    expect(defaultUsdPoolStore.read()).toEqual(before);
+  });
 
   it("holds replacement if imported events would overwrite unresolved local intents", async () => {
     useMachine("a", "fp-a");

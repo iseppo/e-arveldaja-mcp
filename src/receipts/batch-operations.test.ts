@@ -1261,7 +1261,7 @@ describe("receipt batch typed operation", () => {
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("runBatch failed");
     expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
-    expect(spies.discardCreatedInvoice).toHaveBeenCalledWith(555);
+    expect(spies.discardCreatedInvoice).toHaveBeenCalledWith(555, expect.stringMatching(/^[a-f0-9]{64}$/));
     expect(spies.invalidate).not.toHaveBeenCalled();
     expect(outcome.value.results[0]!.notes.join(" ")).toContain("Deleted unconfirmed created purchase invoice 555");
     expect(outcome.value.results[0]!.status).toBe("failed");

@@ -121,6 +121,19 @@ describe("WiseOperations", () => {
     });
   beforeEach(() => mockedLogAudit.mockClear());
 
+  it("allows aligned activity matches and names the invoice conflict when a correction is possible", async () => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    const invoice = { id: 51, number: "A", client_name: "Vendor AS", create_date: "2026-03-01", status: "CONFIRMED", gross_price: 30 };
+    const listAll = vi.fn().mockResolvedValueOnce([{ ...invoice, gross_price: 30.05 }]).mockResolvedValue([invoice, { ...invoice, id: 52 }]);
+    Object.assign(api, { purchaseInvoices: { listAll } });
+    const held = await operations.prepare(reviewedInput());
+    expect(!held.ok && held.error.code).toBe("wise_activity_review_required");
+    expect(!held.ok && held.error.message).toMatch(/activity index 0.*TRANSFER-101.*invoice ID 51/);
+    expect((await operations.prepare(reviewedInput())).ok).toBe(true);
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
+
   it("binds independently reviewed activity to a single-use EUR draft without confirming", async () => {
     const { api, operations } = setup();
     api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });

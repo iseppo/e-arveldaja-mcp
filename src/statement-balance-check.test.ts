@@ -109,6 +109,7 @@ describe("checkStatementClosingBalance", () => {
     expect(result.booked_balance).toBe(dimension === null ? 170 : 1170);
     expect(result.expected_balance).toBe(dimension === null ? 170 : 1170);
     if (dimension === null) {
+      expect(result.within_tolerance).toBeNull();
       expect(result.notes.join(" ")).toMatch(/dimension.*skipped|skipped.*dimension/is);
       expect(result.notes.join(" ")).toContain("INITIAL");
       expect(result.notes.join(" ")).not.toMatch(/re-import|paste/i);
@@ -226,6 +227,7 @@ describe("checkStatementClosingBalance", () => {
     });
     expect(result.warnings).toEqual([]);
     expect(result.notes.some(note => /tolerance check is skipped/.test(note))).toBe(true);
+    expect(result.within_tolerance).toBeNull();
   });
 
   it("treats a DBIT closing balance as a negative balance", async () => {
@@ -262,7 +264,7 @@ describe("checkStatementClosingBalance", () => {
     expect(result.statement_closing_balance).toBe(200.00);
     // ...but no false-positive warning is raised for the currency mismatch.
     expect(result.warnings).toEqual([]);
-    expect(result.within_tolerance).toBe(true);
+    expect(result.within_tolerance).toBeNull();
     expect(result.notes.some(note => /USD/.test(note) && /EUR/.test(note))).toBe(true);
   });
 
@@ -296,7 +298,7 @@ describe("checkStatementClosingBalance", () => {
     });
     expect(result.booked_balance).toBe(170.00);
     expect(result.difference).toBe(-500.00);      // figures still reported
-    expect(result.within_tolerance).toBe(true);   // but tolerance mismatch is suppressed
+    expect(result.within_tolerance).toBeNull();   // the comparison was skipped
     expect(result.warnings).toEqual([]);
     expect(result.notes.some(n => /opening balance/i.test(n) && /dimension/i.test(n))).toBe(true);
   });

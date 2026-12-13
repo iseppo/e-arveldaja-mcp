@@ -51,6 +51,7 @@ import {
 } from "../lightyear/journal-matching.js";
 import {
   canonicalPoolPostings,
+  deletedCheckpointFailure,
   defaultUsdPoolStore,
   journalMatchesPoolRecord,
   lightyearAccountFromFileName,
@@ -71,6 +72,7 @@ import {
   type UsdPoolCheckpoint,
   type UsdPoolStore,
 } from "../lightyear/usd-pool.js";
+import { LockBusyError } from "../file-lock.js";
 import { toolError } from "../tool-error.js";
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "../lightyear/projection-types.js";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
@@ -382,7 +384,8 @@ export async function loadPendingDuplicateJournals(
     for (const record of store.read() ?? []) {
       if (record.record === "event" && record.state === "intent") unresolved.add(record.document_number);
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof LockBusyError) throw error;
     unreadable = true;
   }
   let budget = PENDING_DUPLICATE_DETAIL_LIMIT;
@@ -420,6 +423,14 @@ export async function loadPendingDuplicateJournals(
     });
   }
   return out;
+}
+
+function previewLockFailure(error: unknown) {
+  if (!(error instanceof LockBusyError)) throw error;
+  return { error: toolError({
+    category: "lock_busy", error: "Lightyear USD history is busy. Retry the preview when the other operation finishes.",
+    retry: "safe", mutation_occurred: false,
+  }) };
 }
 
 function draftSnapshot(id: number, reference: string, snapshot: Journal, detailed: Journal | undefined, mismatch?: LightyearPendingDuplicateMismatch): LightyearPendingDuplicateJournal {
@@ -776,7 +787,7 @@ function sandboxResultRow<T extends Record<string, unknown>>(row: T): T {
  */
 export interface LightyearDraftConfirmationFields {
   blocked_journal_ids?: number[];
-  blocked_journals?: Array<{ journal_id: number; confirmation_blocked: true; reference?: string; document_number?: string | null; effective_date?: string; postings?: LightyearPendingDuplicateJournal["postings"] }>;
+  blocked_journals?: Array<{ journal_id: number; confirmation_blocked: true; reference?: string; document_number?: string | null; effective_date?: string; approved_effective_date?: string; postings?: LightyearPendingDuplicateJournal["postings"] }>;
   unconfirmed_journal_ids?: number[];
   pending_duplicate_journal_ids?: number[];
   pending_duplicate_journals?: LightyearPendingDuplicateJournal[];
@@ -834,7 +845,7 @@ export function draftConfirmationFields(
         return {
           ...draft, journal_id, confirmation_blocked: true as const,
           ...(typeof row?.reference === "string" ? { reference: row.reference } : {}),
-          ...(typeof row?.date === "string" ? { effective_date: row.date } : {}),
+          ...(typeof row?.date === "string" ? { approved_effective_date: row.date } : {}),
         };
       }),
     } : {}),
@@ -1158,7 +1169,7 @@ interface FxRevaluationCommand {
 }
 
 type FxRevaluationEvaluation =
-  | { kind: "review"; code: FxReviewCode; detail?: string }
+  | { kind: "review"; code: FxReviewCode; detail?: string; deletedCheckpointId?: number }
   | { kind: "already_booked"; checkpoint: UsdPoolCheckpoint; draft?: LightyearPendingDuplicateJournal }
   | { kind: "opening"; checkpoint: UsdPoolCheckpoint; replay: OpeningReplaySummary; supersedes: string | null; barrier: PoolBarrier | null }
   | { kind: "checkpoint_only"; checkpoint: UsdPoolCheckpoint; carrying_eur_cents: number; snapshot_digest: string }
@@ -1637,12 +1648,14 @@ export function registerLightyearTools(
           : [];
 
       if (isDryRun) {
-        const built = await buildTradesProjection();
+        const built = await buildTradesProjection().catch(previewLockFailure);
         if ("error" in built) return built.error;
         const { projection, sourceIdentities, sourcePaths } = built;
         const postingErrors = [...fxAccountErrors(projection), ...await validateProjectedPostings(api, accounts, projection.commands)];
         if (postingErrors.length > 0) return toolError({ error: "Account validation failed", details: postingErrors });
         const logsPool = projection.commands.some(command => command.poolEvent !== undefined);
+        const pendingDuplicates = await loadPendingDuplicateJournals(api, built.guard.journals, projection.duplicates, usdPoolStore, { key: built.poolKey }).catch(previewLockFailure);
+        if ("error" in pendingDuplicates) return pendingDuplicates.error;
         const planHandleIssued = runtimeSafetyContext.planStore.issue(
           LIGHTYEAR_TRADES_PLAN_DOMAIN,
           buildLightyearExecutionPlanInput({
@@ -1671,7 +1684,7 @@ export function registerLightyearTools(
         );
         return {
           content: [{ type: "text", text: toMcpJson(renderTradesPayload({ mode: "DRY_RUN", projection, planHandle: planHandleIssued,
-            pendingDuplicates: await loadPendingDuplicateJournals(api, built.guard.journals, projection.duplicates, usdPoolStore, { key: built.poolKey }),
+            pendingDuplicates,
           })) }],
         };
       }
@@ -1830,7 +1843,8 @@ export function registerLightyearTools(
         // balances; name them as the plan-bound execute path does.
         const resolution = snapshot && resolveLightyearPoolKey(api, snapshot, file_path, lightyear_account, broker_account, broker_dimension_id);
         const pending = await loadPendingDuplicateJournals(api, journals, booked.map(d => ({ reference: d.reference, date: d.date })),
-          usdPoolStore, resolution?.ok ? { key: resolution.key, includeAll: true } : undefined);
+          usdPoolStore, resolution?.ok ? { key: resolution.key, includeAll: true } : undefined).catch(previewLockFailure);
+        if ("error" in pending) return pending.error;
         const results = reviewed.map(d => sandboxResultRow(distributionManualResult(d, routed.reviewCandidates)));
         return {
           content: [{ type: "text" as const, text: toMcpJson({
@@ -1909,9 +1923,11 @@ export function registerLightyearTools(
         if (read.distributions.filter(isBookableDistribution).length === 0) {
           return zeroBookableResponse("DRY_RUN", read.distributions, read.warnings, read.snapshot);
         }
-        const planned = await planDistributions(read, false);
+        const planned = await planDistributions(read, false).catch(previewLockFailure);
         if ("error" in planned) return planned.error;
         const { projection, poolKey } = planned;
+        const pendingDuplicates = await loadPendingDuplicateJournals(api, planned.guard.journals, projection.duplicates, usdPoolStore, { key: poolKey }).catch(previewLockFailure);
+        if ("error" in pendingDuplicates) return pendingDuplicates.error;
         const logsPool = projection.commands.some(command => command.poolEvent !== undefined);
         const planHandleIssued = runtimeSafetyContext.planStore.issue(
           LIGHTYEAR_DISTRIBUTIONS_PLAN_DOMAIN,
@@ -1943,7 +1959,7 @@ export function registerLightyearTools(
         );
         return {
           content: [{ type: "text", text: toMcpJson(renderDistributionsPayload({ mode: "DRY_RUN", projection, planHandle: planHandleIssued,
-            pendingDuplicates: await loadPendingDuplicateJournals(api, planned.guard.journals, projection.duplicates, usdPoolStore, { key: poolKey }),
+            pendingDuplicates,
           })) }],
         };
       }
@@ -2095,9 +2111,10 @@ export function registerLightyearTools(
         const fxOutcomes = frozen ?? await resolveFrozenFxOutcomes([fxOutcomeKey("USD", as_of)], deps.ecb);
         const outcome = replayFrozenFx(fxOutcomes, "USD", as_of);
         const done = (evaluation: FxRevaluationEvaluation) => ({ snapshot, gainsSnapshot, key, fxOutcomes, evaluation }) as const;
-        const review = (code: FxReviewCode, detail?: string) => done({ kind: "review", code, ...(detail !== undefined ? { detail } : {}) });
+        const review = (code: FxReviewCode, detail?: string, deletedCheckpointId?: number) =>
+          done({ kind: "review", code, detail, deletedCheckpointId });
         const loaded = await loadPoolRecords(api, usdPoolStore, key, inLock);
-        if (!loaded.ok) return review(loaded.code, loaded.detail);
+        if (!loaded.ok) return review(loaded.code, loaded.detail, loaded.deletedCheckpointId);
         const view = poolRecordsFor(loaded.records, key);
         const period = statementPeriodFromFileName(snapshot.canonicalPath() ?? file_path);
         const asOfTs = endOfDaySeconds(as_of);
@@ -2159,14 +2176,19 @@ export function registerLightyearTools(
         if (sameDate) {
           let matches = sameDate.journal_id === null && sameNumber.length === 0;
           // A booked revaluation is done only while its one journal still carries the approved date, postings and broker net.
-          if (sameDate.journal_id !== null && sameNumber.length === 1 && sameNumber[0]!.id === sameDate.journal_id) {
+          if (sameDate.journal_id !== null) {
             let stored: Journal;
             try {
               stored = await api.journals.get(sameDate.journal_id);
             } catch {
               return review("usd_pool_validation_unavailable");
             }
-            matches = stored.id === sameDate.journal_id && journalMatchesPoolRecord(stored, key, {
+            if (stored?.id === sameDate.journal_id && stored.is_deleted && stored.document_number === documentNumber) {
+              const deleted = deletedCheckpointFailure(sameDate.journal_id);
+              return review(deleted.code, deleted.detail, deleted.deletedCheckpointId);
+            }
+            matches = sameNumber.length === 1 && sameNumber[0]!.id === sameDate.journal_id &&
+              stored?.id === sameDate.journal_id && journalMatchesPoolRecord(stored, key, {
               document_number: documentNumber, broker_net_cents: sameDate.fx_cents, postings: sameDate.postings, effective_date: sameDate.effective_date,
             }) === "ok";
             if (matches && stored.registered !== true) {
@@ -2188,7 +2210,7 @@ export function registerLightyearTools(
           statement: { ...statementPoolEvents(rows, tradeExtraction, distributionExtraction, fundingTickers), period },
           requireRegistered: true,
         });
-        if (!validated.ok) return review(validated.code, validated.detail);
+        if (!validated.ok) return review(validated.code, validated.detail, validated.deletedCheckpointId);
         const snapshotState = validated.value;
         const base = snapshotState.base;
         if (!statementCoversPoolSince(period, rows, base, as_of)) return review("usd_pool_statement_gap");
@@ -2267,13 +2289,14 @@ export function registerLightyearTools(
         };
       };
       if (isDryRun) {
-        const result = await evaluate([], undefined, false);
+        const result = await evaluate([], undefined, false).catch(previewLockFailure);
         if ("error" in result) return result.error;
         storedOrResolved = result.fxOutcomes;
         const { evaluation } = result;
         if (evaluation.kind === "review" || evaluation.kind === "already_booked") {
           let held: LightyearDraftConfirmationFields | undefined;
-          if (evaluation.kind === "review" && operation === "revalue") {
+          if (evaluation.kind === "review" && operation === "revalue" &&
+              ["usd_pool_uncertain_outcome", "fx_revaluation_conflict", "usd_pool_chain_broken"].includes(evaluation.code)) {
             const number = formatDocNumber(revaluationDocKey(result.key.lightyear_account, as_of));
             const ids = new Set<number>();
             const checkpoint = poolRecordsFor(usdPoolStore.read() ?? [], result.key).checkpoints
@@ -2282,14 +2305,24 @@ export function registerLightyearTools(
             try {
               api.journals.invalidateListCache();
               for (const j of await api.journals.listAll()) {
-                if (j.document_number === number && !j.is_deleted && j.id != null) ids.add(j.id);
+                if (j.id == null) continue;
+                if (j.registered || j.is_deleted) ids.delete(j.id);
+                else if (j.document_number === number) ids.add(j.id);
               }
             } catch {
               // Preserve any known checkpoint id and the original review.
             }
+            if (evaluation.deletedCheckpointId !== undefined) ids.delete(evaluation.deletedCheckpointId);
+            const drafts: LightyearPendingDuplicateJournal[] = [];
+            for (const id of [...ids].slice(0, PENDING_DUPLICATE_DETAIL_LIMIT)) {
+              const current = await api.journals.get(id).catch(() => undefined);
+              if (current?.id !== id) continue;
+              if (current.registered || current.is_deleted) ids.delete(id);
+              else drafts.push(draftSnapshot(id, number, current, current));
+            }
             if (ids.size) held = draftConfirmationFields([...ids].map(journal_id => ({
               journal_id, reference: number, date: as_of, confirmation_blocked: true,
-            })), { reason: "" });
+            })), { reason: "", pendingDuplicates: drafts });
           }
           return { content: [{ type: "text", text: toMcpJson(render(result, evaluation.kind === "review" ? "review" : "already_booked", {
             ...held,
@@ -2299,7 +2332,7 @@ export function registerLightyearTools(
                   pending_duplicate_journals: [evaluation.draft],
                   note: "The revaluation is recorded in the pool but its journal is a draft. Compare it with the approved revaluation, obtain separate approval and recheck with get_journal immediately before confirmation. Do not recreate it.",
                 }
-              : { note: held?.note ?? (evaluation.kind === "review" ? "Resolve the review and re-run the dry run before booking." : "This date is already revalued for this pool; nothing to do.") }),
+              : { note: evaluation.kind === "review" ? ["Resolve the review and re-run the dry run before booking.", held?.note].filter(Boolean).join(" ") : "This date is already revalued for this pool; nothing to do." }),
           })) }] };
         }
         const status: LightyearFxRevaluationStatus = evaluation.kind === "opening" ? "would_store_opening" : evaluation.kind === "journal" ? "would_create" : "would_record_checkpoint";

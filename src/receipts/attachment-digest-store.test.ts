@@ -74,8 +74,8 @@ describe("receipt attachment digest store", () => {
     const contents = Buffer.from("invoice pdf bytes").toString("base64");
     const uploadDocument = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("boom"));
     const api = { purchaseInvoices: { uploadDocument, delete: vi.fn().mockResolvedValue({}) } } as never;
-    expect(await uploadSourceDocumentOrDelete(api, 41, "a.pdf", contents, "create_purchase_invoice_from_pdf")).toBeUndefined();
-    expect(await uploadSourceDocumentOrDelete(api, 42, "b.pdf", contents, "create_purchase_invoice_from_pdf")).toContain("upload failed");
+    expect(await uploadSourceDocumentOrDelete(api, 41, "a.pdf", contents, "create_purchase_invoice_from_pdf", "expected")).toBeUndefined();
+    expect(await uploadSourceDocumentOrDelete(api, 42, "b.pdf", contents, "create_purchase_invoice_from_pdf", "expected")).toMatchObject({ cleanup: "not_attempted" });
     expect(receiptAttachmentDigestStore.read()).toEqual([expect.objectContaining({ sha256: sha256OfBase64(contents), entity_id: 41 })]);
   });
 });

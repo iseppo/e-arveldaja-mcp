@@ -9,7 +9,7 @@ export function describeIntakePostings(rows: readonly { journal_id: number; amou
   const unknown = ids(false);
   return [
     matches && `Journal(s) ${matches} have a matching EUR amount. Verify the payment identity.`,
-    unknown && `Journal(s) ${unknown} have an outflow with no verified EUR amount (amount null). Check the valuation before booking.`,
+    unknown && `Journal(s) ${unknown} have an outflow with no verified EUR amount (amount null). Checking the valuation alone does not clear the batch hold. Only if fresh bank evidence rules out every duplicate and the owner approves, prepare this invoice separately without block_on_duplicate.`,
   ].filter(Boolean).join(" ");
 }
 

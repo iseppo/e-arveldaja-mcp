@@ -141,6 +141,7 @@ export interface CamtPossibleDuplicateMatch {
 // --- Client resolution / create payload --------------------------------------
 
 export interface ClientResolution {
+  candidate_client_ids?: number[];
   clients_id?: number;
   /** `deactivated_only`: only a deactivated client matches; `clients_id` stays unset. */
   match_type?: "reg_code" | "exact_name" | "single_name_match" | "deactivated_only" | "ambiguous_code";
@@ -188,6 +189,8 @@ export interface CamtInterAccountTransferTag {
 }
 
 export interface CamtSkippedRow {
+  registry_code?: string;
+  candidate_client_ids?: number[];
   /** Existing rows account for this total, but the split needs a manual check. */
   allocation_unverified?: true;
   date: string;

@@ -1,3 +1,4 @@
+import { HttpError } from "../http-client.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { logAudit } from "../audit-log.js";
 import { parseMcpResponse } from "../mcp-json.js";
@@ -116,21 +117,32 @@ describe("applyPurchaseVatDefaultsAndValidateDimensions", () => {
 
 describe("uploadSourceDocumentOrDelete", () => {
   const api = (upload: () => Promise<unknown>, remove: () => Promise<unknown> = async () => ({})) => ({
-    purchaseInvoices: { uploadDocument: vi.fn(upload), delete: vi.fn(remove), invalidate: vi.fn(async () => ({})) },
+    purchaseInvoices: { uploadDocument: vi.fn(upload), discardCreatedInvoice: vi.fn(remove), invalidate: vi.fn(async () => ({})) },
   });
 
   it("returns undefined and never deletes on a successful upload", async () => {
     const mock = api(async () => ({}));
-    expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf")).toBeUndefined();
+    expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf", "expected")).toBeUndefined();
     expect(mock.purchaseInvoices.uploadDocument).toHaveBeenCalledWith(5, "a.pdf", "QQ==");
-    expect(mock.purchaseInvoices.delete).not.toHaveBeenCalled();
+    expect(mock.purchaseInvoices.discardCreatedInvoice).not.toHaveBeenCalled();
+  });
+
+  it("holds the draft and requests attachment inspection after an uncertain upload", async () => {
+    const mock = api(async () => { throw new Error("timeout"); });
+    const failure = await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "process_accounting_document", "expected");
+    expect(failure).toMatchObject({ cleanup: "not_attempted", next_actions: [{ args: { id: 5 } }] });
+    expect(mock.purchaseInvoices.discardCreatedInvoice).not.toHaveBeenCalled();
+    expect(vi.mocked(logAudit).mock.calls.map(([entry]) => entry)).toMatchObject([
+      { action: "CREATED", entity_id: 5, details: { upload: "unknown", cleanup: "not_attempted", automatic_retry_forbidden: true } },
+    ]);
+    expect(JSON.stringify(vi.mocked(logAudit).mock.calls)).not.toMatch(/timeout|a\.pdf|QQ==/);
   });
 
   it("deletes the unconfirmed draft (never invalidates it) and reports the upload failure", async () => {
-    const mock = api(async () => { throw new Error("boom"); });
-    expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf"))
-      .toBe("Purchase invoice 5 was created but source document upload failed and the unconfirmed draft was deleted: boom");
-    expect(mock.purchaseInvoices.delete).toHaveBeenCalledWith(5);
+    const mock = api(async () => { throw new HttpError("boom", 409, "PUT", "/document_user"); });
+    expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf", "expected"))
+      .toMatchObject({ cleanup: "deleted", message: expect.stringContaining("unconfirmed draft was deleted") });
+    expect(mock.purchaseInvoices.discardCreatedInvoice).toHaveBeenCalledWith(5, "expected");
     expect(mock.purchaseInvoices.invalidate).not.toHaveBeenCalled();
     // The deleted draft leaves no trace in e-arveldaja, so the audit log records it.
     expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
@@ -139,23 +151,27 @@ describe("uploadSourceDocumentOrDelete", () => {
   });
 
   it("does not retry or audit deletion when the delete response times out", async () => {
-    const mock = api(async () => { throw new Error("upload failed"); }, async () => { throw new Error("delete timed out"); });
-    const failure = await uploadSourceDocumentOrDelete(mock as never, 7, "a.pdf", "QQ==", "process_accounting_document");
-    expect(failure).toContain("delete timed out");
-    expect(failure).toContain("deletion outcome is unknown");
-    expect(failure).toContain("fresh");
-    expect(failure).not.toContain("Delete it");
+    const mock = api(async () => { throw new HttpError("upload failed", 409, "PUT", "/document_user"); }, async () => { throw new Error("delete timed out"); });
+    const failure = await uploadSourceDocumentOrDelete(mock as never, 7, "a.pdf", "QQ==", "process_accounting_document", "expected");
+    expect(failure).toMatchObject({ cleanup: "unknown", next_actions: [{ args: { id: 7 } }] });
+    expect(failure?.message).toContain("delete timed out");
+    expect(failure?.message).toContain("deletion outcome is unknown");
+    expect(failure?.message).toContain("fresh");
+    expect(failure?.message).not.toContain("Delete it");
     expect(mock.purchaseInvoices.uploadDocument.mock.calls).toEqual([[7, "a.pdf", "QQ=="]]);
-    expect(mock.purchaseInvoices.delete.mock.calls).toEqual([[7]]);
+    expect(mock.purchaseInvoices.discardCreatedInvoice.mock.calls).toEqual([[7, "expected"]]);
     expect(mock.purchaseInvoices.invalidate).not.toHaveBeenCalled();
-    expect(logAudit).not.toHaveBeenCalled();
+    expect(vi.mocked(logAudit).mock.calls.map(([entry]) => entry)).toMatchObject([
+      { action: "CREATED", entity_id: 7, details: { upload: "refused", cleanup: "unknown" } },
+    ]);
+    expect(JSON.stringify(vi.mocked(logAudit).mock.calls)).not.toMatch(/timed out|a\.pdf|QQ==/);
   });
 
   it("reports both errors without assuming an unknown thrown value means the draft survived", async () => {
-    const mock = api(async () => { throw new Error("boom"); }, async () => { throw "nope"; });
-    expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf"))
-      .toMatch(/invoice 5.*boom.*deletion outcome is unknown.*nope.*fresh/);
-    expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
+    const mock = api(async () => { throw new HttpError("boom", 409, "PUT", "/document_user"); }, async () => { throw "nope"; });
+    expect(await uploadSourceDocumentOrDelete(mock as never, 5, "a.pdf", "QQ==", "create_purchase_invoice_from_pdf", "expected"))
+      .toMatchObject({ cleanup: "unknown", message: expect.stringMatching(/invoice 5.*boom.*deletion outcome is unknown.*nope.*fresh/) });
+    expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({ action: "CREATED", entity_id: 5 }));
   });
 });
 

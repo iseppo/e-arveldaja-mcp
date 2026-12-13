@@ -3,7 +3,7 @@ import type { Transaction } from "./types/api.js";
 import { roundMoney } from "./money.js";
 import { positiveEurAmount } from "./banking/eur-amount-proof.js";
 import { eurosWithinTolerance } from "./money-cents.js";
-import { listAccountDimensionPostings, verifiedPostingEurAmount } from "./account-postings.js";
+import { EurValuationError, listAccountDimensionPostings, valuationRecordId, verifiedPostingEurAmount } from "./account-postings.js";
 import { loadJournalsWithOpeningBalance } from "./opening-balance-journal.js";
 import { withOpeningBalanceJournalStatus } from "./opening-balance-limitations.js";
 import { bankTransactionDirection } from "./bank-transaction-direction.js";
@@ -25,7 +25,8 @@ export interface StatementBalanceCheck {
   unconfirmed_amount: number;
   expected_balance: number;
   difference: number;
-  within_tolerance: boolean;
+  /** null means the available figures cannot establish agreement or a mismatch. */
+  within_tolerance: boolean | null;
   tolerance: number;
   warnings: string[];
   notes: string[];
@@ -90,7 +91,9 @@ export async function checkStatementClosingBalance(
     if (tx.date > balanceDate) continue;
     const proof = positiveEurAmount(tx);
     if (!proof.ok) {
-      throw new Error(`transaction_eur_amount_unverified: Transaction ${tx.id ?? "unknown"} has no verified EUR amount (${proof.reason}). Check its currency valuation before reconciliation.`);
+      throw new EurValuationError("transaction",
+        `Transaction ${valuationRecordId(tx.id)} has no verified EUR amount (${proof.reason}).`,
+        "Check its currency valuation before reconciliation.");
     }
     const amount = proof.value;
     const direction = bankTransactionDirection(tx);
@@ -143,7 +146,7 @@ export async function checkStatementClosingBalance(
   const withinTolerance =
     reconcilable && !openingDimensionUnmapped && excludedIndeterminateDirection === 0
       ? eurosWithinTolerance(expectedBalance, statementClosing, toleranceCents)
-      : true;
+      : null;
 
   if (!reconcilable) {
     notes.push(
@@ -156,7 +159,7 @@ export async function checkStatementClosingBalance(
       `under a null dimension and is omitted from this dimension's expected balance; the tolerance check is ` +
       `skipped to avoid a false mismatch. Correct the INITIAL posting dimensions in e-arveldaja to reconcile.`,
     );
-  } else if (!withinTolerance) {
+  } else if (withinTolerance === false) {
     warnings.push(
       `Statement closing balance ${statementClosing.toFixed(2)} ${currency} does not match the expected ledger ` +
       `balance ${expectedBalance.toFixed(2)} (booked ${bookedBalance.toFixed(2)} + unconfirmed ${unconfirmedAmount.toFixed(2)}); ` +

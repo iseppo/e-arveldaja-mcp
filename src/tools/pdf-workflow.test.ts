@@ -1,3 +1,4 @@
+import { HttpError } from "../http-client.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -1606,7 +1607,8 @@ describe("pdf workflow tools", () => {
 
     const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", {
       purchaseInvoices: {
-        uploadDocument: vi.fn().mockRejectedValue(new Error("upload failed")),
+        uploadDocument: vi.fn().mockRejectedValue(new HttpError("upload failed", 409, "PUT", "/document_user")),
+        discardCreatedInvoice: vi.fn().mockResolvedValue("deleted"),
       },
     });
 
@@ -1637,7 +1639,8 @@ describe("pdf workflow tools", () => {
     expect(payload.error).toContain("source document upload failed");
     expect(payload.error).toContain("unconfirmed draft was deleted");
     expect(payload.invoice_id).toBe(9001);
-    expect(api.purchaseInvoices.delete).toHaveBeenCalledWith(9001);
+    expect(payload.cleanup).toBe("deleted");
+    expect(api.purchaseInvoices.discardCreatedInvoice).toHaveBeenCalledWith(9001, expect.stringMatching(/^[a-f0-9]{64}$/));
     expect(api.purchaseInvoices.invalidate).not.toHaveBeenCalled();
   });
 

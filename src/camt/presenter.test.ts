@@ -1,4 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { createAccountingWorkflowApi, fixtureAccountDimension } from "../__fixtures__/accounting-workflow.js";
+import { runStatementBalanceCheck } from "./executor.js";
 import {
   camtPossibleDuplicateRow,
   camtResultRow,
@@ -144,7 +146,44 @@ describe("renderCamtImportCompact", () => {
   });
 });
 
+describe("CAMT incomplete EUR comparison", () => {
+  it.each(["indeterminate direction", "unresolved dimension"])("reports %s on a zero-write preview", async reason => {
+    const manual = reason === "indeterminate direction";
+    const api = createAccountingWorkflowApi({
+      accountDimensions: [fixtureAccountDimension({ id: 7 })],
+      transactionRows: manual ? [{ id: 12, status: "PROJECT", accounts_dimensions_id: 7, date: "2026-02-01",
+        amount: 50, type: "C", description: "manual", cl_currencies_id: "EUR" }] : [],
+      journals: { listAllWithPostings: vi.fn().mockResolvedValue(manual ? [] : [{
+        id: 800, effective_date: "2026-01-01", registered: true, operation_type: "INITIAL",
+        postings: [{ type: "D", accounts_id: 1020, accounts_dimensions_id: null, amount: 50 }],
+      }]) },
+    });
+    const data = makeData(0);
+    data.planHandle = undefined;
+    data.statementBalanceCheck = await runStatementBalanceCheck(api,
+      { amount: 50, currency: "EUR", date: "2026-02-28" }, undefined, 7, false, false, 0);
+    const full = renderCamtImportPayload({ ...data, mode: "DRY_RUN" });
+    expect(full.statement_balance_check).toMatchObject({ difference: -50, comparison_unavailable: true, within_tolerance: null });
+    const { summary } = renderCamtImportCompact({ data, mode: "DRY_RUN" });
+    expect(summary.status).toBe("needs_review");
+    expect(summary.warnings).toContainEqual({ code: "closing_balance_unverified", message: expect.stringContaining(reason) });
+  });
+});
+
 describe("CAMT unsplit-entry review note", () => {
+  it("routes budget-pruned held batches to the plan exclusions", () => {
+    const data = makeData(1);
+    data.projection.skipped = [
+      { date: "2026-02-01", amount: 20, duplicate_transaction_ids: [], reason: "held", skip_code: "camt_unsplit_entry" },
+      { date: "2026-02-01", amount: 30, duplicate_transaction_ids: [], reason: "held", skip_code: "camt_client_code_ambiguous", registry_code: "X".repeat(30000) },
+    ];
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data });
+    const truncated = summary.warnings?.find(w => w.code === "warnings_truncated")?.message ?? "";
+    expect(truncated).toContain("camt_unsplit_entry");
+    expect(truncated).toContain('section: "exclusions"');
+    expect(truncated).not.toContain('section: "commands"');
+  });
+
   it("carries a held batch into both review surfaces without calling it a partial import", () => {
     const data = makeData(0);
     data.projection.skipped = [{

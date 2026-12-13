@@ -75,7 +75,7 @@ describe.each(["ordinary", "non-deductible"] as const)("%s draft after failed to
       expect(failure.cleanupError).toBe(deleteError);
     }
     expect(fake.posts()).toHaveLength(1);
-    expect(fake.state.getCounts.get(id)).toBe(1);
+    expect(fake.state.getCounts.get(id)).toBe(2); // after create and before DELETE
     expect(fake.patch.mock.calls).toEqual([[path, expect.objectContaining({
       vat_price: 24, gross_price: 124, items: [expect.objectContaining({ id: 7000 })],
     })]]);

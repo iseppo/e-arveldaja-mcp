@@ -1,3 +1,4 @@
+import type { InvoiceCreationError } from "./api/purchase-invoices.api.js";
 export interface CompactWarning {
   readonly code: string;
   readonly message: string;
@@ -54,6 +55,7 @@ export interface OperationFailure {
   readonly mutationMayHaveOccurred?: boolean;
   readonly mutatedObjects?: readonly MutatedObject[];
   readonly recovery?: OperationRecoveryContext;
+  readonly invoiceCleanup?: Pick<InvoiceCreationError, "invoiceId" | "cleanup" | "next_actions">;
   /** Why an execute-time source re-read failed (`plan_drift` only). */
   readonly reason?: string;
 }
@@ -75,6 +77,12 @@ export function failureResponsePayload(error: OperationFailure): Record<string, 
     retry: error.retry,
     mutation_occurred: error.mutationOccurred === true ? true : error.mutationMayHaveOccurred === true ? null : false,
     ...(error.mutationMayHaveOccurred === true ? { mutation_may_have_occurred: true } : {}),
+    ...(error.invoiceCleanup ? {
+      created_invoice_id: error.invoiceCleanup.invoiceId,
+      cleanup: error.invoiceCleanup.cleanup,
+      automatic_retry_forbidden: true,
+      ...(error.invoiceCleanup.next_actions ? { next_actions: error.invoiceCleanup.next_actions } : {}),
+    } : {}),
     ...(error.recovery ? { recovery: error.recovery } : {}),
     ...(error.mutatedObjects !== undefined && error.mutatedObjects.length > 0
       ? { mutated_objects: error.mutatedObjects.map(object => ({ type: object.type, id: object.id })) }
@@ -101,7 +109,7 @@ export function plainFailureOutcome<T>(
   code: string,
   message: string,
   retry: "never" | "safe" | "unknown" = "never",
-  mutation?: Readonly<{ mutationOccurred?: boolean; mutationMayHaveOccurred?: boolean; mutatedObjects?: readonly MutatedObject[]; recovery?: OperationRecoveryContext; reason?: string }>,
+  mutation?: Omit<OperationFailure, "code" | "message" | "retry">,
 ): OperationOutcome<T> {
   return {
     ok: false,
@@ -111,6 +119,7 @@ export function plainFailureOutcome<T>(
       retry,
       ...(mutation?.mutationOccurred ? { mutationOccurred: true } : {}),
       ...(mutation?.mutationMayHaveOccurred ? { mutationMayHaveOccurred: true } : {}),
+      ...(mutation?.invoiceCleanup ? { invoiceCleanup: mutation.invoiceCleanup } : {}),
       ...(mutation?.recovery ? { recovery: mutation.recovery } : {}),
       ...(mutation?.mutatedObjects !== undefined ? { mutatedObjects: mutation.mutatedObjects } : {}),
       ...(mutation?.reason !== undefined ? { reason: mutation.reason } : {}),
@@ -132,7 +141,7 @@ export function failureOutcome<T = never>(
   message: string,
   retry: "never" | "safe" | "unknown",
   blockers: readonly CompactReviewItem[] = [],
-  mutation?: Readonly<{ mutationOccurred?: boolean; mutationMayHaveOccurred?: boolean; mutatedObjects?: readonly MutatedObject[]; recovery?: OperationRecoveryContext; reason?: string }>,
+  mutation?: Omit<OperationFailure, "code" | "message" | "retry">,
 ): OperationOutcome<T> {
   return cloneAndFreezePlanData({
     ok: false,
@@ -142,6 +151,7 @@ export function failureOutcome<T = never>(
       retry,
       ...(mutation?.mutationOccurred ? { mutationOccurred: true } : {}),
       ...(mutation?.mutationMayHaveOccurred ? { mutationMayHaveOccurred: true } : {}),
+      ...(mutation?.invoiceCleanup ? { invoiceCleanup: mutation.invoiceCleanup } : {}),
       ...(mutation?.recovery ? { recovery: mutation.recovery } : {}),
       ...(mutation?.mutatedObjects !== undefined ? { mutatedObjects: mutation.mutatedObjects } : {}),
       ...(mutation?.reason !== undefined ? { reason: mutation.reason } : {}),

@@ -696,7 +696,7 @@ describe("process_receipt_batch rollback handling", () => {
     expect(payload.results[0]!.notes).toEqual(expect.arrayContaining([
       expect.stringMatching(/Deleted unconfirmed created purchase invoice 9001 because source document upload failed: <<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nupload failed\n<<UNTRUSTED_OCR_END:\1>>\./),
     ]));
-    expect(api.purchaseInvoices.discardCreatedInvoice).toHaveBeenCalledWith(9001);
+    expect(api.purchaseInvoices.discardCreatedInvoice).toHaveBeenCalledWith(9001, expect.stringMatching(/^[a-f0-9]{64}$/));
     expect(api.purchaseInvoices.invalidate).not.toHaveBeenCalled();
     expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
   });

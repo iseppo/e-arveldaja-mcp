@@ -299,6 +299,16 @@ export class BaseResource<T> {
     const gen = cache.generation;
     const result = await this.client.get<PaginatedResponse<T>>(this.basePath, params as Record<string, string | number>);
     try {
+      // A manual read may start at the terminal page, or outlive the previous
+      // page's cache entry. Only the exact reset shape warrants a live probe.
+      // Never replace an existing traversal pin or conflicting cached evidence.
+      if (requestedPage > 1 && pinnedLastPage === undefined && observed.length === 0 &&
+          result?.current_page === requestedPage && result.total_pages === 1 &&
+          Array.isArray(result.items) && result.items.length === 0) {
+        const page = requestedPage - 1;
+        const previous = validatePage<T>(await this.client.get(this.basePath, { ...params, page }), page);
+        if (previous.total_pages === requestedPage && previous.items.length > 0) pinnedLastPage = requestedPage;
+      }
       const validated = validatePage<T>(result, requestedPage, pinnedLastPage);
       // An empty final page with a reset count can also mean a deletion
       // shifted a row across any earlier boundary. Check the entire walk,

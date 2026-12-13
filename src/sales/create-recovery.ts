@@ -328,10 +328,18 @@ export class SaleCreateRecoveryGuard {
           && (m.intent.intentSha256 === intent.intentSha256 || intent.clientsId === m.clientsId));
         if (index < 0) return false;
         const [released] = records.splice(index, 1);
-        // Retain evidence for permanently fresh scans without restoring an
-        // active hold or making the released marker releasable again.
-        partition.released = partition.released.filter(m => m.clientsId !== released!.clientsId || !saleCreateMayBeSameEvent(m.intent, intent, m.clientsId));
-        if (adoptedId === undefined) partition.released.push({ ...released!, knownIds: [...(released!.knownIds ?? []), ...unrelated] });
+        // Overlap is deliberately broader than identity. Another attempt for
+        // the same buyer and total can still surface after this one settles.
+        if (adoptedId === undefined) {
+          partition.released.push({ ...released!, knownIds: [...(released!.knownIds ?? []), ...unrelated] });
+        } else {
+          const adopted = { ...released!.intent, clientsId: released!.clientsId };
+          for (const prior of partition.released) {
+            if (saleCreateMayBeSameEvent(prior.intent, adopted, prior.clientsId) && !prior.knownIds?.includes(adoptedId)) {
+              prior.knownIds?.push(adoptedId);
+            }
+          }
+        }
         persist();
         return true;
       },

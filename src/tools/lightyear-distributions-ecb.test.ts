@@ -315,6 +315,45 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     expect(store.records).toHaveLength(1);
   });
 
+  it("a deleted revaluation holds USD dividends on both previews and execute after intent recovery", async () => {
+    loadStatement([NVDA_DIVIDEND]);
+    const key = { connection_fingerprint: "lightyear-ecb-test-connection", lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null, currency: "USD" as const };
+    const date = "2026-09-30";
+    const number = "LY-FX:TESTACCT1:USD:2026-09-30";
+    const postings = [{ accounts_id: 1120, accounts_dimensions_id: null, type: "D" as const, amount_cents: 54 }];
+    const checkpoint = {
+      record: "checkpoint" as const, pool_key: key, kind: "revaluation" as const, as_of: date, ts: endOfDaySeconds(date),
+      usd_cents: 10000, eur_cents: 8951, fx_cents: 54, journal_id: null, document_number: number,
+      rate: "1.1172", rate_date: date, postings, effective_date: date, recorded_at: "t",
+    };
+    const committed = { ...checkpoint, journal_id: 5 };
+    const store = memoryUsdPoolStore([committed]);
+    const journal: Journal = { id: 5, document_number: number, effective_date: date, registered: false, is_deleted: false,
+      postings: [{ accounts_id: 1120, type: "D", amount: 0.54 }] };
+    const env = setup({ store, journals: [journal] });
+    env.api.journals.get.mockResolvedValue(journal);
+    const preview = () => env.run({ fx_source: "ecb", dry_run: true });
+    const before = await preview();
+    expect(before.payload.results[0]?.status).toBe("would_create");
+    journal.is_deleted = true;
+    store.upsert([{
+      record: "event", pool_key: key, ref: number, ts: checkpoint.ts, kind: "revaluation", usd_cents: 0, eur_cents: 54,
+      document_number: number, journal_id: null, journal_broker_net_cents: 54, state: "intent", checkpoint, postings, effective_date: date, recorded_at: "t",
+    }]);
+    const first = await preview();
+    const second = await preview();
+    const stale = await env.run({ fx_source: "ecb", dry_run: false, plan_handle: before.payload.plan_handle });
+    const exec = await env.run({ fx_source: "ecb", dry_run: false, plan_handle: second.payload.plan_handle });
+    for (const { payload } of [first, second, exec]) {
+      expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: {
+        code: "usd_pool_chain_broken", message: expect.stringMatching(/Journal 5 was deleted.*accounting_data_transfer/),
+      } });
+    }
+    expect(stale.payload).toMatchObject({ category: "plan_drift" });
+    expect(env.create).not.toHaveBeenCalled();
+    expect(store.records).toEqual([committed]);
+  });
+
   it("review wpc 7: 3.13 USD at 1.0016 is €3.13 (exact 3.125 rounds half-up), not the float €3.12", async () => {
     loadStatement([["02/10/2026 10:00:00", "DD-TESTHALF01", "NVDA", "US67066G1040", "Dividend", "0", "USD", "0", "3.13", "0", "0", "3.13", "0"]]);
     const env = setup({ fetch: rateFetch([["2026-10-02", "1.0016"], ["2026-10-05", "1.0016"]]) });

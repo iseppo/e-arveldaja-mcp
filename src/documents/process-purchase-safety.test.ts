@@ -83,7 +83,11 @@ describe("process M1: confirm is bound to the actual reviewed draft", () => {
     Object.assign(w.details[900], patch);
     const result = await w.ops.confirmDraft({ invoiceId: 900, planHandle: created.value.confirmPlan.planHandle });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error.code).toBe("draft_changed");
+    if (!result.ok) {
+      expect(result.error.code).toBe("draft_changed");
+      expect(result.error.message).toContain("inspect_accounting_record");
+      expect(result.error.message).not.toContain("get_purchase_invoice");
+    }
     expect(w.confirm).not.toHaveBeenCalled();
   });
 

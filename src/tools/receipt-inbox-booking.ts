@@ -65,7 +65,8 @@ export function buildDryRunCreatedInvoicePreview(invoiceNumber: string) {
 /** Deletes an unconfirmed draft only. Preserve the underlying cleanup error for review. */
 export async function discardAndReport(
   api: ApiContext,
-  invoice: Pick<PurchaseInvoice, "id">,
+  invoice: Pick<PurchaseInvoice, "id" | "base_document_files_id">,
+  expectedFingerprint: string,
   notes: string[],
   messages: {
     reason: string;
@@ -75,7 +76,9 @@ export async function discardAndReport(
 ): Promise<{ error: unknown } | undefined> {
   if (!invoice.id) return undefined;
   try {
-    const outcome = await api.purchaseInvoices.discardCreatedInvoice(invoice.id);
+    const outcome = invoice.base_document_files_id == null
+      ? await api.purchaseInvoices.discardCreatedInvoice(invoice.id, expectedFingerprint)
+      : await api.purchaseInvoices.discardCreatedInvoice(invoice.id, expectedFingerprint, invoice.base_document_files_id);
     // A deleted draft leaves no trace in e-arveldaja: the local audit log is the record.
     logAudit({ tool: "process_receipt_batch", action: "DELETED", entity_type: "purchase_invoice", entity_id: invoice.id,
       summary: `Created receipt invoice deleted (unconfirmed draft) after ${messages.reason}.`,
@@ -623,7 +626,12 @@ export async function createAndMaybeMatchPurchaseInvoice(
       };
     }
 
-    const discardFailure = await discardAndReport(api, createdInvoice, notes, {
+    // Only the confirmation path has checked the uploaded bytes and file ID.
+    // A refused upload must still match the original unattached draft.
+    const expectedDraft = uploadedDocument ? createdInvoice : preUploadInvoice;
+    const discardFailure = await discardAndReport(api, { id: expectedDraft.id,
+      base_document_files_id: uploadedDocument ? expectedDraft.base_document_files_id : undefined },
+    draftFingerprint(expectedDraft), notes, {
       reason,
       onDiscarded: invoiceId => `Deleted unconfirmed created purchase invoice ${invoiceId} because ${reason}: ${wrappedMessage}.`,
       onDiscardFailed: (invoiceId, failedMessage) =>
@@ -683,13 +691,13 @@ export async function createAndMaybeMatchPurchaseInvoice(
           ...(error.cleanupError !== undefined ? { cleanup_error: describe(error.cleanupError) } : {}),
         };
         logAudit({ tool: "process_receipt_batch", action: "CREATED", entity_type: "purchase_invoice", entity_id: error.invoiceId,
-          summary: `Receipt invoice created; follow-up failed; cleanup ${error.cleanup}. Review the known invoice before any retry.`,
+          summary: `Receipt invoice created; follow-up failed; cleanup ${error.cleanup}. Automatic retry is forbidden.`,
           details: { invoice_number: invoiceNumber, file_name: uploadFileName, follow_up_failed: true, cleanup: error.cleanup,
             automatic_retry_forbidden: true } });
         if (error.cleanup === "deleted") logAudit({ tool: "process_receipt_batch", action: "DELETED", entity_type: "purchase_invoice", entity_id: error.invoiceId,
           summary: "Created unconfirmed receipt draft deleted after failed follow-up.", details: { follow_up_failed: true } });
         return { notes, status: "failed" as const, error: error.message, creation_partial,
-          created_invoice: { id: error.invoiceId, number: invoiceNumber, confirmed: false, uploaded_document: false } };
+          ...(error.cleanup === "deleted" ? {} : { created_invoice: { id: error.invoiceId, number: invoiceNumber, uploaded_document: false } }) };
       }
       if (error instanceof MutationIndeterminateError) {
         logAudit({ tool: "process_receipt_batch", action: "MUTATION_INDETERMINATE", entity_type: "purchase_invoice",

@@ -231,7 +231,7 @@ describe("workflow response helpers", () => {
         },
         {
           tool: "import_wise_transactions",
-          summary: "Wise dry run would create 2 bank transactions and update 1 invoice FX settlement.",
+          summary: "Wise dry run would create 2 bank transactions. Review invoice FX separately.",
           suggested_args: {
             file_path: "/tmp/wise.csv",
             accounts_dimensions_id: 8,
@@ -249,7 +249,7 @@ describe("workflow response helpers", () => {
                 invoice_id: 42,
                 invoice_number: "INV-42",
                 category: "foreign_currency_lock",
-                result: "would_update",
+                result: "advisory",
               }],
             },
           },
@@ -294,15 +294,12 @@ describe("workflow response helpers", () => {
         approved_command_digest: wiseDigest,
         execute: true,
       },
-      accounting_impact: expect.arrayContaining([
-        "2 bank transactions",
-        "1 invoice FX update",
-      ]),
+      accounting_impact: ["2 bank transactions"],
       duplicate_risk: expect.stringContaining("confirms or links source bank transactions"),
     });
 
     const invoiceOnly = buildWorkflowEnvelope({
-      summary: "One Wise invoice FX update is ready for approval.",
+      summary: "Wise command ready for approval. Match the invoice manually.",
       dry_run_steps: [{
         tool: "import_wise_transactions",
         suggested_args: {
@@ -318,7 +315,7 @@ describe("workflow response helpers", () => {
           error_count: 0,
           invoice_currency_fixes: {
             total: 1,
-            candidates: [{ invoice_id: 42, category: "foreign_currency_lock", result: "would_update" }],
+            candidates: [{ invoice_id: 42, category: "foreign_currency_lock", result: "ambiguous_skipped" }],
           },
         },
       }],
@@ -330,6 +327,7 @@ describe("workflow response helpers", () => {
       execute: true,
     };
     expect(invoiceOnly.approval_previews).toHaveLength(1);
+    expect(invoiceOnly.approval_previews[0]?.accounting_impact).toEqual(["1 skipped row"]);
     expect(invoiceOnly.approval_previews[0]?.execute_args).toEqual(expectedInvoiceOnlyArgs);
     expect(invoiceOnly.available_actions[0]).toMatchObject({ args: expectedInvoiceOnlyArgs });
     expect(invoiceOnly.recommended_next_action).toMatchObject({ args: expectedInvoiceOnlyArgs });

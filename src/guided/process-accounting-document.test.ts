@@ -696,6 +696,8 @@ describe("process_accounting_document", () => {
     }));
 
     expect(failed.category).toBe("invoice_creation_failed");
+    expect(failed).toMatchObject({ created_invoice_id: 90_001, cleanup: "unknown", automatic_retry_forbidden: true,
+      next_actions: [{ args: { id: 90_001 } }] });
     expect(failed.mutation_occurred).toBe(true);
     expect(failed.mutated_objects).toEqual([{ type: "purchase_invoice", id: 90_001 }]);
     // The operation layer's retry signal reaches the caller instead of being dropped.

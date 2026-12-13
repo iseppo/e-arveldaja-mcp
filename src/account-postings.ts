@@ -4,6 +4,17 @@ import { eurGross } from "./money.js";
 type PostingValue = Pick<Posting, "accounts_id" | "cl_currencies_id" | "amount" | "base_amount">;
 type PostingJournal = Pick<Journal, "id" | "cl_currencies_id">;
 
+/** Only local valuation diagnostics may reach a statement comparison warning. */
+export class EurValuationError extends Error {
+  constructor(kind: "posting" | "transaction", readonly detail: string, recovery: string) {
+    super(`${kind}_eur_amount_unverified: ${detail} ${recovery}`);
+  }
+}
+
+export function valuationRecordId(id: number | null | undefined): number | "unknown" {
+  return id != null && Number.isSafeInteger(id) && id > 0 ? id : "unknown";
+}
+
 /** Use the posting's currency first, then its journal's. Never add a foreign nominal amount to EUR. */
 function postingEurAmount(posting: PostingValue, journal: PostingJournal): number | null {
   const amount = eurGross({
@@ -19,7 +30,9 @@ export function verifiedPostingEurAmount(posting: PostingValue, journal: Posting
   if (amount === null) {
     // A statement check may run after an import. Only preflight can promise no writes.
     const note = phase === "preflight" ? " Nothing was written." : "";
-    throw new Error(`posting_eur_amount_unverified: Journal ${journal.id ?? "unknown"}, account ${posting.accounts_id} has no verified EUR amount. Review its currency valuation before preparing reports or closing entries.${note}`);
+    throw new EurValuationError("posting",
+      `Journal ${valuationRecordId(journal.id)}, account ${valuationRecordId(posting.accounts_id)} has no verified EUR amount.`,
+      `Review its currency valuation before preparing reports or closing entries.${note}`);
   }
   return amount;
 }

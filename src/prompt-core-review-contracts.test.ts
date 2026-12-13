@@ -388,10 +388,16 @@ describe("astra prompt review 2026-12-06", () => {
     expect(render("reconcile-bank", "guided")).toContain("`needs_review` means the executed confirmations stand");
   });
 
-  it("describes the upload-failure cleanup as deletion", () => {
+  it("distinguishes confirmed deletion from uncertain upload in both profiles", () => {
     const body = render("book-invoice", "standard");
-    expect(body).toContain("the tool deletes the unconfirmed draft");
+    expect(body).toContain("checks for a PROJECT draft before attempting deletion");
+    expect(body).toContain('Only `cleanup: "deleted"` confirms deletion');
     expect(body).not.toContain("attempts to invalidate the draft invoice");
+    const guided = render("book-invoice", "guided");
+    expect(guided).toContain('If `cleanup: "deleted"`, report the deleted ID');
+    expect(guided).toContain("An uncertain upload leaves cleanup `not_attempted`");
+    expect(guided).toContain("attachments with `inspect_accounting_record`");
+    expect(guided).not.toContain("`delete_purchase_invoice`");
   });
 });
 

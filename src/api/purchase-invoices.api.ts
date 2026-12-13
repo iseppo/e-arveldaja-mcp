@@ -1,3 +1,4 @@
+import { currentToolProfile, isToolVisibleForProfile } from "../tool-profile.js";
 import { createHash } from "node:crypto";
 import type { HttpClient } from "../http-client.js";
 import type { Account, PurchaseInvoice, PurchaseInvoiceItem, CreatePurchaseInvoiceData, ApiResponse } from "../types/api.js";
@@ -16,14 +17,24 @@ import {
   proveNonDeductibleInvoice,
 } from "../tools/purchase-vat-defaults.js";
 
-export type CreatedDraftCleanup = "deleted" | "invalidated" | "failed" | "unknown";
+export type CreatedDraftCleanup = "not_attempted" | "deleted" | "invalidated" | "failed" | "unknown";
+
+export function draftCleanupStatus(error: unknown): "failed" | "unknown" {
+  return error instanceof PurchaseInvoiceDraftVerificationError || classifyMutationFailure(error) === "definitive" ? "failed" : "unknown";
+}
 
 export function draftDeletionFailure(id: number, error: unknown): string {
   const reason = error instanceof Error ? error.message : String(error);
+  if (error instanceof PurchaseInvoiceDraftVerificationError) {
+    return `Automatic deletion stopped because invoice ${id} could not be verified as the unchanged PROJECT draft. Check its current status and attachments before any action.`;
+  }
   if (classifyMutationFailure(error) === "indeterminate") {
     return `Automatic deletion outcome is unknown: ${reason}. Check invoice ${id} with a fresh read before any retry. Do not repeat deletion or creation automatically.`;
   }
-  return `Automatic deletion was refused: ${reason}. Check invoice ${id} with a fresh read before any retry. Only if it remains an unconfirmed draft and the owner approves, use delete_purchase_invoice (id ${id}).`;
+  const remove = isToolVisibleForProfile("delete_purchase_invoice", currentToolProfile())
+    ? `use delete_purchase_invoice (id ${id})`
+    : "remove it in e-arveldaja or switch to the standard profile for deletion";
+  return `Automatic deletion was refused: ${reason}. Check invoice ${id} with a fresh read before any retry. Only if it remains an unconfirmed draft and the owner approves, ${remove}.`;
 }
 
 export class InvoiceCreationError extends Error {
@@ -36,10 +47,11 @@ export class InvoiceCreationError extends Error {
     this.name = "InvoiceCreationError";
     this.cleanup = options?.cleanup ?? "unknown";
     this.cleanupError = options?.cleanupError;
-    if (this.cleanup === "unknown" || this.cleanup === "failed") {
+    if (this.cleanup === "unknown" || this.cleanup === "failed" || this.cleanup === "not_attempted") {
+      const granular = isToolVisibleForProfile("get_purchase_invoice", currentToolProfile());
       this.next_actions = [{
-        tool: "get_purchase_invoice",
-        args: { id: invoiceId },
+        tool: granular ? "get_purchase_invoice" : "inspect_accounting_record",
+        args: granular ? { id: invoiceId } : { entity: "purchase_invoices", id: invoiceId },
         why: `Check invoice ${invoiceId} with a fresh read before any retry. Verify its status and attachments with the owner before proposing any changes.`,
       }];
     }
@@ -776,13 +788,13 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
   private async deleteAfterFailedFollowUp(id: number, error: unknown): Promise<never> {
     const followUpMessage = error instanceof Error ? error.message : String(error);
     try {
-      await this.delete(id);
+      await this.discardCreatedInvoice(id);
     } catch (deleteError) {
       throw new InvoiceCreationError(
         `Purchase invoice ${id} was created but follow-up failed: ${followUpMessage}. ` +
         draftDeletionFailure(id, deleteError),
         id,
-        { cause: error, cleanup: classifyMutationFailure(deleteError) === "indeterminate" ? "unknown" : "failed", cleanupError: deleteError },
+        { cause: error, cleanup: draftCleanupStatus(deleteError), cleanupError: deleteError },
       );
     }
 
@@ -794,9 +806,11 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
   }
 
   /** Automatic cleanup is limited to the unregistered draft. Never reverse a registration. */
-  async discardCreatedInvoice(id: number): Promise<"deleted"> {
+  async discardCreatedInvoice(id: number, expectedFingerprint?: string, verifiedAttachmentId?: number): Promise<"deleted"> {
     const current = await this.getFreshInvoice(id);
-    if (current.id !== id || current.status !== "PROJECT") {
+    if (current.id !== id || current.status !== "PROJECT" ||
+      (current.base_document_files_id ?? undefined) !== verifiedAttachmentId ||
+      (expectedFingerprint !== undefined && draftFingerprint(current) !== expectedFingerprint)) {
       throw new PurchaseInvoiceDraftVerificationError("draft_changed");
     }
     await this.delete(id);
