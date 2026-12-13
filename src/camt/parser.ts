@@ -7,6 +7,7 @@ import { stripSandboxMarkers } from "../sandbox-markers.js";
 import type {
   CamtLegacyIdentity,
   CamtParseResult,
+  CamtStatementMetadata,
   CamtPreflightResult,
   ImportRejectedField,
   ParsedCamtEntry,
@@ -372,6 +373,60 @@ export function countCamtStatements(xml: string): number | undefined {
   }
 }
 
+// Compare instants only after validating their calendar and clock. A missing
+// offset shares the other timestamp's clock, never the server's local zone.
+function closingDayGap(
+  end: string | undefined, closing: string | undefined, lastEntry: string | undefined, stamps: unknown[],
+): CamtStatementMetadata["incomplete_day"] {
+  const periodDay = camtDateDay(end);
+  const closingDate = camtDateDay(closing);
+  const date = periodDay && closingDate ? (periodDay > closingDate ? periodDay : closingDate)
+    : periodDay ?? closingDate ?? lastEntry;
+  if (!date) return undefined;
+  const next = `You can import the listed rows. Download a new statement including ${date} after that day ends and preview it again before reconciling. This file's closing balance will not be checked or saved as final.`;
+  const zone = (value: string) => value.match(/(?:Z|[+-]\d\d:\d\d)$/)?.[0];
+  const cutoffs = [end, closing].filter((v): v is string => !!v && v.startsWith(date + "T"));
+  if (!cutoffs.length) cutoffs.push(`${date}T23:59:59.999`);
+  const statementZone = cutoffs.map(zone).find(Boolean);
+  const gap = (reason: NonNullable<CamtStatementMetadata["incomplete_day"]>["reason"], detail: string, created?: string) =>
+    ({ date, reason, ...(created ? { created_at: created } : {}), message: `${detail} Later transactions may be missing. ${next}` });
+  let early: string | undefined;
+  let createdDay: string | undefined;
+  let earliest = Infinity;
+  for (const raw of stamps) {
+    if (raw === undefined) continue;
+    const created = textOf(raw);
+    if (!created || !created.includes("T") || !camtDateDay(created)) {
+      return gap("invalid_creation_time", `Cannot verify the statement creation time for ${date}.`);
+    }
+    const offset = statementZone ?? zone(created) ?? "Z";
+    const instant = (value: string) => Date.parse(zone(value) ? value : value + offset);
+    const time = instant(created);
+    if (time < earliest && cutoffs.some(cutoff => time < instant(cutoff))) {
+      early = created;
+      earliest = time;
+      // Express creation in the statement's clock. An export requested
+      // through Friday but generated Wednesday cannot cover Wednesday.
+      const midnight = date + "T00:00:00";
+      const shift = Date.parse(midnight + "Z") - Date.parse(midnight + offset);
+      createdDay = new Date(time + shift).toISOString().slice(0, 10);
+    }
+  }
+  if (early) {
+    const warning = gap("early_creation", `Statement created at ${early} before the end of ${date}.`, early);
+    if (!createdDay || createdDay >= date) return warning;
+    return { ...warning, incomplete_from: createdDay,
+      message: `Recheck the whole interval from ${createdDay} through ${date}. ${warning.message}` };
+  }
+  if (periodDay && end?.includes("T") && !end.includes("T23:59:59")) {
+    return gap("partial_period", `The statement period ends at ${end}.`);
+  }
+  if (closingDate && closing?.includes("T") && !closing.includes("T23:59:59")) {
+    return gap("partial_balance", `The balance is dated ${closing}, before day end.`);
+  }
+  return undefined;
+}
+
 function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParseResult {
   if (XML_DTD_PATTERN.test(xml)) {
     throw new Error("CAMT.053 files must not contain DOCTYPE or ENTITY declarations");
@@ -438,6 +493,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         : reject(rowId, "balance_direction", rawDirection, "CAMT direction must be CRDT or DBIT"));
     return {
       code: balanceCode,
+      rawDate,
       balance: amount && {
         amount: amount.amount,
         currency: amount.currency,
@@ -448,7 +504,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
   });
 
   const openingBalance = balances.find(balance => balance.code === "OPBD")?.balance;
-  const closingBalance = balances.find(balance => balance.code === "CLBD")?.balance;
+  const close = balances.find(balance => balance.code === "CLBD");
 
   const entries: ParsedCamtEntry[] = [];
   for (const [entryIndex, entryNode] of asArray(valueAt(statement, ["Ntry"])).entries()) {
@@ -625,8 +681,12 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
     throw new Error(`CAMT file contains ${entries.length} entries, exceeding the ${MAX_CAMT_ENTRIES} limit. Split the file into smaller date ranges.`);
   }
 
+  const incompleteDay = closingDayGap(periodTo, close?.rawDate,
+    entries.reduce<string | undefined>((latest, row) => !latest || row.date > latest ? row.date : latest, undefined),
+    [...asArray(valueAt(statement, ["CreDtTm"])), ...asArray(valueAt(parsed, ["Document", "BkToCstmrStmt", "GrpHdr", "CreDtTm"]))]);
   return {
     statement_metadata: {
+      ...(incompleteDay ? { incomplete_day: incompleteDay } : {}),
       statement_id: sourceTextAt(statement, ["Id"]),
       iban: accountIban,
       currency: accountCurrency,
@@ -635,7 +695,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
       bank_name: sourceTextAt(statement, ["Acct", "Svcr", "FinInstnId", "Nm"]),
       period: { from: periodFrom, to: periodTo },
       opening_balance: openingBalance,
-      closing_balance: closingBalance,
+      closing_balance: close?.balance,
     },
     entries,
     summary: summarizeEntries(entries),

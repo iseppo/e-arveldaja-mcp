@@ -59,7 +59,7 @@ export interface SaveAutoBookingRulePayload extends AccountingRuleScope {
 }
 import { projectWorkflowResponse, remapHiddenGranularTool, remapHiddenGranularWorkflowEnvelope, workflowFromAccountingInboxPayload, type WorkflowEnvelope } from "../workflow-response.js";
 import { createPublicWorkflowStateDetail, WorkflowStateStoreError, type PublicWorkflowStateDetail } from "../workflow-state-store.js";
-import { runAccountingInboxDryRunPipeline } from "./accounting-inbox-autopilot-service.js";
+import { incompleteDayNotice, runAccountingInboxDryRunPipeline } from "./accounting-inbox-autopilot-service.js";
 import {
   buildCamtReviewAcknowledgementExecuteResponse,
   buildCamtReviewAcknowledgementPrepareResponse,
@@ -80,8 +80,9 @@ import { resolveOwnCompanyIdentifiers } from "./own-company-identity.js";
 import { extractReceiptFieldsFromText } from "./receipt-extraction.js";
 import { CAMT_MAX_FILE_SIZE, normalizeAccountIdentity } from "../camt/executor.js";
 import { camtDateDay, countCamtStatements, preflightCamt053Xml } from "../camt/parser.js";
+import type { CamtStatementMetadata } from "../camt/types.js";
 import { groupCamtStatementFiles, type CamtStatementFingerprint } from "../camt/statement-duplicates.js";
-import { findSupersededFiles, groupByDigest, type DigestedFile } from "../file-digest-groups.js";
+import { coveredBy, findSupersededFiles, groupByDigest, type DigestedFile } from "../file-digest-groups.js";
 import {
   buildBankDimensionCandidates,
   normalizeIban,
@@ -141,6 +142,7 @@ interface InboxFileCandidate {
   modified_at: string;
   size_bytes: number;
   detected_iban?: string;
+  incomplete_day?: CamtStatementMetadata["incomplete_day"];
   /** CAMT only: "analyzed" (hashed, statement read), "hash_only" (hashed, the
    * statement period/account could not be analyzed), "not_analyzed". */
   analysis?: "analyzed" | "hash_only" | "not_analyzed" | "not_a_statement";
@@ -433,6 +435,7 @@ export async function analyzeInboxCamtFiles(
   // when its account and period could be read.
   const analyzed = new Map<number, {
     fingerprint: CamtStatementFingerprint;
+    incompleteDay?: CamtStatementMetadata["incomplete_day"];
     statement?: { from: string; to: string; currency: string };
     notAStatement?: boolean;
     /** Movement identities of an analyzed statement (multiset). */
@@ -466,6 +469,7 @@ export async function analyzeInboxCamtFiles(
       break;
     }
     let accountKey: string | undefined;
+    let incompleteDay: CamtStatementMetadata["incomplete_day"];
     let period: { from: string; to: string } | undefined;
     let statement: { from: string; to: string; currency: string } | undefined;
     let identities: string[] | undefined;
@@ -475,6 +479,7 @@ export async function analyzeInboxCamtFiles(
       const preflight = preflightCamt053Xml(snapshot.text());
       if (preflight.ok) {
         const { statement_metadata: metadata, entries } = preflight.value;
+        incompleteDay = metadata.incomplete_day;
         const identity = normalizeAccountIdentity(metadata.iban);
         const currency = metadata.currency ?? "EUR";
         const entryDates = entries.map(entry => entry.date).sort();
@@ -504,6 +509,7 @@ export async function analyzeInboxCamtFiles(
         ...(period !== undefined ? { period } : {}),
       },
       ...(statement !== undefined ? { statement } : {}),
+      ...(incompleteDay ? { incompleteDay } : {}),
       ...(notAStatement ? { notAStatement } : {}),
       ...(identities !== undefined ? { identities } : {}),
       ...(acknowledgementIdentities !== undefined ? { acknowledgementIdentities } : {}),
@@ -521,12 +527,31 @@ export async function analyzeInboxCamtFiles(
   const grouped = new Map(groupCamtStatementFiles([...analyzed.values()].map(entry => entry.fingerprint)).map(info => [info.index, info]));
   // A statement whose every movement is in another kept statement of the same
   // account and a containing period is superseded by it (byte copies excluded).
-  const superseded = findSupersededFiles([...analyzed.values()].flatMap(entry => {
+  const statements = [...analyzed.values()].flatMap(entry => {
     const { fingerprint } = entry;
     if (grouped.get(fingerprint.index)!.duplicate_of !== undefined) return [];
     if (entry.identities === undefined || fingerprint.accountKey === undefined || fingerprint.period === undefined) return [];
-    return [{ ...fingerprint, scopeKey: fingerprint.accountKey, identities: entry.identities }];
-  }));
+    return [{ ...fingerprint, scopeKey: fingerprint.accountKey, period: fingerprint.period,
+      identities: entry.identities, partialDay: entry.incompleteDay?.date,
+      creationDay: entry.incompleteDay?.reason === "early_creation"
+        ? entry.incompleteDay.incomplete_from ?? entry.incompleteDay.date : undefined }];
+  });
+  // A partial export can never displace a final statement. Resolve final
+  // statements first, then consider partials from the latest day backwards.
+  // Only a retained file can cover another, so every link is direct.
+  const complete = statements.filter(file => !file.partialDay);
+  const superseded = findSupersededFiles(complete);
+  const retained = complete.filter(file => !superseded.has(file.index)).sort((a, b) => a.path.localeCompare(b.path));
+  const partials = statements.filter(file => file.partialDay)
+    .sort((a, b) => b.partialDay!.localeCompare(a.partialDay!) || a.path.localeCompare(b.path));
+  for (const file of partials) {
+    const cover = file.identities.length > 0 && retained.find(other =>
+      other.scopeKey === file.scopeKey && other.period.from <= file.period.from && other.period.to >= file.period.to &&
+      other.period.to >= file.partialDay! && (!other.partialDay || (other.creationDay !== undefined && other.creationDay > file.partialDay!)) &&
+      coveredBy(file.identities, other.identities));
+    if (cover) superseded.set(file.index, cover.index);
+    else retained.push(file);
+  }
   // B3b: the statements kept for import, so a journal-review acknowledgement
   // applies only to a movement that occurs once across all of them.
   recordRetainedCamtStatements(
@@ -565,6 +590,7 @@ export async function analyzeInboxCamtFiles(
       ...(info.stands_in_for !== undefined ? { stands_in_for: info.stands_in_for } : {}),
       ...(covered !== undefined ? { covers: covered } : {}),
       ...(statement !== undefined && info.duplicate_of === undefined ? { statement } : {}),
+      ...(entry.incompleteDay ? { incomplete_day: entry.incompleteDay } : {}),
       ...(info.overlaps_with !== undefined ? { overlaps_with: info.overlaps_with } : {}),
     };
   });
@@ -994,7 +1020,7 @@ export function buildRecommendedSteps(params: {
       recommended: true,
       suggested_args: { file_path: file.path },
       missing_inputs: [],
-      reason: `Detected CAMT statement ${file.name}. Start with a read-only parse so the user sees what will be imported.${standInNote}`,
+      reason: `Detected CAMT statement ${file.name}. Start with a read-only parse so the user sees what will be imported.${standInNote}${file.incomplete_day ? " " + file.incomplete_day.message : ""}`,
     });
 
     const dimensionId = resolveSuggestedCamtDimensionId(file, defaults);
@@ -1010,7 +1036,7 @@ export function buildRecommendedSteps(params: {
         execute: false,
       },
       missing_inputs: missingInputs,
-      reason: `${buildCamtImportReason(file, dimensionId, defaults)}${standInNote}`,
+      reason: `${buildCamtImportReason(file, dimensionId, defaults)}${standInNote}${file.incomplete_day ? " " + file.incomplete_day.message : ""}`,
     });
   }
 
@@ -1184,6 +1210,8 @@ function buildUserSummary(params: {
     `Found ${params.camtFiles.length} CAMT file(s), ${params.wiseFiles.length} Wise CSV file(s), ` +
     `and ${params.receiptFolders.length} receipt folder(s).`
   );
+  const notice = incompleteDayNotice(params.camtFiles);
+  if (notice) parts.push(notice);
   if (params.camtDuplicateCount > 0) {
     parts.push(`${params.camtDuplicateCount} CAMT file(s) are byte-identical copies of another and are left out of the steps.`);
   }
@@ -1366,6 +1394,7 @@ function publicInboxFile(
     ...(file.stands_in_for !== undefined ? { stands_in_for: file.stands_in_for } : {}),
     ...(file.covers !== undefined ? { covers: file.covers } : {}),
     ...(file.statement !== undefined ? { statement: file.statement } : {}),
+    ...(file.incomplete_day ? { incomplete_day: file.incomplete_day } : {}),
     ...(file.overlaps_with !== undefined ? { overlaps_with: file.overlaps_with } : {}),
   };
 }
@@ -1671,6 +1700,9 @@ function buildPreparedInboxPayload(
       "Ask only the questions listed under questions, and always start with the recommendation.",
       "Run dry-run steps before any execute=true mutation.",
       "Summarize work as: done automatically, needs one decision, and needs accountant review.",
+      ...(incompleteDayNotice(prepared.camtFiles)
+        ? ["Show the incomplete_day warning for each retained CAMT file. Known rows can be imported after approval. Obtain a final statement including that day before treating it as covered."]
+        : []),
       ...(prepared.camtOverlap.duplicate_count > 0 || prepared.camtOverlap.overlap_pair_count > 0
         ? ["CAMT files marked coverage=duplicate are byte-identical copies of the camt_files entry named by duplicate_of; they are listed for transparency only. Importing one is harmless but unnecessary, and the user may still import one explicitly. Statements listed in overlaps_with are both kept: rows in the overlap are deduplicated on import, and reference-less rows there may surface as possible-duplicate review."]
         : []),

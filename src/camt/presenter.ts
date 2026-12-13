@@ -730,7 +730,9 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
 
   const warnings: CompactWarning[] = (data.statementBalanceCheck?.check?.warnings ?? [])
     .map(message => ({ code: "closing_balance", message }));
-  if (data.statementBalanceCheck?.comparisonUnavailable) {
+  if (meta.incomplete_day) {
+    warnings.push({ code: "camt_incomplete_day", message: meta.incomplete_day.message });
+  } else if (data.statementBalanceCheck?.comparisonUnavailable) {
     const { check, notes } = data.statementBalanceCheck;
     warnings.push({ code: "closing_balance_unverified", message: [...(check?.notes ?? []), ...notes].join(" ") });
   } else if (data.statementBalanceCheck?.observedClosing) {

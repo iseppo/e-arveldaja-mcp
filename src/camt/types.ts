@@ -27,6 +27,14 @@ export interface CamtStatementMetadata {
   };
   opening_balance?: CamtBalance;
   closing_balance?: CamtBalance;
+  incomplete_day?: {
+    date: string;
+    created_at?: string;
+    /** First day potentially affected, in the statement clock, for a future-dated end. */
+    incomplete_from?: string;
+    reason: "early_creation" | "partial_period" | "partial_balance" | "invalid_creation_time";
+    message: string;
+  };
 }
 
 export interface ParsedCamtEntry {

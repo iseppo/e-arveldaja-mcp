@@ -4846,6 +4846,93 @@ describe("accounting_inbox CAMT duplicates and overlaps", () => {
   const resolvedPath = (context: ReturnType<typeof createTestRuntimeSafetyContext>, ref: string) =>
     context.fileReferenceStore.resolveBound(ref, { kind: "file", operation: FILE_REFERENCE_OPERATIONS.camt }).canonicalPath;
 
+  it("reports an incomplete CAMT day on scan, parse and import without withholding the listed rows", async () => {
+    const xml = withEntries({ from: "2026-09-03", to: "2026-09-03" })
+      .replace("<Stmt>", "<Stmt><CreDtTm>2026-09-03T11:00:00+03:00</CreDtTm>");
+    const workspace = await workspaceWith([{ name: "statement.xml", xml, mtime: NEWER }]);
+    const { scan, dryRun } = setup();
+    const scanned = await scan(workspace);
+    const partial = scanned.detected_inputs.camt_files[0].incomplete_day;
+    expect(partial).toMatchObject({ date: "2026-09-03", message: expect.stringContaining("2026-09-03") });
+    expect(scanned.user_summary).toContain("2026-09-03");
+    expect(scanned.assistant_guidance.join(" ")).toContain("incomplete_day");
+    expect(camtStepRefs(scanned)).toHaveLength(2);
+    const { autopilot, workflow } = await dryRun(workspace);
+    for (const tool of ["parse_camt053", "import_camt053"]) {
+      const step = autopilot.executed_steps.find((s: { tool: string }) => s.tool === tool);
+      expect(step.preview.incomplete_day).toEqual(partial);
+      expect(step.summary).toContain("2026-09-03");
+      if (tool === "import_camt053") expect(step.preview.created_count).toBe(1);
+    }
+    expect(autopilot.user_summary).toContain("2026-09-03");
+    expect(workflow.summary).toContain("2026-09-03");
+  });
+
+  it("does not suppress a final statement when a partial export has the same known rows", async () => {
+    const full = withEntries({ from: "2026-09-03", to: "2026-09-03" });
+    const partial = full.replace("<Stmt>", "<Stmt><CreDtTm>2026-09-03T11:00:00+03:00</CreDtTm>");
+    const workspace = await workspaceWith([
+      { name: "partial.xml", xml: partial, mtime: NEWER },
+      { name: "final.xml", xml: full, mtime: OLDER },
+    ]);
+    const { scan, dryRun } = setup();
+    const payload = await scan(workspace);
+    expect(payload.detected_inputs.camt_files[1].coverage).toBeUndefined();
+    expect(payload.detected_inputs.camt_files[0].covers).toBeUndefined();
+    expect(payload.detected_inputs.camt_files[0].superseded_by).toBe(1);
+    expect(camtStepRefs(payload)).toHaveLength(2);
+    expect(payload.user_summary).not.toContain("2026-09-03");
+    expect(payload.assistant_guidance.join(" ")).not.toContain("incomplete_day");
+    expect((await dryRun(workspace)).autopilot.user_summary).not.toContain("2026-09-03");
+  });
+
+  it("uses only the latest containing partial export and keeps its closing-day warning", async () => {
+    const partial = (date: string) => withEntries({ from: "2026-09-03", to: date })
+      .replace("<Stmt>", `<Stmt><CreDtTm>${date}T11:00:00+03:00</CreDtTm>`);
+    const workspace = await workspaceWith([
+      { name: "first.xml", xml: partial("2026-09-03"), mtime: NEWER },
+      { name: "middle.xml", xml: partial("2026-09-04"), mtime: NEWER },
+      { name: "latest.xml", xml: partial("2026-09-05"), mtime: OLDER },
+    ]);
+    const { scan, dryRun } = setup();
+    const payload = await scan(workspace);
+    const files = payload.detected_inputs.camt_files;
+    expect(files[2]).toMatchObject({ covers: [0, 1], incomplete_day: { date: "2026-09-05" } });
+    expect(files.slice(0, 2)).toMatchObject([{ superseded_by: 2 }, { superseded_by: 2 }]);
+    expect(camtStepRefs(payload)).toHaveLength(2);
+    for (const summary of [payload.user_summary, (await dryRun(workspace)).autopilot.user_summary]) {
+      expect(summary).toContain("2026-09-05");
+      expect(summary).not.toMatch(/2026-09-0[34]/);
+    }
+  });
+
+  it("does not mistake a later requested end for a later export", async () => {
+    const xml = (to: string) => withEntries({ from: "2026-09-01", to })
+      .replace("<Stmt>", "<Stmt><CreDtTm>2026-09-03T11:00:00+03:00</CreDtTm>");
+    const workspace = await workspaceWith([
+      { name: "short.xml", xml: xml("2026-09-03"), mtime: OLDER },
+      { name: "future.xml", xml: xml("2026-09-05"), mtime: NEWER },
+    ]);
+    const payload = await setup().scan(workspace);
+    expect(payload.camt_overlap.superseded_count).toBeUndefined();
+    expect(payload.user_summary).toContain("2026-09-03");
+    expect(payload.user_summary).toContain("2026-09-05");
+  });
+
+  it("keeps same-day partials, uncovered movements and a shorter final statement", async () => {
+    const partial = withEntries({ from: "2026-09-03", to: "2026-09-05" })
+      .replace("<Stmt>", "<Stmt><CreDtTm>2026-09-05T11:00:00+03:00</CreDtTm>");
+    const workspace = await workspaceWith([
+      { name: "first.xml", xml: partial, mtime: NEWER },
+      { name: "second.xml", xml: partial.replace("T11:", "T12:"), mtime: NEWER },
+      { name: "missing.xml", xml: partial.replaceAll("2026-09-05", "2026-09-04").replace("DUP-REF-1", "OTHER"), mtime: NEWER },
+      { name: "final.xml", xml: withEntries({ from: "2026-09-03", to: "2026-09-03" }), mtime: OLDER },
+    ]);
+    const payload = await setup().scan(workspace);
+    expect(camtStepRefs(payload)).toHaveLength(8);
+    expect(payload.camt_overlap.superseded_count).toBeUndefined();
+  });
+
   it("leaves a byte-identical copy out of the steps and binds the kept file's step refs to its bytes", async () => {
     const xml = withEntries();
     const workspace = await workspaceWith([

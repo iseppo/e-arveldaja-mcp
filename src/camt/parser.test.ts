@@ -1,6 +1,44 @@
 import { describe, it, expect } from "vitest";
 import { countCamtStatements, parseCamt053Xml, preflightCamt053Xml } from "./parser.js";
 
+describe("CAMT closing day coverage", () => {
+  const creation = "2026-12-10T11:25:27.515+02:00";
+  function parse(created: string, end = "2026-12-10T23:59:59.999+02:00", group?: string, balanceTime?: string) {
+    const header = group ? `<GrpHdr><CreDtTm>${group}</CreDtTm></GrpHdr>` : "";
+    const stamp = created ? `<CreDtTm>${created}</CreDtTm>` : "";
+    const period = end ? `<FrToDt><ToDtTm>${end}</ToDtTm></FrToDt>` : "";
+    return parseCamt053Xml(`<Document><BkToCstmrStmt>${header}<Stmt>${stamp}${period}
+      <Acct><Id><IBAN>EE001</IBAN></Id></Acct>
+      <Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="EUR">12</Amt>
+      <CdtDbtInd>CRDT</CdtDbtInd><Dt>${balanceTime ? `<DtTm>${balanceTime}</DtTm>` : "<Dt>2026-12-10</Dt>"}</Dt></Bal>
+      </Stmt></BkToCstmrStmt></Document>`).statement_metadata;
+  }
+  it("uses the earlier statement or envelope even if the requested period runs through midnight", () => {
+    for (const meta of [parse(creation), parse("", undefined, creation), parse(creation, undefined, "2026-12-11T08:00:00+02:00"),
+      parse("2026-12-11T08:00:00+02:00", undefined, creation), parse(creation, "2026-12-10"), parse(creation, "")]) {
+      expect(meta.incomplete_day).toMatchObject({ date: "2026-12-10", created_at: creation });
+      expect(meta.closing_balance?.amount).toBe(12);
+    }
+  });
+  it("checks the actual closing timestamp and offset even on later exports", () => {
+    expect(parse("2026-12-11T09:00:00+02:00", "", undefined, creation).incomplete_day?.reason).toBe("partial_balance");
+    expect(parse("2026-12-11T09:00:00+02:00", undefined, undefined, creation).incomplete_day?.reason).toBe("partial_balance");
+    const balanceTime = "2026-12-10T23:59:59+02:00";
+    expect(parse("2026-12-11T00:15:00+04:00", "", undefined, balanceTime).incomplete_day).toBeDefined();
+    expect(parse("2026-12-10T22:15:00Z", "", undefined, balanceTime).incomplete_day).toBeUndefined();
+  });
+
+  it("uses the statement offset, preserves local clock comparisons and notices partial end times", () => {
+    expect(parse("2026-12-10T22:00:00Z").incomplete_day).toBeUndefined();
+    expect(parse("2026-12-11T00:15:00+04:00").incomplete_day).toBeDefined();
+    expect(parse("2026-12-10T00:15:00+04:00").incomplete_day?.incomplete_from).toBe("2026-12-09");
+    expect(parse("2026-12-10T11:00:00", "2026-12-10").incomplete_day).toBeDefined();
+    expect(parse("2026-12-11T00:00:00", "2026-12-10T15:00:00").incomplete_day).toBeDefined();
+    expect(parse("bad timestamp").incomplete_day?.reason).toBe("invalid_creation_time");
+    expect(parse("").incomplete_day).toBeUndefined();
+  });
+});
+
 const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
 <Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.02">
   <BkToCstmrStmt>

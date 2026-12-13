@@ -161,7 +161,7 @@ describe("CAMT incomplete EUR comparison", () => {
     const data = makeData(0);
     data.planHandle = undefined;
     data.statementBalanceCheck = await runStatementBalanceCheck(api,
-      { amount: 50, currency: "EUR", date: "2026-02-28" }, undefined, 7, false, false, 0);
+      { iban: "EE001", period: {}, closing_balance: { amount: 50, currency: "EUR", date: "2026-02-28" } }, 7, false, false, 0);
     const full = renderCamtImportPayload({ ...data, mode: "DRY_RUN" });
     expect(full.statement_balance_check).toMatchObject({ difference: -50, comparison_unavailable: true, within_tolerance: null });
     const { summary } = renderCamtImportCompact({ data, mode: "DRY_RUN" });

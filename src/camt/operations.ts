@@ -107,17 +107,9 @@ class CamtOperationsImpl implements CamtOperations {
         .filter(descriptor => descriptor.entry.date <= balanceDate)
         .reduce((sum, descriptor) =>
           sum + (descriptor.entry.direction === "CRDT" ? descriptor.entry.amount : -descriptor.entry.amount), 0);
-    const balanceCheck = closingBalance
-      ? await runStatementBalanceCheck(
-          this.api,
-          closingBalance,
-          loaded.statement_metadata.period.to,
-          accountsDimensionsId,
-          false,   // dry run: compute + report, never persist
-          false,   // dry run: rows are not booked yet
-          pendingImportAmount,
-        )
-      : undefined;
+    const balanceCheck = await runStatementBalanceCheck(
+      this.api, loaded.statement_metadata, accountsDimensionsId, false, false, pendingImportAmount,
+    );
     const skipNote = interAccountSkipNote(projection);
     const statementBalanceCheck = balanceCheck && skipNote ? { ...balanceCheck, notes: [...balanceCheck.notes, skipNote] } : balanceCheck;
     const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs);

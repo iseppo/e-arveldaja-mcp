@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- CAMT imports flag statements generated before the final day ends. You can import the listed payments and preview a fresh export later. The server skips the provisional balance when reconciling and saving day-end balances.
 - Bank reconciliation checks competing transfers across the full date window and flags currency differences on either side. Currency corrections recheck the invoice, payment dates and prior FX entries.
 - Lightyear checks FIFO timestamps and account evidence. Distribution entries with conflicting journal evidence require review.
 - Transaction deletion checks the current draft under lock and warns if logging fails. The private audit log records selected transaction fields and supports company export and sale recovery filters.

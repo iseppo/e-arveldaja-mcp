@@ -3582,6 +3582,55 @@ describe("camt import — statement closing-balance tripwire", () => {
 </Document>`;
   }
 
+  it.each([
+    { source: "Stmt", dateOnly: false, hasClose: true },
+    { source: "GrpHdr", dateOnly: true, hasClose: true },
+    { source: "Stmt", dateOnly: true, hasClose: false },
+  ])("imports entries but never compares or saves a partial day ($source, dateOnly=$dateOnly, CLBD=$hasClose)", async ({ source, dateOnly, hasClose }) => {
+    const creation = "<CreDtTm>2026-02-28T11:25:00+02:00</CreDtTm>";
+    let xml = camtXmlWithClosingBalance()
+      .replace("<Stmt>", source === "GrpHdr" ? `<GrpHdr>${creation}</GrpHdr><Stmt>` : "<Stmt>")
+      .replace("</Id>", source === "Stmt" ? `</Id>${creation}` : "</Id>")
+      .replace("<ToDtTm>2026-02-28T23:59:59+02:00</ToDtTm>", dateOnly
+        ? "<ToDt>2026-02-28</ToDt>" : "<ToDtTm>2026-02-28T23:59:59.999+02:00</ToDtTm>");
+    if (!hasClose) xml = xml.replace(/<Bal>[\s\S]*?<\/Bal>/, "");
+    const args = { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 };
+    mockedResolveFileInput.mockResolvedValue({ path: args.file_path });
+    mockedReadFile.mockResolvedValue(xml);
+    const { api, handler } = setupCamtTool();
+    api.transactions.create.mockResolvedValue({ created_object_id: 9001 });
+
+    const preview = parseToolPayload<CamtImportFullPayload>((await handler(args)).content[0]!.text);
+    expect(preview.mode).toBe("DRY_RUN");
+    const slim = parseToolPayload<CamtImportSlimPayload>((await handler({ ...args, detail: "compact" })).content[0]!.text);
+    expect(slim.detail).toBe("compact");
+    const dry = await createCamtOperations(api, createTestRuntimeSafetyContext()).prepareImport({
+      source: { file_path: args.file_path }, accountsDimensionsId: 7, dateFrom: undefined, dateTo: undefined,
+    });
+    if (!dry.ok) throw new Error("prepare failed");
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: dry.value });
+    expect(api.transactions.create).not.toHaveBeenCalled();
+    expect(readStatementBalances()).toEqual([]);
+    const result = await handler({ ...args, execute: true, plan_handle: preview.plan_handle });
+    const executed = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
+    expect(executed.mode).toBe("EXECUTED");
+    expect(api.transactions.create).toHaveBeenCalledTimes(1);
+    resetStatementBalanceCache();
+    expect.soft(readStatementBalances()).toEqual([]);
+    for (const payload of [preview, slim, executed]) {
+      expect.soft(payload.statement_metadata).toMatchObject({ incomplete_day: { date: "2026-02-28" } });
+      expect.soft(payload.statement_balance_check).toMatchObject({
+        persisted: false, comparison_unavailable: true, notes: expect.arrayContaining([expect.any(String)]),
+      });
+      expect.soft(payload.statement_balance_check?.difference).toBeUndefined();
+      expect.soft(payload.statement_balance_check?.within_tolerance).toBeUndefined();
+    }
+    expect.soft(dry.value.statementBalanceCheck?.check).toBeUndefined();
+    const codes = summary.warnings?.map(w => w.code) ?? [];
+    expect(codes).toContain("camt_incomplete_day");
+    expect(codes).not.toContain("closing_balance");
+  });
+
   it.each([["CRDT", 12], ["DBIT", -12]] as const)("persists a %s USD close even when a PROJECT row has no EUR valuation", async (direction, amount) => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(camtXmlWithClosingBalance().replaceAll("EUR", "USD").replace("CRDT", direction));
@@ -3618,7 +3667,8 @@ describe("camt import — statement closing-balance tripwire", () => {
   ] as const)("classifies a failed comparison without copying upstream text (%s)", async (error, expected) => {
     const { api } = setupCamtTool();
     api.readonly.getAccountDimensions.mockRejectedValueOnce(error);
-    const check = await runStatementBalanceCheck(api, { amount: 10, currency: "EUR", date: "2026-02-28" }, undefined, 7, false, false);
+    const check = await runStatementBalanceCheck(api, { iban: "EE001", period: {},
+      closing_balance: { amount: 10, currency: "EUR", date: "2026-02-28" } }, 7, false, false);
     expect(check?.notes.join(" ")).toContain(expected);
     expect(check?.notes.join(" ")).not.toContain("private");
   });

@@ -71,7 +71,7 @@ import {
 import { isRecord } from "../record-utils.js";
 import { hasRetainedCamtStatement, retainedCamtMovementOccurrences } from "./statement-context.js";
 import type {
-  CamtBalance,
+  CamtStatementMetadata,
   CamtImportProjection,
   CamtParseResult,
   CamtPreflightResult,
@@ -577,15 +577,19 @@ export function issueCamtPlan(
  */
 export async function runStatementBalanceCheck(
   api: ApiContext,
-  closing: CamtBalance,
-  fallbackDate: string | undefined,
+  statement: CamtStatementMetadata,
   accountsDimensionsId: number,
   persist: boolean,
   isExecute: boolean,
   /** Dry run: signed sum of the would-create entries, so the tripwire can fire before execute. */
   pendingImportAmount?: number,
 ): Promise<StatementBalanceCheckResult | undefined> {
-  const balanceDate = closing.date ?? camtDateDay(fallbackDate);
+  if (statement.incomplete_day) {
+    return { persisted: false, comparisonUnavailable: true, notes: [statement.incomplete_day.message] };
+  }
+  const closing = statement.closing_balance;
+  if (!closing) return undefined;
+  const balanceDate = closing.date ?? camtDateDay(statement.period.to);
   if (!balanceDate) return undefined;   // no anchor date → cannot reconcile
 
   const currency = closing.currency ?? "EUR";
@@ -981,16 +985,11 @@ export async function executeCamtImport(
 
   // Run after the mutations so the freshly-imported (still PROJECT) rows are
   // reflected in the expected balance, and persist the closing balance.
-  const statementBalanceCheck = withInterAccountSkipNote(loaded.statement_metadata.closing_balance
-    ? await runStatementBalanceCheck(
-        api,
-        loaded.statement_metadata.closing_balance,
-        loaded.statement_metadata.period.to,
-        accountsDimensionsId,
-        executionReport.status === "completed" && completedIndices.size > 0,
-        true,   // execute: rows are booked, so the tolerance warning is real
-      )
-    : undefined, projection);
+  const statementBalanceCheck = withInterAccountSkipNote(await runStatementBalanceCheck(
+    api, loaded.statement_metadata, accountsDimensionsId,
+    executionReport.status === "completed" && completedIndices.size > 0,
+    true,
+  ), projection);
 
   return {
     ok: true,

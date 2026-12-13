@@ -97,6 +97,22 @@ describe("process_bank_input", () => {
     expect(text).not.toContain("delegated_tool");
   });
 
+  it("keeps the CAMT incomplete-day warning through preparation and execution of known rows", async () => {
+    const { handler, api } = setup();
+    const file_path = inlineXml(fixtureCamtXml().replace("<Stmt>", `<Stmt>
+      <CreDtTm>2026-02-01T11:00:00+02:00</CreDtTm>
+      <FrToDt><FrDtTm>2026-02-01T00:00:00</FrDtTm><ToDtTm>2026-02-01T23:59:59</ToDtTm></FrToDt>`));
+    const dry = parse(await handler({ mode: "prepare", file_path }));
+    expect(dry.summary.status).toBe("ready_for_approval");
+    const done = parse(await handler({ mode: "execute", file_path, plan_handle: dry.summary.plan_handle }));
+    expect(api.transactions.create).toHaveBeenCalledTimes(1);
+    for (const result of [dry, done]) {
+      expect(result.summary.warnings).toContainEqual(expect.objectContaining({
+        code: "camt_incomplete_day", message: expect.stringContaining("2026-02-01"),
+      }));
+    }
+  });
+
   it("prepends the active v0.22.0 bank release notice to a CAMT flow response, unwrapped", async () => {
     // Pinned in-window date (window is [2026-07-19, 2026-10-19)) so this
     // assertion is deterministic and not wall-clock-dependent.

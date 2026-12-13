@@ -34,6 +34,8 @@ User-facing phases:
 3. Ask for one approval decision.
 4. Import and offer reconciliation.
 
+Before approval and after import, check for `camt_incomplete_day` in the warnings or `incomplete_day` in statement metadata. Show the date and creation time if available. Later payments may be missing even when the file says 23:59:59. The listed rows can still be imported after approval. The server skips the closing balance check and does not save that balance. Before closing the day or month, get a fresh statement covering that day after it ends and preview it for duplicates. A preview with no new rows cannot prove that a partial day is complete.
+
 ## Arguments
 
 Use exactly one statement source. If missing or ambiguous, ask the owner before proceeding.

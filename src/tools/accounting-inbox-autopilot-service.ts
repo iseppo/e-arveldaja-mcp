@@ -440,6 +440,23 @@ function wiseReviewRecommendation(review: WiseImportPreview["ownershipReviews"][
   }
 }
 
+/** A scan and its dry runs may report the same day. Keep one notice even
+ * when import is skipped or every known movement is already in the ledger. */
+export function incompleteDayNotice(filesOrPreviews: readonly unknown[]): string {
+  const dates = new Set<string>();
+  for (const value of filesOrPreviews) {
+    if (!isRecord(value) || value.coverage === "superseded" || value.coverage === "duplicate") continue;
+    const warning = recordAt(value, "incomplete_day");
+    const date = warning && stringAt(warning, "date");
+    const from = warning && stringAt(warning, "incomplete_from");
+    const isoDay = /^\d{4}-\d{2}-\d{2}$/;
+    if (date && isoDay.test(date)) dates.add(from && isoDay.test(from) ? `${from} through ${date}` : date);
+  }
+  return dates.size
+    ? `CAMT coverage may be incomplete for ${[...dates].sort().join(", ")}. Import the listed rows after approval and check a final statement including those dates before closing the period.`
+    : "";
+}
+
 function summarizeAutopilotToolResult(
   tool: string,
   value: unknown,
@@ -449,9 +466,11 @@ function summarizeAutopilotToolResult(
       const parsed = value as CamtParseResult;
       const entryCount = parsed.summary.entry_count;
       const duplicateCount = parsed.summary.duplicate_count;
+      const partial = parsed.statement_metadata.incomplete_day;
       return {
-        summary: `Parsed CAMT preview with ${entryCount} entries and ${duplicateCount} duplicate hint(s) inside the statement.`,
+        summary: `Parsed CAMT preview with ${entryCount} entries and ${duplicateCount} duplicate hint(s) inside the statement.${partial ? " " + partial.message : ""}`,
         preview: {
+          ...(partial ? { incomplete_day: partial } : {}),
           entry_count: entryCount,
           duplicate_count: duplicateCount,
           iban: parsed.statement_metadata.iban,
@@ -461,6 +480,7 @@ function summarizeAutopilotToolResult(
     }
     case "import_camt053": {
       const preview = value as CamtImportPreview;
+      const partial = preview.projection.statementMetadata?.incomplete_day;
       const createdCount = preview.createdCount;
       const skippedCount = preview.projection.skipped.length;
       const errorCount = preview.errorCount;
@@ -472,8 +492,9 @@ function summarizeAutopilotToolResult(
       const held = preview.projection.skipped.filter(row => row.allocation_unverified || (row.skip_code && CAMT_HOLD_SKIP_CODES.includes(row.skip_code)));
       const heldClause = held.length ? ` (${held.length} held for review)` : "";
       return {
-        summary: `CAMT dry run would create ${createdCount} transaction(s), skip ${skippedCount}${heldClause}${journalReviewClause(journalReviewCount)}, raise ${reviewCount} possible duplicate review item(s), and report ${errorCount} error(s).`,
+        summary: `CAMT dry run would create ${createdCount} transaction(s), skip ${skippedCount}${heldClause}${journalReviewClause(journalReviewCount)}, raise ${reviewCount} possible duplicate review item(s), and report ${errorCount} error(s).${partial ? " " + partial.message : ""}`,
         preview: {
+          ...(partial ? { incomplete_day: partial } : {}),
           created_count: createdCount,
           skipped_count: skippedCount,
           possible_duplicate_count: reviewCount,
@@ -1114,6 +1135,10 @@ export async function runAccountingInboxDryRunPipeline({
     hasReviewFollowUp: needsAccountantReview.length > 0,
   });
 
+  const notice = incompleteDayNotice([...prepared.camtFiles, ...executedSteps.map(step => step.preview)]);
+  const runSummary = doneAutomatically.length > 0
+    ? `Ran ${executedSteps.length} safe dry-run step(s) automatically.`
+    : "No safe dry-run steps could be completed automatically yet.";
   return {
     executed_step_count: executedSteps.length,
     skipped_step_count: skippedSteps.length,
@@ -1127,8 +1152,6 @@ export async function runAccountingInboxDryRunPipeline({
     review_page: { total: needsAccountantReview.length, complete: !prepared.scan.truncated },
     next_question: nextQuestion,
     next_recommended_action: nextRecommendedAction,
-    user_summary: doneAutomatically.length > 0
-      ? `Ran ${executedSteps.length} safe dry-run step(s) automatically. ${needsOneDecision.length} small decision(s) and ${needsAccountantReview.length} review item(s) remain.`
-      : `No safe dry-run steps could be completed automatically yet. ${needsOneDecision.length} small decision(s) and ${needsAccountantReview.length} review item(s) remain.`,
+    user_summary: `${runSummary} ${needsOneDecision.length} small decision(s) and ${needsAccountantReview.length} review item(s) remain.${notice ? " " + notice : ""}`,
   };
 }
