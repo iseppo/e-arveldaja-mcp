@@ -1,3 +1,8 @@
+import { saleLedgerScope, saleCreateRecoveryFor, saleCreateIntent, postSaleWithRecovery } from "../../sales/create-recovery.js";
+import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
+import type { CreateSaleInvoiceRequest } from "../../types/mutations.js";
+import type { PlanRecord } from "../../plan-store.js";
+import { withSaleInvoiceLock } from "../../sales/invoice-lock.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../../mcp-compat.js";
@@ -8,7 +13,7 @@ import { logAudit } from "../../audit-log.js";
 import { toolError } from "../../tool-error.js";
 import { decodeInvoiceStatusCritical } from "../../api/critical-codecs.js";
 import { toolResponse } from "../../tool-response.js";
-import { lifecycleHandler } from "./lifecycle-handler.js";
+import { lifecycleHandler, uncertainLifecycle } from "./lifecycle-handler.js";
 import { applyListView, viewParam } from "../../list-views.js";
 import { validateSaleInvoiceItemDimensions } from "../../account-validation.js";
 import { cachedCompanyVatStatus, type ResolvedCompanyVatStatus, type ResolvedVatStatus } from "../../company-vat-status.js";
@@ -221,7 +226,7 @@ export function isSaleInvoiceNotConfirmedError(error: unknown): boolean {
 const NO_PARALLEL_UPDATE_CONFIRM =
   "Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed).";
 
-export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): void {
+export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, runtime?: RuntimeSafetyContext): void {
   // =====================
   // SALE INVOICES
   // =====================
@@ -286,7 +291,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
     if (dimErrors.length > 0) {
       return toolError({ error: "Account validation failed", details: dimErrors });
     }
-    const result = await api.saleInvoices.create({
+    const payload: CreateSaleInvoiceRequest = {
       ...params,
       number_suffix: params.number_suffix ?? "",
       cl_currencies_id: params.cl_currencies_id ?? "EUR",
@@ -295,7 +300,19 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
       show_client_balance: params.show_client_balance ?? false,
       notes: tagNotes(params.notes),
       items,
-    });
+    };
+    const intent = { ...saleCreateIntent(payload as unknown as PlanRecord), standalone: true };
+    const posted = runtime ? await saleCreateRecoveryFor(runtime).withLock(await saleLedgerScope(runtime, api), async session => {
+      api.saleInvoices.invalidateListCache();
+      return postSaleWithRecovery(api, payload, intent, await api.saleInvoices.listAll(), session);
+    }) : { result: await api.saleInvoices.create(payload) };
+    if (!posted.result) {
+      if (posted.attempted) logAudit({ tool: "create_sale_invoice", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice",
+        summary: "Sale invoice create outcome unknown", details: { clients_id: params.clients_id, marker: posted.recovery?.marker } });
+      return toolError({ error: "Invoice may already exist. Check the client and date. Reconcile via manage_sale_invoice prepare create using release_indeterminate before retrying.",
+        category: "sale_invoice_create_indeterminate", retry: "never", mutation_may_have_occurred: true, recovery: posted.recovery });
+    }
+    const result = posted.result;
     logAudit({
       tool: "create_sale_invoice", action: "CREATED", entity_type: "sale_invoice",
       entity_id: result.created_object_id,
@@ -321,7 +338,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
   registerTool(server, "update_sale_invoice", `Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first. The answer carries vat_check from a fresh readback (e-arveldaja can keep VAT that was asked to be removed) and warns when the payment reference changed. ${NO_PARALLEL_UPDATE_CONFIRM}`, {
     id: coerceId.describe("Invoice ID"),
     data: jsonObjectInput.describe("Object with fields to update. items use the create_sale_invoice item shape (custom_title at most 200 characters; vat_rate 0 = no VAT)."),
-  }, { ...mutate, title: "Update Sale Invoice" }, async ({ id, data }) => {
+  }, { ...mutate, title: "Update Sale Invoice" }, ({ id, data }) => withSaleInvoiceLock(id, async () => {
     const parsed = desandboxAllStrings(parseJsonObject(data, "data"));
     // Fresh read: the status gate must not act on a cached snapshot.
     api.saleInvoices.invalidateListCache();
@@ -411,14 +428,16 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
       extra: { vat_check, ...(refChange.change ? { bank_ref_number_changed: refChange.change } : {}) },
       raw: result,
     });
-  });
+  }));
 
-  registerTool(server, "delete_sale_invoice", "Delete a sales invoice", idParam.shape, { ...destructive, title: "Delete Sale Invoice" }, lifecycleHandler("delete_sale_invoice", "Deleted", "sale_invoice", (id) => api.saleInvoices.delete(id)));
+  registerTool(server, "delete_sale_invoice", "Delete a sales invoice", idParam.shape, { ...destructive, title: "Delete Sale Invoice" }, lifecycleHandler("delete_sale_invoice", "Deleted", "sale_invoice", (id) => withSaleInvoiceLock(id, () => api.saleInvoices.delete(id))));
 
-  registerTool(server, "confirm_sale_invoice", `Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice. ${NO_PARALLEL_UPDATE_CONFIRM} Warns when confirming changed the payment reference (re-download the PDF before sending).`, idParam.shape, { ...destructive, title: "Confirm Sale Invoice" }, async ({ id }) => {
+  registerTool(server, "confirm_sale_invoice", `Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice. ${NO_PARALLEL_UPDATE_CONFIRM} Warns when confirming changed the payment reference (re-download the PDF before sending).`, idParam.shape, { ...destructive, title: "Confirm Sale Invoice" }, ({ id }) => withSaleInvoiceLock(id, async () => {
     // Best-effort reads around the confirm: only for the reference-change warning.
     const before = await readBackSaleInvoice(api, id);
-    const result = await api.saleInvoices.confirm(id);
+    let result;
+    try { result = await api.saleInvoices.confirm(id); }
+    catch (error) { return uncertainLifecycle("confirm_sale_invoice", "sale_invoice", id, error); }
     logAudit({
       tool: "confirm_sale_invoice", action: "CONFIRMED", entity_type: "sale_invoice", entity_id: id,
       summary: `Confirmed sale invoice ${id}`,
@@ -435,11 +454,11 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
       ...(refChange.change ? { extra: { bank_ref_number_changed: refChange.change } } : {}),
       raw: result,
     });
-  });
+  }));
 
   registerTool(server, "invalidate_sale_invoice",
     "Return a confirmed sale invoice to draft status for editing. Required before delete_sale_invoice against a CONFIRMED invoice. RPS § 10: corrections must stay traceable — record why and what replaces it.",
-    idParam.shape, { ...mutate, title: "Invalidate Sale Invoice" }, lifecycleHandler("invalidate_sale_invoice", "Invalidated", "sale_invoice", (id) => api.saleInvoices.invalidate(id)));
+    idParam.shape, { ...mutate, title: "Invalidate Sale Invoice" }, lifecycleHandler("invalidate_sale_invoice", "Invalidated", "sale_invoice", (id) => withSaleInvoiceLock(id, () => api.saleInvoices.invalidate(id))));
 
   registerTool(server, "get_sale_invoice_delivery_options", "Get available delivery methods for a sales invoice (e-invoice or email)", idParam.shape, { ...readOnly, title: "Get Sale Invoice Delivery Options" }, async ({ id }) => {
     const result = await api.saleInvoices.getDeliveryOptions(id);
@@ -454,7 +473,9 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext): vo
     email_subject: z.string().optional().describe("Email subject"),
     email_body: z.string().optional().describe("Email body"),
   }, { ...send, title: "Send Sale Invoice" }, async ({ id, ...request }) => {
-    const result = await api.saleInvoices.sendEinvoice(id, request);
+    let result;
+    try { result = await withSaleInvoiceLock(id, () => api.saleInvoices.sendEinvoice(id, request)); }
+    catch (error) { return uncertainLifecycle("send_sale_invoice", "sale_invoice", id, error); }
     logAudit({
       tool: "send_sale_invoice", action: "SENT", entity_type: "sale_invoice", entity_id: id,
       summary: `Sent sale invoice ${id}`,

@@ -49,13 +49,13 @@ describe("textHazardSignals (tool-side adapter)", () => {
   });
 
   it("P2 E2: a leader-only table cell raises text_layer_value_lost; a leader inside a text cell does not", async () => {
-    const page = (text: string) => ({ text, pageCount: 1, result: { pages: [{ pageNum: 1, text, width: 600, height: 800, textItems: [] }], totalPages: 1 } }) as never;
+    const page = (text: string) => ({ text, pageCount: 1, result: { pages: [{ pageNum: 1, text, width: 600, height: 800, textItems: [{ text, x: 5, y: 1, width: 320, height: 10 }] }], totalPages: 1 } }) as never;
     expect(await textHazardSignals(page("Arve kuupäev    ....................    Kogusumma (EUR)    1,87 €"), "EUR", "/nonexistent.pdf")).toEqual({ text_layer_value_lost: true });
     expect(await textHazardSignals(page("Total ........ 13,60"), "EUR", "/nonexistent.pdf")).toEqual({});
   });
 
-  it("raises nothing on a parse with no pages", async () => {
-    expect(await textHazardSignals({ text: "Kreeditarve", pageCount: 0 } as never, undefined, "/nonexistent.pdf")).toEqual({});
+  it("requires readable buyer evidence when no pages were parsed", async () => {
+    expect(await textHazardSignals({ text: "Kreeditarve", pageCount: 0 } as never, undefined, "/nonexistent.pdf")).toEqual({ buyer_ownership_unverified: true });
   });
 
   it("builds the packet from the parse pages exactly as the reading harness does", async () => {

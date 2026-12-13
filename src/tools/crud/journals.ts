@@ -7,7 +7,7 @@ import { readOnly, create, mutate, destructive } from "../../annotations.js";
 import { logAudit } from "../../audit-log.js";
 import { toolError } from "../../tool-error.js";
 import { toolResponse } from "../../tool-response.js";
-import { lifecycleHandler } from "./lifecycle-handler.js";
+import { equityReviewParam, lifecycleHandler, uncertainLifecycle } from "./lifecycle-handler.js";
 import { isNotFoundHttpError } from "../../http-client.js";
 import { applyListView, viewParam } from "../../list-views.js";
 import { validatePostingDimensions } from "../../account-validation.js";
@@ -40,7 +40,7 @@ import {
 } from "./shared.js";
 import { isMutationIndeterminate } from "../../mutation-outcome.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../../api/journals.api.js";
-import { acquireEquityLock, equityJournalGuardApplies, evaluateEquityJournalPolicy, withEquityLock } from "../../equity-journal-policy.js";
+import { acquireEquityLock, equityJournalGuardApplies, evaluateEquityJournalPolicy, evaluateJournalRemoval, type EquityPolicyFlags, withEquityLock } from "../../equity-journal-policy.js";
 
 // The JournalsApi boundary refuses the same titles; checking here first keeps
 // the tool's structured error and hint instead of a generic HTTP error.
@@ -253,6 +253,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     ),
     block_on_duplicate: z.boolean().optional().describe("Refuse creation when a bank posting looks like an already-booked duplicate (default false: warn only)."),
     share_capital_change_confirmed: shareCapitalConfirmedParam,
+    equity_review_acknowledged: equityReviewParam,
     dividend_over_limit_acknowledged: dividendAcknowledgedParam,
     equity_exception_handle: equityExceptionHandleParam,
   }, { ...create, title: "Create Journal" }, async (rawParams) => {
@@ -276,18 +277,6 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     // The equity check through the create holds the connection's equity lock (Astra rr1 A1).
     const releaseEquityLock = await acquireEquityLock(api, equityJournalGuardApplies(postings, accounts, params.cl_currencies_id));
     try {
-      // Equity guards (src/equity-journal-policy.ts), shared with update/confirm.
-      const equity = await evaluateEquityJournalPolicy(api, accounts, {
-        postings,
-        effective_date: params.effective_date,
-        cl_currencies_id: params.cl_currencies_id,
-        share_capital_change_confirmed: params.share_capital_change_confirmed,
-        dividend_over_limit_acknowledged: params.dividend_over_limit_acknowledged,
-        equity_exception_handle: params.equity_exception_handle,
-        stage: "create",
-      }, runtimeSafetyContext);
-      if (!equity.ok) return toolError(equity.refusal);
-      const equityWarnings = equity.warnings;
       const isEurJournal = (params.cl_currencies_id ?? "EUR").toUpperCase() === "EUR";
 
       // Cross-mechanism duplicate guard (Task 5): consult only when at least one
@@ -385,11 +374,28 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
         }
       }
 
+      // Equity guards (src/equity-journal-policy.ts), shared with update/confirm.
+      const equity = await evaluateEquityJournalPolicy(api, accounts, {
+        postings,
+        clients_id: params.clients_id,
+        document_number: params.document_number,
+        effective_date: params.effective_date,
+        cl_currencies_id: params.cl_currencies_id,
+        share_capital_change_confirmed: params.share_capital_change_confirmed,
+        dividend_over_limit_acknowledged: params.dividend_over_limit_acknowledged,
+        equity_review_acknowledged: params.equity_review_acknowledged,
+        equity_exception_handle: params.equity_exception_handle,
+        stage: "create",
+      }, runtimeSafetyContext);
+      if (!equity.ok) return toolError(equity.refusal);
+      const equityWarnings = equity.warnings;
+
       // Tool-only flags never reach the API payload.
       const {
         block_on_duplicate: _blockOnDuplicate,
         share_capital_change_confirmed: _shareCapitalConfirmed,
         dividend_over_limit_acknowledged: _dividendAcknowledged,
+        equity_review_acknowledged: _equityReview,
         equity_exception_handle: _equityExceptionHandle,
         ...journalFields
       } = params;
@@ -510,9 +516,10 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     id: coerceId.describe("Journal ID"),
     data: jsonObjectInput.describe("Object with fields to update."),
     share_capital_change_confirmed: shareCapitalConfirmedParam,
+    equity_review_acknowledged: equityReviewParam,
     dividend_over_limit_acknowledged: dividendAcknowledgedParam,
     equity_exception_handle: equityExceptionHandleParam,
-  }, { ...mutate, title: "Update Journal" }, async ({ id, data, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
+  }, { ...mutate, title: "Update Journal" }, async ({ id, data, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_review_acknowledged, equity_exception_handle }) => {
     const parsed = desandboxAllStrings(parseJsonObject(data, "data"));
     const titleError = journalTitleLengthError(parsed.title);
     if (titleError) return titleError;
@@ -554,7 +561,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       }
       // A draft whose ledger-bearing fields change meets the same equity guards
       // as create_journal, evaluated on the merged draft. A title-only edit is not.
-      const guarded = !isConfirmed && (parsed.postings !== undefined || parsed.effective_date !== undefined || parsed.cl_currencies_id !== undefined);
+      const guarded = !isConfirmed && ["postings", "effective_date", "cl_currencies_id", "currency_rate", "clients_id", "subclients_id"]
+        .some(field => parsed[field] !== undefined);
       const accounts = guarded ? await api.readonly.getAccounts() : undefined;
       const mergedPostings = livePostings((parsed.postings as Posting[] | undefined) ?? current.postings);
       const mergedCurrency = (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id;
@@ -564,11 +572,14 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
         async () => {
           if (accounts !== undefined) {
             const equity = await evaluateEquityJournalPolicy(api, accounts, {
+              ...current,
+              ...parsed,
               postings: mergedPostings,
               effective_date: String(parsed.effective_date ?? current.effective_date),
               cl_currencies_id: mergedCurrency,
               share_capital_change_confirmed,
               dividend_over_limit_acknowledged,
+              equity_review_acknowledged,
               equity_exception_handle,
               stage: "update",
               entity_id: id,
@@ -597,16 +608,30 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     });
   });
 
-  registerTool(server, "delete_journal", "Delete a journal entry", idParam.shape, { ...destructive, title: "Delete Journal" }, lifecycleHandler("delete_journal", "Deleted", "journal", (id) => api.journals.delete(id)));
+  const removalParams = { ...idParam.shape, equity_review_acknowledged: equityReviewParam, equity_exception_handle: equityExceptionHandleParam };
+  function guardedRemoval(action: "delete" | "invalidate") {
+    return ({ id, ...flags }: { id: number } & EquityPolicyFlags) => withJournalLock(api, id, () => withEquityLock(api, true, async () => {
+      api.journals.invalidateListCache();
+      const journal = await api.journals.get(id);
+      if (journal?.id !== id) return toolError("Journal identity could not be verified. Nothing was changed.");
+      const equity = await evaluateJournalRemoval(api, journal, `${action}_journal`, id, flags, runtimeSafetyContext);
+      if (!equity.ok) return toolError(equity.refusal);
+      return lifecycleHandler(`${action}_journal`, action === "delete" ? "Deleted" : "Invalidated", "journal",
+        key => api.journals[action](key), equity.exceptions)({ id });
+    }));
+  }
+
+  registerTool(server, "delete_journal", "Delete a journal entry", removalParams, { ...destructive, title: "Delete Journal" }, guardedRemoval("delete"));
 
   registerTool(server, "confirm_journal",
     "Confirm/register a journal entry. IRREVERSIBLE — use invalidate_journal to reverse if needed. " +
     "A draft meets the create_journal equity guards (share capital, retained-earnings floor) before it is registered.", {
     ...idParam.shape,
     share_capital_change_confirmed: shareCapitalConfirmedParam,
+    equity_review_acknowledged: equityReviewParam,
     dividend_over_limit_acknowledged: dividendAcknowledgedParam,
     equity_exception_handle: equityExceptionHandleParam,
-  }, { ...destructive, title: "Confirm Journal" }, async ({ id, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
+  }, { ...destructive, title: "Confirm Journal" }, async ({ id, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_review_acknowledged, equity_exception_handle }) => {
     return withJournalLock(api, id, async () => {
       // Fresh read under the journal lock: the guard must see the draft as it will be registered.
       api.journals.invalidateListCache();
@@ -620,23 +645,27 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           let exceptions: string[] = [];
           if (accounts !== undefined) {
             const equity = await evaluateEquityJournalPolicy(api, accounts, {
+              ...journal,
               postings: livePostings(journal.postings),
-              effective_date: journal.effective_date,
-              cl_currencies_id: journal.cl_currencies_id,
               share_capital_change_confirmed,
               dividend_over_limit_acknowledged,
+              equity_review_acknowledged,
               equity_exception_handle,
               stage: "confirm",
               entity_id: id,
-              document_number: journal.document_number,
             }, runtimeSafetyContext);
             if (!equity.ok) return { refusal: equity.refusal };
             warnings = equity.warnings;
             exceptions = equity.exceptions;
           }
-          return { result: await api.journals.confirm(id), warnings, exceptions };
+          try {
+            return { result: await api.journals.confirm(id), warnings, exceptions };
+          } catch (error) {
+            return { uncertain: uncertainLifecycle("confirm_journal", "journal", id, error) };
+          }
         });
       if ("refusal" in outcome) return toolError(outcome.refusal);
+      if (outcome.uncertain) return outcome.uncertain;
       const { result, warnings, exceptions } = outcome;
       logAudit({
         tool: "confirm_journal", action: "CONFIRMED", entity_type: "journal", entity_id: id,
@@ -663,53 +692,22 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     { ...destructive, title: "Batch Confirm Journals" },
     async ({ ids, reason }) => {
       const unique = [...new Set(ids)];
-      // Bulk pre-fetch via listAllCached so a 500-ID batch doesn't make 500 serial
-      // GET calls (~50s at 10 req/sec). Falls back to per-ID lookup for IDs not
-      // present in the aggregate (e.g. brand-new journals created after the
-      // cache was populated).
-      const allJournals = await api.journals.listAllCached();
-      const byId = new Map(allJournals.filter(j => j.id != null).map(j => [j.id!, j]));
+      // A cached list can say "registered" after an invalidation elsewhere.
+      // Use one fresh detail read under the journal lock for both status and postings.
       const results: BatchConfirmJournalResult[] = [];
       let accounts: Account[] | undefined;
       for (const id of unique) {
-        // Pre-check lets us categorize already-registered journals (which the API
-        // rejects) separately from real failures, matching the delete-batch shape.
-        let alreadyRegistered = false;
-        const cachedJournal = byId.get(id);
-        if (cachedJournal) {
-          alreadyRegistered = cachedJournal.registered === true;
-        } else {
-          try {
-            const existing = await api.journals.get(id);
-            alreadyRegistered = existing.registered === true;
-          } catch (error: unknown) {
-            const message = error instanceof Error ? error.message : String(error);
-            const isNotFound = isNotFoundHttpError(error);
-            results.push({
-              id,
-              status: isNotFound ? "skipped_missing" : "lookup_failed",
-              error: message,
-            });
-            continue;
-          }
-        }
-        if (alreadyRegistered) {
-          results.push({
-            id,
-            status: "skipped_already_confirmed",
-            error: "Journal is already registered — nothing to confirm.",
-          });
-          continue;
-        }
         // Equity guards with no flags: an exception is confirmed alone with confirm_journal.
         // A guarded draft holds the connection's equity lock from its check through its confirm (Astra rr1 A1).
         let releaseEquityLock: () => void = () => {};
+        let readingJournal = true;
         // The journal lock (Astra full2 A2) spans the fresh read through the confirm.
         const releaseJournalLock = await acquireJournalLock(api, id);
         try {
           // Fresh read of this journal only; the 500-id batch keeps the list cache (Fable A6).
           api.journals.invalidateItemCache(id);
           const journal = await api.journals.get(id);
+          readingJournal = false;
           if (journal.registered === true) {
             releaseJournalLock();
             results.push({ id, status: "skipped_already_confirmed", error: "Journal is already registered — nothing to confirm." });
@@ -719,9 +717,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           releaseEquityLock = await acquireEquityLock(api,
             equityJournalGuardApplies(livePostings(journal.postings), accounts, journal.cl_currencies_id));
           const equity = await evaluateEquityJournalPolicy(api, accounts, {
+            ...journal,
             postings: livePostings(journal.postings),
-            effective_date: journal.effective_date,
-            cl_currencies_id: journal.cl_currencies_id,
             stage: "confirm",
             entity_id: id,
             // No runtime: this tool never returns an equity_exception_handle (Fable A4).
@@ -740,7 +737,11 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
         } catch (error: unknown) {
           releaseEquityLock();
           releaseJournalLock();
-          results.push({ id, status: "lookup_failed", error: error instanceof Error ? error.message : String(error) });
+          results.push({
+            id,
+            status: readingJournal && isNotFoundHttpError(error) ? "skipped_missing" : "lookup_failed",
+            error: error instanceof Error ? error.message : String(error),
+          });
           continue;
         }
         try {
@@ -798,5 +799,5 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
 
   registerTool(server, "invalidate_journal",
     "Invalidate (reverse) a confirmed journal entry. Returns it to unconfirmed status for editing or deletion. RPS § 10: corrections must stay traceable — tell the user to record why the entry was reversed and what replaces it.",
-    idParam.shape, { ...mutate, title: "Invalidate Journal" }, lifecycleHandler("invalidate_journal", "Invalidated", "journal", (id) => api.journals.invalidate(id)));
+    removalParams, { ...mutate, title: "Invalidate Journal" }, guardedRemoval("invalidate"));
 }

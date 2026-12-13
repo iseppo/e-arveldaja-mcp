@@ -1,6 +1,6 @@
 {
   "by_code": {
-    "ANY": 1518,
+    "ANY": 1517,
     "UNTYPED_PAYLOAD": 178
   },
   "errors": {
@@ -234,7 +234,7 @@
       "ANY": 333
     },
     "src/tools/pdf-workflow.test.ts": {
-      "ANY": 15
+      "ANY": 14
     },
     "src/tools/purchase-vat-defaults.test.ts": {
       "ANY": 5
@@ -295,6 +295,6 @@
       "ANY": 9
     }
   },
-  "total": 1696,
+  "total": 1695,
   "version": 1
 }

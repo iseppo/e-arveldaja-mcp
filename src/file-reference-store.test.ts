@@ -185,6 +185,21 @@ describe("FileReferenceStore", () => {
     expect(counter).toBe(2);
   });
 
+  it("gives a rescan a fresh binding without renewing or evicting the first", () => {
+    let now = 0;
+    const store = new FileReferenceStore({ getActiveScope: createTestRuntimeSafetyContext().getActiveScope, now: () => now });
+    const input = { canonicalPath: "/tmp/rescan.csv", kind: "file" as const, operation: FILE_REFERENCE_OPERATIONS.wise };
+    const first = store.issue(input);
+    now = FILE_REFERENCE_TTL_MS - 1;
+    const fresh = store.issue(input, { refreshNearExpiry: true });
+    expect(fresh).not.toBe(first);
+    expect(store.issue(input, { refreshNearExpiry: true })).toBe(fresh);
+    expect(store.resolve(first, input)).toBe(input.canonicalPath);
+    now++;
+    expect(() => store.resolve(first, input)).toThrowError(new FileReferenceStoreError("file_reference_expired"));
+    expect(store.resolve(fresh, input)).toBe(input.canonicalPath);
+  });
+
   it("binds every runtime scope dimension", () => {
     const mutations = [
       { connectionIndex: 1 },

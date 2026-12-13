@@ -26,6 +26,14 @@ function withinDateWindow(date: string | undefined, anchor: string, windowDays: 
   return Number.isFinite(diff) && diff <= windowDays * 86_400_000;
 }
 
+/** Shared by ledger matching and projected sibling invoices in receipt batches. */
+export function matchesPurchaseAmountDate(
+  gross: number | undefined, date: string | undefined, candidateGross: number, candidateDate?: string,
+): boolean {
+  return gross !== undefined && Math.abs(gross - candidateGross) <= 0.02 &&
+    (candidateDate === undefined || withinDateWindow(date, candidateDate, SAME_AMOUNT_DATE_WINDOW_DAYS));
+}
+
 export interface MissingDocumentsFilters {
   date_from?: string;
   date_to?: string;
@@ -266,9 +274,7 @@ export function detectDuplicatePurchaseInvoice(
     ? filtered.filter(inv => normalizeInvoiceNumberForComparison(inv.number) === normalizedInvoiceNumber)
     : [];
   const candidateSameAmountDateMatches = gross_price !== undefined
-    ? filtered.filter(inv =>
-      inv.gross_price !== undefined && Math.abs(inv.gross_price - gross_price) <= 0.02 &&
-      (invoice_date === undefined || withinDateWindow(inv.create_date, invoice_date, SAME_AMOUNT_DATE_WINDOW_DAYS)))
+    ? filtered.filter(inv => matchesPurchaseAmountDate(inv.gross_price, inv.create_date, gross_price, invoice_date))
     : [];
 
   // Also look at invalidated/deleted invoices for the candidate so the caller
@@ -281,10 +287,7 @@ export function detectDuplicatePurchaseInvoice(
     const numberMatch = normalizedInvoiceNumber
       ? normalizeInvoiceNumberForComparison(inv.number) === normalizedInvoiceNumber
       : false;
-    const amountMatch = gross_price !== undefined &&
-      inv.gross_price !== undefined &&
-      Math.abs(inv.gross_price - gross_price) <= 0.02 &&
-      (invoice_date === undefined || withinDateWindow(inv.create_date, invoice_date, SAME_AMOUNT_DATE_WINDOW_DAYS));
+    const amountMatch = gross_price !== undefined && matchesPurchaseAmountDate(inv.gross_price, inv.create_date, gross_price, invoice_date);
     return numberMatch || amountMatch;
   });
 

@@ -42,6 +42,7 @@ export function credentialImportFingerprint(
       storage_scope: projection.storageScope,
       overwrite: projection.overwrite,
       profile: projection.profile ?? null,
+      profile_warning: projection.profileWarning ?? null,
       legacy_exposure_keys_removed: projection.legacyExposureKeysRemoved,
       target: projection.target,
       action: projection.action,
@@ -99,6 +100,7 @@ export function buildCredentialImportPlanInput(args: {
     liveSnapshot: {
       target: projection.target,
       action: projection.action,
+      ...(projection.profileWarning ? { profile_warning: projection.profileWarning } : {}),
       destination_exists: projection.destinationExists,
       company_name: projection.companyName,
       profile: projection.profile ?? null,
@@ -127,6 +129,7 @@ export function buildCredentialImportPlanInput(args: {
         action: projection.action,
         company_name: projection.companyName,
         verified_at: projection.verifiedAt,
+        ...(projection.profileWarning ? { profile_warning: projection.profileWarning } : {}),
         profile: projection.profile ?? null,
         legacy_exposure_keys_removed: projection.legacyExposureKeysRemoved,
       },

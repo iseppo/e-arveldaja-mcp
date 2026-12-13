@@ -63,7 +63,8 @@ function reverseChargeTransport() {
   };
   const api = {
     purchaseInvoices: new PurchaseInvoicesApi(client as unknown as HttpClient),
-    journals: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },
+    readonly: { getVatInfo: async () => ({}) },
+    journals: { connectionFingerprint: "reverse-charge", listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },
   } as unknown as ApiContext;
   return { api, writes, read: () => structuredClone(stored) };
 }

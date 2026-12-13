@@ -173,7 +173,7 @@ describe("runAccountingInboxDryRunPipeline", () => {
     expect(reviews.map(item => item.resolver_input)).toEqual([undefined, undefined]);
     expect(reviews.map(item => item.summary)).toEqual([
       "CAMT row 2026-06-20 12.83 was not created: an existing journal may already book it (camt_journal_posting_review).",
-      "CAMT row 2026-02-04 95 was not created: a previous release imported its statement entry only in part.",
+      "CAMT row 2026-02-04 95 was not created: a previous import may already cover some or all of this entry.",
     ]);
     expect(reviews[0]!.recommendation).toContain("journal 28424939");
     expect(reviews[1]!.recommendation).toContain("imported only in part");
@@ -927,6 +927,15 @@ describe("runAccountingInboxDryRunPipeline", () => {
     expect(ownershipOnly.needs_accountant_review[0]!.recommendation).toContain("imported as an unconfirmed ordinary bank row");
     expect(ownershipOnly.needs_accountant_review[0]!.recommendation).toContain("confirm_own_transfer_ids");
 
+    for (const code of ["wise_movement_requires_review", "wise_activity_csv_conflict", "wise_leg_unconfirmed", "wise_imported_row_no_longer_completed"]) {
+      const result = await run([review("TRANSFER-2", code)]);
+      const step = result.executed_steps[0]!;
+      expect(step.preview).toMatchObject({ needs_review: 1, blocking_review_count: 0 });
+      const card = approvalPreviewFromDryRunStep(step);
+      expect(card).toBeDefined();
+      expect(JSON.stringify(card)).not.toContain("unconfirmed ordinary rows");
+      expect(result.needs_accountant_review[0]?.recommendation).not.toContain("Resolve this transfer as described");
+    }
     const mixed = await run([review("TRANSFER-1", "wise_transfer_ownership_unverified"), review("TRANSFER-2", "a_code_added_later")]);
     expect(mixed.executed_steps[0]!.preview).toMatchObject({ needs_review: 2, blocking_review_count: 1 });
     expect(approvalPreviewFromDryRunStep(mixed.executed_steps[0]!)).toBeUndefined();
@@ -1040,6 +1049,37 @@ describe("runAccountingInboxDryRunPipeline", () => {
         operations: mockOperations({ prepareCamtImport }),
       });
     }
+
+    it.each(["camt_lossy_identity_ambiguous", "camt_marker_conflict_review", "camt_marker_identity_unfit"])("shows %s as a hold", async skip_code => {
+      const result = await run([camtPreview([{
+        date: "2026-02-02", amount: 50, skip_code, duplicate_transaction_ids: [], reason: "Check marker",
+      }])]);
+      expect(result.needs_accountant_review).toHaveLength(1);
+      expect(result.needs_accountant_review[0]?.recommendation).toBe("Check marker");
+      expect(result.executed_steps[0]?.preview).toMatchObject({ held_count: 1 });
+      expect(result.executed_steps[0]?.summary).toContain("1 held");
+    });
+
+    it("routes an unverified existing allocation to review without inviting another booking", async () => {
+      const result = await run([camtPreview([{
+        date: "2026-03-02", amount: 185, duplicate_transaction_ids: [1, 2], allocation_unverified: true,
+        reason: "Check individual amounts. Do not rebook.",
+      }])]);
+      expect(result.needs_accountant_review).toHaveLength(1);
+      expect(result.needs_accountant_review[0]?.summary).toContain("existing");
+      expect(result.needs_accountant_review[0]?.recommendation).toContain("Do not rebook");
+      expect(result.executed_steps[0]?.preview).toMatchObject({ held_count: 1 });
+    });
+
+    it("explains an unverified batch without claiming a legacy import or suggesting acknowledgement", async () => {
+      const result = await run([camtPreview([{
+        date: "2026-03-02", amount: 50, skip_code: "camt_unsplit_entry", duplicate_transaction_ids: [],
+        reason: "held", review_note: "Compare with the statement.",
+      }])]);
+      expect(result.needs_accountant_review[0]?.summary).toContain("batch");
+      expect(result.needs_accountant_review[0]?.recommendation).toContain("Compare with the statement.");
+      expect(result.needs_accountant_review[0]?.resolver_input).toBeUndefined();
+    });
 
     it("merges the same referenced leg raised by two files into one item with seen_in_steps", async () => {
       const result = await run([camtPreview([journalRow()]), camtPreview([journalRow()])]);

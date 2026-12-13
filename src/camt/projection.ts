@@ -6,6 +6,7 @@ import {
   buildDuplicateLookup,
   buildPossibleDuplicateLookup,
   camtMovementIdentity,
+  exactUnsplitCoverage,
   findDuplicateTransactionIds,
   findExactKeyOccurrences,
   findLossyIdentityConflicts,
@@ -86,15 +87,19 @@ function enrichWithDuplicates(
 
 const CAMT_DUPLICATE_JOURNAL_CONFLICT = "camt_duplicate_journal_conflict";
 const CAMT_NATIVE_IMPORT_MATCH = "camt_native_import_match";
-const CAMT_PARTIAL_LEGACY_REASON = "Partially imported by a previous release; needs review";
+const CAMT_PARTIAL_LEGACY_REASON = "Possible prior batch import; needs review";
 export const CAMT_MARKER_IDENTITY_UNFIT = "camt_marker_identity_unfit";
 export const CAMT_MARKER_CONFLICT_REVIEW = "camt_marker_conflict_review";
 export const CAMT_LOSSY_IDENTITY_AMBIGUOUS = "camt_lossy_identity_ambiguous";
+export const CAMT_UNSPLIT_ENTRY = "camt_unsplit_entry";
+export const CAMT_LEGACY_AMOUNT_MISMATCH = "camt_legacy_amount_mismatch";
 /** Skip codes of rows held for review: neither created nor skipped as duplicates. */
 export const CAMT_HOLD_SKIP_CODES: readonly string[] = [
   CAMT_MARKER_IDENTITY_UNFIT,
   CAMT_MARKER_CONFLICT_REVIEW,
   CAMT_LOSSY_IDENTITY_AMBIGUOUS,
+  CAMT_UNSPLIT_ENTRY,
+  CAMT_LEGACY_AMOUNT_MISMATCH,
 ];
 
 function journalCoverageSkip(entry: ParsedCamtEntry, coverage: Exclude<CamtJournalCoverage, { kind: "none" }>): CamtSkippedRow {
@@ -277,7 +282,8 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
   const clientCache: ClientResolutionCache = { byCode: new Map(), byName: new Map() };
   const possibleDuplicateLookup = buildPossibleDuplicateLookup(existingTransactions, accountsDimensionsId);
   const duplicateLookup = buildDuplicateLookup(existingTransactions, accountsDimensionsId);
-  const partialLegacyEntries = findPartialLegacyEntries(parsed.entries, duplicateLookup, accountsDimensionsId);
+  const partialLegacyEntries = findPartialLegacyEntries(parsed.entries, duplicateLookup, accountsDimensionsId, possibleDuplicateLookup);
+  const ledgerById = new Map(existingTransactions.map(row => [row.id, row]));
   const lossyIdentityConflicts = findLossyIdentityConflicts(parsed.entries, duplicateLookup, accountsDimensionsId);
   // Computed once per import: may a counterparty IBAN be left out of the marker?
   const ibanOmissionEvidence = camtIbanOmissionEvidence(input.journalCoverage.bankAccounts, parsed.statement_metadata.iban);
@@ -290,15 +296,67 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     await reportProgress(index, filteredEntries.length);
     const batchDuplicateKey = buildBatchDuplicateKey(entry);
 
+    // A legacy alias proves this movement must not be re-created, but its
+    // allocated amount can be wrong even if every old leg exists and the
+    // entire batch balances. Drafts need this warning before confirmation.
+    const mismatch = !entry.review_note && entry.legacy_identities?.some(old => old.amount !== entry.amount)
+      ? entry.duplicate_transaction_ids.map(id => ledgerById.get(id)).find(row =>
+        row && (row.cl_currencies_id ?? "EUR") === entry.currency && row.amount !== entry.amount &&
+        entry.legacy_identities?.some(old => old.amount === row.amount))
+      : undefined;
+    if (mismatch) {
+      const note = `Transaction ${mismatch.id} stores ${mismatch.amount.toFixed(2)} ${entry.currency} instead of ${entry.amount.toFixed(2)} ${entry.currency} on ${entry.date}. Check the whole batch against the statement and correct the existing allocation after owner approval. Do not confirm an incorrect draft or import it again.`;
+      skipped.push({
+        date: entry.date, amount: entry.amount, bank_reference: entry.bank_reference,
+        duplicate_transaction_ids: entry.duplicate_transaction_ids,
+        movement_identity: camtMovementIdentity(entry),
+        reason: note, review_note: note, skip_code: CAMT_LEGACY_AMOUNT_MISMATCH,
+      });
+      continue;
+    }
     if (partialLegacyEntries.has(entry)) {
+      // With no bank reference even an identical-looking stored payment is
+      // only a candidate. Expose the corroborated IDs for reconciliation.
+      const candidates = entry.bank_reference ? [] : findPossibleDuplicateMatches(entry, possibleDuplicateLookup).map(row => row.id);
+      skipped.push({
+        date: entry.date,
+        amount: entry.amount,
+        bank_reference: entry.bank_reference,
+        duplicate_transaction_ids: candidates.length ? candidates : entry.duplicate_transaction_ids,
+        reason: CAMT_PARTIAL_LEGACY_REASON,
+        movement_identity: camtMovementIdentity(entry),
+        review_note: candidates.length
+          ? `Possible existing payment without a bank reference (transaction IDs ${candidates.join(", ")}). Compare each row with the statement. Do not rebook a covered payment.`
+          : `The ${entry.amount} ${entry.currency} ${entry.direction} row on ${entry.date} may belong to a batch a previous release imported only in part or with different amounts. Verify the whole batch against the ledger. Do not rebook a covered payment.`,
+      });
+      continue;
+    }
+    // An unverified batch never becomes a transaction. A historical split
+    // requires proof of each leg, including its registration if confirmed.
+    if (entry.review_note !== undefined) {
+      const coverage = lossyIdentityConflicts.has(batchDuplicateKey) ? undefined :
+        exactUnsplitCoverage(entry, duplicateLookup, accountsDimensionsId, ledgerById);
+      if (coverage && coverage.every(({ id, amount }) =>
+        checkCamtDuplicateRegistration({ ...entry, amount, duplicate_transaction_ids: [id] }, journalCoverage).kind === "covered")) {
+        skipped.push({
+          date: entry.date, amount: entry.amount, bank_reference: entry.bank_reference,
+          duplicate_transaction_ids: coverage.map(row => row.id),
+          allocation_unverified: true,
+          reason: `Existing transaction(s) ${coverage.map(row => row.id).join(", ")} cover the booked total, allocation unverified. Check the statement details and direction against the ledger before confirmation. Do not rebook.`,
+        });
+        continue;
+      }
+      const note = entry.duplicate_transaction_ids.length
+        ? `Transaction(s) ${entry.duplicate_transaction_ids.join(", ")} may already cover this held entry. Check the allocation and registration against the bank statement. Do not rebook an existing payment.`
+        : entry.review_note;
       skipped.push({
         date: entry.date,
         amount: entry.amount,
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: entry.duplicate_transaction_ids,
-        reason: CAMT_PARTIAL_LEGACY_REASON,
-        movement_identity: camtMovementIdentity(entry),
-        review_note: `The ${entry.amount} ${entry.currency} ${entry.direction} row on ${entry.date} belongs to a statement entry a previous release imported only in part: some of its old per-leg rows are in the ledger, others are not. It was not created; compare the ledger with the statement entry and book the missing amount manually.`,
+        reason: note,
+        review_note: note,
+        skip_code: CAMT_UNSPLIT_ENTRY,
       });
       continue;
     }
@@ -423,6 +481,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       skipped.push({
         date: entry.date,
         amount: entry.amount,
+        currency: entry.currency,
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: [],
         reason: `Own-account transfer ${entry.direction === "DBIT" ? "out to" : "in from"} bank dimension ${interAccountTransfer.counterparty_dimension_id} left out: ` +
@@ -476,6 +535,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     };
     descriptors.push({
       entry, payload, storedDescription, clientResolution, possibleDuplicateMatches, batchDuplicateKey,
+      ...(refLessOccurrence > 1 ? { refLessOccurrence } : {}),
       ...(rendering.truncated ? { description_truncated: rendering.truncated } : {}),
       ...(rendering.ibanOmitted ? { counterparty_iban_omitted: true as const } : {}),
       ...(interAccountTransfer ? { inter_account_transfer: interAccountTransfer } : {}),

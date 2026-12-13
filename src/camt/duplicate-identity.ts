@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { roundMoney } from "../money.js";
-import { centsKey } from "../money-cents.js";
+import { centsKey, exactCents } from "../money-cents.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
@@ -1111,6 +1111,7 @@ export function findPartialLegacyEntries(
   entries: ParsedCamtEntry[],
   lookup: DuplicateLookup,
   selectedDimensionId: number,
+  possible: PossibleDuplicateLookup,
 ): Set<ParsedCamtEntry> {
   const partial = new Set<ParsedCamtEntry>();
   const groups: ParsedCamtEntry[][] = [];
@@ -1119,6 +1120,33 @@ export function findPartialLegacyEntries(
     else groups[groups.length - 1]!.push(entry);
   }
   for (const group of groups) {
+    // Missing references have no exact key. Also, a formerly unsplit
+    // mixed-currency entry may carry the parent reference instead of any of
+    // the newly readable v08 leg references. An amount/date match is only
+    // grounds for review, never proof that the ledger covers the entry.
+    if (group.length > 1) {
+      const first = group[0]!;
+      // A referenced sibling with an exact current identity explains its
+      // own ledger row. A loose reference-only match or legacy alias cannot.
+      const explained = new Set<number>();
+      for (const entry of group) {
+        if (!entry.bank_reference || !entry.duplicate) continue;
+        const { current, lossy } = existingDuplicateKeysByKind(entry, selectedDimensionId);
+        const ids = new Set(current.filter(key => !lossy.has(key)).flatMap(key => lookup.byEntryKey.get(key) ?? []));
+        if (ids.size === 1) for (const id of ids) explained.add(id);
+      }
+      const candidate = (amount: number) => transactionTypesForDuplicateCompatibility(first).some(type =>
+        possible.byCandidateKey.get(buildPossibleDuplicateCandidateKey(first.date, type, first.currency, amount))
+          ?.some(row => !row.id || !explained.has(row.id)));
+      const refLessMatch = group.some(entry => !entry.bank_reference &&
+        (candidate(entry.amount) || entry.legacy_identities?.some(old => candidate(old.amount))));
+      const previouslyMixed = group.every(entry => entry.original_currency !== undefined) &&
+        group.some(entry => entry.original_currency !== first.original_currency);
+      if (refLessMatch || (previouslyMixed && candidate(group.reduce((sum, entry) => sum + exactCents(entry.amount), 0) / 100))) {
+        for (const entry of group) partial.add(entry);
+        continue;
+      }
+    }
     if (!group.some((entry) => entry.legacy_identities)) continue;
     const currentKeys = new Set(group.flatMap((entry) => existingDuplicateKeysByKind(entry, selectedDimensionId).current));
     const legacyLegs = group.flatMap((entry) => entry.legacy_identities
@@ -1164,6 +1192,67 @@ export function findPartialLegacyEntries(
     if (unexplained) for (const entry of sharing) partial.add(entry);
   }
   return partial;
+}
+
+/** GET type is always C. Older directionless markers signed the original
+ * type, so only a unique checksum match can establish their direction. */
+export function signedCamtDirection(row: Transaction): ParsedCamtEntry["direction"] | undefined {
+  const metadata = extractCamtDescriptionMetadata(row.description);
+  if (metadata.source_direction) return isTrustedCamtDescriptionMetadata(row, metadata) ? metadata.source_direction : undefined;
+  if (!metadata.entry_sig || metadata.poisoned) return undefined;
+  const debit = isTrustedCamtDescriptionMetadata({ ...row, type: "C" }, metadata);
+  const credit = isTrustedCamtDescriptionMetadata({ ...row, type: "D" }, metadata);
+  return debit === credit ? undefined : debit ? "DBIT" : "CRDT";
+}
+
+/** Prove coverage of a previously unsplit total or every historical leg.
+ * Each exact key must consume a distinct, correctly directed ledger row.
+ * Never infer coverage from a shared bank reference or the total alone. */
+export function exactUnsplitCoverage(
+  entry: ParsedCamtEntry,
+  lookup: DuplicateLookup,
+  selectedDimensionId: number,
+  ledgerById: ReadonlyMap<number | undefined, Transaction>,
+): Array<{ id: number; amount: number }> | undefined {
+  const legs = entry.legacy_identities;
+  if (!legs?.length) return undefined;
+  const idsFor = (leg: ParsedCamtEntry) => {
+    const { current, lossy } = existingDuplicateKeysByKind({ ...leg, legacy_identities: undefined }, selectedDimensionId);
+    return new Set(current.filter(key => !lossy.has(key)).flatMap(key => lookup.byEntryKey.get(key) ?? []));
+  };
+  const whole = idsFor(entry);
+  // An exact aggregate can already be in the ledger even when the bank's
+  // details contradict the total. Keep the contradiction in the review queue.
+  // Contradictory details can never prove a historical split.
+  if (!entry.legacy_coverage || legs.length === 1) {
+    if (whole.size !== 1) return undefined;
+    const [id] = whole;
+    if (id === undefined || entry.duplicate_transaction_ids.some(candidate => candidate !== id)) return undefined;
+    if (legs.length > 1 && legs.some(leg => [...idsFor({ ...entry, ...leg })].some(candidate => candidate !== id))) return undefined;
+    const row = ledgerById.get(id);
+    if (!row || signedCamtDirection(row) !== entry.direction || row.amount !== entry.amount) return undefined;
+    return [{ id, amount: entry.amount }];
+  }
+  const matched = new Map<number, number>();
+  const candidates = new Set<number>();
+  for (const leg of legs) {
+    const ids = idsFor({ ...entry, ...leg });
+    for (const id of ids) candidates.add(id);
+    const id = [...ids].find(id => !matched.has(id));
+    if (id !== undefined) matched.set(id, leg.amount);
+  }
+  if (whole.size === 1 && candidates.size === 0) {
+    matched.set([...whole][0]!, entry.amount);
+  } else if (entry.legacy_coverage !== "aggregate_or_split" || whole.size ||
+    matched.size !== legs.length || candidates.size !== matched.size) return undefined;
+  if (entry.duplicate_transaction_ids.some(id => !matched.has(id))) return undefined;
+  let total = 0;
+  for (const [id, amount] of matched) {
+    const row = ledgerById.get(id);
+    if (!row || signedCamtDirection(row) !== entry.direction || row.amount !== amount) return undefined;
+    total += exactCents(amount);
+  }
+  return total === exactCents(entry.amount) ? Array.from(matched, ([id, amount]) => ({ id, amount })) : undefined;
 }
 
 export function findDuplicateTransactionIds(

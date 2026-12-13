@@ -7,7 +7,7 @@ import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.j
 
 function buildSaleInvoice(overrides: Record<string, unknown> = {}) {
   return {
-    id: 1,
+    id: 1, net_price: 100, vat20_price: 24, gross_price: 124,
     status: "CONFIRMED",
     create_date: "2026-01-15",
     number: "SI-1",
@@ -57,7 +57,8 @@ function setupRecurringTool(options: {
     saleInvoices: {
       invalidateListCache: vi.fn(),
       listAll: vi.fn().mockResolvedValue(options.listAllInvoices ?? [fullInvoice]),
-      get: vi.fn().mockResolvedValue(fullInvoice),
+      get: vi.fn(async (id: number) => id === 321
+        ? { ...fullInvoice, ...api.saleInvoices.create.mock.calls[0][0], id, status: "PROJECT" } : fullInvoice),
       create: options.createImpl ?? vi.fn().mockResolvedValue({ created_object_id: 321 }),
       confirm: options.confirmImpl ?? vi.fn().mockResolvedValue({}),
     },
@@ -270,6 +271,84 @@ describe("recurring invoices tool", () => {
       }),
     ]);
     expect(api.saleInvoices.create).not.toHaveBeenCalled();
+  });
+
+  it("serializes concurrent executions for the same month through the live duplicate check", async () => {
+    const { api } = setupRecurringTool();
+    const rows = [buildSaleInvoice()];
+    api.saleInvoices.listAll.mockImplementation(async () => [...rows]);
+    api.saleInvoices.create.mockImplementation(async (body: { notes: string }) => {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      rows.push(buildSaleInvoice({ id: 321, status: "PROJECT", create_date: "2026-02-01", notes: body.notes }));
+      return { created_object_id: 321 };
+    });
+    const run = () => computeRecurringClone(api, {
+      source_month: "2026-01", target_date: "2026-02-01", target_journal_date: "2026-02-01", auto_confirm: false,
+    }, { dryRun: false });
+    await Promise.all([run(), run()]);
+    expect(api.saleInvoices.create).toHaveBeenCalledOnce();
+  });
+
+  it.each(["client", "date", "income account"])("refuses to confirm a clone with changed %s", async change => {
+    const { api } = setupRecurringTool();
+    api.saleInvoices.get.mockImplementation(async (id: number) => {
+      if (id !== 321) return buildSaleInvoice();
+      const draft = buildSaleInvoice({ id, status: "PROJECT", ...api.saleInvoices.create.mock.calls[0][0] });
+      if (change === "client") draft.clients_id = 999;
+      if (change === "date") Object.assign(draft, { journal_date: "2026-04-01" });
+      if (change === "income account") draft.items[0]!.sale_accounts_id = 3199;
+      return draft;
+    });
+    await computeRecurringClone(api, { source_month: "2026-01", target_date: "2026-02-01", target_journal_date: "2026-02-01", auto_confirm: true }, { dryRun: false });
+    expect(api.saleInvoices.create).toHaveBeenCalledOnce();
+    expect(api.saleInvoices.confirm).not.toHaveBeenCalled();
+  });
+
+  it("refuses a source whose rounded discount cannot reproduce the line", async () => {
+    const { api } = setupRecurringTool();
+    api.saleInvoices.get.mockResolvedValue(buildSaleInvoice({ items: [{
+      amount: 1, unit_net_price: 0.15, total_net_price: 0.02, discount_percent: 90, discount_amount: 0.12,
+    }] }));
+    const result = await computeRecurringClone(api, {
+      source_month: "2026-01", target_date: "2026-02-01", target_journal_date: "2026-02-01", auto_confirm: true,
+    }, { dryRun: false });
+    expect(result.errors).toBe(1);
+    expect(api.saleInvoices.create).not.toHaveBeenCalled();
+    expect(api.saleInvoices.confirm).not.toHaveBeenCalled();
+  });
+
+  it("holds a recurring POST after transport loss across re-previews and key changes", async () => {
+    const { api } = setupRecurringTool({ createImpl: vi.fn().mockRejectedValue(new Error("lost")) });
+    const runtime = createTestRuntimeSafetyContext();
+    const params = { source_month: "2026-01", target_date: "2026-02-01", target_journal_date: "2026-02-01" };
+    const options = { dryRun: false, runtime };
+    const result = await computeRecurringClone(api, params, options);
+    expect(result).toMatchObject({ indeterminate: 1, create_errors: 0, results: [{ source_id: 1, status: "indeterminate", mutation_may_have_occurred: true, retry:"never" }] });
+    runtime.setScope({ connectionFingerprint:"second-key", connectionGeneration:2 });
+    const preview = await computeRecurringClone(api, {...params,target_date:"2026-02-10"}, {...options,dryRun:true});
+    expect(preview.would_create).toBe(0);
+    await computeRecurringClone(api, params, options);
+    expect(api.saleInvoices.create).toHaveBeenCalledOnce();
+  });
+
+  it.each([false,true])("verifies the actual VAT buckets with vat20_price omitted (mismatch %s)", async mismatch => {
+    const {api}=setupRecurringTool();
+    api.saleInvoices.get.mockImplementation(async (id:number)=>buildSaleInvoice({
+      id,status:id===321?"PROJECT":"CONFIRMED",gross_price:109,vat20_price:undefined,
+      ...(id === 321 ? { ...api.saleInvoices.create.mock.calls[0][0] } : {}),
+      vat9_price:id===321 && mismatch?0:9,vat5_price:id===321 && mismatch?9:0,
+      items:[{...buildSaleInvoice().items[0],vat_rate:9,vat_amount:9}],
+    }));
+    await computeRecurringClone(api, {source_month:"2026-01", target_date:"2026-02-01",target_journal_date:"2026-02-01",auto_confirm:true}, {dryRun:false});
+    expect(api.saleInvoices.confirm).toHaveBeenCalledTimes(mismatch?0:1);
+  });
+
+  it("leaves a clone with changed totals unconfirmed", async () => {
+    const { handler, api } = setupRecurringTool();
+    api.saleInvoices.get.mockImplementation(async (id: number) => buildSaleInvoice(id === 321 ? { id, status: "PROJECT", gross_price: 125 } : {}));
+    await handler({ source_month: "2026-01", target_date: "2026-02-01", target_journal_date: "2026-02-01", auto_confirm: true, dry_run: false });
+    expect(api.saleInvoices.create).toHaveBeenCalledOnce();
+    expect(api.saleInvoices.confirm).not.toHaveBeenCalled();
   });
 
   it("reports auto-confirm failures as errors instead of success-only results", async () => {

@@ -49,6 +49,12 @@ const splitCard = [
 ];
 
 describe("Wise card payment split across two balances (same ID)", () => {
+  it("flags an unconfirmed imported fee without duplicating it", () => {
+    const rows = rowsOf(splitCard);
+    const output = project(rows, ledgerOf(project(rows, []).commands));
+    expect(output.commands).toEqual([]);
+    expect(output.ownershipReviews).toMatchObject([{ code: "wise_leg_unconfirmed", ledger_transaction_ids: [3] }]);
+  });
   it("fresh import books both legs and the fee once", () => {
     const output = project(rowsOf(splitCard), []);
     expect(created(output)).toEqual([
@@ -168,7 +174,9 @@ describe("Wise card payment split across two balances (same ID)", () => {
     (csv, ledger) => {
       const output = project(rowsOf(csv), ledger);
       expect(output.commands).toEqual([]);
-      expect(output.ownershipReviews).toEqual([]);
+      expect(output.ownershipReviews.map(r => [r.code, r.ledger_transaction_ids?.[0]]).sort()).toEqual([
+        ["wise_leg_unconfirmed", 3], ["wise_leg_unconfirmed", 4],
+      ]);
     },
   );
 
@@ -189,6 +197,7 @@ describe("Wise card payment split across two balances (same ID)", () => {
       const output = project(rowsOf(csv), ledger);
       expect(output.commands).toEqual([]);
       expect(output.ownershipReviews.map(review => `${review.code}:${review.wise_id}`).sort()).toEqual([
+        "wise_leg_unconfirmed:FEE:CARD_TRANSACTION-9001:EUR",
         "wise_legacy_leg_ambiguous:CARD_TRANSACTION-9001:GBP",
         "wise_legacy_leg_ambiguous:CARD_TRANSACTION-9001:USD",
       ]);
@@ -356,6 +365,35 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
       ...output.skipped.filter(entry => entry.reason.startsWith("Held for review")).map(entry => `held:${entry.wise_id}`),
     ];
   const reviewCodesOf = (output: ReturnType<typeof project>) => output.ownershipReviews.map(review => `${review.wise_id}:${review.code}`);
+  it("reports unconfirmed transfers when the prior operator approval was not resubmitted", () => {
+    const lines = [transferIn("TRANSFER-101")];
+    const rows = rowsOf(lines);
+    const decision = { targetDimensionId: LHV, sourceVerified: true, targetVerified: false } as WiseTransferDecision;
+    const output = project(rows, ledgerOf(run(lines, []).commands), {
+      accountDimensions: dims,
+      transferDecisions: new Map(rows.map(row => [row, decision])),
+    });
+    expect(output.commands).toEqual([]);
+    expect(output.ownershipReviews).toContainEqual(expect.objectContaining({ code: "wise_leg_unconfirmed", ledger_transaction_ids: [1] }));
+  });
+  it("reports an own transfer left unconfirmed on re-import", () => {
+    const lines = [transferIn("TRANSFER-101")];
+    const output = run(lines, [], { existingTx: ledgerOf(run(lines, []).commands) });
+    expect(output.commands).toEqual([]);
+    expect(output.ownershipReviews).toMatchObject([{ code: "wise_leg_unconfirmed", ledger_transaction_ids: [1] }]);
+  });
+  it.each([false, true])("distinguishes a different ID's registered Wise payment (fee %s)", fee => {
+    const amount = fee ? 0.43 : 100;
+    const lines = [transferIn("TRANSFER-101", "2026-03-24").replace("0,EUR,,,", fee ? "0,EUR,0.43,EUR," : "0,EUR,,,")];
+    const journal = labelledJournal({ document_number: null, postings: [
+      { accounts_dimensions_id: WISE, accounts_id: 1020, type: fee ? "C" : "D", amount, base_amount: amount, cl_currencies_id: "EUR" },
+      { accounts_dimensions_id: null, accounts_id: 5000, type: fee ? "D" : "C", amount },
+    ] });
+    const tx = { ...counterpartTx, accounts_dimensions_id: WISE, amount, type: fee ? "C" : "D",
+      description: `WISE:${fee ? "FEE:" : ""}TRANSFER-100 test [source_direction=${fee ? "OUT" : "IN"}]` } as Transaction;
+    expect(run(lines, [journal], { existingTx: [tx] }).commands.length).toBe(fee ? 3 : 2);
+    expect(run(lines, [journal], { existingTx: [{ ...tx, description: "unknown" }] }).commands).toEqual([]);
+  });
   const mapped = (...pairs: Array<[string, number]>) => ({
     journalizedTransferIds: pairs.map(([wise_id, journal_id]) => ({ wise_id, journal_id })),
   });
@@ -644,7 +682,7 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
     } as Transaction;
     const imported = run([transferIn("TRANSFER-1001")], [labelledJournal()], { ...mapped(["TRANSFER-1001", 701]), existingTx: [counterpartTx, storedRow] });
     expect(imported.commands).toEqual([]);
-    expect(reviewCodes(imported)).toEqual(["TRANSFER-1001:unused_mapping:701"]);
+    expect(reviewCodes(imported)).toEqual(["TRANSFER-1001:unused_mapping:701", "TRANSFER-1001:wise_leg_unconfirmed"]);
   });
 
   // A2: exact-reference claims are reserved across the whole run before any

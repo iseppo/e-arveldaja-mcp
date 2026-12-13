@@ -88,7 +88,7 @@ export function receiptAttachmentTransport(options: ReceiptTransportOptions) {
   const api: any = { purchaseInvoices,
     clients: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },
     readonly: { getAccounts: vi.fn().mockResolvedValue([]), getPurchaseArticles: vi.fn().mockResolvedValue([]), getVatInfo: vi.fn().mockResolvedValue({ vat_number: options.isVatRegistered ? "EE102809963" : null }), getBankAccounts: vi.fn().mockResolvedValue([]) },
-    journals: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },
+    journals: { connectionFingerprint: "receipt-transport", listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },
     transactions: { listAll: vi.fn().mockResolvedValue(options.bank === false ? [] : [tx]), invalidateListCache: vi.fn(), get: vi.fn(async () => structuredClone(tx)),
       confirm: vi.fn(async (_id: number, distribution: any) => { calls.push({ method: "BANK_CONFIRM", path: "/transactions/14318407", body: distribution }); return {}; }) },
   };

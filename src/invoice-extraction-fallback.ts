@@ -32,7 +32,7 @@ export interface ExtractionConfidenceSignals {
   supplier_resolution_failed?: boolean;
   /** Booking suggestion came from supplier history (clients_id), not a keyword fallback. */
   booking_from_history?: boolean;
-  /** Same supplier-side invoice number appears twice in the same batch. */
+  /** Repeated invoice number or same-supplier amount/date collision within the batch. */
   duplicate_invoice_in_batch?: boolean;
   /** OCR text contained reverse-charge phrasing but the booking suggestion did not set reversed_vat_id. */
   reverse_charge_phrase_unhandled?: boolean;
@@ -209,15 +209,16 @@ export interface PageCoverageGap {
   missing_pages: number[];
 }
 
+/** A different, ambiguous or unverified buyer prevents purchase draft creation. */
+export const WRONG_COMPANY_SIGNALS = ["buyer_not_active_company", "buyer_ambiguous", "buyer_ownership_unverified"] as const;
+
 /**
  * Extraction signals that gate automatic creation in every mode, not only in
  * create_and_confirm: the amount or the document's ownership is unverified.
  */
 export const CREATION_GATING_EXTRACTION_SIGNALS = [
   "multiple_documents_in_file",
-  "buyer_not_active_company",
-  "buyer_ambiguous",
-  "buyer_ownership_unverified",
+  ...WRONG_COMPANY_SIGNALS,
   "invoice_number_ambiguous",
   "gross_unlabelled",
   "labelled_amount_over_max",
@@ -247,7 +248,7 @@ export const CREATION_GATING_SIGNAL_WARNINGS: Record<typeof CREATION_GATING_EXTR
   multiple_documents_in_file: "The file holds several documents (distinct ticket numbers); book each document separately.",
   buyer_not_active_company: "The buyer block names another legal entity, not the active company; verify the document belongs to this company.",
   buyer_ambiguous: "The buyer block names the active company and another legal entity; verify the buyer before booking.",
-  buyer_ownership_unverified: "The buyer block names a company, but the active company's own name, registry code and VAT number are unknown; verify the document belongs to this company.",
+  buyer_ownership_unverified: "Buyer ownership could not be verified. Obtain a readable document with complete OCR and verify the active company's identifiers before booking.",
   invoice_number_ambiguous: "The document labels two or more different invoice numbers, the number looks cut short, or it equals a registry code or VAT number; verify which is this invoice's number before booking.",
   gross_unlabelled: "The gross is the largest unlabelled amount; verify the payable amount before booking.",
   labelled_amount_over_max: "A labelled amount exceeds the receipt amount maximum; verify the totals before booking.",

@@ -27,8 +27,9 @@ import {
 } from "../tools/receipt-extraction.js";
 import { appendOrderReferenceNote, orderReferenceNoteLine } from "../order-reference-note.js";
 import { isRecord } from "../record-utils.js";
-import { CREATION_GATING_EXTRACTION_SIGNALS, CREATION_GATING_SIGNAL_WARNINGS, creationGatingSignalWarning, summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
+import { CREATION_GATING_EXTRACTION_SIGNALS, CREATION_GATING_SIGNAL_WARNINGS, creationGatingSignalWarning, summarizeInvoiceExtraction, WRONG_COMPANY_SIGNALS } from "../invoice-extraction-fallback.js";
 import { checkCurrencyEquivalent } from "../currency-equivalent-check.js";
+import { decimalShiftWarning } from "../ocr-decimal-shift.js";
 import { isOwnCompanyClient, resolveOwnCompanyIdentifiers } from "../tools/own-company-identity.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { buildExtractionConfidenceSignals } from "../tools/receipt-inbox.js";
@@ -38,6 +39,7 @@ import {
   computeBookingSuggestion,
   logDocumentPurchaseInvoiceAudit,
   textItemsWithPageNums,
+  parsedBuyerMismatch,
   uploadSourceDocumentOrDelete,
   validateInvoiceData,
 } from "../tools/pdf-workflow.js";
@@ -65,7 +67,7 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
-import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";
 import type {
@@ -102,10 +104,7 @@ export const ACCOUNTING_DOCUMENT_PLAN_DOMAIN = "accounting_document";
 
 export const ACCOUNTING_DOCUMENT_CONFIRM_DOMAIN = "accounting_document_confirm";
 
-// Extraction signals that withhold the create plan: the document is addressed
-// to another company (or to this one AND another), or to a company that cannot
-// be verified as this one.
-export const WRONG_COMPANY_SIGNALS = ["buyer_not_active_company", "buyer_ambiguous", "buyer_ownership_unverified"] as const;
+export { WRONG_COMPANY_SIGNALS };
 
 export const INVOICE_DOCUMENT_EXTENSIONS = [".pdf", ".jpg", ".jpeg", ".png"] as const;
 export const MAX_INVOICE_DOCUMENT_SIZE = 50 * 1024 * 1024; // 50 MB
@@ -259,9 +258,6 @@ export async function computeEffectiveBooking(
   const liabilityAccountsId = booking.liabilityAccountsId ?? DEFAULT_LIABILITY_ACCOUNT;
   const blockOnDuplicate = booking.blockOnDuplicate === true;
   const allowDuplicateInvoiceNumber = booking.allowDuplicateInvoiceNumber === true;
-  // The actual settled EUR gross when known, else the nominal gross only for
-  // an EUR-native invoice — never a guessed conversion.
-  const grossAmountEur = booking.baseGrossPrice ?? (currencyCode === "EUR" ? booking.grossPrice : undefined);
 
   const invoiceData: CreatePurchaseInvoiceData = {
     clients_id: booking.supplierClientId,
@@ -287,6 +283,7 @@ export async function computeEffectiveBooking(
   // predates this check (create recomputes this model before any write).
   const totalsPreview = previewPurchaseInvoiceTotals(invoiceData, booking.vatPrice, booking.grossPrice, isVatReg, accounts);
   if (!totalsPreview.ok) return fail(totalsPreview.code, totalsPreview.message, "never");
+  const grossAmountEur = currencyCode === "EUR" ? totalsPreview.gross : booking.baseGrossPrice;
 
   // Every material write value is bound: source identity, supplier id +
   // canonical name, number, dates, term, EFFECTIVE items (accounts,
@@ -387,14 +384,7 @@ export async function wrongCompanySignal(
   } catch {
     // Offline / unconfigured — nothing known to compare the buyer against.
   }
-  const extracted = extractReceiptFieldsFromText(parsedDocument.text, fileName, {
-    textItems: textItemsWithPageNums(parsedDocument.result?.pages),
-    ownCompanyVat: own?.ownCompanyVat,
-    ownCompanyRegistryCode: own?.ownCompanyRegistryCode,
-    ownIbans: own?.ownIbans,
-    ownCompanyName: own?.ownCompanyName,
-  });
-  return WRONG_COMPANY_SIGNALS.find(signal => extracted[signal] === true);
+  return parsedBuyerMismatch(parsedDocument, fileName, own);
 }
 
 class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
@@ -556,6 +546,8 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       // Blockers / warnings surfaced compactly.
       const blockers: CompactReviewItem[] = [];
       const warnings: CompactWarning[] = [];
+      const repair = decimalShiftWarning(extracted);
+      if (repair) warnings.push(repair);
       let supplierIdentifierAcknowledged: SupplierIdentifierAcknowledgement | undefined;
       if (!vatValid) {
         // Regex-extracted totals are frequently incomplete (net/VAT often absent),
@@ -839,7 +831,8 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     }
     const material = await materializeSnapshot(snapshot, input.source, this.runtimeSafetyContext);
     try {
-      return await withPurchaseInvoiceLock<OperationOutcome<AccountingDocumentExecution>>(this.api, async () => {
+      return await withPurchaseDocumentLock<OperationOutcome<AccountingDocumentExecution>>(this.api, material.source_sha256, async hold => {
+      if (hold) return fail(hold.code, hold.message, "never");
       // P0-1 drift gate: recompute the canonical effective model FRESH (live
       // supplier name, live VAT defaults, live dimension validation) and
       // compare it byte-for-byte against the model the operator reviewed at

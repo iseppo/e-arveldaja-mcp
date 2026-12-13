@@ -24,6 +24,7 @@ function makeResource() {
 
 function makeApi() {
   return {
+    readonly: { getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }) },
     purchaseInvoices: makeResource(),
     saleInvoices: makeResource(),
     journals: makeResource(),
@@ -53,6 +54,24 @@ describe("document attachment tools", () => {
     (prepareInvoiceDocumentUpload as any).mockResolvedValue({
       resolvedPath: "/x/scan.pdf", fileName: "scan.pdf", contentsBase64: "c2Nhbg==", cleanup,
     });
+  });
+
+  it("serializes the empty-slot check with the purchase upload", async () => {
+    const api = makeApi();
+    let occupied = false;
+    api.purchaseInvoices.getDocument.mockImplementation(async () => {
+      if (!occupied) throw notFound();
+      return { name: "first.pdf", contents: "YQ==" };
+    });
+    api.purchaseInvoices.uploadDocument.mockImplementation(async () => {
+      occupied = true;
+      return { code: 200 };
+    });
+    const handlers = register(api);
+    const attach = () => handlers.attach_document!({ entity_type: "purchase_invoice", id: 7, file_path: "/x/scan.pdf" });
+    const results = await Promise.all([attach(), attach()]);
+    expect(api.purchaseInvoices.uploadDocument).toHaveBeenCalledOnce();
+    expect(results.filter(result => result.isError)).toHaveLength(1);
   });
 
   for (const [entity, prop] of CASES) {

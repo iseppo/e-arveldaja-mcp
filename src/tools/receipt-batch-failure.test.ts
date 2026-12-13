@@ -25,6 +25,12 @@ import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.j
 // with the full surface exposed (default hides them behind the merged tools).
 const EXPOSE_GRANULAR = { enableLightyear: true, exposeGranularTools: true, exposeSetupTools: true, enableTaxTools: true, enableReferenceAdmin: true, enableAnnualReport: true, enableSales: true, enableProducts: true };
 
+// The in-memory receipt filesystem has no persistent owner journals or locks.
+vi.mock("../receipts/owner-booking.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../receipts/owner-booking.js")>(),
+  ownerReceiptHold: vi.fn().mockResolvedValue(undefined),
+  withOwnerReceiptLock: <T>(_key: string, run: () => Promise<T>) => run(),
+}));
 vi.mock("fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("fs/promises")>();
   const readFileMock = vi.fn();
@@ -84,6 +90,8 @@ vi.mock("./supplier-resolution.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./supplier-resolution.js")>()),
   resolveSupplierInternal: vi.fn(),
 }));
+
+const parsedReceiptPage = { pages: [{ pageNum: 1, textItems: [{ text: "Supplier", x: 0, y: 1, width: 150, height: 10 }] }] };
 
 const ORIGINAL_RULES_FILE = process.env.EARVELDAJA_RULES_FILE;
 
@@ -240,7 +248,7 @@ describe("process_receipt_batch rollback handling", () => {
 
     vi.mocked(parseDocument).mockResolvedValue({
       text: "ignored",
-      pageCount: 1,
+      pageCount: 1, result: parsedReceiptPage,
     } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
@@ -317,7 +325,7 @@ describe("process_receipt_batch rollback handling", () => {
     // handler ever mapped date_from/date_to onto the bank filter again, the June
     // transaction would be dropped and no bank_match candidate would surface.
     mockReceiptFolder({ mtime: "2026-07-15T10:00:00.000Z" });
-    vi.mocked(parseDocument).mockResolvedValue({ text: "ignored", pageCount: 1 } as any);
+    vi.mocked(parseDocument).mockResolvedValue({ text: "ignored", pageCount: 1, result: parsedReceiptPage } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
       supplier_name: "Supplier OÜ", invoice_number: "INV-1", invoice_date: "2026-07-15",
@@ -367,7 +375,7 @@ describe("process_receipt_batch rollback handling", () => {
 
     vi.mocked(parseDocument).mockResolvedValue({
       text: "ignored",
-      pageCount: 1,
+      pageCount: 1, result: parsedReceiptPage,
     } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
@@ -441,7 +449,7 @@ describe("process_receipt_batch rollback handling", () => {
 
     vi.mocked(parseDocument).mockResolvedValue({
       text: "ignored",
-      pageCount: 1,
+      pageCount: 1, result: parsedReceiptPage,
     } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
@@ -515,7 +523,7 @@ describe("process_receipt_batch rollback handling", () => {
 
     vi.mocked(parseDocument).mockResolvedValue({
       text: "ignored",
-      pageCount: 1,
+      pageCount: 1, result: parsedReceiptPage,
     } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
@@ -583,7 +591,7 @@ describe("process_receipt_batch rollback handling", () => {
 
     vi.mocked(parseDocument).mockResolvedValue({
       text: "ignored",
-      pageCount: 1,
+      pageCount: 1, result: parsedReceiptPage,
     } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
@@ -698,7 +706,7 @@ describe("process_receipt_batch rollback handling", () => {
 
     vi.mocked(parseDocument).mockResolvedValue({
       text: "ignored",
-      pageCount: 1,
+      pageCount: 1, result: parsedReceiptPage,
     } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
@@ -775,7 +783,7 @@ describe("process_receipt_batch rollback handling", () => {
 
     vi.mocked(parseDocument).mockResolvedValue({
       text: "ignored",
-      pageCount: 1,
+      pageCount: 1, result: parsedReceiptPage,
     } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
@@ -872,7 +880,7 @@ describe("process_receipt_batch rollback handling", () => {
 
     vi.mocked(parseDocument).mockResolvedValue({
       text: "ignored",
-      pageCount: 1,
+      pageCount: 1, result: parsedReceiptPage,
     } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
@@ -951,7 +959,7 @@ describe("process_receipt_batch rollback handling", () => {
     const plainText = "Anthropic invoice for Claude Max subscription, USD 100, no VAT mentioned.";
     vi.mocked(parseDocument).mockResolvedValue({
       text: plainText,
-      pageCount: 1,
+      pageCount: 1, result: parsedReceiptPage,
     } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
@@ -1087,7 +1095,7 @@ describe("process_receipt_batch own-company identity protection (M09)", () => {
   // per test so we can exercise available / transient-failure / absent-endpoint.
   function setup(getInvoiceInfo: unknown) {
     mockReceiptFolder({ mtime: "2026-07-15T10:00:00.000Z" });
-    vi.mocked(parseDocument).mockResolvedValue({ text: "ignored", pageCount: 1 } as any);
+    vi.mocked(parseDocument).mockResolvedValue({ text: "ignored", pageCount: 1, result: parsedReceiptPage } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
       supplier_name: "Supplier OÜ", invoice_number: "INV-1", invoice_date: "2026-07-15",
@@ -1182,7 +1190,7 @@ describe("process_receipt_batch currency-equivalent cross-check (F-CURRENCY-EQUI
 
   async function runDryRun(options: { history: unknown[]; transactions?: unknown[]; extracted?: Record<string, unknown> }) {
     mockReceiptFolder();
-    vi.mocked(parseDocument).mockResolvedValue({ text: AMBIGUOUS_TEXT, pageCount: 1 } as any);
+    vi.mocked(parseDocument).mockResolvedValue({ text: AMBIGUOUS_TEXT, pageCount: 1, result: parsedReceiptPage } as any);
     vi.mocked(classifyReceiptDocument).mockReturnValue("purchase_invoice");
     const extracted = { ...EXTRACTED, ...options.extracted };
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue(extracted as any);

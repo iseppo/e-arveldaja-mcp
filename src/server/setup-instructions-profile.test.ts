@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { reportStartupCredentialImportOutcome } from "./create-server.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "../server-bootstrap.js";
@@ -37,6 +38,21 @@ async function blockedSetupCall(toolProfile: ToolProfile, name: string, args: Re
 }
 
 describe("setup-mode blocked-tool payload is exposure-aware", () => {
+  it.each(["guided", "guided-sales", "full"] as const)("multiple-candidate startup guidance respects %s", profile => {
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    try {
+      reportStartupCredentialImportOutcome({ status: "skipped", reason: "multiple_candidates" }, profile);
+      const message = String(stderr.mock.calls[0]?.[0]);
+      if (profile === "full") expect(message).toContain("import_apikey_credentials");
+      else {
+        expect(message).not.toContain("import_apikey_credentials");
+        expect(message).toContain("EARVELDAJA_PROFILE=full");
+      }
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   const apiCall = ["search_accounting_records", { entity: "journals" }] as const;
 
   it("guided names no unregistered credential tool and gives guided advice", async () => {

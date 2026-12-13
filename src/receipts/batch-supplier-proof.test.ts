@@ -22,6 +22,12 @@ import type { ReceiptBatchFullPayload } from "./presenter.js";
 // Only the file system, the parser and the booking-account suggestion are
 // stubbed. The API is a recording mock: every write is counted.
 
+// The in-memory receipt filesystem has no persistent owner journals or locks.
+vi.mock("../receipts/owner-booking.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../receipts/owner-booking.js")>(),
+  ownerReceiptHold: vi.fn().mockResolvedValue(undefined),
+  withOwnerReceiptLock: <T>(_key: string, run: () => Promise<T>) => run(),
+}));
 vi.mock("fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("fs/promises")>();
   const readFileMock = vi.fn();
@@ -88,7 +94,7 @@ const PRINT_RECEIPT = [
   "Kokku 124,00 EUR",
 ];
 
-function parsed(lines: string[], textItems: unknown[] = []) {
+function parsed(lines: string[], textItems: unknown[] = [{ text: lines[0], x: 5, y: 1, width: 120, height: 10 }]) {
   const text = lines.join("\n");
   return {
     text,
@@ -606,9 +612,9 @@ describe("P2 E4: a credit word or a signed amount holds the receipt in every mod
       const compact = renderReceiptBatchCompact({
         result: batch, accountsDimensionsId: 100, executionMode: batch.executionMode, workflowFolderPath: FOLDER,
       });
-      // A dry-run batch remains an approval preview; its counts and warning
-      // still expose the held row. Executed held batches report needs_review.
-      expect(compact.summary.status).toBe(batch.summary.dry_run ? "ready_for_approval" : "needs_review");
+      // The only receipt is held, so there is no creation to approve.
+      expect(compact.summary.status).toBe("needs_review");
+      expect(compact.summary.next_action).toBeUndefined();
       expect(compact.summary.counts).toMatchObject({ needs_review: 1, duplicates: 0 });
       expect(compact.summary.warnings).toEqual(expect.arrayContaining([expect.objectContaining({ code: "needs_review" })]));
     }

@@ -174,15 +174,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
 `result.execution.held` rows with those `skip_code`s or a partial-legacy `review_note`
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->)
-- rows created with a review note (unsplit entries: <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
-Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
-
-`camt_unsplit_entry` warnings
-<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided --><!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
-Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
-
-a `review_note` on the created row
-<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->)
+- unsplit entries and existing allocations that need review (`camt_unsplit_entry`, `camt_legacy_amount_mismatch`, `camt_allocation_unverified`). These rows create no new transaction. Compare the individual amounts and directions with the statement and any listed transactions before confirmation. Do not book a covered payment again.
 - the closing-balance check result when it warns (<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 

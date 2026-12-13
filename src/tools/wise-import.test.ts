@@ -5440,7 +5440,8 @@ describe("wise import tool", () => {
 
       // Only the canonical row is planned. tx-2 (CANCELLED), tx-3 (NEUTRAL),
       // and tx-4 (" COMPLETED " — padded) are all filtered, never booked.
-      const plannedIds = JSON.stringify(preview);
+      expect(preview.execution.needs_review).toContainEqual(expect.objectContaining({ code: "wise_movement_requires_review", wise_id: expect.stringContaining("tx-3") }));
+      const plannedIds = JSON.stringify(preview.execution.commands);
       expect(plannedIds).toContain("tx-1");
       for (const filtered of ["tx-2", "tx-3", "tx-4"]) {
         expect(plannedIds, `${filtered} must stay filtered`).not.toContain(filtered);
@@ -6353,6 +6354,7 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
     const dry = parseWiseResponse(await setup.handler({ file_path: "/tmp/wise.csv", accounts_dimensions_id: 5, execute: false }));
     expect(dry.execution.commands).toEqual([]);
     expect(dry.execution.needs_review.map(review => `${review.code}:${review.wise_id}`).sort()).toEqual([
+      "wise_leg_unconfirmed:FEE:CARD_TRANSACTION-9001:EUR",
       "wise_legacy_leg_ambiguous:CARD_TRANSACTION-9001:GBP",
       "wise_legacy_leg_ambiguous:CARD_TRANSACTION-9001:USD",
     ]);
@@ -6676,6 +6678,7 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
     expect(payload.execution.needs_review).toEqual([expect.objectContaining({
       wise_id: "TRANSFER-M3-OLD",
       code: "wise_transfer_already_imported",
+      ledger_transaction_ids: [7100],
       reason: expect.stringMatching(/reconcile_bank_transactions mode 'inter_account_dry_run'.*reconcile_inter_account_transfers.*'execute_inter_account' with that preview's plan_handle/),
     })]);
   });

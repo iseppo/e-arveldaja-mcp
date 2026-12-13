@@ -186,7 +186,8 @@ describe("a proven mixed-rate receipt is booked one item per rate (#5c)", () => 
       post: vi.fn(), patch: vi.fn(), request: vi.fn(),
       get: vi.fn(async () => ({ current_page: 1, total_pages: 1, items: [] })),
     };
-    const api = { purchaseInvoices: new PurchaseInvoicesApi(client as never), journals: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() } };
+    const api = { purchaseInvoices: new PurchaseInvoicesApi(client as never), readonly: { getVatInfo: async () => ({}) },
+      journals: { connectionFingerprint: client.connectionFingerprint, listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() } };
     const snapshot = { file: { name: "arve.pdf", path: "/tmp/arve.pdf", extension: ".pdf", file_type: "pdf" }, bytes: Buffer.from("synthetic"), sha256: sha256Hex(Buffer.from("synthetic")) };
     const supplier = { found: true, client: { id: 1702990, name: "Näidise tn 1 korteriühistu" } };
 
@@ -233,7 +234,8 @@ describe("a proven mixed-rate receipt is booked one item per rate (#5c)", () => 
       }),
     };
     const purchaseInvoices = new PurchaseInvoicesApi(client as never);
-    const api = { purchaseInvoices, journals: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() } };
+    const api = { purchaseInvoices, readonly: { getVatInfo: async () => ({}) },
+      journals: { connectionFingerprint: "mixed-vat", listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() } };
     const extracted = extractedOf(breakdownText());
     const snapshot = { file: { name: "arve.pdf", path: "/tmp/arve.pdf", extension: ".pdf", file_type: "pdf" }, bytes: Buffer.from("synthetic"), sha256: sha256Hex(Buffer.from("synthetic")) };
     const supplier = { found: true, client: { id: 1702990, name: "Näidise tn 1 korteriühistu" } };

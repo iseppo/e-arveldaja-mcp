@@ -1,3 +1,4 @@
+import { createTestRuntimeSafetyContext } from "../../__fixtures__/runtime-safety.js";
 import { describe, expect, it, vi } from "vitest";
 import { registerSaleInvoiceTools, type SaleInvoiceWritePayload } from "./sale-invoices.js";
 import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
@@ -39,6 +40,7 @@ function harness(reads: Array<SaleInvoice | Error>, vatNumber: string | null = V
       getVatInfo: vi.fn().mockResolvedValue(vatNumber ? { vat_number: vatNumber } : {}),
     },
     saleInvoices: {
+      listAll: vi.fn().mockResolvedValue([]),
       invalidateListCache: vi.fn(),
       get: vi.fn(async () => {
         const next = queue.length > 1 ? queue.shift()! : queue[0]!;
@@ -52,7 +54,7 @@ function harness(reads: Array<SaleInvoice | Error>, vatNumber: string | null = V
     },
   };
   const server = { registerTool: vi.fn() };
-  registerSaleInvoiceTools(server as never, api as never);
+  registerSaleInvoiceTools(server as never, api as never, createTestRuntimeSafetyContext());
   const tool = (name: string) => {
     const call = server.registerTool.mock.calls.find(([registered]) => registered === name)!;
     return { description: (call[1] as { description: string }).description, handler: call[2] as Handler };
@@ -76,6 +78,18 @@ describe("sale invoice VAT readback (vat_check)", () => {
     expect(body.warnings![0]).toContain("Käibemaksuvaba käive");
     expect(api.saleInvoices.get).toHaveBeenCalledWith(7);
     expect(api.saleInvoices.update).not.toHaveBeenCalled();
+  });
+
+  it("holds an uncertain granular sale create across another invocation", async () => {
+    const {api,tool} = harness([draft()]);
+    api.saleInvoices.create.mockRejectedValueOnce(new HttpError("lost","network","POST","/sale_invoices"));
+    const args = createArgs([{products_id:5,custom_title:"Consulting",amount:1,unit_net_price:2500}]);
+    for (let i=0; i<2; i++) {
+      const result = await tool("create_sale_invoice").handler(args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]!.text).toContain("sale_invoice_create_indeterminate");
+    }
+    expect(api.saleInvoices.create).toHaveBeenCalledOnce();
   });
 
   it("create: a VAT-free readback is ok with no warnings", async () => {

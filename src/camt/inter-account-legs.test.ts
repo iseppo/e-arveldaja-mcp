@@ -55,6 +55,12 @@ describe("own-account transfer legs in a CAMT import (#11)", () => {
     expect(interAccountSkipNote(projection)).toContain("1 own-account transfer leg(s) totalling 50.00 EUR were left out");
   });
 
+  it("keeps excluded own-account totals separate by booked currency", async () => {
+    const usd = entry({ currency: "USD", bank_reference: "LHV-OUT-USD", amount: 20 });
+    const projection = await project([entry(), usd], "outgoing");
+    expect(interAccountSkipNote(projection)).toContain("50.00 EUR, 20.00 USD");
+  });
+
   it("skip_inter_account_legs incoming leaves only the incoming legs out", async () => {
     const incoming = entry({ direction: "CRDT", bank_reference: "LHV-IN-30", amount: 30, description: "tagasi" });
     const projection = await project([entry(), incoming], "incoming");

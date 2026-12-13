@@ -225,6 +225,19 @@ describe("classifyCamtJournalCoverage", () => {
       .toEqual({ kind: "review", code: "camt_journal_conflict", journal_ids: [601] });
   });
 
+  it("excludes only a verified registration of a distinct signed CAMT reference", () => {
+    const incoming = entry({ amount: 100, direction: "CRDT", bank_reference: "NEXT" });
+    const credit = withSignedCamtMarker(tx(801, { bank_ref_number: "R2" }), "CRDT", "R2");
+    const registration = journal(601, [p(1020, LHV, "D", 100), p(1210, null, "C", 100)],
+      { operation_type: "TRANSACTION", operations_id: 801, document_number: null });
+    expect(classify([registration], incoming, { ledger: [{ ...credit, type: "C" }] })).toEqual({ kind: "none" });
+    const signed = withSignedCamtMarker(tx(801, { bank_ref_number: "R2" }), "DBIT", "R2");
+    expect(classify([registration], incoming, { ledger: [signed] }).kind).toBe("review");
+    expect(classify([txJournal(null)], outgoing("R"), { ledger: [signed] })).toEqual({ kind: "none" });
+    expect(classify([txJournal(null)], outgoing("R"), { ledger: [{ ...signed, amount: 99 }] }).kind).toBe("review");
+    expect(classify([txJournal("BANK:R")], outgoing("R"), { ledger: [signed] }).kind).toBe("review");
+  });
+
   it("A1: a same-dimension transaction journal with a differing identity but no matched entry is kept in the posting scan", () => {
     expect(classify([txJournal(null)], outgoing("R"), { ledger: [tx(801, { bank_ref_number: "R2" })] }))
       .toEqual({ kind: "review", code: "camt_journal_posting_review", journal_ids: [601] });

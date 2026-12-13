@@ -30,6 +30,22 @@ const detect = (journals: Journal[], dateFrom = "2026-01-01", dateTo = "2026-12-
   detectEmtaCitDoubleExpense({ journals, accounts: ACCOUNTS, dateFrom, dateTo });
 
 describe("detectEmtaCitDoubleExpense", () => {
+  it("uses each correction credit once even with two equal liability debits in one journal", () => {
+    const accrual = makeJournal("2026-04-30", [makePosting(8900, "D", 66), makePosting(2655, "C", 66)]);
+    const journals = [accrual, ...[5, 6].flatMap(month => [
+      makeJournal(`2026-0${month}-20`, [makePosting(2650, "D", 78), makePosting(1020, "C", 78)], { id: month }),
+      makeJournal(`2026-0${month + 1}-10`, [makePosting(5830, "D", 22), makePosting(1516, "C", 22)],
+        { id: month + 10, operation_type: "EMTA_PREPAYMENT" }),
+    ])];
+    const correction = (account: number) => [makePosting(2655, "D", 22), makePosting(account, "C", 22)];
+    const grouped = (other: number) => makeJournal("2026-07-12", [...correction(5830), ...correction(other)], { id: 33 });
+    const separate = [5830, 1516].map((account, i) => makeJournal("2026-07-12", correction(account), { id: 33 + i }));
+    const findings = detect([...journals, ...separate]);
+    expect(findings).toMatchObject([{ emta_journal_id: 15, confidence: "matched_dividend_tax" }]);
+    expect(detect([...journals, grouped(1516)])).toEqual(findings);
+    expect(detect([...journals, grouped(5830)])).toEqual([]);
+  });
+
   it("resolves the JTM expense and both dividend tax liability accounts from the chart", () => {
     expect(ACCOUNTS).toEqual({ jtmExpense: [5830], citLiability: [2655, 2656], dividendPayable: [2650] });
     expect(resolveEmtaCitAccounts([])).toEqual({ jtmExpense: [], citLiability: [], dividendPayable: [] });
@@ -76,9 +92,12 @@ describe("detectEmtaCitDoubleExpense", () => {
     expect(detect([small, emta])).toEqual([]);
   });
 
-  it("does not flag once a correction D 2655 / C 5830 of the amount exists (draft or registered, any date)", () => {
+  it("keeps draft corrections pending until registration", () => {
     const correction = makeJournal("2026-11-30", [makePosting(2655, "D", 112.82), makePosting(5830, "C", 112.82)], { id: 504, registered: false });
-    expect(detect([dividend, emta, correction])).toEqual([]);
+    const pending = detect([dividend, emta, correction]);
+    expect(pending).toMatchObject([{ confidence: "correction_pending_registration", correction_draft_id: 504 }]);
+    expect(pending[0]).not.toHaveProperty("proposed_correction");
+    expect(detect([dividend, emta, { ...correction, registered: true }])).toEqual([]);
     expect(detect([dividend, emta, { ...correction, is_deleted: true }])).toHaveLength(1);
   });
 

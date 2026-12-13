@@ -824,6 +824,7 @@ describe("receipt_batch compact output file shape", () => {
   it("stays well-formed without file_ref when the reference store is at capacity", async () => {
     // Capacity 1: the directory reference consumes it, leaving none for files.
     const payload = await dryRun("file_ref", 1);
+    expect(payload.result.file_references_note).toContain("capacity");
     const files = collectFileShapes(payload);
     expect(files.length).toBeGreaterThanOrEqual(4);
     for (const file of files) {
@@ -2682,7 +2683,7 @@ describe("receipt inbox tool status handling", () => {
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
 
-  it("H05 apply_transaction_classifications uses the default-preserving confirmation call", async () => {
+  it("H05 classification binds the intended draft through the final fresh confirmation read", async () => {
     const getCounts = new Map<number, number>();
     const getImpl = vi.fn().mockImplementation(async (id: number) => {
       const count = getCounts.get(id) ?? 0;
@@ -2830,7 +2831,8 @@ describe("receipt inbox tool status handling", () => {
     expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(2);
     expect(api.transactions.get).toHaveBeenCalledTimes(6);
     expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
-    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledWith(9001, true);
+    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledWith(9001, true,
+      expect.objectContaining({ expectedDraftFingerprint: expect.any(String) }));
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
     expect(api.purchaseInvoices.invalidate).not.toHaveBeenCalled();
   });

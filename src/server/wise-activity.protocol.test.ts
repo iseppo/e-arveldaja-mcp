@@ -7,6 +7,8 @@ import { registerWiseImportTools } from "../tools/wise-import.js";
 import { registerProcessBankInputTool } from "../guided/process-bank-input.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { WiseActivityPayload } from "../wise/activity-handler.js";
+import type { WiseFailurePayload } from "../wise/presenter.js";
+import { setup } from "../__fixtures__/wise-operations.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -28,6 +30,41 @@ function selection() {
 }
 
 describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed Wise payments", name => {
+  it("reports the conflicting CSV record and fields when no other eligible rows remain", async () => {
+    const { api, runtimeSafetyContext } = setup();
+    const issue = vi.spyOn(runtimeSafetyContext.planStore, "issue");
+    api.transactions.listAll.mockResolvedValue([{
+      id: 33, accounts_dimensions_id: 5, amount: 12, date: "2026-03-01", status: "PROJECT",
+      bank_account_name: "Stored merchant", description: "WISE:CARD_TRANSACTION-123 [wise_reviewed] Stored merchant [source_direction=OUT]",
+    }]);
+    const header = "ID,Status,Direction,Created on,Finished on,Source fee amount,Source fee currency,Target fee amount,Target fee currency,Source name,Source amount (after fees),Source currency,Target name,Target amount (after fees),Target currency,Exchange rate,Reference,Batch,Created by,Category,Note";
+    const row = "CARD_TRANSACTION-123,COMPLETED,OUT,2026-03-02 10:00:00,2026-03-02 10:00:00,0,EUR,0,EUR,Example OÜ,12,EUR,CSV merchant,12,EUR,1,,,,General,";
+    const csv = [header, row.replace("123", "124").replace("COMPLETED", "CANCELLED"), row].join("\n");
+    const server = new McpServer({ name: "test", version: "1" });
+    const register = name === "process_bank_input" ? registerProcessBankInputTool : registerWiseImportTools;
+    register(server, api as never, runtimeSafetyContext);
+    const client = new Client({ name: "test", version: "1" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), server.connect(st)]);
+    try {
+      const result = await client.callTool({ name, arguments: {
+        accounts_dimensions_id: 5, file_path: "base64:csv:" + Buffer.from(csv).toString("base64"),
+        ...(name === "process_bank_input" ? { mode: "prepare" } : {}),
+      } });
+      expect(result.isError).toBe(true);
+      const payload = parseToolPayload<WiseFailurePayload>((result.content as Array<{text: string}>)[0]!.text);
+      expect(payload).toMatchObject({ code: "wise_activity_csv_conflict", retry: "never", mutation_occurred: false });
+      expect(payload.error).toContain("data row 2 (CARD_TRANSACTION-123)");
+      expect(payload.error).toContain("booking date");
+      expect(payload.error).toContain("counterparty");
+      expect(JSON.stringify(payload)).not.toContain("merchant");
+      expect(issue).not.toHaveBeenCalled();
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    } finally {
+      await Promise.allSettled([client.close(), server.close()]);
+    }
+  });
+
   it("holds unsupported rows, binds the entire selection, and creates only an approved draft once", async () => {
     const server = new McpServer({ name: "test", version: "1" });
     const create = vi.fn().mockResolvedValue({ created_object_id: 9001 });

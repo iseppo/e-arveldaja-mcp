@@ -12,9 +12,10 @@ type Handler = (args: Record<string, unknown>) => Promise<{ isError?: boolean; c
 function makeApi(over: Record<string, unknown> = {}, clientsApi: Record<string, unknown> = {}): ApiContext {
   return {
     saleInvoices: {
+      listAll: vi.fn().mockResolvedValue([]),
       invalidateListCache: vi.fn(),
       list: vi.fn().mockResolvedValue({ current_page: 1, total_pages: 1, items: [] }),
-      get: vi.fn().mockResolvedValue({ id: 1, status: "PROJECT" }),
+      get: vi.fn(async (id: number) => ({ id, status: "PROJECT" })),
       create: vi.fn().mockResolvedValue({ created_object_id: 500 }),
       delete: vi.fn().mockResolvedValue({}),
       confirm: vi.fn().mockResolvedValue({}),
@@ -140,7 +141,7 @@ describe("manage_sale_invoice façade", () => {
       const create = vi.fn().mockResolvedValue({ created_object_id: 500 });
       const clientCreate = vi.fn().mockResolvedValue({ created_object_id: 77 });
       const handler = setup(makeApi({ create }, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate, get: vi.fn().mockResolvedValue({ id: 77, name: "New Buyer OÜ" }) }));
-      const payload = { client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [] };
+      const payload = { client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
       const prepared = parse(await handler({ mode: "prepare", action: "create", payload }));
       expect(prepared.status).toBe("ready_for_approval");
       expect(clientCreate).not.toHaveBeenCalled();
@@ -158,7 +159,7 @@ describe("manage_sale_invoice façade", () => {
     const create = vi.fn();
     const clientCreate = vi.fn();
     const handler = setup(makeApi({ create }, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate }));
-    const result = await handler({ mode: "prepare", action: "create", payload: { client: { name: "Fresh Buyer OÜ" }, items: [] } });
+    const result = await handler({ mode: "prepare", action: "create", payload: { client: { name: "Fresh Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     const prepared = parse(result);
     expect(prepared.projection.client_resolution).toBe("would_create");
     expect(clientCreate).not.toHaveBeenCalled();
@@ -171,7 +172,7 @@ describe("manage_sale_invoice façade", () => {
     const create = vi.fn();
     const clientCreate = vi.fn();
     const handler = setup(makeApi({ create }, { listAll: vi.fn().mockResolvedValue([{ id: 50, name: "Twin OÜ", code: "10000000", is_deleted: false }]), create: clientCreate }));
-    const payload = { client: { name: "Twin OÜ", reg_code: "17133416" }, items: [] };
+    const payload = { client: { name: "Twin OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
     const prepared = parse(await handler({ mode: "prepare", action: "create", payload }));
     const executed = await handler({ mode: "execute", action: "create", plan_handle: prepared.plan_handle, payload });
     expect(executed.isError).toBe(true);
@@ -193,6 +194,7 @@ describe("manage_sale_invoice façade", () => {
 describe("manage_sale_invoice VAT readback and reference warnings", () => {
   it("execute update surfaces vat_check, bank_ref_number_changed and warnings", async () => {
     const get = vi.fn()
+      .mockResolvedValueOnce({ id: 5, status: "PROJECT", bank_ref_number: "1000001", items: [] })
       .mockResolvedValueOnce({ id: 5, status: "PROJECT", bank_ref_number: "1000001", items: [] })
       .mockResolvedValueOnce({ id: 5, status: "PROJECT", net_price: 2500, vat20_price: 600, gross_price: 3100, bank_ref_number: "1000014", items: [{ products_id: 5, custom_title: "Consulting", amount: 1, vat_rate: 24, vat_amount: 600 }] });
     const handler = setup(makeApi({ get, update: vi.fn().mockResolvedValue({}) }));

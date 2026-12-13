@@ -82,6 +82,7 @@ function setupPdfWorkflowTool(
   const server = { registerTool: vi.fn() } as any;
   const api = {
     journals: {
+      connectionFingerprint: "pdf-test",
       invalidateListCache: vi.fn(),
       listAllWithPostings: vi.fn().mockResolvedValue([]),
       ...options.journals,
@@ -429,7 +430,7 @@ describe("pdf workflow tools", () => {
     mockedParseDocument.mockResolvedValue({
       text: "Acme Ltd\nInvoice number INV-9001\nDate of issue April 10, 2026\nSubtotal $20.00\nTotal $20.00 USD",
       pageCount: 1,
-      result: { text: "", pages: [] } as any,
+      result: { text: "", pages: [{ pageNum: 1, textItems: [{ text: "Invoice", x: 0, y: 1, width: 50, height: 10 }] }] } as any,
     });
 
     const { handler } = setupPdfWorkflowTool("extract_pdf_invoice");
@@ -455,7 +456,7 @@ describe("pdf workflow tools", () => {
     mockedParseDocument.mockResolvedValue({
       text: "Acme Ltd\nInvoice number INV-9002\nDate of issue April 10, 2026\nSubtotal €18.00\nTotal €18.00 EUR",
       pageCount: 1,
-      result: { text: "", pages: [] } as any,
+      result: { text: "", pages: [{ pageNum: 1, textItems: [{ text: "Invoice", x: 0, y: 1, width: 50, height: 10 }] }] } as any,
     });
 
     const { handler } = setupPdfWorkflowTool("extract_pdf_invoice");
@@ -470,7 +471,7 @@ describe("pdf workflow tools", () => {
     mockedParseDocument.mockResolvedValue({
       text: "Näidis Reisid AS\nPileti nr 900000000001\nPileti nr 900000000002\nKokku 25,00 EUR",
       pageCount: 1,
-      result: { text: "", pages: [] } as any,
+      result: { text: "", pages: [{ pageNum: 1, textItems: [{ text: "Invoice", x: 0, y: 1, width: 50, height: 10 }] }] } as any,
     });
 
     const { handler } = setupPdfWorkflowTool("extract_pdf_invoice");
@@ -1427,7 +1428,7 @@ describe("pdf workflow tools", () => {
       expect(api.journals.listAllWithPostings).not.toHaveBeenCalled();
     });
 
-    it("block path: block_on_duplicate=true refuses creation with a toolError naming the journal, before any mutation", async () => {
+    it.each([124, undefined])("block path: block_on_duplicate=true refuses creation with gross_price=%s", async gross_price => {
       const filePath = createTempInvoiceFile("blocked.pdf", "%PDF-pdf-bytes");
       mockedResolveFileInput.mockResolvedValue({ path: filePath });
       const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", {
@@ -1438,7 +1439,7 @@ describe("pdf workflow tools", () => {
         journals: { listAllWithPostings: vi.fn().mockResolvedValue([duplicateJournal]) },
       });
 
-      const response = await handler(baseArgs(filePath, { block_on_duplicate: true }));
+      const response = await handler(baseArgs(filePath, { block_on_duplicate: true, gross_price }));
       const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(response.content[0]!.text);
 
       expect(response.isError).toBe(true);
@@ -1667,7 +1668,7 @@ describe("pdf workflow tools", () => {
     const parsedSnapshotPaths: string[] = [];
     mockedParseDocument.mockImplementation(async (snapshotPath) => {
       parsedSnapshotPaths.push(snapshotPath);
-      return { text: "Supplier OÜ\nInvoice INV-1\nTotal 124 EUR", pageCount: 1, result: { text: "", pages: [] } as any };
+      return parseOfLines(["Supplier OÜ", "Invoice INV-1", "Total 124 EUR"]);
     });
     const extraction = setupPdfWorkflowTool("extract_pdf_invoice");
     const extracted = parseToolPayload<ExtractPdfInvoicePayload>((await extraction.handler({ file_path: filePath })).content[0]!.text);
@@ -1757,6 +1758,7 @@ describe("pdf workflow tools", () => {
     const payload = parseToolPayload<ExtractPdfInvoicePayload>(response.content[0]!.text);
 
     expect(payload.partial_ocr_failure).toBe(true);
+    expect(payload.llm_fallback.confidence_signals).toContain("buyer_ownership_unverified");
     expect(payload.min_ocr_confidence).toBe(0.30);
     expect(payload.llm_fallback.confidence_signals).toEqual(
       expect.arrayContaining(["partial_ocr_failure", "low_ocr_confidence"]),
@@ -2445,6 +2447,70 @@ describe("#65: a partly read PDF is a preview warning naming the page", () => {
       expect(api.clients.get).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ["buyer_not_active_company", ["Teine Ettevõte OÜ"]],
+    ["buyer_ambiguous", ["Teine Ettevõte OÜ", "Testija Ostja OÜ"]],
+    ["buyer_ownership_unverified", ["Teine Ettevõte OÜ"]],
+    ["own", ["OÜ Testija Ostja"]],
+    ["owner_hold", ["OÜ Testija Ostja"]],
+  ] as const)("checks a complete PDF buyer before draft creation (%s)", async (kind, names) => {
+    const file = createTempInvoiceFile("wrong.pdf", "%PDF-pdf-bytes");
+    mockedResolveFileInput.mockResolvedValue({ path: file });
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", [
+      "Supplier OÜ", "Arve nr PI-6501", "Arve saaja:", ...names,
+      "Kuupäev 20.03.2026", "Summa km-ta 100,00", "Käibemaks 24,00", "Kokku 124,00 EUR",
+    ]));
+    const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", kind === "buyer_ownership_unverified"
+      ? { readonly: { getInvoiceInfo: vi.fn().mockResolvedValue({}) } } : {});
+    if (kind === "owner_hold") {
+      const links = await import("../receipts/owner-booking.js");
+      const hold = vi.spyOn(links, "ownerReceiptHold").mockResolvedValue({ code: "owner_expense_already_booked", message: "Check journal 555." });
+      try {
+        const held = await handler(coverageCreateArgs(file));
+        expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+        expect(held.content[0]!.text).toContain("555");
+      } finally { hold.mockRestore(); }
+      return;
+    }
+    const response = await handler(coverageCreateArgs(file));
+    if (kind === "own") {
+      expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+      return;
+    }
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    // Missing identity stops even earlier at the supplier check.
+    expect(response.content[0]!.text).toContain(kind === "buyer_ownership_unverified" ? "own_company_identity_unavailable" : kind);
+    expect(response.content[0]!.text).not.toContain("plan_handle");
+  });
+
+  it.each([false, true])("refuses unreadable buyer evidence before direct create (partial=%s)", async partial => {
+    const file = createTempInvoiceFile("blank.pdf", "%PDF-pdf-bytes");
+    mockedResolveFileInput.mockResolvedValue({ path: file });
+    const parsed = twoPageParse("ok");
+    if (!partial) for (const page of parsed.result.pages) page.textItems = [];
+    mockedParseDocument.mockResolvedValue({ ...parsed, ocrPartialFailure: partial });
+    const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf");
+    const response = await handler(coverageCreateArgs(file));
+    expect(response.content[0]!.text).toContain("buyer_ownership_unverified");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it.each(["ocr_decimal_shift_vat_2400", "total_gross_conflict"])("shows a trusted amount warning for %s", async warning => {
+    const file = createTempInvoiceFile("amount.pdf", "%PDF-pdf-bytes");
+    mockedResolveFileInput.mockResolvedValue({ path: file });
+    const parsed = warning === "total_gross_conflict" ? parseOfLines(["Supplier OÜ", "Kogusumma", "124,00"])
+      : parseOfLines(["Supplier OÜ", "Arve nr 7", "Kuupäev 12.05.2026", "Summa km-ta 100,00 €", "Käibemaks 2400 €", "Kokku 124,00 €"]);
+    for (const page of parsed.result.pages) {
+      for (const word of page.textItems ?? []) Object.assign(word, { confidence: 0.94 });
+    }
+    if (warning === "total_gross_conflict") parsed.text = "Supplier OÜ\nKokku 125,00";
+    mockedParseDocument.mockResolvedValue(parsed);
+    const { handler } = setupPdfWorkflowTool("extract_pdf_invoice");
+    const response = await handler({ file_path: file });
+    const payload = parseToolPayload<ExtractPdfInvoicePayload>(response.content[0]!.text);
+    expect(payload.extracted.warnings?.join(" ") ?? "").toContain(warning);
+  });
 
   it("both pages parsed: create_purchase_invoice_from_pdf creates the draft", async () => {
     const filePath = createTempInvoiceFile("two-create-ok.pdf", "%PDF-pdf-bytes");

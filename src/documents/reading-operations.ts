@@ -93,7 +93,7 @@ import {
 } from "../document-reading-card.js";
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
-import { withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { withPurchaseDocumentLock, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
 export { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
 
 export const READING_PLAN_DOMAIN = "accounting_document_reading";
@@ -1164,7 +1164,8 @@ class ReadingDocumentOperations {
         "The active company identity differs from the one the reading was verified for. Run mode='verify' again.", "never");
     }
 
-    return withPurchaseInvoiceLock(this.api, async () => {
+    return withPurchaseDocumentLock(this.api, snapshot.identity.digest_sha256, async hold => {
+      if (hold) return fail(hold.code, hold.message, "never");
       const material = await materializeSnapshot(snapshot, input.source, this.runtimeSafetyContext);
       try {
         const parsed = await parseDocument(material.path);

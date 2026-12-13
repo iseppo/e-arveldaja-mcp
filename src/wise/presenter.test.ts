@@ -435,6 +435,25 @@ describe("renderWiseImportCompact — zero-write preview", () => {
     expect(summary.message).toBe("Nothing to approve: the Wise dry run found no rows to write (6 already booked: 5 already journalized, 1 already imported; 1 held for review, 0 error(s)); no plan handle was issued.");
   });
 
+  it("keeps excluded movements visible while allowing approval of the remaining commands", () => {
+    const data = makeData(1);
+    data.ownershipReviews = [{
+      wise_id: "BALANCE-2", code: "wise_movement_requires_review", reason: "Check both balances.",
+      source_verified: false, target_verified: false, approval_required: false,
+    }];
+    const { summary } = renderWiseImportCompact({ data });
+    expect(summary.status).toBe("ready_for_approval");
+    expect(summary.counts).toMatchObject({ blocking_review_count: 0, separate_follow_up_count: 1 });
+    expect(summary.warnings).toContainEqual(expect.objectContaining({ code: "wise_movement_requires_review" }));
+    const command = {
+      ...data.commands[0]!,
+      create_payload: { accounts_dimensions_id: 5, type: "C", amount: 10, cl_currencies_id: "EUR", date: "2026-02-01", description: "WISE:WISE-0 [source_direction=OUT]" },
+    } as WiseImportCommand;
+    const full = parseToolPayload<WiseImportFullPayload>(renderWiseImportFull({ ...data, commands: [command] }).content[0]!.text);
+    expect(full.workflow.approval_previews).toHaveLength(1);
+    expect(full.workflow.approval_previews[0]?.accounting_impact).toContain("Reconcile 1 Wise follow-up separately. This approval excludes it.");
+  });
+
   it("a preview with write commands stays ready_for_approval", () => {
     const { summary } = renderWiseImportCompact({ data: makeData(1) });
     expect(summary.status).toBe("ready_for_approval");

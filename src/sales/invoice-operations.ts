@@ -1,3 +1,4 @@
+import { withSaleInvoiceLock } from "./invoice-lock.js";
 import { createHash } from "node:crypto";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
@@ -13,12 +14,12 @@ import { decodeApiResponseCritical, decodeInvoiceStatusCritical } from "../api/c
 import { canonicalPlanJson, stripUndefinedDeep } from "../tools/camt-plan.js";
 import { validateOptionalStrictDateRange } from "../strict-date.js";
 import { validateSaleInvoiceItemDimensions } from "../account-validation.js";
-import { parseSaleInvoiceItems, prepareSaleInvoiceItemsForHeaderUpdate, saleInvoiceItemTitleErrors, tagNotes, validateUpdateFields } from "../tools/crud/shared.js";
+import { totalWithAbsoluteDiscount, parseSaleInvoiceItems, prepareSaleInvoiceItemsForHeaderUpdate, saleInvoiceItemTitleErrors, tagNotes, validateUpdateFields } from "../tools/crud/shared.js";
 import { bankRefChange, isSaleInvoiceNotConfirmedError, readBackSaleInvoice, saleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import { logAudit } from "../audit-log.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import {
-  captureSaleCreateScope, saleCreateRecoveryFor, saleCreateIntent,
+  saleLedgerScope, matchesSaleEvidence, saleCreateRecoveryFor, saleCreateIntent, heldSaleCreate,
   type SaleCreateIntent, type SaleCreateRecoverySession,
 } from "./create-recovery.js";
 import type { SaleInvoice, SaleInvoiceDeliveryRequest } from "../types/api.js";
@@ -37,7 +38,7 @@ import {
 const MUTATION_ACTIONS = new Set<SaleInvoiceMutationAction>(["create", "update", "delete", "confirm", "invalidate", "send", "recurring"]);
 
 /** Bind all invoice contents without storing line items in the bounded plan. */
-function confirmationSnapshotDigest(invoice: SaleInvoice): string {
+function invoiceSnapshotDigest(invoice: SaleInvoice): string {
   return createHash("sha256").update(canonicalPlanJson(invoice)).digest("hex");
 }
 
@@ -174,7 +175,7 @@ function applyCreateDefaults(rest: Record<string, unknown>): void {
  * (clients_id, items, invoice-level amounts, dates, send flags/recipients) is
  * bound verbatim — conservatively, a spurious drift is safer than an unbound
  * field. delete/confirm/invalidate carry no meaningful input payload and are NOT
- * routed here (confirm binds a fresh invoice snapshot separately).
+ * routed here (destructive actions bind a fresh invoice snapshot separately).
  * stripUndefinedDeep makes the result safe for the plan
  * store (which rejects `undefined`) and order-insensitive for the comparison.
  */
@@ -214,9 +215,7 @@ function saleMutationFingerprint(
  * without seeing the destination. The value was bound in the fingerprint all
  * along — execute could not change it — the card just refused to show it.
  * Strings are now shown, sandbox-wrapped, which addresses the original concern
- * without withholding the destination. Nested values (items, inline client) stay
- * summarised by name only; the display client name is still wrapped separately
- * by prepareClientPreview. */
+ * without withholding the destination. Nested items and the inline customer are rendered separately. */
 const BOUND_STRING_MAX_CHARS = 200;
 
 function boundPayloadProjection(fp: PlanRecord): Record<string, string | number | boolean> {
@@ -244,6 +243,19 @@ type InvoiceClientResolution =
   | { readonly status: "would_create"; readonly preview_name?: string; readonly reg_code?: string }
   | { readonly status: "needs_input"; readonly code: string; readonly message: string };
 
+// Keep caller-supplied payload fields separate from the operation identity.
+function reviewedInvoiceArgs(
+  input: SaleInvoicePrepareInput | SaleInvoiceExecuteInput, invoice?: SaleInvoice,
+): PlanRecord {
+  return {
+    action: input.action,
+    ...(input.id !== undefined ? { invoice_id: input.id } : {}),
+    ...(input.action === "create" || input.action === "update" || input.action === "send"
+      ? { payload: saleMutationFingerprint(input.action, input.id, input.payload) } : {}),
+    ...(invoice ? { invoice_snapshot_sha256: invoiceSnapshotDigest(invoice) } : {}),
+  };
+}
+
 class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   constructor(
     private readonly api: ApiContext,
@@ -254,7 +266,10 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     switch (input.mode) {
       case "read": return this.read(input);
       case "prepare": return this.prepare(input);
-      case "execute": return this.execute(input);
+      case "execute":
+        return input.id !== undefined && input.action !== "create" && input.action !== "recurring"
+          ? withSaleInvoiceLock(input.id, () => this.execute(input))
+          : this.execute(input);
       default:
         return fail("invalid_mode", `Unknown mode "${String((input as { mode?: unknown }).mode)}".`);
     }
@@ -306,10 +321,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       return fail("invalid_recovery_release", "release_indeterminate is accepted only for prepare create.");
     }
     if (input.action !== "create") return this.prepareReviewed(input);
-    const scope = captureSaleCreateScope(this.runtimeSafetyContext);
+    const scope = await saleLedgerScope(this.runtimeSafetyContext, this.api);
     return saleCreateRecoveryFor(this.runtimeSafetyContext).withLock(scope, async recovery => {
-      const intent = saleCreateIntent(saleMutationFingerprint("create", undefined, input.payload));
-      const held = await this.checkCreateRecovery(recovery, intent, input.releaseIndeterminate);
+      const marker = input.releaseIndeterminate ? recovery.findByMarker(input.releaseIndeterminate) : undefined;
+      const markerOnly = marker && !input.payload && (marker.intent.recurringKey || marker.intent.standalone || !recovery.findPending(marker.intent));
+      const intent = markerOnly ? marker.intent : saleCreateIntent(saleMutationFingerprint("create", undefined, input.payload));
+      const held = await this.checkCreateRecovery(recovery, intent, input.releaseIndeterminate, input.adoptInvoiceId, undefined, input.unrelatedInvoiceIds);
       if (held) return held;
       return this.prepareReviewed(input);
     });
@@ -317,44 +334,73 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
 
   /** A fresh empty list never releases an uncertain POST without the owner's marker. */
   private async checkCreateRecovery(
-    recovery: SaleCreateRecoverySession, intent: SaleCreateIntent, release?: string,
+    recovery: SaleCreateRecoverySession, intent: SaleCreateIntent, release?: string, adoptId?: number, baseline?: readonly SaleInvoice[], unrelated: readonly number[] = [],
   ): Promise<OperationOutcome<SaleInvoiceOperationResult> | undefined> {
     const marker = recovery.findPending(intent);
-    const retainedEvidence = marker ?? recovery.findReleased(intent);
-    if (release !== undefined && (!marker || marker.publicContext.marker !== release)) {
+    const released = recovery.findReleased(intent);
+    let retainedEvidence = marker ?? (release ? released.find(m => m.publicContext.marker === release) : released[0]);
+    if (release !== undefined && (!retainedEvidence || retainedEvidence.publicContext.marker !== release || (!marker && adoptId === undefined && !unrelated.length))) {
       return fail("invalid_recovery_release", "The marker does not belong to this connection and invoice intent.");
     }
-    if (!marker && !recovery.requiresFreshScan(intent)) return undefined;
-    const related = retainedEvidence ? [...retainedEvidence.publicContext.related_objects] : [];
+    if (!retainedEvidence) return undefined;
+    let related = [...retainedEvidence.publicContext.related_objects];
     let complete = true;
+    const candidates = new Set<number>();
     try {
-      this.api.saleInvoices.invalidateListCache();
-      const rows = await this.api.saleInvoices.listAll();
+      if (!baseline) this.api.saleInvoices.invalidateListCache();
+      const rows = baseline ?? await this.api.saleInvoices.listAll();
       if (!Array.isArray(rows)) throw new Error("Invoice list is unavailable.");
+      if (!marker && !release) {
+        // An unresolved buyer may overlap several released attempts. Select
+        // the one with a late candidate, not the earliest released marker.
+        const late = heldSaleCreate(recovery, intent, rows);
+        if (!late) return undefined;
+        retainedEvidence = late;
+        related = [...late.publicContext.related_objects];
+      }
       const clientId = retainedEvidence?.clientsId ?? intent.clientsId;
       for (const row of rows) {
         if (clientId !== undefined && row.clients_id != null && row.clients_id !== clientId) continue;
-        if (Object.entries(intent.invoicePayload).some(([field, value]) =>
+        if (Object.entries(retainedEvidence.intent.invoicePayload).some(([field, value]) =>
           ["create_date", "sale_invoice_type", "cl_currencies_id", "gross_price"].includes(field)
           && value != null && (row as unknown as Record<string, unknown>)[field] != null
           && (row as unknown as Record<string, unknown>)[field] !== value)) continue;
         if (!Number.isSafeInteger(row.id) || row.id! <= 0) { complete = false; continue; }
         // Candidate identity is deliberately conservative. Partial detail cannot
         // prove absence; a possible persisted invoice holds with its ID too.
-        await this.api.saleInvoices.get(row.id!);
+        if (retainedEvidence?.knownIds?.includes(row.id!)) continue;
+        const detail = await this.api.saleInvoices.get(row.id!);
+        const expectedDate = retainedEvidence.intent.invoicePayload.create_date ?? row.create_date;
+        if (detail?.id !== row.id || (clientId !== undefined && detail.clients_id !== clientId)
+          || (expectedDate != null && detail.create_date !== expectedDate)) complete = false;
+        if (adoptId === row.id && (detail?.is_deleted || !detail || !matchesSaleEvidence(retainedEvidence!.intent, detail))) complete = false;
+        candidates.add(row.id!);
         related.push({ type: "sale_invoice", id: row.id! });
       }
     } catch { complete = false; }
-    const invoiceFound = related.some(object => object.type === "sale_invoice");
-    if (release !== undefined && complete && !invoiceFound && recovery.release(release, intent)) {
+    if (unrelated.length && (!release || !complete || new Set(unrelated).size !== unrelated.length ||
+      unrelated.some(id => !candidates.has(id) || id === adoptId))) {
+      return fail("invalid_recovery_release", "Review the fresh candidate IDs again. The unrelated list no longer matches.");
+    }
+    const invoiceFound = candidates.size !== unrelated.length;
+    if (adoptId !== undefined) {
+      if (!release || !complete || candidates.size !== unrelated.length + 1 || !candidates.has(adoptId) || !recovery.release(release, intent, adoptId)) {
+        return fail("invalid_recovery_release", "Adoption requires matching lines and totals and every other candidate explicitly reviewed as unrelated.");
+      }
+      logAudit({ tool: "manage_sale_invoice", action: "RECOVERY_ADOPTED", entity_type: "sale_invoice", entity_id: adoptId,
+        summary: "Owner adopted an existing sale invoice", details: { marker: release, unrelated_invoice_ids: unrelated } });
+      return ok({ mode: "recovery", action: "create", status: "adopted", adoptedId: adoptId, releasedMarker: release });
+    }
+    if (release !== undefined && complete && !invoiceFound && recovery.release(release, intent, undefined, unrelated)) {
       logAudit({ tool: "manage_sale_invoice", action: "RECOVERY_RELEASED", entity_type: "sale_invoice",
         summary: "Owner released an indeterminate invoice-create marker after a fresh absence check",
-        details: { marker: release, business_key: intent.intentSha256 } });
+        details: { marker: release, unrelated_invoice_ids: unrelated, business_key: intent.intentSha256 } });
       return ok({ mode: "recovery", action: "create", status: "released", releasedMarker: release });
     }
+    if (release !== undefined && !marker && !invoiceFound) return fail("invalid_recovery_release", "The marker could not be reconciled.");
     if (!marker && complete && !invoiceFound) return undefined;
     return fail("sale_invoice_create_indeterminate",
-      invoiceFound ? "An earlier matching invoice exists; use its recorded ID instead of creating another invoice."
+      invoiceFound ? "Review all candidate invoices with the owner. Use prepare create with release_indeterminate, adopt_invoice_id for the match and unrelated_invoice_ids for verified unrelated candidates. Release without adoption only after ruling out a late create."
         : !complete ? "Invoice existence could not be established. Keep the client active and do not repeat the POST."
           : "The earlier invoice POST may still complete. Only after checking that it cannot complete and no invoice exists may the owner release this marker using prepare create release_indeterminate; that call issues no plan.",
       "never", { mutationMayHaveOccurred: true,
@@ -374,35 +420,46 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       const conflict = clientInputConflict(input.payload);
       if (conflict) return conflict;
     }
-    if ((input.action === "update" || input.action === "create") && input.payload?.items !== undefined) {
-      let items;
-      try { items = desandboxAllStrings(parseSaleInvoiceItems(input.payload.items)); }
-      catch (error) {
-        if (input.action === "create") items = undefined;
-        else return fail("invalid_sale_invoice_items", error instanceof Error ? error.message : String(error));
-      }
-      const tooLong = items && titleLimitFailure(items);
-      if (tooLong) return tooLong;
+    if (input.action === "update") {
+      const errors = validateUpdateFields(desandboxAllStrings(input.payload ?? {}), "sale_invoice", { managedSale: true });
+      if (errors.length) return fail("invalid_sale_invoice_update", errors.join(" "));
     }
-    // Bind the DESANDBOXED payload fingerprint for create/update/send so the
-    // execute-time drift check rejects a changed payload (amounts, line items,
-    // send channel/recipients, inline customer). Confirmation instead binds the
-    // actual invoice contents; delete/invalidate remain id-only.
-    const bindsPayload = input.action === "create" || input.action === "update" || input.action === "send";
+    let lines = {};
+    if (input.action === "create" && input.payload?.clients_id == null && !parseClientInput(input.payload ?? {})) {
+      return fail("client_required", "Provide clients_id or a named client.");
+    }
+    if (input.action === "create" || (input.action === "update" && input.payload?.items !== undefined)) {
+      let items;
+      try { items = desandboxAllStrings(parseSaleInvoiceItems(input.payload?.items)); }
+      catch (error) {
+        return fail("invalid_sale_invoice_items", error instanceof Error ? error.message : String(error));
+      }
+      if (!items.length) return fail("invalid_sale_invoice_items", "Provide at least one invoice item.");
+      const tooLong = titleLimitFailure(items);
+      if (tooLong) return tooLong;
+      const [accounts, dimensions] = await Promise.all([this.api.readonly.getAccounts(), this.api.readonly.getAccountDimensions()]);
+      const errors = validateSaleInvoiceItemDimensions(items, accounts, dimensions);
+      if (errors.length) return fail("account_validation_failed", errors.join("; "));
+      const net = items.every(item => typeof item.unit_net_price === "number")
+        ? items.reduce((sum, item) => sum + Math.round(100 * totalWithAbsoluteDiscount(item.amount, item.unit_net_price!, item.discount_amount ?? 0)), 0) / 100
+        : null;
+      lines = { proposed: renderExternalEntity("sale_invoice", { items, net_price: net }) };
+    }
     let invoiceSnapshot: SaleInvoice | undefined;
-    if (input.action === "confirm") {
-      try { invoiceSnapshot = await this.freshConfirmationSnapshot(input.id!); }
+    if (input.action !== "create") {
+      try { invoiceSnapshot = await this.freshInvoiceSnapshot(input.id!); }
       catch { return fail("invoice_snapshot_unavailable", "The sale invoice could not be read for review. Nothing was written."); }
     }
-    const normalizedArgs: PlanRecord = bindsPayload
-      ? saleMutationFingerprint(input.action, input.id, input.payload)
-      : { action: input.action, ...(input.id !== undefined ? { invoice_id: input.id } : {}),
-        ...(invoiceSnapshot !== undefined ? { invoice_snapshot_sha256: confirmationSnapshotDigest(invoiceSnapshot) } : {}) };
+    if (input.action === "update" && invoiceSnapshot) {
+      const refused = this.validateDraft(input, invoiceSnapshot);
+      if (refused) return refused;
+    }
+    const normalizedArgs = reviewedInvoiceArgs(input, invoiceSnapshot);
     const projection: SaleInvoicePrepareProjection = {
       action: input.action,
       ...(input.id !== undefined ? { invoice_id: input.id } : {}),
       destructive: input.action === "delete" || input.action === "confirm" || input.action === "invalidate" || input.action === "send",
-      ...(bindsPayload ? boundPayloadProjection(normalizedArgs) : {}),
+      ...(normalizedArgs.payload ? boundPayloadProjection(normalizedArgs.payload as PlanRecord) : {}),
     };
     const planProjection = projection as unknown as ExecutionPlanInput["liveSnapshot"];
     const planInput: ExecutionPlanInput = {
@@ -429,12 +486,18 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (clientPreview.kind === "needs_input") {
       return fail(clientPreview.code, clientPreview.message);
     }
-    const planHandle = this.runtimeSafetyContext.planStore.issue(SALE_INVOICE_PLAN_DOMAIN, planInput);
+    const { client_resolution, clients_id } = clientPreview.projection;
+    const planHandle = this.runtimeSafetyContext.planStore.issue(SALE_INVOICE_PLAN_DOMAIN, {
+      ...planInput,
+      // Bind only the decision and stable ID. The display name has a random nonce.
+      privatePayload: { ...planInput.privatePayload as PlanRecord,
+        ...(client_resolution ? { reviewed_client: clients_id ?? client_resolution } : {}) },
+    });
     // Return every line for review, but do not duplicate the full invoice in
     // liveSnapshot and reviewProjection: ordinary larger invoices exceed the
     // plan store's node limit. normalizedArgs binds the canonical digest above.
     return ok({ mode: "prepare", action: input.action, ...(input.id !== undefined ? { id: input.id } : {}), planHandle, projection: {
-      ...projection, ...clientPreview.projection,
+      ...projection, ...clientPreview.projection, ...lines,
       ...(invoiceSnapshot !== undefined ? { invoice: renderExternalEntity("sale_invoice", invoiceSnapshot) } : {}),
     } });
   }
@@ -484,7 +547,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (paramsError) return fail("recurring_params_invalid", paramsError);
     // PREVIEW: run the shared clone core with dryRun=true. This is the projection
     // the operator reviews before approving.
-    const preview = await computeRecurringClone(this.api, params, { dryRun: true });
+    const preview = await computeRecurringClone(this.api, params, { runtime: this.runtimeSafetyContext, dryRun: true });
     const sources = recurringPreviewSourceBinding(preview);
     const normalizedArgs = recurringPlanArgs(params, sources);
     const planSnapshot: PlanRecord = { ...normalizedArgs, destructive: false };
@@ -545,8 +608,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     // this, one approved prepare of any sale mutation would authorize ANY single
     // sale mutation (e.g. approve confirm id=5, then send/delete an arbitrary
     // id on the same handle). Mirrors the plan_drift binding in the banking
-    // reconciliation executor. Rejected with ZERO writes. Confirmation also
-    // rereads the actual invoice so an edited draft cannot reuse old approval.
+    // reconciliation executor. Rejected with ZERO writes. Destructive actions also
+    // reread the actual invoice so an edited draft cannot reuse old approval.
     // For recurring, the plan binds the reviewed clone PARAMS (not an invoice id).
     let boundArgs: PlanRecord;
     let recurringSourceIds: ReadonlySet<number> | undefined;
@@ -555,23 +618,18 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (input.action === "recurring") {
       // Recompute the reviewed preview (read-only dry run) so the bound
       // would-create set is compared against what execute would do NOW.
-      const livePreview = await computeRecurringClone(this.api, recurringParams!, { dryRun: true, fresh: true });
+      const livePreview = await computeRecurringClone(this.api, recurringParams!, { runtime: this.runtimeSafetyContext, dryRun: true, fresh: true });
       const liveSources = recurringPreviewSourceBinding(livePreview);
       boundArgs = recurringPlanArgs(recurringParams!, liveSources);
       recurringSourceIds = new Set(liveSources.flatMap(row => (typeof row.source_id === "number" ? [row.source_id] : [])));
       recurringPayloadDigests = new Map(liveSources.flatMap(row =>
         typeof row.source_id === "number" && typeof row.clone_payload_sha256 === "string" ? [[row.source_id, row.clone_payload_sha256] as const] : []));
-    } else if (input.action === "create" || input.action === "update" || input.action === "send") {
-      // Recompute the SAME payload fingerprint bound at prepare so a changed
-      // create/update/send payload drift-rejects here, before any api call.
-      boundArgs = saleMutationFingerprint(input.action, input.id, input.payload);
-    } else if (input.action === "confirm" && input.id !== undefined) {
-      let invoiceSnapshot: SaleInvoice;
-      try { invoiceSnapshot = confirmSnapshot = await this.freshConfirmationSnapshot(input.id); }
-      catch { return fail("plan_drift", "The sale invoice could not be reread before confirmation. Prepare and review it again. Nothing was written.", "never", { reason: "source_read_failed" }); }
-      boundArgs = { action: input.action, invoice_id: input.id, invoice_snapshot_sha256: confirmationSnapshotDigest(invoiceSnapshot) };
     } else {
-      boundArgs = { action: input.action, ...(input.id !== undefined ? { invoice_id: input.id } : {}) };
+      if (input.action !== "create" && input.id !== undefined) {
+        try { confirmSnapshot = await this.freshInvoiceSnapshot(input.id); }
+        catch { return fail("plan_drift", "The sale invoice could not be reread before execution. Prepare and review it again. Nothing was written.", "never", { reason: "source_read_failed" }); }
+      }
+      boundArgs = reviewedInvoiceArgs(input, confirmSnapshot);
     }
     if (canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson(boundArgs)) {
       return fail("plan_drift", "The reviewed sale-invoice plan no longer matches the requested action, id or contents. Prepare and review it again. Nothing was written.");
@@ -582,8 +640,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     }
 
     switch (input.action) {
-      case "create": return this.executeCreate(input);
-      case "update": return this.executeUpdate(input);
+      case "create": return this.executeCreate(input, (storedPlan.privatePayload as PlanRecord).reviewed_client);
+      case "update": return this.executeUpdate(input, confirmSnapshot!);
       case "delete": return this.executeSimple("delete", input.id!, () => this.api.saleInvoices.delete(input.id!));
       case "confirm": {
         const outcome = await this.executeSimple("confirm", input.id!, () => this.api.saleInvoices.confirm(input.id!));
@@ -600,7 +658,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         // Clone EXACTLY the reviewed (and just re-verified) source ids and
         // payloads: a source that appears, or whose clone payload changes,
         // between the drift check and this run is not cloned.
-        const result = await computeRecurringClone(this.api, recurringParams!, {
+        const result = await computeRecurringClone(this.api, recurringParams!, { runtime: this.runtimeSafetyContext,
           dryRun: false,
           onlySourceIds: recurringSourceIds!,
           expectedPayloadDigests: recurringPayloadDigests!,
@@ -675,17 +733,19 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     return { status: "needs_input", code: "client_unresolved", message: "Could not resolve or create the customer from the provided client fields — supply a clients_id or a verified identity." };
   }
 
-  private async executeCreate(input: SaleInvoiceExecuteInput): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
-    const scope = captureSaleCreateScope(this.runtimeSafetyContext);
+  private async executeCreate(input: SaleInvoiceExecuteInput, reviewedClient: unknown): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
+    const scope = await saleLedgerScope(this.runtimeSafetyContext, this.api);
     return saleCreateRecoveryFor(this.runtimeSafetyContext).withLock(scope, async recovery => {
       const intent = saleCreateIntent(saleMutationFingerprint("create", undefined, input.payload));
-      const held = await this.checkCreateRecovery(recovery, intent);
-      if (held) return held;
-      return this.executeCreateGuarded(input, recovery, intent);
+      if (recovery.findPending(intent)) {
+        const held = await this.checkCreateRecovery(recovery, intent);
+        if (held) return held;
+      }
+      return this.executeCreateGuarded(input, recovery, intent, reviewedClient);
     });
   }
 
-  private async executeCreateGuarded(input: SaleInvoiceExecuteInput, recovery: SaleCreateRecoverySession, intent: SaleCreateIntent): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
+  private async executeCreateGuarded(input: SaleInvoiceExecuteInput, recovery: SaleCreateRecoverySession, intent: SaleCreateIntent, reviewedClient: unknown): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
     const raw = input.payload ?? {};
     const params = desandboxAllStrings(raw) as Record<string, unknown>;
     // Inline resolve-or-create customer: create requires EITHER clients_id OR a
@@ -712,6 +772,14 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (dimErrors.length > 0) return fail("account_validation_failed", `Account validation failed: ${dimErrors.join("; ")}`);
     // Reserve capacity before even creating inline master data. The namespace
     // was captured before entering this connection's FIFO.
+    this.api.saleInvoices.invalidateListCache();
+    const before = await this.api.saleInvoices.listAll();
+    // A late POST seen here is a recovery candidate, never a pre-existing exclusion.
+    const held = await this.checkCreateRecovery(recovery, intent, undefined, undefined, before);
+    if (held) return held;
+    const knownIds = before.filter(row => (intent.clientsId === undefined || row.clients_id == null || row.clients_id === intent.clientsId)
+      && (row.create_date == null || intent.invoicePayload.create_date == null || row.create_date === intent.invoicePayload.create_date)).map(row => row.id!);
+    if (knownIds.some(id => !Number.isSafeInteger(id) || id <= 0)) return fail("invoice_snapshot_unavailable", "Cannot establish invoice IDs before creation.");
     let reservation: ReturnType<SaleCreateRecoverySession["reserve"]>;
     try { reservation = recovery.reserve(intent); }
     catch { return fail("sale_invoice_create_recovery_unavailable", "The recovery guard cannot safely reserve this invoice create. No client or invoice was created; do not retry automatically.", "never"); }
@@ -722,8 +790,17 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     let createdClientId: number | undefined;
     if (!hasClientsId && clientInput !== undefined) {
       let resolved: InvoiceClientResolution;
-      try { resolved = await this.resolveInvoiceClient(clientInput, true); }
+      try {
+        // Never allow a missing or changed existing buyer to become a new client.
+        const mayCreate = reviewedClient === "would_create";
+        if (!mayCreate) this.api.clients.invalidateListCache();
+        resolved = await this.resolveInvoiceClient(clientInput, mayCreate);
+      }
       catch (error) { recovery.abandonDefinitive(reservation); throw error; }
+      if (resolved.status === "would_create" || (resolved.status === "existing" && resolved.clients_id !== reviewedClient)) {
+        recovery.abandonDefinitive(reservation);
+        return fail("plan_drift", "The customer resolution changed. Prepare and review the buyer again. Nothing was written.");
+      }
       if (resolved.status !== "existing" && resolved.status !== "created") {
         // needs_input (P17 refusal) — or, defensively, an unexpected would_create
         // on the execute path. Create NEITHER the client NOR the invoice.
@@ -758,7 +835,19 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       recovery.abandonDefinitive(reservation);
       return fail("sale_invoice_create_indeterminate", "The resolved customer identity has an earlier pending create. No new invoice POST was issued; prepare again to inspect the retained recovery marker.", "never");
     }
+    if (resolvedClientsId !== undefined) {
+      const alias = { ...intent, clientsId: resolvedClientsId, inlineIdentity: undefined };
+      const late = await this.checkCreateRecovery(recovery, alias);
+      if (late) {
+        recovery.abandonDefinitive(reservation);
+        if (!late.ok && createdClientId !== undefined) return { ...late, error: {
+          ...late.error, mutationOccurred: true, mutatedObjects: [{ type: "client", id: createdClientId }],
+        } };
+        return late;
+      }
+    }
     try {
+      recovery.beforePost(reservation, { clientsId: Number(params.clients_id), createdClientId, intent }, knownIds);
       result = await this.api.saleInvoices.create({
         ...params,
         notes: tagNotes(params.notes as string | undefined),
@@ -841,11 +930,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     return ok({ mode: "execute", action: "create", result, vatCheck: vat_check, ...(warnings.length > 0 ? { warnings } : {}) });
   }
 
-  private async executeUpdate(input: SaleInvoiceExecuteInput): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
-    const parsed = desandboxAllStrings(input.payload ?? {}) as Record<string, unknown>;
-    // Uncached: the immutability guard must see a confirm made elsewhere.
-    this.api.saleInvoices.invalidateListCache();
-    const current = await this.api.saleInvoices.get(input.id!);
+  private validateDraft(input: SaleInvoicePrepareInput | SaleInvoiceExecuteInput, current: SaleInvoice): OperationOutcome<SaleInvoiceOperationResult> | undefined {
+    const parsed = desandboxAllStrings(input.payload ?? {});
     const status = decodeInvoiceStatusCritical(current).status;
     if (status === "CONFIRMED") {
       return fail("confirmed_record_immutable", "Confirmed sale_invoice cannot be updated — invalidate, edit the draft, then re-confirm.");
@@ -858,6 +944,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     // metadata allowlist (fail closed: the record may well be booked).
     if (status !== "PROJECT") {
       const updateErrors = validateUpdateFields(parsed, "sale_invoice", {
+        managedSale: true,
         isConfirmed: true,
         statusLabel: `non-PROJECT (status=${JSON.stringify(status ?? null)})`,
       });
@@ -865,6 +952,16 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         return fail("invoice_status_unverified", `Sale invoice ${input.id!} is not a PROJECT draft; ledger-bearing fields cannot be edited. ${updateErrors.join(" ")}`);
       }
     }
+    return undefined;
+  }
+
+  private async executeUpdate(input: SaleInvoiceExecuteInput, current: SaleInvoice): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
+    const parsed = desandboxAllStrings(input.payload ?? {}) as Record<string, unknown>;
+    const errors = validateUpdateFields(parsed, "sale_invoice", { managedSale: true });
+    if (errors.length) return fail("invalid_sale_invoice_update", errors.join(" "));
+    const refused = this.validateDraft(input, current);
+    if (refused) return refused;
+    const status = decodeInvoiceStatusCritical(current).status;
     let requestedItems: Record<string, unknown>[] | undefined;
     if (status === "PROJECT") {
       if (parsed.items !== undefined) {
@@ -881,7 +978,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         catch (error) { return fail("sale_row_rounding_requires_review", `${error instanceof Error ? error.message : String(error)}. Provide explicitly reviewed items with the intended absolute discount_amount; no update was sent.`); }
       }
     }
-    const result = await this.api.saleInvoices.update(input.id!, parsed as never);
+    let result;
+    try { result = await this.api.saleInvoices.update(input.id!, parsed as never); } catch (error) { return this.uncertain("update", input.id!, error); }
     logAudit({
       tool: "manage_sale_invoice", action: "UPDATED", entity_type: "sale_invoice", entity_id: input.id!,
       summary: `Updated sale invoice ${input.id!}`, details: { fields_changed: Object.keys(parsed) },
@@ -898,9 +996,18 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   }
 
   /** Both the approval card and the final check must bypass cached drafts. */
-  private async freshConfirmationSnapshot(id: number): Promise<SaleInvoice> {
+  private async freshInvoiceSnapshot(id: number): Promise<SaleInvoice> {
     this.api.saleInvoices.invalidateListCache();
-    return this.api.saleInvoices.get(id);
+    const invoice = await this.api.saleInvoices.get(id);
+    if (invoice?.id !== id) throw new Error("Missing or mismatched sale invoice.");
+    return invoice;
+  }
+
+  private uncertain(action: string, id: number, error: unknown): OperationOutcome<SaleInvoiceOperationResult> {
+    if (classifyMutationFailure(error) !== "indeterminate") throw error;
+    logAudit({ tool: "manage_sale_invoice", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice", entity_id: id,
+      summary: `Uncertain ${action} of sale invoice ${id}`, details: { action } });
+    return fail("mutation_indeterminate", `Invoice ${id} ${action} may have succeeded. Check current status and delivery history before any further action. Do not retry.`, "never", { mutationMayHaveOccurred: true });
   }
 
   private async executeSimple(
@@ -908,7 +1015,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     id: number,
     call: () => Promise<unknown>,
   ): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
-    const result = await call();
+    let result;
+    try { result = await call(); } catch (error) { return this.uncertain(action, id, error); }
     logAudit({
       tool: "manage_sale_invoice", action: action.toUpperCase(), entity_type: "sale_invoice", entity_id: id,
       summary: `${action} sale invoice ${id}`, details: {},
@@ -918,7 +1026,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
 
   private async executeSend(input: SaleInvoiceExecuteInput): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
     const request = desandboxAllStrings(input.payload ?? {}) as SaleInvoiceDeliveryRequest;
-    const result = await this.api.saleInvoices.sendEinvoice(input.id!, request);
+    let result;
+    try { result = await this.api.saleInvoices.sendEinvoice(input.id!, request); } catch (error) { return this.uncertain("sendEinvoice", input.id!, error); }
     logAudit({
       tool: "manage_sale_invoice", action: "SENT", entity_type: "sale_invoice", entity_id: input.id!,
       summary: `Sent sale invoice ${input.id!}`,

@@ -85,8 +85,8 @@ function buildMissingFieldQuestions(missingFields: string[]): string[] {
 // Owner-expense review questions. Each carries server-owned answer semantics
 // (OWNER_EXPENSE_QUESTION_EFFECTS) so the inbox continuation can tell a "no"
 // that only limits the VAT deduction from one that stops the booking.
-const Q_OWNER_CAR_M1 = "Is the cost related to an M1-category passenger car or its use?";
-const Q_OWNER_CAR_PRIVATE_USE_EXCLUDED = "Is the vehicle used exclusively for business, and is private driving actually excluded?";
+export const Q_OWNER_CAR_M1 = "Is the cost related to an M1-category passenger car or its use?";
+export const Q_OWNER_CAR_PRIVATE_USE_EXCLUDED = "Is the vehicle used exclusively for business, and is private driving actually excluded?";
 const Q_OWNER_CAR_EXEMPT_TURNOVER = "Does the company also have VAT-exempt turnover or other non-business use that would reduce the deductible share further?";
 const Q_OWNER_HOSPITALITY_GUEST_RECEPTION = "Is this a guest-reception cost (külaliste vastuvõtt: hosting customers, partners or other guests)?";
 const Q_OWNER_HOSPITALITY_STAFF = "Is this catering, accommodation or other personal consumption of the company's own employees (excluding business-trip accommodation)? A taxable fringe benefit (erisoodustus) is a separate case that this flow does not book.";

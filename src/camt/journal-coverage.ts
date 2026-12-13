@@ -11,6 +11,7 @@ import {
   findRepeatedBankReferences,
   journalDocumentReferenceKeys,
   isTrustedCamtDescriptionMetadata,
+  signedCamtDirection,
   normalizeOptionalReference,
   storedBankReferenceLookupKey,
 } from "./duplicate-identity.js";
@@ -127,7 +128,6 @@ export function buildCamtJournalCoverageContext(input: CamtJournalCoverageInput)
   for (const journal of snapshot.journals) {
     if (journal.id == null || journal.is_deleted || journal.registered !== true) continue;
     if (journal.operation_type !== "TRANSACTION" || journal.operations_id == null) continue;
-    if (!matchedEntryKeys.has(journal.operations_id)) continue;
     const list = registrationJournals.get(journal.operations_id) ?? [];
     list.push(journal);
     registrationJournals.set(journal.operations_id, list);
@@ -350,7 +350,19 @@ export function classifyCamtJournalCoverage(
     direction: entry.direction === "CRDT" ? "D" : "C",
     date: entry.date,
     excludeJournalIds: new Set([...known, ...(assignment?.journalId !== undefined ? assignment.candidates : [])]),
-  }, { windowDays: POSTING_SCAN_WINDOW_DAYS }).map((suspect) => suspect.journal_id))];
+  }, { windowDays: POSTING_SCAN_WINDOW_DAYS }).map((suspect) => suspect.journal_id))].filter(id => {
+    // A bare different reference can be a manual edit. Exclude only the
+    // unique registered journal of another verified, signed movement.
+    const journal = context.journalsById.get(id);
+    if (!entryKey || journal?.operation_type !== "TRANSACTION" || !journal.registered || journal.operations_id == null) return true;
+    const source = context.sameDimensionTransactions.get(journal.operations_id);
+    const key = source && storedBankReferenceLookupKey(source);
+    if (!source || !key || key === entryKey || source.status !== "CONFIRMED" || signedCamtDirection(source) !== entry.direction ||
+        context.registrationJournals.get(journal.operations_id)?.length !== 1 || source.date !== journal.effective_date ||
+        source.amount !== entry.amount ||
+        (source.cl_currencies_id ?? "EUR") !== "EUR" || bankNetCents(journal, context) !== expectedNet) return true;
+    return false;
+  });
 
   const journalIds = [...new Set([...known, ...scanIds])].sort((left, right) => left - right);
   const reviewCode = REVIEW_PRIORITY.find((code) => reviews.has(code));

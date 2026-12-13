@@ -1,13 +1,12 @@
 import type { Journal, Posting } from "./types/api.js";
-import { roundMoney } from "./money.js";
+import { eurGross, roundMoney } from "./money.js";
 import { isOpeningBalanceJournal } from "./opening-balance-journal.js";
 import { verifiedPostingEurAmount } from "./tools/financial-statements.js";
 import {
   isResultEntryShape,
   isRetainedTransferShape,
   isYearEndClosingJournal,
-  isYearEndResultEntry,
-  isYearEndTransferEntry,
+  yearEndTransferDocumentNumber,
 } from "./year-end-closing-journal.js";
 
 // The financial year closed by `year` is named by the calendar year it ends in.
@@ -141,9 +140,13 @@ interface NativePeriodEvidence {
 export function nativeClosePeriods(journals: Journal[], accounts: FinancialPeriodAccounts): NativePeriodEvidence[] {
   const evidence: NativePeriodEvidence[] = [];
   for (const journal of journals) {
-    if (journal.is_deleted || journal.registered !== true || typeof journal.title !== "string") continue;
-    if (journal.operation_type !== "YEAR_CLOSING" && !isResultEntryShape(journal, accounts) && !isRetainedTransferShape(journal, accounts) &&
-      !isYearEndClosingJournal(journal, undefined, accounts.currentYearProfit, accounts.profitAndLoss)) continue;
+    if (journal.is_deleted || journal.registered !== true || typeof journal.title !== "string" || isOpeningBalanceJournal(journal)) continue;
+    // Only the native operation is authoritative by itself. A manual number
+    // or title still needs a balanced, non-zero movement of the result.
+    if (journal.operation_type !== "YEAR_CLOSING" &&
+        !(isResultEntryShape(journal, accounts) && movesPostedResult(journal, accounts)) &&
+        !isPostedResultTransfer(journal, accounts) &&
+        !isPostedLegacyClose(journal, Number(journal.effective_date?.slice(0, 4)), accounts)) continue;
     for (const match of journal.title.matchAll(NATIVE_PERIOD)) {
       const from = isoDate(match[1]!, match[2]!, match[3]!);
       const to = isoDate(match[4]!, match[5]!, match[6]!);
@@ -181,16 +184,22 @@ const YEC_NUMBER = /^YEC-(?:RESULT|RETAINED)-(\d{4})$/u;
 /** True when the books show a year-end close (RIK entries, legacy YECL, MCP numbers) of a year before `year`. */
 function hasEarlierYearClose(journals: Journal[], year: number, ids: FinancialPeriodAccounts): boolean {
   return journals.some((journal) => {
-    if (journal.is_deleted || isOpeningBalanceJournal(journal)) return false;
+    if (journal.is_deleted || journal.registered !== true || isOpeningBalanceJournal(journal) || !isIsoCalendarDate(journal.effective_date)) return false;
     const numbered = YEC_NUMBER.exec(journal.document_number ?? "");
-    if (numbered && Number(numbered[1]) < year) return true;
+    if (numbered && Number(numbered[1]) >= year) return false;
     const journalYear = Number(journal.effective_date?.slice(0, 4));
     if (!Number.isInteger(journalYear)) return false;
     // An earlier year's 2970 → 2960/reserve transfer may be booked on any day
     // of the following year (up to and including `year`).
-    return (journalYear < year && isYearEndResultEntry(journal, journalYear, ids)) ||
-      (journalYear <= year && (isYearEndTransferEntry(journal, journalYear - 1, ids) || isRetainedTransferShape(journal, ids))) ||
-      (journalYear < year && isYearEndClosingJournal(journal, journalYear, ids.currentYearProfit, ids.profitAndLoss));
+    if (numbered && journal.document_number?.startsWith("YEC-RESULT-")) {
+      return journalYear === Number(numbered[1]) && journal.effective_date.endsWith("-12-31") &&
+        isResultEntryShape(journal, ids) && movesPostedResult(journal, ids);
+    }
+    if (numbered) return journalYear <= year && isPostedResultTransfer(journal, ids);
+    return (journalYear < year && journal.effective_date.endsWith("-12-31") &&
+        isResultEntryShape(journal, ids) && movesPostedResult(journal, ids)) ||
+      (journalYear <= year && isPostedResultTransfer(journal, ids)) ||
+      (journalYear < year && isPostedLegacyClose(journal, journalYear, ids));
   });
 }
 
@@ -265,10 +274,45 @@ export function resolveFinancialPeriod(input: {
     }
   }
   if (nativeStarts.length === 1) return { from: nativeStarts[0]!, to: yearEnd, source: "native_close" };
-  if (periodStart !== undefined) return { from: periodStart, to: yearEnd, source: "period_start" };
+  if (periodStart !== undefined) {
+    if (periodStart < yearStart) checkPriorClose(year, periodStart, yearEnd, journals, accounts, evidence);
+    return { from: periodStart, to: yearEnd, source: "period_start" };
+  }
 
   checkFirstYearStart(year, yearStart, yearEnd, journals, accounts, evidence);
   return { from: yearStart, to: yearEnd, source: "calendar" };
+}
+
+/** A late transfer must actually move a nonzero result to retained earnings or reserves. */
+function isPostedResultTransfer(journal: Journal, accounts: FinancialPeriodAccounts): boolean {
+  return isRetainedTransferShape(journal, accounts) && movesPostedResult(journal, accounts);
+}
+
+/** A YECL number identifies a possible duplicate, but only a real P&L transfer closes the books. */
+export function isPostedLegacyClose(journal: Journal, year: number, accounts: FinancialPeriodAccounts): boolean {
+  if (!isYearEndClosingJournal(journal, year, accounts.currentYearProfit, accounts.profitAndLoss)) return false;
+  const live = (journal.postings ?? []).filter(p => !p.is_deleted);
+  return live.some(p => accounts.profitAndLoss.has(p.accounts_id)) &&
+    live.every(p => p.accounts_id === accounts.currentYearProfit || accounts.profitAndLoss.has(p.accounts_id)) &&
+    movesPostedResult(journal, accounts);
+}
+
+export function movesPostedResult(journal: Journal, accounts: FinancialPeriodAccounts): boolean {
+  let total = 0;
+  let result = 0;
+  for (const posting of journal.postings ?? []) {
+    if (posting.is_deleted) continue;
+    if (posting.type !== "D" && posting.type !== "C") return false;
+    const amount = eurGross({
+      base_gross_price: posting.base_amount, gross_price: posting.amount,
+      cl_currencies_id: posting.cl_currencies_id || journal.cl_currencies_id,
+    });
+    if (amount === undefined || !Number.isFinite(amount) || amount < 0) return false;
+    const cents = Math.round(roundMoney(amount) * 100) * (posting.type === "D" ? 1 : -1);
+    total += cents;
+    if (posting.accounts_id === accounts.currentYearProfit) result += cents;
+  }
+  return total === 0 && result !== 0;
 }
 
 /** Before defaulting to twelve months, check for unexplained postings in the preceding six. */
@@ -290,10 +334,19 @@ function checkFirstYearStart(
     candidates.push({ journal, postings });
   }
   if (earliest === null) return;
+  const previousEnd = dayBefore(yearStart);
   const earlierClose = yearEnd.endsWith("-12-31")
     ? hasEarlierYearClose(journals, year, accounts)
-    : journals.some(j => !j.is_deleted && j.registered === true && !isOpeningBalanceJournal(j) &&
-      j.effective_date === dayBefore(yearStart) && isResultEntryShape(j, accounts));
+    : journals.some(j => {
+      if (j.is_deleted || j.registered !== true || isOpeningBalanceJournal(j)) return false;
+      if (j.effective_date === previousEnd && isResultEntryShape(j, accounts) && movesPostedResult(j, accounts)) return true;
+      // The prior result may be transferred months later. On the final day
+      // an unnumbered transfer could already belong to the year being closed.
+      if (!isIsoCalendarDate(j.effective_date) || j.effective_date < yearStart || j.effective_date > yearEnd ||
+          !isPostedResultTransfer(j, accounts)) return false;
+      if (YEC_NUMBER.test(j.document_number ?? "")) return j.document_number === yearEndTransferDocumentNumber(year - 1);
+      return j.effective_date < yearEnd;
+    });
   if (!earlierClose) {
     // Only the unresolved first-year diagnostic needs these EUR amounts.
     let resultBeforeYear = 0;
@@ -316,6 +369,33 @@ function checkFirstYearStart(
       `If the company's first financial year runs to ${yearEnd}, pass period_start = the day that financial year started ` +
         `(normally the business-register entry date; on or before the earliest posting ${earliest}). ` +
         `If the earlier postings belong to a separate period ending ${dayBefore(yearStart)}, verify that with the owner before passing period_start = ${yearStart}.`,
+    );
+  }
+}
+
+/** A user-specified period cannot absorb a year that has already closed. */
+function checkPriorClose(
+  year: number, from: string, periodEnd: string, journals: Journal[],
+  accounts: FinancialPeriodAccounts, evidence: NativePeriodEvidence[],
+): void {
+  const overlapping = evidence.filter(period => period.from <= periodEnd && period.to >= from);
+  if (overlapping.length > 0) {
+    throw new FinancialPeriodError(
+      "financial_period_overlaps_native_close",
+      `The financial year ${from}–${periodEnd} overlaps a financial period named in e-arveldaja's own year-end close.`,
+      { year, period_start: from, period_end: periodEnd, native_periods: describeEvidence(overlapping) },
+      "Check period_start and period_end against the closing journals in e-arveldaja; one day can belong to one financial year only.",
+    );
+  }
+  const closes = journals.filter(j => !j.is_deleted && j.registered === true && !isOpeningBalanceJournal(j) &&
+    j.effective_date >= from && j.effective_date < periodEnd &&
+    (isResultEntryShape(j, accounts) || isPostedLegacyClose(j, Number(j.effective_date.slice(0, 4)), accounts)));
+  if (closes.length > 0) {
+    throw new FinancialPeriodError(
+      "financial_period_contains_close",
+      `A year-end result entry is dated inside the financial year ${from}–${periodEnd}: an earlier financial year ended there.`,
+      { year, period_start: from, period_end: periodEnd, journal_ids: closes.map(j => j.id ?? null) },
+      "Check period_start and period_end with the owner; the months of that earlier year would be counted twice.",
     );
   }
 }
@@ -391,24 +471,25 @@ function resolveNonCalendarPeriod(input: {
         "A financial year is 12 months long, or up to 18 months as a long first year. A short transitional year is supported only when e-arveldaja's own close names it.",
       );
     }
-    const overlapping = all.filter((period) => period.from <= periodEnd && period.to >= from);
-    if (overlapping.length > 0) {
-      throw new FinancialPeriodError(
-        "financial_period_overlaps_native_close",
-        `The financial year ${from}–${periodEnd} overlaps a financial period named in e-arveldaja's own year-end close.`,
-        { year, period_start: from, period_end: periodEnd, native_periods: describeEvidence(overlapping) },
-        "Check period_start and period_end against the closing journals in e-arveldaja; one day can belong to one financial year only.",
-      );
-    }
-    const closes = journals.filter((journal) => !journal.is_deleted && journal.registered === true && !isOpeningBalanceJournal(journal) &&
-      journal.effective_date >= from && journal.effective_date < periodEnd && isResultEntryShape(journal, accounts));
-    if (closes.length > 0) {
-      throw new FinancialPeriodError(
-        "financial_period_contains_close",
-        `A year-end result entry (9000 ↔ 2970) is dated inside the financial year ${from}–${periodEnd}: an earlier financial year ended there.`,
-        { year, period_start: from, period_end: periodEnd, journal_ids: closes.map((journal) => journal.id ?? null) },
-        "Check period_start and period_end with the owner; the months of that earlier year would be counted twice.",
-      );
+    checkPriorClose(year, from, periodEnd, journals, accounts, all);
+    // The immediately preceding close proves the start. Across intervening
+    // open years its anniversary is only a pattern. An explicitly supplied
+    // pair of dates can reflect a transition in one of those years.
+    const prior = all.filter(period => period.to < from)
+      .sort((a, b) => b.to.localeCompare(a.to))[0];
+    if (prior) {
+      const expected = dayAfter(anniversary(prior.to, year - 1));
+      const adjacent = Number(prior.to.slice(0, 4)) === year - 1;
+      if (from > expected && (adjacent || periodStart === undefined)) {
+        throw new FinancialPeriodError(
+          "financial_period_gap_after_native_close",
+          `Starting on ${from} leaves ${expected}–${dayBefore(from)} uncovered under the previous closing pattern.`,
+          { year, period_start: from, period_end: periodEnd, expected_start: expected, prior_close: prior.to },
+          adjacent
+            ? `Verify the transition with the owner. Pass period_start=${expected} if applicable, or omit both dates to continue the previous pattern.`
+            : `Verify the end of the intervening financial year with the owner and pass both dates explicitly, or close ${year - 1} first.`,
+        );
+      }
     }
     if (periodStart === undefined) checkFirstYearStart(year, from, periodEnd, journals, accounts, all);
     return { from, to: periodEnd, source: "period_end" };

@@ -357,6 +357,16 @@ describe("workflow response helpers", () => {
     expect(workflowActionFromBlockedDryRunStep(step)?.why).toContain("1 Wise review blocking approval");
   });
 
+  it("keeps history without offering a sourceless bank dry run", () => {
+    const workflow = workflowFromAccountingInboxPayload({ autopilot: {
+      executed_steps: [{ tool: "import_camt053", summary: "CAMT dry run would create 1 transaction.",
+        suggested_args: { accounts_dimensions_id: 7, execute: false },
+        preview: { created_count: 1, skipped_count: 0, possible_duplicate_count: 0, error_count: 0 } }],
+    } });
+    expect(workflow.available_actions.some(action => action.tool === "import_camt053")).toBe(false);
+    expect(workflow.summary).toMatch(/rescan/i);
+  });
+
   it("turns handle-less inbox dry runs into a dry-run step instead of an execute card", () => {
     const workflow = workflowFromAccountingInboxPayload({
       autopilot: {

@@ -135,7 +135,7 @@ export class FileReferenceStore {
     }
   }
 
-  issue(input: IssueFileReferenceInput): string {
+  issue(input: IssueFileReferenceInput, options: { refreshNearExpiry?: boolean } = {}): string {
     validateCanonicalPath(input.canonicalPath);
     validateOperation(input.operation);
     if (input.kind !== "file" && input.kind !== "directory") {
@@ -153,6 +153,9 @@ export class FileReferenceStore {
       if (entry.canonicalPath === input.canonicalPath && entry.kind === input.kind &&
         entry.operation === input.operation && entry.expectedSha256 === input.expectedSha256 &&
         runtimeSafetyScopesEqual(entry.scope, scope)) {
+        // A rescan may issue a new handle. The old one retains its original
+        // expiry and remains valid for operations already in progress.
+        if (options.refreshNearExpiry && entry.expiresAt - now < this.#ttlMs / 2) continue;
         return reference;
       }
     }

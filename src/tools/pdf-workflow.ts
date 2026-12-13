@@ -1,3 +1,4 @@
+import { decimalShiftWarning } from "../ocr-decimal-shift.js";
 import { crossCheckSupplierWithRegistry } from "../receipts/registry-supplier-check.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -33,15 +34,15 @@ import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import { parseDocument, parseDocumentTextLayerOnly } from "../document-parser.js";
 import { appendOrderReferenceNote, orderReferenceNoteLine } from "../order-reference-note.js";
 import { isForeignVatShape, isValidEeRegistryCode, isValidEeVatNumber, type LayoutTextItem } from "../document-identifiers.js";
-import { CREATION_GATING_EXTRACTION_SIGNALS, creationGatingSignalWarning, summarizeInvoiceExtraction, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
+import { CREATION_GATING_EXTRACTION_SIGNALS, CREATION_GATING_SIGNAL_WARNINGS, WRONG_COMPANY_SIGNALS, creationGatingSignalWarning, summarizeInvoiceExtraction, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
 import { checkCurrencyEquivalent, type CurrencyEquivalentWarning } from "../currency-equivalent-check.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import { computeMinOcrConfidence, mixedVatRateLinesText, detectCurrencyEquivalentAmbiguity, extractOrderReferences, extractReceiptFieldsFromText, inferSupplierCountry, toIsoDate, type FieldProvenance, type ExtractedReceiptFields } from "./receipt-extraction.js";
 import { resolveSupplierInternal, type SupplierResolution } from "./supplier-resolution.js";
-import { isOwnCompanyClient, resolveOwnCompanyIdentifiers } from "./own-company-identity.js";
+import { isOwnCompanyClient, resolveOwnCompanyIdentifiers, type OwnCompanyIdentifiers } from "./own-company-identity.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { buildExtractionConfidenceSignals } from "./receipt-inbox.js";
-import { isInvoiceImage, pageCoverageGap, textHazardSignals } from "./document-text-hazards.js";
+import { buyerEvidenceUnreadable, isInvoiceImage, pageCoverageGap, textHazardSignals } from "./document-text-hazards.js";
 import {
   detectVatDeductionNotes,
   ESTONIAN_VAT_METADATA,
@@ -58,7 +59,7 @@ import {
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import { log } from "../logger.js";
 import { recordReceiptAttachmentDigest, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
-import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "../documents/purchase-invoice-lock.js";
+import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock } from "../documents/purchase-invoice-lock.js";
 
 const MAX_INVOICE_DOCUMENT_SIZE = 50 * 1024 * 1024; // 50 MB
 const INVOICE_DOCUMENT_EXTENSIONS = [".pdf", ".jpg", ".jpeg", ".png"];
@@ -511,6 +512,15 @@ export function textItemsWithPageNums(pages: NonNullable<Awaited<ReturnType<type
   ) ?? [];
 }
 
+export function parsedBuyerMismatch(parsed: Awaited<ReturnType<typeof parseDocument>>, fileName: string, own?: OwnCompanyIdentifiers) {
+  if (buyerEvidenceUnreadable(parsed)) return "buyer_ownership_unverified";
+  const extracted = extractReceiptFieldsFromText(parsed.text, fileName, {
+    textItems: textItemsWithPageNums(parsed.result?.pages),
+    ...own,
+  });
+  return WRONG_COMPANY_SIGNALS.find(signal => extracted[signal] === true);
+}
+
 export function registerPdfWorkflowTools(server: McpServer, api: ApiContext, runtimeSafetyContext?: RuntimeSafetyContext): void {
   const visual = visionOptions();
 
@@ -618,6 +628,9 @@ export function registerPdfWorkflowTools(server: McpServer, api: ApiContext, run
           recommendVision(isInvoiceImage(parsedDocument, snapshot.snapshotPath), signals));
 
         const warnings: string[] = [];
+        const repair = decimalShiftWarning(extracted);
+        if (repair) warnings.push(`${repair.code}: ${repair.message}`);
+        if (signals.total_gross_conflict) warnings.push("total_gross_conflict: layout and text extraction disagree on the gross total. Verify the payable amount before booking.");
         if (currencyWarning) warnings.push(`${currencyWarning.code}: ${currencyWarning.message}`);
         if (signals.amounts_inconsistent) {
           warnings.push("amounts_inconsistent: the extracted net, VAT and gross do not reconcile; verify the totals before booking.");
@@ -1391,7 +1404,8 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       // #65: book only a document whose every page was read. Checked on a parse
       // of the sha-verified snapshot that is uploaded, before any API call, so
       // no draft and no confirmation handle exist for a partly read document.
-      const coverageGap = pageCoverageGap(await parseDocument(documentUpload.snapshotPath));
+      const parsed = await parseDocument(documentUpload.snapshotPath);
+      const coverageGap = pageCoverageGap(parsed);
       if (coverageGap) {
         return toolError({
           category: "page_coverage_incomplete",
@@ -1409,7 +1423,8 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       } catch {
         orderReferenceNote = undefined;
       }
-      return await withPurchaseInvoiceLock(api, async () => {
+      return await withPurchaseDocumentLock(api, documentUpload.source_sha256, async hold => {
+      if (hold) return toolError({ category: hold.code, error: hold.message, retry: "never", mutation_occurred: false } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       const supplier = await api.clients.get(params.supplier_client_id);
       const allClients = await api.clients.listAll().catch(() => [supplier]);
       const own = await resolveOwnCompanyIdentifiers(api, allClients, { fresh: true });
@@ -1418,6 +1433,11 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       }
       if (isOwnCompanyClient(supplier, own)) {
         return toolError({ category: "supplier_is_own", error: "The selected supplier is the active company itself. Select the invoice's vendor and review again. Nothing was written.", retry: "never", mutation_occurred: false } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+      }
+      const wrongCompany = parsedBuyerMismatch(parsed, documentUpload.fileName, own);
+      if (wrongCompany) {
+        return toolError({ category: wrongCompany, error: CREATION_GATING_SIGNAL_WARNINGS[wrongCompany],
+          retry: "never", mutation_occurred: false } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
       // supplier.name is a trusted API read, but a client created before this
       // remediation could carry a marker; strip once and use for BOTH the invoice
@@ -1491,7 +1511,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       // cleanup is ever needed. Runs BEFORE any invoice/document mutation.
       // EUR figure: the actual settled EUR gross when known, else the nominal
       // gross only for an EUR-native invoice — never a guessed conversion.
-      const grossAmountEur = params.base_gross_price ?? (currencyCode === "EUR" ? params.gross_price : undefined);
+      const grossAmountEur = currencyCode === "EUR" ? totalsPreview.gross : params.base_gross_price;
       // Uncached: a bank posting booked elsewhere within the 120 s journal
       // cache window must still be seen (block_on_duplicate gates the write).
       api.journals.invalidateListCache();

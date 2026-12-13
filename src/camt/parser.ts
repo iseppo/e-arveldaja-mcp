@@ -1,5 +1,6 @@
 import { XMLParser } from "fast-xml-parser";
 import { roundMoney } from "../money.js";
+import { exactCents } from "../money-cents.js";
 import { assertRealDate, capture, reject } from "./preflight.js";
 import { normalizeOptionalReference } from "./duplicate-identity.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
@@ -11,8 +12,8 @@ import type {
   ParsedCamtEntry,
 } from "./types.js";
 
-// PURE CAMT.053 XML parser. Imports only fast-xml-parser, the pure ../money
-// helper, and the pure preflight/identity helpers. No MCP, HTTP, filesystem,
+// PURE CAMT.053 XML parser. Imports only fast-xml-parser, the pure money
+// helpers, and the pure preflight/identity helpers. No MCP, HTTP, filesystem,
 // audit, or environment module.
 
 const XML_DTD_PATTERN = /<!(?:DOCTYPE|ENTITY)/i;
@@ -211,7 +212,56 @@ function collectTransactionDetails(entryNode: unknown): Array<unknown | undefine
   return detailNodes.length > 0 ? detailNodes : [undefined];
 }
 
-function splitBookedAmounts(totalAmount: number, txOriginalAmounts: Array<number | undefined>): number[] {
+// A batch must reconcile without rounding the bank's individual amounts.
+function batchReconciles(amounts: Array<number | undefined>, total: number): boolean {
+  try {
+    let sum = 0;
+    for (const amount of amounts) {
+      if (amount === undefined || amount <= 0 || roundMoney(amount) !== amount) return false;
+      sum += exactCents(amount);
+    }
+    return roundMoney(total) === total && sum === exactCents(total);
+  } catch {
+    // Amounts outside the safe integer-cent range cannot prove a split.
+    return false;
+  }
+}
+
+function bookedLegAmount(
+  details: unknown,
+  original: { amount: number; currency: string } | undefined,
+  currency: string,
+  direction: "DBIT" | "CRDT",
+  rowId: string,
+  singleEntryAmount: number | undefined,
+): number | undefined {
+  const legDirection = valueAt(details, ["CdtDbtInd"]);
+  if (legDirection !== undefined && legDirection !== direction) return undefined;
+  const directNode = valueAt(details, ["Amt"]);
+  const direct = capture([], () => parseAmountNode(directNode, currency, rowId));
+  if (directNode !== undefined && (Array.isArray(directNode) || !direct || direct.amount <= 0 ||
+      (direct.currency !== currency && (singleEntryAmount === undefined || !original ||
+        original.currency !== direct.currency || original.amount !== direct.amount)))) return undefined;
+  const counterNode = valueAt(details, ["AmtDtls", "CntrValAmt", "Amt"]);
+  const counter = capture([], () => parseAmountNode(counterNode, currency, rowId));
+  const converted = counter?.currency === currency ? counter.amount : undefined;
+  // InstdAmt is the instructed amount before any charges. It cannot
+  // contradict direct booking evidence. A lone detail may supply only a
+  // foreign original or no amount at all: the entry already gives its value.
+  const instructedOnly = valueAt(details, ["AmtDtls", "TxAmt", "Amt"]) === undefined;
+  const useOriginal = !instructedOnly || (direct === undefined && converted === undefined && singleEntryAmount === undefined);
+  const originalBooked = useOriginal && original?.currency === currency ? original.amount : undefined;
+  const booked = (direct?.currency === currency ? direct.amount : undefined) ?? originalBooked ?? converted ?? singleEntryAmount;
+  // Direct booked values in v08 can coexist with foreign originals. Never
+  // choose between conflicting representations in the booked currency.
+  if (booked === undefined ||
+      (originalBooked !== undefined && originalBooked !== booked) ||
+      (converted !== undefined && converted !== booked)) return undefined;
+  return booked;
+}
+
+// Reproduce the old allocation ONLY for matching previously imported rows.
+function legacySplitAmounts(totalAmount: number, txOriginalAmounts: Array<number | undefined>): number[] {
   if (txOriginalAmounts.length <= 1) return [totalAmount];
 
   const canSplitProportionally = txOriginalAmounts.every((amount) => amount !== undefined && amount > 0);
@@ -440,40 +490,31 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
     // never stops validation of later entries or details.
     if (!direction || !entryDate || !entryAmount || !statusBooked) continue;
 
-    // Weight each leg by its value in the entry currency: the original when
-    // already in that currency, else its CntrValAmt (separately converted legs
-    // of one foreign currency need not share a rate). An unparseable CntrValAmt
-    // counts as absent: it is an optional hint, not a booked amount. Only when a
-    // leg lacks both: same-currency legs fall back to their originals
-    // (proportional); mixed currencies cannot be weighted by bare originals
-    // (100 EUR + 100 USD is not 50/50), so the entry stays ONE unsplit row of
-    // its booked amount, flagged for review, and the rest of the file imports.
-    let splitWeights = originalAmounts.map((amount) => amount?.amount);
-    let unsplit = false;
-    if (detailNodes.length > 1 && originalAmounts.every((amount) => amount !== undefined)) {
-      const entryValues = detailNodes.map((txDetails, detailIndex) => {
-        const original = originalAmounts[detailIndex]!;
-        if (original.currency === entryAmount.currency) return original.amount;
-        const counterValue = capture([], () => parseAmountNode(
-          valueAt(txDetails, ["AmtDtls", "CntrValAmt", "Amt"]),
-          accountCurrency,
-          `${entryRowId}:tx:${detailIndex + 1}`,
-          "counter_value_amount",
-        ));
-        return counterValue && counterValue.currency === entryAmount.currency && counterValue.amount > 0
-          ? counterValue.amount
-          : undefined;
-      });
-      if (entryValues.every((value) => value !== undefined)) {
-        splitWeights = entryValues;
-      } else if (new Set(originalAmounts.map((amount) => amount!.currency)).size > 1) {
-        unsplit = true;
-      }
+    // A single foreign-currency detail needs no allocation. Retain the
+    // original amount and check any account-currency countervalue below.
+    if (detailNodes.length === 1 && !originalAmounts[0]) {
+      const direct = capture([], () => parseAmountNode(valueAt(detailNodes[0], ["Amt"]), entryAmount.currency, entryRowId));
+      if (direct && direct.currency !== entryAmount.currency) originalAmounts[0] = direct;
     }
 
-    const bookedAmounts = splitBookedAmounts(entryAmount.amount, splitWeights);
-    // What 1007fde and earlier booked: always proportional to bare originals.
-    const legacyAmounts = splitBookedAmounts(entryAmount.amount, originalAmounts.map((amount) => amount?.amount));
+    const bookedAmounts = detailNodes.map((details, i) => bookedLegAmount(details, originalAmounts[i],
+      entryAmount.currency, direction, `${entryRowId}:tx:${i + 1}`, detailNodes.length === 1 ? entryAmount.amount : undefined));
+    const unsplit = !batchReconciles(bookedAmounts, entryAmount.amount);
+    // Keep AmtDtls separate from v08 direct amounts. An earlier import that
+    // lacked AmtDtls split the batch equally, e.g. 150/150 instead of 100/200.
+    const legacyAmounts = legacySplitAmounts(entryAmount.amount, originalAmounts.map((amount) => amount?.amount));
+    // The intervening release ignored direct v08 amounts, but preferred a
+    // complete set of account-currency weights to the bare originals. Only
+    // replay these as duplicate aliases, never as amounts for booking.
+    const weights = !unsplit && detailNodes.length > 1 ? originalAmounts.map((original, i) => {
+      if (!original || original.currency === entryAmount.currency) return original?.amount;
+      const converted = capture([], () => parseAmountNode(
+        valueAt(detailNodes[i], ["AmtDtls", "CntrValAmt", "Amt"]), accountCurrency,
+        `${entryRowId}:tx:${i + 1}`, "counter_value_amount"));
+      return converted?.currency === entryAmount.currency && converted.amount > 0 ? converted.amount : undefined;
+    }) : [];
+    const weighted = weights.length && weights.every(value => value !== undefined)
+      ? legacySplitAmounts(entryAmount.amount, weights) : [];
 
     const legs = detailNodes.map((txDetails, detailIndex) => {
       const { party, account } = pickCounterparty(txDetails, direction);
@@ -512,6 +553,18 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
     });
 
     if (unsplit) {
+      // Only missing evidence permits historical coverage to explain the
+      // total. Direct contradictions must remain visible as holds.
+      const missingOnly = bookedAmounts.some(value => value === undefined) &&
+        detailNodes.every((detail, index) => {
+          const legDirection = valueAt(detail, ["CdtDbtInd"]);
+          if (legDirection !== undefined && legDirection !== direction) return false;
+          const value = bookedAmounts[index];
+          return value === undefined
+            ? valueAt(detail, ["Amt"]) === undefined && valueAt(detail, ["AmtDtls", "CntrValAmt", "Amt"]) === undefined
+            : value > 0 && roundMoney(value) === value;
+        }) && bookedAmounts.reduce<number>((sum, value) => sum + (value ?? 0), 0) < entryAmount.amount;
+      const allowsOldSplit = bookedAmounts.every((value, index) => value === undefined || value === legacyAmounts[index]);
       // Fields survive only where every leg agrees; descriptions are joined.
       const common = <T>(values: T[]): T | undefined => values.every((value) => value === values[0]) ? values[0] : undefined;
       entries.push({
@@ -531,7 +584,8 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         // The previous release stored one row per leg; any of them means this
         // entry was already imported.
         legacy_identities: legs.map(legacyIdentity),
-        review_note: `${entryRowId} mixes leg currencies without an account-currency counter value (CntrValAmt) for every leg, so it is booked as one unsplit row of the entry amount; split it manually if the legs need separate counterparties.`,
+        ...(missingOnly ? { legacy_coverage: allowsOldSplit ? "aggregate_or_split" as const : "aggregate" as const } : {}),
+        review_note: `${entryRowId} has missing or conflicting leg values, directions or totals. The entire entry is held. Compare the individual payments with the bank statement and ledger before booking any missing rows.`,
         duplicate: false,
         duplicate_transaction_ids: [],
       });
@@ -539,6 +593,11 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
     }
 
     for (const [detailIndex, leg] of legs.entries()) {
+      const aliases = leg.legacyAmount !== leg.amount || leg.description !== leg.ustrd ? [legacyIdentity(leg)] : [];
+      const prior = weighted[detailIndex];
+      if (prior !== undefined && prior !== leg.amount && prior !== leg.legacyAmount) {
+        aliases.push({ ...legacyIdentity(leg), amount: prior });
+      }
       entries.push({
         date: entryDate,
         amount: leg.amount,
@@ -555,9 +614,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         end_to_end_id: leg.end_to_end_id,
         instruction_id: leg.instruction_id,
         bank_reference: leg.bank_reference,
-        ...(leg.legacyAmount !== leg.amount || leg.description !== leg.ustrd
-          ? { legacy_identities: [legacyIdentity(leg)] }
-          : {}),
+        ...(aliases.length ? { legacy_identities: aliases } : {}),
         duplicate: false,
         duplicate_transaction_ids: [],
       });

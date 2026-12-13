@@ -25,6 +25,14 @@ describe("lifecycleHandler", () => {
     });
   });
 
+  it("warns before retrying an uncertain invoice mutation", async () => {
+    const run = vi.fn().mockRejectedValue(new Error("lost response"));
+    const result = await lifecycleHandler("delete_sale_invoice", "Deleted", "sale_invoice", run)({ id: 8 });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain("mutation_may_have_occurred");
+    expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "MUTATION_INDETERMINATE", entity_id: 8 }));
+  });
+
   it("does not audit when the API call fails", async () => {
     const run = vi.fn().mockRejectedValue(new Error("upstream refused"));
     await expect(lifecycleHandler("delete_client", "Deleted", "client", run)({ id: 7 }))

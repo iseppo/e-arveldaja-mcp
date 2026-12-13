@@ -115,6 +115,15 @@ function compactInput(result: ReceiptBatchResult, extra: Partial<ReceiptBatchCom
 }
 
 describe("renderReceiptBatchCompact — size", () => {
+  it("does not offer approval if a reviewed file could not get a reference", () => {
+    const { summary } = renderReceiptBatchCompact(compactInput(makeBatch(1), {
+      fileRef: "folder", responseManifest: [{ display_name: "a.pdf", sha256: "0".repeat(64) }],
+    }));
+    expect(summary.status).toBe("needs_review");
+    expect(summary.next_action).toBeUndefined();
+    expect(summary.blockers).toContainEqual(expect.objectContaining({ code: "file_reference_capacity_exceeded" }));
+  });
+
   it("dry_run inlines the manifest but stays bounded under the batch budget at 100 files", () => {
     const bytes10 = mcpPayloadBytes(renderReceiptBatchCompact(compactInput(makeBatch(10))));
     const bytes100 = mcpPayloadBytes(renderReceiptBatchCompact(compactInput(makeBatch(100))));
@@ -174,6 +183,16 @@ describe("renderReceiptBatchCompact — totals currency", () => {
 });
 
 describe("renderReceiptBatchCompact — dry_run", () => {
+  it("shows owner journal holds and does not offer a zero-invoice create", () => {
+    const held = fileResult(1, "skipped_duplicate", {
+      owner_receipt_hold: { code: "owner_expense_already_booked", journal_id: 555, message: "Inspect journal 555." },
+    });
+    const { summary } = renderReceiptBatchCompact(compactInput(makeBatch(0, { extraRows: [held] })));
+    expect(summary.warnings).toContainEqual(expect.objectContaining({ code: "owner_expense_already_booked", message: expect.stringContaining("555") }));
+    expect(summary.status).toBe("needs_review");
+    expect(summary.next_action).toBeUndefined();
+    expect(summary.plan_handles).toBeUndefined();
+  });
   it("carries every approval-summary field, ≤3 wrapped samples, and directs create", () => {
     const { summary } = renderReceiptBatchCompact(compactInput(makeBatch(40), { connectionName: "Näidis", fileRef: "REF-abc" }));
     expect(summary.contract).toBe("operation_summary_v1");

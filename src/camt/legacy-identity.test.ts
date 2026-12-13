@@ -57,6 +57,164 @@ const toLedger = (projection: Awaited<ReturnType<typeof project>>): Transaction[
     ({ id: 2000 + index, status: "PROJECT", ...descriptor.payload }) as Transaction);
 
 describe("CAMT re-import against rows stored by the previous release", () => {
+  const direct = (amount: string, name: string) =>
+    `<TxDtls><Amt Ccy="EUR">${amount}</Amt><RltdPties><Cdtr><Pty><Nm>${name}</Nm></Pty></Cdtr></RltdPties></TxDtls>`;
+  const batch = (details: string) => wrap(ntry("300.00", "REF", details)).replace(".001.02", ".001.08");
+  const directLegs = direct("100.00", "One") + direct("200.00", "Two");
+
+  it("holds the complete batch on either historical countervalue-weighted leg", async () => {
+    const xml = wrap(ntry("299.00", "",
+      '<TxDtls><Refs><AcctSvcrRef>A</AcctSvcrRef></Refs><Amt Ccy="EUR">99</Amt><AmtDtls><InstdAmt><Amt Ccy="EUR">100</Amt></InstdAmt></AmtDtls></TxDtls>' +
+      '<TxDtls><Refs><AcctSvcrRef>B</AcctSvcrRef></Refs><Amt Ccy="EUR">200</Amt><AmtDtls><TxAmt><Amt Ccy="USD">220</Amt></TxAmt><CntrValAmt><Amt Ccy="EUR">200</Amt></CntrValAmt></AmtDtls></TxDtls>')).replace(".001.02", ".001.08");
+    // Frozen from cc63388d, which allocated EUR 299 in the ratio 100:200.
+    const rows = [oldStoredRow(1, { amount: 99.67, ref: "A" }), oldStoredRow(2, { amount: 199.33, ref: "B" })]
+      .map(row => ({ ...row, bank_ref_number: undefined }));
+    expect((await project(xml, [])).descriptors.map(d => d.entry.amount)).toEqual([99, 200]);
+    for (const ledger of [rows, rows.slice(0, 1), rows.slice(1)]) {
+      const replay = await project(xml, ledger);
+      expect(replay.descriptors).toHaveLength(0);
+      expect(replay.skipped.every(row => row.review_note)).toBe(true);
+    }
+  });
+
+  it("uses the signed direction even when a credit reads back as C", async () => {
+    const credit = wrap(ntry("300", "REF", "")).replace("DBIT", "CRDT");
+    const rows = toLedger(await project(credit, [])).map(row => ({ ...row, type: "C" as const }));
+    const heldDebit = wrap(ntry("300", "REF", '<TxDtls><Amt Ccy="EUR">301</Amt></TxDtls>'));
+    expect((await project(heldDebit, rows)).skipped[0]?.skip_code).toBe("camt_unsplit_entry");
+    expect((await project(heldDebit.replace("DBIT", "CRDT"), rows)).skipped[0]?.allocation_unverified).toBe(true);
+  });
+
+  it("holds the whole batch when legacy legs lack bank references", async () => {
+    const xml = wrap(ntry("300", "", directLegs));
+    const old = oldStoredRow(1, { amount: 150, name: "One", ref: "" });
+    const partial = await project(xml, [old]);
+    expect(partial.descriptors).toHaveLength(0);
+    expect(partial.skipped.every(row => row.review_note)).toBe(true);
+    const fresh = await project(xml, []);
+    expect(fresh.descriptors.map(d => d.payload.amount)).toEqual([100, 200]);
+    const rerun = await project(xml, toLedger(fresh));
+    expect(rerun.descriptors).toHaveLength(0);
+    expect(rerun.skipped.map(row => row.duplicate_transaction_ids)).toEqual([[2000], [2001]]);
+    expect(rerun.skipped.every(row => row.review_note?.includes("Do not rebook"))).toBe(true);
+    const unrelated = await project(xml, [oldStoredRow(1, { amount: 100, name: "Other", ref: "" })]);
+    expect(unrelated.descriptors).toHaveLength(0);
+    expect(unrelated.skipped.every(row => row.review_note)).toBe(true);
+  });
+
+  it("does not mistake an exactly matched sibling for a previous import of a ref-less leg", async () => {
+    const details = direct("100", "One").replace("<TxDtls>", "<TxDtls><Refs><AcctSvcrRef>A</AcctSvcrRef></Refs>") + direct("100", "Two");
+    const xml = wrap(ntry("200", "", details));
+    const rows = toLedger(await project(xml, []));
+    const partial = await project(xml, rows.slice(0, 1));
+    expect(partial.descriptors.map(d => d.payload.bank_account_name)).toEqual(["Two"]);
+    expect(partial.skipped[0]?.review_note).toBeUndefined();
+  });
+
+  it("recognises full old allocation coverage while keeping the unverified split visible", async () => {
+    const xml = wrap(ntry("185", "R1", leg("100", "USD") + leg("100", "USD")));
+    const rows = [1, 2].map(id => oldStoredRow(id, { amount: 92.5, name: "Supplier OÜ", ref: "R1" }));
+    const rerun = await project(xml, rows);
+    expect(rerun.descriptors).toHaveLength(0);
+    expect(rerun.skipped).toMatchObject([{ duplicate_transaction_ids: [1, 2], reason: expect.stringContaining("allocation unverified") }]);
+    expect(rerun.skipped[0]?.skip_code).toBeUndefined();
+    const aggregate = await project(xml, [oldStoredRow(1, { amount: 185, name: "Supplier OÜ", ref: "R1" })]);
+    expect(aggregate.skipped[0]?.reason).toContain("allocation unverified");
+    const mixed = wrap(ntry("190", "R2", leg("100", "EUR") + leg("100", "USD")));
+    expect((await project(mixed, [oldStoredRow(1, { amount: 190, name: "Supplier OÜ", ref: "R2" })]))
+      .skipped[0]?.allocation_unverified).toBe(true);
+    // The known EUR leg is 100, so an old 95/95 pair is incorrect.
+    const mixedSplit = [1, 2].map(id => oldStoredRow(id, { amount: 95, name: "Supplier OÜ", ref: "R2" }));
+    expect((await project(mixed, mixedSplit)).skipped[0]?.skip_code).toBe("camt_unsplit_entry");
+    const conflict = await project(xml.replace("<TxDtls>", "<TxDtls><CdtDbtInd>CRDT</CdtDbtInd>"), rows);
+    expect(conflict.skipped[0]?.skip_code).toBe("camt_unsplit_entry");
+    const foreign = { ...rows[1]!, bank_account_name: "Different", description: "" };
+    expect((await project(xml, [rows[0]!, foreign])).skipped[0]?.review_note).toBeTruthy();
+    expect((await project(xml, rows.map(row => ({ ...row, status: "CONFIRMED" })))).skipped[0]?.review_note).toBeTruthy();
+  });
+
+  it("recognises the exact stored booked amount on a contradictory single-detail entry, without authorising a second booking", async () => {
+    const xml = wrap(ntry("985", "X1", leg("1000", "EUR")));
+    const existing = oldStoredRow(77, { amount: 985, name: "Supplier OÜ", ref: "X1" });
+    const result = await project(xml, [existing]);
+    expect(result.descriptors).toHaveLength(0);
+    expect(result.skipped[0]).toMatchObject({ duplicate_transaction_ids: [77], allocation_unverified: true });
+    expect(result.skipped[0]?.reason).toContain("Do not rebook");
+    for (const rows of [[{ ...existing, status: "CONFIRMED" }], [existing, { ...existing, id: 78 }]]) {
+      const held = await project(xml, rows as Transaction[]);
+      expect(held.skipped[0]?.skip_code).toBe("camt_unsplit_entry");
+      expect(held.skipped[0]?.review_note).toContain("77");
+      expect(held.descriptors).toHaveLength(0);
+    }
+  });
+
+  it("uses a reconciled direct amount over a different instructed amount", async () => {
+    const details = direct("99", "One").replace("<TxDtls>", '<TxDtls><AmtDtls><InstdAmt><Amt Ccy="EUR">100</Amt></InstdAmt></AmtDtls>') +
+      direct("200", "Two");
+    const result = await project(wrap(ntry("299", "REF", details)), []);
+    expect(result.descriptors.map(d => d.payload.amount)).toEqual([99, 200]);
+    expect(result.parsed.entries[0]?.original_amount).toBe(100);
+  });
+
+  it("preserves a direct foreign original on a single converted entry", async () => {
+    const details = direct("330", "One").replace('Ccy="EUR"', 'Ccy="USD"');
+    const result = await project(batch(details), []);
+    expect(result.descriptors[0]?.entry).toMatchObject({ amount: 300, original_amount: 330, original_currency: "USD" });
+    const conflict = details.replace("<TxDtls>", '<TxDtls><AmtDtls><CntrValAmt><Amt Ccy="EUR">299</Amt></CntrValAmt></AmtDtls>');
+    expect((await project(batch(conflict), [])).descriptors).toHaveLength(0);
+  });
+
+  it("preserves a foreign original on a single converted entry", async () => {
+    const result = await project(batch(leg("330", "USD")), []);
+    expect(result.descriptors.map(d => d.payload.amount)).toEqual([300]);
+  });
+
+  it("recognises an old mixed-currency aggregate even when v08 leg references differ", async () => {
+    const details = leg("100", "EUR").replace("<TxDtls>", '<TxDtls><Refs><AcctSvcrRef>A</AcctSvcrRef></Refs><Amt Ccy="EUR">100</Amt>') +
+      leg("220", "USD").replace("<TxDtls>", '<TxDtls><Refs><AcctSvcrRef>B</AcctSvcrRef></Refs><Amt Ccy="EUR">200</Amt>');
+    const xml = batch(details);
+    expect((await project(xml, [])).descriptors.map(d => d.payload.amount)).toEqual([100, 200]);
+    expect((await project(xml, [oldStoredRow(1, { amount: 300, ref: "REF", name: "Supplier OÜ" })])).descriptors).toHaveLength(0);
+  });
+
+  it("uses the v08 booked amounts, preserving both equal-split legacy identities and current identities", async () => {
+    const xml = batch(directLegs);
+    const fresh = await project(xml, []);
+    expect(fresh.descriptors.map(d => d.payload.amount)).toEqual([100, 200]);
+    const correct = await project(xml, toLedger(fresh));
+    expect(correct.descriptors).toHaveLength(0);
+    expect(correct.skipped.every(row => !row.review_note)).toBe(true);
+    const old = ["One", "Two"].map((name, i) => oldStoredRow(1 + i, { amount: 150, name, ref: "REF" }));
+    for (const status of ["PROJECT", "CONFIRMED"] as const) {
+      const historical = await project(xml, old.map(row => ({ ...row, status })));
+      expect(historical.descriptors).toHaveLength(0);
+      expect(historical.skipped).toMatchObject([100, 200].map((amount, index) => ({
+        amount, duplicate_transaction_ids: [index + 1], skip_code: "camt_legacy_amount_mismatch",
+        review_note: expect.stringContaining(`150.00 EUR instead of ${amount}.00 EUR`),
+      })));
+    }
+    const partial = await project(xml, old.slice(0, 1));
+    expect(partial.descriptors).toHaveLength(0);
+    expect(partial.skipped.some(row => row.review_note?.includes("only in part"))).toBe(true);
+  });
+
+  it.each([
+    ["no amounts", "<TxDtls/><TxDtls/>"],
+    ["single direct mismatch", direct("100", "One")],
+    ["single direction mismatch", "<TxDtls><CdtDbtInd>CRDT</CdtDbtInd></TxDtls>"],
+    ["single TxAmt mismatch", leg("100", "EUR")],
+    ["partial", direct("100", "One") + "<TxDtls/>"],
+    ["discrepancy", leg("100", "EUR") + leg("199.99", "EUR")],
+    ["opposite direction", directLegs.replace("<TxDtls>", "<TxDtls><CdtDbtInd>CRDT</CdtDbtInd>")],
+    ["fractional cent", direct("100.001", "One") + direct("199.999", "Two")],
+    ["conflicting evidence", directLegs.replace("<TxDtls>", '<TxDtls><AmtDtls><TxAmt><Amt Ccy="EUR">125</Amt></TxAmt></AmtDtls>')],
+    ["unconverted foreign amounts", leg("100", "USD") + leg("200", "USD")],
+  ])("holds the entry instead of allocating arbitrary amounts for %s", async (_, details) => {
+    const fresh = await project(batch(details), []);
+    expect(fresh.descriptors).toHaveLength(0);
+    expect(fresh.skipped).toMatchObject([{ amount: 300, skip_code: "camt_unsplit_entry" }]);
+  });
+
   const cases: Array<[string, string, Transaction[]]> = [
     ["same foreign currency legs converted at different rates", wrap(ntry("185.00", "R1", leg("100.00", "USD", "90.00") + leg("100.00", "USD", "95.00"))),
       [oldStoredRow(1, { amount: 92.5, name: "Supplier OÜ", ref: "R1" }), oldStoredRow(2, { amount: 92.5, name: "Supplier OÜ", ref: "R1" })]],
@@ -90,11 +248,11 @@ describe("CAMT re-import against rows stored by the previous release", () => {
     expect(rerun.descriptors).toHaveLength(0);
   });
 
-  it("books a mixed-currency entry without countervalues as one reviewed row", async () => {
+  it("holds a mixed-currency entry without countervalues while importing an unrelated payment", async () => {
     const xml = wrap(ntry("190.00", "R2", leg("100.00", "EUR") + leg("100.00", "USD")) + ntry("5.00", "R2b", leg("5.00", "EUR")));
     const fresh = await project(xml, []);
-    expect(fresh.descriptors.map(d => d.payload.amount)).toEqual([190, 5]);
-    expect(fresh.descriptors[0]!.entry.review_note).toMatch(/camt:ntry:1/);
+    expect(fresh.descriptors.map(d => d.payload.amount)).toEqual([5]);
+    expect(fresh.skipped[0]).toMatchObject({ amount: 190, skip_code: "camt_unsplit_entry" });
   });
 
   it("keeps the new split amounts and books only the leg a partial new-version ledger lacks", async () => {
@@ -139,7 +297,7 @@ describe("CAMT re-import against rows stored by the previous release", () => {
       const xml = wrap(ntry("185.00", "R1", leg("100.00", "USD", "90.00") + leg("100.00", "USD", "95.00")));
       const rerun = await project(xml, [oldStoredRow(1, { amount: 92.5, name: "Supplier OÜ", ref: "R1" })]);
       expect(rerun.descriptors).toHaveLength(0);
-      expect(rerun.skipped.map(row => [row.amount, row.review_note !== undefined])).toEqual([[90, false], [95, true]]);
+      expect(rerun.skipped.map(row => [row.amount, row.review_note !== undefined])).toEqual([[90, true], [95, true]]);
       expect(rerun.skipped[1]!.review_note).toMatch(partialNote);
     });
 

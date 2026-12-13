@@ -127,6 +127,7 @@ export interface ReceiptProcessingContext {
 }
 
 export interface ReceiptBatchFileResult {
+  owner_receipt_hold?: import("../receipts/owner-booking.js").OwnerReceiptHold;
   file: ReceiptFileInfo;
   classification: ReceiptClassification;
   status: ReceiptBatchStatus;

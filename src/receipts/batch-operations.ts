@@ -1,3 +1,4 @@
+import { ownerReceiptHold, ownerReceiptKey } from "./owner-booking.js";
 import { crossCheckSupplierWithRegistry } from "./registry-supplier-check.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ApiContext } from "../tools/crud-tools.js";
@@ -57,7 +58,9 @@ import {
   prepareReceiptBatchSnapshot,
   scanReceiptFolderInternal,
 } from "../tools/receipt-inbox-files.js";
-import { findAlreadyBookedCandidates, findDuplicateInvoice, findDuplicateInvoices, findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
+import { findAlreadyBookedCandidates, findDuplicateInvoices, findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
+import { matchesPurchaseAmountDate } from "../tools/document-audit.js";
+import { decimalShiftNotes } from "../ocr-decimal-shift.js";
 import { loadOwnIbans } from "../tools/own-company-identity.js";
 import { createAndMaybeMatchPurchaseInvoice, prepareReceiptInvoiceItems } from "../tools/receipt-inbox-booking.js";
 import { ALREADY_BOOKED_STATUSES, buildReceiptBatchSummary } from "../tools/receipt-inbox-summary.js";
@@ -487,22 +490,6 @@ function duplicateDecision(
   return { kind: "skip" };
 }
 
-/**
- * #4(c) / Q11: an ordinary duplicate (the existing skip decision) whose match is
- * the ONLY live invoice of the resolved supplier with the same number, invoice
- * date, gross and currency.
- */
-function likelyAlreadyBookedMatch(
-  context: ReceiptProcessingContext,
-  extracted: ExtractedReceiptFields,
-  signals: ExtractionConfidenceSignals,
-  resolvedClientId: number | undefined,
-): InvoiceDuplicateMatch | undefined {
-  if (resolvedClientId === undefined || !extracted.invoice_number || !extracted.invoice_date || extracted.total_gross === undefined) return undefined;
-  const duplicate = findDuplicateInvoice(context.purchaseInvoices, resolvedClientId, extracted.invoice_number, extracted.invoice_date, extracted.total_gross, extracted.currency);
-  return duplicate && duplicateDecision(context, resolvedClientId, extracted, signals, duplicate).kind === "skip" ? duplicate : undefined;
-}
-
 const OWN_IDENTITY_UNAVAILABLE_REASON =
   "Your own company's name could not be read from e-arveldaja (invoice settings), and your registry code could not be found " +
   "from your VAT number either, so it cannot be ruled out that this document's supplier is your own company; nothing was created. " +
@@ -594,6 +581,13 @@ async function processSingleReceipt(
       );
     }
 
+    if (classification === "owner_paid_expense_reimbursement" || classification === "purchase_invoice") {
+      const hold = await ownerReceiptHold(await ownerReceiptKey(api, snapshot.sha256), api);
+      if (hold) return {
+        file, classification, extracted, status: hold.code === "owner_expense_already_booked" ? "skipped_duplicate" : "needs_review",
+        owner_receipt_hold: hold, notes: [...notes, hold.message],
+      };
+    }
     if (classification !== "purchase_invoice") {
       const referencedInvoice =
         classification === "payment_receipt"
@@ -686,25 +680,8 @@ async function processSingleReceipt(
       });
     }
 
-    // #4(c): an ordinary same-supplier duplicate with an exact number, date
-    // and gross match is reported as likely already booked instead of being
-    // held for review on a later, unrelated question.
     const visualReview = imageSource && process.env.EARVELDAJA_INVOICE_VISION === "1";
     if (visualReview) notes.push("Invoice vision review: check this scan or photo individually in book-invoice before approval. No image was shared by this batch.");
-    const likelyBooked = () => {
-      if (visualReview) return undefined;
-      const match = likelyAlreadyBookedMatch(context, extracted, signals, supplierResolution.client?.id);
-      return match === undefined ? undefined : {
-        file,
-        classification,
-        status: "likely_already_booked" as const,
-        extracted,
-        llm_fallback: summarize(),
-        supplier_resolution: supplierResolution,
-        duplicate_match: match,
-        notes: [`Likely already booked as purchase invoice ${match.invoice_id} (same supplier, invoice number, date and gross); nothing created.`],
-      };
-    };
 
     if (supplierCountryNeedsReview(supplierResolution)) {
       const fallback = summarize();
@@ -789,17 +766,6 @@ async function processSingleReceipt(
       }
     }
 
-    if (!bookingSuggestion) {
-      const early = likelyBooked();
-      if (early) return early;
-      const fallback = summarize();
-      notes.push("Could not find a purchase article / account suggestion for this receipt.");
-      maybeAddLlmFallbackNote(notes, fallback);
-      return buildNeedsReviewResult(file, classification, extracted, fallback, notes, {
-        supplier_resolution: supplierResolution,
-      });
-    }
-
     if (extracted.invoice_number) {
       const myInvoice = normalizeInvoiceNumberForComparison(extracted.invoice_number);
       const myRegCode = extracted.supplier_reg_code?.trim();
@@ -819,6 +785,39 @@ async function processSingleReceipt(
       }
     }
 
+    // Execute adds earlier creates to purchaseInvoices. Mirror that check in
+    // the projection without manufacturing invoice IDs or changing history.
+    if (options.dryRun && extracted.invoice_number && extracted.invoice_date && extracted.total_gross !== undefined) {
+      const { invoice_number: number, invoice_date: date, total_gross: gross } = extracted;
+      // Names can justify a duplicate review, never automatic supplier reuse.
+      const siblingKey = (resolution: ReceiptBatchFileResult["supplier_resolution"]) => {
+        const identity = prospectiveSupplierIdentity({ supplier_resolution: resolution });
+        if (identity || resolution?.client?.id !== undefined) return identity;
+        const name = normalizeCompanyName(resolution?.preview_client?.name ?? "");
+        return name ? "name:" + name : undefined;
+      };
+      const identity = siblingKey(supplierResolution);
+      const sibling = options.previousResults.find(prev => {
+        const other = prev.extracted;
+        if (prev.status !== "dry_run_preview" || !other) return false;
+        if (resolvedClientId ? prev.supplier_resolution?.client?.id !== resolvedClientId :
+          !identity || siblingKey(prev.supplier_resolution) !== identity) return false;
+        if ((extracted.currency ?? "EUR").trim().toUpperCase() !== (other.currency ?? "EUR").trim().toUpperCase()) return false;
+        if (!normalizeInvoiceNumberForComparison(number) || number.trim().toUpperCase().startsWith("AUTO-") ||
+            other.invoice_number?.trim().toUpperCase().startsWith("AUTO-") ||
+            normalizeInvoiceNumberForComparison(other.invoice_number) === normalizeInvoiceNumberForComparison(number)) return false;
+        return matchesPurchaseAmountDate(other.total_gross, other.invoice_date, gross, date);
+      });
+      if (sibling) {
+        signals.duplicate_invoice_in_batch = true;
+        notes.push(`Possible duplicate of ${wrapUntrustedOcr(sibling.file.name)} in this batch (same supplier, amount and nearby date, different number). Review before booking.`);
+        return buildNeedsReviewResult(file, classification, extracted, summarize(), notes, {
+          supplier_resolution: supplierResolution, booking_suggestion: bookingSuggestion,
+        });
+      }
+    }
+
+    // Review every candidate even when there is no suggested purchase article.
     if (resolvedClientId && extracted.invoice_number && extracted.invoice_date && extracted.total_gross !== undefined) {
       const duplicates = findDuplicateInvoices(
         context.purchaseInvoices,
@@ -855,15 +854,25 @@ async function processSingleReceipt(
         return {
           file,
           classification,
-          status: "skipped_duplicate",
+          status: bookingSuggestion ? "skipped_duplicate" : "likely_already_booked",
           extracted,
           llm_fallback: summarize(),
           supplier_resolution: supplierResolution,
           booking_suggestion: bookingSuggestion,
           duplicate_match: duplicate,
-          notes: [`Skipped duplicate by ${duplicate.reason}.`],
+          notes: [bookingSuggestion ? `Skipped duplicate by ${duplicate.reason}.`
+            : `Likely already booked as purchase invoice ${duplicate.invoice_id} (same supplier, invoice number, date and gross); nothing created.`],
         };
       }
+    }
+
+    if (!bookingSuggestion) {
+      const fallback = summarize();
+      notes.push("Could not find a purchase article / account suggestion for this receipt.");
+      maybeAddLlmFallbackNote(notes, fallback);
+      return buildNeedsReviewResult(file, classification, extracted, fallback, notes, {
+        supplier_resolution: supplierResolution,
+      });
     }
 
     // F-CURRENCY-EQUIVALENT: advisory cross-check of a two-currency document
@@ -1040,6 +1049,7 @@ async function processSingleReceipt(
       supplier_resolution: materializedSupplierResolution,
       booking_suggestion: bookingSuggestion,
       created_invoice: created.created_invoice,
+      ...(created.owner_receipt_hold ? { owner_receipt_hold: created.owner_receipt_hold } : {}),
       creation_partial: created.creation_partial,
       bank_partial: created.bank_partial,
       bank_match: created.bank_match,
@@ -1385,7 +1395,9 @@ function preparedBookingSnapshot(
   context: Pick<ReceiptProcessingContext, "isVatRegistered">,
 ): PlanData {
   if (!prepared.ok) return { held: true };
+  const repairs = decimalShiftNotes(extracted);
   return stripUndefinedDeep({
+    ...(repairs.length ? { ocr_decimal_shift_notes: repairs } : {}),
     // The dates the create writes (create_date = journal_date = invoice date;
     // term_days from the due date), bound and shown on the approval card.
     invoice_date: extracted.invoice_date ?? null,

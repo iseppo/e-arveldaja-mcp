@@ -38,6 +38,8 @@ export interface SaleInvoicePrepareInput {
   /** create/update payload; send request; forwarded verbatim to execute. */
   readonly payload?: Record<string, unknown>;
   /** Owner release after checking an earlier uncertain POST cannot still complete. */
+  readonly adoptInvoiceId?: number;
+  readonly unrelatedInvoiceIds?: readonly number[];
   readonly releaseIndeterminate?: string;
 }
 
@@ -63,7 +65,7 @@ export interface SaleInvoicePrepareResult {
   readonly planHandle: string;
   readonly projection: SaleInvoicePrepareProjection;
 }
-/** Confirmation shows the fresh invoice that is bound to the reviewed plan. */
+/** Confirm, send, delete and invalidate show the invoice bound to the reviewed plan. */
 export type SaleInvoicePrepareProjection = Record<string, unknown> & { readonly invoice?: SaleInvoice };
 export interface SaleInvoiceExecuteResult {
   readonly mode: "execute";
@@ -77,7 +79,7 @@ export interface SaleInvoiceExecuteResult {
   readonly warnings?: readonly string[];
 }
 export type SaleInvoiceOperationResult = SaleInvoiceReadResult | SaleInvoicePrepareResult | SaleInvoiceExecuteResult
-  | Readonly<{ mode: "recovery"; action: "create"; status: "released"; releasedMarker: string }>;
+  | Readonly<{ mode: "recovery"; action: "create"; status: "released" | "adopted"; adoptedId?: number; releasedMarker: string }>;
 
 export interface SaleInvoiceOperations {
   run(input: SaleInvoiceOperationInput): Promise<OperationOutcome<SaleInvoiceOperationResult>>;

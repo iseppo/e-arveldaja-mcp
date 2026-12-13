@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { makeJournal, makePosting, makeTransaction } from "../__fixtures__/accounting.js";
 import { baseInput, reviewedInput, setup as setupWiseOperations } from "../__fixtures__/wise-operations.js";
 import type { Journal, Transaction } from "../types/api.js";
+import { renderWiseImportCompact, renderWiseImportFull } from "./presenter.js";
 
 const id = "CARD_TRANSACTION-123";
 const date = "2026-03-01";
@@ -29,6 +30,14 @@ function setup(overrides: Partial<Transaction> = {}, journals: Journal[] = []) {
 }
 
 describe("Wise reviewed payment identity", () => {
+  it("ignores case and repeated spacing but holds a different legal name or day", async () => {
+    const same = await setup({ bank_account_name: " VENDOR   as " }).prepare(csv(id));
+    expect(same.ok && same.value.commands).toEqual([]);
+    for (const change of [{ date: "2026-03-02" }, { bank_account_name: "Vendor OÜ" }]) {
+      const result = await setup(change).prepare(csv(id));
+      expect(!result.ok && result.error.code).toBe("wise_activity_csv_conflict");
+    }
+  });
   const aliases = [" " + id, id + " ", id.toLowerCase(), "CARD_TRANSACTION-0123", id + ":EUR", id + ":GBP-2", "WISE:" + id];
   it.each(aliases)("blocks a later CSV fee and principal under alias [%s]", async key => {
     const result = await setup().prepare(csv(key, true));
@@ -41,6 +50,14 @@ describe("Wise reviewed payment identity", () => {
   it("does not grant a skip to an alias even when the amounts agree", async () => {
     const result = await setup().prepare(csv("CARD_TRANSACTION-0123"));
     expect(!result.ok && result.error.code).toBe("wise_activity_csv_conflict");
+  });
+  it("reports an alias without claiming a valid registration journal is missing", async () => {
+    const registration = makeJournal(date, [makePosting(1010, "C", 12, undefined, { accounts_dimensions_id: 5 })],
+      { id: 700, operations_id: 33, operation_type: "TRANSACTION", document_number: id });
+    const result = await setup({ status: "CONFIRMED" }, [registration]).prepare(csv("CARD_TRANSACTION-0123"));
+    if (result.ok) throw new Error("expected a conflict");
+    expect(result.error.message).toContain("Wise ID");
+    expect(result.error.message).not.toContain("registration journal");
   });
   it("holds an earlier fee alias even without a main leg", async () => {
     const result = await setup({ amount: 0.10, description: "WISE:FEE:CARD_TRANSACTION-0123 fee [source_direction=OUT]" }).prepare(selection);
@@ -61,6 +78,29 @@ describe("Wise reviewed payment identity", () => {
     const reimport = await setup({ status }, journals).prepare(csv(id));
     expect(!reimport.ok && reimport.error.code).toBe("wise_activity_csv_conflict");
   });
+  it("holds the fee draft if a conflicting reviewed alias appears before confirmation", async () => {
+    const { api, operations } = setupWiseOperations();
+    const input = csv("CARD_TRANSACTION-0123", true);
+    const dry = await operations.prepare(input);
+    if (!dry.ok) throw new Error(dry.error.code);
+    const stored: Transaction[] = [];
+    api.transactions.listAll.mockImplementation(async () => [...stored]);
+    api.transactions.create.mockImplementation(async (payload: Partial<Transaction>) => {
+      const created_object_id = stored.length + 100;
+      stored.push({ ...payload, id: created_object_id, status: "PROJECT" } as Transaction);
+      if (stored.length === 2) stored.push(makeTransaction({
+        id: 33, amount: 12, date, accounts_dimensions_id: 5, bank_account_name: "Vendor AS",
+        description: "WISE:" + id + " [wise_reviewed] Vendor AS [source_direction=OUT]",
+      }));
+      return { created_object_id };
+    });
+    const result = await operations.execute({ ...input, planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest });
+    if (!result.ok) throw new Error(result.error.code);
+    expect(api.transactions.create).toHaveBeenCalledTimes(2);
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+    expect(result.value.skipped).toContainEqual(expect.objectContaining({ reviewed_draft_conflict_id: id }));
+  });
+
   it("rechecks alias conflicts when a reviewed draft appears just before a CSV create", async () => {
     const { api, operations } = setupWiseOperations();
     const input = csv("CARD_TRANSACTION-0123", true);
@@ -72,7 +112,15 @@ describe("Wise reviewed payment identity", () => {
       description: "WISE:" + id + " [wise_reviewed] Vendor AS [source_direction=OUT]",
     })]);
     const result = await operations.execute({ ...input, planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest });
-    expect(result.ok && result.value.skipped.some(s => s.kind === "error")).toBe(true);
+    if (!result.ok) throw new Error(result.error.code);
+    const compact = renderWiseImportCompact({ data: result.value });
+    expect(compact.summary.blockers).toContainEqual(expect.objectContaining({
+      code: "wise_activity_csv_conflict", item_id: id, message: expect.stringContaining("data row 1 (" + id + ")"),
+    }));
+    const full = renderWiseImportFull(result.value).content[0]!.text;
+    expect(full).toContain("data row 1 (" + id + ")");
+    expect(full).toContain("Wise ID");
+    expect(full).toContain("fee");
     expect(api.transactions.create).not.toHaveBeenCalled();
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });

@@ -2,6 +2,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { toolError } from "../tool-error.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { roundMoney } from "../money.js";
+import { decimalShiftWarning } from "../ocr-decimal-shift.js";
 import { cappedWarnings, createOperationSummary, type OperationSummaryV1 } from "../operation-summary.js";
 import type { CompactReviewItem, CompactWarning } from "../operation-outcome.js";
 import { sanitizeReceiptResultForOutput } from "../tools/receipt-inbox-output.js";
@@ -160,6 +161,7 @@ export function receiptReference(row: PublicReceiptRow): PublicReceiptRow {
     file: row.file,
     classification: row.classification,
     status: row.status,
+    ...(row.owner_receipt_hold !== undefined ? { owner_receipt_hold: row.owner_receipt_hold } : {}),
     ...(llmFallback !== undefined ? { llm_fallback: { confidence_signals: llmFallback.confidence_signals ?? [] } } : {}),
     ...(row.error !== undefined ? { error: row.error } : {}),
     ...(row.referenced_invoice !== undefined ? { referenced_invoice: row.referenced_invoice } : {}),
@@ -226,6 +228,7 @@ export function receiptReviewReference(row: PublicReceiptRow): PublicReceiptRow 
 
 /** The FULL receipt-batch envelope (`process_receipt_batch`; `receipt_batch` `result` on standard/full). */
 export interface ReceiptBatchFullPayload {
+  file_references_note?: string;
   mode: ReceiptBatchResult["mode"];
   execution_mode: ReceiptBatchExecutionMode;
   folder_path: unknown;
@@ -242,11 +245,12 @@ export interface ReceiptBatchFullPayload {
   execution: ReturnType<typeof buildReceiptBatchExecution>;
 }
 
-/**
- * Build the FULL receipt-batch envelope object (before toMcpJson). Byte-identical
- * to the pre-refactor process_receipt_batch handler's payload, including exact
- * key order, so the standard/full public surface is unchanged.
- */
+function missingReceiptReference(manifest: ReadonlyArray<ReceiptApprovedManifestEntry | Record<string, unknown>>): boolean {
+  return manifest.some(entry => !entry.relative_path && !("file_ref" in entry && entry.file_ref));
+}
+
+const RESCAN_RECEIPTS = "File reference capacity reached. Rescan a smaller selection before approving creation.";
+
 export function renderReceiptBatchFull(input: ReceiptBatchFullInput): ReceiptBatchFullPayload {
   const { result, accountsDimensionsId, fileRef } = input;
   const scan = result.scan;
@@ -261,7 +265,9 @@ export function renderReceiptBatchFull(input: ReceiptBatchFullInput): ReceiptBat
     withPublicFile(row, input.publicFile(result.results[index]!.file)));
   const compact = (input.detail ?? "compact") !== "full";
   const outputResults = !compact
-    ? sanitizedResults
+    // Owner-expense continuation needs the same snapshot-bound file_ref
+    // even on the full detail path. Retain the full extraction and guidance.
+    ? sanitizedResults.map((row, i) => row.classification === "owner_paid_expense_reimbursement" ? publicRows[i]! : row)
     : publicRows.map((row, index) => compactReceiptRow(row, result.results[index]!))
       .filter((_row, index) => !ALREADY_BOOKED_STATUSES.has(result.results[index]!.status));
   const alreadyBookedRows = result.results.filter(row => ALREADY_BOOKED_STATUSES.has(row.status));
@@ -289,8 +295,10 @@ export function renderReceiptBatchFull(input: ReceiptBatchFullInput): ReceiptBat
     // reviewed dry_run effect. The manifest alone is no longer approval.
     ...(result.planHandles?.create !== undefined ? { plan_handle: result.planHandles.create } : {}),
   };
-  const workflowSummary = buildReceiptBatchWorkflowSummary(summary);
+  const missingFileReference = summary.dry_run && missingReceiptReference(responseManifest);
+  const workflowSummary = buildReceiptBatchWorkflowSummary(summary) + (missingFileReference ? " " + RESCAN_RECEIPTS : "");
   const workflow = buildReceiptBatchWorkflow({
+    missingFileReference,
     summary,
     workflowSummary,
     sanitizedResults: publicRows.map(receiptReviewReference),
@@ -313,7 +321,7 @@ export function renderReceiptBatchFull(input: ReceiptBatchFullInput): ReceiptBat
     // P0-3: the per-effect consume-once handles minted by dry_run. create /
     // create_and_confirm each REQUIRE the matching handle; the manifest is no
     // longer the sole approval artifact.
-    ...(result.planHandles !== undefined ? { plan_handles: result.planHandles } : {}),
+    ...(!missingFileReference && result.planHandles !== undefined ? { plan_handles: result.planHandles } : {}),
     skipped: projection !== undefined ? projection.skipped : scan.skipped,
     results: outputResults,
     ...(alreadyBooked !== undefined ? { already_booked: alreadyBooked } : {}),
@@ -432,6 +440,8 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
   const summary = result.summary;
   const results = result.results;
   const dryRun = summary.dry_run;
+  const missingFileReference = dryRun && missingReceiptReference(input.responseManifest ?? result.manifest);
+  const canApprove = dryRun && summary.dry_run_preview > 0 && !missingFileReference;
 
   const confirmedCount = results.filter(row => row.created_invoice?.confirmed === true).length;
   const bankMatchedCount = results.filter(
@@ -496,9 +506,13 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
   // OCR / supplier text is embedded in the message.
   const warnings: CompactWarning[] = cappedWarnings(
     "needs_review",
-    results.filter(candidate => candidate.status === "needs_review").map(row => {
+    results.filter(candidate => candidate.status === "needs_review" || candidate.owner_receipt_hold).map(row => {
       const duplicateIds = (row.duplicate_candidates ?? []).map(candidate => candidate.invoice_id);
       const itemId = wrapUntrustedOcr(row.file.name) ?? "";
+      if (row.owner_receipt_hold) {
+        const { code, message } = row.owner_receipt_hold;
+        return { item_id: itemId, code, message };
+      }
       const postingIds = row.possible_duplicate_journal_ids ?? [];
       const referencingIds = row.referencing_journal_ids ?? [];
       if (row.exclusion_changed_after_review) {
@@ -560,6 +574,11 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     }),
     "the standard/full profile lists every receipt; or process a smaller folder to see them here.",
   );
+  const repairs = results.flatMap(row => {
+    const warning = decimalShiftWarning(row.extracted);
+    return warning ? [{ ...warning, item_id: wrapUntrustedOcr(row.file.name) ?? "" }] : [];
+  });
+  warnings.push(...cappedWarnings("ocr_decimal_shift", repairs, "Check each receipt's prepared_booking.ocr_decimal_shift_notes in the plan reviews."));
   warnings.push(...cappedWarnings(PAYMENT_TEXT_NAMES_OTHER_INVOICE, bankReferenceConflicts,
     "the standard/full profile lists every receipt; or process a smaller folder to see them here."));
   if (ocrIssueCount > 0) {
@@ -580,6 +599,9 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
   // Blockers are NEVER hidden: processing failures and (for create_and_confirm)
   // created-but-not-confirmed invoices both surface here.
   const blockers: Array<CompactReviewItem & { creation_partial?: ReceiptBatchFileResult["creation_partial"] }> = [];
+  if (missingFileReference) blockers.push({
+    item_id: "receipt-manifest", code: "file_reference_capacity_exceeded", severity: "blocker", message: RESCAN_RECEIPTS,
+  });
   for (const [index, row] of results.entries()) {
     if (!row.creation_partial) continue;
     const partial = sanitizeReceiptResultForOutput(row).creation_partial!;
@@ -620,6 +642,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
       i: index,
       status: row.status,
       file: wrapUntrustedOcr(row.file.name),
+      ...(row.owner_receipt_hold ? { hold_code: row.owner_receipt_hold.code, journal_id: row.owner_receipt_hold.journal_id } : {}),
       ...(extracted?.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
       ...(extracted?.currency !== undefined ? { currency: extracted.currency } : {}),
       ...(extracted?.invoice_date !== undefined ? { date: extracted.invoice_date } : {}),
@@ -633,7 +656,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
   const message = buildReceiptBatchWorkflowSummary(summary);
 
   const status: OperationSummaryV1["status"] = dryRun
-    ? "ready_for_approval"
+    ? canApprove ? "ready_for_approval" : "needs_review"
     : (summary.failed > 0 || partialMutations > 0)
       ? "partial"
       : summary.needs_review > 0 || bankReferenceConflicts.length > 0
@@ -659,7 +682,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
   // obtain it (args hold only real receipt_batch inputs, so they can be resent
   // verbatim), and a manifest NEVER implies approval — it is the bytes to resend,
   // not an approval token. Inbox continuation requires state the batch does not own.
-  const next_action = dryRun
+  const next_action = canApprove
     ? {
         tool: "receipt_batch",
         args: {
@@ -692,7 +715,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     // P0-3: both per-effect handles. next_action carries the `create` one; a
     // separately approved create_and_confirm resends next_action.args with
     // mode "create_and_confirm" and plan_handles.create_and_confirm instead.
-    ...(dryRun && result.planHandles !== undefined ? { plan_handles: { ...result.planHandles } } : {}),
+    ...(canApprove && result.planHandles !== undefined ? { plan_handles: { ...result.planHandles } } : {}),
   }, { budget: "batch", measureEnvelope: "summary" });
 
   return { summary: operationSummary };

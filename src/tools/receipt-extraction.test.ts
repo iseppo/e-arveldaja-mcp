@@ -4021,6 +4021,16 @@ describe("document-scope and amount-evidence holds (WP1)", () => {
   });
 
   describe("G2 buyer block", () => {
+    it.each(["Bill", "Invoice"])("recognizes %s to split into OCR words", label => {
+      const textItems = [item(label, 20, 40, 35), item("to:", 60, 40, 15),
+        item("Other", 20, 55, 30), item("Ltd", 55, 55, 20)];
+      const fields = extractReceiptFieldsFromText(label + " to:\nOther Ltd", "a.pdf", { textItems, ownCompanyName: "Testfirma OÜ" });
+      expect(fields.buyer_not_active_company).toBe(true);
+    });
+
+    it("holds an isolated buyer VAT number when the active VAT number is unknown", () => {
+      expect(extractWithBuyerBlock(["KMKR: EE111122222"], { ownCompanyName: "Testfirma OÜ" }).buyer_ownership_unverified).toBe(true);
+    });
     const own = { ownCompanyName: "Testfirma OÜ", ownCompanyRegistryCode: "87654321", ownCompanyVat: "EE100000001" };
     const extractWithBuyerBlock = (block: string[], options: Parameters<typeof extractReceiptFieldsFromText>[2] = own) => {
       const items = [
@@ -4036,6 +4046,16 @@ describe("document-scope and amount-evidence holds (WP1)", () => {
       ];
       return extractReceiptFieldsFromText(items.map(entry => entry.text).join("\n"), "arve.pdf", { ...options, textItems: items });
     };
+
+    it.each([
+      [{ ownCompanyRegistryCode: "87654321" }, "Reg nr 87654321", "Reg nr 12345678"],
+      [{ ownCompanyVat: "EE100000001" }, "KMKR EE100000001", "KMKR EE100000009"],
+    ] as const)("accepts a single entity with a matching labelled identifier but holds conflicts (%s)", (options, match, conflict) => {
+      const clean = extractWithBuyerBlock(["Testfirma OÜ", match], options);
+      expect(clean.buyer_ambiguous ?? clean.buyer_not_active_company ?? clean.buyer_ownership_unverified).toBeUndefined();
+      expect(extractWithBuyerBlock(["Other OÜ", "Testfirma OÜ", match], options).buyer_ambiguous).toBe(true);
+      expect(extractWithBuyerBlock(["Testfirma OÜ", match, conflict], options).buyer_ambiguous).toBe(true);
+    });
 
     it("another legal entity as buyer, the active company only in the footer, holds", () => {
       const result = extractWithBuyerBlock(["Näidis Kaubandus OÜ", "Reg nr 12345678"]);

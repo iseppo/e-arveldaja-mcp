@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { makeAccount, makeJournal, makePosting } from "../__fixtures__/accounting.js";
 import { registerRunAccountingReportTool } from "./run-accounting-report.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import type { ApiContext } from "../tools/crud-tools.js";
@@ -29,6 +30,39 @@ function setup(api: ApiContext, enableSales = true, getActiveConnectionIndex?: (
 const parse = (r: { content: Array<{ text: string }> }) => parseMcpResponse(r.content[0]!.text) as any;
 
 describe("run_accounting_report façade", () => {
+  it("reports the EMTA double expense before declaring a month ready", async () => {
+    const accounts = [
+      makeAccount(2650, "C", "Kohustused", "Dividendivõlad"),
+      makeAccount(2655, "C", "Kohustused", "Dividenditulumaksu viitvõlg"),
+      makeAccount(5830, "D", "Kulud", "Tulumaks ettevõtlusega mitteseotud kuludelt"),
+      makeAccount(8900, "D", "Kulud", "Tulumaks"),
+    ];
+    const journals = [
+      makeJournal("2026-05-12", [makePosting(8900, "D", 56.41), makePosting(2655, "C", 56.41)], { id: 21 }),
+      makeJournal("2026-06-10", [makePosting(5830, "D", 56.41), makePosting(1516, "C", 56.41)], { id: 22, operation_type: "EMTA_PREPAYMENT" }),
+      makeJournal("2026-05-20", [makePosting(2650, "D", 200), makePosting(1516, "C", 200)], { id: 23 }),
+    ];
+    const handler = setup(makeApi({
+      journals: { listAll: async () => journals, listAllWithPostings: async () => journals },
+      readonly: { getAccounts: async () => accounts },
+    }));
+    const result = parse(await handler({ report: "month_end", month: "2026-08" }));
+    expect(result.warnings).toContainEqual(expect.stringContaining("D 2655 / C 5830 56.41 EUR"));
+    expect(result.emta_cit_double_expense?.[0].confidence).toBe("matched_dividend_tax");
+    expect(result.summary.ready_to_close).toBe(false);
+    const january = parse(await handler({ report: "month_end", month: "2027-01" }));
+    expect(january.summary.ready_to_close).toBe(false);
+    journals.pop(); // No payout evidence. Still ask the owner, but no confirmed double expense.
+    const advisory = parse(await handler({ report: "month_end", month: "2026-08" }));
+    expect(advisory.summary.ready_to_close).toBe(true);
+    expect(advisory.warnings).toContainEqual(expect.stringContaining("5830"));
+    const failed = setup(makeApi({
+      journals: { listAll: async () => journals, listAllWithPostings: async () => { throw new Error("unavailable"); } },
+    }));
+    const incomplete = parse(await failed({ report: "month_end", month: "2026-08" }));
+    expect(incomplete.summary.ready_to_close).toBe(false);
+    expect(incomplete.warnings).toContainEqual(expect.stringContaining("skipped"));
+  });
   it.each(["compact","full"])("historical aging warning parity in %s, including AP-only",async detail=>{
     vi.useFakeTimers();vi.setSystemTime(new Date("2026-10-18T12:00:00Z"));
     try {
@@ -113,6 +147,22 @@ describe("run_accounting_report façade", () => {
     const text = result.content[0]!.text;
     expect(text).not.toContain("compute_trial_balance");
     expect(text).not.toContain("parseMcpResponse");
+  });
+
+  it("carries the dividend, open draft and year-end signals through the guided façade", async () => {
+    const journals = [
+      makeJournal("2025-12-18", [], { id: 31, registered: false }),
+      makeJournal("2026-11-12", [makePosting(2960, "D", 10), makePosting(2650, "C", 10)], { id: 32, registered: false }),
+    ];
+    const handler = setup(makeApi({
+      journals: { listAll: async () => journals, listAllWithPostings: async () => journals },
+      readonly: { getAccounts: async () => [makeAccount(2650, "C", "Kohustused", "Dividendivõlad")] },
+    }));
+    const payload = parse(await handler({ report: "month_end", month: "2026-11" }));
+    expect(payload.unconfirmed_journals.items[0].dividend_shaped).toBe(true);
+    expect(payload.earlier_unconfirmed_in_year.ids).toEqual([31]);
+    expect(payload.year_end_hint).toContain("2026-12-31");
+    expect(payload.year_end_hint).not.toContain("prepare_year_end_close");
   });
 
   it("wraps month_end journal titles / tx descriptions at the façade boundary", async () => {

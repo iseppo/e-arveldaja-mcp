@@ -31,7 +31,7 @@ import {
   issueWiseResultHandle,
   renderWiseFailure,
   renderWiseImportCompact,
-  simpleWiseFailureFromCode,
+  renderWiseOperationFailure,
   wiseDigestInputRejection,
 } from "../wise/presenter.js";
 import {
@@ -405,7 +405,7 @@ export function registerProcessBankInputTool(
       const outcome = mode === "execute"
         ? await wiseOperations.execute({ ...runInput, planHandle: args.plan_handle })
         : await wiseOperations.prepare(runInput);
-      if (!outcome.ok) return renderWiseFailure(simpleWiseFailureFromCode(outcome.error.code));
+      if (!outcome.ok) return renderWiseOperationFailure(outcome.error);
       if (mode !== "execute") return emit(renderWiseImportCompact({ data: outcome.value }));
       const operationHandle = issueWiseResultHandle(runtimeSafetyContext.operationResultStore, outcome.value, args.plan_handle);
       return emit(renderWiseImportCompact({ data: outcome.value, operationHandle }));

@@ -25,6 +25,7 @@ import {
   PurchaseInvoiceTotalsCorrectionError,
   PurchaseInvoiceDraftVerificationError,
   purchaseItemsAllZeroPriceRefusal,
+  purchaseBaseTotalsAgree,
   type PurchaseInvoiceTotalsCorrectionPreview,
 } from "../../api/purchase-invoices.api.js";
 import type { ApiContext } from "./shared.js";
@@ -290,6 +291,15 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         });
       }
       return toolError({ error: "Invalid update fields", details: updateErrors });
+    }
+    if (["base_net_price", "base_vat_price", "base_gross_price"].some(field => Object.hasOwn(parsed, field))) {
+      const merged = { ...current, ...parsed };
+      if (!purchaseBaseTotalsAgree(merged.base_net_price, merged.base_vat_price, merged.base_gross_price)) {
+        return toolError({
+          category: "manual_review_required", code: "purchase_totals_mismatch",
+          error: "Provide EUR base amounts where net plus VAT equals gross to the cent.",
+        });
+      }
     }
     // Caller-supplied draft items get the same validation and VAT defaulting as
     // create_purchase_invoice (non-VAT field refusal, VAT defaults, dimensions).

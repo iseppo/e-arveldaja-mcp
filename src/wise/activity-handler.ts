@@ -3,7 +3,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { activitySchema, reviewActivity, type ActivityInput } from "./activity.js";
 import type { WiseOperations } from "./operations.js";
 import { WiseOperationFailedError, type WiseRunInput } from "./executor.js";
-import { renderWiseFailure, simpleWiseFailureFromCode, wiseDigestInputRejection, type WiseImportRenderData } from "./presenter.js";
+import { renderWiseFailure, renderWiseOperationFailure, wiseDigestInputRejection, type WiseImportRenderData } from "./presenter.js";
 import { isWiseTransferCandidate } from "./preflight.js";
 
 export const activityInputs = {
@@ -88,7 +88,7 @@ export async function handleWiseActivity(operations: WiseOperations, args: Activ
     const outcome = !reviewed.rows.length ? undefined : execute
       ? await operations.execute({ ...run, planHandle: args.plan_handle })
       : await operations.prepare(run);
-    if (outcome && !outcome.ok) return renderWiseFailure(simpleWiseFailureFromCode(outcome.error.code));
+    if (outcome && !outcome.ok) return renderWiseOperationFailure(outcome.error);
     return { content: [{ type: "text" as const, text: toMcpJson(report(input, dimension, held, outcome?.value)) }] };
   } catch (error) {
     if (error instanceof WiseOperationFailedError) return renderWiseFailure(error.failure);

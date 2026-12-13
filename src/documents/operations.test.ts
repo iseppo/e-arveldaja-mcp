@@ -245,6 +245,17 @@ describe("AccountingDocumentOperations.prepare document-scope and amount-evidenc
     result: { pages: [{ pageNum: 1, textItems: items.map(entry => ({ ...entry, width: 120, height: 12, confidence: 0.95 })) }] },
   } as unknown as Awaited<ReturnType<typeof parseDocument>>);
 
+  it("surfaces OCR decimal repairs on the single-document preview", async () => {
+    const lines = ["Näidis OÜ", "Arve nr 7", "Kuupäev 12.05.2026", "Brutosumma 8,72 €", "Netosumma 800 €", "Käibemaks 9% 0,72 €"];
+    mockedParseDocument.mockResolvedValue(layoutDoc(lines.map((text, i) => ({ text, x: 40, y: 30 + 24 * i }))));
+    const { path } = writeTempPdf();
+    const { ops } = setup({ clientRows: [], purchaseInvoiceRows: [] });
+    const outcome = await ops.prepare({ source: { file_path: path } });
+    if (!outcome.ok) throw new Error(outcome.error.code);
+    expect(outcome.value.extraction.fields.extraction_notes?.join(" ")).toContain("ocr_decimal_shift_");
+    expect(outcome.value.warnings.find(w => w.code === "ocr_decimal_shift")?.message).toContain("ocr_decimal_shift_");
+  });
+
   it.each([
     ["multiple_documents_in_file", textDoc(["Näidis Reisid AS", "Pileti nr 900000000001", "Pileti nr 900000000002", "Kokku 25,00 EUR"])],
     ["gross_unlabelled", textDoc(["Näidis OÜ", "Arve nr 7", "50,000 tokens 1 US$50.00"])],
@@ -455,6 +466,31 @@ describe("AccountingDocumentOperations.create", () => {
     expectNoWrites(api);
   });
 
+  it("refuses unreadable buyer evidence on the guided create-time parse", async () => {
+    const { path, sha256, api, ops } = createSetup();
+    const handle = await prepareBookingHandle(ops, path);
+    mockedParseDocument.mockResolvedValue({ ...twoPageParse("ok"), ocrPartialFailure: true });
+    const outcome = await ops.create({ ...baseCreateInput(path, sha256), planHandle: handle });
+    expect(outcome).toMatchObject({ ok: false, error: { code: "buyer_ownership_unverified" } });
+    expectNoWrites(api);
+    const repeated = await ops.prepare({ source: { file_path: path }, booking: bookingFields() });
+    expect(repeated.ok && repeated.value.planHandle).toBeUndefined();
+    expect(repeated.ok && repeated.value.blockers.map(b => b.code)).toContain("buyer_ownership_unverified");
+  });
+
+  it("blocks a bank posting matching the derived EUR gross before guided create", async () => {
+    const { path, sha256, api, ops } = createSetup();
+    const booking = { grossPrice: undefined, blockOnDuplicate: true };
+    const handle = await prepareBookingHandle(ops, path, booking);
+    api.readonly.getBankAccounts.mockResolvedValue([{ account_name_est: "LHV", account_no: "1", accounts_dimensions_id: 5001 }]);
+    api.readonly.getAccountDimensions.mockResolvedValue([{ id: 5001, accounts_id: 1020, title_est: "LHV EUR" }]);
+    api.journals.listAllWithPostings.mockResolvedValue([{ id: 555, effective_date: "2026-06-15", registered: true,
+      postings: [{ accounts_id: 1020, type: "C", amount: 12, accounts_dimensions_id: 5001, is_deleted: false }] }]);
+    const outcome = await ops.create({ ...baseCreateInput(path, sha256), ...booking, planHandle: handle });
+    expect(outcome).toMatchObject({ ok: false, error: { code: "possible_duplicate_posting" } });
+    expectNoWrites(api);
+  });
+
   // #65: the completeness decision is repeated on the create-time parse of the snapshot that would be uploaded.
   it.each(["error", "missing"] as const)("create refuses page_coverage_incomplete when page 2 is %s at create, no writes", async (page2) => {
     mockedParseDocument.mockResolvedValue(twoPageParse("ok", contestedHead));
@@ -502,6 +538,7 @@ describe("AccountingDocumentOperations.create", () => {
   // Codex P0 code review: with a valid booking and a resolved supplier, only the
   // contested document is denied its handle; its clean twin gets one.
   const contestedDocWith = (lines: string[]) => ({
+    result: { pages: [{ pageNum: 1, textItems: lines.map((text, index) => ({ text, x: 40, y: 30 + 24 * index, width: 120, height: 12 })) }] },
     text: lines.join("\n"),
     pageCount: 1,
     ocrPartialFailure: false,
@@ -1212,7 +1249,7 @@ describe("AccountingDocumentOperations.create", () => {
     ["item amount", { items: [{ custom_title: "Teenus", cl_purchase_articles_id: 1, purchase_accounts_id: 5000, total_net_price: 10.01, vat_rate_dropdown: "20" }], grossPrice: 12.01 }],
     ["vat_price", { vatPrice: 2.01, grossPrice: 12.01 }],
     ["gross_price", { items: [{ custom_title: "Teenus", cl_purchase_articles_id: 1, purchase_accounts_id: 5000, total_net_price: 10.02, vat_rate_dropdown: "20" }], grossPrice: 12.02 }],
-    ["base_gross_price", { baseGrossPrice: 55 }],
+    ["base_gross_price", { baseGrossPrice: 12 }],
     ["liability account", { liabilityAccountsId: 2210 }],
     ["block_on_duplicate", { blockOnDuplicate: true }],
     ["term_days", { termDays: 30 }],

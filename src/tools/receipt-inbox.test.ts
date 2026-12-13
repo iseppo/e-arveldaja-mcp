@@ -49,6 +49,11 @@ vi.mock("fs/promises", async (importOriginal) => ({
   readFile: vi.fn(),
 }));
 
+vi.mock("../receipts/owner-booking.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../receipts/owner-booking.js")>(),
+  ownerReceiptHold: vi.fn().mockResolvedValue(undefined),
+}));
+
 const mockedValidateFilePath = vi.mocked(validateFilePath);
 const mockedReadFile = vi.mocked(readFile);
 
@@ -471,6 +476,7 @@ describe("createAndMaybeMatchPurchaseInvoice", () => {
     };
     let uploadedDocument: { name: string; contents: string } | undefined;
     const api = {
+      readonly: { getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }) },
       purchaseInvoices: {
         invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]),
         createAndSetTotals: vi.fn(async(body:any,vat:number,gross:number)=>structuredClone(Object.assign(createdInvoice,fixturePurchaseReadback(body,vat,gross,true,900)))),
@@ -605,6 +611,7 @@ describe("createAndMaybeMatchPurchaseInvoice", () => {
     };
     const createdInvoice = { id: 900, number: "INV-1", status: "PROJECT" };
     const api = {
+      readonly: { getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }) },
       purchaseInvoices: {
         invalidateListCache: vi.fn(),listAll:vi.fn().mockResolvedValue([]),
         createAndSetTotals: vi.fn().mockResolvedValue(createdInvoice),

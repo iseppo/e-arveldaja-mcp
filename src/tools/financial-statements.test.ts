@@ -1593,8 +1593,9 @@ describe("loadMonthEndScan / monthEndSummary", () => {
     const { scan } = await loadMonthEndScan(api, "2024-03", false);
     expect(api.saleInvoices.listAll).not.toHaveBeenCalled();
     expect(scan.overduePayables.map(i => i.id)).toEqual([5]);
-    // Overdue items count as issues but do not block ready_to_close.
-    expect(monthEndSummary(scan)).toEqual({ issues_found: 1, ready_to_close: true });
+    // The February draft blocks readiness. The overdue payable only adds an issue.
+    expect(monthEndSummary(scan)).toEqual({ issues_found: 2, ready_to_close: false });
+    expect(monthEndSummary({ ...scan, earlierUnconfirmedJournalsInYear: [] })).toEqual({ issues_found: 1, ready_to_close: true });
   });
 });
 
@@ -1607,15 +1608,16 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     return parseToolPayload<Extras>((await handler({ month })).content[0]!.text);
   };
 
-  it("counts unconfirmed journals from earlier months of the same year without changing the month summary", async () => {
+  it("holds earlier open drafts across calendar boundaries", async () => {
     const payload = await run("2026-05", {
       journals: [
         draft(11, "2026-03-04"), draft(12, "2026-01-15"), draft(13, "2025-12-31"),
         draft(14, "2026-05-02"), draft(15, "2026-02-01", { is_deleted: true }), draft(16, "2026-04-30", { registered: true }),
       ],
     });
-    expect(payload.earlier_unconfirmed_in_year).toEqual({ count: 2, oldest_date: "2026-01-15", ids: [12, 11] });
-    expect(payload.summary.issues_found).toBe(1);
+    expect(payload.earlier_unconfirmed_in_year).toEqual({ count: 3, oldest_date: "2025-12-31", ids: [13, 12, 11] });
+    expect(payload.summary.issues_found).toBe(4);
+    expect((await run("2026-01", { journals: [draft(13, "2025-12-31")] })).summary.ready_to_close).toBe(false);
   });
 
   it("omits earlier_unconfirmed_in_year when there are none and caps the id list", async () => {
@@ -1636,6 +1638,12 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     expect((await run("2026-12", {})).year_end_hint).toContain("prepare_year_end_close with year 2026");
     expect((await run("2026-10", {})).year_end_hint).toBeUndefined();
     expect((await run("2026-12", {}, { enableAnnualReport: false })).year_end_hint).toBeUndefined();
+  });
+
+  it.each(["01.07.2025-30.06.2026", "12.12.2025-31.12.2026"])("skips a spurious December hint in %s", async title => {
+    const close = makeJournal("2026-12-31", [makePosting(9000, "D", 100), makePosting(2970, "C", 100)],
+      { id: 40, registered: true, operation_type: "YEAR_CLOSING", title: "Lõpetamine (periood: " + title + ")" });
+    expect((await run("2025-12", { journals: [close] })).year_end_hint).toBeUndefined();
   });
 
   it("follows a financial year that ends on 30 November: the hint comes in October and November", async () => {
@@ -1709,6 +1717,56 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     expect(payload.emta_cit_double_expense![0]).toMatchObject({ emta_journal_id: 22, confidence: "matched_dividend_tax", proposed_correction: { booked: false } });
     expect(payload.warnings!.some(w => w.includes("D 2655 / C 5830 56.41 EUR"))).toBe(true);
     expect((await run("2026-05", { accounts, journals })).emta_cit_double_expense).toBeUndefined();
+    const advisory = await run("2026-08", { accounts, journals: journals.slice(0, 2) });
+    expect(advisory.emta_cit_double_expense?.[0]?.confidence).toBe("accrual_without_payout");
+    expect(advisory.warnings?.join(" ")).toContain("5830");
+    expect(advisory.summary).toEqual({ issues_found: 0, ready_to_close: true });
+  });
+
+  it("carries a December EMTA finding into January until corrected or the books are closed", async () => {
+    const accounts = [
+      makeAccount(2650, "C", "Kohustused", "Dividendivõlad"),
+      makeAccount(2655, "C", "Kohustused", "Dividenditulumaksu viitvõlg"),
+      makeAccount(5830, "D", "Kulud", "Tulumaks ettevõtlusega mitteseotud kuludelt"),
+      makeAccount(8900, "D", "Kulud", "Tulumaks"),
+    ];
+    const journals = [
+      makeJournal("2026-11-12", [makePosting(8900, "D", 56.41), makePosting(2655, "C", 56.41)], { id: 21 }),
+      makeJournal("2026-11-20", [makePosting(2650, "D", 200), makePosting(1516, "C", 200)], { id: 23 }),
+      makeJournal("2026-12-10", [makePosting(5830, "D", 56.41), makePosting(1516, "C", 56.41)], { id: 22, operation_type: "EMTA_PREPAYMENT" }),
+    ];
+    const corrected = makeJournal("2027-01-02", [makePosting(2655, "D", 56.41), makePosting(5830, "C", 56.41)], { id: 24 });
+    const close = makeJournal("2026-12-31", [makePosting(9000, "D", 100), makePosting(2970, "C", 100)],
+      { id: 25, operation_type: "YEAR_CLOSING", title: "Lõpetamine (periood: 01.01.2026-31.12.2026)" });
+    const january = (extra: Journal[]) => run("2027-01", { accounts, journals: [...journals, ...extra] });
+    expect((await january([])).summary).toEqual({ issues_found: 1, ready_to_close: false });
+    const priorDraft = draft(501, "2026-12-11");
+    const posted = (debit: number, amount: number, document_number?: string) => makeJournal("2026-12-31",
+      [makePosting(debit, "D", amount), makePosting(2970, "C", amount)], { id: 502, document_number });
+    const invalidCloses = [posted(9000, 0), posted(1020, 100, "YECL-2026"), posted(8900, 0, "YECL-2026")];
+    for (const invalid of [...invalidCloses, ...invalidCloses.map(j => ({ ...j, title: close.title }))]) {
+      const report = await january([priorDraft, invalid]);
+      expect(report.summary).toEqual({ issues_found: 2, ready_to_close: false });
+      expect(report.earlier_unconfirmed_in_year?.ids).toEqual([501]);
+      expect(report.emta_cit_double_expense).toHaveLength(1);
+    }
+    for (const valid of [posted(9000, 100), posted(8900, 100, "YECL-2026")]) {
+      expect((await january([priorDraft, valid])).summary.ready_to_close).toBe(true);
+    }
+    expect((await january([{ ...close, registered: false }])).summary.ready_to_close).toBe(false);
+    expect((await january([corrected])).summary.ready_to_close).toBe(true);
+    const pending = await run("2027-02", { accounts, journals: [...journals, { ...corrected, registered: false }] });
+    expect(pending.summary.ready_to_close).toBe(false);
+    expect(pending.warnings?.join(" ")).toContain("correction draft 24");
+    expect(pending.emta_cit_double_expense?.[0]?.proposed_correction).toBeUndefined();
+    expect((await january([close])).summary.ready_to_close).toBe(true);
+    const transfer = makeJournal("2027-01-01", [makePosting(2970, "D", 100), makePosting(2960, "C", 100)],
+      { id: 26, title: close.title, operation_type: "YEAR_CLOSING" });
+    expect((await january([transfer])).summary.ready_to_close).toBe(true);
+    expect((await january([{ ...transfer, effective_date: "2027-02-01" }])).summary.ready_to_close).toBe(false);
+    expect((await january([{ ...close, effective_date: "2026-11-30", title: "Lõpetamine (periood: 01.12.2025-30.11.2026)" }])).summary.ready_to_close).toBe(false);
+    expect((await january([{ ...close, title: undefined, document_number: "YEC-RESULT-2026" }])).summary.ready_to_close).toBe(true);
+    expect((await run("2026-12", { accounts, journals: [...journals, close] })).summary.ready_to_close).toBe(false);
   });
 
   it("reads postings only when the window has a registered EMTA journal, and turns a read failure into a warning", async () => {
@@ -1726,7 +1784,7 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     const failing = createApi({ journals: [emtaJournal] });
     vi.mocked(failing.journals.listAllWithPostings).mockRejectedValue(new Error("upstream down"));
     const payload = parseToolPayload<Extras>((await checklistFor(failing)({ month: "2026-05" })).content[0]!.text);
-    expect(payload.summary).toBeDefined();
+    expect(payload.summary.ready_to_close).toBe(false);
     expect(payload.warnings!.some(w => w.includes("EMTA dividend tax check") && w.includes("skipped"))).toBe(true);
     expect(payload.warnings!.join(" ")).not.toContain("upstream down");
   });

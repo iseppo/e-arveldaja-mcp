@@ -406,6 +406,8 @@ const COLUMN_PROXIMITY_THRESHOLD = 50;
 
 export interface MarkerPosition {
   text: string;
+  /** Anchor in the source layout when a label spans two OCR words. */
+  firstWord?: string;
   x: number;
   y: number;
   width: number;
@@ -882,6 +884,18 @@ export function buildIdentifierMarkers(textItems: readonly LayoutTextItem[]): Ma
     // not classified as buyer (#11).
     if (/^saaja[:.]?$/i.test(item.text.trim()) && precedingSameRowItemIsMakse(textItems, item)) {
       continue;
+    }
+    if (/^(?:bill|invoice)$/i.test(item.text.trim())) {
+      const end = item.x + item.width;
+      const next = textItems.filter(other => other !== item && layoutPageNum(other) === layoutPageNum(item)
+        && Math.abs(other.y - item.y) <= Math.max(4, Math.max(item.height, other.height) * 0.7)
+        && other.x >= end - 1 && other.x - end <= Math.max(10, item.height * 1.5))
+        .sort((a, b) => a.x - b.x)[0];
+      if (next && /^to\b/i.test(next.text.trim())) {
+        markers.push({ text: item.text + " " + next.text, firstWord: item.text, x: item.x, y: item.y,
+          width: next.x + next.width - item.x, pageNum: item.pageNum, side: "buyer" });
+        continue;
+      }
     }
     if (BUYER_MARKER_RE.test(item.text)) {
       markers.push({ text: item.text, x: item.x, y: item.y, width: item.width, pageNum: item.pageNum, side: "buyer" });

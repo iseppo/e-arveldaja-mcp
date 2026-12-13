@@ -11,7 +11,7 @@ import {
   type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
-import type { AccountDistributionGuard, EquityBankApproval } from "../equity-journal-policy.js";
+import type { AccountDistributionGuard, EquityBankApproval, EquityBankTransaction } from "../equity-journal-policy.js";
 
 export interface TransactionConfirmOptions {
   autoFixClientsId?: boolean;
@@ -193,7 +193,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
 
   private async guardAccountDistributions(
     id: number,
-    transaction: { date?: string | null; description?: string | null; cl_currencies_id?: string | null },
+    transaction: EquityBankTransaction,
     body: TransactionDistribution[],
     options: TransactionConfirmOptions | undefined,
     equityLock: { release?: () => void },
@@ -341,7 +341,9 @@ export class TransactionsApi extends BaseResource<Transaction> {
     let clientsIdRollbackValue: number | null | undefined;
     let reviewedClientWrite: { from: number | null; to: number } | undefined;
     if (options?.expectedTransaction) {
-      await this.guardAccountDistributions(id, options.expectedTransaction, body, options, equityLock);
+      await this.guardAccountDistributions(id, {
+        ...options.expectedTransaction, target_client_id: options.approvedClientTransition?.to,
+      }, body, options, equityLock);
       reviewedClientWrite = await this.prepareReviewedConfirm(id, body, options);
       clientsIdRollbackValue = reviewedClientWrite?.from;
     } else if (options?.expectedLinkedInvoices || options?.approvedClientTransition) {
@@ -363,69 +365,29 @@ export class TransactionsApi extends BaseResource<Transaction> {
         "Freshly read the transaction (and its journal) before retrying.",
       );
     }
-    if (tx) await this.guardAccountDistributions(id, tx, body, options, equityLock);
-    if (tx && body.length > 0 && (autoFixClientsId || hasInvoiceDistribution)) {
-      if (!tx.clients_id) {
-        // Auto-fix missing clients_id from linked invoice
-        if (autoFixClientsId) {
-          // Only a real client id is ever written (never null), and only when
-          // every linked invoice agrees on it.
-          const invoiceClientsIds = new Set<number>();
-          let firstInvoice: { table: string; id: number } | undefined;
-          for (const dist of body) {
-            let inv: PurchaseInvoice | SaleInvoice | undefined;
-            if (dist.related_table === "purchase_invoices" && dist.related_id) {
-              inv = await this.client.get<PurchaseInvoice>(`/purchase_invoices/${dist.related_id}`);
-            } else if (dist.related_table === "sale_invoices" && dist.related_id) {
-              inv = await this.client.get<SaleInvoice>(`/sale_invoices/${dist.related_id}`);
-            }
-            if (typeof inv?.clients_id === "number") {
-              invoiceClientsIds.add(inv.clients_id);
-              firstInvoice ??= { table: dist.related_table, id: dist.related_id! };
-            }
-          }
-
-          if (invoiceClientsIds.size > 1) {
-            throw new LinkedInvoiceClientsAmbiguousError({
-              transactionId: id,
-              invoiceClientsIds: [...invoiceClientsIds],
-            });
-          }
-          const [clientsId] = invoiceClientsIds;
-          if (clientsId !== undefined) {
-            await this.update(id, { clients_id: clientsId });
-            clientsIdRollbackValue = null;
-            await this.assertClientWritten(id, clientsId, firstInvoice!.table, firstInvoice!.id);
-          }
-        }
-      } else if (hasInvoiceDistribution) {
-        const invoices = await this.resolveLinkedInvoiceClients(body);
-        const invoiceClientsIds = [...new Set(invoices.map(r => r.clientsId))];
-        if (invoiceClientsIds.length > 1) {
-          // Mixed clients: whatever client the journal carries, some invoice's
-          // receipt lands in the wrong sub-ledger — reassignment cannot fix it.
-          throw new LinkedInvoiceClientsAmbiguousError({
-            transactionId: id,
-            transactionClientsId: tx.clients_id,
-            invoiceClientsIds,
-          });
-        }
-        const invoice = invoices[0];
-        if (invoice && invoice.clientsId !== tx.clients_id) {
-          if (options?.reassignClientToInvoice === true) {
-            await this.update(id, { clients_id: invoice.clientsId });
-            clientsIdRollbackValue = tx.clients_id;
-            await this.assertClientWritten(id, invoice.clientsId, invoice.table, invoice.id);
-          } else {
-            throw new LinkedInvoiceClientMismatchError({
-              transactionId: id,
-              transactionClientsId: tx.clients_id,
-              invoiceTable: invoice.table,
-              invoiceId: invoice.id,
-              invoiceClientsId: invoice.clientsId,
-            });
-          }
-        }
+    if (tx) {
+      // Resolve the intended client before asking for an equity exception.
+      // The guard must see both identities before even the first client PATCH.
+      const invoices = hasInvoiceDistribution && (tx.clients_id || autoFixClientsId)
+        ? await this.resolveLinkedInvoiceClients(body) : [];
+      const invoiceClientsIds = [...new Set(invoices.map(r => r.clientsId))];
+      if (invoiceClientsIds.length > 1) {
+        throw new LinkedInvoiceClientsAmbiguousError({
+          transactionId: id, transactionClientsId: tx.clients_id, invoiceClientsIds,
+        });
+      }
+      const invoice = invoices[0];
+      if (invoice && tx.clients_id && invoice.clientsId !== tx.clients_id && options?.reassignClientToInvoice !== true) {
+        throw new LinkedInvoiceClientMismatchError({
+          transactionId: id, transactionClientsId: tx.clients_id,
+          invoiceTable: invoice.table, invoiceId: invoice.id, invoiceClientsId: invoice.clientsId,
+        });
+      }
+      await this.guardAccountDistributions(id, { ...tx, target_client_id: invoice?.clientsId }, body, options, equityLock);
+      if (invoice && invoice.clientsId !== tx.clients_id) {
+        await this.update(id, { clients_id: invoice.clientsId });
+        clientsIdRollbackValue = tx.clients_id ?? null;
+        await this.assertClientWritten(id, invoice.clientsId, invoice.table, invoice.id);
       }
     }
 

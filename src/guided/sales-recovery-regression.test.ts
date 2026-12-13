@@ -81,6 +81,45 @@ describe('public sales create transport-loss recovery', () => {
 });
 
 describe('public sales recovery controls', () => {
+ it("cannot adopt a different service when items were supplied as JSON", async () => {
+  const f = await salesFixture('network', undefined, true);
+  const args = { mode: 'prepare', action: 'create', payload: { ...f.payload, items: JSON.stringify(f.payload.items) } };
+  const p = f.parse(await f.handler(args));
+  const failed = f.parse(await f.handler({ ...args, mode: 'execute', plan_handle: p.plan_handle }));
+  const original = f.committed[0];
+  f.committed.push({ ...original, id: 501, items: [{ ...original.items[0], custom_title: "Other service", products_id: 88 }] });
+  const result = f.parse(await f.handler({ ...args, release_indeterminate: failed.recovery.marker, adopt_invoice_id: 501, unrelated_invoice_ids: [500] }));
+  expect(result.category).toBe("invalid_recovery_release");
+  expect(f.parse(await f.handler({ ...args, release_indeterminate: failed.recovery.marker, adopt_invoice_id: 500, unrelated_invoice_ids: [501] })).status).toBe("recovery_adopted");
+ });
+
+ it("requires a fresh plan when the existing inline client changes ID", async () => {
+  const f = await salesFixture('network', undefined, true);
+  const args = { mode: 'prepare', action: 'create', payload: f.payload };
+  const p = f.parse(await f.handler(args));
+  f.clients[0].id = 87;
+  expect(f.parse(await f.handler({ ...args, mode: 'execute', plan_handle: p.plan_handle })).category).toBe("plan_drift");
+  expect(f.post).not.toHaveBeenCalled();
+ });
+
+ it("checks all overlapping releases when an inline retry has no explicit buyer ID", async () => {
+  const f = await salesFixture('network', undefined, true);
+  f.clients.push({ ...f.clients[0], id: 78 });
+  const { client, ...payload } = f.payload;
+  let delayed;
+  for (const clients_id of [78, 77]) {
+   const args = { mode: 'prepare', action: 'create', payload: { ...payload, clients_id } };
+   const p = f.parse(await f.handler(args));
+   const failed = f.parse(await f.handler({ ...args, mode: 'execute', plan_handle: p.plan_handle }));
+   delayed = f.committed.pop();
+   expect(f.parse(await f.handler({ ...args, release_indeterminate: failed.recovery.marker })).status).toBe("recovery_released");
+  }
+  f.clients.pop();
+  f.committed.push(delayed);
+  expect(f.parse(await f.handler({ mode: "prepare", action: "create", payload: f.payload })).category).toBe("sale_invoice_create_indeterminate");
+  expect(f.post).toHaveBeenCalledTimes(2);
+ });
+
  it.each(['inline','explicit'])('retains an existing client and binds the other alias (%s)', async alias => {
   const {handler,parse,payload,post,deactivate} = await salesFixture('network',undefined,true);
   const {client,...body} = payload;
@@ -114,6 +153,120 @@ describe('public sales recovery controls', () => {
   const [ar,br]=await Promise.all([a,b]);
   expect(f.parse(ar).category).toBe('sale_invoice_create_indeterminate');
   expect(f.parse(br).category).toBe('sale_invoice_create_indeterminate');
+  expect(f.post).toHaveBeenCalledTimes(1);
+ });
+
+ it('checks a late commit observed while loading the retry baseline', async () => {
+  const f=await salesFixture('network',undefined,true);
+  const args={mode:'prepare',action:'create',payload:f.payload};
+  const execute=async (plan_handle:string)=>f.parse(await f.handler({...args,mode:'execute',plan_handle}));
+  const failed=await execute(f.parse(await f.handler(args)).plan_handle);
+  const saved=f.committed.splice(0);
+  expect(f.parse(await f.handler({...args,release_indeterminate:failed.recovery.marker})).status).toBe('recovery_released');
+  const plan=f.parse(await f.handler(args));
+  const accounts=f.api.readonly.getAccounts;
+  f.api.readonly.getAccounts=async()=>{f.committed.push(...saved);return accounts();};
+  expect((await execute(plan.plan_handle)).category).toBe('sale_invoice_create_indeterminate');
+  expect(f.post).toHaveBeenCalledTimes(1);
+ });
+
+ it('ignores pre-existing invoices and acknowledges the successful retry after release', async () => {
+  const f=await salesFixture('network',undefined,true);
+  f.committed.push({id:42,clients_id:77,create_date:"2026-10-18"});
+  f.post.mockRejectedValueOnce(new HttpError('lost','network','POST','/sale_invoices'));
+  const args={mode:'prepare',action:'create',payload:f.payload};
+  const run=async()=>f.parse(await f.handler({...args,mode:'execute',plan_handle:f.parse(await f.handler(args)).plan_handle}));
+  const failed=await run();
+  expect(f.parse(await f.handler({...args,release_indeterminate:failed.recovery.marker})).status).toBe('recovery_released');
+  expect((await run()).mutation_occurred).toBe(true);
+  expect(f.parse(await f.handler({...args,payload:{...f.payload,term_days:30}})).plan_handle).toBeTruthy();
+ });
+
+ it('adopts the sole new candidate when the server assigned the date', async () => {
+  const f=await salesFixture('network',undefined,true);
+  const payload:Record<string,unknown>={...f.payload};
+  delete payload.create_date;
+  f.post.mockImplementationOnce(async (_path:string,body:Record<string,unknown>)=>{
+    f.committed.push({...body,id:511,create_date:"2026-10-19"});
+    throw new HttpError("response lost","network","POST","/sale_invoices");
+  });
+  const args={mode:'prepare',action:'create',payload};
+  const p=f.parse(await f.handler(args));
+  const failed=f.parse(await f.handler({...args,mode:'execute',plan_handle:p.plan_handle}));
+  const adopted=f.parse(await f.handler({...args,release_indeterminate:failed.recovery.marker,adopt_invoice_id:511}));
+  expect(adopted.status).toBe('recovery_adopted');
+  expect(f.post).toHaveBeenCalledOnce();
+ });
+
+ it('adopts the matching candidate only after all other candidates are reviewed', async () => {
+  const f=await salesFixture('network',undefined,true);
+  const args={mode:'prepare',action:'create',payload:f.payload};
+  const p=f.parse(await f.handler(args));
+  const failed=f.parse(await f.handler({...args,mode:'execute',plan_handle:p.plan_handle}));
+  const original=f.committed[0];
+  f.committed.push({...original,id:501,items:[{...original.items[0],custom_title:"Other service"}]});
+  const recover=(id:number, excluded:number[])=>f.handler({...args,release_indeterminate:failed.recovery.marker,adopt_invoice_id:id,unrelated_invoice_ids:excluded}).then(f.parse);
+  expect((await recover(501,[500])).category).toBe('invalid_recovery_release');
+  expect((await recover(500,[502])).category).toBe('invalid_recovery_release');
+  expect((await recover(500,[501])).status).toBe('recovery_adopted');
+  expect(f.post).toHaveBeenCalledOnce();
+ });
+
+ it('can exclude unrelated invoices before and after release without a second create', async () => {
+  const f=await salesFixture('network',undefined,true);
+  const args={mode:'prepare',action:'create',payload:f.payload};
+  const p=f.parse(await f.handler(args));
+  const failed=f.parse(await f.handler({...args,mode:'execute',plan_handle:p.plan_handle}));
+  f.committed[0].items=[{...f.committed[0].items[0],custom_title:"Unrelated"}];
+  const recover={...args,release_indeterminate:failed.recovery.marker,unrelated_invoice_ids:[500]};
+  expect(f.parse(await f.handler(recover)).status).toBe("recovery_released");
+  f.committed.push({...f.committed[0],id:501});
+  const later={...args,payload:{...f.payload,term_days:45}};
+  expect(f.parse(await f.handler(later)).category).toBe("sale_invoice_create_indeterminate");
+  expect(f.parse(await f.handler({...recover,payload:undefined,unrelated_invoice_ids:[501]})).status).toBe("recovery_released");
+  expect(f.parse(await f.handler(later)).plan_handle).toBeTruthy();
+  expect(f.post).toHaveBeenCalledOnce();
+ });
+
+ it.each([true,false])("retains a pending hold when company evidence changes (starts verified=%s)",async strongFirst=>{
+  const f=await salesFixture('network',undefined,true);
+  const initial=f.api.readonly.getVatInfo;
+  if (!strongFirst) f.api.readonly.getVatInfo=async()=>({});
+  const args={mode:'prepare',action:'create',payload:f.payload};
+  const p=f.parse(await f.handler(args));
+  const failed=f.parse(await f.handler({...args,mode:'execute',plan_handle:p.plan_handle}));
+  f.api.readonly.getVatInfo=strongFirst?async()=>({}):initial;
+  expect(f.parse(await f.handler(args)).recovery?.marker).toBe(failed.recovery.marker);
+  f.runtime.setScope({connectionFingerprint:"key-b",connectionGeneration:2});
+  f.api.readonly.getVatInfo=initial;
+  expect(f.parse(await f.handler(args)).recovery?.marker).toBe(failed.recovery.marker);
+  f.runtime.setScope({connectionFingerprint:"test-fingerprint",connectionGeneration:3,verifiedCompanyIdentity:null});
+  f.api.readonly.getVatInfo=async()=>({});
+  expect(f.parse(await f.handler(args)).recovery?.marker).toBe(failed.recovery.marker);
+  expect(f.post).toHaveBeenCalledOnce();
+ });
+
+ it("holds the same company after switching API key",async()=>{
+  const f=await salesFixture('network',undefined,true);
+  const args={mode:'prepare',action:'create',payload:f.payload};
+  const p=f.parse(await f.handler(args));
+  const failed=f.parse(await f.handler({...args,mode:'execute',plan_handle:p.plan_handle}));
+  f.runtime.setScope({connectionFingerprint:"second-key",connectionGeneration:2});
+  expect(f.parse(await f.handler(args)).recovery?.marker).toBe(failed.recovery.marker);
+  f.api.readonly.getVatInfo=async()=>({tax_refnumber:'different-company'});
+  f.runtime.setScope({connectionFingerprint:'other-company',connectionGeneration:3});
+  expect(f.parse(await f.handler(args)).plan_handle).toBeTruthy();
+ });
+
+ it('adopts a persisted invoice without creating another and allows subsequent work', async () => {
+  const f=await salesFixture('network',undefined,true);
+  const args={mode:'prepare',action:'create',payload:f.payload};
+  const p=f.parse(await f.handler(args));
+  const failed=f.parse(await f.handler({...args,mode:'execute',plan_handle:p.plan_handle}));
+  const adopted=f.parse(await f.handler({...args,release_indeterminate:failed.recovery.marker,adopt_invoice_id:500}));
+  expect(adopted.status).toBe('recovery_adopted');
+  expect(adopted.plan_handle).toBeUndefined();
+  expect(f.parse(await f.handler({...args,payload:{...f.payload,term_days:30}})).plan_handle).toBeTruthy();
   expect(f.post).toHaveBeenCalledTimes(1);
  });
 

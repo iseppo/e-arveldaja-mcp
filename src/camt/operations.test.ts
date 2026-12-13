@@ -31,6 +31,25 @@ function setup(existingTransactions: unknown[] = [], { allowWrites = false }: { 
 }
 
 describe("CamtOperations", () => {
+  it("writes exact v08 leg amounts and leaves an adjacent incomplete batch on hold", async () => {
+    const { api, operations } = setup([], { allowWrites: true });
+    const batch = (ref: string, lastAmount: string) => `<Ntry>
+      <Amt Ccy="EUR">300.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><BookgDt><Dt>2026-02-01</Dt></BookgDt>
+      <AcctSvcrRef>${ref}</AcctSvcrRef><NtryDtls>
+      <TxDtls><Amt Ccy="EUR">100</Amt><RltdPties><Cdtr><Pty><Nm>One</Nm></Pty></Cdtr></RltdPties></TxDtls>
+      <TxDtls>${lastAmount}<RltdPties><Cdtr><Pty><Nm>Two</Nm></Pty></Cdtr></RltdPties></TxDtls>
+      </NtryDtls></Ntry>`;
+    const xml = fixtureCamtXml().replace(".001.02", ".001.08").replace(/<Ntry>[\s\S]*?<\/Ntry>/,
+      batch("REF1", '<Amt Ccy="EUR">200</Amt>') + batch("REF2", ""));
+    const args = { source: { file_path: inline(xml) }, accountsDimensionsId: 7, dateFrom: undefined, dateTo: undefined };
+    const dry = await operations.prepareImport(args);
+    if (!dry.ok) throw new Error("expected valid sibling plan");
+    const executed = await operations.executeImport({ ...args, planHandle: dry.value.planHandle });
+    expect(executed.ok).toBe(true);
+    expect(api.transactions.create.mock.calls.map(([payload]) => payload.amount)).toEqual([100, 200]);
+    expect(dry.value.projection.skipped).toMatchObject([{ skip_code: "camt_unsplit_entry" }]);
+  });
+
   it("parse returns the parsed statement without any ledger or configuration read", async () => {
     const { api, operations } = setup();
     const outcome = await operations.parse({ source: { file_path: inline(fixtureCamtXml()) } });

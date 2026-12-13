@@ -89,7 +89,7 @@ export function readingApi(options: ReadingApiOptions = {}) {
       fixtureAccount({ id: 1510, name_est: "Sisendkäibemaks", is_vat_account: true }),
     ],
     clients: { get: vi.fn().mockImplementation(async (id: number) => (id === SUPPLIER_ID ? supplierClient() : ownClient())) },
-    journals: { listAll: vi.fn().mockResolvedValue(options.journals ?? []), listAllWithPostings: vi.fn().mockResolvedValue([]) },
+    journals: { connectionFingerprint: "reading-test", listAll: vi.fn().mockResolvedValue(options.journals ?? []), listAllWithPostings: vi.fn().mockResolvedValue([]) },
     purchaseInvoices: {
       listAll: vi.fn().mockResolvedValue(rows),
       get: vi.fn().mockImplementation(async (id: number) => {

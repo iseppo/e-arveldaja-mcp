@@ -1,5 +1,5 @@
 import type { OperationOutcome } from "../operation-outcome.js";
-import type { AccountBalance } from "../tools/financial-statements.js";
+import type { AccountBalance, MonthEndChecklistExtras } from "../tools/financial-statements.js";
 import type { MissingDocumentsCore } from "../tools/document-audit.js";
 import type { ReceiptClientAlignmentCore } from "./receipt-client-alignment.js";
 
@@ -116,7 +116,7 @@ export interface MonthEndCountedItems<T> {
   readonly count: number;
   readonly items: readonly T[];
 }
-export interface MonthEndJournalRow { readonly id: number; readonly date: string; readonly title: string }
+export interface MonthEndJournalRow { readonly id: number; readonly date: string; readonly title: string; readonly dividend_shaped?: true }
 export interface MonthEndTxRow { readonly id: number; readonly date: string; readonly amount: number; readonly description: string }
 export interface MonthEndInvoiceRow {
   readonly id: number;
@@ -134,7 +134,7 @@ export interface MonthEndDueInvoiceRow extends MonthEndInvoiceRow {
   readonly days_overdue?: number;
 }
 export interface MonthEndDueList { count: number; total: number; items: readonly MonthEndDueInvoiceRow[] }
-export interface MonthEndResult {
+export interface MonthEndResult extends MonthEndChecklistExtras {
   readonly report: "month_end";
   readonly month: string;
   readonly unconfirmed_journals: MonthEndCountedItems<MonthEndJournalRow>;

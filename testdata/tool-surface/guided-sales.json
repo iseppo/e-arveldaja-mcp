@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 42605,
-    "descriptionsBytes": 6208,
-    "inputSchemasBytes": 31527,
+    "toolsListBytes": 43206,
+    "descriptionsBytes": 6242,
+    "inputSchemasBytes": 32094,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 7658
@@ -1142,7 +1142,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle and the same action, id and payload runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
+      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle and the same action, id and payload runs it. Confirm, send, delete and invalidate show a fresh invoice snapshot and refuse changed contents or an unavailable fresh read. Prepare again after plan_drift. Updates reject server-managed fields. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1153,6 +1153,12 @@
           "action": {
             "description": "read: list|get|document|xml|delivery_options. prepare/execute: create|update|delete|confirm|invalidate|send|recurring.",
             "type": "string"
+          },
+          "adopt_invoice_id": {
+            "description": "With release_indeterminate, acknowledge the matching invoice after owner verification. No invoice or plan is created.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
           },
           "clients_id": {
             "description": "read=list: filter by customer.",
@@ -1213,12 +1219,22 @@
             "type": "string"
           },
           "release_indeterminate": {
-            "description": "prepare create only: explicitly release an uncertain-create marker after the owner checks no invoice exists and the earlier POST can no longer complete. This call issues no plan; prepare again separately.",
+            "description": "prepare create only: unless adopting, explicitly release an uncertain-create marker after the owner checks no invoice exists and the earlier POST can no longer complete. No plan is issued. Omit payload to reconcile a recurring clone or a late match after release.",
             "type": "string"
           },
           "status": {
             "description": "read=list: PROJECT|CONFIRMED.",
             "type": "string"
+          },
+          "unrelated_invoice_ids": {
+            "description": "With release_indeterminate only. After owner verification, list every other candidate ID known to be unrelated. No invoice or plan is created.",
+            "items": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "minItems": 1,
+            "type": "array"
           },
           "view": {
             "description": "read=list: brief (default) or full.",

@@ -11,7 +11,7 @@ import { PurchaseVatHistoricalReviewError } from "../company-vat-status.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, readNamedNumbers, unknownNamedNumber, withLedgerNumbers } from "../banking/reconciliation/document-reference.js";
 import { journalReferenceKey } from "../journal-reference-scan.js";
-import { withPurchaseInvoiceLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
+import { withPurchaseDocumentLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { MutationIndeterminateError, describeMutationCause, classifyMutationFailure } from "../mutation-outcome.js";
 import { HttpError } from "../http-client.js";
@@ -321,7 +321,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
   consumedTransactionIds: Set<number>,
   /** During a batch mutation pass, null means no bank link was approved for this file. */
   approvedBankTransactionId?: number | null,
-): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable">> {
+): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable" | "owner_receipt_hold">> {
   const file = snapshot.file;
   // The inbox dir-entry name is untrusted (control chars, odd bytes): upload and
   // audit it only in sanitized form.
@@ -653,7 +653,8 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // Keep duplicate scans, create/readback, upload and upload-failure cleanup in
   // one FIFO. A waiter must not mistake a soon-to-be-invalidated draft for the
   // completed intake of the first writer.
-  const creationOutcome = await withPurchaseInvoiceLock(api, async () => {
+  const creationOutcome = await withPurchaseDocumentLock(api, snapshot.sha256, async ownerHold => {
+    if (ownerHold) return { notes: [...notes, ownerHold.message], status: "needs_review" as const, owner_receipt_hold: ownerHold };
     api.journals.invalidateListCache();
     const held = await holdIfAlreadyBooked();
     if (held) return held;

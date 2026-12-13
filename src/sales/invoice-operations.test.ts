@@ -13,9 +13,10 @@ function makeApi(
 ): ApiContext {
   return {
     saleInvoices: {
+      listAll: vi.fn().mockResolvedValue([]),
       invalidateListCache: vi.fn(),
       list: vi.fn().mockResolvedValue({ current_page: 1, total_pages: 1, items: [] }),
-      get: vi.fn().mockResolvedValue({ id: 1, status: "PROJECT" }),
+      get: vi.fn(async (id: number) => ({ id, status: "PROJECT" })),
       create: vi.fn().mockResolvedValue({ created_object_id: 500 }),
       update: vi.fn().mockResolvedValue({}),
       delete: vi.fn().mockResolvedValue({}),
@@ -57,6 +58,35 @@ describe("SaleInvoiceOperations read mode", () => {
 });
 
 describe("SaleInvoiceOperations plan-handle two-call gate", () => {
+  it("binds the reviewed draft before changing the header", async () => {
+    const row = reviewedInvoice();
+    const api = makeApi({ get: async () => row });
+    const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
+    const args = { action: "update" as const, id: 5, payload: { term_days: 30 } };
+    const p = await ops.run({ ...args, mode: "prepare" });
+    if (!p.ok || p.value.mode !== "prepare") throw Error("missing plan");
+    row.clients_id++;
+    expect(await ops.run({ ...args, mode: "execute", planHandle: p.value.planHandle })).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+    expect(api.saleInvoices.update).not.toHaveBeenCalled();
+  });
+
+  it("requires complete lines and previews the net after discounts", async () => {
+    const ops = createSaleInvoiceOperations(makeApi(), createTestRuntimeSafetyContext());
+    const prepare = (items: unknown) => ops.run({ mode: "prepare", action: "create", payload: { clients_id: 42, items } });
+    for (const invalid of [undefined, [], [{ amount: 1, custom_title: "Missing product" }]]) {
+      expect(await prepare(invalid)).toMatchObject({ ok: false, error: { code: "invalid_sale_invoice_items" } });
+    }
+    const items = [{ products_id: 9, amount: 2, unit_net_price: 12, custom_title: "Monthly", discount_amount: 1 }];
+    expect(await prepare(items)).toMatchObject({ value: { projection: { proposed: { net_price: 23, items: [{ amount: 2, unit_net_price: 12 }] } } } });
+  });
+
+  it.each(["send", "confirm", "delete", "invalidate"] as const)("classifies lost %s responses", async action => {
+    const ops = createSaleInvoiceOperations(makeApi({ [action === "send" ? "sendEinvoice" : action]: vi.fn().mockRejectedValue(new HttpError("lost", "network", "POST", "/confirm")) }), createTestRuntimeSafetyContext());
+    const p = await ops.run({ mode: "prepare", action, id: 5 });
+    if (!p.ok || p.value.mode !== "prepare") throw Error("missing plan");
+    expect(await ops.run({ mode: "execute", action, id: 5, planHandle: p.value.planHandle })).toMatchObject({ ok: false, error: { retry: "never", mutationMayHaveOccurred: true } });
+  });
+
   const reviewedInvoice = () => ({
     id: 5, status: "PROJECT", number: "ARV-5", clients_id: 42, client_name: "Buyer OÜ",
     create_date: "2026-11-01", journal_date: "2026-11-01", cl_currencies_id: "EUR",
@@ -357,11 +387,12 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
   });
 
   it("recurring: execute with auto_confirm matching the reviewed preview runs the real clone", async () => {
-    const source = { id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
+    const source = { net_price: 100, vat20_price: 24, gross_price: 124, id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
       sale_invoice_type: "INVOICE", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
     const create = vi.fn().mockResolvedValue({ created_object_id: 900 });
     const confirm = vi.fn().mockResolvedValue({ status: "CONFIRMED" });
-    const api = makeApi({ listAll: vi.fn().mockResolvedValue([source]), get: vi.fn().mockResolvedValue(source), create, confirm });
+    const api = makeApi({ listAll: vi.fn().mockResolvedValue([source]), get: vi.fn(async (id: number) => id === 900
+      ? { ...source, ...create.mock.calls[0]![0], id, status: "PROJECT" } : source), create, confirm });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
     const params = { source_month: "2026-01", target_date: "2026-02-01", target_journal_date: "2026-02-01", auto_confirm: true };
     const prepared = await ops.run({ mode: "prepare", action: "recurring", payload: params });
@@ -498,9 +529,9 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     );
     const runtime = createTestRuntimeSafetyContext();
     const ops = createSaleInvoiceOperations(api, runtime);
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Acme OÜ", reg_code: "17133416" }, items: [] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Acme OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
-    const executed = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { client: { name: "Acme OÜ", reg_code: "17133416" }, items: [] } });
+    const executed = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { client: { name: "Acme OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(executed.ok).toBe(true);
     expect(clientCreate).not.toHaveBeenCalled();
     expect(create).toHaveBeenCalledTimes(1);
@@ -509,7 +540,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     expect(sent.client).toBeUndefined();
   });
 
-  it("execute re-reads clients uncached before the resolve-or-create decision; prepare stays cached", async () => {
+  it("execute rereads clients uncached and requires approval of a newly matched buyer", async () => {
     const clientCreate = vi.fn();
     // The customer was created elsewhere after prepare: only a live read sees it.
     const listAll = vi.fn()
@@ -519,16 +550,19 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const create = vi.fn().mockResolvedValue({ created_object_id: 500 });
     const api = makeApi({ create }, {}, { listAll, create: clientCreate, invalidateListCache });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const payload = { client: { name: "Acme OÜ", reg_code: "17133416" }, items: [] };
+    const payload = { client: { name: "Acme OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
     const prepared = await ops.run({ mode: "prepare", action: "create", payload });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     expect(invalidateListCache).not.toHaveBeenCalled();
     const executed = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload });
-    expect(executed.ok).toBe(true);
+    expect(executed).toMatchObject({ ok: false, error: { code: "plan_drift" } });
     expect(invalidateListCache).toHaveBeenCalledTimes(1);
     expect(invalidateListCache.mock.invocationCallOrder[0]!).toBeLessThan(listAll.mock.invocationCallOrder.at(-1)!);
     expect(clientCreate).not.toHaveBeenCalled();
-    expect((create.mock.calls[0]![0] as Record<string, unknown>).clients_id).toBe(42);
+    expect(create).not.toHaveBeenCalled();
+    const fresh = await ops.run({ mode: "prepare", action: "create", payload });
+    if (!fresh.ok || fresh.value.mode !== "prepare") throw new Error("fresh prepare failed");
+    expect(fresh.value.projection.clients_id).toBe(42);
   });
 
   it("create with a brand-NEW client creates the client, then the invoice against the new id", async () => {
@@ -545,7 +579,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
       );
       const runtime = createTestRuntimeSafetyContext();
       const ops = createSaleInvoiceOperations(api, runtime);
-      const payload = { client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [] };
+      const payload = { client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
       const prepared = await ops.run({ mode: "prepare", action: "create", payload });
       if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
       const executed = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload });
@@ -574,7 +608,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     );
     const runtime = createTestRuntimeSafetyContext();
     const ops = createSaleInvoiceOperations(api, runtime);
-    const payload = { client: { name: "Twin OÜ", reg_code: "17133416" }, items: [] };
+    const payload = { client: { name: "Twin OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
     // Fix B: the read-only preview resolves needs_input, so prepare refuses
     // BEFORE issuing a handle — the operator can never approve an unresolvable
     // customer. (A fail outcome carries no `value`, hence no planHandle.)
@@ -599,7 +633,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const api = makeApi({ create }, {}, { listAll, create: clientCreate });
     const runtime = createTestRuntimeSafetyContext();
     const ops = createSaleInvoiceOperations(api, runtime);
-    const payload = { client: { name: "Twin OÜ", reg_code: "17133416" }, items: [] };
+    const payload = { client: { name: "Twin OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
     const prepared = await ops.run({ mode: "prepare", action: "create", payload });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare should succeed as would_create");
     expect(prepared.value.projection.client_resolution).toBe("would_create");
@@ -621,8 +655,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const runtime = createTestRuntimeSafetyContext();
     const ops = createSaleInvoiceOperations(api, runtime);
     const prepared = await ops.run({ mode: "prepare", action: "create", payload: { items: [] } });
-    if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
-    const executed = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { items: [] } });
+    const executed = prepared;
     expect(executed.ok).toBe(false);
     if (executed.ok) return;
     expect(executed.error.code).toBe("client_required");
@@ -634,7 +667,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const api = makeApi({}, {}, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate });
     const runtime = createTestRuntimeSafetyContext();
     const ops = createSaleInvoiceOperations(api, runtime);
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Brand New Buyer OÜ" }, items: [] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Brand New Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(prepared.ok).toBe(true);
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     expect(prepared.value.projection.client_resolution).toBe("would_create");
@@ -648,9 +681,9 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const api = makeApi({ create }, {}, { listAll });
     const runtime = createTestRuntimeSafetyContext();
     const ops = createSaleInvoiceOperations(api, runtime);
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
-    const executed = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { clients_id: 9, items: [] } });
+    const executed = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { clients_id: 9, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(executed.ok).toBe(true);
     expect(create).toHaveBeenCalledTimes(1);
     expect((create.mock.calls[0]![0] as Record<string, unknown>).clients_id).toBe(9);
@@ -675,9 +708,8 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const confirmedGet = vi.fn().mockResolvedValue({ id: 5, status: "CONFIRMED" });
     const confApi = makeApi({ update, get: confirmedGet });
     const ops2 = createSaleInvoiceOperations(confApi, runtime);
-    const prepared2 = await ops2.run({ mode: "prepare", action: "update", id: 5, payload: { gross_price: 1 } });
-    if (!prepared2.ok || prepared2.value.mode !== "prepare") throw new Error("prepare failed");
-    const blocked = await ops2.run({ mode: "execute", action: "update", id: 5, planHandle: prepared2.value.planHandle, payload: { gross_price: 1 } });
+    const prepared2 = await ops2.run({ mode: "prepare", action: "update", id: 5, payload: { notes: "change" } });
+    const blocked = prepared2;
     expect(blocked.ok).toBe(false);
     if (blocked.ok) return;
     expect(blocked.error.code).toBe("confirmed_record_immutable");
@@ -734,6 +766,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
       const api = makeApi({ update, get: vi.fn().mockResolvedValue(invoice) });
       const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
       const prepared = await ops.run({ mode: "prepare", action: "update", id: 6, payload });
+      if (!prepared.ok) return { update, outcome: prepared };
       if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
       const outcome = await ops.run({ mode: "execute", action: "update", id: 6, planHandle: prepared.value.planHandle, payload });
       return { update, outcome };
@@ -786,8 +819,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
       // Brand-new resolvable client + an item referencing an unknown sale account (accounts=[]).
       const payload = { client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [{ products_id: 1, custom_title: "x", amount: 1, sale_accounts_id: 9999 }] };
       const prepared = await ops.run({ mode: "prepare", action: "create", payload });
-      if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
-      const executed = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload });
+      const executed = prepared;
       expect(executed.ok).toBe(false);
       if (executed.ok) return;
       expect(executed.error.code).toBe("account_validation_failed");
@@ -802,7 +834,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
   it("Fix2: prepare create with BOTH clients_id and inline client is a hard validation error — no plan issued", async () => {
     const api = makeApi();
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const outcome = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, client: { name: "Acme OÜ" }, items: [] } });
+    const outcome = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, client: { name: "Acme OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error.code).toBe("client_input_conflict");
@@ -813,7 +845,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const clientCreate = vi.fn();
     const api = makeApi({ create }, {}, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const outcome = await ops.run({ mode: "execute", action: "create", planHandle: "anything", payload: { clients_id: 9, client: { name: "Acme OÜ" }, items: [] } });
+    const outcome = await ops.run({ mode: "execute", action: "create", planHandle: "anything", payload: { clients_id: 9, client: { name: "Acme OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error.code).toBe("client_input_conflict");
@@ -821,15 +853,76 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     expect(clientCreate).not.toHaveBeenCalled();
   });
 
+  it.each([{}, { status: "CONFIRMED" }, { gross_price: 1 }, { registered: true }])(
+    "refuses empty or server-managed draft changes before approval (%j)", async payload => {
+      const api = makeApi();
+      const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
+      const outcome = await ops.run({ mode: "prepare", action: "update", id: 1, payload });
+      expect(outcome).toMatchObject({ ok: false, error: { code: "invalid_sale_invoice_update" } });
+      expect(!outcome.ok && outcome.error.message).toContain("manage_sale_invoice");
+      expect(!outcome.ok && outcome.error.message).not.toMatch(/(confirm|delete|update|invalidate)_sale_invoice/);
+      expect(api.saleInvoices.update).not.toHaveBeenCalled();
+    });
+
+  it.each([undefined, null, {}, { id: 7 }])("refuses a missing or misidentified invoice at send preparation (%j)", async snapshot => {
+    const api = makeApi({ get: vi.fn().mockResolvedValue(snapshot) });
+    const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
+    const result = await ops.run({ mode: "prepare", action: "send", id: 5, payload: { send_einvoice: true } });
+    expect(result).toMatchObject({ ok: false, error: { code: "invoice_snapshot_unavailable" } });
+    expect(api.saleInvoices.sendEinvoice).not.toHaveBeenCalled();
+  });
+
+  it.each(["same", "other"])("waits for an invoice edit before rechecking a deletion via the %s key", async key => {
+    let notes = "Original";
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const api = makeApi({
+      connectionFingerprint: "same",
+      get: vi.fn(async () => ({ id: 5, status: "PROJECT", notes })),
+      update: vi.fn(async () => { await gate; notes = "Updated"; return {}; }),
+    });
+    const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
+    const change = { action: "update", id: 5, payload: { notes: "Updated" } } as const;
+    const deletingApi = makeApi({ connectionFingerprint: key, get: api.saleInvoices.get });
+    const otherOps = createSaleInvoiceOperations(deletingApi, createTestRuntimeSafetyContext());
+    const remove = { action: "delete", id: 5 } as const;
+    const edit = await ops.run({ mode: "prepare", ...change });
+    const deletion = await otherOps.run({ mode: "prepare", ...remove });
+    if (!edit.ok || edit.value.mode !== "prepare" || !deletion.ok || deletion.value.mode !== "prepare") throw new Error("prepare failed");
+    const updating = ops.run({ mode: "execute", ...change, planHandle: edit.value.planHandle });
+    const deleting = otherOps.run({ mode: "execute", ...remove, planHandle: deletion.value.planHandle });
+    try { await vi.waitFor(() => expect(api.saleInvoices.update).toHaveBeenCalled()); }
+    finally { release(); }
+    expect((await updating).ok).toBe(true);
+    expect(await deleting).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+    expect(deletingApi.saleInvoices.delete).not.toHaveBeenCalled();
+  });
+
+  it.each(["send", "delete", "invalidate"] as const)("rechecks the reviewed invoice before %s", async action => {
+    const get = vi.fn()
+      .mockResolvedValueOnce({ id: 5, gross_price: 100 })
+      .mockResolvedValueOnce({ id: 5, gross_price: 900 });
+    const api = makeApi({ get });
+    const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
+    const request = { id: 5, action, ...(action === "send" ? { payload: { send_einvoice: true } } : {}) };
+    const prepared = await ops.run({ mode: "prepare", ...request });
+    if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
+    const executed = await ops.run({ mode: "execute", ...request, planHandle: prepared.value.planHandle });
+    expect(api.saleInvoices[action === "send" ? "sendEinvoice" : action]).not.toHaveBeenCalled();
+    expect(executed).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+    expect(prepared.value.projection.invoice).toMatchObject({ id: 5, gross_price: 100 });
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
   // Fix 3 — bind the mutation payload fingerprint into the plan.
-  it("Fix3 update: execute with a DIFFERENT amount than reviewed → plan_drift, no update", async () => {
+  it("Fix3 update: execute with a DIFFERENT term than reviewed → plan_drift, no update", async () => {
     const update = vi.fn();
     const get = vi.fn().mockResolvedValue({ id: 9, status: "PROJECT" });
     const api = makeApi({ update, get });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const prepared = await ops.run({ mode: "prepare", action: "update", id: 9, payload: { gross_price: 100 } });
+    const prepared = await ops.run({ mode: "prepare", action: "update", id: 9, payload: { term_days: 10 } });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
-    const outcome = await ops.run({ mode: "execute", action: "update", id: 9, planHandle: prepared.value.planHandle, payload: { gross_price: 200 } });
+    const outcome = await ops.run({ mode: "execute", action: "update", id: 9, planHandle: prepared.value.planHandle, payload: { term_days: 20 } });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error.code).toBe("plan_drift");
@@ -841,7 +934,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const get = vi.fn().mockResolvedValue({ id: 9, status: "PROJECT" });
     const api = makeApi({ update, get });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const payload = { gross_price: 100, vat_price: 20 };
+    const payload = { term_days: 10, notes: "new term" };
     const prepared = await ops.run({ mode: "prepare", action: "update", id: 9, payload });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     const executed = await ops.run({ mode: "execute", action: "update", id: 9, planHandle: prepared.value.planHandle, payload });
@@ -879,9 +972,9 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const clientCreate = vi.fn();
     const api = makeApi({ create }, {}, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Client A OÜ" }, items: [] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Client A OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
-    const outcome = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { client: { name: "Client B OÜ" }, items: [] } });
+    const outcome = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { client: { name: "Client B OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error.code).toBe("plan_drift");
@@ -950,7 +1043,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     );
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
     // Twin name + a contradicting strong identifier (reg_code) → H13 conflict → needs_input.
-    const outcome = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Twin OÜ", reg_code: "17133416" }, items: [] } });
+    const outcome = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Twin OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return; // a fail outcome carries no `value`, so no planHandle can be issued
     expect(outcome.error.code).toBe("client_identifier_conflict");
@@ -962,7 +1055,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const clientCreate = vi.fn();
     const api = makeApi({}, {}, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Brand New Buyer OÜ" }, items: [] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { client: { name: "Brand New Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(prepared.ok).toBe(true);
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     expect(typeof prepared.value.planHandle).toBe("string");
@@ -973,7 +1066,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
   it("FixB: prepare create with an explicit clients_id still issues a plan handle (positive control)", async () => {
     const api = makeApi({}, {}, { listAll: vi.fn().mockResolvedValue([]) });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(prepared.ok).toBe(true);
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     expect(typeof prepared.value.planHandle).toBe("string");
@@ -997,7 +1090,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
       },
     );
   }
-  const newClientPayload = { client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [] };
+  const newClientPayload = { client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
 
   it("P2 §9: created client + invoice create fails + cleanup succeeds → deactivate called, structured rollback failure, no active orphan", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: false, headers: { get: () => "0" }, text: () => Promise.resolve("") });
@@ -1051,7 +1144,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
       { listAll: vi.fn().mockResolvedValue([{ id: 42, name: "Acme OÜ", code: "17133416", is_deleted: false }]), create: vi.fn(), deactivate },
     );
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const payload = { client: { name: "Acme OÜ", reg_code: "17133416" }, items: [] };
+    const payload = { client: { name: "Acme OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
     const prepared = await ops.run({ mode: "prepare", action: "create", payload });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     // The invoice-create error propagates unchanged (no client was created here,
@@ -1067,10 +1160,10 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const deactivate = vi.fn();
     const api = makeApi({ create: saleCreate }, {}, { listAll: vi.fn().mockResolvedValue([]), deactivate });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     await expect(
-      ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { clients_id: 9, items: [] } }),
+      ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { clients_id: 9, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } }),
     ).rejects.toThrow("invoice boom");
     expect(deactivate).not.toHaveBeenCalled();
   });
@@ -1083,7 +1176,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const clientCreate = vi.fn();
     const api = makeApi({ create }, {}, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const outcome = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, client: {}, items: [] } });
+    const outcome = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, client: {}, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error.code).toBe("client_input_conflict");
@@ -1096,7 +1189,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const clientCreate = vi.fn();
     const api = makeApi({ create }, {}, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const outcome = await ops.run({ mode: "prepare", action: "create", payload: { client: {}, items: [] } });
+    const outcome = await ops.run({ mode: "prepare", action: "create", payload: { client: {}, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error.code).toBe("client_invalid");
@@ -1112,12 +1205,12 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const api = makeApi({ create }, {}, { listAll: vi.fn().mockResolvedValue([]) });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
     // prepare omits all defaults
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     // execute supplies the SAME values the server would have defaulted
     const executed = await ops.run({
       mode: "execute", action: "create", planHandle: prepared.value.planHandle,
-      payload: { clients_id: 9, items: [], cl_currencies_id: "EUR", cl_countries_id: "EST", sale_invoice_type: "INVOICE", show_client_balance: false, number_suffix: "" },
+      payload: { clients_id: 9, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }], cl_currencies_id: "EUR", cl_countries_id: "EST", sale_invoice_type: "INVOICE", show_client_balance: false, number_suffix: "" },
     });
     expect(executed.ok).toBe(true);
     expect(create).toHaveBeenCalledTimes(1);
@@ -1127,9 +1220,9 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const create = vi.fn();
     const api = makeApi({ create }, {}, { listAll: vi.fn().mockResolvedValue([]) });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [], gross_price: 100 } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { clients_id: 9, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }], gross_price: 100 } });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
-    const outcome = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { clients_id: 9, items: [], gross_price: 200 } });
+    const outcome = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { clients_id: 9, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }], gross_price: 200 } });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error.code).toBe("plan_drift");
@@ -1199,6 +1292,7 @@ describe("SaleInvoiceOperations VAT readback, reference changes and clear errors
 
   it("update: reports replaced VAT and a changed payment reference", async () => {
     const get = vi.fn()
+      .mockResolvedValueOnce(draftWithVat())
       .mockResolvedValueOnce(draftWithVat())
       .mockResolvedValueOnce(draftWithVat({ bank_ref_number: "1000014" }));
     const update = vi.fn().mockResolvedValue({ code: 200, messages: ["Invoice saved."] });

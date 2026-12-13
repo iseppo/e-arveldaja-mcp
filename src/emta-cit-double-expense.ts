@@ -18,8 +18,10 @@ import { getCitRateForDate } from "./estonian-tax-rules.js";
  * registered EMTA_PREPAYMENT journal dated up to dateTo (in date/id order;
  * only those dated in [dateFrom, dateTo] are reported, earlier ones still
  * consume corrections, evidence and open credit):
- * 1. Skipped when a correction is allocated to it: a non-deleted journal
+ * 1. No new proposal when a correction is allocated to it: a non-deleted journal
  *    (draft or registered, any date) with D liability X and C JTM account X.
+ *    Each credit can pair with one debit only, even inside a grouped journal.
+ *    Drafts remain visible as pending registration.
  *    Corrections are allocated in date order, each to one JTM posting of the
  *    same JTM account and amount: the latest unallocated one dated on or
  *    before the correction, else the earliest unallocated one after it. So an
@@ -97,7 +99,9 @@ export interface EmtaCitDoubleExpenseFinding {
   dividend_tax_journal_ids: number[];
   /** Dividend payouts of the month before the EMTA journal whose CIT equals the JTM. */
   dividend_payout_journal_ids: number[];
-  confidence: "matched_dividend_tax" | "accrual_without_payout" | "liability_ambiguous" | "open_liability_only";
+  confidence: "matched_dividend_tax" | "accrual_without_payout" | "liability_ambiguous" | "open_liability_only" | "correction_pending_registration" | "correction_outside_period";
+  outside_correction?: { id: number | null; date: string };
+  correction_draft_id?: number | null;
   /** liability_ambiguous only: every dividend tax liability account open enough to hold this tax. */
   ambiguous_liability_accounts?: number[];
   /** Suggested journal only (never booked); present only for matched_dividend_tax. */
@@ -114,6 +118,8 @@ export interface EmtaCitDoubleExpenseInput {
   readonly accounts: EmtaCitAccounts;
   readonly dateFrom: string;
   readonly dateTo: string;
+  /** A closed financial year must reflect the correction within that year. */
+  readonly checkCorrectionPeriod?: boolean;
 }
 
 const cents = (posting: Posting): number | undefined => {
@@ -158,7 +164,7 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
     .reduce((sum, p) => sum + p.signed, -(used.get(liability) ?? 0));
 
   // Rule 1: existing corrections D liability X / C JTM X.
-  const corrections: Array<{ jtm: number; amount: number; date: string; id: number; debit: Posting }> = [];
+  const corrections: Array<{ jtm: number; amount: number; date: string; id: number; debit: Posting; registered: boolean }> = [];
   // Rule 3: dividend tax journals D 89xx / C liability, per liability.
   const dividendTax: Array<{ id: number | null; month: string; liability: number; amount: number }> = [];
   // Each dividend tax journal backs at most one finding.
@@ -169,11 +175,28 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
   for (const journal of journals) {
     if (journal.is_deleted === true || journal.operation_type === "EMTA_PREPAYMENT") continue;
     const postings = livePostings(journal);
-    for (const debit of postings) {
-      const amount = cents(debit);
-      if (debit.type !== "D" || !isLiability(debit.accounts_id) || amount === undefined) continue;
-      const credit = postings.find(p => p.type === "C" && isJtm(p.accounts_id) && cents(p) === amount);
-      if (credit) corrections.push({ jtm: credit.accounts_id, amount, date: journal.effective_date, id: journal.id ?? 0, debit });
+    const credits = new Map<number, Posting[]>();
+    for (const credit of postings) {
+      if (credit.type !== "C" || !isJtm(credit.accounts_id)) continue;
+      const amount = cents(credit);
+      if (amount === undefined || amount <= 0) continue;
+      const group = credits.get(amount) ?? [];
+      group.push(credit);
+      credits.set(amount, group);
+    }
+    for (const [amount, group] of credits) {
+      const debits = postings.filter(p => p.type === "D" && isLiability(p.accounts_id) && cents(p) === amount);
+      // When the sides differ in count, never choose which of several
+      // distinct accounts to settle based on the API's posting order.
+      if (debits.length !== group.length) {
+        const surplus = debits.length > group.length ? debits : group;
+        if (surplus.some(p => p.accounts_id !== surplus[0]!.accounts_id)) continue;
+      }
+      for (const debit of debits) {
+        const credit = group.pop();
+        if (!credit) break;
+        corrections.push({ jtm: credit.accounts_id, amount, date: journal.effective_date, id: journal.id ?? 0, debit, registered: journal.registered === true });
+      }
     }
     if (isLive(journal)) {
       const net = postings
@@ -244,6 +267,27 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
     const payoutEvidence = taxMatches(monthPayouts) ? monthPayouts : single ? [single] : [];
     const correction = corrected.get(candidate);
     if (correction) {
+      const outside = input.checkCorrectionPeriod && correction.registered &&
+        (correction.date < dateFrom || correction.date > dateTo);
+      if ((!correction.registered || outside) && date >= dateFrom) {
+        findings.push({
+          ...(outside ? {
+            confidence: "correction_outside_period" as const,
+            outside_correction: { id: correction.id || null, date: correction.date },
+          } : {
+            confidence: "correction_pending_registration" as const,
+            correction_draft_id: correction.id || null,
+          }),
+          emta_journal_id: journal.id ?? null,
+          emta_date: date,
+          amount: roundMoney(amount / 100),
+          jtm_expense_account: posting.accounts_id,
+          cit_liability_account: correction.debit.accounts_id,
+          open_liability_credit: roundMoney(openAt(correction.debit.accounts_id, date) / 100),
+          dividend_tax_journal_ids: [],
+          dividend_payout_journal_ids: [],
+        });
+      }
       // Its own correction settles its own amount, from this line on, and keeps the
       // payout that backs it, so a later JTM cannot reuse that payout (Astra full2 B).
       // When no payout matches it exactly, which ones back it is unknown: the whole
@@ -291,7 +335,7 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
         proposed_correction: {
           booked: false as const,
           effective_date: journal.effective_date,
-          title: `Parandus: dividendi tulumaks ${posting.accounts_id} → ${liability} (EMTA kanne ${journal.number ?? journal.id ?? journal.effective_date})`,
+          title: `Parandus: dividendi tulumaks ${posting.accounts_id} → ${liability} (EMTA kanne ${Number.isSafeInteger(journal.number) ? journal.number : journal.id ?? journal.effective_date})`,
           postings: [
             { accounts_id: liability, type: "D" as const, amount: euros },
             { accounts_id: posting.accounts_id, type: "C" as const, amount: euros },
@@ -305,6 +349,12 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
 
 /** One-line warning per finding, shared by the month-end, year-end and dividend tools. */
 export function emtaCitDoubleExpenseWarning(finding: EmtaCitDoubleExpenseFinding): string {
+  if (finding.outside_correction) {
+    return `EMTA journal ${finding.emta_journal_id ?? "?"} has a correction in journal ${finding.outside_correction.id ?? "?"} dated ${finding.outside_correction.date}, outside the financial year. Review the dates with the accountant before closing. Do not book a second correction.`;
+  }
+  if (finding.confidence === "correction_pending_registration") {
+    return `EMTA journal ${finding.emta_journal_id ?? "?"} has an unregistered correction draft ${finding.correction_draft_id ?? "?"}. Review the existing draft before closing. Do not book a second correction.`;
+  }
   const head = `Dividend income tax possibly expensed twice: EMTA prepayment journal ${finding.emta_journal_id ?? "?"} (${finding.emta_date}) ` +
     `debits ${finding.amount} EUR to ${finding.jtm_expense_account} while ${finding.cit_liability_account} still has ` +
     `${finding.open_liability_credit} EUR open`;

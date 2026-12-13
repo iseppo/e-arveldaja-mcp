@@ -7,7 +7,9 @@ import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { type ApiContext, coerceId } from "./crud-tools.js";
-import { isCompanyVatRegistered } from "../company-vat-status.js";
+import { isCompanyVatRegistered, PurchaseVatHistoricalReviewError } from "../company-vat-status.js";
+import { recordOwnerReceipt, reserveOwnerReceipt, releaseRejectedOwnerReceipt } from "../receipts/owner-booking.js";
+import { classifyMutationFailure } from "../mutation-outcome.js";
 import { computeAllBalances, sumCategory, type AccountBalance } from "./financial-statements.js";
 import { roundMoney } from "../money.js";
 import { toCents } from "../money-cents.js";
@@ -200,6 +202,9 @@ export interface OwnerExpenseReimbursementParams {
 }
 
 export interface OwnerExpenseReimbursementOptions {
+  /** Server-derived identity, only supplied by the locked receipt continuation. */
+  receiptKey?: string;
+  replacesDeletedJournalId?: number;
   // Transforms ONLY the echoed expense.description in the returned display
   // payload (the persisted journal title + audit stay the canonicalized clean
   // text). The standalone tool passes nothing → identity → byte-identical
@@ -316,10 +321,19 @@ export async function computeOwnerExpenseJournalProjection(
   if (deductible_vat_amount !== undefined && deductible_vat_amount < 0) {
     return { ok: false, error: toolError({ error: `deductible_vat_amount must not be negative (got ${deductible_vat_amount}).` }) };
   }
-  const vatRegistered = await isCompanyVatRegistered(api, {
-    purchaseDate: effective_date,
-    ...(vat_deduction_mode === "none" ? { preRegistrationVatDeductionApproved: false } : {}),
-  });
+  let vatRegistered: boolean;
+  try {
+    vatRegistered = await isCompanyVatRegistered(api, {
+      purchaseDate: effective_date,
+      ...(vat_deduction_mode === "none" ? { preRegistrationVatDeductionApproved: false } : {}),
+    });
+  } catch (error) {
+    if (!(error instanceof PurchaseVatHistoricalReviewError)) throw error;
+    return { ok: false, error: toolError({
+      code: error.code,
+      error: `This expense predates full VAT registration (${error.full_registration_from}). Review the historical VAT status with the owner. For non-deductible VAT keep the printed VAT and prepare again with vat_deduction_mode='none'. Refer any exception to an accountant. Nothing was booked.`,
+    }) };
+  }
   const vatAcc = vat_account ?? DEFAULT_VAT_ACCOUNT;
   const payAcc = payable_account ?? DEFAULT_OWNER_PAYABLE_ACCOUNT;
   // Round the gross VAT whether it came from vat_rate or was supplied
@@ -565,9 +579,13 @@ export async function bookOwnerExpenseFromProjection(
     });
   }
   const existingId = existing?.id;
-  const result: ApiResponse = existingId !== undefined
-    ? { code: 200, messages: [`Existing owner-expense journal ${existingId} reused.`], created_object_id: existingId }
-    : await api.journals.create({
+  if (options?.receiptKey) await reserveOwnerReceipt(options.receiptKey, options.replacesDeletedJournalId);
+  let result: ApiResponse;
+  if (existingId !== undefined) {
+    result = { code: 200, messages: [`Existing owner-expense journal ${existingId} reused.`], created_object_id: existingId };
+  } else {
+    try {
+      result = await api.journals.create({
         title: p.title,
         effective_date: p.journal_date,
         clients_id: p.owner_client_id,
@@ -575,6 +593,15 @@ export async function bookOwnerExpenseFromProjection(
         document_number: p.document_number ?? undefined,
         postings: apiPostings,
       });
+    } catch (error) {
+      // Only a definitive rejection of the POST itself can release the reservation.
+      if (options?.receiptKey && classifyMutationFailure(error) === "definitive") {
+        await releaseRejectedOwnerReceipt(options.receiptKey, options.replacesDeletedJournalId);
+        return toolError(error);
+      }
+      throw error;
+    }
+  }
   if (existingId === undefined) logAudit({
     tool: "create_owner_expense_reimbursement", action: "CREATED", entity_type: "journal",
     entity_id: result.created_object_id,
@@ -585,6 +612,17 @@ export async function bookOwnerExpenseFromProjection(
     },
   });
 
+  if (options?.receiptKey) {
+    try { await recordOwnerReceipt(options.receiptKey, result.created_object_id); }
+    catch {
+      const id = result.created_object_id;
+      if (!id || !Number.isSafeInteger(id) || id < 1) throw new Error("Missing journal ID.");
+      return toolError({
+        error: `Journal ${id} exists, but its local receipt link could not be saved. Do not retry. Reconcile this journal manually.`,
+        journal_id: id, mutation_occurred: existingId === undefined, retry: "never",
+      });
+    }
+  }
   const payableLabel = p.payable_account_dimension_id !== null
     ? `${p.payable_account} dimension ${p.payable_account_dimension_id}`
     : String(p.payable_account);

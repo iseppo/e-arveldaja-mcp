@@ -88,6 +88,8 @@ import {
   knownWiseLabelsFor,
   labelledAsSameTransferFee,
   labelledWithOtherWiseId,
+  matchWiseLegTag,
+  otherWiseRegistration,
   orderedIdsEqual,
   projectWiseCommands,
   sortedUniqueIds,
@@ -181,8 +183,8 @@ export type WiseFailure =
   | { kind: "ownership_reapproval_required" }
   | { kind: "wise_client_not_found" }
   | { kind: "wise_activity_account_mismatch" }
-  | { kind: "wise_activity_csv_conflict" }
-  | { kind: "wise_activity_review_required" }
+  | { kind: "wise_activity_csv_conflict"; detail: string }
+  | { kind: "wise_activity_review_required"; detail?: string }
   | { kind: "wise_dimension_not_bank_account" };
 
 export type WiseRunResult =
@@ -264,20 +266,30 @@ export interface WisePrepareRunInput extends WiseRunInput {
 }
 
 // Signed tags alone cannot settle a disagreement with a confirmed posting.
-function reviewedMovementAgrees(row: WiseRow, tx: Transaction, bank: AccountDimension, journals: Journal[]): boolean {
+function reviewedMovementConflicts(row: WiseRow, tx: Transaction, bank: AccountDimension, journals: Journal[]): string[] {
   const incoming = normalizeWiseDirection(row.direction) === "IN";
   const direction = incoming ? "incoming" : "outgoing";
-  if (!isPositiveSafeInteger(tx.id) || tx.accounts_dimensions_id !== bank.id ||
-      tx.amount !== row.sourceAmount || (tx.cl_currencies_id ?? "EUR") !== "EUR" ||
-      tx.date !== wiseRowDate(row) || tx.bank_account_name !== counterpartyNameForWiseRow(row) ||
-      signedBankTransactionDirection(tx) !== direction) return false;
+  const fields: string[] = [];
+  if (tx.accounts_dimensions_id !== bank.id) fields.push("bank account");
+  if (tx.amount !== row.sourceAmount) fields.push("amount");
+  if ((tx.cl_currencies_id ?? "EUR") !== "EUR") fields.push("currency");
+  if (tx.date !== wiseRowDate(row)) fields.push("booking date");
+  const displayName = (value?: string | null) => value?.normalize("NFC").trim().replace(/\s+/gu, " ").toLowerCase();
+  if (!displayName(tx.bank_account_name) || displayName(tx.bank_account_name) !== displayName(counterpartyNameForWiseRow(row))) fields.push("counterparty");
+  if (signedBankTransactionDirection(tx) !== direction) fields.push("direction");
+  if (!isPositiveSafeInteger(tx.id)) return [...fields, "stored transaction ID"];
+  if (fields.length) return fields;
   const registration = findRegistrationJournal(journals, tx.id);
-  if (journals.some(j => !j.is_deleted && j !== registration[0] && journalClaimsActivityId(j, row.id))) return false;
-  if (tx.status === "PROJECT") return registration.length === 0;
-  if (tx.status !== "CONFIRMED") return false;
-  return registration.length === 1 && registration[0]!.effective_date === tx.date &&
-    journalBankDirection(tx, registration, bank.accounts_id) === direction &&
-    dimensionNetEurCents(registration[0]!, tx.accounts_dimensions_id) === (incoming ? 1 : -1) * Math.round(tx.amount * 100);
+  if (journals.some(j => !j.is_deleted && j !== registration[0] && journalClaimsActivityId(j, row.id))) return ["additional journal"];
+  if (tx.status === "PROJECT") return registration.length ? ["unexpected registration journal"] : [];
+  if (tx.status !== "CONFIRMED") return ["stored transaction status"];
+  if (registration.length !== 1) return ["registration journal count"];
+  if (registration[0]!.effective_date !== tx.date) fields.push("journal date");
+  if (journalBankDirection(tx, registration, bank.accounts_id) !== direction) fields.push("journal direction");
+  if (dimensionNetEurCents(registration[0]!, tx.accounts_dimensions_id) !== (incoming ? 1 : -1) * Math.round(tx.amount * 100)) {
+    fields.push("journal amount");
+  }
+  return fields;
 }
 
 const reviewedTag = /^\s*WISE:\s*(\S+)\s+\[wise_reviewed\](?:\s|$)/i;
@@ -289,7 +301,16 @@ function reviewedKey(tx: Transaction): string | undefined {
 // The legacy CSV matcher can accept a currency-only match and then create a
 // separate fee. A manually verified draft may already include that fee.
 // Check even non-completed rows so a subsequent reversal is never silent.
-function conflictsWithReviewedDraft(rows: WiseRow[], transactions: Transaction[], bank: AccountDimension, journals: Journal[]): boolean {
+class ReviewedDraftConflict extends Error {
+  constructor(readonly wiseId: string, rowIndex: number, fields: string[]) {
+    // Only the canonical resource ID and server-owned field names may leave the importer.
+    super(`Wise CSV data row ${rowIndex + 1} (${wiseId}) conflicts with a reviewed draft on ${[...new Set(fields)].join(", ")}. ` +
+      "This Wise ID and all its legs are on hold. Compare the original Wise record with the stored payment and any fees. Resolve the discrepancy with the owner before a fresh preview. Date filters do not clear this hold.");
+  }
+}
+
+function reviewedDraftConflicts(rows: WiseRow[], transactions: Transaction[], bank: AccountDimension, journals: Journal[]): Map<string, ReviewedDraftConflict> {
+  const conflicts = new Map<string, ReviewedDraftConflict>();
   const drafts = new Map<string, Transaction>();
   const repeated = new Set<string>();
   for (const tx of transactions) {
@@ -298,21 +319,60 @@ function conflictsWithReviewedDraft(rows: WiseRow[], transactions: Transaction[]
     if (drafts.has(key)) repeated.add(key);
     drafts.set(key, tx);
   }
-  if (!drafts.size) return false;
+  if (!drafts.size) return conflicts;
   for (const row of rows) {
     const key = wiseActivityConflictKey(row.id);
     if (!key) continue;
     const tx = drafts.get(key);
     if (!tx) continue;
-    if (row.id !== key || !tx.description?.startsWith("WISE:" + key + " [wise_reviewed]")) return true;
+    const fields: string[] = [];
+    if (row.id !== key || !tx.description?.startsWith("WISE:" + key + " [wise_reviewed]")) fields.push("Wise ID");
     const direction = normalizeWiseDirection(row.direction);
-    if (repeated.has(row.id) || row.status !== "COMPLETED" ||
-        (direction !== "IN" && direction !== "OUT") || isJarTransfer(row) ||
-        row.sourceFeeAmount || row.targetFeeAmount || row.sourceCurrency !== "EUR" || row.targetCurrency !== "EUR" ||
-        row.sourceAmount !== row.targetAmount || !reviewedMovementAgrees(row, tx, bank, journals)) return true;
+    if (repeated.has(key)) fields.push("duplicate Wise ID");
+    if (row.status !== "COMPLETED") fields.push("status");
+    if (direction !== "IN" && direction !== "OUT") fields.push("direction");
+    if (isJarTransfer(row)) fields.push("Jar transfer");
+    if (row.sourceFeeAmount || row.targetFeeAmount) fields.push("fee");
+    if (row.sourceCurrency !== "EUR" || row.targetCurrency !== "EUR") fields.push("currency");
+    if (row.sourceAmount !== row.targetAmount) fields.push("amount");
+    fields.push(...reviewedMovementConflicts(row, tx, bank, journals));
+    if (fields.length && !conflicts.has(key)) conflicts.set(key, new ReviewedDraftConflict(key, row.rowIndex, fields));
     repeated.add(row.id);
   }
-  return false;
+  return conflicts;
+}
+
+function filteredMovementReviews(rows: WiseRow[], transactions: Transaction[]): WiseTransferReview[] {
+  const reviews: WiseTransferReview[] = [];
+  for (const row of rows) {
+    const base = { wise_id: row.id, approval_required: false, source_verified: false, target_verified: false };
+    if (row.status !== "COMPLETED") {
+      const matches = transactions.filter(tx => {
+        const tag = tx.description?.split(" ")[0];
+        return tag && (matchWiseLegTag(tag, "WISE:" + row.id) || matchWiseLegTag(tag, "WISE:FEE:" + row.id) ||
+          (wiseActivityConflictKey(row.id) && wiseActivityConflictKey(tag) === wiseActivityConflictKey(row.id)));
+      });
+      if (matches.length) reviews.push({ ...base, code: "wise_imported_row_no_longer_completed",
+        reason: "A previously imported Wise ID is no longer completed. Check the original payment, any reversal and fees with the owner.",
+        ledger_transaction_ids: sortedUniqueIds(matches.flatMap(tx => tx.id === undefined ? [] : [tx.id])) });
+    } else if (normalizeWiseDirection(row.direction) === "NEUTRAL" || (!row.sourceAmount && !row.targetAmount)) {
+      const fees = [row.sourceFeeAmount && row.sourceFeeAmount + " " + row.sourceFeeCurrency,
+        row.targetFeeAmount && row.targetFeeAmount + " " + row.targetFeeCurrency].filter(Boolean);
+      reviews.push({ ...base, code: "wise_movement_requires_review",
+        reason: `Wise movement outside this import on ${wiseRowDate(row)} (${row.sourceAmount} ${row.sourceCurrency} to ${row.targetAmount} ${row.targetCurrency}, fees ${fees.join(", ") || "none"}). Check both balances and book only missing legs manually.` });
+    }
+  }
+  return reviews;
+}
+
+function activityHold(index: number, reason: string) {
+  return {
+    ok: false,
+    failure: {
+      kind: "wise_activity_review_required",
+      detail: `Wise activity index ${index} (zero-based) requires review for ${reason}. No drafts were created. Reconcile this row with the owner or use the Wise CSV before a fresh preview.`,
+    },
+  } as const;
 }
 
 // Activity is not a statement. Even a verified manual payment is draft-only.
@@ -325,7 +385,7 @@ function activityConflict(row: WiseRow, transactions: Transaction[], bank: Accou
     const tag = /^\s*WISE:\s*(?:FEE:\s*)?(\S+)/i.exec(tx.description ?? "")?.[1];
     if (tag && wiseActivityConflictKey(tag) === row.id) {
       if (++matches > 1 || tx.description?.split(" ", 1)[0] !== `WISE:${row.id}` ||
-          !reviewedMovementAgrees(row, tx, bank, journals)) return true;
+          reviewedMovementConflicts(row, tx, bank, journals).length > 0) return true;
     } else if (tx.accounts_dimensions_id === bank.id &&
         !/^WISE:(?:CARD_TRANSACTION|TRANSFER)-[1-9]\d{0,18} (?:.* )?\[source_direction=(?:IN|OUT)\]$/.test(tx.description ?? "") &&
         Math.abs(Date.parse(tx.date) - Date.parse(date)) <= 86_400_000 &&
@@ -491,7 +551,11 @@ async function runWiseImport(
   // Filter rows
   let skippedJarCount = 0;
   const skippedJarRows: WiseSkippedJarRow[] = [];
-  const eligible = rows.filter(r => {
+  const inDateRange = (row: WiseRow) => {
+    const date = wiseRowDate(row);
+    return (!date_from || date >= date_from) && (!date_to || date <= date_to);
+  };
+  let eligible = rows.filter(r => {
     if (r.status !== "COMPLETED") return false;
     if (normalizeWiseDirection(r.direction) === "NEUTRAL") return false;
     if (r.sourceAmount === 0 && r.targetAmount === 0) return false;
@@ -505,13 +569,10 @@ async function runWiseImport(
       });
       return false;
     }
-    const date = wiseRowDate(r);
-    if (date_from && date < date_from) return false;
-    if (date_to && date > date_to) return false;
-    return true;
+    return inDateRange(r);
   });
 
-  const hintedRows = eligible.filter(isWiseTransferCandidate);
+  let hintedRows = eligible.filter(isWiseTransferCandidate);
   const approvedTransferIds = confirm_own_transfer_ids ?? [];
   if (new Set(approvedTransferIds).size !== approvedTransferIds.length) {
     throw new Error("confirm_own_transfer_ids must contain unique exact Wise transfer IDs.");
@@ -583,7 +644,8 @@ async function runWiseImport(
   const untaggedLookalikePossible = existingTx.some(tx =>
     tx.status === "CONFIRMED" && tx.accounts_dimensions_id === accounts_dimensions_id &&
     !tx.description?.startsWith("WISE:") && eligibleDates.has(tx.date));
-  const csvIds = new Set(rows.map(row => row.id));
+  // Aliases still conflict. Read the actual registration before reporting which fields differ.
+  const csvIds = new Set(rows.map(row => wiseActivityConflictKey(row.id) ?? row.id));
   const reviewedCsvMatch = (tx: Transaction) => csvIds.has(reviewedKey(tx) ?? "");
   const journalsReadUpFront = !!activity || hintedRows.length > 0 || untaggedLookalikePossible || existingTx.some(reviewedCsvMatch);
   let journalSnapshot: Journal[] = journalsReadUpFront
@@ -591,8 +653,22 @@ async function runWiseImport(
     : [];
 
   let invoiceInfoSnapshot: Awaited<ReturnType<typeof api.readonly.getInvoiceInfo>> | undefined;
-  if (!activity && conflictsWithReviewedDraft(rows, existingTx, wiseBank, journalSnapshot)) {
-    return { ok: false, failure: { kind: "wise_activity_csv_conflict" } };
+  const csvReviews: WiseTransferReview[] = [];
+  let recheckRows = rows;
+  if (!activity) {
+    const conflicts = reviewedDraftConflicts(rows, existingTx, wiseBank, journalSnapshot);
+    if (conflicts.size) {
+      const clear = (row: WiseRow) => !conflicts.has(wiseActivityConflictKey(row.id) ?? "");
+      eligible = eligible.filter(clear);
+      hintedRows = hintedRows.filter(clear);
+      recheckRows = rows.filter(clear);
+      for (const conflict of conflicts.values()) {
+        if (!eligible.length) return { ok: false, failure: { kind: "wise_activity_csv_conflict", detail: conflict.message } };
+        csvReviews.push({ wise_id: conflict.wiseId, code: "wise_activity_csv_conflict", reason: conflict.message,
+          approval_required: false, source_verified: false, target_verified: false });
+      }
+    }
+    csvReviews.push(...filteredMovementReviews(recheckRows.filter(inDateRange), existingTx));
   }
   if (activity) {
     invoiceInfoSnapshot = await api.readonly.getInvoiceInfo();
@@ -601,9 +677,13 @@ async function runWiseImport(
         !isWiseEuroAccount(bankAccountsSnapshot, postingDimensionsSnapshot.get(accounts_dimensions_id)!, activity.companyName)) {
       return { ok: false, failure: { kind: "wise_activity_account_mismatch" } };
     }
-    if (rows.some(row => !wiseExternalEndpointIsForeign(row, identityDimensions, normalizeWiseCompanyName(legalName), legalName) ||
-        activityConflict(row, existingTx, wiseBank, journalSnapshot))) {
-      return { ok: false, failure: { kind: "wise_activity_review_required" } };
+    for (const row of rows) {
+      if (!wiseExternalEndpointIsForeign(row, identityDimensions, normalizeWiseCompanyName(legalName), legalName)) {
+        return activityHold(row.rowIndex, "unverified third-party ownership");
+      }
+      if (activityConflict(row, existingTx, wiseBank, journalSnapshot)) {
+        return activityHold(row.rowIndex, "a conflicting or similar ledger transaction");
+      }
     }
   }
   let autoDetectedInterAccountDimId: number | undefined;
@@ -779,7 +859,7 @@ async function runWiseImport(
       clientResolutionsByName.set(cacheKey, resolution);
     }
     if (activity && resolution.ambiguous) {
-      return { ok: false, failure: { kind: "wise_activity_review_required" } };
+      return activityHold(row.rowIndex, "ambiguous client identity");
     }
     // No exact-name client (and no exact-name ambiguity): an outgoing card row
     // may take the client its earlier confirmed payments to the merchant
@@ -788,7 +868,7 @@ async function runWiseImport(
     if (resolution.clients_id === undefined && resolution.ambiguous !== true) {
       const { clients_id: historyClientsId, ambiguous } = wiseCardClientEvidence(row, existingTx, accounts_dimensions_id);
       if (activity && ambiguous) {
-        return { ok: false, failure: { kind: "wise_activity_review_required" } };
+        return activityHold(row.rowIndex, "ambiguous card payment history");
       }
       if (historyClientsId !== undefined) {
         historyCandidates.set(row, historyClientsId);
@@ -902,6 +982,7 @@ async function runWiseImport(
   const created = projected.created;
   const skipped = projected.skipped;
   const ownershipReviews = projected.ownershipReviews;
+  ownershipReviews.push(...csvReviews);
   const invoiceFixCandidates = projected.invoiceFixCandidates;
   const alreadyJournalized = projected.alreadyJournalized;
   if (activity) {
@@ -909,7 +990,7 @@ async function runWiseImport(
     for (const command of [...commands, ...alreadyJournalized]) {
       if ("action" in command && command.action !== "main_create") continue;
       if (activityJournalConflict(command, journalSnapshot, index, accounts_dimensions_id)) {
-        return { ok: false, failure: { kind: "wise_activity_review_required" } };
+        return activityHold(command.row_index, "a conflicting ledger journal");
       }
     }
   }
@@ -1119,7 +1200,8 @@ async function runWiseImport(
       const wiseLabels = knownWiseLabelsFor(rows, existingTx);
       const snapshotJournals = new Map(journalSnapshot.filter(journal => journal.id !== undefined).map(journal => [journal.id!, journal]));
       const blockedRows = new Set<number>();
-      const wiseSideBlock = (command: WiseImportCommand, legKind: "main" | "fee", freshJournals: Journal[]): string | undefined => {
+      const liveConflicts = new Map<string, ReviewedDraftConflict>();
+      const wiseSideBlock = (command: WiseImportCommand, legKind: "main" | "fee", freshJournals: Journal[], freshTransactions: Transaction[]): string | undefined => {
         const check = holdCheckByRow.get(command.row_index);
         const leg = check?.legs[legKind];
         const row = rowsByIndex.get(command.row_index);
@@ -1128,7 +1210,8 @@ async function runWiseImport(
         const exempt = (journal: Journal | undefined, coverage: ReadonlySet<number>) => journal?.id !== undefined && (
           coverage.has(journal.id) ||
           (journal.operation_type === "TRANSACTION" && journal.operations_id !== undefined && createdHere.has(journal.operations_id)) ||
-          exactStateMatches(journal, snapshotJournals.get(journal.id)));
+          (exactStateMatches(journal, snapshotJournals.get(journal.id)) &&
+            !otherWiseRegistration(journal, row, command.wise_dimension_id, existingTx, journalSnapshot)));
         const rowCoverage = new Set([...(check.legs.main?.coverage ?? []), ...(check.legs.fee?.coverage ?? [])]);
         const identityIds = freshJournals
           .filter(journal => journal.id !== undefined && !journal.is_deleted && !exempt(journal, rowCoverage) &&
@@ -1138,7 +1221,8 @@ async function runWiseImport(
           return `journal ${identityIds.sort((left, right) => left - right).join(", ")} labelled with this Wise transfer appeared or changed before the ${legKind} leg was written`;
         }
         const evidence = wiseLegEvidence(buildWiseSideJournalIndex(freshJournals, command.wise_dimension_id), leg.leg,
-          journal => labelledWithOtherWiseId(journal, row, wiseLabels));
+          journal => labelledWithOtherWiseId(journal, row, wiseLabels) ||
+            otherWiseRegistration(journal, row, command.wise_dimension_id, freshTransactions, freshJournals));
         const byId = new Map(freshJournals.map(journal => [journal.id, journal]));
         const legCoverage = new Set(leg.coverage);
         const blocking = sortedUniqueIds(evidence.certain, evidence.uncertain)
@@ -1186,7 +1270,7 @@ async function runWiseImport(
           blockedRows.add(command.row_index);
           throw new Error(`Wise-side journal re-check failed before the ${legKind} leg was written: ${error instanceof Error ? error.message : String(error)}`);
         }
-        const block = wiseSideBlock(command, legKind, freshJournals);
+        const block = wiseSideBlock(command, legKind, freshJournals, freshTransactions);
         if (block !== undefined) {
           blockedRows.add(command.row_index);
           throw new Error(`Stale Wise-side precondition: ${block}`);
@@ -1222,6 +1306,22 @@ async function runWiseImport(
           throw new Error(`Stale client precondition: the client from earlier payments to this merchant is no longer ${String(approved)} or is no longer active`);
         }
       };
+      const recheckDrafts = async (command: WiseImportCommand, freshTransactions: Transaction[], journals?: Journal[]) => {
+        if (activity) return;
+        const conflicts = reviewedDraftConflicts(recheckRows, freshTransactions.filter(isNonVoidTransaction), wiseBank,
+          journals ?? (freshTransactions.some(reviewedCsvMatch) ? await api.journals.listAllWithPostings() : []));
+        // Retain every observed conflict for this run, including aliases.
+        // A different ID must not strand the fee or transfer of a good row.
+        for (const [key, conflict] of conflicts) liveConflicts.set(key, conflict);
+        const row = rowsByIndex.get(command.row_index);
+        if (!row) throw new Error("Missing reviewed Wise source row");
+        const key = wiseActivityConflictKey(row.id);
+        const conflict = key && liveConflicts.get(key);
+        if (conflict) {
+          blockedRows.add(command.row_index);
+          throw conflict;
+        }
+      };
       // Creates one main or fee leg, guarded in this order: fresh transactions,
       // the identity re-check, for a main leg the history-client re-check, the
       // Wise-side (and, for a main leg, the counterpart) guard, then the
@@ -1229,11 +1329,9 @@ async function runWiseImport(
       const createLeg = async (command: MainCreateCommand | FeeCreateCommand, legKind: "main" | "fee"): Promise<number> => {
         clearRuntimeCaches();
         const freshTransactions = await api.transactions.listAll();
-        if (!activity && conflictsWithReviewedDraft(rows, freshTransactions.filter(isNonVoidTransaction), wiseBank,
-          freshTransactions.some(reviewedCsvMatch) ? await api.journals.listAllWithPostings() : [])) {
-          throw new Error("A conflicting reviewed Wise draft appeared before creation. Reconcile it against the CSV.");
-        }
-        if (activity) {
+        if (!activity) {
+          await recheckDrafts(command, freshTransactions);
+        } else {
           const ownDrafts = new Set(runtimeIds.values());
           const prior = freshTransactions.filter(tx => isNonVoidTransaction(tx) && (tx.id === undefined || !ownDrafts.has(tx.id)));
           if (!exactStateMatches(prior, existingTx) ||
@@ -1375,6 +1473,7 @@ async function runWiseImport(
             if (!createdTransactionMatchesApprovedPayload(createdTransaction, apiId, command.create_payload)) {
               throw new Error(`Stale created transaction precondition: fee transaction ${apiId} is missing or changed before confirmation`);
             }
+            await recheckDrafts(command, freshTransactions);
             await guardWiseLeg(command, "fee", freshTransactions);
             // A non-EUR fee is confirmed with the server's own EUR base
             // amount (distribution amounts are base EUR), read back after the
@@ -1424,6 +1523,7 @@ async function runWiseImport(
             skipped.push({
               wise_id: command.wise_id,
               reason: `Fee confirmation failed: ${errorMessage}`,
+              ...(error instanceof ReviewedDraftConflict ? { reviewed_draft_conflict_id: error.wiseId } : {}),
               kind: "error",
               ...(accountBindingRefusal(error) ? { review_reason: accountBindingRefusal(error) } : {}),
             });
@@ -1445,6 +1545,7 @@ async function runWiseImport(
               api.transactions.listAll(),
               api.journals.listAllWithPostings(),
             ]);
+            await recheckDrafts(command, freshTransactions, freshJournals);
             const currentTransaction = freshTransactions.find(transaction => transaction.id === apiId);
             const parentCreateCommand = commands.find((candidate): candidate is MainCreateCommand =>
               candidate.action === "main_create" && candidate.row_key === command.depends_on
@@ -1498,7 +1599,7 @@ async function runWiseImport(
               throw new Error("Stale inter-account precondition: a journal labelled with this Wise transfer appeared before confirmation");
             }
             // The full Wise-side guard on the main leg, beyond the pair.
-            const wiseSide = wiseSideBlock(command, "main", freshJournals);
+            const wiseSide = wiseSideBlock(command, "main", freshJournals, freshTransactions);
             if (wiseSide !== undefined) throw new Error(`Stale Wise-side precondition: ${wiseSide}`);
             // Checked again at the confirm (first before the main create).
             const drift = sourceRow === undefined ? undefined : counterpartDrift(sourceRow, command, freshTransactions, freshJournals);
@@ -1538,6 +1639,7 @@ async function runWiseImport(
             skipped.push({
               wise_id: command.wise_id,
               reason: `Inter-account confirmation failed: ${errorMessage}`,
+              ...(error instanceof ReviewedDraftConflict ? { reviewed_draft_conflict_id: error.wiseId } : {}),
               kind: "error",
               ...(accountBindingRefusal(error) ? { review_reason: accountBindingRefusal(error) } : {}),
             });
@@ -1555,6 +1657,11 @@ async function runWiseImport(
         }
 
       } catch (err) {
+        if (err instanceof ReviewedDraftConflict) {
+          skipped.push({ wise_id: command.wise_id, kind: "error", reason: err.message, reviewed_draft_conflict_id: err.wiseId });
+          blockedRows.add(command.row_index);
+          continue;
+        }
         if (isMutationIndeterminate(err)) {
           // The write may or may not have committed. Reporting it as a plain
           // skip/failure would invite a re-run that double-books, and carrying

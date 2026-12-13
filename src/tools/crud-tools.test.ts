@@ -1937,6 +1937,20 @@ describe("update_* post-confirmation audit lock", () => {
     expect(body.details[0]).toMatch(/"journal_date".*CONFIRMED purchase_invoice.*invalidate_purchase_invoice/);
   });
 
+  it("checks a partial base-currency edit against the other freshly read draft totals", async () => {
+    const update = vi.fn().mockResolvedValue({ id: 7 });
+    const { handler } = getCrudToolHarness("update_purchase_invoice", {
+      purchaseInvoices: { update, get: vi.fn().mockResolvedValue({
+        id: 7, status: "PROJECT", cl_currencies_id: "USD", base_net_price: 80,
+        base_vat_price: 19.20, base_gross_price: 99.20, items: [],
+      }) },
+    });
+    await handler({ id: 7, data: { base_vat_price: 40 } });
+    expect(update).not.toHaveBeenCalled();
+    await handler({ id: 7, data: { base_net_price: 79.99, base_vat_price: 19.21 } });
+    expect(update).toHaveBeenCalledOnce();
+  });
+
   it("update_purchase_invoice re-sends existing items when the caller omits them (PATCH requires items)", async () => {
     const existingItems = [{ custom_title: "Item A", total_net_price: 100 }];
     const updateMock = vi.fn().mockResolvedValue({ id: 7, status: "PROJECT" });
@@ -3145,6 +3159,7 @@ describe("create_journal duplicate-posting guard", () => {
   };
 
   const accounts = [
+    { id: 2900, account_code: "2900", is_valid: true, allows_dimensions: false },
     { id: EXPENSE_ACCOUNT_ID, account_code: "5250", is_valid: true, allows_dimensions: false },
     { id: BANK_ACCOUNT_ID, account_code: "1020", is_valid: true, allows_dimensions: true },
   ];
@@ -3191,7 +3206,7 @@ describe("create_journal duplicate-posting guard", () => {
           ? vi.fn().mockRejectedValue(new Error("bank accounts unavailable"))
           : vi.fn().mockResolvedValue([{ id: 1, accounts_dimensions_id: BANK_DIMENSION_ID }]),
       },
-    });
+    }, createTestRuntimeSafetyContext());
     return { api, handler, create, listAllWithPostings };
   }
 
@@ -3234,6 +3249,19 @@ describe("create_journal duplicate-posting guard", () => {
     expect(listAllWithPostings).not.toHaveBeenCalled();
     expect(payload).not.toHaveProperty("warnings");
     expect(payload).not.toHaveProperty("possible_duplicate_postings");
+  });
+
+  it("keeps the equity approval when the duplicate gate refuses before writing", async () => {
+    const { handler, create } = setupCreateJournal({ journals: [duplicateJournal] });
+    const data = { ...bankJournalParams, postings: [{ ...bankJournalParams.postings[0], accounts_id: 2900 }, bankJournalParams.postings[1]] };
+    const call = async (args: Record<string, unknown>) => parseMcpResponse((await handler(args) as { content: { text: string }[] }).content[0]!.text) as { equity_exception_handle?: string; category?: string };
+    const approval = (await call(data)).equity_exception_handle;
+    expect(approval).toBeTruthy();
+    const approved = { ...data, share_capital_change_confirmed: true, equity_exception_handle: approval };
+    expect((await call({ ...approved, block_on_duplicate: true })).category).toBe("possible_duplicate_posting");
+    expect(create).not.toHaveBeenCalled();
+    await call(approved);
+    expect(create).toHaveBeenCalledOnce();
   });
 
   it("block path: block_on_duplicate=true refuses creation with a toolError naming the conflicting journal", async () => {
@@ -4586,6 +4614,7 @@ describe("create_journal equity guards", () => {
 
 describe("equity guards on draft updates and registration (A1, A4)", () => {
   const chart = [
+    { id: 2940, name_est: "Reserv", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true },
     { id: 1020, name_est: "Pank", account_type_est: "Varad", allows_dimensions: false, is_valid: true },
     { id: 2650, name_est: "Dividendivõlg", account_type_est: "Kohustused", allows_dimensions: false, is_valid: true },
     { id: 2900, name_est: "Osakapital või aktsiakapital nimiväärtuses", account_type_est: "Omakapital", allows_dimensions: false, is_valid: true },
@@ -4607,6 +4636,8 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     for (const d of drafts) store.set(d.id, structuredClone(d));
     const journals = {
       get: vi.fn(async (id: number) => structuredClone(store.get(id)!)),
+      delete: vi.fn().mockResolvedValue({ code: 0 }),
+      invalidate: vi.fn().mockResolvedValue({ code: 0 }),
       listAllWithPostings: vi.fn(async () => [...store.values()].map(j => structuredClone(j))),
       listAllCached: vi.fn(async () => [...store.values()].map(({ postings: _p, ...rest }) => ({ ...rest }))),
       invalidateListCache: vi.fn(),
@@ -4625,6 +4656,37 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     ({ id, effective_date, registered: false, is_deleted: false, postings });
   const text = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]!.text;
   const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
+
+  it.each([[2960, 2940], [2940, 1020], [2940, 2960]])("guards reserve movements D %i C %i on create and registration", async (debit, credit) => {
+    const row = draft(10, [{ accounts_id: debit, type: "D", amount: 1000 }, { accounts_id: credit, type: "C", amount: 1000 }]);
+    const l = ledger([row]);
+    const api = { journals: l.journals, readonly: l.readonly };
+    const created = await getCrudToolHarness("create_journal", api).handler({ effective_date: row.effective_date, postings: row.postings, title: "Reserve" });
+    expect(isError(created)).toBe(true);
+    expect(l.journals.create).not.toHaveBeenCalled();
+    expect(isError(await getCrudToolHarness("confirm_journal", api).handler({ id: 10 }))).toBe(true);
+    expect(l.journals.confirm).not.toHaveBeenCalled();
+  });
+
+  it.each(["invalidate", "delete"] as const)("holds %s of a credit covering a later dividend", async action => {
+    const l = ledger([{ ...draft(10, dividendPostings(200)), registered: true }]);
+    const { handler } = getCrudToolHarness(`${action}_journal`, { journals: l.journals, readonly: l.readonly });
+    expect(text(await handler({ id: 1 }))).toContain("later_retained_earnings_shortfall");
+    expect(l.journals[action]).not.toHaveBeenCalled();
+    l.store.delete(10);
+    expect(isError(await handler({ id: 1 }))).toBe(false);
+    expect(l.journals[action]).toHaveBeenCalledOnce();
+  });
+
+  it.each(["confirm", "invalidate", "delete"] as const)("reports indeterminate %s without a retry", async action => {
+    const l = ledger([draft(10, dividendPostings(200))]);
+    l.journals[action].mockRejectedValueOnce(new Error("timeout"));
+    const { handler } = getCrudToolHarness(`${action}_journal`, { journals: l.journals, readonly: l.readonly });
+    expect(parseMcpResponse(text(await handler({ id: action === "confirm" ? 10 : 1 })))).toMatchObject({
+      category: "mutation_indeterminate", retry: "never", mutation_may_have_occurred: true,
+    });
+    expect(l.journals[action]).toHaveBeenCalledOnce();
+  });
 
   it("update_journal holds share-capital postings on a draft without confirmation", async () => {
     const l = ledger([draft(10, [{ accounts_id: 5000, type: "D", amount: 1 }, { accounts_id: 1020, type: "C", amount: 1 }])]);
@@ -4779,6 +4841,45 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
     expect(l.journals.listAllWithPostings).not.toHaveBeenCalled();
   });
 
+  it("reports a later loss without declaring a covered dividend excessive", async () => {
+    const l = ledger([
+      draft(10, dividendPostings(300)),
+      { ...draft(11, [{ accounts_id: 2960, type: "D", amount: 400 }, { accounts_id: 5000, type: "C", amount: 400 }], "2026-12-31"), registered: true },
+    ]);
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });
+    const held = await handler({ id: 10 });
+    expect(text(held)).toContain("later_retained_earnings_shortfall");
+    expect(text(held)).not.toMatch(/unlawful|exceeds retained earnings/i);
+    expect(l.journals.confirm).not.toHaveBeenCalled();
+  });
+
+  it("checks a backdated dividend against the lowest later registered daily balance", async () => {
+    const l = ledger([
+      draft(10, dividendPostings(300), "2026-05-01"),
+      { ...draft(11, dividendPostings(300)), registered: true },
+      { ...draft(12, [{ accounts_id: 2960, type: "C", amount: 300 }, { accounts_id: 1020, type: "D", amount: 300 }], "2026-07-01"), registered: true },
+    ]);
+    const { handler } = getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly });
+    const held = await handler({ id: 10 });
+    expect(l.journals.confirm).not.toHaveBeenCalled();
+    expect(text(held)).toContain("later_retained_earnings_shortfall");
+    expect(text(held)).toContain("2026-06-12");
+    expect(text(held)).toContain("-184.81");
+    // A credit on the payout date covers it, regardless of the list order.
+    l.store.get(12)!.effective_date = "2026-06-12";
+    await handler({ id: 10 });
+    expect(l.journals.confirm).toHaveBeenCalledWith(10);
+  });
+
+  it("batch confirmation uses the fresh journal when the cached list says registered", async () => {
+    const l = ledger([draft(10, dividendPostings(100))]);
+    l.journals.listAllCached.mockResolvedValue([{ ...l.store.get(10)!, registered: true }]);
+    const { handler } = getCrudToolHarness("batch_confirm_journals", { journals: l.journals, readonly: l.readonly });
+    const result = parseToolPayload<BatchConfirmJournalsPayload>(text(await handler({ ids: [10], reason: "month end" })));
+    expect(result.confirmed_count).toBe(1);
+    expect(l.journals.confirm).toHaveBeenCalledWith(10);
+  });
+
   it("batch_confirm_journals holds the draft that would overdraw retained earnings", async () => {
     const l = ledger([
       draft(12, [{ accounts_id: 5000, type: "D", amount: 50 }, { accounts_id: 1020, type: "C", amount: 50 }]),
@@ -4823,6 +4924,105 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
       confirm: getCrudToolHarness("confirm_journal", { journals: l.journals, readonly: l.readonly }, runtime).handler,
     });
     const dividendJournal = (amount: number) => ({ effective_date: "2026-06-12", postings: dividendPostings(amount) });
+
+    it.each(["client", "amount", "currency", "project"])("binds the journal %s even with identical EUR amounts", async change => {
+      const l = ledger([]);
+      const { create } = tools(l, createTestRuntimeSafetyContext());
+      const request = (changed: boolean) => ({
+        effective_date: "2026-06-12", clients_id: changed && change === "client" ? 88 : 77,
+        postings: [{ accounts_id: 2940, type: "D" }, { accounts_id: 2650, type: "C" }].map(row => ({
+          ...row, amount: changed && change === "amount" ? 105 : 100, base_amount: 90,
+          cl_currencies_id: changed && change === "currency" ? "GBP" : "USD",
+          projects_project_id: changed && change === "project" ? 2 : 1,
+        })),
+      });
+      const handle = payload(await create(request(false))).equity_exception_handle;
+      expect(handle).toBeTruthy();
+      const retry = { ...request(true), equity_review_acknowledged: true };
+      const result = payload(await create({ ...retry, equity_exception_handle: handle }));
+      expect(result.handle_error).toBe("equity_exception_mismatch");
+      expect(l.journals.create).not.toHaveBeenCalled();
+      expect(isError(await create({ ...retry, equity_exception_handle: result.equity_exception_handle }))).toBe(false);
+    });
+
+    it("holds the same draft's confirmation after a client-only change", async () => {
+      const l = ledger([draft(11, dividendPostings(500))]);
+      const { confirm } = tools(l, createTestRuntimeSafetyContext());
+      const handle = payload(await confirm({ id: 11 })).equity_exception_handle;
+      expect(handle).toBeTruthy();
+      Object.assign(l.store.get(11)!, { clients_id: 88 });
+      const changed = await confirm({ id: 11, dividend_over_limit_acknowledged: true, equity_exception_handle: handle });
+      expect(payload(changed).handle_error).toBe("equity_exception_mismatch");
+      expect(l.journals.confirm).not.toHaveBeenCalled();
+    });
+
+    it("labels the internal year-end reserve allocation separately from payouts", async () => {
+      const l = ledger([draft(11, [
+        { accounts_id: 2970, type: "D", amount: 1000 },
+        { accounts_id: 2960, type: "C", amount: 500 },
+        { accounts_id: 2940, type: "C", amount: 500 },
+      ])]);
+      const { confirm } = tools(l, createTestRuntimeSafetyContext());
+      const held = payload(await confirm({id:11}));
+      expect(held.category).toBe("reserve_allocation_requires_review");
+      expect(held.equity_exception_handle).toBeTruthy();
+      expect(isError(await confirm({id:11, equity_review_acknowledged:true, equity_exception_handle:held.equity_exception_handle}))).toBe(false);
+    });
+
+    it("requires a fresh owner decision for reserve release on each step", async () => {
+      const l = ledger([]);
+      const { create, confirm } = tools(l, createTestRuntimeSafetyContext());
+      const request = { ...dividendJournal(100), postings: [{ accounts_id: 2940, type: "D", amount: 100 }, { accounts_id: 2960, type: "C", amount: 100 }], equity_review_acknowledged: true };
+      const blocked = payload(await create(request));
+      expect(blocked.category).toBe("reserve_payout_requires_review");
+      expect(blocked.equity_exception_handle).toBeTruthy();
+      expect(isError(await create({ ...request, equity_exception_handle: blocked.equity_exception_handle }))).toBe(false);
+      expect(l.journals.create.mock.calls[0]![0]).not.toHaveProperty("equity_review_acknowledged");
+      const id = 101;
+      const hold = payload(await confirm({ id }));
+      expect(hold.equity_exception_handle).toBeTruthy();
+      expect(isError(await confirm({ id, equity_review_acknowledged: true, equity_exception_handle: hold.equity_exception_handle }))).toBe(false);
+    });
+
+    it.each(["invalidate_transaction","invalidate_journal","delete_journal"])("allows a reviewed correction only against the same floor on %s", async tool => {
+      const l = ledger([{ ...draft(10, dividendPostings(200)), registered: true }]);
+      Object.assign(l.store.get(1)!, { operation_type: "TRANSACTION", operations_id: 88 });
+      const invalidate = vi.fn().mockResolvedValue({ code: 0 });
+      const { handler } = getCrudToolHarness(tool, { transactions: { invalidate }, journals: l.journals, readonly: l.readonly }, createTestRuntimeSafetyContext());
+      const id = tool === "invalidate_transaction" ? 88 : 1;
+      const call = (handle?: string) => handler({ id, equity_review_acknowledged: true, equity_exception_handle: handle });
+      const blocked = payload(await call());
+      expect(blocked.category).toBe("later_retained_earnings_shortfall");
+      expect(blocked.equity_exception_handle).toBeTruthy();
+      l.store.get(10)!.postings = dividendPostings(201);
+      const changed = payload(await call(blocked.equity_exception_handle));
+      expect(changed.handle_error).toBe("equity_exception_mismatch");
+      expect(isError(await call(changed.equity_exception_handle))).toBe(false);
+      expect(isError(await call(changed.equity_exception_handle))).toBe(true);
+      expect(id === 88 ? invalidate : tool === "delete_journal" ? l.journals.delete : l.journals.invalidate).toHaveBeenCalledOnce();
+    });
+
+    it.each(["initial balance", "later amount", "later date"])("requires fresh approval after a changed %s", async change => {
+      const l = ledger([{ ...draft(11, dividendPostings(200), "2026-07-12"), registered: true }]);
+      const { create } = tools(l, createTestRuntimeSafetyContext());
+      const request = dividendJournal(300);
+      const handle = payload(await create(request)).equity_exception_handle;
+      expect(handle).toBeDefined();
+      if (change === "initial balance") {
+        // Same later shortfall, but a different as-of balance.
+        l.store.set(12, { ...draft(12, dividendPostings(50), "2026-05-01"), registered: true });
+        l.store.get(11)!.postings = dividendPostings(150);
+      } else if (change === "later amount") l.store.get(11)!.postings = dividendPostings(210);
+      else l.store.get(11)!.effective_date = "2026-07-13";
+      const retry = { ...request, dividend_over_limit_acknowledged: true };
+      const refused = payload(await create({ ...retry, equity_exception_handle: handle }));
+      expect(l.journals.create).not.toHaveBeenCalled();
+      expect(refused.handle_error).toBe("equity_exception_mismatch");
+      expect(refused.equity_exception_handle).not.toBe(handle);
+      const accepted = await create({ ...retry, equity_exception_handle: refused.equity_exception_handle });
+      expect(isError(accepted)).toBe(false);
+      expect(l.journals.create).toHaveBeenCalledTimes(1);
+    });
 
     it("refuses the flag on a first call and returns a handle; nothing is created", async () => {
       const l = ledger([]);

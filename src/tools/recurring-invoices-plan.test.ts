@@ -12,12 +12,13 @@ const params = { source_month: "2026-01", target_date: "2026-02-01", target_jour
 function setup() {
   const first = {
     id: 1, number: "SI-1", status: "CONFIRMED", sale_invoice_type: "INVOICE", create_date: "2026-01-15",
-    clients_id: 20, cl_currencies_id: "EUR", receivable_accounts_id: 1200, gross_price: 124,
+    clients_id: 20, cl_currencies_id: "EUR", receivable_accounts_id: 1200, net_price: 100, vat20_price: 24, gross_price: 124,
     items: [{ amount: 1, unit_net_price: 100, total_net_price: 100, vat_rate: 24, sale_accounts_id: 3000 }],
   } as SaleInvoice;
   const listAll = vi.fn().mockResolvedValue([first]);
-  const get = vi.fn().mockResolvedValue(first);
   const create = vi.fn().mockResolvedValue({ created_object_id: 321 });
+  const get = vi.fn().mockImplementation(async (id: number) => id === 321
+    ? { ...first, ...create.mock.calls[0]![0], id, status: "PROJECT" } : first);
   const confirm = vi.fn().mockResolvedValue({});
   const api = { saleInvoices: { listAll, get, create, confirm, invalidateListCache: vi.fn() } } as unknown as ApiContext;
   const registerTool = vi.fn();

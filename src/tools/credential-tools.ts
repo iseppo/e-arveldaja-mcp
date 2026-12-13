@@ -42,6 +42,20 @@ export interface CredentialToolDeps {
   findImportableApiKeyFiles?: () => string[];
 }
 
+export interface CredentialProfilePayload {
+  profile?: Exclude<ToolProfile, "custom">;
+  profile_warning?: string;
+  legacy_exposure_keys_removed: readonly string[];
+}
+
+function profilePayload(result: Pick<ImportApiKeyCredentialsResult, "profile" | "profileWarning" | "legacyExposureKeysRemoved">): CredentialProfilePayload {
+  return {
+    ...(result.profile ? { profile: result.profile } : {}),
+    ...(result.profileWarning ? { profile_warning: result.profileWarning } : {}),
+    legacy_exposure_keys_removed: result.legacyExposureKeysRemoved,
+  };
+}
+
 interface ToolResponse {
   content: Array<{ type: "text"; text: string }>;
   isError?: boolean;
@@ -241,8 +255,7 @@ export function registerCredentialTools(
             target: preview.projection.target,
             masked_api_key_id: preview.projection.maskedApiKeyId,
             restart_required: false,
-            ...(preview.projection.profile ? { profile: preview.projection.profile } : {}),
-            legacy_exposure_keys_removed: preview.projection.legacyExposureKeysRemoved,
+            ...profilePayload(preview.projection),
             message: `${describeImportAction("unchanged", preview.projection.envFile, preview.projection.target)} No plan_handle is issued because there is nothing to persist.`,
           });
         }
@@ -270,8 +283,7 @@ export function registerCredentialTools(
           verified_at: preview.projection.verifiedAt,
           overwrite: preview.projection.overwrite,
           restart_required: false,
-          ...(preview.projection.profile ? { profile: preview.projection.profile } : {}),
-          legacy_exposure_keys_removed: preview.projection.legacyExposureKeysRemoved,
+          ...profilePayload(preview.projection),
           message: `Verified credentials for ${preview.projection.companyName ?? "the target company"}. ${describeImportAction(preview.projection.action, preview.projection.envFile, preview.projection.target)} ${describeAvailability(preview.projection.storageScope)} Nothing has been written yet.`,
           next_step: "Review this projection, then call import_apikey_credentials again with execute=true and this plan_handle to persist.",
           suggested_execute_args: {
@@ -336,8 +348,7 @@ export function registerCredentialTools(
         target: result.target,
         verified_at: result.verifiedAt,
         restart_required: true,
-        ...(result.profile ? { profile: result.profile } : {}),
-        legacy_exposure_keys_removed: result.legacyExposureKeysRemoved,
+        ...profilePayload(result),
       });
     },
   );

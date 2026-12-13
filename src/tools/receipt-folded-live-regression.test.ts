@@ -42,7 +42,8 @@ function transport(gross: number, options: { clearGrossOverride?: boolean; rejec
   };
   const purchaseInvoices = new PurchaseInvoicesApi(client);
   const upload = vi.spyOn(purchaseInvoices, "uploadDocument");
-  const api: any = { purchaseInvoices, journals: { listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() } };
+  const api: any = { purchaseInvoices, readonly: { getVatInfo: async () => ({}) },
+    journals: { connectionFingerprint: client.connectionFingerprint, listAll: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() } };
   return { api, client, purchaseInvoices, writes, reads, followUp, cleanup, upload, read: () => structuredClone(stored), edit: (changes: object) => Object.assign(stored, changes) };
 }
 function bank(fake: ReturnType<typeof transport>, gross: number, onRead?: (nth: number) => void, description?: string) {

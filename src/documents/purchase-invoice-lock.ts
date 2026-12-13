@@ -3,6 +3,25 @@ import { detectDuplicatePurchaseInvoice } from "../tools/document-audit.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { isStrictDate } from "../strict-date.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";
+import { ownerReceiptHold, ownerReceiptKey, withOwnerReceiptLock, type OwnerReceiptHold } from "../receipts/owner-booking.js";
+
+// All byte-backed purchase writers must serialize with owner-expense creation
+// through upload and cleanup. Always take the purchase FIFO first.
+export function withPurchaseDocumentLock<T>(
+  api: ApiContext,
+  digest: string,
+  run: (hold: OwnerReceiptHold | undefined) => Promise<T>,
+): Promise<T> {
+  return withPurchaseInvoiceLock(api, async () => {
+    let key: string;
+    try {
+      key = await ownerReceiptKey(api, digest);
+    } catch {
+      return run({ code: "own_company_identity_unavailable", message: "Cannot check prior owner journal bookings without a company and document identity. Nothing was written." });
+    }
+    return withOwnerReceiptLock(key, async () => run(await ownerReceiptHold(key, api)));
+  });
+}
 
 // Cooperating intake writers in this process and credential/base-URL scope.
 // RIK UI, other processes and other credentials remain outside this FIFO.

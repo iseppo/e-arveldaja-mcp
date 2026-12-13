@@ -82,6 +82,7 @@ export function buildReceiptBatchWorkflow(options: {
   workflowSummary: string;
   sanitizedResults: WorkflowReceiptResult[];
   workflowArgs: Record<string, unknown>;
+  missingFileReference?: boolean;
 }) {
   return buildWorkflowEnvelope({
     summary: options.workflowSummary,
@@ -89,7 +90,7 @@ export function buildReceiptBatchWorkflow(options: {
       .map(result => result.status === "failed" ? { ...result,
         recommendation: "Inspect the recorded error, any created invoice ID and cleanup outcome. Do not recreate automatically; resolve the known objects before a fresh preview.",
       } : result),
-    dry_run_steps: options.summary.dry_run
+    dry_run_steps: options.summary.dry_run && !options.missingFileReference
       ? [{
           tool: "process_receipt_batch",
           summary: options.workflowSummary,

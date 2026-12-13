@@ -37,6 +37,66 @@ function oneRowCsv(): string {
 const inline = (csv: string): string => `base64:csv:${Buffer.from(csv, "utf8").toString("base64")}`;
 
 describe("WiseOperations", () => {
+  it("limits filtered movement reviews to the requested dates", async () => {
+    const { operations } = setup();
+    const main = oneRowCsv().split("\n")[1]!;
+    const neutral = main.replace("WISE-1", "WISE-2").replace(",OUT,", ",NEUTRAL,");
+    const input = baseInput(inline([CSV_HEADER, main, neutral.replaceAll("2026-01-10", "2025-01-10")].join("\n")));
+    const result = await operations.prepare({ ...input, dateFrom: "2026-01-01" });
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.commands).toHaveLength(1);
+    expect(result.value.ownershipReviews).toEqual([]);
+  });
+
+  it("a reviewed conflict appearing before the first create only stops that Wise ID", async () => {
+    const { operations, api } = setup();
+    const row = oneRowCsv().split("\n")[1]!;
+    const input = baseInput(inline([CSV_HEADER, row, row.replace("WISE-1", "CARD_TRANSACTION-123")].join("\n")));
+    const preview = await operations.prepare(input);
+    if (!preview.ok) throw new Error(preview.error.code);
+    api.transactions.listAll.mockResolvedValueOnce([]).mockResolvedValue([{ id: 33, status: "PROJECT", accounts_dimensions_id: 5, amount: 100,
+      date: "2026-01-11", description: "WISE:CARD_TRANSACTION-123 [wise_reviewed] Acme [source_direction=OUT]", bank_account_name: "Acme" }]);
+    const executed = await operations.execute({ ...input, planHandle: preview.value.planHandle, approvedCommandDigest: preview.value.approvedCommandDigest });
+    if (!executed.ok) throw new Error(executed.error.code);
+    expect(executed.value.created.map(row => row.wise_id)).toEqual(["WISE-1"]);
+    expect(executed.value.skipped).toContainEqual(expect.objectContaining({ reviewed_draft_conflict_id: "CARD_TRANSACTION-123" }));
+    expect(api.transactions.create).toHaveBeenCalledOnce();
+  });
+
+  it("plans and executes only unrelated IDs alongside a reviewed conflict and its alias", async () => {
+    const { operations, api } = setup();
+    api.transactions.listAll.mockResolvedValue([{ id: 33, status: "PROJECT", accounts_dimensions_id: 5, amount: 100,
+      date: "2026-01-11", description: "WISE:CARD_TRANSACTION-123 [wise_reviewed] Acme [source_direction=OUT]", bank_account_name: "Acme" }]);
+    const row = oneRowCsv().split("\n")[1]!;
+    const csv = [CSV_HEADER, row.replace("WISE-1", "CARD_TRANSACTION-123"), row.replace("WISE-1", "CARD_TRANSACTION-0123"), row].join("\n");
+    const input = baseInput(inline(csv));
+    const result = await operations.prepare(input);
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.commands.map(c => c.wise_id)).toEqual(["WISE-1"]);
+    expect(result.value.ownershipReviews[0]).toMatchObject({ code: "wise_activity_csv_conflict", reason: expect.stringContaining("booking date") });
+    const executed = await operations.execute({ ...input, planHandle: result.value.planHandle, approvedCommandDigest: result.value.approvedCommandDigest });
+    expect(executed.ok && executed.value.created.map(c => c.wise_id)).toEqual(["WISE-1"]);
+    expect(api.transactions.create).toHaveBeenCalledTimes(1);
+  });
+  it.each(["NEUTRAL", "zero"])("reports unbooked fees on filtered movements (%s)", async kind => {
+    const { operations } = setup();
+    const line = oneRowCsv().replace(",0,EUR,0,EUR,", ",0.43,EUR,0,EUR,");
+    const csv = kind === "zero" ? line.replaceAll(",100,EUR", ",0,EUR") : line.replace(",OUT,", ",NEUTRAL,");
+    const result = await operations.prepare(baseInput(inline(csv)));
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.commands).toEqual([]);
+    expect(result.value.ownershipReviews).toMatchObject([{ wise_id: "WISE-1", code: "wise_movement_requires_review", reason: expect.stringContaining("0.43 EUR") }]);
+  });
+  it("reports an imported transfer that now appears refunded, including stored fee legs", async () => {
+    const { operations, api } = setup();
+    api.transactions.listAll.mockResolvedValue(["WISE-1", "FEE:WISE-1:EUR", "WISE-11"].map((id, i) => ({
+      id: 33 + i, status: "CONFIRMED", accounts_dimensions_id: 5, description: "WISE:" + id + " test",
+    })));
+    const result = await operations.prepare(baseInput(inline(oneRowCsv().replace("COMPLETED", "REFUNDED"))));
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.commands).toEqual([]);
+    expect(result.value.ownershipReviews).toMatchObject([{ code: "wise_imported_row_no_longer_completed", ledger_transaction_ids: [33, 34] }]);
+  });
   it.each(["consistent", "fee", "amount", "party", "status", "direction"] as const)(
     "checks a later CSV against a fileless draft before planning any follow-on leg (%s)", async kind => {
       const { api, operations } = setup();
@@ -149,6 +209,7 @@ describe("WiseOperations", () => {
       api.transactions.listAll.mockResolvedValue(kind === "duplicate_tag" ? [tx, { ...tx, id: 34 }] : [tx]);
       const dry = await operations.prepare(input);
       expect(!dry.ok && dry.error.code).toBe("wise_activity_review_required");
+      expect(!dry.ok && dry.error.message).toContain("activity index " + input.reviewedActivity.rows[0]!.rowIndex);
       expect(api.transactions.create).not.toHaveBeenCalled();
     });
 

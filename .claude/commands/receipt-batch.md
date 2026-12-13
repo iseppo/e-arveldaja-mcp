@@ -26,6 +26,8 @@ Canonical workflow source: workflows/receipt-batch.md
 
 Scan a folder of receipts, preview what can be auto-booked, and only create purchase invoices after approval.
 
+An owner receipt linked to an earlier journal in this company's local configuration appears as `skipped_duplicate`. Inspect the journal named in the notes before reporting its registration status. If the previous result is uncertain, check drafts and registered journals with the owner before any manual correction. Changing the document number does not make the same receipt a new expense.
+
 User-facing phases:
 1. Scan the folder.
 2. Preview auto-bookable receipts, duplicates, review items, and errors.
@@ -77,6 +79,8 @@ Call `receipt_batch`:
 - include `date_from` / `date_to` when provided
 
 The tool nests the batch payload under `result`.
+
+If `file_references_note` reports capacity, preserve the results of any writes and wait up to ten minutes before reviewing a smaller selection. Owner reimbursements need the receipt review’s bound `item.file.file_ref`. If the summary omits it, use the receipt review from `accounting_inbox` dry run. Never substitute a path or a scan reference.
 
 When invoice vision is enabled, review scans and photos individually. The batch never sends page images. Use the held document's own source, never a folder reference. With an authorized absolute `file_path`, run `book-invoice` for that document.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
@@ -188,6 +192,7 @@ The approval card must include:
 - files that would create PROJECT purchase invoices
 - skipped duplicates
 - files still needing review or failed OCR
+- for each `prepared_booking.ocr_decimal_shift_notes` entry, the receipt, field, original OCR amount and corrected amount. Check the printed net, VAT and gross before asking for approval
 - side effects: any listed new suppliers with their verified identity, then create and upload PROJECT purchase invoices
 - what is explicitly not included yet: invoice confirmation and bank transaction confirmation
 

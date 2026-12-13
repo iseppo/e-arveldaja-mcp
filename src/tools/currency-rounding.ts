@@ -106,6 +106,7 @@ export type SettlementProvenanceErrorCode =
   | "allocation_base_invalid"
   | "allocation_eur_evidence_missing"
   | "allocation_base_conflict"
+  | "nominal_settlement_unproven"
   | "no_active_settlement_allocation";
 
 export interface SettlementProvenanceError {
@@ -133,6 +134,7 @@ export const SETTLEMENT_PROVENANCE_MESSAGES: Record<SettlementProvenanceErrorCod
   allocation_base_invalid: "An allocation or transaction base amount is non-finite or non-positive.",
   allocation_eur_evidence_missing: "An invoice allocation has no authoritative EUR amount evidence.",
   allocation_base_conflict: "Available EUR allocation evidence conflicts by more than one cent or exceeds its transaction base.",
+  nominal_settlement_unproven: "The allocations do not prove full settlement in the invoice currency. Check partial payments and overpayments. For EUR-only payments, re-preview with verified_settlement_invoice_ids only after the owner verifies full settlement.",
   no_active_settlement_allocation: "No active linked transaction provides a valid allocation to this purchase invoice.",
 };
 
@@ -142,6 +144,7 @@ export type InvoiceSettlementProvenance =
       liabilityAccountId: number;
       liabilityDimensionId?: number;
       paidEur: number;
+      allocations: SettlementAllocation[];
       settlementDate?: string;
       contributingTransactionIds: number[];
     }
@@ -170,6 +173,7 @@ const PROVENANCE_ERROR_PRECEDENCE: SettlementProvenanceErrorCode[] = [
   "allocation_base_invalid",
   "allocation_eur_evidence_missing",
   "allocation_base_conflict",
+  "nominal_settlement_unproven",
   "no_active_settlement_allocation",
 ];
 
@@ -223,6 +227,14 @@ function isValidSettlementDate(value: unknown): value is string {
   return typeof value === "string" && isStrictDate(value);
 }
 
+interface SettlementAllocation {
+  transactionId: number;
+  currency: string;
+  nominal: number;
+  paidEur: number;
+  settlementDate?: string;
+}
+
 export async function resolveInvoiceSettlementProvenance(
   invoice: PurchaseInvoice,
   loadTransaction: (id: number) => Promise<Transaction>,
@@ -268,7 +280,7 @@ export async function resolveInvoiceSettlementProvenance(
     }
   }));
 
-  const contributions: Array<{ transactionId: number; paidEur: number; settlementDate?: string }> = [];
+  const contributions: SettlementAllocation[] = [];
   for (const { requestedId, transaction: tx } of loaded) {
     if (tx === undefined || tx === null || typeof tx !== "object" || Array.isArray(tx)) {
       errors.push(provenanceError("linked_transaction_load_failed", requestedId));
@@ -392,9 +404,11 @@ export async function resolveInvoiceSettlementProvenance(
       errors.push(provenanceError("allocation_base_conflict", requestedId));
       transactionValid = false;
     }
-    if (transactionValid) {
+    if (transactionValid && txCurrency !== undefined) {
       contributions.push({
         transactionId: requestedId,
+        currency: txCurrency,
+        nominal: nominalSum,
         paidEur: roundMoney(eurSum),
         ...(isValidSettlementDate(tx.date) ? { settlementDate: tx.date } : {}),
       });
@@ -424,6 +438,7 @@ export async function resolveInvoiceSettlementProvenance(
     liabilityAccountId,
     ...(isPositiveInteger(dimension) ? { liabilityDimensionId: dimension } : {}),
     paidEur: roundMoney(totalPaidEur),
+    allocations: contributions.sort((a, b) => a.transactionId - b.transactionId),
     ...(settlementDates.length === 0 ? {} : { settlementDate: settlementDates.at(-1) }),
     contributingTransactionIds,
   };
@@ -454,6 +469,7 @@ function refuse(errorCode: string, message: string): CallToolResult {
  */
 function candidateSetFingerprint(
   candidates: readonly ReconcileCandidate[],
+  settlements: ReadonlyMap<number, SettlementAllocation[]>,
   patchItemsByInvoice: ReadonlyMap<number, PurchaseInvoiceItem[]>,
   fxAccounts: { gain: number; loss: number },
 ): string {
@@ -462,6 +478,8 @@ function candidateSetFingerprint(
     candidates: candidates.map(c => ({
       invoice_id: c.invoice_id,
       invoice_number: c.invoice_number,
+      gross_price: c.gross_price,
+      allocations: settlements.get(c.invoice_id),
       currency: c.cl_currencies_id,
       category: c.category,
       already_reconciled: c.already_reconciled ?? false,
@@ -493,6 +511,7 @@ export function registerCurrencyRoundingTools(
       execute: z.boolean().optional().describe("Apply the proposed fixes (default false = dry run)"),
       plan_handle: z.string().optional().describe("execute=true: the plan_handle from the reviewed dry run (required)"),
       max_candidates: z.number().int().positive().optional().describe("Limit to first N PARTIALLY_PAID invoices"),
+      verified_settlement_invoice_ids: z.array(z.number().int().positive()).optional().describe("Only foreign invoices the owner independently verified as fully settled by EUR payments. Repeat the same IDs on execute. Cannot override a foreign amount mismatch."),
       liability_accounts_id: z.number().int().positive().optional().describe("Deprecated compatibility assertion. When supplied, it must match the invoice liability account; it never overrides or supplies that account."),
       fx_gain_account_id: z.number().int().positive().optional().describe(`Account for FX gains (diff > 0, paid less than booked) — default: auto-detect combined "Kasum/kahjum valuutakursi muutustest" (standard ${DEFAULT_FX_GAIN_ACCOUNT})`),
       fx_loss_account_id: z.number().int().positive().optional().describe(`Account for FX losses (diff < 0, paid more than booked) — default: same combined FX account as gains (standard ${DEFAULT_FX_LOSS_ACCOUNT})`),
@@ -502,12 +521,15 @@ export function registerCurrencyRoundingTools(
       execute,
       plan_handle,
       max_candidates,
+      verified_settlement_invoice_ids,
       liability_accounts_id,
       fx_gain_account_id,
       fx_loss_account_id,
     }) => {
       const dryRun = execute !== true;
+      const verifiedSettlements = new Set(verified_settlement_invoice_ids);
       const normalizedArgs: PlanRecord = {
+        verified_settlement_invoice_ids: [...verifiedSettlements].sort((a, b) => a - b),
         max_candidates: max_candidates ?? null,
         liability_accounts_id: liability_accounts_id ?? null,
         fx_gain_account_id: fx_gain_account_id ?? null,
@@ -522,7 +544,7 @@ export function registerCurrencyRoundingTools(
           return refuse((error as { code?: string }).code ?? "plan_handle_invalid", "The reviewed currency-rounding plan could not be consumed. Run the dry run again.");
         }
         if (canonicalPlanJson(boundPlan.normalizedArgs) !== canonicalPlanJson(normalizedArgs)) {
-          return refuse("plan_drift", "max_candidates, liability_accounts_id or the FX account arguments differ from the reviewed dry run.");
+          return refuse("plan_drift", "Settlement confirmations, candidate limits or account arguments differ from the reviewed dry run.");
         }
       }
       // Resolve the FX account by name against the company's actual chart. Both
@@ -564,6 +586,7 @@ export function registerCurrencyRoundingTools(
       // Invoice lines re-sent with a small_rounding PATCH: the API refuses an
       // invoice PATCH without items ("Products/services are missing").
       const patchItemsByInvoice = new Map<number, PurchaseInvoiceItem[]>();
+      const settlements = new Map<number, SettlementAllocation[]>();
 
       for (const inv of partiallyPaid) {
         const full = await api.purchaseInvoices.get(inv.id!);
@@ -622,8 +645,17 @@ export function registerCurrencyRoundingTools(
         }
 
         const paidEur = provenance.paidEur;
+        settlements.set(full.id!, provenance.allocations);
         const diff = roundMoney(bookedEur - paidEur);
-        if (diff === 0) continue;
+        // EUR alone cannot distinguish a short payment from an FX difference.
+        // Never allow an owner assertion to override contradictory foreign legs.
+        const foreignLeg = provenance.allocations.some(a => a.currency !== "EUR");
+        const nominal = provenance.allocations.reduce((sum, a) => sum + a.nominal, 0);
+        const unproven = foreignLeg
+          ? provenance.allocations.some(a => a.currency !== currency) || !isFinitePositive(full.gross_price) ||
+            roundMoney(nominal) !== roundMoney(full.gross_price)
+          : currency !== "EUR" && (!verifiedSettlements.has(full.id!) || !isFinitePositive(full.gross_price));
+        if (diff === 0 && !unproven) continue;
 
         const isForeignCurrency = currency !== "EUR";
         let category = categorizeDiff(diff);
@@ -631,7 +663,7 @@ export function registerCurrencyRoundingTools(
         // residual is a partial payment, an overpayment or a real rounding
         // difference the owner must decide. Never rewrite its gross (that would
         // write off a real debt and break gross = net + VAT) nor book an FX journal.
-        if (!isForeignCurrency) category = "review";
+        if (!isForeignCurrency || unproven) category = "review";
         const invoiceItems = Array.isArray(full.items) ? full.items : [];
 
         let proposedAction: string;
@@ -722,7 +754,9 @@ export function registerCurrencyRoundingTools(
             proposedAction = `Book ${Math.abs(diff).toFixed(2)} EUR FX adjustment journal: ${isOverstated ? `D ${provenance.liabilityAccountId} / C ${fxAccount} (FX gain — booked liability higher than Wise settlement)` : `D ${fxAccount} / C ${provenance.liabilityAccountId} (FX loss — booked liability lower than Wise settlement)`}.`;
           }
         } else {
-          proposedAction = smallRoundingBlocker !== undefined
+          proposedAction = unproven
+            ? SETTLEMENT_PROVENANCE_MESSAGES.nominal_settlement_unproven
+            : smallRoundingBlocker !== undefined
             ? `Flag for review — residual ${diff.toFixed(2)} EUR, but ${smallRoundingBlocker}; check it manually.`
             : isForeignCurrency && !(paidEur > 0)
             ? `Flag for review — the confirmed payments settle to ${paidEur.toFixed(2)} EUR, so no settlement rate can be derived; check the payment allocation manually.`
@@ -753,6 +787,7 @@ export function registerCurrencyRoundingTools(
           proposed_base_vat_price: proposedBaseVatPrice,
           linked_transaction_ids: txIds,
           contributing_transaction_ids: provenance.contributingTransactionIds,
+          ...(unproven ? { provenance_error: provenanceError("nominal_settlement_unproven") } : {}),
           liability_account_id: provenance.liabilityAccountId,
           liability_account_dimension_id: provenance.liabilityDimensionId ?? null,
           already_reconciled: alreadyReconciled,
@@ -769,7 +804,7 @@ export function registerCurrencyRoundingTools(
       ]);
       if (fxAccountErrors.length > 0) return toolError({ error: "Account validation failed", details: fxAccountErrors });
 
-      const fingerprint = candidateSetFingerprint(candidates, patchItemsByInvoice, { gain: fxGainAccount, loss: fxLossAccount });
+      const fingerprint = candidateSetFingerprint(candidates, settlements, patchItemsByInvoice, { gain: fxGainAccount, loss: fxLossAccount });
       let planHandle: string | undefined;
       if (dryRun) {
         const planInput: ExecutionPlanInput = {

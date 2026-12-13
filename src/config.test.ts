@@ -1283,6 +1283,35 @@ describe("credential preview/commit split (P18)", () => {
     }
   });
 
+  it.each(["local", "global"] as const)("warns when the other .env shadows a %s profile write", async storageScope => {
+    const { tempDir, workDir, apiKeyFile, localEnvFile } = makeWorkDir();
+    const globalConfigDir = isolatedConfigDir!;
+    process.chdir(workDir);
+    vi.stubEnv("EARVELDAJA_DISABLE_LIGHTYEAR", undefined);
+    vi.stubEnv("PROFILE_TEST_UNRELATED", undefined);
+    try {
+      const { previewApiKeyCredentialImport, commitApiKeyCredentialImport, loadDotenvFiles } = await importFreshConfig(workDir);
+      const other = storageScope === "local" ? join(globalConfigDir, ".env") : localEnvFile;
+      const key = storageScope === "local" ? "EARVELDAJA_DISABLE_LIGHTYEAR" : "EARVELDAJA_PROFILE";
+      process.env.EARVELDAJA_CONFIG_DIR = globalConfigDir;
+      writeFileSync(other, `${key}=${storageScope === "local" ? "1" : "full"}\nPROFILE_TEST_UNRELATED=private-test-value\n`, { mode: 0o600 });
+      loadDotenvFiles();
+      const options = { apiKeyFile, storageScope, workingDir: workDir, globalConfigDir, profile: "guided" as const, verify: VERIFY };
+      const preview = await previewApiKeyCredentialImport(options);
+      expect(preview.projection.profileWarning).toContain(key);
+      expect(preview.projection.profileWarning).toContain(storageScope === "local" ? "global .env" : "local .env");
+      expect(preview.projection.profileWarning).not.toContain("private-test-value");
+      writeFileSync(other, "");
+      expect(() => commitApiKeyCredentialImport({ ...preview, workingDir: workDir, globalConfigDir })).toThrow(/overrides changed/);
+      expect(existsSync(preview.projection.envFile)).toBe(false);
+      expect((await previewApiKeyCredentialImport(options)).projection.profileWarning).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+      process.chdir(ORIGINAL_CWD);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("migrates legacy exposure flags in the selected local env as one reviewed profile write", async () => {
     const { tempDir, workDir, apiKeyFile, localEnvFile } = makeWorkDir();
     writeFileSync(localEnvFile, "EARVELDAJA_DISABLE_SALES=0\nEARVELDAJA_EXPOSE_GRANULAR_TOOLS=1\n", { mode: 0o600 });

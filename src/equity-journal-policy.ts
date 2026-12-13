@@ -7,7 +7,7 @@
  * Returns the refusal payload (for toolError) or the advisory warnings.
  */
 import type { ApiContext } from "./tools/crud-tools.js";
-import type { Account, TransactionDistribution } from "./types/api.js";
+import type { Account, Journal, TransactionDistribution } from "./types/api.js";
 import { wrapUntrustedOcr } from "./mcp-json.js";
 import {
   detectDividendShape,
@@ -19,7 +19,6 @@ import {
 import { loadJournalsWithOpeningBalance } from "./opening-balance-journal.js";
 import { bankTransactionDirection } from "./bank-transaction-direction.js";
 import { roundMoney } from "./money.js";
-import { postingSignature } from "./limited-vat.js";
 import { PlanStoreError, planHandleExpiresAt } from "./plan-store.js";
 import type { RuntimeSafetyContext } from "./runtime-safety-context.js";
 import {
@@ -67,46 +66,81 @@ export async function withEquityLock<T>(api: Pick<ApiContext, "journals">, neede
   }
 }
 
-/** True when the journal guards apply to these postings: share capital or a dividend shape. */
+/** Equity outside retained earnings and share capital cannot be verified by the retained-earnings floor. */
+function reserveAccounts(accounts: readonly Account[]): Set<number> {
+  const retained = retainedEarningsAccounts(accounts);
+  const equity = accounts.filter(a => a.account_type_est === "Omakapital" && !retained.has(a.id));
+  const capital = new Set(shareCapitalAccountsTouched(equity.map(a => ({ accounts_id: a.id })), accounts));
+  return new Set(equity.filter(a => !capital.has(a.id)).map(a => a.id));
+}
+
+function reservePayout(nothingDone: string): EquityException {
+  const category = "reserve_payout_requires_review";
+  return {
+    category, flag: "equity_review_acknowledged",
+    refusal: {
+      category,
+      error: "The retained earnings check cannot verify a reserve payout or a transfer from reserves to retained earnings.",
+      next_action: `Have the accountant verify the reserve and source documents. Use equity_review_acknowledged only after owner approval. ${nothingDone}`,
+    },
+    acceptedWarning: "Owner acknowledged the reviewed reserve release.",
+  };
+}
+
+/** Serialize any movement on these accounts, including credits supporting a later payout. */
 export function equityJournalGuardApplies(
   postings: readonly GuardPosting[],
   accounts: readonly Account[],
-  currency: string | null | undefined,
+  _currency: string | null | undefined,
 ): boolean {
-  return shareCapitalAccountsTouched(postings, accounts).length > 0 || detectDividendShape(postings, accounts, currency) !== null;
+  const retained = retainedEarningsAccounts(accounts);
+  const reserves = reserveAccounts(accounts);
+  return shareCapitalAccountsTouched(postings, accounts).length > 0 ||
+    postings.some(p => retained.has(p.accounts_id) || reserves.has(p.accounts_id));
 }
 
-/** True when the bank guards apply: a share-capital row, or money out (or unknown) to 2960/2970. */
+/** Serialize reserve and retained movements in both directions, including credits supporting a payout. */
 function equityBankGuardApplies(
   accounts: readonly Account[],
-  transaction: EquityBankTransaction,
   distributions: readonly TransactionDistribution[],
 ): boolean {
   const rows = distributions.filter(d => d.related_table === "accounts" && typeof d.related_id === "number");
   if (shareCapitalAccountsTouched(rows.map(row => ({ accounts_id: row.related_id!, type: "C" as const, amount: row.amount })), accounts).length > 0) return true;
   const retained = retainedEarningsAccounts(accounts);
-  const incoming = bankTransactionDirection({ description: transaction.description }) === "incoming";
-  const retainedRows = rows.filter(row => retained.has(row.related_id!));
-  return incoming ? retainedRows.reduce((sum, row) => sum + row.amount, 0) < 0 : retainedRows.length > 0;
+  const reserves = reserveAccounts(accounts);
+  return rows.some(row => retained.has(row.related_id!) || reserves.has(row.related_id!));
 }
 
 export interface EquityPolicyFlags {
   share_capital_change_confirmed?: boolean;
   dividend_over_limit_acknowledged?: boolean;
+  equity_review_acknowledged?: boolean;
   /** Single-use handle from the refusal; a flag counts only together with it. */
   equity_exception_handle?: string;
 }
 
-export interface EquityPolicyInput extends EquityPolicyFlags {
-  /** Live postings only (is_deleted dropped by the caller). */
-  postings: readonly (GuardPosting & { accounts_dimensions_id?: number | null })[];
+type EquityJournalMaterial = Pick<Journal, "clients_id" | "subclients_id" | "currency_rate" | "document_number"> & {
+  postings: Readonly<Journal["postings"]>;
+};
+
+// Unlike the limited-VAT net signature, an exception approves the exact
+// allocation, including the original currency amount and each dimension.
+function equityJournalSignature(journal: EquityJournalMaterial): string[] {
+  return [
+    JSON.stringify([journal.clients_id, journal.subclients_id, journal.currency_rate, journal.document_number]),
+    ...journal.postings.filter(p => !p.is_deleted).map(p => JSON.stringify([
+      p.accounts_id, p.accounts_dimensions_id, p.type, p.amount, p.base_amount, p.cl_currencies_id, p.currency_rate,
+      p.projects_project_id, p.projects_location_id, p.projects_person_id,
+    ])).sort(),
+  ];
+}
+
+export interface EquityPolicyInput extends EquityPolicyFlags, EquityJournalMaterial {
   effective_date: string;
   cl_currencies_id?: string | null;
   stage: Exclude<EquityPolicyStage, "bank">;
   /** Journal id (update/confirm); null for create. */
   entity_id?: number | null;
-  /** The journal's document number (update/confirm), to recognise prepare_dividend_package's own draft. */
-  document_number?: string | null;
 }
 
 /** prepare_dividend_package's key: DIV-<YYYY-MM-DD>-<client id>. */
@@ -128,6 +162,7 @@ type ExceptionCategory = EquityExceptionCategory;
 /** One owner exception the bookings need, with its refusal and the warning once accepted. */
 interface EquityException {
   category: ExceptionCategory;
+  floor?: EquityExceptionBinding["floor"];
   flag: keyof EquityPolicyFlags;
   refusal: Record<string, unknown>;
   acceptedWarning?: string;
@@ -166,6 +201,7 @@ async function dividendFloor(
     effectiveDate: string; netDecrease: number; unverifiedReason?: string; evidence: Record<string, unknown>; nothingDone: string;
     /** The draft is prepare_dividend_package's own (DIV-<date>-<client>): the remedy is the books, not a new package. */
     dividendPackageDraft?: boolean;
+    reserveAllocation?: boolean;
   },
 ): Promise<{ exception?: EquityException; warning?: string }> {
   let floor: ReturnType<typeof retainedEarningsFloor> | undefined;
@@ -182,6 +218,21 @@ async function dividendFloor(
   if (!unavailableReason && args.unverifiedReason) unavailableReason = args.unverifiedReason;
   if (!unavailableReason && floor && floor.unverified_journal_ids.length > 0) {
     unavailableReason = `Journals ${floor.unverified_journal_ids.join(", ")} carry a foreign 2960/2970 posting without base_amount.`;
+  }
+  // A transfer within equity may lower distributable earnings, but is not a dividend.
+  if (args.reserveAllocation && floor && !unavailableReason) {
+    if (floor.balance_after >= 0 && !floor.later_shortfall) return {};
+    const category = "reserve_allocation_requires_review";
+    return { exception: {
+      category, flag: "equity_review_acknowledged",
+      floor: [floor.balance_before, floor.balance_after, floor.later_shortfall?.date ?? null, floor.later_shortfall?.balance_after ?? null],
+      refusal: {
+        category, retained_earnings: floor,
+        error: "The reserve allocation leaves negative retained earnings on this or a later date.",
+        next_action: `Review the allocation with the accountant and owner before using equity_review_acknowledged. ${args.nothingDone}`,
+      },
+      acceptedWarning: "Owner acknowledged the reviewed reserve allocation.",
+    } };
   }
   if (unavailableReason || !floor) {
     return {
@@ -202,14 +253,19 @@ async function dividendFloor(
   // Any dividend shape on books already below zero is held, even when the same
   // journal nets the payout with a credit on 2960/2970 (Fable A1): booked as
   // two journals the payout would be held too.
-  if (floor.balance_after < 0) {
+  const lowest = floor.later_shortfall?.balance_after ?? floor.balance_after;
+  if (lowest < 0) {
+    const laterOnly = floor.balance_after >= 0;
+    const category = laterOnly ? "later_retained_earnings_shortfall" : "dividend_exceeds_retained_earnings";
     return {
       exception: {
-        category: "dividend_exceeds_retained_earnings",
+        category,
+        floor: [floor.balance_before, floor.balance_after,
+          floor.later_shortfall?.date ?? null, floor.later_shortfall?.balance_after ?? null],
         flag: "dividend_over_limit_acknowledged",
         refusal: {
-          error: "Dividend exceeds retained earnings",
-          category: "dividend_exceeds_retained_earnings",
+          error: laterOnly ? "Later registered entries would leave negative retained earnings" : "Dividend exceeds retained earnings",
+          category,
           ...args.evidence,
           retained_earnings: floor,
           details: [
@@ -217,7 +273,11 @@ async function dividendFloor(
             (floor.dividend > 0
               ? `this booking reduces them by ${floor.dividend.toFixed(2)} EUR, leaving ${floor.balance_after.toFixed(2)} EUR.`
               : `this booking pays out of them while they stay below zero (${floor.balance_after.toFixed(2)} EUR after it).`),
-            "ÄS §157 lg 1: a dividend may not exceed distributable profit. An unlawful payout must be returned or set off.",
+            ...(floor.later_shortfall
+              ? [`With later registered entries the balance would fall to ${lowest.toFixed(2)} EUR on ${floor.later_shortfall.date}.`]
+              : []),
+            laterOnly ? "The earnings balance covers the proposed debit on its date. Review the later loss or distribution with the owner."
+              : "ÄS §157 lg 1: a dividend may not exceed distributable profit. An unlawful payout must be returned or set off.",
             "Only registered journals count: if last year's close (D 9000 / K 2970, D 2970 / K 2960) is still a draft, register it first. " +
             "If this is not a distribution but a correction against retained earnings (prior-period error), ask the owner before acknowledging.",
           ],
@@ -228,13 +288,15 @@ async function dividendFloor(
               "Never book the close by hand with create_journal. Do not confirm this draft later on its old capacity check: once the close is registered, " +
               "delete it after the owner approves and run prepare_dividend_package again (fresh preview with the full capacity check, execute after approval). " +
               "If the approved report does not cover the dividend, delete this draft. "
+            : laterOnly ? "Review the subsequent entries with the owner before acknowledging the later shortfall. "
             : "Tell the owner now. Book a new dividend with prepare_dividend_package. To record a payout that already " +
               "happened, retry with dividend_over_limit_acknowledged: true after the owner decided how the excess is returned or set off. ") +
             args.nothingDone,
         },
         ...(args.dividendPackageDraft ? { noAcknowledgementAdvice: true } : {}),
-        acceptedWarning:
-          `Dividend exceeds retained earnings by ${(-floor.balance_after).toFixed(2)} EUR (ÄS §157 lg 1); booked on the owner's acknowledgement. ` +
+        acceptedWarning: laterOnly
+          ? `Owner acknowledged a later retained earnings shortfall of ${(-lowest).toFixed(2)} EUR on ${floor.later_shortfall!.date}.`
+          : `Dividend exceeds retained earnings by ${(-floor.balance_after).toFixed(2)} EUR (ÄS §157 lg 1); booked on the owner's acknowledgement. ` +
           "Document how the excess is returned or set off.",
       },
     };
@@ -262,10 +324,14 @@ function decide(
   warnings: string[],
   flags: EquityPolicyFlags,
   runtime: RuntimeSafetyContext | undefined,
-  scope: Omit<EquityExceptionBinding, "categories">,
+  scope: Omit<EquityExceptionBinding, "categories" | "floor">,
 ): EquityPolicyResult {
   if (exceptions.length === 0) return { ok: true, warnings, exceptions: [] };
-  const binding: EquityExceptionBinding = { categories: exceptions.map(exception => exception.category), ...scope };
+  const floor = exceptions.find(exception => exception.floor)?.floor;
+  const binding: EquityExceptionBinding = {
+    categories: exceptions.map(exception => exception.category), ...scope,
+    ...(floor ? { floor } : {}),
+  };
   const noAcknowledgementAdvice = exceptions.some(exception => exception.noAcknowledgementAdvice);
   const refuse = (primary: EquityException, extra: Record<string, unknown> = {}): EquityPolicyResult => {
     const others = exceptions.filter(exception => exception !== primary).map(exception => exception.refusal);
@@ -325,7 +391,7 @@ function decide(
   if (outcome === "mismatch") {
     return refuse(primary, {
       handle_error: "equity_exception_mismatch",
-      exception_detail: "The equity_exception_handle was issued for other postings, date, currency, step or exception. The old handle is used up.",
+      exception_detail: "The postings, date, currency, step, exception or retained-earnings balances have changed. The old handle is used up.",
     });
   }
   for (const exception of exceptions) {
@@ -348,7 +414,13 @@ export async function evaluateEquityJournalPolicy(
   const warnings: string[] = [];
   const exceptions: EquityException[] = [];
   if (shareCapitalAccounts.length > 0) exceptions.push(shareCapitalException(shareCapitalAccounts, nothingDone));
-  const dividendShape = detectDividendShape(input.postings, accounts, input.cl_currencies_id);
+  const reserves = reserveAccounts(accounts);
+  const retained = retainedEarningsAccounts(accounts);
+  const destinations = new Set(accounts.filter(a => a.account_type_est === "Varad" || a.account_type_est === "Kohustused").map(a => a.id));
+  const debit = (p: GuardPosting) => (p.type === "D") !== ((p.base_amount ?? p.amount) < 0);
+  if (input.postings.some(p => reserves.has(p.accounts_id) && debit(p)) &&
+      input.postings.some(p => (destinations.has(p.accounts_id) || retained.has(p.accounts_id)) && !debit(p))) exceptions.push(reservePayout(nothingDone));
+  const dividendShape = detectDividendShape(input.postings, accounts, input.cl_currencies_id, reserves);
   if (dividendShape) {
     const result = await dividendFloor(api, accounts, {
       effectiveDate: input.effective_date,
@@ -359,6 +431,8 @@ export async function evaluateEquityJournalPolicy(
       evidence: { dividend_shape: dividendShape },
       nothingDone,
       dividendPackageDraft: DIVIDEND_PACKAGE_NUMBER.test(input.document_number ?? ""),
+      reserveAllocation: input.postings.every(p => retained.has(p.accounts_id) || reserves.has(p.accounts_id))
+        && !DIVIDEND_PACKAGE_NUMBER.test(input.document_number ?? ""),
     });
     if (result.exception) exceptions.push(result.exception);
     if (result.warning) warnings.push(result.warning);
@@ -368,12 +442,60 @@ export async function evaluateEquityJournalPolicy(
     entity_id: input.entity_id ?? null,
     effective_date: input.effective_date,
     currency: (input.cl_currencies_id || "EUR").toUpperCase(),
-    posting_signature: postingSignature(input.postings),
+    posting_signature: equityJournalSignature(input),
+  });
+}
+
+/** Caller holds both locks through the subsequent reversal. Removing a credit reduces all later balances. */
+export async function evaluateJournalRemoval(
+  api: ApiContext, journal: Journal, stage: "invalidate_journal" | "delete_journal" | "invalidate_transaction",
+  entityId: number, flags: EquityPolicyFlags, runtime?: RuntimeSafetyContext,
+): Promise<EquityPolicyResult> {
+  const clear: EquityPolicyResult = { ok: true, exceptions: [], warnings: [] };
+  if (!journal.registered || journal.is_deleted) return clear;
+  const accounts = await api.readonly.getAccounts();
+  const unavailable: EquityPolicyResult = { ok: false, refusal: {
+    error: "Could not verify retained earnings after removing this journal.",
+    category: "dividend_capacity_check_unavailable",
+    next_action: "Check the registered journal, its EUR amounts and ledger with the accountant. Nothing was changed.",
+  } };
+  if (!journal.id || !journal.postings?.length || !journal.effective_date) return unavailable;
+  const credit = retainedEarningsFloor([journal], accounts, journal.effective_date, 0);
+  if (credit.unverified_journal_ids.length || !Number.isFinite(credit.balance_before)) return unavailable;
+  if (credit.balance_before <= 0) return clear;
+  api.journals.invalidateListCache();
+  const { journals } = await loadJournalsWithOpeningBalance(api);
+  if (!journals.some(j => j.id === journal.id && j.registered && !j.is_deleted)) return unavailable;
+  const floor = retainedEarningsFloor(journals, accounts, journal.effective_date, credit.balance_before);
+  if (floor.unverified_journal_ids.length || !Number.isFinite(floor.balance_after)) return unavailable;
+  if (floor.balance_after >= 0 && !floor.later_shortfall) return clear;
+  const category = floor.balance_after < 0 ? "retained_earnings_shortfall" : "later_retained_earnings_shortfall";
+  return decide([{
+    category, flag: "equity_review_acknowledged",
+    floor: [floor.balance_before, floor.balance_after, floor.later_shortfall?.date ?? null, floor.later_shortfall?.balance_after ?? null],
+    refusal: {
+      category, retained_earnings: floor, journal_id: journal.id,
+      error: "Removing this journal would leave negative retained earnings.",
+      next_action: "Review dependent entries and the correction with the accountant. Use equity_review_acknowledged only after owner approval. Nothing was changed.",
+    },
+    acceptedWarning: "Owner acknowledged the retained earnings shortfall on reversal.",
+  }], [], flags, runtime, {
+    stage, entity_id: entityId, effective_date: journal.effective_date,
+    currency: (journal.cl_currencies_id || "EUR").toUpperCase(),
+    posting_signature: [`journal:${journal.id}`, ...equityJournalSignature(journal)],
   });
 }
 
 /** Transaction fields the bank guard reads (a live row or a reviewed snapshot). */
 export interface EquityBankTransaction {
+  clients_id?: number | null;
+  target_client_id?: number | null;
+  accounts_id?: number | null;
+  accounts_dimensions_id?: number | null;
+  bank_accounts_id?: number | null;
+  amount?: number | null;
+  base_amount?: number | null;
+  currency_rate?: number | null;
   date?: string | null;
   description?: string | null;
   cl_currencies_id?: string | null;
@@ -382,6 +504,7 @@ export interface EquityBankTransaction {
 export interface EquityBankApproval {
   shareCapitalChangeConfirmed?: boolean;
   dividendOverLimitAcknowledged?: boolean;
+  equityReviewAcknowledged?: boolean;
   /** The equity_exception_handle from the refusal (never sent to the API). */
   exceptionHandle?: string;
   /** Receives the warnings and the accepted exceptions of an accepted registration. */
@@ -441,6 +564,8 @@ export async function evaluateEquityBankDistribution(
   // Money in to 2960/2970 passes unless its 2960/2970 rows net to a decrease (negative storno rows
   // larger than the positive ones): that net debits 2960/2970 like a payout.
   const incoming = direction === "incoming";
+  const reserves = reserveAccounts(accounts);
+  if (rows.some(row => reserves.has(row.related_id!) && (!incoming || row.amount < 0))) exceptions.push(reservePayout(nothingDone));
   const retainedRows = rows.filter(row => retained.has(row.related_id!));
   const payoutRows = !incoming || roundMoney(retainedRows.reduce((sum, row) => sum + row.amount, 0)) < 0 ? retainedRows : [];
   if (payoutRows.length > 0) {
@@ -473,7 +598,14 @@ export async function evaluateEquityBankDistribution(
     entity_id: input.transactionId,
     effective_date: input.transaction.date ?? "",
     currency: (input.transaction.cl_currencies_id || "EUR").toUpperCase(),
-    posting_signature: rows.map(row => `${row.related_id}|${row.related_sub_id ?? ""}||${Math.round(row.amount * 100)}`).sort(),
+    posting_signature: [
+      JSON.stringify([direction, input.transaction.clients_id, input.transaction.target_client_id,
+        input.transaction.accounts_id, input.transaction.accounts_dimensions_id, input.transaction.bank_accounts_id,
+        input.transaction.amount, input.transaction.base_amount, input.transaction.currency_rate]),
+      ...input.distributions.map(row => JSON.stringify([
+        row.related_table, row.related_id, row.related_sub_id, row.amount,
+      ])).sort(),
+    ],
   });
 }
 
@@ -485,7 +617,7 @@ export async function evaluateEquityBankDistribution(
 export function createAccountDistributionGuard(api: ApiContext, runtime?: RuntimeSafetyContext): AccountDistributionGuard {
   return async ({ transactionId, transaction, distributions, approval }) => {
     const accounts = await api.readonly.getAccounts();
-    const release = await acquireEquityLock(api, equityBankGuardApplies(accounts, transaction, distributions));
+    const release = await acquireEquityLock(api, equityBankGuardApplies(accounts, distributions));
     try {
       const result = await evaluateEquityBankDistribution(api, accounts, {
         transactionId,
@@ -494,6 +626,7 @@ export function createAccountDistributionGuard(api: ApiContext, runtime?: Runtim
         flags: {
           share_capital_change_confirmed: approval?.shareCapitalChangeConfirmed,
           dividend_over_limit_acknowledged: approval?.dividendOverLimitAcknowledged,
+          equity_review_acknowledged: approval?.equityReviewAcknowledged,
           equity_exception_handle: approval?.exceptionHandle,
         },
       }, approval === undefined ? undefined : runtime);

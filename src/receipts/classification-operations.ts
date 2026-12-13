@@ -1679,7 +1679,10 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             if (!beforeComparison.ok || !isProjectTransaction(beforeInvoiceConfirm) || beforeComparison.snapshot.trusted_direction !== "outgoing") {
               throw new TransactionMaterialDriftError(transaction.id!, beforeComparison.ok ? ["trusted_direction", "status"] : beforeComparison.changedFields);
             }
-            await api.purchaseInvoices.confirmWithTotals(invoiceId, isVatRegistered);
+            await api.purchaseInvoices.confirmWithTotals(invoiceId, isVatRegistered, {
+              expectedDraftFingerprint: intendedInvoiceFingerprint,
+              accounts,
+            });
             observedInvoiceStatus = "CONFIRMED";
             logAudit({
               tool: "apply_transaction_classifications", action: "CONFIRMED", entity_type: "purchase_invoice",

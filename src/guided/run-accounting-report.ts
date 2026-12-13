@@ -137,6 +137,9 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full")
     case "month_end":
       return {
         report: "month_end",
+        earlier_unconfirmed_in_year: value.earlier_unconfirmed_in_year,
+        emta_cit_double_expense: value.emta_cit_double_expense,
+        year_end_hint: value.year_end_hint,
         month: value.month,
         unconfirmed_journals: renderCounted(value.unconfirmed_journals, detail, rows => rows.map(j => ({ ...j, title: wrapUntrustedOcr(j.title) ?? j.title }))),
         unconfirmed_transactions: renderCounted(value.unconfirmed_transactions, detail, rows => rows.map(t => ({ ...t, description: wrapUntrustedOcr(t.description) ?? t.description }))),

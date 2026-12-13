@@ -14,19 +14,25 @@ export const EQUITY_EXCEPTION_DOMAIN = "equity_exception";
 export type EquityExceptionCategory =
   | "share_capital_change_requires_confirmation"
   | "dividend_exceeds_retained_earnings"
+  | "later_retained_earnings_shortfall"
+  | "reserve_allocation_requires_review"
+  | "reserve_payout_requires_review"
+  | "retained_earnings_shortfall"
   | "dividend_capacity_check_unavailable";
 
 export interface EquityExceptionBinding {
   /** Every exception the bookings need, in guard order. */
   categories: EquityExceptionCategory[];
-  stage: "create" | "update" | "confirm" | "bank";
+  stage: "create" | "update" | "confirm" | "bank" | "delete_journal" | "invalidate_journal" | "invalidate_transaction";
   /** Journal id (update/confirm), transaction id (bank), null (create). */
   entity_id: number | null;
   effective_date: string;
   /** Upper-case, "EUR" default. */
   currency: string;
-  /** account|dimension|side|cents, sorted. */
+  /** Header identity and sorted material rows, preserving multiplicity. */
   posting_signature: string[];
+  /** Exact registered balances reviewed for an over-limit distribution. */
+  floor?: readonly [before: number, after: number, laterDate: string | null, laterAfter: number | null];
 }
 
 export function issueEquityException(runtime: RuntimeSafetyContext, binding: EquityExceptionBinding): string {
@@ -53,6 +59,8 @@ export function consumeEquityException(
     stored.entity_id === binding.entity_id &&
     stored.effective_date === binding.effective_date &&
     stored.currency === binding.currency &&
+    (binding.floor === undefined ? stored.floor === undefined :
+      Array.isArray(stored.floor) && sameList(stored.floor, binding.floor)) &&
     Array.isArray(stored.posting_signature) && sameList(stored.posting_signature, binding.posting_signature);
   return ok ? "ok" : "mismatch";
 }

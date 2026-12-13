@@ -22,6 +22,7 @@ import { HttpError } from "../http-client.js";
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 vi.mock("../document-parser.js", () => ({ parseDocument: vi.fn() }));
 const actualLock = purchaseLock.withPurchaseInvoiceLock;
+const actualDocumentLock = purchaseLock.withPurchaseDocumentLock;
 let attempts = 0;
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(FIXTURE_NOW); vi.mocked(parseDocument).mockResolvedValue(readingParse());
@@ -29,6 +30,7 @@ beforeEach(() => {
   // Observe arrival only: every public writer still executes the real FIFO,
   // its complete callback and all fresh scans against shared API state.
   vi.spyOn(purchaseLock, "withPurchaseInvoiceLock").mockImplementation((api, run) => { attempts++; return actualLock(api, run); });
+  vi.spyOn(purchaseLock, "withPurchaseDocumentLock").mockImplementation((api, digest, run) => { attempts++; return actualDocumentLock(api, digest, run); });
 });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.clearAllMocks(); });
 
@@ -167,8 +169,9 @@ describe("actual automated purchase writers share one FIFO", () => {
     await compete(w, await w.prepareLegacy(), w.pdf(other));
     expect(other).not.toBe(w.api);
   });
-  it("different credential fingerprints can reach their POST concurrently", async () => {
+  it("different companies can reach their POST concurrently", async () => {
     const w = setup(); const other = w.makeApi("independent-credential");
+    other.readonly.getVatInfo.mockResolvedValue({ vat_number: "EE100000010", tax_refnumber: "other-company" });
     let release!: () => void; const gate = new Promise<void>(r => { release = r; });
     w.gate(async () => { await gate; });
     const legacy = await w.prepareLegacy(); const a = legacy(); const b = w.pdf(other)();

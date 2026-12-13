@@ -38,6 +38,10 @@ export type WiseCounterpartBasis = "evidence" | "owner_selected" | "explicit" | 
 export interface WiseTransferReview {
   wise_id: string;
   code:
+    | "wise_movement_requires_review"
+    | "wise_imported_row_no_longer_completed"
+    | "wise_activity_csv_conflict"
+    | "wise_leg_unconfirmed"
     | "wise_transfer_dimensions_unverified"
     | "wise_transfer_ownership_unverified"
     | "wise_transfer_cross_currency"
@@ -98,11 +102,16 @@ export interface WiseTransferReview {
   unacknowledged_journal_ids?: number[];
 }
 
-/** Whether a Wise review blocks approval of the plan. Fail-closed: only an
- * unverified ownership review does not (its row is imported as a plain
- * unconfirmed bank row either way); every other or unknown code blocks. */
+/** These reviews concern excluded movements or existing legs. Approval never
+ * authorises an additional command for the reviewed leg. */
+export function wiseSeparateFollowUp(code: string): boolean {
+  return code === "wise_movement_requires_review" || code === "wise_activity_csv_conflict" ||
+    code === "wise_leg_unconfirmed" || code === "wise_imported_row_no_longer_completed";
+}
+
+/** Unverified ownership is a plain draft. Unknown codes always block. */
 export function wiseReviewBlocksApproval(code: string): boolean {
-  return code !== "wise_transfer_ownership_unverified";
+  return code !== "wise_transfer_ownership_unverified" && !wiseSeparateFollowUp(code);
 }
 
 /** One owner acknowledgement (acknowledged_journal_holds): the listed journals
@@ -346,6 +355,8 @@ export type WiseSkipKind =
   | "error";
 
 export interface WiseSkippedEntry {
+  /** Internal canonical resource ID of a reviewed draft that stopped this batch. */
+  reviewed_draft_conflict_id?: string;
   wise_id: string;
   reason: string;
   kind: WiseSkipKind;

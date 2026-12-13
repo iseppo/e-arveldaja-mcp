@@ -218,7 +218,7 @@ function lineDiscount(amount: number, unitPrice: number, percent: number) {
   return result;
 }
 
-function totalWithAbsoluteDiscount(amount: number, unitPrice: number, absoluteDiscount: number): number {
+export function totalWithAbsoluteDiscount(amount: number, unitPrice: number, absoluteDiscount: number): number {
   const [quantity, quantityScale] = decimalFraction(amount);
   const [price, priceScale] = decimalFraction(unitPrice);
   const [discount, discountScale] = decimalFraction(absoluteDiscount);
@@ -461,12 +461,14 @@ function isConfirmableEntity(entity: keyof typeof UPDATE_BLOCKED_FIELDS): entity
 export function validateUpdateFields(
   data: Record<string, unknown>,
   entity: keyof typeof UPDATE_BLOCKED_FIELDS,
-  opts?: { isConfirmed?: boolean; statusLabel?: string },
+  opts?: { isConfirmed?: boolean; statusLabel?: string; managedSale?: boolean },
 ): string[] {
   const errors: string[] = [];
+  const managed = entity === "sale_invoice" && opts?.managedSale;
+  const tool = managed ? "manage_sale_invoice action='update'" : `update_${entity}`;
   const fields = Object.keys(data);
   if (fields.length === 0) {
-    errors.push(`update_${entity}: provide at least one field to update.`);
+    errors.push(`${tool}: provide at least one field to update.`);
     return errors;
   }
 
@@ -476,7 +478,8 @@ export function validateUpdateFields(
       if (!allowedFields.includes(field)) {
         errors.push(
           `Field "${field}" cannot be edited on a ${opts.statusLabel ?? "CONFIRMED"} ${entity} — ` +
-          `invalidate_${entity}, fetch the draft, edit it, then explicitly re-confirm.`
+          (managed ? "use manage_sale_invoice to invalidate, fetch the draft, edit it and explicitly confirm again."
+            : `invalidate_${entity}, fetch the draft, edit it, then explicitly re-confirm.`)
         );
       }
     }
@@ -486,7 +489,8 @@ export function validateUpdateFields(
   const entry = UPDATE_BLOCKED_FIELDS[entity]!;
   for (const field of entry.fields) {
     if (field in data) {
-      errors.push(`Field "${field}" cannot be set via update_${entity} — ${entry.alt}.`);
+      const advice = managed ? "use the confirm, invalidate or delete action for status changes and edit items to change totals" : entry.alt;
+      errors.push(`Field "${field}" cannot be set via ${tool} — ${advice}.`);
     }
   }
   return errors;

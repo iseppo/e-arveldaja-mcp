@@ -32,9 +32,11 @@ import type {
 } from "./types.js";
 import {
   CAMT_HOLD_SKIP_CODES,
+  CAMT_LEGACY_AMOUNT_MISMATCH,
   CAMT_LOSSY_IDENTITY_AMBIGUOUS,
   CAMT_MARKER_CONFLICT_REVIEW,
   CAMT_MARKER_IDENTITY_UNFIT,
+  CAMT_UNSPLIT_ENTRY,
   isCamtJournalReviewRow,
 } from "./projection.js";
 
@@ -91,7 +93,16 @@ export type CamtJournalReviewItem = {
   acknowledgement?: CamtReviewAcknowledgementCandidate;
 };
 
-export type CamtImportReviewItem = CamtPossibleDuplicatePayload | CamtJournalReviewItem;
+export type CamtBatchReviewItem = {
+  code: typeof CAMT_UNSPLIT_ENTRY | typeof CAMT_LEGACY_AMOUNT_MISMATCH | "camt_partial_legacy_import" | "camt_allocation_unverified";
+  duplicate_transaction_ids: number[];
+  date: string;
+  amount: number;
+  bank_reference?: string;
+  review_note: string;
+};
+
+export type CamtImportReviewItem = CamtPossibleDuplicatePayload | CamtJournalReviewItem | CamtBatchReviewItem;
 
 export type CamtImportSummary = {
   total_statement_entries: number;
@@ -176,7 +187,7 @@ export type CamtImportCompactPayload = {
 };
 
 /** A parse_camt053 entry: free-form text sandbox-wrapped, internal aliases dropped, flags only when set. */
-export type CamtParsedEntryPayload = Omit<ParsedCamtEntry, "legacy_identities" | "duplicate" | "duplicate_transaction_ids"> & {
+export type CamtParsedEntryPayload = Omit<ParsedCamtEntry, "legacy_identities" | "legacy_coverage" | "duplicate" | "duplicate_transaction_ids"> & {
   duplicate?: true;
   duplicate_transaction_ids?: number[];
 };
@@ -405,7 +416,20 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
       review_note: row.review_note,
       ...(row.acknowledgement !== undefined ? { acknowledgement: row.acknowledgement } : {}),
     }));
-  const needsReview = [...sanitizedPossibleDuplicates, ...journalReviews];
+  const batchReviews = sanitizedSkipped.flatMap<CamtBatchReviewItem>(row => {
+    if (row.allocation_unverified) return [{
+      code: "camt_allocation_unverified", date: row.date, amount: row.amount, duplicate_transaction_ids: row.duplicate_transaction_ids,
+      bank_reference: row.bank_reference, review_note: row.reason,
+    }];
+    if (row.review_code !== undefined || row.review_note === undefined) return [];
+    const code = row.skip_code ?? "camt_partial_legacy_import";
+    if (code !== CAMT_UNSPLIT_ENTRY && code !== CAMT_LEGACY_AMOUNT_MISMATCH && code !== "camt_partial_legacy_import") return [];
+    return [{
+      code, date: row.date, amount: row.amount, duplicate_transaction_ids: row.duplicate_transaction_ids,
+      bank_reference: row.bank_reference, review_note: row.review_note,
+    }];
+  });
+  const needsReview = [...sanitizedPossibleDuplicates, ...journalReviews, ...batchReviews];
 
   const workflowSummary = dryRun
     ? `CAMT dry run would create ${summary.created_count} bank transaction(s), skip ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flag ${summary.possible_duplicate_count} possible duplicate(s), and report ${summary.error_count} error(s).`
@@ -489,6 +513,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
  * exclusions. The amount is in the statement currency (`statement_metadata`).
  */
 export type CamtSlimDuplicateRow = {
+  allocation_unverified?: true;
   i: number;
   date: string;
   amount: number;
@@ -549,6 +574,7 @@ export function renderCamtImportSlim(input: CamtImportRenderInput): CamtImportSl
       duplicates.push({
         i, date: row.date, amount: row.amount,
         existing_transaction_ids: row.duplicate_transaction_ids,
+        ...(row.allocation_unverified ? { allocation_unverified: true as const } : {}),
       });
       duplicateReferences.push(row.bank_reference ?? null);
       return;
@@ -662,10 +688,11 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   // Journal reviews are not duplicates: nothing is created and each needs its
   // own follow-up; automatic native-import matches name the stored row.
   const journalReviews = data.projection.skipped.filter(isCamtJournalReviewRow);
-  const partialLegacy = data.projection.skipped.filter(row => row.review_code === undefined && row.review_note !== undefined);
+  const partialLegacy = data.projection.skipped.filter(row => row.skip_code === undefined && row.review_code === undefined && row.review_note !== undefined);
   const nativeMatches = data.projection.skipped.filter(row => row.skip_code === "camt_native_import_match");
   // Neither created nor skipped as duplicates: each needs a human look.
   const heldRows = data.projection.skipped.filter(row => row.skip_code !== undefined && CAMT_HOLD_SKIP_CODES.includes(row.skip_code));
+  const allocationReviews = data.projection.skipped.filter(row => row.allocation_unverified);
   const truncatedCount = data.results.filter(row => row.description_truncated !== undefined).length;
   const ibanOmittedCount = data.results.filter(row => row.counterparty_iban_omitted === true).length;
   const counts = {
@@ -677,7 +704,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     possible_duplicates: possibleDuplicateCount,
     journal_reviews: journalReviews.length,
     auto_matched: nativeMatches.length,
-    held_for_review: heldRows.length,
+    held_for_review: heldRows.length + allocationReviews.length,
     errors: data.errorCount,
     ...(acknowledgedReviewCount(data.projection) > 0 ? { acknowledged_reviews: acknowledgedReviewCount(data.projection) } : {}),
     ...(interAccountTransferCount(data.projection) > 0 ? { inter_account_transfers: interAccountTransferCount(data.projection) } : {}),
@@ -695,7 +722,12 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
       ? "nothing will be written; to see them all, re-run process_bank_input mode='prepare' with a narrower date_from/date_to, or use process_camt053 on the standard/full profile."
       : `re-run the preview and page its plan ${section} with get_execution_plan_page.`;
   const moreHint = pageHint("exclusions");
-  // Unsplit entries are created rows, so the full list is in the plan commands.
+  warnings.push(...cappedWarnings("camt_allocation_unverified", allocationReviews.map(row => ({
+    code: "camt_allocation_unverified",
+    message: `${row.date} ${row.amount} — ${row.reason}`,
+  })), moreHint));
+  // Older saved results carried a warning on the created row. New unsplit
+  // batches are exclusions instead (see holdWarning below).
   warnings.push(...cappedWarnings("camt_unsplit_entry", data.results.filter(result => result.review_note !== undefined).map(row => ({
     code: "camt_unsplit_entry",
     message: row.review_note!,
@@ -723,6 +755,8 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   }), moreHint));
 
   const holdWarning: Record<string, string> = {
+    [CAMT_LEGACY_AMOUNT_MISMATCH]: "existing transaction(s) have incorrect batch amounts. Check the allocation against the statement before confirming drafts. Correct only with owner approval.",
+    [CAMT_UNSPLIT_ENTRY]: "batch(es) held because leg values, directions or totals could not be verified. Compare the payments with the statement and ledger before booking missing rows.",
     [CAMT_MARKER_IDENTITY_UNFIT]: "row(s) not created: the bank reference and counterparty account are too long for a verifiable import marker. Next: book them by hand from the bank statement.",
     [CAMT_MARKER_CONFLICT_REVIEW]: "row(s) not created: an existing transaction with a contradictory import marker may be the same payment. Next: check that transaction against the bank statement, correct or delete it, then re-run the preview.",
     [CAMT_LOSSY_IDENTITY_AMBIGUOUS]: "row(s) not created: a stored row with a shortened description, a left-out IBAN or a left-out counterparty name matches more than one statement entry. Next: compare the ledger with the bank statement and create only the missing rows manually.",
@@ -781,7 +815,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   const status = compactImportStatus({
     dryRun,
     zeroWrite,
-    reviews: journalReviews.length + partialLegacy.length + heldRows.length > 0,
+    reviews: journalReviews.length + partialLegacy.length + heldRows.length + allocationReviews.length > 0,
     reviewsBlockApproval: false,
     failed: data.errorCount > 0,
   });
@@ -858,6 +892,7 @@ export function renderCamtParsePayload(parsed: CamtParseResult): CamtParsePayloa
       counterparty_reg_code: wrapUntrustedOcr(entry.counterparty_reg_code),
       // Internal dedup aliases (raw statement text): never rendered.
       legacy_identities: undefined,
+      legacy_coverage: undefined,
       ...(entry.duplicate ? { duplicate: true } : { duplicate: undefined }),
       ...(entry.duplicate_transaction_ids.length > 0 ? { duplicate_transaction_ids: entry.duplicate_transaction_ids } : { duplicate_transaction_ids: undefined }),
     })),

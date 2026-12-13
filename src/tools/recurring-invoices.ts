@@ -1,3 +1,10 @@
+import { saleCreateRecoveryFor, saleLedgerScope, saleCreateIntent, heldSaleCreate, postSaleWithRecovery, type SaleCreateRecoverySession } from "../sales/create-recovery.js";
+import { classifyMutationFailure } from "../mutation-outcome.js";
+import { withSaleInvoiceLock } from "../sales/invoice-lock.js";
+import { join } from "node:path";
+import { withOwnedFileLock } from "../file-lock.js";
+import { getGlobalConfigDir } from "../config.js";
+import { prepareSaleInvoiceItemsForHeaderUpdate } from "./crud/shared.js";
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -33,6 +40,8 @@ export interface RecurringInvoicePayload extends Record<string, unknown> {
   skipped_existing?: number;
   errors?: number;
   create_errors?: number;
+  indeterminate?: number;
+  mutation_may_have_occurred?: boolean;
   confirm_errors?: number;
   results: Array<Record<string, unknown> & { status: string }>;
   plan_handle?: string;
@@ -148,7 +157,7 @@ function buildRecurringClonePayload(
     use_per_item_rounding: full.use_per_item_rounding,
     overdue_charge: full.overdue_charge,
     notes: tagNotes(appendRecurringCloneMarker(full.notes, recurringMarker)),
-    items: (full.items ?? []).map(item => ({
+    items: prepareSaleInvoiceItemsForHeaderUpdate(full.items ?? []).map(item => ({
       products_id: item.products_id,
       cl_sale_articles_id: item.cl_sale_articles_id,
       sale_accounts_id: item.sale_accounts_id,
@@ -170,8 +179,24 @@ function buildRecurringClonePayload(
 }
 
 /** Canonical SHA-256 of a clone's create payload (key order / undefined-insensitive). */
-function recurringClonePayloadDigest(payload: CreateSaleInvoiceRequest): string {
-  return createHash("sha256").update(canonicalPlanJson(payload)).digest("hex");
+function recurringClonePayloadDigest(payload: CreateSaleInvoiceRequest, source: SaleInvoice): string {
+  const totals = [source.net_price, source.vat5_price, source.vat9_price, source.vat20_price, source.gross_price];
+  return createHash("sha256").update(canonicalPlanJson({ payload, totals })).digest("hex");
+}
+
+function assertCloneMatches(draft: SaleInvoice, source: SaleInvoice, expectedDigest: string, marker: string): void {
+  // Use the same selection of writable fields as preview and creation. Keep
+  // the actual notes (including the idempotency marker) and both actual dates.
+  const actual = buildRecurringClonePayload(draft, draft.create_date, draft.journal_date, marker);
+  const buckets = ["vat5_price", "vat9_price", "vat20_price"] as const;
+  if (draft.is_deleted || draft.status !== "PROJECT"
+    || recurringClonePayloadDigest({ ...actual, notes: draft.notes }, source) !== expectedDigest
+    || (["net_price", "gross_price"] as const).some(key => !Number.isFinite(source[key]) || draft[key] !== source[key])
+    || buckets.some(key => !Number.isFinite(source[key] ?? 0) || (draft[key] ?? 0) !== (source[key] ?? 0))
+    || Math.round(100 * (source.net_price! + buckets.reduce((sum, key) => sum + (source[key] ?? 0), 0))) !== Math.round(100 * source.gross_price!)
+    || source.items?.some((line, i) => line.vat_amount !== draft.items?.[i]?.vat_amount)) {
+    throw new Error("Clone details, totals or VAT differ from the approved invoice. Check the draft before confirming.");
+  }
 }
 
 /**
@@ -260,6 +285,7 @@ export async function computeRecurringClone(
   api: ApiContext,
   params: RecurringCloneParams,
   options: {
+    runtime?: RuntimeSafetyContext;
     dryRun: boolean;
     onlySourceIds?: ReadonlySet<number>;
     /** Reviewed clone-payload digests per source id: a source whose payload now differs is refused, never created. */
@@ -267,6 +293,20 @@ export async function computeRecurringClone(
     /** Read the sale-invoice list uncached (execute and its drift check): the list pages are cached for 120 s. */
     fresh?: boolean;
   },
+): Promise<RecurringInvoicePayload> {
+  const runtime = options.runtime;
+  const run = async () => runtime
+    ? saleCreateRecoveryFor(runtime).withLock(await saleLedgerScope(runtime, api),
+      session => runRecurringClone(api, params, options, session))
+    : runRecurringClone(api, params, options);
+  if (options.dryRun) return run();
+  const month = parseStrictDate(params.target_date) ? params.target_date.slice(0, 7) : "invalid";
+  return withOwnedFileLock(join(getGlobalConfigDir(), "sale-recovery", `recurring-${month}.lock`),
+    run);
+}
+
+async function runRecurringClone(
+  api: ApiContext, params: RecurringCloneParams, options: Parameters<typeof computeRecurringClone>[2], session?: SaleCreateRecoverySession,
 ): Promise<RecurringInvoicePayload> {
       // Belt-and-suspenders: never clone from an unvalidated shape. The
       // standalone tool passes Zod-validated input so this never trips there
@@ -323,6 +363,13 @@ export async function computeRecurringClone(
 
         const recurringMarker = buildRecurringCloneMarker(source.id, target_date);
         const cloneKey = recurringCloneKey(source.id, target_date);
+        const pending = session?.findPending(saleCreateIntent({ create_date: target_date }, cloneKey));
+        if (pending?.intent.recurringKey === cloneKey) {
+          results.push({ source_id: source.id, status: "indeterminate", retry: "never", mutation_may_have_occurred: true,
+            recovery: pending.publicContext, existing_id: existingCloneMarkers.get(cloneKey)?.id,
+            error: "Previous clone may exist. Check the target month, including drafts. Reconcile this marker in manage_sale_invoice prepare create without payload before another create." });
+          continue;
+        }
         const existingClone = existingCloneMarkers.get(cloneKey);
         if (existingClone) {
           results.push({
@@ -381,8 +428,20 @@ export async function computeRecurringClone(
           continue;
         }
 
-        const clonePayload = buildRecurringClonePayload(full, target_date, target_journal_date, recurringMarker);
-        const clonePayloadDigest = recurringClonePayloadDigest(clonePayload);
+        let clonePayload;
+        try { clonePayload = buildRecurringClonePayload(full, target_date, target_journal_date, recurringMarker); }
+        catch {
+          results.push({ ...sourceFacts, status: "error", error: "Cannot reproduce source discounts. Review the invoice lines manually." });
+          continue;
+        }
+        const clonePayloadDigest = recurringClonePayloadDigest(clonePayload, full);
+        const intent = saleCreateIntent({ ...clonePayload, net_price: full.net_price, gross_price: full.gross_price } as unknown as PlanRecord, cloneKey);
+        const held = session && heldSaleCreate(session, intent, allSales);
+        if (held) {
+          results.push({ ...sourceFacts, status: "indeterminate", retry: "never", mutation_may_have_occurred: true,
+            recovery: held.publicContext, error: "An earlier sale invoice may exist. Check the client and resolve the previous create before re-previewing." });
+          continue;
+        }
         if (isDryRun) {
           results.push({
             ...sourceFacts,
@@ -411,10 +470,12 @@ export async function computeRecurringClone(
         // (UI, another process) since the list read above must not be duplicated.
         // A failed re-read degrades to a per-row error (nothing created for this
         // source) so earlier rows' created clones stay in the response.
+        let liveSales: SaleInvoice[];
         let liveClone: Awaited<ReturnType<typeof api.saleInvoices.listAll>>[number] | undefined;
         try {
           api.saleInvoices.invalidateListCache();
-          liveClone = (await api.saleInvoices.listAll()).find(invoice =>
+          liveSales = await api.saleInvoices.listAll();
+          liveClone = liveSales.find(invoice =>
             !invoice.is_deleted && typeof invoice.create_date === "string" && invoice.create_date.slice(0, 7) === targetMonth &&
             extractRecurringCloneKeys(invoice.notes).includes(cloneKey));
         } catch (err: unknown) {
@@ -436,7 +497,15 @@ export async function computeRecurringClone(
         }
 
         try {
-          const result = await api.saleInvoices.create(clonePayload);
+          const posted = await postSaleWithRecovery(api, clonePayload, intent, liveSales, session);
+          if (!posted.result) {
+            if (posted.attempted) logAudit({ tool: "create_recurring_sale_invoices", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice",
+              summary: "Recurring invoice create outcome unknown", details: { source_id: source.id, target_date, marker: posted.recovery?.marker } });
+            results.push({ ...sourceFacts, status: "indeterminate", retry: "never", mutation_may_have_occurred: true,
+              recovery: posted.recovery, error: "Check the target month for a persisted draft. Do not retry manually. Re-preview and reconcile the marker using manage_sale_invoice prepare create." });
+            continue;
+          }
+          const result = posted.result;
           existingCloneMarkers.set(cloneKey, { id: result.created_object_id });
           logAudit({
             tool: "create_recurring_sale_invoices", action: "CREATED", entity_type: "sale_invoice",
@@ -448,9 +517,19 @@ export async function computeRecurringClone(
           let confirmed = false;
           let confirmError: string | undefined;
           let status = "created";
+          let confirming = false;
+          let uncertainConfirm = false;
           if (auto_confirm && result.created_object_id) {
             try {
-              await api.saleInvoices.confirm(result.created_object_id);
+              const id = result.created_object_id;
+              await withSaleInvoiceLock(id, async () => {
+                api.saleInvoices.invalidateListCache();
+                const draft = await api.saleInvoices.get(id);
+                if (draft?.id !== id) throw new Error("The new sale invoice could not be verified.");
+                assertCloneMatches(draft, full, clonePayloadDigest, recurringMarker);
+                confirming = true;
+                await api.saleInvoices.confirm(id);
+              });
               confirmed = true;
               status = "confirmed";
               logAudit({
@@ -460,6 +539,9 @@ export async function computeRecurringClone(
                 details: { source_id: source.id, client_name: full.client_name, date: target_date },
               });
             } catch (err: unknown) {
+              uncertainConfirm = confirming && classifyMutationFailure(err) === "indeterminate";
+              if (uncertainConfirm) logAudit({ tool: "create_recurring_sale_invoices", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice",
+                entity_id: result.created_object_id, summary: "Recurring invoice confirmation outcome unknown", details: { source_id: source.id } });
               confirmError = wrapUntrustedOcr(err instanceof Error ? err.message : String(err));
               status = "confirm_error";
             }
@@ -469,6 +551,7 @@ export async function computeRecurringClone(
             ...sourceFacts,
             created_id: result.created_object_id,
             confirmed,
+            ...(uncertainConfirm ? { mutation_may_have_occurred: true, retry: "never", next_action: "Read this invoice before any further confirmation." } : {}),
             ...(confirmError ? { confirm_error: confirmError } : {}),
             status,
           });
@@ -486,6 +569,7 @@ export async function computeRecurringClone(
       const createdCount = results.filter(r => ["created", "confirmed", "confirm_error"].includes(r.status)).length;
       const confirmedCount = results.filter(r => r.status === "confirmed").length;
       const skippedExistingCount = results.filter(r => r.status === "skipped_existing").length;
+      const indeterminate = results.filter(r => r.status === "indeterminate").length;
       const createErrorsCount = results.filter(r => r.status === "error").length;
       const confirmErrorsCount = results.filter(r => r.status === "confirm_error").length;
       const wouldCreateCount = results.filter(r => r.status === "would_create_draft" || r.status === "would_create_and_confirm").length;
@@ -512,7 +596,8 @@ export async function computeRecurringClone(
         created: isDryRun ? undefined : createdCount,
         confirmed: isDryRun ? undefined : confirmedCount,
         skipped_existing: isDryRun ? undefined : skippedExistingCount,
-        errors: isDryRun ? undefined : createErrorsCount + confirmErrorsCount,
+        errors: isDryRun ? undefined : createErrorsCount + confirmErrorsCount + indeterminate,
+        ...(indeterminate ? { indeterminate, mutation_may_have_occurred: true } : {}),
         create_errors: isDryRun ? undefined : createErrorsCount,
         confirm_errors: isDryRun ? undefined : confirmErrorsCount,
         results,
@@ -542,7 +627,7 @@ export function registerRecurringInvoiceTools(server: McpServer, api: ApiContext
       const params = { source_month, target_date, target_journal_date, invoice_ids, auto_confirm };
       const refuse = (code: string, message: string) => toolError({ error_code: code, error: message, note: "Nothing was written." });
       if (dry_run !== false) {
-        const preview = await computeRecurringClone(api, params, { dryRun: true });
+        const preview = await computeRecurringClone(api, params, { runtime: runtimeSafetyContext, dryRun: true });
         const sources = recurringPreviewSourceBinding(preview);
         const normalizedArgs = recurringPlanArgs(params, sources);
         const planHandle = runtimeSafetyContext.planStore.issue(RECURRING_PLAN_DOMAIN, {
@@ -564,13 +649,13 @@ export function registerRecurringInvoiceTools(server: McpServer, api: ApiContext
       }
       // Match the guided-sales gate: re-read the complete would-create set,
       // then restrict the write pass to the reviewed IDs and payload digests.
-      const freshPreview = await computeRecurringClone(api, params, { dryRun: true, fresh: true });
+      const freshPreview = await computeRecurringClone(api, params, { runtime: runtimeSafetyContext, dryRun: true, fresh: true });
       const sources = recurringPreviewSourceBinding(freshPreview);
       if (canonicalPlanJson(plan.normalizedArgs) !== canonicalPlanJson(recurringPlanArgs(params, sources))) {
         return refuse("plan_drift", "The source invoices, clone payloads or arguments changed. Review a fresh recurring-invoice preview.");
       }
       const payload: RecurringInvoicePayload = await computeRecurringClone(api, params, {
-        dryRun: false,
+        runtime: runtimeSafetyContext, dryRun: false,
         onlySourceIds: new Set(sources.flatMap(row => typeof row.source_id === "number" ? [row.source_id] : [])),
         expectedPayloadDigests: new Map(sources.flatMap(row =>
           typeof row.source_id === "number" && typeof row.clone_payload_sha256 === "string" ? [[row.source_id, row.clone_payload_sha256] as const] : [])),

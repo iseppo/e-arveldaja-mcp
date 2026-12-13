@@ -4,7 +4,7 @@ import { buildWorkflowEnvelope, type WorkflowEnvelope } from "../workflow-respon
 import { toolError } from "../tool-error.js";
 import { roundMoney } from "../money.js";
 import { cappedWarnings, compactImportStatus, createOperationSummary, type OperationSummaryV1 } from "../operation-summary.js";
-import type { CompactReviewItem, CompactWarning } from "../operation-outcome.js";
+import type { CompactReviewItem, CompactWarning, OperationFailure } from "../operation-outcome.js";
 import {
   createPublicOperationResultDetail,
   type OperationResultStatus,
@@ -21,7 +21,7 @@ import {
   type WiseSkippedGroup,
 } from "./preflight.js";
 import { projectWiseCommand, SHA256_HEX, WISE_PLAN_DOMAIN, type WiseProjectedCommand } from "./projection.js";
-import { WISE_COMMAND_VERSION, wiseReviewBlocksApproval } from "./types.js";
+import { WISE_COMMAND_VERSION, wiseReviewBlocksApproval, wiseSeparateFollowUp } from "./types.js";
 import type { WiseFailure } from "./executor.js";
 import type {
   ImportRejectedField,
@@ -77,6 +77,7 @@ export type WiseImportSummary = {
   needs_review: number;
   /** The needs_review items that block approval (wiseReviewBlocksApproval). */
   blocking_review_count: number;
+  separate_follow_up_count: number;
 };
 
 /** A created / would-create row (description and source row stay internal). */
@@ -178,14 +179,10 @@ export function wisePreflightFailure(rejected: ImportRejectedField[]) {
   return toolError(importPreflightFailurePayload("wise", rejected));
 }
 
-type SimpleWiseFailureKind = Exclude<WiseFailure["kind"], "preflight" | "plan_store_error" | "plan_drift">;
+type SimpleWiseFailureKind = Exclude<WiseFailure["kind"], "preflight" | "plan_store_error" | "plan_drift" | "wise_activity_csv_conflict">;
 
 /** The fixed non-mutating envelope payload of each data-less failure kind. */
 const SIMPLE_WISE_FAILURES: Readonly<Record<SimpleWiseFailureKind, WiseFailurePayload>> = {
-  wise_activity_csv_conflict: {
-    error: "The Wise CSV conflicts with a previously reviewed fileless draft. Compare the original with the stored payment and any fees before importing.",
-    category: "wise_activity_csv_conflict", code: "wise_activity_csv_conflict", retry: "never", mutation_occurred: false,
-  },
   wise_activity_account_mismatch: {
     error: "The active company or the selected Wise EUR bank dimension could not be verified. Check the legal name and account before a new preview.",
     category: "wise_activity_account_mismatch", code: "wise_activity_account_mismatch", retry: "never", mutation_occurred: false,
@@ -306,10 +303,27 @@ export function simpleWiseFailureFromCode(code: string): WiseFailure {
   throw new Error(`Unexpected Wise operation error code: ${code}`);
 }
 
+/** Reviewed CSV and activity conflicts include server-authored diagnostics. */
+export function renderWiseOperationFailure(error: OperationFailure) {
+  if (error.code === "wise_activity_review_required" && error.message !== error.code) {
+    return renderWiseFailure({ kind: error.code, detail: error.message });
+  }
+  return renderWiseFailure(error.code === "wise_activity_csv_conflict"
+    ? { kind: error.code, detail: error.message }
+    : simpleWiseFailureFromCode(error.code));
+}
+
 /** Map a structured executor failure to the exact non-mutating MCP envelope it
  * produced before the refactor. Byte-identical to the inline handler returns. */
 export function renderWiseFailure(failure: WiseFailure) {
   switch (failure.kind) {
+    case "wise_activity_review_required": return toolError({
+      ...SIMPLE_WISE_FAILURES[failure.kind],
+      ...(failure.detail ? { error: failure.detail } : {}),
+    });
+    case "wise_activity_csv_conflict": return toolError({
+      error: failure.detail, category: failure.kind, code: failure.kind, retry: "never", mutation_occurred: false,
+    });
     case "preflight": return wisePreflightFailure(failure.rejected);
     case "plan_store_error": return planStoreErrorResult({ code: failure.code, message: failure.message } as Pick<PlanStoreError, "code" | "message">);
     case "plan_drift": return planDriftResult(failure.detail, failure.reason);
@@ -438,6 +452,7 @@ export function renderWiseImportFull(data: WiseImportRenderData): { content: Arr
     inter_account_total: commands.filter(command => command.action === "inter_account").length,
     needs_review: ownershipReviews.length,
     blocking_review_count: ownershipReviews.filter(review => wiseReviewBlocksApproval(review.code)).length,
+    separate_follow_up_count: ownershipReviews.filter(review => wiseSeparateFollowUp(review.code)).length,
   };
   const invoiceCurrencyFixes: WiseInvoiceCurrencyFixes | undefined = invoiceFixCandidates.length > 0
     ? {
@@ -468,7 +483,7 @@ export function renderWiseImportFull(data: WiseImportRenderData): { content: Arr
   // upstream API content. Wrap at MCP output so any CSV-origin bytes echoed
   // through an error reach the LLM sandboxed.
   // kind / record_id are internal classification, not part of the envelope.
-  const sanitizeReason = ({ kind: _kind, record_id: _recordId, ...entry }: WiseSkippedEntry) => ({
+  const sanitizeReason = ({ kind: _kind, record_id: _recordId, reviewed_draft_conflict_id: _conflictId, ...entry }: WiseSkippedEntry) => ({
     ...entry,
     reason: wrapUntrustedOcr(entry.reason) ?? entry.reason,
   });
@@ -741,6 +756,7 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     errors: executionErrors.length,
     needs_review: data.ownershipReviews.length,
     blocking_review_count: blockingReviewCount,
+    separate_follow_up_count: data.ownershipReviews.filter(review => wiseSeparateFollowUp(review.code)).length,
     // Same reviewed command count as the full summary, in both modes.
     inter_account: data.commands.filter(command => command.action === "inter_account").length,
     // Preview: the rows the plan asserts as already booked. Execute: only the
@@ -855,6 +871,12 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
   // never hidden.
   const blockers: CompactReviewItem[] = [];
   for (const entry of executionErrors) {
+    if (entry.reviewed_draft_conflict_id) blockers.push({
+      item_id: entry.reviewed_draft_conflict_id,
+      code: "wise_activity_csv_conflict",
+      message: entry.reason,
+      severity: "blocker",
+    });
     const refusal = entry.review_reason;
     if (refusal) blockers.push({
       item_id: entry.wise_id,

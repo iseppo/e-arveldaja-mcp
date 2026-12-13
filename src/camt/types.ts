@@ -37,7 +37,7 @@ export interface ParsedCamtEntry {
   /**
    * Ordinal of this leg within its own <Ntry> (0 for a single-leg entry).
    *
-   * A multi-leg entry is SPLIT across its legs by splitBookedAmounts — the legs
+   * A multi-leg entry is split only at verified booked amounts — the legs
    * are parts of one booked total, never copies of each other. Without this
    * ordinal the batch duplicate key cannot tell "three 50.00 legs of a 150.00
    * bulk payment" from "the same 50.00 payment listed three times", and drops
@@ -72,9 +72,11 @@ export interface ParsedCamtEntry {
    * Internal: never rendered.
    */
   legacy_identities?: CamtLegacyIdentity[];
+  /** Internal coverage modes consistent with the known leg amounts. */
+  legacy_coverage?: "aggregate" | "aggregate_or_split";
   /**
    * Set when the entry could not be imported as parsed and needs a human look
-   * (a mixed-currency batch without countervalues, kept unsplit). Fixed text
+   * (a batch with unverified leg amounts, held unsplit). Fixed text
    * addressed by positional row id; never carries file content.
    */
   review_note?: string;
@@ -162,6 +164,8 @@ export type CreateTransactionPayload = CreateBankTransactionRequest & {
 // --- Projection --------------------------------------------------------------
 
 export interface CamtCreateDescriptor {
+  /** Position within identical reference-less rows for the locked duplicate recheck. */
+  refLessOccurrence?: number;
   entry: ParsedCamtEntry;
   payload: CreateTransactionPayload;
   storedDescription?: string;
@@ -184,8 +188,12 @@ export interface CamtInterAccountTransferTag {
 }
 
 export interface CamtSkippedRow {
+  /** Existing rows account for this total, but the split needs a manual check. */
+  allocation_unverified?: true;
   date: string;
   amount: number;
+  /** Booked currency for the own-account transfer exclusion note. */
+  currency?: string;
   bank_reference?: string;
   duplicate_transaction_ids: number[];
   reason: string;

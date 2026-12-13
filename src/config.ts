@@ -64,6 +64,7 @@ export interface ImportApiKeyCredentialsResult {
   sourceFile: string;
   target: "primary" | `connection_${number}`;
   profile?: Exclude<ToolProfile, "custom">;
+  profileWarning?: string;
   legacyExposureKeysRemoved: readonly string[];
 }
 
@@ -1005,6 +1006,11 @@ export function serializeEnvFile(
   return serialized;
 }
 
+// Distinguish settings loaded from disk from launcher overrides when
+// projecting a restart. Track only profile keys, never credential values.
+const dotenvProfileSettings = new Map<string, string>();
+const profileKeys = ["EARVELDAJA_PROFILE", ...LEGACY_TOOL_EXPOSURE_ENV_KEYS];
+
 export function loadDotenvFiles(): void {
   const loaded = new Set<string>();
   const explicitServerProvided = process.env.EARVELDAJA_SERVER !== undefined;
@@ -1051,6 +1057,9 @@ export function loadDotenvFiles(): void {
         }
         if (process.env[key] === undefined) {
           process.env[key] = value;
+          if (profileKeys.includes(key)) dotenvProfileSettings.set(key, value);
+        } else if (key === "EARVELDAJA_PROFILE" && value !== process.env[key]) {
+          process.stderr.write(`WARNING: EARVELDAJA_PROFILE in ${escapeForLog(envPath)} is overridden by an earlier setting.\n`);
         }
       }
 
@@ -1083,6 +1092,10 @@ export function loadDotenvFiles(): void {
     ...getWorkingDirSearchDirs().map((dir) => resolve(dir, ".env")),
     getGlobalEnvFile(),
   ]);
+  const legacy = LEGACY_TOOL_EXPOSURE_ENV_KEYS.find(key => process.env[key] !== undefined);
+  if (legacy && process.env.EARVELDAJA_PROFILE !== undefined) {
+    process.stderr.write(`WARNING: ${legacy} overrides EARVELDAJA_PROFILE. The active tool profile is custom.\n`);
+  }
 }
 
 export function parseApiKeyFile(filePath: string): { keyId: string; publicValue: string; password: string } | null {
@@ -1397,6 +1410,7 @@ export interface CredentialImportProjection {
   /** Read-only content fingerprint of the destination .env, for drift detection. */
   destinationStateToken: string;
   profile?: Exclude<ToolProfile, "custom">;
+  profileWarning?: string;
   /** Exact legacy exposure keys that the reviewed named-profile write removes. */
   legacyExposureKeysRemoved: readonly string[];
 }
@@ -1463,6 +1477,31 @@ function readEnvProjectionState(envFile: string): EnvProjectionState {
   };
 }
 
+/** Predict shadowing in this working directory after the reviewed write.
+ * The destination will contain the requested profile and no legacy flags.
+ * Report only known key names and source labels, never arbitrary values. */
+function profileOverrideWarning(
+  scope: CredentialStorageScope, profile: ImportApiKeyCredentialsOptions["profile"],
+  options: { workingDir?: string; globalConfigDir?: string },
+): string | undefined {
+  if (!profile) return undefined;
+  const local = getTargetEnvFile("local", options);
+  const global = getTargetEnvFile("global", options);
+  const other = local === global ? {} : parseEnvFile(scope === "local" ? global : local);
+  const otherLabel = scope === "local" ? "global .env" : "local .env";
+  const launcher = (key: string) => process.env[key] !== dotenvProfileSettings.get(key) ? process.env[key] : undefined;
+  for (const key of LEGACY_TOOL_EXPOSURE_ENV_KEYS) {
+    const source = launcher(key) !== undefined ? "process environment" : Object.hasOwn(other, key) ? otherLabel : undefined;
+    if (source) return `${key} in the ${source} overrides EARVELDAJA_PROFILE. Remove legacy exposure flags there before restarting to use ${profile}.`;
+  }
+  const explicit = launcher("EARVELDAJA_PROFILE");
+  const override = explicit ?? (scope === "global" ? other.EARVELDAJA_PROFILE : undefined);
+  if (override !== undefined && (override.trim().toLowerCase() || "standard") !== profile) {
+    return `EARVELDAJA_PROFILE in the ${explicit !== undefined ? "process environment" : otherLabel} overrides the requested ${profile} profile. Align that setting before restarting.`;
+  }
+  return undefined;
+}
+
 /**
  * PREVIEW: read the source, verify it, and project the destination target/action
  * against the current .env — WITHOUT writing anything. Preserves the exact
@@ -1521,6 +1560,7 @@ export async function previewApiKeyCredentialImport(
     action = "appended";
   }
 
+  const profileWarning = profileOverrideWarning(options.storageScope, options.profile, options);
   const projection: CredentialImportProjection = {
     operation: "import",
     storageScope: options.storageScope,
@@ -1535,6 +1575,7 @@ export async function previewApiKeyCredentialImport(
     maskedApiKeyId: maskApiKeyId(parsed.keyId),
     destinationExists: state.exists,
     destinationStateToken: state.token,
+    ...(profileWarning ? { profileWarning } : {}),
     ...(options.profile ? { profile: options.profile } : {}),
     legacyExposureKeysRemoved,
   };
@@ -1553,6 +1594,7 @@ export async function previewApiKeyCredentialImport(
     action,
     sourceFile: options.apiKeyFile,
     target,
+    ...(profileWarning ? { profileWarning } : {}),
     ...(options.profile ? { profile: options.profile } : {}),
     legacyExposureKeysRemoved,
   };
@@ -1572,6 +1614,9 @@ export function commitApiKeyCredentialImport(args: {
 }): ImportApiKeyCredentialsResult {
   const { snapshot, projection } = args;
   const targetEnvFile = getTargetEnvFile(projection.storageScope, args);
+  if (profileOverrideWarning(projection.storageScope, projection.profile, args) !== projection.profileWarning) {
+    throw new Error("Profile overrides changed since the reviewed preview. Run the preview again.");
+  }
 
   // Recheck the destination bytes immediately before the atomic RMW. The read is
   // byte-identical across the permission repair below (chmod only), so a matching
@@ -1660,6 +1705,7 @@ export function commitApiKeyCredentialImport(args: {
     sourceFile: projection.sourceFile,
     target,
     ...(projection.profile ? { profile: projection.profile } : {}),
+    ...(projection.profileWarning ? { profileWarning: projection.profileWarning } : {}),
     legacyExposureKeysRemoved: projection.legacyExposureKeysRemoved,
   };
 }

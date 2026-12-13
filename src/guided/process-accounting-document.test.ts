@@ -255,8 +255,10 @@ describe("process_accounting_document", () => {
 
   // Owner decision 2026-10-30 (Tpilet bus ticket: seller and carrier ids both printed).
   it("contested supplier ids: extraction prepare says how to acknowledge; a booking prepare with a printed supplier proceeds", async () => {
+    const lines = ["ACME OÜ", "Reg. nr 17487472", "Arve INV-1", "Summa 12.00 EUR", "Beeta Teenused AS", "Reg. nr 12345610"];
     mockedParseDocument.mockResolvedValue({
-      text: ["ACME OÜ", "Reg. nr 17487472", "Arve INV-1", "Summa 12.00 EUR", "Beeta Teenused AS", "Reg. nr 12345610"].join("\n"),
+      text: lines.join("\n"),
+      result: { pages: [{ pageNum: 1, textItems: lines.map((text, i) => ({ text, x: 0, y: 15 * i, width: 100, height: 10, confidence: 1 })) }] },
       pageCount: 1,
       ocrPartialFailure: false,
     } as unknown as Awaited<ReturnType<typeof parseDocument>>);
@@ -275,9 +277,9 @@ describe("process_accounting_document", () => {
     expect(extracted.summary.next_step).toContain("booking_review.supplier_identifier_acknowledged");
 
     const bound = parseToolPayload<ProcessAccountingDocumentPreviewPayload>((await handler({ mode: "prepare", file_path: path, ...bookingArgs() })).content[0]!.text);
+    expect(bound.summary.blockers).toEqual([]);
     expect(bound.summary.status).toBe("ready_for_approval");
     expect(typeof bound.summary.plan_handle).toBe("string");
-    expect(bound.summary.blockers).toEqual([]);
     expect(bound.summary.warnings.map(w => w.code)).toContain("supplier_identifier_acknowledged");
     expect((bound.summary.booking_review as Record<string, unknown> | undefined)?.supplier_identifier_acknowledged)
       .toEqual({ client_id: 4242, matched: "reg_code", identifier: "17487472" });

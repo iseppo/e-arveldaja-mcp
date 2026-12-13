@@ -23,7 +23,11 @@ interface SetupOptions {
   accountDimensions?: Array<Record<string, unknown>>;
 }
 
-function setupTool(options: SetupOptions) {
+function setupVerifiedSettlement(options: SetupOptions) {
+  return setupTool(options, options.invoices.map(invoice => Number(invoice.id)));
+}
+
+function setupTool(options: SetupOptions, verifiedIds?: number[]) {
   const server = { registerTool: vi.fn() } as any;
   const txGet = vi.fn().mockImplementation((id: number) => {
     const tx = options.transactionsById?.[id];
@@ -77,9 +81,12 @@ function setupTool(options: SetupOptions) {
     ([name]: [string]) => name === "reconcile_currency_rounding",
   );
   if (!registration) throw new Error("Tool was not registered");
-  const rawHandler = registration[2] as (
+  const registeredHandler = registration[2] as (
     args: Record<string, unknown>,
   ) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+  const rawHandler = (args: Record<string, unknown>) => registeredHandler({
+    ...(verifiedIds ? { verified_settlement_invoice_ids: verifiedIds } : {}), ...args,
+  });
   return {
     api,
     ctx,
@@ -97,6 +104,42 @@ function setupTool(options: SetupOptions) {
 }
 
 describe("reconcile_currency_rounding", () => {
+  it("does not infer full USD settlement from a EUR payment or accept a changed settlement approval", async () => {
+    const { rawHandler, api } = setupTool({
+      invoices: [{ id: 1, number: "FX", status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+        cl_currencies_id: "USD", gross_price: 100, base_gross_price: 80, liability_accounts_id: 2310, transactions: [2] }],
+      transactionsById: { 2: { id: 2, status: "CONFIRMED", description: OUT_MARKER, type: "C",
+        amount: 79.2, cl_currencies_id: "EUR", items: [{ accounts_id: 2310, relation_table: "purchase_invoices", relation_id: 1, amount: 79.2 }] } },
+    });
+    const dry = async (ids: number[]) => parseToolPayload<ReconcileCurrencyRoundingPayload>(
+      (await rawHandler({ verified_settlement_invoice_ids: ids })).content[0]!.text);
+    for (const ids of [[], [3]]) expect((await dry(ids)).candidates[0]?.category).toBe("review");
+    const approved = await dry([1]);
+    expect(approved.candidates[0]?.category).toBe("fx_difference");
+    const drift = await rawHandler({ execute: true, plan_handle: approved.plan_handle });
+    expect(drift.content[0]!.text).toContain("plan_drift");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it.each([99, 99.90, 100.01, 101])("requires review for USD %s against USD 100", async amount => {
+    const journalCreate = vi.fn();
+    const invoiceUpdate = vi.fn();
+    const { handler } = setupTool({
+      invoices: [{ id: 1, number: "FX", status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+        cl_currencies_id: "USD", gross_price: 100, base_gross_price: 80, liability_accounts_id: 2310,
+        transactions: [2] }],
+      transactionsById: { 2: { id: 2, status: "CONFIRMED", description: OUT_MARKER, type: "C",
+        amount, currency_rate: 1.25, cl_currencies_id: "USD",
+        items: [{ accounts_id: 2310, relation_table: "purchase_invoices", relation_id: 1, amount }] } },
+      journalCreate, invoiceUpdate,
+    });
+    const preview = parseToolPayload<ReconcileCurrencyRoundingPayload>((await handler({ execute: false })).content[0]!.text);
+    expect(preview.candidates[0]).toMatchObject({ category: "review", provenance_error: { code: "nominal_settlement_unproven" } });
+    await handler({ execute: true });
+    expect(journalCreate).not.toHaveBeenCalled();
+    expect(invoiceUpdate).not.toHaveBeenCalled();
+  });
+
   it("buckets a sub-0.10 EUR foreign-currency diff as small_rounding and proposes correct VAT split", async () => {
     // VAT-bearing invoice picked deliberately: net 16.39 + vat 3.61 = gross 20.
     // The pre-fix bug computed base_net = gross*rate, base_vat = 0, which would
@@ -104,7 +147,7 @@ describe("reconcile_currency_rounding", () => {
     // derives (currency_rate is foreign units per 1 EUR: 20 / 17.07 = 1.171646)
     // base_net = round(net/rate, 2) = round(16.39/1.171646, 2) = 13.99
     // and base_vat = round(vat/rate, 2) = round(3.61/1.171646, 2) = 3.08.
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 101,
@@ -154,7 +197,7 @@ describe("reconcile_currency_rounding", () => {
 
   it("execute-mode small_rounding patch writes the right base_net/base_vat (not gross*rate)", async () => {
     const invoiceUpdate = vi.fn().mockResolvedValue({});
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 110,
@@ -203,7 +246,7 @@ describe("reconcile_currency_rounding", () => {
     // base_gross by a cent and trips the API's net+vat=gross check. The residual
     // rule takes base_vat = round(base_gross − base_net) = round(25.49 − 10.98)
     // = 14.51, so 10.98 + 14.51 = 25.49 exactly.
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 130,
@@ -246,7 +289,7 @@ describe("reconcile_currency_rounding", () => {
   });
 
   it("proposes currency_rate as foreign units per 1 EUR (108 USD paid with 100 EUR -> 1.08)", async () => {
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 150,
@@ -321,7 +364,7 @@ describe("reconcile_currency_rounding", () => {
     // Degenerate but possible: a foreign invoice carrying vat but no net_price.
     // The tool must still reconcile base_net + base_vat == base_gross, deriving
     // the missing net side as the residual rather than leaving base_net stale.
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 140,
@@ -361,7 +404,7 @@ describe("reconcile_currency_rounding", () => {
   it("falls in the fx_difference bucket and posts D 2310 / C 8500 when liability is overstated", async () => {
     const journalCreate = vi.fn().mockResolvedValue({ created_object_id: 777 });
     const journalConfirm = vi.fn().mockResolvedValue({});
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 102,
@@ -411,7 +454,7 @@ describe("reconcile_currency_rounding", () => {
   it("does not post a second FX journal when one already exists (idempotent execute)", async () => {
     const journalCreate = vi.fn().mockResolvedValue({ created_object_id: 999 });
     const journalConfirm = vi.fn().mockResolvedValue({});
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 102,
@@ -469,7 +512,7 @@ describe("reconcile_currency_rounding", () => {
     const journalCreate = vi.fn();
     const journalConfirm = vi.fn();
     const amount = "amount" in change ? change.amount : 0.5;
-    const { handler, api } = setupTool({
+    const { handler, api } = setupVerifiedSettlement({
       invoices: [{
         id: 990, number: "USD-990", client_name: "Vendor", status: "CONFIRMED",
         payment_status: "PARTIALLY_PAID", cl_currencies_id: "USD",
@@ -550,7 +593,7 @@ describe("reconcile_currency_rounding", () => {
 
   it("re-books an FX journal when the existing one was deleted/invalidated", async () => {
     const journalCreate = vi.fn().mockResolvedValue({ created_object_id: 888 });
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 102,
@@ -588,7 +631,7 @@ describe("reconcile_currency_rounding", () => {
 
   it("posts D 8500 / C 2310 when liability is understated (paid more than booked)", async () => {
     const journalCreate = vi.fn().mockResolvedValue({ created_object_id: 778 });
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 103,
@@ -764,7 +807,7 @@ describe("reconcile_currency_rounding", () => {
 
   it("posts the FX journal on the settlement (payment) date, not the invoice date", async () => {
     const journalCreate = vi.fn().mockResolvedValue({ created_object_id: 811 });
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [
         {
           id: 160, number: "USD-060", client_name: "Anthropic", status: "CONFIRMED",
@@ -968,6 +1011,8 @@ describe("reconcile_currency_rounding", () => {
     expect(payload.candidates[0]).toMatchObject({
       paid_eur: 27,
       diff_eur: 0.5,
+      category: "review",
+      provenance_error: { code: "nominal_settlement_unproven" },
       settlement_date: "2026-07-05",
       linked_transaction_ids: [805, 803, 805, 804],
       contributing_transaction_ids: [803, 805],
@@ -986,7 +1031,7 @@ describe("reconcile_currency_rounding", () => {
     const tx = { id: 806, status: "CONFIRMED", type: "C", description: OUT_MARKER, amount: 9, cl_currencies_id: "EUR", items: [{ accounts_id: 2120, relation_table: "purchase_invoices", relation_id: 704, amount: 9, cl_currencies_id: "EUR" }] };
     for (const args of [{ execute: true }, { execute: true, liability_accounts_id: 2120 }]) {
       const journalCreate = vi.fn().mockResolvedValue({ created_object_id: 902 });
-      const { handler } = setupTool({ invoices: [invoice], transactionsById: { 806: tx }, journalCreate });
+      const { handler } = setupVerifiedSettlement({ invoices: [invoice], transactionsById: { 806: tx }, journalCreate });
       const payload = parseMcpResponse((await handler(args)).content[0]!.text) as any;
       expect(payload.candidates[0].liability_account_dimension_id).toBeNull();
       const liabilityPosting = journalCreate.mock.calls[0]![0].postings.find((p: any) => p.accounts_id === 2120);
@@ -998,7 +1043,7 @@ describe("reconcile_currency_rounding", () => {
   it("H07 valid provenance carries allocated settlement evidence into a successful small-rounding audit", async () => {
     const invoiceUpdate = vi.fn().mockResolvedValue({});
     vi.mocked(logAudit).mockClear();
-    const { handler } = setupTool({
+    const { handler } = setupVerifiedSettlement({
       invoices: [{
         id: 711, number: "H07-SMALL-AUDIT", client_name: "Vendor",
         items: [{ custom_title: "Line" }],
@@ -1160,7 +1205,7 @@ describe("reconcile_currency_rounding", () => {
     const accountDimensions = [{ id: 7, accounts_id: 1020, title_est: "LHV" }];
 
     it("accepts a plain CONFIRMED payment whose registration journal credits the bank", async () => {
-      const { handler } = setupTool({
+      const { handler } = setupVerifiedSettlement({
         invoices: [legacyInvoice],
         transactionsById: { 830: legacyTx() },
         existingJournals: [registration("C")],
@@ -1568,7 +1613,7 @@ describe("reconcile_currency_rounding", () => {
 
     it("re-sends the existing items with the base-amount patch", async () => {
       const invoiceUpdate = vi.fn().mockResolvedValue({});
-      const { handler } = setupTool({ invoices: [usdInvoice], transactionsById: { 971: usdTx }, invoiceUpdate });
+      const { handler } = setupVerifiedSettlement({ invoices: [usdInvoice], transactionsById: { 971: usdTx }, invoiceUpdate });
 
       const payload = parseToolPayload<ReconcileCurrencyRoundingPayload>((await handler({ execute: true })).content[0]!.text);
 
@@ -1585,7 +1630,7 @@ describe("reconcile_currency_rounding", () => {
     it("routes a foreign invoice without readable items to review instead of a PATCH the API rejects", async () => {
       const invoiceUpdate = vi.fn().mockResolvedValue({});
       const { items: _items, ...withoutItems } = usdInvoice;
-      const { handler } = setupTool({ invoices: [withoutItems], transactionsById: { 971: usdTx }, invoiceUpdate });
+      const { handler } = setupVerifiedSettlement({ invoices: [withoutItems], transactionsById: { 971: usdTx }, invoiceUpdate });
 
       const payload = parseToolPayload<ReconcileCurrencyRoundingPayload>((await handler({ execute: true })).content[0]!.text);
 
@@ -1630,7 +1675,7 @@ describe("reconcile_currency_rounding plan binding", () => {
     const invoiceUpdate = vi.fn().mockResolvedValue({});
     const journalCreate = vi.fn().mockResolvedValue({ created_object_id: 555 });
     vi.mocked(logAudit).mockClear();
-    const tool = setupTool({ invoices, transactionsById, invoiceUpdate, journalCreate });
+    const tool = setupVerifiedSettlement({ invoices, transactionsById, invoiceUpdate, journalCreate });
     return { ...tool, invoices, fx, transactionsById, invoiceUpdate, journalCreate };
   }
   type Fixture = ReturnType<typeof fixture>;
@@ -1684,6 +1729,16 @@ describe("reconcile_currency_rounding plan binding", () => {
 
     const result = await f.rawHandler({ execute: true, plan_handle: dry.plan_handle });
     expect(result.isError).toBe(true);
+    expect(errorCode(result)).toBe("plan_drift");
+    expectNoWrites(f);
+  });
+
+  it("binds the payment identity even when the paid EUR amount is unchanged", async () => {
+    const f = fixture();
+    const dry = await preview(f);
+    f.invoices[0]!.transactions = [992];
+    f.transactionsById[992] = { ...f.fx, id: 992 };
+    const result = await f.rawHandler({ execute: true, plan_handle: dry.plan_handle });
     expect(errorCode(result)).toBe("plan_drift");
     expectNoWrites(f);
   });
@@ -1760,7 +1815,7 @@ describe("reconcile_currency_rounding equity target (A6)", () => {
   };
 
   it("refuses an FX gain account on retained earnings before issuing a plan", async () => {
-    const { api, rawHandler } = setupTool({ invoices: [fxInvoice], transactionsById: { 991: fxTx } });
+    const { api, rawHandler } = setupVerifiedSettlement({ invoices: [fxInvoice], transactionsById: { 991: fxTx } });
     api.readonly.getAccounts.mockResolvedValue([
       { id: 8500, name_est: "Kasum/kahjum valuutakursi muutustest", is_valid: true, account_type_est: "Tulud" },
       { id: 2960, name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", is_valid: true, account_type_est: "Omakapital" },
@@ -1775,7 +1830,7 @@ describe("reconcile_currency_rounding equity target (A6)", () => {
   });
 
   it("runs a small-rounding-only correction when the chart has no active FX account (Astra rr1 A6)", async () => {
-    const { api, handler } = setupTool({ invoices: [smallInvoice], transactionsById: { 981: smallTx } });
+    const { api, handler } = setupVerifiedSettlement({ invoices: [smallInvoice], transactionsById: { 981: smallTx } });
     api.readonly.getAccounts.mockResolvedValue([
       { id: 5230, name_est: "Tarkvara", is_valid: true, account_type_est: "Kulud" },
     ]);

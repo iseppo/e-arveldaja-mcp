@@ -549,6 +549,26 @@ export function matchWiseLegTag(tag: string, prefix: string): { suffixCurrency: 
   return match ? { suffixCurrency: match[1] } : undefined;
 }
 
+/** Unlabelled registration of a distinct, confirmed Wise payment. Do not
+ * discard uncertain tags, ambiguous registrations or contradictory amounts. */
+export function otherWiseRegistration(journal: Journal, row: WiseRow, dimension: number,
+  transactions: readonly Transaction[], journals: readonly Journal[]): boolean {
+  if (journal.operation_type !== "TRANSACTION" || !journal.registered || journal.is_deleted ||
+      !journal.operations_id || normalizeReference(journal.document_number)) return false;
+  const sources = transactions.filter(tx => tx.id === journal.operations_id && isNonVoidTransaction(tx));
+  const tx = sources[0];
+  if (sources.length !== 1 || !tx || tx.status !== "CONFIRMED" || tx.accounts_dimensions_id !== dimension ||
+      tx.date !== journal.effective_date || (tx.cl_currencies_id ?? "EUR") !== "EUR" || !(tx.amount > 0)) return false;
+  const tag = /^WISE:(FEE:)?((?:TRANSFER|CARD_TRANSACTION|BANK_DETAILS_PAYMENT_RETURN)-[1-9]\d*)(?::EUR(?:-\d+)?)?(?: |$)/.exec(tx.description ?? "");
+  const id = tag?.[2];
+  if (!id || id === row.id.trim().toUpperCase() || wiseActivityConflictKey(row.id) === id ||
+      normalizeReference(row.reference) === normalizeReference(id)) return false;
+  const direction = /\[source_direction=(IN|OUT)\]\s*$/.exec(tx.description ?? "")?.[1];
+  if (!direction || (tag?.[1] && direction !== "OUT")) return false;
+  return journals.filter(j => j.operation_type === "TRANSACTION" && j.operations_id === tx.id && !j.is_deleted).length === 1 &&
+    dimensionNetEurCents(journal, dimension) === (direction === "IN" ? 1 : -1) * Math.round(tx.amount * 100);
+}
+
 /** Wise IDs and references a journal label could name: the statement's rows
  * and the WISE: tags already stored. */
 export function knownWiseLabelsFor(allRows: readonly WiseRow[], existingTx: readonly Transaction[]): string[] {
@@ -1022,6 +1042,13 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   const alreadyJournalized: WiseAlreadyJournalizedAssertion[] = [];
   const mainCommandKeysByRow = new Map<number, string>();
   const alreadyImportedApprovalReviews: WiseTransferReview[] = [];
+  const unconfirmed: WiseTransferReview[] = [];
+  const flagDraft = (wiseId: string, tx: Transaction | undefined) => {
+    if (!tx || !isProjectTransaction(tx)) return;
+    unconfirmed.push({ wise_id: wiseId, code: "wise_leg_unconfirmed", source_verified: false, target_verified: false,
+      approval_required: false, ledger_transaction_ids: tx.id === undefined ? [] : [tx.id],
+      reason: `Stored Wise transaction ${tx.id ?? "(unknown ID)"} is still a draft. Check its booking and confirmation with the owner before retrying. No duplicate will be created.` });
+  };
   const legacyLegReviews: WiseTransferReview[] = [];
 
   for (let i = 0; i < eligible.length; i++) {
@@ -1104,6 +1131,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     }
 
     if (mainAlreadyImported) {
+      if (!wiseRowNeedsClientResolution(transferDecisions.get(row)) && !approvedTransferIds.has(row.id)) flagDraft(legId, storedMain);
       skipped.push({
         wise_id: legId,
         reason: "Already imported (Wise ID match)",
@@ -1114,7 +1142,9 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         alreadyImportedApprovalReviews.push(forRow(row, {
           wise_id: row.id,
           code: "wise_transfer_already_imported",
-          reason: WISE_TRANSFER_ALREADY_IMPORTED_REASON,
+          reason: WISE_TRANSFER_ALREADY_IMPORTED_REASON + (storedMain && isProjectTransaction(storedMain)
+            ? ` Transaction ${storedMain.id ?? "(unknown ID)"} is still a draft.` : ""),
+          ...(storedMain?.id && isProjectTransaction(storedMain) ? { ledger_transaction_ids: [storedMain.id] } : {}),
           source_verified: decision?.sourceVerified ?? false,
           target_verified: decision?.targetVerified ?? false,
           approval_required: false,
@@ -1193,6 +1223,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       const feeCurrency = bookedFeeCurrencyForWiseRow(row, transactionCurrency);
       const feeTagImported = seenWiseIds.has(feeWiseIdTag) || claimedFeeLegs.has(row);
       if (feeTagImported) {
+        flagDraft(`FEE:${legId}`, claimedFeeLegs.get(row) ?? existingTx.find(tx => tx.description?.split(" ")[0] === feeWiseIdTag));
         skipped.push({
           wise_id: `FEE:${legId}`,
           reason: "Fee already imported (Wise ID match)",
@@ -2166,7 +2197,8 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     }
     // 4. Wise-side evidence of every pending leg, minus that leg's coverage,
     // plus the ambiguous review's candidates.
-    const skipOtherLabelled = (journal: Journal) => labelledWithOtherWiseId(journal, row, knownWiseLabels);
+    const skipOtherLabelled = (journal: Journal) => labelledWithOtherWiseId(journal, row, knownWiseLabels) ||
+      otherWiseRegistration(journal, row, accounts_dimensions_id, existingTx, journalSnapshot);
     const mainLeg = pendingMain ? wiseMainLeg(row) : undefined;
     const feeLeg = pendingFee ? wiseFeeLeg(row) : undefined;
     const evidenceFor = (leg: WiseLeg | undefined, coverage: Set<number>) => {
@@ -2586,7 +2618,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     created,
     skipped,
     mainCommandKeysByRow,
-    ownershipReviews,
+    ownershipReviews: [...ownershipReviews, ...unconfirmed],
     invoiceFixCandidates,
     alreadyJournalized,
     // Provisional fee commands left after every pass: the caller resolves the

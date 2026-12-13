@@ -623,7 +623,8 @@ const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
       // Fail-closed: a preview without blocking_review_count (an older
       // producer) blocks on every review it counts.
       reviewCount: numberAt(preview, "blocking_review_count") ?? numberAt(preview, "needs_review") ?? 0,
-      nonBlockingReviewCount: Math.max(0, (numberAt(preview, "needs_review") ?? 0) -
+      separateFollowUpCount: numberAt(preview, "separate_follow_up_count") ?? 0,
+      nonBlockingReviewCount: Math.max(0, (numberAt(preview, "needs_review") ?? 0) - (numberAt(preview, "separate_follow_up_count") ?? 0) -
         (numberAt(preview, "blocking_review_count") ?? numberAt(preview, "needs_review") ?? 0)),
     }),
     canApprove: counts => counts.commandCount > 0 && counts.errorCount <= 0 && counts.reviewCount <= 0,
@@ -631,6 +632,7 @@ const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
       impactLine(counts.created, "bank transaction"),
       impactLine(counts.skipped, "skipped row"),
       invoiceCurrencyFixImpact(preview),
+      counts.separateFollowUpCount > 0 ? `Reconcile ${counts.separateFollowUpCount} Wise follow-up${counts.separateFollowUpCount === 1 ? "" : "s"} separately. This approval excludes ${counts.separateFollowUpCount === 1 ? "it" : "them"}.` : undefined,
       counts.nonBlockingReviewCount > 0
         ? `${counts.nonBlockingReviewCount} transfer(s) will be imported as unconfirmed ordinary rows; to book one as an own transfer, re-run the preview with it in confirm_own_transfer_ids`
         : undefined,
@@ -834,13 +836,25 @@ export function workflowActionsFromBlockedDryRunSteps(steps: unknown[]): Workflo
 export function workflowFromAccountingInboxPayload(payload: Record<string, unknown>): WorkflowEnvelope {
   const autopilot = recordAt(payload, "autopilot");
   if (autopilot) {
+    // Keep every result in autopilot history. Only steps whose source survived
+    // public file-reference projection can generate a runnable follow-up.
+    const history = arrayAt(autopilot, "executed_steps");
+    const replayable = history.filter(step => {
+      if (!isRecord(step)) return true;
+      const args = recordAt(step, "suggested_args") ?? {};
+      if (stringAt(args, "file_ref")) return true;
+      if (step.tool === "process_receipt_batch") return !!stringAt(args, "folder_path");
+      if (step.tool === "import_wise_transactions" && isRecord(args.wise_activity)) return true;
+      return (step.tool !== "import_camt053" && step.tool !== "import_wise_transactions") || !!stringAt(args, "file_path");
+    });
+    const summary = stringAt(autopilot, "user_summary") ?? "Accounting inbox has a workflow state.";
     return buildWorkflowEnvelope({
-      summary: stringAt(autopilot, "user_summary") ?? "Accounting inbox has a workflow state.",
+      summary: replayable.length === history.length ? summary : summary + " Some file references are unavailable. Rescan a smaller selection before continuing.",
       done: arrayAt(autopilot, "done_automatically"),
       needs_decision: arrayAt(autopilot, "needs_one_decision"),
       needs_review: arrayAt(autopilot, "needs_accountant_review"),
       recommended_step: recordAt(autopilot, "next_recommended_action"),
-      dry_run_steps: arrayAt(autopilot, "executed_steps"),
+      dry_run_steps: replayable,
       dry_run_steps_without_plan_handles: true,
     });
   }

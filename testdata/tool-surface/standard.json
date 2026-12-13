@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 130,
-    "toolsListBytes": 173577,
-    "descriptionsBytes": 28560,
-    "inputSchemasBytes": 113687,
+    "toolsListBytes": 175808,
+    "descriptionsBytes": 28579,
+    "inputSchemasBytes": 115899,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 8498
@@ -1033,6 +1033,10 @@
             "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
             "type": "string"
           },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "postings": {
             "anyOf": [
               {
@@ -1107,6 +1111,10 @@
             "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
             "type": "string"
           },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Journal ID",
             "exclusiveMinimum": 0,
@@ -1142,6 +1150,14 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "equity_exception_handle": {
+            "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
+            "type": "string"
+          },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
@@ -1179,6 +1195,10 @@
           "equity_exception_handle": {
             "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
             "type": "string"
+          },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
           },
           "id": {
             "description": "Object ID",
@@ -1256,6 +1276,14 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "equity_exception_handle": {
+            "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
+            "type": "string"
+          },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
@@ -1523,6 +1551,10 @@
             "description": "Single-use handle from an equity refusal of this exact transaction and distribution; pass it with the flag after the owner confirmed.",
             "type": "string"
           },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Transaction ID",
             "exclusiveMinimum": 0,
@@ -1611,6 +1643,13 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "equity_exception_handle": {
+            "type": "string"
+          },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
@@ -3943,6 +3982,15 @@
           "plan_handle": {
             "description": "execute=true: the plan_handle from the reviewed dry run (required)",
             "type": "string"
+          },
+          "verified_settlement_invoice_ids": {
+            "description": "Only foreign invoices the owner independently verified as fully settled by EUR payments. Repeat the same IDs on execute. Cannot override a foreign amount mismatch.",
+            "items": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -4795,7 +4843,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
+      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. Matched EMTA double expenses hold approval. Otherwise returns a single-use plan_handle. Changed options or proposals require a new preview.",
       "execution": {
         "taskSupport": "forbidden"
       },

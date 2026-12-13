@@ -10,6 +10,7 @@ import {
   getCredentialSetupInfo,
   findImportableApiKeyFiles,
   getToolProfileConfig,
+  credentialImportUnavailableAdvice,
   type CredentialStorageScope,
   type Config,
   type CredentialSetupInfo,
@@ -167,13 +168,15 @@ function describeCredentialImportAction(
   }
 }
 
-function reportStartupCredentialImportOutcome(outcome: StartupCredentialImportOutcome): void {
+export function reportStartupCredentialImportOutcome(outcome: StartupCredentialImportOutcome, toolProfile: ToolProfile): void {
   switch (outcome.status) {
     case "skipped":
       if (outcome.reason === "multiple_candidates") {
         process.stderr.write(
           "e-arveldaja MCP startup found multiple secure apikey*.txt files in the working directory. " +
-          "Skipping the automatic import prompt; run import_apikey_credentials with file_path to choose one.\n"
+          (isToolVisibleForProfile("import_apikey_credentials", toolProfile)
+            ? "Run import_apikey_credentials with file_path to choose one."
+            : credentialImportUnavailableAdvice(toolProfile)) + "\n"
         );
       }
       return;
@@ -631,7 +634,7 @@ export async function createMcpServer(
         verify: verifyImportedCredentials,
       }),
     });
-    reportStartupCredentialImportOutcome(startupImportOutcome);
+    reportStartupCredentialImportOutcome(startupImportOutcome, toolProfile);
   }
 
   if (setupMode) {

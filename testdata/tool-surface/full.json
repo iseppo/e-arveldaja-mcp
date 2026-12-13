@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 150,
-    "toolsListBytes": 212694,
-    "descriptionsBytes": 35129,
-    "inputSchemasBytes": 141321,
+    "toolsListBytes": 215526,
+    "descriptionsBytes": 35182,
+    "inputSchemasBytes": 144100,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 8498
@@ -1163,6 +1163,10 @@
             "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
             "type": "string"
           },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "postings": {
             "anyOf": [
               {
@@ -1237,6 +1241,10 @@
             "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
             "type": "string"
           },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Journal ID",
             "exclusiveMinimum": 0,
@@ -1272,6 +1280,14 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "equity_exception_handle": {
+            "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
+            "type": "string"
+          },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
@@ -1309,6 +1325,10 @@
           "equity_exception_handle": {
             "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
             "type": "string"
+          },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
           },
           "id": {
             "description": "Object ID",
@@ -1386,6 +1406,14 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "equity_exception_handle": {
+            "description": "Single-use handle from an equity refusal of these exact postings; pass it with the flag after the owner confirmed.",
+            "type": "string"
+          },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
@@ -1653,6 +1681,10 @@
             "description": "Single-use handle from an equity refusal of this exact transaction and distribution; pass it with the flag after the owner confirmed.",
             "type": "string"
           },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Transaction ID",
             "exclusiveMinimum": 0,
@@ -1741,6 +1773,13 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "equity_exception_handle": {
+            "type": "string"
+          },
+          "equity_review_acknowledged": {
+            "description": "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
+            "type": "boolean"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
@@ -4073,6 +4112,15 @@
           "plan_handle": {
             "description": "execute=true: the plan_handle from the reviewed dry run (required)",
             "type": "string"
+          },
+          "verified_settlement_invoice_ids": {
+            "description": "Only foreign invoices the owner independently verified as fully settled by EUR payments. Repeat the same IDs on execute. Cannot override a foreign amount mismatch.",
+            "items": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -4995,7 +5043,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
+      "description": "Dry-run financial-year close per RIK's e-arveldaja method (period = calendar year, a long first year from e-arveldaja's own close titles or period_start, or a year not ending 31 December from those titles, their pattern or period_end; refuses with financial_period_start_required / financial_period_end_required when that is unclear): unresolved items, balance check, existing-close detection, and the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. Matched EMTA double expenses hold approval. Otherwise returns a single-use plan_handle. Changed options or proposals require a new preview.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7297,7 +7345,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle and the same action, id and payload runs it. confirm shows a fresh invoice snapshot for review and refuses changed contents or an unavailable fresh read before registration; prepare again after plan_drift. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
+      "description": "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle and the same action, id and payload runs it. Confirm, send, delete and invalidate show a fresh invoice snapshot and refuse changed contents or an unavailable fresh read. Prepare again after plan_drift. Updates reject server-managed fields. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7308,6 +7356,12 @@
           "action": {
             "description": "read: list|get|document|xml|delivery_options. prepare/execute: create|update|delete|confirm|invalidate|send|recurring.",
             "type": "string"
+          },
+          "adopt_invoice_id": {
+            "description": "With release_indeterminate, acknowledge the matching invoice after owner verification. No invoice or plan is created.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
           },
           "clients_id": {
             "description": "read=list: filter by customer.",
@@ -7368,12 +7422,22 @@
             "type": "string"
           },
           "release_indeterminate": {
-            "description": "prepare create only: explicitly release an uncertain-create marker after the owner checks no invoice exists and the earlier POST can no longer complete. This call issues no plan; prepare again separately.",
+            "description": "prepare create only: unless adopting, explicitly release an uncertain-create marker after the owner checks no invoice exists and the earlier POST can no longer complete. No plan is issued. Omit payload to reconcile a recurring clone or a late match after release.",
             "type": "string"
           },
           "status": {
             "description": "read=list: PROJECT|CONFIRMED.",
             "type": "string"
+          },
+          "unrelated_invoice_ids": {
+            "description": "With release_indeterminate only. After owner verification, list every other candidate ID known to be unrelated. No invoice or plan is created.",
+            "items": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "minItems": 1,
+            "type": "array"
           },
           "view": {
             "description": "read=list: brief (default) or full.",

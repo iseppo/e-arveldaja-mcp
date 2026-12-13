@@ -19,7 +19,7 @@ import type { WiseImportExecution, WiseImportPreview } from "./presenter.js";
 // beyond {code,message,retry} (preflight rejected fields, the real plan-store
 // error code, plan-drift detail) are THROWN as a WiseOperationFailedError
 // carrying the full discriminated WiseFailure; kinds fully determined by their
-// discriminant surface as an OperationOutcome failure (keeping that path alive
+// code and message surface as an OperationOutcome failure (keeping that path alive
 // for the Task 10 orchestration seam). The tool/presenter layer (renderWiseFailure)
 // projects both into byte-identical MCP envelopes. Execution-safety gates (plan
 // consume-once, digest + plan_handle both required, source/scope/ledger/argument
@@ -37,6 +37,8 @@ export interface WiseOperations {
 }
 
 function fail<T>(failure: WiseFailure): OperationOutcome<T> {
+  if (failure.kind === "wise_activity_review_required" && failure.detail) return plainFailureOutcome(failure.kind, failure.detail);
+  if (failure.kind === "wise_activity_csv_conflict") return plainFailureOutcome(failure.kind, failure.detail);
   // Rich kinds carry byte-load-bearing data the OperationOutcome error triple
   // cannot hold ({code,message,retry} would drop the preflight rejected fields,
   // the real plan-store error code, or the plan-drift detail). Throw the full

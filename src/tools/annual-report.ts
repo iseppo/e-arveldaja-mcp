@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
@@ -45,7 +46,7 @@ import {
   yearEndResultDocumentNumber,
   yearEndTransferDocumentNumber,
 } from "../year-end-closing-journal.js";
-import { dayAfter, dayBefore, FinancialPeriodError, nativeClosePeriods, resolveFinancialPeriod, shiftMonths, type FinancialPeriod } from "../financial-period.js";
+import { dayAfter, dayBefore, FinancialPeriodError, isPostedLegacyClose, movesPostedResult, nativeClosePeriods, resolveFinancialPeriod, shiftMonths, type FinancialPeriod } from "../financial-period.js";
 
 type PostingType = "D" | "C";
 type LiabilityClass = "current" | "non_current" | "manual_review";
@@ -87,6 +88,8 @@ interface StatementLine {
 }
 
 interface UnresolvedItems {
+  /** All unresolved source rows, including those omitted from the capped lists. */
+  review_sha256: string;
   unconfirmed_journals: {
     count: number;
     items: Array<{ id: number; date: string; title: string | undefined }>;
@@ -194,8 +197,18 @@ export interface YearEndCloseAnalysis {
   warnings: string[];
 }
 
+function blockingEmtaFindings(findings: readonly EmtaCitDoubleExpenseFinding[] = []) {
+  return findings.filter(f => f.confidence === "matched_dividend_tax" || f.confidence === "correction_pending_registration" || f.confidence === "correction_outside_period");
+}
+
+function emtaCloseHold(findings: readonly EmtaCitDoubleExpenseFinding[] = []) {
+  const outside = findings.find(f => f.outside_correction);
+  if (outside) return emtaCitDoubleExpenseWarning(outside);
+  return "Review the matched EMTA double expense with the accountant. Check any existing correction draft before booking another. Resolve and register the correction if appropriate, then prepare the close again.";
+}
+
 export interface YearEndClosePreview extends YearEndCloseAnalysis {
-  plan_handle: string;
+  plan_handle?: string;
   next_step_summary: string;
 }
 
@@ -402,6 +415,12 @@ function buildUnresolvedItems(
   );
 
   return {
+    review_sha256: createHash("sha256").update(canonicalPlanJson({
+      journals: unconfirmedJournals,
+      transactions: unconfirmedTransactions,
+      sales: unconfirmedSales,
+      purchases: unconfirmedPurchases,
+    })).digest("hex"),
     unconfirmed_journals: {
       count: unconfirmedJournals.length,
       items: unconfirmedJournals.slice(0, 20).map((journal) => ({
@@ -487,6 +506,32 @@ function resolveCloseAccounts(accounts: Account[], reserveOverride?: number): Cl
   };
 }
 
+/** First open date for the month-end EMTA check. Carry earlier findings until
+ * an actual close, never just an inferred anniversary or 1 January. Keep the
+ * month containing the closing date reviewable in its own checklist. */
+export function openBooksStart(accounts: Account[], journals: Journal[], monthStart: string, monthEnd: string): string {
+  const ids = resolveCloseAccounts(accounts);
+  // The transfer dated in this month can name a period that ended last month.
+  const registered = journals.filter(j => j.registered === true && !j.is_deleted &&
+    !isOpeningBalanceJournal(j) && j.effective_date <= monthEnd);
+  let start = "0001-01-01";
+  for (const { to } of nativeClosePeriods(registered, ids)) {
+    if (to < monthStart && to >= start) start = dayAfter(to);
+  }
+  for (const journal of registered) {
+    const date = journal.effective_date;
+    if (date < start || date >= monthStart) continue;
+    const year = Number(date.slice(0, 4));
+    const namedResult = journal.document_number === yearEndResultDocumentNumber(year);
+    if (((namedResult || date.endsWith("-12-31")) && !isNumberedForOtherYear(journal, year) &&
+          isResultEntryShape(journal, ids) && movesPostedResult(journal, ids)) ||
+        isPostedLegacyClose(journal, year, ids)) {
+      start = dayAfter(date);
+    }
+  }
+  return start;
+}
+
 /**
  * The resolved financial year containing `date` (the year it ends in, as the
  * year-end tools name it), or undefined when no year can be resolved without
@@ -501,7 +546,7 @@ export async function resolveFinancialYearContaining(api: ApiContext, date: stri
       const period = resolveFinancialPeriod({ year, journals, accounts: ids });
       if (period.from <= date && date <= period.to) return { year, period };
     } catch (error) {
-      if (error instanceof FinancialPeriodError) return undefined;
+      if (error instanceof FinancialPeriodError) continue;
       throw error;
     }
   }
@@ -1053,7 +1098,9 @@ async function analyzeYearEndClose(
     ? "mismatch"
     : existing.legacy.length > 0 ? "legacy_yecl" : resultJournals.length > 0 ? "exists" : resultProposal ? "proposed" : "not_needed";
   const anythingBooked = resultEntryBooked || transferJournals.length > 0 || offDateCandidates.length > 0;
-  const complete = (resultState === "exists" || resultState === "legacy_yecl" || resultState === "not_needed") &&
+  const pendingCloseIds = [...new Set([...existing.legacy, ...resultJournals, ...transferJournals]
+    .filter(j => j.registered !== true).map(j => j.id ?? "?"))];
+  const complete = pendingCloseIds.length === 0 && (resultState === "exists" || resultState === "legacy_yecl" || resultState === "not_needed") &&
     (transferState === "exists" || transferState === "not_needed");
   const closeStatus: YearEndCloseAnalysis["close_status"]["status"] = !anythingBooked
     ? (resultProposal || transferProposal ? "open" : "nothing_to_close")
@@ -1067,9 +1114,12 @@ async function analyzeYearEndClose(
       "delete it and re-run prepare_year_end_close.",
     );
   }
+  if (pendingCloseIds.length) {
+    warnings.push(`The ${year} close is incomplete. Closing drafts ${pendingCloseIds.join(", ")} are unregistered. Review them before confirming. Do not recreate them.`);
+  }
   if (closeStatus === "closed") {
     warnings.push(`The ${year} year-end close already exists (both RIK entries found). Nothing is booked twice.`);
-  } else if (closeStatus === "partially_closed") {
+  } else if (closeStatus === "partially_closed" && (!pendingCloseIds.length || blockedEntries.length || resultProposal || transferProposal)) {
     warnings.push(blockedEntries.length > 0
       ? `The ${year} year-end close is partially booked and needs correction; see blocked_entries.`
       : `The ${year} year-end close is partially booked; only the missing entry is proposed.`);
@@ -1101,7 +1151,7 @@ async function analyzeYearEndClose(
     warnings.push(`Balance sheet does not balance at ${to}. Difference: ${balanceDifference} EUR.`);
   }
   const emtaCitFindings = detectEmtaCitDoubleExpense({
-    journals: allJournals, accounts: resolveEmtaCitAccounts(accounts), dateFrom: from, dateTo: to,
+    journals: allJournals, accounts: resolveEmtaCitAccounts(accounts), dateFrom: from, dateTo: to, checkCorrectionPeriod: true,
   });
   warnings.push(...emtaCitFindings.map(emtaCitDoubleExpenseWarning));
 
@@ -1123,6 +1173,7 @@ async function analyzeYearEndClose(
   // a native close: the status must not advertise what execute refuses.
   const hasExecutableProposal = proposedJournalEntries.some((proposal) => proposal.auto_executable && Math.abs(proposal.totals.difference) < 0.01);
   const executeRefusal = !hasExecutableProposal ? null
+    : blockingEmtaFindings(emtaCitFindings).length ? emtaCloseHold(emtaCitFindings)
     : nativeBooked
       ? "e-arveldaja's own year-end close is booked for this financial year; execute_year_end_close books nothing beside it (native_year_end_close_exists). Check the closing journals in e-arveldaja."
       : options.annualReportOutsideEArveldaja !== true
@@ -1132,6 +1183,7 @@ async function analyzeYearEndClose(
   const canExecute = hasExecutableProposal && executeRefusal === null;
 
   const recommendedToExecute = canExecute &&
+    pendingCloseIds.length === 0 &&
     blockedEntries.length === 0 &&
     unresolvedItems.total_issues === 0 &&
     Math.abs(balanceDifference) < 0.01;
@@ -1991,14 +2043,9 @@ function closeFingerprint(analysis: YearEndCloseAnalysis): string {
     blocked_entries: analysis.blocked_entries,
     close_status: analysis.close_status,
     balance_sheet_check: analysis.balance_sheet_check,
-    // OCR wrappers contain random delimiters; bind the material source fields,
-    // never the rendered titles, invoice numbers or client labels.
-    unresolved_items: {
-      journals: analysis.unresolved_items.unconfirmed_journals.items.map(({ id, date }) => ({ id, date })),
-      transactions: analysis.unresolved_items.unconfirmed_transactions.items.map(({ id, date, amount }) => ({ id, date, amount })),
-      sales: analysis.unresolved_items.unconfirmed_sale_invoices.items.map(({ id, gross }) => ({ id, gross })),
-      purchases: analysis.unresolved_items.unconfirmed_purchase_invoices.items.map(({ id, gross }) => ({ id, gross })),
-    },
+    unresolved_items: analysis.unresolved_items.review_sha256,
+    emta_holds: blockingEmtaFindings(analysis.emta_cit_double_expense)
+      .map(f => [f.emta_journal_id, f.correction_draft_id ?? null, f.outside_correction ?? null, f.confidence, f.amount]),
     existing_journals: analysis.existing_year_end_close_journals.map(({ id, kind, date, registered }) => ({ id, kind, date, registered })),
   });
 }
@@ -2096,7 +2143,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
     "unresolved items, balance check, existing-close detection, and " +
     "the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. " +
     "Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. " +
-    "Returns a single-use plan_handle for execution after owner approval; changed options or proposals require a new preview.",
+    "Matched EMTA double expenses hold approval. Otherwise returns a single-use plan_handle. Changed options or proposals require a new preview.",
     { ...yearShape, ...closeOptionsShape },
     { ...readOnly, title: "Prepare Year-End Close" },
     async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja }) => {
@@ -2120,7 +2167,8 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       }
       const dimensionErrors = await validateCloseProposalDimensions(api, analysis);
       if (dimensionErrors.length > 0) return toolError({ error: "Account validation failed", details: dimensionErrors, note: "Nothing was written." });
-      const planHandle = runtimeSafetyContext.planStore.issue(YEAR_END_CLOSE_PLAN_DOMAIN, {
+      const emtaHeld = blockingEmtaFindings(analysis.emta_cit_double_expense).length > 0;
+      const planHandle = emtaHeld ? undefined : runtimeSafetyContext.planStore.issue(YEAR_END_CLOSE_PLAN_DOMAIN, {
         normalizedArgs: closeNormalizedArgs(year, options),
         sourceIdentities: [],
         liveSnapshot: { year, period: { ...analysis.period } },
@@ -2134,8 +2182,8 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       });
       const preview: YearEndClosePreview = {
         ...analysis,
-        plan_handle: planHandle,
-        next_step_summary: analysis.native_year_end_close.status === "booked"
+        ...(planHandle ? { plan_handle: planHandle } : {}),
+        next_step_summary: emtaHeld ? emtaCloseHold(analysis.emta_cit_double_expense) : analysis.native_year_end_close.status === "booked"
           ? "e-arveldaja's own year-end close is booked for this financial year: do not book closing entries here. Show the readiness check (unresolved items, accrual review, the native close and any possible duplicates) to the owner."
           : options.annualReportOutsideEArveldaja
             ? "Fallback for an annual report prepared outside e-arveldaja: show the proposed closing entries and review items to the owner. After approval call execute_year_end_close with confirm=true, annual_report_outside_e_arveldaja=true, this single-use plan_handle and the same year and options. Changes require a fresh preview; journals remain drafts for separate registration."
@@ -2247,6 +2295,9 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         }
         const dimensionErrors = await validateCloseProposalDimensions(api, analysis, true);
         if (dimensionErrors.length > 0) return toolError({ error: "Account validation failed", details: dimensionErrors, note: "Nothing was written." });
+        if (blockingEmtaFindings(analysis.emta_cit_double_expense).length) {
+          return refuseClosePlan("emta_double_expense", emtaCloseHold(analysis.emta_cit_double_expense));
+        }
         const approved = boundPlan.privatePayload as { fingerprint?: unknown } | null;
         if (approved?.fingerprint !== closeFingerprint(analysis)) {
           return refuseClosePlan("plan_drift", "The closing entries or review items changed after the approved preview. Run prepare_year_end_close again and obtain approval.");

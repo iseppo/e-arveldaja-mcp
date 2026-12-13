@@ -19,7 +19,7 @@ import {
   renderWiseFailure,
   renderWiseImportCompact,
   renderWiseImportFull,
-  simpleWiseFailureFromCode,
+  renderWiseOperationFailure,
   wiseDigestInputRejection,
   type WiseImportRenderData,
 } from "../wise/presenter.js";
@@ -60,7 +60,7 @@ export function registerWiseImportTools(
     executeRequested: boolean,
     planHandle: string | undefined,
   ) {
-    if (!outcome.ok) return renderWiseFailure(simpleWiseFailureFromCode(outcome.error.code));
+    if (!outcome.ok) return renderWiseOperationFailure(outcome.error);
     if (!useCompactWise()) return renderWiseImportFull(outcome.value);
     if (!executeRequested) {
       return compactResponse(renderWiseImportCompact({ data: outcome.value }));

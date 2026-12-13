@@ -36,7 +36,9 @@ import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import { camtContainmentIdentity, camtDuplicateStructuredCorroborators, camtMovementIdentity, storedBankReferenceLookupKey } from "../camt/duplicate-identity.js";
 import { recordRetainedCamtStatements } from "../camt/statement-context.js";
 import { createAccountingOperations } from "../accounting-operations.js";
-import { ownerExpenseQuestionEffect, type ReviewGuidance } from "../estonian-accounting-guidance.js";
+import { buildOwnerExpenseVatReviewGuidance, ownerExpenseQuestionEffect, Q_OWNER_CAR_M1, Q_OWNER_CAR_PRIVATE_USE_EXCLUDED, type ReviewGuidance } from "../estonian-accounting-guidance.js";
+import { isStrictDate } from "../strict-date.js";
+import { ownerReceiptKey, ownerReceiptHold, ownerPurchaseHold, withOwnerReceiptLock } from "../receipts/owner-booking.js";
 import {
   getAccountingRulesPath,
   hasAnyAutoBookingRuleActionField,
@@ -65,8 +67,16 @@ import {
 } from "./camt-review-acknowledgement-action.js";
 import { isAcknowledgeableCamtReviewCode, isCamtAckRefusalCode } from "../camt/review-acknowledgement.js";
 import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtime-safety-context.js";
-import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
-import { captureFileInputSnapshot, type FileInputSnapshot } from "../file-input-snapshot.js";
+import { FILE_REFERENCE_OPERATIONS, FileReferenceStoreError, type IssueFileReferenceInput } from "../file-reference-store.js";
+import {
+  captureFileInputSnapshot, capturePlanBoundFileInputSnapshot, FileInputSnapshotError,
+  planBoundFileReference, storedSourceBindings, type FileInputSnapshot,
+} from "../file-input-snapshot.js";
+import { INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE, materializeSnapshot } from "../documents/operations.js";
+import { parseDocument } from "../document-parser.js";
+import { decimalShiftWarning } from "../ocr-decimal-shift.js";
+import { pageCoverageGap } from "./document-text-hazards.js";
+import { extractReceiptFieldsFromText } from "./receipt-extraction.js";
 import { CAMT_MAX_FILE_SIZE, normalizeAccountIdentity } from "../camt/executor.js";
 import { camtDateDay, countCamtStatements, preflightCamt053Xml } from "../camt/parser.js";
 import { groupCamtStatementFiles, type CamtStatementFingerprint } from "../camt/statement-duplicates.js";
@@ -744,9 +754,34 @@ function lightyearToolsVisible(exposure: ToolExposureConfig): boolean {
     isToolVisibleForProfile("book_lightyear_trades", profile);
 }
 
+interface InboxReferenceContext {
+  fileReferenceStore: { issue(input: IssueFileReferenceInput): string | undefined };
+}
+
+/** Per response so a full store never hides the scan or fails a later request. */
+function inboxReferences(context: RuntimeSafetyContext) {
+  let full = false;
+  return {
+    fileReferenceStore: {
+      issue(input: IssueFileReferenceInput) {
+        try {
+          return context.fileReferenceStore.issue(input, { refreshNearExpiry: true });
+        } catch (error) {
+          if (!(error instanceof FileReferenceStoreError && error.code === "file_reference_capacity_exceeded")) throw error;
+          full = true;
+          return undefined;
+        }
+      },
+    },
+    note(): { file_references_note?: string } {
+      return full ? { file_references_note: "File reference capacity reached. Some files have no reference. Wait up to ten minutes and rescan before acting on them." } : {};
+    },
+  };
+}
+
 function publicLightyearFile(
   file: LightyearFileCandidate,
-  runtimeSafetyContext: RuntimeSafetyContext,
+  runtimeSafetyContext: InboxReferenceContext,
   toolsVisible: boolean,
 ): InboxLightyearFilePayload {
   return {
@@ -1212,7 +1247,7 @@ export interface BlockedRecommendedAction {
 
 export function projectPublicRecommendedSteps(
   rawSteps: RecommendedStep[],
-  runtimeSafetyContext: RuntimeSafetyContext,
+  runtimeSafetyContext: InboxReferenceContext,
   exposure: ToolExposureConfig,
   digestBindings: ReadonlyMap<string, string>,
 ): { steps: RecommendedStep[]; blocked?: BlockedRecommendedAction } {
@@ -1238,6 +1273,7 @@ export function projectPublicRecommendedSteps(
       ? { ...legacyStep, tool: bankRemap.tool, suggested_args: bankRemap.args }
       : legacyStep;
     const publicStep = publicRecommendedStep(normalizedStep, guidedBankFacade, runtimeSafetyContext, digestBindings);
+    if ("file_ref" in publicStep.suggested_args && !publicStep.suggested_args.file_ref) continue;
     const projected = projectActionForCurrentProfile({
       kind: "tool_call",
       label: publicStep.purpose,
@@ -1307,7 +1343,7 @@ function blockedProjectionFields(blocked: BlockedRecommendedAction): Record<stri
 
 function publicInboxFile(
   file: InboxFileCandidate,
-  runtimeSafetyContext: RuntimeSafetyContext,
+  runtimeSafetyContext: InboxReferenceContext,
   operation: string,
 ): Record<string, unknown> {
   return {
@@ -1335,7 +1371,7 @@ function publicInboxFile(
 
 function publicReceiptFolder(
   folder: ReceiptFolderCandidate,
-  runtimeSafetyContext: RuntimeSafetyContext,
+  runtimeSafetyContext: InboxReferenceContext,
 ): Record<string, unknown> {
   return {
     display_path: sandboxExternalText(folder.path),
@@ -1353,7 +1389,7 @@ function publicReceiptFolder(
 function publicRecommendedStep(
   step: RecommendedStep,
   guided: boolean,
-  runtimeSafetyContext: RuntimeSafetyContext,
+  runtimeSafetyContext: InboxReferenceContext,
   digestBindings: ReadonlyMap<string, string>,
 ): RecommendedStep {
   const suggestedArgs = publicSuggestedArgs(step.tool, guided, step.suggested_args, runtimeSafetyContext, digestBindings);
@@ -1382,7 +1418,7 @@ function publicSuggestedArgs(
   tool: string,
   guided: boolean,
   args: Record<string, unknown>,
-  runtimeSafetyContext: RuntimeSafetyContext,
+  runtimeSafetyContext: InboxReferenceContext,
   // Paths whose reference must be bound to the scanned bytes (a kept CAMT file
   // standing in for byte-identical copies).
   digestBindings: ReadonlyMap<string, string>,
@@ -1532,7 +1568,7 @@ function receiptReviewDetailHint(): string {
 
 function projectResolverInput(
   resolverInput: Record<string, unknown>,
-  runtimeSafetyContext: RuntimeSafetyContext,
+  runtimeSafetyContext: InboxReferenceContext,
 ): { resolver_input: Record<string, unknown>; source_documents: string[] } {
   // A receipt review carries the batch row; emit its compact review projection
   // (no OCR text, provenance or candidate lists) instead of the whole row.
@@ -1549,7 +1585,7 @@ function projectResolverInput(
   if (file && rawPath) {
     const projectedItem = recordAt(projected, "item") ?? {};
     const projectedFile = recordAt(projectedItem, "file") ?? {};
-    const { path: _rawPath, name: _rawName, ...fileMetadata } = projectedFile;
+    const { path: _rawPath, name: _rawName, sha256: _digest, ...fileMetadata } = projectedFile;
     projectedItem.file = {
       ...fileMetadata,
       display_path: sandboxExternalText(rawPath),
@@ -1558,6 +1594,7 @@ function projectResolverInput(
         canonicalPath: rawPath,
         kind: "file",
         operation: FILE_REFERENCE_OPERATIONS.receipt,
+        expectedSha256: stringAt(file, "sha256"),
       }),
     };
     projected.item = projectedItem;
@@ -1572,7 +1609,7 @@ function publicFollowUp<T extends {
   follow_up_questions?: string[];
   policy_hint?: string;
   resolver_input?: Record<string, unknown>;
-}>(item: T, runtimeSafetyContext: RuntimeSafetyContext): T & { source_documents?: string[] } {
+}>(item: T, runtimeSafetyContext: InboxReferenceContext): T & { source_documents?: string[] } {
   const resolverProjection = item.resolver_input
     ? projectResolverInput(item.resolver_input, runtimeSafetyContext)
     : undefined;
@@ -1593,7 +1630,7 @@ function publicFollowUp<T extends {
 
 function buildPreparedInboxPayload(
   prepared: PreparedInboxData,
-  runtimeSafetyContext: RuntimeSafetyContext,
+  runtimeSafetyContext: InboxReferenceContext,
   exposure: ToolExposureConfig = getToolExposureConfig(),
 ): Record<string, unknown> {
   // Project every caller-facing structured action through the selected profile
@@ -2352,7 +2389,9 @@ async function buildAccountingInboxScanResponse(
   exposure: ToolExposureConfig = getToolExposureConfig(),
 ): Promise<{ content: Array<{ type: "text"; text: string }> }> {
   const prepared = await prepareAccountingInbox(api, runtimeSafetyContext, params);
-  const payload = buildPreparedInboxPayload(prepared, runtimeSafetyContext, exposure);
+  const references = inboxReferences(runtimeSafetyContext);
+  const payload = buildPreparedInboxPayload(prepared, references, exposure);
+  Object.assign(payload, references.note());
 
   return {
     content: [{
@@ -2385,26 +2424,27 @@ async function buildAccountingInboxDryRunResponse(
   // A step of a CAMT / Wise tool gets its file reference the way detected_inputs
   // does (bank_input on guided profiles); the step keeps naming the tool that ran.
   const guided = isGuidedProfile(currentToolProfile());
+  const references = inboxReferences(runtimeSafetyContext);
   const publicStepResult = (step: typeof autopilot.executed_steps[number]) => ({
     ...step,
     purpose: sandboxExternalText(step.purpose),
     summary: sandboxExternalText(step.summary),
-    suggested_args: publicSuggestedArgs(step.tool, guided, step.suggested_args, runtimeSafetyContext, prepared.camtDigestBindings),
+    suggested_args: publicSuggestedArgs(step.tool, guided, step.suggested_args, references, prepared.camtDigestBindings),
     source_documents: publicSourceDocuments(step.suggested_args),
   });
   const publicAutopilot: Record<string, unknown> = {
     ...autopilot,
     executed_steps: autopilot.executed_steps.map(publicStepResult),
     skipped_steps: autopilot.skipped_steps.map(publicStepResult),
-    needs_one_decision: autopilot.needs_one_decision.map(item => publicFollowUp(item, runtimeSafetyContext)),
-    needs_accountant_review: autopilot.needs_accountant_review.map(item => publicFollowUp(item, runtimeSafetyContext)),
+    needs_one_decision: autopilot.needs_one_decision.map(item => publicFollowUp(item, references)),
+    needs_accountant_review: autopilot.needs_accountant_review.map(item => publicFollowUp(item, references)),
   };
-  const preparedPayload = buildPreparedInboxPayload(prepared, runtimeSafetyContext, exposure);
+  const preparedPayload = buildPreparedInboxPayload(prepared, references, exposure);
   preparedPayload.next_question = autopilot.next_question
-    ? publicFollowUp(autopilot.next_question, runtimeSafetyContext)
+    ? publicFollowUp(autopilot.next_question, references)
     : undefined;
   const nextProjection = autopilot.next_recommended_action
-    ? projectPublicRecommendedSteps([autopilot.next_recommended_action], runtimeSafetyContext, exposure, prepared.camtDigestBindings)
+    ? projectPublicRecommendedSteps([autopilot.next_recommended_action], references, exposure, prepared.camtDigestBindings)
     : { steps: [] as RecommendedStep[] };
   const nextRecommendedAction = nextProjection.steps[0];
   if (!isRecord(preparedPayload.blocker)) {
@@ -2415,8 +2455,10 @@ async function buildAccountingInboxDryRunResponse(
     }
   }
   publicAutopilot.next_recommended_action = preparedPayload.next_recommended_action;
+  Object.assign(preparedPayload, references.note());
 
   const payload = {
+    ...references.note(),
     prepared_inbox: preparedPayload,
     autopilot: publicAutopilot,
     ...(isRecord(preparedPayload.blocker)
@@ -2643,6 +2685,7 @@ interface OwnerExpenseMissingAnswer {
 }
 
 interface OwnerExpenseAnswers {
+  decisions: Record<string, boolean>;
   // Present only when every required booking field is supplied.
   params?: OwnerExpenseReimbursementParams;
   missing: OwnerExpenseMissingAnswer[];
@@ -2674,18 +2717,29 @@ function ownerExpenseQuestionId(question: string): string {
 // Read the owner-expense answers from item.owner_expense and list what is still
 // missing. A needs_answers item reaches ready exactly when `missing` and
 // `blocked` are both empty.
-function readOwnerExpenseAnswers(reviewItem: Record<string, unknown>, followUpQuestions: readonly string[]): OwnerExpenseAnswers {
+async function readOwnerExpenseAnswers(api: ApiContext | undefined, reviewItem: Record<string, unknown>, supplied: readonly string[]): Promise<OwnerExpenseAnswers> {
   const item = recordAt(reviewItem, "item");
   const oe = (item !== undefined ? recordAt(item, "owner_expense") : undefined) ?? {};
 
   const owner_client_id = numberAt(oe, "owner_client_id");
-  const effective_date = stringAt(oe, "effective_date");
+  const rawDate = stringAt(oe, "effective_date");
+  const effective_date = rawDate && isStrictDate(rawDate) ? rawDate : undefined;
   const description = stringAt(oe, "description");
   const net_amount = numberAt(oe, "net_amount");
   const vat_rate = numberAt(oe, "vat_rate");
   const expense_account = numberAt(oe, "expense_account");
   const payable_account = numberAt(oe, "payable_account");
   const vat_deduction_mode = parseVatDeductionMode(stringAt(oe, "vat_deduction_mode"));
+  const followUpQuestions = [...supplied];
+  if (api && expense_account !== undefined) {
+    const account = (await api.readonly.getAccounts({ fresh: true })).find(entry => entry.id === expense_account);
+    const derived = buildOwnerExpenseVatReviewGuidance({
+      description: desandboxText(description ?? ""),
+      accountName: account?.name_est ?? account?.name_eng,
+    });
+    const known = new Set(supplied.map(ownerExpenseQuestionId));
+    followUpQuestions.push(...derived.follow_up_questions.filter(question => !known.has(ownerExpenseQuestionId(question))));
+  }
   const required: Record<string, unknown> = {
     owner_client_id, effective_date, description, net_amount, vat_rate, expense_account, payable_account,
   };
@@ -2700,6 +2754,7 @@ function readOwnerExpenseAnswers(reviewItem: Record<string, unknown>, followUpQu
   // the VAT deduction, or blocks. A question without server semantics blocks
   // on "no" (conservative); a "yes" to it proceeds.
   const questionAnswers = recordAt(oe, "question_answers") ?? {};
+  const decisions: Record<string, boolean> = {};
   const blocked: OwnerExpenseMissingAnswer[] = [];
   const vatLimiting: OwnerExpenseMissingAnswer[] = [];
   const vatExcluded: OwnerExpenseMissingAnswer[] = [];
@@ -2711,7 +2766,8 @@ function readOwnerExpenseAnswers(reviewItem: Record<string, unknown>, followUpQu
       missing.push({ ...entry, expected_answer: OWNER_EXPENSE_QUESTION_ANSWER_SHAPE });
       continue;
     }
-    const semantics = ownerExpenseQuestionEffect(desandboxText(question));
+    decisions[questionId] = decision;
+    const semantics = ownerExpenseQuestionEffect(desandboxText(question).trim());
     const effect = decision
       ? semantics?.on_true ?? "proceed"
       : semantics?.on_false ?? "block";
@@ -2741,7 +2797,7 @@ function readOwnerExpenseAnswers(reviewItem: Record<string, unknown>, followUpQu
     net_amount === undefined || vat_rate === undefined || expense_account === undefined ||
     payable_account === undefined
   ) {
-    return { missing, blocked };
+    return { missing, blocked, decisions };
   }
 
   const vat_amount = numberAt(oe, "vat_amount");
@@ -2754,6 +2810,7 @@ function readOwnerExpenseAnswers(reviewItem: Record<string, unknown>, followUpQu
   return {
     missing,
     blocked,
+    decisions,
     params: {
       owner_client_id,
       effective_date,
@@ -2791,12 +2848,18 @@ async function missingDimensionAnswers(api: ApiContext, params: OwnerExpenseReim
   return missing;
 }
 
-// The drift-binding fingerprint IS the resolved effective journal projection —
-// post-desandbox, post-default, post-validation: the ACTUAL write model, not the
-// raw caller params. Prepare binds exactly this; execute re-derives it from fresh
-// live state and byte-compares. So a changed VAT deduction mode, payable account,
-// VAT account, or any posting between prepare and execute surfaces as plan_drift
-// with zero mutation, and the operator approves the very journal that gets booked.
+function replacementJournal(reviewItem: Record<string, unknown>) {
+  const owner = recordAt(recordAt(reviewItem, "item") ?? {}, "owner_expense");
+  return owner ? numberAt(owner, "replaces_deleted_journal_id") : undefined;
+}
+
+function exceedsCarCap(answers: OwnerExpenseAnswers, projection: OwnerExpenseJournalProjection) {
+  return answers.decisions[ownerExpenseQuestionId(Q_OWNER_CAR_M1)] === true &&
+    answers.decisions[ownerExpenseQuestionId(Q_OWNER_CAR_PRIVATE_USE_EXCLUDED)] === false &&
+    Math.round(100 * projection.deductible_vat_amount) * 2 > Math.round(100 * projection.vat_amount);
+}
+
+// Bind the effective post-validation journal and rederive it from fresh state before writing.
 function ownerExpenseProjectionFingerprint(projection: OwnerExpenseJournalProjection): PlanRecord {
   return stripUndefinedDeep({ action: "owner_expense_reimbursement", ...projection }) as PlanRecord;
 }
@@ -2838,9 +2901,8 @@ function ownerExpenseBookingPreview(projection: OwnerExpenseJournalProjection): 
   };
 }
 
-// #65: a receipt the batch held because a page was not read (page_coverage_incomplete,
-// in its confidence signals or notes) is never prepared or booked as an owner expense:
-// the answered VAT/business-use questions say nothing about the unread page.
+// The original batch's hold remains binding. Omitted notes cannot prove coverage:
+// independently parse the receipt before issuing a handle and again before booking.
 function ownerExpensePageCoverageHeld(reviewItem: Record<string, unknown>): boolean {
   const item = recordAt(reviewItem, "item");
   if (item === undefined) return false;
@@ -2872,6 +2934,99 @@ function ownerExpenseLowFieldOcrWarning(reviewItem: Record<string, unknown>): st
 
 const OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE = "This receipt was held because not every page of its document was read (page_coverage_incomplete). Answering the VAT or business-use questions does not clear that. Re-read the whole document (rerun receipt_batch on the complete file) and review the fresh result before preparing an owner-expense journal. Nothing was prepared or written.";
 
+async function checkOwnerExpenseReceipt(
+  reviewItem: Record<string, unknown>, runtime: RuntimeSafetyContext, approved?: ExecutionPlanInput,
+): Promise<{ identity: PlanRecord; digest: string; binding: PlanRecord; evidence: OwnerReceiptEvidence; warning?: string; decimalWarning?: string } | { error: CallToolResult }> {
+  const file = recordAt(recordAt(reviewItem, "item") ?? {}, "file") ?? {};
+  const ref = stringAt(file, "file_ref");
+  // Never recover from a stale or wrong-scope reference via a display path.
+  const unavailable = () => ({ error: ownerExpenseError("owner_expense_source_unavailable",
+    "Could not verify the original receipt. For an expired reference rerun receipt_batch in dry_run mode on the same folder. Verify the fresh receipt against the original before carrying answers to its new item.file.file_ref. If the reference store is at capacity, wait up to ten minutes and review a smaller selection. Nothing was booked.") });
+  const drift = () => ({ error: ownerExpenseError("plan_drift",
+    "The receipt, extracted values or OCR warnings changed after preparation. Review the original and prepare the journal again.") });
+  if (ref === undefined && file.file_reference_capacity_exceeded === true) {
+    return { error: ownerExpenseError("file_reference_capacity_exceeded",
+      "The receipt has no bound reference. Wait up to ten minutes and rerun receipt_batch for a smaller selection before preparing this journal.") };
+  }
+  if (!ref || file.path !== undefined) return unavailable();
+  const source = { file_ref: ref };
+  const operation = FILE_REFERENCE_OPERATIONS.receipt;
+  try {
+    // At prepare, only a content-bound receipt from a server review qualifies.
+    // At execute, only that exact reference can use its private plan binding.
+    const stored = storedSourceBindings(approved?.privatePayload)[0];
+    if (approved) {
+      if (!isRecord(stored) || stored.file_ref !== ref || approved.sourceIdentities.length !== 1) return drift();
+    } else if (!runtime.fileReferenceStore.resolveBound(ref, { kind: "file", operation }).expectedSha256) {
+      return unavailable();
+    }
+    const snapshot = await capturePlanBoundFileInputSnapshot(source, stored, {
+      runtimeSafetyContext: runtime, operation,
+      allowedExtensions: INVOICE_DOCUMENT_EXTENSIONS, maxSize: MAX_INVOICE_DOCUMENT_SIZE,
+    });
+    if (approved && canonicalPlanJson(approved.sourceIdentities[0]!.source) !== canonicalPlanJson(snapshot.identity)) {
+      return drift();
+    }
+    const binding = planBoundFileReference(source, snapshot, operation);
+    if (!binding) return unavailable();
+    const material = await materializeSnapshot(snapshot, source, runtime);
+    try {
+      const parsed = await parseDocument(material.path);
+      if (!parsed.result?.pages?.length || parsed.ocrPartialFailure || pageCoverageGap(parsed)) {
+        return { error: ownerExpenseError("page_coverage_incomplete", OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE) };
+      }
+      const extracted = extractReceiptFieldsFromText(parsed.text, material.fileName, {
+        textItems: parsed.result.pages.flatMap(page =>
+          (page.textItems ?? []).map(item => ({ ...item, pageNum: page.pageNum }))),
+      });
+      if (extracted.currency_issue) {
+        return { error: ownerExpenseError("foreign_currency_unsupported",
+          extracted.currency_issue === "conflict"
+            ? "The receipt shows conflicting currencies. Resolve the original amounts before booking. Nothing was booked."
+            : "The receipt names an unsupported currency. This continuation books EUR receipts only. Nothing was booked.") };
+      }
+      const warning = extracted.low_field_ocr_confidence
+        ? creationGatingSignalWarning("low_field_ocr_confidence", extracted)
+        : ownerExpenseLowFieldOcrWarning(reviewItem);
+      const decimalWarning = decimalShiftWarning(extracted)?.message;
+      const evidence = {
+        total_gross: extracted.total_gross ?? null, total_net: extracted.total_net ?? null,
+        total_vat: extracted.total_vat ?? null, invoice_date: extracted.invoice_date ?? null,
+        currency: extracted.currency ?? null,
+      };
+      const identity = { source: { ...snapshot.identity }, evidence, warning: warning ?? null, decimalWarning: decimalWarning ?? null };
+      if (approved && canonicalPlanJson(approved.sourceIdentities[0]) !== canonicalPlanJson(identity)) return drift();
+      return { identity, digest: snapshot.identity.digest_sha256, binding, evidence, warning, decimalWarning };
+    } finally {
+      await material.cleanup();
+    }
+  } catch (error) {
+    if (error instanceof FileInputSnapshotError && error.code === "file_input_changed" && approved) return drift();
+    if (error instanceof FileReferenceStoreError || error instanceof FileInputSnapshotError) return unavailable();
+    return { error: ownerExpenseError("owner_expense_read_failed",
+      "Could not read the receipt or extract its fields. Check the document and rerun the receipt review. Nothing was booked.") };
+  }
+}
+
+export interface OwnerReceiptEvidence {
+  total_gross: number | null;
+  total_net: number | null;
+  total_vat: number | null;
+  invoice_date: string | null;
+  currency: string | null;
+}
+
+function ownerExpenseReceiptMismatches(receipt: OwnerReceiptEvidence, journal: OwnerExpenseJournalProjection): string[] {
+  // Compare the full printed VAT. Deductibility changes the debit split only.
+  const differences: string[] = [];
+  if (receipt.total_gross !== null && receipt.total_gross !== journal.total) differences.push("gross");
+  if (receipt.total_net !== null && receipt.total_net !== journal.net_amount) differences.push("net");
+  if (receipt.total_vat !== null && receipt.total_vat !== journal.vat_amount) differences.push("VAT");
+  if (receipt.invoice_date !== null && receipt.invoice_date !== journal.journal_date) differences.push("date");
+  if (receipt.currency !== null && receipt.currency !== journal.currency) differences.push("currency");
+  return differences;
+}
+
 function ownerExpenseError(code: string, message: string): CallToolResult {
   return {
     content: [{
@@ -2894,6 +3049,28 @@ function ownerExpenseNotServerExecutableResponse(): CallToolResult {
   };
 }
 
+export interface OwnerExpenseApprovalPayload {
+  review_type: "receipt_review";
+  status: "ready_for_approval";
+  recommendation: ReviewResolutionResult["recommendation"];
+  compliance_basis: ReviewResolutionResult["compliance_basis"];
+  plan_handle: string;
+  receipt_evidence: OwnerReceiptEvidence;
+  replaces_deleted_journal_id?: number;
+  receipt_evidence_warning?: string;
+  low_field_ocr_confidence_warning?: string;
+  ocr_decimal_shift_warning?: string;
+  proposed_action: {
+    type: "owner_expense_reimbursement";
+    server_executable: true;
+    execute_via: { tool: "continue_accounting_workflow"; action: "execute_review_action" };
+    booking_preview: ReturnType<typeof ownerExpenseBookingPreview>;
+    approval_required: true;
+  };
+  next_step_summary: string;
+  assistant_guidance: typeof reviewActionAssistantGuidance;
+}
+
 // action='prepare_action' for a param-bearing owner-expense item: resolve the
 // FULL effective journal from live state, mint a consume-once plan handle bound
 // to that exact projection, and return the whole journal on the approval card.
@@ -2910,7 +3087,7 @@ async function buildOwnerExpenseContinuationPrepareResponse(
     return ownerExpenseError("page_coverage_incomplete", OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE);
   }
   const resolution = resolveReviewItemPlan(reviewItem);
-  const answers = readOwnerExpenseAnswers(reviewItem, resolution.unresolved_questions);
+  const answers = await readOwnerExpenseAnswers(api, reviewItem, resolution.unresolved_questions);
   const ocrWarning = ownerExpenseLowFieldOcrWarning(reviewItem);
   const ocrWarningField = ocrWarning !== undefined ? { low_field_ocr_confidence_warning: ocrWarning } : {};
   // Recommendation/compliance text and the review questions are echoed from the
@@ -2955,18 +3132,33 @@ async function buildOwnerExpenseContinuationPrepareResponse(
   if (dimensionAnswers.length > 0) return needsAnswers(dimensionAnswers);
   const projected = await computeOwnerExpenseJournalProjection(api, params);
   if (!projected.ok) return projected.error;
-  const normalizedArgs = ownerExpenseProjectionFingerprint(projected.projection);
+  if (exceedsCarCap(answers, projected.projection)) return needsAnswers([{
+    field: "deductible_vat_amount", question: "For an M1 car with private use, enter no more than 50% of the receipt VAT. Apply any further limits before approval.",
+  }]);
+  const receipt = await checkOwnerExpenseReceipt(reviewItem, runtimeSafetyContext);
+  if ("error" in receipt) return receipt.error;
+  const mismatches = ownerExpenseReceiptMismatches(receipt.evidence, projected.projection);
+  if (mismatches.includes("currency")) return ownerExpenseError("foreign_currency_unsupported",
+    "This continuation books EUR receipts only. Have an accountant review the exchange rate and record the foreign-currency expense manually. Nothing was booked.");
+  if (mismatches.length) return ownerExpenseError("owner_expense_receipt_mismatch",
+    `The proposed journal differs from the reviewed receipt (${mismatches.join(", ")}). Check the original and resolve differences with the owner before preparing again.${mismatches.includes("VAT") ? " If rounding explains the difference, enter the full printed VAT in item.owner_expense.vat_amount." : ""} Nothing was booked.`);
+  const receiptKey = await ownerReceiptKey(api, receipt.digest);
+  const replacement = replacementJournal(reviewItem);
+  const hold = await ownerReceiptHold(receiptKey, api, replacement)
+    ?? await ownerPurchaseHold(api, receipt.digest, projected.projection);
+  if (hold) return ownerExpenseError(hold.code, hold.message);
+  const normalizedArgs = { ...ownerExpenseProjectionFingerprint(projected.projection), receiptKey, replacement: replacement ?? null, decisions: answers.decisions };
   const snapshot: PlanRecord = { ...normalizedArgs, destructive: false };
   const planInput: ExecutionPlanInput = {
     normalizedArgs,
-    sourceIdentities: [],
+    sourceIdentities: [receipt.identity],
     liveSnapshot: snapshot,
     commands: [{ id: "owner-expense-continuation", category: "owner_expense_reimbursement", reviewProjection: snapshot }],
     counts: {},
     totals: {},
     exclusions: [],
     reviews: [],
-    privatePayload: normalizedArgs,
+    privatePayload: { ...normalizedArgs, source_paths: [receipt.binding] },
   };
   const planHandle = runtimeSafetyContext.planStore.issue(OWNER_EXPENSE_CONTINUATION_DOMAIN, planInput);
 
@@ -2979,7 +3171,13 @@ async function buildOwnerExpenseContinuationPrepareResponse(
         recommendation: sandboxedResolution.recommendation,
         compliance_basis: sandboxedResolution.compliance_basis,
         plan_handle: planHandle,
-        ...ocrWarningField,
+        receipt_evidence: receipt.evidence,
+        ...(replacement !== undefined ? { replaces_deleted_journal_id: replacement } : {}),
+        ...(Object.values(receipt.evidence).includes(null) ? {
+          receipt_evidence_warning: "Fields shown as null could not be verified against the receipt. Review these fields on the original with the owner before approving.",
+        } : {}),
+        ...(receipt.warning ? { low_field_ocr_confidence_warning: receipt.warning } : {}),
+        ...(receipt.decimalWarning ? { ocr_decimal_shift_warning: receipt.decimalWarning } : {}),
         proposed_action: {
           type: "owner_expense_reimbursement",
           server_executable: true,
@@ -2989,7 +3187,7 @@ async function buildOwnerExpenseContinuationPrepareResponse(
         },
         next_step_summary: "With approval, call continue_accounting_workflow action='execute_review_action' with this plan_handle to book the owner-paid expense as an owner-payable journal.",
         assistant_guidance: reviewActionAssistantGuidance,
-      }),
+      } satisfies OwnerExpenseApprovalPayload),
     }],
   };
 }
@@ -3012,11 +3210,14 @@ async function buildOwnerExpenseExecuteResponse(
     return ownerExpenseError("page_coverage_incomplete", OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE);
   }
   const item = recordAt(reviewItem, "item");
-  const answers = readOwnerExpenseAnswers(reviewItem, (item ? reviewGuidanceFromRecord(item)?.follow_up_questions : undefined) ?? []);
-  const params = answers.params;
+  const questions = (item ? reviewGuidanceFromRecord(item)?.follow_up_questions : undefined) ?? [];
+  // Reject malformed submissions without using the account API before a
+  // handle has been consumed. Only the second pass can authorize booking.
+  const submitted = await readOwnerExpenseAnswers(undefined, reviewItem, questions);
+  const params = submitted.params;
   // The same readiness prepare enforced: an item whose review questions are
   // unanswered (or answered false) is never booked, whatever handle it carries.
-  if (params !== undefined && (answers.missing.length > 0 || answers.blocked.length > 0)) {
+  if (params !== undefined && (submitted.missing.length > 0 || submitted.blocked.length > 0)) {
     return ownerExpenseError(
       "owner_expense_answers_incomplete",
       "This owner-expense review item still has unanswered or blocking review answers. Call action='prepare_action' with the answered item first.",
@@ -3045,16 +3246,28 @@ async function buildOwnerExpenseExecuteResponse(
     const code = (error as { code?: string }).code ?? "plan_handle_invalid";
     return ownerExpenseError(code, "The reviewed owner-expense execution plan could not be consumed.");
   }
+  const receipt = await checkOwnerExpenseReceipt(reviewItem, runtimeSafetyContext, storedPlan);
+  if ("error" in receipt) return receipt.error;
+  const answers = await readOwnerExpenseAnswers(api, reviewItem, questions);
+  if (answers.missing.length || answers.blocked.length) {
+    return ownerExpenseError("owner_expense_answers_incomplete",
+      "The current account or description requires additional VAT review. Prepare the journal again before approval.");
+  }
   // 4. Re-derive the FULL effective journal from FRESH live state. A resolution
   //    failure now (e.g. an account went invalid, VAT registration changed) fails
   //    closed with its structured error — still ZERO side effect, before any write.
   const freshProjection = await computeOwnerExpenseJournalProjection(api, params);
   if (!freshProjection.ok) return freshProjection.error;
+  if (exceedsCarCap(answers, freshProjection.projection)) {
+    return ownerExpenseError("owner_expense_answers_incomplete", "The deduction exceeds the M1 private-use 50% cap. Prepare the journal again.");
+  }
   // 5. Drift-bind to the reviewed projection: the fresh effective journal must be
   //    byte-identical to the one the operator approved. A changed VAT deduction
   //    mode, payable/VAT account, posting, or amount re-derives differently and is
   //    rejected here with ZERO side effect, before any api call.
-  const freshFingerprint = ownerExpenseProjectionFingerprint(freshProjection.projection);
+  const receiptKey = await ownerReceiptKey(api, receipt.digest);
+  const replacement = replacementJournal(reviewItem);
+  const freshFingerprint = { ...ownerExpenseProjectionFingerprint(freshProjection.projection), receiptKey, replacement: replacement ?? null, decisions: answers.decisions };
   if (canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson(freshFingerprint)) {
     return ownerExpenseError(
       "plan_drift",
@@ -3067,7 +3280,18 @@ async function buildOwnerExpenseExecuteResponse(
   //    but here that text is receipt/OCR-origin. Pass the rewrapDescription hook so
   //    ONLY the echoed display description is re-wrapped as untrusted text (the
   //    persisted journal title + audit stay clean).
-  return bookOwnerExpenseFromProjection(api, freshProjection.projection, { rewrapDescription: sandboxExternalText });
+  return withOwnerReceiptLock(receiptKey, async () => {
+    const hold = await ownerReceiptHold(receiptKey, api, replacement)
+      ?? await ownerPurchaseHold(api, receipt.digest, freshProjection.projection);
+    if (hold) return ownerExpenseError(hold.code, hold.message);
+    try {
+      return await bookOwnerExpenseFromProjection(api, freshProjection.projection, { receiptKey, replacesDeletedJournalId: replacement, rewrapDescription: sandboxExternalText });
+    } catch (error) {
+      const after = await ownerReceiptHold(receiptKey, api);
+      if (after) return ownerExpenseError(after.code, after.message);
+      throw error;
+    }
+  });
 }
 
 function workflowContinuationError(code: string, message: string): CallToolResult {

@@ -14,9 +14,9 @@ import type { OperationOutcome } from "../operation-outcome.js";
 import type { AccountingOperations } from "../accounting-operations.js";
 import type { CamtParseResult } from "../camt/types.js";
 import { journalReviewClause, type CamtImportPreview } from "../camt/presenter.js";
-import { isCamtJournalReviewRow } from "../camt/projection.js";
+import { CAMT_HOLD_SKIP_CODES, CAMT_LEGACY_AMOUNT_MISMATCH, CAMT_UNSPLIT_ENTRY, isCamtJournalReviewRow } from "../camt/projection.js";
 import type { WiseImportPreview } from "../wise/presenter.js";
-import { wiseReviewBlocksApproval } from "../wise/types.js";
+import { wiseReviewBlocksApproval, wiseSeparateFollowUp } from "../wise/types.js";
 
 import type { ReceiptBatchResult } from "../receipts/types.js";
 import type { UnmatchedAnalysisResult } from "../receipts/classification-operations.js";
@@ -394,6 +394,14 @@ function invokeAutopilotOperation(
 function wiseReviewRecommendation(review: WiseImportPreview["ownershipReviews"][number]): string {
   const resumedTreatment = "An acknowledgement restores the reviewed treatment: ordinary third-party payments stay PROJECT for later reconciliation; only eligible own-account transfers receive inter-account confirmation.";
   switch (review.code) {
+    case "wise_movement_requires_review":
+      return "Compare the movement and fees with both Wise balances and the ledger. It is outside this import. Book only missing legs after owner approval.";
+    case "wise_activity_csv_conflict":
+      return "All legs for this Wise ID are excluded. Compare the reviewed draft and original Wise payment with the owner before correcting either.";
+    case "wise_imported_row_no_longer_completed":
+      return "Compare the existing payment and fee transactions with the reversal or refund. Ask the owner before correcting the ledger.";
+    case "wise_leg_unconfirmed":
+      return "Check the existing draft and registration history. Reconcile the transfer or confirm the fee only after owner approval. Do not recreate the payment.";
     case "wise_transfer_ownership_unverified":
       return "Not a blocker: on approval the transfer is imported as an unconfirmed ordinary bank row. Only if the owner confirms it is a real own transfer (both accounts belong to the company), rerun the Wise dry run with this wise_id in confirm_own_transfer_ids before execute=true.";
     case "wise_transfer_dimensions_unverified":
@@ -461,13 +469,16 @@ function summarizeAutopilotToolResult(
       // Skipped rows an existing journal may already book stay unimported;
       // the approval summary must name them (see DRY_RUN_TOOL_REGISTRY).
       const journalReviewCount = preview.projection.skipped.filter(isCamtJournalReviewRow).length;
+      const held = preview.projection.skipped.filter(row => row.allocation_unverified || (row.skip_code && CAMT_HOLD_SKIP_CODES.includes(row.skip_code)));
+      const heldClause = held.length ? ` (${held.length} held for review)` : "";
       return {
-        summary: `CAMT dry run would create ${createdCount} transaction(s), skip ${skippedCount}${journalReviewClause(journalReviewCount)}, raise ${reviewCount} possible duplicate review item(s), and report ${errorCount} error(s).`,
+        summary: `CAMT dry run would create ${createdCount} transaction(s), skip ${skippedCount}${heldClause}${journalReviewClause(journalReviewCount)}, raise ${reviewCount} possible duplicate review item(s), and report ${errorCount} error(s).`,
         preview: {
           created_count: createdCount,
           skipped_count: skippedCount,
           possible_duplicate_count: reviewCount,
           journal_review_count: journalReviewCount,
+          held_count: held.length,
           error_count: errorCount,
         },
         followUps: [...reviewItems.map((item) => {
@@ -513,11 +524,18 @@ function summarizeAutopilotToolResult(
           );
         }),
         // Rows not created because an existing journal may already book them,
-        // or because a previous release imported their entry only in part.
-        ...preview.projection.skipped.filter((row) => isCamtJournalReviewRow(row) || row.review_note !== undefined).map((row) => {
+        // the bank's split is unverified, or prior imports may cover them.
+        ...preview.projection.skipped.filter(row => row.allocation_unverified || isCamtJournalReviewRow(row) || row.review_note !== undefined ||
+          (row.skip_code && CAMT_HOLD_SKIP_CODES.includes(row.skip_code))).map((row) => {
           const journalReview = isCamtJournalReviewRow(row);
+          const unsplit = row.skip_code === CAMT_UNSPLIT_ENTRY;
+          const category = row.allocation_unverified ? "camt_allocation_unverified" : journalReview ? "camt_journal_review" : row.skip_code ?? "camt_partial_legacy";
+          const batchReason = unsplit ? "the batch amounts could not be verified"
+            : row.skip_code === CAMT_LEGACY_AMOUNT_MISMATCH ? "an earlier batch import has the wrong amount"
+            : row.skip_code ? `the bank movement identity needs review (${row.skip_code})`
+            : "a previous import may already cover some or all of this entry";
           const mergeKey = camtReviewMergeKey({
-            category: journalReview ? "camt_journal_review" : "camt_partial_legacy",
+            category,
             review_code: row.review_code,
             bank_reference: row.bank_reference,
             movement_identity: row.movement_identity,
@@ -528,7 +546,7 @@ function summarizeAutopilotToolResult(
           // journal review (#10b): its resolver_input lets prepare_action record
           // that the named journal books the row. The id makes the item resumable.
           const id = stableReviewId(tool, {
-            category: journalReview ? "camt_journal_review" : "camt_partial_legacy",
+            category,
             date: row.date,
             amount: row.amount,
             bank_reference: row.bank_reference,
@@ -539,8 +557,10 @@ function summarizeAutopilotToolResult(
             id,
             ...toAutopilotFollowUp(
               tool,
-              `CAMT row ${row.date} ${row.amount} was not created: ${!journalReview
-                ? "a previous release imported its statement entry only in part"
+              row.allocation_unverified || (unsplit && row.duplicate_transaction_ids.length)
+                ? `CAMT row ${row.date} ${row.amount} needs review against existing transaction(s) ${row.duplicate_transaction_ids.join(", ")} before confirmation.`
+                : `CAMT row ${row.date} ${row.amount} was not created: ${!journalReview
+                ? batchReason
                 : row.review_code === "camt_duplicate_journal_conflict"
                   ? `an existing confirmed transaction is booked wrongly (wrong direction or amount) and needs correction (${row.review_code})`
                   : row.review_code === "camt_journal_direction_conflict"
@@ -622,6 +642,7 @@ function summarizeAutopilotToolResult(
           error_count: errorCount,
           needs_review: preview.ownershipReviews.length,
           blocking_review_count: preview.ownershipReviews.filter(review => wiseReviewBlocksApproval(review.code)).length,
+          separate_follow_up_count: preview.ownershipReviews.filter(review => wiseSeparateFollowUp(review.code)).length,
           command_count: preview.commands.length,
           ...(counterpart !== undefined
             ? { transfer_counterpart_unresolved: counterpart.unresolved_row_count + counterpart.conflict_row_count }
@@ -642,6 +663,9 @@ function summarizeAutopilotToolResult(
     }
     case "process_receipt_batch": {
       const result = value as ReceiptBatchResult;
+      // Only a reviewed owner receipt can become a journal via continuation.
+      // Bind it by canonical path, never by display name or array position.
+      const sourceDigests = new Map(result.snapshotFiles?.map(({ file, sha256 }) => [file.path, sha256]));
       const preview = buildReceiptDryRunPreview(result.summary as unknown as Record<string, unknown>);
       // Per-file review rows are the raw batch results with status needs_review.
       // sanitizeReceiptResultForOutput leaves file.name / classification RAW (it
@@ -653,6 +677,9 @@ function summarizeAutopilotToolResult(
           const file = recordAt(item, "file");
           const fileName = stringAt(file ?? {}, "name") ?? "receipt";
           const classification = stringAt(item, "classification") ?? "needs review";
+          const ownerReceipt = classification === "owner_paid_expense_reimbursement";
+          const sha256 = ownerReceipt ? sourceDigests.get(stringAt(file ?? {}, "path") ?? "") : undefined;
+          if (ownerReceipt && !sha256) throw new Error("Owner receipt has no matching source snapshot");
           const duplicateJournalIds = (arrayAt(item, "possible_duplicate_journal_ids") ?? [])
             .filter((id): id is number => typeof id === "number");
           const referencingJournalIds = (arrayAt(item, "referencing_journal_ids") ?? [])
@@ -681,7 +708,7 @@ function summarizeAutopilotToolResult(
             {
               review_type: "receipt_review",
               source_tool: tool,
-              item,
+              item: ownerReceipt ? { ...item, file: { ...file, sha256 } } : item,
             },
           );
         });

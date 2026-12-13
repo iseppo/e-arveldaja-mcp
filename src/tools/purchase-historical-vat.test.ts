@@ -104,10 +104,14 @@ describe("T5 historical purchase VAT review", () => {
 
   it("holds automatic input-VAT deduction for an owner-paid pre-registration expense", async () => {
     const { api } = harness("create_purchase_invoice");
-    await expect(computeOwnerExpenseJournalProjection(api as never, {
+    const projection = await computeOwnerExpenseJournalProjection(api as never, {
       owner_client_id: 1, effective_date: "2026-10-31", description: "October cleaning",
       net_amount: 100, vat_rate: 0.24, expense_account: 5000,
-    })).rejects.toMatchObject({ code: "purchase_vat_historical_review_required" });
+    });
+    expect(projection.ok).toBe(false);
+    expect(JSON.stringify(projection)).toContain("purchase_vat_historical_review_required");
+    expect(JSON.stringify(projection)).toContain("vat_deduction_mode");
+    expect(JSON.stringify(projection)).not.toContain("create_purchase_invoice");
   });
 
   it("holds classification before supplier resolution can create a client", async () => {

@@ -283,6 +283,8 @@ export interface ExtractedReceiptFields {
   /** True when total_vat is backed by an explicit OCR VAT / net label rather than a structural fallback. */
   vat_explicit?: boolean;
   currency?: string;
+  /** Currency was printed, but cannot safely be used or defaulted to EUR. */
+  currency_issue?: "unsupported" | "conflict";
   description?: string;
   /**
    * P2 E1b: "generated" when `description` is the extractor's own text (the
@@ -895,7 +897,11 @@ function extractAmountTokensFromLine(
   return matches
     .map(match => {
       const raw = match[0] ?? "";
-      const parsed = parseAmount(raw, line, documentContext);
+      // Only a rate or quantity with a unit immediately attached disambiguates
+      // these decimals. A bare "1.659 EUR" may still mean 1659.
+      const unitValue = /^-?\d{1,3}[.,]\d{3}$/.test(raw) &&
+        /^\s*(?:(?:EUR|€)\s*\/\s*(?:l|kg|kwh)|kg|kwh|l)\b/i.test(line.slice((match.index ?? 0) + raw.length));
+      const parsed = unitValue ? roundMoney(Number(raw.replace(",", "."))) : parseAmount(raw, line, documentContext);
       if (parsed === undefined) return undefined;
       // Accounting-style parenthesised negatives: "(124.00)" means -124. Only
       // negate when the numeric token is immediately wrapped in parentheses,
@@ -1068,6 +1074,7 @@ function isVatAmountLine(line: string): boolean {
  * meaningful.
  */
 function isExplicitVatTotalLine(line: string): boolean {
+  if (/^(?:tax|vat|km|käibemaks)\s+(?:invoice|point|date|number|id|reg(?:istration)?|no|nr|kuupäev|arve)\b/i.test(line.trim())) return false;
   return /^(?:käibemaks\b|vat\b|tax\b|km\b)/i.test(line.trim());
 }
 
@@ -2502,7 +2509,9 @@ function extractAmountsFromTextWithMetadata(text: string, ocr = false): Extracte
     // a zero-led group after a digit and a space, NBSP, thin space, apostrophe,
     // dot or comma ("2 000", "1 050", "2'000", "2.000") or before another
     // digit group ("050 000") is kept.
-    .map(line => ocr ? line.replace(OCR_STANDALONE_ZERO_LED_RE, match => " ".repeat(match.length)) : line);
+    .map(line => ocr ? line
+      .replace(/\b\d{4}([-\/])\d{2}\1\d{2}\b/g, match => " ".repeat(match.length))
+      .replace(OCR_STANDALONE_ZERO_LED_RE, match => " ".repeat(match.length)) : line);
 
   let totalGross: number | undefined;
   let totalVat: number | undefined;
@@ -3483,23 +3492,37 @@ function classifyBuyerBlock(
   const markers = buildIdentifierMarkers(textItems);
   let ownSeen = false;
   let otherSeen = false;
+  let unresolvedIdentifier = false;
   // Label-shaped markers only: the item STARTS with the buyer label ("Arve
   // saaja", "Ostja:"), not prose that contains one ("Hea klient!").
   for (const label of markers.filter(marker => marker.side === "buyer" && BUYER_MARKER_RE.exec(marker.text.trim())?.index === 0)) {
     const labelItem = textItems.find(item =>
-      item.text === label.text && item.x === label.x && item.y === label.y && (item.pageNum ?? 1) === (label.pageNum ?? 1));
+      item.text === (label.firstWord ?? label.text) && item.x === label.x && item.y === label.y && (item.pageNum ?? 1) === (label.pageNum ?? 1));
     if (!labelItem) continue;
+    let matchedIdentifier = false;
+    let unnamedEntities = 0;
     for (const line of buyerBlockLines(label, labelItem, textItems, markers)) {
+      for (const [pattern, expected] of [[REG_CODE_LABEL_RE, ownRegistryCode], [VAT_LABEL_RE, ownVat]] as const) {
+        for (const match of line.matchAll(pattern)) {
+          if (!expected) unresolvedIdentifier = true;
+          else if (match[1]!.replace(/\s+/g, "").toUpperCase() === expected) matchedIdentifier = true;
+          else otherSeen = true;
+        }
+      }
       const compact = line.replace(/\s+/g, "").toUpperCase();
       if (ownRegistryCode && /^\d+$/.test(ownRegistryCode) && new RegExp(`(?<!\\d)${ownRegistryCode}(?!\\d)`).test(compact)) ownSeen = true;
       if (ownVat && compact.includes(ownVat)) ownSeen = true;
       for (const entity of buyerBlockLegalEntities(buyerNameCandidateText(line))) {
-        if (own.name && (sameCompanyIdentity(entity, own.name) || sameCompanyIdentity(line, own.name))) ownSeen = true;
+        if (!own.name) unnamedEntities++;
+        else if (sameCompanyIdentity(entity, own.name) || sameCompanyIdentity(line, own.name)) ownSeen = true;
         else otherSeen = true;
       }
     }
+    // An identifier can establish one unknown legal name in this block only.
+    if (matchedIdentifier) ownSeen = true;
+    if (unnamedEntities > (matchedIdentifier ? 1 : 0)) otherSeen = true;
   }
-  if (!otherSeen) return undefined;
+  if (!otherSeen) return unresolvedIdentifier && !ownSeen ? "buyer_ownership_unverified" : undefined;
   if (!own.name && !ownRegistryCode && !ownVat) return "buyer_ownership_unverified";
   return ownSeen ? "buyer_ambiguous" : "buyer_not_active_company";
 }
@@ -3596,7 +3619,7 @@ function findColumnIdentityBlock(
     .filter(marker => marker.side === "buyer" && BUYER_MARKER_RE.exec(marker.text.trim())?.index === 0)
     .flatMap(label => {
       const labelItem = textItems.find(item =>
-        item.text === label.text && item.x === label.x && item.y === label.y && (item.pageNum ?? 1) === (label.pageNum ?? 1));
+        item.text === (label.firstWord ?? label.text) && item.x === label.x && item.y === label.y && (item.pageNum ?? 1) === (label.pageNum ?? 1));
       return labelItem ? buyerBlockLines(label, labelItem, textItems, markers) : [];
     });
   const blocks = new Map<string, ColumnIdentityBlock & { qualified: boolean }>();
@@ -4045,6 +4068,12 @@ function weakestItem(items: readonly LayoutTextItem[]): LayoutTextItem | undefin
     weakest === undefined || (item.confidence ?? 1) < (weakest.confidence ?? 1) ? item : weakest, undefined);
 }
 
+// A whole OCR item naming a delivery date cannot support the invoice date
+// when another whole item explicitly labels that date as the invoice date.
+// Split runs, generic labels and ambiguous copies still use the weakest read.
+const labelledInvoiceDate = new RegExp(`^(?:invoice\\s*date|arve\\s*kuupäev)[:\\s-]*${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE}$`, "iu");
+const labelledDeliveryDate = new RegExp(`^(?:delivery\\s*date|tarne\\s*kuupäev)[:\\s-]*${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE}$`, "iu");
+
 function findTextItemForDateValue(value: string | undefined, textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
   if (!value || !textItems || textItems.length === 0) return undefined;
   const singles = new Set(textItems.filter(item => textHasDateValue(item.text, value)));
@@ -4090,20 +4119,30 @@ function findTextItemForDateValue(value: string | undefined, textItems?: readonl
       yearSuffix = value.slice(2, 4);
     }
   }
-  return weakestItem(runs);
+  const explicitInvoice = [...singles].some(item => item.confidence !== undefined && labelledInvoiceDate.test(item.text.trim()));
+  return weakestItem(explicitInvoice ? runs.filter(item => !singles.has(item) || !labelledDeliveryDate.test(item.text.trim())) : runs);
 }
 
-function findTextItemForAmountValue(value: number, lineIndex: number | undefined, lines: readonly string[], textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
+function findTextItemForAmountValue(field: AmountField, value: number, lineIndex: number | undefined, lines: readonly string[], textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
   if (!textItems || textItems.length === 0) return undefined;
   const line = lineIndex !== undefined ? lines[lineIndex] : undefined;
-  if (line) {
+  if (line && classifyLayoutAmountLabel(line) === field) {
     const normalizedLine = clampTextLine(line);
-    const lineMatch = textItems.find(item =>
-      clampTextLine(item.text) === normalizedLine && textItemContainsAmountValue(item, value)
-    );
-    if (lineMatch) return lineMatch;
+    // A word-level amount can be attributed only when its visual row
+    // reconstructs the complete source line. Bound work on repetitive scans.
+    const candidates = textItems.filter(item => textItemContainsAmountValue(item, value));
+    if (candidates.length <= 1 || candidates.length > 32) return weakestItem(candidates);
+    const local = candidates.filter(item => {
+      if (clampTextLine(item.text) === normalizedLine) return true;
+      const row = textItems.filter(other => (other.pageNum ?? 1) === (item.pageNum ?? 1) &&
+        Math.abs(other.y - item.y) <= Math.max(other.height, item.height) / 2);
+      return clampTextLine(row.sort((a, b) => a.x - b.x).map(word => word.text).join(" ")) === normalizedLine;
+    });
+    return weakestItem(local.length ? local : candidates);
   }
-  return textItems.find(item => textItemContainsAmountValue(item, value));
+  // Layout-bound amounts already have their own item. For an ambiguous
+  // word-level fallback a strong item price cannot vouch for a weak total.
+  return weakestItem(textItems.filter(item => textItemContainsAmountValue(item, value)));
 }
 
 function provenanceLocation(item: LayoutTextItem | undefined): Pick<FieldProvenance, "pageNum" | "bbox" | "confidence"> {
@@ -4264,7 +4303,7 @@ function buildFieldProvenance(
       field: amount.field,
       value: amount.value,
       source: amount.source,
-      ...provenanceLocation(amount.textItem ?? findTextItemForAmountValue(amount.value, amount.lineIndex, lines, textItems)),
+      ...provenanceLocation(amount.textItem ?? findTextItemForAmountValue(amount.field, amount.value, amount.lineIndex, lines, textItems)),
       rationale: amount.rationale,
     });
   }
@@ -4991,6 +5030,8 @@ export function extractReceiptFieldsFromText(
     ...identifiers,
     ...amountFields,
     currency,
+    ...(unsupportedCurrency ? { currency_issue: "unsupported" as const }
+      : componentConflict ? { currency_issue: "conflict" as const } : {}),
     supplier_name: supplierName,
     invoice_number: invoiceNumber,
     invoice_date,

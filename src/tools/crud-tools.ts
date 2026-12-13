@@ -21,8 +21,8 @@ export function registerCrudTools(
   registerClientTools(server, api);
   if (exposure.enableProducts) registerProductTools(server, api);
   registerJournalTools(server, api, runtimeSafetyContext);
-  registerTransactionTools(server, api);
-  if (exposure.enableSales) registerSaleInvoiceTools(server, api);
+  registerTransactionTools(server, api, runtimeSafetyContext);
+  if (exposure.enableSales) registerSaleInvoiceTools(server, api, runtimeSafetyContext);
   registerPurchaseInvoiceTools(server, api, runtimeSafetyContext);
   registerReferenceDataTools(server, api, exposure);
 }

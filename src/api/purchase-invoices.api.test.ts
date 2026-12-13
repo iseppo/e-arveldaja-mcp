@@ -718,6 +718,13 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
     return { preview, body: totalsPatch(harness.patch), post: harness.post };
   }
 
+  it("refuses inconsistent explicit EUR totals before sending a foreign draft", async () => {
+    await expectRefusedBeforeCreate({
+      ...baseData, cl_currencies_id: "USD", currency_rate: 1.25, items: [item(100, "24")],
+      base_net_price: 80, base_vat_price: 40, base_gross_price: 99.2,
+    }, 24, 124, true, "purchase_totals_mismatch");
+  });
+
   async function expectRefusedBeforeCreate(
     data: Record<string, unknown>,
     vat: number | undefined,

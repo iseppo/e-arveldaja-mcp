@@ -55,7 +55,6 @@ import {
   RECEIPT_BATCH_EXECUTION_MODES,
   type ReceiptApprovedManifestEntry,
   type ReceiptBatchExecutionMode,
-  type ReceiptBatchFileResult,
   type ReceiptFileInfo,
   type ReceiptProcessingContext,
 } from "./receipt-inbox-types.js";
@@ -1289,19 +1288,20 @@ export function registerReceiptInboxTools(
    * record of what happened. The store is capacity-bounded and deliberately
    * throws instead of evicting, so a live approval reference is never silently
    * invalidated; but one reference is minted per file, so a folder larger than
-   * the cap exhausts it. `publicReceiptResult` and `publicReceiptManifest` run
+   * the cap exhausts it. `publicReceiptFile` and `publicReceiptManifest` run
    * AFTER the create mutation, so letting that throw would replace the report of
    * which invoices were created with an exception — the operator's only record,
    * lost. Degrade to "this file has no reference" instead, and only for the
    * capacity case: a malformed path is a bug and must still surface.
    */
-  function issueReceiptFileRef(canonicalPath: string): string | undefined {
+  function issueReceiptFileRef(canonicalPath: string, expectedSha256?: string): string | undefined {
     try {
       return runtimeSafetyContext.fileReferenceStore.issue({
         canonicalPath,
         kind: "file",
         operation: FILE_REFERENCE_OPERATIONS.receipt,
-      });
+        expectedSha256,
+      }, { refreshNearExpiry: true });
     } catch (error) {
       if (error instanceof FileReferenceStoreError && error.code === "file_reference_capacity_exceeded") {
         return undefined;
@@ -1344,25 +1344,20 @@ export function registerReceiptInboxTools(
     };
   }
 
-  function publicReceiptFile(file: ReceiptFileInfo): Record<string, unknown> {
+  function publicReceiptFile(file: ReceiptFileInfo, expectedSha256?: string): Record<string, unknown> {
     const { name, path, ...metadata } = file;
-    const ref = issueReceiptFileRef(path);
+    const ref = issueReceiptFileRef(path, expectedSha256);
     return {
       ...metadata,
       display_name: sandboxExternalText(name),
       display_path: sandboxExternalText(path),
-      ...(ref !== undefined ? { file_ref: ref } : {}),
+      ...(ref !== undefined ? { file_ref: ref } : { file_reference_capacity_exceeded: true }),
     };
   }
 
-  function publicReceiptResult(result: ReceiptBatchFileResult): Record<string, unknown> & { status: ReceiptBatchFileResult["status"] } {
-    const sanitized = sanitizeReceiptResultForOutput(result);
-    return { ...sanitized, file: publicReceiptFile(sanitized.file) };
-  }
-
-  function publicReceiptManifest(files: ReadonlyArray<{ file: ReceiptFileInfo; sha256: string }>) {
+  function publicReceiptManifest(files: ReadonlyArray<{ file: ReceiptFileInfo; sha256: string }>, reviewedFile: (file: ReceiptFileInfo) => Record<string, unknown>) {
     return files.map(({ file, sha256 }) => {
-      const ref = issueReceiptFileRef(file.path);
+      const ref = reviewedFile(file).file_ref;
       return {
         ...(ref !== undefined ? { file_ref: ref } : {}),
         display_name: sandboxExternalText(file.name),
@@ -1398,10 +1393,13 @@ export function registerReceiptInboxTools(
     }
     return entries.map(entry => {
       const referenced = entry as z.infer<typeof referencedManifestEntrySchema>;
-      const filePath = runtimeSafetyContext.fileReferenceStore.resolve(referenced.file_ref, {
+      const { canonicalPath: filePath, expectedSha256 } = runtimeSafetyContext.fileReferenceStore.resolveBound(referenced.file_ref, {
         kind: "file",
         operation: FILE_REFERENCE_OPERATIONS.receipt,
       });
+      if (expectedSha256 !== undefined && expectedSha256 !== referenced.sha256) {
+        throw new FileReferenceStoreError("file_reference_data_invalid");
+      }
       const relativePath = basename(filePath);
       if (dirname(filePath) !== folderPath || join(folderPath, relativePath) !== filePath) {
         throw new FileReferenceStoreError("file_reference_data_invalid");
@@ -1509,10 +1507,28 @@ export function registerReceiptInboxTools(
       return { ok: false, error: toolError({ error: outcome.error.message, category: outcome.error.code }) };
     }
     const result = outcome.value;
+    // Approval of an owner-expense journal starts from the reviewed bytes.
+    // Reserve bound references first and reuse them in the manifest, so the
+    // same file never costs two slots or loses its binding to an unbound scan.
+    const ownerPaths = new Set(result.results.filter(row => row.classification === "owner_paid_expense_reimbursement")
+      .map(row => row.file.path));
+    const ownerDigests = new Map(result.snapshotFiles.filter(({ file }) => ownerPaths.has(file.path))
+      .map(({ file, sha256 }) => [file.path, sha256]));
+    const publicFiles = new Map<string, Record<string, unknown>>();
+    let atCapacity = false;
+    const reviewedFile = (file: ReceiptFileInfo) => {
+      const existing = publicFiles.get(file.path);
+      if (existing) return existing;
+      const projected = publicReceiptFile(file, ownerDigests.get(file.path));
+      if (!projected.file_ref) atCapacity = true;
+      publicFiles.set(file.path, projected);
+      return projected;
+    };
+    for (const { file } of result.snapshotFiles) if (ownerPaths.has(file.path)) reviewedFile(file);
     const fileRefProjection: ReceiptBatchFileRefProjection | undefined = args.file_ref !== undefined
       ? {
-          projectResult: publicReceiptResult,
-          manifest: publicReceiptManifest(result.snapshotFiles),
+          projectResult: row => ({ ...sanitizeReceiptResultForOutput(row), file: reviewedFile(row.file) }),
+          manifest: publicReceiptManifest(result.snapshotFiles, reviewedFile),
           skipped: publicReceiptSkipped(result.scan),
           folderPathOut: sandboxExternalText(result.scan.folder_path),
         }
@@ -1527,9 +1543,10 @@ export function registerReceiptInboxTools(
       ...(args.transaction_date_from !== undefined ? { transactionDateFrom: args.transaction_date_from } : {}),
       ...(args.transaction_date_to !== undefined ? { transactionDateTo: args.transaction_date_to } : {}),
       ...(fileRefProjection !== undefined ? { fileRefProjection } : {}),
-      publicFile: publicReceiptFile,
+      publicFile: reviewedFile,
       detail: args.detail,
     });
+    if (atCapacity) fullObj.file_references_note = "File reference capacity reached. Retain the results of any writes. Wait up to ten minutes and review a smaller selection before continuing with files missing a reference.";
     const compactInput: ReceiptBatchCompactInput = {
       result,
       accountsDimensionsId: args.accounts_dimensions_id,
@@ -1719,7 +1736,10 @@ export function registerReceiptInboxTools(
         // Guided profiles get the token-lean compact summary as the delegated
         // result; standard/full keep the byte-identical full envelope.
         result = useCompactReceipts()
-          ? renderReceiptBatchCompact(batch.compactInput)
+          ? {
+              ...renderReceiptBatchCompact(batch.compactInput),
+              ...(batch.fullObj.file_references_note ? { file_references_note: batch.fullObj.file_references_note } : {}),
+            }
           : batch.fullObj;
       }
 

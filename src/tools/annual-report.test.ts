@@ -352,6 +352,21 @@ describe("year-end approved plan binding (T6/F4)", () => {
     return { journals, journalsCreate, api, ctx, execute, preview };
   }
 
+  it.each(["add", "modify"])("binds unresolved purchases beyond the preview cap (%s)", async change => {
+    const { api, preview, execute, journalsCreate } = setup();
+    const purchases = Array.from({ length: 21 }, (_, i) => ({
+      id: i + 1, status: "PROJECT", number: "INV-" + i, journal_date: "2025-05-05", client_name: "Example", gross_price: 10,
+    }));
+    vi.spyOn(api.purchaseInvoices, "listAll").mockResolvedValue(purchases as Awaited<ReturnType<typeof api.purchaseInvoices.listAll>>);
+    const approved = await preview();
+    expect(approved.unresolved_items.unconfirmed_purchase_invoices.items).toHaveLength(20);
+    if (change === "add") purchases.push({ ...purchases[0]!, id: 22 });
+    else purchases[20]!.gross_price = 1000;
+    const result = await execute({ year: 2025, confirm: true, plan_handle: approved.plan_handle });
+    expect(result.content[0]!.text).toContain("plan_drift");
+    expect(journalsCreate).not.toHaveBeenCalled();
+  });
+
   it("requires a reviewed preview handle before executing (T6/F4)", async () => {
     const { execute, journalsCreate } = setup();
     const result = await execute({ year: 2025, confirm: true });
@@ -1714,10 +1729,17 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
     expect(docNumbers(payload)).toEqual(["YEC-RESULT-2025"]);
   });
 
-  it("both entries booked by hand → closed; execute books nothing and reports the existing close", async () => {
+  it("identifies pending closing drafts without proposing replacements", async () => {
+    const payload = await prepare([...profitYear(), { ...handResult(), registered: false }, handTransfer({ registered: false })]);
+    expect(payload.close_status.status).toBe("partially_closed");
+    expect(payload.warnings.join(" ")).toMatch(/3101, 3102/);
+    expect(payload.proposed_journal_entries).toEqual([]);
+  });
+
+  it("a hand-booked result with a draft transfer stays partial and blocks duplicates", async () => {
     const journals = [...profitYear(), handResult(), handTransfer({ registered: false })];
     const payload = await prepare(journals);
-    expect(payload.close_status.status).toBe("closed");
+    expect(payload.close_status.status).toBe("partially_closed");
     expect(payload.proposed_journal_entries).toEqual([]);
     expect(payload.execution_status.can_execute).toBe(false);
 
@@ -2642,11 +2664,14 @@ describe("prepare_year_end_close EMTA dividend tax check", () => {
     makeJournal("2025-03-20", [makePosting(2650, "D", 100), makePosting(1020, "C", 100)], { id: 2004, registered: true }),
   ];
 
-  it("lists the finding and a warning in the preview, outside the plan binding", async () => {
+  it("holds the fallback close on matched EMTA double expense", async () => {
     const journalsCreate = vi.fn().mockResolvedValue({ created_object_id: 9901 });
     const preview = parseToolPayload<YearEndClosePreview>((await setupTool("prepare_year_end_close", {
       journals: [...makeM20BaseJournals(), ...emtaJournals], extraAccounts,
-    })({ year: 2025 })).content[0]!.text);
+    })({ year: 2025, annual_report_outside_e_arveldaja: true })).content[0]!.text);
+    expect(preview.execution_status).toMatchObject({ can_execute: false, recommended_to_execute: false });
+    expect(preview.next_step_summary).toContain("EMTA");
+    expect(preview.plan_handle).toBeUndefined();
     expect(preview.emta_cit_double_expense).toEqual([expect.objectContaining({
       emta_journal_id: 2002, cit_liability_account: 2655, amount: 28.2, confidence: "matched_dividend_tax",
       proposed_correction: expect.objectContaining({ booked: false }),
@@ -2654,10 +2679,47 @@ describe("prepare_year_end_close EMTA dividend tax check", () => {
     expect(preview.warnings.some(w => w.includes("D 2655 / C 5830 28.2 EUR"))).toBe(true);
     // The proposals are unchanged by the advisory: no correction journal is proposed.
     expect(preview.proposed_journal_entries.some(p => p.postings.some(posting => posting.accounts_id === 5830))).toBe(false);
-    // Execute still accepts the handle (the advisory is not part of the fingerprint).
     const execute = setupTool("execute_year_end_close", { journals: [...makeM20BaseJournals(), ...emtaJournals], extraAccounts, journalsCreate });
-    await execute({ year: 2025, confirm: true });
-    expect(journalsCreate).toHaveBeenCalled();
+    const result = await execute({ year: 2025, confirm: true });
+    expect(result.content[0]!.text).toContain("plan_handle_required");
+    expect(journalsCreate).not.toHaveBeenCalled();
+  });
+
+  it("rechecks a new EMTA match before writing approved closing drafts", async () => {
+    const journals = makeM20BaseJournals();
+    const journalsCreate = vi.fn();
+    const registerTool = vi.fn<(name: string, config: unknown, handler: unknown) => void>();
+    registerAnnualReportTools({ registerTool } as unknown as Parameters<typeof registerAnnualReportTools>[0],
+      createApi(journals, { extraAccounts, journalsCreate }), createTestRuntimeSafetyContext());
+    const call = (name: string) => registerTool.mock.calls.find(([tool]) => tool === name)![2] as
+      (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
+    const args = { year: 2025, ...FALLBACK };
+    const preview = parseToolPayload<YearEndClosePreview>((await call("prepare_year_end_close")(args)).content[0]!.text);
+    expect(preview.plan_handle).toBeTruthy();
+    journals.push(...emtaJournals);
+    const result = await call("execute_year_end_close")({ ...args, confirm: true, plan_handle: preview.plan_handle });
+    expect(result.content[0]!.text).toContain("emta_double_expense");
+    expect(journalsCreate).not.toHaveBeenCalled();
+  });
+
+  it("holds a pending correction and keeps weaker EMTA evidence advisory", async () => {
+    const preview = async (rows: Journal[]) => parseToolPayload<YearEndClosePreview>((await setupTool("prepare_year_end_close", {
+      journals: [...makeM20BaseJournals(), ...rows], extraAccounts,
+    })({ year: 2025, annual_report_outside_e_arveldaja: true })).content[0]!.text);
+    const correction = makeJournal("2025-04-15", [makePosting(2655, "D", 28.2), makePosting(5830, "C", 28.2)], { id: 2011, registered: false });
+    const held = await preview([...emtaJournals, correction]);
+    expect(held.emta_cit_double_expense?.[0]?.confidence).toBe("correction_pending_registration");
+    expect(held.plan_handle).toBeUndefined();
+    const weak = await preview(emtaJournals.filter(j => j.id !== 2004));
+    expect(weak.emta_cit_double_expense?.[0]?.confidence).toBe("accrual_without_payout");
+    expect(weak.plan_handle).toBeTruthy();
+    const cleared = await preview([...emtaJournals, { ...correction, registered: true }]);
+    expect(cleared.plan_handle).toBeTruthy();
+    const later = await preview([...emtaJournals, { ...correction, registered: true, effective_date: "2026-01-03" }]);
+    expect(later.emta_cit_double_expense?.[0]?.confidence).toBe("correction_outside_period");
+    expect(later.emta_cit_double_expense?.[0]?.proposed_correction).toBeUndefined();
+    expect(later.plan_handle).toBeUndefined();
+    expect(later.next_step_summary).toContain("2026-01-03");
   });
 
   it("omits the field when the dividend tax liability has no open credit", async () => {
@@ -2731,6 +2793,24 @@ describe("financial period: long first financial year (native close, period_star
     const drift = parseToolPayload<PeriodRefusal>((await raw("execute_year_end_close")({ year: 2025, ...FALLBACK, period_start: "2024-12-01", confirm: true, plan_handle: handle })).content[0]!.text);
     expect(drift.error_code).toBe("plan_drift");
     expect(drift.error).toContain("period_start");
+  });
+
+  it("rechecks a long first year when a prior calendar close appears after approval", async () => {
+    const journals = firstYearJournals();
+    const journalsCreate = vi.fn();
+    const server = { registerTool: vi.fn() } as unknown as McpServerLike;
+    registerAnnualReportTools(server as never, createApi(journals, { journalsCreate }), createTestRuntimeSafetyContext());
+    const raw = (name: string) => server.registerTool.mock.calls.find(([n]) => n === name)![2] as
+      (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
+    const args = { year: 2025, ...FALLBACK, period_start: "2024-12-12", period_end: "2025-12-31" };
+    const { plan_handle } = parseToolPayload<YearEndClosePreview>((await raw("prepare_year_end_close")(args)).content[0]!.text);
+    expect(plan_handle).toBeTruthy();
+    journals.push(makeJournal("2024-12-31", [makePosting(2970, "D", 333.86), makePosting(9000, "C", 333.86)],
+      { id: 7104, operation_type: "YEAR_CLOSING", title: "Lõpetamine (periood: 01.01.2024-31.12.2024)" }));
+    expect((await prepare(journals, args)).error_code).toBe("financial_period_overlaps_native_close");
+    const result = await raw("execute_year_end_close")({ ...args, confirm: true, plan_handle });
+    expect(parseToolPayload<PeriodRefusal>(result.content[0]!.text).error_code).toBe("financial_period_overlaps_native_close");
+    expect(journalsCreate).not.toHaveBeenCalled();
   });
 
   it("refuses period_start that disagrees with the native close, or native closes that disagree", async () => {
@@ -2844,6 +2924,34 @@ describe("non-calendar financial year (1.12–30.11)", () => {
     return (name: string) => (server.registerTool.mock.calls.find(([n]) => n === name)![2]) as (a: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>;
   };
 
+  it("refuses a gap after November and includes December in an explicit long year", async () => {
+    const journals = [...books(), revenue(8004, "2026-03-10", 500)];
+    const args = { year: 2026, period_end: "2026-12-31", ...FALLBACK };
+    const refusal = await prepare(journals, args);
+    expect(refusal.error_code).toBe("financial_period_gap_after_native_close");
+    expect(refusal.plan_handle).toBeUndefined();
+    await expect(buildAnnualReportData(createApi(journals), 2026, undefined, args.period_end))
+      .rejects.toMatchObject({ error_code: "financial_period_gap_after_native_close" });
+    const corrected = await prepare(journals, { ...args, period_start: "2025-12-01" });
+    expect(corrected.current_year_result.net_profit).toBe(5500);
+    const report = await buildAnnualReportData(createApi(journals), 2026, "2025-12-01", args.period_end);
+    expect(extractEquity(report).result_reconciliation.year_net_profit).toBe(5500);
+  });
+
+  it("uses the same November year end in the report and close after a late prior-year transfer", async () => {
+    const journals = [
+      revenue(8001, "2025-10-10", 120), revenue(8002, "2026-03-10", 500),
+      { ...transfer("2026-02-15", 120), document_number: "YEC-RETAINED-2025" },
+    ];
+    const period = { from: "2025-12-01", to: "2026-11-30" };
+    const preview = await prepare(journals, { year: 2026, period_end: period.to, ...FALLBACK });
+    expect(preview.period).toMatchObject(period);
+    expect(preview.current_year_result.net_profit).toBe(500);
+    const report = await buildAnnualReportData(createApi(journals), 2026, undefined, period.to);
+    expect(report.period).toMatchObject(period);
+    expect(extractEquity(report).result_reconciliation.year_net_profit).toBe(500);
+  });
+
   it("requires a start for an ambiguous long first non-calendar year before offering a close", async () => {
     const journals = [revenue(8001, "2025-10-10", 100), revenue(8002, "2026-03-10", 100)];
     const args = { year: 2026, period_end: "2026-11-30", ...FALLBACK };
@@ -2896,7 +3004,7 @@ describe("non-calendar financial year (1.12–30.11)", () => {
     await tool("execute_year_end_close")({ year: 2026, ...FALLBACK, confirm: true, plan_handle: again.plan_handle });
     expect(journalsCreate.mock.calls.map(([data]) => (data as Journal).effective_date)).toEqual(["2026-11-30", "2026-12-01"]);
     const after = parseToolPayload<YearEndClosePreview>((await tool("prepare_year_end_close")({ year: 2026, ...FALLBACK })).content[0]!.text);
-    expect(after.close_status).toEqual({ status: "closed", result_entry: "exists", retained_transfer_entry: "exists" });
+    expect(after.close_status).toEqual({ status: "partially_closed", result_entry: "exists", retained_transfer_entry: "exists" });
     expect(after.existing_year_end_close_journals.map((j) => j.id)).toEqual([8201, 8202]);
   });
 

@@ -1,3 +1,4 @@
+import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../../mcp-compat.js";
@@ -7,7 +8,7 @@ import { readOnly, create, mutate, destructive } from "../../annotations.js";
 import { logAudit } from "../../audit-log.js";
 import { toolError } from "../../tool-error.js";
 import { toolResponse } from "../../tool-response.js";
-import { lifecycleHandler } from "./lifecycle-handler.js";
+import { equityReviewParam, lifecycleHandler } from "./lifecycle-handler.js";
 import { HttpError, isNotFoundHttpError } from "../../http-client.js";
 import { MutationIndeterminateError, classifyMutationFailure, isMutationIndeterminate } from "../../mutation-outcome.js";
 import {
@@ -47,7 +48,7 @@ import {
 } from "../../bank-posting-duplicate-guard.js";
 import type { Transaction } from "../../types/api.js";
 import type { ApiContext } from "./shared.js";
-import { ProtectedEquityDistributionError } from "../../equity-journal-policy.js";
+import { ProtectedEquityDistributionError, evaluateJournalRemoval, withEquityLock } from "../../equity-journal-policy.js";
 import {
   coerceId,
   idParam,
@@ -155,7 +156,7 @@ export function buildTransactionMetadataUpdate(
   return { ok: true, payload, notes };
 }
 
-export function registerTransactionTools(server: McpServer, api: ApiContext): void {
+export function registerTransactionTools(server: McpServer, api: ApiContext, runtime?: RuntimeSafetyContext): void {
   // =====================
   // TRANSACTIONS
   // =====================
@@ -472,6 +473,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
       "Equity guard (as create_journal): a row to share capital (2900) or unpaid share capital (2950) is refused unless true. " +
       "Set true only after the owner confirmed the business-register change; works only with the equity_exception_handle from the refusal.",
     ),
+    equity_review_acknowledged: equityReviewParam,
     dividend_over_limit_acknowledged: z.boolean().optional().describe(
       "Equity guard (as create_journal): money out booked to retained earnings/result (2960/2970) is refused when it takes the registered " +
       "balance below zero or cannot be checked, unless true. Set true only after the owner reviewed the shortfall of a payout that already happened; " +
@@ -480,7 +482,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
     equity_exception_handle: z.string().optional().describe(
       "Single-use handle from an equity refusal of this exact transaction and distribution; pass it with the flag after the owner confirmed.",
     ),
-  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_exception_handle }) => {
+  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_review_acknowledged, equity_exception_handle }) => {
     const dist = distributions ? parseTransactionDistributions(distributions) : undefined;
     if (dist && dist.some(d => d.related_table === "accounts")) {
       const [accounts, accountDimensions] = await Promise.all([
@@ -660,6 +662,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
               equityApproval: {
                 shareCapitalChangeConfirmed: share_capital_change_confirmed,
                 dividendOverLimitAcknowledged: dividend_over_limit_acknowledged,
+                equityReviewAcknowledged: equity_review_acknowledged,
                 exceptionHandle: equity_exception_handle,
                 onAccepted: accepted => { equityWarnings.push(...accepted.warnings); equityExceptions = accepted.exceptions; },
               },
@@ -849,7 +852,21 @@ export function registerTransactionTools(server: McpServer, api: ApiContext): vo
 
   registerTool(server, "invalidate_transaction",
     "Invalidate (unconfirm) a confirmed transaction. Returns it to unconfirmed status for editing or deletion. RPS § 10: corrections must stay traceable — record why and what replaces it.",
-    idParam.shape, { ...mutate, title: "Invalidate Transaction" }, lifecycleHandler("invalidate_transaction", "Invalidated", "transaction", (id) => api.transactions.invalidate(id)));
+    { ...idParam.shape, equity_review_acknowledged: equityReviewParam, equity_exception_handle: z.string().optional() },
+    { ...mutate, title: "Invalidate Transaction" }, ({ id, ...flags }) =>
+      api.transactions.withConfirmLock(id, () => withEquityLock(api, true, async () => {
+        api.journals.invalidateListCache();
+        const matches = (await api.journals.listAllWithPostings()).filter(j =>
+          j.registered && !j.is_deleted && j.operation_type === "TRANSACTION" && j.operations_id === id);
+        if (matches.length !== 1) return toolError({
+          category: "transaction_journal_unverified",
+          error: "Cannot identify one registered journal for this transaction. Check the linked entries before reversal. Nothing was changed.",
+        });
+        const equity = await evaluateJournalRemoval(api, matches[0]!, "invalidate_transaction", id, flags, runtime);
+        if (!equity.ok) return toolError(equity.refusal);
+        return lifecycleHandler("invalidate_transaction", "Invalidated", "transaction",
+          key => api.transactions.invalidate(key), equity.exceptions)({ id });
+      })));
 
   registerTool(server, "delete_transaction", "Delete a transaction", idParam.shape, { ...destructive, title: "Delete Transaction" }, lifecycleHandler("delete_transaction", "Deleted", "transaction", (id) => api.transactions.delete(id)));
 

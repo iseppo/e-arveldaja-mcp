@@ -2,8 +2,9 @@ import { describe, it, expect } from "vitest";
 import type { LayoutTextItem } from "../document-identifiers.js";
 import { documentTextHazards, ocrDominantPages } from "../document-reading-check.js";
 import { makePacket } from "../__fixtures__/document-reading/make-packet.js";
+import { decimalShiftNotes } from "../ocr-decimal-shift.js";
 import { CREATION_GATING_EXTRACTION_SIGNALS, creationGatingSignalWarning, summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
-import { LOW_FIELD_OCR_CONFIDENCE_THRESHOLD, LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD, extractReceiptFieldsFromText } from "./receipt-extraction.js";
+import { LOW_FIELD_OCR_CONFIDENCE_THRESHOLD, LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD, extractAmountsFromLine, extractReceiptFieldsFromText } from "./receipt-extraction.js";
 import { buildExtractionConfidenceSignals, shouldGateCreation } from "./receipt-inbox.js";
 
 // #65 part 3: the amount-picking error patterns seen on scanned / photographed
@@ -11,6 +12,53 @@ import { buildExtractionConfidenceSignals, shouldGateCreation } from "./receipt-
 // Each row is one OCR line: label item(s) on the left, the amount item in the
 // value column, every item carrying an OCR confidence. The safety contract: a
 // pick that differs from the printed truth is always held, never written.
+
+describe("receipt numeric context", () => {
+  it.each(["Tax Invoice 123", "VAT Invoice 123", "Tax date 2026-01-15"])("ignores header %s when selecting VAT", header => {
+    const text = [header, "Subtotal 100.00", "VAT 24.00", "Total 124.00"].join("\n");
+    expect(extractReceiptFieldsFromText(text, "invoice.pdf")).toMatchObject({ total_net: 100, total_vat: 24, total_gross: 124 });
+  });
+
+  it("does not turn a zero-led month into negative VAT on an OCR date", () => {
+    const { fields } = read([
+      { label: "Tax date", value: "2026-01-15" },
+      { label: "Subtotal", value: "100.00" },
+      { label: "VAT", value: "24.00" },
+      { label: "Total", value: "124.00" },
+    ]);
+    expect(fields.total_vat).toBe(24);
+    expect(fields.amount_consistency_issues ?? []).not.toContain("explicit_vat_negative");
+  });
+
+  it("uses the weak repeated amount when no layout row can be bound", () => {
+    const { text, items } = ocrDocument([{ label: "Item", value: "12.00" }, { label: "Summa", value: "12.00" }]);
+    items[3] = { ...items[3]!, confidence: 0.4 };
+    const fields = extractReceiptFieldsFromText(text, "scan.pdf", { textItems: items });
+    expect(fields.total_gross).toBe(12);
+    expect(fields.low_field_ocr_confidence_fields).toContain("total_gross");
+  });
+
+  it("does not use a weak unrelated quantity for a clearly located strong amount", () => {
+    // The label and number share an OCR item, with the currency separate.
+    // Neither the standalone layout value nor the whole-line match applies.
+    const { text, items } = ocrDocument([{ label: "Kogus", value: "12.00" }, { label: "Käibemaks 12.00", value: "EUR" }, { label: "Kokku", value: "62.00" }]);
+    items[1] = { ...items[1]!, confidence: 0.4 };
+    const fields = extractReceiptFieldsFromText(text, "scan.pdf", { textItems: items });
+    expect(fields.total_vat).toBe(12);
+    expect(fields.low_field_ocr_confidence_fields ?? []).not.toContain("total_vat");
+  });
+
+  it("distinguishes unit rates from thousands", () => {
+    expect(extractAmountsFromLine("Diesel 1,659 EUR/l", "Total 12.50")).toEqual([1.66]);
+    expect(extractAmountsFromLine("Diesel 1.659 €/L")).toEqual([1.66]);
+    expect(extractAmountsFromLine("2.500 kg")).toEqual([2.5]);
+    expect(extractAmountsFromLine("Diesel 35.120 l 1.659 EUR/l 58.26")).toEqual([35.12, 1.66, 58.26]);
+    expect(extractAmountsFromLine("12.500 kg")).toEqual([12.5]);
+    expect(extractAmountsFromLine("Total 35.120 EUR")).toEqual([35120]);
+    expect(extractAmountsFromLine("Diesel 1.659 EUR/l")).toEqual([1.66]);
+    expect(extractAmountsFromLine("Total 1.659 EUR")).toContain(1659);
+  });
+});
 
 interface Row { label?: string; value?: string; extra?: string }
 
@@ -189,7 +237,9 @@ describe("OCR amount picking: a lost decimal point confirmed by net + VAT = gros
     const { fields, signals } = read(rows);
     expect({ net: fields.total_net, vat: fields.total_vat, gross: fields.total_gross }).toEqual(trio);
     expect(signals).toEqual([]);
-    expect(fields.extraction_notes?.some(note => note.startsWith("ocr_decimal_shift_"))).toBe(true);
+    const repairs = fields.extraction_notes?.filter(note => note.startsWith("ocr_decimal_shift_"));
+    expect(repairs?.length).toBeGreaterThan(0);
+    expect(decimalShiftNotes(fields)).toEqual(repairs);
   });
 
   it.each([
@@ -412,6 +462,29 @@ describe("field-level OCR confidence gate (#65 part 3 B)", () => {
     expect(fields.low_field_ocr_confidence_fields).toEqual(["invoice_date"]);
     const signals = buildExtractionConfidenceSignals(fields, { minOcrConfidence: fields.min_ocr_confidence });
     expect(shouldGateCreation(summarizeInvoiceExtraction(fields, signals), "create").gate).toBe(true);
+  });
+
+  it.each([
+    ["Arve kuupäev", "Tarnekuupäev"],
+    ["Invoice date", "Delivery date"],
+  ])("separates a clearly labelled %s from a weaker %s with the same value", (invoice, delivery) => {
+    const { text, items } = ocrDocument([
+      { label: "Näidis Kaubandus OÜ" }, { label: "Arve nr KX-5521" },
+      { label: invoice + ": 12.05.2026" }, { label: delivery + ": 12.05.2026" },
+      { label: "Summa km-ta", value: "50,00" }, { label: "Käibemaks 24%", value: "12,00" }, { label: "Kokku EUR", value: "62,00" },
+    ]);
+    const readDate = (weakIndex: number) => extractReceiptFieldsFromText(text, "scan.jpg", {
+      textItems: items.map((item, index) => index === weakIndex ? { ...item, confidence: 0.3 } : item),
+    });
+    const weakDelivery = readDate(3);
+    expect(weakDelivery.invoice_date).toBe("2026-05-12");
+    expect(weakDelivery.field_provenance?.find(field => field.field === "invoice_date")?.confidence).toBe(0.93);
+    expect(weakDelivery.low_field_ocr_confidence).toBeUndefined();
+    expect(readDate(2).low_field_ocr_confidence_fields).toEqual(["invoice_date"]);
+    const ambiguous = extractReceiptFieldsFromText(text + "\n12.05.2026", "scan.jpg", {
+      textItems: [...items, { ...items[3]!, y: 240, text: "12.05.2026", confidence: 0.3 }],
+    });
+    expect(ambiguous.low_field_ocr_confidence_fields).toEqual(["invoice_date"]);
   });
 
   it.each([["12.05.20", "20"], ["12.", "05.", "20", "20"]])("does not stop at a two-digit year in a split 2020 date (%s)", (...parts) => {

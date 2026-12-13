@@ -145,6 +145,19 @@ describe("renderCamtImportCompact", () => {
 });
 
 describe("CAMT unsplit-entry review note", () => {
+  it("carries a held batch into both review surfaces without calling it a partial import", () => {
+    const data = makeData(0);
+    data.projection.skipped = [{
+      date: "2026-02-01", amount: 300, duplicate_transaction_ids: [], reason: "held",
+      review_note: "Compare legs", skip_code: "camt_unsplit_entry",
+    }];
+    const compact = renderCamtImportCompact({ mode: "DRY_RUN", data });
+    expect(compact.summary.status).toEqual("needs_review");
+    expect(compact.summary.warnings?.map(w => w.code)).toEqual(["camt_unsplit_entry"]);
+    expect(renderCamtImportPayload({ ...data, mode: "DRY_RUN" }).execution.needs_review)
+      .toMatchObject([{ code: "camt_unsplit_entry", review_note: "Compare legs" }]);
+  });
+
   const note = "camt:ntry:1 mixes leg currencies without an account-currency counter value (CntrValAmt) for every leg";
   const flagged = (): CamtImportRenderData => {
     const data = makeData(2);
@@ -206,6 +219,39 @@ describe("CAMT unsplit-entry review note", () => {
 });
 
 describe("CAMT partial legacy import review", () => {
+  it("keeps the allocation warning on a fully covered legacy batch in both short formats", () => {
+    const data = makeData(0);
+    data.projection.skipped = [
+      { date: "2026-02-04", amount: 185, duplicate_transaction_ids: [1, 2], allocation_unverified: true, reason: "allocation unverified" },
+    ];
+    const compact = renderCamtImportCompact({ mode: "DRY_RUN", data });
+    expect(compact.summary.warnings?.[0]?.code).toBe("camt_allocation_unverified");
+    expect(compact.summary.status).toBe("needs_review");
+    const full = renderCamtImportPayload({ ...data, mode: "DRY_RUN" });
+    expect(full.workflow.needs_review).toMatchObject([
+      { code: "camt_allocation_unverified", duplicate_transaction_ids: [1, 2], review_note: "allocation unverified" },
+    ]);
+    expect(full.execution.needs_review).toEqual(full.workflow.needs_review);
+    const slim = renderCamtImportSlim({ ...data, mode: "DRY_RUN" });
+    expect(slim.execution.duplicates.rows[0]?.allocation_unverified).toBe(true);
+  });
+
+  it("shows legacy split discrepancies and incomplete batches in workflow and execution review", () => {
+    const data = makeData(0);
+    data.projection.skipped = [
+      { date: "2026-02-04", amount: 100, duplicate_transaction_ids: [47], skip_code: "camt_legacy_amount_mismatch", reason: "held", review_note: "150 stored" },
+      { date: "2026-02-04", amount: 200, duplicate_transaction_ids: [], reason: "held", review_note: "partial" },
+    ];
+    const full = renderCamtImportPayload({ ...data, mode: "DRY_RUN" });
+    expect(full.workflow.needs_review).toMatchObject([
+      { code: "camt_legacy_amount_mismatch", duplicate_transaction_ids: [47], review_note: "150 stored" },
+      { code: "camt_partial_legacy_import", review_note: "partial" },
+    ]);
+    expect(full.execution.needs_review).toEqual(full.workflow.needs_review);
+    expect(renderCamtImportCompact({ mode: "DRY_RUN", data }).summary.warnings?.map(w => w.code))
+      .toContain("camt_legacy_amount_mismatch");
+  });
+
   it("surfaces a skipped row's review note as a compact warning", () => {
     const data = makeData(1);
     const note = "The 95 EUR DBIT row on 2026-02-04 belongs to a statement entry a previous release imported only in part";

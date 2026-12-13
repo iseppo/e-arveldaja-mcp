@@ -44,10 +44,12 @@ import {
   addToDuplicateLookup,
   buildBatchDuplicateKey,
   buildDuplicateLookup,
+  buildPossibleDuplicateLookup,
   findDuplicateTransactionIds,
   findExactKeyOccurrences,
   findLossyIdentityConflicts,
   findPartialLegacyEntries,
+  findPossibleDuplicateMatches,
   findPoisonedMarkerHolds,
 } from "./duplicate-identity.js";
 import { camtIbanOmissionEvidence, isCamtIbanOmissionEligible } from "./iban-omission.js";
@@ -56,7 +58,8 @@ import {
   classifyCamtJournalCoverage,
   type CamtJournalSnapshot,
 } from "./journal-coverage.js";
-import { preflightCamt053Xml } from "./parser.js";
+import { camtDateDay, preflightCamt053Xml } from "./parser.js";
+import { toCents } from "../money-cents.js";
 import { CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT, computeCamtImportProjection } from "./projection.js";
 import {
   camtPossibleDuplicateRow,
@@ -425,8 +428,13 @@ export function camtNormalizedArgs(
 export function interAccountSkipNote(projection: CamtImportProjection): string | undefined {
   const legs = projection.skipped.filter(row => row.skip_code === CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT);
   if (legs.length === 0) return undefined;
-  const total = Math.round(legs.reduce((sum, row) => sum + row.amount, 0) * 100) / 100;
-  return `${legs.length} own-account transfer leg(s) totalling ${total.toFixed(2)} EUR were left out (skip_inter_account_legs), ` +
+  const totals = new Map<string, number>();
+  for (const row of legs) {
+    const currency = row.currency ?? projection.statementMetadata.currency ?? "(unknown currency)";
+    totals.set(currency, (totals.get(currency) ?? 0) + toCents(row.amount));
+  }
+  const amounts = [...totals].map(([currency, cents]) => `${(cents / 100).toFixed(2)} ${currency}`).join(", ");
+  return `${legs.length} own-account transfer leg(s) totalling ${amounts} were left out (skip_inter_account_legs), ` +
     "so this account's balance stays off by that amount until the other account's statement is imported and its legs are reconciled.";
 }
 
@@ -553,7 +561,7 @@ export async function runStatementBalanceCheck(
   /** Dry run: signed sum of the would-create entries, so the tripwire can fire before execute. */
   pendingImportAmount?: number,
 ): Promise<StatementBalanceCheckResult | undefined> {
-  const balanceDate = closing.date ?? fallbackDate;
+  const balanceDate = closing.date ?? camtDateDay(fallbackDate);
   if (!balanceDate) return undefined;   // no anchor date → cannot reconcile
 
   let check;
@@ -743,6 +751,8 @@ export async function executeCamtImport(
 
   let projection: CamtImportProjection;
   try {
+    api.transactions.invalidateListCache();
+    api.journals.invalidateListCache();
     // Uncached bank accounts: a changed `x=i` decision changes a stored
     // description, which the fingerprint compare below reports as plan_drift.
     projection = await buildImportProjection(api, loaded, accountsDimensionsId, dateFrom, dateTo, true, skipInterAccountLegs, snapshot.identity.digest_sha256);
@@ -793,6 +803,7 @@ export async function executeCamtImport(
   // identities, partial legacy groups) are computed once on it; the per-row
   // checks then use the in-memory lookup, which every create updates.
   interface FreshRunState {
+    readonly possible: ReturnType<typeof buildPossibleDuplicateLookup>;
     readonly lookup: ReturnType<typeof buildDuplicateLookup>;
     readonly lossyKeys: ReadonlySet<string>;
     readonly partial: ReadonlySet<ParsedCamtEntry>;
@@ -813,7 +824,8 @@ export async function executeCamtImport(
       );
       return { ...entry, duplicate: ids.length > 0, duplicate_transaction_ids: ids };
     });
-    const partialFresh = findPartialLegacyEntries(freshEntries, lookup, accountsDimensionsId);
+    const possible = buildPossibleDuplicateLookup(ledger, accountsDimensionsId);
+    const partialFresh = findPartialLegacyEntries(freshEntries, lookup, accountsDimensionsId, possible);
     const partial = new Set(entries.filter((_, index) => partialFresh.has(freshEntries[index]!)));
     api.journals.invalidateListCache();
     let snapshot: CamtJournalSnapshot;
@@ -831,7 +843,7 @@ export async function executeCamtImport(
       entries,
       ledgerTransactions: ledger,
     });
-    return { lookup, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts };
+    return { lookup, possible, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts };
   };
   const executionReport = await executeCamtCommands({
     count: projection.descriptors.length,
@@ -860,6 +872,15 @@ export async function executeCamtImport(
       // entry's split group may have appeared too.
       if (partial.has(descriptor.entry)) {
         return { outcome: "drift", error_code: "partial_legacy_appeared" };
+      }
+      // Reference-less charges have no exact key. Compare the same candidates
+      // reviewed in the preview, using only rows present before this run.
+      const matches = findPossibleDuplicateMatches(descriptor.entry, fresh.possible);
+      const current = matches.length >= (descriptor.refLessOccurrence ?? 1) ? matches : [];
+      if (current.length !== descriptor.possibleDuplicateMatches.length ||
+          current.some((row, i) => row.id !== descriptor.possibleDuplicateMatches[i]?.id ||
+            row.status !== descriptor.possibleDuplicateMatches[i]?.status)) {
+        return { outcome: "drift", error_code: "possible_duplicate_changed" };
       }
       // An `x=i` row needs fresh proof that its counterparty is still not an
       // own account (one may have been added since the projection).
@@ -921,7 +942,7 @@ export async function executeCamtImport(
         loaded.statement_metadata.closing_balance,
         loaded.statement_metadata.period.to,
         accountsDimensionsId,
-        true,   // execute: persist the closing-balance record
+        executionReport.status === "completed" && completedIndices.size > 0,
         true,   // execute: rows are booked, so the tolerance warning is real
       )
     : undefined, projection);

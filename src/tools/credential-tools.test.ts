@@ -26,6 +26,14 @@ import { parseToolProfile } from "../tool-profile.js";
 // The reviewed credential surface persists to the GLOBAL .env, whose location is
 // resolved dynamically from EARVELDAJA_CONFIG_DIR — so tests can point it at a
 // temp dir without touching the working directory or any real credential store.
+// A profile preview also checks local overrides. Keep the real working
+// directory's configuration outside these global-only fixture tests.
+vi.mock("fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("fs")>();
+  return { ...fs, existsSync: (path: import("fs").PathLike) =>
+    path === join(process.cwd(), ".env") ? false : fs.existsSync(path) };
+});
+
 const APIKEY_CONTENT = [
   "ApiKey ID: key-id-1234567890",
   "ApiKey public value: public-value-abcdef",
@@ -170,6 +178,31 @@ describe("import_apikey_credentials preview", () => {
 });
 
 describe("import_apikey_credentials execute", () => {
+  it("binds a newly introduced process override to the reviewed profile", async () => {
+    const { server } = registerImportServer();
+    const handler = getRegisteredToolHandler(server, "import_apikey_credentials");
+    const args = { ...IMPORT_ARGS(), profile: "guided" };
+    const preview = parse(await handler(args));
+    process.env.EARVELDAJA_PROFILE = "full";
+    const result = parse(await handler({ ...args, execute: true, plan_handle: preview.plan_handle }));
+    expect(result.category).toBe("plan_drift");
+    expect(existsSync(envFile)).toBe(false);
+  });
+
+  it("shows a process override on preview, commit and unchanged without exposing its value", async () => {
+    process.env.EARVELDAJA_PROFILE = "full";
+    const { server } = registerImportServer();
+    const handler = getRegisteredToolHandler(server, "import_apikey_credentials");
+    const args = { ...IMPORT_ARGS(), profile: "guided" };
+    const preview = parse(await handler(args));
+    const result = parse(await handler({ ...args, execute: true, plan_handle: preview.plan_handle }));
+    for (const payload of [preview, result, parse(await handler(args))]) {
+      expect(payload.profile_warning).toContain("process environment");
+      expect(payload.profile_warning).toContain("EARVELDAJA_PROFILE");
+      expect(payload.profile_warning).not.toContain("super-secret-password");
+    }
+  });
+
   it("persists the validated optional profile in the selected env file", async () => {
     const { server } = registerImportServer();
     const handler = getRegisteredToolHandler(server, "import_apikey_credentials");

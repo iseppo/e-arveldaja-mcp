@@ -13,6 +13,7 @@ import { HttpError } from "../http-client.js";
 import { toolError } from "../tool-error.js";
 import { log } from "../logger.js";
 import { recordReceiptAttachmentDigest, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
+import { withPurchaseDocumentLock } from "../documents/purchase-invoice-lock.js";
 
 /**
  * The RIK e-Financials `document_user` endpoint (GET/PUT/DELETE
@@ -105,26 +106,36 @@ export function registerDocumentAttachmentTools(server: McpServer, api: ApiConte
       }
       const resource = resolveDocumentResource(api, entity_type);
       const target = { entity_type, id };
-      const existingName = await existingDocumentName(resource, id);
-      if (existingName !== undefined && replace_existing !== true) {
-        return toolError({
+      const alreadyAttached = (existingName: string) => toolError({
           category: "document_exists",
           error: `${entity_type} ${id} already has a source document. Pass replace_existing=true to overwrite it.`,
           target,
           existing_document_name: wrapUntrustedOcr(existingName),
-        });
-      }
+      });
+      // Purchase uploads must read the slot inside the same lock as the PUT.
+      let existingName = entity_type === "purchase_invoice" ? undefined : await existingDocumentName(resource, id);
+      if (existingName !== undefined && replace_existing !== true) return alreadyAttached(existingName);
       const upload = await prepareInvoiceDocumentUpload(file_path, undefined, file_name);
       try {
-        const result = await resource.uploadDocument(id, upload.fileName, upload.contentsBase64);
-        // #4(b): a purchase invoice's attached bytes are remembered (a hint; a store failure is a warning only).
-        const digestNote = entity_type === "purchase_invoice"
-          ? recordReceiptAttachmentDigest({
-              sha256: sha256OfBase64(upload.contentsBase64), entity_id: id,
-              base_document_files_id: null, number: null, clients_id: null, gross_price: null,
+        const uploadFile = () => resource.uploadDocument(id, upload.fileName, upload.contentsBase64);
+        const digest = entity_type === "purchase_invoice" ? sha256OfBase64(upload.contentsBase64) : undefined;
+        const outcome = digest
+          ? await withPurchaseDocumentLock(api, digest, async hold => {
+              if (hold) return { hold };
+              existingName = await existingDocumentName(resource, id);
+              if (existingName !== undefined && replace_existing !== true) return { existingName };
+              const result = await uploadFile();
+              const note = recordReceiptAttachmentDigest({
+                sha256: digest, entity_id: id,
+                base_document_files_id: null, number: null, clients_id: null, gross_price: null,
+              });
+              if (note !== undefined) log("warning", note);
+              return { result };
             })
-          : undefined;
-        if (digestNote !== undefined) log("warning", digestNote);
+          : { result: await uploadFile() };
+        if (outcome.existingName !== undefined) return alreadyAttached(outcome.existingName);
+        if (outcome.hold) return toolError({ category: outcome.hold.code, error: outcome.hold.message, target });
+        const { result } = outcome;
         logAudit({
           tool: "attach_document", action: "UPLOADED", entity_type: DOCUMENT_ENTITIES[entity_type].audit,
           entity_id: id,

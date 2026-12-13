@@ -9,7 +9,6 @@ import {
   loadMonthEndScan,
   buildMonthEndDueList,
   monthEndSummary,
-  monthEndWarnings,
 } from "../tools/financial-statements.js";
 import { agingComputationWarnings, historicalAgingWarnings, computeAgingBuckets, type AgingInvoiceInput } from "../tools/aging-analysis.js";
 import { computeMissingDocuments } from "../tools/document-audit.js";
@@ -114,7 +113,7 @@ class ReportingOperationsImpl implements ReportingOperations {
     if (!month || !parseStrictMonth(month)) {
       return fail("month_required", "month_end requires month in YYYY-MM format.");
     }
-    const { scan, dateTo } = await loadMonthEndScan(this.api, month, this.enableSales);
+    const { scan, extras, warnings, dividendShaped, emtaBlockers } = await loadMonthEndScan(this.api, month, this.enableSales, "guided");
     const {
       unconfirmedJournals,
       unconfirmedTransactions: unconfirmedTx,
@@ -139,12 +138,11 @@ class ReportingOperationsImpl implements ReportingOperations {
     const dueList = (invs: ReadonlyArray<SaleInvoice | PurchaseInvoice>, withDaysOverdue: boolean) =>
       buildMonthEndDueList(invs, scan, withDaysOverdue);
 
-    const warnings = monthEndWarnings(scan, month, dateTo);
-
     return ok({
       report: "month_end",
+      ...extras,
       month,
-      unconfirmed_journals: { count: unconfirmedJournals.length, items: unconfirmedJournals.map(j => ({ id: j.id!, date: j.effective_date, title: j.title ?? "" })) },
+      unconfirmed_journals: { count: unconfirmedJournals.length, items: unconfirmedJournals.map(j => ({ id: j.id!, date: j.effective_date, title: j.title ?? "", ...(j.id != null && dividendShaped.has(j.id) ? { dividend_shaped: true as const } : {}) })) },
       unconfirmed_transactions: { count: unconfirmedTx.length, items: unconfirmedTx.map(tx => ({ id: tx.id!, date: tx.date, amount: tx.amount, description: tx.description ?? "" })) },
       ...(this.enableSales ? { unconfirmed_sale_invoices: { count: unconfirmedSales.length, items: unconfirmedSales.map(invRow) } } : {}),
       unconfirmed_purchase_invoices: { count: unconfirmedPurchases.length, items: unconfirmedPurchases.map(invRow) },
@@ -153,7 +151,7 @@ class ReportingOperationsImpl implements ReportingOperations {
       overdue_payables: dueList(overduePayables, true),
       ...(monthOpen && this.enableSales ? { due_before_month_end_receivables: dueList(dueBeforeMonthEndReceivables, false) } : {}),
       ...(monthOpen ? { due_before_month_end_payables: dueList(dueBeforeMonthEndPayables, false) } : {}),
-      summary: monthEndSummary(scan),
+      summary: monthEndSummary(scan, emtaBlockers),
       warnings,
     });
   }

@@ -1,4 +1,6 @@
 import { createHash } from "crypto";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { twoPageParse } from "../__fixtures__/document-reading/text-hazard-parses.js";
 import { buildOwnerExpenseVatReviewGuidance } from "../estonian-accounting-guidance.js";
 import { mkdir, mkdtemp, opendir, readFile, rm, utimes, writeFile } from "fs/promises";
 import { tmpdir } from "os";
@@ -846,7 +848,7 @@ describe("accounting_inbox (scan mode)", () => {
         "Software subscription",
       ].join("\n"),
       pageCount: 1,
-      result: { text: "", pages: [] } as any,
+      result: { text: "", pages: [{ pageNum: 1, textItems: [{ text: "Invoice", x: 0, y: 1, width: 50, height: 10 }] }] } as any,
     }).mockResolvedValueOnce({
       text: "Invoice",
       pageCount: 1,
@@ -3006,12 +3008,29 @@ ${entryXml}
     { id: 2110, name_est: "Võlg omanikule", name_eng: "Owner payable" },
   ] as any;
 
+  let receiptPath: string | undefined;
+  let ownerContext: ReturnType<typeof createTestRuntimeSafetyContext> | undefined;
+  const ownerRuntime = () => ownerContext ??= createTestRuntimeSafetyContext();
+  afterEach(() => { receiptPath = undefined; ownerContext = undefined; });
+  function ownerExpenseSource() {
+    if (!receiptPath) {
+      const dir = mkdtempSync(join(tmpdir(), "owner-expense-"));
+      workspacesToClean.push(dir);
+      receiptPath = join(dir, "source.pdf");
+      writeFileSync(receiptPath, "%PDF-1.7 synthetic receipt");
+      mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Supplier OÜ", "Kuupäev 01.06.2026", "Kokku 100,00 EUR"]));
+    }
+    return { file_ref: ownerRuntime().fileReferenceStore.issue({ canonicalPath: receiptPath,
+      expectedSha256: createHash("sha256").update("%PDF-1.7 synthetic receipt").digest("hex"),
+      operation: FILE_REFERENCE_OPERATIONS.receipt, kind: "file" }) };
+  }
+
   function ownerExpenseBookingItem(overrides: Record<string, unknown> = {}) {
     return {
       review_type: "receipt_review",
       item: {
         classification: "owner_paid_expense_reimbursement",
-        file: { path: "/tmp/receipts/chair.pdf" },
+        file: ownerExpenseSource(),
         review_guidance: {
           recommendation: "Book it as an owner reimbursement.",
           compliance_basis: ["TuMS § 49"],
@@ -3023,6 +3042,9 @@ ${entryXml}
           description: "Office chair",
           net_amount: 100,
           vat_rate: 0,
+          vat_deduction_mode: "none",
+          question_answers: Object.fromEntries(buildOwnerExpenseVatReviewGuidance({ description: "Office chair" })
+            .follow_up_questions.map(question => [ownerExpenseQuestionId(question), true])),
           expense_account: 5000,
           payable_account: 2110,
           ...overrides,
@@ -3033,7 +3055,7 @@ ${entryXml}
 
   function ownerExpenseContinuationSetup(exposure: typeof DEFAULT_EXPOSURE = DEFAULT_EXPOSURE) {
     const server = createMockToolServer();
-    const runtime = createTestRuntimeSafetyContext();
+    const runtime = ownerRuntime();
     const api = createAccountingWorkflowApi({
       accounts: ownerExpenseBookingAccounts,
       journals: {
@@ -3063,7 +3085,7 @@ ${entryXml}
 
   it("prepare_action mints NO handle while the item still has unresolved questions", async () => {
     const { handler, runtime } = ownerExpenseContinuationSetup();
-    const item = ownerExpenseBookingItem();
+    const item = ownerExpenseBookingItem({ vat_deduction_mode: undefined });
     (item.item.review_guidance as any).follow_up_questions = ["Is the chair used only for business?"];
     const before = runtime.planStore.activeCount;
     const payload = parseMcpResponse((await handler({ action: "prepare_action", review_item_json: item })).content[0]!.text) as any;
@@ -3188,6 +3210,7 @@ ${entryXml}
     const payload = parseMcpResponse(result.content[0]!.text) as any;
     expect(payload.error_code).toBe("plan_handle_required");
     expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
+    expect(api.readonly.getAccounts).not.toHaveBeenCalled();
   });
 
   it("execute_review_action rejects a replayed (already-consumed) handle, books only once", async () => {
@@ -3247,13 +3270,14 @@ ${entryXml}
 
   const ownerExpenseQuestionId = (question: string) =>
     `q_${createHash("sha256").update(question).digest("hex").slice(0, 12)}`;
-  const vatQuestion = "Is the chair used only for business?";
-  const documentQuestion = "Does the source document clearly identify the seller, date, amount and VAT?";
+  const genericQuestions = buildOwnerExpenseVatReviewGuidance({ description: "Office chair" }).follow_up_questions;
+  const vatQuestion = genericQuestions[0]!;
+  const documentQuestion = genericQuestions[1]!;
   const ownerExpenseItemWithQuestions = (ownerExpense: Record<string, unknown>) => ({
     review_type: "receipt_review",
     item: {
       classification: "owner_paid_expense_reimbursement",
-      file: { path: "/tmp/receipts/chair.pdf" },
+      file: ownerExpenseSource(),
       review_guidance: {
         recommendation: "Book it as an owner reimbursement.",
         compliance_basis: ["KMS § 29"],
@@ -3315,6 +3339,243 @@ ${entryXml}
   });
 
   type HeldOwnerExpensePayload = { plan_handle?: string; error_code?: string };
+  it.each(["accounting_inbox", "receipt_batch", "full"])("binds the %s owner receipt reference to the original batch bytes", async tool => {
+    const workspace = await createAccountingWorkflowWorkspace({ includeCamt: false, includeWise: false, includeReceipts: false });
+    workspacesToClean.push(workspace);
+    const folder = join(workspace, "receipts");
+    const path = join(folder, "ticket.pdf");
+    await mkdir(folder, { recursive: true });
+    await writeFile(path, "%PDF-1.7 original");
+    const answered = ownerExpenseBookingItem();
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Pileti nr 241028846820", "Lux Express Estonia AS"]));
+    const server = createMockToolServer();
+    const runtime = createTestRuntimeSafetyContext();
+    const api = createAccountingWorkflowApi({ accounts: ownerExpenseBookingAccounts,
+      bankAccounts: [fixtureBankAccount()], accountDimensions: [fixtureAccountDimension()] });
+    registerAccountingInboxTools(server, runtime, api, EXPOSE_GRANULAR);
+    registerReceiptInboxTools(server, api, runtime, EXPOSE_GRANULAR);
+    const result = await getRegisteredToolHandler(server, tool === "full" ? "receipt_batch" : tool)(tool !== "accounting_inbox"
+      ? { mode: "dry_run", folder_path: folder, accounts_dimensions_id: 101, detail: tool === "full" ? "full" : "compact" }
+      : { mode: "dry_run", workspace_path: workspace, receipt_matching_dimension_id: 101 });
+    type Source = { file: { file_ref: string }; classification: string };
+    const payload = parseToolPayload<{ result?: { results: Source[] };
+      autopilot?: { needs_accountant_review: { resolver_input: { item: Source } }[] } }>(result.content[0]!.text);
+    const source = payload.result?.results[0] ?? payload.autopilot?.needs_accountant_review[0]?.resolver_input.item;
+    expect(source?.classification).toBe("owner_paid_expense_reimbursement");
+    expect(source?.file.file_ref).toBeTruthy();
+    const review_item_json = { ...answered, item: { ...answered.item, file: source!.file } };
+    const prepare = async () => parseToolPayload<HeldOwnerExpensePayload>((await getRegisteredToolHandler(server, "continue_accounting_workflow")({
+      action: "prepare_action", review_item_json,
+    })).content[0]!.text);
+    expect((await prepare()).plan_handle).toBeTruthy();
+    await writeFile(path, "%PDF-1.7 altered");
+    expect((await prepare()).error_code).toBe("owner_expense_source_unavailable");
+    runtime.advanceTime(600_001);
+    await writeFile(path, "%PDF-1.7 original");
+    expect(await prepare()).toMatchObject({ error_code: "owner_expense_source_unavailable", error: expect.stringContaining("receipt_batch") });
+    if (tool === "full") {
+      const scan = () => getRegisteredToolHandler(server, "receipt_batch")({
+        mode: "dry_run", folder_path: folder, accounts_dimensions_id: 101, detail: "full",
+      });
+      const fresh = parseToolPayload<{ result: { results: Source[] } }>((await scan()).content[0]!.text);
+      review_item_json.item.file = fresh.result.results[0]!.file;
+      const { plan_handle } = await prepare();
+      expect(plan_handle).toBeTruthy();
+      api.journals.create = vi.fn().mockResolvedValue({ created_object_id: 555 });
+      api.journals.get = vi.fn().mockResolvedValue({ id: 555, is_deleted: false });
+      Object.assign(api.journals, { invalidateListCache: vi.fn() });
+      await getRegisteredToolHandler(server, "continue_accounting_workflow")({ action: "execute_review_action", review_item_json, plan_handle });
+      const rerun = (await scan()).content[0]!.text;
+      expect(rerun).toContain("skipped_duplicate");
+      expect(rerun).toContain("owner journal 555");
+      api.journals.get = vi.fn().mockResolvedValue({ id: 555, is_deleted: true });
+      const deleted = (await scan()).content[0]!.text;
+      expect(deleted).toContain("replaces_deleted_journal_id");
+      expect(deleted).toContain("needs_review");
+      expect(api.journals.create).toHaveBeenCalledOnce();
+    }
+  });
+
+  it.each(["full", "refresh", "priority"] as const)("owner receipt reference handling (%s)", async mode => {
+    const workspace = await createAccountingWorkflowWorkspace({ includeCamt: false, includeWise: false, includeReceipts: false });
+    workspacesToClean.push(workspace);
+    const folder = join(workspace, "receipts");
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "ticket.pdf"), "%PDF-1.7 original");
+    const answered = ownerExpenseBookingItem();
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Pileti nr 241028846820", "Lux Express Estonia AS"]));
+    const server = createMockToolServer();
+    const runtime = createTestRuntimeSafetyContext({ fileReferenceStore: { maxActive: mode === "full" ? 1 : mode === "priority" ? 2 : 8 } });
+    const api = createAccountingWorkflowApi({ accounts: ownerExpenseBookingAccounts,
+      bankAccounts: [fixtureBankAccount()], accountDimensions: [fixtureAccountDimension()] });
+    registerAccountingInboxTools(server, runtime, api, EXPOSE_GRANULAR);
+    registerReceiptInboxTools(server, api, runtime, EXPOSE_GRANULAR);
+    const file_ref = runtime.fileReferenceStore.issue({ canonicalPath: folder, kind: "directory", operation: FILE_REFERENCE_OPERATIONS.receipt });
+    const dryRun = async () => parseToolPayload<{ result: {
+      results: { file: { file_ref?: string } }[]; approved_manifest: { file_ref?: string }[]; file_references_note?: string;
+    } }>((await getRegisteredToolHandler(server, "receipt_batch")({
+      mode: "dry_run", file_ref, accounts_dimensions_id: 101,
+    })).content[0]!.text).result;
+    const first = await dryRun();
+    const file = first.results[0]!.file;
+    if (mode === "full") {
+      expect(first.file_references_note).toContain("capacity");
+      const held = parseToolPayload<HeldOwnerExpensePayload>((await getRegisteredToolHandler(server, "continue_accounting_workflow")({
+        action: "prepare_action", review_item_json: { ...answered, item: { ...answered.item, file } },
+      })).content[0]!.text);
+      expect(held.error_code).toBe("file_reference_capacity_exceeded");
+      return;
+    }
+    expect(file.file_ref).toBeTruthy();
+    expect(first.approved_manifest[0]?.file_ref).toBe(file.file_ref);
+    if (mode === "refresh") {
+      runtime.advanceTime(599_999);
+      const fresh = await dryRun();
+      expect(fresh.results[0]!.file.file_ref).not.toBe(file.file_ref);
+      expect(fresh.results[0]!.file.file_ref).toBeTruthy();
+    }
+  });
+
+  it.each(["error", "missing", "partial_ocr"] as const)("rechecks source page coverage without any caller notes (%s)", async failure => {
+    const { handler, api, runtime } = ownerExpenseContinuationSetup();
+    const answered = ownerExpenseBookingItem();
+    const review_item_json = answered;
+    const prepare = async () => parseToolPayload<HeldOwnerExpensePayload>(
+      (await handler({ action: "prepare_action", review_item_json })).content[0]!.text);
+    const ready = await prepare();
+    expect(ready.plan_handle).toBeTruthy();
+    mockedParseDocument.mockResolvedValue(failure === "partial_ocr"
+      ? { ...twoPageParse("ok"), ocrPartialFailure: true } : twoPageParse(failure));
+    const held = await prepare();
+    expect(held.error_code).toBe("page_coverage_incomplete");
+    expect(held.plan_handle).toBeUndefined();
+    const executed = parseToolPayload<HeldOwnerExpensePayload>((await handler({
+      action: "execute_review_action", review_item_json, plan_handle: ready.plan_handle,
+    })).content[0]!.text);
+    expect(executed.error_code).toBe("page_coverage_incomplete");
+    expect(runtime.planStore.activeCount).toBe(0);
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("requires the original owner receipt bytes before issuing an approval", async () => {
+    const { handler, api, runtime } = ownerExpenseContinuationSetup();
+    const answered = ownerExpenseBookingItem();
+    const path = receiptPath!;
+    const file_ref = runtime.fileReferenceStore.issue({ canonicalPath: path, operation: FILE_REFERENCE_OPERATIONS.receipt, kind: "file" });
+    await writeFile(path, "%PDF-1.7 different receipt");
+    const sha256 = createHash("sha256").update("%PDF-1.7 different receipt").digest("hex");
+    for (const file of [answered.item.file, { path }, { file_ref }, { path, sha256 }]) {
+      const payload = parseToolPayload<HeldOwnerExpensePayload>((await handler({
+        action: "prepare_action", review_item_json: { ...answered, item: { ...answered.item, file } },
+      })).content[0]!.text);
+      expect(payload.error_code).toBe("owner_expense_source_unavailable");
+      expect(payload.plan_handle).toBeUndefined();
+    }
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses a receipt review without its source and detects replaced bytes before booking", async () => {
+    const { handler, api } = ownerExpenseContinuationSetup();
+    const answered = ownerExpenseBookingItem();
+    const prepare = async (file: object) => parseToolPayload<HeldOwnerExpensePayload>(
+      (await handler({ action: "prepare_action", review_item_json: { ...answered, item: { ...answered.item, file } } })).content[0]!.text);
+    expect((await prepare({})).error_code).toBe("owner_expense_source_unavailable");
+    const ready = await prepare(answered.item.file);
+    expect(ready.plan_handle).toBeTruthy();
+    await writeFile(receiptPath!, "%PDF-1.7 different receipt");
+    const executed = parseToolPayload<HeldOwnerExpensePayload>((await handler({
+      action: "execute_review_action", review_item_json: answered, plan_handle: ready.plan_handle,
+    })).content[0]!.text);
+    expect(executed.error_code).toBe("plan_drift");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["gross", "Kokku 103,00 EUR"],
+    ["VAT", "Käibemaks 12,00 EUR"],
+    ["date", "Kuupäev 02.06.2026"],
+    ["currency", "Kokku 100,00 USD"],
+  ])("holds a mismatching owner receipt %s before approval", async (_, line) => {
+    const { handler, api } = ownerExpenseContinuationSetup();
+    const review_item_json = ownerExpenseBookingItem();
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Supplier OÜ", "Arve nr AB1234", line]));
+    const held = parseToolPayload<HeldOwnerExpensePayload>(
+      (await handler({ action: "prepare_action", review_item_json })).content[0]!.text);
+    expect(held.error_code).toBe(_ === "currency" ? "foreign_currency_unsupported" : "owner_expense_receipt_mismatch");
+    expect(held.plan_handle).toBeUndefined();
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("binds the extraction even if unchanged bytes are read differently during execution", async () => {
+    const { handler, api } = ownerExpenseContinuationSetup();
+    const review_item_json = ownerExpenseBookingItem();
+    const ready = parseToolPayload<HeldOwnerExpensePayload>(
+      (await handler({ action: "prepare_action", review_item_json })).content[0]!.text);
+    expect(ready.plan_handle).toBeTruthy();
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Supplier OÜ", "Kokku 8,72 EUR"]));
+    const result = parseToolPayload<HeldOwnerExpensePayload>((await handler({
+      action: "execute_review_action", review_item_json, plan_handle: ready.plan_handle,
+    })).content[0]!.text);
+    expect(result.error_code).toBe("plan_drift");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("re-reads a plan-bound owner receipt after reference expiry (changed=%s)", async changed => {
+    const { handler, api, runtime } = ownerExpenseContinuationSetup();
+    const review_item_json = ownerExpenseBookingItem();
+    runtime.advanceTime(599_999);
+    const ready = parseToolPayload<HeldOwnerExpensePayload>(
+      (await handler({ action: "prepare_action", review_item_json })).content[0]!.text);
+    expect(ready.plan_handle).toBeTruthy();
+    runtime.advanceTime(2);
+    if (changed) await writeFile(receiptPath!, "%PDF-1.7 different receipt");
+    const result = parseToolPayload<HeldOwnerExpensePayload>((await handler({
+      action: "execute_review_action", review_item_json, plan_handle: ready.plan_handle,
+    })).content[0]!.text);
+    expect(result.error_code).toBe(changed ? "plan_drift" : undefined);
+    expect(api.journals.create).toHaveBeenCalledTimes(changed ? 0 : 1);
+  });
+
+  it("binds an OCR decimal correction to the owner-expense approval", async () => {
+    const { handler, api } = ownerExpenseContinuationSetup();
+    const review_item_json = ownerExpenseBookingItem({ net_amount: 8, vat_rate: 0.09, vat_deduction_mode: "none", effective_date: "2026-03-20" });
+    const repaired = twoPageParse("ok", ["Supplier OÜ", "Arve nr AB1234", "Kuupäev 20.03.2026",
+      "Brutosumma    8,72 €", "Netosumma    800 €", "Käibemaks 9%    0,72 €"]);
+    for (const page of repaired.result.pages) {
+      for (const word of page.textItems ?? []) Object.assign(word, { confidence: 0.94 });
+    }
+    mockedParseDocument.mockResolvedValueOnce(repaired);
+    const ready = parseToolPayload<HeldOwnerExpensePayload & { ocr_decimal_shift_warning?: string }>(
+      (await handler({ action: "prepare_action", review_item_json })).content[0]!.text);
+    expect(ready.ocr_decimal_shift_warning).toContain("ocr_decimal_shift_net_");
+    const executed = parseToolPayload<HeldOwnerExpensePayload>((await handler({
+      action: "execute_review_action", review_item_json, plan_handle: ready.plan_handle,
+    })).content[0]!.text);
+    expect(executed.error_code).toBe("plan_drift");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("binds the low OCR warning derived from the receipt even when caller notes are missing", async () => {
+    const { handler, api } = ownerExpenseContinuationSetup();
+    const review_item_json = ownerExpenseBookingItem();
+    const prepare = async () => parseToolPayload<HeldOwnerExpensePayload & { low_field_ocr_confidence_warning?: string }>(
+      (await handler({ action: "prepare_action", review_item_json })).content[0]!.text);
+    const clean = await prepare();
+    const weak = twoPageParse("ok", ["Supplier OÜ", "Kuupäev 01.06.2026", "Kokku 100,00 EUR"]);
+    for (const page of weak.result.pages) {
+      for (const word of page.textItems ?? []) Object.assign(word, { confidence: word.text.includes("100,00") ? 0.3 : 0.95 });
+    }
+    mockedParseDocument.mockResolvedValue(weak);
+    const warned = await prepare();
+    expect(warned.low_field_ocr_confidence_warning).toContain("gross");
+    expect(warned.plan_handle).toBeTruthy();
+    const executed = parseToolPayload<HeldOwnerExpensePayload>((await handler({
+      action: "execute_review_action", review_item_json, plan_handle: clean.plan_handle,
+    })).content[0]!.text);
+    expect(executed.error_code).toBe("plan_drift");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
   it("#65: an owner-expense receipt held for page coverage is never prepared or booked, whatever its answers", async () => {
     const { handler, api, runtime } = ownerExpenseContinuationSetup();
     const answered = ownerExpenseItemWithQuestions({
@@ -3490,7 +3751,7 @@ ${entryXml}
 
   it("owner-expense books the owner's dimension on a per-person payable account once it is answered", async () => {
     const server = createMockToolServer();
-    const runtime = createTestRuntimeSafetyContext();
+    const runtime = ownerRuntime();
     const api = createAccountingWorkflowApi({
       accounts: [...ownerExpenseBookingAccounts, { id: 1360, name_est: "Arveldused aruandvate isikutega", name_eng: "Accountable persons" }],
       accountDimensions: [{ id: 555, accounts_id: 1360, title_est: "Owner" }, { id: 556, accounts_id: 1360, title_est: "Other person" }],
@@ -3557,10 +3818,14 @@ ${entryXml}
 
   function ownerExpenseVatSetup() {
     const server = createMockToolServer();
-    const runtime = createTestRuntimeSafetyContext();
+    const runtime = ownerRuntime();
+    ownerExpenseSource();
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Kuupäev 01.06.2026", "Summa km-ta 100,00", "Käibemaks 24,00", "Kokku 124,00 EUR"]));
     const api = createAccountingWorkflowApi({
       accounts: ownerExpenseVatAccounts,
       journals: {
+        invalidateListCache: vi.fn(),
+        get: vi.fn().mockResolvedValue({ id: 77, is_deleted: false }),
         listAllWithPostings: vi.fn().mockResolvedValue([]),
         create: vi.fn().mockResolvedValue({ created_object_id: 77 }),
       } as any,
@@ -3572,6 +3837,148 @@ ${entryXml}
   function vatBookingItem(overrides: Record<string, unknown> = {}) {
     return ownerExpenseBookingItem({ vat_rate: 0.24, vat_deduction_mode: "full", ...overrides });
   }
+
+  it.each([
+    ["Summa km-ta 100,00", "Käibemaks 24,00", "Kokku 124,00 HUF"],
+    ["Subtotal USD 100.00", "VAT USD 24.00", "Total €124.00"],
+  ])("holds unsupported or conflicting receipt currencies before approval (%s)", async (...lines) => {
+    const { api, handler } = ownerExpenseVatSetup();
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Kuupäev 01.06.2026", ...lines]));
+    const result = await handler({ action: "prepare_action", review_item_json: vatBookingItem() });
+    const payload = parseToolPayload<HeldOwnerExpensePayload>(result.content[0]!.text);
+    expect(payload.error_code).toBe("foreign_currency_unsupported");
+    expect(payload.plan_handle).toBeUndefined();
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it.each([[124, "2026-06-01"], [317, "2025-01-01"]] as const)("rechecks purchase attachments before committing a numberless owner journal (%s)", async (gross_price, create_date) => {
+    const { api, handler } = ownerExpenseVatSetup();
+    const review_item_json = vatBookingItem();
+    const plan = await handler({ action: "prepare_action", review_item_json });
+    const { plan_handle } = parseToolPayload<HeldOwnerExpensePayload>(plan.content[0]!.text);
+    expect(plan_handle).toBeTruthy();
+    const invoice = { id: 810, number: "MANUAL", gross_price, create_date, base_document_files_id: 44, status: "PROJECT" };
+    Object.assign(api.purchaseInvoices, {
+      listAll: vi.fn().mockResolvedValue([invoice]), get: vi.fn().mockResolvedValue(invoice),
+      getDocument: vi.fn().mockResolvedValue({ contents: Buffer.from("%PDF-1.7 synthetic receipt").toString("base64") }),
+    });
+    const result = await handler({ action: "execute_review_action", review_item_json, plan_handle });
+    expect(api.journals.create).not.toHaveBeenCalled();
+    expect(result.content[0]!.text).toContain("810");
+  });
+
+  it("does not grant approval when the purchase attachment scan is incomplete", async () => {
+    const { api, handler } = ownerExpenseVatSetup();
+    const rows = Array.from({ length: 21 }, (_, i) => ({ id: i + 1, base_document_files_id: i + 50, status: "PROJECT", gross_price: 999 }));
+    Object.assign(api.purchaseInvoices, {
+      listAll: vi.fn().mockResolvedValue(rows), get: vi.fn(async (id: number) => rows[id - 1]),
+      getDocument: vi.fn().mockResolvedValue({ contents: Buffer.from("other invoice").toString("base64") }),
+    });
+    const result = await handler({ action: "prepare_action", review_item_json: vatBookingItem() });
+    expect(result.content[0]!.text).toContain("owner_purchase_check_unavailable");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("audits the successful owner create even when storing the journal link fails", async () => {
+    const { handler, api } = ownerExpenseVatSetup();
+    const links = await import("../receipts/owner-booking.js");
+    const record = vi.spyOn(links, "recordOwnerReceipt").mockRejectedValueOnce(new Error("storage unavailable"));
+    const audit = vi.mocked(auditLogModule.logAudit);
+    audit.mockClear();
+    try {
+      const review_item_json = vatBookingItem();
+      const prepare = async () => parseToolPayload<HeldOwnerExpensePayload>((await handler({action:"prepare_action",review_item_json})).content[0]!.text);
+      const plan_handle = (await prepare()).plan_handle;
+      const result = await handler({action:"execute_review_action",review_item_json,plan_handle});
+      expect(result.content[0]!.text).toContain("Journal 77 exists");
+      expect(audit).toHaveBeenCalledWith(expect.objectContaining({ action: "CREATED", entity_type: "journal", entity_id: 77 }));
+      expect((await prepare()).error_code).toBe("owner_expense_booking_uncertain");
+      expect(api.journals.create).toHaveBeenCalledOnce();
+    } finally { record.mockRestore(); }
+  });
+
+  it("allows a new plan after a definitive owner journal rejection", async () => {
+    const { handler, api } = ownerExpenseVatSetup();
+    const { HttpError } = await import("../http-client.js");
+    vi.mocked(api.journals.create).mockRejectedValueOnce(new HttpError("client refused",422,"POST","/journals"));
+    const review_item_json = vatBookingItem();
+    const prepare = async () => parseToolPayload<HeldOwnerExpensePayload>((await handler({action:"prepare_action",review_item_json})).content[0]!.text);
+    const plan_handle = (await prepare()).plan_handle;
+    expect(plan_handle).toBeTruthy();
+    const rejected = await handler({action:"execute_review_action",review_item_json,plan_handle});
+    expect(rejected.content[0]!.text).toContain("client refused");
+    expect(api.journals.create).toHaveBeenCalledOnce();
+    expect((await prepare()).plan_handle).toBeTruthy();
+  });
+
+  it("requires a fresh owner approval and verified deletion to replace a deleted journal", async () => {
+    const { handler, api } = ownerExpenseVatSetup();
+    const prepare = async (replaces_deleted_journal_id?: number) =>
+      parseToolPayload<HeldOwnerExpensePayload>((await handler({action:"prepare_action",review_item_json:vatBookingItem({replaces_deleted_journal_id})})).content[0]!.text);
+    const initial = await prepare();
+    await handler({action:"execute_review_action",review_item_json:vatBookingItem(),plan_handle:initial.plan_handle});
+    const get = vi.fn().mockResolvedValue({ id: 77, is_deleted: true });
+    api.journals.get = get;
+    const { HttpError } = await import("../http-client.js");
+    get.mockRejectedValueOnce(new HttpError("missing", 409, "GET", "/journals/77", { upstream_not_found: true }));
+    expect(await prepare()).toMatchObject({ error_code: "owner_expense_journal_missing" });
+    get.mockRejectedValueOnce(new HttpError("unavailable", 503, "GET", "/journals/77"));
+    expect(await prepare(77)).toMatchObject({ error_code: "owner_expense_guard_unavailable" });
+    expect(await prepare()).toMatchObject({ error_code: "owner_expense_journal_missing" });
+    expect((await prepare(76)).plan_handle).toBeUndefined();
+    const replacement = await prepare(77);
+    expect(replacement.plan_handle).toBeTruthy();
+    const execute = () => handler({action:"execute_review_action",review_item_json:vatBookingItem({replaces_deleted_journal_id:77}),plan_handle:replacement.plan_handle});
+    get.mockResolvedValueOnce({ id: 77, is_deleted: false });
+    await execute();
+    expect(api.journals.create).toHaveBeenCalledOnce();
+    const refused = await prepare(77);
+    vi.mocked(api.journals.create).mockRejectedValueOnce(new HttpError("invalid booking", 422, "POST", "/journals"));
+    await handler({action:"execute_review_action",review_item_json:vatBookingItem({replaces_deleted_journal_id:77}),plan_handle:refused.plan_handle});
+    expect(await prepare()).toMatchObject({ error_code: "owner_expense_journal_missing" });
+    get.mockResolvedValueOnce({ id: 77, is_deleted: false });
+    expect(await prepare(77)).toMatchObject({ error_code: "owner_expense_already_booked" });
+    const final = await prepare(77);
+    expect(final.plan_handle).toBeTruthy();
+    await handler({action:"execute_review_action",review_item_json:vatBookingItem({replaces_deleted_journal_id:77}),plan_handle:final.plan_handle});
+    expect(api.journals.create).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([false, true])("reserves each owner receipt once across plans and changed document numbers (timeout=%s)", async timeout => {
+    const { handler, api } = ownerExpenseVatSetup();
+    if (timeout) vi.mocked(api.journals.create).mockRejectedValueOnce(new Error("timeout"));
+    const prepare = async (review_item_json: ReturnType<typeof vatBookingItem>) =>
+      parseToolPayload<HeldOwnerExpensePayload>((await handler({ action: "prepare_action", review_item_json })).content[0]!.text);
+    const items = [vatBookingItem(), vatBookingItem({ document_number: "changed" })];
+    const plans = await Promise.all(items.map(prepare));
+    for (const plan of plans) expect(plan.plan_handle).toBeTruthy();
+    await Promise.all(items.map((review_item_json, i) => handler({
+      action: "execute_review_action", review_item_json, plan_handle: plans[i]!.plan_handle,
+    })));
+    expect(api.journals.create).toHaveBeenCalledOnce();
+    expect(await prepare(vatBookingItem())).toMatchObject({
+      error_code: timeout ? "owner_expense_booking_uncertain" : "owner_expense_already_booked",
+    });
+  });
+
+  it("asks for a valid ISO date and handles historical registration for owner journals", async () => {
+    const { handler, api } = ownerExpenseVatSetup();
+    for (const effective_date of ["15.12.2026", "2026-02-29", "2019-01-01"]) {
+      const result = await handler({ action: "prepare_action", review_item_json: vatBookingItem({ effective_date }) });
+      expect(result.content[0]!.text).toContain(effective_date.startsWith("2019") ? "vat_deduction_mode" : "needs_answers");
+      expect(result.content[0]!.text).not.toContain("create_purchase_invoice");
+    }
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("explains the printed VAT override for owner receipt rounding differences", async () => {
+    const { handler } = ownerExpenseVatSetup();
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Summa km-ta 100,00", "Käibemaks 24,01", "Kokku 124,01 EUR"]));
+    const held = await handler({ action: "prepare_action", review_item_json: vatBookingItem() });
+    expect(held.content[0]!.text).toContain("owner_expense.vat_amount");
+    const ready = await handler({ action: "prepare_action", review_item_json: vatBookingItem({ vat_amount: 24.01 }) });
+    expect(ready.content[0]!.text).toContain("ready_for_approval");
+  });
 
   it("prepare_action booking_preview shows the whole resolved journal (deduction mode, split, accounts, postings)", async () => {
     const { handler } = ownerExpenseVatSetup();
@@ -3683,7 +4090,7 @@ ${entryXml}
     });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
     expect(payload.plan_handle).toBeUndefined();
-    expect(payload.error).toBe("VAT deduction needs confirmation for this expense category");
+    expect(payload.status).toBe("needs_answers");
     expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
   });
 
@@ -3695,7 +4102,7 @@ ${entryXml}
     // upstream sandbox boundary.
     const nonce = "deadbeef";
     const wrapped = `<<UNTRUSTED_OCR_START:${nonce}>>\nOffice chair\n<<UNTRUSTED_OCR_END:${nonce}>>`;
-    const item = ownerExpenseBookingItem({ description: wrapped });
+    const item = vatBookingItem({ description: wrapped });
 
     const prepared = parseMcpResponse((await handler({
       action: "prepare_action",
@@ -3733,7 +4140,7 @@ ${entryXml}
         review_type: "receipt_review",
         item: {
           classification: "owner_paid_expense_reimbursement",
-          file: { path: "/tmp/receipts/fuel.pdf" },
+          file: ownerExpenseSource(),
           review_guidance: guidance,
           owner_expense: {
             owner_client_id: 1,
@@ -3755,6 +4162,53 @@ ${entryXml}
     [questionIdOf(questions[0]!)]: true,
     [questionIdOf(questions[1]!)]: { answer: false, note: "Also used for private trips." },
     [questionIdOf(questions[2]!)]: false,
+  });
+
+  it.each(["Sõiduauto kulud", "Vastuvõtukulud"])("derives owner questions from the live %s account even with generic or missing guidance", async accountName => {
+    const { handler, api } = ownerExpenseVatSetup();
+    const generic = buildOwnerExpenseVatReviewGuidance({ description: "Kviitung 123" });
+    const { item } = ownerExpenseItemWithGuidance("Kviitung 123", {
+      vat_deduction_mode: "full", question_answers: Object.fromEntries(generic.follow_up_questions.map(q => [questionIdOf(q), true])),
+    });
+    const prepared = parseToolPayload<HeldOwnerExpensePayload>((await handler({ action: "prepare_action", review_item_json: item })).content[0]!.text);
+    expect(prepared.plan_handle).toBeTruthy();
+    api.readonly.getAccounts.mockResolvedValue(ownerExpenseVatAccounts.map((account: { id: number }) =>
+      account.id === 5000 ? { ...account, name_est: accountName } : account));
+    await handler({ action: "execute_review_action", review_item_json: item, plan_handle: prepared.plan_handle });
+    expect(api.journals.create).not.toHaveBeenCalled();
+    for (const review_guidance of [generic, undefined]) {
+      const result = await handler({ action: "prepare_action", review_item_json: { ...item, item: { ...item.item, review_guidance } } });
+      expect(result.content[0]!.text).toContain("needs_answers");
+      expect(result.content[0]!.text).not.toContain("plan_handle:");
+    }
+  });
+
+  it("binds original extra review decisions when omitted on owner execute", async () => {
+    const { handler, api } = ownerExpenseVatSetup();
+    const extra = "Is this documented with the original invoice?";
+    const base = vatBookingItem();
+    const review_item_json = { ...base, item: { ...base.item,
+      review_guidance: { ...base.item.review_guidance, follow_up_questions: [extra] },
+      owner_expense: { ...base.item.owner_expense, question_answers: {
+        ...base.item.owner_expense.question_answers, [questionIdOf(extra)]: true,
+      } },
+    } };
+    const ready = parseToolPayload<HeldOwnerExpensePayload>((await handler({ action: "prepare_action", review_item_json })).content[0]!.text);
+    expect(ready.plan_handle).toBeTruthy();
+    const result = await handler({ action: "execute_review_action", review_item_json: base, plan_handle: ready.plan_handle });
+    expect(result.content[0]!.text).toContain("plan_drift");
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it.each([12.01, 23.99])("holds a partial deduction of %s above the passenger-car cap", async deductible_vat_amount => {
+    const { handler } = ownerExpenseVatSetup();
+    const { guidance } = ownerExpenseItemWithGuidance("Fuel for company car", {});
+    const { item } = ownerExpenseItemWithGuidance("Fuel for company car", {
+      vat_deduction_mode: "partial", deductible_vat_amount, question_answers: carAnswers(guidance.follow_up_questions),
+    });
+    const result = await handler({ action: "prepare_action", review_item_json:item });
+    expect(result.content[0]!.text).toContain("50%");
+    expect(result.content[0]!.text).not.toContain("ready_for_approval");
   });
 
   it("M1 car with private use not excluded + vat_deduction_mode partial -> ready_for_approval", async () => {
@@ -4336,6 +4790,23 @@ describe("accounting_inbox CAMT duplicates and overlaps", () => {
       camt,
     };
   }
+
+  it("keeps statements visible without suggesting an unbound action at file reference capacity", async () => {
+    const { context, scan, dryRun } = setup();
+    const workspace = await workspaceWith([{ name: "statement.xml", xml: withEntries(), mtime: NEWER }]);
+    for (let i = 0; i < 128; i++) {
+      context.fileReferenceStore.issue({ canonicalPath: join(workspace, String(i)), kind: "file", operation: FILE_REFERENCE_OPERATIONS.receipt });
+    }
+    for (const read of [scan, dryRun]) {
+      const response = await read(workspace);
+      const payload = response.prepared_inbox ?? response;
+      expect(payload.file_references_note).toContain("capacity");
+      expect(payload.detected_inputs.camt_files[0].display_path).toContain("statement.xml");
+      expect(payload.detected_inputs.camt_files[0].file_ref).toBeUndefined();
+      expect(camtStepRefs(payload)).toEqual([]);
+      expect(payload.next_recommended_action?.tool ?? "").not.toMatch(/camt|bank_input/);
+    }
+  });
 
   const camtStepRefs = (payload: any) => payload.recommended_steps
     .filter((step: any) => step.tool === "parse_camt053" || step.tool === "import_camt053")
@@ -5255,7 +5726,7 @@ describe("accounting_inbox dry_run: receipt review items are compact", () => {
       mockedParseDocument.mockResolvedValueOnce({
         text: `Kviitung\nFixture Shop OÜ\n${padding}`,
         pageCount: 1,
-        result: { text: "", pages: [] } as any,
+        result: { text: "", pages: [{ pageNum: 1, textItems: [{ text: "Invoice", x: 0, y: 1, width: 50, height: 10 }] }] } as any,
       });
     }
     const server = createMockToolServer();

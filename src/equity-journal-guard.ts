@@ -29,7 +29,7 @@ const fromCents = (cents: number): number => roundMoney(cents / 100);
 export type GuardPosting = Pick<Posting, "accounts_id" | "type" | "amount" | "base_amount"> & { cl_currencies_id?: string | null };
 
 /** Share-capital and unpaid-share-capital accounts the postings touch, sorted. */
-export function shareCapitalAccountsTouched(postings: readonly GuardPosting[], accounts: readonly Account[]): number[] {
+export function shareCapitalAccountsTouched<T extends Pick<GuardPosting, "accounts_id">>(postings: readonly T[], accounts: readonly Account[]): number[] {
   const byId = new Map(accounts.map(a => [a.id, a]));
   const touched = new Set<number>();
   for (const p of postings) {
@@ -45,7 +45,7 @@ export function shareCapitalAccountsTouched(postings: readonly GuardPosting[], a
 export interface DividendShape {
   /** Retained-earnings / reporting-year-result accounts debited. */
   equityAccounts: number[];
-  /** Asset (Varad) or liability (Kohustused) accounts credited. */
+  /** Assets, liabilities and (when requested) reserves credited. */
   counterAccounts: number[];
   /** Σ debits on the equity accounts, EUR. */
   amount: number;
@@ -68,6 +68,8 @@ export function detectDividendShape(
   postings: readonly GuardPosting[],
   accounts: readonly Account[],
   journalCurrency: string | null | undefined,
+  // Guard transfers into reserves at write time without calling them dividends in reports.
+  reserveCredits?: ReadonlySet<number>,
 ): DividendShape | null {
   const byId = new Map(accounts.map(a => [a.id, a]));
   const retained = retainedEarningsAccounts(accounts);
@@ -96,7 +98,7 @@ export function detectDividendShape(
     // An unvalued credit is left out: that can only raise the decrease (conservative).
     if (side === "C" && retained.has(p.accounts_id) && eur !== undefined) netCents -= toCents(eur);
     const type = byId.get(p.accounts_id)?.account_type_est;
-    if (side === "C" && (type === "Kohustused" || type === "Varad")) counterAccounts.add(p.accounts_id);
+    if (side === "C" && (type === "Kohustused" || type === "Varad" || reserveCredits?.has(p.accounts_id))) counterAccounts.add(p.accounts_id);
   }
   if (equityAccounts.size === 0 || counterAccounts.size === 0) return null;
   return {
@@ -128,6 +130,8 @@ export interface RetainedEarningsFloor {
   dividend: number;
   balance_after: number;
   as_of: string;
+  /** Lowest later end-of-day balance if the proposed debit would leave a shortfall. */
+  later_shortfall?: { date: string; balance_after: number };
   /** Registered journals with a foreign 2960/2970 posting that has no base_amount (not counted). */
   unverified_journal_ids: number[];
 }
@@ -145,9 +149,12 @@ export function retainedEarningsFloor(
 ): RetainedEarningsFloor {
   const eq = retainedEarningsAccounts(accounts);
   let cents = 0;
+  const later = new Map<string, number>();
   const unverified = new Set<number>();
   for (const j of journals) {
-    if (j.is_deleted || j.registered !== true || j.effective_date > effectiveDate) continue;
+    if (j.is_deleted || j.registered !== true) continue;
+    const future = j.effective_date > effectiveDate;
+    if (future && dividend <= 0) continue;
     for (const p of j.postings ?? []) {
       if (p.is_deleted || !eq.has(p.accounts_id) || (p.type !== "D" && p.type !== "C")) continue;
       const foreign = (p.cl_currencies_id || j.cl_currencies_id || "EUR").toUpperCase() !== "EUR";
@@ -156,15 +163,30 @@ export function retainedEarningsFloor(
         continue;
       }
       const amount = toCents(p.base_amount ?? p.amount);
-      cents += p.type === "C" ? amount : -amount;
+      const change = p.type === "C" ? amount : -amount;
+      if (future) later.set(j.effective_date, (later.get(j.effective_date) ?? 0) + change);
+      else cents += change;
     }
   }
   const dividendCents = toCents(dividend);
+  // Preserve the as-of balance. A backdated debit also reduces every later
+  // balance, even if a subsequent credit restores the current ledger total.
+  let running = cents - dividendCents;
+  let minimum = Math.min(0, running);
+  let minimumDate: string | undefined;
+  for (const date of [...later.keys()].sort()) {
+    running += later.get(date)!;
+    if (running < minimum) {
+      minimum = running;
+      minimumDate = date;
+    }
+  }
   return {
     balance_before: fromCents(cents),
     dividend: fromCents(dividendCents),
     balance_after: fromCents(cents - dividendCents),
     as_of: effectiveDate,
+    ...(minimumDate ? { later_shortfall: { date: minimumDate, balance_after: fromCents(minimum) } } : {}),
     unverified_journal_ids: [...unverified].sort((a, b) => a - b),
   };
 }

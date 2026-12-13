@@ -1159,6 +1159,7 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
     { id: 1020, name_est: "Pank", account_type_est: "Varad" },
     { id: 1360, name_est: "Arveldused aruandvate isikutega", account_type_est: "Varad" },
     { id: 2900, name_est: "Osakapital või aktsiakapital nimiväärtuses", account_type_est: "Omakapital" },
+    { id: 2940, name_est: "Reserv", account_type_est: "Omakapital" },
     { id: 2950, name_est: "Sissemaksmata osakapital", account_type_est: "Omakapital" },
     { id: 2960, name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", account_type_est: "Omakapital" },
     { id: 4000, name_est: "Kaubad", account_type_est: "Kulud" },
@@ -1232,6 +1233,45 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
     expect(rejected.reason).toBeInstanceOf(ProtectedEquityDistributionError);
     expect((rejected.reason as ProtectedEquityDistributionError).refusal).toMatchObject({ retained_earnings: { balance_after: -184.81 } });
     expect(patchCalls.filter(call => call.path.endsWith("/register"))).toHaveLength(1);
+  });
+
+  it("binds the invoice part of a mixed reserve allocation to the owner decision", async () => {
+    const { api, registered } = setup(OUT, { amount: 200 });
+    const mixed = (id: number) => [...row(2940, 100), { related_table: "purchase_invoices", related_id: id, amount: 100 }];
+    const held = await refusalOf(api.confirm(1, mixed(500), { equityApproval: {} }));
+    const approval = { equityReviewAcknowledged: true, exceptionHandle: held.equity_exception_handle as string };
+    const changed = await refusalOf(api.confirm(1, mixed(501), { equityApproval: approval }));
+    expect(changed.handle_error).toBe("equity_exception_mismatch");
+    expect(registered()).toEqual([]);
+    await api.confirm(1, mixed(501), { equityApproval: { ...approval, exceptionHandle: changed.equity_exception_handle as string } });
+    expect(registered()).toHaveLength(1);
+  });
+
+  it("binds the resolved invoice client before auto-fixing a mixed reserve payment", async () => {
+    let clientId = 7;
+    const { client, patchCalls } = makeClient({
+      getById: path => path.startsWith("/transactions/")
+        ? { id: 1, status: "PROJECT", clients_id: null, description: OUT, date: "2026-06-12", amount: 200 }
+        : { id: 500, clients_id: clientId },
+    });
+    const api = new TransactionsApi(client);
+    api.setAccountDistributionGuard(createAccountDistributionGuard(setup(OUT).context as unknown as ApiContext, createTestRuntimeSafetyContext()));
+    const mixed = [...row(2940, 100), { related_table: "purchase_invoices", related_id: 500, amount: 100 }];
+    const held = await refusalOf(api.confirm(1, mixed, { equityApproval: {} }));
+    clientId = 8;
+    const approval = { equityReviewAcknowledged: true, exceptionHandle: held.equity_exception_handle as string };
+    expect(await refusalOf(api.confirm(1, mixed, { equityApproval: approval }))).toMatchObject({ handle_error: "equity_exception_mismatch" });
+    expect(patchCalls).toEqual([]);
+  });
+
+  it("holds an outgoing bank payment allocated directly to reserves", async () => {
+    const { api, registered } = setup(OUT);
+    expect(await refusalOf(api.confirm(1, row(2940, 100)))).toMatchObject({ category: "reserve_payout_requires_review" });
+    expect(registered()).toEqual([]);
+    const held = await refusalOf(api.confirm(1, row(2940, 100), { equityApproval: { equityReviewAcknowledged: true } }));
+    expect(held.equity_exception_handle).toBeTruthy();
+    await api.confirm(1, row(2940, 100), { equityApproval: { equityReviewAcknowledged: true, exceptionHandle: held.equity_exception_handle as string } });
+    expect(registered()).toHaveLength(1);
   });
 
   it("refuses an outgoing 500 EUR row to 2960 against 415.19 (-84.81) and registers nothing", async () => {

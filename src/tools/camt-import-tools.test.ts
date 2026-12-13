@@ -2657,13 +2657,13 @@ describe("camt import tool", () => {
         <NtryDtls>
           <TxDtls>
             <Refs><EndToEndId>E2E-1</EndToEndId></Refs>
-            <AmtDtls><TxAmt><Amt Ccy="EUR">50.00</Amt></TxAmt></AmtDtls>
+            <AmtDtls><TxAmt><Amt Ccy="EUR">25.00</Amt></TxAmt></AmtDtls>
             <RltdPties><Cdtr><Nm>Vendor OÜ</Nm></Cdtr></RltdPties>
             <RmtInf><Ustrd>Repeated row</Ustrd></RmtInf>
           </TxDtls>
           <TxDtls>
             <Refs><EndToEndId>E2E-1</EndToEndId></Refs>
-            <AmtDtls><TxAmt><Amt Ccy="EUR">50.00</Amt></TxAmt></AmtDtls>
+            <AmtDtls><TxAmt><Amt Ccy="EUR">25.00</Amt></TxAmt></AmtDtls>
             <RltdPties><Cdtr><Nm>Vendor OÜ</Nm></Cdtr></RltdPties>
             <RmtInf><Ustrd>Repeated row</Ustrd></RmtInf>
           </TxDtls>
@@ -2827,8 +2827,8 @@ describe("camt import tool", () => {
     })).content[0]!.text);
 
     expect(api.transactions.create).toHaveBeenCalledTimes(1);
-    // The run's fresh read drops the 120 s list cache first.
-    expect(api.transactions.invalidateListCache).toHaveBeenCalledTimes(1);
+    // Both the execute projection and the locked recheck drop the cache.
+    expect(api.transactions.invalidateListCache).toHaveBeenCalledTimes(2);
     expect(ledgerReads).toBe(2);
     expect(payload.execution.execution_report!.stop_reason).toMatchObject({ command_id: "camt-create-1", category: "plan_drift" });
   });
@@ -3295,6 +3295,25 @@ describe("camt plan-bound execution", () => {
     expect(mockedReadFile).toHaveBeenCalledTimes(1);
   });
 
+  it("stops a reference-less fee when a matching draft appears under the write lock", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
+    mockedReadFile.mockResolvedValue(`<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.02">
+      <BkToCstmrStmt><Stmt><Id>stmt-charge</Id><Acct><Id><IBAN>EE637700771011212909</IBAN></Id><Ccy>EUR</Ccy></Acct>
+      <Ntry><Amt Ccy="EUR">0.38</Amt><CdtDbtInd>DBIT</CdtDbtInd><BookgDt><Dt>2026-02-02</Dt></BookgDt>
+      <AddtlNtryInf>Teenustasu</AddtlNtryInf></Ntry></Stmt></BkToCstmrStmt></Document>`);
+    const { api, handler } = setupCamtTool();
+    const args = { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 };
+    const plan_handle = await issueCamtPlanHandle(handler, args);
+    let reads = 0;
+    api.transactions.listAll.mockImplementation(async () => reads++ === 0 ? [] : [{
+      id: 777, status: "PROJECT", is_deleted: false, accounts_dimensions_id: 7,
+      description: "Teenustasu", date: "2026-02-02", type: "C", amount: 0.38, cl_currencies_id: "EUR",
+    }]);
+    const response = await handler({ ...args, execute: true, plan_handle });
+    expect(api.transactions.create).not.toHaveBeenCalled();
+    expect(parseToolPayload<CamtImportFullPayload>(response.content[0]!.text).execution.execution_report?.status).toBe("plan_drift");
+  });
+
   it("stops after the first command when a later command's precondition drifts mid-execution", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(twoDistinctRefXml());
@@ -3559,10 +3578,23 @@ describe("camt import — statement closing-balance tripwire", () => {
     expect(check.within_tolerance).toBe(true);
   });
 
+  it("normalizes the closing period timestamp and never persists after an incomplete execute", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
+    mockedReadFile.mockResolvedValue(camtXmlWithClosingBalance().replace("<Dt><Dt>2026-02-28</Dt></Dt>", ""));
+    const { api, handler } = setupCamtTool();
+    const args = { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 };
+    const plan_handle = await issueCamtPlanHandle(handler, args);
+    api.transactions.create.mockRejectedValue(new Error("network timeout"));
+    const result = await handler({ ...args, execute: true, plan_handle });
+    const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
+    expect(payload.statement_balance_check).toMatchObject({ balance_date: "2026-02-28", persisted: false });
+  });
+
   it("surfaces and persists the closing-balance check on execute", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(camtXmlWithClosingBalance());
     const { api, handler } = setupCamtTool();
+    api.transactions.create.mockResolvedValue({ created_object_id: 9001 });
 
     const plan_handle = await issueCamtPlanHandle(handler, { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 });
     const result = await handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7, execute: true, plan_handle });
@@ -3599,7 +3631,8 @@ describe("camt import — statement closing-balance tripwire", () => {
       recordedAt: "2026-02-01T00:00:00.000Z", connectionIdentity: "some-other-company",
     }]), "utf8");
     resetStatementBalanceCache();
-    const { handler } = setupCamtTool();
+    const { api, handler } = setupCamtTool();
+    api.transactions.create.mockResolvedValue({ created_object_id: 9001 });
 
     const plan_handle = await issueCamtPlanHandle(handler, { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 });
     const payload = parseToolPayload<CamtImportFullPayload>((await handler({
@@ -3617,6 +3650,7 @@ describe("camt import — statement closing-balance tripwire", () => {
     writeFileSync(join(bundleDir, "statement-balances.json"), "{ not json", "utf8");
     resetStatementBalanceCache();
     const { api, handler } = setupCamtTool();
+    api.transactions.create.mockResolvedValue({ created_object_id: 9001 });
 
     const plan_handle = await issueCamtPlanHandle(handler, { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 });
     const result = await handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7, execute: true, plan_handle });
@@ -3797,7 +3831,7 @@ describe("camt import — journals that already book the movement (F1)", () => {
     const payload = parseToolPayload<CamtImportFullPayload>((await handler({ ...args, execute: true, plan_handle })).content[0]!.text);
 
     expect(api.transactions.create).toHaveBeenCalledTimes(1);
-    expect(api.journals.invalidateListCache).toHaveBeenCalledTimes(1);
+    expect(api.journals.invalidateListCache).toHaveBeenCalledTimes(2);
     expect(payload.execution.execution_report!.stop_reason).toMatchObject({
       command_id: "camt-create-1", category: "plan_drift", code: "journal_coverage_appeared",
     });

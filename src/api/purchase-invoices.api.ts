@@ -258,6 +258,14 @@ export type PurchaseInvoiceTotalsResolution =
       message: string;
     };
 
+/** Partial draft edits must reconcile against the remaining stored amounts. */
+export function purchaseBaseTotalsAgree(net: unknown, vat: unknown, gross: unknown): boolean {
+  const cents = (value: unknown) => typeof value === "number" && Number.isFinite(value)
+    ? Math.round(roundMoney(value) * 100) : NaN;
+  const n = cents(net), v = cents(vat), g = cents(gross);
+  return [n, v, g].every(Number.isSafeInteger) && n + v === g;
+}
+
 /**
  * The invoice-level totals rules of createAndSetTotals, as a pure function.
  * Runs before create on predicted item amounts and after the read-back on the
@@ -367,7 +375,13 @@ export function resolvePurchaseInvoiceTotals(input: {
     lastItemGross = roundMoney(currentGross + vatDiff);
   }
 
-  if (!isForeignCurrency) return { ok: true, vat, gross, ...(lastItemGross !== undefined ? { lastItemGross } : {}) };
+  if (!isForeignCurrency) {
+    if ((data.base_net_price !== undefined || data.base_vat_price !== undefined || data.base_gross_price !== undefined) &&
+        !purchaseBaseTotalsAgree(data.base_net_price ?? roundMoney(gross - vat), data.base_vat_price ?? vat, data.base_gross_price ?? gross)) {
+      return { ok: false, code: "purchase_totals_mismatch", message: "Purchase invoice EUR base net and VAT must add up to the EUR base gross to the cent." };
+    }
+    return { ok: true, vat, gross, ...(lastItemGross !== undefined ? { lastItemGross } : {}) };
+  }
 
   const rate = data.currency_rate!;
   const net = roundMoney(itemNet);
@@ -402,6 +416,14 @@ export function resolvePurchaseInvoiceTotals(input: {
       code: "purchase_base_sign_mismatch",
       message: `Purchase invoice base (EUR) amounts have the opposite sign of the document-currency amounts: ${mismatched.join(", ")}. ` +
         "Fix the base_* amounts or the invoice totals.",
+    };
+  }
+
+  if (!purchaseBaseTotalsAgree(baseNet, baseVat, baseGross)) {
+    return {
+      ok: false,
+      code: "purchase_totals_mismatch",
+      message: "Purchase invoice EUR base net and VAT must add up to the EUR base gross to the cent.",
     };
   }
 

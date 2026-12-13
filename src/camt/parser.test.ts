@@ -210,6 +210,7 @@ const batchedMixedCurrencyXml = `<?xml version="1.0" encoding="UTF-8"?>
               <TxAmt>
                 <Amt Ccy="USD">10.00</Amt>
               </TxAmt>
+              <CntrValAmt><Amt Ccy="EUR">9.00</Amt></CntrValAmt>
             </AmtDtls>
             <RltdPties>
               <Cdtr>
@@ -230,6 +231,7 @@ const batchedMixedCurrencyXml = `<?xml version="1.0" encoding="UTF-8"?>
               <TxAmt>
                 <Amt Ccy="USD">20.00</Amt>
               </TxAmt>
+              <CntrValAmt><Amt Ccy="EUR">18.00</Amt></CntrValAmt>
             </AmtDtls>
             <RltdPties>
               <Cdtr>
@@ -430,12 +432,13 @@ describe("parseCamt053Xml", () => {
 <Ntry><Amt Ccy="EUR">5.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><BookgDt><Dt>2026-02-04</Dt></BookgDt>
 <AcctSvcrRef>OTHER</AcctSvcrRef></Ntry></Stmt></BkToCstmrStmt></Document>`;
 
-    // Same foreign currency: a malformed countervalue falls back to the proportional split.
+    // Same foreign currency: a malformed countervalue cannot prove a split.
     const sameCurrency = preflightCamt053Xml(xml("185.00",
       leg("100.00", "USD", `<CntrValAmt><Amt Ccy="EUR">9O.00</Amt></CntrValAmt>`) +
       leg("100.00", "USD", `<CntrValAmt><Amt Ccy="EUR">95.00</Amt></CntrValAmt>`)));
     if (!sameCurrency.ok) throw new Error(JSON.stringify(sameCurrency.rejected_fields));
-    expect(sameCurrency.value.entries.map(entry => entry.amount)).toEqual([92.5, 92.5, 5]);
+    expect(sameCurrency.value.entries.map(entry => entry.amount)).toEqual([185, 5]);
+    expect(sameCurrency.value.entries[0]!.review_note).toBeDefined();
 
     // Mixed currencies: a malformed countervalue (bad lexeme or currency) leaves
     // the entry unsplit for review; the rest of the statement still imports.

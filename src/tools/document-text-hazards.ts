@@ -67,6 +67,10 @@ export async function readingPacketOf(
   return blank.length > 0 ? buildReadingPacket({ ...input, blankLeaderLines: blank }) : packet;
 }
 
+export function buyerEvidenceUnreadable(parsed: ParsedDocument) {
+  return parsed.ocrPartialFailure || !parsed.result?.pages?.some(page => page.textItems?.some(item => item.text.trim()));
+}
+
 /**
  * The checker's text hazards on the caller's parse of `filePath`, as extraction confidence signals (only the raised
  * ones). `currency` is the extracted currency: a foreign-currency marker counts only on a reading that is, or
@@ -77,6 +81,7 @@ export async function textHazardSignals(parsed: ParsedDocument, currency: string
   const packet = await readingPacketOf(parsed, filePath, "", "");
   const hazards = documentTextHazards(packet.lines, undefined, ocrDominantPages(packet));
   const signals: ExtractionConfidenceSignals = {};
+  if (buyerEvidenceUnreadable(parsed)) signals.buyer_ownership_unverified = true;
   if (hazards.credit_word_present) signals.credit_word_present = true;
   if (hazards.signed_amount_present) signals.signed_amount_present = true;
   if (hazards.foreign_currency_marker && (currency ?? "EUR").toUpperCase() === "EUR") signals.foreign_currency_marker = true;
