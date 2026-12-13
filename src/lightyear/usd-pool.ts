@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { withOwnedFileLock } from "../file-lock.js";
+import { getBundleRecordIdentity } from "../accounting-rules.js";
 import { createConnectionScopedBundleStore, type ConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { isNotFoundHttpError } from "../http-client.js";
 import type { ApiContext } from "../tools/crud-tools.js";
-import type { Journal } from "../types/api.js";
+import type { Journal, Posting } from "../types/api.js";
+import { verifiedPostingEurAmount } from "../account-postings.js";
 import {
   checkMixedSeconds,
   checkStatementCompleteness,
@@ -216,12 +219,57 @@ export function usdPoolRecordKey(record: UsdPoolRecord): string {
 
 export type UsdPoolStore = ConnectionScopedBundleStore<UsdPoolRecord>;
 
+/** A verified company has one pool and lock across its API keys. */
+export function poolConnectionIdentity(fingerprint: string): string {
+  const identity = getBundleRecordIdentity();
+  return identity.acceptedIdentities.includes(fingerprint) ? identity.stableIdentity : fingerprint;
+}
+
+/** Call only on ownership-filtered rows or after import's company/server checks. */
+export function rebindUsdPoolRecords(records: readonly UsdPoolRecord[], identity: string): UsdPoolRecord[] {
+  const sources = new Map<string, string>();
+  const keys = new Set<string>();
+  return records.map(record => {
+    const original = record.pool_key;
+    if (!original || typeof original.connection_fingerprint !== "string" || !original.connection_fingerprint ||
+        typeof original.lightyear_account !== "string" || !/^[A-Z0-9]{3,32}$/.test(original.lightyear_account) ||
+        original.currency !== "USD" || !Number.isSafeInteger(original.broker_account) ||
+        (original.broker_dimension_id !== null && !Number.isSafeInteger(original.broker_dimension_id))) {
+      throw new Error("Invalid Lightyear USD pool key.");
+    }
+    const pool_key = { ...original, connection_fingerprint: identity };
+    const target = poolKeyId(pool_key);
+    const previous = sources.get(target);
+    if (previous !== undefined && previous !== original.connection_fingerprint) {
+      throw new Error("Multiple Lightyear histories map to the same USD pool. Reconcile them before continuing.");
+    }
+    sources.set(target, original.connection_fingerprint);
+    const rebound = { ...record, pool_key };
+    if (rebound.record === "event" && rebound.checkpoint !== undefined) {
+      if (!rebound.checkpoint?.pool_key || !samePool(rebound.checkpoint.pool_key, original)) {
+        throw new Error("The Lightyear event checkpoint belongs to a different USD pool.");
+      }
+      rebound.checkpoint = { ...rebound.checkpoint, pool_key };
+    }
+    const key = usdPoolRecordKey(rebound);
+    if (keys.has(key)) throw new Error("Duplicate Lightyear USD pool record. Reconcile the history before continuing.");
+    keys.add(key);
+    return rebound;
+  });
+}
+
 export function createUsdPoolStore(): UsdPoolStore {
   return createConnectionScopedBundleStore<UsdPoolRecord>({
     fileName: USD_POOL_STORE_FILE,
     label: "Lightyear USD pool records",
     maxEntries: 4000,
     keyOf: usdPoolRecordKey,
+    normalizeOwn: records => {
+      const identity = getBundleRecordIdentity();
+      return identity.stableIdentity.startsWith("company:")
+        ? rebindUsdPoolRecords(records, identity.stableIdentity)
+        : [...records];
+    },
   });
 }
 
@@ -386,21 +434,18 @@ function comparePostings(a: PoolPosting, b: PoolPosting): number {
 }
 
 /** The sorted posting multiset of a command or a live journal (deleted postings dropped). */
-export function canonicalPoolPostings(postings: ReadonlyArray<{
-  accounts_id: number;
-  accounts_dimensions_id?: number | null;
-  type?: string;
-  amount: number;
-  base_amount?: number | null;
-  is_deleted?: boolean;
-}>): PoolPosting[] {
+export function canonicalPoolPostings(
+  postings: ReadonlyArray<Omit<Posting, "type"> & { type?: string }>,
+  journal: Pick<Journal, "id" | "cl_currencies_id"> = {},
+): PoolPosting[] {
   return postings
     .filter(posting => posting.is_deleted !== true)
     .map(posting => ({
       accounts_id: posting.accounts_id,
       accounts_dimensions_id: posting.accounts_dimensions_id ?? null,
       type: posting.type as "D" | "C",
-      amount_cents: Math.round((posting.base_amount ?? posting.amount) * 100),
+      // Generated commands are EUR. Live reads also need the journal currency.
+      amount_cents: Math.round(verifiedPostingEurAmount(posting, journal) * 100),
     }))
     .sort(comparePostings);
 }
@@ -492,7 +537,7 @@ export function journalBrokerNetCents(journal: Journal, key: Pick<PoolKey, "brok
   for (const posting of journal.postings ?? []) {
     if (posting.is_deleted === true || posting.accounts_id !== key.broker_account) continue;
     if (key.broker_dimension_id !== null && posting.accounts_dimensions_id !== key.broker_dimension_id) continue;
-    const cents = Math.round((posting.base_amount ?? posting.amount) * 100);
+    const cents = Math.round(verifiedPostingEurAmount(posting, journal) * 100);
     total += posting.type === "C" ? -cents : cents;
   }
   return total;
@@ -534,8 +579,13 @@ export function journalMatchesPoolRecord(
   if (journal.is_deleted === true || journal.document_number !== expect.document_number) return "mismatch";
   // A journal-backed record without its approved date proves nothing about when it counts (review r2 #2).
   if (typeof expect.effective_date !== "string" || String(journal.effective_date ?? "").slice(0, 10) !== expect.effective_date) return "mismatch";
-  if (journalBrokerNetCents(journal, key) !== expect.broker_net_cents) return "mismatch";
-  if (!Array.isArray(expect.postings) || !samePostings(canonicalPoolPostings(journal.postings ?? []), expect.postings)) return "postings";
+  try {
+    if (journalBrokerNetCents(journal, key) !== expect.broker_net_cents) return "mismatch";
+    if (!Array.isArray(expect.postings) || !samePostings(canonicalPoolPostings(journal.postings ?? [], journal), expect.postings)) return "postings";
+  } catch {
+    // Missing EUR evidence on either side cannot commit an intent or validate a replay.
+    return "postings";
+  }
   return "ok";
 }
 
@@ -556,6 +606,44 @@ async function checkLoggedJournal(
 
 // ---- recovery -------------------------------------------------------------------
 
+/** Revaluation intents occupy an event key but commit a checkpoint key.
+ * The only legitimate overlap is the crash window after writing the exact
+ * checkpoint and before removing its intent. Preserve that journal binding. */
+export function revaluationRecoveryTargets(
+  records: readonly UsdPoolRecord[], previous: readonly UsdPoolRecord[] = [],
+): Map<string, UsdPoolCheckpoint> | null {
+  const pending = new Map<string, UsdPoolCheckpoint>();
+  const committed = new Map<string, UsdPoolCheckpoint>();
+  for (const row of records) {
+    if (row.record !== "event" || row.state !== "intent" || row.kind !== "revaluation") continue;
+    const cp = row.checkpoint;
+    if (!cp || cp.record !== "checkpoint" || cp.kind !== "revaluation" || !samePool(cp.pool_key, row.pool_key)) return null;
+    const key = usdPoolRecordKey(cp);
+    if (pending.has(key)) return null;
+    pending.set(key, cp);
+  }
+  if (!pending.size) return committed;
+  for (const row of records) {
+    if (row.record !== "checkpoint") continue;
+    const key = usdPoolRecordKey(row);
+    const cp = pending.get(key);
+    if (!cp) continue;
+    if (committed.has(key) || !row.journal_id || (cp.journal_id != null && cp.journal_id !== row.journal_id)
+        || !isDeepStrictEqual({ ...cp, journal_id: row.journal_id, recorded_at: row.recorded_at }, row)) return null;
+    committed.set(key, row);
+  }
+  // An incoming intent cannot replace a local checkpoint with an unchecked
+  // future write. The replacement must carry the matching checkpoint too.
+  for (const row of previous) {
+    if (row.record !== "checkpoint") continue;
+    const key = usdPoolRecordKey(row);
+    if (!pending.has(key)) continue;
+    const kept = committed.get(key);
+    if (!kept || !isDeepStrictEqual({ ...row, recorded_at: kept.recorded_at }, kept)) return null;
+  }
+  return committed;
+}
+
 /**
  * Resolve intents left by a crash/timeout between intent and commit: a live
  * journal with the intent's document number and postings → committed (no new
@@ -566,8 +654,10 @@ async function checkLoggedJournal(
 export async function recoverUsdPoolIntents(api: ApiContext, store: UsdPoolStore, key: PoolKey): Promise<UsdPoolResult<{ committed: number; dropped: number }>> {
   const records = store.read();
   if (records === null) return { ok: false, code: "usd_pool_unavailable" };
-  const intents = poolRecordsFor(records, key).intents;
+  const { intents, checkpoints } = poolRecordsFor(records, key);
   if (intents.length === 0) return { ok: true, value: { committed: 0, dropped: 0 } };
+  const committed = revaluationRecoveryTargets([...intents, ...checkpoints]);
+  if (!committed) return { ok: false, code: "usd_pool_uncertain_outcome" };
   let journals: Journal[];
   try {
     api.journals.invalidateListCache();
@@ -578,11 +668,17 @@ export async function recoverUsdPoolIntents(api: ApiContext, store: UsdPoolStore
   const reader = new JournalReader(api);
   const upserts: UsdPoolRecord[] = [];
   const removals: string[] = [];
+  let recovered = 0;
+  let dropped = 0;
   let unresolved = false;
   for (const intent of intents) {
+    const existing = intent.kind === "revaluation" && intent.checkpoint
+      ? committed.get(usdPoolRecordKey(intent.checkpoint)) : undefined;
     const matches = journals.filter(j => j.document_number === intent.document_number && j.is_deleted !== true && j.id != null);
     if (matches.length === 0) {
+      if (existing) { unresolved = true; continue; }
       removals.push(usdPoolRecordKey(intent));
+      dropped++;
       continue;
     }
     if (matches.length !== 1) { unresolved = true; continue; }
@@ -599,12 +695,17 @@ export async function recoverUsdPoolIntents(api: ApiContext, store: UsdPoolStore
     }
     if (check !== "ok") { unresolved = true; continue; }
     if (intent.kind === "revaluation") {
-      if (!intent.checkpoint) { unresolved = true; continue; }
+      if (!intent.checkpoint || (existing && existing.journal_id !== journalId)
+          || (intent.checkpoint.journal_id != null && intent.checkpoint.journal_id !== journalId)) {
+        unresolved = true;
+        continue;
+      }
       removals.push(usdPoolRecordKey(intent));
-      upserts.push({ ...intent.checkpoint, journal_id: journalId });
+      if (!existing) upserts.push({ ...intent.checkpoint, journal_id: journalId });
     } else {
       upserts.push({ ...intent, state: "committed", journal_id: journalId });
     }
+    recovered++;
   }
   // Commits and checkpoints first: if removing an intent then fails, the next
   // recovery finds both and only drops the intent again (never neither).
@@ -615,7 +716,7 @@ export async function recoverUsdPoolIntents(api: ApiContext, store: UsdPoolStore
     return { ok: false, code: "usd_pool_uncertain_outcome" };
   }
   if (unresolved) return { ok: false, code: "usd_pool_uncertain_outcome" };
-  return { ok: true, value: { committed: upserts.length, dropped: removals.length - upserts.filter(record => record.record === "checkpoint").length } };
+  return { ok: true, value: { committed: recovered, dropped } };
 }
 
 // ---- validation -----------------------------------------------------------------

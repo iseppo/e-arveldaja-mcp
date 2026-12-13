@@ -56,6 +56,7 @@ import {
   jsonObjectArrayInput,
   jsonObjectInput,
   pageParam,
+  serverPageCounts,
   parseJsonObject,
   parseTransactionDistributions,
   validateTransactionUpdateData,
@@ -210,17 +211,13 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         const items = renderExternalEntity("transaction", applyListView("transaction", result.items, params.view));
         // Always emit the same superset shape as the client-side path so callers
         // get a stable envelope regardless of which filter route was taken.
-        const perPage = params.per_page ?? result.items.length;
         const compact = {
           ...result,
           current_page: result.current_page,
           total_pages: result.total_pages,
-          total_items: (result as { total_items?: number }).total_items
-            ?? result.items.length,
-          per_page: (result as { per_page?: number }).per_page ?? perPage,
+          ...serverPageCounts(result),
           items,
           filtered_client_side: false,
-          out_of_range: false,
         };
         return { content: [{ type: "text", text: toMcpJson(compact) }] };
       }
@@ -269,6 +266,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             current_page: requestedPage,
             total_pages: totalPages,
             total_items: filtered.length,
+            page_items: items.length,
             per_page: perPage,
             filtered_client_side: true,
             out_of_range: outOfRange,

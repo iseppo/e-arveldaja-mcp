@@ -79,6 +79,17 @@ describe("findDuplicatePostingsInJournals", () => {
     });
   });
 
+  it("preserves known matches and marks missing valuations only for eligible postings", async () => {
+    const usd = (id: number, direction: "C" | "D" = "C") => journal({ id, cl_currencies_id: "USD",
+      postings: [posting(BANK_ACCOUNT_ID, direction, 25, BANK_DIMENSION_ID)] });
+    const journals = [usd(8), usd(9, "D"), usd(10), journal({ id: 5, postings: [posting(BANK_ACCOUNT_ID, "C", 100, BANK_DIMENSION_ID)] })];
+    const scan = await findDuplicateBankPostings({ journals: { listAllWithPostings: async () => journals } },
+      { ...baseCandidate, excludeJournalIds: new Set([10]) });
+    expect(scan.scan_available).toBe(true);
+    expect(scan.suspects.map(s => [s.journal_id, s.amount])).toEqual([[5, 100], [8, null]]);
+    expect(formatDuplicatePostingWarnings(scan, baseCandidate, x => x)[1]).toMatch(/no verified EUR amount/);
+  });
+
   it("matches within amount tolerance (0.005) but not beyond it (0.05)", () => {
     const journals = [
       journal({ id: 1, postings: [posting(BANK_ACCOUNT_ID, "C", 100.005, BANK_DIMENSION_ID)] }),

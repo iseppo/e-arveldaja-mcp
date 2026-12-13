@@ -476,20 +476,37 @@ describe("BaseResource", () => {
       await expect(resource.listAll()).rejects.toThrow(message);
     });
 
-    it("dedupes a row that shifted across a page boundary, keeping the first occurrence", async () => {
+    it("restarts a shifting page walk instead of silently keeping the stale row", async () => {
       const client = makeClient();
       const resource = new BaseResource<Item>(client, "/items");
 
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }, { id: 2, name: "b-first" }], 1, 2))
+        .mockResolvedValueOnce(paginated([{ id: 2, name: "b-shifted" }, { id: 3, name: "c" }], 2, 2))
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }, { id: 4, name: "new" }], 1, 2))
         .mockResolvedValueOnce(paginated([{ id: 2, name: "b-shifted" }, { id: 3, name: "c" }], 2, 2));
 
       const items = await resource.listAll();
       expect(items).toEqual([
         { id: 1, name: "a" },
-        { id: 2, name: "b-first" },
+        { id: 4, name: "new" },
+        { id: 2, name: "b-shifted" },
         { id: 3, name: "c" },
       ]);
+      expect(client.get).toHaveBeenCalledTimes(4);
+    });
+
+    it.each(["gap", "duplicate"])("fails closed on a persistent %s and does not cache the walk", async kind => {
+      const client = makeClient();
+      const resource = new BaseResource<Item>(client, "/items");
+      vi.mocked(client.get).mockImplementation(async (_, params) => {
+        const page = Number(params?.page);
+        return paginated(page === 2 && kind === "gap" ? [] : [{ id: 1, name: "a" }], page, 3);
+      });
+      await expect(resource.listAll()).rejects.toThrow(/Pagination page 2/);
+      expect(client.get).toHaveBeenCalledTimes(4);
+      vi.mocked(client.get).mockResolvedValue(paginated([{ id: 4, name: "complete" }]));
+      expect(await resource.listAll()).toEqual([{ id: 4, name: "complete" }]);
     });
 
     it("stitches pages read live in one walk, never from per-page cache entries of another time", async () => {
@@ -568,6 +585,37 @@ describe("BaseResource", () => {
   });
 
   describe("M02 traversal stability", () => {
+    it("uses a default first page as evidence for an empty second page", async () => {
+      const client = makeClient();
+      const resource = new BaseResource<Item>(client, "/items");
+      vi.mocked(client.get)
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "last" }], 1, 2))
+        .mockResolvedValueOnce(paginated([], 2, 1));
+      await resource.list();
+      expect(await resource.list({ page: 2 })).toMatchObject({ items: [], current_page: 2, total_pages: 2 });
+    });
+
+    it("accepts an empty reset only after the same filter advertised this final page", async () => {
+      const client = makeClient();
+      const resource = new BaseResource<Item>(client, "/items");
+      vi.mocked(client.get)
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "last" }], 37, 38))
+        .mockResolvedValue(paginated([], 38, 1));
+      await resource.list({ page: 37, clients_id: 7 });
+      await expect(resource.list({ page: 38, clients_id: 8 })).rejects.toThrow("total_pages");
+      expect(await resource.list({ page: 38, clients_id: 7 })).toMatchObject({ items: [], current_page: 38, total_pages: 38 });
+    });
+
+    it("restarts once after a change in the advertised page count", async () => {
+      const client = makeClient();
+      const resource = new BaseResource<Item>(client, "/items");
+      vi.mocked(client.get)
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "obsolete" }], 1, 2))
+        .mockResolvedValueOnce(paginated([{ id: 2, name: "changed" }], 2, 3))
+        .mockResolvedValueOnce(paginated([{ id: 3, name: "stable" }], 1, 1));
+      expect(await resource.listAll()).toEqual([{ id: 3, name: "stable" }]);
+    });
+
     const traversalCases = [
       {
         label: "shrinking total_pages",
@@ -623,18 +671,20 @@ describe("BaseResource", () => {
         vi.mocked(client.get)
           .mockResolvedValueOnce(first)
           .mockResolvedValueOnce(second)
-          .mockResolvedValueOnce(third);
+          .mockResolvedValueOnce(first)
+          .mockResolvedValueOnce(second);
         const invalidateSpy = vi.spyOn(cache, "invalidate");
         invalidateSpy.mockClear();
 
         const thrown = await resource.listAll().catch(error => error);
 
         expect(thrown).toBeInstanceOf(Error);
-        expect(thrown.constructor.name).toBe("PaginationMetadataError");
+        const walks = row.checksStableTotalBeforeItems ? 2 : 1;
+        expect(thrown.constructor.name).toBe(walks === 2 ? "UnstablePageError" : "PaginationMetadataError");
         expect(thrown.message).toBe(row.message);
-        expect(client.get).toHaveBeenCalledTimes(2);
+        expect(client.get).toHaveBeenCalledTimes(2 * walks);
         if (row.checksStableTotalBeforeItems) expect(iterator).not.toHaveBeenCalled();
-        expect(invalidateSpy).toHaveBeenCalledTimes(1);
+        expect(invalidateSpy).toHaveBeenCalledTimes(walks);
         expect(invalidateSpy).toHaveBeenCalledWith("connection:0:/items");
         expect(cache.get("connection:0:/items:listAll")).toBeUndefined();
         expect(cache.get(pageCacheKey(1))).toBeUndefined();
@@ -652,16 +702,17 @@ describe("BaseResource", () => {
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "first" }], 1, 2))
         .mockResolvedValueOnce(paginated([{ id: 2, name: "second" }], 2, 3))
-        .mockResolvedValueOnce(paginated([{ id: 3, name: "third" }], 3, 3));
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "first" }], 1, 2))
+        .mockResolvedValueOnce(paginated([{ id: 2, name: "second" }], 2, 3));
       cache.set("connection:0:/products:list:", "products");
       cache.set("connection:1:/items:list:page=1", "other-connection");
 
       const thrown = await resource.listAllCached().catch(error => error);
 
       expect(thrown).toBeInstanceOf(Error);
-      expect(thrown.constructor.name).toBe("PaginationMetadataError");
+      expect(thrown.constructor.name).toBe("UnstablePageError");
       expect(thrown.message).toBe("Pagination page 2: total_pages changed from 2 to 3");
-      expect(client.get).toHaveBeenCalledTimes(2);
+      expect(client.get).toHaveBeenCalledTimes(4);
       expect(cache.get("connection:0:/items:listAll")).toBeUndefined();
       expect(cache.get(pageCacheKey(1))).toBeUndefined();
       expect(cache.get(pageCacheKey(2))).toBeUndefined();

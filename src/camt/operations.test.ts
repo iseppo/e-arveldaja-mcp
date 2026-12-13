@@ -60,6 +60,7 @@ describe("CamtOperations", () => {
     }
     expect(api.transactions.listAll).not.toHaveBeenCalled();
     expect(api.clients.findByCode).not.toHaveBeenCalled();
+    expect(api.clients.listAll).not.toHaveBeenCalled();
     expect(api.readonly.getBankAccounts).not.toHaveBeenCalled();
   });
 

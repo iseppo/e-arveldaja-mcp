@@ -235,6 +235,7 @@ This profile confirms invoice matches only through the reviewed exact-match plan
 Capability condition for `alignment-report`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `run_accounting_report`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
 To find receipts already booked under the wrong client (earlier third-party payments), run `run_accounting_report` with `report: "receipt_client_alignment"`.
+If one payment covers invoices for different clients or the invoice identities are incomplete, keep the transaction registered and ask for manual review. Show the affected allocation separately from the whole payment.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:alignment-report -->
 
 ### Single transaction mode

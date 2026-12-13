@@ -33,6 +33,7 @@ import {
   jsonObjectArrayInput,
   jsonObjectInput,
   pageParam,
+  serverPageCounts,
   parseJsonObject,
   parsePostings,
   validatePostingsBalanced,
@@ -157,21 +158,17 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
         || params.document_number_contains !== undefined
         || params.clients_id !== undefined;
       if (!hasFilter) {
-        const result = await api.journals.list(params);
+        const result = await api.journals.list({ page: params.page, modified_since: params.modified_since });
         const stripped = result.items.map(({ postings: _postings, ...rest }) => rest);
         // Always emit the same superset shape as the client-side path so callers
         // get a stable envelope regardless of which filter route was taken.
-        const perPage = params.per_page ?? result.items.length;
         const compact = {
           ...result,
           current_page: result.current_page,
           total_pages: result.total_pages,
-          total_items: (result as { total_items?: number }).total_items
-            ?? result.items.length,
-          per_page: (result as { per_page?: number }).per_page ?? perPage,
+          ...serverPageCounts(result),
           items: renderExternalEntity("journal", applyListView("journal", stripped, params.view)),
           filtered_client_side: false,
-          out_of_range: false,
           warnings: [],
         };
         return { content: [{ type: "text", text: toMcpJson(compact) }] };
@@ -220,6 +217,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             current_page: requestedPage,
             total_pages: totalPages,
             total_items: filtered.length,
+            page_items: items.length,
             per_page: perPage,
             filtered_client_side: true,
             out_of_range: outOfRange,
@@ -349,7 +347,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       }
 
       if (params.block_on_duplicate === true) {
-        const conflicting = new Map<number, { journal_id: number; journal_title: string; date: string; amount: number }>();
+        const conflicting = new Map<number, { journal_id: number; journal_title: string; date: string; amount: number | null }>();
         for (const ps of postingScans) {
           if (!ps.scan.scan_available) continue;
           for (const suspect of ps.scan.suspects) {

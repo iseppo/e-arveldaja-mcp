@@ -88,6 +88,7 @@ function enrichWithDuplicates(
 const CAMT_DUPLICATE_JOURNAL_CONFLICT = "camt_duplicate_journal_conflict";
 const CAMT_NATIVE_IMPORT_MATCH = "camt_native_import_match";
 const CAMT_PARTIAL_LEGACY_REASON = "Possible prior batch import; needs review";
+export const CAMT_CLIENT_CODE_AMBIGUOUS = "camt_client_code_ambiguous";
 export const CAMT_MARKER_IDENTITY_UNFIT = "camt_marker_identity_unfit";
 export const CAMT_MARKER_CONFLICT_REVIEW = "camt_marker_conflict_review";
 export const CAMT_LOSSY_IDENTITY_AMBIGUOUS = "camt_lossy_identity_ambiguous";
@@ -95,6 +96,7 @@ export const CAMT_UNSPLIT_ENTRY = "camt_unsplit_entry";
 export const CAMT_LEGACY_AMOUNT_MISMATCH = "camt_legacy_amount_mismatch";
 /** Skip codes of rows held for review: neither created nor skipped as duplicates. */
 export const CAMT_HOLD_SKIP_CODES: readonly string[] = [
+  CAMT_CLIENT_CODE_AMBIGUOUS,
   CAMT_MARKER_IDENTITY_UNFIT,
   CAMT_MARKER_CONFLICT_REVIEW,
   CAMT_LOSSY_IDENTITY_AMBIGUOUS,
@@ -279,7 +281,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     filteredEntries.filter(entry => entry.duplicate).map(entry => buildBatchDuplicateKey(entry)),
   );
   const refLessOccurrences = new Map<string, number>();
-  const clientCache: ClientResolutionCache = { byCode: new Map(), byName: new Map() };
+  const clientCache: ClientResolutionCache = { byName: new Map() };
   const possibleDuplicateLookup = buildPossibleDuplicateLookup(existingTransactions, accountsDimensionsId);
   const duplicateLookup = buildDuplicateLookup(existingTransactions, accountsDimensionsId);
   const partialLegacyEntries = findPartialLegacyEntries(parsed.entries, duplicateLookup, accountsDimensionsId, possibleDuplicateLookup);
@@ -508,6 +510,14 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       continue;
     }
     const clientResolution = await resolveClient(entry, clientCache);
+    if (clientResolution.match_type === "ambiguous_code") {
+      const note = "The registry code does not identify one active client. Check the client records and preview again.";
+      skipped.push({
+        date: entry.date, amount: entry.amount, currency: entry.currency, bank_reference: entry.bank_reference,
+        duplicate_transaction_ids: [], reason: note, review_note: note, skip_code: CAMT_CLIENT_CODE_AMBIGUOUS,
+      });
+      continue;
+    }
     const storedDescription = rendering.description;
     const ledgerMatches = findPossibleDuplicateMatches(entry, possibleDuplicateLookup);
     // Cardinality: k matching ledger rows can already account for at most the

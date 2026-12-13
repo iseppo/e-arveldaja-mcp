@@ -1663,7 +1663,6 @@ export function getOwnerExpenseVatDeductionRatioForAccount(
 
 const AUTO_BOOKING_SUBDIR = "auto-booking";
 const OWNER_EXPENSE_FILE = ["owner-expense", "policy.md"];
-const ANNUAL_REPORT_SUBDIR = "annual-report";
 const ANNUAL_REPORT_SETTINGS_FILE = ["annual-report", "settings.md"];
 const ANNUAL_REPORT_LIABILITY_FILE = ["annual-report", "liability-classification.md"];
 const ANNUAL_REPORT_CASHFLOW_FILE = ["annual-report", "cash-flow-category.md"];
@@ -2023,10 +2022,7 @@ function writeAutoBookingConcept(dir: string, rule: AccountingAutoBookingRule): 
   return { file, rel, action };
 }
 
-function writeOwnerExpenseConcept(dir: string, oe: NonNullable<AccountingRules["owner_expense_reimbursement"]>): string {
-  const rel = join(...OWNER_EXPENSE_FILE);
-  const file = resolve(dir, rel);
-  mkdirSync(dirname(file), { recursive: true, mode: PRIVATE_DIR_MODE });
+function buildOwnerExpenseConcept(oe: NonNullable<AccountingRules["owner_expense_reimbursement"]>): string {
   const overrides = oe.account_overrides ?? {};
   const rows = Object.entries(overrides).map(([account, rule]) => [
     account,
@@ -2036,7 +2032,7 @@ function writeOwnerExpenseConcept(dir: string, oe: NonNullable<AccountingRules["
   const body = rows.length > 0
     ? `# Schema\n\n${buildMarkdownTable(["expense_account", "vat_deduction_mode", "vat_deduction_ratio"], rows)}`
     : "";
-  writeFileSync(file, buildConcept(
+  return buildConcept(
     [
       ["type", "OwnerExpenseVatPolicy"],
       ["title", "Owner expense VAT deduction policy"],
@@ -2045,17 +2041,24 @@ function writeOwnerExpenseConcept(dir: string, oe: NonNullable<AccountingRules["
       ["timestamp", isoNow()],
     ],
     body,
-  ), PRIVATE_FILE_OPTIONS);
-  return rel;
+  );
 }
 
-function writeAnnualReportConcepts(dir: string, ar: NonNullable<AccountingRules["annual_report"]>): string[] {
-  const written: string[] = [];
-  mkdirSync(resolve(dir, ANNUAL_REPORT_SUBDIR), { recursive: true, mode: PRIVATE_DIR_MODE });
+/** One renderer for migration and the import preview that precedes it. */
+function legacyConcepts(rules: AccountingRules): Map<string, string> {
+  const files = new Map<string, string>();
+  for (const rule of rules.auto_booking?.counterparties ?? []) {
+    files.set(autoBookingConceptRelativeTarget(rule.match, rule.category), buildAutoBookingConcept(rule));
+  }
+  if (rules.owner_expense_reimbursement) {
+    files.set(OWNER_EXPENSE_FILE.join("/"), buildOwnerExpenseConcept(rules.owner_expense_reimbursement));
+  }
+  const ar = rules.annual_report;
+  if (!ar) return files;
 
   if (ar.current_year_profit_account !== undefined) {
-    const rel = join(...ANNUAL_REPORT_SETTINGS_FILE);
-    writeFileSync(resolve(dir, rel), buildConcept(
+    const rel = ANNUAL_REPORT_SETTINGS_FILE.join("/");
+    files.set(rel, buildConcept(
       [
         ["type", "AnnualReportSetting"],
         ["title", "Annual report settings"],
@@ -2063,39 +2066,58 @@ function writeAnnualReportConcepts(dir: string, ar: NonNullable<AccountingRules[
         ["timestamp", isoNow()],
       ],
       "",
-    ), PRIVATE_FILE_OPTIONS);
-    written.push(rel);
+    ));
   }
 
   if (ar.liability_classification && Object.keys(ar.liability_classification).length > 0) {
-    const rel = join(...ANNUAL_REPORT_LIABILITY_FILE);
+    const rel = ANNUAL_REPORT_LIABILITY_FILE.join("/");
     const rows = Object.entries(ar.liability_classification).map(([account, classification]) => [account, classification]);
-    writeFileSync(resolve(dir, rel), buildConcept(
+    files.set(rel, buildConcept(
       [
         ["type", "LiabilityClassification"],
         ["title", "Liability maturity classification overrides"],
         ["timestamp", isoNow()],
       ],
       `# Schema\n\n${buildMarkdownTable(["account_id", "classification"], rows)}`,
-    ), PRIVATE_FILE_OPTIONS);
-    written.push(rel);
+    ));
   }
 
   if (ar.cash_flow_category && Object.keys(ar.cash_flow_category).length > 0) {
-    const rel = join(...ANNUAL_REPORT_CASHFLOW_FILE);
+    const rel = ANNUAL_REPORT_CASHFLOW_FILE.join("/");
     const rows = Object.entries(ar.cash_flow_category).map(([account, category]) => [account, category]);
-    writeFileSync(resolve(dir, rel), buildConcept(
+    files.set(rel, buildConcept(
       [
         ["type", "CashFlowCategory"],
         ["title", "Cash flow statement category overrides"],
         ["timestamp", isoNow()],
       ],
       `# Schema\n\n${buildMarkdownTable(["account_id", "category"], rows)}`,
-    ), PRIVATE_FILE_OPTIONS);
-    written.push(rel);
+    ));
   }
 
-  return written;
+  return files;
+}
+
+/** A migration stages all existing bundle contents, including non-rule state. */
+function migrationEntryIsDirectory(path: string): boolean {
+  const entry = lstatSync(path);
+  if (!entry.isDirectory() && !entry.isFile()) throw new Error("Cannot safely migrate a bundle containing links or special files.");
+  return entry.isDirectory();
+}
+
+function checkMigrationTree(path: string): void {
+  if (!migrationEntryIsDirectory(path)) return;
+  for (const child of readdirSync(path)) checkMigrationTree(resolve(path, child));
+}
+
+/** Match ensureBundle without writing or archiving anything during a dry run. */
+export function pendingLegacyRules(bundle: { dir: string; legacyFile: string }) {
+  if (bundleHasConcepts(bundle.dir) || !existsSync(bundle.legacyFile)) return undefined;
+  if (lstatSync(bundle.dir, { throwIfNoEntry: false })) checkMigrationTree(bundle.dir);
+  const bytes = readFileSync(bundle.legacyFile);
+  const rules = parseMarkdownRules(bytes.toString("utf8"));
+  assertNoRuleMigrationConflicts(rules);
+  return { digest: createHash("sha256").update(bytes).digest("hex"), concepts: legacyConcepts(rules) };
 }
 
 function scaffoldBundle(dir: string): void {
@@ -2209,18 +2231,14 @@ function migrateLegacyRulesToBundleLocked(legacyFile: string, dir: string): Migr
 
   const buildInto = (target: string): string[] => {
     scaffoldBundle(target);
-    const written: string[] = [];
-    for (const rule of counterparties) {
-      written.push(writeAutoBookingConcept(target, rule).rel);
-    }
-    if (rules.owner_expense_reimbursement) {
-      written.push(writeOwnerExpenseConcept(target, rules.owner_expense_reimbursement));
-    }
-    if (rules.annual_report) {
-      written.push(...writeAnnualReportConcepts(target, rules.annual_report));
+    const concepts = legacyConcepts(rules);
+    for (const [rel, content] of concepts) {
+      const file = resolve(target, rel);
+      mkdirSync(dirname(file), { recursive: true, mode: PRIVATE_DIR_MODE });
+      writeFileSync(file, content, PRIVATE_FILE_OPTIONS);
     }
     regenerateBundleIndex(target);
-    return written;
+    return [...concepts.keys()];
   };
 
   let files: string[];
@@ -2239,6 +2257,17 @@ function migrateLegacyRulesToBundleLocked(legacyFile: string, dir: string): Migr
     // Staging is a sibling of `dir` (same parent → same filesystem → atomic rename).
     const staging = `${dir}.migrating`;
     if (existsSync(staging)) rmSync(staging, { recursive: true, force: true });
+    // A folder without rule concepts can still hold live state stores,
+    // migration markers and other connections' private subdirectories.
+    if (existsSync(dir)) {
+      cpSync(dir, staging, {
+        recursive: true, preserveTimestamps: true,
+        filter: source => {
+          migrationEntryIsDirectory(source);
+          return true;
+        },
+      });
+    }
     files = buildInto(staging);
     if (existsSync(dir)) {
       // Reserved-only/empty dir exists: we cannot rename onto a non-empty dir, so

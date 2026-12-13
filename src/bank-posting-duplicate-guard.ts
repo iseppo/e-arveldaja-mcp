@@ -1,5 +1,5 @@
 import type { AccountDimension, BankAccount, Journal, Transaction } from "./types/api.js";
-import { listAccountDimensionPostings } from "./account-postings.js";
+import { listPostingsForDuplicateReview } from "./account-postings.js";
 import { roundMoney } from "./money.js";
 import { wrapUntrustedOcr } from "./mcp-json.js";
 import { toUtcDay } from "./date-utils.js";
@@ -46,7 +46,8 @@ export interface DuplicatePostingSuspect {
   document_number: string | null;
   operation_type: string | null;
   date: string;
-  amount: number;
+  /** Null means the posting exists but its EUR value could not be verified. */
+  amount: number | null;
   type: "D" | "C";
   dimension_id: number | null;
   day_distance: number;
@@ -155,7 +156,8 @@ export async function resolveBankDimensionsSafe(api: {
  * row is still a suspect when its same-direction rows on one dimension sum to
  * the amount (one payment split into several postings; no netting of opposite
  * rows). Sorted by day distance, then journal id. Only registered journals
- * count unless `includeUnregistered`.
+ * count unless `includeUnregistered`. An otherwise eligible posting without a
+ * verified EUR value stays a suspect with amount null, never a proven match.
  */
 export function findDuplicatePostingsInJournals(
   journals: Journal[],
@@ -166,7 +168,8 @@ export function findDuplicatePostingsInJournals(
   const tolerance = opts?.amountTolerance ?? DUPLICATE_AMOUNT_TOLERANCE;
   const from = shiftIsoDate(candidate.date, -windowDays);
   const to = shiftIsoDate(candidate.date, windowDays);
-  const rows = listAccountDimensionPostings(journals, candidate.accountId, {
+  const rows = listPostingsForDuplicateReview(journals, candidate.accountId, {
+    dimensionId: candidate.dimensionId ?? undefined,
     dateFrom: from,
     dateTo: to,
     includeUnregistered: opts?.includeUnregistered,
@@ -174,14 +177,20 @@ export function findDuplicatePostingsInJournals(
 
   const suspects: DuplicatePostingSuspect[] = [];
   // Same-direction rows per journal + dimension, for one payment split into several postings.
-  const groups = new Map<string, typeof rows>();
+  const groups = new Map<string, { first: typeof rows[number]; count: number; total: number }>();
   for (const row of rows) {
-    if (candidate.dimensionId !== null && row.accounts_dimensions_id !== candidate.dimensionId) continue;
     if (row.type !== candidate.direction) continue;
     if (candidate.excludeJournalIds?.has(row.journal_id)) continue;
-    const groupKey = `${row.journal_id}:${row.accounts_dimensions_id}`;
-    groups.set(groupKey, [...groups.get(groupKey) ?? [], row]);
-    if (Math.abs(row.amount - candidate.amount) > tolerance + 1e-9) continue;
+    // Missing valuation means this movement cannot be ruled out. Keep it
+    // on review without substituting its nominal amount or discarding matches.
+    if (row.amount !== null) {
+      const groupKey = `${row.journal_id}:${row.accounts_dimensions_id}`;
+      const group = groups.get(groupKey) ?? { first: row, count: 0, total: 0 };
+      group.count++;
+      group.total += row.amount;
+      groups.set(groupKey, group);
+      if (Math.abs(row.amount - candidate.amount) > tolerance + 1e-9) continue;
+    }
     suspects.push({
       journal_id: row.journal_id,
       journal_title: row.journal_title,
@@ -196,10 +205,10 @@ export function findDuplicatePostingsInJournals(
     });
   }
   const suspectJournalIds = new Set(suspects.map(s => s.journal_id));
-  for (const group of groups.values()) {
-    const first = group[0]!;
-    if (group.length < 2 || suspectJournalIds.has(first.journal_id)) continue;
-    const sum = roundMoney(group.reduce((total, row) => total + row.amount, 0));
+  for (const { first, count, total } of groups.values()) {
+    if (count < 2 || suspectJournalIds.has(first.journal_id)) continue;
+    // A group with a missing value already has a suspect above.
+    const sum = roundMoney(total);
     if (Math.abs(sum - candidate.amount) > tolerance + 1e-9) continue;
     suspectJournalIds.add(first.journal_id);
     suspects.push({
@@ -217,6 +226,12 @@ export function findDuplicatePostingsInJournals(
   }
 
   return suspects.sort((a, b) => a.day_distance - b.day_distance || a.journal_id - b.journal_id);
+}
+
+/** Callers that can skip an entry as already booked must distinguish unverified amounts. */
+export function scanDuplicatePostingsInJournals(...args: Parameters<typeof findDuplicatePostingsInJournals>) {
+  const suspects = findDuplicatePostingsInJournals(...args);
+  return { suspects, unverified_journal_ids: [...new Set(suspects.filter(s => s.amount === null).map(s => s.journal_id))] };
 }
 
 /**
@@ -470,6 +485,10 @@ export function formatDuplicatePostingWarnings(
   const directionWord = candidate.direction === "C" ? "outflow" : "inflow";
   const amount = roundMoney(candidate.amount);
   for (const suspect of result.suspects) {
+    if (suspect.amount === null) {
+      lines.push(`POSSIBLE duplicate: journal ${suspect.journal_id} (${suspect.date}) has a nearby ${directionWord} with no verified EUR amount. Check its valuation before booking.`);
+      continue;
+    }
     // document_number is upstream free text too — sandbox it like the title.
     const docPart = suspect.document_number ? `, doc ${wrapTitle(suspect.document_number)}` : "";
     if (suspect.distinct_source_reference === true) {

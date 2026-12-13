@@ -404,7 +404,7 @@ describe("recoverUsdPoolIntents", () => {
     expect(reval.records.some(r => r.record === "checkpoint" && r.kind === "revaluation")).toBe(false);
   });
 
-  it("a revaluation intent commits its checkpoint", async () => {
+  it.each(["new", "amount", "journal", "two intents", "already committed", "missing journal"])("revaluation recovery checks checkpoint ownership (%s)", async scenario => {
     const checkpoint: UsdPoolCheckpoint = {
       record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-30", ts: endOfDaySeconds("2026-10-30"),
       usd_cents: 10000, eur_cents: 8951, fx_cents: 54, journal_id: null, document_number: "LY-FX:CHZELUU:USD:2026-10-30",
@@ -414,7 +414,22 @@ describe("recoverUsdPoolIntents", () => {
       record: "event", pool_key: KEY, ref: "LY-FX:CHZELUU:USD:2026-10-30", ts: checkpoint.ts, kind: "revaluation", usd_cents: 0, eur_cents: 54,
       document_number: "LY-FX:CHZELUU:USD:2026-10-30", journal_id: null, journal_broker_net_cents: 54, state: "intent", checkpoint, postings: brokerPostings(54), effective_date: JOURNAL_DATE, recorded_at: "t",
     }]);
-    expect((await recoverUsdPoolIntents(poolApi([journal(5, "LY-FX:CHZELUU:USD:2026-10-30", 54)]), store, KEY)).ok).toBe(true);
+    if (scenario === "two intents") {
+      const intent = store.records[1] as UsdPoolEvent;
+      store.upsert([{ ...intent, ref: "another-ref" }]);
+    } else if (scenario !== "new") {
+      store.upsert([{ ...checkpoint, journal_id: scenario === "journal" ? 777 : 5,
+        eur_cents: scenario === "amount" ? 8100 : 8951, recorded_at: "committed" }]);
+    }
+    const before = structuredClone(store.records);
+    const result = await recoverUsdPoolIntents(poolApi(scenario === "missing journal" ? [] : [journal(5, "LY-FX:CHZELUU:USD:2026-10-30", 54)]), store, KEY);
+    if (scenario !== "new" && scenario !== "already committed") {
+      expect(result).toEqual({ ok: false, code: "usd_pool_uncertain_outcome" });
+      expect(store.records).toEqual(before);
+      return;
+    }
+    expect(result).toEqual({ ok: true, value: { committed: 1, dropped: 0 } });
+    if (scenario === "already committed") expect(store.records[1]).toMatchObject({ recorded_at: "committed" });
     expect(store.records.filter(r => r.record === "event")).toHaveLength(0);
     expect(store.records.find(r => r.record === "checkpoint" && r.kind === "revaluation")).toMatchObject({ journal_id: 5, eur_cents: 8951 });
   });

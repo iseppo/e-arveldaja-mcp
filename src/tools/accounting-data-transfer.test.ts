@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -18,6 +18,7 @@ import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import {
   findAutoBookingRule,
   getCashFlowCategoryRule,
+  getBundleRecordIdentity,
   initAccountingRulesConnection,
   normalizeAutoBookingRuleMatch,
   resetAccountingRulesCache,
@@ -26,7 +27,7 @@ import {
   saveAutoBookingRule,
 } from "../accounting-rules.js";
 import { limitedVatStore, readLimitedVatRecords, type LimitedVatStoreRecord } from "../company-vat-status.js";
-import { defaultUsdPoolStore, type UsdPoolRecord } from "../lightyear/usd-pool.js";
+import { checkpointOrder, defaultUsdPoolStore, endOfDaySeconds, poolConnectionIdentity, poolRecordsFor, validateUsdPool, type UsdPoolCheckpoint, type UsdPoolEvent } from "../lightyear/usd-pool.js";
 import { recordCompanyIdentity, resetCompanyIdentityState } from "../company-identity.js";
 import type { ApiContext } from "./crud-tools.js";
 import type { Client } from "../types/api.js";
@@ -82,13 +83,20 @@ function useMachine(name: string, identity: string, connectionCount = 1): string
   return dir;
 }
 
-const usdOpening = { record: "checkpoint", kind: "opening", pool_key: { lightyear_account: "ABC", account: 1020, dimension: 5 }, as_of: "2026-01-01" } as unknown as UsdPoolRecord;
+function usdOpening(): UsdPoolCheckpoint {
+  return {
+    record: "checkpoint", kind: "opening", as_of: "2026-01-01", ts: endOfDaySeconds("2026-01-01"),
+    pool_key: { connection_fingerprint: getBundleRecordIdentity().stableIdentity, lightyear_account: "ABC", broker_account: 1020, broker_dimension_id: 5, currency: "USD" },
+    usd_cents: 10000, eur_cents: 9600, fx_cents: 0, rate: "1.04167", rate_date: "2025-12-31",
+    journal_id: null, document_number: null, approved: true, postings: [], recorded_at: "2026-01-02T00:00:00Z",
+  };
+}
 const limitedStatus = { kind: "status", key: "company_vat_status", status: "limited", effective_from: "2026-01-01", set_at: "2026-01-02T00:00:00.000Z", vat_number: "EE100000001" } as unknown as LimitedVatStoreRecord;
 
 function seedSource(): void {
   saveAutoBookingRule({ match: "Zone Media", purchase_account_id: 5230, reason: "hosting" });
   saveAnnualReportAccountRule({ rule_type: "cash_flow_category", account_id: 2410, value: "financing" });
-  defaultUsdPoolStore.upsert([usdOpening]);
+  defaultUsdPoolStore.upsert([usdOpening()]);
   limitedVatStore.upsert([limitedStatus]);
 }
 
@@ -144,6 +152,246 @@ describe("compareCompanyIdentity", () => {
 });
 
 describe("accounting_data_transfer export → import", () => {
+  const legacyRules = "# Accounting Rules\n\n## Cash Flow Category\n| account_id | category |\n| --- | --- |\n| 2410 | operating |\n| 2420 | operating |\n";
+
+  it("previews the effective legacy rules and preserves both the held concept and existing state during migration", async () => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const file_path = await exportFrom(ACME);
+    const dir = useMachine("b", "fp-b");
+    process.env.EARVELDAJA_RULES_DIR = join(dir, "bundle");
+    limitedVatStore.upsert([limitedStatus]);
+    const source = join(dir, "accounting-rules.md");
+    writeFileSync(source, legacyRules);
+    const { tool, text } = await dryRun(ACME, { file_path });
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect(plan.held).toContainEqual({ path: "annual-report/cash-flow-category.md", code: "rule_file_differs" });
+    expect(plan.rule_files.find(row => row.path === "annual-report/cash-flow-category.md")?.diff?.rows_only_local).toHaveLength(1);
+    expect(readFileSync(source, "utf8")).toBe(legacyRules);
+    const executed = await tool.call({ mode: "import", file_path, execute: true, plan_handle: plan.plan_handle });
+    expect(executed.result.isError).toBeFalsy();
+    expect(getCashFlowCategoryRule(2410)).toBe("operating");
+    expect(getCashFlowCategoryRule(2420)).toBe("operating");
+    expect(readLimitedVatRecords()).toEqual([limitedStatus]);
+    expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Zone Media AS"))?.purchase_account_id).toBe(5230);
+  });
+
+  it("holds a changed legacy source even when the file replacement was approved", async () => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const args = { file_path: await exportFrom(ACME), apply_rule_files: ["annual-report/cash-flow-category.md"] };
+    const dir = useMachine("b", "fp-b");
+    mkdirSync(dir, { recursive: true });
+    process.env.EARVELDAJA_RULES_DIR = join(dir, "bundle");
+    const source = join(dir, "accounting-rules.md");
+    writeFileSync(source, legacyRules);
+    const { tool, text } = await dryRun(ACME, args);
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    writeFileSync(source, legacyRules.replace("operating", "investing"));
+    const executed = await tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
+    expect(executed.text).toContain("plan_drift");
+    expect(getCashFlowCategoryRule(2410)).toBe("investing");
+    expect(defaultUsdPoolStore.read()).toEqual([]);
+  });
+
+  it("uses the same USD history after verified company migration and key rotation", () => {
+    useMachine("a", "fp-old");
+    defaultUsdPoolStore.upsert([usdOpening()]);
+    const company = { key: "a".repeat(64), fingerprints: ["fp-old", "fp-new"] };
+    initAccountingRulesConnection(() => ({ name: "acme", stableIdentity: "fp-new", company }));
+    resetAccountingRulesCache();
+    defaultUsdPoolStore.reset();
+    expect(poolConnectionIdentity("fp-new")).toBe(`company:${company.key}`);
+    expect(poolRecordsFor(defaultUsdPoolStore.read()!, usdOpening().pool_key).opening).toEqual(usdOpening());
+    const updated = { ...usdOpening(), eur_cents: 9000 };
+    defaultUsdPoolStore.upsert([updated]);
+    expect(defaultUsdPoolStore.read()).toEqual([updated]);
+  });
+
+  it("retains unresolved USD intents and their nested checkpoint after rotation", async () => {
+    useMachine("a", "fp-old");
+    const opening = usdOpening();
+    const checkpoint: UsdPoolCheckpoint = { ...opening, kind: "revaluation", as_of: "2026-01-02", ts: endOfDaySeconds("2026-01-02") };
+    const intent: UsdPoolEvent = {
+      record: "event", kind: "revaluation", pool_key: opening.pool_key, checkpoint, ts: checkpoint.ts, ref: "REF",
+      usd_cents: 0, eur_cents: 45, journal_broker_net_cents: 45, journal_id: null, document_number: "LY:REF",
+      state: "intent", recorded_at: "2026-01-03T00:00:00Z",
+    };
+    defaultUsdPoolStore.upsert([opening, intent]);
+    const file_path = await exportFrom(ACME);
+    useMachine("b", "fp-new");
+    const { tool, text } = await dryRun(ACME, { file_path });
+    const preview = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    const result = await tool.call({ mode: "import", file_path, execute: true, plan_handle: preview.plan_handle });
+    expect(result.result.isError).toBeFalsy();
+    const key = usdOpening().pool_key;
+    const view = poolRecordsFor(defaultUsdPoolStore.read()!, key);
+    expect(view.opening).toEqual(usdOpening());
+    expect(view.intents[0]?.checkpoint?.pool_key).toEqual(key);
+    expect(await validateUsdPool({
+      api: fakeApi(ACME), store: defaultUsdPoolStore, key, newRecords: [], until: checkpointOrder("revaluation", "2026-02-01"),
+      statement: { rows: [], events: [] }, requireRegistered: true,
+    })).toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome" });
+  });
+
+  it.each(["bundle", "child"])("refuses a linked %s before issuing a legacy migration plan", async link => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const file_path = await exportFrom(ACME);
+    const dir = useMachine("b", "fp-b");
+    const bundle = join(dir, "bundle");
+    process.env.EARVELDAJA_RULES_DIR = bundle;
+    const target = join(dir, "other");
+    mkdirSync(target, { recursive: true });
+    if (link === "child") mkdirSync(bundle);
+    symlinkSync(target, link === "bundle" ? bundle : join(bundle, "linked"), "junction");
+    writeFileSync(join(dir, "accounting-rules.md"), legacyRules);
+    const dry = await dryRun(ACME, { file_path });
+    expect(dry.text).toContain("legacy_rules_unavailable");
+    expect(dry.text).not.toContain("plan_handle");
+    expect(readFileSync(join(dir, "accounting-rules.md"), "utf8")).toBe(legacyRules);
+    expect(readdirSync(target)).toEqual([]);
+  });
+
+  it("holds only the conflicting USD pool even with explicit replacement", async () => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const file_path = await exportFrom(ACME);
+    const doc = JSON.parse(readFileSync(file_path, "utf8")) as CompanyDataExportFile;
+    const opening = usdOpening();
+    doc.files.find(f => f.path === "lightyear-usd-pool.json")!.content = JSON.stringify([
+      opening, { ...opening, pool_key: { ...opening.pool_key, connection_fingerprint: "another" } },
+    ]);
+    writeFileSync(file_path, JSON.stringify(doc));
+    useMachine("b", "fp-b");
+    const args = { file_path, replace_state_stores: ["lightyear-usd-pool.json"] };
+    const dry = await dryRun(ACME, args);
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
+    expect(plan.held).toContainEqual({ path: "lightyear-usd-pool.json", code: "usd_pool_identity_conflict" });
+    const executed = await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
+    expect(executed.result.isError).toBeFalsy();
+    expect(defaultUsdPoolStore.read()).toEqual([]);
+    expect(getCashFlowCategoryRule(2410)).toBe("financing");
+    expect(readLimitedVatRecords()).toEqual([limitedStatus]);
+  });
+
+  it("recovers conflicting local histories only by reviewed replacement, archiving both and retaining pending intents", async () => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const file_path = await exportFrom(ACME);
+    const bundle = join(useMachine("b", "fp-b"), "bundle");
+    process.env.EARVELDAJA_RULES_DIR = bundle;
+    mkdirSync(bundle, { recursive: true });
+    const company = { key: "a".repeat(64), fingerprints: ["fp-old", "fp-b"] };
+    initAccountingRulesConnection(() => ({ name: "acme", stableIdentity: "fp-b", company }));
+    const name = "lightyear-usd-pool.json";
+    const path = join(bundle, name);
+    const opening = usdOpening();
+    const old = { ...opening.pool_key, connection_fingerprint: "fp-old" };
+    const intent: UsdPoolEvent = {
+      record: "event", kind: "revaluation", pool_key: old, checkpoint: { ...opening, kind: "revaluation", pool_key: old },
+      ts: opening.ts, ref: "REF", usd_cents: 0, eur_cents: 45, journal_broker_net_cents: 45, journal_id: null,
+      document_number: "LY:REF", state: "intent", recorded_at: "2026-01-03T00:00:00Z",
+    };
+    const records = [{ ...opening, pool_key: old }, { ...opening, pool_key: { ...old, connection_fingerprint: "fp-b" }, eur_cents: 7800 }, intent];
+    const other = { ...opening, connectionIdentity: "other-company" };
+    const local = [...records.map(row => ({ ...row, connectionIdentity: opening.pool_key.connection_fingerprint })), other];
+    writeFileSync(path, JSON.stringify(local));
+    const held = await dryRun(ACME, { file_path });
+    expect(parseToolPayload<AccountingDataImportPreviewPayload>(held.text).held).toContainEqual({ path: name, code: "usd_pool_identity_conflict" });
+    const args = { file_path, replace_state_stores: [name] };
+    const dry = await dryRun(ACME, args);
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
+    expect(plan.state_stores).toContainEqual(expect.objectContaining({ name, action: "replace", retained_intents: 1 }));
+    expect(plan.notes.join(" ")).toContain("archive");
+    expect(readdirSync(bundle)).toEqual([name]);
+    const result = await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
+    expect(result.result.isError).toBeFalsy();
+    const view = poolRecordsFor(defaultUsdPoolStore.read()!, opening.pool_key);
+    expect(view.opening).toEqual(opening);
+    expect(view.intents[0]?.checkpoint?.pool_key).toEqual(opening.pool_key);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toContainEqual(other);
+    const archive = join(bundle, readdirSync(bundle).find(f => f.startsWith("lightyear-usd-pool.archive-"))!);
+    expect(JSON.parse(readFileSync(archive, "utf8"))).toEqual(records);
+    if (process.platform !== "win32") expect(statSync(archive).mode & 0o777).toBe(0o600);
+    const retried = await dryRun(ACME, args);
+    const retryPlan = parseToolPayload<AccountingDataImportPreviewPayload>(retried.text);
+    expect(retryPlan.will_write.state_stores).not.toContain(name);
+  });
+
+  it.each(["local intent", "incoming intent", "two intents", "source only", "crash retry"])(
+    "checks the checkpoint a revaluation intent would write (%s)", async scenario => {
+      useMachine("a", "fp-a");
+      const name = "lightyear-usd-pool.json";
+      const checkpoint: UsdPoolCheckpoint = {
+        ...usdOpening(), kind: "revaluation", journal_id: null, document_number: "LY:FX", fx_cents: 45,
+        effective_date: "2026-01-01",
+      };
+      const intent: UsdPoolEvent = {
+        record: "event", kind: "revaluation", pool_key: checkpoint.pool_key, ts: checkpoint.ts, ref: "FX",
+        usd_cents: 0, eur_cents: 45, journal_broker_net_cents: 45, journal_id: null, document_number: "LY:FX",
+        state: "intent", recorded_at: "2026-01-03T00:00:00Z", checkpoint, effective_date: checkpoint.effective_date,
+      };
+      const committed = { ...checkpoint, journal_id: 777, recorded_at: "2026-01-04T00:00:00Z",
+        eur_cents: scenario === "crash retry" ? checkpoint.eur_cents : 8100 };
+      if (scenario === "source only" || scenario === "crash retry") defaultUsdPoolStore.upsert([intent, committed]);
+      else defaultUsdPoolStore.upsert([scenario === "local intent" ? committed : intent]);
+      const args = { file_path: await exportFrom(ACME), replace_state_stores: [name] };
+      useMachine("b", "fp-b");
+      const pool_key = usdOpening().pool_key;
+      if (scenario === "incoming intent") defaultUsdPoolStore.upsert([{ ...committed, pool_key }]);
+      if (scenario === "local intent" || scenario === "two intents") defaultUsdPoolStore.upsert([{
+        ...intent, ref: "another", pool_key, checkpoint: { ...checkpoint, pool_key },
+      }]);
+      const before = defaultUsdPoolStore.read();
+      const dry = await dryRun(ACME, args);
+      const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
+      if (scenario === "crash retry") expect(plan.will_write.state_stores).toContain(name);
+      else expect(plan.held).toContainEqual({ path: name, code: "usd_pool_identity_conflict" });
+      const executed = await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
+      expect(executed.result.isError).toBeFalsy();
+      if (scenario === "crash retry") expect(defaultUsdPoolStore.read()).toHaveLength(2);
+      else expect(defaultUsdPoolStore.read()).toEqual(before);
+    },
+  );
+
+  it("holds replacement if imported events would overwrite unresolved local intents", async () => {
+    useMachine("a", "fp-a");
+    const opening = usdOpening();
+    const intent: UsdPoolEvent = {
+      record: "event", kind: "revaluation", pool_key: opening.pool_key, ts: opening.ts, ref: "REF",
+      usd_cents: 0, eur_cents: 45, journal_broker_net_cents: 45, journal_id: null, document_number: "LY:REF",
+      state: "intent", recorded_at: "2026-01-03T00:00:00Z",
+    };
+    defaultUsdPoolStore.upsert([opening, { ...intent, state: "committed", journal_id: 917 }]);
+    const args = { file_path: await exportFrom(ACME), replace_state_stores: ["lightyear-usd-pool.json"] };
+    useMachine("b", "fp-b");
+    const pending = { ...intent, pool_key: usdOpening().pool_key };
+    defaultUsdPoolStore.upsert([pending]);
+    const dry = await dryRun(ACME, args);
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
+    expect(plan.held).toContainEqual({ path: "lightyear-usd-pool.json", code: "usd_pool_identity_conflict" });
+    await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
+    expect(defaultUsdPoolStore.read()).toEqual([pending]);
+  });
+
+  it("never clears a local VAT record from another server's empty shared export", async () => {
+    const dir = useMachine("a", "fp-a");
+    process.env.EARVELDAJA_RULES_DIR = join(dir, "bundle");
+    limitedVatStore.upsert([limitedStatus]);
+    useMachine("a", "other", 2);
+    const file_path = await exportFrom({ ...ACME, server: "https://demo.invalid/v1" });
+    delete process.env.EARVELDAJA_RULES_DIR;
+    useMachine("b", "fp-b");
+    limitedVatStore.upsert([limitedStatus]);
+    const args = { file_path, replace_state_stores: ["limited-vat.json"] };
+    const { tool, text } = await dryRun(ACME, args);
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect(plan.held).toContainEqual({ path: "limited-vat.json", code: "state_store_server_mismatch" });
+    await tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
+    expect(readLimitedVatRecords()).toEqual([limitedStatus]);
+  });
+
   it("round-trips rules, the USD pool and limited-VAT settings into a fresh config dir under a new API key", async () => {
     const machineA = useMachine("a", "fp-old");
     seedSource();
@@ -176,7 +424,7 @@ describe("accounting_data_transfer export → import", () => {
 
     expect(getCashFlowCategoryRule(2410)).toBe("financing");
     expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Zone Media AS"))?.purchase_account_id).toBe(5230);
-    expect(defaultUsdPoolStore.read()).toEqual([usdOpening]);
+    expect(defaultUsdPoolStore.read()).toEqual([usdOpening()]);
     expect(readLimitedVatRecords()).toEqual([limitedStatus]);
     const dir = resolveActiveRulesBundle()!.dir;
     const raw = JSON.parse(readFileSync(resolve(dir, "limited-vat.json"), "utf8")) as Array<{ connectionIdentity: string }>;
@@ -227,7 +475,7 @@ describe("accounting_data_transfer export → import", () => {
     await held.tool.call({ mode: "import", file_path: out, execute: true, plan_handle: preview.plan_handle });
     expect(readLimitedVatRecords()).toEqual([localStatus]);
     expect(getCashFlowCategoryRule(2410)).toBe("operating");
-    expect(defaultUsdPoolStore.read()).toEqual([usdOpening]);
+    expect(defaultUsdPoolStore.read()).toEqual([usdOpening()]);
 
     const approvedArgs = { file_path: out, apply_rule_files: ["annual-report/cash-flow-category.md"], replace_state_stores: ["limited-vat.json"] };
     const approved = await dryRun(ACME, approvedArgs);

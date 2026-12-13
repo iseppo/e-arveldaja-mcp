@@ -689,6 +689,22 @@ describe("list_journals", () => {
 });
 
 describe("server-side list filters", () => {
+  it.each(["journals", "transactions"] as const)("identifies the advertised empty last page of %s", async entity => {
+    const list = vi.fn().mockResolvedValue({ current_page: 38, total_pages: 38, items: [] });
+    const { handler } = getCrudToolHarness("list_" + entity, { journals: { list }, transactions: { list } });
+    const response = await handler({ page: 38 }) as { content: { text: string }[] };
+    expect(parseToolPayload<Record<string, unknown>>(response.content[0]!.text))
+      .toMatchObject({ page_items: 0, out_of_range: true, total_items: null });
+  });
+
+  it.each(["journals", "transactions"] as const)("does not invent totals for a server page of %s", async entity => {
+    const list = vi.fn().mockResolvedValue({ current_page: 1, total_pages: 4, items: [{ id: 1 }, { id: 2 }] });
+    const { handler } = getCrudToolHarness("list_" + entity, { journals: { list }, transactions: { list } });
+    const response = await handler({ page: 1, per_page: 50 }) as { content: { text: string }[] };
+    expect(parseToolPayload<Record<string, unknown>>(response.content[0]!.text))
+      .toMatchObject({ total_pages: 4, total_items: null, per_page: null, page_items: 2 });
+  });
+
   const emptyPage = { current_page: 1, total_pages: 1, items: [] };
 
   it("list_purchase_invoices passes the API-native filters server-side and strips view", async () => {
@@ -2962,6 +2978,22 @@ describe("create_transaction duplicate-posting guard", () => {
     expect(create).toHaveBeenCalledTimes(1);
     expect(payload.warnings?.some(w => /Duplicate scan unavailable/.test(w))).toBe(true);
     expect(payload).not.toHaveProperty("possible_duplicate_postings");
+  });
+
+  it.each([true, false])("holds unvalued bank postings without losing known matches (match %s)", async includeMatch => {
+    const foreign = { ...duplicateJournal, id: 556, cl_currencies_id: "USD",
+      postings: duplicateJournal.postings.map(p => ({ ...p, amount: 50 })) };
+    const { handler, create } = setupCreateTransaction({ journals: includeMatch ? [foreign, duplicateJournal] : [foreign] });
+    const result = await handler({ ...createParams, block_on_duplicate: true }) as {
+      isError?: boolean; content: Array<{ text: string }>;
+    };
+    expect(create).not.toHaveBeenCalled();
+    expect(result.isError).toBe(true);
+    expect(parseToolPayload<Record<string, unknown>>(result.content[0]!.text)).toMatchObject({
+      category: "possible_duplicate_posting",
+      conflicting_journal_ids: includeMatch ? [DUP_JOURNAL_ID, 556] : [556],
+      details: expect.arrayContaining([expect.objectContaining({ journal_id: 556, amount: null })]),
+    });
   });
 
   it("block path: block_on_duplicate=true refuses creation with a toolError naming the conflicting journal", async () => {

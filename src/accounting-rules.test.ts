@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync, utimesSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, rmSync, utimesSync } from "fs";
 import { join, relative } from "path";
 import { tmpdir } from "os";
 import { createHash } from "crypto";
@@ -1265,6 +1265,28 @@ describe("M22 accounting-rule migration collisions", () => {
       );
       expect(readFileSync(legacyFile, "utf8")).toBe(legacy);
       expect(existsSync(`${legacyFile}.migrated`)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the original bundle and legacy file when staging encounters a link", () => {
+    const root = mkdtempSync(join(tmpdir(), "earv-legacy-link-"));
+    try {
+      const legacyFile = join(root, "accounting-rules.md");
+      const bundleDir = join(root, "bundle");
+      const original = legacyAutoBookingRules(["| ACME OÜ | bank_fees | 2 |"]);
+      writeFileSync(legacyFile, original);
+      mkdirSync(bundleDir);
+      const other = join(root, "other");
+      mkdirSync(other);
+      writeFileSync(join(other, "state.json"), "[]");
+      symlinkSync(other, join(bundleDir, "linked"), "junction");
+
+      expect(() => migrateLegacyRulesToBundle(legacyFile, bundleDir)).toThrow(/links or special files/);
+      expect(readFileSync(legacyFile, "utf8")).toBe(original);
+      expect(readFileSync(join(bundleDir, "linked", "state.json"), "utf8")).toBe("[]");
+      expect(readdirSync(bundleDir)).toEqual(["linked"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

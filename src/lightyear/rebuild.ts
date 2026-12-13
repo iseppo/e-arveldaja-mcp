@@ -376,7 +376,7 @@ export interface CompareResult {
 
 type ScopedPosting = { accounts_id: number; accounts_dimensions_id: number | null; type: "D" | "C"; amount_cents: number };
 
-function inScope(posting: ScopedPosting, scope: CompareScope): boolean {
+function inScope(posting: { accounts_id: number; accounts_dimensions_id?: number | null }, scope: CompareScope): boolean {
   if (!scope.accounts.includes(posting.accounts_id)) return false;
   if (posting.accounts_id === scope.broker_account && scope.broker_dimension_id !== undefined) return posting.accounts_dimensions_id === scope.broker_dimension_id;
   if (posting.accounts_id === scope.investment_account && scope.investment_dimension_id !== undefined) return posting.accounts_dimensions_id === scope.investment_dimension_id;
@@ -410,7 +410,7 @@ export function compareWithBooks(
   const booksByNumber = new Map<string, Journal[]>();
   const claimed = new Set<Journal>();
   for (const journal of books) {
-    const postings = canonicalPoolPostings(journal.postings ?? []).filter(posting => inScope(posting, scope));
+    const postings = canonicalPoolPostings((journal.postings ?? []).filter(posting => inScope(posting, scope)), journal);
     if (postings.length === 0) continue;
     const month = journal.effective_date.slice(0, 7);
     if (journal.operation_type === "TRANSACTION") {
@@ -432,7 +432,7 @@ export function compareWithBooks(
     const matches = booksByNumber.get(journal.document_number) ?? [];
     if (matches.length === 0) { byRef.proposed_only.push(journal.document_number); continue; }
     for (const match of matches) claimed.add(match);
-    const live = canonicalPoolPostings(matches[0]!.postings ?? []);
+    const live = canonicalPoolPostings(matches[0]!.postings ?? [], matches[0]!);
     // Equal means the same journal: one match, the same effective date and the same posting multiset.
     const same = matches.length === 1 && matches[0]!.effective_date === journal.date && JSON.stringify(live) === JSON.stringify(journal.postings);
     (same ? byRef.matched_equal : byRef.matched_different).push(journal.document_number);
@@ -442,7 +442,7 @@ export function compareWithBooks(
   }
   for (const journal of books) {
     if (journal.document_number || journal.operation_type === "TRANSACTION") continue;
-    if (canonicalPoolPostings(journal.postings ?? []).some(posting => inScope(posting, scope))) byRef.books_only.push({ id: journal.id ?? null, document_number: null, date: journal.effective_date });
+    if ((journal.postings ?? []).some(posting => !posting.is_deleted && inScope(posting, scope))) byRef.books_only.push({ id: journal.id ?? null, document_number: null, date: journal.effective_date });
   }
   for (const entry of cells.values()) entry.diff_cents = entry.proposed_cents - entry.books_cents;
   const months = new Set([...transfers.keys(), ...statementTransfers.filter(row => row.month >= scope.from.slice(0, 7) && row.month <= scope.to.slice(0, 7)).map(row => row.month)]);

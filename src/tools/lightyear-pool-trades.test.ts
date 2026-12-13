@@ -22,6 +22,8 @@ import type { EcbFetch } from "../fx/ecb-rates.js";
 import { ecbResponse } from "../__fixtures__/lightyear-pool-harness.js";
 import { createUsdPoolStore, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
+import { parseCapitalGains } from "./lightyear-investments.js";
+import { BookingGuard } from "../booking-guard.js";
 
 vi.mock("../bounded-read.js", async () => {
   const actual = await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js");
@@ -465,6 +467,134 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(env.fetch.mock.calls.length).toBe(fetches);
   });
 
+  const eurSale = (ref: string, time = "10/07/2026 10:00:00") =>
+    [time, ref, "AMD", "US0079031078", "Sell", "1", "EUR", "1000", "1000", "0", "0", "1000", "0"];
+
+  it.each(["950,00", "95O", "", "9500", "-950"])("rejects malformed or contradictory FIFO cost %s", cost => {
+    const row = gain("10/07/2026 10:00:00", "950", "1000");
+    row[8] = cost;
+    expect(() => parseCapitalGains([GAINS_HEADER, row.map(v => `"${v}"`).join(",")].join("\n"))).toThrow();
+  });
+
+  it.each(["", "31/02/2026", "10/07/2026 25:00:00"])("rejects unprovable gains date %s", date => {
+    expect(() => parseCapitalGains([GAINS_HEADER, gain(date, "950", "1000").join(",")].join("\n"))).toThrow(/date/i);
+  });
+
+  it("counts two identical sale copies as a single owner of the FIFO row", async () => {
+    load([eurSale("OR-COPY"), eurSale("OR-COPY")], [gain("10/07/2026 10:00:00", "950", "1000")]);
+    const env = tradesTool();
+    const { dry } = await env.book(withGains);
+    expect(env.create).toHaveBeenCalledOnce();
+    expect(dry.payload.warnings?.join(" ") ?? "").not.toMatch(/Ambiguous FIFO/);
+  });
+
+  it("omits ambiguous FIFO warnings for already booked sales", async () => {
+    load([eurSale("OR-A"), eurSale("OR-B")], [gain("10/07/2026 10:01:00", "950", "1000")]);
+    const env = tradesTool({ journals: ["OR-A", "OR-B"].map((ref, i) => ({
+      id: i + 1, document_number: `LY:${ref}`, effective_date: "2026-07-10", registered: true, postings: [],
+    })) });
+    const dry = await env.run({ ...withGains, dry_run: true });
+    expect(dry.payload.warnings?.join(" ") ?? "").not.toMatch(/Ambiguous FIFO/);
+  });
+
+  it.each(["wrong ISIN", "two candidates", "wrong proceeds", "different quantity", "unrelated", "matched", "unpadded"])(
+    "EUR cash-equivalent fallback requires genuinely absent FIFO evidence (%s)", async scenario => {
+      const ts = "10/07/2026 10:00:00";
+      const sale = [ts, "OR-FUND", "BRICEKSP", "IE000GWTNRJ7", "Sell", "1000", "EUR", "1", "1000", "0", "0", "1000", "0"];
+      const row = [ts, "BRICEKSP", "Fund", "IE000GWTNRJ7", "IE", "fund", "0", "1000", "950", "1000", "50"];
+      if (scenario === "wrong ISIN") row[3] = "US0378331005";
+      if (scenario === "different quantity") row[7] = "500";
+      if (scenario === "wrong proceeds") row.splice(9, 2, "990", "40");
+      if (scenario === "unrelated") row[0] = "11/07/2026 10:00:00";
+      if (scenario === "unpadded") row[0] = "10/7/2026 10:00:00";
+      load([sale], scenario === "two candidates" ? [row, row] : [row]);
+      const env = tradesTool();
+      const { dry } = await env.book({ ...withGains, skip_tickers: "none" });
+      if (scenario === "unrelated" || scenario === "matched" || scenario === "unpadded") {
+        expect(env.create).toHaveBeenCalledOnce();
+        expect(resultFor(dry.payload, "OR-FUND")?.cost_basis).toBe(scenario === "unrelated" ? 1000 : 950);
+      } else {
+        expect(env.create).not.toHaveBeenCalled();
+        expect(resultFor(dry.payload, "OR-FUND")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/FIFO/) });
+      }
+    },
+  );
+
+  it("does not use a sale of another ISIN even with identical proceeds", async () => {
+    const row = gain("10/07/2026 10:00:00", "950", "1000");
+    row[3] = "US0378331005";
+    load([eurSale("OR-EU")], [row]);
+    const env = tradesTool();
+    const { dry } = await env.book(withGains);
+    expect(env.create).not.toHaveBeenCalled();
+    expect(dry.payload.warnings?.join(" ")).toMatch(/ISIN/);
+  });
+
+  it.each([true, false])("preserves the booked sale's FIFO row regardless of order (%s)", async reverse => {
+    const rows = [eurSale("OR-A", "10/07/2026 09:59:00"), eurSale("OR-B")];
+    load(reverse ? rows.reverse() : rows, [gain("10/07/2026 10:00:00", "950", "1000")]);
+    const env = tradesTool({ journals: [{ id: 7, document_number: "LY:OR-B", effective_date: "2026-07-10", registered: true } as Journal] });
+    const { dry } = await env.book(withGains);
+    expect(resultFor(dry.payload, "OR-A")?.status).toBe("skipped");
+    expect(env.create).not.toHaveBeenCalled();
+  });
+
+  it("holds a FIFO row with two eligible owners and no exact timestamp", async () => {
+    load([eurSale("OR-A", "10/07/2026 09:59:00"), eurSale("OR-B")], [gain("10/07/2026 10:01:00", "950", "1000")]);
+    const env = tradesTool();
+    await env.book(withGains);
+    expect(env.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses a legacy journal added after preview even when the preview list remains cached", async () => {
+    load([eurSale("OR-LEGACY")], [gain("10/07/2026 10:00:00", "950", "1000")]);
+    const env = tradesTool();
+    let cached: Journal[] | undefined;
+    env.api.journals.listAll.mockImplementation(async () => cached ??= [...env.ledger.values()]);
+    env.api.journals.invalidateListCache.mockImplementation(() => { cached = undefined; });
+    const dry = await env.run({ ...withGains, dry_run: true });
+    expect(dry.payload.created).toBe(1);
+    env.ledger.set(7, { id: 7, document_number: "OR-LEGACY", effective_date: "2026-07-10", registered: true } as Journal);
+    await env.run({ ...withGains, dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(env.create).not.toHaveBeenCalled();
+  });
+
+  it("checks legacy references again inside the final locked journal creation", async () => {
+    load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
+    const env = tradesTool();
+    const original = BookingGuard.prototype.createJournalOnce;
+    const guard = vi.spyOn(BookingGuard.prototype, "createJournalOnce").mockImplementationOnce(function (this: BookingGuard, ...args) {
+      env.ledger.set(7, { id: 7, document_number: "OR-LAST", effective_date: "2026-07-10", registered: true } as Journal);
+      return original.apply(this, args);
+    });
+    try {
+      await env.book(withGains);
+      expect(guard).toHaveBeenCalledOnce();
+      expect(env.create).not.toHaveBeenCalled();
+    } finally {
+      guard.mockRestore();
+    }
+  });
+
+  it.each(["journal", "counterposting", "valued"])("checks USD valuation on every read-back posting (%s)", async mode => {
+    load([S, B], [S_GAIN]);
+    const env = fcTool();
+    const get = env.api.journals.get.getMockImplementation()!;
+    env.api.journals.get.mockImplementation(async (id: number) => {
+      const journal = await get(id);
+      if (id !== 9001) return journal;
+      if (mode === "journal") return { ...journal, cl_currencies_id: "USD" };
+      return { ...journal, postings: journal.postings!.map(p => p.accounts_id === 1120 ? p :
+        { ...p, cl_currencies_id: "USD", base_amount: mode === "valued" ? p.amount : undefined }) };
+    });
+    const { exec } = await env.book(withGains);
+    expect(env.create).toHaveBeenCalledTimes(mode === "valued" ? 2 : 1);
+    if (mode !== "valued") {
+      expect(exec.payload.execution_report).toMatchObject({ stop_reason: { code: "usd_pool_commit_deferred" } });
+      expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
+    }
+  });
+
   it("T-FC6: a sell read back with a different broker amount is partial_execution and the buy is not created", async () => {
     load([S, B], [S_GAIN]);
     const env = fcTool();
@@ -477,6 +607,12 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     const exec = await env.run({ ...withGains, dry_run: false, plan_handle: dry.payload.plan_handle });
     expect(env.create).toHaveBeenCalledTimes(1);
     expect(exec.payload.execution_report).toMatchObject({ status: "partial_execution", stop_reason: { code: "usd_pool_commit_deferred" } });
+    expect(exec.payload.next_actions).toBeUndefined();
+    expect(exec.payload.unconfirmed_journal_ids).toBeUndefined();
+    expect(exec.payload.note).toMatch(/9001.*review/i);
+    const retry = await env.book(withGains);
+    expect(retry.exec.payload.pending_duplicate_journal_ids ?? []).not.toContain(9001);
+    expect(retry.exec.payload.note).toMatch(/9001.*review/i);
     expect(poolEvents(env)).toMatchObject([{ ref: "OR-TESTFCS", state: "intent" }]);
   });
 

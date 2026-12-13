@@ -44,6 +44,15 @@ const saleItem = (o: Record<string, unknown> = {}) => ({
 });
 
 describe("computeReceiptClientAlignment", () => {
+  it("keeps all links in manual review if any invoice's client is unknown", () => {
+    const result = computeReceiptClientAlignment({
+      transactions: [tx({ clients_id: PAYER, items: [saleItem(), saleItem({ relation_id: 5002, clients_id: null })] })],
+      journals: [],
+    });
+    expect(result.invoice_client_missing).toBe(1);
+    expect(result.mismatches[0]?.next_action).toMatch(/manual review/i);
+  });
+
   // Plan item 7: one mismatched confirmed tx + one aligned + one whose
   // registration journal cannot be located.
   it("reports exactly the mismatched rows and separates the missing registration journal", () => {
@@ -85,6 +94,8 @@ describe("computeReceiptClientAlignment", () => {
         date: "2026-09-01",
         amount: 1488,
         currency: "EUR",
+        allocation_amount: null,
+        allocation_currency: "EUR",
         invoice_type: "sale_invoice",
         invoice_id: 5001,
         invoice_number: "2026-11",
@@ -99,6 +110,8 @@ describe("computeReceiptClientAlignment", () => {
         date: "2026-09-01",
         amount: 240,
         currency: "EUR",
+        allocation_amount: null,
+        allocation_currency: "EUR",
         invoice_type: "purchase_invoice",
         invoice_id: 6001,
         invoice_number: "P-77",

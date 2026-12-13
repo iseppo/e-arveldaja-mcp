@@ -32,6 +32,7 @@ import type {
 } from "./types.js";
 import {
   CAMT_HOLD_SKIP_CODES,
+  CAMT_CLIENT_CODE_AMBIGUOUS,
   CAMT_LEGACY_AMOUNT_MISMATCH,
   CAMT_LOSSY_IDENTITY_AMBIGUOUS,
   CAMT_MARKER_CONFLICT_REVIEW,
@@ -94,7 +95,7 @@ export type CamtJournalReviewItem = {
 };
 
 export type CamtBatchReviewItem = {
-  code: typeof CAMT_UNSPLIT_ENTRY | typeof CAMT_LEGACY_AMOUNT_MISMATCH | "camt_partial_legacy_import" | "camt_allocation_unverified";
+  code: typeof CAMT_UNSPLIT_ENTRY | typeof CAMT_LEGACY_AMOUNT_MISMATCH | typeof CAMT_CLIENT_CODE_AMBIGUOUS | "camt_partial_legacy_import" | "camt_allocation_unverified";
   duplicate_transaction_ids: number[];
   date: string;
   amount: number;
@@ -132,6 +133,7 @@ export type CamtDescriptionTruncatedRow = {
 
 /** The closing-balance tripwire: the check's fields when one ran, plus persistence and notes. */
 export type CamtStatementBalanceCheckPayload = Partial<StatementBalanceCheck> & {
+  statement_currency?: string;
   persisted: boolean;
   notes?: string[];
 };
@@ -423,7 +425,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     }];
     if (row.review_code !== undefined || row.review_note === undefined) return [];
     const code = row.skip_code ?? "camt_partial_legacy_import";
-    if (code !== CAMT_UNSPLIT_ENTRY && code !== CAMT_LEGACY_AMOUNT_MISMATCH && code !== "camt_partial_legacy_import") return [];
+    if (code !== CAMT_UNSPLIT_ENTRY && code !== CAMT_LEGACY_AMOUNT_MISMATCH && code !== CAMT_CLIENT_CODE_AMBIGUOUS && code !== "camt_partial_legacy_import") return [];
     return [{
       code, date: row.date, amount: row.amount, duplicate_transaction_ids: row.duplicate_transaction_ids,
       bank_reference: row.bank_reference, review_note: row.review_note,
@@ -491,7 +493,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
         const sbc = input.statementBalanceCheck;
         const combinedNotes = [...(sbc.check?.notes ?? []), ...sbc.notes];
         return {
-          ...(sbc.check ?? {}),
+          ...(sbc.foreignClosing ?? sbc.check ?? {}),
           persisted: sbc.persisted,
           ...(combinedNotes.length > 0 ? { notes: combinedNotes } : {}),
         };
@@ -716,6 +718,12 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
 
   const warnings: CompactWarning[] = (data.statementBalanceCheck?.check?.warnings ?? [])
     .map(message => ({ code: "closing_balance", message }));
+  if (data.statementBalanceCheck?.foreignClosing) {
+    const { foreignClosing, notes } = data.statementBalanceCheck;
+    warnings.push({ code: "closing_balance", message:
+      `Statement close ${foreignClosing.statement_closing_balance} ${foreignClosing.statement_currency} on ${foreignClosing.balance_date}. ` +
+      notes.join(" ") });
+  }
   const pageHint = (section: "commands" | "exclusions"): string => dryRun && data.planHandle !== undefined
     ? `page them with get_execution_plan_page { plan_handle: "${data.planHandle}", section: "${section}", detail: "full" }.`
     : zeroWrite
@@ -755,6 +763,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   }), moreHint));
 
   const holdWarning: Record<string, string> = {
+    [CAMT_CLIENT_CODE_AMBIGUOUS]: "row(s) held because a registry code does not identify one active client. Check client records and preview again.",
     [CAMT_LEGACY_AMOUNT_MISMATCH]: "existing transaction(s) have incorrect batch amounts. Check the allocation against the statement before confirming drafts. Correct only with owner approval.",
     [CAMT_UNSPLIT_ENTRY]: "batch(es) held because leg values, directions or totals could not be verified. Compare the payments with the statement and ledger before booking missing rows.",
     [CAMT_MARKER_IDENTITY_UNFIT]: "row(s) not created: the bank reference and counterparty account are too long for a verifiable import marker. Next: book them by hand from the bank statement.",

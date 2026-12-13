@@ -136,6 +136,47 @@ function posting(accountId: number, type: "D" | "C", amount: number, baseAmount?
 // Tests
 // ---------------------------------------------------------------------------
 
+describe("verified balances and account selection", () => {
+  function registered(journals: Journal[]) {
+    const api = makeApi(journals, { id: 1200, name_est: "Nõue", name_eng: "Debt", balance_type: "D" });
+    registerAccountBalanceTools({} as never, api as never);
+    return api;
+  }
+  it.each(["compute_account_balance", "compute_account_dimension_balances", "compute_client_debt"])(
+    "%s refuses to add a foreign posting to the EUR ledger", async tool => {
+      registered([journal({ clients_id: 7, cl_currencies_id: "USD", postings: [posting(1200, "D", 100)] })]);
+      await expect(capturedHandlers[tool]!({ account_id: 1200, clients_id: 7, account_ids: "1200" }))
+        .rejects.toThrow("posting_eur_amount_unverified");
+    },
+  );
+  it.each(["compute_account_balance", "compute_account_dimension_balances"])(
+    "%s validates dates before any journal reads", async tool => {
+      const api = registered([]);
+      for (const dates of [{ date_to: "2026-2-28" }, { date_from: "2026-03-01", date_to: "2026-02-28" }]) {
+        expect((await capturedHandlers[tool]!({ account_id: 1200, ...dates })).content[0]!.text).toContain("invalid_date");
+      }
+      expect(api.journals.listAllWithPostings).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["1200,1200", "1200x", "1200,", "0", ""])("refuses ambiguous account list %j before reading", async ids => {
+    const api = registered([journal({ clients_id: 7, postings: [posting(1200, "D", 10)] })]);
+    expect((await capturedHandlers.compute_client_debt!({ clients_id: 7, account_ids: ids })).content[0]!.text)
+      .toContain("invalid_account_ids");
+    expect(api.journals.listAllWithPostings).not.toHaveBeenCalled();
+  });
+  it.each([true, false])("ignores an out-of-scope INITIAL without EUR valuation (deleted %s)", async deleted => {
+    registered([journal({ registered: true, operation_type: "INITIAL", effective_date: "2026-01-01", is_deleted: deleted,
+      postings: [{ ...posting(1200, "D", 100), cl_currencies_id: "USD" }] })]);
+    const result = await capturedHandlers.compute_account_balance!({ account_id: 1200, ...(deleted ? {} : { date_to: "2025-12-31" }) });
+    expect(parseToolPayload<AccountBalancePayload>(result.content[0]!.text)).toMatchObject({ balance: 0 });
+  });
+  it.each([true, false])("verifies the currency on INITIAL and draft rows (registered %s)", async registeredRow => {
+    registered([journal({ registered: registeredRow, ...(registeredRow ? { operation_type: "INITIAL" } : {}),
+      postings: [{ ...posting(1200, "D", 100), cl_currencies_id: "USD" }] })]);
+    await expect(capturedHandlers.compute_account_balance!({ account_id: 1200 })).rejects.toThrow("posting_eur_amount_unverified");
+  });
+});
+
 describe("compute_account_balance tool", () => {
   const ACCOUNT_ID = 1000;
   const D_ACCOUNT = { id: ACCOUNT_ID, name_est: "Kassa", name_eng: "Cash", balance_type: "D" };

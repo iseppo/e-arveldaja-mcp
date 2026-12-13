@@ -1,4 +1,4 @@
-import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
+import { scanDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import type { InterAccountQuery, InterAccountResolution } from "../booking-guard.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { canonicalRefNumber } from "../ref-number.js";
@@ -244,7 +244,7 @@ function bankNetCents(journal: Journal, context: CamtJournalCoverageContext): nu
   for (const posting of journal.postings ?? []) {
     if (posting.is_deleted || posting.accounts_id !== context.accountId || posting.accounts_dimensions_id !== context.dimensionId) continue;
     const base = posting.base_amount ?? posting.amount;
-    if ((posting.cl_currencies_id ?? "EUR") !== "EUR" || cents(base) !== cents(posting.amount)) return undefined;
+    if ((posting.cl_currencies_id || journal.cl_currencies_id || "EUR") !== "EUR" || cents(base) !== cents(posting.amount)) return undefined;
     if (posting.type === "D") net += cents(base);
     else if (posting.type === "C") net -= cents(base);
     else return undefined;
@@ -343,14 +343,16 @@ export function classifyCamtJournalCoverage(
 
   // c) Posting scan: any other same-direction, same-amount posting on this dimension.
   const known = new Set([...covering.keys(), ...[...reviews.values()].flatMap((ids) => [...ids])]);
-  const scanIds = [...new Set(findDuplicatePostingsInJournals(context.journals, {
+  const scan = scanDuplicatePostingsInJournals(context.journals, {
     accountId: context.accountId,
     dimensionId: context.dimensionId,
     amount: entry.amount,
     direction: entry.direction === "CRDT" ? "D" : "C",
     date: entry.date,
     excludeJournalIds: new Set([...known, ...(assignment?.journalId !== undefined ? assignment.candidates : [])]),
-  }, { windowDays: POSTING_SCAN_WINDOW_DAYS }).map((suspect) => suspect.journal_id))].filter(id => {
+  }, { windowDays: POSTING_SCAN_WINDOW_DAYS });
+  for (const id of scan.unverified_journal_ids) review("camt_journal_inconsistent_amounts", id);
+  const scanIds = [...new Set(scan.suspects.map((suspect) => suspect.journal_id))].filter(id => {
     // A bare different reference can be a manual edit. Exclude only the
     // unique registered journal of another verified, signed movement.
     const journal = context.journalsById.get(id);

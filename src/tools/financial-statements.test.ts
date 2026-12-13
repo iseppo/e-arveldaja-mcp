@@ -827,6 +827,11 @@ describe("getMonthLastDay (via month_end_close_checklist)", () => {
 // ---------------------------------------------------------------------------
 
 describe("month_end_close_checklist", () => {
+  it("discloses current payment status even when a historical month has no remaining debt", async () => {
+    const handler = setupTool("month_end_close_checklist", {});
+    expect((await handler({ month: "2024-03" })).content[0]!.text).toContain("current payment status");
+  });
+
   it("rejects a non-existent calendar month at the schema boundary", () => {
     const server = { registerTool: vi.fn() } as any;
     registerFinancialStatementTools(server, createApi({}));

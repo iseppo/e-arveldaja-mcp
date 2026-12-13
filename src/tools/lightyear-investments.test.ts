@@ -789,7 +789,7 @@ describe("lightyear investments tools", () => {
   const realJuly13BrkGains = (proceeds = "1817.044808232594728362410000000", datetime = "13/07/2026 13:41:07"): string[][] => [[
     datetime, "BRK.B", "Berkshire Hathaway", "US0846707026", "United States", "equity",
     "0.91372331128", "4.143531051",
-    "1722.571827425825851481982000000", proceeds, "94.472980806768876880428000000",
+    "1722.571827425825851481982000000", proceeds, String(Number(proceeds) - 1722.5718274258258),
   ]];
 
   type July13Payload = { results: Array<{ reference?: string; status?: string }>; warnings?: string[] };
@@ -3280,6 +3280,18 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload).toMatchObject({ new_entries: 1, review_required: 0 });
   });
 
+  it("holds the affected distribution when a legacy posting lacks EUR valuation", async () => {
+    mockedReadFile.mockResolvedValue(buildStatementCsv([
+      ["08/01/2026", "RW-FOREIGN", "", "", "Reward", "0", "EUR", "0", "25", "0", "0", "25", "0"],
+    ]));
+    const run = setupLightyearTool("book_lightyear_distributions", {
+      journals: [{ id: 8, document_number: "reward", effective_date: "2026-01-08", registered: true,
+        postings: [{ accounts_id: 1120, type: "D", amount: 25, cl_currencies_id: "USD" }] }],
+    });
+    const response = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, reward_account: 8600, dry_run: true });
+    expect(response.content[0]!.text).toContain("legacy_check_incomplete");
+  });
+
   it("routes a row matching a legacy journal without its reference to review instead of re-booking it", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
       ["08/01/2026", "RW-LEGACY", "", "", "Reward", "0", "EUR", "0", "25", "0", "0", "25", "0"],
@@ -4363,7 +4375,7 @@ describe("H18 bounded proceeds tolerance", () => {
   it("H18 preserves the unique relative-boundary gains match", async () => {
     const { payload, run } = await h18Book(
       [h18StatementSell("OR-H18-RELATIVE", "9990")],
-      [h18GainsRow("10000", "Apple relative boundary", "US0378331006")],
+      [h18GainsRow("10000", "Apple relative boundary", "US0378331005")],
     );
 
     expect(payload.created).toBe(1);
@@ -4389,7 +4401,7 @@ describe("H18 bounded proceeds tolerance", () => {
   it("H18 skips a unique just-outside candidate and performs zero mutation or audit", async () => {
     const { payload, run } = await h18Book(
       [h18StatementSell("OR-H18-JUST-OUTSIDE", "9989.99")],
-      [h18GainsRow("10000", "Apple just outside", "US0378331007")],
+      [h18GainsRow("10000", "Apple just outside", "US0378331005")],
     );
 
     expect(payload.created).toBe(0);
@@ -4410,7 +4422,7 @@ describe("H18 bounded proceeds tolerance", () => {
     for (const ccy of ["EUR", "eur", " EUR "]) {
       const row = h18StatementSell(`OR-H18-CCY`, "10000");
       row[6] = ccy;
-      const { payload, run } = await h18Book([row], [h18GainsRow("10050", "Apple currency spelling", "US0378331011")]);
+      const { payload, run } = await h18Book([row], [h18GainsRow("10050", "Apple currency spelling", "US0378331005")]);
       expect(payload.created).toBe(0);
       expect(payload.warnings.join("\n")).not.toContain("FIFO match by exact identity");
       expect(run.api.journals.create).not.toHaveBeenCalled();
@@ -4420,7 +4432,7 @@ describe("H18 bounded proceeds tolerance", () => {
   it("H18 skips a material proceeds mismatch and performs zero mutation or audit", async () => {
     const { payload, run } = await h18Book(
       [h18StatementSell("OR-H18-MATERIAL", "9990")],
-      [h18GainsRow("16000", "Apple material mismatch", "US0378331008")],
+      [h18GainsRow("16000", "Apple material mismatch", "US0378331005")],
     );
 
     expect(payload.created).toBe(0);
@@ -4437,8 +4449,8 @@ describe("H18 bounded proceeds tolerance", () => {
     const { payload, run } = await h18Book(
       [h18StatementSell("OR-H18-UNION", "9990")],
       [
-        h18GainsRow("9990.004", "Apple exact candidate", "US0378331009"),
-        h18GainsRow("10000", "Apple tolerant candidate", "US0378331010"),
+        h18GainsRow("9990.004", "Apple exact candidate", "US0378331005"),
+        h18GainsRow("10000", "Apple tolerant candidate", "US0378331005"),
       ],
     );
 
@@ -4452,22 +4464,22 @@ describe("H18 bounded proceeds tolerance", () => {
     expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   });
 
-  it("H18 consumes one eligible gains row once and is deterministic across gains-row reorder", async () => {
+  it("H18 holds a gains row with two indistinguishable owners across gains-row reorder", async () => {
     const statementRows = [
       h18StatementSell("OR-H18-FIRST", "9990"),
       h18StatementSell("OR-H18-SECOND", "9990"),
     ];
-    const eligible = h18GainsRow("10000", "Apple eligible", "US0378331011");
-    const outside = h18GainsRow("16000", "Apple outside", "US0378331012");
+    const eligible = h18GainsRow("10000", "Apple eligible", "US0378331005");
+    const outside = h18GainsRow("16000", "Apple outside", "US0378331005");
 
     const execute = async (gainsRows: string[][]) => {
       mockedReadFile.mockReset();
       vi.mocked(logAudit).mockClear();
       const { payload, run } = await h18Book(statementRows, gainsRows);
-      expect(payload.created).toBe(1);
-      expect(payload.skipped).toBe(1);
-      expect(run.api.journals.create).toHaveBeenCalledTimes(1);
-      expect(vi.mocked(logAudit)).toHaveBeenCalledTimes(1);
+      expect(payload.created).toBe(0);
+      expect(payload.skipped).toBe(2);
+      expect(run.api.journals.create).not.toHaveBeenCalled();
+      expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
       return {
         ...payload,
         results: payload.results.map((entry: any) => ({
@@ -4482,10 +4494,10 @@ describe("H18 bounded proceeds tolerance", () => {
 
     expect(outsideFirst).toEqual(eligibleFirst);
     expect(eligibleFirst.results).toEqual([
-      expect.objectContaining({ reference: "OR-H18-FIRST", status: "created", eur_amount: 9990 }),
+      expect.objectContaining({ reference: "OR-H18-FIRST", status: "skipped" }),
       expect.objectContaining({ reference: "OR-H18-SECOND", status: "skipped" }),
     ]);
-    expect(eligibleFirst.warnings).toContainEqual(expect.stringMatching(/outside proceeds tolerance.*manual review/i));
+    expect(eligibleFirst.warnings).toContainEqual(expect.stringMatching(/Ambiguous FIFO match/));
   });
 
   it.each(["NaN", "Infinity", "-Infinity"])(
@@ -4868,13 +4880,13 @@ describe("M26 intrinsic portfolio outcomes", () => {
     expect(rawExact).toMatchObject({ created: 1, skipped: 0 });
     expect(rawExact.results[0]).toMatchObject({ status: "would_create", eur_amount: 9990 });
 
-    const bounded = await runDryBook([sell("OR-M26-H18-BOUND")], [gain("10000", "US0378331006")]);
+    const bounded = await runDryBook([sell("OR-M26-H18-BOUND")], [gain("10000", "US0378331005")]);
     expect(bounded).toMatchObject({ created: 1, skipped: 0 });
     expect(bounded.results[0]).toMatchObject({ status: "would_create", eur_amount: 9990 });
 
     const ambiguous = await runDryBook([sell("OR-M26-H18-AMBIG")], [
-      gain("9990.004", "US0378331007"),
-      gain("10000", "US0378331008"),
+      gain("9990.004", "US0378331005"),
+      gain("10000", "US0378331005"),
     ]);
     expect(ambiguous).toMatchObject({ created: 0, skipped: 1 });
     expect(ambiguous.results[0]).toMatchObject({ status: "skipped" });

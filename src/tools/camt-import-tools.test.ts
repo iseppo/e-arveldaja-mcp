@@ -3516,6 +3516,28 @@ describe("camt import — statement closing-balance tripwire", () => {
 </Document>`;
   }
 
+  it.each([["CRDT", 12], ["DBIT", -12]] as const)("persists a %s USD close even when a PROJECT row has no EUR valuation", async (direction, amount) => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
+    mockedReadFile.mockResolvedValue(camtXmlWithClosingBalance().replaceAll("EUR", "USD").replace("CRDT", direction));
+    const { api, handler } = setupCamtTool({ existingTransactions: [{
+      id: 122, date: "2026-01-22", accounts_dimensions_id: 7, amount: 25, cl_currencies_id: "USD", status: "PROJECT", type: "C",
+    }] });
+    api.transactions.create.mockResolvedValue({ created_object_id: 9001 });
+    const params = { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 };
+    const preview = parseToolPayload<CamtImportFullPayload>((await handler(params)).content[0]!.text);
+    expect(preview.statement_balance_check).toMatchObject({ statement_closing_balance: amount, statement_currency: "USD", persisted: false });
+    expect(preview.statement_balance_check).not.toHaveProperty("difference");
+    expect(readStatementBalances()).toEqual([]);
+    const result = await handler({ ...params, execute: true, plan_handle: preview.plan_handle });
+    const check = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text).statement_balance_check!;
+    expect(check).toMatchObject({ statement_closing_balance: amount, statement_currency: "USD" });
+    expect(check).not.toHaveProperty("within_tolerance");
+    expect(check.persisted).toBe(true);
+    expect(check.notes?.join(" ")).toMatch(/FX reconciliation skipped/i);
+    resetStatementBalanceCache();
+    expect(readStatementBalances()?.[0]).toMatchObject({ currency: "USD", closingBalance: amount });
+  });
+
   it("surfaces the closing-balance check on the dry run without persisting it", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(camtXmlWithClosingBalance());
@@ -3897,6 +3919,56 @@ describe("camt import — journals that already book the movement (F1)", () => {
 describe("camt import — deactivated clients are never auto-selected (#12)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  const withCode = singleEntryXml.replace("</Cdtr>", "<Id><OrgId><Othr><Id>12345678</Id><SchmeNm><Cd>COID</Cd></SchmeNm></Othr></OrgId></Id></Cdtr>");
+  const clientArgs = { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 };
+  it("uses the name fallback on every occurrence of an unmatched registry code", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: clientArgs.file_path });
+    const second = withCode.match(/<Ntry>[\s\S]*?<\/Ntry>/)![0].replaceAll("REF-VOID-1", "REF-SECOND");
+    mockedReadFile.mockResolvedValue(withCode.replace("</Stmt>", second + "</Stmt>"));
+    const { handler } = setupCamtTool({ findByNameResult: [{ id: 7, name: "Vendor OÜ" }] });
+    const payload = parseToolPayload<CamtImportFullPayload>((await handler(clientArgs)).content[0]!.text);
+    expect(payload.sample.map(row => row.clients_id)).toEqual([7, 7]);
+  });
+
+  it("holds duplicate live registry codes in either order and ignores inactive twins", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: clientArgs.file_path });
+    mockedReadFile.mockResolvedValue(withCode);
+    const a = { id: 7, name: "Vendor OÜ", code: "12345678" };
+    const b = { id: 8, name: "Other", code: "12345678" };
+    const { api, handler } = setupCamtTool({ findByNameResult: [a], findByCodeResult: a });
+    for (const clients of [[a, b], [b, a]]) {
+      api.clients.listAll.mockResolvedValue(clients);
+      const result = await handler(clientArgs);
+      expect(parseToolPayload<CamtImportFullPayload>(result.content[0]!.text).created_count).toBe(0);
+      expect(result.content[0]!.text).toContain("camt_client_code_ambiguous");
+    }
+    api.clients.listAll.mockResolvedValue([{ ...b, is_active: false }, a]);
+    const preview = parseToolPayload<CamtImportFullPayload>((await handler(clientArgs)).content[0]!.text);
+    expect(preview.sample[0]).toMatchObject({ clients_id: 7, client_match: "reg_code" });
+  });
+
+  it("rejects a second active code match that appears after approval before any create", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: clientArgs.file_path });
+    mockedReadFile.mockResolvedValue(withCode);
+    const { api, handler } = setupCamtTool({ allowWrites: true });
+    const a = { id: 7, name: "Vendor OÜ", code: "12345678" };
+    api.clients.listAll.mockResolvedValue([a]);
+    const plan_handle = await issueCamtPlanHandle(handler, clientArgs);
+    api.clients.listAll.mockResolvedValue([a, { ...a, id: 8, code: "1234 5678" }]);
+    const result = await handler({ ...clientArgs, execute: true, plan_handle });
+    expect(api.clients.invalidateListCache).toHaveBeenCalled();
+    expect(parseToolPayload<CamtPlanErrorPayload>(result.content[0]!.text).category).toBe("plan_drift");
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it("does not discard a conflicting registry prefix during name fallback", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: clientArgs.file_path });
+    mockedReadFile.mockResolvedValue(withCode);
+    const { handler } = setupCamtTool({ findByNameResult: [{ id: 7, name: "Vendor OÜ", code: "AA12345678" }] });
+    const preview = parseToolPayload<CamtImportFullPayload>((await handler(clientArgs)).content[0]!.text);
+    expect(preview.sample[0]!.clients_id).toBeUndefined();
   });
 
   it("chooses the live client over a deactivated exact-name twin", async () => {

@@ -127,6 +127,10 @@ The bundle is also browsable as MCP resources under `earveldaja://accounting_kno
 
 To move a company's saved rules and local state (statement balances, receipt digests, CAMT acknowledgements, limited-VAT settings, Lightyear USD pool) to another machine, use `accounting_data_transfer` (`file_path` must be an absolute path): `mode: "export"` writes one JSON file (no credentials); `mode: "import"` on the target shows a dry run, refuses another company's file, never overwrites existing state unless you name it, and writes only after your approval. The default rules store follows the company, not the API key: the server finds the company's registry code once from public registers (EMTA's VAT-number query, or the business register by the exact company name when there is no VAT number) and keeps rules and records in a per-company folder, so a new API key for the same company keeps them. When the code cannot be found for certain, the store stays tied to the key.
 
+If an import reports `usd_pool_identity_conflict`, the affected Lightyear store stays on hold. Other eligible files can still be imported. Review the competing histories and prepare a reconciled company export. Preview it with `replace_state_stores: ["lightyear-usd-pool.json"]`. Before approval, check the selected history, the archive filename and any pending journal attempts. Replacement archives the previous company records in the rules directory and retains unresolved attempts. A conflicting pending attempt keeps the store on hold.
+
+Legacy rule migration requires a regular bundle directory containing only regular files and directories. If preview reports `legacy_rules_unavailable`, check the directory and its contents for links, special files and unreadable rules before retrying.
+
 ### 4. Opening balances (algbilanss)
 
 Opening balances come directly from e-arveldaja as `operation_type=INITIAL`. Account balances, statements, annual reports and dividend checks include registered, non-deleted opening postings with their original dates, clients and dimensions. If no INITIAL exists, calculations use the remaining API journals normally. Annual cash flow excludes the opening position.
@@ -313,7 +317,7 @@ Inter-account transfer reconciliation is conservative: if multiple candidate mat
 
 > "Run the month-end close checklist for February 2026"
 
-For a month that is still open, overdue invoices are evaluated as of today (Estonian date); invoices still payable by month-end are listed separately under `due_before_month_end_*`.
+For a month that is still open, overdue invoices are evaluated as of today (Estonian date). Invoices still payable by month-end are listed separately under `due_before_month_end_*`. For earlier months, the overdue lists use current payment status. An invoice settled later may be missing from the list, so use the ledger to establish the historical balance.
 
 ### Year-end close
 

@@ -79,6 +79,18 @@ const wiseEntry = (o: Partial<ParsedCamtEntry> = {}) =>
   entry({ amount: 15, direction: "CRDT", counterparty_iban: WISE_IBAN, bank_reference: "LHV-IN-1", ...o });
 
 describe("classifyCamtJournalCoverage", () => {
+  it("does not accept an exact reference when nominal amounts inherit a foreign journal currency", () => {
+    const usd = journal(604, [p(1020, LHV, "C", 10500, { base_amount: undefined, cl_currencies_id: undefined })],
+      { cl_currencies_id: "USD", document_number: "BANK:REF-LOAN-1" });
+    expect(classify([usd], loanEntry())).toEqual({ kind: "review", code: "camt_journal_inconsistent_amounts", journal_ids: [604] });
+  });
+
+  it("holds only affected entries when a foreign bank posting has no EUR valuation", () => {
+    const usd = journal(603, [p(1020, LHV, "C", 50, { base_amount: undefined, cl_currencies_id: "USD" })]);
+    expect(classifyAll([usd, loanJournal(null)], [loanEntry(), entry({ amount: 100, direction: "CRDT" })]))
+      .toEqual([{ kind: "review", code: "camt_journal_inconsistent_amounts", journal_ids: [601, 603] }, { kind: "none" }]);
+  });
+
   it("1: BANK:-labelled ENTRY journal crediting the bank dimension → identity skip", () => {
     expect(classify([loanJournal("BANK:REF-LOAN-1")], loanEntry())).toEqual({ kind: "identity", journal_ids: [601] });
   });

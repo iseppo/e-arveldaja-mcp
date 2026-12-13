@@ -55,10 +55,10 @@ import {
 } from "../account-resolution.js";
 import { BookingGuard, formatDocNumber, type DocKey } from "../booking-guard.js";
 import { isStrictDate } from "../strict-date.js";
-import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
+import { scanDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import type { Account, AccountDimension, Journal } from "../types/api.js";
 import { findUnregisteredDrafts } from "./account-balance.js";
-import { listAccountDimensionPostings } from "../account-postings.js";
+import { listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { isOpeningBalanceJournal } from "../opening-balance-journal.js";
 import {
   ecbProvenanceFingerprint,
@@ -86,6 +86,7 @@ import {
   recoverUsdPoolIntents,
   compareOrder,
   checkpointOrder,
+  poolConnectionIdentity,
   poolKeyId,
   usdPoolRecordKey,
   withUsdPoolLock,
@@ -221,7 +222,7 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   reference_conflict: "Several statement rows share this reference with differing content; none is booked automatically. Book each row by hand with create_journal on its statement date, with document_number LY: followed by the reference (e.g. LY:RW-ABC123). The rows count as booked once every row date has exactly one such journal per differing row and no journal for the reference sits on another date.",
   possible_existing_journal: "A journal without this Lightyear reference already debits the broker account with the same net amount on or next to this date; it may be a legacy booking of this row. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
   reference_journal_date_mismatch: "A journal numbered with this row's bare Lightyear reference exists within a day of the row's date but not on it (e.g. on the settlement day); it may be this row's booking. Its amounts are not checked. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
-  legacy_check_incomplete: "The legacy-booking check for this row was cut short by its request budget, so an existing booking under another document number cannot be ruled out. Not booked automatically — check the broker account for this date and amount, or rerun with a shorter statement.",
+  legacy_check_incomplete: "The legacy-booking check for this row could not verify all journal amounts or exceeded its request budget. An existing booking under another document number cannot be ruled out. Not booked automatically — check the broker account for this date and amount, or rerun with a shorter statement.",
   portfolio_arithmetic_overflow: "The portfolio arithmetic exceeds the supported exact bounds.",
   usd_pool_funded: "This USD trade is settled through the USD held at Lightyear (a sale kept in USD, or a buy paid partly or fully from USD already there); book_lightyear_trades values it from the ECB rate and the USD pool.",
   pool_sell_gains_unmatched: "This USD sale kept in USD has no capital-gains row with the same date and time, ticker and quantity (or more than one), so its cost basis is unknown; it is not booked, and every later USD pool booking waits for it. First supply the capital-gains statement that holds this sale's row (capital_gains_file) and re-run. Only if no such row exists: book the sale by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" with the same capital_gains_file, dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
@@ -352,12 +353,13 @@ export type PoolTradeValuation =
     snapshot_digest: string;
   };
 
-function parseNumber(s: string): number {
-  if (!s || s.trim() === "") return 0;
-  // Lightyear exports US-formatted numbers (thousands separator = comma,
-  // decimal = dot). Strip commas before parseFloat.
-  const parsed = parseFloat(s.replace(/,/g, ""));
-  if (!Number.isFinite(parsed)) {
+function parseNumber(s: string, required = false): number {
+  const value = s.trim();
+  if (!required && value === "") return 0;
+  // Validate grouping before removing separators. A decimal comma or a
+  // partially readable amount cannot be interpreted as a different price.
+  const parsed = Number(value.replace(/,/g, ""));
+  if (!/^[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) || !Number.isFinite(parsed)) {
     throw new Error(`Unparseable numeric value: "${s}"`);
   }
   return parsed;
@@ -468,8 +470,8 @@ export function parseAccountStatement(csv: string): AccountStatementRow[] {
   const rows: AccountStatementRow[] = [];
   for (let i = 1; i < allRows.length; i++) {
     const fields = allRows[i]!;
-    if (fields.length < 13) {
-      throw new Error(`Account Statement CSV row ${i + 1}: expected 13 columns, got ${fields.length}`);
+    if (fields.length !== allRows[0]!.length) {
+      throw new Error(`Account Statement CSV row ${i + 1}: expected ${allRows[0]!.length} columns, got ${fields.length}`);
     }
 
     rows.push({
@@ -1013,6 +1015,17 @@ function reconcileHandledStatementCash(
   };
 }
 
+/** Keep the statement clock. A malformed day must never look like an absent FIFO row. */
+function normalizedGainsDate(raw: string, row: number): string {
+  const date = raw.trim()
+    .replace(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}:\d{2}:\d{2}))?$/, "$3/$2/$1 $4")
+    .trim()
+    .replace(/^(\d{1,2})\/(\d{1,2})\//, (_, d: string, m: string) => `${d.padStart(2, "0")}/${m.padStart(2, "0")}/`);
+  const timestamp = /^\d{2}\/\d{2}\/\d{4}$/.test(date) ? `${date} 00:00:00` : date;
+  if (lightyearTimestampSeconds(timestamp) === null) throw new Error(`Capital Gains CSV row ${row}: invalid date or time.`);
+  return date;
+}
+
 export function parseCapitalGains(csv: string): CapitalGainsRow[] {
   // Full-file RFC-4180 CSV parse — same rationale as parseAccountStatement:
   // capital-gains rows embed security names, which can contain commas and
@@ -1021,12 +1034,12 @@ export function parseCapitalGains(csv: string): CapitalGainsRow[] {
   if (allRows.length < 2) return [];
 
   const headerIndex = buildHeaderIndex(allRows[0]!, REQUIRED_GAINS_HEADERS, "Capital Gains CSV");
-  const expectedColumns = Math.max(...Object.values(headerIndex)) + 1;
+  const expectedColumns = allRows[0]!.length;
 
   const rows: CapitalGainsRow[] = [];
   for (let i = 1; i < allRows.length; i++) {
     const fields = allRows[i]!;
-    if (fields.length < expectedColumns) {
+    if (fields.length !== expectedColumns) {
       throw new Error(`Capital Gains CSV row ${i + 1}: expected ${expectedColumns} columns, got ${fields.length}`);
     }
 
@@ -1036,17 +1049,27 @@ export function parseCapitalGains(csv: string): CapitalGainsRow[] {
     // decision robust to format drift.
     const rawName = stripSandboxMarkers(fields[headerIndex.Name]!);
     const name = rawName.length > 128 ? rawName.slice(0, 128) + "…" : rawName;
+    const cost = parseNumber(fields[headerIndex["Cost Basis (EUR)"]]!, true);
+    const proceeds = parseNumber(fields[headerIndex["Proceeds (EUR)"]]!, true);
+    const profit = parseNumber(fields[headerIndex["Capital Gains (EUR)"]]!, true);
+    const quantity = parseNumber(fields[headerIndex.Quantity]!, true);
+    // The gains export is fee-exclusive. Allow one cent for independent
+    // rounding of the three figures, before any statement FX adjustment.
+    if (cost < 0 || proceeds < 0 || quantity <= 0 ||
+        Math.abs(proceeds - cost - profit) > 0.01000001) {
+      throw new Error(`Capital Gains CSV row ${i + 1}: check quantity, cost basis and proceeds minus cost basis against the reported gain.`);
+    }
     rows.push({
-      date: fields[headerIndex.Date]!,
+      date: normalizedGainsDate(fields[headerIndex.Date]!, i + 1),
       ticker: stripSandboxMarkers(fields[headerIndex.Ticker]!),
       name,
       isin: stripSandboxMarkers(fields[headerIndex.ISIN]!),
       country: stripSandboxMarkers(fields[headerIndex.Country]!),
       fees_eur: parseNumber(fields[headerIndex["Fees (EUR)"]]!),
-      quantity: parseNumber(fields[headerIndex.Quantity]!),
-      cost_basis_eur: parseNumber(fields[headerIndex["Cost Basis (EUR)"]]!),
-      proceeds_eur: parseNumber(fields[headerIndex["Proceeds (EUR)"]]!),
-      capital_gains_eur: parseNumber(fields[headerIndex["Capital Gains (EUR)"]]!),
+      quantity,
+      cost_basis_eur: cost,
+      proceeds_eur: proceeds,
+      capital_gains_eur: profit,
     });
   }
   return rows;
@@ -2554,6 +2577,8 @@ export interface LightyearPendingDuplicateJournal {
    * approval as a matching draft.
    */
   snapshot_mismatch?: LightyearPendingDuplicateMismatch;
+  /** Internal hold, filtered out before rendering any approval lists. */
+  confirmation_blocked?: true;
 }
 
 export type LightyearPendingDuplicateMismatch = "registered_since_listing" | "deleted_since_listing" | "reference_changed";
@@ -2568,6 +2593,7 @@ export async function loadPendingDuplicateJournals(
   api: ApiContext,
   allJournals: readonly Journal[],
   lookups: LightyearRefLookup[],
+  store: UsdPoolStore = defaultUsdPoolStore,
 ): Promise<LightyearPendingDuplicateJournal[]> {
   const seen = new Set<number>();
   const matches: Array<{ reference: string; journal: Journal }> = [];
@@ -2576,6 +2602,19 @@ export async function loadPendingDuplicateJournals(
     if (match.journal.registered || typeof id !== "number" || seen.has(id)) continue;
     seen.add(id);
     matches.push(match);
+  }
+  if (!matches.length) return [];
+  // A retry can have no new pool commands. Check persisted intents even
+  // then, including those from another pool on this same connection.
+  const unresolved = new Set<string>();
+  let unreadable = false;
+  try {
+    store.reset();
+    for (const record of store.read() ?? []) {
+      if (record.record === "event" && record.state === "intent") unresolved.add(record.document_number);
+    }
+  } catch {
+    unreadable = true;
   }
   let budget = PENDING_DUPLICATE_DETAIL_LIMIT;
   const out: LightyearPendingDuplicateJournal[] = [];
@@ -2612,6 +2651,8 @@ export async function loadPendingDuplicateJournals(
     const hasPostings = postings !== undefined && postings.length > 0;
     out.push({
       journal_id: journal.id as number,
+      ...(unreadable || unresolved.has(`LY:${reference}`) || unresolved.has(String(snapshot.document_number))
+        ? { confirmation_blocked: true as const } : {}),
       reference: wrapUntrustedOcr(reference) ?? reference,
       effective_date: snapshot.effective_date,
       document_number: snapshot.document_number ? wrapUntrustedOcr(String(snapshot.document_number)) ?? null : null,
@@ -2870,12 +2911,13 @@ async function findLegacyDistributionCandidates(
       incomplete.add(distribution.row_index);
       continue;
     }
-    const suspects = findDuplicatePostingsInJournals(
+    const { suspects, unverified_journal_ids } = scanDuplicatePostingsInJournals(
       shortlist.map(id => journalsById.get(id)!),
       { accountId: brokerAccount, dimensionId: scope, amount: distribution.net_eur!, direction: "D", date: distribution.date },
       { windowDays: LEGACY_DISTRIBUTION_DATE_WINDOW_DAYS, amountTolerance: 0.005, includeUnregistered: true },
     );
-    const hits = [...new Set(suspects.map(suspect => suspect.journal_id))].sort((a, b) => a - b);
+    if (unverified_journal_ids.length > 0) incomplete.add(distribution.row_index);
+    const hits = [...new Set(suspects.filter(s => s.amount !== null).map(suspect => suspect.journal_id))].sort((a, b) => a - b);
     if (hits.length > 0) candidates.set(distribution.row_index, hits);
   }
   return { candidates, incomplete };
@@ -2887,7 +2929,7 @@ async function findLegacyDistributionCandidates(
  * Disambiguation rules:
  * - Exactly one eligible match (raw exact or within the bounded proceeds
  *   tolerance) → pair. Tolerant matches retain the existing review warning.
- * - Multiple eligible matches → SKIP the sell with an ambiguity warning.
+ * - Multiple eligible matches or competing owners → SKIP with an ambiguity warning.
  * - Shaped matches outside the proceeds tolerance → SKIP with an actionable
  *   manual-review warning.
  */
@@ -2944,10 +2986,17 @@ function sameDayCandidate(gain: CapitalGainsRow, sell: InvestmentTrade): boolean
 }
 
 function matchSellsToCapitalGains(
-  sells: InvestmentTrade[],
+  rows: InvestmentTrade[],
   gains: CapitalGainsRow[],
-  warnings: string[] = []
+  warnings: string[] = [],
+  booked: ReadonlySet<string> = new Set(),
 ): Map<string, CapitalGainsRow> {
+  // Use the same sale identity as the booking projection. A repeated copy
+  // must not compete for its own basis; distinct references still compete.
+  const sells = [...new Map(rows.map(sell => [JSON.stringify([sell.reference, tradeContent(sell)]), sell])).values()];
+  const warn = (sell: InvestmentTrade, text: string) => {
+    if (!booked.has(sell.reference)) warnings.push(text);
+  };
   const result = new Map<string, CapitalGainsRow>();
   const consumedGains = new Set<number>();
   const outsideTolerance: Array<{ sell: InvestmentTrade; consideration: number }> = [];
@@ -2965,7 +3014,7 @@ function matchSellsToCapitalGains(
       result.set(sell.reference, gains[identity[0]!]!);
       consumedGains.add(identity[0]!);
     } else if (identity.length > 1 || owners > 1) {
-      warnings.push(
+      warn(sell,
         `Ambiguous FIFO match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}): ` +
         (identity.length > 1
           ? `${identity.length} gains rows match date and time+ticker+qty. `
@@ -2974,12 +3023,25 @@ function matchSellsToCapitalGains(
       );
     } else if (gains.some(gain => gain.date.trim() === sell.datetime.trim() && gain.ticker === sell.ticker &&
       Math.abs(gain.quantity - sell.quantity) < 0.000001 && conflictingIsin(gain, sell))) {
-      warnings.push(
+      warn(sell,
         `FIFO candidate for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}) names another ISIN. ` +
         `Skipping — verify cost basis manually and book the journal by hand.`
       );
     }
   }
+
+  // Resolve ownership before consuming any regular row. Already booked sells
+  // participate too. An exact timestamp reserves its row, even when an
+  // earlier sale happens to have the same ticker, quantity and proceeds.
+  const ownersByGain = gains.map(gain => {
+    const date = parseLightyearDate(gain.date);
+    const possible = sells.filter(sell => sell.date === date && gain.ticker === sell.ticker &&
+      Math.abs(gain.quantity - sell.quantity) < 0.000001 && !conflictingIsin(gain, sell));
+    const timed = possible.filter(sell => sameSellIdentity(gain, sell));
+    const eligible = (timed.length > 0 ? timed : possible).filter(sell =>
+      sell.pool?.kind === "sell_in" || withinProceedsTolerance(sellConsiderationEur(sell), gain.proceeds_eur));
+    return { date, timed: timed.length > 0, count: eligible.length };
+  });
 
   for (const sell of sells) {
     if (sell.pool?.kind === "sell_in") continue;
@@ -2987,15 +3049,21 @@ function matchSellsToCapitalGains(
     const exactMatches: number[] = [];
     const tolerantMatches: number[] = [];
     const outsideMatches: number[] = [];
+    let isinConflict = false;
 
     for (let i = 0; i < gains.length; i++) {
       if (consumedGains.has(i)) continue;
       const gain = gains[i]!;
-      const gainDate = parseLightyearDate(gain.date);
+      const owner = ownersByGain[i]!;
 
-      if (gainDate !== sell.date) continue;
+      if (owner.date !== sell.date) continue;
       if (gain.ticker !== sell.ticker) continue;
       if (Math.abs(gain.quantity - sell.quantity) >= 0.000001) continue;
+      if (conflictingIsin(gain, sell)) {
+        isinConflict = true;
+        continue;
+      }
+      if (owner.timed && !sameSellIdentity(gain, sell)) continue;
 
       if (Math.abs(gain.proceeds_eur - consideration) < 0.02) {
         exactMatches.push(i);
@@ -3008,11 +3076,13 @@ function matchSellsToCapitalGains(
 
     const eligibleMatches = [...exactMatches, ...tolerantMatches];
 
-    if (eligibleMatches.length === 1) {
+    if (eligibleMatches.length === 1 && ownersByGain[eligibleMatches[0]!]!.count !== 1) {
+      warn(sell, `Ambiguous FIFO match for sell ${sell.reference}: another sale could claim the same cost basis. Review manually.`);
+    } else if (eligibleMatches.length === 1) {
       const idx = eligibleMatches[0]!;
       const gain = gains[idx]!;
       if (tolerantMatches.length === 1) {
-        warnings.push(
+        warn(sell,
           `Inexact FIFO match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} on ${sell.date}): ` +
           `proceeds differ (sell ${roundMoney(consideration)} EUR vs gains ${gain.proceeds_eur} EUR, likely FX rounding). ` +
           `Using date+ticker+qty match; verify cost basis.`
@@ -3021,7 +3091,7 @@ function matchSellsToCapitalGains(
       result.set(sell.reference, gains[idx]!);
       consumedGains.add(idx);
     } else if (eligibleMatches.length > 1) {
-      warnings.push(
+      warn(sell,
         `Ambiguous FIFO match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} on ${sell.date}): ` +
         `${eligibleMatches.length} gains rows match date+ticker+qty within proceeds tolerance. ` +
         `Skipping — verify cost basis manually and book the journal by hand.`
@@ -3030,6 +3100,8 @@ function matchSellsToCapitalGains(
     } else if (outsideMatches.length > 0) {
       // Decided after every stronger match has claimed its row (see below).
       outsideTolerance.push({ sell, consideration });
+    } else if (isinConflict) {
+      warn(sell, `FIFO candidate for sell ${sell.reference} names another ISIN. Review the security and cost basis manually.`);
     }
   }
 
@@ -3047,7 +3119,7 @@ function matchSellsToCapitalGains(
     const idx = identityRows.length === 1 && owners === 1 && !consumedGains.has(identityRows[0]!) ? identityRows[0]! : null;
     if (idx !== null && withinProceedsTolerance(consideration, gains[idx]!.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND)) {
       const gain = gains[idx]!;
-      warnings.push(
+      warn(sell,
         `FIFO match by exact identity for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}): ` +
         `proceeds differ beyond rounding (sell ${roundMoney(consideration)} EUR vs gains ${roundMoney(gain.proceeds_eur)} EUR — ` +
         `Lightyear's gains rate vs the conversion's dealt rate). Cost basis taken from that row; the gain uses the EUR received.`
@@ -3056,7 +3128,7 @@ function matchSellsToCapitalGains(
       consumedGains.add(idx);
       continue;
     }
-    warnings.push(
+    warn(sell,
       `FIFO candidates for sell ${sell.reference} (${sell.ticker} x${sell.quantity} on ${sell.date}, ` +
       `sell proceeds ${roundMoney(consideration)} EUR) are outside proceeds tolerance. ` +
       `Skipping — manual review is required before booking.`
@@ -3175,7 +3247,7 @@ function readStoredFingerprint(privatePayload: PlanData): string | undefined {
   return typeof fingerprint === "string" ? fingerprint : undefined;
 }
 
-type LightyearCreatedByIndex = Map<number, { journal_id?: number; status: string; upstream_detail?: string }>;
+type LightyearCreatedByIndex = Map<number, { journal_id?: number; status: string; upstream_detail?: string; confirmation_blocked?: true }>;
 
 /** The pool event a command logs, before its intent/commit state is stamped. */
 export type PendingPoolEvent = Omit<UsdPoolEvent, "state" | "journal_id" | "recorded_at">;
@@ -3260,6 +3332,7 @@ async function executeLightyearJournalCommands<C extends {
     category: params.category,
     known_object_limit: 1,
     prepare: async () => {
+      api.journals.invalidateListCache();
       const journals = await api.journals.listAll();
       if (params.docKey) {
         const number = formatDocNumber(docKeyOf(command));
@@ -3312,7 +3385,11 @@ async function executeLightyearJournalCommands<C extends {
         outcome = await guard.createJournalOnce(
           docKeyOf(command),
           { title: command.title, effective_date: command.date, cl_currencies_id: "EUR", postings: command.postings },
-          { confirm: false },
+          {
+            confirm: false,
+            findLegacyDuplicate: params.docKey ? undefined : journals =>
+              matchJournalsByRef(journals, [{ reference: command.reference, date: command.date }])[0]?.journal,
+          },
         );
       } catch (error) {
         const rejection = definitiveCreateRejection(error);
@@ -3338,7 +3415,10 @@ async function executeLightyearJournalCommands<C extends {
         summary: command.auditSummary,
         details: params.auditDetails(command),
       });
-      createdByIndex.set(index, { journal_id: outcome.journal_id, status: "created" });
+      createdByIndex.set(index, {
+        journal_id: outcome.journal_id, status: "created",
+        ...(!committed ? { confirmation_blocked: true } : {}),
+      });
       const known = [{ entity_type: "journal", entity_id: outcome.journal_id, outcome: "created" as const }];
       // An uncommitted pool event: the journal exists, the intent stays; later commands are not attempted.
       if (!committed) return { outcome: "indeterminate", error_code: "usd_pool_commit_deferred", known_objects: known };
@@ -3469,7 +3549,7 @@ interface TradesProjectionParams {
   /** reference → bare-reference journals dated a day off the trade (findOwnRefDateMismatches). */
   ownRefCandidates?: ReadonlyMap<string, number[]>;
   seedWarnings: string[];
-  hasCapitalGainsFile: boolean;
+  gainsRows: readonly CapitalGainsRow[] | null;
   investment_account: number;
   investment_dimension_id?: number;
   broker_account: number;
@@ -3911,6 +3991,19 @@ function computeTradesProjection(params: TradesProjectionParams): TradesProjecti
         } });
         continue;
       }
+      // An unmatched sale may have contradictory or ambiguous evidence. Only
+      // assume par when the report has no same-day evidence for this fund.
+      const isin = trade.isin.trim().toUpperCase();
+      if (params.gainsRows?.some(gain => parseLightyearDate(gain.date) === trade.date &&
+        (gain.ticker.trim().toUpperCase() === trade.ticker.trim().toUpperCase() ||
+          (isin !== "" && gain.isin.trim().toUpperCase() === isin)))) {
+        planned.push({ kind: "result", row: {
+          reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
+          eur_amount: trade.eur_amount, status: "skipped",
+          skip_reason: "Conflicting or ambiguous FIFO evidence for this cash-equivalent sale. Review the capital gains file before booking.",
+        } });
+        continue;
+      }
       const proceeds = roundMoney(trade.eur_amount);
       postings.push({ accounts_id: broker_account, ...brokerDim, type: "D", amount: proceeds });
       postings.push({ accounts_id: investment_account, ...investmentDim, type: "C", amount: proceeds });
@@ -3942,11 +4035,12 @@ function computeTradesProjection(params: TradesProjectionParams): TradesProjecti
       continue;
     }
 
-    if (!gainEntry) {
+    if (!gainEntry || moneyToSafeCents(gainEntry.cost_basis_eur) === null) {
       planned.push({ kind: "result", row: {
         reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
         eur_amount: trade.eur_amount, status: "skipped",
-        skip_reason: "No capital gains data. Provide capital_gains_file to book sells with correct cost basis.",
+        skip_reason: gainEntry ? "Unsafe FIFO cost basis. Review the capital gains file before booking."
+          : "No capital gains data. Provide capital_gains_file to book sells with correct cost basis.",
       } });
       continue;
     }
@@ -3996,7 +4090,7 @@ function computeTradesProjection(params: TradesProjectionParams): TradesProjecti
   commands.splice(0, commands.length, ...planned.flatMap(row => row.kind === "command" ? [row.command] : []));
 
   const skippedSells = planned.filter(p => p.kind === "result" && p.row.status === "skipped" && p.row.type === "Sell");
-  if (skippedSells.length > 0 && !params.hasCapitalGainsFile) {
+  if (skippedSells.length > 0 && params.gainsRows === null) {
     warnings.push(
       `${skippedSells.length} sell trade(s) skipped — provide capital_gains_file to book non-cash-equivalent sells with correct cost basis (the gain/loss accounts default to 8330/8335).`,
     );
@@ -4424,18 +4518,26 @@ export function draftConfirmationFields(
   results: Array<Record<string, unknown>>,
   opts: { reason: string; pendingDuplicates?: LightyearPendingDuplicateJournal[] },
 ): LightyearDraftConfirmationFields {
+  const blocked = new Set(results.flatMap(row =>
+    row.confirmation_blocked && typeof row.journal_id === "number" ? [row.journal_id] : []));
+  for (const draft of opts.pendingDuplicates ?? []) {
+    if (draft.confirmation_blocked) blocked.add(draft.journal_id);
+  }
   const createdIds = results
-    .filter(r => r.status === "created" && typeof r.journal_id === "number")
+    .filter(r => r.status === "created" && typeof r.journal_id === "number" && !blocked.has(r.journal_id))
     .map(r => r.journal_id as number);
-  const pending = (opts.pendingDuplicates ?? []).filter(j => !createdIds.includes(j.journal_id));
+  const pending = (opts.pendingDuplicates ?? []).filter(j => !createdIds.includes(j.journal_id) && !blocked.has(j.journal_id));
   const pendingIds = pending.map(j => j.journal_id);
-  if (createdIds.length === 0 && pendingIds.length === 0) {
+  if (createdIds.length === 0 && pendingIds.length === 0 && blocked.size === 0) {
     return { note: "No new journal entries were created and no earlier Lightyear drafts are pending." };
   }
   const parts: string[] = [];
+  if (blocked.size > 0) {
+    parts.push(`Journal IDs ${[...blocked].join(", ")} require manual review. Do not confirm them until USD pool verification succeeds.`);
+  }
   if (createdIds.length > 0) {
     parts.push(`${createdIds.length} journal entr${createdIds.length === 1 ? "y was" : "ies were"} created as DRAFTS. Balances and reports exclude drafts until they are registered — offer the user to confirm them now.`);
-  } else {
+  } else if (blocked.size === 0) {
     parts.push("No new journal entries were created.");
   }
   if (pendingIds.length > 0) {
@@ -4519,6 +4621,7 @@ function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
     return sandboxResultRow({
       ...row.command.resultRow,
       status,
+      ...(created?.confirmation_blocked ? { confirmation_blocked: true } : {}),
       ...(created?.journal_id !== undefined ? { journal_id: created.journal_id } : {}),
       ...(created?.upstream_detail !== undefined ? { upstream_detail: created.upstream_detail } : {}),
     });
@@ -4617,6 +4720,7 @@ function renderDistributionsPayload(input: DistributionsRenderInput): LightyearD
     results.push(sandboxResultRow({
       ...distributionSourceFields(dist),
       status: created?.status ?? "not_created",
+      ...(created?.confirmation_blocked ? { confirmation_blocked: true } : {}),
       ...(created?.journal_id !== undefined ? { journal_id: created.journal_id } : {}),
       ...(created?.upstream_detail !== undefined ? { upstream_detail: created.upstream_detail } : {}),
     }));
@@ -4673,7 +4777,7 @@ function resolveLightyearPoolKey(
   return {
     ok: true,
     key: {
-      connection_fingerprint: api.journals.connectionFingerprint,
+      connection_fingerprint: poolConnectionIdentity(api.journals.connectionFingerprint),
       lightyear_account: account,
       broker_account: brokerAccount,
       broker_dimension_id: brokerDimensionId ?? null,
@@ -5254,7 +5358,7 @@ function openingReplayRows(rows: readonly AccountStatementRow[]): OpeningReplayR
 /** The books' USD carrying value next to an opening valuation, or why it cannot be read. */
 export type OpeningCarryingValue =
   | { books_carrying_value: number; carrying_value_difference: number; carrying_value_basis: { broker_balance_eur: number; lightyear_eur_cash: number } }
-  | { carrying_value_unavailable: { reason: "journals_unreadable" | "unregistered_drafts" | "opening_balance_unattributed" | "eur_replay_unproven" | "other_currency_cash"; message: string } };
+  | { carrying_value_unavailable: { reason: "journals_unreadable" | "unregistered_drafts" | "opening_balance_unattributed" | "eur_replay_unproven" | "other_currency_cash" | "posting_eur_amount_unverified"; message: string } };
 
 /**
  * Books' USD carrying value at as_of = registered broker account/dimension balance at as_of minus the EUR
@@ -5288,16 +5392,21 @@ async function openingCarryingValue(
   } catch {
     return unavailable("journals_unreadable", "The journals could not be read; compare the broker balance by hand (compute_account_balance).");
   }
-  const drafts = findUnregisteredDrafts(journals, broker.account, { dateTo: asOf, dimensionId: broker.dimensionId });
-  if (drafts.journal_count > 0) return unavailable("unregistered_drafts", `${drafts.journal_count} unconfirmed journal(s) post to the broker account up to as_of (ids ${drafts.journal_ids.slice(0, 20).join(", ")}); confirm or delete them first.`);
-  if (broker.dimensionId !== undefined && journals.some(j => isOpeningBalanceJournal(j) && j.registered && !j.is_deleted && j.effective_date <= asOf
-    && (j.postings ?? []).some(p => !p.is_deleted && p.accounts_id === broker.account && p.accounts_dimensions_id == null && (p.base_amount ?? p.amount) !== 0))) {
-    return unavailable("opening_balance_unattributed", "The API INITIAL opening balance posts to the broker account without a dimension, so the dimension's balance is incomplete.");
-  }
   let brokerCents = 0;
-  for (const posting of listAccountDimensionPostings(journals, broker.account, { dateTo: asOf })) {
-    if (broker.dimensionId !== undefined && posting.accounts_dimensions_id !== broker.dimensionId) continue;
-    brokerCents += Math.round(posting.amount * 100) * (posting.type === "D" ? 1 : -1);
+  try {
+    const drafts = findUnregisteredDrafts(journals, broker.account, { dateTo: asOf, dimensionId: broker.dimensionId });
+    if (drafts.journal_count > 0) return unavailable("unregistered_drafts", `${drafts.journal_count} unconfirmed journal(s) post to the broker account up to as_of (ids ${drafts.journal_ids.slice(0, 20).join(", ")}); confirm or delete them first.`);
+    if (broker.dimensionId !== undefined && journals.some(j => isOpeningBalanceJournal(j) && j.registered && !j.is_deleted && j.effective_date <= asOf
+      && (j.postings ?? []).some(p => !p.is_deleted && p.accounts_id === broker.account && p.accounts_dimensions_id == null && verifiedPostingEurAmount(p, j) !== 0))) {
+      return unavailable("opening_balance_unattributed", "The API INITIAL opening balance posts to the broker account without a dimension, so the dimension's balance is incomplete.");
+    }
+    for (const posting of listAccountDimensionPostings(journals, broker.account, { dateTo: asOf, dimensionId: broker.dimensionId })) {
+      if (broker.dimensionId !== undefined && posting.accounts_dimensions_id !== broker.dimensionId) continue;
+      brokerCents += Math.round(posting.amount * 100) * (posting.type === "D" ? 1 : -1);
+    }
+  } catch (error) {
+    if (!(error instanceof Error && error.message.startsWith("posting_eur_amount_unverified:"))) throw error;
+    return unavailable("posting_eur_amount_unverified", "Verify the EUR value of broker postings before comparing the opening balance.");
   }
   const eurCents = eur.value.cash_cents + eur.value.fund_units_cents;
   const carrying = brokerCents - eurCents;
@@ -5465,7 +5574,6 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const extraction = extractTrades(rows, { fundingTickers });
   const trades = extraction.trades.filter(t => !skipSet.has(t.ticker));
   const gainsWarnings: string[] = [];
-  const gainsMap = gainsRows === null ? new Map<string, CapitalGainsRow>() : matchSellsToCapitalGains(trades.filter(t => t.type === "Sell"), gainsRows, gainsWarnings);
   const guard = await BookingGuard.load(api);
   // USD→EUR conversions no trade or distribution claims relieve the pool (plan Q4).
   const statementConversions = extractPoolConversions(rows, extraction, fundingTickers);
@@ -5474,6 +5582,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     ...statementConversions.map(c => ({ reference: c.reference, date: c.date })),
   ]);
   const existingRefs = existing.refs;
+  const gainsMap = gainsRows === null ? new Map<string, CapitalGainsRow>() : matchSellsToCapitalGains(trades.filter(t => t.type === "Sell"), gainsRows, gainsWarnings, existingRefs);
   const journalsByDay = indexJournalsByDay(guard.journals);
   const ownRefCandidates = findOwnRefDateMismatches(
     journalsByDay, trades, t => t.reference, t => !existingRefs.has(t.reference), existing.journalIds,
@@ -5523,12 +5632,8 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   }
   const projection = computeTradesProjection({
     trades, gainsMap, existingRefs, ownRefCandidates,
-    // FIFO matching runs over every sell (disambiguation needs them all),
-    // but its warnings are only actionable for sells not yet booked.
-    seedWarnings: [...relevantFxWarnings.map(warning => warning.text), ...gainsWarnings.filter(warning => {
-      return !trades.some(t => t.type === "Sell" && existingRefs.has(t.reference) && warning.includes(`for sell ${t.reference} (`));
-    })],
-    hasCapitalGainsFile: gainsRows !== null,
+    seedWarnings: [...relevantFxWarnings.map(warning => warning.text), ...gainsWarnings],
+    gainsRows,
     ...input.accounts, poolKey: input.poolKey, conversions,
   });
   projection.suppressedWarnings = suppressedWarnings;
@@ -6020,6 +6125,7 @@ export function registerLightyearTools(
 
       const storedPoolKey = readStoredPoolKey(storedPlan.privatePayload);
       const executeTrades = async (inLock: boolean) => {
+      api.journals.invalidateListCache();
       let projection: TradesProjection;
       let sourceSnapshots: FileInputSnapshot[];
       try {
@@ -6062,7 +6168,7 @@ export function registerLightyearTools(
       return {
         content: [{ type: "text" as const, text: toMcpJson(renderTradesPayload({
           mode: "EXECUTED", projection, executionReport, createdByIndex, usdPoolNotes: poolNotes,
-          pendingDuplicates: await loadPendingDuplicateJournals(api, guard.journals, projection.duplicates),
+          pendingDuplicates: await loadPendingDuplicateJournals(api, guard.journals, projection.duplicates, usdPoolStore),
         })) }],
       };
       };
@@ -6151,7 +6257,7 @@ export function registerLightyearTools(
         const reviewed = rows.filter(d => !routed.alreadyBooked(d));
         // Earlier drafts for already-booked rows still count for nothing in
         // balances; name them as the plan-bound execute path does.
-        const pending = await loadPendingDuplicateJournals(api, journals, booked.map(d => ({ reference: d.reference, date: d.date })));
+        const pending = await loadPendingDuplicateJournals(api, journals, booked.map(d => ({ reference: d.reference, date: d.date })), usdPoolStore);
         const results = reviewed.map(d => sandboxResultRow(distributionManualResult(d, routed.reviewCandidates)));
         return {
           content: [{ type: "text" as const, text: toMcpJson({
@@ -6317,6 +6423,7 @@ export function registerLightyearTools(
 
       const storedPoolKey = readStoredPoolKey(storedPlan.privatePayload);
       const executeLocked = async (inLock: boolean) => {
+        api.journals.invalidateListCache();
         const planned = await planDistributions(read, inLock);
         if ("error" in planned) return planned.error;
         const { projection, guard } = planned;
@@ -6339,7 +6446,7 @@ export function registerLightyearTools(
         return {
           content: [{ type: "text" as const, text: toMcpJson(renderDistributionsPayload({
             mode: "EXECUTED", projection, executionReport, createdByIndex, usdPoolNotes: poolNotes,
-            pendingDuplicates: await loadPendingDuplicateJournals(api, guard.journals, projection.duplicates),
+            pendingDuplicates: await loadPendingDuplicateJournals(api, guard.journals, projection.duplicates, usdPoolStore),
           })) }],
         };
       };
@@ -6678,7 +6785,7 @@ export function registerLightyearTools(
         });
         const created = createdByIndex.get(0);
         const status: LightyearFxRevaluationStatus = created?.status === "created" ? "created" : "not_created";
-        const resultRows = [{ status, ...(created?.journal_id !== undefined ? { journal_id: created.journal_id } : {}) }];
+        const resultRows = [{ ...created, status }];
         return { content: [{ type: "text", text: toMcpJson(render(result, status, {
           ...(created?.journal_id !== undefined ? { journal_id: created.journal_id } : {}),
           execution_report: executionReport,

@@ -64,6 +64,39 @@ beforeEach(() => {
 afterEach(() => { delete process.env.EARVELDAJA_RULES_DIR; rmSync(dir, { recursive: true, force: true }); });
 
 describe("checkStatementClosingBalance", () => {
+  it("uses verified EUR amounts in the selected dimension and ignores foreign postings elsewhere", async () => {
+    const journal = confirmedJournal("D", 100, { cl_currencies_id: "USD", postings: [
+      { accounts_id: ACCOUNT_ID, accounts_dimensions_id: DIMENSION_ID, type: "D", amount: 100, base_amount: 80 },
+      { accounts_id: ACCOUNT_ID, accounts_dimensions_id: DIMENSION_ID, type: "D", amount: 10, cl_currencies_id: "EUR" },
+      { accounts_id: ACCOUNT_ID, accounts_dimensions_id: 999, type: "D", amount: 100 },
+    ] });
+    const api = createAccountingWorkflowApi({
+      journals: { listAllWithPostings: vi.fn().mockResolvedValue([journal]) },
+      transactionRows: [fixtureTransaction({ id: 501, amount: 25, base_amount: 20, cl_currencies_id: "USD",
+        date: BALANCE_DATE, accounts_dimensions_id: DIMENSION_ID, description: "Laekumine\n[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]" })],
+    });
+    const result = await checkStatementClosingBalance(api, {
+      dimensionId: DIMENSION_ID, accountId: ACCOUNT_ID,
+      closing: { amount: 110, currency: "EUR" }, fallbackDate: BALANCE_DATE,
+    });
+    expect(result).toMatchObject({ booked_balance: 90, unconfirmed_amount: 20, within_tolerance: true });
+  });
+
+  it.each([true, false])("cannot reconcile USD without EUR valuation (booked %s)", async booked => {
+    const journal = confirmedJournal("D", 100, { cl_currencies_id: "USD", postings: [
+      { accounts_id: ACCOUNT_ID, accounts_dimensions_id: DIMENSION_ID, type: "D", amount: 100 },
+    ] });
+    const api = createAccountingWorkflowApi({
+      journals: { listAllWithPostings: vi.fn().mockResolvedValue(booked ? [journal] : []) },
+      transactionRows: booked ? [] : [fixtureTransaction({ id: 501, amount: 100, cl_currencies_id: "USD",
+        date: BALANCE_DATE, accounts_dimensions_id: DIMENSION_ID, description: "Laekumine\n[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]" })],
+    });
+    await expect(checkStatementClosingBalance(api, {
+      dimensionId: DIMENSION_ID, accountId: ACCOUNT_ID,
+      closing: { amount: 100, currency: "EUR" }, fallbackDate: BALANCE_DATE,
+    })).rejects.toThrow("eur_amount_unverified");
+  });
+
   it.each([101, null])("uses API INITIAL once with dimension %s and discloses incomplete dimension coverage", async (dimension) => {
     const initial = confirmedJournal("D", 1000, { id: 800, effective_date: "2026-01-01", operation_type: "INITIAL", postings: [
       { accounts_id: ACCOUNT_ID, accounts_dimensions_id: dimension, type: "D", amount: 1000, base_amount: 1000, is_deleted: false },

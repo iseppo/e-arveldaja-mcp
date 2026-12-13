@@ -1,8 +1,9 @@
 import type { ApiContext } from "./tools/crud-tools.js";
 import type { Transaction } from "./types/api.js";
 import { roundMoney } from "./money.js";
+import { positiveEurAmount } from "./banking/eur-amount-proof.js";
 import { eurosWithinTolerance } from "./money-cents.js";
-import { listAccountDimensionPostings } from "./account-postings.js";
+import { listAccountDimensionPostings, verifiedPostingEurAmount } from "./account-postings.js";
 import { loadJournalsWithOpeningBalance } from "./opening-balance-journal.js";
 import { withOpeningBalanceJournalStatus } from "./opening-balance-limitations.js";
 import { bankTransactionDirection } from "./bank-transaction-direction.js";
@@ -67,8 +68,7 @@ export async function checkStatementClosingBalance(
   // Booked side: opening fold + confirmed postings on the account, filtered to
   // the dimension, D-account signed, raw-accumulated then rounded once.
   const { opening, journals: allJournals } = await loadJournalsWithOpeningBalance(api);
-  const rows = listAccountDimensionPostings(allJournals, input.accountId, { dateTo: balanceDate })
-    .filter(row => row.accounts_dimensions_id === input.dimensionId);
+  const rows = listAccountDimensionPostings(allJournals, input.accountId, { dateTo: balanceDate, dimensionId: input.dimensionId });
   let bookedRaw = 0;
   for (const row of rows) {
     bookedRaw += row.type === "D" ? row.amount : -row.amount;
@@ -88,7 +88,11 @@ export async function checkStatementClosingBalance(
     if (!isProjectTransaction(tx)) continue;
     if (tx.accounts_dimensions_id !== input.dimensionId) continue;
     if (tx.date > balanceDate) continue;
-    const amount = tx.base_amount ?? tx.amount;
+    const proof = positiveEurAmount(tx);
+    if (!proof.ok) {
+      throw new Error(`transaction_eur_amount_unverified: Transaction ${tx.id ?? "unknown"} has no verified EUR amount (${proof.reason}). Check its currency valuation before reconciliation.`);
+    }
+    const amount = proof.value;
     const direction = bankTransactionDirection(tx);
     if (direction === "incoming") unconfirmedRaw += amount;
     else if (direction === "outgoing") unconfirmedRaw -= amount;
@@ -125,7 +129,7 @@ export async function checkStatementClosingBalance(
   // the INITIAL posting dimensions in e-arveldaja.
   const openingDimensionUnmapped =
     !!opening && opening.journal.registered && !opening.journal.is_deleted && opening.openingDate <= balanceDate &&
-      opening.journal.postings.some(p => !p.is_deleted && p.accounts_id === input.accountId && p.accounts_dimensions_id == null && (p.base_amount ?? p.amount) !== 0);
+      opening.journal.postings.some(p => !p.is_deleted && p.accounts_id === input.accountId && p.accounts_dimensions_id == null && verifiedPostingEurAmount(p, opening.journal) !== 0);
 
   // The booked balance is in the EUR base currency; a non-EUR closing balance
   // is in the account currency, so comparing them would trip the tolerance on

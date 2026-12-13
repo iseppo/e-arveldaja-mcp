@@ -374,6 +374,17 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
       expect(dry.payload.carrying_value_unavailable).toBeUndefined();
     });
 
+    it.each([true, false])("preserves the opening preview without unverified carrying values (registered %s)", async registered => {
+      mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(OPENING_ROWS), "utf8"));
+      const journal = { ...brokerJournal(601, "2026-09-02", 100050, registered), cl_currencies_id: "USD" };
+      const env = setup({ pool: [], rate: "1.1236", journals: [journal] });
+      const dry = await env.run({ dry_run: true, mode: "opening", as_of: "2026-09-30", expected_usd_holding: undefined });
+      expect(dry.payload.status).toBe("would_store_opening");
+      expect(dry.payload.books_carrying_value).toBeUndefined();
+      expect(dry.payload.carrying_value_unavailable?.reason).toBe("posting_eur_amount_unverified");
+      expect(dry.payload.plan_handle).toBeTruthy();
+    });
+
     it("an unconfirmed broker journal makes the carrying value unavailable", async () => {
       mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(OPENING_ROWS), "utf8"));
       const env = setup({ pool: [], rate: "1.1236", journals: [brokerJournal(601, "2026-09-02", 100050), brokerJournal(603, "2026-09-15", 1000, false)] });

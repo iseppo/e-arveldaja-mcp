@@ -13,6 +13,7 @@ import { createBankTransaction } from "../bank-transaction-create.js";
 import { decodeApiResponseCritical } from "../api/critical-codecs.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { checkStatementClosingBalance } from "../statement-balance-check.js";
+import { roundMoney } from "../money.js";
 import { appendStatementBalance, getStatementBalanceIdentityWarning, readStatementBalances } from "../statement-balance-store.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
 import {
@@ -253,11 +254,9 @@ export function selectClientByName(
     matchType = "single_name_match";
   }
   // A name match whose stored registry code contradicts the statement's code
-  // is a different legal entity — do not attach it. Codes compare by digits
-  // only, so "1111 1111" and "11111111" are the same code.
-  const registryDigits = (code: string | null | undefined) => code?.replace(/\D/g, "") || code?.trim() || undefined;
-  const selectedCode = registryDigits(selected?.code);
-  if (regCode && selectedCode && selectedCode !== registryDigits(regCode)) {
+  // is a different legal entity. Both lookup tiers use the same comparison.
+  const selectedCode = registryKey(selected?.code);
+  if (regCode && selectedCode && selectedCode !== registryKey(regCode)) {
     return { ambiguous: false, exact_match_count: exactMatches.length };
   }
   return selected
@@ -265,32 +264,38 @@ export function selectClientByName(
     : { ambiguous: matches.length > 1, exact_match_count: exactMatches.length };
 }
 
+// Ignore formatting spaces, but preserve non-numeric registry prefixes.
+function registryKey(code: string | null | undefined): string | undefined {
+  return code?.replace(/\s+/g, "").toUpperCase() || undefined;
+}
+
+function indexRegistryCodes(rows: readonly Client[]): Map<string, ClientResolution> {
+  const index = new Map<string, ClientResolution>();
+  for (const row of rows) {
+    const key = registryKey(row.code);
+    if (!key || row.is_deleted) continue;
+    const prior = index.get(key);
+    if (!isLiveClient(row)) {
+      if (!prior) index.set(key, { match_type: "deactivated_only" });
+    } else if (!row.id || (prior && prior.match_type !== "deactivated_only" && prior.clients_id !== row.id)) {
+      index.set(key, { match_type: "ambiguous_code" });
+    } else {
+      index.set(key, { match_type: "reg_code", clients_id: row.id, matched_client_name: row.name });
+    }
+  }
+  return index;
+}
+
 async function resolveClientForEntry(
   api: ApiContext,
   entry: ParsedCamtEntry,
   cache: ClientResolutionCache,
 ): Promise<ClientResolution> {
-  if (entry.counterparty_reg_code) {
-    const cached = cache.byCode.get(entry.counterparty_reg_code);
-    if (cached) return cached;
-
-    const match = await api.clients.findByCode(entry.counterparty_reg_code);
-    // A deactivated client is never attached automatically; the name tier
-    // below may still find a live one, else the row reports deactivated_only.
-    const resolution: ClientResolution = match?.id && isLiveClient(match)
-      ? {
-          clients_id: match.id,
-          match_type: "reg_code",
-          matched_client_name: match.name,
-        }
-      : match?.id ? { match_type: "deactivated_only" } : {};
-
-    cache.byCode.set(entry.counterparty_reg_code, resolution);
-    if (resolution.clients_id) return resolution;
-  }
-  const deactivatedCodeHit = entry.counterparty_reg_code
-    ? cache.byCode.get(entry.counterparty_reg_code)?.match_type === "deactivated_only"
-    : false;
+  const key = registryKey(entry.counterparty_reg_code);
+  if (key) cache.byCode ??= indexRegistryCodes(await api.clients.listAll());
+  const codeHit = key ? cache.byCode?.get(key) : undefined;
+  if (codeHit?.match_type === "reg_code" || codeHit?.match_type === "ambiguous_code") return codeHit;
+  const deactivatedCodeHit = codeHit?.match_type === "deactivated_only";
   const unresolved = (): ClientResolution => deactivatedCodeHit ? { match_type: "deactivated_only" } : {};
 
   const cacheKey = entry.counterparty_name?.trim().replace(/\s+/g, " ").toLowerCase();
@@ -564,33 +569,39 @@ export async function runStatementBalanceCheck(
   const balanceDate = closing.date ?? camtDateDay(fallbackDate);
   if (!balanceDate) return undefined;   // no anchor date → cannot reconcile
 
-  let check;
+  const currency = closing.currency ?? "EUR";
+  // The statement is authoritative for its own currency. Its observed close
+  // can be saved without claiming the EUR ledger agrees with it.
+  let foreignClosing: StatementBalanceCheckResult["foreignClosing"];
+  const notes: string[] = [];
+  let check: StatementBalanceCheckResult["check"];
   try {
     // The bank GL account backing this dimension (e.g. 1020). The dimension
     // binding was validated upstream; this is a defensive re-read.
     const dimensions = await api.readonly.getAccountDimensions();
     const dimension = dimensions.find(entry => entry.id === accountsDimensionsId && !entry.is_deleted);
     if (!dimension) return undefined;
-    const accountId = dimension.accounts_id;
-
     const direction = closing.direction === "DBIT" ? "DBIT" : closing.direction === "CRDT" ? "CRDT" : undefined;
-    check = await checkStatementClosingBalance(api, {
-      dimensionId: accountsDimensionsId,
-      accountId,
-      closing: {
-        amount: closing.amount,
-        ...(direction ? { direction } : {}),
-        ...(closing.date ? { date: closing.date } : {}),
-        ...(closing.currency ? { currency: closing.currency } : {}),
-      },
-      fallbackDate: balanceDate,
-      ...(!isExecute && pendingImportAmount !== undefined ? { pendingImportAmount } : {}),
-    });
+    if (currency !== "EUR") {
+      foreignClosing = {
+        dimension_id: accountsDimensionsId,
+        statement_currency: currency,
+        statement_closing_balance: roundMoney(direction === "DBIT" ? -Math.abs(closing.amount) : closing.amount),
+        balance_date: balanceDate,
+      };
+      notes.push(`FX reconciliation skipped. The statement closes in ${currency} and the ledger is in EUR.`);
+    } else {
+      check = await checkStatementClosingBalance(api, {
+        dimensionId: accountsDimensionsId,
+        accountId: dimension.accounts_id,
+        closing: { amount: closing.amount, currency, date: balanceDate, ...(direction ? { direction } : {}) },
+        fallbackDate: balanceDate,
+        ...(!isExecute && pendingImportAmount !== undefined ? { pendingImportAmount } : {}),
+      });
+    }
   } catch (error) {
     return { persisted: false, notes: [`closing-balance check could not run: ${(error as Error).message}`] };
   }
-
-  const notes: string[] = [];
 
   // Dry-run suppression: the dry run reconciles BEFORE the statement's own
   // entries are booked (execute reconciles AFTER), so the expected balance
@@ -600,12 +611,12 @@ export async function runStatementBalanceCheck(
   // execute the warning fires as-is when genuinely out of tolerance.
   // With the would-create entries projected in, the dry-run comparison IS the
   // post-import comparison, so the tolerance warning fires as-is.
-  if (!isExecute && pendingImportAmount !== undefined) {
+  if (!isExecute && check?.pending_import_amount !== undefined) {
     notes.push(
       "Dry-run projection: the expected balance includes the entries this import would create " +
       `(net ${check.pending_import_amount?.toFixed(2)}).`,
     );
-  } else if (!isExecute && check.warnings.length > 0) {
+  } else if (!isExecute && check && check.warnings.length > 0) {
     check.warnings = [];
     notes.push(
       "Closing-balance reconciliation is deferred until execute: the statement's own entries " +
@@ -614,24 +625,25 @@ export async function runStatementBalanceCheck(
   }
 
   let persisted = false;
-  if (persist) {
+  const observation = foreignClosing ?? check;
+  if (persist && observation) {
     try {
       const history = readStatementBalances();
       // Records written by another connection sharing this bundle are ignored;
       // say so, since the persisted history the operator sees is partial.
       const identityWarning = getStatementBalanceIdentityWarning();
-      if (identityWarning) check.warnings.push(identityWarning);
+      if (identityWarning) (check?.warnings ?? notes).push(identityWarning);
       if (history === null) {
         notes.push(
           "Statement-balance history is not persisted in single-file rules mode (EARVELDAJA_RULES_FILE); " +
-          "the closing-balance comparison ran but was not stored.",
+          "the closing balance was not stored.",
         );
       } else {
         appendStatementBalance({
           dimensionId: accountsDimensionsId,
-          date: check.balance_date,
-          closingBalance: check.statement_closing_balance,
-          currency: closing.currency ?? "EUR",
+          date: observation.balance_date,
+          closingBalance: observation.statement_closing_balance,
+          currency,
           source: "camt",
           recordedAt: new Date().toISOString(),
         });
@@ -642,7 +654,7 @@ export async function runStatementBalanceCheck(
     }
   }
 
-  return { check, persisted, notes };
+  return { check, ...(foreignClosing ? { foreignClosing } : {}), persisted, notes };
 }
 
 // --- Execute path ------------------------------------------------------------
@@ -753,6 +765,7 @@ export async function executeCamtImport(
   try {
     api.transactions.invalidateListCache();
     api.journals.invalidateListCache();
+    api.clients.invalidateListCache();
     // Uncached bank accounts: a changed `x=i` decision changes a stored
     // description, which the fingerprint compare below reports as plan_drift.
     projection = await buildImportProjection(api, loaded, accountsDimensionsId, dateFrom, dateTo, true, skipInterAccountLegs, snapshot.identity.digest_sha256);

@@ -143,12 +143,12 @@ export interface CamtPossibleDuplicateMatch {
 export interface ClientResolution {
   clients_id?: number;
   /** `deactivated_only`: only a deactivated client matches; `clients_id` stays unset. */
-  match_type?: "reg_code" | "exact_name" | "single_name_match" | "deactivated_only";
+  match_type?: "reg_code" | "exact_name" | "single_name_match" | "deactivated_only" | "ambiguous_code";
   matched_client_name?: string;
 }
 
 export interface ClientResolutionCache {
-  byCode: Map<string, ClientResolution>;
+  byCode?: Map<string, ClientResolution>;
   byName: Map<string, ClientResolution>;
 }
 
@@ -233,6 +233,9 @@ export interface CamtImportProjection {
 
 export interface StatementBalanceCheckResult {
   check?: StatementBalanceCheck;
+  foreignClosing?: Pick<StatementBalanceCheck, "dimension_id" | "statement_closing_balance" | "balance_date"> & {
+    statement_currency: string;
+  };
   persisted: boolean;
   notes: string[];
 }

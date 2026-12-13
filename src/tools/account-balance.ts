@@ -10,7 +10,8 @@ import { DEFAULT_DEBT_CHECK_ACCOUNTS } from "../accounting-defaults.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { loadJournalsWithOpeningBalance, type OpeningBalanceJournal } from "../opening-balance-journal.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
-import { listAccountDimensionPostings } from "../account-postings.js";
+import { listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
+import { validateOptionalStrictDateRange } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
 
 interface BalanceDetail {
@@ -67,7 +68,7 @@ export async function computeAccountBalance(
       const type = posting.type;
       if (type !== "D" && type !== "C") continue;
 
-      const amount = posting.base_amount ?? posting.amount;
+      const amount = verifiedPostingEurAmount(posting, journal);
 
       // Accumulate unrounded; round once at the end. Rounding per-posting
       // drifts up to 0.005 EUR × N postings, so a busy account can show a
@@ -152,7 +153,7 @@ export function findUnregisteredDrafts(
       if (posting.accounts_id !== accountId || posting.is_deleted) continue;
       if (filters.dimensionId !== undefined && posting.accounts_dimensions_id !== filters.dimensionId) continue;
       if (posting.type !== "D" && posting.type !== "C") continue;
-      const amount = posting.base_amount ?? posting.amount;
+      const amount = verifiedPostingEurAmount(posting, journal);
       if (posting.type === "D") debit += amount;
       else credit += amount;
       if (journal.id != null) ids.add(journal.id);
@@ -215,10 +216,10 @@ function unattributedOpeningBalanceWarning(
   if (!opening || !opening.journal.registered || opening.journal.is_deleted) return undefined;
   const date = opening.journal.effective_date;
   if ((dateFrom && date < dateFrom) || (dateTo && date > dateTo)) return undefined;
-  const unattributed = (opening.journal.postings ?? []).filter(p => !p.is_deleted && p.accounts_id === accountId && p.accounts_dimensions_id == null && (p.base_amount ?? p.amount) !== 0);
+  const unattributed = (opening.journal.postings ?? []).filter(p => !p.is_deleted && p.accounts_id === accountId && p.accounts_dimensions_id == null && verifiedPostingEurAmount(p, opening.journal) !== 0);
   if (unattributed.length === 0) return undefined;
   let net = 0;
-  for (const p of unattributed) net += p.type === "D" ? (p.base_amount ?? p.amount) : -(p.base_amount ?? p.amount);
+  for (const p of unattributed) net += (p.type === "D" ? 1 : -1) * verifiedPostingEurAmount(p, opening.journal);
   return `The API INITIAL opening balance of account ${accountId} (as of ${opening.openingDate}) includes ${roundMoney(net).toFixed(2)} EUR (debit minus credit) that could not be attributed to a dimension, so it is NOT in this dimension-scoped figure. Correct the INITIAL posting dimensions in e-arveldaja.`;
 }
 
@@ -365,10 +366,11 @@ function openingBeforeWindowWarnings(warnings: string[], opening: OpeningBalance
 }
 
 /** Whether the INITIAL has a nonzero active posting the account/dimension/client filters keep. */
-function openingInFilter(opening: OpeningBalanceJournal | null, accountId: number, dimensionId: number | undefined, clientId: number | undefined): boolean {
-  if (!opening || (clientId !== undefined && opening.journal.clients_id !== clientId)) return false;
+function openingInFilter(opening: OpeningBalanceJournal | null, dateFrom: string | undefined, accountId: number, dimensionId: number | undefined, clientId: number | undefined): boolean {
+  if (!opening || !opening.journal.registered || opening.journal.is_deleted || !dateFrom || opening.openingDate >= dateFrom) return false;
+  if (clientId !== undefined && opening.journal.clients_id !== clientId) return false;
   return (opening.journal.postings ?? []).some(p => !p.is_deleted && p.accounts_id === accountId &&
-    (dimensionId === undefined || p.accounts_dimensions_id === dimensionId) && (p.base_amount ?? p.amount) !== 0);
+    (dimensionId === undefined || p.accounts_dimensions_id === dimensionId) && verifiedPostingEurAmount(p, opening.journal) !== 0);
 }
 
 export function registerAccountBalanceTools(server: McpServer, api: ApiContext): void {
@@ -387,6 +389,8 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
     },
     { ...readOnly, title: "Compute Account Balance" },
     async ({ account_id, accounts_dimensions_id, clients_id, date_from, date_to, include_entries, group_by, fresh }) => {
+      const dateError = validateOptionalStrictDateRange("date_from", date_from, "date_to", date_to);
+      if (dateError) return toolError({ error: dateError, category: "invalid_date" });
       if (group_by !== undefined && clients_id !== undefined) {
         return toolError({
           error: "group_by \"client\" splits the account by client; it cannot be combined with clients_id. Pass one or the other.",
@@ -472,7 +476,8 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
           entries: result.entries.map(e => ({ ...e, title: wrapUntrustedOcr(e.title) ?? e.title })),
         }),
         ...(drafts.unregistered_drafts && { unregistered_drafts: drafts.unregistered_drafts }),
-        warnings: openingBeforeWindowWarnings(warnings, opening, date_from, openingInFilter(opening, account_id, accounts_dimensions_id, clients_id)),
+        warnings: openingBeforeWindowWarnings(warnings, opening, date_from,
+          openingInFilter(opening, date_from, account_id, accounts_dimensions_id, clients_id)),
       };
 
       return { content: [{ type: "text", text: toMcpJson(summary) }] };
@@ -490,6 +495,8 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
     },
     { ...readOnly, title: "Compute Account Balances by Dimension" },
     async ({ account_id, date_from, date_to, group_by, fresh }) => {
+      const dateError = validateOptionalStrictDateRange("date_from", date_from, "date_to", date_to);
+      if (dateError) return toolError({ error: dateError, category: "invalid_date" });
       const grouping = group_by ?? "dimension";
       const cacheClear = fresh ? clearRuntimeCaches() : undefined;
       const [{ journals: allJournals, journalsFromApi, opening }, account, dimensions] = await Promise.all([
@@ -562,7 +569,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
           let unattributedRaw = 0;
           for (const p of opening.journal.postings) {
             if (p.is_deleted || p.accounts_id !== account_id || p.accounts_dimensions_id != null) continue;
-            unattributedRaw += (p.type === "D" ? 1 : -1) * (p.base_amount ?? p.amount);
+            unattributedRaw += (p.type === "D" ? 1 : -1) * verifiedPostingEurAmount(p, opening.journal);
           }
           const includedIn = date_from && opening.openingDate < date_from
             ? `the account's and the "(määramata)" row's opening_balance_at_date_from and closing_balance (not in total or the row's balance)`
@@ -600,10 +607,12 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
     },
     { ...readOnly, title: "Compute Client Net Position" },
     async ({ clients_id, account_ids, fresh }) => {
+      const ids = account_ids === undefined ? DEFAULT_DEBT_CHECK_ACCOUNTS
+        : account_ids.split(",").map(s => /^\d+$/.test(s.trim()) ? Number(s.trim()) : NaN);
+      if (ids.some(id => !Number.isSafeInteger(id) || id <= 0) || new Set(ids).size !== ids.length) {
+        return toolError({ category: "invalid_account_ids", error: "Provide distinct positive integer account IDs separated by commas." });
+      }
       const cacheClear = fresh ? clearRuntimeCaches() : undefined;
-      const ids = account_ids
-        ? account_ids.split(",").map(s => parseInt(s.trim(), 10))
-        : DEFAULT_DEBT_CHECK_ACCOUNTS;
 
       // Load journals once, share across all account balance computations
       const { journals: allJournals, opening } = await loadJournalsWithOpeningBalance(api);

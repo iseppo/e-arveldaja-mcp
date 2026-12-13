@@ -674,7 +674,9 @@ async function enrichExactMatchProjectionWithDuplicateGuard(
       if (blockOnDuplicate) {
         blocked.push({
           transaction_id: descriptor.transactionId,
-          reason: `Possible cross-mechanism duplicate: an already-booked same-key cash movement exists (journal(s) ${scan.suspects.map(s => s.journal_id).join(", ")}). Blocked from auto-confirm; verify before booking.`,
+          reason: scan.suspects.some(s => s.amount === null)
+            ? "Possible cross-mechanism duplicate. A nearby bank posting has no verified EUR amount. Check the listed journals before confirming."
+            : `Possible cross-mechanism duplicate: an already-booked same-key cash movement exists (journal(s) ${scan.suspects.map(s => s.journal_id).join(", ")}). Blocked from auto-confirm; verify before booking.`,
           conflicting_journal_ids: scan.suspects.map(s => s.journal_id),
           suspects: scan.suspects,
         });

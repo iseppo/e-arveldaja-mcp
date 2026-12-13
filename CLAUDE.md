@@ -513,7 +513,9 @@ legitimate identical payments are possible).
   It never auto-deletes or auto-merges. Each of the mutation tools takes an
   opt-in `block_on_duplicate` (default `false`) that REFUSES creation **only**
   when the scan is available AND actually found a suspect; an unavailable scan
-  never blocks.
+  never blocks. A nearby posting in the same direction without a verified EUR
+  valuation is a suspect with `amount: null`. It stays visible alongside
+  known matches and blocks creation when `block_on_duplicate` is enabled.
 - **Exception: `receipt_batch` holds.** A batch has no person reading each
   advisory, so a receipt whose intake scan finds a suspect is `needs_review`
   with `possible_duplicate_journal_ids` in dry run AND execute (never created).
@@ -627,8 +629,9 @@ legitimate identical payments are possible).
   (chosen to clear the ~0.03 EUR Wise drift with headroom) and surfaces a
   `statement_balance_check` with an advisory warning when they diverge. It is
   advisory-only and fail-safe (never blocks or throws out of the import), the
-  comparison is EUR-base only (a non-EUR closing balance is reported but its
-  warning is suppressed as an FX mismatch), and on `execute` the per-dimension
+  comparison is EUR-base only. A non-EUR close returns the signed amount,
+  date, dimension and `statement_currency` without a tolerance verdict.
+  On successful execution with created entries, the per-dimension
   closing balance is persisted to `statement-balances.json` in the accounting
   bundle (bundle mode only; skipped with a note under single-file rules mode).
 - **Receipt attachment digests**: every successful purchase-invoice document

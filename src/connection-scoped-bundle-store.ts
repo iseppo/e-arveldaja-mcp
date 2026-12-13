@@ -62,13 +62,23 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
   label: string;
   maxEntries: number;
   keyOf: (record: T) => string;
+  /** Rebind identity-bearing fields after ownership filtering, including on locked writes. */
+  normalizeOwn?: (records: readonly T[]) => T[];
 }): ConditionalConnectionScopedBundleStore<T> {
   let cache: { key: string; value: T[] } | undefined;
 
   function readPersisted(path: string): Array<Persisted<T>> {
     const parsed = readBoundedBundleJson(path, options.fileName);
     if (!Array.isArray(parsed)) throw new Error(`${options.fileName} is not a JSON array.`);
-    return parsed as Array<Persisted<T>>;
+    const records = parsed as Array<Persisted<T>>;
+    if (!options.normalizeOwn) return records;
+    const own = records.filter(ownRecord);
+    const normalized = options.normalizeOwn(own);
+    if (normalized.length !== own.length) throw new Error("Record normalization changed the record count.");
+    const byRecord = new Map(own.map((record, i) => [record, normalized[i]!]));
+    return records.map(record => byRecord.has(record)
+      ? { ...byRecord.get(record)!, connectionIdentity: record.connectionIdentity }
+      : record);
   }
 
   function ownRecord(record: Persisted<T>): boolean {

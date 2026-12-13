@@ -133,6 +133,9 @@ export interface InterAccountQuery {
 }
 
 export interface CreateOnceOptions {
+  /** Check alternative historical identifiers on the locked, fresh pre-create
+   * snapshot only. Never adopt a legacy entry as recovery for a new POST. */
+  findLegacyDuplicate?: (journals: readonly Journal[]) => Journal | undefined;
   /** Liveness used for the pre-create dedup check (default `not_deleted`). */
   liveness?: Liveness;
   /** Attempt to confirm/register the created journal (default true). */
@@ -314,10 +317,14 @@ export class BookingGuard {
       const wantConfirm = opts?.confirm !== false;
       const businessKey = formatDocNumber(key);
       this.api.journals.invalidateListCache();
-      const existing = BookingGuard.findKeyInJournals(
-        await this.api.journals.listAll(), key, liveness,
-      );
+      const journals = await this.api.journals.listAll();
+      const existing = BookingGuard.findKeyInJournals(journals, key, liveness);
       if (existing) return { status: "duplicate", journal_id: existing.journal_id };
+      const legacy = opts?.findLegacyDuplicate?.(journals);
+      if (legacy) {
+        if (legacy.id == null) throw new Error("Cannot verify a matching legacy journal without an ID.");
+        return { status: "duplicate", journal_id: legacy.id };
+      }
 
       const stamped: Partial<Journal> = { ...payload, document_number: businessKey };
       let created: ApiResponse | undefined;

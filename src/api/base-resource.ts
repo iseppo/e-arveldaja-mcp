@@ -62,6 +62,8 @@ class PaginationMetadataError extends Error {
   }
 }
 
+class UnstablePageError extends PaginationMetadataError {}
+
 function describeMetadataValue(value: unknown): string {
   if (typeof value === "number" || value === undefined) return String(value);
   try {
@@ -81,7 +83,7 @@ function validateRequestedPage(requestedPage: number): void {
 }
 
 /**
- * `pinnedLastPage` is the total_pages announced by page 1 of a `listAll` walk.
+ * `pinnedLastPage` comes from page 1 of a walk or the preceding page of a manual read.
  * When a list holds an exact multiple of the page size, the live API announces
  * one page too many and serves that last page empty with `total_pages: 1`
  * (seen on /journals at 3700 rows: pages 1-37 say 38, page 38 is empty and
@@ -245,7 +247,8 @@ export class BaseResource<T> {
   }
 
   private listCacheKey(params?: ListParams): string {
-    return this.cacheKey(`${this.basePath}:list:${sortedListParams(params)}`);
+    const { page, ...filters } = params ?? {};
+    return this.cacheKey(`${this.basePath}:list:${sortedListParams(page === undefined ? filters : params)}`);
   }
 
   async list(params?: ListParams): Promise<PaginatedResponse<T>> {
@@ -263,7 +266,16 @@ export class BaseResource<T> {
         throw error;
       }
     }
-    return this.fetchPage(params, requestedPage, cacheKey);
+    // At an exact page-size multiple RIK advertises one final empty page
+    // that resets total_pages to 1. Only trust the preceding page for the
+    // same connection, resource and filters, never an arbitrary page jump.
+    const previous = requestedPage > 1
+      ? cache.get<PaginatedResponse<T>>(this.listCacheKey({ ...params, page: requestedPage - 1 }))
+        ?? (requestedPage === 2 ? cache.get<PaginatedResponse<T>>(this.listCacheKey({ ...params, page: undefined })) : undefined)
+      : undefined;
+    const announced = previous?.current_page === requestedPage - 1 && previous.total_pages === requestedPage
+      && Array.isArray(previous.items) && previous.items.length > 0;
+    return this.fetchPage(params, requestedPage, cacheKey, announced ? requestedPage : undefined);
   }
 
   /** Live (cache-bypassing) page read; the validated page is written back to the per-page cache. */
@@ -330,13 +342,27 @@ export class BaseResource<T> {
     if (stitched !== undefined && stitched.pages <= maxPages && stitched.items.length <= maxItems) {
       return [...stitched.items];
     }
+    const deadline = Date.now() + 300_000;
+    try {
+      return await this.walkPages(params, maxPages, maxItems, stitchedKey, deadline);
+    } catch (error) {
+      // The first walk has already invalidated its pages. Start at page one
+      // once, sharing the deadline. Never accept a second unstable snapshot.
+      if (!(error instanceof UnstablePageError)) throw error;
+      return this.walkPages(params, maxPages, maxItems, stitchedKey, deadline);
+    }
+  }
+
+  private async walkPages(
+    params: Omit<ListParams, "page"> | undefined, maxPages: number, maxItems: number,
+    stitchedKey: string, deadline: number,
+  ): Promise<T[]> {
     const gen = cache.generation;
     const allItems: T[] = [];
-    const seenIds = new Set<number | string>();
+    const seenIds = new Set<string>();
     let page = 1;
     let totalPages = 1;
     let pinnedTotalPages: number | undefined;
-    const deadline = Date.now() + 300_000; // 5 minute overall timeout
 
     try {
       do {
@@ -357,19 +383,21 @@ export class BaseResource<T> {
         if (pinnedTotalPages === undefined) {
           pinnedTotalPages = response.total_pages;
         } else if (response.total_pages !== pinnedTotalPages) {
-          throw new PaginationMetadataError(
+          throw new UnstablePageError(
             page,
             `total_pages changed from ${pinnedTotalPages} to ${describeMetadataValue(response.total_pages)}`,
           );
         }
-        // A row can still shift across a page boundary between two live page
-        // reads and appear on both pages. Keep the first occurrence per id;
-        // rows without an id are kept as-is.
+        // Even an identical repeated row can mean another one shifted out
+        // of view. A terminal empty page remains valid for exact multiples.
+        if (page < response.total_pages && response.items.length === 0) {
+          throw new UnstablePageError(page, "empty non-final page");
+        }
         for (const item of response.items) {
           const id = (item as { id?: unknown } | null)?.id;
           if (typeof id === "number" || typeof id === "string") {
-            if (seenIds.has(id)) continue;
-            seenIds.add(id);
+            if (seenIds.has(String(id))) throw new UnstablePageError(page, "repeated record ID");
+            seenIds.add(String(id));
           }
           allItems.push(item);
         }

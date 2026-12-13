@@ -38,8 +38,11 @@ export interface ReceiptClientRef {
 export interface ReceiptClientMismatchRow {
   readonly transaction_id: number;
   readonly date: string;
+  /** Total amount of the bank transaction, shared across all its allocations. */
   readonly amount: number;
   readonly currency: string;
+  readonly allocation_amount: number | null;
+  readonly allocation_currency: string;
   readonly invoice_type: ReceiptInvoiceType;
   readonly invoice_id: number | null;
   readonly invoice_number: string | null;
@@ -86,16 +89,22 @@ export interface ComputeReceiptClientAlignmentInput {
   readonly enableSales?: boolean;
 }
 
-function repairAction(transactionId: number): string {
+function repairAction(transactionId: number, links: ReadonlyArray<{ item: TransactionItem }>): string {
+  const validId = (id: number | null | undefined) => id != null && Number.isSafeInteger(id) && id > 0;
+  if (!validId(transactionId) || links.some(({ item }) => !validId(item.clients_id) || !validId(item.relation_id))) {
+    return "Manual review required. Verify every linked invoice and its client before changing the transaction.";
+  }
+  if (new Set(links.map(({ item }) => item.clients_id)).size > 1) {
+    return "Manual review required. These invoices have different clients. Keep the existing registration until an accountant has planned how to split the payment by client.";
+  }
   return `invalidate_transaction ${transactionId}; then confirm_transaction ${transactionId} with the same distributions and reassign_client_to_invoice: true`;
 }
 
-function invoiceItems(tx: Transaction, enableSales: boolean): ReadonlyArray<{ item: TransactionItem; invoiceType: ReceiptInvoiceType }> {
+function invoiceItems(tx: Transaction): ReadonlyArray<{ item: TransactionItem; invoiceType: ReceiptInvoiceType }> {
   const links: Array<{ item: TransactionItem; invoiceType: ReceiptInvoiceType }> = [];
   for (const item of tx.items ?? []) {
     const invoiceType = invoiceTypeOfRelation(item.relation_table);
     if (invoiceType === undefined) continue;
-    if (invoiceType === "sale_invoice" && !enableSales) continue;
     links.push({ item, invoiceType });
   }
   return links;
@@ -118,9 +127,12 @@ export function computeReceiptClientAlignment(
     // is not in the ledger at all.
     if (tx.status !== "CONFIRMED" || tx.is_deleted) continue;
     scanned += 1;
-    const links = invoiceItems(tx, enableSales);
+    // Confirmation checks the entire distribution, even on a purchase-only profile.
+    const allLinks = invoiceItems(tx);
+    const links = enableSales ? allLinks : allLinks.filter(link => link.invoiceType === "purchase_invoice");
     if (links.length === 0) continue;
     invoiceLinked += 1;
+    const nextAction = repairAction(tx.id!, allLinks);
 
     const payerId = tx.clients_id ?? null;
     let journalLookedUp = false;
@@ -149,6 +161,8 @@ export function computeReceiptClientAlignment(
         date: tx.date,
         amount: tx.amount,
         currency: tx.cl_currencies_id,
+        allocation_amount: item.amount ?? null,
+        allocation_currency: item.cl_currencies_id || tx.cl_currencies_id,
         invoice_type: invoiceType,
         invoice_id: item.relation_id ?? null,
         invoice_number: item.item_number ?? null,
@@ -157,7 +171,7 @@ export function computeReceiptClientAlignment(
         bank_account_name: tx.bank_account_name ?? null,
         transaction_client: { id: payerId, name: input.clientNames?.get(payerId) ?? null },
         invoice_client: { id: invoiceClientId, name: item.client_name ?? null },
-        next_action: repairAction(tx.id!),
+        next_action: nextAction,
       });
     }
   }

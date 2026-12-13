@@ -1333,7 +1333,7 @@ export type CreatePurchaseInvoiceFromPdfFailurePayload = {
   mutation_occurred?: boolean;
   automatic_retry_forbidden?: true;
   next_action?: string;
-  details?: string[] | Array<{ journal_id: number; journal_title: string; date: string; amount: number }>;
+  details?: string[] | Array<{ journal_id: number; journal_title: string; date: string; amount: number | null }>;
   existing_invoice_ids?: number[];
   conflicting_journal_ids?: number[];
   invoice_id?: number;

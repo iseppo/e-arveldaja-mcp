@@ -307,6 +307,23 @@ export function parsePurchaseInvoiceItems(input: unknown): PurchaseInvoiceItem[]
   return items as unknown as PurchaseInvoiceItem[];
 }
 
+/** Upstream pages do not always include a total or an effective page size. */
+export interface ServerPageCounts {
+  out_of_range: boolean;
+  page_items: number;
+  total_items: number | null;
+  per_page: number | null;
+}
+
+export function serverPageCounts(page: { current_page: number; total_pages: number; items: readonly unknown[]; total_items?: number; per_page?: number }): ServerPageCounts {
+  return {
+    out_of_range: page.current_page > 1 && page.items.length === 0 && page.current_page === page.total_pages,
+    page_items: page.items.length,
+    total_items: page.total_items ?? (page.total_pages === 1 ? page.items.length : null),
+    per_page: page.per_page ?? null,
+  };
+}
+
 export const pageParam = z.object({
   page: z.number().optional().describe("Page number (default 1)"),
   modified_since: z.string().optional().describe("Return only objects modified since this timestamp (ISO 8601)"),
