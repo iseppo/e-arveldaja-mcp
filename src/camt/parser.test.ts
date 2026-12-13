@@ -3,15 +3,19 @@ import { countCamtStatements, parseCamt053Xml, preflightCamt053Xml } from "./par
 
 describe("CAMT closing day coverage", () => {
   const creation = "2026-12-10T11:25:27.515+02:00";
-  function parse(created: string, end = "2026-12-10T23:59:59.999+02:00", group?: string, balanceTime?: string) {
+  function parse(created: string, end = "2026-12-10T23:59:59.999+02:00", group?: string, balanceTime?: string,
+    from?: string, entryDay?: string) {
     const header = group ? `<GrpHdr><CreDtTm>${group}</CreDtTm></GrpHdr>` : "";
     const stamp = created ? `<CreDtTm>${created}</CreDtTm>` : "";
-    const period = end ? `<FrToDt><ToDtTm>${end}</ToDtTm></FrToDt>` : "";
+    const start = from ? `<FrDtTm>${from}</FrDtTm>` : "";
+    const period = end ? `<FrToDt>${start}<ToDtTm>${end}</ToDtTm></FrToDt>` : "";
+    const entry = entryDay ? `<Ntry><Amt Ccy="EUR">1.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><BookgDt><Dt>${entryDay}</Dt></BookgDt>
+      <AcctSvcrRef>REF1</AcctSvcrRef></Ntry>` : "";
     return parseCamt053Xml(`<Document><BkToCstmrStmt>${header}<Stmt>${stamp}${period}
       <Acct><Id><IBAN>EE001</IBAN></Id></Acct>
       <Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="EUR">12</Amt>
       <CdtDbtInd>CRDT</CdtDbtInd><Dt>${balanceTime ? `<DtTm>${balanceTime}</DtTm>` : "<Dt>2026-12-10</Dt>"}</Dt></Bal>
-      </Stmt></BkToCstmrStmt></Document>`).statement_metadata;
+      ${entry}</Stmt></BkToCstmrStmt></Document>`).statement_metadata;
   }
   it("uses the earlier statement or envelope even if the requested period runs through midnight", () => {
     for (const meta of [parse(creation), parse("", undefined, creation), parse(creation, undefined, "2026-12-11T08:00:00+02:00"),
@@ -36,6 +40,45 @@ describe("CAMT closing day coverage", () => {
     expect(parse("2026-12-11T00:00:00", "2026-12-10T15:00:00").incomplete_day).toBeDefined();
     expect(parse("bad timestamp").incomplete_day?.reason).toBe("invalid_creation_time");
     expect(parse("").incomplete_day).toBeUndefined();
+  });
+  it("reads zone-less cutoffs in Tallinn time, not the creation stamp's zone", () => {
+    const nov = (created: string, end = "2026-11-30T23:59:59") => parse(created, end, undefined, end || "2026-11-30T23:59:59");
+    // 22:30Z on 30 Nov is 00:30 on 1 Dec in Tallinn: the day had ended.
+    expect(nov("2026-11-30T22:30:00Z").incomplete_day).toBeUndefined();
+    expect(nov("2026-11-30T22:30:00Z", "").incomplete_day).toBeUndefined();
+    // 21:00Z is 23:00 Tallinn: still before the day end.
+    expect(nov("2026-11-30T21:00:00Z").incomplete_day?.reason).toBe("early_creation");
+    // Summer time (+03:00): 21:30Z on 30 Jun is 00:30 on 1 Jul; 20:30Z is 23:30.
+    expect(parse("2026-06-30T21:30:00Z", "2026-06-30T23:59:59", undefined, "2026-06-30T23:59:59").incomplete_day).toBeUndefined();
+    expect(parse("2026-06-30T20:30:00Z", "2026-06-30T23:59:59", undefined, "2026-06-30T23:59:59").incomplete_day?.reason).toBe("early_creation");
+  });
+  it("treats an exclusive next-day midnight end as the end of the previous day", () => {
+    const midnight = "2026-12-01T00:00:00+02:00";
+    const from = "2026-11-01T00:00:00+02:00";
+    const at = (created: string, end: string, balance = midnight, entryDay?: string) =>
+      parse(created, end, undefined, balance, from, entryDay);
+    expect(at("2026-12-01T08:00:00+02:00", midnight).incomplete_day).toBeUndefined();
+    expect(at("2026-12-01T08:00:00+02:00", "2026-12-01T00:00:00.000+02:00").incomplete_day).toBeUndefined();
+    expect(at("2026-12-01T08:00:00+02:00", midnight, midnight, "2026-11-30").incomplete_day).toBeUndefined();
+    expect(at("2026-11-30T20:00:00+02:00", midnight).incomplete_day?.reason).toBe("early_creation");
+    expect(at("2026-12-01T08:00:00+02:00", midnight, "2026-11-30T23:59:59.5+02:00").incomplete_day).toBeUndefined();
+    expect(at("2026-12-01T08:00:00+02:00", "2026-11-30T18:00:00+02:00", "2026-11-30T23:59:59+02:00").incomplete_day?.reason).toBe("partial_period");
+    expect(at("2026-12-01T08:00:00+02:00", midnight, "2026-11-30T18:00:00+02:00").incomplete_day?.reason).toBe("partial_balance");
+    expect(at("2026-12-01T08:00:00+02:00", midnight).closing_balance?.date).toBe("2026-11-30");
+  });
+  it("keeps a midnight stamp on a day the statement covers as written", () => {
+    // Midnight as a plain date: 30 Nov is booked, so the balance is not 29 Nov's close.
+    const day = "2026-11-30T00:00:00+02:00";
+    const meta = parse("2026-12-01T08:00:00+02:00", "2026-11-30T23:59:59.999+02:00", undefined, day,
+      "2026-11-01T00:00:00+02:00", "2026-11-30");
+    expect(meta.closing_balance?.date).toBe("2026-11-30");
+    expect(meta.incomplete_day?.reason).toBe("partial_balance");
+    const end = parse("2026-12-01T08:00:00+02:00", day, undefined, "2026-11-30T23:59:59+02:00",
+      "2026-11-01T00:00:00+02:00", "2026-11-30");
+    expect(end.incomplete_day?.reason).toBe("partial_period");
+    // No period start and no entries: nothing proves the day uncovered.
+    expect(parse("2026-12-01T08:00:00+02:00", "2026-12-01T00:00:00+02:00", undefined, "2026-12-01T00:00:00+02:00")
+      .closing_balance?.date).toBe("2026-12-01");
   });
 });
 

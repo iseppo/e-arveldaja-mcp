@@ -49,6 +49,14 @@ describe("reference list integrity", () => {
     await expect(api.getAccountDimensions({ fresh: true })).rejects.toThrow(/pagination/i);
   });
 
+  it("accepts a phantom final page that also resets total_items", async () => {
+    const client = makeClient();
+    const counted = { ...first, total_items: 1 };
+    const reset = { current_page: 2, total_pages: 1, total_items: 0, items: [] };
+    vi.mocked(client.get).mockResolvedValueOnce(counted).mockResolvedValueOnce(reset).mockResolvedValueOnce(counted);
+    await expect(new ReferenceDataApi(client).getAccountDimensions()).resolves.toEqual(first.items);
+  });
+
   it.each([{ items: [] }, { ...first, items: [] }, { ...first, total_pages: 0 }])("requires a complete first page %j", async page => {
     const client = makeClient();
     vi.mocked(client.get).mockResolvedValueOnce(page);

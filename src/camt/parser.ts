@@ -373,11 +373,43 @@ export function countCamtStatements(xml: string): number | undefined {
   }
 }
 
+// Offset of Europe/Tallinn (EET/EEST) at a zone-less local time. Estonian
+// banks write local time; the creation stamp's own zone (often Z) is not it.
+function tallinnOffset(local: string): string {
+  const instant = Date.parse(local.slice(0, 19) + "Z");
+  if (Number.isNaN(instant)) return "+02:00";
+  const name = new Intl.DateTimeFormat("en-US", { timeZone: "Europe/Tallinn", timeZoneName: "longOffset" })
+    .formatToParts(new Date(instant)).find(part => part.type === "timeZoneName")?.value;
+  return name?.match(/[+-]\d\d:\d\d$/)?.[0] ?? "+02:00";
+}
+
+// An exclusive end at the next day's midnight (T00:00:00[.000]) closes the
+// previous day; express it as that day's 23:59:59.999 in the same clock.
+// Only when the statement proves nothing of that day is covered: a booked
+// entry or the period start on that day (or no such evidence at all) means
+// the midnight may be a plain date, and it is kept as written.
+function closeExclusiveMidnight(value: string | undefined, coveredThrough: string | undefined): string | undefined {
+  const match = value?.match(/^(\d{4}-\d{2}-\d{2})T00:00:00(?:\.0+)?(Z|[+-]\d\d:\d\d)?$/);
+  if (!match || !coveredThrough || coveredThrough >= match[1]) return value;
+  const previous = new Date(Date.parse(match[1] + "T00:00:00Z") - 86_400_000).toISOString().slice(0, 10);
+  return `${previous}T23:59:59.999${match[2] ?? ""}`;
+}
+
+// Day end reached when the clock time is at least 23:59:59 (any fraction).
+function reachesDayEnd(value: string): boolean {
+  const time = value.match(/T(\d\d):(\d\d):(\d\d)/);
+  return !!time && Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3]) >= 86_399;
+}
+
 // Compare instants only after validating their calendar and clock. A missing
-// offset shares the other timestamp's clock, never the server's local zone.
+// offset shares the statement's other cutoff clock, else Europe/Tallinn
+// local time; never the creation stamp's zone or the server's local zone.
 function closingDayGap(
-  end: string | undefined, closing: string | undefined, lastEntry: string | undefined, stamps: unknown[],
+  rawEnd: string | undefined, rawClosing: string | undefined, lastEntry: string | undefined, stamps: unknown[],
+  coveredThrough: string | undefined,
 ): CamtStatementMetadata["incomplete_day"] {
+  const end = closeExclusiveMidnight(rawEnd, coveredThrough);
+  const closing = closeExclusiveMidnight(rawClosing, coveredThrough);
   const periodDay = camtDateDay(end);
   const closingDate = camtDateDay(closing);
   const date = periodDay && closingDate ? (periodDay > closingDate ? periodDay : closingDate)
@@ -399,8 +431,9 @@ function closingDayGap(
     if (!created || !created.includes("T") || !camtDateDay(created)) {
       return gap("invalid_creation_time", `Cannot verify the statement creation time for ${date}.`);
     }
-    const offset = statementZone ?? zone(created) ?? "Z";
-    const instant = (value: string) => Date.parse(zone(value) ? value : value + offset);
+    const clock = (value: string) => statementZone ?? tallinnOffset(value);
+    const instant = (value: string) => Date.parse(zone(value) ? value : value + clock(value));
+    const offset = clock(date + "T12:00:00");
     const time = instant(created);
     if (time < earliest && cutoffs.some(cutoff => time < instant(cutoff))) {
       early = created;
@@ -418,11 +451,11 @@ function closingDayGap(
     return { ...warning, incomplete_from: createdDay,
       message: `Recheck the whole interval from ${createdDay} through ${date}. ${warning.message}` };
   }
-  if (periodDay && end?.includes("T") && !end.includes("T23:59:59")) {
-    return gap("partial_period", `The statement period ends at ${end}.`);
+  if (periodDay && end?.includes("T") && !reachesDayEnd(end)) {
+    return gap("partial_period", `The statement period ends at ${rawEnd}.`);
   }
-  if (closingDate && closing?.includes("T") && !closing.includes("T23:59:59")) {
-    return gap("partial_balance", `The balance is dated ${closing}, before day end.`);
+  if (closingDate && closing?.includes("T") && !reachesDayEnd(closing)) {
+    return gap("partial_balance", `The balance is dated ${rawClosing}, before day end.`);
   }
   return undefined;
 }
@@ -681,9 +714,16 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
     throw new Error(`CAMT file contains ${entries.length} entries, exceeding the ${MAX_CAMT_ENTRIES} limit. Split the file into smaller date ranges.`);
   }
 
-  const incompleteDay = closingDayGap(periodTo, close?.rawDate,
-    entries.reduce<string | undefined>((latest, row) => !latest || row.date > latest ? row.date : latest, undefined),
-    [...asArray(valueAt(statement, ["CreDtTm"])), ...asArray(valueAt(parsed, ["Document", "BkToCstmrStmt", "GrpHdr", "CreDtTm"]))]);
+  const lastEntry = entries.reduce<string | undefined>((latest, row) => !latest || row.date > latest ? row.date : latest, undefined);
+  const fromDay = camtDateDay(periodFrom);
+  const coveredThrough = lastEntry && fromDay ? (lastEntry > fromDay ? lastEntry : fromDay) : lastEntry ?? fromDay;
+  const incompleteDay = closingDayGap(periodTo, close?.rawDate, lastEntry,
+    [...asArray(valueAt(statement, ["CreDtTm"])), ...asArray(valueAt(parsed, ["Document", "BkToCstmrStmt", "GrpHdr", "CreDtTm"]))],
+    coveredThrough);
+  // A CLBD stamped at an exclusive next-day midnight is that previous day's close.
+  const closingAt = closeExclusiveMidnight(close?.rawDate, coveredThrough);
+  const closingBalance = close?.balance && closingAt !== close.rawDate
+    ? { ...close.balance, date: closingAt!.slice(0, 10) } : close?.balance;
   return {
     statement_metadata: {
       ...(incompleteDay ? { incomplete_day: incompleteDay } : {}),
@@ -695,7 +735,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
       bank_name: sourceTextAt(statement, ["Acct", "Svcr", "FinInstnId", "Nm"]),
       period: { from: periodFrom, to: periodTo },
       opening_balance: openingBalance,
-      closing_balance: close?.balance,
+      closing_balance: closingBalance,
     },
     entries,
     summary: summarizeEntries(entries),

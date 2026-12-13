@@ -68,7 +68,11 @@ export function validatePage<T>(response: unknown, requestedPage: number, pinned
     page.items.length === 0 &&
     page.total_pages === 1
   ) {
-    return { ...page, total_pages: pinnedLastPage } as PaginatedResponse<T>;
+    // RIK's phantom page after an exact multiple of the page size resets
+    // total_pages to 1 (live: /journals at 3700 rows). RIK sends no
+    // total_items, but a reset count on that page must not read as drift.
+    const { total_items: _phantomTotal, ...rest } = page as PaginatedResponse<T>;
+    return { ...rest, total_pages: pinnedLastPage } as PaginatedResponse<T>;
   }
   if (
     !Number.isInteger(page.total_pages) ||
