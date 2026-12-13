@@ -9,6 +9,7 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem, SaleInvoice, Transaction } from "../types/api.js";
 import { roundMoney } from "../money.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
+import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { withPurchaseInvoiceLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { InvoiceCreationError, type CreatedDraftCleanup } from "../api/purchase-invoices.api.js";
@@ -207,7 +208,8 @@ export interface ApplyClassificationGroupResult {
   created_invoice_ids?: number[];
   linked_transaction_ids?: number[];
   partial_mutations?: PartialClassificationMutation[];
-  creation_partial?: { created_invoice_id?: number; cleanup: CreatedDraftCleanup; automatic_retry_forbidden: true };
+  creation_partial?: { attempted_transaction_id?: number; created_invoice_id?: number; cleanup: CreatedDraftCleanup; automatic_retry_forbidden: true };
+  linked_pairs?: Array<{ transaction_id: number; invoice_id: number }>;
   review_reasons?: Array<AccountBindingRefusal & { transaction_id: number }>;
 }
 
@@ -419,6 +421,17 @@ function partitionByLedgerContext(
       ...(transaction.bank_account_name ? { counterparty: transaction.bank_account_name } : {}),
     };
 
+    // A contradictory IBAN cannot justify either an expense or deleting a
+    // purported transfer mirror, even if a journal happens to match.
+    const inference = inferOneSidedTransfer({ ...transaction, bank_account_no: counterpartyIbanOf(transaction) }, inferenceLookups, inferenceCache);
+    if (inference.selfIban) {
+      partition.ownTransfers.push({
+        ...base, target_dimension_id: null, confidence: 0, reasons: inference.reasons,
+        next_action: "The counterparty IBAN points to the source account. Verify the bank statement and correct the row before booking.",
+      });
+      continue;
+    }
+
     // A marker that kept only the reference hash still carries the identity key.
     const storedKey = hashOnlyKey(transaction);
     const hits = entriesFor(transaction)
@@ -461,7 +474,6 @@ function partitionByLedgerContext(
       continue;
     }
 
-    const inference = inferOneSidedTransfer({ ...transaction, bank_account_no: counterpartyIbanOf(transaction) }, inferenceLookups, inferenceCache);
     const candidates = inference.ambiguousTargetDimensions ?? [];
     if (inference.unbookableOwnIban) {
       // Own money to an own account that cannot be booked: never left to expense
@@ -876,9 +888,8 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     const { group, transactionIds, freshTransactions, notes, dryRun, ledgerBlocks, historyDistributions } = input;
     const linkedTransactionIds: number[] = [];
     const reviewReasons: NonNullable<ApplyClassificationGroupResult["review_reasons"]> = [];
-    const directPartials: NonNullable<ApplyClassificationGroupResult["direct_partials"]> = [];
+    const failures: NonNullable<ApplyClassificationGroupResult["direct_partials"]> = [];
     let previewCount = 0;
-    let failedCount = 0;
     for (const transaction of freshTransactions) {
       const id = transaction.id!;
       const approvedSnapshot = snapshotBankTransaction(transaction);
@@ -962,21 +973,18 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         });
         linkedTransactionIds.push(id);
       } catch (error) {
-        failedCount += 1;
         const refusal = accountBindingRefusal(error);
         if (refusal) reviewReasons.push({ ...refusal, transaction_id: id });
         const ambiguous = step !== "read" && isAmbiguousPostCreateFailure(error);
         const uncertainClient = ambiguous && step === "update";
-        if (ambiguous || clientWritten) {
-          directPartials.push({
-            transaction_id: id,
-            confirmation: step === "confirm" ? (ambiguous ? "unknown" : "failed") : "not_attempted",
-            ...(clientWritten || uncertainClient ? { client_update: {
-              to: distribution.clients_id, outcome: clientWritten ? "updated" : "unknown",
-            } } : {}),
-            automatic_retry_forbidden: true,
-          });
-        }
+        failures.push({
+          transaction_id: id,
+          confirmation: step === "confirm" ? (ambiguous ? "unknown" : "failed") : "not_attempted",
+          ...(clientWritten || uncertainClient ? { client_update: {
+            to: distribution.clients_id, outcome: clientWritten ? "updated" : "unknown",
+          } } : {}),
+          automatic_retry_forbidden: true,
+        });
         const clientNote = clientWritten ? ` Its client was set to ${distribution.clients_id} before the failure.`
           : uncertainClient ? ` The update to client ${distribution.clients_id} is uncertain.` : "";
         const outcome = step !== "confirm" ? "confirmation was not attempted"
@@ -988,7 +996,11 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     }
     const status: ApplyClassificationGroupResult["status"] = dryRun
       ? (previewCount > 0 ? "dry_run_preview" : "skipped")
-      : failedCount > 0 ? "failed" : linkedTransactionIds.length > 0 ? "applied" : "skipped";
+      : failures.length > 0 ? "failed" : linkedTransactionIds.length > 0 ? "applied" : "skipped";
+    // A definitive refusal can precede a success in the same group. Keep
+    // every affected ID once we know the group cannot safely be replayed.
+    const directPartials = linkedTransactionIds.length || failures.some(row => row.client_update || row.confirmation === "unknown")
+      ? failures : [];
     if (status === "failed" && linkedTransactionIds.length > 0) {
       notes.push(`Group reported as failed; the following transactions were already booked successfully and were left in place: ${linkedTransactionIds.join(", ")}.`);
     }
@@ -1366,6 +1378,8 @@ class ClassificationOperationsImpl implements ClassificationOperations {
       const notes: string[] = [];
       const transactionIds = group.transactions.map(transaction => transaction.id).filter((id): id is number => id !== undefined);
       const createdInvoiceIds: number[] = [];
+      const linkedPairs: NonNullable<ApplyClassificationGroupResult["linked_pairs"]> = [];
+      let attemptedTransactionId: number | undefined;
       const linkedTransactionIds: number[] = [];
       const partialMutations: PartialClassificationMutation[] = [];
       let wouldCreateCount = 0;
@@ -1592,6 +1606,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             liability_accounts_id: resolved.suggestion.liability_account_id ?? DEFAULT_LIABILITY_ACCOUNT,
             notes: tagNotes(`Auto-created from classified bank transaction ${transaction.id}`), items: [purchaseItem],
           };
+          attemptedTransactionId = transaction.id;
           const invoice = await withPurchaseInvoiceLock(api, async () => {
             const duplicates = await scanPurchaseIntakeDuplicates(api, { supplierClientId: supplierId,
               invoiceNumber: `AUTO-TX-${transaction.id}`, grossPrice: grossAmount, invoiceDate: transaction.date, currency: transactionCurrency });
@@ -1650,25 +1665,17 @@ class ClassificationOperationsImpl implements ClassificationOperations {
                 : failedStage === "invoice_confirmation"
                   ? `Use existing purchase invoice ${invoiceId}. Freshly read that invoice and transaction ${transaction.id}, then continue only after explicit approval.`
                   : `Use existing ${createdInvoiceStatus === "CONFIRMED" ? "confirmed " : ""}purchase invoice ${invoiceId} (status ${createdInvoiceStatus}). Freshly read transaction ${transaction.id}, then continue only after explicit approval.`;
+            const bank = bankConfirmationPartial(error, transaction.id!);
             partialMutations.push({
-              ...(error instanceof MutationIndeterminateError && error.entity === "transaction" && error.operation === "update" ? { bank_partial: {
-                transaction_id: transaction.id!, category: "mutation_indeterminate" as const, register_attempted: false as const,
-                mutation_occurred: false, mutation_may_have_occurred: true as const, changed_fields: ["clients_id"], known_objects: [], client_update: null,
-                automatic_retry_forbidden: true as const, fresh_preview_required: true as const,
-              } } : {}),
-              ...(error instanceof TransactionMaterialDriftError ? { changed_fields: error.changed_fields, bank_partial: {
-                transaction_id: error.transaction_id, category: error.category, register_attempted: false as const,
-                mutation_occurred: error.mutation_occurred, changed_fields: error.changed_fields,
-                known_objects: error.known_objects, client_update: error.client_update,
-                automatic_retry_forbidden: true as const, fresh_preview_required: true as const,
-              } } : {}),
+              ...(bank ? { changed_fields: bank.changed_fields, bank_partial: bank } : {}),
               category: ambiguous ? "mutation_indeterminate" : "mutation_failed",
               mutation_may_have_occurred: true,
               failed_stage: failedStage,
               created_invoice_id: invoiceId,
               created_invoice_status: createdInvoiceStatus,
               attempted_transaction_id: transaction.id!,
-              transaction_status: transactionStatus,
+              transaction_status: bank?.registration === "rejected" || bank?.observed_status
+                ? bank.observed_status ?? "UNKNOWN" : transactionStatus,
               next_action: nextAction,
             });
             notes.push(nextAction);
@@ -1766,7 +1773,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
               error,
               error instanceof TransactionMaterialDriftError ? "transaction_drift" : "transaction_confirmation",
               observedInvoiceStatus,
-              isAmbiguousPostCreateFailure(error) ? "UNKNOWN" : "PROJECT",
+              isAmbiguousPostCreateFailure(error) || error instanceof TransactionMaterialDriftError ? "UNKNOWN" : "PROJECT",
             );
             continue;
           }
@@ -1778,6 +1785,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             );
           }
           linkedTransactionIds.push(transaction.id!);
+          linkedPairs.push({ transaction_id: transaction.id!, invoice_id: invoiceId });
         }
 
         const status = dryRun
@@ -1802,6 +1810,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           status,
           notes,
           transactions: transactionIds,
+          ...(status === "failed" && linkedPairs.length ? { linked_pairs: linkedPairs } : {}),
           created_invoice_ids: dryRun ? undefined : createdInvoiceIds,
           linked_transaction_ids: dryRun ? undefined : linkedTransactionIds,
           partial_mutations: partialMutations.length > 0 ? partialMutations : undefined,
@@ -1819,16 +1828,17 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           logAudit({ tool: "apply_transaction_classifications", action: "MUTATION_INDETERMINATE",
             entity_type: "purchase_invoice", entity_id: error.entityId,
             summary: "Invoice creation outcome unknown. Reconcile before any retry.",
-            details: { transaction_ids: transactionIds, automatic_retry_forbidden: true } });
+            details: { transaction_ids: transactionIds, attempted_transaction_id: attemptedTransactionId, automatic_retry_forbidden: true } });
         }
         results.push({
           category: group.category,
           counterparty: group.display_counterparty,
           status: "failed",
+          ...(linkedPairs.length ? { linked_pairs: linkedPairs } : {}),
           ...(error instanceof InvoiceCreationError ? {
-            creation_partial: { created_invoice_id: error.invoiceId, cleanup: error.cleanup, automatic_retry_forbidden: true as const },
+            creation_partial: { attempted_transaction_id: attemptedTransactionId, created_invoice_id: error.invoiceId, cleanup: error.cleanup, automatic_retry_forbidden: true as const },
           } : unknownCreation ? {
-            creation_partial: { created_invoice_id: error.entityId, cleanup: "not_attempted" as const, automatic_retry_forbidden: true as const },
+            creation_partial: { attempted_transaction_id: attemptedTransactionId, created_invoice_id: error.entityId, cleanup: "not_attempted" as const, automatic_retry_forbidden: true as const },
           } : {}),
           notes,
           transactions: transactionIds,

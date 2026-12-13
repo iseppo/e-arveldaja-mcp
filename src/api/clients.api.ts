@@ -6,8 +6,8 @@ import { BaseResource } from "./base-resource.js";
  * A client that automatic matching may pick: not deleted, not deactivated.
  * CRUD lookups (`findByName` / `findByCode`) still return deactivated clients.
  */
-export function isLiveClient(client: Pick<Client, "is_deleted" | "is_active" | "deactivated_date">): boolean {
-  return !client.is_deleted && client.is_active !== false && !client.deactivated_date;
+export function isLiveClient(record: Pick<Client, "is_deleted" | "is_active" | "deactivated_date">): boolean {
+  return !record.is_deleted && record.is_active !== false && !record.deactivated_date;
 }
 
 export class ClientsApi extends BaseResource<Client> {
@@ -16,25 +16,17 @@ export class ClientsApi extends BaseResource<Client> {
   }
 
   async deactivate(id: number): Promise<ApiResponse> {
-    return this.mutate(
-      "update",
-      id,
-      `/clients:${id}:deactivate`,
-      ["/clients"],
-      () => this.client.patch<ApiResponse>(`/clients/${id}/deactivate`, {}),
-      `Re-read client ${id} and check whether it is already deactivated before retrying.`,
-    );
+    return this.writer.write({
+      action: "deactivate", id,
+      nextAction: `Re-read client ${id} and check whether it is already deactivated before retrying.`,
+    });
   }
 
   async restore(id: number): Promise<ApiResponse> {
-    return this.mutate(
-      "update",
-      id,
-      `/clients:${id}:reactivate`,
-      ["/clients"],
-      () => this.client.patch<ApiResponse>(`/clients/${id}/reactivate`, {}),
-      `Re-read client ${id} and check whether it is already active before retrying.`,
-    );
+    return this.writer.write({
+      action: "reactivate", id,
+      nextAction: `Re-read client ${id} and check whether it is already active before retrying.`,
+    });
   }
 
   // 120s TTL: supplier/customer lookups happen in tight loops during receipt

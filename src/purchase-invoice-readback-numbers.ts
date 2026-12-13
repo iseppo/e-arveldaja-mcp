@@ -1,19 +1,107 @@
-import type { PurchaseInvoice } from "./types/api.js";
+import type { PurchaseInvoice, PurchaseInvoiceItem } from "./types/api.js";
+import { parseVatRateDropdown, roundedProduct, roundMoney } from "./money.js";
 
-/** Money fields: compared as numbers within half a cent (a numeric string reads as its number). */
+/** Extended amounts are compared in cents. Unit prices retain all decimals. */
 export const READBACK_MONEY_FIELDS: ReadonlySet<string> = new Set([
   "net_price", "vat_price", "gross_price", "base_net_price", "base_vat_price", "base_gross_price",
-  "total_net_price", "unit_net_price", "base_total_net_price", "vat_amount", "project_no_vat_gross_price",
+  "total_net_price", "base_total_net_price", "vat_amount", "project_no_vat_gross_price",
 ]);
 /** Other numeric fields (rates, quantities, day counts, ids): compared as exact numbers, a numeric string read as its number. */
 export const READBACK_NUMERIC_FIELDS: ReadonlySet<string> = new Set([
-  "currency_rate", "vat_rate", "overdue_charge", "amount", "term_days",
+  "currency_rate", "vat_rate", "overdue_charge", "amount", "unit_net_price", "term_days",
   "clients_id", "subclients_id", "liability_accounts_id", "liability_accounts_dimensions_id", "cash_accounts_id", "cash_accounts_dimensions_id",
   "cl_purchase_articles_id", "purchase_accounts_id", "purchase_accounts_dimensions_id", "vat_accounts_id", "vat_accounts_dimensions_id",
   "cl_vat_articles_id", "cl_fringe_benefits_id", "reversed_vat_id", "products_id", "projects_project_id", "projects_location_id", "projects_person_id",
 ]);
 
 export const asNumber = (value: unknown) => (typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value.trim()) ? Number(value) : value);
+
+export const samePurchaseCents = (a: unknown, b: unknown): boolean =>
+  typeof a === "number" && typeof b === "number" && Number.isFinite(a) && Number.isFinite(b) && roundMoney(a) === roundMoney(b);
+
+type PurchasePrices = Pick<PurchaseInvoiceItem, "total_net_price" | "unit_net_price" | "amount">;
+
+export function purchaseItemNet(item: PurchasePrices): number | undefined {
+  if (item.total_net_price != null) return Number.isFinite(item.total_net_price) ? roundMoney(item.total_net_price) : undefined;
+  if (item.unit_net_price == null || !Number.isFinite(item.unit_net_price) || !Number.isFinite(item.amount ?? 1)) return undefined;
+  return roundedProduct(item.amount ?? 1, item.unit_net_price);
+}
+
+export function purchaseItemPricesConflict(item: PurchasePrices): boolean {
+  return item.total_net_price != null && item.unit_net_price != null &&
+    !samePurchaseCents(item.total_net_price, purchaseItemNet({ ...item, total_net_price: undefined }));
+}
+
+/** Only when reading stored totals can the unit be a rounded display value.
+ * Require a matching header and at most one cent of absolute discrepancy
+ * across the entire invoice. Never propagate the display unit into a PATCH. */
+export function verifiedPurchaseNets(
+  items: readonly PurchasePrices[], headerNet: number | null | undefined, options: { allowDerivedUnit?: boolean } = {},
+): { nets: number[]; total: number } | undefined {
+  if (!items.length) return undefined;
+  const nets: number[] = [];
+  let usedDisplayResidue = false;
+  for (const item of items) {
+    const net = purchaseItemNet(item);
+    if (net == null || !Number.isFinite(net)) return undefined;
+    const quantity = item.amount ?? 1;
+    if (purchaseItemPricesConflict(item)) {
+      const extended = purchaseItemNet({ ...item, total_net_price: undefined });
+      if (!options.allowDerivedUnit || headerNet == null || usedDisplayResidue ||
+          extended == null || Math.sign(extended) !== Math.sign(net) || quantity === 0 ||
+          Math.abs(roundMoney(roundMoney(net) - extended)) !== 0.01 ||
+          item.unit_net_price !== roundMoney(net / quantity)) return undefined;
+      usedDisplayResidue = true;
+    }
+    nets.push(roundMoney(net));
+  }
+  const total = roundMoney(nets.reduce((sum, net) => sum + net, 0));
+  return headerNet == null || samePurchaseCents(total, headerNet) ? { nets, total } : undefined;
+}
+
+/** A folded row may carry its whole payable amount with a null VAT field.
+ * If both fields are present they must prove the same payable amount. */
+export function foldedPurchaseGross(items: readonly PurchaseInvoiceItem[]): number | undefined {
+  let total = 0;
+  for (const item of items) {
+    const net = purchaseItemNet(item);
+    const explicit = item.project_no_vat_gross_price;
+    if (net == null || !Number.isFinite(item.vat_amount ?? 0) || !Number.isFinite(explicit ?? 0)) return undefined;
+    const gross = roundMoney(explicit ?? net + roundMoney(item.vat_amount ?? 0));
+    if ((item.vat_amount != null && !samePurchaseCents(gross, net + roundMoney(item.vat_amount))) ||
+        net * roundMoney(gross - net) < 0) return undefined;
+    total += gross;
+  }
+  return roundMoney(total);
+}
+
+/** Check the actual charged amounts independently of the payload predictor.
+ * Reverse charge is self-assessed. RIK may leave a supplier rounding residue
+ * on the header only when the last row still carries its calculated VAT. */
+export function chargedVatAgrees(items: readonly PurchaseInvoiceItem[], headerVat: number | null | undefined): boolean {
+  let charged = 0;
+  let ordinaryRows = 0;
+  for (const item of items) {
+    if (item.reversed_vat_id != null) continue;
+    ordinaryRows++;
+    const net = purchaseItemNet(item);
+    if (item.vat_amount == null && (item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown)) !== 0) return false;
+    const vat = item.vat_amount ?? 0;
+    if (!Number.isFinite(vat) || (net != null && net * vat < 0)) return false;
+    if (item.project_no_vat_gross_price != null &&
+        (net == null || !samePurchaseCents(item.project_no_vat_gross_price, net + vat))) return false;
+    charged += roundMoney(vat);
+  }
+  if (headerVat == null || samePurchaseCents(headerVat, charged)) return true;
+  if (!Number.isFinite(headerVat)) return false;
+  const last = items.at(-1);
+  const residue = roundMoney(headerVat - roundMoney(charged));
+  return last != null && last.reversed_vat_id == null && last.project_no_vat_gross_price == null &&
+    last.total_net_price != null && last.vat_amount != null &&
+    samePurchaseCents(last.vat_amount, last.total_net_price * parseVatRateDropdown(last.vat_rate_dropdown) / 100) &&
+    last.total_net_price * roundMoney(last.vat_amount + residue) >= 0 &&
+    Math.abs(residue) <= ordinaryRows / 100;
+}
 
 // Normalise only declared numeric fields for arithmetic. Keep raw values in
 // the cache and fingerprints so a read does not mutate the evidence.

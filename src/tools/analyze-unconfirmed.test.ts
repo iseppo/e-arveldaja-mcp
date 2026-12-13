@@ -655,6 +655,36 @@ describe("analyze_unconfirmed_transactions", () => {
       expect(payload.suggestions[0]!.suggested_action).not.toBe("confirm_inter_account");
     });
 
+    it.each(["BANK-1", null])("does not recommend deleting a conflicting mirror with reference %s", async reference => {
+      const source = camtSigned({ ...base, id: 1, amount: 100, accounts_dimensions_id: 100, bank_account_no: "BE22",
+        bank_ref_number: "BANK-1", bank_account_name: "Test OÜ", description: "[e-arveldaja-mcp:camt dir=DBIT]" });
+      const counterpart = { ...base, status: "CONFIRMED", id: 2, amount: 100, accounts_dimensions_id: 300, bank_account_no: "EE33" };
+      const handler = setupTool({ transactions: [source, counterpart], bankAccounts: [...lhvWise,
+        { id: 3, account_name_est: "Third", account_no: "EE33", iban_code: "EE33", accounts_dimensions_id: 400 }],
+        journals: [{ id: 91, registered: true, operation_type: "TRANSACTION", operations_id: 2, effective_date: base.date,
+          document_number: reference, postings: [{ accounts_dimensions_id: 100, type: "C", amount: 100 },
+            { accounts_dimensions_id: 300, type: "D", amount: 100 }] }],
+      });
+      const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
+      expect(payload.suggestions[0]).toMatchObject({ suggested_action: "manual_review", code: "mirror_iban_conflict" });
+    });
+
+    it("holds the source-only IBAN and its mirror even when analyzing just the mirror account", async () => {
+      const source = camtSigned({ ...base, id: 1, amount: 100, accounts_dimensions_id: 100, bank_account_no: "EE11",
+        bank_account_name: "Test OÜ", description: "[e-arveldaja-mcp:camt dir=DBIT]" });
+      const mirror = { ...base, id: 2, amount: 100, accounts_dimensions_id: 300, bank_account_no: "EE11",
+        bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
+      const handler = setupTool({ transactions: [mirror, source], bankAccounts: lhvWise });
+      for (const args of [{}, { accounts_dimensions_id: 300 }]) {
+        const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler(args)).content[0]!.text);
+        expect(payload.suggestions).toHaveLength(args.accounts_dimensions_id ? 1 : 2);
+        for (const row of payload.suggestions) {
+          expect(row.suggested_action).toBe("manual_review");
+          expect(row.distribution).toBeUndefined();
+        }
+      }
+    });
+
     it("downgrades both legs of a possible fee-deducted transfer to review without a distribution", async () => {
       const wiseIn = { ...base, id: 2, amount: 99, accounts_dimensions_id: 300, bank_account_no: null, bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
       const handler = setupTool({ transactions: [lhvOut, wiseIn], bankAccounts: lhvWise, companyName: "Test OÜ" });
@@ -916,6 +946,16 @@ describe("analyze_unconfirmed_transactions MEDIUM-5 hardening", () => {
       transactions: [{ ...baseTx, type: "C", description: "Receipt\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }],
       bankAccounts: defaultBankAccounts,
       journals: [journal(91, "2026-03-22", [{ dim: 100, type: "D", amount: 100 }])],
+    });
+    const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
+    expect(payload.suggestions[0]).toMatchObject({ suggested_action: "likely_duplicate", duplicate_journal_id: 91 });
+  });
+
+  it("keeps checking a third-party payment for duplicates when its bank field contains only the source IBAN", async () => {
+    const handler = setupTool({
+      transactions: [{ ...baseTx, type: "C", bank_account_no: "EE123456789012345678" }],
+      bankAccounts: defaultBankAccounts, companyName: "Example OÜ",
+      journals: [journal(91, baseTx.date, [{ dim: 100, type: "C", amount: 100 }])],
     });
     const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
     expect(payload.suggestions[0]).toMatchObject({ suggested_action: "likely_duplicate", duplicate_journal_id: 91 });

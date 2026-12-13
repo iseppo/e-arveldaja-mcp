@@ -4,11 +4,27 @@ import {
   eventJournalGuidance,
   findTargetMismatch,
   recoverUsdPoolIntents,
+  statementReferences,
   withUsdPoolLock,
   type PoolKey,
+  type UsdPoolEvent,
   type UsdPoolFailure,
   type UsdPoolStore,
 } from "./usd-pool.js";
+
+/** Recovery is scoped to the owning account even when a reference blocks a different one. */
+export function statementEventHold(event: UsdPoolEvent): FxReviewReason {
+  if (event.state !== "intent") {
+    return fxReason("usd_pool_event_mismatch", event.journal_id !== null ? eventJournalGuidance(event.journal_id) : undefined);
+  }
+  const account = event.pool_key.lightyear_account;
+  const guidance = [];
+  if (/^[A-Z0-9]{3,32}$/.test(account)) guidance.push(`Original lightyear_account: ${account}.`);
+  if (event.journal_id != null && Number.isSafeInteger(event.journal_id) && event.journal_id > 0) {
+    guidance.push(`Check journal ${event.journal_id} with get_journal. Do not recreate or confirm it.`);
+  }
+  return fxReason("usd_pool_uncertain_outcome", guidance.join(" "));
+}
 
 /** LY document references are connection-wide. A corrected export may route
  * the same reference outside USD valuation, even after a currency change. */
@@ -16,11 +32,14 @@ export function poolHoldsForOrdinaryRows(store: UsdPoolStore, refs: ReadonlySet<
   const held = new Map<string, FxReviewReason>();
   if (!refs.size) return held;
   store.reset();
-  for (const event of store.read() ?? []) {
-    if (event.record !== "event" || !refs.has(event.ref)) continue;
-    held.set(event.ref, event.state === "intent"
-      ? fxReason("usd_pool_uncertain_outcome")
-      : fxReason("usd_pool_event_mismatch", event.journal_id !== null ? eventJournalGuidance(event.journal_id) : undefined));
+  const records = store.read();
+  if (records === null) {
+    for (const ref of refs) held.set(ref, fxReason("usd_pool_unavailable"));
+    return held;
+  }
+  for (const event of statementReferences(records).values()) {
+    if (!refs.has(event.ref)) continue;
+    held.set(event.ref, statementEventHold(event));
   }
   return held;
 }

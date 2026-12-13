@@ -74,6 +74,8 @@ import {
   wiseReferenceInstructionIdOf,
   getSameTypeReciprocalEvidence,
   hasTransferPairOriginEvidence,
+  mirrorIbanConflict,
+  sourceIbanConflicts,
   hasMirrorPostingEvidence,
   journalMovesTransfer,
   type InterAccountMatchLookups,
@@ -1202,6 +1204,23 @@ export async function runInterAccountMatching(
     });
   }
 
+  // Reserve contradictory rows and their plausible mirrors before any greedy
+  // match. Otherwise the other leg alone can still book the same transfer.
+  for (const { tx, selfIban, mirrors } of sourceIbanConflicts(pairable, lookups, oneSidedInferenceCache, maxGap)) {
+    consumedTxIds.add(tx.id!);
+    for (const { other, confidence } of mirrors) {
+      consumedTxIds.add(other.id!);
+      const [out, inc] = bankTransactionDirection(tx) === "incoming" ? [other, tx] : [tx, other];
+      reportBlockedPair(out, inc, confidence, "counterpart_lacks_own_origin");
+    }
+    if (!mirrors.length) ambiguousRefless.push({
+      transaction_ids: [tx.id!], amount: tx.amount, date: tx.date,
+      source_account: dimensionToTitle.get(tx.accounts_dimensions_id) ?? `dim:${tx.accounts_dimensions_id}`,
+      target_account: selfIban, code: "source_iban_conflict",
+      reason: "The counterparty IBAN identifies only the source account. Check the statement and correct the account details before reconciling.",
+    });
+  }
+
   // --- Phase 1: C↔D pair matching ---
   for (let i = 0; i < outgoing.length; i++) {
     const txOut = outgoing[i]!;
@@ -1780,7 +1799,7 @@ export async function runInterAccountMatching(
   // Positive evidence that `tx` (a Phase 2 row already covered by `journalId`)
   // mirrors that journal's confirmed counterpart transaction, or undefined.
   // Report-only: the operator resolves a proposal with delete_transaction.
-  async function mirrorProposalFor(tx: Transaction, targetDimension: number, journalId: number): Promise<NonNullable<SkippedAlreadyHandledRow["mirror_proposal"]> | undefined> {
+  async function mirrorProposalFor(tx: Transaction, targetDimension: number, journalId: number): Promise<NonNullable<SkippedAlreadyHandledRow["mirror_proposal"]> | "conflict" | undefined> {
     const journal = guard.journals.find(j => j.id === journalId);
     if (!journal || journal.is_deleted || journal.registered !== true || journal.operation_type !== "TRANSACTION") return undefined;
     // Only a matched registration journal needs a historical counterpart's
@@ -1791,6 +1810,10 @@ export async function runInterAccountMatching(
     }
     const counterpart = journal.operations_id != null ? allTx.get(journal.operations_id) : undefined;
     if (!counterpart || counterpart.is_deleted || counterpart.status !== "CONFIRMED") return undefined;
+    // A same-side duplicate is already booked, never the opposite bank leg.
+    if (counterpart.accounts_dimensions_id === tx.accounts_dimensions_id ||
+        !ownDimensionIds.has(counterpart.accounts_dimensions_id)) return undefined;
+    if (mirrorIbanConflict(tx, counterpart, lookups)) return "conflict";
     if (counterpart.accounts_dimensions_id !== targetDimension || !sameAmountToTheCent(counterpart.amount, tx.amount)) return undefined;
     if (!hasMirrorPostingEvidence(tx, counterpart, targetDimension, journal, lookups)) return undefined;
     return {
@@ -1950,8 +1973,18 @@ export async function runInterAccountMatching(
         existing_journal_id: resolution.journal_id,
         reason: "Already journalized from the other account side",
       };
-      skippedAlreadyHandled.push(row);
       const proposal = await mirrorProposalFor(tx, targetDimension, resolution.journal_id);
+      if (proposal === "conflict") {
+        mirrorReviewJournalClaims.set(resolution.journal_id, (mirrorReviewJournalClaims.get(resolution.journal_id) ?? 0) + 1);
+        ambiguousRefless.push({
+          transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
+          source_account: sourceTitle, target_account: targetTitle,
+          code: "mirror_iban_conflict",
+          reason: `The counterparty IBAN on the transaction behind journal #${resolution.journal_id} does not establish this account as its mirror. Check both statements before booking or deleting the row.`,
+        });
+        continue;
+      }
+      skippedAlreadyHandled.push(row);
       if (proposal) mirrorProposals.push({ row, proposal });
       continue;
     }

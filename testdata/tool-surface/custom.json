@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 111129,
+    "toolsListBytes": 111380,
     "descriptionsBytes": 15867,
-    "inputSchemasBytes": 74610,
+    "inputSchemasBytes": 74861,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 8433
@@ -1229,6 +1229,11 @@
           "block_on_duplicate": {
             "description": "Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found (default false: warn only).",
             "type": "boolean"
+          },
+          "camt_review_digest": {
+            "description": "Only after the owner checked an unverified CAMT row against the original statement and approved these distributions. Use the digest from the refusal. No client changes.",
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
           },
           "clients_id": {
             "description": "Client ID to set on the transaction before confirming (required when transaction has no clients_id and distribution is against accounts, not invoices). A different client already on the transaction is refused (client_conflict) unless replace_client is true.",

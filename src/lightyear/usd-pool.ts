@@ -171,13 +171,13 @@ export type UsdPoolReviewCode =
   | "usd_pool_source_unbound";
 
 export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
-  usd_pool_unavailable: "The USD cash-fund pool store needs the accounting-rules bundle (not single-file EARVELDAJA_RULES_FILE mode); pool-dependent rows stay in review.",
+  usd_pool_unavailable: "Cannot check prior Lightyear bookings. Restore the company's accounting-rules bundle including its USD history, then preview again. Single-file EARVELDAJA_RULES_FILE mode cannot book even EUR rows. For a first migration, preserve the rules, unset EARVELDAJA_RULES_FILE and migrate to a company bundle (EARVELDAJA_RULES_DIR). Reconcile existing bookings before proceeding. Never reset history to clear a hold.",
   usd_pool_account_unknown: "The Lightyear account could not be read from the statement file name (AccountStatement-LY-<ACCOUNT>-…); pass lightyear_account.",
   usd_pool_target_mismatch: "This Lightyear account already has a USD pool on another broker account/dimension; nothing is booked to a second pool.",
   usd_pool_checkpoint_missing: "The USD pool has no approved opening checkpoint yet; run book_lightyear_fx_revaluation with mode \"opening\" first.",
   usd_pool_chain_broken: "A journal the USD pool's history depends on was edited, deleted or no longer matches the pool log, so the carrying value cannot be proven.",
   usd_pool_backdated_event: "A later buy relief, USD→EUR conversion or checkpoint is already committed in the USD pool; booking this earlier event would change it. Nothing is booked.",
-  usd_pool_uncertain_outcome: "An earlier pool booking has an uncertain outcome (intent without commit) that recovery could not resolve; check the journal and retry.",
+  usd_pool_uncertain_outcome: "An earlier pool booking has an uncertain outcome (intent without commit). Check the journal and preview again using the original account and statement.",
   usd_pool_event_mismatch: "The recorded USD pool journal is missing or no longer matches the approved entry.",
   usd_pool_event_unregistered: "A journal logged in the USD pool is still an unregistered draft; confirm it before revaluing.",
   usd_pool_prerequisite_unbooked: "A USD pool event on the statement (a retained USD distribution, a USD sale kept in USD, a buy paid from USD at Lightyear or a USD→EUR conversion) is not logged in the USD pool yet. If it is not booked at all, book it with these tools first. If the detail says it was booked outside the pool log (by hand), it can no longer be logged, and this and every later pool booking is refused: to unblock, keep that hand booking and then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
@@ -241,12 +241,24 @@ export type UsdPoolStore = ConnectionScopedBundleStore<UsdPoolRecord> &
  * event. The file store checks again against disk inside its bundle lock. */
 export function insertPoolEvent(store: UsdPoolStore, event: UsdPoolEvent): boolean {
   const key = usdPoolRecordKey(event);
-  const absent = (records: readonly UsdPoolRecord[]) => !records.some(record => usdPoolRecordKey(record) === key);
+  const absent = (records: readonly UsdPoolRecord[]) => !records.some(record => usdPoolRecordKey(record) === key)
+    && (event.kind === "revaluation" || !statementReferences(records).has(event.ref));
   if (store.upsertIf) return store.upsertIf([event], absent);
   const records = store.read();
   if (!records || !absent(records)) return false;
   store.upsert([event]);
   return true;
+}
+
+/** Input is ownership-filtered by the bundle store. LY references belong to
+ * the company, balances to a pool. LY-FX revaluations use a separate namespace. */
+export function statementReferences(records: readonly UsdPoolRecord[]): Map<string, UsdPoolEvent> {
+  const index = new Map<string, UsdPoolEvent>();
+  for (const record of records) {
+    if (record.record !== "event" || record.kind === "revaluation") continue;
+    if (index.get(record.ref)?.state !== "intent") index.set(record.ref, record);
+  }
+  return index;
 }
 
 export { poolConnectionIdentity } from "./connection-identity.js";
@@ -715,8 +727,8 @@ export function revaluationRecoveryTargets(
 /**
  * Resolve intents left by a crash/timeout between intent and commit: a live
  * journal with the intent's document number and postings → committed (no new
- * journal); no such journal → the create never happened, the intent is
- * dropped; anything else → usd_pool_uncertain_outcome (the pool stays blocked).
+ * journal). An absent number may mean a rename or a stale list. Only a
+ * definitive create rejection can release a reservation without a journal.
  * Read-only on the API. Call inside {@link withUsdPoolLock}.
  */
 export async function recoverUsdPoolIntents(
@@ -728,14 +740,25 @@ export async function recoverUsdPoolIntents(
   if (records === null) return { ok: false, code: "usd_pool_unavailable" };
   const { intents, checkpoints } = poolRecordsFor(records, key);
   if (intents.length === 0) return { ok: true, value: { committed: 0, dropped: 0 } };
+  const uncertain = (): UsdPoolFailure => {
+    const ids = intents.flatMap(intent => intent.journal_id != null && Number.isSafeInteger(intent.journal_id)
+      && intent.journal_id > 0 ? [intent.journal_id] : []);
+    return {
+      ok: false, code: "usd_pool_uncertain_outcome",
+      ...(ids.length ? {
+        eventJournalIssue: true as const,
+        detail: `Journal ${ids.slice(0, 10).join(", ")} recorded during booking. Use get_journal to reconcile the original IDs against the approved entries. Do not recreate, confirm, or edit history manually.`,
+      } : {}),
+    };
+  };
   const committed = revaluationRecoveryTargets([...intents, ...checkpoints]);
-  if (!committed) return { ok: false, code: "usd_pool_uncertain_outcome" };
+  if (!committed) return uncertain();
   let journals: Journal[];
   try {
     api.journals.invalidateListCache();
     journals = await api.journals.listAll();
   } catch {
-    return { ok: false, code: "usd_pool_uncertain_outcome" };
+    return uncertain();
   }
   const reader = new JournalReader(api);
   const upserts: UsdPoolRecord[] = [];
@@ -748,13 +771,21 @@ export async function recoverUsdPoolIntents(
     if (duplicateIds && (intent.kind === "revaluation" || !duplicateIds.has(intent.document_number))) continue;
     const existing = intent.kind === "revaluation" && intent.checkpoint
       ? committed.get(usdPoolRecordKey(intent.checkpoint)) : undefined;
-    const matches = journals.filter(j => j.document_number === intent.document_number && j.is_deleted !== true);
+    const matches = journals.filter(j => j.document_number?.trim() === intent.document_number && j.is_deleted !== true);
+    if (intent.journal_id != null && (existing && existing.journal_id !== intent.journal_id ||
+        matches.some(row => row.id !== intent.journal_id))) {
+      unresolved = true;
+      continue;
+    }
     if (duplicateIds && (matches.length !== 1 || duplicateIds.get(intent.document_number) !== matches[0]?.id)) {
       unresolved = true;
       continue;
     }
     if (matches.length === 0) {
-      if (existing) {
+      if (!existing) {
+        unresolved = true;
+        continue;
+      } else {
         // The checkpoint already owns this attempt. Only positive deletion
         // evidence releases its redundant intent for reviewed history repair.
         // Keep the checkpoint: the broken chain must still block booking.
@@ -777,7 +808,7 @@ export async function recoverUsdPoolIntents(
     // A journal exists: committing needs the approved effective date (a pre-fix intent has none; it stays, review r2 #2).
     if (typeof intent.effective_date !== "string"
       || (intent.kind === "revaluation" && intent.checkpoint?.effective_date !== intent.effective_date)) { unresolved = true; continue; }
-    const journalId = matches[0]!.id!;
+    const journalId = intent.journal_id ?? matches[0]!.id!;
     let check: JournalCheck;
     try {
       check = await checkLoggedJournal(reader, key, { journal_id: journalId, document_number: intent.document_number, broker_net_cents: intent.journal_broker_net_cents, postings: intent.postings, effective_date: intent.effective_date }, false);
@@ -805,9 +836,9 @@ export async function recoverUsdPoolIntents(
     if (upserts.length > 0) store.upsert(upserts);
     if (removals.length > 0) store.remove(removals);
   } catch {
-    return { ok: false, code: "usd_pool_uncertain_outcome" };
+    return uncertain();
   }
-  if (unresolved) return { ok: false, code: "usd_pool_uncertain_outcome" };
+  if (unresolved) return uncertain();
   if (deletedCheckpointId !== undefined) return deletedCheckpointFailure(deletedCheckpointId);
   return { ok: true, value: { committed: recovered, dropped } };
 }

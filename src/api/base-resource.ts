@@ -4,35 +4,9 @@ import type { ApiFile, ApiResponse, PaginatedResponse } from "../types/api.js";
 import { Cache } from "../cache.js";
 import { log } from "../logger.js";
 import { reportProgress } from "../progress.js";
-import type { AuditEntityType } from "../audit-log.js";
-import {
-  classifyMutationFailure,
-  isMutationIndeterminate,
-  MutationIndeterminateError,
-  type MutationOperation,
-} from "../mutation-outcome.js";
+import { resourceWriter, rikReader, type RikReader } from "./rik-write.js";
 
 export const cache = new Cache(300);
-
-const MUTATION_ENTITY_BY_PATH = {
-  "/clients": "client",
-  "/products": "product",
-  "/journals": "journal",
-  "/transactions": "transaction",
-  "/sale_invoices": "sale_invoice",
-  "/purchase_invoices": "purchase_invoice",
-} as const satisfies Record<string, AuditEntityType>;
-const KNOWN_MUTATION_CACHE_PREFIXES = new Set<string>(
-  Object.keys(MUTATION_ENTITY_BY_PATH),
-);
-
-function safelyIsMutationIndeterminate(error: unknown): boolean {
-  try {
-    return isMutationIndeterminate(error);
-  } catch {
-    return false;
-  }
-}
 
 export interface ListParams {
   page?: number;
@@ -137,10 +111,13 @@ function validatePage<T>(response: unknown, requestedPage: number, pinnedLastPag
 }
 
 export class BaseResource<T> {
-  constructor(
-    protected client: HttpClient,
-    protected basePath: string,
-  ) {}
+  protected readonly client: RikReader;
+  protected readonly writer: ReturnType<typeof resourceWriter>;
+
+  constructor(client: HttpClient, protected readonly basePath: string) {
+    this.client = rikReader(client);
+    this.writer = resourceWriter(client, basePath, prefix => this.invalidateCache(prefix));
+  }
 
   get connectionFingerprint(): string {
     return this.client.connectionFingerprint;
@@ -177,76 +154,6 @@ export class BaseResource<T> {
   /** Drop only the cached `get(id)` of one record, so the next `get(id)` reads it live; list caches stay. */
   invalidateItemCache(id: number): void {
     cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
-  }
-
-  protected async mutate<R>(
-    operation: MutationOperation,
-    entityId: number | undefined,
-    businessKey: string,
-    affectedPatterns: readonly string[],
-    request: () => Promise<R>,
-    nextAction?: string,
-  ): Promise<R> {
-    try {
-      const result = await request();
-      for (const pattern of new Set(affectedPatterns)) {
-        this.invalidateCache(pattern);
-      }
-      return result;
-    } catch (error) {
-      if (safelyIsMutationIndeterminate(error)) {
-        const invalidatedPatterns = new Set<string>();
-        for (const pattern of affectedPatterns) {
-          if (invalidatedPatterns.has(pattern)) continue;
-          this.invalidateCache(pattern);
-          invalidatedPatterns.add(pattern);
-        }
-
-        try {
-          const declaredPatterns = (error as { affectedCaches?: unknown }).affectedCaches;
-          if (Array.isArray(declaredPatterns)) {
-            for (const pattern of declaredPatterns) {
-              if (
-                typeof pattern !== "string" ||
-                !KNOWN_MUTATION_CACHE_PREFIXES.has(pattern) ||
-                invalidatedPatterns.has(pattern)
-              ) {
-                continue;
-              }
-              this.invalidateCache(pattern);
-              invalidatedPatterns.add(pattern);
-            }
-          }
-        } catch {
-          throw error;
-        }
-        throw error;
-      }
-
-      // 5xx / 408 / network / unknown failures may have committed server-side;
-      // only a 4xx rejection (except 408) is a definitive "nothing written".
-      if (classifyMutationFailure(error) === "indeterminate") {
-        for (const pattern of new Set(affectedPatterns)) {
-          this.invalidateCache(pattern);
-        }
-        const entity = MUTATION_ENTITY_BY_PATH[
-          this.basePath as keyof typeof MUTATION_ENTITY_BY_PATH
-        ];
-        if (!entity) throw error;
-        throw new MutationIndeterminateError({
-          operation,
-          entity,
-          entityId,
-          businessKey,
-          affectedCaches: [...affectedPatterns],
-          cause: error,
-          nextAction: nextAction ??
-            `Re-read ${entity} state for business key "${businessKey}" before deciding whether to retry; do not repeat the mutation blindly.`,
-        });
-      }
-
-      throw error;
-    }
   }
 
   private listCacheKey(params?: ListParams): string {
@@ -474,33 +381,15 @@ export class BaseResource<T> {
   }
 
   async create(data: Partial<T>): Promise<ApiResponse> {
-    return this.mutate(
-      "create",
-      undefined,
-      `${this.basePath}:create`,
-      [this.basePath],
-      () => this.client.post<ApiResponse>(this.basePath, data),
-    );
+    return this.writer.write({ action: "create", body: data });
   }
 
   async update(id: number, data: Partial<T>): Promise<ApiResponse> {
-    return this.mutate(
-      "update",
-      id,
-      `${this.basePath}:${id}`,
-      [this.basePath],
-      () => this.client.patch<ApiResponse>(`${this.basePath}/${id}`, data),
-    );
+    return this.writer.write({ action: "update", id, body: data });
   }
 
   async delete(id: number): Promise<ApiResponse> {
-    return this.mutate(
-      "delete",
-      id,
-      `${this.basePath}:${id}`,
-      [this.basePath],
-      () => this.client.delete<ApiResponse>(`${this.basePath}/${id}`),
-    );
+    return this.writer.write({ action: "delete", id });
   }
 
   // === User-uploaded source document (document_user) ===
@@ -514,26 +403,11 @@ export class BaseResource<T> {
   }
 
   async uploadDocument(id: number, name: string, contents: string): Promise<ApiResponse> {
-    return this.mutate(
-      "upload",
-      id,
-      `${this.basePath}:${id}:document_user`,
-      [this.basePath],
-      () => this.client.request<ApiResponse>(`${this.basePath}/${id}/document_user`, {
-        method: "PUT",
-        body: { name, contents },
-      }),
-    );
+    return this.writer.write({ action: "upload", id, body: { name, contents } });
   }
 
   async deleteDocument(id: number): Promise<ApiResponse> {
-    return this.mutate(
-      "delete",
-      id,
-      `${this.basePath}:${id}:document_user`,
-      [this.basePath],
-      () => this.client.delete<ApiResponse>(`${this.basePath}/${id}/document_user`),
-    );
+    return this.writer.write({ action: "deleteDocument", id });
   }
 
   // restore/reactivate is only supported by clients and products — implemented in those subclasses

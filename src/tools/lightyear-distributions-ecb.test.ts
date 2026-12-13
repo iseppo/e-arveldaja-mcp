@@ -283,12 +283,30 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     expect(env.store.records).toEqual([]);
   });
 
-  it("single-file rules mode: a retained USD distribution is usd_pool_unavailable, not booked unlogged", async () => {
-    loadStatement([NVDA_DIVIDEND]);
+  it.each([["EUR", EUR_DIVIDEND], ["USD", NVDA_DIVIDEND]] as const)("single-file rules mode: holds %s and explains migration", async (_, row) => {
+    loadStatement([row]);
     const env = setup({ store: memoryUsdPoolStore([], { unavailable: true }) });
     const dry = await env.run({ fx_source: "ecb", dry_run: true });
     expect(dry.payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "usd_pool_unavailable" } });
+    expect(dry.result.content[0]?.text).toContain("EARVELDAJA_RULES_DIR");
     expect(env.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["statement.csv", "AccountStatement-LY-OTHER123-2026-10-01_2026-10-31_en.csv"])("blocks earlier USD drafts on zero-bookable preview and execute from %s", async name => {
+    loadStatement([NVDA_DIVIDEND]);
+    const journals: Journal[] = [];
+    const env = setup({ journals });
+    const dry = await env.run({ fx_source: "ecb", dry_run: true });
+    await env.run({ fx_source: "ecb", dry_run: false, plan_handle: dry.payload.plan_handle });
+    journals.push(await env.api.journals.get(9001));
+    const path = "/tmp/" + name;
+    mockedResolveFileInput.mockResolvedValue({ path });
+    for (const dry_run of [true, false]) {
+      const { payload } = await env.run({ file_path: path, dry_run });
+      expect(payload.blocked_journal_ids).toEqual([9001]);
+      expect(payload.next_actions).toBeUndefined();
+    }
+    expect(env.create).toHaveBeenCalledOnce();
   });
 
   it("review wpc 4: after an approved opening a NEW pre-opening distribution is held usd_pool_before_opening; a booked one stays a duplicate", async () => {

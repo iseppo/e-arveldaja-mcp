@@ -3,6 +3,7 @@ import { join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "@babel/parser";
 import { literal, memberName, moduleFiles, walk } from "./architecture-ast.js";
+import { rikWriteViolations } from "./check-rik-writes.js";
 
 type Graph = Map<string, Set<string>>;
 type Snapshot = {
@@ -147,12 +148,14 @@ export function violations(result: ReturnType<typeof inspect>, baseline: Snapsho
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const graph = readGraph(moduleFiles("src", ".ts"), "dist");
+  const files = moduleFiles("src", ".ts");
+  const graph = readGraph(files, "dist");
   const result = inspect(graph);
   const edges = [...graph.runtime.values()].reduce((total, targets) => total + targets.size, 0);
   console.log(`${graph.runtime.size} modules, ${edges} static edges, ${result.snapshot.cycles.length} cyclic groups`);
   const baseline = JSON.parse(readFileSync(new URL("./architecture-baseline.json", import.meta.url), "utf8"));
   const errors = violations(result, baseline);
+  for (const file of files) errors.push(...rikWriteViolations(file, readFileSync(join("src", file), "utf8")));
   if (errors.length) {
     console.error(errors.join("\n"));
     process.exitCode = 1;

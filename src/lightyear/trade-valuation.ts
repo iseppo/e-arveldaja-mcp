@@ -5,6 +5,7 @@ import {
   poolFrontier,
   poolKeyId,
   poolRecordsFor,
+  statementReferences,
   projectPool,
   usdCentsToEurCents,
   validateUsdPool,
@@ -34,7 +35,7 @@ import { statementPoolEvents } from "./statement-events.js";
 import { statementDay } from "./conversion-reservations.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { replayFrozenFx, type EcbRateRecord, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
-import { loadPoolRecords } from "./pool-records.js";
+import { loadPoolRecords, statementEventHold } from "./pool-records.js";
 import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
 import { checkMixedSeconds, poolSourceDigest } from "./pool-statement.js";
 
@@ -187,7 +188,7 @@ export async function valuePoolTrades(params: {
   if (params.key === null) return reviewAll("usd_pool_account_unknown");
   const key = params.key;
   const loaded = await loadPoolRecords(params.api, params.store, key, params.inLock);
-  if (!loaded.ok) return reviewAll(loaded.code, loaded.deletedCheckpointId !== undefined ? loaded.detail : undefined);
+  if (!loaded.ok) return reviewAll(loaded.code, loaded.eventJournalIssue || loaded.deletedCheckpointId !== undefined ? loaded.detail : undefined);
   const view = poolRecordsFor(loaded.records, key);
   // A journal-free conversion has no LY: journal to mark it booked: its committed pool event does.
   const recordedFree = new Set(view.events.filter(event => event.state === "committed" && event.journal_id === null && event.kind === "conversion_out").map(event => event.ref));
@@ -209,13 +210,13 @@ export async function valuePoolTrades(params: {
   const preBlocked = new Map<string, FxReviewCode>();
   // The frontier protects carrying values. Inflows do not advance it, and
   // replay stops before the last command, so check identity independently.
-  const loggedIds = new Map(view.events.map(event => [event.ref, event.journal_id]));
+  const logged = statementReferences(loaded.records);
   for (const subject of subjects) {
     const order = eventOrder(subject.ref, subject.ts);
     if (frontier !== null && compareOrder(order, frontier.order) <= 0) {
       preBlocked.set(subject.ref, compareOrder(order, openingOrder) <= 0 ? "usd_pool_before_opening" : "usd_pool_backdated_event");
-    } else if (loggedIds.has(subject.ref)) {
-      preBlocked.set(subject.ref, "usd_pool_event_mismatch");
+    } else if (logged.has(subject.ref)) {
+      preBlocked.set(subject.ref, logged.get(subject.ref)?.state === "intent" ? "usd_pool_uncertain_outcome" : "usd_pool_event_mismatch");
     } else if (mixed !== null && subject.ts >= mixed) {
       preBlocked.set(subject.ref, "usd_pool_ambiguous_order");
     } else if (poolSourceDigest(statement.rows, subject.ref) === null) {
@@ -279,7 +280,9 @@ export async function valuePoolTrades(params: {
   // A retry of the logged relief itself is held before replay. Identify only
   // its own journal, without inferring deletion from a missing duplicate.
   const projectedReason = (ref: string, code: FxReviewCode) => {
-    const id = loggedIds.get(ref);
+    const prior = logged.get(ref);
+    if (prior && code === "usd_pool_uncertain_outcome") return statementEventHold(prior);
+    const id = prior?.journal_id;
     return fxReason(code, (code === "usd_pool_backdated_event" || code === "usd_pool_event_mismatch") && id != null ? eventJournalGuidance(id) : undefined);
   };
   for (const projected of projectPool(snapshot ?? emptySnapshot(), [...tradeCommands, ...conversionCommands])) {

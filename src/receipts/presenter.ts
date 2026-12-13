@@ -3,6 +3,7 @@ import { toolError } from "../tool-error.js";
 import { describeIntakePostings } from "../documents/duplicate-evidence.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { boundedRecoveryList } from "./recovery-list.js";
+import { bankRecovery } from "./bank-recovery.js";
 import { roundMoney } from "../money.js";
 import { decimalShiftWarning } from "../ocr-decimal-shift.js";
 import { cappedWarnings, createOperationSummary, type OperationSummaryV1 } from "../operation-summary.js";
@@ -625,11 +626,11 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     const partial = row.bank_partial;
     if (partial.register_attempted) {
       blockers.push({ item_id: `invoice-${row.created_invoice?.id}`, code: partial.category, severity: "blocker",
-        message: `Invoice ${row.created_invoice?.id} is confirmed. Check transaction ${partial.transaction_id}, its client and payment link before any further action. The bank result is uncertain. Do not retry automatically.` });
+        message: `Invoice ${row.created_invoice?.id} is confirmed. Check transaction ${partial.transaction_id}, its client and payment link. ${bankRecovery(partial)} Do not retry automatically.` });
       continue;
     }
     blockers.push({ item_id: `invoice-${row.created_invoice?.id}`, code: partial.category, severity: "blocker",
-      message: `Invoice ${row.created_invoice?.id} retained unlinked; transaction ${partial.transaction_id} held (${partial.changed_fields.join(", ")}). ${partial.client_update ? `Client changed from ${partial.client_update.from} to ${partial.client_update.to}.` : partial.mutation_may_have_occurred ? "Client update may have occurred." : "No bank client update occurred."} Fresh review required; do not retry automatically.` });
+      message: `Invoice ${row.created_invoice?.id} retained unlinked. Transaction ${partial.transaction_id} held (${partial.changed_fields.join(", ")}). ${bankRecovery(partial)} Fresh review required. Do not retry automatically.` });
   }
   const recoveryEnd = blockers.length;
   if (!dryRun && summary.failed > 0) {
@@ -741,7 +742,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
         recovery.push(`${partial.created_invoice_id ?? `row ${index + 1} (ID unknown)`} ${partial.cleanup}`);
       }
       if (row.bank_partial) {
-        recovery.push(`${row.created_invoice?.id ?? `row ${index + 1}`} ${row.bank_partial.register_attempted ? "link uncertain" : "unlinked"}, check transaction ${row.bank_partial.transaction_id} and client`);
+        recovery.push(`${row.created_invoice?.id ?? `row ${index + 1}`}, check transaction ${row.bank_partial.transaction_id} and client. ${bankRecovery(row.bank_partial)}`);
       }
     }
     const { list, omitted } = boundedRecoveryList(recovery);

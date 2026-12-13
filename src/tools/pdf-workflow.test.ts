@@ -2398,6 +2398,12 @@ describe("extract_pdf_invoice currency-equivalent cross-check (F-CURRENCY-EQUIVA
   });
 });
 
+it("validates the full line amount and VAT on unit-price-only purchase rows", () => {
+  const items = [{ amount: 2, unit_net_price: 50, vat_rate_dropdown: "24" }];
+  expect(validateInvoiceData({ items, total_net: 100, total_vat: 24, total_gross: 124 }).valid).toBe(true);
+  expect(validateInvoiceData({ items, total_net: 100, total_vat: 23, total_gross: 123 }).warnings.join(" ")).toContain("per-item VAT (24)");
+});
+
 describe("validateInvoiceData — foreign VAT shape", () => {
   const items = JSON.stringify([{ total_net_price: 90 }]);
   const warningsFor = (vat_no: string) => validateInvoiceData({ total_net: 90, total_vat: 0, total_gross: 90, items, vat_no } as never).warnings.join("\n");

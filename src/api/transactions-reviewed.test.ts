@@ -3,6 +3,7 @@ import { TransactionsApi, TransactionMaterialDriftError } from "./transactions.a
 import { cache } from "./base-resource.js";
 import { snapshotBankTransaction, snapshotLinkedInvoice } from "../banking/transaction-material-snapshot.js";
 import type { Transaction } from "../types/api.js";
+import { HttpError } from "../http-client.js";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -40,6 +41,50 @@ function fixture() {
     changeTx: (patch: Partial<Transaction>) => { tx = { ...tx, ...patch }; },
     changeInvoice: (patch: any) => { invoice = { ...invoice, ...patch }; } };
 }
+
+it.each(["payer", "invoice", "readback"] as const)("rechecks the ordinary linked confirm after awaiting %s", async scenario => {
+  const f = fixture();
+  f.changeTx({ clients_id: scenario === "payer" ? 42 : null });
+  if (scenario === "payer") f.afterInvoiceRead.mockImplementation(() => f.changeTx({ clients_id: 93 }));
+  if (scenario === "invoice") f.afterClientWrite.mockImplementation(() => f.changeInvoice({ clients_id: 93 }));
+  if (scenario === "readback") f.afterClientWrite.mockImplementation(() => f.http.get.mockRejectedValueOnce(new Error("lost")));
+  await expect(f.api.confirm(1, [{ related_table: "purchase_invoices", related_id: 51, amount: 100 }]))
+    .rejects.toMatchObject({ category: "transaction_material_drift", register_attempted: false,
+      mutation_occurred: scenario !== "payer" });
+  expect(f.http.patch.mock.calls.map(([path]: string[]) => path)).toEqual(scenario === "payer" ? [] : ["/transactions/1"]);
+});
+
+it.each(["conflict", "timeout"] as const)("keeps the successful client write and actual register attempt after %s", async scenario => {
+  const f = fixture();
+  f.afterClientWrite.mockImplementation(() => f.http.patch.mockImplementationOnce(() => {
+    if (scenario === "conflict") f.changeTx({ status: "CONFIRMED" });
+    throw new HttpError("failed", scenario === "conflict" ? 409 : "network", "PATCH", "/transactions/1/register");
+  }));
+  await expect(f.run()).rejects.toMatchObject({
+    register_attempted: true, mutation_occurred: true, client_update: { from: 7, to: 42, outcome: "updated" },
+    rollback: scenario === "conflict" ? "skipped" : "not_attempted",
+    observed_status: scenario === "conflict" ? "CONFIRMED" : "PROJECT",
+  });
+  expect(f.http.patch).toHaveBeenCalledTimes(2);
+});
+
+it("refuses a stable but incorrect invoice ID before writing a client", async () => {
+  const f = fixture();
+  f.changeInvoice({ id: 52 });
+  f.changeTx({ clients_id: null });
+  await expect(f.api.confirm(1, [{ related_table: "purchase_invoices", related_id: 51, amount: 100 }]))
+    .rejects.toMatchObject({ category: "transaction_material_drift", invoice_key: "purchase_invoices:51" });
+  expect(f.http.patch).not.toHaveBeenCalled();
+});
+
+it("reports an explicit client replacement when register times out", async () => {
+  const f = fixture();
+  f.changeTx({ clients_id: 42 });
+  f.http.patch.mockRejectedValueOnce(new HttpError("timeout", "network", "PATCH", "/transactions/1/register"));
+  await expect(f.api.confirm(1, [{ related_table: "purchase_invoices", related_id: 51, amount: 100 }], {
+    clientWriteBaseline: f.options.expectedTransaction, expectedClientsId: 42,
+  })).rejects.toMatchObject({ registration: "unknown", mutation_occurred: true, client_update: { from: 7, to: 42 } });
+});
 
 it("reviewed confirm preserves nominal/base FX and the exact approved reassignment", async () => {
   const f = fixture();

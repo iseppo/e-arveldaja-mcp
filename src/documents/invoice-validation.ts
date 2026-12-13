@@ -1,6 +1,7 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { parseJsonObjectArray } from "../tools/crud/shared.js";
 import { roundMoney } from "../money.js";
+import { asNumber, purchaseItemNet, purchaseItemPricesConflict } from "../purchase-invoice-readback-numbers.js";
 import { isForeignVatShape, isValidEeRegistryCode, isValidEeVatNumber } from "../document-identifiers.js";
 import { toIsoDate } from "../tools/receipt-extraction.js";
 import { ESTONIAN_VAT_METADATA, standardVatRateOn } from "../estonian-tax-rules.js";
@@ -54,8 +55,19 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
   if (!Array.isArray(parsed)) {
     return { valid: false, errors: ["items must be a JSON array"], warnings: [] };
   }
-  const parsedItems = parsed as Array<{
+  const rows = parsed.map(row => ({ ...row }));
+  for (const [index, row] of rows.entries()) {
+    for (const key of ["total_net_price", "unit_net_price", "amount"]) {
+      if (row[key] == null) continue;
+      row[key] = asNumber(row[key]);
+      if (!Number.isFinite(row[key])) errors.push(`Item ${index + 1}: ${key} must be a finite number.`);
+    }
+  }
+  if (errors.length) return { valid: false, errors, warnings };
+  const parsedItems = rows as Array<{
     total_net_price?: number;
+    unit_net_price?: number;
+    amount?: number;
     vat_rate_dropdown?: string;
     custom_title?: string;
   }>;
@@ -73,7 +85,7 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
 
   // Check item totals sum to invoice net
   if (parsedItems.length > 0) {
-    const itemNetSum = roundMoney(parsedItems.reduce((s, i) => s + (i.total_net_price ?? 0), 0));
+    const itemNetSum = roundMoney(parsedItems.reduce((s, i) => s + (purchaseItemNet(i) ?? 0), 0));
     const netDiff = Math.abs(itemNetSum - total_net);
     if (netDiff > 0.02) {
       errors.push(`Item net sum (${itemNetSum}) does not match invoice net (${total_net}) (diff: ${netDiff.toFixed(2)})`);
@@ -126,8 +138,10 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
     if (item.total_net_price !== undefined && item.total_net_price < 0) {
       warnings.push(`Item ${idx + 1}: negative net price ${item.total_net_price}`);
     }
-    if (item.total_net_price !== undefined && rate !== undefined) {
-      computedItemVat += item.total_net_price * (rate / 100);
+    if (purchaseItemPricesConflict(item)) errors.push(`Item ${idx + 1}: quantity × unit price differs from the line net.`);
+    const net = purchaseItemNet(item);
+    if (net !== undefined && rate !== undefined) {
+      computedItemVat += net * (rate / 100);
       itemVatInputs++;
     }
   }

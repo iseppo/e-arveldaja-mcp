@@ -306,13 +306,18 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 
 the review warnings in `summary.warnings`
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->) are never booked by execute; explain each by its `code`:
+  - `source_iban_conflict` or `mirror_iban_conflict` means the account details conflict. Check both statements and the linked journal if present. Keep both rows on hold. Choosing a target manually cannot resolve conflicting evidence.
   - `own_account_not_bookable`: the counterparty IBAN is one of the company's own bank accounts, but that account has no accounting dimension, so nothing can be booked to it. The owner adds the dimension in e-arveldaja, then re-run the dry run.
   - `unregistered_iban_needs_mirror`: the counterparty is the company itself, but its IBAN is not a registered own bank account (an own account not set up in e-arveldaja, or a provider's pooled top-up account such as Wise). It books automatically once the other account's matching row exists: import that account's statement, then re-run the dry run.<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
  If the other account is set up in e-arveldaja, the owner confirms it, and no statement will follow, confirm the row inline against that account after approval (`confirm_transaction` with `block_on_duplicate: true`). An own account not set up in e-arveldaja has nothing to confirm against; the owner adds it first.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
-  - `camt_marker_unverified`: the stored CAMT marker fails its check, so direction and counterparty are unproven; compare the row with the bank statement before doing anything.
+  - `camt_marker_unverified` means the marker does not prove direction or counterparty. Check the original bank statement, amount, date, parties and possible duplicates with the owner. Never guess from the stored type.<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
+Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
+
+ If `confirm_transaction` returned a `camt_review_digest`, obtain explicit owner approval for that exact row and distribution before passing the digest with the unchanged distribution. No client changes. Verify the resulting journal against the statement. A new digest requires a new review. If the duplicate check is incomplete or a matching journal exists, stop and inspect both bank accounts. Never bypass the hold by changing the distribution or dropping the digest.
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
   - <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `reconcile_bank_transactions`, and none of these is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 

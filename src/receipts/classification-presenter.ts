@@ -7,6 +7,7 @@ import { PlanStoreError } from "../plan-store.js";
 import type { CompactReviewItem, CompactWarning } from "../operation-outcome.js";
 import { currentToolProfile, isToolVisibleForProfile } from "../tool-profile.js";
 import { boundedRecoveryList } from "./recovery-list.js";
+import { bankRecovery } from "./bank-recovery.js";
 import type { PartialClassificationMutation } from "./classification-types.js";
 import type {
   ApplyClassificationsResult,
@@ -105,9 +106,11 @@ function partitionWarnings(result: UnmatchedAnalysisResult): CompactWarning[] {
         message: `${result.invoiceMatched.length} transaction(s) may pay an open invoice and were not classified; reconcile them with reconcile_bank_transactions mode="suggest" (${invoiceList(result.invoiceMatched)}${result.invoiceMatched.length > 5 ? "; …" : ""})`,
       }]
     : [];
+  const selfIban = (row: UnmatchedAnalysisResult["ownTransfers"][number]) => row.reasons.includes("counterparty_iban_is_source");
   const lists: Array<[string, Array<{ transaction_id: number }>, string]> = [
     ["already_booked", result.alreadyBooked, "already booked by a journal carrying their bank reference; verify, then delete the PROJECT row"],
-    ["own_transfers", result.ownTransfers, "transfers between own accounts; reconcile with reconcile_bank_transactions mode=\"inter_account_dry_run\""],
+    ["counterparty_iban_is_source", result.ownTransfers.filter(selfIban), "show the source account as counterparty. Verify the statement and correct the row before booking"],
+    ["own_transfers", result.ownTransfers.filter(row => !selfIban(row)), "transfers between own accounts; reconcile with reconcile_bank_transactions mode=\"inter_account_dry_run\""],
     ["possible_duplicates", result.possibleDuplicates, "may already be booked by a journal; compare before deleting or classifying"],
   ];
   warnings.push(...lists
@@ -422,6 +425,7 @@ export function renderApplyClassificationsCompact(
   const { dryRun, summary: statusSummary, results } = result;
   const partialMutationCount = results.reduce(
     (total, group) => total + (group.partial_mutations?.length ?? 0) + (group.creation_partial ? 1 : 0)
+      + (group.linked_pairs?.length && !group.partial_mutations?.length && !group.creation_partial ? 1 : 0)
       + (group.direct_partials?.length ?? 0),
     0,
   );
@@ -438,6 +442,13 @@ export function renderApplyClassificationsCompact(
   // invoice with an incomplete downstream mutation) and processing failures.
   const blockers: CompactReviewItem[] = [];
   for (const group of results) {
+    if (group.linked_pairs?.length) {
+      const { list, omitted } = boundedRecoveryList(group.linked_pairs.map(pair => `transaction ${pair.transaction_id} → invoice ${pair.invoice_id}`));
+      blockers.push({
+        item_id: String(group.linked_pairs[0]!.transaction_id), code: "classification_already_confirmed", severity: "blocker",
+        message: `Already confirmed: ${list}. ${omitted ? `${omitted} further pairs omitted. ` : ""}Do not repeat these bookings.`,
+      });
+    }
     for (const item of group.direct_partials ?? []) {
       blockers.push({
         item_id: String(item.transaction_id), code: "classification_direct_partial", severity: "blocker",
@@ -465,7 +476,7 @@ export function renderApplyClassificationsCompact(
       blockers.push({
         item_id: `invoice-${partial.created_invoice_id}`,
         code: partial.category,
-        message: `Transaction ${partial.attempted_transaction_id}: ${partial.failed_stage} left invoice ${partial.created_invoice_id} (${partial.created_invoice_status}) in an incomplete state. ${partial.changed_fields?.length ? `Changed: ${partial.changed_fields.join(", ")}. ` : ""}${partial.bank_partial?.client_update ? `Client changed from ${partial.bank_partial.client_update.from} to ${partial.bank_partial.client_update.to}. ` : ""}${partialMutationNextAction(partial)}`,
+        message: `Transaction ${partial.attempted_transaction_id}: ${partial.failed_stage} left invoice ${partial.created_invoice_id} (${partial.created_invoice_status}) in an incomplete state. ${partial.changed_fields?.length ? `Changed: ${partial.changed_fields.join(", ")}. ` : ""}${partial.bank_partial ? bankRecovery(partial.bank_partial) + " " : ""}${partialMutationNextAction(partial)}`,
         severity: "blocker",
       });
     }
@@ -474,11 +485,12 @@ export function renderApplyClassificationsCompact(
     for (const group of results.filter(candidate => candidate.status === "failed")) {
       if (group.creation_partial) {
         const { created_invoice_id: id, cleanup } = group.creation_partial;
+        const attempted = group.creation_partial.attempted_transaction_id ?? (group.transactions.length === 1 ? group.transactions[0] : undefined);
         blockers.push({
-          item_id: id ? `invoice-${id}` : `classification-${group.transactions[0]}`,
+          item_id: id ? `invoice-${id}` : `classification-${attempted ?? "unknown"}`,
           code: "classification_creation_partial",
           severity: "blocker",
-          message: (id === undefined
+          message: (attempted ? `Transaction ${attempted}. ` : "") + (id === undefined
             ? "Invoice creation may have succeeded. Check the supplier, date and amount against existing invoices."
             : `Invoice ${id} follow-up failed (cleanup ${cleanup}). ` + (cleanup === "deleted"
               ? "The draft was deleted. Resolve the cause and obtain fresh approval."
@@ -586,8 +598,9 @@ export function renderApplyClassificationsCompact(
     const entries = results.flatMap(group => {
       const partial = group.creation_partial;
       const rows = (group.partial_mutations ?? []).map(item =>
-        `${item.created_invoice_id} ${item.created_invoice_status} (transaction ${item.attempted_transaction_id})`);
-      if (partial) rows.push(`${partial.created_invoice_id ?? "ID unknown"} ${partial.cleanup}`);
+        `${item.created_invoice_id} ${item.created_invoice_status} (transaction ${item.attempted_transaction_id})${item.bank_partial ? " " + bankRecovery(item.bank_partial) : ""}`);
+      if (partial) rows.unshift(`${partial.created_invoice_id ?? "ID unknown"} ${partial.cleanup} (transaction ${partial.attempted_transaction_id ?? "unknown"})`);
+      for (const pair of group.linked_pairs ?? []) rows.push(`Transaction ${pair.transaction_id} confirmed against invoice ${pair.invoice_id}`);
       if (group.direct_partials?.length) {
         rows.push(...group.direct_partials.map(directOutcome));
         for (const id of group.linked_transaction_ids ?? []) rows.push(`Transaction ${id} confirmed`);

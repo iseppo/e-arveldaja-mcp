@@ -278,10 +278,14 @@ async function dryRunHandle(operations: ReturnType<typeof makeOperations>["opera
   return handle;
 }
 
-it("R1: holds a later payment when transient history failure changes its approved account", async () => {
+it.each(["history drift", "unknown creation"])("retains the first payment when the second hits %s", async scenario => {
   const secondTransaction = withSignedCamtMarker({ ...SAAS_TX_UNSIGNED, id: 43, date: "2026-03-23" }, "DBIT");
   const created = new Map<number, PurchaseInvoice>();
   const create = vi.fn(async (model: CreatePurchaseInvoiceData, vat: number, gross: number, registered: boolean) => {
+    if (created.size && scenario === "unknown creation") throw new MutationIndeterminateError({
+      operation: "create", entity: "purchase_invoice", businessKey: "test", affectedCaches: [],
+      cause: new Error("Missing ID"), nextAction: "Check invoices",
+    });
     const invoice = fixturePurchaseReadback(model, vat, gross, registered, 9001 + created.size);
     created.set(invoice.id!, invoice);
     return { ...invoice };
@@ -298,7 +302,7 @@ it("R1: holds a later payment when transient history failure changes its approve
       createAndSetTotals: create,
       get: vi.fn(async (id: number) => {
         if (created.has(id)) return { ...created.get(id)! };
-        if (id === 88 && created.size > 0) throw new HttpError("temporary failure", 503, "GET", "/purchase_invoices/88");
+        if (scenario === "history drift" && id === 88 && created.size > 0) throw new HttpError("temporary failure", 503, "GET", "/purchase_invoices/88");
         return id === 88 ? latest : older;
       }),
       confirmWithTotals: vi.fn(async (id: number) => {
@@ -312,11 +316,14 @@ it("R1: holds a later payment when transient history failure changes its approve
   const result = await operations.applyClassifications({ classificationsJson: { groups: [group] }, execute: true, planHandle });
   if (!result.ok) throw new Error(result.error.code);
 
-  expect(create.mock.calls.map(([body]) => body.items[0]!.purchase_accounts_id)).toEqual([5230]);
+  expect(create.mock.calls.map(([body]) => body.items[0]!.purchase_accounts_id)).toEqual(scenario === "history drift" ? [5230] : [5230, 5230]);
   expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
   expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
   expect(result.value.results[0]).toMatchObject({ status: "failed", created_invoice_ids: [9001], linked_transaction_ids: [42] });
-  expect(result.value.results[0]!.notes.join(" ")).toContain("plan_drift");
+  const { summary } = renderApplyClassificationsCompact({ result: result.value, classificationsJson: { groups: [group] } });
+  if (scenario === "history drift") expect(result.value.results[0]!.notes.join(" ")).toContain("plan_drift");
+  else expect(summary.blockers).toContainEqual(expect.objectContaining({ item_id: "classification-43" }));
+  expect(summary.blockers).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/42.*9001/) }));
 });
 
 it("A7: supplier history on retained earnings creates no purchase invoice, in preview or execute (Astra rr1)", async () => {
@@ -457,6 +464,14 @@ describe("M4 material boundary matrix", () => {
     if (!result.ok) throw new Error(result.error.code);
     expect(result.value.results[0]!.status).toBe("applied");
     expect(api.transactions.confirm).toHaveBeenCalledWith(42, expect.any(Array), expect.objectContaining({ expectedTransaction: expect.objectContaining({ id: 42, trusted_direction: "outgoing" }), expectedLinkedInvoices: { "purchase_invoices:9001": expect.objectContaining({ id: 9001, clients_id: 7, status: "CONFIRMED" }) } }));
+  });
+  it("does not claim PROJECT after status drift in the final API guard", async () => {
+    const { operations, api } = makeSaasOperations(SAAS_TX, { allowWrites: true });
+    const handle = await dryRunHandle(operations, [saasGroup()]);
+    api.transactions.confirm.mockRejectedValue(new TransactionMaterialDriftError(42, ["status"]));
+    const result = await operations.applyClassifications({ classificationsJson: { groups: [saasGroup()] }, execute: true, planHandle: handle });
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.results[0]!.partial_mutations![0]!.transaction_status).toBe("UNKNOWN");
   });
   it("preserves a confirmed invoice and exact own bank client update on final API drift", async()=>{
     const {operations,api}=makeSaasOperations(SAAS_TX,{allowWrites:true});
@@ -1450,6 +1465,15 @@ describe("classification operations — ledger context (F6)", () => {
     expect(outcome.value.groups[0]!.suggested_booking.source).not.toBe("transaction_history");
   });
 
+  it("holds the source IBAN without offering expense classification or another target", async () => {
+    const transfer = camtRow({ id: 33, amount: 900, date: "2026-09-14", direction: "DBIT", name: "Näide OÜ", iban: OWN_LHV });
+    const { operations } = ledgerOperations({ rows: [transfer] });
+    const result = await analyze(operations);
+    expect(result.groups).toEqual([]);
+    expect(result.ownTransfers).toEqual([expect.objectContaining({ transaction_id: 33, target_dimension_id: null,
+      reasons: ["counterparty_iban_is_source"], next_action: expect.stringContaining("bank statement") })]);
+  });
+
   it("a row paying an own bank account without a dimension is an own transfer for review, never a group or a name-inferred target", async () => {
     const SAVINGS = "EE470000000000000999";
     const transfer = camtRow({ id: 3, amount: 900, date: "2026-09-14", direction: "DBIT", name: "Näide OÜ", iban: SAVINGS });
@@ -1666,6 +1690,39 @@ describe("classification operations — ledger context (F6)", () => {
       expect(messages).toContain("Never retry automatically");
       expect(messages).not.toContain("Re-preview before retrying");
       expect(api.transactions.confirm).toHaveBeenCalledTimes(operation === "confirm" ? 2 : 1);
+    });
+
+    it.each([61, 62])("keeps a direct rejection of %i alongside completed bookings in either order", async failed => {
+      const history = kassaHistory([[1010, 391], [1010, 391]]);
+      const rows = payments().map(row => ({ ...row, clients_id: 77 }));
+      const { api, operations } = historyOperations({
+        rows: [...rows, ...history.transactions], journals: history.journals, accounts: KASSA_ACCOUNTS, allowWrites: true,
+      });
+      const classificationsJson = { groups: (await analyze(operations)).groups };
+      const dry = await operations.applyClassifications({ classificationsJson });
+      if (!dry.ok) throw new Error("dry run failed");
+      api.transactions.confirm.mockImplementation(async (id: number) => {
+        if (id === failed) throw new HttpError("HTTP 409", 409, "PATCH", `/transactions/${id}/register`);
+        return {};
+      });
+      const result = await operations.applyClassifications({ classificationsJson, execute: true, planHandle: dry.value.planHandle });
+      if (!result.ok) throw new Error(result.error.code);
+      const completed = failed === 61 ? 62 : 61;
+      expect(result.value.results[0]).toMatchObject({
+        status: "failed", linked_transaction_ids: [completed],
+        direct_partials: [{ transaction_id: failed, confirmation: "failed", automatic_retry_forbidden: true }],
+      });
+      const { summary } = renderApplyClassificationsCompact({ result: result.value, classificationsJson });
+      const messages = summary.blockers?.map(item => item.message).join(" ");
+      expect(messages).toContain(`Transaction ${failed} confirmation failed`);
+      expect(messages).toContain(`Already confirmed transactions: ${completed}`);
+      const many = Array.from({ length: 60 }, () => result.value.results[0]!);
+      const compact = renderApplyClassificationsCompact({ result: { ...result.value, results: many }, classificationsJson });
+      const abbreviated = compact.summary.blockers?.find(item => item.code === "classification_recovery_summary");
+      expect(abbreviated?.message).toContain(`Transaction ${failed} confirmation failed`);
+      expect(abbreviated?.message).toContain(`Transaction ${completed} confirmed`);
+      expect(messages).not.toContain("Re-preview before retrying");
+      expect(api.transactions.update).not.toHaveBeenCalled();
     });
 
     it("carries an upstream bank-account refusal into full and guided apply review", async () => {

@@ -1,10 +1,10 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import { checkDistributionCheckpoints, eventJournalGuidance, poolFrontier, poolKeyId, poolRecordsFor, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
+import { checkDistributionCheckpoints, eventJournalGuidance, poolFrontier, poolKeyId, poolRecordsFor, statementReferences, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
 import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
 import { isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
 import type { PendingPoolEvent } from "./projection-types.js";
 import { fxReason, moneyToSafeCents, type FxReviewReason } from "./fx.js";
-import { loadPoolRecords, poolHoldsForOrdinaryRows } from "./pool-records.js";
+import { loadPoolRecords, poolHoldsForOrdinaryRows, statementEventHold } from "./pool-records.js";
 import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
 import { toPoolStatementRows } from "./statement-events.js";
 import { poolSourceDigest } from "./pool-statement.js";
@@ -49,7 +49,7 @@ async function routeDistributionPool(params: {
   const key = params.key;
   const loaded = key === null ? { ok: false as const, code: "usd_pool_account_unknown" as const } : await loadPoolRecords(params.api, params.store, key, params.inLock);
   if (!loaded.ok || key === null) {
-    const guidance = "deletedCheckpointId" in loaded ? loaded.detail : undefined;
+    const guidance = "eventJournalIssue" in loaded || "deletedCheckpointId" in loaded ? loaded.detail : undefined;
     for (const d of candidates) review.set(d.row_index, fxReason(loaded.ok ? "usd_pool_account_unknown" : loaded.code, guidance));
   } else {
     const view = poolRecordsFor(loaded.records, key);
@@ -58,23 +58,23 @@ async function routeDistributionPool(params: {
     const rowsByIndex = new Map(params.rows.map(row => [row.row_index, row]));
     const poolRows = toPoolStatementRows(params.rows);
     const failure = await checkDistributionCheckpoints(params.api, key, view);
-    const loggedIds = new Map(view.events.map(e => [e.ref, e.journal_id]));
+    const logged = statementReferences(loaded.records);
     for (const d of candidates) {
       const ts = lightyearTimestampSeconds(rowsByIndex.get(d.row_index)?.date ?? "");
       if (ts === null) { review.set(d.row_index, fxReason("invalid_date")); continue; }
       const order = eventOrder(d.reference, ts);
       if (frontier !== null && compareOrder(order, frontier.order) <= 0) {
         const beforeOpening = openingOrder !== null && compareOrder(order, openingOrder) <= 0;
-        const id = loggedIds.get(d.reference);
+        const id = logged.get(d.reference)?.journal_id;
         review.set(d.row_index, fxReason(beforeOpening ? "usd_pool_before_opening" : "usd_pool_backdated_event",
           !beforeOpening && id != null ? eventJournalGuidance(id) : undefined));
         continue;
       }
       // A distribution inflow is already recorded even when no later
       // relief or checkpoint exists and its journal dropped out of the list.
-      if (loggedIds.has(d.reference)) {
-        const id = loggedIds.get(d.reference);
-        review.set(d.row_index, fxReason("usd_pool_event_mismatch", id != null ? eventJournalGuidance(id) : undefined));
+      const prior = logged.get(d.reference);
+      if (prior) {
+        review.set(d.row_index, statementEventHold(prior));
         continue;
       }
       if (failure) {

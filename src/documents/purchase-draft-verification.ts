@@ -4,13 +4,13 @@ import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals } from "../api/pu
 import { expectedPurchaseItems } from "./expected-purchase-items.js";
 import { applyPurchaseItemStructuralDefaults, classifyNonVatInvoiceForm } from "../tools/purchase-vat-defaults.js";
 import { parseVatRateDropdown, roundMoney } from "../money.js";
-import { asNumber, READBACK_MONEY_FIELDS, READBACK_NUMERIC_FIELDS } from "../purchase-invoice-readback-numbers.js";
+import { asNumber, chargedVatAgrees, numericPurchaseDraft, READBACK_MONEY_FIELDS, READBACK_NUMERIC_FIELDS, samePurchaseCents, verifiedPurchaseNets } from "../purchase-invoice-readback-numbers.js";
 
 /** sha256 of the canonical created draft (§5.5): what the owner approved and confirm compares before register. */
 export { draftFingerprint } from "../purchase-invoice-draft-fingerprint.js";
 
 /**
- * Field-aware equality: money within half a cent, other numeric fields exact, and every other field (invoice number,
+ * Field-aware equality: money in whole cents, unit prices and other numeric fields exact, and every other field (invoice number,
  * reference, IBAN, notes, titles, …) exact after trimming a string, never coerced to a number.
  */
 const sameValue = (key: string, expectedRaw: unknown, actualRaw: unknown): boolean => {
@@ -18,7 +18,7 @@ const sameValue = (key: string, expectedRaw: unknown, actualRaw: unknown): boole
     const expected = asNumber(expectedRaw);
     const actual = asNumber(actualRaw);
     if (typeof expected !== "number" || typeof actual !== "number") return false;
-    return READBACK_MONEY_FIELDS.has(key) ? Math.abs(expected - actual) < 0.005 : expected === actual;
+    return READBACK_MONEY_FIELDS.has(key) ? samePurchaseCents(expected, actual) : expected === actual;
   }
   if (typeof expectedRaw === "string" && typeof actualRaw === "string") return expectedRaw.trim() === actualRaw.trim();
   if (typeof expectedRaw === "object" && expectedRaw !== null && typeof actualRaw === "object" && actualRaw !== null) {
@@ -154,5 +154,10 @@ export function draftReadbackMismatches(
       : field === "unit_net_price" ? [roundMoney(net / (item.amount ?? 1))] : []);
     for (const key of recordMismatches(expected, actual, READBACK_ITEM_ALLOWED_TO_DIFFER, defaults)) fields.push(`items[${index}].${key}`);
   });
+  if (!fields.length) {
+    const numeric = numericPurchaseDraft(draft);
+    if (!verifiedPurchaseNets(numeric.items ?? [], numeric.net_price, { allowDerivedUnit: true })) fields.push("items");
+    if (isVatRegistered && !chargedVatAgrees(numeric.items ?? [], numeric.vat_price)) fields.push("vat_price");
+  }
   return fields;
 }

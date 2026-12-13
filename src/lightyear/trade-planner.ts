@@ -1,5 +1,5 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import { conflictsWithLoggedEvent, eventJournalGuidance, poolRecordsFor, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
+import { conflictsWithLoggedEvent, eventJournalGuidance, poolKeyId, statementReferences, USD_POOL_REVIEW_MESSAGES, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
 import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
 import { fxOutcomeKey, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
@@ -113,14 +113,16 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   // override its warning. Keep the original journal visible in either case.
   const loggedIds = new Map<string, number>();
   const key = input.poolKey;
-  if (key && (ownRefCandidates.size || existingRefs.size)) {
+  if (ownRefCandidates.size || existingRefs.size) {
     const journals = new Map(guard.journals.map(j => [j.id, j]));
-    for (const event of poolRecordsFor(input.store.read() ?? [], key).events) {
+    const records = input.store.read();
+    if (records === null) gainsWarnings.push(USD_POOL_REVIEW_MESSAGES.usd_pool_unavailable);
+    for (const event of statementReferences(records ?? []).values()) {
       if (event.journal_id === null) continue;
       if (ownRefCandidates.has(event.ref)) loggedIds.set(event.ref, event.journal_id);
       if (!existingRefs.has(event.ref)) continue;
       const current = journals.get(event.journal_id);
-      if (!current || conflictsWithLoggedEvent(event, current, "list")) {
+      if (!key || poolKeyId(key) !== poolKeyId(event.pool_key) || !current || conflictsWithLoggedEvent(event, current, "list")) {
         gainsWarnings.push(eventJournalGuidance(event.journal_id));
       }
     }

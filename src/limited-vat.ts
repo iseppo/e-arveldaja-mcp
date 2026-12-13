@@ -7,6 +7,7 @@
  * writes.
  */
 import { roundMoney } from "./money.js";
+import { numericPurchaseDraft, purchaseItemNet, samePurchaseCents, verifiedPurchaseNets } from "./purchase-invoice-readback-numbers.js";
 import { replayFrozenFx, fxOutcomeKey, type FrozenFxOutcomes, type EcbRateRecord } from "./fx/ecb-rates.js";
 import { standardVatRateOn } from "./estonian-tax-rules.js";
 import { isInvalidatedPurchaseInvoice } from "./purchase-invoice-status.js";
@@ -179,7 +180,7 @@ export function supplierChargedVat(invoice: PurchaseInvoice): boolean {
   if (invoice.gross_price !== undefined && invoice.net_price !== undefined && Math.abs(invoice.gross_price - invoice.net_price) > TOLERANCE) return true;
   return (invoice.items ?? []).some(item =>
     Math.abs(item.vat_amount ?? 0) > TOLERANCE ||
-    (item.project_no_vat_gross_price != null && Math.abs(item.project_no_vat_gross_price - (item.total_net_price ?? 0)) > TOLERANCE));
+    (item.project_no_vat_gross_price != null && !samePurchaseCents(item.project_no_vat_gross_price, purchaseItemNet(item))));
 }
 
 export interface LimitedVatInvoiceInput {
@@ -228,6 +229,7 @@ export type LimitedVatReviewCode =
   | "limited_vat_coverage_incomplete"
   | "limited_vat_fx_unavailable"
   | "limited_vat_item_account_missing"
+  | "limited_vat_item_net_unproven"
   | "limited_vat_item_account_is_equity"
   | "limited_vat_rate_unknown"
   | "limited_vat_partial_prepayment";
@@ -295,7 +297,8 @@ export function computeLimitedVatMonth(
   const result: LimitedVatMonthComputation = { month, included: [], excluded: [], reviews: [] };
   const sorted = [...inputs].sort((a, b) => (a.invoice.id ?? 0) - (b.invoice.id ?? 0));
   const inMonth = (date: string) => date >= from && date <= to;
-  for (const { invoice, client, payments } of sorted) {
+  for (const { invoice: rawInvoice, client, payments } of sorted) {
+    const invoice = numericPurchaseDraft(rawInvoice);
     const serviceDate = serviceReceivedDate(invoice.create_date, payments.map(payment => payment.date));
     // A partial prepayment is a review in every month holding an early payment AND the invoice month.
     const prepayment = partialPrepayment(invoice, payments);
@@ -355,6 +358,16 @@ export function computeLimitedVatMonth(
       review("limited_vat_item_account_is_equity", "An invoice row is booked to an equity account; correct the invoice's account before its VAT is booked.");
       continue;
     }
+    const headerNet = invoice.net_price ?? invoice.gross_price;
+    // Tax only the confirmed extended amounts. A display unit can be
+    // rounded if both stored headers independently agree with those amounts.
+    const prices = verifiedPurchaseNets(items, headerNet, {
+      allowDerivedUnit: invoice.status === "CONFIRMED" && samePurchaseCents(invoice.net_price, invoice.gross_price),
+    });
+    if (headerNet == null || !prices) {
+      review("limited_vat_item_net_unproven", "The line net amounts are missing or do not add up to the invoice total. Check the quantities and prices before booking VAT.");
+      continue;
+    }
     const currency = (invoice.cl_currencies_id ?? "EUR").toUpperCase();
     let ecb: EcbRateRecord | undefined;
     if (currency !== "EUR") {
@@ -365,8 +378,8 @@ export function computeLimitedVatMonth(
       }
       ecb = outcome.rate;
     }
-    const lines: LimitedVatLine[] = items.map(item => {
-      const net = roundMoney(item.total_net_price ?? 0);
+    const lines: LimitedVatLine[] = items.map((item, index) => {
+      const net = prices.nets[index]!;
       const baseEur = ecb ? roundMoney(net / Number(ecb.rate)) : net;
       return {
         accounts_id: item.purchase_accounts_id!,
@@ -530,6 +543,11 @@ export function resolveLimitedVatMonthState(
   const included = new Map(computation.included.map(invoice => [invoice.invoice_id, invoice]));
   const missing = [...bookedIds].filter(id => !included.has(id));
   if (missing.length > 0) {
+    const held = computation.reviews.filter(row => bookedIds.has(row.invoice_id));
+    if (held.length) {
+      return { kind: "conflict", journal_ids: journalIds,
+        reason: `Booked invoice(s) need review before any adjustment: ${held.map(row => `${row.invoice_id} (${row.code})`).join(", ")}.` };
+    }
     return { kind: "conflict", journal_ids: journalIds, reason: `Booked invoice(s) ${missing.join(", ")} no longer compute into this month (deleted, re-dated or reclassified).` };
   }
   const recomputed = postingSignature(buildLimitedVatPostings([...bookedIds].map(id => included.get(id)!), liabilityAccount));

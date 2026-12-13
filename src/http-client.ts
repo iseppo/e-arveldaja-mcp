@@ -378,16 +378,19 @@ export class HttpClient {
    */
   async request<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
     this.assertAuthBrakeOpen(options.method ?? "GET", path);
+    // A replacement may have succeeded before its response was lost. A
+    // later refusal only describes the retry, even for a local cooldown.
+    const retry: { uncertainPut?: HttpError } = {};
     let result: T;
     try {
-      result = await this.sendRequest<T>(path, options);
+      result = await this.sendRequest<T>(path, options, retry);
     } catch (error) {
-      if (!(error instanceof HttpError)) throw error;
-      // A local refusal is not an upstream 401: don't count it, keep its metadata.
-      if (error.code === "auth_cooldown") throw error;
-      if (error.status === 401 && options.excludeFromAuthBrake !== true) {
+      if (error instanceof HttpError && error.status === 401 && error.code !== "auth_cooldown" &&
+          options.excludeFromAuthBrake !== true) {
         this.authBrake.recordUnauthorized(this.cacheNamespace);
       }
+      if (retry.uncertainPut) throw retry.uncertainPut;
+      if (!(error instanceof HttpError) || error.code === "auth_cooldown") throw error;
       throw HttpClient.enrichFailure(error);
     }
     this.authBrake.recordSuccess(this.cacheNamespace);
@@ -447,7 +450,7 @@ export class HttpClient {
     });
   }
 
-  private async sendRequest<T>(path: string, options: RequestOptions): Promise<T> {
+  private async sendRequest<T>(path: string, options: RequestOptions, retry: { uncertainPut?: HttpError }): Promise<T> {
     const { method = "GET", body, params } = options;
 
     // Build full URL: baseUrl already includes /v1
@@ -506,6 +509,7 @@ export class HttpClient {
             HttpClient.isIdempotentMethod(method) &&
             attempt < MAX_RETRIES
           ) {
+            if (method === "PUT") retry.uncertainPut ??= HttpClient.formatNetworkError(method, path, error);
             this.assertRequestAllowed();
             await HttpClient.sleep(INITIAL_RETRY_DELAY_MS * (2 ** attempt));
             continue;
@@ -636,7 +640,8 @@ export class HttpClient {
     params?: Record<string, string | number | boolean | undefined>,
     options: Pick<RequestOptions, "excludeFromAuthBrake"> = {},
   ): Promise<T> {
-    return this.request<T>(path, { params, ...options });
+    // Structural typing allows extra properties. Keep the read interface GET-only.
+    return this.request<T>(path, { method: "GET", params, excludeFromAuthBrake: options.excludeFromAuthBrake });
   }
 
   async post<T = unknown>(path: string, body: unknown): Promise<T> {

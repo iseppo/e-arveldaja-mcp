@@ -26,17 +26,23 @@ export interface MutationIndeterminateContext {
 }
 
 export function describeMutationCause(cause: unknown): MutationCause {
-  if (cause instanceof HttpError) {
-    return {
-      name: cause.name,
-      message: cause.message,
-      status: cause.status,
-      method: cause.method,
-      path: cause.path,
-    };
+  // Diagnostics must never replace a potentially committed write with a
+  // secondary error (for example an unreadable getter or missing toString).
+  try {
+    if (cause instanceof HttpError) {
+      return {
+        name: cause.name,
+        message: cause.message,
+        status: cause.status,
+        method: cause.method,
+        path: cause.path,
+      };
+    }
+    if (cause instanceof Error) return { name: cause.name, message: cause.message };
+    return { name: "UnknownThrownValue", message: String(cause) };
+  } catch {
+    return { name: "UnknownThrownValue", message: "Mutation failure details unavailable." };
   }
-  if (cause instanceof Error) return { name: cause.name, message: cause.message };
-  return { name: "UnknownThrownValue", message: String(cause) };
 }
 
 export class MutationIndeterminateError extends Error {
@@ -89,17 +95,14 @@ export type MutationFailureClass = "definitive" | "indeterminate";
 export function classifyMutationFailure(error: unknown): MutationFailureClass {
   try {
     if (isMutationIndeterminate(error)) return "indeterminate";
+    if (error instanceof HttpError) {
+      const status = error.status;
+      if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status < 500 && status !== 408) {
+        return "definitive";
+      }
+    }
   } catch {
     return "indeterminate";
-  }
-  if (
-    error instanceof HttpError &&
-    typeof error.status === "number" &&
-    error.status >= 400 &&
-    error.status < 500 &&
-    error.status !== 408
-  ) {
-    return "definitive";
   }
   return "indeterminate";
 }

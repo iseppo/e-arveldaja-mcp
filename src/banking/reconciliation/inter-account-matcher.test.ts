@@ -115,9 +115,10 @@ describe("inferOneSidedTransfer with an own IBAN that cannot be booked", () => {
     expect(inference.unbookableOwnIban).toBeUndefined();
   });
 
-  it("does not call the row's own source-account IBAN unregistered", () => {
+  it("never redirects a source-only IBAN to the sole remaining account", () => {
     const inference = inferOneSidedTransfer(ownNameRow("EE123456789012345678"), lookups(TWO_ACCOUNTS), new Map());
-    expect(inference.targetDimension).toBe(300);
+    expect(inference.targetDimension).toBeUndefined();
+    expect(inference.selfIban).toBe("EE123456789012345678");
     expect(inference.reasons).not.toContain("counterparty_iban_not_registered");
   });
 

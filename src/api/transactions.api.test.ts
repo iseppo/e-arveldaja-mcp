@@ -12,8 +12,9 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
 import { createAccountDistributionGuard, ProtectedEquityDistributionError } from "../equity-journal-policy.js";
 import type { ApiContext } from "../tools/crud-tools.js";
-import type { BankTransactionMaterialSnapshot } from "../banking/transaction-material-snapshot.js";
+import { snapshotBankTransaction, type BankTransactionMaterialSnapshot } from "../banking/transaction-material-snapshot.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
+import { buildCamtDescriptionWithMetadata } from "../camt/duplicate-identity.js";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -58,6 +59,60 @@ function makeClient(options: {
 describe("TransactionsApi.confirm", () => {
   beforeEach(() => cache.invalidate());
 
+  const unsigned = { id: 1, amount: 25, clients_id: 7, description: "Payment\n[e-arveldaja-mcp:camt iban=EE123]" };
+  it.each(["accounts", "purchase_invoices"] as const)("allows a statement-checked manual %s confirmation without trusting the unsigned marker", async table => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? unsigned : { id: Number(path.split("/").pop()), clients_id: 7 } });
+    const api = new TransactionsApi(client);
+    api.setAccountDistributionGuard(async () => () => {});
+    const rows = [{ related_table: table, related_id: 8, amount: 25 }];
+    const refusal = await api.confirm(1, rows).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ category: "camt_marker_unverified", camt_review_digest: expect.any(String) });
+    const camtReviewDigest = (refusal as { camt_review_digest: string }).camt_review_digest;
+    await expect(api.confirm(1, [{ ...rows[0]!, related_id: 9 }], { camtReviewDigest }))
+      .rejects.toMatchObject({ category: "camt_marker_unverified" });
+    expect(patchCalls).toEqual([]);
+    await api.confirm(1, rows, { camtReviewDigest });
+    expect(patchCalls).toEqual([{ path: "/transactions/1/register", body: rows }]);
+  });
+
+  it.each(["drift", "client", "invalid amount"] as const)("still blocks statement-checked CAMT confirmation on %s", async change => {
+    let reads = 0;
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { ...unsigned, clients_id: change === "client" ? null : 7, amount: change === "invalid amount" ? 0 : change === "drift" && reads++ >= 2 ? 26 : 25 }
+      : { id: 8, clients_id: 7 } });
+    const api = new TransactionsApi(client);
+    const rows = [{ related_table: "purchase_invoices" as const, related_id: 8, amount: 25 }];
+    const refusal = await api.confirm(1, rows).catch((error: unknown) => error);
+    const camtReviewDigest = (refusal as { camt_review_digest?: string }).camt_review_digest;
+    if (change !== "drift") expect(camtReviewDigest).toBeUndefined();
+    else {
+      expect(camtReviewDigest).toBeDefined();
+      await expect(api.confirm(1, rows, { camtReviewDigest })).rejects.toMatchObject({
+        category: "transaction_material_drift",
+      });
+    }
+    expect(patchCalls).toEqual([]);
+  });
+
+  it("does not grant a CAMT exception to automatic confirmations, empty distributions or a changed invoice", async () => {
+    let gross = 25;
+    const tx = { ...unsigned, status: "PROJECT", date: "2026-03-01", accounts_dimensions_id: 100, cl_currencies_id: "EUR", type: "C" } as const;
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? tx : { id: 8, clients_id: 7, gross_price: gross } });
+    const api = new TransactionsApi(client);
+    const rows = [{ related_table: "purchase_invoices" as const, related_id: 8, amount: 25 }];
+    const refusal = await api.confirm(1, rows).catch((error: unknown) => error);
+    const camtReviewDigest = (refusal as { camt_review_digest: string }).camt_review_digest;
+    expect(camtReviewDigest).toBeDefined();
+    await expect(api.confirm(1, [], { camtReviewDigest })).rejects.toThrow();
+    await expect(api.confirm(1, rows, { expectedTransaction: snapshotBankTransaction(tx), camtReviewDigest }))
+      .rejects.toMatchObject({ category: "transaction_material_drift" });
+    gross = 30;
+    await expect(api.confirm(1, rows, { camtReviewDigest })).rejects.toMatchObject({ category: "camt_marker_unverified" });
+    expect(patchCalls).toEqual([]);
+  });
+
   it("explains a bank-account refusal without retrying or changing the distribution", async () => {
     const detail = wrapUntrustedOcr("The account 1410 has not been allowed to be reconciled ([1010, 1020])!");
     const { client, patchCalls } = makeClient({
@@ -98,14 +153,14 @@ describe("TransactionsApi.confirm", () => {
     const error = new HttpError("HTTP 409", 409, "PATCH", "/transactions/1/register", {
       upstream_detail: wrapUntrustedOcr("The account 1410 has not been allowed to be reconciled ([1010])!"),
     });
-    const { client } = makeClient({ getById: () => ({ id: 1, clients_id: null }), patchHandler: () => { throw error; } });
+    const { client } = makeClient({ getById: path => ({ id: Number(path.split("/").pop()), clients_id: null }), patchHandler: () => { throw error; } });
     await expect(new TransactionsApi(client).confirm(1, [{ related_table: "purchase_invoices", related_id: 8, amount: 25 }], { autoFixClientsId: false }))
       .rejects.toBe(error);
   });
 
   it("registers without auto-fix when clients_id is already set", async () => {
     const { client, patchCalls } = makeClient({
-      getById: () => ({ id: 1, clients_id: 7 }),
+      getById: path => ({ id: Number(path.split("/").pop()), clients_id: 7 }),
     });
     const api = new TransactionsApi(client);
 
@@ -115,19 +170,18 @@ describe("TransactionsApi.confirm", () => {
     expect(patchCalls[0]!.path).toBe("/transactions/1/register");
   });
 
-  it("skips the clients_id auto-fix when autoFixClientsId is false, even with a null client", async () => {
+  it("refuses a missing required client without silently fixing it when autoFixClientsId is false", async () => {
     const { client, patchCalls } = makeClient({
-      getById: (path: string) => (path === "/transactions/9" ? { id: 9, clients_id: null } : undefined),
+      getById: (path: string) => (path === "/transactions/9" ? { id: 9, clients_id: null } : { id: 88, clients_id: 7 }),
     });
     const api = new TransactionsApi(client);
 
     // The plan-bound reconciliation executor books the clients_id fix as its own
-    // enumerated command, so confirm() must NOT silently look up and set it here.
-    await api.confirm(9, [{ related_table: "purchase_invoices", related_id: 88, amount: 25 }], { autoFixClientsId: false });
-
-    expect(client.get).not.toHaveBeenCalledWith("/purchase_invoices/88");
-    expect(patchCalls).toHaveLength(1);
-    expect(patchCalls[0]!.path).toBe("/transactions/9/register");
+    // enumerated command, so confirm() must validate but never set it here.
+    await expect(api.confirm(9, [{ related_table: "purchase_invoices", related_id: 88, amount: 25 }], { autoFixClientsId: false }))
+      .rejects.toMatchObject({ category: "transaction_material_drift", changed_fields: ["clients_id"] });
+    expect(client.get).toHaveBeenCalledWith("/purchase_invoices/88");
+    expect(patchCalls).toEqual([]);
   });
 
   it("auto-fixes missing clients_id from a purchase_invoice distribution before registering", async () => {
@@ -256,7 +310,7 @@ describe("TransactionsApi.confirm", () => {
 
   it("does not attempt rollback when the register fails but no auto-fix happened", async () => {
     const { client, patchCalls } = makeClient({
-      getById: () => ({ id: 5, clients_id: 7 }),
+      getById: path => ({ id: Number(path.split("/").pop()), clients_id: 7 }),
       patchHandler: ({ path }) => {
         if (path === "/transactions/5/register") {
           throw new HttpError("register failed", 422, "PATCH", "/transactions/5/register");
@@ -277,7 +331,7 @@ describe("TransactionsApi.confirm", () => {
 
   it("busts /journals cache after a successful confirm", async () => {
     const { client } = makeClient({
-      getById: () => ({ id: 6, clients_id: 7 }),
+      getById: path => ({ id: Number(path.split("/").pop()), clients_id: 7 }),
     });
     const api = new TransactionsApi(client);
     cache.set("test:/journals:list:page=1", { stale: true });
@@ -291,7 +345,7 @@ describe("TransactionsApi.confirm", () => {
 
   it("busts invoice caches after a successful confirm so a paid invoice is not served as unpaid", async () => {
     const { client } = makeClient({
-      getById: () => ({ id: 6, clients_id: 7 }),
+      getById: path => ({ id: Number(path.split("/").pop()), clients_id: 7 }),
     });
     const api = new TransactionsApi(client);
     cache.set("test:/sale_invoices:list:page=1", { stale: true });
@@ -989,11 +1043,14 @@ describe("TransactionsApi.confirm with a read-back type that contradicts the sig
   const accountDist = [{ related_table: "accounts", related_id: 1020, related_sub_id: 200, amount: 500 }];
 
   it.each([
-    ["CAMT CRDT read back as C", "C", "Salary\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]"],
+    ["CAMT CRDT read back as C", "C", buildCamtDescriptionWithMetadata("Salary", {
+      amount: 500, date: "2026-03-01", currency: "EUR", direction: "CRDT", bank_reference: "CRDT1", description: "Salary",
+    })!],
     ["Wise IN read back as C", "C", "WISE:T1 Customer [source_direction=IN]"],
   ])("registers %s", async (_label, type, description) => {
     const { client, patchCalls } = makeClient({
-      getById: (path) => (path === "/transactions/40" ? { id: 40, clients_id: 5, type, description } : undefined),
+      getById: (path) => (path === "/transactions/40" ? { id: 40, clients_id: 5, type, description,
+        amount: 500, date: "2026-03-01", cl_currencies_id: "EUR" } : undefined),
     });
     const api = new TransactionsApi(client);
     await api.confirm(40, accountDist, { autoFixClientsId: false });
@@ -1192,7 +1249,8 @@ describe("TransactionsApi.confirm reads the live client before registering", () 
     const api = new TransactionsApi(client);
 
     await expect(api.confirm(6, [{ related_table: "sale_invoices", related_id: 1, amount: 100 }]))
-      .rejects.toBeInstanceOf(LinkedInvoiceClientMismatchError);
+      .rejects.toMatchObject({ category: "transaction_material_drift", changed_fields: ["clients_id"],
+        mutation_occurred: true, client_update: { from: null, to: 42 }, register_attempted: false, observed_status: "PROJECT" });
     expect(patchCalls).not.toContain("/transactions/6/register");
   });
 });
@@ -1212,7 +1270,7 @@ describe("TransactionsApi.confirm equity guard on accounts rows (A2)", () => {
   const IN = "WISE:TEST-IN capital [source_direction=IN]";
   function setup(description: string, extra: Record<string, unknown> = {}) {
     const { client, patchCalls } = makeClient({
-      getById: () => ({ id: 1, status: "PROJECT", clients_id: 7, date: "2026-06-12", cl_currencies_id: "EUR", description, ...extra }),
+      getById: path => ({ id: Number(path.split("/").pop()), status: "PROJECT", clients_id: 7, date: "2026-06-12", cl_currencies_id: "EUR", description, ...extra }),
     });
     // Registered retained earnings 415.19.
     const context = {

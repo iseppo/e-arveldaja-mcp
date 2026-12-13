@@ -8,25 +8,17 @@ export class ProductsApi extends BaseResource<Product> {
   }
 
   async deactivate(id: number): Promise<ApiResponse> {
-    return this.mutate(
-      "update",
-      id,
-      `/products:${id}:deactivate`,
-      ["/products"],
-      () => this.client.patch<ApiResponse>(`/products/${id}/deactivate`, {}),
-      `Re-read product ${id} and check whether it is already deactivated before retrying.`,
-    );
+    return this.writer.write({
+      action: "deactivate", id,
+      nextAction: `Re-read product ${id} and check whether it is already deactivated before retrying.`,
+    });
   }
 
   async restore(id: number): Promise<ApiResponse> {
-    return this.mutate(
-      "update",
-      id,
-      `/products:${id}:reactivate`,
-      ["/products"],
-      () => this.client.patch<ApiResponse>(`/products/${id}/reactivate`, {}),
-      `Re-read product ${id} and check whether it is already active before retrying.`,
-    );
+    return this.writer.write({
+      action: "reactivate", id,
+      nextAction: `Re-read product ${id} and check whether it is already active before retrying.`,
+    });
   }
 
 }

@@ -13,6 +13,7 @@ import { HttpError, isNotFoundHttpError } from "../../http-client.js";
 import { MutationIndeterminateError, classifyMutationFailure, isMutationIndeterminate } from "../../mutation-outcome.js";
 import {
   getNormalizedNetworkCause,
+  CamtReviewRequired,
   clientWriteBaseline,
   matchesClientWrite,
   LinkedInvoiceClientMismatchError,
@@ -20,7 +21,9 @@ import {
   TransactionClientChangedError,
 } from "../../api/transactions.api.js";
 import { BookingGuard } from "../../booking-guard.js";
-import { TransactionMaterialDriftError } from "../../banking/transaction-material-snapshot.js";
+import { snapshotBankTransaction, TransactionMaterialDriftError } from "../../banking/transaction-material-snapshot.js";
+import { isStrictDate } from "../../strict-date.js";
+import { bankConfirmationPartial } from "../../banking/confirmation-outcome.js";
 import { bankTransactionDirection } from "../../bank-transaction-direction.js";
 import {
   verifyInvoiceReceiptLedger,
@@ -462,6 +465,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     ),
     clients_id: coerceId.optional().describe("Client ID to set on the transaction before confirming (required when transaction has no clients_id and distribution is against accounts, not invoices). A different client already on the transaction is refused (client_conflict) unless replace_client is true."),
     replace_client: z.boolean().optional().describe("Explicit approval to replace a different client already set on the transaction with clients_id before confirming (default false)."),
+    camt_review_digest: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Only after the owner checked an unverified CAMT row against the original statement and approved these distributions. Use the digest from the refusal. No client changes."),
     reassign_client_to_invoice: z.boolean().optional().describe(
       "Explicit approval to replace a differing payer client on the transaction with the linked invoice's client " +
       "before confirming (default false). Use when a third party paid someone else's invoice: without it the confirm " +
@@ -482,8 +486,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     equity_exception_handle: z.string().optional().describe(
       "Single-use handle from an equity refusal of this exact transaction and distribution; pass it with the flag after the owner confirmed.",
     ),
-  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_review_acknowledged, equity_exception_handle }) => {
+  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate, camt_review_digest, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_review_acknowledged, equity_exception_handle }) => {
     const dist = distributions ? parseTransactionDistributions(distributions) : undefined;
+    if (camt_review_digest && (clients_id !== undefined || replace_client || reassign_client_to_invoice || !dist?.length)) {
+      return toolError(new CamtReviewRequired(id));
+    }
     if (clients_id !== undefined && reassign_client_to_invoice === true) {
       return toolError({
         category: "client_conflict",
@@ -491,42 +498,85 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         next_action: "Use clients_id for an explicit client or omit it to reassign to the linked invoice's client.",
       });
     }
-    if (dist && dist.some(d => d.related_table === "accounts")) {
-      const [accounts, accountDimensions] = await Promise.all([
-        api.readonly.getAccounts(),
-        api.readonly.getAccountDimensions(),
-      ]);
-      const dimensionErrors = validateTransactionDistributionDimensions(dist, accounts, accountDimensions);
-      if (dimensionErrors.length > 0) {
-        return toolError({ error: "Account validation failed", details: dimensionErrors });
-      }
-    }
-
     // Inter-account duplicate guard: a distribution onto another OWN bank
     // dimension books a transfer journal touching both banks. If the mirror
     // leg (or a manual journal) already booked it, confirming books it twice.
-    // Advisory by default; refuses only with block_on_duplicate AND a finding.
+    // Advisory by default. A manual CAMT retry requires a complete clean scan.
     const interAccountWarnings: string[] = [];
     const interAccountExtra: Record<string, unknown> = {};
-    const interAccountRows = dist?.filter(d => d.related_table === "accounts" && typeof d.related_sub_id === "number") ?? [];
-    if (interAccountRows.length > 0) {
-      const bankDims = await resolveBankDimensionsSafe(api);
+    let camtScanSnapshot: ReturnType<typeof snapshotBankTransaction> | undefined;
+    let camtBankMap: { dimensionId: number; accountId: number }[] | undefined;
+    let incomplete = false;
+    let repeatedTarget = false;
+    const consolidate = "Prepare one consolidated distribution per bank dimension and review the full amount against the journals and both statements before requesting a new CAMT digest.";
+    let conflictingJournalIds: number[] = [];
+    const manualDuplicateAdvice = "Check the listed journals against both statements. Resolve any overlap manually in e-arveldaja. The CAMT review digest cannot override a duplicate.";
+    const scanUnavailable = () => toolError({
+      category: "duplicate_scan_unavailable", error: "Cannot rule out an existing inter-account booking.",
+      register_attempted: false, mutation_occurred: false, automatic_retry_forbidden: true,
+      next_action: "Read the bank dimensions and journals again. Check both statements for duplicates before a new review.",
+    });
+    const checkInterAccount = async () => {
+      if (!dist?.some(d => d.related_table === "accounts")) return;
+      const chart = await Promise.all([
+        camt_review_digest ? api.readonly.getAccounts({ fresh: true }) : api.readonly.getAccounts(),
+        camt_review_digest ? api.readonly.getAccountDimensions({ fresh: true }) : api.readonly.getAccountDimensions(),
+      ]).catch(error => {
+        if (!camt_review_digest) throw error;
+        return undefined;
+      });
+      if (!chart) return scanUnavailable();
+      const [accounts, accountDimensions] = chart;
+      const dimensionErrors = validateTransactionDistributionDimensions(dist, accounts, accountDimensions);
+      if (dimensionErrors.length > 0) return toolError({ error: "Account validation failed", details: dimensionErrors });
+      // Validation can fill the only dimension of a GL account.
+      const interAccountRows = dist.filter(d => d.related_table === "accounts" && typeof d.related_sub_id === "number");
+      if (!interAccountRows.length) return;
+      const bankDims = await resolveBankDimensionsSafe(camt_review_digest ? { readonly: {
+        getBankAccounts: () => api.readonly.getBankAccounts({ fresh: true }),
+        getAccountDimensions: async () => accountDimensions,
+      } } : api);
       const ownDimensionIds = new Set(bankDims.dimensions.map(d => d.dimensionId));
+      camtBankMap = bankDims.dimensions.map(({ dimensionId, accountId }) => ({ dimensionId, accountId }))
+        .sort((a, b) => a.dimensionId - b.dimensionId);
+      // In the manual CAMT path an absent link cannot prove that a
+      // dimension is not a bank, even when it uses a different GL account.
+      incomplete = interAccountRows.some(row => !ownDimensionIds.has(row.related_sub_id!));
+      if (camt_review_digest && incomplete) return scanUnavailable();
       const transferRows = interAccountRows.filter(d => ownDimensionIds.has(d.related_sub_id!));
       if (!bankDims.scanAvailable) {
+        if (camt_review_digest) return scanUnavailable();
         interAccountWarnings.push(bankDims.scanNote ?? "Duplicate scan unavailable.");
       } else if (transferRows.length > 0) {
+        repeatedTarget = new Set(transferRows.map(row => row.related_sub_id)).size !== transferRows.length;
+        if (camt_review_digest && repeatedTarget) {
+          return toolError({
+            category: "duplicate_scan_unavailable", error: "Several distributions target the same bank dimension.",
+            register_attempted: false, mutation_occurred: false, automatic_retry_forbidden: true,
+            next_action: consolidate,
+          });
+        }
         const existingJournalIds: number[] = [];
         const suspects: DuplicatePostingSuspect[] = [];
         try {
           // Inside the try: a failed read degrades this advisory to a warning
           // (the confirm below does its own required transaction read).
           // A blocking check gates the confirm: read live, not a cached snapshot.
-          if (block_on_duplicate === true) {
+          if (block_on_duplicate === true || camt_review_digest) {
             api.transactions.invalidateListCache();
             api.journals.invalidateListCache();
           }
           const tx = await api.transactions.get(id);
+          if (camt_review_digest) {
+            if (tx.id !== id || !ownDimensionIds.has(tx.accounts_dimensions_id) || !isStrictDate(tx.date) ||
+                !Number.isFinite(tx.amount) || tx.amount <= 0 ||
+                transferRows.some(row => row.related_sub_id === tx.accounts_dimensions_id ||
+                  !Number.isFinite(row.amount) || row.amount <= 0 ||
+                  !bankDims.dimensions.some(d => d.dimensionId === row.related_sub_id && d.accountId === row.related_id))) {
+              return scanUnavailable();
+            }
+            camtScanSnapshot = snapshotBankTransaction(tx);
+          }
           const guard = await BookingGuard.load(api, { ownDimensionIds });
           for (const row of transferRows) {
             const resolution = guard.resolveInterAccount({
@@ -538,10 +588,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
               reference: tx.bank_ref_number ?? tx.ref_number,
             }, { consume: false });
             if (resolution.status === "matched") existingJournalIds.push(resolution.journal_id);
+            if (resolution.status === "ambiguous_refless") incomplete = true;
             // The target bank receives the opposite side of this row's cash leg.
             // Without a signed marker the side is unknown (the API reads every
             // type back as "C"), so both sides are scanned.
-            const direction = bankTransactionDirection(tx);
+            const direction = camt_review_digest ? "unknown" : bankTransactionDirection(tx);
             const sides: Array<"D" | "C"> = direction === "incoming" ? ["C"] : direction === "outgoing" ? ["D"] : ["D", "C"];
             for (const side of sides) {
               const candidate: DuplicatePostingCandidate = {
@@ -557,6 +608,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
                 () => api.transactions.listAll(),
               );
               if (!scan.scan_available) {
+                incomplete = true;
                 interAccountWarnings.push(scan.scan_note ?? "Duplicate scan unavailable.");
               } else if (scan.suspects.length > 0) {
                 suspects.push(...scan.suspects);
@@ -565,19 +617,22 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             }
           }
         } catch {
-          // Advisory sub-check: its own read failure never fails the confirm.
+          incomplete = true;
           interAccountWarnings.push("Inter-account duplicate check unavailable: the transaction or journal snapshot could not be read.");
         }
-        const conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id)])];
-        if (block_on_duplicate === true && conflictingJournalIds.length > 0) {
+        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id)])];
+        if ((block_on_duplicate === true || camt_review_digest) && conflictingJournalIds.length > 0) {
           return toolError({
             error: "Possible duplicate inter-account booking",
             category: "possible_duplicate_posting",
             conflicting_journal_ids: conflictingJournalIds,
             ...(existingJournalIds.length > 0 ? { existing_inter_account_journal_ids: existingJournalIds } : {}),
-            next_action: `Verify journal(s) ${conflictingJournalIds.join(", ")} before confirming; if the transfer is already booked, delete this PROJECT row instead (after the owner approves). Keep it held while any of them may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed journal is a different movement and the owner explicitly approves the separate booking.`,
+            next_action: camt_review_digest
+              ? manualDuplicateAdvice
+              : `Verify journal(s) ${conflictingJournalIds.join(", ")} before confirming; if the transfer is already booked, delete this PROJECT row instead (after the owner approves). Keep it held while any of them may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed journal is a different movement and the owner explicitly approves the separate booking.`,
           });
         }
+        if (camt_review_digest && incomplete) return scanUnavailable();
         if (existingJournalIds.length > 0) {
           interAccountExtra.existing_inter_account_journal_ids = existingJournalIds;
           interAccountWarnings.push(
@@ -589,7 +644,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           interAccountExtra.possible_duplicate_postings = renderDuplicatePostingSuspects(suspects);
         }
       }
-    }
+    };
 
     // The reassign path replaces the payer client on the transaction, so record
     // where it started for the audit trail.
@@ -604,8 +659,18 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     // replace_client runs its client write, readback, registration and rollback under the
     // transaction's confirm lock, so an overlapping confirm cannot swap the client in between (Astra full2 C1).
     const clientWriteAndConfirm = async () => {
+      const refusal = await checkInterAccount();
+      if (refusal) return refusal;
       let baseline: ReturnType<typeof clientWriteBaseline> | undefined;
+      const clientWriteEvidence = (rollback: "skipped" | "restored" | "unknown" | "failed") =>
+        baseline && clients_id && baseline.clients_id !== clients_id ? {
+          transaction_id: id, register_attempted: false, mutation_occurred: true, mutation_may_have_occurred: true,
+          client_update: { from: baseline.clients_id, to: clients_id, outcome: "updated" }, rollback,
+          known_objects: [{ entity_type: "transaction", entity_id: id, outcome: "updated" }],
+          automatic_retry_forbidden: true, fresh_preview_required: true,
+        } : {};
       const clientConflict = (fresh: Transaction | undefined) => toolError({
+        ...clientWriteEvidence("skipped"),
         error: `Transaction ${id} changed or could not be verified after setting its client. No rollback was attempted.`,
         category: "client_conflict", transaction_clients_id: fresh?.clients_id ?? null,
         requested_clients_id: clients_id, automatic_retry_forbidden: true,
@@ -640,7 +705,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         try {
           baseline = clientWriteBaseline(id, tx);
         } catch (error) {
-          if (error instanceof TransactionMaterialDriftError) return toolError(error);
+          if (error instanceof TransactionMaterialDriftError || error instanceof CamtReviewRequired) return toolError(error);
           throw error;
         }
         if (baseline.clients_id !== clients_id) {
@@ -661,8 +726,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       try {
         // Only pass options on the opt-in path so the default call shape stays
         // exactly what it was.
-        const confirmed = reassign_client_to_invoice === true || passEquityApproval || baseline !== undefined
+        const confirmed = reassign_client_to_invoice === true || passEquityApproval || baseline !== undefined || camt_review_digest
           ? await api.transactions.confirm(id, dist, {
+            ...(camt_review_digest ? { camtReviewDigest: camt_review_digest } : {}),
+            ...(camtScanSnapshot ? { camtScanSnapshot } : {}),
+            ...(camtBankMap ? { camtBankMap } : {}),
             ...(reassign_client_to_invoice === true ? { reassignClientToInvoice: true } : {}),
             // A replaced client is bound: register only while the approved client is still on the row.
             ...(baseline !== undefined ? { expectedClientsId: clients_id, clientWriteBaseline: baseline } : {}),
@@ -679,11 +747,23 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           : await api.transactions.confirm(id, dist);
         return { confirmed };
       } catch (error) {
+        if (error instanceof CamtReviewRequired) return toolError({
+          error: error.message, ...error, ...interAccountExtra,
+          ...(interAccountWarnings.length ? { warnings: interAccountWarnings } : {}),
+          ...(repeatedTarget ? { camt_review_digest: undefined, next_action: consolidate } : {}),
+          ...(incomplete ? { camt_review_digest: undefined, next_action: "The duplicate scan was incomplete. Check the linked bank accounts, both statements and registration journals before a fresh review." } : {}),
+          ...(conflictingJournalIds.length ? {
+            camt_review_digest: undefined,
+            conflicting_journal_ids: conflictingJournalIds,
+            next_action: manualDuplicateAdvice,
+          } : {}),
+        });
         if (error instanceof TransactionMaterialDriftError) return toolError(error);
         // Another writer changed the client after ours: nothing was registered, and the
         // client now on the row is not ours to roll back.
         if (error instanceof TransactionClientChangedError) {
           return toolError({
+            ...clientWriteEvidence("skipped"),
             error: error.message,
             category: "client_conflict",
             transaction_clients_id: error.actualClientsId,
@@ -691,6 +771,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             next_action: `Freshly read transaction ${id} before retrying.`,
           });
         }
+        // A real register attempt already passed through the API rollback guard.
+        // Never repeat (or second-guess) that rollback after another writer's edit.
+        if (bankConfirmationPartial(error, id)?.register_attempted) throw error;
         if (baseline && clients_id && baseline.clients_id !== clients_id && !isMutationIndeterminate(error)) {
           api.transactions.invalidateListCache();
           const fresh = await api.transactions.get(id).catch(() => undefined);
@@ -707,7 +790,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
                 : undefined);
             if (normalizedNetworkCause) {
               api.transactions.invalidateTransactionsAfterAmbiguousCleanup();
-              throw new MutationIndeterminateError({
+              throw Object.assign(new MutationIndeterminateError({
                 operation: "rollback",
                 entity: "transaction",
                 entityId: id,
@@ -716,10 +799,12 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
                 cause: normalizedNetworkCause,
                 nextAction: "Freshly read transaction " + id +
                   "; clients_id cleanup may or may not have committed.",
-              });
+              }), clientWriteEvidence("unknown"));
             }
+            if (cleanupError instanceof Error) Object.assign(cleanupError, clientWriteEvidence("failed"));
             throw cleanupError;
           }
+          if (error instanceof Error) Object.assign(error, clientWriteEvidence("restored"));
         }
         // Refused before the register call — no mutation happened, so this is a
         // structured tool error the caller can act on, not a thrown failure.
@@ -727,11 +812,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           error instanceof LinkedInvoiceClientMismatchError
           || error instanceof LinkedInvoiceClientsAmbiguousError
         ) return toolError(error);
-        if (error instanceof ProtectedEquityDistributionError) return toolError(error.refusal);
+        if (error instanceof ProtectedEquityDistributionError) return toolError({ ...error.refusal, ...clientWriteEvidence("restored") });
         throw error;
       }
     };
-    const outcome = clients_id !== undefined
+    const outcome = clients_id !== undefined || camt_review_digest
       ? await api.transactions.withConfirmLock(id, clientWriteAndConfirm)
       : await clientWriteAndConfirm();
     if (!("confirmed" in outcome)) return outcome;
@@ -770,6 +855,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       summary: `Confirmed transaction ${id}`,
       details: {
         distributions: dist?.map(d => ({ related_table: d.related_table, related_id: d.related_id, related_sub_id: d.related_sub_id, amount: d.amount })),
+        ...(camt_review_digest ? { camt_review_digest } : {}),
         ...(clientsIdChanged ? { clients_id_before: clientsIdBefore ?? null, clients_id_after: clientsIdAfter } : {}),
         ...(ledgerCheck ? { ledger_check: ledgerCheck.ok ? "ok" : ledgerCheck.code } : {}),
         ...(equityExceptions.length > 0 ? { equity_exception: { categories: equityExceptions, acknowledged: true } } : {}),

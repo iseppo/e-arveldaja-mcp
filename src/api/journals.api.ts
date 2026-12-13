@@ -38,7 +38,7 @@ export class JournalsApi extends BaseResource<Journal> {
 
   // Narrow the create/update boundary from `Partial<Journal>` to request types
   // that omit server-managed fields (id, number, registered, register_date,
-  // operations_id, operation_type, …). Delegates to the base mutate/cache logic.
+  // operations_id, operation_type, …). Delegates to the shared write layer.
   override async create(data: CreateJournalRequest): Promise<ApiResponse> {
     assertJournalTitleLength(data.title, "POST", this.basePath);
     return super.create(data);
@@ -89,25 +89,17 @@ export class JournalsApi extends BaseResource<Journal> {
     // If this journal is linked to a transaction (operation_type=TRANSACTION),
     // the transaction's displayed status changes too — bust the transaction
     // cache so list_transactions doesn't serve stale status.
-    return this.mutate(
-      "confirm",
-      id,
-      `/journals:${id}:register`,
-      ["/journals", "/transactions"],
-      () => this.client.patch<ApiResponse>(`/journals/${id}/register`, {}),
-      `Re-read journal ${id} and check whether it is already registered before retrying.`,
-    );
+    return this.writer.write({
+      action: "register", id,
+      nextAction: `Re-read journal ${id} and check whether it is already registered before retrying.`,
+    });
   }
 
   async invalidate(id: number): Promise<ApiResponse> {
-    return this.mutate(
-      "invalidate",
-      id,
-      `/journals:${id}:invalidate`,
-      ["/journals", "/transactions"],
-      () => this.client.patch<ApiResponse>(`/journals/${id}/invalidate`, {}),
-      `Re-read journal ${id} and check whether it is already invalidated before retrying.`,
-    );
+    return this.writer.write({
+      action: "invalidate", id,
+      nextAction: `Re-read journal ${id} and check whether it is already invalidated before retrying.`,
+    });
   }
 
 }

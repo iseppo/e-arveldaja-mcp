@@ -74,9 +74,19 @@ describe("reviewed PDF draft register guard", () => {
     get.mockResolvedValue({ ...draft, notes: "backend drift" });
     await expect(api.confirmWithTotals(1, true, { expectedDraftFingerprint: draftFingerprint(draft as any) } as any))
       .rejects.toMatchObject({ code: "draft_changed" });
-    // The cached read, the register-gate read and the final fingerprint read: both confirm reads are fresh.
-    expect(get).toHaveBeenCalledTimes(3);
+    // The first fresh read already disproves the reviewed snapshot.
+    expect(get).toHaveBeenCalledTimes(2);
     expect(patch).not.toHaveBeenCalled();
+  });
+  it("binds both the VAT proof and the final register read to the approved snapshot", async () => {
+    const good = h05Invoice();
+    const bad = h05Invoice({ items: [{ ...good.items[0], vat_amount: -75.99 }] });
+    for (const reviewed of [good, bad]) {
+      const { api, patch } = h05Api(vi.fn().mockResolvedValueOnce(good).mockResolvedValueOnce(bad));
+      await expect(api.confirmWithTotals(1, true, { expectedDraftFingerprint: draftFingerprint(reviewed as never) }))
+        .rejects.toMatchObject({ code: "draft_changed" });
+      expect(patch).not.toHaveBeenCalled();
+    }
   });
   it("registers the unchanged actual draft once", async () => {
     const draft = h05Invoice();
@@ -104,12 +114,72 @@ describe("reviewed PDF draft register guard", () => {
 describe("H05 default preservation", () => {
   beforeEach(() => cache.invalidate());
 
+  it.each([24, undefined])("holds inflated gross with a derived unit, header VAT %s", async vat_price => {
+    const invoice = h05Invoice({ vat_price, gross_price: 999,
+      items: [{ ...h05Invoice().items[0], amount: 3, unit_net_price: 33.33 }] });
+    const { api, patch } = h05Api(vi.fn().mockResolvedValue(invoice));
+    await expect(api.confirmWithTotals(1, true, { expectedDraftFingerprint: draftFingerprint(invoice as never) }))
+      .rejects.toMatchObject({ code: "purchase_totals_mismatch" });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("preserves folded gross at preview and approved registration when item VAT is null", async () => {
+    const invoice = h05Invoice({ vat_price: 0, gross_price: 124,
+      items: [{ ...h05Invoice().items[0], vat_rate_dropdown: "-", vat_amount: null, project_no_vat_gross_price: 124 }] });
+    const { api, patch } = h05Api(vi.fn().mockResolvedValue(invoice));
+    const approvedCorrection = await api.previewTotalsCorrection(1, false);
+    expect(approvedCorrection).toMatchObject({ correction_required: false, proposed_gross_price: 124, proposed_vat_price: 0 });
+    await api.confirmWithTotals(1, false, { recalculateTotals: true, approvedCorrection });
+    expect(patch).toHaveBeenCalledExactlyOnceWith("/purchase_invoices/1/register", {});
+  });
+
+  it("refuses contradictory explicit folded gross before correction or registration", async () => {
+    const invoice = h05Invoice({ vat_price: 0, gross_price: 124,
+      items: [{ ...h05Invoice().items[0], vat_rate_dropdown: "-", vat_amount: 24, project_no_vat_gross_price: 120 }] });
+    const { api, patch } = h05Api(vi.fn().mockResolvedValue(invoice));
+    await expect(api.previewTotalsCorrection(1, false)).rejects.toMatchObject({ code: "purchase_totals_mismatch" });
+    await expect(api.confirmWithTotals(1, false)).rejects.toMatchObject({ code: "purchase_totals_mismatch" });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["absent row net", 100, { amount: 2, total_net_price: undefined }],
+    ["contradictory unit price", 201, { amount: 200, unit_net_price: 1, total_net_price: 201, vat_amount: 48.24 }],
+    ["contradictory header net", 101, { amount: 2, unit_net_price: 50, total_net_price: undefined }],
+    ["missing charged VAT", 100, { vat_amount: undefined }],
+  ] as const)("holds %s before correction or registration", async (_label, net, row) => {
+    const invoice = h05Invoice({ net_price: net, vat_price: net === 201 ? 48.24 : 24, gross_price: net === 201 ? 249.24 : 124,
+      items: [{ ...h05Invoice().items[0], ...row }] });
+    const { api, patch } = h05Api(vi.fn().mockResolvedValue(invoice));
+    await expect(api.previewTotalsCorrection(1, true)).rejects.toMatchObject({ code: "purchase_totals_mismatch" });
+    await expect(api.confirmWithTotals(1, true, { expectedDraftFingerprint: draftFingerprint(invoice as never) }))
+      .rejects.toMatchObject({ code: "purchase_totals_mismatch" });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("does not multiply the display rounding allowance by quantity", async () => {
+    const invoice = h05Invoice({ net_price: 200.99, vat_price: 48.24, gross_price: 249.23,
+      items: [{ ...h05Invoice().items[0], amount: 200, unit_net_price: 1, total_net_price: 200.99, vat_amount: 48.24 }] });
+    const { api, patch } = h05Api(vi.fn().mockResolvedValue(invoice));
+    await expect(api.confirmWithTotals(1, true, { expectedDraftFingerprint: draftFingerprint(invoice as never) }))
+      .rejects.toMatchObject({ code: "purchase_totals_mismatch" });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("allows a server-derived unit price rounded from a known line total for registration only", async () => {
+    const invoice = h05Invoice({ items: [{ ...h05Invoice().items[0], amount: 3, unit_net_price: 33.33 }] });
+    const { api, patch } = h05Api(vi.fn().mockResolvedValue(invoice));
+    await expect(api.previewTotalsCorrection(1, true)).rejects.toMatchObject({ code: "purchase_totals_mismatch" });
+    await api.confirmWithTotals(1, true);
+    expect(patch).toHaveBeenCalledExactlyOnceWith("/purchase_invoices/1/register", {});
+  });
+
   it.each([
     ["supplier rounding", true, h05Invoice()],
     ["missing VAT", true, h05Invoice({ vat_price: undefined })],
     ["missing gross", true, h05Invoice({ gross_price: undefined })],
     ["reverse charge", true, h05Invoice({ vat_price: 0, gross_price: 100, items: [{ ...h05Invoice().items[0], reversed_vat_id: 1 }] })],
-    ["mixed ordinary + reverse charge", true, h05Invoice({ vat_price: 24, gross_price: 174, items: [
+    ["mixed ordinary + reverse charge", true, h05Invoice({ net_price: 150, vat_price: 24, gross_price: 174, items: [
       { ...h05Invoice().items[0], vat_amount: 24 }, { ...h05Invoice().items[0], id: 12, total_net_price: 50, vat_amount: 12, reversed_vat_id: 1 },
     ] })],
     ["non-EUR", true, h05Invoice({ cl_currencies_id: "USD", currency_rate: 0.92 })],
@@ -226,7 +296,8 @@ describe("H05 correction approval", () => {
     [false, 0, 124],
   ])("applies a matching approval for VAT mode %s and then registers", async (isVatRegistered, expectedVat, expectedGross) => {
     const invoice = h05Invoice();
-    const get = vi.fn().mockResolvedValue(invoice);
+    const get = vi.fn().mockResolvedValueOnce(invoice).mockResolvedValueOnce(invoice)
+      .mockResolvedValue({ ...invoice, gross_price: expectedGross, vat_price: expectedVat, base_gross_price: expectedGross, base_vat_price: expectedVat });
     const { api, patch } = h05Api(get);
     const approval = await api.previewTotalsCorrection(1, isVatRegistered);
 
@@ -235,7 +306,7 @@ describe("H05 correction approval", () => {
       approvedCorrection: approval,
     });
 
-    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledTimes(3);
     expect(patch).toHaveBeenNthCalledWith(1, "/purchase_invoices/1", {
       vat_price: expectedVat,
       gross_price: expectedGross,
@@ -243,6 +314,15 @@ describe("H05 correction approval", () => {
       items: invoice.items.map(item => ({ ...item, cl_fringe_benefits_id: 1 })),
     });
     expect(patch).toHaveBeenNthCalledWith(2, "/purchase_invoices/1/register", {});
+  });
+
+  it("holds a refused correction readback even without a separate duplicate-scan fingerprint", async () => {
+    const { api, patch } = h05Api(vi.fn().mockResolvedValue(h05Invoice()));
+    const approvedCorrection = await api.previewTotalsCorrection(1, true);
+    await expect(api.confirmWithTotals(1, true, { recalculateTotals: true, approvedCorrection }))
+      .rejects.toMatchObject({ code: "draft_changed", totalsUpdated: true });
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(patch).not.toHaveBeenCalledWith("/purchase_invoices/1/register", {});
   });
 
   it.each([
@@ -328,7 +408,7 @@ describe("H05 correction approval", () => {
 
   it.each([
     ["status", { status: "CONFIRMED" }, "correction_invoice_not_project"],
-    ["net_price", { net_price: 101 }, "correction_preview_mismatch"],
+    ["net_price", { net_price: 101 }, "purchase_totals_mismatch"],
     ["vat_price", { vat_price: 23.98 }, "correction_preview_mismatch"],
     ["gross_price", { gross_price: 123.98 }, "correction_preview_mismatch"],
     ["currency", { cl_currencies_id: "USD" }, "correction_currency_not_supported"],
@@ -353,7 +433,7 @@ describe("H05 correction approval", () => {
 
   it.each([
     ["VAT registration", false, h05Invoice()],
-    ["proposed totals", true, h05Invoice({ items: [{ ...h05Invoice().items[0], total_net_price: 101, vat_amount: 24.24 }] })],
+    ["proposed totals", true, h05Invoice({ net_price: 101, items: [{ ...h05Invoice().items[0], total_net_price: 101, vat_amount: 24.24 }] })],
     ["non-total item field", true, h05Invoice({ items: [{ ...h05Invoice().items[0], purchase_accounts_id: 5240 }] })],
     ["item order", true, h05Invoice({ items: [
       { ...h05Invoice().items[0], id: 12, custom_title: "Second", total_net_price: 0, vat_amount: 0 },
@@ -808,6 +888,10 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
   }
 
   describe("every item at price 0 (RIK 409 \"At least one item must have nonzero price\", live 2026-12-06)", () => {
+    it("does not interpret an unpriced row as zero alongside a priced row", async () => {
+      const data = { ...baseData, items: [item(100, "24"), item(0, "0", { total_net_price: undefined })] };
+      await expectRefusedBeforeCreate(data, 24, 124, true, "purchase_totals_mismatch");
+    });
     it("is refused before create for VAT-registered and non-VAT companies", async () => {
       const data = { ...baseData, items: [item(0, "24"), item(0, "0")] };
       await expectRefusedBeforeCreate(data, 0, 0, true, "purchase_items_all_zero_price");

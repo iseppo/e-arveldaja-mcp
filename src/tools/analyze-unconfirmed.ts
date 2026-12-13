@@ -12,8 +12,10 @@ import { normalizeCompanyName, sameCompanyIdentity } from "../company-name.js";
 import {
   counterpartyIbanOf,
   hasMirrorOwnOriginEvidence,
+  mirrorIbanConflict,
   hasUnverifiableCamtMarker,
   inferOneSidedTransfer,
+  sourceIbanConflicts,
   isCamtCounterpartyIbanOmitted,
   journalEurNetCents,
   resolveTransfer,
@@ -75,7 +77,7 @@ interface Suggestion {
   match_confidence?: number;
   candidate_invoices?: Array<{ related_table: string; related_id: number }>;
   /** Set on a review whose CAMT marker sig fails the checksum. */
-  code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror";
+  code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "source_iban_conflict" | "mirror_iban_conflict";
 }
 
 /** One analyze_unconfirmed_transactions suggestion on the wire: the free text is sandbox-wrapped (absent when empty). */
@@ -182,6 +184,12 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         targetAccountsDimensionsId: undefined,
       };
       const inferenceCache = new Map<number, OneSidedInference>();
+      const selfConflicts = new Map<number, number>();
+      for (const { tx, mirrors } of sourceIbanConflicts(allProject.filter(row => !hasUnverifiableCamtMarker(row)),
+        inferenceLookups, inferenceCache, DUPLICATE_DATE_WINDOW_DAYS)) {
+        selfConflicts.set(tx.id!, tx.id!);
+        for (const { other } of mirrors) selfConflicts.set(other.id!, tx.id!);
+      }
       const reconcileReviewReason = (tx: Transaction, targetDim: number): string | undefined => {
         const txDirection = bankTransactionDirection(tx);
         for (const other of allProject) {
@@ -219,6 +227,14 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
       }
       const bankJournalIndex = new Map<string, JournalMatch[]>();
       const journalById = new Map(allJournals.filter(j => j.id != null).map(j => [j.id!, j]));
+      const confirmed = new Map(allTx.filter(row => row.status === "CONFIRMED" && !row.is_deleted).map(row => [row.id, row]));
+      const conflictingMirror = (tx: Transaction, journalId: number) => {
+        const journal = journalById.get(journalId);
+        if (journal?.operation_type !== "TRANSACTION" || journal.operations_id == null) return false;
+        const counterpart = confirmed.get(journal.operations_id);
+        return !!counterpart && counterpart.accounts_dimensions_id !== tx.accounts_dimensions_id
+          && ownDimensionIds.has(counterpart.accounts_dimensions_id) && mirrorIbanConflict(tx, counterpart, inferenceLookups);
+      };
       for (const j of allJournals) {
         if (j.is_deleted || !j.registered || !j.postings) continue;
         for (const p of j.postings) {
@@ -253,6 +269,16 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         await reportProgress(i, total);
 
         const txDim = tx.accounts_dimensions_id;
+        const conflict = selfConflicts.get(tx.id!);
+        if (conflict !== undefined) {
+          suggestions.push({
+            transaction_id: tx.id!, date: tx.date, amount: tx.amount, currency: tx.cl_currencies_id,
+            description: tx.description, bank_account_name: tx.bank_account_name,
+            suggested_action: "manual_review", code: "source_iban_conflict",
+            reason: `Transaction ${conflict} lists its own source account as counterparty. Check the statements before booking or deleting either side.`,
+          });
+          continue;
+        }
         // The bank-posting side comes from the signed statement direction:
         // incoming debits the bank. Unsigned rows ("unknown" — the API reads
         // every type back as "C") are checked against both sides.
@@ -261,6 +287,12 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           direction === "incoming" ? ["D"] : direction === "outgoing" ? ["C"] : ["D", "C"];
         const txDuplicateAmount = Math.round(((tx.base_amount ?? tx.amount) as number) * 100) / 100;
         const bankTitle = dimensionToTitle.get(txDim) ?? `dim:${txDim}`;
+        const mirrorReview = (id: number): Suggestion => ({
+          transaction_id: tx.id!, date: tx.date, amount: tx.amount, currency: tx.cl_currencies_id,
+          description: tx.description, bank_account_name: tx.bank_account_name,
+          suggested_action: "manual_review", code: "mirror_iban_conflict",
+          reason: `Journal #${id} matches the amount but the counterparty account evidence conflicts. Check both statements before booking or deleting the row.`,
+        });
 
         // --- 1. Duplicate detection: journal already exists for this amount/bank account within the date window ---
         let dupMatches: JournalMatch[] | undefined;
@@ -280,6 +312,11 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           dupMatches = found;
         }
         if (dupMatches && dupMatches.length > 0) {
+          const conflict = dupMatches.find(match => conflictingMirror(tx, match.journal_id));
+          if (conflict) {
+            suggestions.push(mirrorReview(conflict.journal_id));
+            continue;
+          }
           // A shared bank reference promotes the suggestion from "possibly a duplicate"
           // to "this is clearly a re-import of the transaction that produced this journal".
           // Without the shared reference, two same-day same-amount movements can be
@@ -384,6 +421,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             reference,
           }, tx, false), false);
           if (resolution.status === "none") return undefined;
+          if (resolution.status === "matched" && conflictingMirror(tx, resolution.journal_id)) return mirrorReview(resolution.journal_id);
           const targetTitle = dimensionToTitle.get(targetDim) ?? `dim:${targetDim}`;
           const base = {
             transaction_id: tx.id!,

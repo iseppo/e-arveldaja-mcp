@@ -4,6 +4,8 @@ vi.mock("../bank-posting-duplicate-guard.js", () => ({ checkIntakeCashDuplicates
 import { receiptAttachmentTransport, type ReceiptTransportOptions } from "../__fixtures__/receipt-attachment-transport.js";
 import { cache } from "../api/base-resource.js";
 import { HttpError } from "../http-client.js";
+import { TransactionsApi } from "../api/transactions.api.js";
+import { renderReceiptBatchCompact } from "../receipts/presenter.js";
 import { PurchaseInvoiceDraftVerificationError } from "../api/purchase-invoices.api.js";
 import { createAndMaybeMatchPurchaseInvoice } from "./receipt-inbox-booking.js";
 import { sha256Hex } from "./receipt-inbox-files.js";
@@ -21,6 +23,33 @@ const downstream = (fake: ReturnType<typeof receiptAttachmentTransport>) => fake
 beforeEach(() => { cache.invalidate(); vi.clearAllMocks(); });
 
 describe("real attachment lifecycle and fresh receipt fingerprint", () => {
+  it("reports a rejected registration and failed client restoration in guided mode", async () => {
+    const fake = receiptAttachmentTransport(positives[2]!);
+    const tx = { ...fake.tx, clients_id: null as number | null };
+    fake.api.transactions = new TransactionsApi({
+      cacheNamespace: "receipt-rollback",
+      get: async (path: string) => path.startsWith("/transactions/") ? structuredClone(tx) : fake.read(),
+      patch: async (path: string, body: { clients_id: number | null }) => {
+        if (path.endsWith("register") || body.clients_id === null) throw new HttpError("refused", 409, "PATCH", path);
+        tx.clients_id = body.clients_id;
+        return { code: 200 };
+      },
+    } as unknown as ConstructorParameters<typeof TransactionsApi>[0]);
+    Object.assign(fake.tx, tx);
+    const result = await run(fake);
+    expect(tx.clients_id).toBe(fake.supplierId);
+    expect(result).toMatchObject({ status: "needs_review", bank_partial: { register_attempted: true,
+      rollback: "failed", mutation_occurred: true, client_update: { from: null, to: fake.supplierId } } });
+    const { summary } = renderReceiptBatchCompact({ executionMode: "create_and_confirm", workflowFolderPath: "/tmp", accountsDimensionsId: 1, result: {
+      mode: "EXECUTED", executionMode: "create_and_confirm", snapshotFiles: [], manifest: [],
+      scan: { folder_path: "/tmp", files: [snapshot.file], skipped: [], total_candidates: 1 },
+      summary: { dry_run: false, scanned_files: 1, skipped_invalid_files: 0, created: 0, matched: 0, skipped_duplicate: 0, needs_review: 1, failed: 0,
+        execution_mode: "create_and_confirm", legacy_execute_create: false, possible_duplicate_review: 0, referenced_by_journal_review: 0, dry_run_preview: 0, duplicate_file_count: 0 },
+      results: [{ ...result, file: snapshot.file, extracted: fake.source, classification: "purchase_invoice" }],
+    } });
+    expect(summary.status).toBe("partial");
+    expect(summary.blockers).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/5555771.*14318407.*2371627.*failed/) }));
+  });
   it.each(positives)("accepts own upload for $isVatRegistered / $gross", async options => {
     const fake = receiptAttachmentTransport(options); const confirm = vi.spyOn(fake.api.purchaseInvoices, "confirmWithTotals");
     const result = await run(fake);

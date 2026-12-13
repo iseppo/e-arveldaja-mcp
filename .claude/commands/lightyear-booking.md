@@ -35,6 +35,12 @@ User-facing phases:
 4. Preview distribution bookings after required accounts are known.
 5. Book only approved categories.
 
+Check prior bookings across all Lightyear accounts of this company. A changed file name, currency or transaction type can still refer to the same movement. If the USD history is unavailable (`usd_pool_unavailable`), even EUR rows are held. Restore the company's original accounting-rules bundle. Single-file `EARVELDAJA_RULES_FILE` mode cannot book Lightyear. For a first migration, preserve the rules, unset that variable, migrate them to a dedicated company bundle (`EARVELDAJA_RULES_DIR`) and reconcile existing bookings. Never create an empty history to clear a hold.
+
+For a pending or mismatched reference, check the existing journal and preview the original account's statement using its `lightyear_account` and broker dimension. If execution reports `usd_pool_history_changed` or `lock_busy`, check earlier results for completed entries, wait for any active operation, then request a fresh preview and approval. Do not reuse the consumed handle.
+
+If a create times out or readback fails, a missing document number does not prove that no journal was created. Check any recorded journal ID with `get_journal`. Do not recreate or propose confirmation until exactly one live journal matches the approved number, effective date, EUR currency and all postings. Never clear a pending reservation by editing history.
+
 ## Arguments
 
 Use exactly one path or inbox reference per input file. Ask the owner for a missing or ambiguous statement source.

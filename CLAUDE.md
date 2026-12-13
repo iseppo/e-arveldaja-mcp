@@ -798,9 +798,9 @@ arithmetic, the replayed state before it, the statement legs (when the statement
 revaluation checkpoints (`book_lightyear_fx_revaluation` `mode: "revalue"`, journal
 `LY-FX:<account>:USD:<date>`, quantity proof against the Lightyear holding). Every write runs
 under `withUsdPoolLock` (which drops the store's read cache once the lock is held, so records another
-process committed are seen) as intent → create → readback → commit; a readback or commit failure stops the plan's remaining commands
+process committed are seen) as intent → create → persist returned ID → readback → commit. A readback or commit failure stops the plan's remaining commands
 (`partial_execution`, the created journal id reported, the intent kept); `recoverUsdPoolIntents` resolves
-leftovers from the ledger and never recreates a journal. Every pool record carries its canonical `postings`
+leftovers from the ledger and never recreates a journal. A missing document number alone cannot clear an uncertain creation because the journal may have been renamed. Every pool record carries its canonical `postings`
 (account, dimension, side, cents; the opening and journal-free records `[]`): readback, recovery and validation
 compare the journal's posting multiset with it, not only the broker net (a mismatch is `usd_pool_commit_deferred`,
 `usd_pool_uncertain_outcome`, `usd_pool_chain_broken`); a record without postings breaks the chain. Journal-backed records and

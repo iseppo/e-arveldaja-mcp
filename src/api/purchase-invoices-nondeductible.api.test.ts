@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InvoiceCreationError, PurchaseInvoiceTotalsCorrectionError, previewPurchaseInvoiceTotals } from "./purchase-invoices.api.js";
 import { HttpError } from "../http-client.js";
+import { draftFingerprint } from "../purchase-invoice-draft-fingerprint.js";
 import { logAudit } from "../audit-log.js";
 import { createWithFollowUpAudit } from "../documents/purchase-creation-audit.js";
 import { chart, COST_ACCOUNT, COST_DIMENSION, fakeEarveldaja, nonDeductibleItem, resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
@@ -49,6 +50,105 @@ async function expectHeld(promise: Promise<unknown>, fake: ReturnType<typeof fak
   expect(fake.invalidations()).toEqual([]);
   expect(fake.registers()).toEqual([]);
 }
+
+describe("purchase amount invariants", () => {
+  const charged = (extra: Record<string, unknown> = {}) =>
+    row24(100, 6000, { vat_accounts_id: 1510, cl_vat_articles_id: 1, cl_fringe_benefits_id: 1, ...extra });
+
+  it.each([1, -1])("uses quantity × unit price in the rounding adjustment (sign %i)", async sign => {
+    const fake = fakeEarveldaja();
+    const input = data([charged({ amount: 2, unit_net_price: sign * 50, total_net_price: undefined })]);
+    const vat = sign * 24.01, gross = sign * 124.01;
+    const preview = previewPurchaseInvoiceTotals(input, vat, gross, true);
+    const draft = await fake.purchaseInvoices.createAndSetTotals(input, vat, gross, true);
+    expect(preview).toMatchObject({ ok: true, lastItemGross: gross });
+    expect(fake.totalsPatches()[0]?.body).toMatchObject({ items: [{ project_no_vat_gross_price: gross }] });
+    expect(draft.items).toMatchObject([{ total_net_price: sign * 100, vat_amount: vat }]);
+    await fake.purchaseInvoices.confirmWithTotals(draft.id!, true, { expectedDraftFingerprint: draftFingerprint(draft) });
+    expect(fake.registers()).toHaveLength(1);
+  });
+
+  it("allows RIK to ignore only the last-row rounding override", async () => {
+    const fake = fakeEarveldaja({ onGet: invoice => ({ ...invoice, items: [
+      { ...invoice.items[0], project_no_vat_gross_price: null, vat_amount: 24 },
+    ] }) });
+    const draft = await fake.purchaseInvoices.createAndSetTotals(data([charged()]), 24.01, 124.01, true);
+    await fake.purchaseInvoices.confirmWithTotals(draft.id!, true, { expectedDraftFingerprint: draftFingerprint(draft) });
+    expect(fake.registers()).toHaveLength(1);
+  });
+
+  it("refuses a previously created broken draft even with its exact fingerprint", async () => {
+    const fake = fakeEarveldaja();
+    const id = fake.seed({ ...header, vat_price: 24.01, gross_price: 124.01 }, [charged({ project_no_vat_gross_price: 24.01 })]);
+    const draft = await fake.purchaseInvoices.get(id);
+    await expect(fake.purchaseInvoices.confirmWithTotals(id, true, { expectedDraftFingerprint: draftFingerprint(draft) }))
+      .rejects.toMatchObject({ code: "purchase_totals_mismatch" });
+    await expect(fake.purchaseInvoices.previewTotalsCorrection(id, true)).rejects.toMatchObject({ code: "purchase_totals_mismatch" });
+    expect(fake.writes()).toEqual([]);
+  });
+
+  it("refuses a conflicting supplied unit price even before the initial POST", async () => {
+    const fake = fakeEarveldaja();
+    const input = data([charged({ amount: 200, unit_net_price: 1, total_net_price: 201 })]);
+    await expectNoPost(fake.purchaseInvoices.createAndSetTotals(input, 48.24, 249.24, true), fake, /totals mismatch/);
+  });
+
+  it("refuses offsetting reversed VAT signs before creating the draft", async () => {
+    const fake = fakeEarveldaja();
+    const input = data([charged({ project_no_vat_gross_price: 24.01 }), charged({ project_no_vat_gross_price: 223.99 })]);
+    await expectNoPost(fake.purchaseInvoices.createAndSetTotals(input, 48, 248, true), fake, /totals mismatch/);
+  });
+
+  it("adds rounded line amounts before creating a draft", async () => {
+    const fake = fakeEarveldaja();
+    const row = charged({ total_net_price: 1.005, vat_rate_dropdown: "0" });
+    const input = data([row, { ...row }]);
+    await expectNoPost(fake.purchaseInvoices.createAndSetTotals(input, 0, 2.01, true), fake, /totals mismatch/);
+    expect(previewPurchaseInvoiceTotals(input, 0, 2.02, true)).toMatchObject({ ok: true, gross: 2.02 });
+    const stored = await fake.purchaseInvoices.createAndSetTotals(input, 0, 2.02, true);
+    expect(stored.net_price).toBe(2.02);
+    expect(stored.items?.map(item => item.total_net_price)).toEqual([1.01, 1.01]);
+  });
+
+  it("writes the exact extended net for a unit-only row instead of delegating binary rounding", async () => {
+    const fake = fakeEarveldaja();
+    const input = data([charged({ amount: 3, total_net_price: undefined, unit_net_price: 1.005 })]);
+    const stored = await fake.purchaseInvoices.createAndSetTotals(input, 0.72, 3.74, true);
+    expect(stored.items).toMatchObject([{ total_net_price: 3.02, unit_net_price: 1.005 }]);
+  });
+
+  it("does not grant a rounding cent for self-assessed VAT", async () => {
+    const fake = fakeEarveldaja();
+    const input = data([charged({ reversed_vat_id: 1 }), charged()]);
+    await expectNoPost(fake.purchaseInvoices.createAndSetTotals(input, 23.98, 223.98, true), fake, /totals mismatch/);
+  });
+
+  it("stops a large derived unit discrepancy before the totals PATCH", async () => {
+    const fake = fakeEarveldaja({ onGet: invoice => ({ ...invoice, items: [{ ...invoice.items[0], unit_net_price: 1 }] }) });
+    const input = data([charged({ amount: 200, total_net_price: 200.99 })]);
+    await expectHeld(fake.purchaseInvoices.createAndSetTotals(input, 48.24, 249.23, true), fake, 0);
+  });
+
+  it("preserves five decimals and directs recovery to the created draft when a unit is rounded", async () => {
+    const fake = fakeEarveldaja({ onGet: invoice => ({ ...invoice, items: [{ ...invoice.items[0], unit_net_price: 0.3333 }] }) });
+    const input = data([charged({ amount: 3, unit_net_price: 0.33333, total_net_price: 1 })]);
+    expect(previewPurchaseInvoiceTotals(input, 0.24, 1.24, true).ok).toBe(true);
+    await expect(fake.purchaseInvoices.createAndSetTotals(input, 0.24, 1.24, true)).rejects.toMatchObject({
+      message: expect.stringMatching(/unit_net_price.*Do not repeat creation/),
+      cleanup: "not_attempted", invoiceId: expect.any(Number), next_actions: [{ args: { id: expect.any(Number) } }],
+    });
+    expect(fake.writes()).toHaveLength(1);
+  });
+
+  it.each([1, 2])("detects fractional unit price drift at GET %i even with the same line total", async read => {
+    const fake = fakeEarveldaja({ onGet: (invoice, nth) => nth === read
+      ? { ...invoice, items: [{ ...invoice.items[0], unit_net_price: 1 }] } : invoice });
+    const input = data([charged({ amount: 200, unit_net_price: 1.005, total_net_price: 201 })]);
+    if (read === 1) fake.patch.mockRejectedValueOnce(new HttpError("refused", 409, "PATCH", "/purchase_invoices/1"));
+    await expectHeld(fake.purchaseInvoices.createAndSetTotals(input, 48.24, 249.24, true), fake, read - 1);
+    expect(fake.patch).toHaveBeenCalledTimes(read - 1);
+  });
+});
 
 describe.each(["ordinary", "non-deductible"] as const)("%s draft after failed totals PATCH", form => {
   const ordinary = form === "ordinary";

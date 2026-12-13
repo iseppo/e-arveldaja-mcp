@@ -87,7 +87,8 @@ export function createdTransactionMatchesApprovedPayload(
   transaction: Awaited<ReturnType<ApiContext["transactions"]["listAll"]>>[number] | undefined,
   apiId: number,
   payload: TransactionCreatePayload,
-): boolean {
+  fx?: WiseCommandFx,
+): transaction is Transaction {
   if (!transaction || transaction.id !== apiId || !isProjectTransaction(transaction)) {
     return false;
   }
@@ -95,6 +96,11 @@ export function createdTransactionMatchesApprovedPayload(
     expected === undefined || expected === null
       ? actual === undefined || actual === null
       : actual === expected;
+  // Wise creates an unallocated draft. A pre-existing distribution or a
+  // bank identity added since POST must never become part of the approved
+  // snapshot. An empty bank field can be returned as null, omitted or "".
+  const sameBankField = (actual?: string | null, expected?: string) =>
+    (actual ?? "") === (expected ?? "");
   // The write boundary (createBankTransaction) canonicalizes the reference to
   // the cap and, when truncated, weaves the full ref into the description. Mirror
   // that exactly so the stored transaction still matches the approved payload for
@@ -110,8 +116,15 @@ export function createdTransactionMatchesApprovedPayload(
   // The direction is still pinned by the description, whose
   // [source_direction=IN|OUT] marker must match exactly.
   return transaction.accounts_dimensions_id === payload.accounts_dimensions_id &&
+    (transaction.items == null || (Array.isArray(transaction.items) && transaction.items.length === 0)) &&
+    sameBankField(transaction.bank_account_no, payload.bank_account_no) &&
+    sameBankField(transaction.bank_ref_number, payload.bank_ref_number) &&
     transaction.amount === payload.amount &&
     transaction.cl_currencies_id === payload.cl_currencies_id &&
+    (fx
+      ? transaction.currency_rate === Number(fx.rate) && transaction.base_amount === fx.eur_amount
+      : payload.cl_currencies_id === "EUR" && (transaction.currency_rate ?? 1) === 1 &&
+        (transaction.base_amount ?? payload.amount) === payload.amount) &&
     transaction.date === payload.date &&
     sameOptional(transaction.bank_account_name, payload.bank_account_name) &&
     sameOptional(transaction.ref_number, expectedRefNumber) &&
@@ -249,6 +262,9 @@ export function wiseRowNeedsClientResolution(decision: WiseTransferDecision | un
 }
 
 export interface WiseProjectionOutput {
+  /** One-to-one sibling assignments. Only these unchanged transactions can
+   * explain another leg of the same identity when execution repeats the guard. */
+  claimedLegs: Map<number, WiseRow>;
   commands: WiseImportCommand[];
   created: WiseCreatedEntry[];
   skipped: WiseSkippedEntry[];
@@ -389,6 +405,22 @@ export function withinOneDay(left: string | undefined, right: string | undefined
   return !Number.isFinite(gap) || gap <= 86400000;
 }
 
+/** Keep the exact token for positive matches. Fold aliases only to stop a
+ * write, never to claim an existing transaction as a successful import. */
+function parseWiseTag(description?: string | null) {
+  const token = /^\s*WISE:\s*(FEE:\s*)?(\S+)/i.exec(description ?? "");
+  if (!token) return undefined;
+  const id = token[2]!;
+  const kind = token[1] ? "fee" : "main";
+  const tag = "WISE:" + (kind === "fee" ? "FEE:" : "") + id;
+  return { id, kind, tag, exact: token[0] === tag };
+}
+
+export function wiseTag(description?: string | null): string | undefined {
+  const token = parseWiseTag(description);
+  return token?.exact ? token.tag : undefined;
+}
+
 /** Whether a stored description tag is `prefix` (e.g. `WISE:{id}`) itself or
  * `prefix` with a generated split-leg suffix (`:CUR` or `:CUR-n`); a suffixed
  * tag also gives its currency. Any other continuation is a distinct ID. */
@@ -423,9 +455,7 @@ export function otherWiseRegistration(journal: Journal, row: WiseRow, dimension:
 export function knownWiseLabelsFor(allRows: readonly WiseRow[], existingTx: readonly Transaction[]): string[] {
   return [...new Set([
     ...allRows.flatMap(row => [row.id, row.reference]),
-    ...existingTx.flatMap(tx => tx.description?.startsWith("WISE:")
-      ? [tx.description.split(" ")[0]!.replace(/^WISE:(?:FEE:)?/, "")]
-      : []),
+    ...existingTx.flatMap(tx => wiseTag(tx.description)?.replace(/^WISE:(?:FEE:)?/, "") ?? []),
   ].filter(label => normalizeReference(label) !== ""))];
 }
 
@@ -451,6 +481,24 @@ export function labelledAsSameTransferFee(journal: Journal, row: WiseRow): boole
 export function matchesWiseLegIdentity(tag: string, row: WiseRow, kind: "main" | "fee"): boolean {
   const match = matchWiseLegTag(tag.toUpperCase(), `WISE:${kind === "fee" ? "FEE:" : ""}${row.id.toUpperCase()}`);
   return match !== undefined && (match.suffixCurrency === undefined || match.suffixCurrency === bookedCurrencyForWiseRow(row));
+}
+
+/** Match conservatively in both preview and execution. Legacy unsuffixed
+ * non-EUR main rows of another currency are a separate balance, even when
+ * that leg is absent from a partial export. Fee currency alone proves less. */
+export function conflictsWithWiseLeg(tx: Transaction, row: WiseRow, kind: "main" | "fee", sibling?: WiseRow): boolean {
+  const token = parseWiseTag(tx.description);
+  if (token?.kind !== kind) return false;
+  const { id, tag } = token;
+  if (!matchesWiseLegIdentity(tag, row, kind)) {
+    // A genuine suffix of another currency identifies a different leg.
+    const alias = wiseActivityConflictKey(id);
+    return alias !== undefined && alias === wiseActivityConflictKey(row.id) && !matchWiseLegTag(id.toUpperCase(), row.id.toUpperCase());
+  }
+  if (sibling?.id === row.id && sibling.rowIndex !== row.rowIndex) return false;
+  return !(kind === "main" && token.exact && id === row.id &&
+    /^[A-Z]{3}$/.test(tx.cl_currencies_id ?? "") && tx.cl_currencies_id !== "EUR" &&
+    tx.cl_currencies_id !== bookedCurrencyForWiseRow(row));
 }
 
 /** Whether `journal` is labelled with a Wise ID other than this row's. A fee
@@ -778,11 +826,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     return marked === undefined ? "?" : (marked.toUpperCase() as "IN" | "OUT");
   };
   // Also check by Wise ID in description
-  const seenWiseIds = new Set(
-    existingTx
-      .filter(tx => tx.description?.startsWith("WISE:"))
-      .map(tx => tx.description!.split(" ")[0])
-  );
+  const seenWiseIds = new Set(existingTx.flatMap(tx => wiseTag(tx.description) ?? []));
 
   // Wise exports a card payment funded from two balances as two rows sharing
   // one ID (e.g. a USD-balance leg and a converted EUR leg carrying the fee).
@@ -809,7 +853,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   }
   // Stored rows carrying an identity of an exported ID, plain or leg-suffixed.
   const storedTagged = (prefix: string): StoredWiseLeg[] => existingTx.flatMap((tx): StoredWiseLeg[] => {
-    const tag = tx.description?.split(" ")[0];
+    const tag = wiseTag(tx.description);
     if (tag === undefined || typeof tx.amount !== "number") return [];
     const match = matchWiseLegTag(tag, prefix);
     return match ? [{ tx, tag, ...match }] : [];
@@ -890,6 +934,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   };
   const claimedMainLegs = claimStoredLegs(storedMainLegs, mainLegValue);
   const claimedFeeLegs = claimStoredLegs(storedFeeLegs, feeLegValue);
+  const claimedLegs = new Map<number, WiseRow>();
+  for (const [leg, tx] of [...claimedMainLegs, ...claimedFeeLegs]) {
+    if (tx.id !== undefined) claimedLegs.set(tx.id, leg);
+  }
 
   const created: WiseCreatedEntry[] = [];
   const skipped: WiseSkippedEntry[] = [];
@@ -920,6 +968,9 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const transactionCurrency = bookedCurrencyForWiseRow(row);
     const legId = legIdOf(row);
     const wiseIdTag = `WISE:${legId}`;
+    const feeWiseIdTag = wiseFeeDocumentNumber(legId);
+    const mainAlreadyImported = seenWiseIds.has(wiseIdTag) || claimedMainLegs.has(row);
+    const feeTagImported = seenWiseIds.has(feeWiseIdTag) || claimedFeeLegs.has(row);
     if (ambiguousLegacyIds.has(row.id) && (!claimedMainLegs.has(row) || (fee > 0 && !claimedFeeLegs.has(row)))) {
       legacyLegReviews.push(forRow(row, {
         wise_id: legId,
@@ -968,10 +1019,22 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const bankAccountName = counterpartyName?.slice(0, WISE_BANK_ACCOUNT_NAME_MAX_LENGTH);
     // Only a WISE: identity proves the row is stored: an untagged lookalike
     // gets the wise_untagged_ledger_match advisory below, never a silent skip.
-    const mainAlreadyImported = seenWiseIds.has(wiseIdTag) || claimedMainLegs.has(row);
+    const conflict = existingTx.find(tx => {
+      const sibling = tx.id === undefined ? undefined : claimedLegs.get(tx.id);
+      return (!mainAlreadyImported && conflictsWithWiseLeg(tx, row, "main", sibling)) ||
+        (fee > 0 && !feeTagImported && conflictsWithWiseLeg(tx, row, "fee", sibling));
+    });
+    if (conflict) {
+      legacyLegReviews.push(forRow(row, {
+        wise_id: legId, code: "wise_legacy_leg_ambiguous", source_verified: false, target_verified: false,
+        approval_required: false, ledger_transaction_ids: conflict.id === undefined ? [] : [conflict.id],
+        reason: "A stored Wise tag could identify this movement or fee. Check the existing transaction against the statement before importing this row.",
+      }));
+      continue;
+    }
     // A stored row whose direction marker contradicts this leg is not this
     // leg: hold it for review instead of skipping it as imported.
-    const storedMain = claimedMainLegs.get(row) ?? existingTx.find(tx => tx.description?.split(" ")[0] === wiseIdTag);
+    const storedMain = claimedMainLegs.get(row) ?? existingTx.find(tx => wiseTag(tx.description) === wiseIdTag);
     if (mainAlreadyImported && storedMain !== undefined &&
       ![sourceDirection, "?"].includes(markedWiseDirection(storedMain.description))) {
       legacyLegReviews.push(forRow(row, {
@@ -1073,12 +1136,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     }
 
     if (fee > 0) {
-      const feeWiseIdTag = wiseFeeDocumentNumber(legId);
       const feeDesc = withWiseSourceDirection(`${feeWiseIdTag} Wise teenustasu`, "OUT");
       const feeCurrency = bookedFeeCurrencyForWiseRow(row, transactionCurrency);
-      const feeTagImported = seenWiseIds.has(feeWiseIdTag) || claimedFeeLegs.has(row);
       if (feeTagImported) {
-        flagDraft(`FEE:${legId}`, claimedFeeLegs.get(row) ?? existingTx.find(tx => tx.description?.split(" ")[0] === feeWiseIdTag));
+        flagDraft(`FEE:${legId}`, claimedFeeLegs.get(row) ?? existingTx.find(tx => wiseTag(tx.description) === feeWiseIdTag));
         skipped.push({
           wise_id: `FEE:${legId}`,
           reason: "Fee already imported (Wise ID match)",
@@ -1368,10 +1429,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const statementKeys = allRows.map(row => ({ row, amounts: wiseRowAmounts(row), date: wiseRowDate(row) }));
     const storedWiseKeys = existingTx.flatMap(tx => {
       if (!isNonVoidTransaction(tx) || tx.accounts_dimensions_id !== accounts_dimensions_id || typeof tx.amount !== "number") return [];
-      const tag = tx.description?.startsWith("WISE:") && !tx.description.startsWith("WISE:FEE:") ? tx.description.split(" ")[0]! : undefined;
+      const tag = tx.description?.startsWith("WISE:FEE:") ? undefined : wiseTag(tx.description);
       const fees = tag === undefined ? [] : existingTx.filter(fee => isNonVoidTransaction(fee) &&
         fee.accounts_dimensions_id === accounts_dimensions_id && typeof fee.amount === "number" &&
-        fee.description?.split(" ")[0] === tag.replace(/^WISE:/, "WISE:FEE:")).map(fee => fee.amount);
+        wiseTag(fee.description) === tag.replace(/^WISE:/, "WISE:FEE:")).map(fee => fee.amount);
       return [{ amounts: [tx.amount, ...fees.flatMap(fee => [tx.amount - fee, tx.amount + fee])], date: tx.date ?? "" }];
     });
     // Unconfirmed rows on the counterpart bank that may be the other leg of a
@@ -2008,7 +2069,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // the registration journals of the stored rows Wise-ID dedup matched to
     // the leg, and the untagged stored row matched to it. Never a review
     // candidate or another row's stored transaction.
-    const storedTagged = (tag: string) => existingTx.filter(tx => tx.description?.split(" ")[0] === tag);
+    const storedTagged = (tag: string) => existingTx.filter(tx => wiseTag(tx.description) === tag);
     const untaggedUnique = skipped.find(entry => entry.wise_id === legId && entry.auto_match?.code === "wise_untagged_ledger_unique");
     const mainCoverage = new Set<number>([
       ...alreadyJournalized.filter(assertion => assertion.row_index === row.rowIndex).map(assertion => assertion.existing_journal_id),
@@ -2221,6 +2282,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   const invoiceFixCandidates = decideWiseInvoiceFixes(eligible, allPurchaseInvoices);
 
   return {
+    claimedLegs,
     commands,
     created,
     skipped,
@@ -2270,8 +2332,8 @@ export function nonTransferFeeJournalIds(
     Pick<FeeEvidence, "journalSnapshot" | "wiseSideIndex" | "knownWiseLabels" | "existingTx" | "accountsDimensionsId">,
 ): number[] {
   const otherTaggedRegistration = (journal: Journal) => journal.operation_type === "TRANSACTION" && existingTx.some(tx =>
-    tx.id === journal.operations_id && tx.accounts_dimensions_id === accountsDimensionsId && tx.description?.startsWith("WISE:") &&
-    !matchesWiseLegIdentity(tx.description.split(/\s/, 1)[0]!, row, "fee"));
+    tx.id === journal.operations_id && tx.accounts_dimensions_id === accountsDimensionsId && wiseTag(tx.description) &&
+    !conflictsWithWiseLeg(tx, row, "fee"));
   // A split ID's generated leg (FEE:<id>:<CCY>) is also matched by the unsuffixed fee reference
   // (WISE:FEE:<id>): it cannot say which leg's fee it books, so every fee leg of the ID is held (Astra rr1 C2).
   const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])
@@ -2311,7 +2373,7 @@ function applyWiseFeeHolds(
     const legId = legIdOf(row);
     const ownJournals = new Set<number>([
       ...alreadyJournalized.filter(assertion => assertion.row_index === row.rowIndex).map(assertion => assertion.existing_journal_id),
-      ...existingTx.filter(tx => tx.description?.split(" ")[0] === `WISE:${legId}`).flatMap(registrationJournalIds),
+      ...existingTx.filter(tx => wiseTag(tx.description) === `WISE:${legId}`).flatMap(registrationJournalIds),
     ]);
     const evidenceIds = nonTransferFeeJournalIds(row, legId, feeLeg, ownJournals, {
       existingTx, journalSnapshot, accountsDimensionsId, knownWiseLabels, wiseSideIndex,

@@ -29,6 +29,19 @@ describe("shared purchase draft evidence", () => {
     expect(draftReadbackMismatches({ ...draft, number: "01" }, { ...model, number: "1" }, { vatPrice: 24, grossPrice: 124 }, true)).toContain("number");
   });
 
+  it("holds an inferred unit with a large extension gap before issuing a confirmation handle", () => {
+    const intended = { ...model, items: [{ ...model.items[0], amount: 300 }] };
+    const observed = { ...draft, items: [{ ...draft.items[0], amount: 300, unit_net_price: 0.33 }] };
+    expect(draftReadbackMismatches(observed, intended, {}, true)).toContain("items");
+  });
+
+  it("preserves unit-price precision even when the line total is unchanged", () => {
+    const intended = { ...model, items: [{ ...model.items[0], amount: 200, unit_net_price: 0.5 }] };
+    const observed = (unit: string) => ({ ...draft, items: [{ ...draft.items[0], amount: 200, unit_net_price: unit }] });
+    expect(draftReadbackMismatches(observed("0.5000"), intended, {}, true)).toEqual([]);
+    expect(draftReadbackMismatches(observed("0.504"), intended, {}, true)).toContain("items[0].unit_net_price");
+  });
+
   it("accepts the API clearing the VAT account and article on a 0% row, and nothing wider", () => {
     const zeroModel = { ...model, items: [{ custom_title: "Workspace", purchase_accounts_id: 5140, total_net_price: 13.6, vat_rate_dropdown: "0", reversed_vat_id: 1, vat_accounts_id: 1510, cl_vat_articles_id: 1 }] };
     const zeroDraft = { ...zeroModel, id: 8, status: "PROJECT", net_price: 13.6, vat_price: 0, gross_price: 13.6, base_net_price: 13.6, base_vat_price: 0, base_gross_price: 13.6,

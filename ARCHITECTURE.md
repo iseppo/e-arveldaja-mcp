@@ -8,6 +8,22 @@ Keep registration at the edge. Run `npm run build && npm run check:architecture`
 
 Shared plan serialization lives in `src/plan-canonicalization.ts`. Preserve the independent Wise approval digest and the API's independent verification of purchase invoice totals. For the investment module boundaries see the [Lightyear ownership map](docs/superpowers/plans/2026-12-13-lightyear-ownership.md).
 
+## Checking a reviewed change at write time
+
+The production RIK transport boundary is [src/api/rik-write.ts](src/api/rik-write.ts). BaseResource and ReferenceDataApi retain a GET-only view of the client. A resource method supplies an action and its typed input. The writer derives the request, business key and affected caches, then dispatches synchronously up to the HTTP call. Existing HTTP scheduling, rate limiting and retry rules still apply. The writer never retries on its own.
+
+The shared attempt distinguishes success, definitive rejection and an uncertain outcome. Resource and reference caches remain separate. Transaction registration preserves the original rejection so TransactionsApi can decide whether a client change can be restored. An uncertain result requires a fresh observation, followed by another eviction of all affected caches. A later status alone cannot prove who registered the transaction.
+
+To add a write, expose a resource method, extend the command mapping and add an independent wire and failure case in [rik-write.test.ts](src/api/rik-write.test.ts). Keep authorization, the final comparison of business data, response verification, compensation and audit records with their existing owners. Both the architecture check and unit suite check production source for direct transport access. See the [decision and limits](docs/write-layer-plan.md).
+
+1. Use the same identity and amount rules in analysis, preview and execution. Preserve explicit conflicts when filtering candidates. Apply holds to every affected leg before selecting matches, including rows outside a display filter.
+2. Bind the approved inputs to the write. Under the relevant lock, reload linked records first and the object being changed last. Compare the material fields and allow only the approved transition. A local lock cannot exclude external RIK edits.
+3. Check uniqueness at the scope of the business reference. Lightyear balances use the pool key, while statement references cover the company. Wise split legs need evidence that they represent distinct movements. Missing history requires review.
+4. Verify the result against independent evidence. For an invoice, recompute totals from the original quantities and prices and reconcile row tax with the header. Matching the outgoing PATCH alone can reproduce an arithmetic error.
+5. Preserve each completed write, attempted registration, observed status and cleanup outcome separately. Carry those facts and the affected IDs into the compact result. An unknown outcome requires inspection before retry.
+
+Regression tests should introduce a change between approval and mutation, assert which API writes actually occurred and check the next action offered in the guided view.
+
 ## Public tool catalog and profiles
 
 See the [generated standard-profile snapshot](testdata/tool-surface/standard.json) for the exposed tools.

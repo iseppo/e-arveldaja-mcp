@@ -6,6 +6,7 @@ import { DEFAULT_VAT_ACCOUNT } from "../accounting-defaults.js";
 import { validateItemDimensions } from "../account-validation.js";
 import { toolError } from "../tool-error.js";
 import { parseVatRateDropdown, roundMoney } from "../money.js";
+import { purchaseItemNet } from "../purchase-invoice-readback-numbers.js";
 
 const VAT_REGISTERED_FALLBACK = {
   vat_accounts_id: DEFAULT_VAT_ACCOUNT,
@@ -120,7 +121,7 @@ export interface NonDeductibleProofHeader {
 export type NonDeductibleProof = { ok: true; rate: string } | { ok: false; reason: string };
 
 const isFiniteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-const toCents = (value: number) => Math.round(value * 100);
+const toCents = (value: number) => Math.round(roundMoney(value) * 100);
 
 /**
  * The one proof for the non-deductible form (GitHub #63), used before the POST,
@@ -152,7 +153,7 @@ export function proveNonDeductibleInvoice(
       return { ok: false, reason: `items[${index}].vat_amount must not be supplied for the non-deductible form` };
     }
     // b. every amount used is a finite number
-    const net = row.total_net_price ?? (isFiniteNumber(row.unit_net_price) ? roundMoney(row.unit_net_price * (row.amount ?? 1)) : undefined);
+    const net = purchaseItemNet(row);
     const override = row.project_no_vat_gross_price ?? null;
     if (!isFiniteNumber(net) || (override !== null && !isFiniteNumber(override))) {
       return { ok: false, reason: `items[${index}] has a non-finite amount` };
@@ -227,7 +228,7 @@ export function reverseChargeRegisterRefusal(
   const chargedVat = roundMoney(items.reduce((sum, item) => {
     if (isReverseChargeItem(item)) return sum;
     if (typeof item.vat_amount === "number") return sum + item.vat_amount;
-    const net = item.total_net_price ?? roundMoney((item.unit_net_price ?? 0) * (item.amount ?? 1));
+    const net = purchaseItemNet(item) ?? 0;
     return sum + (item.project_no_vat_gross_price != null
       ? roundMoney(item.project_no_vat_gross_price - net)
       : roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100));

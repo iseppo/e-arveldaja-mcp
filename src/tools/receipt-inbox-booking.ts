@@ -8,7 +8,8 @@ import { roundMoney } from "../money.js";
 import { REDUCED_VAT_RATES, STANDARD_VAT_RATE_TIMELINE, standardVatRateOn, vatRatesInForceOn } from "../estonian-tax-rules.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { PurchaseVatHistoricalReviewError } from "../company-vat-status.js";
-import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
+import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice } from "../banking/transaction-material-snapshot.js";
+import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, readNamedNumbers, unknownNamedNumber, withLedgerNumbers } from "../banking/reconciliation/document-reference.js";
 import { journalReferenceKey } from "../journal-reference-scan.js";
 import { withPurchaseDocumentLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
@@ -913,35 +914,23 @@ export async function createAndMaybeMatchPurchaseInvoice(
         notes.push(`Matched transaction ${matchedCandidate.transaction_id} is no longer bookable (status ${freshMatch.status ?? "UNKNOWN"}); invoice was created without bank link.`);
       }
     } catch (error) {
-      if (error instanceof TransactionMaterialDriftError) return { ...heldCreated(error.changed_fields), bank_partial: {
-        transaction_id: error.transaction_id, category: error.category, register_attempted: false,
-        mutation_occurred: error.mutation_occurred, changed_fields: error.changed_fields,
-        known_objects: error.known_objects, client_update: error.client_update,
-        automatic_retry_forbidden: true, fresh_preview_required: true,
-      } };
-      if (error instanceof MutationIndeterminateError && error.entity === "transaction") {
-        const id = matchedCandidate.transaction_id;
-        consumedTransactionIds.add(id);
-        context.purchaseInvoices.push(createdInvoice);
-        notes.push(`Check transaction ${id}, its client and its link to invoice ${createdInvoice.id}. The ${error.operation} outcome is uncertain. Do not retry automatically.`);
+      const id = matchedCandidate.transaction_id;
+      consumedTransactionIds.add(id);
+      const partial = bankConfirmationPartial(error, id);
+      if (!partial) return heldCreated(["bank_link_verification_failed"], error);
+      context.purchaseInvoices.push(createdInvoice);
+      notes.push(`Check transaction ${id}, its client and its link to invoice ${createdInvoice.id}. Do not retry automatically.`);
+      if (error instanceof MutationIndeterminateError) {
         logAudit({ tool: "process_receipt_batch", action: "MUTATION_INDETERMINATE", entity_type: "transaction",
           entity_id: id, summary: "Bank link needs reconciliation.",
           details: { invoice_id: createdInvoice.id, operation: error.operation, automatic_retry_forbidden: true } });
-        return {
-          notes, status: "needs_review",
-          created_invoice: { id: createdInvoice.id, number: createdInvoice.number, status: "CONFIRMED", confirmed: true, uploaded_document: uploadedDocument },
-          bank_match: { candidate: matchedCandidate },
-          bank_partial: {
-            transaction_id: id, category: "mutation_indeterminate", register_attempted: error.operation !== "update",
-            mutation_occurred: false, mutation_may_have_occurred: true,
-            changed_fields: error.operation === "confirm" ? ["registration"] : ["clients_id"], known_objects: [], client_update: null,
-            automatic_retry_forbidden: true, fresh_preview_required: true,
-          },
-        };
       }
-      const message = error instanceof Error ? error.message : String(error);
-      // Wrap the untrusted API-error fragment interpolated into this note (#9).
-      notes.push(`Could not link matched transaction ${matchedCandidate.transaction_id} to purchase invoice ${createdInvoice.id}: ${wrapUntrustedOcr(message) ?? message}. Invoice was kept without bank link.`);
+      return {
+        notes, status: "needs_review",
+        created_invoice: { id: createdInvoice.id, number: createdInvoice.number, status: "CONFIRMED", confirmed: true, uploaded_document: uploadedDocument },
+        bank_match: { candidate: matchedCandidate, ...(!partial.register_attempted ? { linked: false } : {}) },
+        bank_partial: partial,
+      };
     }
   } else if (matchedCandidate && !crossCurrencyMatch && !bankLinkApproved && matchedCandidate.confidence >= EXACT_MATCH_THRESHOLD) {
     notes.push(`Skipped auto-link of transaction ${matchedCandidate.transaction_id}: this bank link was not approved for this receipt. Review it in a fresh preview.`);

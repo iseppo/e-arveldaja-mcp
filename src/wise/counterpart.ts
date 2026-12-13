@@ -20,6 +20,7 @@ import {
   knownWiseLabelsFor,
   labelledWithOtherWiseId,
   matchWiseLegTag,
+  wiseTag,
   sortedUniqueIds,
   withinOneDay,
 } from "./projection.js";
@@ -166,7 +167,7 @@ export function resolveWiseRowCounterparts(input: WiseCounterpartInput): Map<Wis
     // A bank row already attributed to another Wise transfer (its own WISE:
     // tag, or a registration journal labelled with another Wise ID) is that
     // transfer's evidence, never this row's.
-    const tag = tx.description?.split(" ")[0] ?? "";
+    const tag = wiseTag(tx.description) ?? "";
     if (tag.startsWith("WISE:") && !ownLeg(row, tag)) return undefined;
     const registration = findRegistrationJournal(journals, tx.id);
     if (registration.some(journal => labelledWithOtherWiseId(journal, row, wiseLabels))) return undefined;
@@ -252,7 +253,7 @@ export function resolveWiseRowCounterparts(input: WiseCounterpartInput): Map<Wis
       wiseRowAmounts(other).some(amount => sameAmountToTheCent(amount, eur)))) return true;
     return existingTx.some(stored => {
       if (stored.accounts_dimensions_id !== wiseDim || typeof stored.amount !== "number") return false;
-      if (ownLeg(row, stored.description?.split(" ")[0] ?? "")) return false;
+      if (ownLeg(row, wiseTag(stored.description) ?? "")) return false;
       if (!sameAmountToTheCent(stored.amount, eur) &&
         !(typeof stored.base_amount === "number" && sameAmountToTheCent(stored.base_amount, eur))) return false;
       if (!withinOneDay(stored.date, tx.date)) return false;

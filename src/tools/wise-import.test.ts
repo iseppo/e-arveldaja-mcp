@@ -76,6 +76,11 @@ vi.mock("../cache-control.js", () => ({
   })),
 }));
 
+const reviewedConfirm = (id: unknown) => ({
+  expectedTransaction: expect.objectContaining({ id, contract: "bank_transaction_material_v1", status: "PROJECT", invalid: [] }),
+  expectedLinkedInvoices: {},
+});
+
 const mockedReadFile = vi.mocked(readFile);
 const mockedResolveFileInput = vi.mocked(resolveFileInput);
 const mockedClearRuntimeCaches = vi.mocked(clearRuntimeCaches);
@@ -689,7 +694,7 @@ describe("wise import tool", () => {
     expect(api.transactions.create).toHaveBeenCalledTimes(1);
     expect(api.transactions.confirm).toHaveBeenCalledWith(9003, [
       { related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 1.5 },
-    ]);
+    ], reviewedConfirm(9003));
     expect(api.transactions.create).toHaveBeenCalledWith(expect.objectContaining({
       description: "WISE:FEE:abc-3 Wise teenustasu [source_direction=OUT]",
     }));
@@ -1155,7 +1160,7 @@ describe("wise import tool", () => {
 
     expect(api.transactions.confirm).toHaveBeenCalledWith(9051, [
       { related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 1.2 },
-    ]);
+    ], reviewedConfirm(9051));
   });
 
   it("lists candidate IDs when account 8610 has multiple active fee dimensions", async () => {
@@ -1379,7 +1384,7 @@ describe("wise import tool", () => {
       related_id: 1020,
       related_sub_id: 20,
       amount: 750,
-    }]);
+    }], reviewedConfirm(9200));
   });
 
   it("uses an exact normalized company match instead of the first substring match", async () => {
@@ -1489,7 +1494,7 @@ describe("wise import tool", () => {
       related_id: 1020,
       related_sub_id: 20,
       amount: 750,
-    }]);
+    }], reviewedConfirm(9202));
   });
 
   it("does not attach a client when only partial name matches exist", async () => {
@@ -1528,7 +1533,7 @@ describe("wise import tool", () => {
       related_id: 1020,
       related_sub_id: 20,
       amount: 750,
-    }]);
+    }], reviewedConfirm(9203));
   });
 
   it("still confirms transfers when invoice company name is unavailable", async () => {
@@ -1565,7 +1570,7 @@ describe("wise import tool", () => {
       related_id: 1020,
       related_sub_id: 20,
       amount: 750,
-    }]);
+    }], reviewedConfirm(9204));
   });
 
   it("dry run reports would_create for transfer rows and does not call confirm", async () => {
@@ -1662,7 +1667,7 @@ describe("wise import tool", () => {
       related_id: 1030,
       related_sub_id: 30,
       amount: 300,
-    }]);
+    }], reviewedConfirm(9300));
   });
 
   it("M03 leaves prefix-only transfers in ownership review", async () => {
@@ -3846,13 +3851,13 @@ describe("wise import tool", () => {
       related_id: 8610,
       related_sub_id: 9,
       amount: 2,
-    }]);
+    }], reviewedConfirm(9711));
     expect(setup.api.transactions.confirm).toHaveBeenNthCalledWith(2, 9712, [{
       related_table: "accounts",
       related_id: 1020,
       related_sub_id: 20,
       amount: 50,
-    }]);
+    }], reviewedConfirm(9712));
     // M3: the confirmed purchase invoice is never patched by the Wise import.
     expect(purchaseInvoiceUpdate).not.toHaveBeenCalled();
 
@@ -3877,8 +3882,9 @@ describe("wise import tool", () => {
     // the client update and the confirmation each need a fresh journal snapshot.
     expect(setup.api.journals.listAllWithPostings).toHaveBeenCalledTimes(6);
     expect(setup.api.purchaseInvoices!.listAll).toHaveBeenCalledTimes(1);
-    // Each ledger read clears caches once, including the post-client-update check.
-    expect(mockedClearRuntimeCaches).toHaveBeenCalledTimes(7);
+    // Each ledger read clears caches once, including the fee detail read
+    // and the post-client-update check.
+    expect(mockedClearRuntimeCaches).toHaveBeenCalledTimes(8);
     const runtimeObjectIds = new Set([9710, 9711, 9712, 9811, 9812]);
     const numericLeaves: number[] = [];
     const runtimeIdKeys: string[] = [];
@@ -5955,6 +5961,12 @@ describe("createdTransactionMatchesApprovedPayload — over-cap ref precondition
     clients_id: 55,
   } as unknown as NonNullable<Parameters<typeof createdTransactionMatchesApprovedPayload>[0]>;
 
+  it("allows empty bank fields and an empty allocation list on a newly created draft", () => {
+    expect(createdTransactionMatchesApprovedPayload({
+      ...boundaryStored, items: [], bank_account_no: "", bank_ref_number: null,
+    }, 8860, payload)).toBe(true);
+  });
+
   it("matches the boundary-canonicalized transaction for an over-cap ref (no stale-precondition throw)", () => {
     // RED before FIX C: the precondition compared the stored (truncated ref +
     // woven description) against the raw approved payload (full ref + pre-weave
@@ -7317,7 +7329,7 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
       expect(dry.workflow.approval_previews[0].execute_args.acknowledged_journal_holds).toEqual([{ wise_id: "TRANSFER-ACK", journal_ids: [802, 801] }]);
       // The unchanged acknowledged journals on the counterpart pair do not block the confirm.
       expect(setup.api.transactions.confirm.mock.calls).toEqual([
-        [9001, [{ related_table: "accounts", related_id: 1020, related_sub_id: 20, amount: 500 }]],
+        [9001, [{ related_table: "accounts", related_id: 1020, related_sub_id: 20, amount: 500 }], reviewedConfirm(9001)],
       ]);
       expect(executed.inter_account_reconciliation).toMatchObject({ confirmed: 1, already_journalized: 0 });
       expect(executed.execution.errors).toEqual([]);
@@ -7712,7 +7724,7 @@ describe("Wise per-row counterpart (own-account evidence on the other banks)", (
     expect(setup.api.transactions.confirm).toHaveBeenCalledTimes(1);
     expect(setup.api.transactions.confirm).toHaveBeenCalledWith(9001, [
       { related_table: "accounts", related_id: 1030, related_sub_id: 30, amount: 250 },
-    ]);
+    ], reviewedConfirm(9001));
     expect(executed.inter_account_reconciliation!.details).toEqual(expect.arrayContaining([
       expect.objectContaining({ wise_id: "TRANSFER-T2", status: "confirmed_inter_account" }),
       expect.objectContaining({ wise_id: "TRANSFER-T1", status: "already_journalized", journal_id: 700 }),
@@ -7885,7 +7897,7 @@ describe("Wise per-row counterpart (own-account evidence on the other banks)", (
     }));
     expect(setup.api.transactions.confirm).toHaveBeenCalledWith(9001, [
       { related_table: "accounts", related_id: 1020, related_sub_id: 20, amount: 250 },
-    ]);
+    ], reviewedConfirm(9001));
     expect(executed.execution.errors).toEqual([]);
   });
 
@@ -8263,7 +8275,7 @@ describe("Wise row booked by a journal labelled with its exact Wise ID (live 202
     expect(setup.api.transactions.create.mock.calls[0][0]).toMatchObject({ amount: 0.5, type: "C" });
     expect(setup.api.transactions.confirm).toHaveBeenCalledWith(expect.any(Number), [
       expect.objectContaining({ related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 0.5 }),
-    ]);
+    ], reviewedConfirm(expect.any(Number)));
     expect(executed.execution.errors).toEqual([]);
   });
 
@@ -8396,7 +8408,7 @@ describe("Wise transfer to a third party is imported as an ordinary payment (okt
     expect(setup.api.transactions.confirm).toHaveBeenCalledTimes(1);
     expect(setup.api.transactions.confirm).toHaveBeenCalledWith(expect.any(Number), [
       expect.objectContaining({ related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 0.5 }),
-    ]);
+    ], reviewedConfirm(expect.any(Number)));
     expect(setup.api.transactions.update).not.toHaveBeenCalled();
     expect(executed.execution.errors).toEqual([]);
     expect(executed.inter_account_reconciliation).toBeUndefined();
@@ -9008,6 +9020,24 @@ describe("wise card client from confirmed history (live Anthropic shape, 2026-10
   const mainCreate = (payload: WiseImportFullPayload, wiseId: string) =>
     payload.execution.commands.find(command => command.action === "main_create" && command.wise_id === wiseId)?.create_payload as Record<string, unknown> | undefined;
 
+  it("holds the card if another importer creates it during the client refresh", async () => {
+    const stored = [...history];
+    const setup = setupCard([card("CARD_TRANSACTION-3001", "2026-09-17")], stored);
+    const reviewed = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    clearWiseCallHistory(setup.api);
+    setup.api.clients.listAll.mockImplementation(async () => {
+      if (setup.api.clients.invalidateListCache.mock.calls.length === 2) {
+        stored.push({ ...earlier(3001, "2026-09-17"), status: "PROJECT" });
+      }
+      return liveClients;
+    });
+    await setup.handler({
+      ...args, execute: true, approved_command_digest: reviewed.approved_command_digest, plan_handle: reviewed.plan_handle,
+    });
+    expect(stored.length).toBeGreaterThan(history.length);
+    expect(setup.api.transactions.create).not.toHaveBeenCalled();
+  });
+
   it("assigns the client the earlier card payments to the merchant carry, with confirmed_history provenance", async () => {
     const setup = setupCard([card("CARD_TRANSACTION-3001", "2026-09-17")], history);
     const { dry, executed } = await runApprovedWiseImport(setup, args);
@@ -9226,11 +9256,23 @@ describe("wise non-EUR rows at the frozen ECB rate", () => {
     for (const payload of payloads.filter(payload => payload.cl_currencies_id === "EUR")) expect(payload).not.toHaveProperty("currency_rate");
     const usdFeeId = executed.results.find(row => row.wise_id === "FEE:CARD_TRANSACTION-FX-1")!.api_id!;
     expect(setup.api.transactions.get).toHaveBeenCalledWith(usdFeeId);
-    expect(setup.api.transactions.confirm).toHaveBeenCalledWith(usdFeeId, [{ related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 0.29 }]);
+    expect(setup.api.transactions.confirm).toHaveBeenCalledWith(usdFeeId, [{ related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 0.29 }], reviewedConfirm(usdFeeId));
     const eurFeeId = executed.results.find(row => row.wise_id === "FEE:CARD_TRANSACTION-FX-2")!.api_id!;
-    expect(setup.api.transactions.confirm).toHaveBeenCalledWith(eurFeeId, [{ related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 0.1 }]);
-    expect(setup.api.transactions.get).toHaveBeenCalledTimes(1);
+    expect(setup.api.transactions.confirm).toHaveBeenCalledWith(eurFeeId, [{ related_table: "accounts", related_id: 8610, related_sub_id: 9, amount: 0.1 }], reviewedConfirm(eurFeeId));
+    expect(setup.api.transactions.get).toHaveBeenCalledWith(eurFeeId);
+    expect(setup.api.transactions.get).toHaveBeenCalledTimes(2);
     expect(executed.results.find(row => row.wise_id === "FEE:CARD_TRANSACTION-FX-1")).toMatchObject({ status: "created_and_confirmed", eur_amount: 0.29 });
+  });
+
+  it.each([{ base_amount: 0.31 }, { currency_rate: 0.97 }])("holds a fee changed after the EUR readback %o", async change => {
+    mockedReadFile.mockResolvedValue(usdAndEurCsv());
+    const setup = setupWiseTool([], undefined, { ecb: wiseEcbDeps(wiseEcbFetch({ USD: "1.05" })) });
+    const list = setup.api.transactions.listAll.getMockImplementation()!;
+    setup.api.transactions.listAll.mockImplementation(async () => (await list()).map(row =>
+      (row as { id: number }).id === 9002 && setup.api.transactions.get.mock.calls.length ? { ...row as object, ...change } : row));
+    const { executed } = await runApprovedWiseImport(setup, args);
+    expect(setup.api.transactions.confirm.mock.calls.map(([id]) => id)).not.toContain(9002);
+    expect(executed.execution.errors).toContainEqual(expect.objectContaining({ draft_id: 9002 }));
   });
 
   it("a stored base amount that is not round(fee / rate, 2) leaves the fee unconfirmed and reports it", async () => {
@@ -9245,7 +9287,7 @@ describe("wise non-EUR rows at the frozen ECB rate", () => {
     expect(usdFee.status).toContain(`Fee transaction ${usdFee.api_id} was created but left in PROJECT status`);
     expect(usdFee.status).toContain("0.30");
     expect(usdFee.status).toContain(`delete_transaction(${usdFee.api_id})`);
-    expect(setup.api.transactions.confirm).not.toHaveBeenCalledWith(usdFee.api_id, expect.anything());
+    expect(setup.api.transactions.confirm.mock.calls.map(([id]) => id)).not.toContain(usdFee.api_id);
     expect(executed.skipped_details).toEqual(expect.arrayContaining([
       expect.objectContaining({ sample_ids: ["FEE:CARD_TRANSACTION-FX-1"] }),
     ]));
@@ -9343,6 +9385,86 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
       { is_deleted: false, accounts_id: 1010, accounts_dimensions_id: 5, type: "C", amount: 1.2, base_amount: 1.2, cl_currencies_id: "EUR" },
     ],
   };
+
+  it.each([
+    { items: [{ relation_table: "purchase_invoices", relation_id: 42, amount: 1.2 }] },
+    { items: {} },
+    { bank_account_no: "EE123" },
+    { bank_ref_number: "BANK-OTHER" },
+  ])("rejects unapproved fee metadata before taking the confirmation snapshot %o", async edit => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));
+    const setup = setupWiseTool([]);
+    const list = setup.api.transactions.listAll.getMockImplementation()!;
+    setup.api.transactions.listAll.mockImplementation(async () => (await list()).map(row =>
+      (row as { id: number }).id === 9002 ? { ...row as object, ...edit } : row));
+    const { executed } = await runApprovedWiseImport(setup, args);
+    expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+    expect(executed.execution.errors).toContainEqual(expect.objectContaining({ draft_id: 9002 }));
+  });
+
+  it.each([false, true])("rejects an added invoice link on an own transfer (after client update %s)", async afterUpdate => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([buildM04Values({
+      id: "TRANSFER-M04-TARGET-ITEM", direction: "IN", sourceName: "LHV Own Account", targetName: "Wise Own Account",
+      sourceAmount: "50", targetAmount: "50",
+    })]));
+    const setup = setupWiseTool([], undefined, {
+      accountDimensions: configuredTransferDimensions(),
+      bankAccounts: configuredTransferBankAccounts(),
+      invoiceInfo: { invoice_company_name: "Seppo AI OÜ" },
+      findByNameResult: [{ id: 55, name: "Seppo AI OÜ" }],
+    });
+    const list = setup.api.transactions.listAll.getMockImplementation()!;
+    setup.api.transactions.listAll.mockImplementation(async () => (await list()).map(row =>
+      afterUpdate && !setup.api.transactions.update.mock.calls.length ? row :
+        { ...row as object, items: [{ relation_table: "sale_invoices", relation_id: 43, amount: 50 }] }));
+    const { executed } = await runApprovedWiseImport(setup, { ...args, inter_account_dimension_id: 20 });
+    expect(setup.api.transactions.update).toHaveBeenCalledTimes(afterUpdate ? 1 : 0);
+    expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+    expect(executed.execution.errors).toContainEqual(expect.objectContaining({ draft_id: 9001 }));
+  });
+
+  it("checks the fee under the registration lock after the last list read", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));
+    const setup = setupWiseTool([]);
+    const { TransactionsApi } = await import("../api/transactions.api.js");
+    const client = {
+      cacheNamespace: "wise-fee-drift",
+      get: vi.fn(async () => ({ ...await setup.api.transactions.get(9002) as object, clients_id: 999 })),
+      patch: vi.fn(async () => ({ code: 200 })),
+    };
+    const api = new TransactionsApi(client as unknown as ConstructorParameters<typeof TransactionsApi>[0]);
+    setup.api.transactions.confirm.mockImplementation(api.confirm.bind(api));
+    const { executed } = await runApprovedWiseImport(setup, args);
+    expect(client.get).toHaveBeenCalled();
+    expect(client.patch).not.toHaveBeenCalled();
+    expect(executed.execution.errors).toContainEqual(expect.objectContaining({ draft_id: 9002 }));
+  });
+
+  it("pins fee confirmation to the detail when a server field is omitted from the list", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));
+    const setup = setupWiseTool([]);
+    const get = setup.api.transactions.get.getMockImplementation()!;
+    setup.api.transactions.get.mockImplementation(async id => ({ ...await get(id) as object, bank_accounts_id: 123 }));
+    await runApprovedWiseImport(setup, args);
+    expect(setup.api.transactions.confirm).toHaveBeenCalledWith(9002, expect.any(Array), expect.objectContaining({
+      expectedTransaction: expect.objectContaining({ bank_accounts_id: 123 }),
+    }));
+  });
+
+  it.each(["WISE:FEE:CARD_TRANSACTION-9101:EUR-1\t", "WISE:FEE:card_transaction-9101:EUR-1 ", " WISE:FEE:CARD_TRANSACTION-9101:EUR-1 "])(
+    "never duplicates a fee whose stored tag is %s", async tag => {
+      mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));
+      const setup = setupWiseTool([{
+        id: 8801, status: "PROJECT", is_deleted: false, accounts_dimensions_id: 5, description: tag + "Other [source_direction=OUT]",
+        date: "2026-07-05", cl_currencies_id: "EUR", amount: 1.2, type: "C",
+      }]);
+      const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+      expect(dry.execution.commands.some(command => command.action === "fee_create_and_confirm")).toBe(false);
+      if (dry.plan_handle) await setup.handler({ ...args, execute: true, approved_command_digest: dry.approved_command_digest, plan_handle: dry.plan_handle });
+      expect(setup.api.transactions.create.mock.calls.some(([payload]) => payload.amount === 1.2)).toBe(false);
+      expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps the created fee ID and uncertain registration outcome after a lost response", async () => {
     mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee]));

@@ -1,3 +1,27 @@
+/** Exact decimal fractions of JSON numbers, shared by purchase and sale lines. */
+export function decimalFraction(value: number): [bigint, bigint] {
+  const [coefficient, exponent = "0"] = String(value).split("e");
+  const decimals = coefficient!.split(".")[1]?.length ?? 0;
+  const integer = BigInt(coefficient!.replace(".", ""));
+  const scale = decimals - Number(exponent);
+  return scale < 0 ? [integer * 10n ** BigInt(-scale), 1n] : [integer, 10n ** BigInt(scale)];
+}
+
+export function roundedFraction(numerator: bigint, denominator: bigint): number {
+  const magnitude = numerator < 0n ? -numerator : numerator;
+  const cents = (200n * magnitude + denominator) / (2n * denominator);
+  if (cents > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Line total exceeds exact cent precision");
+  const result = Number(cents) / 100;
+  return numerator < 0n && result !== 0 ? -result : result;
+}
+
+/** Multiply before rounding. Binary 3 × 1.005 falls just below the half cent. */
+export function roundedProduct(amount: number, price: number): number {
+  const [a, aScale] = decimalFraction(amount);
+  const [p, pScale] = decimalFraction(price);
+  return roundedFraction(a * p, aScale * pScale);
+}
+
 /**
  * Round to 2 decimal places (cents). Use for all monetary arithmetic.
  * Uses string exponent trick to avoid IEEE 754 intermediate multiplication errors

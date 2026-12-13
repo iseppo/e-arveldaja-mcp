@@ -1,19 +1,28 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { HttpClient } from "../http-client.js";
 import { HttpError, type HttpMethod } from "../http-client.js";
 import type { Transaction, TransactionDistribution, PurchaseInvoice, SaleInvoice, ApiResponse } from "../types/api.js";
 import type { CreateBankTransactionPayload, UpdateBankTransactionRequest } from "../types/mutations.js";
 import { classifyMutationFailure, isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
 import { BaseResource, cache } from "./base-resource.js";
+import { afterRegistration } from "../banking/confirmation-outcome.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
 import {
-  compareBankTransactionMaterial, snapshotBankTransaction, changedLinkedInvoiceFields, TransactionMaterialDriftError,
-  type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable,
+  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, TransactionMaterialDriftError,
+  type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import type { AccountDistributionGuard, EquityBankApproval, EquityBankTransaction } from "../equity-journal-policy.js";
 
 export interface TransactionConfirmOptions {
+  /** Manual confirmation only, after checking the original statement. */
+  camtReviewDigest?: string;
+  /** Bank row used for the manual inter-account duplicate scan under this lock. */
+  camtScanSnapshot?: BankTransactionMaterialSnapshot;
+  /** A removed bank link must not turn a reviewed transfer into an ordinary GL row. */
+  camtBankMap?: readonly { dimensionId: number; accountId: number }[];
   autoFixClientsId?: boolean;
   reassignClientToInvoice?: boolean;
   expectedTransaction?: BankTransactionMaterialSnapshot;
@@ -155,15 +164,6 @@ export class LinkedInvoiceClientsAmbiguousError extends Error {
   }
 }
 
-// Caches a transaction register/invalidate can change: the transaction itself,
-// the journal it creates/reverses, and the linked invoices' payment status.
-const CONFIRM_AFFECTED_CACHES = [
-  "/transactions",
-  "/journals",
-  "/sale_invoices",
-  "/purchase_invoices",
-] as const;
-
 interface LinkedInvoiceClient {
   table: string;
   id: number;
@@ -174,11 +174,25 @@ interface LinkedInvoiceClient {
  * cycle and must stay VOID until registration, just as PROJECT must stay PROJECT. */
 export function clientWriteBaseline(id: number, tx: Transaction): BankTransactionMaterialSnapshot {
   const baseline = snapshotBankTransaction(tx);
+  if (baseline.invalid.some(issue => issue.reason === "unverified_camt_marker")) throw new CamtReviewRequired(id);
   if (baseline.id !== id || baseline.is_deleted || baseline.invalid.length ||
       (baseline.status !== "PROJECT" && baseline.status !== "VOID")) {
     throw new TransactionMaterialDriftError(id, ["client_write_baseline"]);
   }
   return baseline;
+}
+
+export class CamtReviewRequired extends Error {
+  readonly category = "camt_marker_unverified";
+  readonly mutation_occurred = false;
+  readonly automatic_retry_forbidden = true;
+  readonly next_action: string;
+  constructor(readonly transaction_id: number, readonly camt_review_digest?: string) {
+    super(`Transaction ${transaction_id} has an unverifiable CAMT marker. Nothing was registered.`);
+    this.next_action = camt_review_digest
+      ? "Check date, amount, direction, counterparty and duplicates against the original statement. After owner approval pass camt_review_digest with the same distributions, without any client changes."
+      : "Check the statement and resolve this row manually in e-arveldaja. Do not change the client or trust the marker.";
+  }
 }
 
 /** Both the API and confirm_transaction must prove that only their client
@@ -231,7 +245,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
   // to operation-specific request types. `create` accepts the derived-`type`
   // payload (only `createBankTransaction` calls it, at the single write
   // boundary); `update` is metadata-scoped + `clients_id` (incl. null-clear).
-  // Both delegate to the base mutate/cache logic unchanged.
+  // Both delegate to the shared write layer unchanged.
   override async create(data: CreateBankTransactionPayload): Promise<ApiResponse> {
     return super.create(data);
   }
@@ -240,22 +254,39 @@ export class TransactionsApi extends BaseResource<Transaction> {
     return super.update(id, data);
   }
 
-  /**
-   * Resolve the client of every linked invoice in a distribution. Invoices that
-   * carry no client of their own cannot pin the journal's sub-ledger and are
-   * left out.
-   */
+  /** Shared identity/material check for inferred and plan-bound invoice links. */
+  private async readLinkedInvoice(
+    id: number, table: InvoiceTable, invoiceId: number, expected?: LinkedInvoiceMaterialSnapshot,
+    written?: { from: number | null; to: number },
+  ): Promise<LinkedInvoiceMaterialSnapshot> {
+    const key = `${table}:${invoiceId}` as const;
+    const invoice = await this.client.get<PurchaseInvoice | SaleInvoice>(`/${table}/${invoiceId}`).catch(error => {
+      if (!written) throw error;
+      throw new TransactionMaterialDriftError(id, ["material_read_unavailable"], key, written);
+    });
+    if (!invoice) throw new TransactionMaterialDriftError(id, ["invoice_missing"], key, written);
+    const snapshot = snapshotLinkedInvoice(table, invoice);
+    const changed = expected ? changedLinkedInvoiceFields(expected, invoice) : snapshot.invalid.map(field => field.field);
+    if (snapshot.id !== invoiceId && !changed.includes("id")) changed.push("id");
+    if (changed.length) throw new TransactionMaterialDriftError(id, changed, key, written);
+    return snapshot;
+  }
+
+  /** Retain client-less invoices in the final check even though they cannot pin a client. */
   private async resolveLinkedInvoiceClients(
-    body: TransactionDistribution[],
+    id: number, body: TransactionDistribution[],
+    snapshots: Map<`${InvoiceTable}:${number}`, LinkedInvoiceMaterialSnapshot>,
+    written?: { from: number | null; to: number },
   ): Promise<LinkedInvoiceClient[]> {
     const resolved: LinkedInvoiceClient[] = [];
     for (const dist of body) {
-      if (!dist.related_id) continue;
       if (dist.related_table !== "purchase_invoices" && dist.related_table !== "sale_invoices") continue;
-      const invoice = dist.related_table === "purchase_invoices"
-        ? await this.client.get<PurchaseInvoice>(`/purchase_invoices/${dist.related_id}`)
-        : await this.client.get<SaleInvoice>(`/sale_invoices/${dist.related_id}`);
-      const clientsId = invoice?.clients_id;
+      if (!dist.related_id || !Number.isSafeInteger(dist.related_id) || dist.related_id < 1) throw new TransactionMaterialDriftError(id, ["invoice_link"], null, written);
+      const key = `${dist.related_table}:${dist.related_id}` as const;
+      if (snapshots.has(key)) continue;
+      const invoice = await this.readLinkedInvoice(id, dist.related_table, dist.related_id, undefined, written);
+      snapshots.set(key, invoice);
+      const clientsId = invoice.clients_id;
       if (typeof clientsId !== "number") continue;
       resolved.push({ table: dist.related_table, id: dist.related_id, clientsId });
     }
@@ -271,7 +302,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
    * registration leaves the client in place for manual reconciliation.
    *
    * Pass `{ autoFixClientsId: false }` to disable the implicit linked-invoice
-   * client fix. The plan-bound reconciliation executor uses this so the client
+   * client fix. A missing required client then blocks registration. The plan-bound reconciliation executor uses this so the client
    * update is booked as its own reviewed, enumerated command instead of a hidden
    * side effect of confirmation.
    *
@@ -320,36 +351,6 @@ export class TransactionsApi extends BaseResource<Transaction> {
     }
   }
 
-  /**
-   * Re-read the transaction uncached after a clients_id write and refuse to
-   * register unless it still carries the value just written — another writer
-   * (UI, other MCP client) may have changed it in between.
-   */
-  private async assertClientWritten(
-    id: number, baseline: BankTransactionMaterialSnapshot, writtenClientsId: number, invoiceTable: string, invoiceId: number,
-  ): Promise<void> {
-    cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
-    const fresh = await this.get(id);
-    if (matchesClientWrite(baseline, writtenClientsId, fresh)) return;
-    if (fresh?.clients_id === writtenClientsId) {
-      throw new TransactionMaterialDriftError(id, ["client_write_readback"], null,
-        { from: baseline.clients_id, to: writtenClientsId });
-    }
-    if (typeof fresh?.clients_id === "number") {
-      throw new LinkedInvoiceClientMismatchError({
-        transactionId: id,
-        transactionClientsId: fresh.clients_id,
-        invoiceTable,
-        invoiceId,
-        invoiceClientsId: writtenClientsId,
-      });
-    }
-    throw new Error(
-      `Transaction ${id} clients_id read back as ${String(fresh?.clients_id)} right after setting it to ` +
-      `${writtenClientsId}; refusing to register. Freshly read the transaction before retrying.`,
-    );
-  }
-
   private async confirmUnlocked(
     id: number,
     distributions: TransactionDistribution[] | undefined,
@@ -359,13 +360,15 @@ export class TransactionsApi extends BaseResource<Transaction> {
     const body = distributions ?? [];
     const autoFixClientsId = options?.autoFixClientsId !== false;
     const hasInvoiceDistribution = body.some(dist =>
-      (dist.related_table === "purchase_invoices" || dist.related_table === "sale_invoices")
-      && !!dist.related_id);
+      dist.related_table === "purchase_invoices" || dist.related_table === "sale_invoices");
 
     // Value to restore if the register call fails after we touched clients_id
     // (`undefined` = we did not touch it, so there is nothing to roll back).
     let baseline = options?.expectedTransaction;
     let clientWrite: { from: number | null; to: number } | undefined;
+    const explicitWrite = options?.clientWriteBaseline && options.expectedClientsId !== undefined &&
+      options.clientWriteBaseline.clients_id !== options.expectedClientsId
+      ? { from: options.clientWriteBaseline.clients_id, to: options.expectedClientsId } : undefined;
     if (options?.expectedTransaction) {
       await this.guardAccountDistributions(id, {
         ...options.expectedTransaction, target_client_id: options.approvedClientTransition?.to,
@@ -383,7 +386,11 @@ export class TransactionsApi extends BaseResource<Transaction> {
     cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
     // The reviewed branch's final GET must be the last await before register;
     // its status/material checks already ran inside prepareReviewedConfirm.
-    const tx = options?.expectedTransaction ? undefined : await this.get(id);
+    const tx = options?.expectedTransaction ? undefined : await this.get(id).catch(error => {
+      if (!explicitWrite) throw error;
+      throw new TransactionMaterialDriftError(id, ["material_read_unavailable"], null, explicitWrite);
+    });
+    if (!tx && !options?.expectedTransaction) throw new TransactionMaterialDriftError(id, ["transaction_missing"], null, explicitWrite);
     if (options?.clientWriteBaseline && options.expectedClientsId !== undefined) {
       if (tx?.clients_id !== options.expectedClientsId) {
         throw new TransactionClientChangedError(id, options.expectedClientsId, tx?.clients_id ?? null);
@@ -401,10 +408,28 @@ export class TransactionsApi extends BaseResource<Transaction> {
       );
     }
     if (tx) {
+      const snapshots = new Map<`${InvoiceTable}:${number}`, LinkedInvoiceMaterialSnapshot>();
+      // Only a manually approved, unchanged row may proceed without a valid
+      // marker. Keep it invalid for all automatic and client-write paths.
+      const current = snapshotBankTransaction(tx);
+      if (options?.camtScanSnapshot && canonicalPlanJson(current) !== canonicalPlanJson(options.camtScanSnapshot)) {
+        throw new TransactionMaterialDriftError(id, ["camt_duplicate_scan"]);
+      }
+      const manualCamt = current.invalid.some(issue => issue.reason === "unverified_camt_marker");
+      if (manualCamt) {
+        if (current.id !== id || current.is_deleted || current.status !== "PROJECT" || current.direction_proof.poisoned ||
+            current.invalid.length !== 1 || !body.length || options?.expectedClientsId !== undefined ||
+            options?.reassignClientToInvoice) throw new CamtReviewRequired(id);
+        baseline = current;
+      } else if (options?.camtReviewDigest) {
+        throw new TransactionMaterialDriftError(id, ["direction_proof"]);
+      } else if (hasInvoiceDistribution || options?.expectedClientsId !== undefined ||
+          (this.accountDistributionGuard && body.some(row => row.related_table === "accounts"))) {
+        baseline = clientWriteBaseline(id, tx);
+      }
       // Resolve the intended client before asking for an equity exception.
       // The guard must see both identities before even the first client PATCH.
-      const invoices = hasInvoiceDistribution && (tx.clients_id || autoFixClientsId)
-        ? await this.resolveLinkedInvoiceClients(body) : [];
+      const invoices = hasInvoiceDistribution ? await this.resolveLinkedInvoiceClients(id, body, snapshots, explicitWrite) : [];
       const invoiceClientsIds = [...new Set(invoices.map(r => r.clientsId))];
       if (invoiceClientsIds.length > 1) {
         throw new LinkedInvoiceClientsAmbiguousError({
@@ -412,15 +437,25 @@ export class TransactionsApi extends BaseResource<Transaction> {
         });
       }
       const invoice = invoices[0];
-      if (invoice && tx.clients_id && invoice.clientsId !== tx.clients_id && options?.reassignClientToInvoice !== true) {
+      if (manualCamt) {
+        if (invoices.length !== snapshots.size || (invoice && invoice.clientsId !== tx.clients_id)) throw new CamtReviewRequired(id);
+        const digest = createHash("sha256").update(canonicalPlanJson([
+          this.connectionFingerprint, current, body, [...snapshots.values()], options?.camtBankMap ?? null,
+        ])).digest("hex");
+        if (digest !== options?.camtReviewDigest) throw new CamtReviewRequired(id, digest);
+      }
+      if (invoice && !tx.clients_id && !autoFixClientsId) {
+        throw new TransactionMaterialDriftError(id, ["clients_id"], null, explicitWrite);
+      }
+      if (invoice && tx.clients_id && invoice.clientsId !== tx.clients_id &&
+          (options?.reassignClientToInvoice !== true || options.expectedClientsId !== undefined)) {
         throw new LinkedInvoiceClientMismatchError({
           transactionId: id, transactionClientsId: tx.clients_id,
           invoiceTable: invoice.table, invoiceId: invoice.id, invoiceClientsId: invoice.clientsId,
         });
       }
-      await this.guardAccountDistributions(id, { ...tx, target_client_id: invoice?.clientsId }, body, options, equityLock);
-      if (invoice && invoice.clientsId !== tx.clients_id) {
-        baseline = clientWriteBaseline(id, tx);
+      await this.guardAccountDistributions(id, { ...tx, ...(manualCamt ? { description: null } : {}), target_client_id: invoice?.clientsId }, body, options, equityLock);
+      if (baseline && invoice && invoice.clientsId !== tx.clients_id) {
         // The invoice and equity reads can overlap an edit by another writer.
         cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
         const before = await this.get(id);
@@ -429,111 +464,122 @@ export class TransactionsApi extends BaseResource<Transaction> {
         }
         await this.update(id, { clients_id: invoice.clientsId });
         clientWrite = { from: baseline.clients_id, to: invoice.clientsId };
-        await this.assertClientWritten(id, baseline, invoice.clientsId, invoice.table, invoice.id);
+      }
+      // Same ordering as a reviewed confirmation: recheck every linked invoice,
+      // then the complete bank row as the last awaited read before registration.
+      if (baseline) {
+        const written = clientWrite ?? explicitWrite;
+        try {
+          for (const approved of snapshots.values()) {
+            await this.readLinkedInvoice(id, approved.table, approved.id, approved, written);
+          }
+          cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
+          const live = await this.get(id);
+          if (options?.expectedClientsId !== undefined && live?.clients_id !== options.expectedClientsId) {
+            throw new TransactionClientChangedError(id, options.expectedClientsId, live?.clients_id ?? null);
+          }
+          const comparison = live && (manualCamt
+            ? { ok: canonicalPlanJson(baseline) === canonicalPlanJson(snapshotBankTransaction(live)), changedFields: ["camt_review"] }
+            : compareBankTransactionMaterial(baseline, live, { client: clientWrite }));
+          if (!comparison?.ok) throw new TransactionMaterialDriftError(id, comparison?.changedFields ?? ["transaction_missing"], null, written, live);
+        } catch (error) {
+          if (!written || error instanceof TransactionMaterialDriftError || error instanceof TransactionClientChangedError) throw error;
+          throw new TransactionMaterialDriftError(id, ["material_read_unavailable"], null, written);
+        }
       }
     }
+    // At register both explicit and inferred client writes have passed the same
+    // final guard. The API owns rollback from this point for both paths.
+    if (explicitWrite) {
+      clientWrite = explicitWrite;
+      baseline = options?.clientWriteBaseline;
+    }
+    const registration = await this.writer.registerTransaction(id, body);
+    if (registration.status === "success") return registration.response;
+    const { error } = registration;
+    if (registration.status === "indeterminate") {
+      // A status read cannot attribute another writer's CONFIRMED journal
+      // to this request or rule out an in-flight commit after PROJECT.
+      // Use it for guidance only. Never roll back the client or report success.
+      let observation = "Readback did not establish the registration status.";
+      let observed: Transaction | undefined;
+      let cause = error;
+      try {
+        // A reader can refill this key while the write result unwinds.
+        this.invalidateItemCache(id);
+        const fresh = await this.get(id);
+        observed = fresh;
+        if (fresh?.id === id && !fresh.is_deleted &&
+            (fresh.status === "PROJECT" || fresh.status === "CONFIRMED" || fresh.status === "VOID")) {
+          observation = `Readback showed ${fresh.status}.`;
+        }
+      } catch (readError) {
+        cause = readError;
+      } finally {
+        this.invalidateConfirmCaches();
+      }
+      throw afterRegistration(new MutationIndeterminateError({
+        operation: "confirm",
+        entity: "transaction",
+        entityId: id,
+        businessKey: "transaction:" + id,
+        affectedCaches: [...this.writer.transactionCaches],
+        cause,
+        nextAction: `${observation} Do not retry automatically. Freshly read transaction ${id} and verify its client, journal and distributions against the approved booking before any correction or retry.`,
+      }), id, clientWrite, "unknown", "not_attempted", observed);
+    }
 
-    if (options?.expectedClientsId !== undefined) {
+    const refusal = body.some(row => row.related_table === "accounts")
+      ? accountBindingRefusal(error, tx ?? options?.expectedTransaction) : undefined;
+    const rejection = refusal && error instanceof HttpError ? new AccountNotBankBindableError(error, refusal) : error;
+    if (clientWrite && baseline) {
       cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
-      const live = await this.get(id);
-      if (live?.clients_id !== options.expectedClientsId) {
-        throw new TransactionClientChangedError(id, options.expectedClientsId, live?.clients_id ?? null);
+      const fresh = await this.get(id).catch(() => undefined);
+      if (!matchesClientWrite(baseline, clientWrite.to, fresh)) {
+        const comparison = fresh && compareBankTransactionMaterial(baseline, fresh, { client: clientWrite });
+        throw afterRegistration(new Error(`Transaction ${id} registration was rejected. Its material changed or could not be verified. Client rollback skipped, manual review required.`),
+          id, clientWrite, "rejected", "skipped", fresh, comparison && !comparison.ok ? comparison.changedFields : ["material_read_unavailable"]);
       }
-      if (tx && !matchesClientWrite(options.clientWriteBaseline ?? clientWriteBaseline(id, tx), options.expectedClientsId, live)) {
-        throw new TransactionMaterialDriftError(id, ["client_write_readback"], null,
-          options.clientWriteBaseline && options.clientWriteBaseline.clients_id !== options.expectedClientsId
-            ? { from: options.clientWriteBaseline.clients_id, to: options.expectedClientsId } : clientWrite);
+      try {
+        await this.update(id, { clients_id: clientWrite.from });
+      } catch (rollbackErr) {
+        if (rollbackErr instanceof TransactionMaterialDriftError) throw rollbackErr;
+        // A well-formed indeterminate cleanup outcome (network, 5xx, 408 —
+        // raw, or wrapped by update()) means the clients_id restore may or
+        // may not have committed. Malformed ambiguity falls through to the
+        // compound manual-review error below.
+        const normalizedCleanupCause = getNormalizedNetworkCause(rollbackErr) ??
+          (rollbackErr instanceof HttpError && classifyMutationFailure(rollbackErr) === "indeterminate"
+            ? rollbackErr
+            : undefined);
+        if (normalizedCleanupCause) {
+          this.invalidateTransactionsAfterAmbiguousCleanup();
+          throw afterRegistration(new MutationIndeterminateError({
+            operation: "rollback",
+            entity: "transaction",
+            entityId: id,
+            businessKey: "transaction:" + id,
+            affectedCaches: ["/transactions"],
+            cause: normalizedCleanupCause,
+            nextAction: "Freshly read transaction " + id +
+              "; clients_id cleanup may or may not have committed.",
+          }), id, clientWrite, "rejected", "unknown", fresh);
+        }
+        const rollbackMsg = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+        process.stderr.write(
+          `WARNING: Failed to roll back clients_id on transaction ${id}: ${rollbackMsg}\n`
+        );
+        throw afterRegistration(new Error(
+          `Transaction ${id} confirmation failed: ${error instanceof Error ? error.message : String(error)}. ` +
+          `Rollback of clients_id also failed: ${rollbackMsg}. ` +
+          `Transaction may have incorrect clients_id — manual review required.`
+        ), id, clientWrite, "rejected", "failed", fresh);
       }
+      if (rejection instanceof Error) afterRegistration(rejection, id, clientWrite, "rejected", "restored", fresh);
+    } else if (rejection instanceof Error) {
+      afterRegistration(rejection, id, undefined, "rejected", "not_attempted");
     }
-    try {
-      const result = await this.client.patch<ApiResponse>(`/transactions/${id}/register`, body);
-      // Registering a transaction creates a journal server-side and flips the
-      // linked invoices' payment status — bust the journal and invoice caches
-      // too so list_journals / analyze_unconfirmed / auto-confirm don't serve
-      // stale data (missing the journal, or an invoice still shown unpaid).
-      this.invalidateConfirmCaches();
-      return result;
-    } catch (error) {
-      this.invalidateCache();
-      if (classifyMutationFailure(error) === "indeterminate") {
-        // A status read cannot attribute another writer's CONFIRMED journal
-        // to this request or rule out an in-flight commit after PROJECT.
-        // Use it for guidance only. Never roll back the client or report success.
-        let observation = "Readback did not establish the registration status.";
-        let cause = error;
-        try {
-          const fresh = await this.get(id);
-          if (fresh?.id === id && !fresh.is_deleted &&
-              (fresh.status === "PROJECT" || fresh.status === "CONFIRMED" || fresh.status === "VOID")) {
-            observation = `Readback showed ${fresh.status}.`;
-          }
-        } catch (readError) {
-          cause = readError;
-        } finally {
-          this.invalidateConfirmCaches();
-        }
-        throw new MutationIndeterminateError({
-          operation: "confirm",
-          entity: "transaction",
-          entityId: id,
-          businessKey: "transaction:" + id,
-          affectedCaches: [...CONFIRM_AFFECTED_CACHES],
-          cause,
-          nextAction: `${observation} Do not retry automatically. Freshly read transaction ${id} and verify its client, journal and distributions against the approved booking before any correction or retry.`,
-        });
-      }
-
-      if (clientWrite && baseline) {
-        cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
-        const fresh = await this.get(id).catch(() => undefined);
-        if (!matchesClientWrite(baseline, clientWrite.to, fresh)) {
-          if (options?.expectedTransaction) {
-            const comparison = fresh && compareBankTransactionMaterial(baseline, fresh, { client: clientWrite });
-            throw new TransactionMaterialDriftError(id, comparison && !comparison.ok ? comparison.changedFields : ["material_read_unavailable"], null, clientWrite);
-          }
-          throw new Error(`Transaction ${id} registration was rejected. Its material changed or could not be verified. Client rollback skipped, manual review required.`);
-        }
-        try {
-          await this.update(id, { clients_id: clientWrite.from });
-        } catch (rollbackErr) {
-          if (rollbackErr instanceof TransactionMaterialDriftError) throw rollbackErr;
-          // A well-formed indeterminate cleanup outcome (network, 5xx, 408 —
-          // raw, or wrapped by update()) means the clients_id restore may or
-          // may not have committed. Malformed ambiguity falls through to the
-          // compound manual-review error below.
-          const normalizedCleanupCause = getNormalizedNetworkCause(rollbackErr) ??
-            (rollbackErr instanceof HttpError && classifyMutationFailure(rollbackErr) === "indeterminate"
-              ? rollbackErr
-              : undefined);
-          if (normalizedCleanupCause) {
-            this.invalidateTransactionsAfterAmbiguousCleanup();
-            throw new MutationIndeterminateError({
-              operation: "rollback",
-              entity: "transaction",
-              entityId: id,
-              businessKey: "transaction:" + id,
-              affectedCaches: ["/transactions"],
-              cause: normalizedCleanupCause,
-              nextAction: "Freshly read transaction " + id +
-                "; clients_id cleanup may or may not have committed.",
-            });
-          }
-          const rollbackMsg = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
-          process.stderr.write(
-            `WARNING: Failed to roll back clients_id on transaction ${id}: ${rollbackMsg}\n`
-          );
-          throw new Error(
-            `Transaction ${id} confirmation failed: ${error instanceof Error ? error.message : String(error)}. ` +
-            `Rollback of clients_id also failed: ${rollbackMsg}. ` +
-            `Transaction may have incorrect clients_id — manual review required.`
-          );
-        }
-      }
-      const refusal = body.some(row => row.related_table === "accounts")
-        ? accountBindingRefusal(error, tx ?? options?.expectedTransaction) : undefined;
-      if (refusal && error instanceof HttpError) throw new AccountNotBankBindableError(error, refusal);
-      throw error;
-    }
+    throw rejection;
   }
 
   /** Final locked guard for an already reviewed event. No inferred client target. */
@@ -550,14 +596,14 @@ export class TransactionsApi extends BaseResource<Transaction> {
       const fresh = await this.get(id);
       if (!fresh) return drift(["transaction_missing"]);
       const comparison = compareBankTransactionMaterial(expected, fresh, written ? { client: written } : {});
-      if (!comparison.ok) return drift(comparison.changedFields);
+      if (!comparison.ok) throw new TransactionMaterialDriftError(id, comparison.changedFields, null, written, fresh);
       if (fresh.status !== "PROJECT" || fresh.is_deleted) return drift(["status"]);
       return fresh;
     };
     const links = new Map<`${InvoiceTable}:${number}`, { table: InvoiceTable; id: number }>();
     for (const row of body) {
       if (row.related_table !== "sale_invoices" && row.related_table !== "purchase_invoices") continue;
-      if (!row.related_id) return drift(["invoice_link"]);
+      if (!row.related_id || !Number.isSafeInteger(row.related_id) || row.related_id < 1) return drift(["invoice_link"]);
       links.set(`${row.related_table}:${row.related_id}`, { table: row.related_table, id: row.related_id });
     }
     const approvedInvoices = options.expectedLinkedInvoices;
@@ -567,10 +613,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       for (const [key, link] of links) {
         const approved = approvedInvoices[key];
         if (!approved || approved.table !== link.table || approved.id !== link.id) return drift(["expectedLinkedInvoices"], key);
-        const fresh = await this.client.get<PurchaseInvoice | SaleInvoice>(`/${link.table}/${link.id}`);
-        if (!fresh) return drift(["invoice_missing"], key);
-        const changed = changedLinkedInvoiceFields(approved, fresh);
-        if (changed.length) return drift(changed, key);
+        const fresh = await this.readLinkedInvoice(id, link.table, link.id, approved, written);
         if (typeof fresh.clients_id !== "number") return drift(["clients_id"], key);
         clients.add(fresh.clients_id);
       }
@@ -603,21 +646,17 @@ export class TransactionsApi extends BaseResource<Transaction> {
   }
 
   private invalidateConfirmCaches(): void {
-    for (const pattern of CONFIRM_AFFECTED_CACHES) this.invalidateCache(pattern);
+    for (const pattern of this.writer.transactionCaches) this.invalidateCache(pattern);
   }
 
   async invalidate(id: number): Promise<ApiResponse> {
     // Invalidating a confirmed transaction reverses its journal and reopens the
     // linked invoices' payment status — same cross-namespace flush as confirm().
-    return this.mutate(
-      "invalidate",
-      id,
-      "transaction:" + id,
-      CONFIRM_AFFECTED_CACHES,
-      () => this.client.patch<ApiResponse>(`/transactions/${id}/invalidate`, {}),
-      "Freshly read transaction " + id +
+    return this.writer.write({
+      action: "invalidate", id,
+      nextAction: "Freshly read transaction " + id +
         " before any retry; invalidation may or may not have committed.",
-    );
+    });
   }
 
 }

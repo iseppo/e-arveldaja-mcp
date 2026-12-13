@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { HttpClient, HttpError, isNotFoundHttpError } from "./http-client.js";
-import { resetAuthBrakes } from "./api-health.js";
+import { AUTH_BRAKE, authBrakeFor, resetAuthBrakes } from "./api-health.js";
+import { resourceWriter } from "./api/rik-write.js";
+import { MutationIndeterminateError } from "./mutation-outcome.js";
 
 const config = {
   apiKeyId: "test-key-id",
@@ -22,6 +24,17 @@ describe("HttpClient", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it.each(["POST", "PATCH", "PUT", "DELETE"] as const)("keeps get read-only with wider %s options", async method => {
+    const client = new HttpClient(config);
+    const request = vi.spyOn(client, "request").mockResolvedValue({});
+    // A wider object passes structural type checking even though the parameter is a Pick.
+    const options = { method, body: { amount: 10 }, params: { page: 99 }, excludeFromAuthBrake: true };
+    await client.get("/transactions", { page: 1 }, options);
+    expect(request.mock.calls).toEqual([
+      ["/transactions", { method: "GET", params: { page: 1 }, excludeFromAuthBrake: true }],
+    ]);
   });
 
   it("retries 429 and 5xx responses with exponential backoff", async () => {
@@ -126,6 +139,38 @@ describe("HttpClient", () => {
     const client = new HttpClient(config);
     await client.delete("/transactions/5").catch(() => {});
     expect(apiCalls(fetchMock)).toHaveLength(1);
+  });
+
+  it.each([401, 409, 429])("keeps a lost PUT ambiguous after a later %i refusal", async status => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockImplementation(() => Promise.resolve(new Response("{}", { status })));
+    vi.stubGlobal("fetch", fetchMock);
+    const invalidate = vi.fn();
+    const writer = resourceWriter(new HttpClient(config), "/purchase_invoices", invalidate);
+    const result = writer.write({ action: "upload", id: 1, body: { name: "test.pdf", contents: "YQ==" } })
+      .catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await result).toBeInstanceOf(MutationIndeterminateError);
+    expect(invalidate.mock.calls.map(([prefix]) => prefix)).toEqual(["/purchase_invoices"]);
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it("does not mistake a local cooldown for proof that an earlier upload failed", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => {
+      const brake = authBrakeFor(config.baseUrl);
+      for (let i = 0; i < AUTH_BRAKE.threshold; i++) brake.recordUnauthorized("other");
+      throw new TypeError("fetch failed");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HttpClient(config);
+    const path = "/purchase_invoices/1/document_user";
+    const result = client.request(path, { method: "PUT", body: {} }).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await result).toMatchObject({ status: "network" });
+    await expect(client.get(path)).rejects.toMatchObject({ code: "auth_cooldown" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("still retries idempotent PUT requests after network errors", async () => {

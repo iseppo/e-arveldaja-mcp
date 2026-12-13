@@ -5,7 +5,7 @@ import type { Account, PurchaseInvoice, PurchaseInvoiceItem, CreatePurchaseInvoi
 import type { CreatePurchaseInvoiceRequest, UpdatePurchaseInvoiceRequest } from "../types/mutations.js";
 import { BaseResource } from "./base-resource.js";
 import { draftFingerprint } from "../purchase-invoice-draft-fingerprint.js";
-import { numericPurchaseDraft } from "../purchase-invoice-readback-numbers.js";
+import { chargedVatAgrees, foldedPurchaseGross, numericPurchaseDraft, purchaseItemNet, samePurchaseCents as sameCents, verifiedPurchaseNets } from "../purchase-invoice-readback-numbers.js";
 import { roundMoney, parseVatRateDropdown } from "../money.js";
 import { classifyMutationFailure, MutationIndeterminateError } from "../mutation-outcome.js";
 import {
@@ -93,6 +93,7 @@ export type PurchaseInvoiceTotalsCorrectionCode =
   | "correction_preview_required"
   | "correction_preview_mismatch"
   | "correction_nonvat_form_unproven"
+  | "purchase_totals_mismatch"
   | "reverse_charge_register_refused";
 
 const TOTALS_CORRECTION_ERRORS: Record<PurchaseInvoiceTotalsCorrectionCode, {
@@ -130,6 +131,10 @@ const TOTALS_CORRECTION_ERRORS: Record<PurchaseInvoiceTotalsCorrectionCode, {
   correction_nonvat_form_unproven: {
     message: "Non-VAT purchase invoice carries a VAT account that is not a proven non-deductible form (VAT on the cost account, cent-exact, EUR); it is not registered.",
     nextAction: "Fix the rows and totals in e-arveldaja (VAT account = the item's cost account, article 11, one rate, invoice VAT = item VAT sum), or delete the draft and recreate it.",
+  },
+  purchase_totals_mismatch: {
+    message: "The purchase invoice's line prices, net total or charged VAT could not be verified.",
+    nextAction: "Check each row's quantity, unit price, net amount, gross and VAT against the source, then review the invoice totals before confirming.",
   },
 };
 
@@ -211,15 +216,12 @@ export function normalizeItemsForNonVat(
   // item. Non-VAT defaults force vat_rate_dropdown "-", so a per-item rate
   // cannot be derived and the gross would otherwise collapse to net.
   if (items.length > 1 && grossPrice !== undefined && items.every(item => item.project_no_vat_gross_price == null)) {
-    const nets = items.map(item => item.total_net_price
-      ?? (item.unit_net_price !== undefined && item.amount !== undefined
-        ? roundMoney(item.unit_net_price * item.amount)
-        : undefined));
+    const nets = items.map(purchaseItemNet);
     if (nets.every((net): net is number => net !== undefined)) {
-      const netCents = nets.map(net => Math.round(net * 100));
+      const netCents = nets.map(net => Math.round(roundMoney(net) * 100));
       const totalNetCents = netCents.reduce((sum, cents) => sum + cents, 0);
       if (totalNetCents !== 0) {
-        const grossCents = Math.round(grossPrice * 100);
+        const grossCents = Math.round(roundMoney(grossPrice) * 100);
         let allocated = 0;
         return items.map((item, idx) => {
           const share = idx === items.length - 1
@@ -236,10 +238,7 @@ export function normalizeItemsForNonVat(
     // Preserve caller-provided value
     if (item.project_no_vat_gross_price != null) return item;
 
-    const net = item.total_net_price
-      ?? (item.unit_net_price !== undefined && item.amount !== undefined
-        ? roundMoney(item.unit_net_price * item.amount)
-        : undefined);
+    const net = purchaseItemNet(item);
 
     const rate = item.vat_rate_dropdown !== undefined
       ? parseVatRateDropdown(item.vat_rate_dropdown)
@@ -308,6 +307,9 @@ export function resolvePurchaseInvoiceTotals(input: {
   nonDeductible?: boolean;
 }): PurchaseInvoiceTotalsResolution {
   const { data, vatPrice, grossPrice, items, itemAmounts } = input;
+  if (items?.length && !verifiedPurchaseNets(items, undefined)) {
+    return { ok: false, code: "purchase_totals_mismatch", message: "Purchase invoice totals mismatch: missing line net or quantity × unit_net_price differs from total_net_price. Check the line prices." };
+  }
   const isVatRegistered = input.isVatRegistered || input.nonDeductible === true;
   const currency = (data.cl_currencies_id ?? "EUR").toUpperCase();
   const isForeignCurrency = currency !== "EUR";
@@ -363,16 +365,17 @@ export function resolvePurchaseInvoiceTotals(input: {
   // project_no_vat_gross_price on the last item so the API computes matching totals.
   let lastItemGross: number | undefined;
   if (items && items.length > 0 && vatPrice !== undefined && isVatRegistered) {
-    // Only a per-line rounding residue (≤ 1 cent per item) may be absorbed.
+    // Only a per-line rounding residue (≤ 1 cent per ordinary item) may be absorbed.
     // A larger gap means the explicit totals disagree with the items; a
     // reverse-charge item under a charged invoice VAT is refused.
     const chargedVatDiff = (cents(vatPrice) - cents(chargedItemVat)) / 100;
-    if (Math.abs(chargedVatDiff) > roundMoney(0.01 * items.length) + 1e-9) {
+    const ordinaryRows = items.filter(item => !isReversed(item)).length;
+    if (Math.abs(chargedVatDiff) > ordinaryRows / 100) {
       return {
         ok: false,
         code: "purchase_totals_mismatch",
         message: `Purchase invoice totals mismatch: explicit vat_price ${vatPrice} differs from the item-computed VAT ${chargedItemVat} ` +
-          `by ${chargedVatDiff}, more than the ${roundMoney(0.01 * items.length)} rounding tolerance for ${items.length} item(s)` +
+          `by ${chargedVatDiff}, more than the ${ordinaryRows / 100} rounding tolerance for ${ordinaryRows} ordinary item(s)` +
           `${chargedItemVat !== itemVat ? " (reverse-charge items carry no invoice VAT)" : ""}. ` +
           "Fix the item net amounts / VAT rates or the invoice totals.",
       };
@@ -391,9 +394,22 @@ export function resolvePurchaseInvoiceTotals(input: {
           "and the last row is reverse charge, which cannot absorb a rounding residue. Put an ordinary row last or fix the totals.",
       };
     }
-    const currentGross = lastItem.project_no_vat_gross_price
-      ?? roundMoney((lastItem.total_net_price ?? 0) + (itemAmounts?.[items.length - 1]?.vat ?? 0));
-    lastItemGross = roundMoney(currentGross + vatDiff);
+    const last = itemAmounts?.[items.length - 1];
+    if (!last) return { ok: false, code: "purchase_totals_mismatch", message: "Purchase invoice totals mismatch: missing last row amounts." };
+    // The request may supply only a unit price. Use the same extended net
+    // that contributed to the header, including for credit notes.
+    lastItemGross = (cents(last.net) + cents(last.vat) + cents(vatDiff)) / 100;
+  }
+  if (isVatRegistered && hasItems) {
+    const rows = items.map((item, index) => {
+      const { net, vat } = itemAmounts[index]!;
+      return index === items.length - 1 && lastItemGross !== undefined
+        ? { ...item, total_net_price: net, project_no_vat_gross_price: lastItemGross, vat_amount: roundMoney(lastItemGross - net) }
+        : { ...item, total_net_price: net, vat_amount: vat };
+    });
+    if (!chargedVatAgrees(rows, vat)) {
+      return { ok: false, code: "purchase_totals_mismatch", message: "Purchase invoice totals mismatch: check each item's net, VAT and gross against the invoice." };
+    }
   }
 
   if (!isForeignCurrency) {
@@ -464,8 +480,7 @@ export function resolvePurchaseInvoiceTotals(input: {
  */
 export function predictPurchaseItemAmounts(items: readonly PurchaseInvoiceItem[]): PurchaseItemAmounts[] {
   return items.map(item => {
-    const net = item.total_net_price
-      ?? (item.unit_net_price !== undefined ? roundMoney(item.unit_net_price * (item.amount ?? 1)) : 0);
+    const net = purchaseItemNet(item) ?? 0;
     const vat = item.project_no_vat_gross_price != null
       ? roundMoney(item.project_no_vat_gross_price - net)
       : roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
@@ -484,7 +499,7 @@ export function purchaseItemsAllZeroPriceRefusal(
   if (!items || items.length === 0) return undefined;
   const amounts = predictPurchaseItemAmounts(items);
   const allZero = items.every((item, index) =>
-    Math.round(amounts[index]!.net * 100) === 0 && Math.round((item.project_no_vat_gross_price ?? 0) * 100) === 0);
+    sameCents(amounts[index]!.net, 0) && sameCents(item.project_no_vat_gross_price ?? 0, 0));
   if (!allZero) return undefined;
   return {
     ok: false,
@@ -557,7 +572,7 @@ function resolveNonDeductibleIntended(
   const suppliedOverride = last.project_no_vat_gross_price ?? null;
   // The residue is never placed on a caller-supplied override (it would rewrite it).
   if (totals.lastItemGross !== undefined && suppliedOverride !== null &&
-      Math.round(totals.lastItemGross * 100) !== Math.round(suppliedOverride * 100)) {
+      !sameCents(totals.lastItemGross, suppliedOverride)) {
     return {
       ok: false,
       totals: {
@@ -599,9 +614,6 @@ function previewNonDeductibleTotals(
 ): PurchaseInvoiceTotalsResolution {
   return resolveNonDeductibleIntended(data, vatPrice, grossPrice, accounts).totals;
 }
-
-const sameCents = (a: unknown, b: unknown) =>
-  typeof a === "number" && typeof b === "number" && Number.isFinite(a) && Number.isFinite(b) && Math.round(a * 100) === Math.round(b * 100);
 
 /**
  * P2/P3 (GitHub #63): read-back rows that differ from the immutable intended
@@ -658,6 +670,7 @@ function isUnlinkedDraft(invoice: PurchaseInvoice, id: number, attachmentId?: nu
  * The server can return placeholders before PATCH, never as final totals. */
 function verifyCreatedDraft(
   draft: PurchaseInvoice, data: CreatePurchaseInvoiceData, patch: UpdatePurchaseInvoiceRequest, phase: "before" | "after",
+  isVatRegistered: boolean,
 ): void {
   const changed = () => { throw new PurchaseInvoiceDraftVerificationError("draft_changed"); };
   const after = phase === "after";
@@ -696,10 +709,19 @@ function verifyCreatedDraft(
         !same(item.vat_accounts_dimensions_id, row.vat_accounts_dimensions_id) ||
         !same(item.cl_vat_articles_id, row.cl_vat_articles_id))) changed();
     // RIK may ignore the last-row rounding override and retain net × rate.
-    const unabsorbed = after && row.project_no_vat_gross_price == null &&
-      sameCents(row.vat_amount, amounts[index]!.vat);
+    const unabsorbed = after && isVatRegistered && index === data.items.length - 1 &&
+      patch.items?.[index]?.project_no_vat_gross_price != null && patch.items[index]?.project_no_vat_gross_price !== item.project_no_vat_gross_price &&
+      row.project_no_vat_gross_price == null &&
+      sameCents(row.vat_amount, amount.net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
+    // The RIK schema specifies no decimal scale. Preserve every supplied
+    // digit and diagnose any rounding without assuming it was server-side.
+    if ((row.unit_net_price != null || item.unit_net_price != null) &&
+        row.unit_net_price !== (item.unit_net_price ?? roundMoney(amount.net / (item.amount ?? 1)))) {
+      const error = new PurchaseInvoiceDraftVerificationError("draft_changed");
+      error.message += ` Check unit_net_price on row ${index + 1} against the original invoice before correcting this draft.`;
+      throw error;
+    }
     if ((row.amount ?? 1) !== (item.amount ?? 1) || !sameCents(row.total_net_price, amount.net) ||
-        (row.unit_net_price != null && !sameCents(row.unit_net_price, item.unit_net_price ?? roundMoney(amount.net / (item.amount ?? 1)))) ||
         (row.base_total_net_price != null && !sameCents(row.base_total_net_price, item.base_total_net_price ?? roundMoney(amount.net / (data.currency_rate ?? 1)))) ||
         (row.vat_rate != null && row.vat_rate !== (item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown))) ||
         normalizeVatRate(row.vat_rate_dropdown) !== normalizeVatRate(item.vat_rate_dropdown) ||
@@ -708,6 +730,8 @@ function verifyCreatedDraft(
         (!sameCents(row.vat_amount, amount.vat) && !unabsorbed &&
           !(item.vat_rate_dropdown === "-" && (row.vat_amount == null || row.vat_amount === 0)))) changed();
   });
+  if (!verifiedPurchaseNets(draft.items!, draft.net_price, { allowDerivedUnit: true })) changed();
+  if (after && isVatRegistered && !chargedVatAgrees(draft.items!, draft.vat_price)) changed();
 }
 
 export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
@@ -765,6 +789,14 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
     isVatRegistered = true,
     accounts?: readonly Account[],
   ): Promise<PurchaseInvoice> {
+    // Send the same cent amounts used by the preview on POST and PATCH.
+    // Preserve the supplied quantity and unit price at full precision.
+    if (data.items) {
+      data = { ...data, items: data.items.map(item => {
+        const net = purchaseItemNet(item);
+        return net == null || net === item.total_net_price ? item : { ...item, total_net_price: net };
+      }) };
+    }
     if (!isVatRegistered && data.items?.some(hasVatAccountFields)) {
       const zeroPrice = purchaseItemsAllZeroPriceRefusal(data.items);
       if (zeroPrice) throw new Error(zeroPrice.message);
@@ -783,7 +815,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
       ...data,
       items: normalizedItems,
     };
-    return this.createWithTotalsPatch(createData, invoice => {
+    return this.createWithTotalsPatch(createData, isVatRegistered, invoice => {
       const apiItems = invoice.items;
 
       if (apiItems?.length !== normalizedItems.length) throw new PurchaseInvoiceDraftVerificationError("draft_changed");
@@ -799,7 +831,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
         grossPrice,
         isVatRegistered,
         items: patchItems,
-        itemAmounts: apiItems?.map(item => ({ net: item.total_net_price ?? 0, vat: item.vat_amount ?? 0 })),
+        itemAmounts: apiItems.map(item => ({ net: purchaseItemNet(item) ?? 0, vat: item.vat_amount ?? 0 })),
       });
       if (!totals.ok) throw new Error(totals.message);
 
@@ -830,6 +862,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
    * can leave a provably unchanged pre-PATCH draft eligible for cleanup. */
   private async createWithTotalsPatch(
     data: CreatePurchaseInvoiceData,
+    isVatRegistered: boolean,
     prepare: (first: PurchaseInvoice) => UpdatePurchaseInvoiceRequest,
     verify?: (stored: PurchaseInvoice) => void,
   ): Promise<PurchaseInvoice> {
@@ -855,7 +888,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
       const fingerprint = draftFingerprint(rawFirst);
       const first = numericPurchaseDraft(rawFirst);
       const payload = prepare(first);
-      verifyCreatedDraft(first, data, payload, "before");
+      verifyCreatedDraft(first, data, payload, "before", isVatRegistered);
       try {
         await this.update(id, payload);
       } catch (error) {
@@ -867,7 +900,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
       const rawStored = await readDraft();
       const stored = numericPurchaseDraft(rawStored);
       verify?.(stored);
-      verifyCreatedDraft(stored, data, payload, "after");
+      verifyCreatedDraft(stored, data, payload, "after", isVatRegistered);
       return rawStored;
     } catch (error) {
       this.invalidateItemCache(id);
@@ -927,15 +960,15 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
     if (!intended.ok) throw new Error(intended.totals.message);
     const { totals } = intended;
     const baseline: readonly PurchaseInvoiceItem[] = intended.rows.map(applyPurchaseItemStructuralDefaults);
-    return this.createWithTotalsPatch(data, first => {
+    return this.createWithTotalsPatch(data, false, first => {
       // P2: the first read-back must be the intended rows; never fall back to API rows.
       const p2 = nonDeductibleBaselineMismatches(first.items, baseline, false);
       if (p2.length > 0) throw new Error(`nonvat_form_unproven: the created rows differ from the intended rows (${p2.join(", ")})`);
       // The first GET precedes the totals PATCH. Prove the actual rows with
       // their own sums; its invoice totals (and matching base totals) are not
       // final yet. Currency, row base nets and every shape/amount rule still apply.
-      const firstNet = roundMoney(first.items!.reduce((sum, item) => sum + item.total_net_price!, 0));
-      const firstVat = roundMoney(first.items!.reduce((sum, item) => sum + item.vat_amount!, 0));
+      const firstNet = roundMoney(first.items!.reduce((sum, item) => sum + roundMoney(item.total_net_price!), 0));
+      const firstVat = roundMoney(first.items!.reduce((sum, item) => sum + roundMoney(item.vat_amount!), 0));
       const firstProof = proveNonDeductibleInvoice(first.items!, {
         cl_currencies_id: first.cl_currencies_id, currency_rate: first.currency_rate,
         net_price: firstNet, vat_price: firstVat, gross_price: roundMoney(firstNet + firstVat),
@@ -984,19 +1017,27 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
       throw new PurchaseInvoiceTotalsCorrectionError("correction_reverse_charge_not_supported");
     }
 
-    const currentVat = invoice.vat_price ?? null;
-    const currentGross = invoice.gross_price ?? null;
+    const numeric = numericPurchaseDraft(invoice);
+    const currentVat = numeric.vat_price ?? null;
+    const currentGross = numeric.gross_price ?? null;
     // GitHub #63: no correction PATCH for a non-VAT invoice with a VAT-account
     // item. A proven one already has consistent totals (no correction); an
     // unproven one has nothing to approve.
     const nonVatWithVatAccount = !isVatRegistered && invoice.items.some(hasVatAccountFields);
-    if (nonVatWithVatAccount && nonVatRegisterRefusal(invoice, accounts) !== undefined) {
+    if (nonVatWithVatAccount && nonVatRegisterRefusal(numeric, accounts) !== undefined) {
       throw new PurchaseInvoiceTotalsCorrectionError("correction_nonvat_form_unproven");
     }
-    const itemVat = roundMoney(invoice.items.reduce((sum, item) => sum + (item.vat_amount ?? 0), 0));
-    const itemNet = roundMoney(invoice.items.reduce((sum, item) => sum + (item.total_net_price ?? 0), 0));
+    const prices = verifiedPurchaseNets(numeric.items!, numeric.net_price);
+    if (!prices) throw new PurchaseInvoiceTotalsCorrectionError("purchase_totals_mismatch");
+    const itemNet = prices.total;
+    const itemVat = roundMoney(numeric.items!.reduce((sum, item) => sum + roundMoney(item.vat_amount ?? 0), 0));
+    if (isVatRegistered && !chargedVatAgrees(numeric.items!, itemVat)) {
+      throw new PurchaseInvoiceTotalsCorrectionError("purchase_totals_mismatch");
+    }
     const proposedVat = nonVatWithVatAccount ? currentVat! : isVatRegistered ? itemVat : 0;
-    const proposedGross = nonVatWithVatAccount ? currentGross! : roundMoney(itemNet + itemVat);
+    const proposedGross = nonVatWithVatAccount ? currentGross! : isVatRegistered
+      ? roundMoney(itemNet + itemVat) : foldedPurchaseGross(numeric.items!);
+    if (proposedGross == null) throw new PurchaseInvoiceTotalsCorrectionError("purchase_totals_mismatch");
     const correctionRequired =
       currentVat === null || roundMoney(currentVat) !== proposedVat ||
       currentGross === null || roundMoney(currentGross) !== proposedGross;
@@ -1064,9 +1105,36 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
         if (options.expectedDraftFingerprint !== undefined) throw new PurchaseInvoiceDraftVerificationError("draft_readback_unavailable", { cause: error });
         throw error;
       }
-      if (reverseChargeRegisterRefusal(draft, isVatRegistered) !== undefined) throw new PurchaseInvoiceTotalsCorrectionError("reverse_charge_register_refused");
-      if (!isVatRegistered && nonVatRegisterRefusal(draft, options.accounts) !== undefined) {
+      // The totals proof and the final registration read must describe the
+      // same reviewed invoice, even if the draft briefly changed in between.
+      if (options.expectedDraftFingerprint !== undefined &&
+          (draft.id !== id || draft.status !== "PROJECT" || draftFingerprint(draft) !== options.expectedDraftFingerprint)) {
+        throw new PurchaseInvoiceDraftVerificationError("draft_changed");
+      }
+      const numeric = numericPurchaseDraft(draft);
+      if (reverseChargeRegisterRefusal(numeric, isVatRegistered) !== undefined) throw new PurchaseInvoiceTotalsCorrectionError("reverse_charge_register_refused");
+      if (!isVatRegistered && nonVatRegisterRefusal(numeric, options.accounts) !== undefined) {
         throw new PurchaseInvoiceTotalsCorrectionError("correction_nonvat_form_unproven");
+      }
+      const rows = numeric.items ?? [];
+      const prices = verifiedPurchaseNets(rows, numeric.net_price, { allowDerivedUnit: true });
+      if (!prices) throw new PurchaseInvoiceTotalsCorrectionError("purchase_totals_mismatch");
+      if (isVatRegistered) {
+        // A missing VAT header can still be checked against the payable
+        // amount. Exclude reverse charge and retain supplier rounding.
+        const gross = numeric.gross_price;
+        if (gross != null && !Number.isFinite(gross)) throw new PurchaseInvoiceTotalsCorrectionError("purchase_totals_mismatch");
+        const vat = numeric.vat_price ?? (gross == null ? undefined : roundMoney(gross - prices.total));
+        if (!chargedVatAgrees(rows, vat) || (gross != null && !purchaseBaseTotalsAgree(prices.total, vat, gross))) {
+          throw new PurchaseInvoiceTotalsCorrectionError("purchase_totals_mismatch");
+        }
+      } else if (!rows.some(hasVatAccountFields)) {
+        const gross = foldedPurchaseGross(rows);
+        if (gross == null || (numeric.gross_price != null && !sameCents(numeric.gross_price, gross) &&
+            (rows.some(row => row.project_no_vat_gross_price != null) || !Number.isFinite(numeric.gross_price) ||
+              !chargedVatAgrees(rows, roundMoney(numeric.gross_price - prices.total))))) {
+          throw new PurchaseInvoiceTotalsCorrectionError("purchase_totals_mismatch");
+        }
       }
       // The reviewed-draft fingerprint is checked on a final fresh read after these prerequisites.
       return this.confirm(id, { expectedDraftFingerprint: options.expectedDraftFingerprint });
@@ -1096,25 +1164,23 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
         items: invoice.items?.map(applyPurchaseItemStructuralDefaults),
       };
       await this.update(id, correction);
-      if (options.expectedDraftFingerprint !== undefined) {
-        // The PATCH changes the fingerprint. Recheck the scanned identity and
-        // approved totals on the corrected draft immediately before register.
-        let corrected: PurchaseInvoice;
-        try { corrected = await this.getFreshInvoice(id); }
-        catch (cause) { throw new PurchaseInvoiceDraftVerificationError("draft_readback_unavailable", { cause }, true); }
-        // A correction is EUR-only. Any base amounts returned by the server
-        // must mirror the corrected totals. Only this PATCH can move modified_at.
-        const expected = {
-          ...invoice, ...correction, modified_at: undefined,
-          ...(invoice.base_vat_price != null || corrected.base_vat_price != null ? { base_vat_price: correction.vat_price } : {}),
-          ...(invoice.base_gross_price != null || corrected.base_gross_price != null ? { base_gross_price: correction.gross_price } : {}),
-        };
-        const actual = { ...corrected, modified_at: undefined, items: corrected.items?.map(applyPurchaseItemStructuralDefaults) };
-        if (corrected.status !== "PROJECT" || draftFingerprint(actual) !== draftFingerprint(expected)) {
-          throw new PurchaseInvoiceDraftVerificationError("draft_changed", undefined, true);
-        }
-        return this.confirm(id);
+      // The approved preview already binds the original draft, even when
+      // the caller supplied no separate duplicate-scan fingerprint.
+      let corrected: PurchaseInvoice;
+      try { corrected = await this.getFreshInvoice(id); }
+      catch (cause) { throw new PurchaseInvoiceDraftVerificationError("draft_readback_unavailable", { cause }, true); }
+      // A correction is EUR-only. Any base amounts returned by the server
+      // must mirror the corrected totals. Only this PATCH can move modified_at.
+      const expected = {
+        ...invoice, ...correction, modified_at: undefined,
+        ...(invoice.base_vat_price != null || corrected.base_vat_price != null ? { base_vat_price: correction.vat_price } : {}),
+        ...(invoice.base_gross_price != null || corrected.base_gross_price != null ? { base_gross_price: correction.gross_price } : {}),
+      };
+      const actual = { ...corrected, modified_at: undefined, items: corrected.items?.map(applyPurchaseItemStructuralDefaults) };
+      if (corrected.id !== id || corrected.status !== "PROJECT" || draftFingerprint(actual) !== draftFingerprint(expected)) {
+        throw new PurchaseInvoiceDraftVerificationError("draft_changed", undefined, true);
       }
+      return this.confirm(id);
     }
     return this.confirm(id, { expectedDraftFingerprint: options.expectedDraftFingerprint });
   }
@@ -1130,25 +1196,17 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
     }
     // Registering a purchase invoice creates a journal server-side and can
     // flip payment_status on any linked transaction — bust both caches.
-    return this.mutate(
-      "confirm",
-      id,
-      `/purchase_invoices:${id}:register`,
-      ["/purchase_invoices", "/journals", "/transactions"],
-      () => this.client.patch<ApiResponse>(`/purchase_invoices/${id}/register`, {}),
-      `Re-read purchase invoice ${id} and check whether it is already confirmed before retrying.`,
-    );
+    return this.writer.write({
+      action: "register", id,
+      nextAction: `Re-read purchase invoice ${id} and check whether it is already confirmed before retrying.`,
+    });
   }
 
   async invalidate(id: number): Promise<ApiResponse> {
-    return this.mutate(
-      "invalidate",
-      id,
-      `/purchase_invoices:${id}:invalidate`,
-      ["/purchase_invoices", "/journals", "/transactions"],
-      () => this.client.patch<ApiResponse>(`/purchase_invoices/${id}/invalidate`, {}),
-      `Re-read purchase invoice ${id} and check whether it is already invalidated before retrying.`,
-    );
+    return this.writer.write({
+      action: "invalidate", id,
+      nextAction: `Re-read purchase invoice ${id} and check whether it is already invalidated before retrying.`,
+    });
   }
 
   // getDocument / uploadDocument / deleteDocument are inherited from BaseResource

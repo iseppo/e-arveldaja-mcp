@@ -209,6 +209,7 @@ export interface OneSidedInference {
   ambiguousTargetDimensions?: number[];
   /** The row's counterparty IBAN is an own bank account without a booking dimension: review only. */
   unbookableOwnIban?: string;
+  selfIban?: string;
 }
 
 /** The read-only account lookups + config the matcher closes over per run. */
@@ -248,6 +249,12 @@ export function inferOneSidedTransfer(
   let ibanTargetAmbiguous = false;
   if (counterpartyIban && ownIbanToDimension.has(counterpartyIban)) {
     const ibanDims = [...ownIbanToDimension.get(counterpartyIban)!].filter(d => d !== tx.accounts_dimensions_id);
+    if (ibanDims.length === 0) {
+      // Positive evidence for the source alone rules out every other target.
+      const result = { confidence: 0, reasons: ["counterparty_iban_is_source"], selfIban: counterpartyIban };
+      if (tx.id) cache.set(tx.id, result);
+      return result;
+    }
     if (ibanDims.length === 1) {
       targetDimension = ibanDims[0]!;
       confidence += 90;
@@ -356,6 +363,14 @@ export function hasMirrorOwnOriginEvidence(
   return sameCompanyIdentity(mirror.bank_account_name, lookups.companyLegalName);
 }
 
+/** A journal match cannot override an explicit counterparty on either leg. */
+export function mirrorIbanConflict(
+  row: Transaction, counterpart: Transaction, lookups: Parameters<typeof hasMirrorOwnOriginEvidence>[2],
+): boolean {
+  return (!!counterpartyIbanOf(counterpart) && !hasMirrorOwnOriginEvidence(counterpart, row, lookups))
+    || (!!counterpartyIbanOf(row) && !hasMirrorOwnOriginEvidence(row, counterpart, lookups));
+}
+
 /** Direction and a high inference score cannot resolve contradictory account evidence. */
 export function hasTransferPairOriginEvidence(
   a: Transaction, b: Transaction, lookups: Parameters<typeof hasMirrorOwnOriginEvidence>[2],
@@ -408,7 +423,34 @@ export function unverifiedMarkerTransferClaim(
   const claimedIban = normalizeOptionalReference(tx.bank_account_no ?? undefined) ??
     extractCamtDescriptionMetadata(tx.description).bank_account_no ?? null;
   const inference = inferOneSidedTransfer({ ...tx, bank_account_no: claimedIban }, lookups, new Map());
-  return inference.confidence > 0 || inference.ambiguousTargetDimensions || inference.unbookableOwnIban ? inference : undefined;
+  return inference.confidence > 0 || inference.ambiguousTargetDimensions || inference.unbookableOwnIban || inference.selfIban ? inference : undefined;
+}
+
+/** Resolve holds across the full pending set before filtering or greedy pairing. */
+export function sourceIbanConflicts(
+  rows: readonly Transaction[], lookups: InterAccountMatchLookups, cache: Map<number, OneSidedInference>, maxGap: number,
+) {
+  const conflicts: { tx: Transaction; selfIban: string; mirrors: { other: Transaction; confidence: number }[] }[] = [];
+  for (const tx of rows) {
+    const { selfIban } = inferOneSidedTransfer(tx, lookups, cache);
+    if (!selfIban) continue;
+    const mirrors = [];
+    for (const other of rows) {
+      if (other.accounts_dimensions_id === tx.accounts_dimensions_id) continue;
+      const claim = inferOneSidedTransfer(other, lookups, cache);
+      if (claim.targetDimension !== tx.accounts_dimensions_id && !claim.ambiguousTargetDimensions?.includes(tx.accounts_dimensions_id)) continue;
+      const match = getTransferPairCompatibility(tx, other, maxGap);
+      if (match) mirrors.push({ other, confidence: match.confidence });
+    }
+    // A third-party payment can repeat its own statement IBAN. Keep its
+    // duplicate/invoice analysis unless another leg claims this movement.
+    // The zero-confidence inference still forbids a transfer to another bank.
+    if (mirrors.length || !normalizeCompanyName(tx.bank_account_name ?? "") || !lookups.companyName ||
+        sameCompanyIdentity(tx.bank_account_name, lookups.companyLegalName)) {
+      conflicts.push({ tx, selfIban, mirrors });
+    }
+  }
+  return conflicts;
 }
 
 export function getTransferPairCompatibility(

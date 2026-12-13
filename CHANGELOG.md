@@ -8,10 +8,26 @@
 
 ### Changed
 
+- A failed document upload retry now preserves the uncertainty of an earlier lost response. Check the stored document before uploading again.
+
+- **RIK writes.** All API resources now share request dispatch, failure classification and cache invalidation. Payment confirmation still checks its own recovery evidence. An unreadable error response keeps the outcome uncertain and requires inspection before retrying.
+
 - **Workflow guidance.** All 16 workflows lead with the outcome, ask only for missing facts that affect the decision and explain applicable legal requirements separately from company policy and software checks. Approval still applies to the specific changes reviewed.
 - **Internal structure.** Receipt, invoice, Wise and Lightyear processing now run in separate modules. Tool names and profile membership are unchanged. Builds check for circular dependencies and unintended links to tool registration. CI and release checks use the same pinned English and Estonian OCR models.
 
 ### Fixed
+
+- **Interrupted bookings.** Lightyear keeps the journal ID before checking the saved entry. A missing document number leaves an uncertain attempt on hold. Bank classification summaries show completed and rejected transfers together, including when a group is abbreviated.
+- **Invoice rounding.** Purchase lines now use decimal multiplication and round each extended amount to cents before summing. The preview and draft use the same amounts. An explicit gross on a non-VAT line is preserved even if the VAT field is empty.
+
+- **Statement review.** For an unsigned CAMT entry, check the original bank statement and approve the exact proposed allocation before using the review digest. A changed row needs another review. The digest cannot authorize a client change.
+- **Stored invoice prices.** Registration and limited VAT can recognize a rounded display price when the invoice totals agree and the discrepancy is at most one cent across the invoice. Inspect an existing draft if the API changed a submitted price before considering another upload.
+- **Lightyear history.** A draft with an unresolved account match stays out of confirmation suggestions. Single-file rules installations need a company bundle with reconciled history before booking. A history read failure before journal creation now reports that the affected row was not written.
+
+- **Purchase totals.** Quantity and unit price now determine the net amount when a row total is missing. Inconsistent row amounts, tax or corrected totals stop confirmation. The same checks cover credit notes and limited VAT.
+- **Bank payments and receipts.** Confirmation rechecks linked invoices and the payment. Conflicting account details hold both sides of a transfer for review. Recovery summaries identify completed links, the affected payment and any failed client restoration.
+- **Wise imports.** Preview and execution recognize equivalent fee references. A changed client, exchange rate or EUR amount stops confirmation. The import checks again for payments added during client lookup.
+- **Lightyear imports.** A prior USD booking or pending reference can block a duplicate across account names, currencies and transaction types. When the USD history is unavailable, restore the original accounting-rules bundle before booking, including for EUR rows.
 
 - **Recovery after interrupted writes.** Classification and receipt summaries report known invoice IDs and cleanup outcomes. An uncertain confirmation leaves the invoice for inspection. Transfers between company accounts require consistent evidence on both legs, including when removing a mirror of an already registered payment.
 - **Bank confirmation.** A lost response now requires checking the actual booking. The server preserves client changes for review when registration is uncertain and checks for intervening edits before reversing a client update. Choose either an explicit client or reassignment to the invoice client.

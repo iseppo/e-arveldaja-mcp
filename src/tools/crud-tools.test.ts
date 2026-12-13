@@ -25,6 +25,7 @@ import { parseMcpResponse, UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
 import { logAudit } from "../audit-log.js";
 import { HttpError } from "../http-client.js";
 import { LinkedInvoiceClientMismatchError, TransactionsApi } from "../api/transactions.api.js";
+import { BookingGuard } from "../booking-guard.js";
 import { cache } from "../api/base-resource.js";
 import type { HttpClient } from "../http-client.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
@@ -1076,6 +1077,22 @@ describe("structured JSON-compatible inputs", () => {
     ]);
   });
 
+  it("passes the CAMT review digest to registration but never to a client write", async () => {
+    const { api, handler } = getCrudToolHarness("confirm_transaction", {
+      transactions: { confirm: vi.fn().mockResolvedValue({ code: 0, messages: [] }) },
+      readonly: { getAccounts: vi.fn().mockResolvedValue([{ id: 5120, is_valid: true }]) },
+    });
+    const distributions = [{ related_table: "accounts", related_id: 5120, amount: 25 }];
+    const params = { id: 1, camt_review_digest: "a".repeat(64), distributions };
+    for (const edit of [{ clients_id: 23 }, { reassign_client_to_invoice: true }, { distributions: undefined }]) {
+      expect(await handler({ ...params, ...edit })).toMatchObject({ isError: true });
+    }
+    expect(api.transactions.update).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+    await handler(params);
+    expect(api.transactions.confirm).toHaveBeenCalledWith(1, distributions, expect.objectContaining({ camtReviewDigest: params.camt_review_digest }));
+  });
+
   it("confirm_transaction returns the equity refusal and passes the owner's acknowledgement (A2)", async () => {
     const refusal = { error: "Dividend exceeds retained earnings", category: "dividend_exceeds_retained_earnings" };
     const confirm = vi.fn().mockRejectedValueOnce(new ProtectedEquityDistributionError(refusal))
@@ -1685,26 +1702,35 @@ describe("C3 replace_client under the transaction confirm lock (Astra full2 C1)"
 
   // Simulated RIK: one PROJECT row with client 17. Every request takes a timer tick,
   // a client PATCH on a CONFIRMED row is refused, and register records the live client.
-  function simulatedRik() {
+  function simulatedRik(options?: { invoice?: "wrong_client" | "wrong_id" | "unavailable"; failRead?: number; refuseRegister?: boolean; concurrentClient?: number }) {
     const row = { id: 1, status: "PROJECT", clients_id: 17 as number | null, date: "2026-06-12", cl_currencies_id: "EUR", description: "Payment" };
     const registeredWith: Array<number | null> = [];
     const tick = () => new Promise(resolve => setTimeout(resolve, 1));
+    let reads = 0;
     const client = {
       cacheNamespace: "c1-test",
       connectionFingerprint: "c1-test",
-      get: vi.fn(async () => { await tick(); return { ...row }; }),
+      get: vi.fn(async (path: string) => {
+        await tick();
+        if (path === "/sale_invoices/77") {
+          if (options?.invoice === "unavailable") throw new HttpError("unavailable", "network", "GET", path);
+          return { id: options?.invoice === "wrong_id" ? 78 : 77, clients_id: options?.invoice === "wrong_client" ? 93 : 42 };
+        }
+        if (++reads === options?.failRead) throw new HttpError("unavailable", "network", "GET", path);
+        return { ...row };
+      }),
       post: vi.fn(),
       delete: vi.fn(),
       patch: vi.fn(async (path: string, body: unknown) => {
         await tick();
         if (path === "/transactions/1/register") {
-          if (row.status === "CONFIRMED") throw new HttpError("already confirmed", 409, "PATCH", path);
+          if (row.status === "CONFIRMED" || options?.refuseRegister) throw new HttpError("already confirmed", 409, "PATCH", path);
           registeredWith.push(row.clients_id);
           row.status = "CONFIRMED";
           return { code: 200, messages: [] };
         }
         if (row.status === "CONFIRMED") throw new HttpError("confirmed row", 409, "PATCH", path);
-        row.clients_id = (body as { clients_id: number | null }).clients_id;
+        row.clients_id = options?.concurrentClient ?? (body as { clients_id: number | null }).clients_id;
         return { code: 200, messages: [] };
       }),
     } as unknown as HttpClient;
@@ -1723,6 +1749,56 @@ describe("C3 replace_client under the transaction confirm lock (Astra full2 C1)"
     getAccountDimensions: vi.fn().mockResolvedValue([]),
   };
   const ACCOUNT_DIST = [{ related_table: "accounts", related_id: 4000, amount: 1000 }];
+
+  it("reports the inferred client PATCH when a concurrent replacement prevents registration", async () => {
+    const rik = simulatedRik({ concurrentClient: 93 });
+    rik.row.clients_id = null;
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions });
+    const res = await handler({ id: 1, distributions: [{ related_table: "sale_invoices", related_id: 77, amount: 1000 }] }) as { content: Array<{ text: string }> };
+    const refusal = parseToolPayload<Record<string, unknown>>(res.content[0]!.text);
+    expect(refusal).toMatchObject({
+      category: "transaction_material_drift", changed_fields: ["clients_id"], register_attempted: false,
+      mutation_occurred: true, client_update: { from: null, to: 42, outcome: "updated" }, observed_status: "PROJECT",
+    });
+    expect(refusal).not.toHaveProperty("reassign_client_to_invoice");
+    expect(rik.row.clients_id).toBe(93);
+    expect(rik.registeredWith).toEqual([]);
+  });
+
+  it("restores an explicit client replacement on linked invoice client mismatch through TransactionsApi", async () => {
+    const rik = simulatedRik({ invoice: "wrong_client" });
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions });
+    const res = await handler({ id: 1, clients_id: 42, replace_client: true,
+      distributions: [{ related_table: "sale_invoices", related_id: 77, amount: 1000 }] }) as { content: Array<{ text: string }> };
+    expect(parseToolPayload<Record<string, unknown>>(res.content[0]!.text)).toMatchObject({
+      category: "linked_invoice_client_mismatch", client_update: { from: 17, to: 42 }, rollback: "restored", register_attempted: false,
+    });
+    expect(rik.row.clients_id).toBe(17);
+    expect(rik.registeredWith).toEqual([]);
+  });
+
+  it.each([{ invoice: "wrong_id" }, { invoice: "unavailable" }, { failRead: 2 }, { failRead: 3 }, { failRead: 4 }] as const)(
+    "keeps the explicit client write visible after failed verification %j", async options => {
+      const rik = simulatedRik(options);
+      const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions });
+      const res = await handler({ id: 1, clients_id: 42, replace_client: true,
+        distributions: [{ related_table: "sale_invoices", related_id: 77, amount: 1000 }] }) as { content: Array<{ text: string }> };
+      expect(parseToolPayload<Record<string, unknown>>(res.content[0]!.text)).toMatchObject({
+        mutation_occurred: true, client_update: { from: 17, to: 42 }, register_attempted: false, automatic_retry_forbidden: true,
+      });
+      expect(rik.row.clients_id).toBe(42);
+      expect(rik.registeredWith).toEqual([]);
+    });
+
+  it("rolls back the explicit client exactly once after registration rejection", async () => {
+    const rik = simulatedRik({ refuseRegister: true });
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions });
+    await expect(handler({ id: 1, clients_id: 42, replace_client: true,
+      distributions: [{ related_table: "sale_invoices", related_id: 77, amount: 1000 }] })).rejects.toMatchObject({
+      mutation_occurred: true, client_update: { from: 17, to: 42 }, register_attempted: true, rollback: "restored",
+    });
+    expect(rik.row.clients_id).toBe(17);
+  });
 
   it("two overlapping replacements: one registers under its own client, the other is refused", async () => {
     const rik = simulatedRik();
@@ -3897,6 +3973,112 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
   }
 
   const args = { id: 31, distributions: [{ related_table: "accounts", related_id: 1020, related_sub_id: 200, amount: 500 }] };
+
+  function camtHarness(distributions = args.distributions) {
+    const row = { status: "PROJECT", description: "[e-arveldaja-mcp:camt iban=EE123]", cl_currencies_id: "EUR" };
+    const { api, handler } = interAccountHarness([bookedTransfer], row);
+    const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
+    const real = new TransactionsApi({
+      cacheNamespace: "manual-camt", get: () => api.transactions.get(31), patch,
+    } as unknown as HttpClient);
+    api.transactions.confirm.mockImplementation(real.confirm.bind(real));
+    const call = async (digest?: string) => {
+      const response = await handler({ ...args, distributions, camt_review_digest: digest }) as { content: Array<{ text: string }> };
+      return parseToolPayload<{ category?: string; camt_review_digest?: string; next_action?: string }>(response.content[0]!.text);
+    };
+    return { api, patch, call };
+  }
+
+  it("holds repeated CAMT target dimensions that would hide the full mirror amount", async () => {
+    const { call, patch } = camtHarness([200, 300].map(amount => ({ ...args.distributions[0]!, amount })));
+    const first = await call();
+    expect(first.camt_review_digest).toBeUndefined();
+    expect(first.next_action).toContain("one consolidated distribution");
+    const refusal = await call("a".repeat(64));
+    expect(patch).not.toHaveBeenCalled();
+    expect(refusal.next_action).toContain("one consolidated distribution");
+  });
+
+  it("retains duplicate evidence in the initial CAMT refusal and gives no bypass advice on a digest retry", async () => {
+    const { api, call, patch } = camtHarness();
+    const refusal = await call();
+    expect(refusal.camt_review_digest).toBeUndefined();
+    expect(refusal).toMatchObject({ category: "camt_marker_unverified",
+      existing_inter_account_journal_ids: [9], conflicting_journal_ids: [9] });
+    api.journals.listAllWithPostings.mockResolvedValue([]);
+    const clean = await call();
+    expect(clean.camt_review_digest).toBeDefined();
+    api.journals.listAllWithPostings.mockResolvedValue([bookedTransfer]);
+    const retry = await call(clean.camt_review_digest);
+    expect(retry.category).toBe("possible_duplicate_posting");
+    expect(retry.next_action).not.toContain("without block_on_duplicate");
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("binds a CAMT digest to the bank map when the other bank uses a different GL", async () => {
+    const { api, call, patch } = camtHarness([{ ...args.distributions[0]!, related_id: 1030 }]);
+    api.journals.listAllWithPostings.mockResolvedValue([]);
+    api.readonly.getAccounts.mockResolvedValue([1020, 1030].map(id => ({ id, allows_dimensions: true, is_valid: true })));
+    api.readonly.getAccountDimensions.mockResolvedValue([{ id: 100, accounts_id: 1020 }, { id: 200, accounts_id: 1030 }]);
+    const { camt_review_digest } = await call();
+    expect(camt_review_digest).toBeDefined();
+    api.readonly.getBankAccounts.mockResolvedValue([{ id: 1, accounts_dimensions_id: 100 }]);
+    expect((await call(camt_review_digest)).category).toBe("duplicate_scan_unavailable");
+    expect((await call()).camt_review_digest).toBeUndefined();
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it.each(["dimensions", "empty mapping", "account dimensions", "journal", "debit", "credit"] as const)("fails closed if a CAMT digest duplicate scan is unavailable at %s", async stage => {
+    const { api, call, patch } = camtHarness();
+    api.journals.listAllWithPostings.mockResolvedValue([]);
+    api.journals.listAllWithPostings.mockRejectedValueOnce(new Error("offline"));
+    expect((await call()).camt_review_digest).toBeUndefined();
+    const { camt_review_digest } = await call();
+    expect(camt_review_digest).toBeDefined();
+    if (stage === "dimensions") api.readonly.getBankAccounts.mockRejectedValueOnce(new Error("offline"));
+    else if (stage === "empty mapping") api.readonly.getBankAccounts.mockResolvedValueOnce([]);
+    else if (stage === "account dimensions") api.readonly.getAccountDimensions.mockRejectedValueOnce(new Error("offline"));
+    else {
+      const journals = api.journals.listAllWithPostings.mockResolvedValue([]);
+      if (stage !== "journal") journals.mockResolvedValueOnce([]);
+      if (stage === "credit") journals.mockResolvedValueOnce([]);
+      journals.mockRejectedValueOnce(new Error("offline"));
+    }
+    const retry = await call(camt_review_digest);
+    expect(patch).not.toHaveBeenCalled();
+    expect(retry.category).toBe("duplicate_scan_unavailable");
+    expect(api.transactions.withConfirmLock).toHaveBeenCalledWith(31, expect.any(Function));
+  });
+
+  it("allows a clean manual CAMT retry after checking both bank sides under the transaction lock", async () => {
+    const { api, call, patch } = camtHarness();
+    api.journals.listAllWithPostings.mockResolvedValue([]);
+    const { camt_review_digest } = await call();
+    expect(camt_review_digest).toBeDefined();
+    api.journals.listAllWithPostings.mockClear();
+    await call(camt_review_digest);
+    expect(api.journals.listAllWithPostings).toHaveBeenCalledTimes(3);
+    expect(api.transactions.withConfirmLock.mock.invocationCallOrder[0]!).toBeLessThan(api.journals.listAllWithPostings.mock.invocationCallOrder[0]!);
+    expect(patch).toHaveBeenCalledWith("/transactions/31/register", args.distributions);
+  });
+
+  it.each(["ambiguous", "invalid date", "different date", "missing amount"] as const)("holds an incomplete CAMT scan on %s", async stage => {
+    const { api, call, patch } = camtHarness();
+    api.journals.listAllWithPostings.mockResolvedValue([]);
+    const { camt_review_digest } = await call();
+    expect(camt_review_digest).toBeDefined();
+    const resolver = vi.spyOn(BookingGuard.prototype, "resolveInterAccount");
+    try {
+      if (stage === "ambiguous") resolver.mockReturnValueOnce({ status: "ambiguous_refless" });
+      else api.transactions.get.mockResolvedValueOnce({
+        ...await api.transactions.get(31),
+        ...(stage === "missing amount" ? { amount: null } : { date: stage === "different date" ? "2026-03-05" : "bad" }),
+      });
+      const refusal = await call(camt_review_digest);
+      expect(patch).not.toHaveBeenCalled();
+      expect(["duplicate_scan_unavailable", "transaction_material_drift"]).toContain(refusal.category);
+    } finally { resolver.mockRestore(); }
+  });
 
   it("warns (Lane B, ±1 day) and still confirms by default", async () => {
     const { api, handler } = interAccountHarness([bookedTransfer]);

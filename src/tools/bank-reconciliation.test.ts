@@ -1984,6 +1984,24 @@ describe("reconcile_inter_account_transfers", () => {
       }
     });
 
+    it.each(["target", "different", "single", "reverse"])("holds a self IBAN and any competing mirror (%s)", async mode => {
+      const iban = "EE432200000000000001";
+      const source = camtSigned({ ...outAtoB, bank_account_no: iban, description: "[e-arveldaja-mcp:camt dir=DBIT]" });
+      const mirror = camtSigned({ ...outAtoB, type: mode === "different" ? "D" : "C", id: 2, accounts_dimensions_id: 22,
+        bank_account_no: iban, description: "[e-arveldaja-mcp:camt dir=CRDT]" });
+      const { handler, api } = setupInterAccountTool({
+        transactions: mode === "single" ? [source] : mode === "reverse" ? [mirror, source] : [source, mirror],
+        bankAccounts: [{ ...threeAccounts[0]!, account_no: iban, iban_code: iban }, threeAccounts[1]!],
+      });
+      const args = mode === "target" ? { target_accounts_dimensions_id: 22 } : {};
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler(args)).content[0]!.text);
+      await handler({ ...args, execute: true, plan_handle: dry.plan_handle });
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+      expect(api.transactions.delete).not.toHaveBeenCalled();
+      expect(dry.matched_one_sided).toBe(0);
+      expect(dry.ambiguous_pairs.length + dry.ambiguous_refless.length).toBeGreaterThan(0);
+    });
+
     function unrelatedSignedRows(iban: string | null) {
       const supplier = camtSigned({
         ...outAtoB, amount: 700, bank_account_no: iban, bank_account_name: "Supplier AS", clients_id: 5,
@@ -5038,6 +5056,13 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
       setupInterAccountTool({ transactions, journals, bankAccounts: threeAccounts, companyName: "Näide OÜ" });
     const proposals = (payload: ReconInterAccountPayload) => payload.already_handled.filter(row => row.mirror_proposal);
 
+    it("reports a duplicate on the same side without proposing a mirror deletion", async () => {
+      const { handler } = setup([{ ...camtRow(5001), status: "CONFIRMED" }, camtRow(5002)]);
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
+      expect(dry.already_handled).toEqual([expect.objectContaining({ transaction_id: 5002, existing_journal_id: 9001 })]);
+      expect(proposals(dry)).toEqual([]);
+    });
+
     it("proposes the sole same-key mirror for explicit deletion, in dry run and execute, and never deletes it", async () => {
       const { handler, api } = setup([counterpart(), camtRow(5002)]);
       const dry = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
@@ -5080,6 +5105,8 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
         await handler({ delete_proposed_mirrors: true, execute: true, plan_handle: dry.plan_handle });
         expect(api.transactions.delete).not.toHaveBeenCalled();
         expect(proposals(dry)).toHaveLength(0);
+        expect(dry.already_handled).toEqual([]);
+        expect(dry.ambiguous_refless).toContainEqual(expect.objectContaining({ transaction_ids: [5002] }));
       });
 
       it("binds the proposed mirror into the plan and deletes exactly it at execute", async () => {

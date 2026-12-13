@@ -208,9 +208,14 @@ export class TransactionMaterialDriftError extends Error {
   readonly mutation_may_have_occurred: boolean;
   readonly known_objects: readonly { entity_type: "transaction"; entity_id: number; outcome: "updated" }[];
   readonly client_update: { from: number | null; to: number; outcome: "updated" } | null;
-  constructor(readonly transaction_id: number, readonly changed_fields: readonly string[], readonly invoice_key: `${InvoiceTable}:${number}` | null = null, transition?: { from: number | null; to: number }) {
+  readonly observed_status?: "PROJECT" | "CONFIRMED" | "VOID" | "UNKNOWN";
+  constructor(readonly transaction_id: number, readonly changed_fields: readonly string[], readonly invoice_key: `${InvoiceTable}:${number}` | null = null, transition?: { from: number | null; to: number }, observed?: Transaction) {
     super(`Transaction ${transaction_id} material changed before registration; obtain a fresh review.`);
     this.name = "TransactionMaterialDriftError";
+    if (observed) {
+      const status = observed.id === transaction_id && !observed.is_deleted ? observed.status : undefined;
+      this.observed_status = status === "PROJECT" || status === "CONFIRMED" || status === "VOID" ? status : "UNKNOWN";
+    }
     this.mutation_occurred = this.mutation_may_have_occurred = transition !== undefined;
     this.known_objects = transition ? [{ entity_type: "transaction", entity_id: transaction_id, outcome: "updated" }] : [];
     this.client_update = transition ? { ...transition, outcome: "updated" } : null;

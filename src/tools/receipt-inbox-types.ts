@@ -224,15 +224,4 @@ export interface ReceiptBatchSummary {
   /** Present when > 0: files matching an existing invoice by supplier, number, date and gross (#4c). */
   likely_already_booked?: number;
 }
-export interface ReceiptBankPartial {
-  transaction_id: number;
-  category: "transaction_material_drift" | "mutation_indeterminate";
-  register_attempted: boolean;
-  mutation_occurred: boolean;
-  mutation_may_have_occurred?: true;
-  changed_fields: readonly string[];
-  known_objects: readonly { entity_type: "transaction"; entity_id: number; outcome: "updated" }[];
-  client_update: { from: number | null; to: number; outcome: "updated" } | null;
-  automatic_retry_forbidden: true;
-  fresh_preview_required: true;
-}
+export type ReceiptBankPartial = import("../banking/confirmation-outcome.js").BankConfirmationPartial;

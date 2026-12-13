@@ -11,7 +11,7 @@ export class SaleInvoicesApi extends BaseResource<SaleInvoice> {
   // Narrow the create/update boundary from `Partial<SaleInvoice>` to request
   // types that omit server-managed fields (id, number, status, payment_status,
   // journals/settlements/transactions/deliveries back-refs, …). Delegates to the
-  // base mutate/cache logic.
+  // shared write layer.
   override async create(data: CreateSaleInvoiceRequest): Promise<ApiResponse> {
     return super.create(data);
   }
@@ -25,25 +25,17 @@ export class SaleInvoicesApi extends BaseResource<SaleInvoice> {
     // journals cache so trial balance / aging / list_journals don't serve
     // stale data missing the new registration journal. Linked transactions'
     // displayed state can change too (parity with purchase invoices).
-    return this.mutate(
-      "confirm",
-      id,
-      `/sale_invoices:${id}:register`,
-      ["/sale_invoices", "/journals", "/transactions"],
-      () => this.client.patch<ApiResponse>(`/sale_invoices/${id}/register`, {}),
-      `Re-read sale invoice ${id} and check whether it is already confirmed before retrying.`,
-    );
+    return this.writer.write({
+      action: "register", id,
+      nextAction: `Re-read sale invoice ${id} and check whether it is already confirmed before retrying.`,
+    });
   }
 
   async invalidate(id: number): Promise<ApiResponse> {
-    return this.mutate(
-      "invalidate",
-      id,
-      `/sale_invoices:${id}:invalidate`,
-      ["/sale_invoices", "/journals", "/transactions"],
-      () => this.client.patch<ApiResponse>(`/sale_invoices/${id}/invalidate`, {}),
-      `Re-read sale invoice ${id} and check whether it is already invalidated before retrying.`,
-    );
+    return this.writer.write({
+      action: "invalidate", id,
+      nextAction: `Re-read sale invoice ${id} and check whether it is already invalidated before retrying.`,
+    });
   }
 
   async getDeliveryOptions(id: number): Promise<SaleInvoiceDeliveryOptions> {
@@ -62,13 +54,9 @@ export class SaleInvoicesApi extends BaseResource<SaleInvoice> {
     // Defensive: delivery currently updates only the invoice itself, but
     // if the server ever posts an e-invoice-delivery journal we would
     // otherwise serve stale journal lists. Keep parity with confirm/invalidate.
-    return this.mutate(
-      "update",
-      id,
-      `/sale_invoices:${id}:deliver`,
-      ["/sale_invoices", "/journals"],
-      () => this.client.patch<ApiResponse>(`/sale_invoices/${id}/deliver`, request),
-      `Re-read sale invoice ${id} and check its delivery status before retrying; the e-invoice may already have been sent.`,
-    );
+    return this.writer.write({
+      action: "deliver", id, body: request,
+      nextAction: `Re-read sale invoice ${id} and check its delivery status before retrying; the e-invoice may already have been sent.`,
+    });
   }
 }

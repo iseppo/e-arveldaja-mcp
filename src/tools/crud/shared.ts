@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { decimalFraction, roundedFraction } from "../../money.js";
 import { isRecord } from "../../record-utils.js";
 import { isStrictDate } from "../../strict-date.js";
 import type { ClientsApi } from "../../api/clients.api.js";
@@ -173,22 +174,6 @@ export function parseTransactionDistributions(input: unknown): TransactionDistri
   });
 
   return distributions as unknown as TransactionDistribution[];
-}
-
-function decimalFraction(value: number): [bigint, bigint] {
-  const [coefficient, exponent = "0"] = String(value).split("e");
-  const decimals = coefficient!.split(".")[1]?.length ?? 0;
-  const integer = BigInt(coefficient!.replace(".", ""));
-  const scale = decimals - Number(exponent);
-  return scale < 0 ? [integer * 10n ** BigInt(-scale), 1n] : [integer, 10n ** BigInt(scale)];
-}
-
-function roundedFraction(numerator: bigint, denominator: bigint): number {
-  const magnitude = numerator < 0n ? -numerator : numerator;
-  const cents = (200n * magnitude + denominator) / (2n * denominator);
-  if (cents > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Discounted total_net_price exceeds exact cent precision; provide an explicit reviewed discount_amount");
-  const result = Number(cents) / 100;
-  return numerator < 0n && result !== 0 ? -result : result;
 }
 
 function decimalFractionNumber(numerator: bigint, denominator: bigint): number {

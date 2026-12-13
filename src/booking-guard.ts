@@ -134,6 +134,9 @@ export interface InterAccountQuery {
 }
 
 export interface CreateOnceOptions {
+  /** Recheck local evidence synchronously under the business-key lock after
+   * the final remote read. Throw to stop before POST. */
+  assertCreateAllowed?: () => void;
   /** Check alternative historical identifiers on the locked, fresh pre-create
    * snapshot only. Never adopt a legacy entry as recovery for a new POST. */
   findLegacyDuplicate?: (journals: readonly Journal[]) => Journal | undefined;
@@ -331,6 +334,7 @@ export class BookingGuard {
         return { status: "duplicate", journal_id: legacy.id };
       }
 
+      opts?.assertCreateAllowed?.();
       const stamped: Partial<Journal> = { ...payload, document_number: businessKey };
       let created: ApiResponse | undefined;
       let journalId: number | undefined;
@@ -370,7 +374,14 @@ export class BookingGuard {
 
       if (recovered && opts?.validateRecovered) {
         this.api.journals.invalidateListCache();
-        const problem = opts.validateRecovered(await this.api.journals.get(journalId));
+        let detail: Journal;
+        try {
+          detail = await this.api.journals.get(journalId);
+        } catch (error) {
+          // A failed readback, even a 404, is not a definitive POST rejection.
+          throw BookingGuard.indeterminate("create", businessKey, error, journalId);
+        }
+        const problem = detail?.id !== journalId ? "journal_id_changed" : opts.validateRecovered(detail);
         if (problem !== undefined) throw new RecoveredJournalRejectedError(journalId, businessKey, problem);
       }
 
@@ -442,7 +453,7 @@ export class BookingGuard {
    * Scan a raw journal array for the first journal carrying
    * `key`'s document_number. Used by the verify-then-retry path against a
    * freshly-fetched snapshot, applying the requested liveness without
-   * disturbing the in-memory index.
+   * disturbing the in-memory index. Lightyear requires a unique live match.
    */
   private static findKeyInJournals(
     journals: readonly Journal[],
@@ -450,19 +461,27 @@ export class BookingGuard {
     liveness: Liveness = "not_deleted",
   ): ExistingArtifact | undefined {
     const target = formatDocNumber(key);
+    const unique = key.ns === "LY" || key.ns === "LY-FX";
+    let found: ExistingArtifact | undefined;
     for (const j of journals) {
-      if (j.id == null) continue;
-      const k = parseDocNumber(j.document_number);
+      const k = parseDocNumber(unique ? j.document_number?.trim() : j.document_number);
       if (!k || formatDocNumber(k) !== target) continue;
+      if (j.id == null) {
+        if (unique && !j.is_deleted) throw new Error("Cannot verify a matching Lightyear journal without an ID.");
+        continue;
+      }
       const artifact: ExistingArtifact = {
         journal_id: j.id,
         document_number: target,
         registered: j.registered === true,
         is_deleted: j.is_deleted === true,
       };
-      if (passesLiveness(artifact, liveness)) return artifact;
+      if (!passesLiveness(artifact, liveness)) continue;
+      if (!unique) return artifact;
+      if (found) throw new Error("Multiple live Lightyear journals claim this document number.");
+      found = artifact;
     }
-    return undefined;
+    return found;
   }
 
   // ---- Lane B: structural inter-account transfers ------------------------

@@ -8,6 +8,7 @@ import type { ApiContext } from "../tools/crud-tools.js";
 import { checkpointOrder, compareOrder, endOfDaySeconds, eventOrder } from "./pool-order.js";
 import {
   lightyearAccountFromFileName,
+  insertPoolEvent,
   poolFrontier,
   projectPool,
   recoverUsdPoolIntents,
@@ -102,6 +103,13 @@ function poolApi(journals: Journal[]) {
 }
 
 const UNTIL = eventOrder("OR-BUY", ts("2026-10-19", "14:43:49"));
+
+it.each(["committed", "intent"] as const)("reserves a %s reference across account keys", state => {
+  const existing = event("DD-1", "2026-10-02", "distribution_in", 130, 116, 2);
+  const store = memoryUsdPoolStore([{ ...existing, state }]);
+  expect(insertPoolEvent(store, { ...existing, pool_key: { ...KEY, lightyear_account: "OTHER" } })).toBe(false);
+  expect(store.records).toHaveLength(1);
+});
 
 describe("USD pool identity and helpers", () => {
   it("reads the Lightyear account and period from the statement file name", () => {
@@ -370,10 +378,18 @@ describe("recoverUsdPoolIntents", () => {
     })).toMatchObject({ ok: false, code: "usd_pool_event_mismatch" });
   });
 
-  it("no journal → the intent is dropped", async () => {
+  it("an absent number cannot prove that the intent never created a journal", async () => {
     const store = memoryUsdPoolStore([opening(10000, 9000), intent()]);
-    expect(await recoverUsdPoolIntents(poolApi([]), store, KEY)).toMatchObject({ ok: true });
-    expect(store.records.some(r => r.record === "event")).toBe(false);
+    expect(await recoverUsdPoolIntents(poolApi([]), store, KEY)).toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome" });
+    expect(store.records[1]).toEqual(intent());
+  });
+
+  it("never substitutes another journal for a known ID even with identical approved postings", async () => {
+    const known = { ...intent(), journal_id: 77 };
+    const store = memoryUsdPoolStore([opening(10000, 9000), known]);
+    const api = poolApi([journal(77, "renamed", -35796), journal(78, "LY:OR-1", -35796)]);
+    expect(await recoverUsdPoolIntents(api, store, KEY)).toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome" });
+    expect(store.records[1]).toEqual(known);
   });
 
   it("a failing lookup or a journal with other postings leaves the pool blocked", async () => {

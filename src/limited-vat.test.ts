@@ -55,6 +55,27 @@ function input(inv: PurchaseInvoice, c: Client, payments: LimitedVatPayment[] = 
 const counts = (...ids: number[]) => new Map(ids.map(id => [id, "counts" as const]));
 
 describe("limited VAT month computation", () => {
+  it("holds contradictory unit and line prices even when the header matches the line total", () => {
+    const inv = invoice(2, aws.id!, "2026-03-05", [item(201, 5000, null, { amount: 200, unit_net_price: 1 })]);
+    const result = computeLimitedVatMonth("2026-03", [input(inv, aws)], counts(aws.id!), {});
+    expect(result.included).toEqual([]);
+    expect(result.reviews).toMatchObject([{ code: "limited_vat_item_net_unproven" }]);
+  });
+  it.each([undefined, 100])("derives the taxable net from the unit price when the gross override is %s", gross => {
+    const row = item(0, 5000, null, { total_net_price: undefined, amount: 2, unit_net_price: 50, project_no_vat_gross_price: gross });
+    const inv = invoice(2, aws.id!, "2026-03-05", [row], { net_price: 100, gross_price: 100 });
+    const result = computeLimitedVatMonth("2026-03", [input(inv, aws)], counts(aws.id!), {});
+    expect(result.reviews).toEqual([]);
+    expect(result.included[0]).toMatchObject({ base_eur: 100, vat: 24 });
+  });
+
+  it.each([undefined, 50])("holds a missing or inconsistent row net (%s) instead of undercounting VAT", net => {
+    const inv = invoice(2, aws.id!, "2026-03-05", [item(0, 5000, null, { total_net_price: net })], { net_price: 100, gross_price: 100 });
+    const result = computeLimitedVatMonth("2026-03", [input(inv, aws)], counts(aws.id!), {});
+    expect(result.included).toEqual([]);
+    expect(result.reviews).toMatchObject([{ code: "limited_vat_item_net_unproven" }]);
+  });
+
   it("converts a USD invoice at the ECB rate and computes VAT per line (100.00 USD @ 1.0800 → 92.59, VAT 22.22)", () => {
     const usd = invoice(1, openai.id!, "2026-03-10", [item(100)], { cl_currencies_id: "USD" });
     const result = computeLimitedVatMonth("2026-03", [input(usd, openai)], counts(openai.id!), usdRate("2026-03-10", "1.0800"));
@@ -329,6 +350,21 @@ describe("limited VAT month idempotency", () => {
   });
   const mainPostings: Array<[number, "D" | "C", number]> = [[5000, "D", 12], [LIABILITY, "C", 12]];
   const mainSignature = postingSignature(mainPostings.map(([accounts_id, type, amount]) => ({ accounts_id, type, amount })));
+
+  it("reconciles a confirmed line with a one-cent display residue and keeps later deltas available", () => {
+    const row = input(invoice(2, aws.id!, "2026-03-05", [item(50, 5000, null, { amount: 3, unit_net_price: 16.67 })]), aws);
+    const computation = computeWith(row, late);
+    expect(computation.reviews).toEqual([]);
+    expect(resolveLimitedVatMonthState(month, computation, [journal(900, "PKM-2026-03", mainPostings)],
+      [record(900, "PKM-2026-03", [2], mainSignature)], LIABILITY)).toMatchObject({ kind: "delta", invoices: [{ invoice_id: 3 }] });
+  });
+
+  it("distinguishes previously booked invoices on hold from deleted invoices", () => {
+    const row = input(invoice(2, aws.id!, "2026-03-05", [item(200.99, 5000, null, { amount: 200, unit_net_price: 1 })]), aws);
+    expect(resolveLimitedVatMonthState(month, computeWith(row), [journal(900, "PKM-2026-03", mainPostings)],
+      [record(900, "PKM-2026-03", [2], mainSignature)], LIABILITY))
+      .toMatchObject({ kind: "conflict", reason: expect.stringContaining("limited_vat_item_net_unproven") });
+  });
 
   it("is new without a live PKM journal", () => {
     expect(resolveLimitedVatMonthState(month, computeWith(eur), [], [], LIABILITY)).toMatchObject({ kind: "new", document_number: "PKM-2026-03" });
