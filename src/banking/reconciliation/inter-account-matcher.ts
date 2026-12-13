@@ -3,6 +3,7 @@ import type { BookingGuard, InterAccountQuery, InterAccountResolution } from "..
 import { bankTransactionDirection, signedBankTransactionDirection } from "../../bank-transaction-direction.js";
 import { normalizeCompanyName, sameCompanyIdentity } from "../../company-name.js";
 import { toUtcDay } from "../../date-utils.js";
+import { toCents } from "../../money-cents.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
 import { REF_NUMBER_MAX_LENGTH } from "../../ref-number.js";
 import { comparableTransactionAmount, sameAmountToTheCent } from "./match-score.js";
@@ -426,6 +427,28 @@ export function unverifiedMarkerTransferClaim(
   return inference.confidence > 0 || inference.ambiguousTargetDimensions || inference.unbookableOwnIban || inference.selfIban ? inference : undefined;
 }
 
+/** Review-only evidence shared by early conflict reservation, the one-sided
+ * pass and analysis. Only reciprocal IBANs with proven directions can waive
+ * the fee tolerance. A self-IBAN never proves a reciprocal transfer. */
+export function possibleFeePair(a: Transaction, b: Transaction, maxGap: number, reciprocalIbans = false) {
+  const aAmount = comparableTransactionAmount(a);
+  const bAmount = comparableTransactionAmount(b);
+  if (sameAmountToTheCent(aAmount, bAmount) ||
+      Math.abs(toUtcDay(a.date) - toUtcDay(b.date)) / 86_400_000 > maxGap) return undefined;
+  const aDir = bankTransactionDirection(a);
+  const bDir = bankTransactionDirection(b);
+  const directionsProven = aDir !== "unknown" && bDir !== "unknown";
+  if (directionsProven && aDir === bDir) return undefined;
+  const [out, inc] = aDir === "incoming" || bDir === "outgoing" ? [b, a] : [a, b];
+  const outCents = Math.abs(toCents(out === a ? aAmount : bAmount));
+  const incCents = Math.abs(toCents(out === a ? bAmount : aAmount));
+  if (directionsProven && outCents < incCents) return undefined;
+  // Compare integer cents so exactly 2% (e.g. 100.50 minus 98.49) stays held.
+  const tolerance = Math.max(100, Math.max(outCents, incCents) / 50);
+  if (!(reciprocalIbans && directionsProven) && Math.abs(outCents - incCents) > tolerance) return undefined;
+  return { out, inc, directionsProven, aAmount, bAmount };
+}
+
 /** Resolve holds across the full pending set before filtering or greedy pairing. */
 export function sourceIbanConflicts(
   rows: readonly Transaction[], lookups: InterAccountMatchLookups, cache: Map<number, OneSidedInference>, maxGap: number,
@@ -441,6 +464,7 @@ export function sourceIbanConflicts(
       if (claim.targetDimension !== tx.accounts_dimensions_id && !claim.ambiguousTargetDimensions?.includes(tx.accounts_dimensions_id)) continue;
       const match = getTransferPairCompatibility(tx, other, maxGap);
       if (match) mirrors.push({ other, confidence: match.confidence });
+      else if (possibleFeePair(tx, other, maxGap)) mirrors.push({ other, confidence: 0 });
     }
     // A third-party payment can repeat its own statement IBAN. Keep its
     // duplicate/invoice analysis unless another leg claims this movement.

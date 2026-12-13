@@ -669,10 +669,10 @@ describe("analyze_unconfirmed_transactions", () => {
       expect(payload.suggestions[0]).toMatchObject({ suggested_action: "manual_review", code: "mirror_iban_conflict" });
     });
 
-    it("holds the source-only IBAN and its mirror even when analyzing just the mirror account", async () => {
+    it.each([100, 99, 98])("holds the source-only IBAN and its %i mirror even when analyzing just the mirror account", async amount => {
       const source = camtSigned({ ...base, id: 1, amount: 100, accounts_dimensions_id: 100, bank_account_no: "EE11",
         bank_account_name: "Test OÜ", description: "[e-arveldaja-mcp:camt dir=DBIT]" });
-      const mirror = { ...base, id: 2, amount: 100, accounts_dimensions_id: 300, bank_account_no: "EE11",
+      const mirror = { ...base, id: 2, amount, accounts_dimensions_id: 300, bank_account_no: "EE11",
         bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
       const handler = setupTool({ transactions: [mirror, source], bankAccounts: lhvWise });
       for (const args of [{}, { accounts_dimensions_id: 300 }]) {

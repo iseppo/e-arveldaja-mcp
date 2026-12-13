@@ -17,6 +17,45 @@ function makeClient(): HttpClient {
 
 const OK = { code: 200, messages: [] };
 
+describe("reference list integrity", () => {
+  beforeEach(() => readonlyCache.invalidate());
+  const first = { current_page: 1, total_pages: 2, items: [{ id: 111, accounts_id: 1020 }] };
+  const last = { current_page: 2, total_pages: 2, items: [{ id: 222, accounts_id: 1020 }] };
+
+  it.each([
+    ["missing items", { current_page: 2, total_pages: 2 }],
+    ["wrong page", { ...last, current_page: 1 }],
+    ["shrinking page count", { ...last, total_pages: 1 }],
+    ["repeated ID", { ...last, items: first.items }],
+    ["no page count", { current_page: 2, items: last.items }],
+    ["empty intermediate page", { ...last, total_pages: 3, items: [] }],
+  ])("rejects %s without caching a partial dimension list", async (_, broken) => {
+    const client = makeClient();
+    const api = new ReferenceDataApi(client);
+    vi.mocked(client.get).mockResolvedValueOnce(first).mockResolvedValueOnce(broken)
+      .mockResolvedValueOnce(first).mockResolvedValueOnce(last);
+    await expect(api.getAccountDimensions()).rejects.toThrow(/pagination/i);
+    await expect(api.getAccountDimensions()).resolves.toEqual([...first.items, ...last.items]);
+    expect(client.get).toHaveBeenCalledTimes(4);
+  });
+
+  it("accepts a reset on an empty final page only after verifying earlier data", async () => {
+    const client = makeClient();
+    const api = new ReferenceDataApi(client);
+    const reset = { ...last, total_pages: 1, items: [] };
+    vi.mocked(client.get).mockResolvedValueOnce(first).mockResolvedValueOnce(reset).mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(first).mockResolvedValueOnce(reset).mockResolvedValueOnce({ ...first, items: last.items });
+    await expect(api.getAccountDimensions()).resolves.toEqual(first.items);
+    await expect(api.getAccountDimensions({ fresh: true })).rejects.toThrow(/pagination/i);
+  });
+
+  it.each([{ items: [] }, { ...first, items: [] }, { ...first, total_pages: 0 }])("requires a complete first page %j", async page => {
+    const client = makeClient();
+    vi.mocked(client.get).mockResolvedValueOnce(page);
+    await expect(new ReferenceDataApi(client).getBankAccounts()).rejects.toThrow(/pagination/i);
+  });
+});
+
 type WriteCase = {
   label: string;
   method: "post" | "patch" | "delete";

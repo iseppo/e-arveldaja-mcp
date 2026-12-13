@@ -55,6 +55,21 @@ function input(inv: PurchaseInvoice, c: Client, payments: LimitedVatPayment[] = 
 const counts = (...ids: number[]) => new Map(ids.map(id => [id, "counts" as const]));
 
 describe("limited VAT month computation", () => {
+  it.each(["vat_price", "gross_price", "net_price", "vat_amount", "project_no_vat_gross_price"] as const)(
+    "holds an unreadable %s rather than treating it as zero", field => {
+      const row = item(0, 5000, null, { total_net_price: undefined, amount: 2, unit_net_price: 50 });
+      const inv = invoice(2, aws.id!, "2026-03-05", [row], { net_price: 100, gross_price: 100 });
+      Object.assign(field === "vat_amount" || field === "project_no_vat_gross_price" ? row : inv, { [field]: "24,00" });
+      const result = computeLimitedVatMonth("2026-03", [input(inv, aws)], counts(aws.id!), {});
+      expect(result.included).toEqual([]);
+      expect(result.reviews).toMatchObject([{ code: "limited_vat_amount_unreadable" }]);
+    },
+  );
+  it("accepts well-formed decimal strings from the API", () => {
+    const inv = invoice(2, aws.id!, "2026-03-05", [item(100, 5000)]);
+    Object.assign(inv, { net_price: "100.00", gross_price: "100.00", vat_price: "0.00" });
+    expect(computeLimitedVatMonth("2026-03", [input(inv, aws)], counts(aws.id!), {}).included[0]?.vat).toBe(24);
+  });
   it("holds contradictory unit and line prices even when the header matches the line total", () => {
     const inv = invoice(2, aws.id!, "2026-03-05", [item(201, 5000, null, { amount: 200, unit_net_price: 1 })]);
     const result = computeLimitedVatMonth("2026-03", [input(inv, aws)], counts(aws.id!), {});

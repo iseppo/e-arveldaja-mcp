@@ -16,6 +16,7 @@ import {
   hasUnverifiableCamtMarker,
   inferOneSidedTransfer,
   sourceIbanConflicts,
+  possibleFeePair,
   isCamtCounterpartyIbanOmitted,
   journalEurNetCents,
   resolveTransfer,
@@ -195,7 +196,8 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         for (const other of allProject) {
           if (other.id === tx.id || other.accounts_dimensions_id !== targetDim) continue;
           if (Math.abs(toUtcDay(tx.date) - toUtcDay(other.date)) / MS_PER_DAY > DUPLICATE_DATE_WINDOW_DAYS) continue;
-          if (inferOneSidedTransfer(other, inferenceLookups, inferenceCache).targetDimension !== tx.accounts_dimensions_id) continue;
+          const otherTarget = inferOneSidedTransfer(other, inferenceLookups, inferenceCache);
+          if (otherTarget.targetDimension !== tx.accounts_dimensions_id) continue;
           const otherDirection = bankTransactionDirection(other);
           const directionsProven = txDirection !== "unknown" && otherDirection !== "unknown";
           if (directionsProven && txDirection === otherDirection) continue;
@@ -206,8 +208,9 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             if (hasMirrorOwnOriginEvidence(mirror, source, inferenceLookups)) continue;
             return `Own-account transfer with transaction ${other.id}, but ${mirror.id} has no own-origin evidence (its counterparty IBAN is not ${source.id}'s account), so reconcile holds the pair for review; check the bank statements before confirming.`;
           }
-          if (directionsProven && sourceAmount < mirrorAmount) continue;
-          if (Math.abs(sourceAmount - mirrorAmount) <= Math.max(1, 0.02 * Math.max(sourceAmount, mirrorAmount))) {
+          const reciprocalIbans = otherTarget.reasons.includes("counterparty_iban_is_own_account") &&
+            inferOneSidedTransfer(tx, inferenceLookups, inferenceCache).reasons.includes("counterparty_iban_is_own_account");
+          if (possibleFeePair(tx, other, DUPLICATE_DATE_WINDOW_DAYS, reciprocalIbans)) {
             return `Possible fee-deducted transfer with transaction ${other.id} (${tx.amount} vs ${other.amount}); reconcile holds the pair for review. If they are the same transfer, book it once with the fee split; otherwise confirm each separately.`;
           }
         }

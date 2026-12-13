@@ -66,7 +66,7 @@ function isHttpMethod(value: unknown): value is HttpMethod {
  * when that cause is itself an indeterminate HTTP outcome (network drop,
  * timeout, 5xx, 408 — see classifyMutationFailure).
  */
-export function getNormalizedNetworkCause(error: unknown): HttpError | undefined {
+function getNormalizedNetworkCause(error: unknown): HttpError | undefined {
   try {
     if (!isMutationIndeterminate(error)) return undefined;
     if (typeof error.cause !== "object" || error.cause === null) return undefined;
@@ -90,6 +90,20 @@ export function getNormalizedNetworkCause(error: unknown): HttpError | undefined
   } catch {
     return undefined;
   }
+}
+
+/** A genuine writer ambiguity survives even when no HTTP response could be
+ * decoded. Structural errors still need a validated transport cause. */
+export function uncertainClientRollback(id: number, error: unknown): MutationIndeterminateError | undefined {
+  const cause = getNormalizedNetworkCause(error) ??
+    (error instanceof MutationIndeterminateError ||
+     (error instanceof HttpError && classifyMutationFailure(error) === "indeterminate") ? error : undefined);
+  if (!cause) return undefined;
+  return new MutationIndeterminateError({
+    operation: "rollback", entity: "transaction", entityId: id,
+    businessKey: "transaction:" + id, affectedCaches: ["/transactions"], cause,
+    nextAction: "Freshly read transaction " + id + "; clients_id cleanup may or may not have committed.",
+  });
 }
 
 const LINKED_INVOICE_CLIENT_MISMATCH_NEXT_ACTION =
@@ -544,26 +558,10 @@ export class TransactionsApi extends BaseResource<Transaction> {
         await this.update(id, { clients_id: clientWrite.from });
       } catch (rollbackErr) {
         if (rollbackErr instanceof TransactionMaterialDriftError) throw rollbackErr;
-        // A well-formed indeterminate cleanup outcome (network, 5xx, 408 —
-        // raw, or wrapped by update()) means the clients_id restore may or
-        // may not have committed. Malformed ambiguity falls through to the
-        // compound manual-review error below.
-        const normalizedCleanupCause = getNormalizedNetworkCause(rollbackErr) ??
-          (rollbackErr instanceof HttpError && classifyMutationFailure(rollbackErr) === "indeterminate"
-            ? rollbackErr
-            : undefined);
-        if (normalizedCleanupCause) {
+        const ambiguity = uncertainClientRollback(id, rollbackErr);
+        if (ambiguity) {
           this.invalidateTransactionsAfterAmbiguousCleanup();
-          throw afterRegistration(new MutationIndeterminateError({
-            operation: "rollback",
-            entity: "transaction",
-            entityId: id,
-            businessKey: "transaction:" + id,
-            affectedCaches: ["/transactions"],
-            cause: normalizedCleanupCause,
-            nextAction: "Freshly read transaction " + id +
-              "; clients_id cleanup may or may not have committed.",
-          }), id, clientWrite, "rejected", "unknown", fresh);
+          throw afterRegistration(ambiguity, id, clientWrite, "rejected", "unknown", fresh);
         }
         const rollbackMsg = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
         process.stderr.write(

@@ -2860,6 +2860,22 @@ describe("reconcile_inter_account_transfers", () => {
       const lhvOut = camtSigned({ id: 1, status: "PROJECT", is_deleted: false, type: "C", amount: 100, cl_currencies_id: "EUR", date: "2026-10-01", accounts_dimensions_id: 11, bank_account_no: "BE22", bank_account_name: "Männipuu OÜ", clients_id: null, description: "x\n[e-arveldaja-mcp:camt dir=DBIT sig=abcdefabcdefabcd]" });
       const wiseIn = { id: 2, status: "PROJECT", is_deleted: false, type: "D", amount: 99, cl_currencies_id: "EUR", date: "2026-10-01", accounts_dimensions_id: 22, bank_account_no: null, bank_account_name: "Männipuu OÜ", clients_id: null, description: "WISE:TRANSFER-1 [source_direction=IN]" };
 
+      it.each([99, 98])("holds the %i fee leg even when the outgoing row points to its own IBAN", async amount => {
+        const source = camtSigned({ ...lhvOut, bank_account_no: "EE11", description: "[e-arveldaja-mcp:camt dir=DBIT]" });
+        const mirror = { ...wiseIn, amount, bank_account_no: "EE11" };
+        for (const transactions of [[source, mirror], [mirror, source]]) {
+          const { handler, api } = setupInterAccountTool({ transactions, bankAccounts: lhvWise, companyName: "Männipuu OÜ" });
+          const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+          expect(payload.matched_one_sided).toBe(0);
+          expect(payload.matched_pairs).toBe(0);
+          expect(payload.ambiguous_pairs).toContainEqual(expect.objectContaining({
+            outgoing_transaction_id: 1, candidate_incoming_transaction_ids: [2], code: "counterpart_lacks_own_origin",
+          }));
+          expect(api.transactions.confirm).not.toHaveBeenCalled();
+          expect(api.transactions.delete).not.toHaveBeenCalled();
+        }
+      });
+
       it("routes both legs to review instead of booking each one-sided", async () => {
         for (const order of [[lhvOut, wiseIn], [wiseIn, lhvOut]]) {
           const { handler, api } = setupInterAccountTool({ transactions: order, bankAccounts: lhvWise, companyName: "Männipuu OÜ" });

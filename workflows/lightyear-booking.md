@@ -13,7 +13,9 @@ Check prior bookings across all Lightyear accounts of this company. A changed fi
 
 For a pending or mismatched reference, check the existing journal and preview the original account's statement using its `lightyear_account` and broker dimension. If execution reports `usd_pool_history_changed` or `lock_busy`, check earlier results for completed entries, wait for any active operation, then request a fresh preview and approval. Do not reuse the consumed handle.
 
-If a create times out or readback fails, a missing document number does not prove that no journal was created. Check any recorded journal ID with `get_journal`. Do not recreate or propose confirmation until exactly one live journal matches the approved number, effective date, EUR currency and all postings. Never clear a pending reservation by editing history.
+If a create times out or readback fails, a missing document number does not prove that no journal was created. Inspect each blocked ID with `get_journal`. A candidate ID identifies a possible match only. Never substitute a different ID after a rename. Do not recreate or propose confirmation until the original journal uniquely matches the approved number, effective date and every EUR posting. A foreign amount with the same EUR base value does not match. Never clear a pending reservation by editing history.
+
+For `lightyear_journal_unresolved`, compare each ordinary booking with the earlier approved plan and the journal history. Once the original ID and entry agree, preview the same statement again on this installation. If no ID was recorded, review the statement reference, date, accounts, dimensions and amounts with the owner against the full journal history, including renamed and deleted entries. Stop for manual reconciliation. A new preview cannot release a reservation without the original ID. Ordinary EUR reservations are local to the company’s rules bundle. Resolve them before changing installations. `accounting_data_transfer` does not include `lightyear-pending-journals.json`.
 
 ## Arguments
 

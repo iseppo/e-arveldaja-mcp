@@ -11,7 +11,7 @@ import { decodeInvoiceStatusCritical } from "../../api/critical-codecs.js";
 import { toolResponse } from "../../tool-response.js";
 import { lifecycleHandler } from "./lifecycle-handler.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../../accounting-defaults.js";
-import { purchaseItemNet } from "../../purchase-invoice-readback-numbers.js";
+import { numericPurchaseDraft, purchaseItemNet } from "../../purchase-invoice-readback-numbers.js";
 import { applyListView, viewParam } from "../../list-views.js";
 import {
   applyPurchaseItemStructuralDefaults,
@@ -26,6 +26,7 @@ import {
   PurchaseInvoiceTotalsCorrectionError,
   PurchaseInvoiceDraftVerificationError,
   purchaseItemsAllZeroPriceRefusal,
+  purchaseBaseAmountAgrees,
   purchaseBaseTotalsAgree,
   type PurchaseInvoiceTotalsCorrectionPreview,
 } from "../../api/purchase-invoices.api.js";
@@ -346,6 +347,17 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
     // The merged effective draft (supplied or re-sent rows, supplied or current
     // header VAT) must pass the reverse-charge gate, header-only updates too.
     if (draftVatReg !== undefined && Array.isArray(parsed.items)) {
+      // Changing only the currency also changes the meaning of re-sent row amounts.
+      if (callerSuppliedItems || parsed.cl_currencies_id !== undefined) {
+        const currency = typeof parsed.cl_currencies_id === "string" ? parsed.cl_currencies_id : current.cl_currencies_id;
+        const rows = callerSuppliedItems ? parsed.items as PurchaseInvoiceItem[] : numericPurchaseDraft(current).items;
+        if (rows?.some(row => !purchaseBaseAmountAgrees(currency, row.base_total_net_price, purchaseItemNet(row)))) {
+          return toolError({
+            category: "manual_review_required", code: "purchase_totals_mismatch",
+            error: "Check each line's base_total_net_price against its net amount and currency.",
+          });
+        }
+      }
       // Row VAT: the read-back vat_amount of an unchanged stored row; a caller-edited
       // row's VAT is predicted (a copied vat_amount may be stale).
       const gateItems = callerSuppliedItems

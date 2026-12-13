@@ -144,13 +144,16 @@ export interface CreateOnceOptions {
   liveness?: Liveness;
   /** Attempt to confirm/register the created journal (default true). */
   confirm?: boolean;
+  /** Persist the observed candidate before its first detail read. Its ID is
+   * evidence for reconciliation, not proof that this POST created it. */
+  onRecoveryCandidate?: (journalId: number) => void;
   /**
    * Checks a journal recovered after an ambiguous create (found by document
    * number, so not necessarily the payload sent) before it is confirmed.
    * Returns a problem description to refuse: the journal is then NOT
    * confirmed and {@link RecoveredJournalRejectedError} is thrown.
    */
-  validateRecovered?: (journal: Journal) => string | undefined;
+  validateRecovered?: (journal: Journal, listed: Journal) => string | undefined;
 }
 
 /** A journal recovered after an ambiguous create failed the caller's `validateRecovered`; it was not confirmed. */
@@ -339,6 +342,7 @@ export class BookingGuard {
       let created: ApiResponse | undefined;
       let journalId: number | undefined;
       let registered = false;
+      let recoveredFrom: Journal | undefined;
       let recovered = false;
       let createAmbiguity: unknown;
       try {
@@ -361,6 +365,7 @@ export class BookingGuard {
           }
           journalId = found.journal_id;
           registered = found.registered;
+          recoveredFrom = found.listed;
           recovered = true;
         } catch (verificationError) {
           if (verificationError instanceof MutationIndeterminateError && verificationError.businessKey === businessKey) {
@@ -372,7 +377,8 @@ export class BookingGuard {
 
       if (journalId == null) throw BookingGuard.indeterminate("create", businessKey, createAmbiguity);
 
-      if (recovered && opts?.validateRecovered) {
+      if (recoveredFrom && opts?.validateRecovered) {
+        opts.onRecoveryCandidate?.(journalId);
         this.api.journals.invalidateListCache();
         let detail: Journal;
         try {
@@ -381,7 +387,7 @@ export class BookingGuard {
           // A failed readback, even a 404, is not a definitive POST rejection.
           throw BookingGuard.indeterminate("create", businessKey, error, journalId);
         }
-        const problem = detail?.id !== journalId ? "journal_id_changed" : opts.validateRecovered(detail);
+        const problem = detail?.id !== journalId ? "journal_id_changed" : opts.validateRecovered(detail, recoveredFrom);
         if (problem !== undefined) throw new RecoveredJournalRejectedError(journalId, businessKey, problem);
       }
 
@@ -459,10 +465,10 @@ export class BookingGuard {
     journals: readonly Journal[],
     key: DocKey,
     liveness: Liveness = "not_deleted",
-  ): ExistingArtifact | undefined {
+  ): (ExistingArtifact & { listed: Journal }) | undefined {
     const target = formatDocNumber(key);
     const unique = key.ns === "LY" || key.ns === "LY-FX";
-    let found: ExistingArtifact | undefined;
+    let found: (ExistingArtifact & { listed: Journal }) | undefined;
     for (const j of journals) {
       const k = parseDocNumber(unique ? j.document_number?.trim() : j.document_number);
       if (!k || formatDocNumber(k) !== target) continue;
@@ -470,7 +476,8 @@ export class BookingGuard {
         if (unique && !j.is_deleted) throw new Error("Cannot verify a matching Lightyear journal without an ID.");
         continue;
       }
-      const artifact: ExistingArtifact = {
+      const artifact = {
+        listed: j,
         journal_id: j.id,
         document_number: target,
         registered: j.registered === true,

@@ -365,12 +365,36 @@ describe("recoverUsdPoolIntents", () => {
     expect(store.records.find(r => r.record === "event")).toMatchObject({ state: "committed", journal_id: 77 });
   });
 
+  it("binds a historic intent to its first candidate before a failed lookup", async () => {
+    const store = memoryUsdPoolStore([opening(10000, 9000), intent()]);
+    const api = poolApi([journal(77, "LY:OR-1", -35796)]);
+    api.journals.get.mockRejectedValueOnce(new Error("offline"));
+    expect(await recoverUsdPoolIntents(api, store, KEY)).toMatchObject({ ok: false, detail: expect.stringContaining("77") });
+    expect(store.records[1]).toMatchObject({ state: "intent", journal_id: 77 });
+    const substitute = poolApi([journal(78, "LY:OR-1", -35796)]);
+    expect(await recoverUsdPoolIntents(substitute, store, KEY)).toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome" });
+    expect(store.records[1]).toMatchObject({ state: "intent", journal_id: 77 });
+  });
+
+  it.each(["foreign", "rate", "nominal"])("rejects a matching EUR base amount with different currency evidence (%s)", async mode => {
+    const row = journal(77, "LY:OR-1", -35796);
+    const p = row.postings![0]!;
+    p.base_amount = p.amount;
+    if (mode === "foreign") p.cl_currencies_id = "USD";
+    if (mode === "rate") row.currency_rate = 1.2;
+    if (mode === "nominal") p.amount = 400;
+    const store = memoryUsdPoolStore([opening(10000, 9000), { ...intent(), journal_id: 77 }]);
+    const api = poolApi([row]);
+    expect(await recoverUsdPoolIntents(api, store, KEY)).toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome" });
+    expect(store.records[1]).toMatchObject({ state: "intent", journal_id: 77 });
+  });
+
   it("an identical journal returned for another ID cannot recover or validate an event", async () => {
     const api = poolApi([journal(77, "LY:OR-1", -35796)]);
     api.journals.get.mockResolvedValue(journal(78, "LY:OR-1", -35796));
     const store = memoryUsdPoolStore([opening(10000, 9000), intent()]);
     expect(await recoverUsdPoolIntents(api, store, KEY)).toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome" });
-    expect(store.records[1]).toEqual(intent());
+    expect(store.records[1]).toEqual({ ...intent(), journal_id: 77 });
     store.upsert([{ ...intent(), state: "committed", journal_id: 77 }]);
     expect(await validateUsdPool({
       api, store, key: KEY, until: checkpointOrder("revaluation", "2026-10-30"),
@@ -397,14 +421,16 @@ describe("recoverUsdPoolIntents", () => {
     const failing = poolApi([]);
     failing.journals.listAll.mockRejectedValue(new Error("down"));
     expect(await recoverUsdPoolIntents(failing, store, KEY)).toEqual({ ok: false, code: "usd_pool_uncertain_outcome" });
-    expect(await recoverUsdPoolIntents(poolApi([journal(77, "LY:OR-1", -100)]), store, KEY)).toEqual({ ok: false, code: "usd_pool_uncertain_outcome" });
+    expect(await recoverUsdPoolIntents(poolApi([journal(77, "LY:OR-1", -100)]), store, KEY)).toMatchObject({
+      ok: false, code: "usd_pool_uncertain_outcome", detail: expect.stringContaining("Journal 77"),
+    });
     expect(store.records.find(r => r.record === "event")).toMatchObject({ state: "intent" });
   });
 
   it("a journal on another day than the intent's approved effective date is never committed", async () => {
     const store = memoryUsdPoolStore([opening(10000, 9000), { ...intent(), effective_date: "2026-10-19" }]);
     expect(await recoverUsdPoolIntents(poolApi([journal(77, "LY:OR-1", -35796, { effective_date: "2026-12-01" })]), store, KEY))
-      .toEqual({ ok: false, code: "usd_pool_uncertain_outcome" });
+      .toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome", detail: expect.stringContaining("Journal 77") });
     expect(store.records.find(r => r.record === "event")).toMatchObject({ state: "intent" });
     expect(await recoverUsdPoolIntents(poolApi([journal(77, "LY:OR-1", -35796, { effective_date: "2026-10-19" })]), store, KEY)).toMatchObject({ ok: true });
     expect(store.records.find(r => r.record === "event")).toMatchObject({ state: "committed", journal_id: 77 });
@@ -489,12 +515,14 @@ describe("recoverUsdPoolIntents — checkpoint write failure (review wpc 2)", ()
     const upsert = store.upsert.bind(store);
     let failNext = true;
     store.upsert = records => {
-      if (failNext) { failNext = false; throw new Error("disk full"); }
+      if (failNext && records.some(record => record.record === "checkpoint")) { failNext = false; throw new Error("disk full"); }
       upsert(records);
     };
     const api = poolApi([journal(5, "LY-FX:CHZELUU:USD:2026-10-15", 500)]);
-    expect(await recoverUsdPoolIntents(api, store, KEY)).toEqual({ ok: false, code: "usd_pool_uncertain_outcome" });
-    expect(store.records.filter(r => r.record === "event")).toMatchObject([{ state: "intent", kind: "revaluation" }]);
+    expect(await recoverUsdPoolIntents(api, store, KEY)).toMatchObject({
+      ok: false, code: "usd_pool_uncertain_outcome", detail: expect.stringContaining("Journal 5"),
+    });
+    expect(store.records.filter(r => r.record === "event")).toMatchObject([{ state: "intent", kind: "revaluation", journal_id: 5 }]);
     expect((await recoverUsdPoolIntents(api, store, KEY)).ok).toBe(true);
     expect(store.records.filter(r => r.record === "event")).toHaveLength(0);
     const until = eventOrder("OR-LATER", ts("2026-10-20"));

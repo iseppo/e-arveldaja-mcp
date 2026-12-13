@@ -9,10 +9,10 @@ import { logAudit } from "../../audit-log.js";
 import { toolError } from "../../tool-error.js";
 import { toolResponse } from "../../tool-response.js";
 import { equityReviewParam, lifecycleHandler } from "./lifecycle-handler.js";
-import { HttpError, isNotFoundHttpError } from "../../http-client.js";
-import { MutationIndeterminateError, classifyMutationFailure, isMutationIndeterminate } from "../../mutation-outcome.js";
+import { isNotFoundHttpError } from "../../http-client.js";
+import { isMutationIndeterminate } from "../../mutation-outcome.js";
 import {
-  getNormalizedNetworkCause,
+  uncertainClientRollback,
   CamtReviewRequired,
   clientWriteBaseline,
   matchesClientWrite,
@@ -781,25 +781,10 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           try {
             await api.transactions.update(id, { clients_id: baseline.clients_id } as Partial<Transaction>);
           } catch (cleanupError) {
-            // update() goes through BaseResource.mutate, so an ambiguous cleanup
-            // normally arrives already classified as MutationIndeterminateError;
-            // a raw HttpError is classified with the same shared classifier.
-            const normalizedNetworkCause = getNormalizedNetworkCause(cleanupError)
-              ?? (cleanupError instanceof HttpError && classifyMutationFailure(cleanupError) === "indeterminate"
-                ? cleanupError
-                : undefined);
-            if (normalizedNetworkCause) {
+            const ambiguity = uncertainClientRollback(id, cleanupError);
+            if (ambiguity) {
               api.transactions.invalidateTransactionsAfterAmbiguousCleanup();
-              throw Object.assign(new MutationIndeterminateError({
-                operation: "rollback",
-                entity: "transaction",
-                entityId: id,
-                businessKey: "transaction:" + id,
-                affectedCaches: ["/transactions"],
-                cause: normalizedNetworkCause,
-                nextAction: "Freshly read transaction " + id +
-                  "; clients_id cleanup may or may not have committed.",
-              }), clientWriteEvidence("unknown"));
+              throw Object.assign(ambiguity, clientWriteEvidence("unknown"));
             }
             if (cleanupError instanceof Error) Object.assign(cleanupError, clientWriteEvidence("failed"));
             throw cleanupError;

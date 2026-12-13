@@ -1013,6 +1013,14 @@ describe("reading confirm (§5.5)", () => {
     return outcome.value.confirmPlan!;
   }
 
+  it("stops a previously VAT-registered draft if the current company requires folded totals", async () => {
+    const w = world();
+    const plan = await createdDraft(w);
+    w.api.readonly.getVatInfo.mockResolvedValue({ vat_number: null });
+    expect((await w.ops.confirm(plan)).ok).toBe(false);
+    expect(w.confirm).not.toHaveBeenCalled();
+  });
+
   it("an unchanged draft is registered once", async () => {
     const w = world();
     const plan = await createdDraft(w);

@@ -68,7 +68,10 @@ export function foldedPurchaseGross(items: readonly PurchaseInvoiceItem[]): numb
     const explicit = item.project_no_vat_gross_price;
     if (net == null || !Number.isFinite(item.vat_amount ?? 0) || !Number.isFinite(explicit ?? 0)) return undefined;
     const gross = roundMoney(explicit ?? net + roundMoney(item.vat_amount ?? 0));
-    if ((item.vat_amount != null && !samePurchaseCents(gross, net + roundMoney(item.vat_amount))) ||
+    // RIK may return zero instead of null on a folded "-" row. In this
+    // shape the explicit gross is the sole source of informational VAT.
+    const placeholder = item.vat_rate_dropdown === "-" && item.vat_amount === 0;
+    if ((!placeholder && item.vat_amount != null && !samePurchaseCents(gross, net + roundMoney(item.vat_amount))) ||
         net * roundMoney(gross - net) < 0) return undefined;
     total += gross;
   }
@@ -80,14 +83,21 @@ export function foldedPurchaseGross(items: readonly PurchaseInvoiceItem[]): numb
  * on the header only when the last row still carries its calculated VAT. */
 export function chargedVatAgrees(items: readonly PurchaseInvoiceItem[], headerVat: number | null | undefined): boolean {
   let charged = 0;
-  let ordinaryRows = 0;
+  const ordinaryRows = items.filter(item => item.reversed_vat_id == null).length;
   for (const item of items) {
     if (item.reversed_vat_id != null) continue;
-    ordinaryRows++;
     const net = purchaseItemNet(item);
-    if (item.vat_amount == null && (item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown)) !== 0) return false;
+    const rate = item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown);
+    if (net == null || !Number.isFinite(rate) || rate < 0 ||
+        (item.vat_rate_dropdown != null && rate !== parseVatRateDropdown(item.vat_rate_dropdown)) ||
+        (item.vat_amount == null && rate !== 0)) return false;
     const vat = item.vat_amount ?? 0;
-    if (!Number.isFinite(vat) || (net != null && net * vat < 0)) return false;
+    if (!Number.isFinite(vat) || net * vat < 0) return false;
+    // The final ordinary line alone can absorb the supplier's rounding
+    // residue. Never let a matching header legitimize a wrong line rate.
+    const expected = roundMoney(net * rate / 100);
+    if (!samePurchaseCents(vat, expected) &&
+        (rate === 0 || item !== items.at(-1) || Math.abs(roundMoney(vat - expected)) > ordinaryRows / 100)) return false;
     if (item.project_no_vat_gross_price != null &&
         (net == null || !samePurchaseCents(item.project_no_vat_gross_price, net + vat))) return false;
     charged += roundMoney(vat);
@@ -96,10 +106,12 @@ export function chargedVatAgrees(items: readonly PurchaseInvoiceItem[], headerVa
   if (!Number.isFinite(headerVat)) return false;
   const last = items.at(-1);
   const residue = roundMoney(headerVat - roundMoney(charged));
+  const rate = last?.vat_rate ?? parseVatRateDropdown(last?.vat_rate_dropdown);
+  const net = last && purchaseItemNet(last);
   return last != null && last.reversed_vat_id == null && last.project_no_vat_gross_price == null &&
-    last.total_net_price != null && last.vat_amount != null &&
-    samePurchaseCents(last.vat_amount, last.total_net_price * parseVatRateDropdown(last.vat_rate_dropdown) / 100) &&
-    last.total_net_price * roundMoney(last.vat_amount + residue) >= 0 &&
+    rate > 0 && net != null && last.vat_amount != null &&
+    samePurchaseCents(last.vat_amount, net * rate / 100) &&
+    net * roundMoney(last.vat_amount + residue) >= 0 &&
     Math.abs(residue) <= ordinaryRows / 100;
 }
 

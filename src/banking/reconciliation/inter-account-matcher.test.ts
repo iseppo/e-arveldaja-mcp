@@ -6,6 +6,7 @@ import {
   hasMirrorPostingEvidence,
   hasUnverifiableCamtMarker,
   inferOneSidedTransfer,
+  sourceIbanConflicts,
   journalEurNetCents,
   unverifiedMarkerTransferClaim,
   type InterAccountMatchLookups,
@@ -52,6 +53,23 @@ function lookups(dims: Array<[number, string]>, target?: number, ownIbansWithout
 }
 
 const THREE_ACCOUNTS: Array<[number, string]> = [[100, "EE123456789012345678"], [300, WISE_IBAN], [400, "EE999999999999999999"]];
+
+describe("self-IBAN fee leg reservation", () => {
+  it.each([
+    [98.49, "IN", "2026-09-27", true], // 2.01 = 2% of 100.50 exactly
+    [98.48, "IN", "2026-09-27", false],
+    [99, "OUT", "2026-09-27", false],
+    [101, "IN", "2026-09-27", false],
+    [99, "IN", "2026-09-28", false],
+  ] as const)("checks %s, %s and %s", (amount, direction, date, held) => {
+    const iban = THREE_ACCOUNTS[0]![1];
+    const source = camtRow(1, { amount: 100.50, iban });
+    const other = { ...source, bank_account_no: iban, id: 2, amount, date, accounts_dimensions_id: 300,
+      description: `WISE:TRANSFER-1 [source_direction=${direction}]` };
+    const conflicts = sourceIbanConflicts([source, other], lookups(THREE_ACCOUNTS), new Map(), 1);
+    expect(conflicts[0]?.mirrors.map(m => m.other.id)).toEqual(held ? [2] : []);
+  });
+});
 
 describe("counterpartyIbanOf", () => {
   it("prefers the direct bank_account_no", () => {

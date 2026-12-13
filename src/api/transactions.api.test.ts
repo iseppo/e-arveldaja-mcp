@@ -672,6 +672,20 @@ describe("TransactionsApi.confirm", () => {
     expect(cache.get("test:/journals:list:page=1")).toBeUndefined();
   });
 
+  it("reports a lost rollback response without HTTP details as unknown", async () => {
+    const { client, patchCalls } = makeClient({
+      getById: path => path === "/transactions/12" ? { id: 12, clients_id: null } : { id: 88, clients_id: 42 },
+      patchHandler: ({ path, body }) => {
+        if (path.endsWith("/register")) throw new HttpError("rejected", 409, "PATCH", path);
+        if ((body as { clients_id: number | null }).clients_id === null) throw new Error("response interrupted");
+        return { code: 200, messages: [] };
+      },
+    });
+    await expect(new TransactionsApi(client).confirm(12, [{ related_table: "purchase_invoices", related_id: 88, amount: 10 }]))
+      .rejects.toMatchObject({ category: "mutation_indeterminate", operation: "rollback", rollback: "unknown", automatic_retry_forbidden: true });
+    expect(patchCalls).toHaveLength(3);
+  });
+
   it("H03 API exposes ambiguous API-auto cleanup as rollback and invalidates transactions", async () => {
     const { client, patchCalls } = makeClient({
       getById: (path) => {

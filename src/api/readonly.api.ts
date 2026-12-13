@@ -6,6 +6,7 @@ import type {
 } from "../types/api.js";
 import { Cache } from "../cache.js";
 import { referenceWriter, rikReader, type RikReader } from "./rik-write.js";
+import { appendPage, validatePage, verifyPageReset } from "./pagination.js";
 
 const REFERENCE_TTL_SECONDS = 600; // 10 min cache for reference data
 
@@ -52,23 +53,25 @@ async function readonlyCachedGetAll<T>(client: RikReader, path: string): Promise
   if (Array.isArray(first)) {
     // Plain array response (accounts, currencies, templates, etc.)
     allItems = first;
-  } else if (first && typeof first === "object" && "items" in first) {
-    // Paginated response
-    allItems = [...first.items];
-    let page = 2;
-    const maxPages = 200;
-    let totalPages = first.total_pages;
-    while (page <= totalPages) {
-      if (page > maxPages) {
-        throw new Error(`Reference data ${path} exceeds ${maxPages} pages (${allItems.length} items loaded).`);
-      }
-      const next = await client.get<PaginatedResponse<T>>(path, { page });
-      allItems.push(...(next.items ?? []));
-      totalPages = next.total_pages;
-      page++;
-    }
   } else {
-    throw new Error(`Unexpected response shape from ${path}`);
+    // A partial chart can make one of several dimensions look unique.
+    // Cache only a complete walk with a stable page count.
+    const start = validatePage<T>(first, 1);
+    const observed = [start];
+    const seenIds = new Set<string>();
+    allItems = [];
+    appendPage(start, start.total_pages, seenIds, allItems);
+    const maxPages = 200;
+    if (start.total_pages > maxPages) throw new Error(`Reference data ${path} exceeds ${maxPages} pages.`);
+    for (let page = 2; page <= start.total_pages; page++) {
+      const next = await client.get<PaginatedResponse<T>>(path, { page });
+      const validated = validatePage<T>(next, page, start.total_pages);
+      if (next.total_pages === 1 && validated.items.length === 0) {
+        await verifyPageReset(observed, page, n => client.get(path, n === 1 ? undefined : { page: n }));
+      }
+      appendPage(validated, start.total_pages, seenIds, allItems);
+      observed.push(validated);
+    }
   }
 
   readonlyCache.setIfSameGeneration(cacheKey, allItems, gen, REFERENCE_TTL_SECONDS);

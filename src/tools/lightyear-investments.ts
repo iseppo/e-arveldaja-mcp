@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { checkJournalReservations, journalReservations, pendingJournals } from "../lightyear/journal-reservations.js";
 import {
   LIGHTYEAR_MAX_CSV_SIZE,
   parseAccountStatement,
@@ -57,6 +58,7 @@ import {
   defaultUsdPoolStore,
   eventJournalGuidance,
   insertPoolEvent,
+  isEurJournal,
   journalMatchesPoolRecord,
   lightyearAccountFromFileName,
   poolConnectionIdentity,
@@ -370,11 +372,11 @@ export async function loadPendingDuplicateJournals(
     days.add(lookup.date);
     dates.set(lookup.reference, days);
   }
-  const listed = new Map<string, number>();
+  const listed = new Map<string, Journal>();
   for (const match of matchJournalsByRef(allJournals, lookups)) {
     counts.set(match.reference, (counts.get(match.reference) ?? 0) + 1);
     const id = match.journal.id;
-    if (typeof id === "number" && match.journal.document_number === `LY:${match.reference}`) listed.set(match.journal.document_number, id);
+    if (typeof id === "number" && match.journal.document_number === `LY:${match.reference}`) listed.set(match.journal.document_number, match.journal);
     if (match.journal.registered || typeof id !== "number" || seen.has(id)) continue;
     seen.add(id);
     matches.push(match);
@@ -386,7 +388,7 @@ export async function loadPendingDuplicateJournals(
   const pendingByRef = new Map<string, UsdPoolEvent>();
   const loggedByRef = new Map<string, UsdPoolEvent>();
   const loggedById = new Map<number, UsdPoolEvent>();
-  const retryIds = new Map<string, number>();
+  const retryCandidates = new Map<string, Journal>();
   let unreadable = false;
   try {
     store.reset();
@@ -394,12 +396,14 @@ export async function loadPendingDuplicateJournals(
     const key = preview?.executed ? null : preview?.key;
     if (key && listed.size) {
       for (const intent of poolRecordsFor(store.read() ?? [], key).intents) {
-        const id = listed.get(intent.document_number);
-        if (id !== undefined) retryIds.set(intent.document_number, id);
+        const candidate = listed.get(intent.document_number);
+        if (candidate && counts.get(intent.ref) === 1 && Number.isSafeInteger(candidate.id) && candidate.id! > 0) {
+          retryCandidates.set(intent.document_number, candidate);
+        }
       }
-      if (retryIds.size) {
-        const recovered = await withUsdPoolLock(key, store, () => recoverUsdPoolIntents(api, store, key, retryIds));
-        if (!recovered.ok) for (const number of retryIds.keys()) unresolved.add(number);
+      if (retryCandidates.size) {
+        const recovered = await withUsdPoolLock(key, store, () => recoverUsdPoolIntents(api, store, key, retryCandidates));
+        if (!recovered.ok) for (const number of retryCandidates.keys()) unresolved.add(number);
       }
     }
     const records = store.read();
@@ -423,14 +427,14 @@ export async function loadPendingDuplicateJournals(
   for (const { reference, journal } of matches) {
     const logged = loggedByRef.get(reference) ?? loggedById.get(journal.id as number);
     const ambiguous = counts.get(reference) !== 1 || dates.get(reference)?.size !== 1;
-    if (preview && !preview.includeAll && !logged && !unreadable && !ambiguous && !retryIds.has(String(journal.document_number)) &&
+    if (preview && !preview.includeAll && !logged && !unreadable && !ambiguous && !retryCandidates.has(String(journal.document_number)) &&
         !unresolved.has(`LY:${reference}`) && !unresolved.has(String(journal.document_number))) continue;
     // Every field of an entry comes from ONE snapshot: the list entry when it
     // already carries postings, otherwise the journal's current detail. A
     // detail that no longer is an unregistered draft claiming `reference` is
     // held rather than shown with the list entry's identity.
     let snapshot: Journal = journal;
-    let detailed: Journal | undefined = !logged && !retryIds.has(String(journal.document_number)) && journal.postings?.length ? journal : undefined;
+    let detailed: Journal | undefined = !logged && !retryCandidates.has(String(journal.document_number)) && journal.postings?.length ? journal : undefined;
     let mismatch: LightyearPendingDuplicateMismatch | undefined;
     if (detailed === undefined && budget > 0) {
       budget--;
@@ -456,8 +460,8 @@ export async function loadPendingDuplicateJournals(
       ...(historyMismatch ? { confirmation_blocked: true as const, recorded_journal_id: logged.journal_id ?? undefined } : {}),
       ...(intent ? { history_guidance: statementEventHold(intent).message } : {}),
       ...(unreadable || ambiguous || (!mismatch && (!dates.get(reference)?.has(snapshot.effective_date?.slice(0, 10)) ||
-        (!logged && !isEurJournal(snapshot)))) || intent || unresolved.has(`LY:${reference}`) || unresolved.has(String(snapshot.document_number)) ||
-        (retryIds.has(String(journal.document_number)) && (!detailed || mismatch))
+        !isEurJournal(journal) || !isEurJournal(snapshot))) || intent || unresolved.has(`LY:${reference}`) || unresolved.has(String(snapshot.document_number)) ||
+        (retryCandidates.has(String(journal.document_number)) && (!detailed || mismatch))
         ? { confirmation_blocked: true as const } : {}),
     });
   }
@@ -570,6 +574,24 @@ function planErrorResult(category: string, message: string) {
   return toolError({ error: message, category, retry: "never", mutation_occurred: false });
 }
 
+async function reservationFailure(
+  api: ApiContext, projection: Parameters<typeof checkJournalReservations>[1], preview: boolean,
+) {
+  try {
+    const holds = await checkJournalReservations(api, projection, preview);
+    if (!holds.length) return undefined;
+    return toolError({
+      category: "lightyear_journal_unresolved", retry: "never", mutation_occurred: false,
+      error: "An earlier Lightyear creation is unresolved. Inspect the original IDs with get_journal and compare the approved number, date and EUR postings. If no ID was recorded, reconcile the statement and journal history manually. Do not recreate, substitute or confirm. Run a fresh preview after reconciliation.",
+      blocked_journal_ids: holds.flatMap(row => row.journal_id === null ? [] : [row.journal_id]),
+      unresolved_references: holds.map(row => ({ reference: sandboxExternalText(row.reference), journal_id: row.journal_id, date: row.date })),
+    });
+  } catch (error) {
+    if (error instanceof LockBusyError) throw error;
+    return planErrorResult("lightyear_history_unavailable", "Cannot read pending Lightyear journals. Restore the original company's rules bundle and reconcile interrupted bookings before retrying. Single-file EARVELDAJA_RULES_FILE mode cannot book even EUR rows. Preserve the rules and migrate to a company bundle (EARVELDAJA_RULES_DIR).");
+  }
+}
+
 /** Only a timeout before entering the callback proves no command ran. */
 async function afterApprovalLock<T>(lock: (run: () => Promise<T>) => Promise<T>, run: () => Promise<T>) {
   let started = false;
@@ -625,16 +647,6 @@ interface LightyearPoolExecution<C> {
   eventOf: (command: C) => PendingPoolEvent | undefined;
   /** Commit problems: the journal exists, the intent stays for the next run's recovery. */
   notes: string[];
-}
-
-/** LY commands generate EUR postings. Reject a foreign nominal amount even
- * when its converted base amount happens to equal the reviewed figure. */
-function isEurJournal(journal: Journal): boolean {
-  const eur = (currency?: string, rate?: number | null) =>
-    (currency == null || currency === "EUR") && (rate == null || Number(rate) === 1);
-  return eur(journal.cl_currencies_id, journal.currency_rate) &&
-    (journal.postings ?? []).every(p => p.is_deleted || (eur(p.cl_currencies_id, p.currency_rate) &&
-      (p.base_amount == null || Number(p.base_amount) === Number(p.amount))));
 }
 
 function dropPoolIntent<C>(pool: LightyearPoolExecution<C>, event: PendingPoolEvent): void {
@@ -712,6 +724,9 @@ async function executeLightyearJournalCommands<C extends {
     category: params.category,
     known_object_limit: 1,
     prepare: async () => {
+      if (!params.docKey && pendingJournals(new Set([command.reference])).length) {
+        return { outcome: "drift", error_code: "lightyear_journal_unresolved" };
+      }
       api.journals.invalidateListCache();
       const journals = await api.journals.listAll();
       if (params.docKey) {
@@ -764,6 +779,9 @@ async function executeLightyearJournalCommands<C extends {
       }
       const historyChanged = new Error("Lightyear reference history changed before creation");
       const historyUnavailable = new Error("Lightyear reference history could not be verified before creation");
+      const reservation = { reference: command.reference, date: command.date, postings, journal_id: null };
+      const reservationFailed = new Error("Unable to reserve Lightyear journal");
+      let reserved = false;
       let outcome;
       try {
         outcome = await guard.createJournalOnce(
@@ -771,8 +789,18 @@ async function executeLightyearJournalCommands<C extends {
           { title: command.title, effective_date: command.date, cl_currencies_id: "EUR", postings: command.postings },
           {
             confirm: false,
-            validateRecovered: journal => {
-              if (journal.is_deleted || journal.registered !== false || journal.document_number !== formatDocNumber(docKeyOf(command)) ||
+            onRecoveryCandidate: journalId => {
+              // Keep a candidate visible even when the first detail read or
+              // local write fails. A successful verification replaces this hold.
+              createdByIndex.set(index, { journal_id: journalId, status: "indeterminate", confirmation_blocked: true });
+              if (poolEvent && params.pool) {
+                params.pool.store.upsert([{ ...poolEvent, state: "intent", journal_id: journalId, recorded_at: new Date().toISOString() }]);
+              } else if (reserved) {
+                journalReservations.upsert([{ ...reservation, journal_id: journalId }]);
+              }
+            },
+            validateRecovered: (journal, listed) => {
+              if (!isEurJournal(listed) || listed.registered || journal.is_deleted || journal.registered !== false || journal.document_number !== formatDocNumber(docKeyOf(command)) ||
                   journal.effective_date?.slice(0, 10) !== command.date || !isEurJournal(journal) ||
                   !isDeepStrictEqual(canonicalPoolPostings(journal.postings ?? [], journal), postings)) {
                 return "Recovered Lightyear journal does not match the reviewed EUR draft.";
@@ -789,12 +817,22 @@ async function executeLightyearJournalCommands<C extends {
               }
               if (hold?.code === "usd_pool_unavailable") throw historyUnavailable;
               if (hold) throw historyChanged;
+              try {
+                reserved = journalReservations.upsertIf([reservation], rows => !rows.some(row => row.reference === command.reference));
+              } catch {
+                throw reservationFailed;
+              }
+              if (!reserved) throw reservationFailed;
             },
             findLegacyDuplicate: params.docKey ? undefined : journals =>
               matchJournalsByRef(journals, [{ reference: command.reference, date: command.date }])[0]?.journal,
           },
         );
       } catch (error) {
+        if (error === reservationFailed) {
+          createdByIndex.set(index, { status: "failed" });
+          return { outcome: "failed", error_code: "lightyear_reservation_failed", mutation_occurred: false };
+        }
         if (error === historyChanged || error === historyUnavailable) {
           createdByIndex.set(index, { status: "failed" });
           return { outcome: "failed", error_code: error === historyChanged ? "usd_pool_history_changed" : "usd_pool_unavailable", mutation_occurred: false };
@@ -803,6 +841,7 @@ async function executeLightyearJournalCommands<C extends {
         if (!rejection) throw error;
         // Nothing was written: the intent goes with it.
         if (poolEvent && params.pool) dropPoolIntent(params.pool, poolEvent);
+        if (reserved) journalReservations.remove([command.reference]);
         createdByIndex.set(index, rejection);
         return { outcome: "failed", error_code: "journal_create_rejected", mutation_occurred: false };
       }
@@ -815,6 +854,10 @@ async function executeLightyearJournalCommands<C extends {
           return { outcome: "indeterminate", error_code: "usd_pool_commit_deferred" };
         }
         return { outcome: "completed" };
+      }
+      if (reserved) {
+        createdByIndex.set(index, { journal_id: outcome.journal_id, status: "indeterminate", confirmation_blocked: true });
+        journalReservations.remove([command.reference]);
       }
       const committed = poolEvent && params.pool ? await commitPoolEvent(api, params.pool, poolEvent, outcome.journal_id) : true;
       logAudit({
@@ -843,6 +886,9 @@ async function executeLightyearJournalCommands<C extends {
 
 function historyNotes(report: PlanExecutionReport, notes: string[]) {
   const code = report.stop_reason?.code;
+  if (code === "lightyear_reservation_failed" || code === "lightyear_journal_unresolved") {
+    notes.push("Cannot safely reserve this Lightyear journal. Check the company's rules bundle and unresolved bookings, then request a fresh preview.");
+  }
   if (code === "usd_pool_unavailable") notes.push(USD_POOL_REVIEW_MESSAGES.usd_pool_unavailable);
   if (code === "usd_pool_history_changed") notes.push("Prior Lightyear bookings changed before this row could be created. Reconcile the original account's history and journals, then obtain a fresh preview and approval.");
   return notes;
@@ -931,7 +977,7 @@ export function draftConfirmationFields(
   }
   const parts: string[] = [];
   if (blocked.size > 0) {
-    parts.push(`Journal IDs ${[...blocked].join(", ")} require manual review. Read each with get_journal and compare against the approved posting. Verify the original Lightyear account and broker dimension, then preview its statement again with lightyear_account. Do not recreate or confirm until USD pool verification succeeds and the owner separately approves confirmation.`);
+    parts.push(`Journal IDs ${[...blocked].join(", ")} require manual review. Read each with get_journal and compare the original ID, document number, date, accounts, dimensions and EUR amounts with the approved entry. Preview the original statement again. Do not recreate or substitute another ID. Confirm only after verification and separate owner approval.`);
   }
   const recordedIds = new Set(opts.pendingDuplicates?.flatMap(draft =>
     draft.recorded_journal_id !== undefined ? [draft.recorded_journal_id] : []));
@@ -944,7 +990,7 @@ export function draftConfirmationFields(
   }
   if (pendingIds.length > 0) {
     const one = pendingIds.length === 1;
-    parts.push(`${pendingIds.length} earlier journal entr${one ? "y" : "ies"} for rows skipped as duplicates ${one ? "was" : "were"} listed as unregistered draft${one ? "" : "s"} (pending_duplicate_journals). These IDs are for inspection only and are not in the confirm list. Do not propose confirmation unless one live journal uniquely matches the approved date, EUR currency, accounts, dimensions and amounts. Require separate approval.`);
+    parts.push(`${pendingIds.length} earlier journal entr${one ? "y" : "ies"} for rows skipped as duplicates ${one ? "was" : "were"} listed as unregistered draft${one ? "" : "s"} (pending_duplicate_journals). These IDs are for inspection only and are not in the confirm list. After interrupted creation, verify the original ID from the earlier result. Never substitute another ID. Do not propose confirmation unless one live journal uniquely matches the approved date, EUR currency, accounts, dimensions and amounts. Require separate approval.`);
   }
   const held = pending.filter(j => j.snapshot_mismatch !== undefined).length;
   if (held > 0) {
@@ -1757,6 +1803,8 @@ export function registerLightyearTools(
           period: statementPeriodFromFileName(statementSnapshot.canonicalPath() ?? file_path), frozen, ecb: deps.ecb, inLock,
           accounts: { investment_account, investment_dimension_id, broker_account, broker_dimension_id, gainAccount, lossAccount, feeAccount, fxAccount },
         });
+        const error = await reservationFailure(api, projection, isDryRun);
+        if (error) return { error };
         return { projection, guard, sourceIdentities: sourceSnapshots.map(sourceIdentityRecord), sourceSnapshots, sourcePaths, fxOutcomes, poolKey: keyResolution.key };
       };
 
@@ -1960,6 +2008,8 @@ export function registerLightyearTools(
         });
         const rows = routed.distributions;
         const booked = rows.filter(routed.alreadyBooked);
+        const issue = await reservationFailure(api, { commands: [], duplicates: booked }, false);
+        if (issue) return issue;
         const reviewed = rows.filter(d => !routed.alreadyBooked(d));
         // Earlier drafts for already-booked rows still count for nothing in
         // balances; name them as the plan-bound execute path does.
@@ -2033,6 +2083,8 @@ export function registerLightyearTools(
           api, store: usdPoolStore, poolKey: keyResolution.key, rows, distributions: read.distributions, warnings, inLock, chart: accounts,
           accounts: { broker_account, broker_dimension_id, income_account, interest_account, fund_distribution_account, reward_account, tax_account, fee_account },
         });
+        const error = await reservationFailure(api, projection, isDryRun);
+        if (error) return { error } as const;
         const postingErrors = await validateProjectedPostings(api, accounts, projection.commands);
         if (postingErrors.length > 0) return { error: toolError({ error: "Account validation failed", details: postingErrors }) } as const;
         return {

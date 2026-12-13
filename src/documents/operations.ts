@@ -55,7 +55,7 @@ import {
 } from "../tools/purchase-vat-defaults.js";
 import { parsePurchaseInvoiceItems, tagNotes } from "../tools/crud/shared.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
-import { InvoiceCreationError, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
+import { InvoiceCreationError, previewPurchaseInvoiceTotals, purchaseDraftTotalsAgree } from "../api/purchase-invoices.api.js";
 import { createWithFollowUpAudit } from "./purchase-creation-audit.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import { logAudit } from "../audit-log.js";
@@ -1093,7 +1093,11 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     }
 
     // Prerequisite lookups may await: compare once more at the register boundary.
-    if (!(await readReviewedDraft())) return fail("draft_changed", "The draft changed after the confirmation review or could not be read; review the existing draft again before confirming it.", "never");
+    const latest = await readReviewedDraft();
+    if (!latest) return fail("draft_changed", "The draft changed after the confirmation review or could not be read; review the existing draft again before confirming it.", "never");
+    if (!purchaseDraftTotalsAgree(latest, confirmVatReg)) {
+      return fail("purchase_totals_mismatch", "Check the existing draft's line amounts, VAT and base totals against the document before confirming.", "never");
+    }
     // Register via the same API confirm_purchase_invoice uses (PATCH .../register).
     const result = await this.api.purchaseInvoices.confirm(invoiceId);
     logAudit({

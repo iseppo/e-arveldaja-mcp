@@ -692,6 +692,7 @@ src/
     sale-invoices.api.ts # Sales invoices
     purchase-invoices.api.ts # Purchase invoices
     readonly.api.ts      # Reference data (accounts, articles, templates, etc.)
+    pagination.ts        # Page metadata, completeness and terminal-page checks shared by resource and reference lists
   tools/
     crud-tools.ts        # ~50 CRUD tools for all entities + reference data
     purchase-vat-defaults.ts # Purchase VAT article/account resolution from reference data
@@ -800,7 +801,7 @@ revaluation checkpoints (`book_lightyear_fx_revaluation` `mode: "revalue"`, jour
 under `withUsdPoolLock` (which drops the store's read cache once the lock is held, so records another
 process committed are seen) as intent → create → persist returned ID → readback → commit. A readback or commit failure stops the plan's remaining commands
 (`partial_execution`, the created journal id reported, the intent kept); `recoverUsdPoolIntents` resolves
-leftovers from the ledger and never recreates a journal. A missing document number alone cannot clear an uncertain creation because the journal may have been renamed. Every pool record carries its canonical `postings`
+leftovers from the ledger and never recreates a journal. After an ambiguous create, persist the unique candidate ID in the pending pool record before its first detail read. A missing document number alone cannot clear an uncertain creation because the journal may have been renamed. Recovery requires the same ID and EUR postings. A foreign posting with the same base amount is insufficient. Every pool record carries its canonical `postings`
 (account, dimension, side, cents; the opening and journal-free records `[]`): readback, recovery and validation
 compare the journal's posting multiset with it, not only the broker net (a mismatch is `usd_pool_commit_deferred`,
 `usd_pool_uncertain_outcome`, `usd_pool_chain_broken`); a record without postings breaks the chain. Journal-backed records and

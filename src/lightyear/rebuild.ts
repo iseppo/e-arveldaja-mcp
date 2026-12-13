@@ -18,6 +18,7 @@ import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps
 import { endOfDaySeconds } from "./pool-order.js";
 import {
   canonicalPoolPostings,
+  isEurJournal,
   usdCentsToEurCents,
   usdPoolRecordKey,
   type PoolKey,
@@ -429,7 +430,8 @@ export function compareWithBooks(
     for (const match of matches) claimed.add(match);
     const live = canonicalPoolPostings(matches[0]!.postings ?? [], matches[0]!);
     // Equal means the same journal: one match, the same effective date and the same posting multiset.
-    const same = matches.length === 1 && matches[0]!.effective_date === journal.date && JSON.stringify(live) === JSON.stringify(journal.postings);
+    const same = matches.length === 1 && isEurJournal(matches[0]!) &&
+      matches[0]!.effective_date === journal.date && JSON.stringify(live) === JSON.stringify(journal.postings);
     (same ? byRef.matched_equal : byRef.matched_different).push(journal.document_number);
   }
   for (const journals of booksByNumber.values()) {

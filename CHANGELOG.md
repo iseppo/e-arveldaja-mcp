@@ -17,7 +17,11 @@
 
 ### Fixed
 
-- **Interrupted bookings.** Lightyear keeps the journal ID before checking the saved entry. A missing document number leaves an uncertain attempt on hold. Bank classification summaries show completed and rejected transfers together, including when a group is abbreviated.
+- **Transfers between company accounts.** A conflicting IBAN holds both plausible legs for review even when a fee explains a small difference. An uncertain attempt to restore the client is reported as unknown. Check the transaction before retrying.
+- **Account selection.** The server rejects incomplete or inconsistent reference pages before caching the list or selecting a sole sub-account.
+- **Invoice checks.** Guided document confirmation and direct invoice confirmation now share checks for row amounts, VAT and base currency totals. Limited VAT excludes invoices with unreadable amounts and lists them for review.
+- **Lightyear recovery.** Interrupted EUR and USD bookings keep the candidate journal ID before the first detail check. A missing document number, a replacement ID or conflicting currencies leave the booking on hold for review.
+- **Bank summaries.** Classification summaries show completed and rejected transfers together, including when a group is abbreviated.
 - **Invoice rounding.** Purchase lines now use decimal multiplication and round each extended amount to cents before summing. The preview and draft use the same amounts. An explicit gross on a non-VAT line is preserved even if the VAT field is empty.
 
 - **Statement review.** For an unsigned CAMT entry, check the original bank statement and approve the exact proposed allocation before using the review digest. A changed row needs another review. The digest cannot authorize a client change.

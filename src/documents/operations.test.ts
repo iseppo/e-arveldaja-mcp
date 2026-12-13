@@ -1402,7 +1402,7 @@ describe("AccountingDocumentOperations.create", () => {
 });
 
 describe("AccountingDocumentOperations.confirmDraft", () => {
-  const reviewedDraft = { id: 90_001, status: "PROJECT", clients_id: 4242, client_name: "ACME OÜ", number: "INV-1", create_date: "2026-06-15", journal_date: "2026-06-15", term_days: 14, cl_currencies_id: "EUR", gross_price: 12, vat_price: 2, items: [{ custom_title: "Teenus", purchase_accounts_id: 5000, total_net_price: 10, vat_rate_dropdown: "20" }] };
+  const reviewedDraft = { id: 90_001, status: "PROJECT", clients_id: 4242, client_name: "ACME OÜ", number: "INV-1", create_date: "2026-06-15", journal_date: "2026-06-15", term_days: 14, cl_currencies_id: "EUR", gross_price: 12, vat_price: 2, items: [{ custom_title: "Teenus", purchase_accounts_id: 5000, total_net_price: 10, vat_amount: 2, vat_rate_dropdown: "20" }] };
   function confirmSetup() {
     const api = createAccountingWorkflowApi({
       clientRows: [],
@@ -1419,15 +1419,26 @@ describe("AccountingDocumentOperations.confirmDraft", () => {
 
   // Mint the confirm plan exactly as operations.create mints it after a create
   // (ACCOUNTING_DOCUMENT_CONFIRM_DOMAIN, normalizedArgs { invoice_id }).
-  function mintConfirmPlan(runtime: ReturnType<typeof createTestRuntimeSafetyContext>, invoiceId: number) {
+  function mintConfirmPlan(runtime: ReturnType<typeof createTestRuntimeSafetyContext>, invoiceId: number, reviewed = reviewedDraft) {
     return runtime.planStore.issue(ACCOUNTING_DOCUMENT_CONFIRM_DOMAIN, {
-      normalizedArgs: { invoice_id: invoiceId, draft_fingerprint: draftFingerprint({ ...reviewedDraft, id: invoiceId }) },
+      normalizedArgs: { invoice_id: invoiceId, draft_fingerprint: draftFingerprint({ ...reviewed, id: invoiceId }) },
       sourceIdentities: [],
       liveSnapshot: { invoice_id: invoiceId },
       commands: [{ id: "accounting-document-confirm", category: "purchase_invoice_confirm", reviewProjection: { invoice_id: invoiceId } }],
       counts: {}, totals: {}, exclusions: [], reviews: [], privatePayload: { invoice_id: invoiceId },
     });
   }
+
+  it("holds an unchanged draft with gross below the positive line net", async () => {
+    const { api, runtime, ops } = confirmSetup();
+    const draft = { ...reviewedDraft, gross_price: 25, vat_price: 0,
+      items: [{ ...reviewedDraft.items[0]!, total_net_price: 100, project_no_vat_gross_price: 25, vat_amount: -75, vat_rate_dropdown: "-" }] };
+    api.readonly.getVatInfo.mockResolvedValue({ vat_number: null });
+    vi.mocked(api.purchaseInvoices.get).mockResolvedValue(draft as never);
+    const handle = mintConfirmPlan(runtime, draft.id, draft);
+    expect(await ops.confirmDraft({ planHandle: handle, invoiceId: draft.id })).toMatchObject({ ok: false, error: { code: "purchase_totals_mismatch" } });
+    expect(api.purchaseInvoices.confirm).not.toHaveBeenCalled();
+  });
 
   it("confirms the reviewed invoice via the register API and returns a compact mutation result", async () => {
     const { api, runtime, ops } = confirmSetup();

@@ -414,6 +414,23 @@ describe("limited_vat mode month", () => {
     expect(dry.proposed_journal!.postings[0]!.amount).toBe(12);
   });
 
+  it("stops a reviewed month if a supplier VAT amount becomes unreadable before execution", async () => {
+    const row = invoice(1, 10, "2026-03-05", 100);
+    const state = baseState({ invoices: [row] });
+    const { call } = setup(state);
+    await setLimited(call);
+    const args = { mode: "month", month: "2026-03", supplier_classifications: [{ clients_id: 10, classification: "counts" }] };
+    const dry = parseToolPayload<LimitedVatMonthPayload>((await call(args)).text);
+    expect(dry.proposed_journal?.postings[0]?.amount).toBe(24);
+    Object.assign(row.items![0]!, { vat_amount: "24,00" });
+    const execution = await call({ ...args, execute: true, plan_handle: dry.plan_handle });
+    expect(execution.result.isError).toBe(true);
+    expect(state.writes).toEqual([]);
+    const reviewed = parseToolPayload<LimitedVatMonthPayload>((await call(args)).text);
+    expect(reviewed.review_items).toMatchObject([{ invoice_id: 1, code: "limited_vat_amount_unreadable" }]);
+    expect(reviewed.proposed_journal).toBeFalsy();
+  });
+
   it("refuses execute with a foreign plan handle or after drift, with zero writes", async () => {
     const state = baseState();
     const { call } = setup(state);

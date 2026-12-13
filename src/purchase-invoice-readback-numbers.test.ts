@@ -21,6 +21,14 @@ describe("purchase line evidence", () => {
     expect(verifiedPurchaseNets([{ amount: 200, unit_net_price: 1, total_net_price: 200.99 }], 200.99, options)).toBeUndefined();
   });
 
+  it("requires a provable rate when a line charges VAT", () => {
+    const row = { custom_title: "A", total_net_price: 100, vat_amount: 24 };
+    expect(chargedVatAgrees([row], 24)).toBe(false);
+    expect(chargedVatAgrees([{ ...row, vat_amount: 0.01 }], 0.01)).toBe(false);
+    expect(chargedVatAgrees([{ ...row, vat_rate: 24 }], 24)).toBe(true);
+    expect(chargedVatAgrees([{ ...row, vat_rate: 24, vat_rate_dropdown: "0" }], 24)).toBe(false);
+  });
+
   it("bounds header residue by the charged rows and verifies the last row", () => {
     const row = { custom_title: "A", total_net_price: 100, vat_amount: 24, vat_rate_dropdown: "24" };
     const reverse = { ...row, reversed_vat_id: 1 };

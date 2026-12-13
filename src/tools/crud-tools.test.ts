@@ -1369,6 +1369,28 @@ describe("confirm_transaction", () => {
     }
   });
 
+  it("reports a lost explicit-client rollback response without HTTP details as unknown", async () => {
+    const cleanupError = new MutationIndeterminateError({
+      operation: "update", entity: "transaction", entityId: 1, businessKey: "/transactions:1",
+      affectedCaches: ["/transactions"], nextAction: "Verify.", cause: new Error("response interrupted"),
+    });
+    const { api, handler } = getCrudToolHarness("confirm_transaction", {
+      transactions: {
+        get: vi.fn().mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: null }).mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 99 }),
+        update: vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(cleanupError),
+        confirm: vi.fn().mockRejectedValue(new HttpError("rejected", 409, "PATCH", "/transactions/1/register")),
+        invalidateTransactionsAfterAmbiguousCleanup: vi.fn(),
+      },
+      readonly: {
+        getAccounts: vi.fn().mockResolvedValue([{ id: 4000, allows_dimensions: false, is_valid: true }]),
+        getAccountDimensions: vi.fn().mockResolvedValue([]),
+      },
+    });
+    await expect(handler({ id: 1, clients_id: 99, distributions: [{ related_table: "accounts", related_id: 4000, amount: 12 }] }))
+      .rejects.toMatchObject({ category: "mutation_indeterminate", operation: "rollback", rollback: "unknown", automatic_retry_forbidden: true });
+    expect(api.transactions.update).toHaveBeenCalledTimes(2);
+  });
+
   it("H03 CRUD exposes ambiguous explicit-client cleanup as rollback", async () => {
     const confirmError = new HttpError("rejected", 409, "PATCH", "/transactions/1/register");
     const cleanupError = new HttpError("cleanup lost", "network", "PATCH", "/transactions/1");
@@ -2175,6 +2197,33 @@ describe("update_* post-confirmation audit lock", () => {
 
   // GitHub #62: create_purchase_invoice defaults cl_fringe_benefits_id (NOT NULL
   // in the API) but update did not, so the create payload 500'd on update.
+  it("checks re-sent row base amounts in the new currency on a header-only update", async () => {
+    const update = vi.fn().mockResolvedValue({ id: 7 });
+    const { handler } = getCrudToolHarness("update_purchase_invoice", {
+      purchaseInvoices: { update, get: vi.fn().mockResolvedValue({
+        id: 7, status: "PROJECT", cl_currencies_id: "USD",
+        items: [{ custom_title: "Line", total_net_price: 100, base_total_net_price: 80 }],
+      }) },
+    });
+    await handler({ id: 7, data: { cl_currencies_id: "EUR", currency_rate: 1 } });
+    expect(update).not.toHaveBeenCalled();
+    await handler({ id: 7, data: { notes: "USD settlement" } });
+    expect(update).toHaveBeenCalledOnce();
+  });
+
+  it("verifies the supplied row base amount against the line net before updating a purchase draft", async () => {
+    const update = vi.fn().mockResolvedValue({ id: 7 });
+    const { handler } = getCrudToolHarness("update_purchase_invoice", {
+      readonly: purchaseUpdateReadonly(),
+      purchaseInvoices: { update, get: vi.fn().mockResolvedValue({ id: 7, status: "PROJECT", items: [] }) },
+    });
+    const row = { custom_title: "Line", cl_purchase_articles_id: 66, purchase_accounts_id: 7910, total_net_price: 90 };
+    await handler({ id: 7, data: { items: [{ ...row, base_total_net_price: 80 }] } });
+    expect(update).not.toHaveBeenCalled();
+    await handler({ id: 7, data: { items: [{ ...row, base_total_net_price: 90 }] } });
+    expect(update).toHaveBeenCalledOnce();
+  });
+
   it("update_purchase_invoice defaults cl_fringe_benefits_id/amount on caller items like create does", async () => {
     const updateMock = vi.fn().mockResolvedValue({ id: 7, status: "PROJECT" });
     const { handler } = getCrudToolHarness("update_purchase_invoice", {

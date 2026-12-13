@@ -76,6 +76,7 @@ import {
   hasTransferPairOriginEvidence,
   mirrorIbanConflict,
   sourceIbanConflicts,
+  possibleFeePair,
   hasMirrorPostingEvidence,
   journalMovesTransfer,
   type InterAccountMatchLookups,
@@ -1210,7 +1211,8 @@ export async function runInterAccountMatching(
     consumedTxIds.add(tx.id!);
     for (const { other, confidence } of mirrors) {
       consumedTxIds.add(other.id!);
-      const [out, inc] = bankTransactionDirection(tx) === "incoming" ? [other, tx] : [tx, other];
+      const [out, inc] = bankTransactionDirection(tx) === "incoming" || bankTransactionDirection(other) === "outgoing"
+        ? [other, tx] : [tx, other];
       reportBlockedPair(out, inc, confidence, "counterpart_lacks_own_origin");
     }
     if (!mirrors.length) ambiguousRefless.push({
@@ -1748,36 +1750,18 @@ export async function runInterAccountMatching(
       if (b.accounts_dimensions_id !== aTarget.targetDimension) continue;
       const bTarget = inferOneSidedTransfer(b, lookups, oneSidedInferenceCache);
       if (bTarget.confidence < 50 || bTarget.targetDimension !== a.accounts_dimensions_id) continue;
-      const aAmount = comparableTransactionAmount(a);
-      const bAmount = comparableTransactionAmount(b);
-      if (sameAmountToTheCent(aAmount, bAmount)) continue;
-      // Proven reciprocal legs (each counterparty IBAN is the other own account,
-      // both directions proven) are one transfer whatever the fee: no tolerance.
-      const reciprocalProven =
+      const reciprocalIbans =
         aTarget.reasons.includes("counterparty_iban_is_own_account") &&
-        bTarget.reasons.includes("counterparty_iban_is_own_account") &&
-        bankTransactionDirection(a) !== "unknown" && bankTransactionDirection(b) !== "unknown";
-      const tolerance = Math.max(1, 0.02 * Math.max(Math.abs(aAmount), Math.abs(bAmount)));
-      if (!reciprocalProven && Math.abs(Math.abs(aAmount) - Math.abs(bAmount)) > tolerance) continue;
-      if (Math.abs(toUtcDay(a.date) - toUtcDay(b.date)) / 86_400_000 > maxGap) continue;
+        bTarget.reasons.includes("counterparty_iban_is_own_account");
+      const pair = possibleFeePair(a, b, maxGap, reciprocalIbans);
+      if (!pair) continue;
+      const { out, inc, directionsProven, aAmount, bAmount } = pair;
       // An existing journal already covering either leg is handled by the
       // one-sided journal check below (skip / ambiguous_refless), not here.
       const covered = (tx: Transaction, target: number, amount: number) =>
         resolveExistingJournal(tx, target, amount, maxGap, false).status !== "none";
       if (covered(a, b.accounts_dimensions_id, aAmount) || covered(b, a.accounts_dimensions_id, bAmount)) continue;
 
-      // A fee-deducted transfer is one outgoing and one incoming leg with the
-      // incoming no larger than the outgoing. Two same-direction rows are two
-      // separate transfers and keep the one-sided path. An unproven direction
-      // still goes to review, but without a delete suggestion.
-      const aDir = bankTransactionDirection(a);
-      const bDir = bankTransactionDirection(b);
-      const directionsProven = aDir !== "unknown" && bDir !== "unknown";
-      if (directionsProven && aDir === bDir) continue;
-      const [out, inc] = aDir === "incoming" || bDir === "outgoing" ? [b, a] : [a, b];
-      const outAmount = out === a ? aAmount : bAmount;
-      const incAmount = out === a ? bAmount : aAmount;
-      if (directionsProven && Math.abs(outAmount) < Math.abs(incAmount)) continue;
       blockedOneSidedTxIds.add(a.id!);
       blockedOneSidedTxIds.add(b.id!);
       ambiguousPairs.push({

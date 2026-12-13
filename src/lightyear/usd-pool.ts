@@ -602,6 +602,18 @@ class JournalReader {
 /** "postings": the live journal's posting multiset differs from the stored one, or the record has none (r1 #6). */
 type JournalCheck = "ok" | "mismatch" | "postings" | "unregistered";
 
+/** LY commands generate EUR postings. A foreign nominal amount cannot
+ * match a reviewed entry just because its base amount equals that entry.
+ * The API can omit EUR defaults. Any explicit currency evidence must agree. */
+export function isEurJournal(journal: Journal): boolean {
+  if (journal.postings != null && !Array.isArray(journal.postings)) return false;
+  const eur = (currency?: string, rate?: number | null) =>
+    (currency == null || currency === "EUR") && (rate == null || Number(rate) === 1);
+  return eur(journal.cl_currencies_id, journal.currency_rate) &&
+    (journal.postings ?? []).every(p => p != null && (p.is_deleted === true || (eur(p.cl_currencies_id, p.currency_rate) &&
+      (p.base_amount == null || Number(p.base_amount) === Number(p.amount)))));
+}
+
 /** The live journal still equals the pool record: number, broker net and the whole posting multiset. */
 export function journalMatchesPoolRecord(
   journal: Journal,
@@ -612,6 +624,7 @@ export function journalMatchesPoolRecord(
   // A journal-backed record without its approved date proves nothing about when it counts (review r2 #2).
   if (typeof expect.effective_date !== "string" || String(journal.effective_date ?? "").slice(0, 10) !== expect.effective_date) return "mismatch";
   try {
+    if (!isEurJournal(journal)) return "postings";
     if (journalBrokerNetCents(journal, key) !== expect.broker_net_cents) return "mismatch";
     if (!Array.isArray(expect.postings) || !samePostings(canonicalPoolPostings(journal.postings ?? [], journal), expect.postings)) return "postings";
   } catch {
@@ -626,6 +639,7 @@ export function journalMatchesPoolRecord(
 export function conflictsWithLoggedEvent(event: UsdPoolEvent, journal: Journal, source: "list" | "detail"): boolean {
   if (journal.id !== event.journal_id || journal.is_deleted || journal.document_number !== event.document_number) return true;
   if (source === "list") {
+    if (!isEurJournal(journal)) return true;
     if (!event.effective_date || !journal.effective_date) return false;
     if (String(journal.effective_date).slice(0, 10) !== event.effective_date) return true;
     if (!event.postings || !journal.postings?.length) return false;
@@ -734,20 +748,23 @@ export function revaluationRecoveryTargets(
 export async function recoverUsdPoolIntents(
   api: ApiContext, store: UsdPoolStore, key: PoolKey,
   /** A duplicate-only preview may verify just its listed journals, never drop an absent attempt. */
-  duplicateIds?: ReadonlyMap<string, number>,
+  duplicateCandidates?: ReadonlyMap<string, Journal>,
 ): Promise<UsdPoolResult<{ committed: number; dropped: number }>> {
   const records = store.read();
   if (records === null) return { ok: false, code: "usd_pool_unavailable" };
   const { intents, checkpoints } = poolRecordsFor(records, key);
   if (intents.length === 0) return { ok: true, value: { committed: 0, dropped: 0 } };
+  const candidates = new Set<number>();
+  for (const { journal_id } of intents) {
+    if (journal_id != null && Number.isSafeInteger(journal_id) && journal_id > 0) candidates.add(journal_id);
+  }
   const uncertain = (): UsdPoolFailure => {
-    const ids = intents.flatMap(intent => intent.journal_id != null && Number.isSafeInteger(intent.journal_id)
-      && intent.journal_id > 0 ? [intent.journal_id] : []);
+    const ids = [...candidates];
     return {
       ok: false, code: "usd_pool_uncertain_outcome",
       ...(ids.length ? {
         eventJournalIssue: true as const,
-        detail: `Journal ${ids.slice(0, 10).join(", ")} recorded during booking. Use get_journal to reconcile the original IDs against the approved entries. Do not recreate, confirm, or edit history manually.`,
+        detail: `Journal ${ids.slice(0, 10).join(", ")} observed during booking or recovery. Use get_journal to reconcile the original IDs against the approved entries. Do not recreate, confirm, or edit history manually.`,
       } : {}),
     };
   };
@@ -755,6 +772,18 @@ export async function recoverUsdPoolIntents(
   if (!committed) return uncertain();
   let journals: Journal[];
   try {
+    // A duplicate preview already saw a unique candidate. Preserve its ID
+    // under the pool lock even if the second list fails or the number moves.
+    if (duplicateCandidates) {
+      const bindings = intents.flatMap(intent => {
+        const id = duplicateCandidates.get(intent.document_number)?.id;
+        if (intent.kind === "revaluation" || intent.journal_id != null || id === undefined ||
+            !Number.isSafeInteger(id) || id <= 0) return [];
+        candidates.add(id);
+        return [{ ...intent, journal_id: id }];
+      });
+      if (bindings.length) store.upsert(bindings);
+    }
     api.journals.invalidateListCache();
     journals = await api.journals.listAll();
   } catch {
@@ -768,7 +797,7 @@ export async function recoverUsdPoolIntents(
   let unresolved = false;
   let deletedCheckpointId: number | undefined;
   for (const intent of intents) {
-    if (duplicateIds && (intent.kind === "revaluation" || !duplicateIds.has(intent.document_number))) continue;
+    if (duplicateCandidates && (intent.kind === "revaluation" || !duplicateCandidates.has(intent.document_number))) continue;
     const existing = intent.kind === "revaluation" && intent.checkpoint
       ? committed.get(usdPoolRecordKey(intent.checkpoint)) : undefined;
     const matches = journals.filter(j => j.document_number?.trim() === intent.document_number && j.is_deleted !== true);
@@ -777,7 +806,8 @@ export async function recoverUsdPoolIntents(
       unresolved = true;
       continue;
     }
-    if (duplicateIds && (matches.length !== 1 || duplicateIds.get(intent.document_number) !== matches[0]?.id)) {
+    const first = duplicateCandidates?.get(intent.document_number);
+    if (first && (matches.length !== 1 || first.id !== matches[0]?.id || !isEurJournal(first))) {
       unresolved = true;
       continue;
     }
@@ -809,8 +839,21 @@ export async function recoverUsdPoolIntents(
     if (typeof intent.effective_date !== "string"
       || (intent.kind === "revaluation" && intent.checkpoint?.effective_date !== intent.effective_date)) { unresolved = true; continue; }
     const journalId = intent.journal_id ?? matches[0]!.id!;
+    if (!Number.isSafeInteger(journalId) || journalId <= 0 ||
+        (existing && existing.journal_id !== journalId) ||
+        (intent.checkpoint?.journal_id != null && intent.checkpoint.journal_id !== journalId)) {
+      unresolved = true;
+      continue;
+    }
     let check: JournalCheck;
     try {
+      if (!duplicateCandidates && intent.journal_id == null && !existing) {
+        // This may be the first sighting after a crash. Bind before GET so
+        // a read failure followed by a rename cannot transfer the intent.
+        candidates.add(journalId);
+        store.upsert([{ ...intent, journal_id: journalId }]);
+      }
+      if (!isEurJournal(matches[0]!)) { unresolved = true; continue; }
       check = await checkLoggedJournal(reader, key, { journal_id: journalId, document_number: intent.document_number, broker_net_cents: intent.journal_broker_net_cents, postings: intent.postings, effective_date: intent.effective_date }, false);
     } catch {
       unresolved = true;

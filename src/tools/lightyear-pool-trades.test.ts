@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { LockBusyError } from "../file-lock.js";
 import { readFileCapped } from "../bounded-read.js";
@@ -25,6 +25,8 @@ import { createUsdPoolStore, insertPoolEvent, type UsdPoolEvent, type UsdPoolRec
 import type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-investments.js";
 import { parseCapitalGains } from "../lightyear/csv.js";
 import { BookingGuard } from "../booking-guard.js";
+import { pendingJournals, journalReservations } from "../lightyear/journal-reservations.js";
+import { HttpError } from "../http-client.js";
 import * as poolLocks from "../lightyear/usd-pool.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -53,6 +55,17 @@ function load(rows: string[][], gains: string[][] = []): void {
 
 function tradesTool(options: Parameters<typeof setupPoolTool>[2] = {}) {
   return setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", ACCOUNTS, options);
+}
+
+function storeView(store: ReturnType<typeof createUsdPoolStore>) {
+  return {
+    ...memoryUsdPoolStore(),
+    get records(): UsdPoolRecord[] { return store.read() ?? []; },
+    read: () => store.read(),
+    upsert: (records: UsdPoolRecord[]) => store.upsert(records),
+    remove: (keys: string[]) => store.remove(keys),
+    reset: () => store.reset(),
+  };
 }
 
 const withGains = { capital_gains_file: GAINS_PATH };
@@ -782,13 +795,17 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(env.create).not.toHaveBeenCalled();
   });
 
-  it.each(["date", "currency", "postings", "two candidates", "wrong detail id", "valid"])("only suggests a uniquely proven recovery of an ambiguous EUR booking (%s)", async mode => {
+  it.each(["date", "currency", "list currency", "postings", "two candidates", "wrong detail id", "valid"])("only suggests a uniquely proven recovery of an ambiguous EUR booking (%s)", async mode => {
     load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
     const env = tradesTool();
     env.create.mockImplementationOnce(async payload => {
       const row = structuredClone({ ...payload, id: 700, registered: false, is_deleted: false }) as Journal;
       if (mode === "date") row.effective_date = "2026-07-11";
       if (mode === "currency") row.cl_currencies_id = "USD";
+      if (mode === "list currency") {
+        env.api.journals.get.mockResolvedValueOnce({ ...row, cl_currencies_id: undefined });
+        row.cl_currencies_id = "USD";
+      }
       if (mode === "postings") row.postings![0]!.amount += 1;
       if (mode === "two candidates") env.ledger.set(701, { ...row, id: 701 });
       if (mode === "wrong detail id") env.api.journals.get.mockResolvedValueOnce({ ...row, id: 701 });
@@ -802,7 +819,85 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
       expect(exec.payload.next_actions).toBeUndefined();
       expect(exec.payload.unconfirmed_journal_ids).toBeUndefined();
       expect(exec.payload.execution_report?.command_partitions.indeterminate).toHaveLength(1);
+      if (mode !== "two candidates") expect(exec.payload.blocked_journal_ids).toEqual([700]);
+      if (mode === "wrong detail id") {
+        const original = env.ledger.get(700)!;
+        env.ledger.set(702, { ...original, id: 702 });
+        original.document_number = "renamed";
+        const retry = await env.run({ ...withGains, dry_run: true });
+        expect(retry.payload.next_actions).toBeUndefined();
+        expect(retry.payload.unconfirmed_journal_ids).toBeUndefined();
+        expect(retry.payload.blocked_journal_ids).toEqual([700]);
+        expect(retry.payload.plan_handle).toBeUndefined();
+        expect(env.create).toHaveBeenCalledOnce();
+      }
     }
+  });
+
+  it.each(["renamed", "no ID", "unchanged"])("reserves ordinary EUR before create and checks the same ID across restarts (%s)", async mode => {
+    load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
+    const env = tradesTool();
+    const stale = await env.run({ ...withGains, dry_run: true });
+    const readReservation = () => pendingJournals(new Set(["OR-LAST"])).map(row => row.journal_id);
+    let beforePost: Array<number | null> = [];
+    let beforeGet: Array<number | null> = [];
+    env.create.mockImplementationOnce(async payload => {
+      beforePost = readReservation();
+      if (mode !== "no ID") {
+        env.ledger.set(700, structuredClone({ ...payload, id: 700, registered: false, is_deleted: false }) as Journal);
+        env.api.journals.get.mockImplementationOnce(async () => {
+          beforeGet = readReservation();
+          throw new Error("offline");
+        });
+      }
+      throw new Error("ambiguous create");
+    });
+    const { exec } = await env.book(withGains);
+    expect(beforePost).toEqual([null]);
+    if (mode !== "no ID") expect(beforeGet).toEqual([700]);
+    if (mode === "renamed") env.ledger.get(700)!.document_number = "renamed";
+    const restarted = tradesTool({ journals: [...env.ledger.values()] });
+    const preview = await restarted.run({ ...withGains, dry_run: true });
+    if (mode === "unchanged") {
+      expect(preview.payload.plan_handle).toBeDefined();
+      expect(preview.payload.duplicates_skipped).toBe(1);
+      expect(readReservation()).toEqual([]);
+    } else {
+      expect(preview.payload.plan_handle).toBeUndefined();
+      expect(preview.payload).toMatchObject({ category: "lightyear_journal_unresolved" });
+      if (mode === "renamed") expect(preview.payload.blocked_journal_ids).toEqual([700]);
+      await env.run({ ...withGains, dry_run: false, plan_handle: stale.payload.plan_handle });
+      expect(env.create).toHaveBeenCalledOnce();
+    }
+    if (mode !== "no ID") expect(exec.payload.note).not.toMatch(/USD pool|lightyear_account/);
+  });
+
+  it("fails closed when pending EUR journals cannot be reserved and frees only a definitive rejection", async () => {
+    load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
+    const env = tradesTool();
+    const broken = vi.spyOn(journalReservations, "upsertIf").mockImplementationOnce(() => { throw new Error("disk full"); });
+    try {
+      const { exec } = await env.book(withGains);
+      expect(exec.payload.execution_report?.stop_reason?.code).toBe("lightyear_reservation_failed");
+      expect(env.create).not.toHaveBeenCalled();
+    } finally { broken.mockRestore(); }
+    env.create.mockRejectedValueOnce(new HttpError("invalid", 400, "POST", "/journals"));
+    await env.book(withGains);
+    expect(pendingJournals(new Set(["OR-LAST"]))).toEqual([]);
+    await env.book(withGains);
+    expect(env.create).toHaveBeenCalledTimes(2);
+    expect(pendingJournals(new Set(["OR-LAST"]))).toEqual([]);
+  });
+
+  it("explains ordinary booking recovery when the rules bundle is unavailable", async () => {
+    load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
+    vi.stubEnv("EARVELDAJA_RULES_FILE", "/tmp/ly-test-single-rules.md");
+    try {
+      const env = tradesTool();
+      const dry = await env.run({ ...withGains, dry_run: true });
+      expect(dry.payload).toMatchObject({ category: "lightyear_history_unavailable", error: expect.stringMatching(/EARVELDAJA_RULES_FILE/) });
+      expect(dry.payload.plan_handle).toBeUndefined();
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("checks legacy references again inside the final locked journal creation", async () => {
@@ -834,11 +929,12 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
         { ...p, cl_currencies_id: "USD", base_amount: mode === "valued" ? p.amount : undefined }) };
     });
     const { exec } = await env.book(withGains);
-    expect(env.create).toHaveBeenCalledTimes(mode === "valued" ? 2 : 1);
-    if (mode !== "valued") {
-      expect(exec.payload.execution_report).toMatchObject({ stop_reason: { code: "usd_pool_commit_deferred" } });
-      expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
-    }
+    expect(env.create).toHaveBeenCalledOnce();
+    expect(exec.payload.execution_report).toMatchObject({ stop_reason: { code: "usd_pool_commit_deferred" } });
+    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
+    const retry = await env.run({ ...withGains, dry_run: true });
+    expect(retry.payload.pending_duplicate_journal_ids ?? []).not.toContain(9001);
+    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
   });
 
   it("T-FC6: a sell read back with a different broker amount is partial_execution and the buy is not created", async () => {
@@ -864,6 +960,44 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(poolEvents(env)).toMatchObject([{ ref: "OR-TESTFCS", state: "intent" }]);
   });
 
+  it.each(["read error", "wrong posting"])("pins an ambiguous sell candidate before its first detail read (%s)", async mode => {
+    load([S], [S_GAIN]);
+    const dir = mkdtempSync(join(tmpdir(), "usd-pool-candidate-"));
+    vi.stubEnv("EARVELDAJA_RULES_DIR", dir);
+    vi.stubEnv("EARVELDAJA_LOCK_DIR", join(dir, "locks"));
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" }));
+    const store = createUsdPoolStore();
+    store.upsert([OPENING]);
+    const env = fcTool({ store: storeView(store) });
+    let seenAtRead: number | null | undefined;
+    env.create.mockImplementationOnce(async payload => {
+      const row = structuredClone({ ...payload, id: 9001, registered: false, is_deleted: false }) as Journal;
+      env.ledger.set(9001, row);
+      env.api.journals.get.mockImplementationOnce(async () => {
+        seenAtRead = poolEvents({ store: storeView(createUsdPoolStore()) })[0]?.journal_id;
+        if (mode === "read error") throw new Error("offline");
+        return { ...row, postings: [] };
+      });
+      throw new Error("lost response");
+    });
+    const { exec } = await env.book(withGains);
+    expect(seenAtRead).toBe(9001);
+    expect(exec.payload.blocked_journal_ids).toEqual([9001]);
+    expect(exec.payload.next_actions).toBeUndefined();
+    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
+    const original = env.ledger.get(9001)!;
+    env.ledger.set(9002, { ...original, id: 9002 });
+    original.document_number = "renamed";
+    const retry = await env.run({ ...withGains, dry_run: true });
+    expect(retry.payload.blocked_journal_ids).toEqual([9002]);
+    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
   it("retains the created ID if readback fails and a renamed journal no longer matches the reference", async () => {
     load([S], [S_GAIN]);
     const env = fcTool();
@@ -874,6 +1008,28 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(env.create).toHaveBeenCalledOnce();
     expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
     expect(retry.dry.payload.warnings?.join(" ")).toContain("Journal 9001");
+  });
+
+  it.each(["empty", "currency conflict", "read error"])("pins the first listed candidate when recovery lists disagree (%s)", async mode => {
+    load([S], [S_GAIN]);
+    const env = fcTool();
+    env.api.journals.get.mockRejectedValueOnce(new Error("momentary read failure"));
+    await env.book(withGains);
+    poolEvents(env)[0]!.journal_id = null;
+    const original = env.ledger.get(9001)!;
+    if (mode === "currency conflict") {
+      delete original.cl_currencies_id;
+      env.api.journals.listAll.mockResolvedValueOnce([{ ...original, cl_currencies_id: "USD" }]).mockResolvedValueOnce([original]);
+    } else if (mode === "read error") {
+      env.api.journals.listAll.mockResolvedValueOnce([original]).mockRejectedValueOnce(new Error("list failed"));
+    } else env.api.journals.listAll.mockResolvedValueOnce([original]).mockResolvedValueOnce([]);
+    await env.run({ ...withGains, dry_run: true });
+    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
+    env.ledger.set(9002, { ...original, id: 9002 });
+    original.document_number = "renamed";
+    const retry = await env.run({ ...withGains, dry_run: true });
+    expect(retry.payload.blocked_journal_ids).toContain(9002);
+    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
   });
 
   it("recovers a last trade's deferred booking even with no new pool commands", async () => {
@@ -939,7 +1095,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
       processA.upsert([OPENING]);
       expect(processB.read()).toHaveLength(1);
       const relief = committedRelief("OR-TESTFCA", "2026-04-15T10:00:00Z", 5000, 4500, 701);
-      const viewB = { ...memoryUsdPoolStore(), get records(): UsdPoolRecord[] { return processB.read() ?? []; }, read: () => processB.read(), upsert: (records: UsdPoolRecord[]) => processB.upsert(records), remove: (keys: string[]) => processB.remove(keys), reset: () => processB.reset() };
+      const viewB = storeView(processB);
       load([S], [S_GAIN]);
       const env = fcTool({ store: viewB, journals: [relief.journal] });
       const dry = await env.run({ ...withGains, dry_run: true });

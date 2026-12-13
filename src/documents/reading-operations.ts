@@ -59,7 +59,7 @@ import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
 import { checkJournalReferences } from "../journal-reference-scan.js";
 import { checkIntakeCashDuplicates } from "../bank-posting-duplicate-guard.js";
-import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
+import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals, purchaseDraftTotalsAgree } from "../api/purchase-invoices.api.js";
 import { expectedPurchaseItems } from "./expected-purchase-items.js";
 import {
   hasVatAccountFields,
@@ -1416,6 +1416,9 @@ class ReadingDocumentOperations {
       // Duplicate, VAT and chart lookups may await. Read once more at the register boundary.
       const latest = await readReviewedDraft();
       if (!latest) return draftChanged();
+      if (!purchaseDraftTotalsAgree(latest, confirmVatReg)) {
+        return fail<ConfirmReadingResult>("purchase_totals_mismatch", "Check the existing draft's line amounts, VAT and base totals against the document before confirming.", "never");
+      }
       await this.api.purchaseInvoices.confirm(invoiceId);
       logAudit({
         tool: "process_accounting_document", action: "CONFIRMED", entity_type: "purchase_invoice", entity_id: invoiceId,

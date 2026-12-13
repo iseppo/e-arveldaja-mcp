@@ -174,10 +174,17 @@ const TOLERANCE = 0.005;
 /**
  * The foreign supplier already charged VAT (OSS / B2C treatment) — a review
  * item. Absolute values: a credit note with supplier VAT is held the same way.
+ * Undefined means the amounts cannot be interpreted and must be reviewed.
  */
-export function supplierChargedVat(invoice: PurchaseInvoice): boolean {
+export function supplierChargedVat(invoice: PurchaseInvoice): boolean | undefined {
+  // numericPurchaseDraft normalizes valid decimal strings. Remaining
+  // non-numbers cannot prove zero VAT (NaN comparisons would return false).
+  const unreadable = (value: unknown) => value != null && !Number.isFinite(value);
+  if (invoice.net_price === null || invoice.gross_price === null ||
+      [invoice.net_price, invoice.gross_price, invoice.vat_price].some(unreadable) ||
+      invoice.items?.some(row => unreadable(row.vat_amount) || unreadable(row.project_no_vat_gross_price))) return undefined;
   if (Math.abs(invoice.vat_price ?? 0) > TOLERANCE) return true;
-  if (invoice.gross_price !== undefined && invoice.net_price !== undefined && Math.abs(invoice.gross_price - invoice.net_price) > TOLERANCE) return true;
+  if (invoice.gross_price != null && invoice.net_price != null && Math.abs(invoice.gross_price - invoice.net_price) > TOLERANCE) return true;
   return (invoice.items ?? []).some(item =>
     Math.abs(item.vat_amount ?? 0) > TOLERANCE ||
     (item.project_no_vat_gross_price != null && !samePurchaseCents(item.project_no_vat_gross_price, purchaseItemNet(item))));
@@ -224,6 +231,7 @@ export interface LimitedVatIncludedInvoice {
 export type LimitedVatReviewCode =
   | "limited_vat_supplier_unclassified"
   | "limited_vat_supplier_charged_vat"
+  | "limited_vat_amount_unreadable"
   | "limited_vat_native_reverse_charge"
   | "limited_vat_supplier_estonian_registration"
   | "limited_vat_coverage_incomplete"
@@ -340,7 +348,12 @@ export function computeLimitedVatMonth(
       review("limited_vat_native_reverse_charge", "The invoice already carries e-arveldaja's own reverse charge (pöördmaksustamine), so a PKM journal would count the VAT twice. Not included: remove the reverse charge from the invoice rows, or book this invoice's VAT by hand. / Arvel on juba e-arveldaja pöördmaksustamine; PKM-kanne kahekordistaks käibemaksu — eemalda arve ridadelt pöördmaksustamine või kirjenda käsitsi.");
       continue;
     }
-    if (supplierChargedVat(invoice)) {
+    const charged = supplierChargedVat(invoice);
+    if (charged === undefined) {
+      review("limited_vat_amount_unreadable", "A supplied net, gross or VAT amount could not be read. Check the original invoice and its rows before booking VAT.");
+      continue;
+    }
+    if (charged) {
       review("limited_vat_supplier_charged_vat", "The foreign supplier already charged VAT (OSS / B2C treatment). Not included: whether to self-assess as well and how to recover the charged VAT is an open point — ask EMTA in writing, and give the supplier the limited-taxpayer number.");
       continue;
     }
