@@ -274,7 +274,7 @@
       "ANY": 10
     },
     "src/tools/wise-import.test.ts": {
-      "ANY": 29
+      "ANY": 21
     },
     "src/tools/workflow-recommendations.test.ts": {
       "ANY": 24
@@ -295,6 +295,6 @@
       "ANY": 9
     }
   },
-  "total": 1695,
+  "total": 1687,
   "version": 1
 }

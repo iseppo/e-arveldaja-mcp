@@ -2,7 +2,7 @@ import { readFile } from "fs/promises";
 import { createHash, randomBytes } from "crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
-import { registerWiseImportTools, WISE_PLAN_DOMAIN, createdTransactionMatchesApprovedPayload, type TransactionCreatePayload } from "./wise-import.js";
+import { WISE_PLAN_DOMAIN, createdTransactionMatchesApprovedPayload, type TransactionCreatePayload } from "./wise-import.js";
 import { weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
@@ -24,7 +24,7 @@ import { wiseReviewBlocksApproval } from "../wise/types.js";
 import { buildCamtDescriptionWithMetadata } from "../camt/duplicate-identity.js";
 import { firstText } from "../__fixtures__/mcp-result.js";
 import { wiseEcbDeps, wiseEcbFetch } from "../__fixtures__/wise-ecb.js";
-import type { EcbRateDeps } from "../fx/ecb-rates.js";
+import { createWiseImportFixture, DEFAULT_WISE_DIMENSION } from "../__fixtures__/wise-import.js";
 import { roundMoney } from "../money.js";
 
 const { mockedLogAudit } = vi.hoisted(() => ({ mockedLogAudit: vi.fn() }));
@@ -221,185 +221,9 @@ const M03_NO_COMPANY_IDENTITY = {};
 const M03_DIMENSIONS_CODE = "wise_transfer_dimensions_unverified";
 const M03_DIMENSIONS_REASON = "Wise and target dimensions must resolve to two distinct configured bank accounts before reconciliation.";
 
-const DEFAULT_WISE_DIMENSION = { id: 5, accounts_id: 1010, title_est: "Wise", is_deleted: false };
-const DEFAULT_WISE_BANK_ACCOUNT = { accounts_dimensions_id: 5, account_name_est: "Wise EUR" };
-
-function setupWiseTool(
-  existingTransactions: unknown[],
-  createImpl?: ReturnType<typeof vi.fn>,
-  options: {
-    accountDimensions?: unknown[];
-    journals?: unknown[];
-    bankAccounts?: unknown[];
-    invoiceInfo?: unknown;
-    clients?: unknown[];
-    findByNameResult?: unknown[];
-    purchaseInvoices?: unknown[];
-    purchaseInvoiceUpdate?: ReturnType<typeof vi.fn>;
-    connectionFingerprint?: string;
-    runtimeSafetyContext?: ReturnType<typeof createTestRuntimeSafetyContext>;
-    /** ECB source for non-EUR rows (default: offline, 1.25 per EUR for every currency). */
-    ecb?: EcbRateDeps;
-    /** The base_amount the fake API stores for a created non-EUR row (default round(amount / currency_rate, 2), as the live API does). */
-    storedBaseAmount?: (payload: Record<string, unknown>) => number | undefined;
-  } = {},
-) {
-  const server = { registerTool: vi.fn() } as any;
-  let nextDefaultCreatedId = 9001;
-  const createSource = createImpl ?? vi.fn().mockImplementation(async () => ({ created_object_id: nextDefaultCreatedId++ }));
-  const runtimeCreatedTransactions: unknown[] = [];
-  const create = vi.fn().mockImplementation(async (payload: Record<string, unknown>) => {
-    const result = await (createSource as unknown as (payload: Record<string, unknown>) => Promise<{ created_object_id?: number } | undefined>)(payload);
-    if (result?.created_object_id !== undefined) {
-      const rate = payload.currency_rate;
-      const baseAmount = options.storedBaseAmount !== undefined
-        ? options.storedBaseAmount(payload)
-        : typeof rate === "number" ? roundMoney((payload.amount as number) / rate) : undefined;
-      runtimeCreatedTransactions.push({
-        ...payload,
-        id: result.created_object_id,
-        status: "PROJECT",
-        is_deleted: false,
-        ...(baseAmount !== undefined ? { base_amount: baseAmount } : {}),
-      });
-    }
-    return result;
-  });
-  const purchaseInvoiceUpdate = options.purchaseInvoiceUpdate ?? vi.fn().mockResolvedValue({});
-  const api = {
-    clients: {
-      invalidateListCache: vi.fn(),
-      listAll: vi.fn().mockResolvedValue(options.clients ?? [{ id: 77, name: "Wise" }]),
-      // findByNameResult answers the own-company lookup (invoice_company_name);
-      // any other name gets the real substring filter over `clients`.
-      findByName: vi.fn().mockImplementation(async (name: string) => {
-        const ownName = (options.invoiceInfo as { invoice_company_name?: string } | undefined)?.invoice_company_name;
-        if (options.findByNameResult !== undefined && name === ownName) return options.findByNameResult;
-        const lower = name.toLowerCase();
-        return ((options.clients ?? [{ id: 77, name: "Wise" }]) as Array<{ name: string }>)
-          .filter(client => client.name.toLowerCase().includes(lower));
-      }),
-    },
-    readonly: {
-      // Default: the Wise account (dimension 5) is a linked bank account, plus
-      // the 8610 fee dimension (wise_dimension_not_bank_account otherwise).
-      getAccountDimensions: vi.fn().mockResolvedValue(options.accountDimensions ?? [
-        DEFAULT_WISE_DIMENSION,
-        {
-          id: 9,
-          accounts_id: 8610,
-          title_est: "Muud finantskulud",
-          is_deleted: false,
-        },
-      ]),
-      getBankAccounts: vi.fn().mockResolvedValue(options.bankAccounts ?? [DEFAULT_WISE_BANK_ACCOUNT]),
-      getInvoiceInfo: vi.fn().mockResolvedValue(options.invoiceInfo ?? {}),
-    },
-    journals: {
-      listAllWithPostings: vi.fn().mockResolvedValue(options.journals ?? []),
-    },
-    transactions: {
-      connectionFingerprint: options.connectionFingerprint ?? "wise-test-connection",
-      listAll: vi.fn().mockImplementation(async () => [...existingTransactions, ...runtimeCreatedTransactions]),
-      get: vi.fn().mockImplementation(async (id: number) =>
-        [...existingTransactions, ...runtimeCreatedTransactions].find(tx => (tx as { id?: number }).id === id)),
-      create,
-      update: vi.fn().mockResolvedValue({}),
-      confirm: vi.fn().mockResolvedValue({}),
-    },
-    purchaseInvoices: options.purchaseInvoices === undefined ? undefined : {
-      listAll: vi.fn().mockResolvedValue(options.purchaseInvoices),
-      update: purchaseInvoiceUpdate,
-    },
-  } as any;
-
-  const runtimeSafetyContext = options.runtimeSafetyContext ?? createTestRuntimeSafetyContext();
-  registerWiseImportTools(server, api, runtimeSafetyContext, { ecb: options.ecb ?? wiseEcbDeps() });
-
-  const registration = server.registerTool.mock.calls.find((call: unknown[]) => call[0] === "import_wise_transactions");
-  if (!registration) throw new Error("Tool was not registered");
-  const rawHandler = registration[2] as (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
-  const handler = async (args: Record<string, unknown>) => {
-    if (args.execute !== true || args.approved_command_digest !== undefined) {
-      return rawHandler(args);
-    }
-    const preview = await rawHandler({ ...args, execute: false });
-    const payload = parseWiseResponse(preview);
-    if (!/^[0-9a-f]{64}$/.test(payload.approved_command_digest ?? "")) {
-      return preview;
-    }
-    clearWiseCallHistory(api);
-    // The execute path now consumes a server plan handle issued by the reviewed
-    // dry run in addition to the M04 digest. Thread both through so existing
-    // behaviour tests exercise the same mutation they always did.
-    return rawHandler({
-      ...args,
-      approved_command_digest: payload.approved_command_digest,
-      ...(typeof payload.plan_handle === "string" ? { plan_handle: payload.plan_handle } : {}),
-    });
-  };
-
-  return {
-    api,
-    options: registration[1] as { description?: string; inputSchema?: Record<string, unknown> },
-    handler,
-    rawHandler,
-    runtimeSafetyContext,
-  };
-}
-
-function parseWiseResponse<T = WiseImportFullPayload>(result: { content: Array<{ text: string }> }): T {
-  return parseToolPayload<T>(result.content[0]!.text);
-}
-
-function wiseMutationSpies(api: any): Array<ReturnType<typeof vi.fn>> {
-  return [
-    api.transactions.create,
-    api.transactions.update,
-    api.transactions.confirm,
-    ...(api.purchaseInvoices?.update ? [api.purchaseInvoices.update] : []),
-  ];
-}
-
-function clearWiseCallHistory(api: any): void {
-  for (const resource of [api.clients, api.readonly, api.journals, api.transactions, api.purchaseInvoices]) {
-    if (!resource) continue;
-    for (const value of Object.values(resource)) {
-      if (typeof value === "function" && "mockClear" in value) {
-        (value as ReturnType<typeof vi.fn>).mockClear();
-      }
-    }
-  }
-  mockedLogAudit.mockClear();
-  mockedReportProgress.mockClear();
-  mockedClearRuntimeCaches.mockClear();
-}
-
-function expectNoWiseMutations(api: any): void {
-  for (const spy of wiseMutationSpies(api)) expect(spy).not.toHaveBeenCalled();
-  expect(mockedLogAudit).not.toHaveBeenCalled();
-}
-
-async function runApprovedWiseImport(
-  setup: ReturnType<typeof setupWiseTool>,
-  args: Record<string, unknown>,
-): Promise<{ dry: WiseImportFullPayload; executed: WiseImportFullPayload }> {
-  const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
-  if (!/^[0-9a-f]{64}$/.test(dry.approved_command_digest ?? "")) {
-    throw new Error("Wise dry run did not return a valid approved_command_digest");
-  }
-  if (typeof dry.plan_handle !== "string") {
-    throw new Error("Wise dry run did not return a plan_handle");
-  }
-  clearWiseCallHistory(setup.api);
-  const executed = parseWiseResponse(await setup.handler({
-    ...args,
-    execute: true,
-    approved_command_digest: dry.approved_command_digest,
-    plan_handle: dry.plan_handle,
-  }));
-  return { dry, executed };
-}
+const {
+  setupWiseTool, parseWiseResponse, wiseMutationSpies, clearWiseCallHistory, expectNoWiseMutations, runApprovedWiseImport,
+} = createWiseImportFixture(mockedLogAudit, mockedReportProgress, mockedClearRuntimeCaches);
 
 describe("wise import tool", () => {
   beforeEach(() => {
@@ -516,7 +340,7 @@ describe("wise import tool", () => {
     expect(api.transactions.create).toHaveBeenCalledTimes(2);
     expect(payload.skipped_details).toEqual([]);
     // Direction still drives the API type on the write path.
-    const types = api.transactions.create.mock.calls.map(([payload]: [{ type: string }]) => payload.type);
+    const types = api.transactions.create.mock.calls.map(([payload]) => payload.type);
     expect(types.sort()).toEqual(["C", "D"]);
   });
 
@@ -1007,7 +831,7 @@ describe("wise import tool", () => {
     const { api, handler } = setupWiseTool([]);
     await handler({ file_path: "/tmp/wise.csv", accounts_dimensions_id: 5, fee_account_dimensions_id: 9, execute: true });
 
-    const payloads = api.transactions.create.mock.calls.map(([payload]: [any]) => payload);
+    const payloads = api.transactions.create.mock.calls.map(([payload]) => payload);
     expect(payloads).toEqual([
       expect.objectContaining({ type: "D", amount: 100, description: expect.stringMatching(/^WISE:in-fee-1 /) }),
       expect.objectContaining({ type: "C", amount: 2, description: "WISE:FEE:in-fee-1 Wise teenustasu [source_direction=OUT]" }),
@@ -1041,7 +865,7 @@ describe("wise import tool", () => {
     ]);
     await handler({ file_path: "/tmp/wise.csv", accounts_dimensions_id: 5, fee_account_dimensions_id: 9, execute: true });
 
-    const payloads = api.transactions.create.mock.calls.map(([payload]: [any]) => payload);
+    const payloads = api.transactions.create.mock.calls.map(([payload]) => payload);
     expect(payloads).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "D", amount: 100, description: expect.stringMatching(/^WISE:in-new-1 /) }),
     ]));
@@ -1065,7 +889,7 @@ describe("wise import tool", () => {
     ]);
     await handler({ file_path: "/tmp/wise.csv", accounts_dimensions_id: 5, fee_account_dimensions_id: 9, execute: true });
 
-    const descriptions = api.transactions.create.mock.calls.map(([payload]: [any]) => payload.description);
+    const descriptions = api.transactions.create.mock.calls.map(([payload]) => payload.description);
     expect(descriptions).toEqual([
       "WISE:p-2 Coffee Bar [source_direction=OUT]",
       "WISE:b Vendor B [source_direction=OUT]",
@@ -3400,7 +3224,7 @@ describe("wise import tool", () => {
     const planningReads = [
       baseline.setup.api.transactions.listAll,
       baseline.setup.api.clients.listAll,
-      baseline.setup.api.purchaseInvoices.listAll,
+      baseline.setup.api.purchaseInvoices!.listAll,
       baseline.setup.api.readonly.getAccountDimensions,
       baseline.setup.api.readonly.getBankAccounts,
       baseline.setup.api.readonly.getInvoiceInfo,
@@ -3931,7 +3755,7 @@ describe("wise import tool", () => {
     // The re-plan, the Wise-side guard before the transfer create, and the
     // inter-account confirm re-check.
     expect(setup.api.journals.listAllWithPostings).toHaveBeenCalledTimes(3);
-    expect(setup.api.purchaseInvoices.listAll).toHaveBeenCalledTimes(1);
+    expect(setup.api.purchaseInvoices!.listAll).toHaveBeenCalledTimes(1);
     expect(mockedClearRuntimeCaches).toHaveBeenCalledTimes(7);
     const runtimeObjectIds = new Set([9710, 9711, 9712, 9811, 9812]);
     const numericLeaves: number[] = [];
@@ -4055,7 +3879,7 @@ describe("wise import tool", () => {
     expect(mainFails.api.transactions.create).toHaveBeenCalledTimes(1);
     expect(mainFails.api.transactions.update).not.toHaveBeenCalled();
     expect(mainFails.api.transactions.confirm).not.toHaveBeenCalled();
-    expect(mainFails.api.purchaseInvoices.update).not.toHaveBeenCalled();
+    expect(mainFails.api.purchaseInvoices!.update).not.toHaveBeenCalled();
     expect(mainFailureRun.executed.results).toEqual([]);
     expect(mainFailureRun.executed.execution.errors).toEqual([
       expect.objectContaining({ wise_id: "TRANSFER-M04-MAIN-FAILS" }),
@@ -4189,7 +4013,7 @@ describe("wise import tool", () => {
       purchaseInvoices: [invoiceBefore],
       purchaseInvoiceUpdate: invoiceUpdate,
     });
-    invoiceSetup.api.purchaseInvoices.listAll
+    invoiceSetup.api.purchaseInvoices!.listAll
       .mockReset()
       .mockResolvedValueOnce([invoiceBefore])
       .mockResolvedValueOnce([{ ...invoiceBefore, base_gross_price: 94 }]);
@@ -4201,7 +4025,7 @@ describe("wise import tool", () => {
     // M3: the invoice correction is advisory — no invoice write, and a changed
     // invoice neither drifts the plan nor fails the import.
     expect(invoiceSetup.api.transactions.create).toHaveBeenCalledTimes(1);
-    expect(invoiceSetup.api.purchaseInvoices.listAll).toHaveBeenCalledTimes(1);
+    expect(invoiceSetup.api.purchaseInvoices!.listAll).toHaveBeenCalledTimes(1);
     expect(invoiceUpdate).not.toHaveBeenCalled();
     expect(invoiceRun.executed.execution.errors).toEqual([]);
 
@@ -9091,9 +8915,9 @@ describe("wise card client from confirmed history (live Anthropic shape, 2026-10
     const baseline = setupCard([card("CARD_TRANSACTION-3001", "2026-09-17")], history);
     let readsBeforeCreate = -1;
     const baselineCreate = baseline.api.transactions.create.getMockImplementation();
-    baseline.api.transactions.create.mockImplementation(async (...createArgs: unknown[]) => {
+    baseline.api.transactions.create.mockImplementation(async payload => {
       readsBeforeCreate = baseline.api[resource].listAll.mock.calls.length;
-      return baselineCreate!(...createArgs);
+      return baselineCreate!(payload);
     });
     await runApprovedWiseImport(baseline, args);
     expect(readsBeforeCreate).toBeGreaterThan(0);
