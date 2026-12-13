@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { withOwnedFileLock } from "../file-lock.js";
 import { getBundleRecordIdentity } from "../accounting-rules.js";
-import { createConnectionScopedBundleStore, type ConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
+import { createConnectionScopedBundleStore, type ConnectionScopedBundleStore, type ConditionalConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { isNotFoundHttpError } from "../http-client.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Journal, Posting } from "../types/api.js";
@@ -234,7 +234,20 @@ export function usdPoolRecordKey(record: UsdPoolRecord): string {
     : `c\u0000${poolKeyId(record.pool_key)}\u0000${record.kind}\u0000${record.as_of}`;
 }
 
-export type UsdPoolStore = ConnectionScopedBundleStore<UsdPoolRecord>;
+export type UsdPoolStore = ConnectionScopedBundleStore<UsdPoolRecord> &
+  Partial<Pick<ConditionalConnectionScopedBundleStore<UsdPoolRecord>, "upsertIf">>;
+
+/** Call under the pool lock. Only recovery/commit may replace an existing
+ * event. The file store checks again against disk inside its bundle lock. */
+export function insertPoolEvent(store: UsdPoolStore, event: UsdPoolEvent): boolean {
+  const key = usdPoolRecordKey(event);
+  const absent = (records: readonly UsdPoolRecord[]) => !records.some(record => usdPoolRecordKey(record) === key);
+  if (store.upsertIf) return store.upsertIf([event], absent);
+  const records = store.read();
+  if (!records || !absent(records)) return false;
+  store.upsert([event]);
+  return true;
+}
 
 export { poolConnectionIdentity } from "./connection-identity.js";
 
@@ -594,6 +607,21 @@ export function journalMatchesPoolRecord(
     return "postings";
   }
   return "ok";
+}
+
+/** A list row can omit postings or date. Reject any visible conflict there,
+ * then require all evidence from the detail before offering a draft. */
+export function conflictsWithLoggedEvent(event: UsdPoolEvent, journal: Journal, source: "list" | "detail"): boolean {
+  if (journal.id !== event.journal_id || journal.is_deleted || journal.document_number !== event.document_number) return true;
+  if (source === "list") {
+    if (!event.effective_date || !journal.effective_date) return false;
+    if (String(journal.effective_date).slice(0, 10) !== event.effective_date) return true;
+    if (!event.postings || !journal.postings?.length) return false;
+  }
+  return journalMatchesPoolRecord(journal, event.pool_key, {
+    document_number: event.document_number, broker_net_cents: event.journal_broker_net_cents,
+    effective_date: event.effective_date, postings: event.postings,
+  }) !== "ok";
 }
 
 async function checkLoggedJournal(

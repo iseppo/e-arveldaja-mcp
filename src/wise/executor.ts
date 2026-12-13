@@ -94,7 +94,7 @@ import {
   orderedIdsEqual,
   projectWiseCommands,
   sortedUniqueIds,
-  transactionCommandExists,
+  matchesWiseLegIdentity,
   wisePlanCommandId,
   wisePlanReviewProjection,
   wiseFxKeys,
@@ -1206,6 +1206,31 @@ async function runWiseImport(
       const wiseLabels = knownWiseLabelsFor(rows, existingTx);
       const snapshotJournals = new Map(journalSnapshot.filter(journal => journal.id !== undefined).map(journal => [journal.id!, journal]));
       const blockedRows = new Set<number>();
+      const reviewedById = new Map(existingTx.map(tx => [tx.id, tx]));
+      const createdTags = new Map<number, string>();
+      // The projection has already assigned unchanged stored legs one-to-one.
+      // Recheck identity on transactions even when their journals have not
+      // appeared yet. Only skip the validated draft and known sibling legs.
+      const guardTransactionIdentity = (
+        command: MainCreateCommand | FeeCreateCommand, fresh: Transaction[], draftId?: number,
+      ): void => {
+        const row = rowsByIndex.get(command.row_index);
+        if (!row) throw new Error("Missing reviewed Wise source row");
+        const kind = command.action === "main_create" ? "main" : "fee";
+        const expected = `WISE:${command.wise_id}`;
+        const conflict = fresh.find(tx => {
+          if (!isNonVoidTransaction(tx) || (draftId !== undefined && tx.id === draftId)) return false;
+          const tag = tx.description?.split(/\s/, 1)[0];
+          if (!tag) return false;
+          if (tag === expected) return true;
+          if (!matchesWiseLegIdentity(tag, row, kind)) return false;
+          return tx.id === undefined || (createdTags.get(tx.id) !== tag && !exactStateMatches(tx, reviewedById.get(tx.id)));
+        });
+        if (!conflict) return;
+        blockedRows.add(command.row_index);
+        const phase = draftId === undefined ? "create" : "confirmation";
+        throw new Error(`Stale transaction precondition: an equivalent Wise transaction appeared before ${phase} (transaction ${conflict.id ?? "without ID"})`);
+      };
       const liveConflicts = new Map<string, ReviewedDraftConflict>();
       const wiseSideBlock = (command: WiseImportCommand, legKind: "main" | "fee", freshJournals: Journal[], freshTransactions: Transaction[]): string | undefined => {
         const check = holdCheckByRow.get(command.row_index);
@@ -1277,20 +1302,28 @@ async function runWiseImport(
       // the row. Before the main create of a row the plan confirms against
       // another bank, the counterpart is re-resolved too (on the same fresh
       // read), so a changed counterpart writes nothing for the row.
-      const guardWiseLeg = async (command: WiseImportCommand, legKind: "main" | "fee", freshTransactions: Transaction[]): Promise<void> => {
+      const readWiseLeg = async (command: MainCreateCommand | FeeCreateCommand, legKind: "main" | "fee"): Promise<Transaction[]> => {
+        clearRuntimeCaches();
         const interAccount = legKind === "main"
           ? commands.find((candidate): candidate is InterAccountCommand =>
             candidate.action === "inter_account" && candidate.row_index === command.row_index)
           : undefined;
-        if (holdCheckByRow.get(command.row_index)?.legs[legKind] === undefined && interAccount === undefined) return;
+        if (holdCheckByRow.get(command.row_index)?.legs[legKind] === undefined && interAccount === undefined) {
+          const transactions = await api.transactions.listAll();
+          await recheckDrafts(command, transactions);
+          return transactions;
+        }
         let freshJournals: Journal[];
         try {
-          clearRuntimeCaches();
           freshJournals = await api.journals.listAllWithPostings();
         } catch (error) {
           blockedRows.add(command.row_index);
           throw new Error(`Wise-side journal re-check failed before the ${legKind} leg was written: ${error instanceof Error ? error.message : String(error)}`);
         }
+        // A competing import can create a second PROJECT during the journal
+        // read. Read transactions last, including drafts with no journal yet.
+        const freshTransactions = await api.transactions.listAll();
+        await recheckDrafts(command, freshTransactions, freshJournals);
         const block = wiseSideBlock(command, legKind, freshJournals, freshTransactions);
         if (block !== undefined) {
           blockedRows.add(command.row_index);
@@ -1304,6 +1337,7 @@ async function runWiseImport(
           blockedRows.add(command.row_index);
           throw new Error(drift);
         }
+        return freshTransactions;
       };
       // A client taken from confirmed history must still be the one that
       // history and the live client list give, on the same fresh read as the
@@ -1343,16 +1377,10 @@ async function runWiseImport(
           throw conflict;
         }
       };
-      // Creates one main or fee leg, guarded in this order: fresh transactions,
-      // the identity re-check, for a main leg the history-client re-check, the
-      // Wise-side (and, for a main leg, the counterpart) guard, then the
-      // create; returns the created id.
+      // Recheck the leg on fresh ledger data before each create.
       const createLeg = async (command: MainCreateCommand | FeeCreateCommand, legKind: "main" | "fee"): Promise<number> => {
-        clearRuntimeCaches();
-        const freshTransactions = await api.transactions.listAll();
-        if (!activity) {
-          await recheckDrafts(command, freshTransactions);
-        } else {
+        const freshTransactions = await readWiseLeg(command, legKind);
+        if (activity) {
           const ownDrafts = new Set(runtimeIds.values());
           const prior = freshTransactions.filter(tx => isNonVoidTransaction(tx) && (tx.id === undefined || !ownDrafts.has(tx.id)));
           if (!exactStateMatches(prior, existingTx) ||
@@ -1362,11 +1390,8 @@ async function runWiseImport(
             throw new Error("The Wise ledger or account changed before draft creation. Review the remaining payments again.");
           }
         }
-        if (transactionCommandExists(command, freshTransactions)) {
-          throw new Error("Stale transaction precondition: an equivalent Wise transaction appeared before create");
-        }
         if (!activity && command.action === "main_create") await guardHistoryClient(command, freshTransactions);
-        await guardWiseLeg(command, legKind, freshTransactions);
+        guardTransactionIdentity(command, freshTransactions);
         if (activity) {
           const row = rowsByIndex.get(command.row_index)!;
           const name = row.direction === "IN" ? row.sourceName : row.targetName;
@@ -1394,6 +1419,7 @@ async function runWiseImport(
           });
         }
         runtimeIds.set(command.row_key, apiId);
+        createdTags.set(apiId, `WISE:${command.wise_id}`);
         return apiId;
       };
       const createdEntryFor = (command: MainCreateCommand | FeeCreateCommand, apiId: number, status: string): WiseCreatedEntry => ({
@@ -1488,19 +1514,13 @@ async function runWiseImport(
             },
           });
           try {
-            clearRuntimeCaches();
-            const freshTransactions = await api.transactions.listAll();
-            const createdTransaction = freshTransactions.find(transaction => transaction.id === apiId);
-            if (!createdTransactionMatchesApprovedPayload(createdTransaction, apiId, command.create_payload)) {
-              throw new Error(`Stale created transaction precondition: fee transaction ${apiId} is missing or changed before confirmation`);
-            }
-            await recheckDrafts(command, freshTransactions);
             // A non-EUR fee is confirmed with the server's own EUR base
             // amount (distribution amounts are base EUR), read back after the
             // create; it must equal the plan's round(fee / rate, 2) to the
             // cent, else the row stays in PROJECT for the owner.
             let distribution = command.confirmation_distribution;
             if (command.fx !== undefined) {
+              clearRuntimeCaches();
               const stored = await api.transactions.get(apiId);
               const baseAmount = stored?.id === apiId ? stored.base_amount : undefined;
               if (typeof baseAmount !== "number" || !Number.isFinite(baseAmount) ||
@@ -1515,7 +1535,12 @@ async function runWiseImport(
               }
               distribution = (distribution ?? []).map(entry => ({ ...entry, amount: roundMoney(baseAmount) }));
             }
-            await guardWiseLeg(command, "fee", freshTransactions);
+            const freshTransactions = await readWiseLeg(command, "fee");
+            const createdTransaction = freshTransactions.find(transaction => transaction.id === apiId);
+            if (!createdTransactionMatchesApprovedPayload(createdTransaction, apiId, command.create_payload)) {
+              throw new Error(`Stale created transaction precondition: fee transaction ${apiId} is missing or changed before confirmation`);
+            }
+            guardTransactionIdentity(command, freshTransactions, apiId);
             await api.transactions.confirm(apiId, distribution);
             successfulCommands.add(command.row_key);
             logAudit({
@@ -1544,6 +1569,7 @@ async function runWiseImport(
             skipped.push({
               wise_id: command.wise_id,
               reason: `Fee confirmation failed: ${errorMessage}`,
+              failed_step: "confirm", draft_id: apiId,
               ...(error instanceof ReviewedDraftConflict ? { reviewed_draft_conflict_id: error.wiseId } : {}),
               kind: "error",
               ...(accountBindingRefusal(error) ? { review_reason: accountBindingRefusal(error) } : {}),
@@ -1560,12 +1586,10 @@ async function runWiseImport(
           const apiId = command.depends_on ? runtimeIds.get(command.depends_on) : undefined;
           if (apiId === undefined) throw new Error("Inter-account command dependency returned no transaction ID");
           let clientUpdated = false;
-          try {
+          const guardInterAccount = async () => {
             clearRuntimeCaches();
-            const [freshTransactions, freshJournals] = await Promise.all([
-              api.transactions.listAll(),
-              api.journals.listAllWithPostings(),
-            ]);
+            const freshJournals = await api.journals.listAllWithPostings();
+            const freshTransactions = await api.transactions.listAll();
             await recheckDrafts(command, freshTransactions, freshJournals);
             const currentTransaction = freshTransactions.find(transaction => transaction.id === apiId);
             const parentCreateCommand = commands.find((candidate): candidate is MainCreateCommand =>
@@ -1574,7 +1598,7 @@ async function runWiseImport(
             if (!parentCreateCommand || !createdTransactionMatchesApprovedPayload(
               currentTransaction,
               apiId,
-              parentCreateCommand.create_payload,
+              clientUpdated ? { ...parentCreateCommand.create_payload, ...command.client_update } : parentCreateCommand.create_payload,
             )) {
               throw new Error(`Stale created transaction precondition: inter-account transaction ${apiId} is missing or changed before confirmation`);
             }
@@ -1625,9 +1649,14 @@ async function runWiseImport(
             // Checked again at the confirm (first before the main create).
             const drift = sourceRow === undefined ? undefined : counterpartDrift(sourceRow, command, freshTransactions, freshJournals);
             if (drift !== undefined) throw new Error(drift);
+            guardTransactionIdentity(parentCreateCommand, freshTransactions, apiId);
+          };
+          try {
+            await guardInterAccount();
             if (command.client_update) {
               await api.transactions.update(apiId, command.client_update);
               clientUpdated = true;
+              await guardInterAccount();
             }
             if (!command.confirmation_distribution) throw new Error("Inter-account confirmation distribution is missing");
             await api.transactions.confirm(apiId, command.confirmation_distribution);
@@ -1660,6 +1689,7 @@ async function runWiseImport(
             skipped.push({
               wise_id: command.wise_id,
               reason: `Inter-account confirmation failed: ${errorMessage}`,
+              failed_step: "confirm", draft_id: apiId,
               ...(error instanceof ReviewedDraftConflict ? { reviewed_draft_conflict_id: error.wiseId } : {}),
               kind: "error",
               ...(accountBindingRefusal(error) ? { review_reason: accountBindingRefusal(error) } : {}),
@@ -1688,10 +1718,29 @@ async function runWiseImport(
           // skip/failure would invite a re-run that double-books, and carrying
           // on would build later commands on an unknown state — so stop here,
           // like the CAMT importer, and name every command left unattempted.
+          const transactionId = command.action === "inter_account"
+            ? command.depends_on && runtimeIds.get(command.depends_on)
+            : runtimeIds.get(command.row_key);
+          if (transactionId && command.action === "fee_create_and_confirm") {
+            created.push({ ...createdEntryFor(command, transactionId, "confirmation_unknown"),
+              booked_currency: command.booked_currency });
+          } else if (transactionId && command.action === "inter_account") {
+            const status = err.operation === "update" ? "client_update_unknown" : "confirmation_unknown";
+            const entry = created.find(row => row.api_id === transactionId);
+            if (entry) entry.status = status;
+            interAccountResults.push({ api_id: transactionId, wise_id: command.wise_id,
+              amount: command.booked_amount, status, ownership_basis: command.ownership_basis });
+          }
+          logAudit({ tool: "import_wise_transactions", action: "MUTATION_INDETERMINATE", entity_type: "transaction",
+            ...(transactionId ? { entity_id: transactionId } : {}),
+            summary: "Wise import stopped after an uncertain bank write.",
+            details: { operation: err.operation, wise_id: command.wise_id, automatic_retry_forbidden: true } });
           skipped.push({
             wise_id: command.wise_id,
+            outcome_unknown: true,
+            ...(transactionId ? { transaction_id: transactionId } : {}),
             reason: `Outcome unknown (${command.action}): the API call for Wise row ${command.wise_id} may or may not have been applied. ` +
-              "Import stopped; verify with list_transactions / list_journals before re-running.",
+              `Import stopped. Check ${transactionId ? "transaction " + transactionId : "bank transactions"} and journals before any new plan. Never retry automatically.`,
             kind: "error",
           });
           for (const remaining of commands.slice(commands.indexOf(command) + 1)) {
@@ -1707,6 +1756,7 @@ async function runWiseImport(
         skipped.push({
           wise_id: command.wise_id,
           reason: err instanceof Error ? err.message : String(err),
+          failed_step: "create",
           kind: "error",
         });
       }

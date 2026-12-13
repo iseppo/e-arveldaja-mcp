@@ -51,8 +51,11 @@ import {
 } from "../lightyear/journal-matching.js";
 import {
   canonicalPoolPostings,
+  conflictsWithLoggedEvent,
   deletedCheckpointFailure,
   defaultUsdPoolStore,
+  eventJournalGuidance,
+  insertPoolEvent,
   journalMatchesPoolRecord,
   lightyearAccountFromFileName,
   poolConnectionIdentity,
@@ -70,6 +73,7 @@ import {
   type OpeningReplaySummary,
   type PoolKey,
   type UsdPoolCheckpoint,
+  type UsdPoolEvent,
   type UsdPoolStore,
 } from "../lightyear/usd-pool.js";
 import { LockBusyError } from "../file-lock.js";
@@ -335,6 +339,8 @@ export interface LightyearPendingDuplicateJournal {
   snapshot_mismatch?: LightyearPendingDuplicateMismatch;
   /** Held for manual review and excluded from every approval list. */
   confirmation_blocked?: true;
+  /** Original journal to reconcile when a draft disagrees with pool history. */
+  recorded_journal_id?: number;
 }
 
 export type LightyearPendingDuplicateMismatch = "registered_since_listing" | "deleted_since_listing" | "reference_changed" | "journal_id_changed";
@@ -366,6 +372,8 @@ export async function loadPendingDuplicateJournals(
   // A retry can have no new pool commands. Check persisted intents even
   // then, including those from another pool on this same connection.
   const unresolved = new Set<string>();
+  const loggedByRef = new Map<string, UsdPoolEvent>();
+  const loggedById = new Map<number, UsdPoolEvent>();
   const retryIds = new Map<string, number>();
   let unreadable = false;
   try {
@@ -382,7 +390,12 @@ export async function loadPendingDuplicateJournals(
       }
     }
     for (const record of store.read() ?? []) {
-      if (record.record === "event" && record.state === "intent") unresolved.add(record.document_number);
+      if (record.record !== "event") continue;
+      if (record.state === "intent") unresolved.add(record.document_number);
+      else {
+        loggedByRef.set(record.ref, record);
+        if (record.journal_id !== null) loggedById.set(record.journal_id, record);
+      }
     }
   } catch (error) {
     if (error instanceof LockBusyError) throw error;
@@ -391,14 +404,15 @@ export async function loadPendingDuplicateJournals(
   let budget = PENDING_DUPLICATE_DETAIL_LIMIT;
   const out: LightyearPendingDuplicateJournal[] = [];
   for (const { reference, journal } of matches) {
-    if (preview && !preview.includeAll && !unreadable && !retryIds.has(String(journal.document_number)) &&
+    const logged = loggedByRef.get(reference) ?? loggedById.get(journal.id as number);
+    if (preview && !preview.includeAll && !logged && !unreadable && !retryIds.has(String(journal.document_number)) &&
         !unresolved.has(`LY:${reference}`) && !unresolved.has(String(journal.document_number))) continue;
     // Every field of an entry comes from ONE snapshot: the list entry when it
     // already carries postings, otherwise the journal's current detail. A
     // detail that no longer is an unregistered draft claiming `reference` is
     // held rather than shown with the list entry's identity.
     let snapshot: Journal = journal;
-    let detailed: Journal | undefined = !retryIds.has(String(journal.document_number)) && journal.postings?.length ? journal : undefined;
+    let detailed: Journal | undefined = !logged && !retryIds.has(String(journal.document_number)) && journal.postings?.length ? journal : undefined;
     let mismatch: LightyearPendingDuplicateMismatch | undefined;
     if (detailed === undefined && budget > 0) {
       budget--;
@@ -415,8 +429,11 @@ export async function loadPendingDuplicateJournals(
         else if (!matchJournalsByRef([detailed], lookups).some(m => m.reference === reference)) mismatch = "reference_changed";
       }
     }
+    const historyMismatch = logged && (!detailed || mismatch || logged.ref !== reference ||
+      conflictsWithLoggedEvent(logged, journal, "list") || conflictsWithLoggedEvent(logged, detailed, "detail"));
     out.push({
       ...draftSnapshot(journal.id as number, reference, snapshot, mismatch === undefined ? detailed : undefined, mismatch),
+      ...(historyMismatch ? { confirmation_blocked: true as const, recorded_journal_id: logged.journal_id ?? undefined } : {}),
       ...(unreadable || unresolved.has(`LY:${reference}`) || unresolved.has(String(snapshot.document_number)) ||
         (retryIds.has(String(journal.document_number)) && (!detailed || mismatch))
         ? { confirmation_blocked: true as const } : {}),
@@ -667,23 +684,25 @@ async function executeLightyearJournalCommands<C extends {
         createdByIndex.set(index, { status: "failed" });
         return { outcome: "failed", error_code: "usd_pool_source_unbound", mutation_occurred: false };
       }
-      if (poolEvent && params.pool && poolEvent.source_evidence) {
-        // Journal-free conversion_out: no external write, so no intent stage — written once as committed.
+      if (poolEvent && params.pool) {
+        // Journal-free conversions commit in one step. All other events
+        // must reserve a fresh intent before the first external write.
         try {
-          params.pool.store.upsert([{ ...poolEvent, postings: [], state: "committed", journal_id: null, recorded_at: new Date().toISOString() }]);
+          const inserted = insertPoolEvent(params.pool.store, {
+            ...poolEvent, postings: poolEvent.source_evidence ? [] : postings,
+            state: poolEvent.source_evidence ? "committed" : "intent", journal_id: null, recorded_at: new Date().toISOString(),
+          });
+          if (!inserted) {
+            createdByIndex.set(index, { status: "failed" });
+            return { outcome: "failed", error_code: "usd_pool_event_mismatch", mutation_occurred: false };
+          }
         } catch {
           createdByIndex.set(index, { status: "failed" });
           return { outcome: "failed", error_code: "usd_pool_intent_write_failed", mutation_occurred: false };
         }
-        createdByIndex.set(index, { status: "recorded" });
-        return { outcome: "completed" };
-      }
-      if (poolEvent && params.pool) {
-        try {
-          params.pool.store.upsert([{ ...poolEvent, state: "intent", journal_id: null, recorded_at: new Date().toISOString() }]);
-        } catch {
-          createdByIndex.set(index, { status: "failed" });
-          return { outcome: "failed", error_code: "usd_pool_intent_write_failed", mutation_occurred: false };
+        if (poolEvent.source_evidence) {
+          createdByIndex.set(index, { status: "recorded" });
+          return { outcome: "completed" };
         }
       }
       let outcome;
@@ -787,7 +806,7 @@ function sandboxResultRow<T extends Record<string, unknown>>(row: T): T {
  */
 export interface LightyearDraftConfirmationFields {
   blocked_journal_ids?: number[];
-  blocked_journals?: Array<{ journal_id: number; confirmation_blocked: true; reference?: string; document_number?: string | null; effective_date?: string; approved_effective_date?: string; postings?: LightyearPendingDuplicateJournal["postings"] }>;
+  blocked_journals?: Array<{ journal_id: number; recorded_journal_id?: number; confirmation_blocked: true; reference?: string; document_number?: string | null; effective_date?: string; approved_effective_date?: string; postings?: LightyearPendingDuplicateJournal["postings"] }>;
   unconfirmed_journal_ids?: number[];
   pending_duplicate_journal_ids?: number[];
   pending_duplicate_journals?: LightyearPendingDuplicateJournal[];
@@ -820,6 +839,10 @@ export function draftConfirmationFields(
   if (blocked.size > 0) {
     parts.push(`Journal IDs ${[...blocked].join(", ")} require manual review. Read each with get_journal and compare against the approved posting. Retry the preview. Do not recreate or confirm until USD pool verification succeeds and the owner separately approves confirmation.`);
   }
+  const recordedIds = new Set(opts.pendingDuplicates?.flatMap(draft =>
+    draft.recorded_journal_id !== undefined ? [draft.recorded_journal_id] : []));
+  if (recordedIds.size === 1) parts.push(eventJournalGuidance([...recordedIds][0]!));
+  if (recordedIds.size > 1) parts.push(`Reconcile the original USD pool journals (${[...recordedIds].join(", ")}) and all later postings. Do not edit history manually.`);
   if (createdIds.length > 0) {
     parts.push(`${createdIds.length} journal entr${createdIds.length === 1 ? "y was" : "ies were"} created as DRAFTS. Balances and reports exclude drafts until they are registered — offer the user to confirm them now.`);
   } else if (blocked.size === 0) {

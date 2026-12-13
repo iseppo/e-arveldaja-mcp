@@ -59,7 +59,7 @@ describe("simpleWiseFailureFromCode", () => {
 describe("operation-result handles", () => {
   const wiseData = (reasons: string[]) => ({
     created: [{ status: "created", date: "2026-01-01", amount: 5, api_id: 9 }],
-    skipped: reasons.map(reason => ({ reason, kind: "error" })),
+    skipped: reasons.map(reason => ({ wise_id: "FEE:CARD_TRANSACTION-1", reason, kind: "error" })),
   }) as unknown as WiseImportRenderData;
 
   it("issues a Wise handle only with a plan handle, with status from the error skips", () => {
@@ -71,6 +71,19 @@ describe("operation-result handles", () => {
     expect(store.issue.mock.calls[0]![0]).toMatchObject({ operation: WISE_PLAN_DOMAIN, status: "completed", plan_handle: "plan" });
     issueWiseResultHandle(store, wiseData(["some upstream error"]), "plan");
     expect(store.issue.mock.calls[1]![0].status).toBe("partial");
+    expect(store.issue.mock.calls[1]![0].items[1].data).toMatchObject({
+      item_id: "FEE:CARD_TRANSACTION-1", message: expect.stringMatching(/^<<UNTRUSTED_OCR_START:.*\nsome upstream error\n/),
+    });
+  });
+
+  it("keeps an uncertain Wise fee and its transaction ID in the result handle", () => {
+    const store = { issue: vi.fn().mockReturnValue("H") };
+    const data = wiseData(["unknown"]);
+    Object.assign(data.skipped[0]!, { transaction_id: 9, outcome_unknown: true });
+    issueWiseResultHandle(store, data, "plan");
+    const result = store.issue.mock.calls[0]![0];
+    expect(result.status).toBe("indeterminate");
+    expect(result.items[1].data).toMatchObject({ status: "unknown", id: 9, code: "mutation_indeterminate" });
   });
 
   it("issues a CAMT handle with indeterminate status after an indeterminate stop", () => {

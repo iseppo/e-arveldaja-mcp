@@ -13,6 +13,8 @@ import { HttpError, isNotFoundHttpError } from "../../http-client.js";
 import { MutationIndeterminateError, classifyMutationFailure, isMutationIndeterminate } from "../../mutation-outcome.js";
 import {
   getNormalizedNetworkCause,
+  clientWriteBaseline,
+  matchesClientWrite,
   LinkedInvoiceClientMismatchError,
   LinkedInvoiceClientsAmbiguousError,
   TransactionClientChangedError,
@@ -482,6 +484,13 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     ),
   }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_review_acknowledged, equity_exception_handle }) => {
     const dist = distributions ? parseTransactionDistributions(distributions) : undefined;
+    if (clients_id !== undefined && reassign_client_to_invoice === true) {
+      return toolError({
+        category: "client_conflict",
+        error: "Choose one client source before confirming.",
+        next_action: "Use clients_id for an explicit client or omit it to reassign to the linked invoice's client.",
+      });
+    }
     if (dist && dist.some(d => d.related_table === "accounts")) {
       const [accounts, accountDimensions] = await Promise.all([
         api.readonly.getAccounts(),
@@ -595,18 +604,19 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     // replace_client runs its client write, readback, registration and rollback under the
     // transaction's confirm lock, so an overlapping confirm cannot swap the client in between (Astra full2 C1).
     const clientWriteAndConfirm = async () => {
-      // Value to write back if the confirm fails after clients_id was written
-      // (`undefined` = nothing was written, so nothing to roll back).
-      let clientsIdRollback: number | null | undefined;
+      let baseline: ReturnType<typeof clientWriteBaseline> | undefined;
+      const clientConflict = (fresh: Transaction | undefined) => toolError({
+        error: `Transaction ${id} changed or could not be verified after setting its client. No rollback was attempted.`,
+        category: "client_conflict", transaction_clients_id: fresh?.clients_id ?? null,
+        requested_clients_id: clients_id, automatic_retry_forbidden: true,
+        next_action: `Check transaction ${id} and its journal before retrying.`,
+      });
       if (clients_id) {
         // The client decides the journal's client: read it live, not from the per-id cache.
         api.transactions.invalidateListCache();
         const tx = await api.transactions.get(id);
-        if (!tx.clients_id) {
-          await api.transactions.update(id, { clients_id } as Partial<Transaction>);
-          clientsIdRollback = null;
-        } else if (tx.clients_id !== clients_id && reassign_client_to_invoice !== true) {
-          if (replace_client !== true) {
+        if (tx.clients_id !== clients_id) {
+          if (tx.clients_id && replace_client !== true) {
             return toolError({
               error: "Transaction already has a different client",
               category: "client_conflict",
@@ -625,23 +635,23 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
               next_action: `Freshly read transaction ${id} and its journal before retrying.`,
             });
           }
+        }
+        // Even a matching client is an explicit requirement for registration.
+        try {
+          baseline = clientWriteBaseline(id, tx);
+        } catch (error) {
+          if (error instanceof TransactionMaterialDriftError) return toolError(error);
+          throw error;
+        }
+        if (baseline.clients_id !== clients_id) {
           await api.transactions.update(id, { clients_id } as Partial<Transaction>);
           api.transactions.invalidateListCache();
-          const fresh = await api.transactions.get(id);
-          if (fresh.clients_id !== clients_id) {
-            await api.transactions.update(id, { clients_id: tx.clients_id } as Partial<Transaction>);
-            return toolError({
-              error: `Transaction ${id} clients_id read back as ${String(fresh.clients_id)} after replacing it with ` +
-                `${clients_id}; the previous client was written back and nothing was confirmed`,
-              category: "client_conflict",
-              transaction_clients_id: tx.clients_id,
-              requested_clients_id: clients_id,
-              next_action: `Freshly read transaction ${id} before retrying.`,
-            });
+          const fresh = await api.transactions.get(id).catch(() => undefined);
+          if (!matchesClientWrite(baseline, clients_id, fresh)) return clientConflict(fresh);
+          if (tx.clients_id) {
+            clientsIdBefore = tx.clients_id;
+            clientsIdAfter = clients_id;
           }
-          clientsIdRollback = tx.clients_id;
-          clientsIdBefore = tx.clients_id;
-          clientsIdAfter = clients_id;
         }
       }
 
@@ -651,11 +661,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       try {
         // Only pass options on the opt-in path so the default call shape stays
         // exactly what it was.
-        const confirmed = reassign_client_to_invoice === true || passEquityApproval || clientsIdAfter !== undefined
+        const confirmed = reassign_client_to_invoice === true || passEquityApproval || baseline !== undefined
           ? await api.transactions.confirm(id, dist, {
             ...(reassign_client_to_invoice === true ? { reassignClientToInvoice: true } : {}),
             // A replaced client is bound: register only while the approved client is still on the row.
-            ...(clientsIdAfter !== undefined ? { expectedClientsId: clients_id } : {}),
+            ...(baseline !== undefined ? { expectedClientsId: clients_id, clientWriteBaseline: baseline } : {}),
             ...(passEquityApproval ? {
               equityApproval: {
                 shareCapitalChangeConfirmed: share_capital_change_confirmed,
@@ -681,9 +691,12 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             next_action: `Freshly read transaction ${id} before retrying.`,
           });
         }
-        if (clientsIdRollback !== undefined && !isMutationIndeterminate(error)) {
+        if (baseline && clients_id && baseline.clients_id !== clients_id && !isMutationIndeterminate(error)) {
+          api.transactions.invalidateListCache();
+          const fresh = await api.transactions.get(id).catch(() => undefined);
+          if (!matchesClientWrite(baseline, clients_id, fresh)) return clientConflict(fresh);
           try {
-            await api.transactions.update(id, { clients_id: clientsIdRollback } as Partial<Transaction>);
+            await api.transactions.update(id, { clients_id: baseline.clients_id } as Partial<Transaction>);
           } catch (cleanupError) {
             // update() goes through BaseResource.mutate, so an ambiguous cleanup
             // normally arrives already classified as MutationIndeterminateError;
@@ -718,7 +731,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         throw error;
       }
     };
-    const outcome = clients_id !== undefined && replace_client === true
+    const outcome = clients_id !== undefined
       ? await api.transactions.withConfirmLock(id, clientWriteAndConfirm)
       : await clientWriteAndConfirm();
     if (!("confirmed" in outcome)) return outcome;

@@ -888,6 +888,10 @@ describe("reading create serialisation (§5.2a)", () => {
     });
     const timedOut = await create(w, file, first.planHandle!);
     expect(timedOut).toMatchObject({ ok: false, error: { code: "reading_create_indeterminate" } });
+    expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({
+      action: "MUTATION_INDETERMINATE", entity_type: "purchase_invoice",
+      details: expect.objectContaining({ automatic_retry_forbidden: true }),
+    }));
 
     // A handle issued before the timeout holds inside the lock.
     expect(heldCodes(await create(w, file, queued.planHandle!))).toEqual(["reading_create_indeterminate"]);

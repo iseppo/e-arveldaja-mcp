@@ -35,6 +35,14 @@ function cleanRow(index: number): WiseRow {
   };
 }
 
+it("keeps an uncertain write visible when earlier failures exhaust the response budget", () => {
+  const data = makeData(180, "EXECUTED", 180);
+  Object.assign(data.skipped[179]!, { outcome_unknown: true, transaction_id: 501 });
+  const { summary } = renderWiseImportCompact({ data });
+  expect(summary.blockers?.[0]?.message).toContain("transaction 501");
+  expect(summary.message).toContain("Never retry automatically");
+});
+
 it("keeps bank-account refusal guidance and upstream detail in guided execution blockers", () => {
   const data = makeData(1, "EXECUTED", 1);
   const detail = wrapUntrustedOcr("The account 8412 has not been allowed to be reconciled ([8411, 8413])!")!;
@@ -657,7 +665,17 @@ describe("Wise acknowledged_journal_holds round trip (compact and full)", () => 
     data.acknowledgedHolds = acknowledgement;
     const released = renderWiseImportCompact({ data }).summary.warnings?.find(w => w.code === "wise_acknowledged_hold_released")?.message ?? "";
     expect(released).not.toContain("confirmed normally");
-    expect(released).toContain("any other row stays unconfirmed");
+    expect(released).toContain("unconfirmed");
+    expect(released).not.toContain("fee");
+  });
+
+  it("explains automatic fee confirmation for an acknowledged split card fee", () => {
+    const data = makeData(1);
+    data.acknowledgedHolds = [{ wise_id: "CARD_TRANSACTION-1", journal_ids: [950] }];
+    data.commands = [{ action: "fee_create_and_confirm", wise_id: "FEE:CARD_TRANSACTION-1:EUR-2" } as WiseImportCommand];
+    const released = renderWiseImportCompact({ data }).summary.warnings?.find(w => w.code === "wise_acknowledged_hold_released");
+    expect(released?.message).toContain("automatically confirm");
+    expect(released?.message).toContain("fee");
   });
 
   it("guided counts.inter_account counts planned confirmations in both modes, excluding already-journalized results", () => {

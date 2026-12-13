@@ -1005,6 +1005,23 @@ describe("M3 material boundary matrix", () => {
     if(!result.ok)throw new Error(result.error.code);
     expect(result.value.results[0]).toMatchObject({status:"needs_review",created_invoice:{id:555,confirmed:true},bank_partial:{mutation_occurred:true,register_attempted:false,known_objects:[{entity_type:"transaction",entity_id:42,outcome:"updated"}],client_update:{from:99,to:7,outcome:"updated"}}});
   });
+  it.each(["confirm", "rollback"] as const)("holds an uncertain bank %s without claiming no link", async operation => {
+    const error = new MutationIndeterminateError({ operation, entity: "transaction", entityId: 42,
+      businessKey: "transaction:42", affectedCaches: ["/transactions"], cause: new Error("lost reply"), nextAction: "Inspect" });
+    const { result, a } = await scenario("never", {}, error);
+    if (!result.ok) throw new Error(result.error.code);
+    expect(a.transactions.confirm).toHaveBeenCalledTimes(1);
+    const row = result.value.results[0]!;
+    expect(row).toMatchObject({ status: "needs_review", created_invoice: { id: 555, confirmed: true },
+      bank_partial: { transaction_id: 42, register_attempted: true, automatic_retry_forbidden: true } });
+    expect(row.bank_match?.linked).toBeUndefined();
+    const { summary } = renderReceiptBatchCompact({ result: result.value, accountsDimensionsId: 100,
+      executionMode: "create_and_confirm", workflowFolderPath: "/receipts" });
+    expect(summary.status).toBe("partial");
+    expect(summary.blockers).toContainEqual(expect.objectContaining({ code: "mutation_indeterminate", message: expect.stringContaining("transaction 42") }));
+    expect(JSON.stringify(summary)).not.toContain("retained unlinked");
+  });
+
   it("retains uncertain client-update evidence without claiming a register attempt",async()=>{
     const error=new MutationIndeterminateError({operation:"update",entity:"transaction",entityId:42,businessKey:"transaction:42",affectedCaches:["/transactions"],cause:new Error("lost update"),nextAction:"Read transaction"});
     const {result}=await scenario("never",{},error,{clients_id:null});
@@ -1263,6 +1280,11 @@ describe("receipt batch typed operation", () => {
     expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
     expect(spies.discardCreatedInvoice).toHaveBeenCalledWith(555, expect.stringMatching(/^[a-f0-9]{64}$/));
     expect(spies.invalidate).not.toHaveBeenCalled();
+    const compact = renderReceiptBatchCompact({ result: outcome.value, accountsDimensionsId: 1, executionMode: "create", workflowFolderPath: "/receipts" });
+    expect(compact.summary.blockers).toContainEqual(expect.objectContaining({
+      code: "receipt_creation_partial", item_id: "invoice-555",
+      creation_partial: expect.objectContaining({ cleanup: "deleted", automatic_retry_forbidden: true }),
+    }));
     expect(outcome.value.results[0]!.notes.join(" ")).toContain("Deleted unconfirmed created purchase invoice 555");
     expect(outcome.value.results[0]!.status).toBe("failed");
   });
@@ -1277,12 +1299,15 @@ describe("receipt batch typed operation", () => {
     });
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("runBatch failed");
-    // Created exactly once, confirmation attempted exactly once, then compensated
-    // (status-aware discard) and reported — no second create/confirm.
+    // A delayed registration can commit after the next read. Preserve the draft.
     expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
     expect(spies.confirmWithTotals).toHaveBeenCalledTimes(1);
-    expect(spies.discardCreatedInvoice).toHaveBeenCalledTimes(1);
-    expect(outcome.value.results[0]!.status).toBe("failed");
+    expect(spies.discardCreatedInvoice).not.toHaveBeenCalled();
+    expect(outcome.value.results[0]).toMatchObject({
+      status: "needs_review",
+      creation_partial: { created_invoice_id: 555, cleanup: "not_attempted", automatic_retry_forbidden: true },
+    });
+    expect(outcome.value.results[0]?.created_invoice?.confirmed).toBeUndefined();
   });
 });
 

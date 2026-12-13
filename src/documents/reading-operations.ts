@@ -1266,6 +1266,12 @@ class ReadingDocumentOperations {
             return documentCreationFailure("invoice_creation_failed", error);
           }
           if (isAmbiguousPostCreateFailure(error)) {
+            // This branch consumes the exception before the tool-level mutation audit.
+            logAudit({
+              tool: "process_accounting_document", action: "MUTATION_INDETERMINATE", entity_type: "purchase_invoice",
+              summary: "Purchase invoice creation outcome unknown. Check e-arveldaja before any retry.",
+              details: { reading_path: true, operation: "create", automatic_retry_forbidden: true },
+            });
             const marker = this.addMarker(key, {
               supplierClientId: plan.supplier_client_id, invoiceNumber: final.invoice_number, gross: final.gross, invoiceDate: final.invoice_date, sourceSha256: plan.source_sha256,
             });

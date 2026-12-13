@@ -1970,6 +1970,20 @@ describe("reconcile_inter_account_transfers", () => {
       expect(api.transactions.delete).not.toHaveBeenCalled();
     });
 
+    it.each(["outgoing", "incoming"] as const)("holds contradictory signed C/C legs when keeping %s", async keep_side => {
+      for (const [payee, payer] of [["EE11AAAA", "EE11AAAA"], ["EE862200000000000003", null]] as const) {
+        const source = camtSigned({ ...outAtoB, bank_account_no: payee, description: "[e-arveldaja-mcp:camt dir=DBIT]" });
+        const mirror = camtSigned({ ...outAtoB, id: 2, accounts_dimensions_id: 22, bank_account_no: payer,
+          description: "[e-arveldaja-mcp:camt dir=CRDT]" });
+        const { handler, api } = setupInterAccountTool({ transactions: [source, mirror], bankAccounts: threeAccounts.slice(0, 2) });
+        const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ keep_side })).content[0].text);
+        await handler({ execute: true, plan_handle: dry.plan_handle, keep_side });
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(dry.ambiguous_pairs).toContainEqual(expect.objectContaining({ code: "counterpart_lacks_own_origin" }));
+      }
+    });
+
     function unrelatedSignedRows(iban: string | null) {
       const supplier = camtSigned({
         ...outAtoB, amount: 700, bank_account_no: iban, bank_account_name: "Supplier AS", clients_id: 5,
@@ -5060,6 +5074,14 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
     // Live 2026-10-30: guided had no delete_transaction, so proposed mirrors
     // could not be acted on. The opt-in flag binds them into the plan.
     describe("delete_proposed_mirrors (opt-in)", () => {
+      it("holds the mirror when the registered transaction names a third company account", async () => {
+        const { handler, api } = setup([counterpart({ bank_account_no: "EE999999999999999999" }), camtRow(5002)]);
+        const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ delete_proposed_mirrors: true })).content[0]!.text);
+        await handler({ delete_proposed_mirrors: true, execute: true, plan_handle: dry.plan_handle });
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+        expect(proposals(dry)).toHaveLength(0);
+      });
+
       it("binds the proposed mirror into the plan and deletes exactly it at execute", async () => {
         const { handler, api } = setup([counterpart(), camtRow(5002)]);
         const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ delete_proposed_mirrors: true })).content[0]!.text);

@@ -4,24 +4,10 @@ import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals } from "../api/pu
 import { expectedPurchaseItems } from "./expected-purchase-items.js";
 import { applyPurchaseItemStructuralDefaults, classifyNonVatInvoiceForm } from "../tools/purchase-vat-defaults.js";
 import { parseVatRateDropdown, roundMoney } from "../money.js";
+import { asNumber, READBACK_MONEY_FIELDS, READBACK_NUMERIC_FIELDS } from "../purchase-invoice-readback-numbers.js";
 
 /** sha256 of the canonical created draft (§5.5): what the owner approved and confirm compares before register. */
 export { draftFingerprint } from "../purchase-invoice-draft-fingerprint.js";
-
-/** Money fields: compared as numbers within half a cent (a numeric string reads as its number). */
-const READBACK_MONEY_FIELDS: ReadonlySet<string> = new Set([
-  "net_price", "vat_price", "gross_price", "base_net_price", "base_vat_price", "base_gross_price",
-  "total_net_price", "unit_net_price", "base_total_net_price", "vat_amount", "project_no_vat_gross_price",
-]);
-/** Other numeric fields (rates, quantities, day counts, ids): compared as exact numbers, a numeric string read as its number. */
-const READBACK_NUMERIC_FIELDS: ReadonlySet<string> = new Set([
-  "currency_rate", "vat_rate", "overdue_charge", "amount", "term_days",
-  "clients_id", "subclients_id", "liability_accounts_id", "liability_accounts_dimensions_id", "cash_accounts_id", "cash_accounts_dimensions_id",
-  "cl_purchase_articles_id", "purchase_accounts_id", "purchase_accounts_dimensions_id", "vat_accounts_id", "vat_accounts_dimensions_id",
-  "cl_vat_articles_id", "cl_fringe_benefits_id", "reversed_vat_id", "products_id", "projects_project_id", "projects_location_id", "projects_person_id",
-]);
-
-const asNumber = (value: unknown) => (typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value.trim()) ? Number(value) : value);
 
 /**
  * Field-aware equality: money within half a cent, other numeric fields exact, and every other field (invoice number,

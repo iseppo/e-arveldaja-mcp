@@ -83,18 +83,6 @@ export function approvalDigest(snapshot: unknown): string {
   return sha256(JSON.stringify(canonicalize(snapshot)));
 }
 
-export function transactionCommandExists(
-  command: MainCreateCommand | FeeCreateCommand,
-  transactions: Awaited<ReturnType<ApiContext["transactions"]["listAll"]>>,
-): boolean {
-  const live = transactions.filter(isNonVoidTransaction);
-  const wiseTag = `WISE:${command.wise_id}`;
-  // No signature fallback: an untagged stored row (e.g. one entered by hand)
-  // is not this command's identity. The projection reports it as the advisory
-  // wise_untagged_ledger_match; it never silently suppresses the create.
-  return live.some(transaction => transaction.description?.startsWith(`${wiseTag} `) || transaction.description === wiseTag);
-}
-
 export function createdTransactionMatchesApprovedPayload(
   transaction: Awaited<ReturnType<ApiContext["transactions"]["listAll"]>>[number] | undefined,
   apiId: number,
@@ -455,7 +443,13 @@ export function wiseFeeDocumentNumber(legId: string): string {
  * (Astra verify3 M2); another currency's suffix is another leg. */
 export function labelledAsSameTransferFee(journal: Journal, row: WiseRow): boolean {
   const label = normalizeReference(journal.document_number).toUpperCase();
-  const match = label === "" ? undefined : matchWiseLegTag(label, `WISE:FEE:${row.id.toUpperCase()}`);
+  return matchesWiseLegIdentity(label, row, "fee");
+}
+
+/** Split numbering depends on the export. An unsuffixed tag cannot prove
+ * another movement, and the suffix currency always describes the main leg. */
+export function matchesWiseLegIdentity(tag: string, row: WiseRow, kind: "main" | "fee"): boolean {
+  const match = matchWiseLegTag(tag.toUpperCase(), `WISE:${kind === "fee" ? "FEE:" : ""}${row.id.toUpperCase()}`);
   return match !== undefined && (match.suffixCurrency === undefined || match.suffixCurrency === bookedCurrencyForWiseRow(row));
 }
 
@@ -2275,8 +2269,9 @@ export function nonTransferFeeJournalIds(
   { journalSnapshot, wiseSideIndex, knownWiseLabels, existingTx, accountsDimensionsId }:
     Pick<FeeEvidence, "journalSnapshot" | "wiseSideIndex" | "knownWiseLabels" | "existingTx" | "accountsDimensionsId">,
 ): number[] {
-  const taggedWiseRegistration = (journal: Journal) => journal.operation_type === "TRANSACTION" && existingTx.some(tx =>
-    tx.id === journal.operations_id && tx.accounts_dimensions_id === accountsDimensionsId && tx.description?.startsWith("WISE:"));
+  const otherTaggedRegistration = (journal: Journal) => journal.operation_type === "TRANSACTION" && existingTx.some(tx =>
+    tx.id === journal.operations_id && tx.accounts_dimensions_id === accountsDimensionsId && tx.description?.startsWith("WISE:") &&
+    !matchesWiseLegIdentity(tx.description.split(/\s/, 1)[0]!, row, "fee"));
   // A split ID's generated leg (FEE:<id>:<CCY>) is also matched by the unsuffixed fee reference
   // (WISE:FEE:<id>): it cannot say which leg's fee it books, so every fee leg of the ID is held (Astra rr1 C2).
   const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])
@@ -2287,7 +2282,7 @@ export function nonTransferFeeJournalIds(
   // evidence (Astra full2 C2). A fee label on it still holds, through identityIds below.
   const amountEvidence = wiseLegEvidence(wiseSideIndex, feeLeg, journal =>
     !labelledAsThisFee(journal) && (
-      labelledWithOtherWiseId(journal, row, knownWiseLabels) || taggedWiseRegistration(journal) ||
+      labelledWithOtherWiseId(journal, row, knownWiseLabels) || otherTaggedRegistration(journal) ||
       (journal.id !== undefined && ownJournals.has(journal.id))));
   const identityIds = journalSnapshot
     .filter(journal => journal.id !== undefined && !journal.is_deleted && (
@@ -2306,7 +2301,7 @@ function applyWiseFeeHolds(
   // fee-only retry after an interrupted import) is held when a journal on the
   // Wise account may already book that fee: one moving the fee out within one
   // day, or one labelled with the fee's or the row's Wise ID. Journals of
-  // another Wise ID, registration journals of stored WISE:-tagged rows and the
+  // another Wise ID, registration journals of distinct WISE:-tagged rows and the
   // row's own exact-label or main registration journal book other movements.
   for (const row of eligible) {
     if (transferDecisions.get(row) !== undefined) continue;

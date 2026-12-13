@@ -1,5 +1,5 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import { eventJournalGuidance, journalMatchesPoolRecord, poolRecordsFor, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
+import { conflictsWithLoggedEvent, eventJournalGuidance, poolRecordsFor, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
 import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
 import { fxOutcomeKey, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
@@ -15,6 +15,7 @@ import { findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } fro
 import type { FxReviewCode, FxReviewReason } from "./fx.js";
 import { USD_POOL_OPENING_WAITING_MESSAGE, usdPoolOpeningDecision } from "./pool-barrier.js";
 import { toPoolStatementRows, withPoolSource } from "./statement-events.js";
+import { poolHoldsForOrdinaryRows } from "./pool-records.js";
 
 /** Inputs of one trades run after its files are read (shared by book_lightyear_trades and the Q5 rebuild). */
 export interface LightyearTradesPlanInput {
@@ -89,6 +90,15 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     for (const conversion of waitingConversions) conversion.review_reason = waiting;
   }
   const poolRefs = new Set(poolTrades.map(t => t.reference));
+  const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(trades
+    .filter(t => !existingRefs.has(t.reference) && !poolRefs.has(t.reference) && t.fx_review_reason === null)
+    .map(t => t.reference)));
+  for (const trade of trades) {
+    const hold = ordinaryHolds.get(trade.reference);
+    if (!hold) continue;
+    trade.fx_review_reason = hold;
+    gainsWarnings.push(fxReviewWarning(trade.reference, hold));
+  }
   const relevantFxWarnings = extraction.warnings.filter(warning => {
     if (skipSet.has(warning.ticker)) { suppressedWarnings.skipped_ticker += 1; return false; }
     if (existingRefs.has(warning.reference)) { suppressedWarnings.already_booked += 1; return false; }
@@ -110,12 +120,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
       if (ownRefCandidates.has(event.ref)) loggedIds.set(event.ref, event.journal_id);
       if (!existingRefs.has(event.ref)) continue;
       const current = journals.get(event.journal_id);
-      if (!current || current.is_deleted || current.document_number !== event.document_number ||
-          (event.effective_date && current.effective_date && String(current.effective_date).slice(0, 10) !== event.effective_date) ||
-          (event.effective_date && event.postings && current.effective_date && current.postings?.length && journalMatchesPoolRecord(current, key, {
-            document_number: event.document_number, broker_net_cents: event.journal_broker_net_cents,
-            postings: event.postings, effective_date: event.effective_date,
-          }) !== "ok")) {
+      if (!current || conflictsWithLoggedEvent(event, current, "list")) {
         gainsWarnings.push(eventJournalGuidance(event.journal_id));
       }
     }

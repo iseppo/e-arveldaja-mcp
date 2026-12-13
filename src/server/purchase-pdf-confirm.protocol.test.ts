@@ -164,8 +164,12 @@ describe("PDF plan failure ownership and consume guards", () => {
       });
     }
     if (mode === "mismatch") {
-      const original = w.fake.purchaseInvoices.get.bind(w.fake.purchaseInvoices);
-      vi.spyOn(w.fake.purchaseInvoices, "get").mockImplementation(async id => ({ ...await original(id), notes: "unexpected" }));
+      const upload = w.fake.purchaseInvoices.uploadDocument.bind(w.fake.purchaseInvoices);
+      vi.spyOn(w.fake.purchaseInvoices, "uploadDocument").mockImplementation(async (...args) => {
+        const result = await upload(...args);
+        w.fake.state.invoices.get(args[0])!.notes = "unexpected";
+        return result;
+      });
     }
     const result = payload(await w.handler("create_purchase_invoice_from_pdf")({ ...sourceArgs(), supplier_client_id: SUPPLIER_ID }));
     expect(result, JSON.stringify(result)).toMatchObject({ confirmation_status: "held", mutation_occurred: true,

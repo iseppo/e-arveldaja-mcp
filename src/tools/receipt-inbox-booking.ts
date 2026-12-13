@@ -644,6 +644,10 @@ export async function createAndMaybeMatchPurchaseInvoice(
         notes,
         status: "failed" as const,
         error: message,
+        creation_partial: {
+          created_invoice_id: createdInvoice.id, mutation_occurred: true, automatic_retry_forbidden: true,
+          cleanup: "deleted", follow_up: describe(error),
+        } as const,
       };
     }
     const cleanupError = discardFailure.error;
@@ -696,8 +700,9 @@ export async function createAndMaybeMatchPurchaseInvoice(
             automatic_retry_forbidden: true } });
         if (error.cleanup === "deleted") logAudit({ tool: "process_receipt_batch", action: "DELETED", entity_type: "purchase_invoice", entity_id: error.invoiceId,
           summary: "Created unconfirmed receipt draft deleted after failed follow-up.", details: { follow_up_failed: true } });
-        return { notes, status: "failed" as const, error: error.message, creation_partial,
-          ...(error.cleanup === "deleted" ? {} : { created_invoice: { id: error.invoiceId, number: invoiceNumber, uploaded_document: false } }) };
+        return { notes, status: error.cleanup === "not_attempted" ? "needs_review" as const : "failed" as const,
+          error: error.message, creation_partial,
+          ...(error.cleanup === "deleted" ? {} : { created_invoice: { id: error.invoiceId, number: invoiceNumber } }) };
       }
       if (error instanceof MutationIndeterminateError) {
         logAudit({ tool: "process_receipt_batch", action: "MUTATION_INDETERMINATE", entity_type: "purchase_invoice",
@@ -831,6 +836,18 @@ export async function createAndMaybeMatchPurchaseInvoice(
       if (error instanceof PurchaseInvoiceDraftVerificationError || error instanceof PurchaseInvoiceTotalsCorrectionError) {
         return heldCreated([error.code], error);
       }
+      if (classifyMutationFailure(error) === "indeterminate") {
+        // A registration can still complete after a timeout and a PROJECT read.
+        // Neither the old draft status nor an immediate cleanup is reliable.
+        notes.push(`Confirmation of invoice ${createdInvoice.id} is uncertain. Check its current status before any further action.`);
+        logAudit({ tool: "process_receipt_batch", action: "MUTATION_INDETERMINATE", entity_type: "purchase_invoice",
+          entity_id: createdInvoice.id, summary: "Invoice confirmation outcome unknown. No cleanup attempted.",
+          details: { automatic_retry_forbidden: true } });
+        return { notes, status: "needs_review",
+          created_invoice: { id: createdInvoice.id, number: createdInvoice.number, uploaded_document: uploadedDocument },
+          creation_partial: { created_invoice_id: createdInvoice.id, mutation_occurred: true,
+            automatic_retry_forbidden: true, cleanup: "not_attempted", follow_up: describe(error) } };
+      }
       return rollbackCreatedInvoice("invoice confirmation failed", error);
     }
   }
@@ -902,13 +919,26 @@ export async function createAndMaybeMatchPurchaseInvoice(
         known_objects: error.known_objects, client_update: error.client_update,
         automatic_retry_forbidden: true, fresh_preview_required: true,
       } };
-      if (error instanceof MutationIndeterminateError && error.entity === "transaction" && error.operation === "update") return {
-        ...heldCreated(["client_update_indeterminate"]), bank_partial: {
-          transaction_id: matchedCandidate.transaction_id, category: "mutation_indeterminate", register_attempted: false,
-          mutation_occurred: false, mutation_may_have_occurred: true, changed_fields: ["clients_id"], known_objects: [], client_update: null,
-          automatic_retry_forbidden: true, fresh_preview_required: true,
-        },
-      };
+      if (error instanceof MutationIndeterminateError && error.entity === "transaction") {
+        const id = matchedCandidate.transaction_id;
+        consumedTransactionIds.add(id);
+        context.purchaseInvoices.push(createdInvoice);
+        notes.push(`Check transaction ${id}, its client and its link to invoice ${createdInvoice.id}. The ${error.operation} outcome is uncertain. Do not retry automatically.`);
+        logAudit({ tool: "process_receipt_batch", action: "MUTATION_INDETERMINATE", entity_type: "transaction",
+          entity_id: id, summary: "Bank link needs reconciliation.",
+          details: { invoice_id: createdInvoice.id, operation: error.operation, automatic_retry_forbidden: true } });
+        return {
+          notes, status: "needs_review",
+          created_invoice: { id: createdInvoice.id, number: createdInvoice.number, status: "CONFIRMED", confirmed: true, uploaded_document: uploadedDocument },
+          bank_match: { candidate: matchedCandidate },
+          bank_partial: {
+            transaction_id: id, category: "mutation_indeterminate", register_attempted: error.operation !== "update",
+            mutation_occurred: false, mutation_may_have_occurred: true,
+            changed_fields: error.operation === "confirm" ? ["registration"] : ["clients_id"], known_objects: [], client_update: null,
+            automatic_retry_forbidden: true, fresh_preview_required: true,
+          },
+        };
+      }
       const message = error instanceof Error ? error.message : String(error);
       // Wrap the untrusted API-error fragment interpolated into this note (#9).
       notes.push(`Could not link matched transaction ${matchedCandidate.transaction_id} to purchase invoice ${createdInvoice.id}: ${wrapUntrustedOcr(message) ?? message}. Invoice was kept without bank link.`);

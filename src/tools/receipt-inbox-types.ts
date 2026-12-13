@@ -227,7 +227,7 @@ export interface ReceiptBatchSummary {
 export interface ReceiptBankPartial {
   transaction_id: number;
   category: "transaction_material_drift" | "mutation_indeterminate";
-  register_attempted: false;
+  register_attempted: boolean;
   mutation_occurred: boolean;
   mutation_may_have_occurred?: true;
   changed_fields: readonly string[];

@@ -3,9 +3,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InvoiceCreationError, PurchaseInvoiceTotalsCorrectionError, previewPurchaseInvoiceTotals } from "./purchase-invoices.api.js";
 import { HttpError } from "../http-client.js";
+import { logAudit } from "../audit-log.js";
+import { createWithFollowUpAudit } from "../documents/purchase-creation-audit.js";
 import { chart, COST_ACCOUNT, COST_DIMENSION, fakeEarveldaja, nonDeductibleItem, resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
 beforeEach(() => resetApiCaches());
 
@@ -37,17 +40,126 @@ async function expectNoPost(promise: Promise<unknown>, fake: ReturnType<typeof f
   expect(fake.writes()).toEqual([]);
 }
 
-async function expectDeleted(promise: Promise<unknown>, fake: ReturnType<typeof fakeEarveldaja>, totalsPatches: number) {
-  await expect(promise).rejects.toMatchObject({ name: "InvoiceCreationError", cleanup: "deleted" });
+async function expectHeld(promise: Promise<unknown>, fake: ReturnType<typeof fakeEarveldaja>, totalsPatches: number) {
+  await expect(promise).rejects.toMatchObject({ name: "InvoiceCreationError", cleanup: "not_attempted" });
   await expect(promise).rejects.toBeInstanceOf(InvoiceCreationError);
   expect(fake.posts()).toHaveLength(1);
   expect(fake.totalsPatches()).toHaveLength(totalsPatches);
-  expect(fake.deletions()).toHaveLength(1);
+  expect(fake.deletions()).toHaveLength(0);
   expect(fake.invalidations()).toEqual([]);
   expect(fake.registers()).toEqual([]);
 }
 
 describe.each(["ordinary", "non-deductible"] as const)("%s draft after failed totals PATCH", form => {
+  const ordinary = form === "ordinary";
+  const input = data([ordinary ? row24(100, 6000, { vat_accounts_id: 1510, cl_vat_articles_id: 1 }) : row24(100)]);
+  const run = (fake: ReturnType<typeof fakeEarveldaja>) =>
+    createWithFollowUpAudit(fake.purchaseInvoices, "create_purchase_invoice", input, 24, 124, ordinary, chart());
+
+  it("preserves owner edits made during the refused PATCH", async () => {
+    const fake = fakeEarveldaja();
+    const id = fake.state.nextId;
+    fake.patch.mockImplementationOnce(async path => {
+      fake.state.invoices.get(id)!.notes = "owner edit";
+      throw new HttpError("refused", 409, "PATCH", path);
+    });
+    await expect(run(fake)).rejects.toMatchObject({ invoiceId: id, cleanup: "failed" });
+    expect(fake.deletions()).toEqual([]);
+    expect(fake.state.invoices.get(id)?.notes).toBe("owner edit");
+  });
+
+  it.each([1, 2])("preserves the known creation and audit when read %i fails", async read => {
+    vi.mocked(logAudit).mockClear();
+    const fake = fakeEarveldaja({ onGet(invoice, nth) {
+      if (nth === read) throw new HttpError("unavailable", 404, "GET", "/purchase_invoices/" + invoice.id);
+      return invoice;
+    } });
+    const id = fake.state.nextId;
+    await expect(run(fake)).rejects.toMatchObject({
+      name: "InvoiceCreationError", invoiceId: id, cleanup: "not_attempted",
+      cause: { status: 404 }, next_actions: [{ args: { id } }],
+    });
+    expect(fake.deletions()).toEqual([]);
+    expect(fake.totalsPatches()).toHaveLength(read - 1);
+    expect(fake.posts()).toHaveLength(1);
+    expect(logAudit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      entity_id: id, action: "CREATED",
+      details: { follow_up_failed: true, cleanup: "not_attempted", automatic_retry_forbidden: true },
+    }));
+  });
+
+  it("does not delete after an indeterminate PATCH", async () => {
+    const fake = fakeEarveldaja();
+    const id = fake.state.nextId;
+    fake.patch.mockRejectedValueOnce(new HttpError("timeout", "network", "PATCH", "/purchase_invoices/1"));
+    await expect(run(fake)).rejects.toMatchObject({
+      invoiceId: id, cleanup: "not_attempted", cause: { category: "mutation_indeterminate" },
+    });
+    expect(fake.deletions()).toEqual([]);
+  });
+
+  it.each([undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])("holds invalid POST id %s without guessing a target", async created_object_id => {
+    const fake = fakeEarveldaja();
+    fake.post.mockResolvedValueOnce({ code: 200, messages: [], created_object_id: created_object_id! });
+    await expect(run(fake)).rejects.toMatchObject({
+      category: "mutation_indeterminate", operation: "create", entity: "purchase_invoice", mutationMayHaveOccurred: true,
+    });
+    expect(fake.post).toHaveBeenCalledTimes(1);
+    expect(fake.get).not.toHaveBeenCalled();
+    expect(fake.patch).not.toHaveBeenCalled();
+    expect(fake.deletions()).toEqual([]);
+  });
+
+  it.each([{ status: "CONFIRMED" }, { id: 2 }, { notes: "another operator" }, { base_document_files_id: 7 },
+    { create_date: "2026-10-02" }, { journal_date: "2026-10-02" }, { net_price: 130 }, { vat_price: 27 },
+    { gross_price: 125 }, { bank_ref_number: "owner edit" }, { liability_accounts_id: 2320 }, { items: [] },
+    { payment_type: "CASH" }, { cash_accounts_id: 1000 }, { liability_accounts_dimensions_id: 77 },
+    { subclients_id: 123 }, { client_name: "owner change" }])(
+    "never patches or deletes an unexpected first read %j", async change => {
+      const fake = fakeEarveldaja({ onGet: invoice => ({ ...invoice, ...change }) });
+      const id = fake.state.nextId;
+      await expect(run(fake)).rejects.toMatchObject({ invoiceId: id, cleanup: "not_attempted" });
+      expect(fake.patch).not.toHaveBeenCalled();
+      expect(fake.deletions()).toEqual([]);
+    },
+  );
+
+  it("accepts the empty unpaid status returned by e-arveldaja", async () => {
+    const fake = fakeEarveldaja({ onGet: invoice => ({ ...invoice, payment_status: "" }) });
+    await expect(run(fake)).resolves.toMatchObject({ status: "PROJECT", number: header.number });
+    expect(fake.deletions()).toEqual([]);
+  });
+
+  it("accepts API decimal strings without coercing invoice text", async () => {
+    const fake = fakeEarveldaja({ onGet: invoice => ({ ...invoice, term_days: "0", currency_rate: "1.00",
+      items: [{ ...invoice.items[0], amount: "1.00", total_net_price: "100.00", vat_amount: "24.00", vat_rate: "24" }] }) });
+    await expect(run(fake)).resolves.toMatchObject({ status: "PROJECT", number: header.number });
+    expect(fake.patch).toHaveBeenCalledOnce();
+    expect(fake.deletions()).toEqual([]);
+  });
+
+  it.each([{ purchase_accounts_id: 1999 }, { amount: 2 }, { custom_title: "changed" },
+    { total_net_price: 101 }, { projects_location_id: 12 }, { vat_rate_dropdown: "13" }, { vat_rate: 13 },
+    { unit_net_price: 135 }, { base_total_net_price: 120 }])(
+    "holds an edited item before overwriting or deleting it %j", async change => {
+      const fake = fakeEarveldaja({ onGet: invoice => ({ ...invoice, items: [{ ...invoice.items[0], ...change }] }) });
+      const id = fake.state.nextId;
+      await expect(run(fake)).rejects.toMatchObject({ invoiceId: id, cleanup: "not_attempted" });
+      expect(fake.patch).not.toHaveBeenCalled();
+      expect(fake.deletions()).toEqual([]);
+    },
+  );
+
+  it.each([{ journal_date: "2026-10-02" }, { gross_price: 0 }, { items: [] }])(
+    "does not adopt an edited post-PATCH draft for upload or cleanup %j", async change => {
+      const fake = fakeEarveldaja({ onGet: (invoice, nth) => nth === 2 ? { ...invoice, ...change } : invoice });
+      const id = fake.state.nextId;
+      await expect(run(fake)).rejects.toMatchObject({ invoiceId: id, cleanup: "not_attempted" });
+      expect(fake.patch).toHaveBeenCalledOnce();
+      expect(fake.deletions()).toEqual([]);
+    },
+  );
+
   it.each(["deleted", "failed", "unknown"] as const)("reports %s cleanup and never registers", async cleanup => {
     const fake = fakeEarveldaja();
     const id = fake.state.nextId;
@@ -150,9 +262,9 @@ describe("7. P2: the first read-back must be the intended rows", () => {
     ["a substituted row base net", tamper(([row]) => [{ ...row, base_total_net_price: 150 }])],
     ["an inconsistent row VAT", tamper(([row]) => [{ ...row, vat_amount: 20 }])],
     ["a conflicting row gross override", tamper(([row]) => [{ ...row, project_no_vat_gross_price: 130 }])],
-  ])("%s → draft deleted, zero totals PATCH", async (_label, onGet) => {
+  ])("%s → draft retained for review, zero totals PATCH", async (_label, onGet) => {
     const fake = fakeEarveldaja({ onGet });
-    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 0);
+    await expectHeld(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 0);
   });
 });
 
@@ -180,16 +292,16 @@ describe("8. P3: the stored draft after the PATCH must be the intended one, prov
     ["a changed rate", rowsChanged((row) => ({ ...row, vat_rate_dropdown: "22" }))],
     ["reversed_vat_id introduced", rowsChanged((row) => ({ ...row, reversed_vat_id: 1 }))],
     ["a conflicting project_no_vat_gross_price", rowsChanged((row) => ({ ...row, project_no_vat_gross_price: 130 }))],
-  ])("%s → draft deleted", async (_label, onGet) => {
+  ])("%s → draft retained for review", async (_label, onGet) => {
     const fake = fakeEarveldaja({ onGet });
-    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 1);
+    await expectHeld(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 1);
   });
 
-  it("a VAT 24.01 / 23.99 redistribution between two rows → draft deleted", async () => {
+  it("a VAT 24.01 / 23.99 redistribution between two rows → draft retained for review", async () => {
     const fake = fakeEarveldaja({
       onGet: rowsChanged((row, index) => ({ ...row, vat_amount: index === 0 ? 24.01 : 23.99 })),
     });
-    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100), row24(100, 6000)]), 48, 248, false, chart()), fake, 1);
+    await expectHeld(fake.purchaseInvoices.createAndSetTotals(data([row24(100), row24(100, 6000)]), 48, 248, false, chart()), fake, 1);
   });
 });
 
@@ -200,7 +312,7 @@ describe("9a. row base net (EUR rows)", () => {
     const fake = fakeEarveldaja({
       onGet: (invoice, nth) => (nth === 2 ? { ...invoice, items: invoice.items.map(baseSwap) } : invoice),
     });
-    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100), row24(100, 6000)]), 48, 248, false, chart()), fake, 1);
+    await expectHeld(fake.purchaseInvoices.createAndSetTotals(data([row24(100), row24(100, 6000)]), 48, 248, false, chart()), fake, 1);
   });
 
   it("the same stored draft at confirm → P4 holds, zero register", async () => {
@@ -308,7 +420,7 @@ describe("10b. EUR only", () => {
     const fake = fakeEarveldaja({
       onGet: (invoice, nth) => (nth === 2 ? { ...invoice, base_net_price: 806.45, base_vat_price: 193.55, base_gross_price: 1000 } : invoice),
     });
-    await expectDeleted(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 1);
+    await expectHeld(fake.purchaseInvoices.createAndSetTotals(data([row24(100)]), 24, 124, false, chart()), fake, 1);
   });
 
   it("a stored EUR draft with such base amounts → P4 holds, zero register", async () => {

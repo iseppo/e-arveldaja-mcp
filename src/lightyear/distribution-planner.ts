@@ -4,7 +4,7 @@ import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
 import { isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
 import type { PendingPoolEvent } from "./projection-types.js";
 import { fxReason, moneyToSafeCents, type FxReviewReason } from "./fx.js";
-import { loadPoolRecords } from "./pool-records.js";
+import { loadPoolRecords, poolHoldsForOrdinaryRows } from "./pool-records.js";
 import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
 import { toPoolStatementRows } from "./statement-events.js";
 import { poolSourceDigest } from "./pool-statement.js";
@@ -58,7 +58,7 @@ async function routeDistributionPool(params: {
     const rowsByIndex = new Map(params.rows.map(row => [row.row_index, row]));
     const poolRows = toPoolStatementRows(params.rows);
     const failure = await checkDistributionCheckpoints(params.api, key, view);
-    const loggedIds = new Map(view.events.filter(e => e.kind === "distribution_in").map(e => [e.ref, e.journal_id]));
+    const loggedIds = new Map(view.events.map(e => [e.ref, e.journal_id]));
     for (const d of candidates) {
       const ts = lightyearTimestampSeconds(rowsByIndex.get(d.row_index)?.date ?? "");
       if (ts === null) { review.set(d.row_index, fxReason("invalid_date")); continue; }
@@ -68,6 +68,13 @@ async function routeDistributionPool(params: {
         const id = loggedIds.get(d.reference);
         review.set(d.row_index, fxReason(beforeOpening ? "usd_pool_before_opening" : "usd_pool_backdated_event",
           !beforeOpening && id != null ? eventJournalGuidance(id) : undefined));
+        continue;
+      }
+      // A distribution inflow is already recorded even when no later
+      // relief or checkpoint exists and its journal dropped out of the list.
+      if (loggedIds.has(d.reference)) {
+        const id = loggedIds.get(d.reference);
+        review.set(d.row_index, fxReason("usd_pool_event_mismatch", id != null ? eventJournalGuidance(id) : undefined));
         continue;
       }
       if (failure) {
@@ -117,7 +124,13 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   // Already-booked references are duplicates: they never route into the pool.
   const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference));
   const pool = await routeDistributionPool({ api, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });
-  const routedByIndex = new Map(pool.distributions.map(d => [d.row_index, d]));
+  const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(pool.distributions
+    .filter(d => !pool.poolEvents.has(d.row_index) && isBookableDistribution(d))
+    .map(d => d.reference)));
+  const routedByIndex = new Map(pool.distributions.map(d => {
+    const hold = ordinaryHolds.get(d.reference);
+    return [d.row_index, hold ? { ...d, fx_review_reason: hold } : d];
+  }));
   const distributions = input.distributions.map(d => routedByIndex.get(d.row_index) ?? d);
   const conflictedRefs = findConflictedDistributionReferences(distributions);
   const dayIndex = indexJournalsByDay(guard.journals);

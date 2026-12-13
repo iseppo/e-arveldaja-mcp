@@ -34,7 +34,9 @@ function makeClient(options: {
   const client = {
     cacheNamespace: "test",
     get: vi.fn(async (path: string) => {
-      const value = options.getById?.(path);
+      const raw = options.getById?.(path);
+      const value = path.startsWith("/transactions/") && raw && typeof raw === "object"
+        ? { status: "PROJECT", ...raw } : raw;
       return writtenClients.has(path) && value && typeof value === "object"
         ? { ...value, clients_id: writtenClients.get(path) }
         : value;
@@ -162,6 +164,43 @@ describe("TransactionsApi.confirm", () => {
     expect(patchCalls[1]!.path).toBe("/transactions/2/register");
   });
 
+  it.each([
+    ["before client update", { clients_id: 93 }],
+    ["after client update", { status: "CONFIRMED" }],
+    ["after client update", { id: 8 }],
+    ["after client update", { is_deleted: true }],
+    ["after client update", { amount: 99 }],
+    ["before rollback", { clients_id: 93 }],
+    ["before rollback", { status: "CONFIRMED" }],
+    ["before rollback", { amount: 99 }],
+  ] as const)("preserves changes %s (%j)", async (phase, edit) => {
+    const tx = { id: 3, clients_id: null as number | null, status: "PROJECT", amount: 10, is_deleted: false };
+    const patches: string[] = [];
+    const client = {
+      cacheNamespace: "test",
+      get: async (path: string) => {
+        if (path === "/transactions/3") return { ...tx };
+        if (phase === "before client update") Object.assign(tx, edit);
+        return { id: 88, clients_id: 42 };
+      },
+      patch: async (path: string, body: { clients_id: number | null }) => {
+        patches.push(path);
+        if (path.endsWith("/register")) {
+          if (phase === "before rollback") Object.assign(tx, edit);
+          throw new HttpError("refused", 409, "PATCH", path);
+        }
+        tx.clients_id = body.clients_id;
+        if (phase === "after client update") Object.assign(tx, edit);
+        return { code: 200 };
+      },
+    } as unknown as HttpClient;
+    await expect(new TransactionsApi(client).confirm(3, [{ related_table: "purchase_invoices", related_id: 88, amount: 10 }]))
+      .rejects.toThrow(/changed|manual review/);
+    expect(patches).toEqual(phase === "before client update" ? [] : phase === "after client update"
+      ? ["/transactions/3"] : ["/transactions/3", "/transactions/3/register"]);
+    expect(tx).toMatchObject(edit);
+  });
+
   it("rolls back clients_id when the register call fails after the auto-fix", async () => {
     const { client, patchCalls } = makeClient({
       getById: (path) => {
@@ -268,14 +307,14 @@ describe("TransactionsApi.confirm", () => {
     expect(cache.get("test:/clients:list:page=1")).toEqual({ untouched: true });
   });
 
-  it.each([500, 503, 408])("recovers a committed registration after an HTTP %s response", async status => {
+  it.each([500, 503, 408])("holds a CONFIRMED readback without distribution evidence after HTTP %s", async status => {
     let txReads = 0;
     const { client, patchCalls } = makeClient({
       getById: (path) => {
         if (path === "/transactions/61") {
           txReads += 1;
-          return txReads === 1
-            ? { id: 61, clients_id: null }
+          return txReads <= 3
+            ? { id: 61, clients_id: null, status: "PROJECT" }
             : { id: 61, clients_id: 42, status: "CONFIRMED" };
         }
         if (path === "/purchase_invoices/88") return { id: 88, clients_id: 42 };
@@ -291,10 +330,12 @@ describe("TransactionsApi.confirm", () => {
     const api = new TransactionsApi(client);
     cache.set("test:/purchase_invoices:list:page=1", { stale: true });
 
-    const result = await api.confirm(61, [{ related_table: "purchase_invoices", related_id: 88, amount: 10 }]);
-
-    expect(result.code).toBe(200);
-    // No rollback of the auto-set client: the registration committed.
+    await expect(api.confirm(61, [{ related_table: "purchase_invoices", related_id: 88, amount: 10 }]))
+      .rejects.toMatchObject({
+        category: "mutation_indeterminate", operation: "confirm", entityId: 61,
+        cause: { status }, nextAction: expect.stringMatching(/CONFIRMED.*journal/),
+      });
+    // The request may have committed. Neither rollback nor retry is safe.
     expect(patchCalls).toEqual([
       { path: "/transactions/61", body: { clients_id: 42 } },
       { path: "/transactions/61/register", body: expect.any(Array) },
@@ -358,17 +399,16 @@ describe("TransactionsApi.confirm", () => {
       });
   });
 
-  it("recovers a committed registration on a network error without rolling back clients_id", async () => {
+  it("does not claim another writer's CONFIRMED distribution after a network error", async () => {
     let txReads = 0;
     const { client, patchCalls } = makeClient({
       getById: (path) => {
         if (path === "/transactions/6") {
           txReads += 1;
-          // First read (auto-fix check) sees no client; the post-error re-read
-          // sees the registration committed (CONFIRMED) with the client set.
-          return txReads === 1
-            ? { id: 6, clients_id: null }
-            : { id: 6, clients_id: 42, status: "CONFIRMED" };
+          return txReads <= 3
+            ? { id: 6, clients_id: null, status: "PROJECT" }
+            : { id: 6, clients_id: 42, status: "CONFIRMED",
+                items: [{ related_table: "purchase_invoices", related_id: 99, amount: 10 }] };
         }
         if (path === "/purchase_invoices/88") return { id: 88, clients_id: 42 };
         return undefined;
@@ -382,10 +422,11 @@ describe("TransactionsApi.confirm", () => {
     });
     const api = new TransactionsApi(client);
 
-    const result = await api.confirm(6, [{ related_table: "purchase_invoices", related_id: 88, amount: 10 }]);
-
-    // Reports success (recovered) rather than throwing; no created_object_id.
-    expect(result.created_object_id).toBeUndefined();
+    await expect(api.confirm(6, [{ related_table: "purchase_invoices", related_id: 88, amount: 10 }]))
+      .rejects.toMatchObject({
+        category: "mutation_indeterminate", operation: "confirm", entityId: 6,
+        nextAction: expect.stringMatching(/CONFIRMED.*journal/),
+      });
     // clients_id auto-fix + register attempt, but NO rollback (no clients_id:null).
     expect(patchCalls).toEqual([
       { path: "/transactions/6", body: { clients_id: 42 } },
@@ -393,13 +434,13 @@ describe("TransactionsApi.confirm", () => {
     ]);
   });
 
-  it("rolls back and rethrows when the re-read shows the registration did not commit", async () => {
+  it("holds an immediate PROJECT readback without rolling back a potentially in-flight registration", async () => {
     let txReads = 0;
     const { client, patchCalls } = makeClient({
       getById: (path) => {
         if (path === "/transactions/7") {
           txReads += 1;
-          return txReads === 1
+          return txReads <= 3
             ? { id: 7, clients_id: null }
             : { id: 7, clients_id: 42, status: "PROJECT" };
         }
@@ -415,14 +456,18 @@ describe("TransactionsApi.confirm", () => {
     });
     const api = new TransactionsApi(client);
 
+    cache.set("test:/journals:list:page=1", { stale: true });
     await expect(api.confirm(7, [{ related_table: "purchase_invoices", related_id: 88, amount: 10 }]))
-      .rejects.toThrow(HttpError);
-
-    // Not committed → clients_id is rolled back to null.
+      .rejects.toMatchObject({
+        category: "mutation_indeterminate", operation: "confirm", entityId: 7,
+        mutationMayHaveOccurred: true, cause: { status: "network", method: "PATCH" },
+        nextAction: expect.stringMatching(/PROJECT.*journal/),
+      });
+    expect(cache.get("test:/journals:list:page=1")).toBeUndefined();
+    expect(cache.get("test:/transactions:7")).toBeUndefined();
     expect(patchCalls).toEqual([
       { path: "/transactions/7", body: { clients_id: 42 } },
       { path: "/transactions/7/register", body: expect.any(Array) },
-      { path: "/transactions/7", body: { clients_id: null } },
     ]);
   });
 
@@ -432,8 +477,8 @@ describe("TransactionsApi.confirm", () => {
       getById: (path) => {
         if (path === "/transactions/9") {
           txReads += 1;
-          // pre-fix read + post-fix clients_id read-back
-          if (txReads <= 2) return { id: 9, clients_id: null };
+          // Initial read, pre-write guard and post-write check.
+          if (txReads <= 3) return { id: 9, clients_id: null };
           throw new HttpError("fetch failed", "network", "GET", "/transactions/9"); // re-read fails
         }
         if (path === "/purchase_invoices/88") return { id: 88, clients_id: 42 };
@@ -528,7 +573,7 @@ describe("TransactionsApi.confirm", () => {
       getById: (path) => {
         if (path === "/transactions/11") {
           txReads += 1;
-          return txReads === 1
+          return txReads <= 3
             ? { id: 11, clients_id: null }
             : { id: 11, clients_id: 42, status: "VOID" };
         }
@@ -716,7 +761,7 @@ describe("TransactionsApi.confirm", () => {
     ]);
   });
 
-  it("does not verify or recover on a non-network HTTP error", async () => {
+  it("checks rollback ownership after a definite HTTP rejection", async () => {
     let txReads = 0;
     const { client, patchCalls } = makeClient({
       getById: (path) => {
@@ -739,9 +784,8 @@ describe("TransactionsApi.confirm", () => {
     await expect(api.confirm(8, [{ related_table: "purchase_invoices", related_id: 88, amount: 10 }]))
       .rejects.toThrow(HttpError);
 
-    // Only the auto-fix read and its post-update clients_id read-back happened —
-    // no post-error re-read for verification.
-    expect(txReads).toBe(2);
+    // Initial, before UPDATE, after UPDATE and before rollback.
+    expect(txReads).toBe(4);
     // Rollback still occurs on the definite failure.
     expect(patchCalls).toContainEqual({ path: "/transactions/8", body: { clients_id: null } });
   });
@@ -1133,7 +1177,7 @@ describe("TransactionsApi.confirm reads the live client before registering", () 
         if (path === "/transactions/6") {
           txReads++;
           // First read: no client. After our update: another writer set 99.
-          return { id: 6, status: "PROJECT", clients_id: txReads === 1 ? null : 99 };
+          return { id: 6, status: "PROJECT", clients_id: txReads <= 2 ? null : 99 };
         }
         if (path === "/sale_invoices/1") return { id: 1, clients_id: 42 };
         return undefined;

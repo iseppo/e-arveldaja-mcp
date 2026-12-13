@@ -9,6 +9,7 @@ import { buildCamtDescriptionWithMetadataV1 } from "../camt/marker-render-v1.js"
 import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { logAudit } from "../audit-log.js";
 import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
+import { MutationIndeterminateError } from "../mutation-outcome.js";
 import {
   BANK_CLASSIFICATION_PLAN_DOMAIN,
   CLASSIFICATION_REVIEW_CHUNK_SIZE,
@@ -511,7 +512,7 @@ describe("classification operations — untrusted counterparty in notes", () => 
     expect(supplierNote!.startsWith("Dry run: transaction")).toBe(true);
   });
 
-  it.each(["failed", "unknown", "deleted"] as const)("audits the known classification creation after follow-up failure (%s)", async cleanup => {
+  it.each(["failed", "unknown", "deleted", "not_attempted"] as const)("audits the known classification creation after follow-up failure (%s)", async cleanup => {
     const { api, operations } = makeSaasOperations();
     const planHandle = await dryRunHandle(operations, [saasGroup()]);
     vi.mocked(logAudit).mockClear();
@@ -520,6 +521,12 @@ describe("classification operations — untrusted counterparty in notes", () => 
       classificationsJson: { groups: [saasGroup()] }, execute: true, planHandle,
     });
     expect(outcome).toMatchObject({ ok: true, value: { results: [{ status: "failed" }] } });
+    if (!outcome.ok) throw new Error("Missing classification result");
+    const compact = renderApplyClassificationsCompact({ result: outcome.value, classificationsJson: { groups: [saasGroup()] } });
+    expect(compact.summary.blockers).toContainEqual(expect.objectContaining({
+      item_id: "invoice-17", message: expect.stringContaining(cleanup),
+    }));
+    expect(JSON.stringify(compact.summary.blockers)).not.toMatch(/private upstream|before retrying/);
     const entries = vi.mocked(logAudit).mock.calls.map(([entry]) => entry);
     expect(entries.map(entry => entry.action)).toEqual(cleanup === "deleted" ? ["CREATED", "DELETED"] : ["CREATED"]);
     for (const entry of entries) expect(entry).toMatchObject({
@@ -527,6 +534,26 @@ describe("classification operations — untrusted counterparty in notes", () => 
       details: { follow_up_failed: true, cleanup, automatic_retry_forbidden: true },
     });
     expect(JSON.stringify(entries)).not.toContain("private");
+  });
+
+  it("blocks classification retries after a creation without an invoice ID", async () => {
+    const { api, operations } = makeSaasOperations();
+    const planHandle = await dryRunHandle(operations, [saasGroup()]);
+    api.purchaseInvoices.createAndSetTotals.mockRejectedValueOnce(new MutationIndeterminateError({
+      operation: "create", entity: "purchase_invoice", businessKey: "test", affectedCaches: [],
+      cause: new Error("Missing ID"), nextAction: "Check invoices",
+    }));
+    const classificationsJson = { groups: [saasGroup()] };
+    const outcome = await operations.applyClassifications({ classificationsJson, execute: true, planHandle });
+    if (!outcome.ok) throw new Error("Missing classification result");
+    const { summary } = renderApplyClassificationsCompact({ result: outcome.value, classificationsJson });
+    expect(summary.blockers).toContainEqual(expect.objectContaining({
+      code: "classification_creation_partial", message: expect.stringContaining("Automatic retry is forbidden"),
+    }));
+    expect(summary.counts?.partial_mutations).toBe(1);
+    expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({
+      action: "MUTATION_INDETERMINATE", entity_type: "purchase_invoice",
+    }));
   });
 
   it("sandboxes an upstream error body echoed into the per-group failure note", async () => {
@@ -1600,6 +1627,47 @@ describe("classification operations — ledger context (F6)", () => {
       { ...camtRow({ id: 62, amount: 25, date: "2026-10-20", direction: "DBIT", name: "Mari Maasikas", iban: PERSON_IBAN, description: "Kassasse" }), clients_id: null },
     ];
 
+    it.each(["update", "confirm"] as const)("keeps unknown history %s and earlier confirmed IDs visible in guided apply", async operation => {
+      const history = kassaHistory([[1010, 391], [1010, 391]]);
+      const rows = payments();
+      const { api, operations } = historyOperations({
+        rows: [...rows, ...history.transactions], journals: history.journals, accounts: KASSA_ACCOUNTS, allowWrites: true,
+      });
+      const classificationsJson = { groups: (await analyze(operations)).groups };
+      const dry = await operations.applyClassifications({ classificationsJson });
+      if (!dry.ok) throw new Error("dry run failed");
+      const ambiguous = new MutationIndeterminateError({
+        operation, entity: "transaction", entityId: 62, businessKey: "transaction:62",
+        affectedCaches: ["/transactions"], cause: new Error("timeout"), nextAction: "Verify.",
+      });
+      api.transactions.update.mockImplementation(async (id: number, patch: Record<string, unknown>) => {
+        if (operation === "update") throw ambiguous;
+        Object.assign(rows.find(row => row.id === id)!, patch);
+        return {};
+      });
+      api.transactions.confirm.mockImplementation(async (id: number) => {
+        if (id === 62) throw ambiguous;
+        return {};
+      });
+      const result = await operations.applyClassifications({ classificationsJson, execute: true, planHandle: dry.value.planHandle });
+      if (!result.ok) throw new Error(result.error.code);
+      expect(result.value.results[0]).toMatchObject({
+        status: "failed", linked_transaction_ids: [61],
+        direct_partials: [{ transaction_id: 62, confirmation: operation === "confirm" ? "unknown" : "not_attempted",
+          client_update: { to: 77, outcome: operation === "confirm" ? "updated" : "unknown" }, automatic_retry_forbidden: true }],
+      });
+      expect(result.value.results[0]!.notes.join(" ")).not.toContain("was not booked");
+      const { summary } = renderApplyClassificationsCompact({ result: result.value, classificationsJson });
+      expect(summary.counts?.partial_mutations).toBe(1);
+      const messages = summary.blockers?.map(item => item.message).join(" ");
+      expect(messages).toContain("Transaction 62");
+      expect(messages).toContain("77");
+      expect(messages).toContain("61");
+      expect(messages).toContain("Never retry automatically");
+      expect(messages).not.toContain("Re-preview before retrying");
+      expect(api.transactions.confirm).toHaveBeenCalledTimes(operation === "confirm" ? 2 : 1);
+    });
+
     it("carries an upstream bank-account refusal into full and guided apply review", async () => {
       const history = kassaHistory([[1010, 391], [1010, 391]]);
       const { api, operations } = historyOperations({
@@ -2026,6 +2094,9 @@ describe("classification operations — ledger context (F6)", () => {
         expect(api.transactions.update).toHaveBeenCalledWith(62, { clients_id: 77 });
         expect(api.transactions.confirm).not.toHaveBeenCalled();
         expect(executed.value.results[0]!.notes.join("\n")).toContain("Its client was set to 77 before the failure.");
+        expect(executed.value.results[0]!.direct_partials).toMatchObject([{
+          transaction_id: 62, client_update: { to: 77, outcome: "updated" }, confirmation: "not_attempted",
+        }]);
       });
     });
 

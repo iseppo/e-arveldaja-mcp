@@ -58,7 +58,7 @@ describe("real attachment lifecycle and fresh receipt fingerprint", () => {
   });
   it("still holds a header VAT that is not the document's", async () => {
     const fake = receiptAttachmentTransport({ isVatRegistered: true, net: 24.20, vat: 5.80, gross: 30,
-      onInvoiceGet: row => ({ ...row, vat_price: 5.81 }) });
+      onInvoiceGet: (row, nth) => nth >= 3 ? { ...row, vat_price: 5.81 } : row });
     const result = await run(fake);
     expect(result.status).toBe("needs_review"); expect(result.created_invoice?.id).toBe(fake.id);
     expect(result.notes.join(" ")).toContain("vat_price");
@@ -81,9 +81,18 @@ describe("retained attachment or material verification holds", () => {
     ["notes drift during upload", { onUpload: row => { row.notes = "external edit"; } }],
     ["row drift during upload", { onUpload: row => { row.items[0].purchase_accounts_dimensions_id++; } }],
     ["wrong invoice ID", { onInvoiceGet: (row, nth) => nth >= 3 ? { ...row, id: row.id + 1 } : row }],
-    ["unexpected pre-upload attachment", { onInvoiceGet: (row, nth) => nth === 2 ? { ...row, base_document_files_id: 123 } : row }],
     ["unknown upload commitment", { uploadError: new HttpError("Synthetic PUT loss", "network", "PUT", "/purchase_invoices/5555769/document_user") }],
   ];
+  it("stops before upload when another attachment is already present", async () => {
+    const fake = receiptAttachmentTransport({ ...positives[0]!,
+      onInvoiceGet: (row, nth) => nth === 2 ? { ...row, base_document_files_id: 123 } : row });
+    const result = await run(fake);
+    expect(result.status).toBe("needs_review");
+    expect(result.creation_partial).toMatchObject({ created_invoice_id: fake.id, cleanup: "not_attempted",
+      mutation_occurred: true, automatic_retry_forbidden: true });
+    expect(downstream(fake)).toEqual([]);
+    expect(fake.calls.filter(c => c.method === "PUT")).toHaveLength(0);
+  });
   it.each(changes)("holds %s without replay or cleanup", async (_label, change) => {
     const fake = receiptAttachmentTransport({ ...positives[0]!, ...change }); const result = await run(fake);
     expect(result.status).toBe("needs_review"); expect(result.created_invoice?.id).toBe(fake.id);

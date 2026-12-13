@@ -355,6 +355,11 @@ export type WiseSkipKind =
   | "error";
 
 export interface WiseSkippedEntry {
+  /** Execution failures can leave a draft. Keep its ID with the failed step. */
+  failed_step?: "create" | "confirm";
+  draft_id?: number;
+  outcome_unknown?: true;
+  transaction_id?: number;
   /** Internal canonical resource ID of a reviewed draft that stopped this batch. */
   reviewed_draft_conflict_id?: string;
   wise_id: string;

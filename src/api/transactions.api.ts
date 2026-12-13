@@ -7,7 +7,7 @@ import { classifyMutationFailure, isMutationIndeterminate, MutationIndeterminate
 import { BaseResource, cache } from "./base-resource.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
 import {
-  compareBankTransactionMaterial, changedLinkedInvoiceFields, TransactionMaterialDriftError,
+  compareBankTransactionMaterial, snapshotBankTransaction, changedLinkedInvoiceFields, TransactionMaterialDriftError,
   type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
@@ -26,6 +26,8 @@ export interface TransactionConfirmOptions {
    * before register; any other client throws TransactionClientChangedError and nothing is registered.
    */
   expectedClientsId?: number;
+  /** Material immediately before an explicit client write by confirm_transaction. */
+  clientWriteBaseline?: BankTransactionMaterialSnapshot;
 }
 
 /** The transaction's client changed after the caller wrote the approved one; nothing was registered. */
@@ -168,6 +170,25 @@ interface LinkedInvoiceClient {
   clientsId: number;
 }
 
+/** Snapshot before touching clients_id. VOID is the explicit invalidate/repair
+ * cycle and must stay VOID until registration, just as PROJECT must stay PROJECT. */
+export function clientWriteBaseline(id: number, tx: Transaction): BankTransactionMaterialSnapshot {
+  const baseline = snapshotBankTransaction(tx);
+  if (baseline.id !== id || baseline.is_deleted || baseline.invalid.length ||
+      (baseline.status !== "PROJECT" && baseline.status !== "VOID")) {
+    throw new TransactionMaterialDriftError(id, ["client_write_baseline"]);
+  }
+  return baseline;
+}
+
+/** Both the API and confirm_transaction must prove that only their client
+ * write is visible before using it or undoing it. */
+export function matchesClientWrite(baseline: BankTransactionMaterialSnapshot, client: number, fresh: Transaction | undefined): boolean {
+  return !!fresh && compareBankTransactionMaterial(baseline, fresh, {
+    client: { from: baseline.clients_id, to: client },
+  }).ok;
+}
+
 // Per-transaction confirm gate (same promise-chain pattern as the Wise execution
 // lock): two in-process confirms of one transaction must not interleave their
 // client auto-fix/reassign update with the other's register call.
@@ -246,7 +267,8 @@ export class TransactionsApi extends BaseResource<Transaction> {
    * If the transaction has no clients_id (common for card payments), automatically
    * sets it from the linked invoice before confirming. Without this, the API
    * rejects confirmation with "buyer or supplier is missing".
-   * If confirmation fails after setting clients_id, the change is rolled back.
+   * Roll back clients_id only on a definitive rejection. An ambiguous
+   * registration leaves the client in place for manual reconciliation.
    *
    * Pass `{ autoFixClientsId: false }` to disable the implicit linked-invoice
    * client fix. The plan-bound reconciliation executor uses this so the client
@@ -257,7 +279,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
    * invoice's, this throws `LinkedInvoiceClientMismatchError` before registering
    * (see that class for why). Pass `{ reassignClientToInvoice: true }` — the
    * caller's explicit approval — to move the transaction to the invoice's client
-   * first instead; that update is rolled back if the register call then fails.
+   * first instead; the same rollback rule applies.
    */
   async confirm(
     id: number,
@@ -304,11 +326,15 @@ export class TransactionsApi extends BaseResource<Transaction> {
    * (UI, other MCP client) may have changed it in between.
    */
   private async assertClientWritten(
-    id: number, writtenClientsId: number, invoiceTable: string, invoiceId: number,
+    id: number, baseline: BankTransactionMaterialSnapshot, writtenClientsId: number, invoiceTable: string, invoiceId: number,
   ): Promise<void> {
     cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
     const fresh = await this.get(id);
-    if (fresh?.clients_id === writtenClientsId) return;
+    if (matchesClientWrite(baseline, writtenClientsId, fresh)) return;
+    if (fresh?.clients_id === writtenClientsId) {
+      throw new TransactionMaterialDriftError(id, ["client_write_readback"], null,
+        { from: baseline.clients_id, to: writtenClientsId });
+    }
     if (typeof fresh?.clients_id === "number") {
       throw new LinkedInvoiceClientMismatchError({
         transactionId: id,
@@ -338,14 +364,13 @@ export class TransactionsApi extends BaseResource<Transaction> {
 
     // Value to restore if the register call fails after we touched clients_id
     // (`undefined` = we did not touch it, so there is nothing to roll back).
-    let clientsIdRollbackValue: number | null | undefined;
-    let reviewedClientWrite: { from: number | null; to: number } | undefined;
+    let baseline = options?.expectedTransaction;
+    let clientWrite: { from: number | null; to: number } | undefined;
     if (options?.expectedTransaction) {
       await this.guardAccountDistributions(id, {
         ...options.expectedTransaction, target_client_id: options.approvedClientTransition?.to,
       }, body, options, equityLock);
-      reviewedClientWrite = await this.prepareReviewedConfirm(id, body, options);
-      clientsIdRollbackValue = reviewedClientWrite?.from;
+      clientWrite = await this.prepareReviewedConfirm(id, body, options);
     } else if (options?.expectedLinkedInvoices || options?.approvedClientTransition) {
       throw new TransactionMaterialDriftError(id, ["expectedTransaction"]);
     }
@@ -359,6 +384,16 @@ export class TransactionsApi extends BaseResource<Transaction> {
     // The reviewed branch's final GET must be the last await before register;
     // its status/material checks already ran inside prepareReviewedConfirm.
     const tx = options?.expectedTransaction ? undefined : await this.get(id);
+    if (options?.clientWriteBaseline && options.expectedClientsId !== undefined) {
+      if (tx?.clients_id !== options.expectedClientsId) {
+        throw new TransactionClientChangedError(id, options.expectedClientsId, tx?.clients_id ?? null);
+      }
+      if (!matchesClientWrite(options.clientWriteBaseline, options.expectedClientsId, tx)) {
+        throw new TransactionMaterialDriftError(id, ["client_write_readback"], null,
+          options.clientWriteBaseline.clients_id === options.expectedClientsId ? undefined
+            : { from: options.clientWriteBaseline.clients_id, to: options.expectedClientsId });
+      }
+    }
     if (tx?.status === "CONFIRMED") {
       throw new Error(
         `Transaction ${id} is ${tx.status}, not PROJECT; refusing to register it again. ` +
@@ -385,9 +420,16 @@ export class TransactionsApi extends BaseResource<Transaction> {
       }
       await this.guardAccountDistributions(id, { ...tx, target_client_id: invoice?.clientsId }, body, options, equityLock);
       if (invoice && invoice.clientsId !== tx.clients_id) {
+        baseline = clientWriteBaseline(id, tx);
+        // The invoice and equity reads can overlap an edit by another writer.
+        cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
+        const before = await this.get(id);
+        if (!before || !compareBankTransactionMaterial(baseline, before).ok) {
+          throw new TransactionMaterialDriftError(id, ["before_client_write"]);
+        }
         await this.update(id, { clients_id: invoice.clientsId });
-        clientsIdRollbackValue = tx.clients_id ?? null;
-        await this.assertClientWritten(id, invoice.clientsId, invoice.table, invoice.id);
+        clientWrite = { from: baseline.clients_id, to: invoice.clientsId };
+        await this.assertClientWritten(id, baseline, invoice.clientsId, invoice.table, invoice.id);
       }
     }
 
@@ -396,6 +438,11 @@ export class TransactionsApi extends BaseResource<Transaction> {
       const live = await this.get(id);
       if (live?.clients_id !== options.expectedClientsId) {
         throw new TransactionClientChangedError(id, options.expectedClientsId, live?.clients_id ?? null);
+      }
+      if (tx && !matchesClientWrite(options.clientWriteBaseline ?? clientWriteBaseline(id, tx), options.expectedClientsId, live)) {
+        throw new TransactionMaterialDriftError(id, ["client_write_readback"], null,
+          options.clientWriteBaseline && options.clientWriteBaseline.clients_id !== options.expectedClientsId
+            ? { from: options.clientWriteBaseline.clients_id, to: options.expectedClientsId } : clientWrite);
       }
     }
     try {
@@ -409,54 +456,45 @@ export class TransactionsApi extends BaseResource<Transaction> {
     } catch (error) {
       this.invalidateCache();
       if (classifyMutationFailure(error) === "indeterminate") {
-        let freshTransaction: Transaction;
+        // A status read cannot attribute another writer's CONFIRMED journal
+        // to this request or rule out an in-flight commit after PROJECT.
+        // Use it for guidance only. Never roll back the client or report success.
+        let observation = "Readback did not establish the registration status.";
+        let cause = error;
         try {
-          freshTransaction = await this.get(id);
+          const fresh = await this.get(id);
+          if (fresh?.id === id && !fresh.is_deleted &&
+              (fresh.status === "PROJECT" || fresh.status === "CONFIRMED" || fresh.status === "VOID")) {
+            observation = `Readback showed ${fresh.status}.`;
+          }
         } catch (readError) {
+          cause = readError;
+        } finally {
           this.invalidateConfirmCaches();
-          throw new MutationIndeterminateError({
-            operation: "confirm",
-            entity: "transaction",
-            entityId: id,
-            businessKey: "transaction:" + id,
-            affectedCaches: [...CONFIRM_AFFECTED_CACHES],
-            cause: readError,
-            nextAction: "Freshly read transaction " + id +
-              " before any retry; registration may or may not have committed.",
-          });
         }
-
-        if (freshTransaction.status === "CONFIRMED") {
-          this.invalidateConfirmCaches();
-          // The tx re-read does not carry the new journal id; callers already
-          // tolerate an absent created_object_id (recording the sentinel id).
-          return { code: 200, messages: ["Registration recovered after network error"] };
-        }
-
-        if (freshTransaction.status !== "PROJECT") {
-          this.invalidateConfirmCaches();
-          throw new MutationIndeterminateError({
-            operation: "confirm",
-            entity: "transaction",
-            entityId: id,
-            businessKey: "transaction:" + id,
-            affectedCaches: [...CONFIRM_AFFECTED_CACHES],
-            cause: error,
-            nextAction: "Freshly read transaction " + id +
-              " before any retry; registration may or may not have committed.",
-          });
-        }
+        throw new MutationIndeterminateError({
+          operation: "confirm",
+          entity: "transaction",
+          entityId: id,
+          businessKey: "transaction:" + id,
+          affectedCaches: [...CONFIRM_AFFECTED_CACHES],
+          cause,
+          nextAction: `${observation} Do not retry automatically. Freshly read transaction ${id} and verify its client, journal and distributions against the approved booking before any correction or retry.`,
+        });
       }
 
-      if (clientsIdRollbackValue !== undefined) {
-        try {
-          if (options?.expectedTransaction && reviewedClientWrite) {
-            cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
-            const fresh = await this.get(id);
-            const comparison = compareBankTransactionMaterial(options.expectedTransaction, fresh, { client: reviewedClientWrite });
-            if (!comparison.ok) throw new TransactionMaterialDriftError(id, comparison.changedFields, null, reviewedClientWrite);
+      if (clientWrite && baseline) {
+        cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
+        const fresh = await this.get(id).catch(() => undefined);
+        if (!matchesClientWrite(baseline, clientWrite.to, fresh)) {
+          if (options?.expectedTransaction) {
+            const comparison = fresh && compareBankTransactionMaterial(baseline, fresh, { client: clientWrite });
+            throw new TransactionMaterialDriftError(id, comparison && !comparison.ok ? comparison.changedFields : ["material_read_unavailable"], null, clientWrite);
           }
-          await this.update(id, { clients_id: clientsIdRollbackValue });
+          throw new Error(`Transaction ${id} registration was rejected. Its material changed or could not be verified. Client rollback skipped, manual review required.`);
+        }
+        try {
+          await this.update(id, { clients_id: clientWrite.from });
         } catch (rollbackErr) {
           if (rollbackErr instanceof TransactionMaterialDriftError) throw rollbackErr;
           // A well-formed indeterminate cleanup outcome (network, 5xx, 408 —

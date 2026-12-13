@@ -11,6 +11,7 @@ import { roundMoney } from "../money.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import { withPurchaseInvoiceLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
+import { InvoiceCreationError, type CreatedDraftCleanup } from "../api/purchase-invoices.api.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { accountBindingRefusal, type AccountBindingRefusal } from "../banking/account-binding-refusal.js";
 import { reportProgress } from "../progress.js";
@@ -197,9 +198,16 @@ export interface ApplyClassificationGroupResult {
   transactions: number[];
   /** An account_distribution group: its rows are confirmed straight to a GL account; no purchase invoice is created. */
   direct_confirmation?: true;
+  direct_partials?: Array<{
+    transaction_id: number;
+    confirmation: "unknown" | "not_attempted" | "failed";
+    client_update?: { to: number; outcome: "updated" | "unknown" };
+    automatic_retry_forbidden: true;
+  }>;
   created_invoice_ids?: number[];
   linked_transaction_ids?: number[];
   partial_mutations?: PartialClassificationMutation[];
+  creation_partial?: { created_invoice_id?: number; cleanup: CreatedDraftCleanup; automatic_retry_forbidden: true };
   review_reasons?: Array<AccountBindingRefusal & { transaction_id: number }>;
 }
 
@@ -868,6 +876,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     const { group, transactionIds, freshTransactions, notes, dryRun, ledgerBlocks, historyDistributions } = input;
     const linkedTransactionIds: number[] = [];
     const reviewReasons: NonNullable<ApplyClassificationGroupResult["review_reasons"]> = [];
+    const directPartials: NonNullable<ApplyClassificationGroupResult["direct_partials"]> = [];
     let previewCount = 0;
     let failedCount = 0;
     for (const transaction of freshTransactions) {
@@ -910,6 +919,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         continue;
       }
       let clientWritten = false;
+      let step: "read" | "update" | "confirm" = "read";
       try {
         if (distribution.set_clients_id) {
           // The client comes from history, so it is set only on the approved
@@ -920,8 +930,10 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           if (!check.ok || !isProjectTransaction(beforeUpdate) || check.snapshot.trusted_direction !== direction) {
             throw new TransactionMaterialDriftError(id, check.ok ? ["trusted_direction", "status"] : check.changedFields);
           }
+          step = "update";
           await api.transactions.update(id, { clients_id: distribution.clients_id });
           clientWritten = true;
+          step = "read";
         }
         api.transactions.invalidateListCache();
         const fresh = await api.transactions.get(id);
@@ -931,6 +943,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         if (!comparison.ok || !isProjectTransaction(fresh) || comparison.snapshot.trusted_direction !== direction) {
           throw new TransactionMaterialDriftError(id, comparison.ok ? ["trusted_direction", "status"] : comparison.changedFields);
         }
+        step = "confirm";
         await api.transactions.confirm(id, [{
           related_table: "accounts",
           related_id: distribution.account_id,
@@ -952,10 +965,24 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         failedCount += 1;
         const refusal = accountBindingRefusal(error);
         if (refusal) reviewReasons.push({ ...refusal, transaction_id: id });
-        const ambiguous = isAmbiguousPostCreateFailure(error);
-        const clientNote = clientWritten ? ` Its client was set to ${distribution.clients_id} before the failure.` : "";
+        const ambiguous = step !== "read" && isAmbiguousPostCreateFailure(error);
+        const uncertainClient = ambiguous && step === "update";
+        if (ambiguous || clientWritten) {
+          directPartials.push({
+            transaction_id: id,
+            confirmation: step === "confirm" ? (ambiguous ? "unknown" : "failed") : "not_attempted",
+            ...(clientWritten || uncertainClient ? { client_update: {
+              to: distribution.clients_id, outcome: clientWritten ? "updated" : "unknown",
+            } } : {}),
+            automatic_retry_forbidden: true,
+          });
+        }
+        const clientNote = clientWritten ? ` Its client was set to ${distribution.clients_id} before the failure.`
+          : uncertainClient ? ` The update to client ${distribution.clients_id} is uncertain.` : "";
+        const outcome = step !== "confirm" ? "confirmation was not attempted"
+          : ambiguous ? "confirmation is uncertain" : "confirmation failed";
         const message = error instanceof Error ? error.message : String(error);
-        notes.push(`Transaction ${id} was not booked${ambiguous ? " (the write may or may not have committed)" : ""}.${clientNote} Freshly read transaction ${id} before any further action; never retry automatically.`);
+        notes.push(`Transaction ${id} ${outcome}.${clientNote} Check the transaction, client and journal before any further action. Never retry automatically.`);
         notes.push(this.wrapUntrustedText(message) ?? message);
       }
     }
@@ -972,6 +999,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
       notes,
       transactions: transactionIds,
       direct_confirmation: true,
+      ...(directPartials.length ? { direct_partials: directPartials } : {}),
       ...(reviewReasons.length ? { review_reasons: reviewReasons } : {}),
       ...(dryRun ? {} : { linked_transaction_ids: linkedTransactionIds }),
     };
@@ -1785,10 +1813,23 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         // invalidation note above.
         const message = error instanceof Error ? error.message : String(error);
         notes.push(wrapUntrustedText(message) ?? message);
+        const unknownCreation = error instanceof MutationIndeterminateError &&
+          error.entity === "purchase_invoice" && error.operation === "create";
+        if (unknownCreation) {
+          logAudit({ tool: "apply_transaction_classifications", action: "MUTATION_INDETERMINATE",
+            entity_type: "purchase_invoice", entity_id: error.entityId,
+            summary: "Invoice creation outcome unknown. Reconcile before any retry.",
+            details: { transaction_ids: transactionIds, automatic_retry_forbidden: true } });
+        }
         results.push({
           category: group.category,
           counterparty: group.display_counterparty,
           status: "failed",
+          ...(error instanceof InvoiceCreationError ? {
+            creation_partial: { created_invoice_id: error.invoiceId, cleanup: error.cleanup, automatic_retry_forbidden: true as const },
+          } : unknownCreation ? {
+            creation_partial: { created_invoice_id: error.entityId, cleanup: "not_attempted" as const, automatic_retry_forbidden: true as const },
+          } : {}),
           notes,
           transactions: transactionIds,
           created_invoice_ids: dryRun ? undefined : createdInvoiceIds,

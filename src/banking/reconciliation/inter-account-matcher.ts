@@ -356,6 +356,13 @@ export function hasMirrorOwnOriginEvidence(
   return sameCompanyIdentity(mirror.bank_account_name, lookups.companyLegalName);
 }
 
+/** Direction and a high inference score cannot resolve contradictory account evidence. */
+export function hasTransferPairOriginEvidence(
+  a: Transaction, b: Transaction, lookups: Parameters<typeof hasMirrorOwnOriginEvidence>[2],
+): boolean {
+  return hasMirrorOwnOriginEvidence(a, b, lookups) && hasMirrorOwnOriginEvidence(b, a, lookups);
+}
+
 const isPlainEur = (row: Transaction) =>
   row.cl_currencies_id === "EUR" && (row.base_amount == null || sameAmountToTheCent(row.base_amount, row.amount));
 
@@ -375,7 +382,7 @@ export function hasMirrorPostingEvidence(
   lookups: Pick<InterAccountMatchLookups, "ownIbanToDimension" | "ownIbansWithoutDimension" | "companyLegalName">,
 ): boolean {
   if (!isPlainEur(row) || !isPlainEur(counterpart)) return false;
-  if (!hasMirrorOwnOriginEvidence(row, counterpart, lookups)) return false;
+  if (!hasTransferPairOriginEvidence(row, counterpart, lookups)) return false;
   const direction = signedBankTransactionDirection(row);
   if (!direction) return false;
   const ownSide = direction === "incoming" ? "D" : "C";
@@ -507,8 +514,7 @@ export function evaluateTransferPair(
 
   // Either leg may be deleted. A receipt naming the paying account cannot
   // establish that an equal debit on that account went to our company.
-  if (!hasMirrorOwnOriginEvidence(txIn, txOut, lookups) ||
-      !hasMirrorOwnOriginEvidence(txOut, txIn, lookups)) return { kind: "rejected" };
+  if (!hasTransferPairOriginEvidence(txIn, txOut, lookups)) return { kind: "rejected" };
 
   const hasOutgoingIbanMatchesIncomingAccount =
     Boolean(outCounterpartyIban && outCounterpartyIban === inAccountIban);

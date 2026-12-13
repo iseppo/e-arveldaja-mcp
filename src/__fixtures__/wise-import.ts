@@ -100,7 +100,11 @@ export function createWiseImportFixture(
         get: vi.fn<(id: number) => Promise<unknown>>().mockImplementation(async id =>
           [...existingTransactions, ...runtimeCreatedTransactions].find(tx => (tx as { id?: number }).id === id)),
         create,
-        update: vi.fn<(...args: unknown[]) => Promise<unknown>>().mockResolvedValue({}),
+        update: vi.fn<(...args: unknown[]) => Promise<unknown>>().mockImplementation(async (id, patch) => {
+          const row = runtimeCreatedTransactions.find(tx => (tx as { id?: number }).id === id);
+          if (row && typeof row === "object") Object.assign(row, patch);
+          return {};
+        }),
         confirm: vi.fn<(id: number) => Promise<unknown>>().mockResolvedValue({}),
       },
       purchaseInvoices: options.purchaseInvoices === undefined ? undefined : {

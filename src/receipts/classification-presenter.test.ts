@@ -349,13 +349,44 @@ describe("classification apply compact", () => {
     expect(compact.summary.message).toBe(expected);
   });
 
+  it("reports all affected invoice IDs even if the guided response drops detailed blockers", () => {
+    const result = baseApply();
+    result.summary.failed = 120;
+    result.results = Array.from({ length: 120 }, (_, index) => ({
+      category: "saas_subscriptions", counterparty: "Example", status: "failed", notes: [], transactions: [index + 1],
+      creation_partial: { created_invoice_id: 1000 + index, cleanup: "not_attempted", automatic_retry_forbidden: true },
+    }));
+    const { summary } = renderApplyClassificationsCompact({ result, classificationsJson: { groups: [] } });
+    expect(summary.counts?.partial_mutations).toBe(120);
+    expect(summary.blockers?.[0]?.message).toContain("1119 not_attempted");
+    expect(summary.blockers?.[0]?.message).toContain("Never retry automatically");
+  });
+
+  it("counts omitted direct outcomes and preserves uncertainty when detailed history blockers do not fit", () => {
+    const result = baseApply();
+    result.results = [{
+      category: "unknown", counterparty: "Example", status: "failed", notes: [], direct_confirmation: true,
+      transactions: Array.from({ length: 501 }, (_, i) => 1000 + i), linked_transaction_ids: [1500],
+      direct_partials: Array.from({ length: 500 }, (_, i) => ({
+        transaction_id: 1000 + i, confirmation: "unknown", client_update: { to: 77, outcome: "updated" },
+        automatic_retry_forbidden: true,
+      })),
+    }];
+    const { summary } = renderApplyClassificationsCompact({ result, classificationsJson: { groups: [] } });
+    expect(summary.counts?.partial_mutations).toBe(500);
+    expect(summary.counts?.omitted_recovery_rows).toBeGreaterThan(0);
+    expect(summary.blockers?.[0]?.message).toContain("1000 confirmation unknown");
+    expect(summary.blockers?.[0]?.message).toContain("client 77 updated");
+    expect(summary.blockers?.[0]?.message).toContain("further outcomes omitted");
+  });
+
   it("surfaces partial mutations + failures as blockers, first", () => {
     const compact = renderApplyClassificationsCompact({
       result: baseApply(),
       classificationsJson: { groups: [] },
     });
     expect(compact.summary.status).toBe("partial");
-    expect(compact.summary.blockers!.length).toBeGreaterThanOrEqual(2);
+    expect(compact.summary.blockers!.map(item => item.code)).toEqual(["mutation_indeterminate"]);
     expect(compact.summary.blockers![0]!.severity).toBe("blocker");
     expect(compact.summary.counts!.partial_mutations).toBe(1);
     expect(compact.summary.next_action).toBeUndefined();

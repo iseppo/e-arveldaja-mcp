@@ -6,9 +6,11 @@ import { ResponseBudgetError } from "../response-budget.js";
 import { PlanStoreError } from "../plan-store.js";
 import type { CompactReviewItem, CompactWarning } from "../operation-outcome.js";
 import { currentToolProfile, isToolVisibleForProfile } from "../tool-profile.js";
+import { boundedRecoveryList } from "./recovery-list.js";
 import type { PartialClassificationMutation } from "./classification-types.js";
 import type {
   ApplyClassificationsResult,
+  ApplyClassificationGroupResult,
   InvoiceMatchedRow,
   UnmatchedAnalysisResult,
 } from "./classification-operations.js";
@@ -407,13 +409,20 @@ function partialMutationNextAction(partial: PartialClassificationMutation): stri
     + "standard or full profile (EARVELDAJA_PROFILE); this profile cannot. Continue only after explicit approval.";
 }
 
+function directOutcome(item: NonNullable<ApplyClassificationGroupResult["direct_partials"]>[number]): string {
+  const client = item.client_update;
+  return `Transaction ${item.transaction_id} confirmation ${item.confirmation === "not_attempted" ? "not attempted" : item.confirmation}` +
+    (client ? `, client ${client.to} ${client.outcome === "updated" ? "updated" : "update uncertain"}` : "");
+}
+
 export function renderApplyClassificationsCompact(
   input: ApplyClassificationsCompactInput,
 ): { summary: OperationSummaryV1 } {
   const { result } = input;
   const { dryRun, summary: statusSummary, results } = result;
   const partialMutationCount = results.reduce(
-    (total, group) => total + (group.partial_mutations?.length ?? 0),
+    (total, group) => total + (group.partial_mutations?.length ?? 0) + (group.creation_partial ? 1 : 0)
+      + (group.direct_partials?.length ?? 0),
     0,
   );
 
@@ -429,6 +438,19 @@ export function renderApplyClassificationsCompact(
   // invoice with an incomplete downstream mutation) and processing failures.
   const blockers: CompactReviewItem[] = [];
   for (const group of results) {
+    for (const item of group.direct_partials ?? []) {
+      blockers.push({
+        item_id: String(item.transaction_id), code: "classification_direct_partial", severity: "blocker",
+        message: `${directOutcome(item)}. Check the transaction, client and journal before further action. Never retry automatically.`,
+      });
+    }
+    if (group.direct_partials?.length && group.linked_transaction_ids?.length) {
+      const { list, omitted } = boundedRecoveryList(group.linked_transaction_ids.map(String));
+      blockers.push({
+        item_id: String(group.linked_transaction_ids[0]), code: "classification_already_confirmed", severity: "blocker",
+        message: `Already confirmed transactions: ${list}. ${omitted ? `${omitted} further IDs omitted. ` : ""}Do not repeat these bookings.`,
+      });
+    }
     for (const refusal of group.review_reasons ?? []) {
       blockers.push({
         item_id: String(refusal.transaction_id),
@@ -450,6 +472,21 @@ export function renderApplyClassificationsCompact(
   }
   if (!dryRun) {
     for (const group of results.filter(candidate => candidate.status === "failed")) {
+      if (group.creation_partial) {
+        const { created_invoice_id: id, cleanup } = group.creation_partial;
+        blockers.push({
+          item_id: id ? `invoice-${id}` : `classification-${group.transactions[0]}`,
+          code: "classification_creation_partial",
+          severity: "blocker",
+          message: (id === undefined
+            ? "Invoice creation may have succeeded. Check the supplier, date and amount against existing invoices."
+            : `Invoice ${id} follow-up failed (cleanup ${cleanup}). ` + (cleanup === "deleted"
+              ? "The draft was deleted. Resolve the cause and obtain fresh approval."
+              : "Inspect the invoice and its attachments before taking further action.")) + " Automatic retry is forbidden.",
+        });
+        continue;
+      }
+      if (group.direct_partials?.length || group.partial_mutations?.length) continue;
       blockers.push({
         item_id: wrapUntrustedOcr(group.counterparty) ?? group.category,
         code: "classification_apply_failed",
@@ -533,7 +570,7 @@ export function renderApplyClassificationsCompact(
       }
     : undefined;
 
-  const summary = createOperationSummary({
+  const summaryInput = {
     status,
     message,
     counts,
@@ -542,7 +579,31 @@ export function renderApplyClassificationsCompact(
     blockers,
     samples,
     ...(next_action !== undefined ? { next_action } : {}),
-  }, { budget: "batch", measureEnvelope: "summary", warningHints: { transaction_not_booked: unbookedInspection } });
+  };
+  const options = { budget: "batch", measureEnvelope: "summary", warningHints: { transaction_not_booked: unbookedInspection } } as const;
+  const summary = createOperationSummary(summaryInput, options);
+  if (partialMutationCount && (summary.blockers?.length ?? 0) < blockers.length) {
+    const entries = results.flatMap(group => {
+      const partial = group.creation_partial;
+      const rows = (group.partial_mutations ?? []).map(item =>
+        `${item.created_invoice_id} ${item.created_invoice_status} (transaction ${item.attempted_transaction_id})`);
+      if (partial) rows.push(`${partial.created_invoice_id ?? "ID unknown"} ${partial.cleanup}`);
+      if (group.direct_partials?.length) {
+        rows.push(...group.direct_partials.map(directOutcome));
+        for (const id of group.linked_transaction_ids ?? []) rows.push(`Transaction ${id} confirmed`);
+      }
+      return rows;
+    });
+    const { list, omitted } = boundedRecoveryList(entries);
+    const recovery: CompactReviewItem = {
+      item_id: "classification", code: "classification_recovery_summary", severity: "blocker",
+      message: `Never retry automatically. Detailed blockers abbreviated. IDs and outcomes: ${list}. ` +
+        (omitted ? `${omitted} further outcomes omitted. ` : "") +
+        "Check the selected transactions and invoices against live records. Reconcile unknown IDs by supplier, date and amount.",
+    };
+    return { summary: createOperationSummary({ ...summaryInput, counts: { ...counts, omitted_recovery_rows: omitted },
+      blockers: [recovery, ...blockers] }, options) };
+  }
 
   return { summary };
 }

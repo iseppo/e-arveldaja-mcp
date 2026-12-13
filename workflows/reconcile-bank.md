@@ -124,6 +124,7 @@ Only do this when a `distribution` key is present.
 - If no `distribution` key is present or the invoice is partially paid, inspect the invoice first and prepare the distribution manually instead of reusing `match.distribution`.
 - Pass the distributions as a top-level array (JSON strings are legacy compatibility only).
 - Only confirm one explicitly approved match at a time; do not auto-confirm ambiguous transactions.
+- Choose one client source. Omit `clients_id` when using `reassign_client_to_invoice: true`. If a response is lost, check the transaction, its client and the journal postings against the approved distribution. A status alone cannot establish what was booked. Never repeat confirmation automatically.
 - When `manual_review_required` says invoices score equally, `best_match` and `other_candidate_count` do not identify all tied invoices. Look up the open invoices and compare numbers, periods, clients and amounts against the payment before asking the user to choose. If you cannot identify all tied candidates, leave the transaction unresolved.
 - For an approved third-party-payer match, call `confirm_transaction` with the same `distributions` and `reassign_client_to_invoice: true` (the bank payer name is kept). A confirm without that flag is refused with `linked_invoice_client_mismatch`; never work around it by editing the invoice's client.
 - After any invoice-linked confirm, read the tool's `ledger_check`/`warnings`. Either code below means the transaction IS confirmed; do not retry automatically:

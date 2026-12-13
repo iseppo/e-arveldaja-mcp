@@ -73,7 +73,7 @@ import {
   camtInstructionIdOf,
   wiseReferenceInstructionIdOf,
   getSameTypeReciprocalEvidence,
-  hasMirrorOwnOriginEvidence,
+  hasTransferPairOriginEvidence,
   hasMirrorPostingEvidence,
   journalMovesTransfer,
   type InterAccountMatchLookups,
@@ -1197,7 +1197,7 @@ export async function runInterAccountMatching(
       confidence,
       code,
       reason: code === "counterpart_lacks_own_origin"
-        ? `Transactions ${out.id} (${out.amount}) and ${inc.id} (${inc.amount}) point at each other's account, but ${inc.id} has no evidence it came from ${out.id}'s account (its counterparty IBAN is not that account's), so it cannot be treated as a transfer mirror. Check the bank statements and confirm each row as what it is.`
+        ? `Transactions ${out.id} and ${inc.id} may be related, but the account details do not establish both sides of an own-account transfer. Check both statements before booking either row.`
         : `Transactions ${out.id} and ${inc.id} point at each other's account, but their EUR amount evidence is missing or conflicting, so they cannot be booked as one transfer automatically. Each foreign leg needs an explicit base amount agreeing with its currency rate when provided. Check the bank statements and book the transfer once at the correct EUR amount.`,
     });
   }
@@ -1530,7 +1530,7 @@ export async function runInterAccountMatching(
     }
     const source = txProvenOutgoing ? tx : reciprocal;
     const counterpart = txProvenOutgoing ? reciprocal : tx;
-    if (!hasMirrorOwnOriginEvidence(counterpart, source, lookups)) {
+    if (!hasTransferPairOriginEvidence(counterpart, source, lookups)) {
       // Not a deletable mirror, yet both legs infer each other's account:
       // booking each one-sided would double-book. Leave both for review.
       reportBlockedPair(source, counterpart, bestCandidate.confidence, "counterpart_lacks_own_origin");
@@ -2151,7 +2151,13 @@ export async function executeInterAccount(
       // (incoming beside a kept outgoing source), checked again at the final delete check (Astra rr1 C1).
       if (action.pairEvidence.kind === "same_type" &&
         signedBankTransactionDirection(mirror) !== (action.pairEvidence.sourceSide === "D" ? "outgoing" : "incoming")) return false;
-      if (action.pairEvidence.kind === "same_type") return !!getSameTypeReciprocalEvidence(source, mirror, sourceInference, inferOneSidedTransfer(mirror, lookups, new Map()), mapping.dimensionToIban);
+      if (action.pairEvidence.kind === "same_type") {
+        const mirrorInference = inferOneSidedTransfer(mirror, lookups, new Map());
+        return hasTransferPairOriginEvidence(source, mirror, lookups) &&
+          sourceInference.targetDimension === mirror.accounts_dimensions_id &&
+          mirrorInference.targetDimension === source.accounts_dimensions_id &&
+          !!getSameTypeReciprocalEvidence(source, mirror, sourceInference, mirrorInference, mapping.dimensionToIban);
+      }
       // Re-run the Phase-1 admission predicate itself on the fresh rows. A
       // kept incoming leg (sourceSide "D") is the pair's incoming side.
       const keptIncoming = action.pairEvidence.sourceSide === "D";

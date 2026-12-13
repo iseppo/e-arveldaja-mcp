@@ -94,6 +94,92 @@ function poolTotals(env: { store: { records: unknown[] } }, openingUsd = 0, open
 }
 
 describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (plan Q3)", () => {
+  const usdSale = () => {
+    const ts = "16/03/2026 14:16:27";
+    load([sell(ts, "OR-TESTQ3S1", "636.70", "0.64")], [gain(ts, "610.30", "555.00")]);
+    return tradesTool({ pool: [poolOpening(0, 0, "1.1478", "2026-02-28")], fetch: rateFetch("1.1478") });
+  };
+
+  it.each(["renamed", "unlisted", "deleted"])("retains a logged USD sale even when the journal is %s", async mode => {
+    const env = usdSale();
+    await env.book(withGains);
+    const original = env.ledger.get(9001)!;
+    original.registered = true;
+    if (mode === "renamed") original.document_number = "other";
+    if (mode === "unlisted") env.api.journals.listAll.mockResolvedValue([]);
+    if (mode === "deleted") original.is_deleted = true;
+    const { dry, exec } = await env.book(withGains);
+    expect(env.create).toHaveBeenCalledOnce();
+    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
+    expect(dry.payload.warnings?.join(" ")).toContain("Journal 9001");
+    expect(exec.payload.next_actions).toBeUndefined();
+  });
+
+  it("uses an insert-only precondition under the bundle lock before journal creation", async () => {
+    const env = usdSale();
+    const upsertIf = vi.fn((_records: UsdPoolRecord[], check: (own: readonly UsdPoolRecord[]) => boolean) => {
+      // Another writer's committed row is visible only to the locked bundle read.
+      const event = _records[0] as UsdPoolEvent;
+      const previous: UsdPoolEvent = { ...event, state: "committed", journal_id: 7001 };
+      env.store.upsert([previous]);
+      return check(env.store.records);
+    });
+    Object.assign(env.store, { upsertIf });
+    const { exec } = await env.book(withGains);
+    expect(upsertIf).toHaveBeenCalledOnce();
+    expect(env.create).not.toHaveBeenCalled();
+    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 7001 }]);
+    expect(exec.payload.next_actions).toBeUndefined();
+  });
+
+  it("a corrected statement cannot bypass pool history by changing a USD sale into a EUR trade", async () => {
+    const env = usdSale();
+    await env.book(withGains);
+    env.ledger.get(9001)!.document_number = "other";
+    load([["16/03/2026 14:16:27", "OR-TESTQ3S1", "AMD", "US0079031078", "Buy", "1", "EUR", "51", "51.00", "1", "0", "51.00", "0"]]);
+    const { dry } = await env.book();
+    expect(env.create).toHaveBeenCalledOnce();
+    expect(dry.payload.warnings?.join(" ")).toContain("Journal 9001");
+  });
+
+  it.each(["USD", "EUR"])("does not replace a logged USD dividend when its journal was renamed (retry in %s)", async ccy => {
+    load([["02/10/2026 10:00:00", "DD-TESTNVDA01", "NVDA", "US67066G1040", "Dividend", "0", "USD", "0", "1.53", "0", "0", "1.30", "0.23"]]);
+    const env = setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions",
+      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610, fx_source: "ecb" });
+    await env.book();
+    Object.assign(env.ledger.get(9001)!, { registered: true, document_number: "other", effective_date: "2026-10-12" });
+    statementRows[0]![6] = ccy;
+    const { exec } = await env.book();
+    expect(env.create).toHaveBeenCalledOnce();
+    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
+    expect(exec.payload.next_actions).toBeUndefined();
+    expect(JSON.stringify(exec.payload)).toContain("Journal 9001");
+  });
+
+  it.each(["date", "postings", "unavailable", "replacement", "stale", "conflict"])("blocks an unverifiable logged draft (%s)", async mode => {
+    const env = usdSale();
+    await env.book(withGains);
+    const original = env.ledger.get(9001)!;
+    if (mode === "date") original.effective_date = "2026-03-19";
+    if (mode === "stale") env.api.journals.listAll.mockResolvedValue([structuredClone(original)]);
+    if (mode === "postings") env.api.journals.listAll.mockResolvedValue([{ ...original, postings: [] }]);
+    if (mode === "conflict") env.api.journals.listAll.mockResolvedValue([{ ...original, effective_date: "2026-03-19" }]);
+    if (mode === "postings" || mode === "stale") original.postings![0]!.amount = 456;
+    if (mode === "unavailable") env.api.journals.get.mockRejectedValue(new Error("unavailable"));
+    if (mode === "replacement") {
+      env.ledger.delete(9001);
+      env.ledger.set(9002, { ...original, id: 9002 });
+    }
+    const { dry, exec } = await env.book(withGains);
+    for (const payload of [dry.payload, exec.payload]) {
+      expect(payload.pending_duplicate_journal_ids).toBeUndefined();
+      expect(payload.blocked_journal_ids).toEqual([mode === "replacement" ? 9002 : 9001]);
+      expect(payload.note).toContain("9001");
+      expect(payload.next_actions).toBeUndefined();
+    }
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
   beforeEach(() => {
     mockedResolveFileInput.mockReset();
     mockedResolveFileInput.mockImplementation(async (input: string) => ({ path: input }));

@@ -343,7 +343,10 @@ describe("known receipt POST followed by failed totals", () => {
     const result: any = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, source(), supplier, suggestion, [], "create", false, new Set());
     expect(result).toMatchObject({ status: "failed", creation_partial: { created_invoice_id: 5555767, mutation_occurred: true, automatic_retry_forbidden: true, cleanup: rejectDelete ? "failed" : "deleted", follow_up: { status: 409, method: "PATCH" } } });
     if (!rejectDelete) expect(result.created_invoice).toBeUndefined();
-    else expect(result.created_invoice).toEqual({ id: 5555767, number: expect.any(String), uploaded_document: false });
+    else {
+      expect(result.created_invoice).toEqual({ id: 5555767, number: expect.any(String) });
+      expect(result.created_invoice).not.toHaveProperty("uploaded_document");
+    }
     expect(fake.upload).not.toHaveBeenCalled();
     expect(fake.writes.some(w => w.path.endsWith("/register"))).toBe(false);
     expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "CREATED", entity_id: 5555767, details: expect.objectContaining({ cleanup: rejectDelete ? "failed" : "deleted", follow_up_failed: true }) }));

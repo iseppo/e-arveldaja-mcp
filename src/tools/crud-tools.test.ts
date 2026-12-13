@@ -1282,7 +1282,7 @@ describe("confirm_transaction", () => {
   it("rolls back a temporary clients_id if confirm fails", async () => {
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: {
-        get: vi.fn().mockResolvedValue({ id: 1, clients_id: null }),
+        get: vi.fn().mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: null }).mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 99 }),
         update: vi.fn().mockResolvedValue({}),
         confirm: vi.fn().mockRejectedValue(new Error("confirm failed")),
       },
@@ -1298,7 +1298,7 @@ describe("confirm_transaction", () => {
     expect(api.transactions.update).toHaveBeenNthCalledWith(1, 1, { clients_id: 99 });
     expect(api.transactions.confirm).toHaveBeenCalledWith(1, [
       { related_table: "sale_invoices", related_id: 321, amount: 12 },
-    ]);
+    ], { expectedClientsId: 99, clientWriteBaseline: expect.objectContaining({ clients_id: null }) });
     expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: null });
   });
 
@@ -1324,7 +1324,7 @@ describe("confirm_transaction", () => {
   ])("H03 CRUD cleans a tool-set client only after proven rejection: $label", async ({ confirmError, shouldClean }) => {
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: {
-        get: vi.fn().mockResolvedValue({ id: 1, clients_id: null }),
+        get: vi.fn().mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: null }).mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 99 }),
         update: vi.fn().mockResolvedValue({}),
         confirm: vi.fn().mockRejectedValue(confirmError),
       },
@@ -1358,7 +1358,7 @@ describe("confirm_transaction", () => {
     const invalidateTransactionsAfterAmbiguousCleanup = vi.fn();
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: {
-        get: vi.fn().mockResolvedValue({ id: 1, clients_id: null }),
+        get: vi.fn().mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: null }).mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 99 }),
         update: vi.fn()
           .mockResolvedValueOnce({})
           .mockRejectedValueOnce(cleanupError),
@@ -1421,7 +1421,7 @@ describe("confirm_transaction", () => {
     const invalidateTransactionsAfterAmbiguousCleanup = vi.fn();
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: {
-        get: vi.fn().mockResolvedValue({ id: 1, clients_id: null }),
+        get: vi.fn().mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: null }).mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 99 }),
         update: vi.fn()
           .mockResolvedValueOnce({})
           .mockRejectedValueOnce(cleanupError),
@@ -1467,7 +1467,7 @@ describe("confirm_transaction", () => {
     // An accounts row always carries the equity approval (Fable A4).
     expect(api.transactions.confirm).toHaveBeenCalledWith(1, [
       { related_table: "accounts", related_id: 4000, amount: 12 },
-    ], { equityApproval: expect.any(Object) });
+    ], { expectedClientsId: 99, clientWriteBaseline: expect.objectContaining({ clients_id: null }), equityApproval: expect.any(Object) });
     expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: null });
     expect(invalidateTransactionsAfterAmbiguousCleanup).toHaveBeenCalledTimes(1);
   });
@@ -1508,7 +1508,7 @@ describe("confirm_transaction", () => {
     const invalidateTransactionsAfterAmbiguousCleanup = vi.fn();
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: {
-        get: vi.fn().mockResolvedValue({ id: 1, clients_id: null }),
+        get: vi.fn().mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: null }).mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 99 }),
         update: vi.fn()
           .mockResolvedValueOnce({})
           .mockRejectedValueOnce(cleanupError),
@@ -1560,8 +1560,8 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
 
   it("replaces the client with replace_client, verifies it and reports before/after", async () => {
     const get = vi.fn()
-      .mockResolvedValueOnce({ id: 1, clients_id: 17 })
-      .mockResolvedValue({ id: 1, clients_id: 42 });
+      .mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: 17 })
+      .mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 42 });
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: { get, update: vi.fn().mockResolvedValue({}), confirm: vi.fn().mockResolvedValue({ code: 200 }) },
       readonly,
@@ -1570,7 +1570,9 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(result.isError).toBeUndefined();
     expect(api.transactions.update).toHaveBeenCalledTimes(1);
     expect(api.transactions.update).toHaveBeenCalledWith(1, { clients_id: 42 });
-    expect(api.transactions.confirm).toHaveBeenCalledWith(1, ACCOUNT_DIST, { expectedClientsId: 42, equityApproval: expect.any(Object) });
+    expect(api.transactions.confirm).toHaveBeenCalledWith(1, ACCOUNT_DIST, {
+      expectedClientsId: 42, clientWriteBaseline: expect.objectContaining({ clients_id: 17 }), equityApproval: expect.any(Object),
+    });
     expect(api.transactions.withConfirmLock).toHaveBeenCalledWith(1, expect.any(Function));
     expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ clients_id_before: 17, clients_id_after: 42 });
     expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
@@ -1580,8 +1582,8 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
 
   it("restores the previous client when the confirm fails after a replacement", async () => {
     const get = vi.fn()
-      .mockResolvedValueOnce({ id: 1, clients_id: 17 })
-      .mockResolvedValue({ id: 1, clients_id: 42 });
+      .mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: 17 })
+      .mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 42 });
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: { get, update: vi.fn().mockResolvedValue({}), confirm: vi.fn().mockRejectedValue(new HttpError("rejected", 409, "PATCH", "/transactions/1/register")) },
       readonly,
@@ -1591,20 +1593,39 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
     expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: 17 });
   });
 
-  it("restores the previous client when the replacement does not read back", async () => {
+  it.each([null, 17])("does not undo a new edit after a failed confirmation (starting client %s)", async original => {
+    const tx = { id: 1, status: "PROJECT", clients_id: original };
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
-      transactions: { get: vi.fn().mockResolvedValue({ id: 1, clients_id: 17 }), update: vi.fn().mockResolvedValue({}), confirm: vi.fn() },
+      transactions: {
+        get: vi.fn(async () => ({ ...tx })),
+        update: vi.fn(async (_id, data) => Object.assign(tx, data)),
+        confirm: vi.fn(async () => {
+          tx.clients_id = 93;
+          throw new HttpError("rejected", 409, "PATCH", "/transactions/1/register");
+        }),
+      },
+      readonly,
+    });
+    const result = await handler({ id: 1, clients_id: 42, replace_client: true, distributions: ACCOUNT_DIST });
+    expect(result).toMatchObject({ isError: true });
+    expect(tx.clients_id).toBe(93);
+    expect(api.transactions.update).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a different readback client untouched after replacement", async () => {
+    const { api, handler } = getCrudToolHarness("confirm_transaction", {
+      transactions: { get: vi.fn().mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: 17 }).mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 93 }), update: vi.fn().mockResolvedValue({}), confirm: vi.fn() },
       readonly,
     });
     const result = await handler({ id: 1, clients_id: 42, replace_client: true, distributions: ACCOUNT_DIST }) as { isError?: boolean; content: Array<{ text: string }> };
     expect(result.isError).toBe(true);
     expect(api.transactions.confirm).not.toHaveBeenCalled();
-    expect(api.transactions.update).toHaveBeenNthCalledWith(2, 1, { clients_id: 17 });
+    expect(api.transactions.update).toHaveBeenCalledTimes(1);
   });
 
   it("does not write when the transaction already has the requested client", async () => {
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
-      transactions: { get: vi.fn().mockResolvedValue({ id: 1, clients_id: 42 }), update: vi.fn(), confirm: vi.fn().mockResolvedValue({ code: 200 }) },
+      transactions: { get: vi.fn().mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 42 }), update: vi.fn(), confirm: vi.fn().mockResolvedValue({ code: 200 }) },
       readonly,
     });
     const result = await handler({ id: 1, clients_id: 42, distributions: ACCOUNT_DIST }) as { isError?: boolean };
@@ -1616,8 +1637,8 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
   it("returns an equity refusal after a replacement, restores the previous client and registers nothing", async () => {
     const refusal = { error: "Dividend exceeds retained earnings", category: "dividend_exceeds_retained_earnings" };
     const get = vi.fn()
-      .mockResolvedValueOnce({ id: 1, clients_id: 17 })
-      .mockResolvedValue({ id: 1, clients_id: 42 });
+      .mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: 17 })
+      .mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 42 });
     const confirm = vi.fn().mockRejectedValue(new ProtectedEquityDistributionError(refusal));
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: { get, update: vi.fn().mockResolvedValue({}), confirm },
@@ -1644,8 +1665,8 @@ describe("C3 confirm_transaction explicit clients_id against an existing client"
       transactionId: 1, transactionClientsId: 42, invoiceTable: "sale_invoices", invoiceId: 77, invoiceClientsId: 99,
     });
     const get = vi.fn()
-      .mockResolvedValueOnce({ id: 1, clients_id: 17 })
-      .mockResolvedValue({ id: 1, clients_id: 42 });
+      .mockResolvedValueOnce({ id: 1, status: "PROJECT", clients_id: 17 })
+      .mockResolvedValue({ id: 1, status: "PROJECT", clients_id: 42 });
     const { api, handler } = getCrudToolHarness("confirm_transaction", {
       transactions: { get, update: vi.fn().mockResolvedValue({}), confirm: vi.fn().mockRejectedValue(mismatch) },
     });
@@ -1720,6 +1741,38 @@ describe("C3 replace_client under the transaction confirm lock (Astra full2 C1)"
     expect(audits.filter(a => a.details?.clients_id_after !== undefined).map(a => a.details!.clients_id_after)).toEqual([rik.registeredWith[0]]);
     // The registered client is never changed afterwards.
     expect(rik.row.clients_id).toBe(rik.registeredWith[0]);
+  });
+
+  it("binds a matching explicit client even without a replacement", async () => {
+    const rik = simulatedRik();
+    rik.row.clients_id = 42;
+    const realConfirm = rik.transactions.confirm;
+    rik.transactions.confirm = async (...args) => { rik.row.clients_id = 77; return realConfirm(...args); };
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions, readonly });
+    expect(await handler({ id: 1, clients_id: 42, distributions: ACCOUNT_DIST })).toMatchObject({ isError: true });
+    expect(rik.registeredWith).toEqual([]);
+    expect(rik.row.clients_id).toBe(77);
+  });
+
+  it("refuses conflicting client instructions before a blank row can be changed", async () => {
+    const rik = simulatedRik();
+    rik.row.clients_id = null;
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions, readonly });
+    expect(await handler({ id: 1, clients_id: 42, reassign_client_to_invoice: true, distributions: ACCOUNT_DIST }))
+      .toMatchObject({ isError: true });
+    expect(rik.registeredWith).toEqual([]);
+    expect(rik.row.clients_id).toBeNull();
+  });
+
+  it("binds the whole row across replacement and the confirm API call", async () => {
+    const rik = simulatedRik();
+    const realConfirm = rik.transactions.confirm;
+    rik.transactions.confirm = async (...args) => { rik.row.date = "2026-06-13"; return realConfirm(...args); };
+    const { handler } = getCrudToolHarness("confirm_transaction", { transactions: rik.transactions, readonly });
+    const result = await handler({ id: 1, clients_id: 42, replace_client: true, distributions: ACCOUNT_DIST });
+    expect(result).toMatchObject({ isError: true });
+    expect(rik.registeredWith).toEqual([]);
+    expect(rik.row.clients_id).toBe(42);
   });
 
   it("refuses with client_conflict and confirms nothing when the client changes before register", async () => {

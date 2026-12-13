@@ -21,7 +21,7 @@ import {
   summarizeWiseSkippedEntries,
   type WiseSkippedGroup,
 } from "./preflight.js";
-import { SHA256_HEX, WISE_PLAN_DOMAIN } from "./projection.js";
+import { matchWiseLegTag, SHA256_HEX, WISE_PLAN_DOMAIN } from "./projection.js";
 import { projectWiseCommand, type WiseProjectedCommand } from "./command-presentation.js";
 import { WISE_COMMAND_VERSION, wiseReviewBlocksApproval, wiseSeparateFollowUp } from "./types.js";
 import type { WiseFailure } from "./executor.js";
@@ -92,7 +92,7 @@ const WISE_CLIENT_AMBIGUOUS_MESSAGE =
   "Several clients have exactly this counterparty name, so the row is created without a client. It cannot be confirmed until it has one: pass clients_id when confirming (or set it on the transaction first).";
 
 /** A skipped / errored row with its reason sandbox-wrapped (kind and record_id stay internal). */
-export type WiseImportSkippedRow = Omit<WiseSkippedEntry, "kind" | "record_id">;
+export type WiseImportSkippedRow = Omit<WiseSkippedEntry, "kind" | "record_id" | "reviewed_draft_conflict_id" | "failed_step">;
 
 type WisePublicInvoiceFix = Pick<WiseInvoiceFixCandidate,
   | "wise_id" | "date" | "supplier_name" | "target_amount" | "target_currency" | "source_amount_eur"
@@ -513,7 +513,7 @@ export function renderWiseImportFull(data: WiseImportRenderData): { content: Arr
   // upstream API content. Wrap at MCP output so any CSV-origin bytes echoed
   // through an error reach the LLM sandboxed.
   // kind / record_id are internal classification, not part of the envelope.
-  const sanitizeReason = ({ kind: _kind, record_id: _recordId, reviewed_draft_conflict_id: _conflictId, ...entry }: WiseSkippedEntry) => ({
+  const sanitizeReason = ({ kind: _kind, record_id: _recordId, reviewed_draft_conflict_id: _conflictId, failed_step: _step, ...entry }: WiseSkippedEntry) => ({
     ...entry,
     reason: wrapUntrustedOcr(entry.reason) ?? entry.reason,
   });
@@ -704,20 +704,47 @@ function autoMatchWarning(entry: WiseSkippedEntry & { auto_match: NonNullable<Wi
   };
 }
 
-/**
- * Safe, scalar-only per-row details for the operation-result store. The
- * free-form fields (counterparty/description/reference) are intentionally
- * omitted — the store forbids/does not sandbox them; the compact samples carry
- * the wrapped counterparty/reference instead.
- */
+/** A failed command may have no created row at all. The summary and result
+ * page must agree on each failure, even when the summary is truncated. */
+function executionBlocker(entry: WiseSkippedEntry): CompactReviewItem {
+  if (entry.outcome_unknown) return {
+    item_id: entry.wise_id, code: "mutation_indeterminate", severity: "blocker",
+    message: `Wise import stopped. Check ${entry.transaction_id ? "transaction " + entry.transaction_id : "bank transactions"} and journals. The write outcome is unknown. Never retry automatically.`,
+  };
+  if (entry.reviewed_draft_conflict_id) return {
+    item_id: entry.reviewed_draft_conflict_id, code: "wise_activity_csv_conflict",
+    message: entry.reason, severity: "blocker",
+  };
+  const refusal = entry.review_reason;
+  if (refusal) return {
+    item_id: entry.wise_id, code: refusal.code, message: refusal.next_action, severity: "blocker",
+    account_number: refusal.account_number, upstream_detail: refusal.upstream_detail,
+  };
+  const step = entry.failed_step === "confirm" ? `Check draft ${entry.draft_id} before retrying. `
+    : entry.failed_step === "create" ? "Creation stopped. " : "";
+  return {
+    item_id: entry.wise_id, code: entry.failed_step ? `wise_${entry.failed_step}_failed` : "import_incomplete",
+    message: step + wrapUntrustedOcr(entry.reason.slice(0, 1200)), severity: "blocker",
+  };
+}
+
 function buildWiseResultDetailItems(data: WiseImportRenderData): PublicOperationResultDetail[] {
-  return data.created.map((row, index) => createPublicOperationResultDetail({
+  const items = data.created.map((row, index) => createPublicOperationResultDetail({
     i: index,
     status: row.status,
     date: row.date,
     amount: row.amount,
     ...(typeof row.api_id === "number" ? { id: row.api_id } : {}),
   }));
+  for (const entry of data.skipped) {
+    if (entry.kind !== "error") continue;
+    const blocker = executionBlocker(entry);
+    items.push(createPublicOperationResultDetail({
+      i: items.length, item_id: blocker.item_id, code: blocker.code, status: entry.outcome_unknown ? "unknown" : "failed", message: blocker.message,
+      ...(entry.transaction_id !== undefined || entry.draft_id !== undefined ? { id: entry.transaction_id ?? entry.draft_id } : {}),
+    }));
+  }
+  return items;
 }
 
 /**
@@ -734,7 +761,8 @@ export function issueWiseResultHandle(
   if (typeof planHandle !== "string" || planHandle.length === 0) return undefined;
   try {
     const errorCount = data.skipped.filter(entry => entry.kind === "error").length;
-    const status: OperationResultStatus = errorCount === 0 ? "completed" : "partial";
+    const status: OperationResultStatus = data.skipped.some(entry => entry.outcome_unknown)
+      ? "indeterminate" : errorCount === 0 ? "completed" : "partial";
     return store.issue({
       operation: WISE_PLAN_DOMAIN,
       status,
@@ -784,7 +812,7 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     duplicates: duplicateCount,
     auto_matched: autoMatched.length,
     errors: executionErrors.length,
-    needs_review: data.ownershipReviews.length,
+    needs_review: data.ownershipReviews.length + executionErrors.length,
     blocking_review_count: blockingReviewCount,
     separate_follow_up_count: data.ownershipReviews.filter(review => wiseSeparateFollowUp(review.code)).length,
     // Same reviewed command count as the full summary, in both modes.
@@ -838,10 +866,17 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
   // Rows released by an acknowledgement: info, so the owner sees what the
   // acknowledgement did (not a review; approval is not blocked).
   for (const hold of data.acknowledgedHolds ?? []) {
+    const own = data.commands.some(command => command.action === "inter_account" &&
+      matchWiseLegTag(command.wise_id, hold.wise_id));
+    const fee = data.commands.some(command => command.action === "fee_create_and_confirm" &&
+      matchWiseLegTag(command.wise_id, `FEE:${hold.wise_id}`));
+    const treatment = own ? "The plan confirms the own-account transfer against its counterpart account."
+      : "Any ordinary payment stays unconfirmed.";
     warnings.push({
       item_id: hold.wise_id,
       code: "wise_acknowledged_hold_released",
-      message: `Released by acknowledged_journal_holds: journal(s) ${hold.journal_ids.join(", ")} acknowledged as not booking this transfer; the row is created under its reviewed treatment (an own-account transfer is confirmed against its counterpart account; any other row stays unconfirmed), and execute re-checks those journals.`,
+      message: `Released by acknowledged_journal_holds. Execution rechecks journal(s) ${hold.journal_ids.join(", ")}. ${treatment}` +
+        (fee ? " The plan will automatically confirm the separate fee if checks pass." : ""),
     });
   }
   // Transfers imported as ordinary payments: info (not a review; approval is
@@ -900,34 +935,11 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     });
   }
 
-  // Execution errors (indeterminate / failed commands) surface as blockers —
-  // never hidden.
-  const blockers: CompactReviewItem[] = [];
-  for (const entry of executionErrors) {
-    if (entry.reviewed_draft_conflict_id) blockers.push({
-      item_id: entry.reviewed_draft_conflict_id,
-      code: "wise_activity_csv_conflict",
-      message: entry.reason,
-      severity: "blocker",
-    });
-    const refusal = entry.review_reason;
-    if (refusal) blockers.push({
-      item_id: entry.wise_id,
-      code: refusal.code,
-      message: refusal.next_action,
-      severity: "blocker",
-      account_number: refusal.account_number,
-      upstream_detail: refusal.upstream_detail,
-    });
-  }
-  if (!dryRun && executionErrors.length > 0) {
-    blockers.push({
-      item_id: "wise-import",
-      code: "import_incomplete",
-      message: `${executionErrors.length} Wise command(s) did not complete. Re-preview before retrying; a prior plan is not approval.`,
-      severity: "blocker",
-    });
-  }
+  // A stopped import has at most one uncertain write. Keep it ahead of
+  // ordinary failures even when the response budget trims the blocker list.
+  const uncertain = executionErrors.find(entry => entry.outcome_unknown);
+  const blockers = (uncertain ? [uncertain, ...executionErrors.filter(entry => entry !== uncertain)] : executionErrors)
+    .map(executionBlocker);
 
   const samples = data.created.slice(0, 3).map((row, index) => ({
     i: index,
@@ -962,7 +974,9 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     ? `Nothing to approve: the Wise dry run found no rows to write (${journalizedSkips + importedSkips} already booked: ${journalizedSkips} already journalized, ${importedSkips} already imported${heldNote}); no plan handle was issued.`
     : dryRun
       ? `Wise dry run would create ${data.created.length} bank transaction(s), skip ${executionSkipped.length}, and report ${executionErrors.length} error(s).`
-      : `Wise import created ${data.created.length} bank transaction(s), skipped ${executionSkipped.length}, and reported ${executionErrors.length} error(s).`;
+      : `Wise import created ${data.created.length} bank transaction(s), skipped ${executionSkipped.length}, and reported ${executionErrors.length} error(s).` +
+        (uncertain ? " Check the uncertain write first. Never retry automatically."
+          : executionErrors.length ? " Verify the affected rows and re-preview before retrying." : "");
 
   // Dry-run ladder: open blocking reviews (including held rows) mirror the
   // standard surface's canApprove while the plan handle and next_action stay
@@ -995,8 +1009,8 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
   const details = !dryRun && input.operationHandle !== undefined
     ? {
         available: data.created.length > samples.length,
-        total_items: data.created.length,
-        returned_items: samples.length,
+        total_items: data.created.length + blockers.length,
+        returned_items: samples.length + blockers.length,
         tool: "get_operation_result_page",
         args: { operation_handle: input.operationHandle },
       }

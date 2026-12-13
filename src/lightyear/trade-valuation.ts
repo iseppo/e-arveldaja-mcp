@@ -207,10 +207,15 @@ export async function valuePoolTrades(params: {
     ...conversions.map(conversion => ({ ref: conversion.reference, ts: conversion.ts, date: conversion.date })),
   ];
   const preBlocked = new Map<string, FxReviewCode>();
+  // The frontier protects carrying values. Inflows do not advance it, and
+  // replay stops before the last command, so check identity independently.
+  const loggedIds = new Map(view.events.map(event => [event.ref, event.journal_id]));
   for (const subject of subjects) {
     const order = eventOrder(subject.ref, subject.ts);
     if (frontier !== null && compareOrder(order, frontier.order) <= 0) {
       preBlocked.set(subject.ref, compareOrder(order, openingOrder) <= 0 ? "usd_pool_before_opening" : "usd_pool_backdated_event");
+    } else if (loggedIds.has(subject.ref)) {
+      preBlocked.set(subject.ref, "usd_pool_event_mismatch");
     } else if (mixed !== null && subject.ts >= mixed) {
       preBlocked.set(subject.ref, "usd_pool_ambiguous_order");
     } else if (poolSourceDigest(statement.rows, subject.ref) === null) {
@@ -273,10 +278,9 @@ export async function valuePoolTrades(params: {
   const emptySnapshot = (): UsdPoolSnapshot => ({ pool_key: key, opening: view.opening!, base: view.opening!, events: [], snapshot_digest: "" });
   // A retry of the logged relief itself is held before replay. Identify only
   // its own journal, without inferring deletion from a missing duplicate.
-  const loggedIds = new Map(view.events.map(event => [event.ref, event.journal_id]));
   const projectedReason = (ref: string, code: FxReviewCode) => {
     const id = loggedIds.get(ref);
-    return fxReason(code, code === "usd_pool_backdated_event" && id != null ? eventJournalGuidance(id) : undefined);
+    return fxReason(code, (code === "usd_pool_backdated_event" || code === "usd_pool_event_mismatch") && id != null ? eventJournalGuidance(id) : undefined);
   };
   for (const projected of projectPool(snapshot ?? emptySnapshot(), [...tradeCommands, ...conversionCommands])) {
     const conversion = conversionByRef.get(projected.ref);

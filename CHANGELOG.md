@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Wise MCP.** Connect Wise MCP separately in the same assistant to review activities and current balances. After verification and approval, prepare up to 40 unconfirmed drafts for completed, fee-free third-party EUR transfers and outgoing EUR card payments. Use CSV for fees, currency exchange, transfers between company accounts and full imports.
+
 ### Changed
 
 - **Workflow guidance.** All 16 workflows lead with the outcome, ask only for missing facts that affect the decision and explain applicable legal requirements separately from company policy and software checks. Approval still applies to the specific changes reviewed.
@@ -9,8 +13,10 @@
 
 ### Fixed
 
+- **Recovery after interrupted writes.** Classification and receipt summaries report known invoice IDs and cleanup outcomes. An uncertain confirmation leaves the invoice for inspection. Transfers between company accounts require consistent evidence on both legs, including when removing a mirror of an already registered payment.
+- **Bank confirmation.** A lost response now requires checking the actual booking. The server preserves client changes for review when registration is uncertain and checks for intervening edits before reversing a client update. Choose either an explicit client or reassignment to the invoice client.
 - **Wise invoice matching.** Fully aligned payments no longer trigger unnecessary reviews. If a correction is possible and several matches fit, match them manually. Suggestions identify the invoice and show when the current EUR value is unavailable. The import never edits invoices.
-- **Wise card fees.** The import rechecks journals before creating and confirming each fee. If another entry may have booked the fee since review, the import stops that fee for a fresh check.
+- **Wise CSV.** Before creating or confirming a fee, the import checks journals and transactions, including equivalent split references. Transfers are checked again after a client change. Guided results identify blocked rows and keep known IDs if confirmation is uncertain.
 - **Purchase drafts.** If a totals update fails after invoice creation, the audit log records the invoice ID, cleanup outcome and any confirmed deletion. An uncertain upload leaves the draft for inspection. A changed draft is protected from upload rollback. Guided recovery distinguishes confirmed deletion from unknown outcomes and names the available inspection tool. Large receipt batches summarize cleanup by invoice ID and disclose omitted details.
 - **Lightyear retries.** Verified connections to the same company share a booking lock for the same journal reference. A recovered FX draft still needs separate confirmation. A changed valuation or unresolved journal blocks confirmation. Invalid CSV numbers identify the row and column. A holding or coverage issue alone no longer flags a valid journal as blocked. If a logged USD trade journal changes or disappears, the review identifies the journal and explains how to reconcile the history before booking again.
 - **Sales and reimbursements.** Resolving one sale preserves checks for late invoices from other attempts with the same buyer and amount. Reimbursements stop if the receipt identifies a different buyer or buyer evidence cannot be verified.

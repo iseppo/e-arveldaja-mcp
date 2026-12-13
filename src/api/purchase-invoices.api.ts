@@ -5,8 +5,9 @@ import type { Account, PurchaseInvoice, PurchaseInvoiceItem, CreatePurchaseInvoi
 import type { CreatePurchaseInvoiceRequest, UpdatePurchaseInvoiceRequest } from "../types/mutations.js";
 import { BaseResource } from "./base-resource.js";
 import { draftFingerprint } from "../purchase-invoice-draft-fingerprint.js";
+import { numericPurchaseDraft } from "../purchase-invoice-readback-numbers.js";
 import { roundMoney, parseVatRateDropdown } from "../money.js";
-import { classifyMutationFailure } from "../mutation-outcome.js";
+import { classifyMutationFailure, MutationIndeterminateError } from "../mutation-outcome.js";
 import {
   applyPurchaseItemStructuralDefaults,
   classifyNonVatInvoiceForm,
@@ -640,6 +641,75 @@ function nonDeductibleBaselineMismatches(
   return mismatches;
 }
 
+/** The confirmation fingerprint intentionally ignores server-populated ledger
+ * links. They must still prevent a totals rewrite or an automatic DELETE. */
+function isUnlinkedDraft(invoice: PurchaseInvoice, id: number, attachmentId?: number): boolean {
+  return invoice.id === id && invoice.status === "PROJECT" &&
+    (invoice.base_document_files_id ?? undefined) === attachmentId &&
+    invoice.bank_payment_orders_id == null && !invoice.paid_in_cash &&
+    invoice.cash_accounts_id == null && invoice.cash_accounts_dimensions_id == null && !invoice.cash_payment_date &&
+    invoice.liability_accounts_dimensions_id == null && invoice.subclients_id == null && !invoice.is_xls_imported &&
+    !invoice.payment_type?.trim() &&
+    (invoice.payment_status == null || invoice.payment_status === "" || invoice.payment_status === "NOT_PAID" || invoice.payment_status === "UNPAID") &&
+    !invoice.journals?.length && !invoice.transactions?.length && !invoice.settlements?.length;
+}
+
+/** A read before or after PATCH can already contain someone else's edits.
+ * The server can return placeholders before PATCH, never as final totals. */
+function verifyCreatedDraft(
+  draft: PurchaseInvoice, data: CreatePurchaseInvoiceData, patch: UpdatePurchaseInvoiceRequest, phase: "before" | "after",
+): void {
+  const changed = () => { throw new PurchaseInvoiceDraftVerificationError("draft_changed"); };
+  const after = phase === "after";
+  const amounts = predictPurchaseItemAmounts(data.items);
+  const patchedAmounts = after && patch.items ? predictPurchaseItemAmounts(patch.items) : amounts;
+  const net = roundMoney(amounts.reduce((sum, item) => sum + item.net, 0));
+  const vat = roundMoney(amounts.reduce((sum, item) => sum + item.vat, 0));
+  const matchesTotal = (value: unknown, expected: unknown, ...prePatch: unknown[]) =>
+    sameCents(value, expected) || (!after && (value == null || value === 0 || prePatch.some(amount => sameCents(value, amount))));
+  const same = (left: unknown, right: unknown) =>
+    (typeof left === "string" ? left.trim() || null : left ?? null) ===
+    (typeof right === "string" ? right.trim() || null : right ?? null);
+  for (const key of ["clients_id", "client_name", "number", "create_date", "journal_date", "term_days", "liability_accounts_id",
+    "bank_ref_number", "bank_account_no", "notes", "cl_currencies_id"] as const) {
+    if (!same(data[key], draft[key])) changed();
+  }
+  if ((draft.currency_rate ?? 1) !== (data.currency_rate ?? 1) || (draft.overdue_charge ?? 0) !== (data.overdue_charge ?? 0) ||
+      draft.items?.length !== data.items.length ||
+      (draft.net_price != null && !sameCents(draft.net_price, net)) ||
+      !matchesTotal(draft.vat_price, patch.vat_price, vat) ||
+      !matchesTotal(draft.gross_price, patch.gross_price, net + vat) ||
+      (draft.base_net_price != null && !matchesTotal(draft.base_net_price, patch.base_net_price ?? net, data.base_net_price)) ||
+      (draft.base_vat_price != null && !matchesTotal(draft.base_vat_price, patch.base_vat_price ?? patch.vat_price, data.base_vat_price, vat)) ||
+      (draft.base_gross_price != null && !matchesTotal(draft.base_gross_price, patch.base_gross_price ?? patch.gross_price, data.base_gross_price, net + vat))) changed();
+  data.items.forEach((item, index) => {
+    const row = draft.items![index]!;
+    const amount = patchedAmounts[index]!;
+    for (const key of ["purchase_accounts_id", "purchase_accounts_dimensions_id", "custom_title", "cl_purchase_articles_id",
+      "projects_project_id", "projects_person_id", "projects_location_id", "reversed_vat_id", "products_id"] as const) {
+      if (!same(row[key], item[key])) changed();
+    }
+    // RIK clears VAT metadata when the row has no VAT posting.
+    const cleared = (item.vat_rate_dropdown === "-" || item.vat_rate_dropdown === "0") &&
+      row.vat_accounts_id == null && row.vat_accounts_dimensions_id == null && row.cl_vat_articles_id == null;
+    if (!cleared && (!same(item.vat_accounts_id, row.vat_accounts_id) ||
+        !same(item.vat_accounts_dimensions_id, row.vat_accounts_dimensions_id) ||
+        !same(item.cl_vat_articles_id, row.cl_vat_articles_id))) changed();
+    // RIK may ignore the last-row rounding override and retain net × rate.
+    const unabsorbed = after && row.project_no_vat_gross_price == null &&
+      sameCents(row.vat_amount, amounts[index]!.vat);
+    if ((row.amount ?? 1) !== (item.amount ?? 1) || !sameCents(row.total_net_price, amount.net) ||
+        (row.unit_net_price != null && !sameCents(row.unit_net_price, item.unit_net_price ?? roundMoney(amount.net / (item.amount ?? 1)))) ||
+        (row.base_total_net_price != null && !sameCents(row.base_total_net_price, item.base_total_net_price ?? roundMoney(amount.net / (data.currency_rate ?? 1)))) ||
+        (row.vat_rate != null && row.vat_rate !== (item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown))) ||
+        normalizeVatRate(row.vat_rate_dropdown) !== normalizeVatRate(item.vat_rate_dropdown) ||
+        (item.cl_fringe_benefits_id != null && item.cl_fringe_benefits_id !== row.cl_fringe_benefits_id) ||
+        (row.project_no_vat_gross_price != null && !sameCents(row.project_no_vat_gross_price, amount.net + amount.vat)) ||
+        (!sameCents(row.vat_amount, amount.vat) && !unabsorbed &&
+          !(item.vat_rate_dropdown === "-" && (row.vat_amount == null || row.vat_amount === 0)))) changed();
+  });
+}
+
 export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
   constructor(client: HttpClient) {
     super(client, "/purchase_invoices");
@@ -713,35 +783,15 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
       ...data,
       items: normalizedItems,
     };
-    const response = await this.create(createData);
-    const id = response.created_object_id;
-    if (!id) throw new Error("Purchase invoice created but no ID returned");
-
-    try {
-      // Read back to get item-level VAT computed by API
-      const invoice = await this.get(id);
+    return this.createWithTotalsPatch(createData, invoice => {
       const apiItems = invoice.items;
 
-      // A changed/missing row set cannot be matched back to the intended
-      // nondefault fringe treatment. Never PATCH a default over that intent.
-      // The standard follow-up failure path deletes the draft and reports its ID.
-      if (apiItems?.length !== normalizedItems.length &&
-        normalizedItems.some(item => item.cl_fringe_benefits_id != null && item.cl_fringe_benefits_id !== 1)) {
-        throw new Error("Purchase invoice row count changed: cannot preserve the intended fringe-benefit classifiers without a proven row mapping.");
-      }
-
-      // Merge API-returned IDs into our original items, retaining explicit
-      // caller fringe intent and any classifier supplied by newer GET responses.
-      // If the API items have different count (shouldn't happen), fall back to API items.
-      // Both branches retain #62 defaults for compatibility with older servers.
-      const patchItems = (apiItems && apiItems.length === normalizedItems.length
-        ? normalizedItems.map((orig, idx) => ({
-            ...orig,
-            id: apiItems[idx]!.id,
-            cl_fringe_benefits_id: orig.cl_fringe_benefits_id ?? apiItems[idx]!.cl_fringe_benefits_id,
-            // Let the API recompute vat_amount from our fields
-          }))
-        : apiItems)?.map(applyPurchaseItemStructuralDefaults);
+      if (apiItems?.length !== normalizedItems.length) throw new PurchaseInvoiceDraftVerificationError("draft_changed");
+      const patchItems = normalizedItems.map((orig, idx) => applyPurchaseItemStructuralDefaults({
+        ...orig,
+        id: apiItems[idx]!.id,
+        cl_fringe_benefits_id: orig.cl_fringe_benefits_id ?? apiItems[idx]!.cl_fringe_benefits_id,
+      }));
 
       const totals = resolvePurchaseInvoiceTotals({
         data,
@@ -755,7 +805,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
 
       // Apply the rounding difference to the last item's gross
       if (totals.lastItemGross !== undefined) {
-        patchItems![patchItems!.length - 1]!.project_no_vat_gross_price = totals.lastItemGross;
+        patchItems[patchItems.length - 1]!.project_no_vat_gross_price = totals.lastItemGross;
       }
 
       const patchPayload: Partial<PurchaseInvoice> = {
@@ -772,23 +822,69 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
         patchPayload.base_gross_price = totals.base.gross;
       }
 
-      await this.update(id, patchPayload);
+      return patchPayload;
+    });
+  }
 
-      return this.get(id);
+  /** Both VAT forms share one recovery boundary. Only a definitive PATCH refusal
+   * can leave a provably unchanged pre-PATCH draft eligible for cleanup. */
+  private async createWithTotalsPatch(
+    data: CreatePurchaseInvoiceData,
+    prepare: (first: PurchaseInvoice) => UpdatePurchaseInvoiceRequest,
+    verify?: (stored: PurchaseInvoice) => void,
+  ): Promise<PurchaseInvoice> {
+    const response = await this.create(data);
+    const id = response?.created_object_id;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) {
+      throw new MutationIndeterminateError({
+        operation: "create", entity: "purchase_invoice", businessKey: "purchase invoice",
+        affectedCaches: [this.basePath], cause: new Error("Purchase invoice POST returned no usable ID"),
+        nextAction: "Check existing invoices by supplier and number before any retry. Do not repeat creation automatically.",
+      });
+    }
+
+    const readDraft = async () => {
+      const draft = await this.getFreshInvoice(id);
+      if (!isUnlinkedDraft(draft, id)) {
+        throw new PurchaseInvoiceDraftVerificationError("draft_changed");
+      }
+      return draft;
+    };
+    try {
+      const rawFirst = await readDraft();
+      const fingerprint = draftFingerprint(rawFirst);
+      const first = numericPurchaseDraft(rawFirst);
+      const payload = prepare(first);
+      verifyCreatedDraft(first, data, payload, "before");
+      try {
+        await this.update(id, payload);
+      } catch (error) {
+        if (classifyMutationFailure(error) === "definitive") {
+          return await this.deleteAfterFailedFollowUp(id, error, fingerprint);
+        }
+        throw error;
+      }
+      const rawStored = await readDraft();
+      const stored = numericPurchaseDraft(rawStored);
+      verify?.(stored);
+      verifyCreatedDraft(stored, data, payload, "after");
+      return rawStored;
     } catch (error) {
-      return this.deleteAfterFailedFollowUp(id, error);
+      this.invalidateItemCache(id);
+      if (error instanceof InvoiceCreationError) throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new InvoiceCreationError(
+        `Purchase invoice ${id} was created but follow-up could not be verified: ${reason.replace(/\.$/, "")}. ` +
+        "No deletion attempted. Check the invoice before any retry. Do not repeat creation automatically.",
+        id, { cause: error, cleanup: "not_attempted" },
+      );
     }
   }
 
-  /**
-   * Deletes a created draft whose follow-up failed and throws InvoiceCreationError (never returns).
-   * The draft was never registered here, so it is a PROJECT draft: DELETE removes it, while
-   * invalidate is refused by the API ("Object not registered.").
-   */
-  private async deleteAfterFailedFollowUp(id: number, error: unknown): Promise<never> {
+  private async deleteAfterFailedFollowUp(id: number, error: unknown, fingerprint: string): Promise<never> {
     const followUpMessage = error instanceof Error ? error.message : String(error);
     try {
-      await this.discardCreatedInvoice(id);
+      await this.discardCreatedInvoice(id, fingerprint);
     } catch (deleteError) {
       throw new InvoiceCreationError(
         `Purchase invoice ${id} was created but follow-up failed: ${followUpMessage}. ` +
@@ -806,11 +902,9 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
   }
 
   /** Automatic cleanup is limited to the unregistered draft. Never reverse a registration. */
-  async discardCreatedInvoice(id: number, expectedFingerprint?: string, verifiedAttachmentId?: number): Promise<"deleted"> {
+  async discardCreatedInvoice(id: number, expectedFingerprint: string, verifiedAttachmentId?: number): Promise<"deleted"> {
     const current = await this.getFreshInvoice(id);
-    if (current.id !== id || current.status !== "PROJECT" ||
-      (current.base_document_files_id ?? undefined) !== verifiedAttachmentId ||
-      (expectedFingerprint !== undefined && draftFingerprint(current) !== expectedFingerprint)) {
+    if (!isUnlinkedDraft(current, id, verifiedAttachmentId) || draftFingerprint(current) !== expectedFingerprint) {
       throw new PurchaseInvoiceDraftVerificationError("draft_changed");
     }
     await this.delete(id);
@@ -821,7 +915,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
    * GitHub #63: create a non-VAT invoice in the non-deductible form (VAT on the
    * cost account). P1 proves the intended payload before the POST; P2 compares
    * the first read-back with the immutable intended rows before the PATCH; P3
-   * proves the read-back after the PATCH. Any P2/P3 failure deletes the draft.
+   * proves the read-back after the PATCH. Unverified drafts stay for review.
    */
   private async createNonDeductible(
     data: CreatePurchaseInvoiceData,
@@ -833,13 +927,8 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
     if (!intended.ok) throw new Error(intended.totals.message);
     const { totals } = intended;
     const baseline: readonly PurchaseInvoiceItem[] = intended.rows.map(applyPurchaseItemStructuralDefaults);
-    const response = await this.create({ ...data, items: data.items });
-    const id = response.created_object_id;
-    if (!id) throw new Error("Purchase invoice created but no ID returned");
-
-    try {
+    return this.createWithTotalsPatch(data, first => {
       // P2: the first read-back must be the intended rows; never fall back to API rows.
-      const first = await this.get(id);
       const p2 = nonDeductibleBaselineMismatches(first.items, baseline, false);
       if (p2.length > 0) throw new Error(`nonvat_form_unproven: the created rows differ from the intended rows (${p2.join(", ")})`);
       // The first GET precedes the totals PATCH. Prove the actual rows with
@@ -853,14 +942,13 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
       }, accounts);
       if (!firstProof.ok) throw new Error(`nonvat_form_unproven: ${firstProof.reason}`);
 
-      await this.update(id, {
+      return {
         vat_price: totals.vat,
         gross_price: totals.gross,
         items: baseline.map((item, index) => ({ ...item, id: first.items![index]!.id })),
-      });
-
+      };
+    }, stored => {
       // P3: the stored draft must be exactly the intended one, and proven.
-      const stored = await this.getFreshInvoice(id);
       const p3 = nonDeductibleBaselineMismatches(stored.items, baseline, true);
       const expectedNet = roundMoney(predictPurchaseItemAmounts(baseline).reduce((sum, entry) => sum + entry.net, 0));
       if (!sameCents(stored.net_price, expectedNet)) p3.push("net_price");
@@ -869,10 +957,7 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
       if (p3.length > 0) throw new Error(`nonvat_form_unproven: the stored draft differs from the intended one (${p3.join(", ")})`);
       const proof = proveNonDeductibleInvoice(stored.items ?? [], stored, accounts);
       if (!proof.ok) throw new Error(`nonvat_form_unproven: ${proof.reason}`);
-      return stored;
-    } catch (error) {
-      return this.deleteAfterFailedFollowUp(id, error);
-    }
+    });
   }
 
   private async getFreshInvoice(id: number): Promise<PurchaseInvoice> {

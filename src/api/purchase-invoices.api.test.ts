@@ -416,7 +416,7 @@ describe("PurchaseInvoicesApi.createAndSetTotals", () => {
 
   function followUpApi(onDelete: () => Promise<unknown>) {
     const post = vi.fn().mockResolvedValue({ code: 200, created_object_id: 17, messages: [] });
-    const get = vi.fn().mockResolvedValue({ id: 17, status: "PROJECT", items: [{ total_net_price: 100, vat_amount: 24 }] });
+    const get = vi.fn().mockResolvedValue({ ...followUpData, id: 17, status: "PROJECT", items: [{ ...followUpData.items[0], vat_amount: 24 }] });
     const patch = vi.fn().mockImplementation(async (path: string) => {
       if (path === "/purchase_invoices/17") {
         // Definitive 4xx rejection: an unknown/5xx failure would now surface
@@ -505,7 +505,8 @@ describe("PurchaseInvoicesApi.createAndSetTotals", () => {
 describe("PurchaseInvoicesApi.discardCreatedInvoice", () => {
   beforeEach(() => resetApiCaches());
 
-  it.each([{ notes: "owner edit" }, { base_document_files_id: 79 }])("preserves a changed PROJECT draft %j", async change => {
+  it.each([{ notes: "owner edit" }, { base_document_files_id: 79 }, { journals: [89] }, { transactions: [42] },
+    { settlements: [11] }, { payment_status: "PAID" }])("preserves a changed PROJECT draft %j", async change => {
     const fake = fakeEarveldaja();
     const id = fake.seed({ clients_id: 10, number: "PI-D3" }, []);
     const expected = draftFingerprint(await fake.purchaseInvoices.get(id));
@@ -517,7 +518,7 @@ describe("PurchaseInvoicesApi.discardCreatedInvoice", () => {
   it("deletes an unregistered (PROJECT) draft and never invalidates it", async () => {
     const fake = fakeEarveldaja();
     const id = fake.seed({ clients_id: 10, number: "PI-D1" }, []);
-    await expect(fake.purchaseInvoices.discardCreatedInvoice(id)).resolves.toBe("deleted");
+    await expect(fake.purchaseInvoices.discardCreatedInvoice(id, draftFingerprint(await fake.purchaseInvoices.get(id)))).resolves.toBe("deleted");
     expect(fake.deletions().map((call) => call.path)).toEqual([`/purchase_invoices/${id}`]);
     expect(fake.invalidations()).toEqual([]);
   });
@@ -535,7 +536,7 @@ describe("PurchaseInvoicesApi.discardCreatedInvoice", () => {
     const fake = fakeEarveldaja();
     const id = fake.seed({ clients_id: 10, number: "PI-D2" }, []);
     fake.state.invoices.get(id)!.status = "CONFIRMED";
-    await expect(fake.purchaseInvoices.discardCreatedInvoice(id)).rejects.toMatchObject({ code: "draft_changed" });
+    await expect(fake.purchaseInvoices.discardCreatedInvoice(id, draftFingerprint(await fake.purchaseInvoices.get(id)))).rejects.toMatchObject({ code: "draft_changed" });
     expect(fake.invalidations()).toEqual([]);
     expect(fake.deletions()).toEqual([]);
   });
@@ -546,7 +547,10 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
 
   function makeCreateApi(apiItems: Array<Record<string, unknown>>) {
     const post = vi.fn().mockResolvedValue({ code: 200, created_object_id: 21, messages: [] });
-    const get = vi.fn().mockResolvedValue({ id: 21, status: "PROJECT", items: apiItems });
+    const get = vi.fn(async () => {
+      const body = post.mock.calls[0]![1] as Parameters<PurchaseInvoicesApi["create"]>[0];
+      return { ...body, ...patch.mock.calls[0]?.[1], id: 21, status: "PROJECT", items: apiItems?.map((row, i) => ({ ...body.items[i], ...row })) };
+    });
     const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const del = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const api = new PurchaseInvoicesApi({ cacheNamespace: "ct", post, get, patch, delete: del } as any);
@@ -627,27 +631,32 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
     expect(body.base_vat_price).toBe(19.35);
   });
 
-  it("applies #62 structural defaults on the count-mismatch fallback items", async () => {
-    const { api, patch } = makeCreateApi([
+  it("does not adopt substituted server rows when row counts differ", async () => {
+    const { api, patch, del } = makeCreateApi([
       { id: 1, total_net_price: 50, vat_amount: 12 },
       { id: 2, total_net_price: 50, vat_amount: 12 },
     ]);
-    await api.createAndSetTotals({
+    await expect(api.createAndSetTotals({
       ...baseData,
       cl_currencies_id: "EUR",
       items: [{ custom_title: "One", amount: 1, total_net_price: 100 }],
-    } as any, undefined, undefined, true);
-    const body = totalsPatch(patch);
-    expect(body.items).toHaveLength(2);
-    for (const item of body.items) {
-      expect(item.cl_fringe_benefits_id).toBe(1);
-      expect(item.amount).toBe(1);
-    }
+    } as any, undefined, undefined, true)).rejects.toMatchObject({ cleanup: "not_attempted" });
+    expect(patch).not.toHaveBeenCalled();
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  it("holds a conflicting first-read fringe classifier", async () => {
+    const { api, patch, del } = makeCreateApi([{ id: 1, total_net_price: 100, vat_amount: 24, cl_fringe_benefits_id: 8 }]);
+    await expect(api.createAndSetTotals({ ...baseData, cl_currencies_id: "EUR",
+      items: [{ custom_title: "Benefit", amount: 1, total_net_price: 100, vat_rate_dropdown: "24", cl_fringe_benefits_id: 7 }],
+    }, 24, 124, true)).rejects.toMatchObject({ cleanup: "not_attempted" });
+    expect(patch).not.toHaveBeenCalled();
+    expect(del).not.toHaveBeenCalled();
   });
 
   it.each([
     { supplied: undefined, returned: 7, expected: 7 },
-    { supplied: 7, returned: 8, expected: 7 },
+    { supplied: 7, returned: 7, expected: 7 },
     { supplied: undefined, returned: undefined, expected: 1 },
     { supplied: undefined, returned: null, expected: 1 },
   ])("preserves fringe intent through totals PATCH (supplied $supplied, returned $returned)", async ({ supplied, returned, expected }) => {
@@ -666,9 +675,9 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
     ]);
     await expect(api.createAndSetTotals({ ...baseData, items: [
       { custom_title: "Benefit", amount: 1, total_net_price: 100, cl_fringe_benefits_id: 7 },
-    ] } as any, undefined, undefined, true)).rejects.toMatchObject({ invoiceId: 21, cleanup: "deleted" });
+    ] } as any, undefined, undefined, true)).rejects.toMatchObject({ invoiceId: 21, cleanup: "not_attempted" });
     expect(totalsPatch(patch)).toBeUndefined();
-    expect(del).toHaveBeenCalledWith("/purchase_invoices/21");
+    expect(del).not.toHaveBeenCalled();
     expect(patch).not.toHaveBeenCalledWith("/purchase_invoices/21/invalidate", {});
   });
 
@@ -676,9 +685,9 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
     const { api, patch, del } = makeCreateApi(items as any);
     await expect(api.createAndSetTotals({ ...baseData, items: [
       { custom_title: "Benefit", amount: 1, total_net_price: 100, cl_fringe_benefits_id: 7 },
-    ] } as any, undefined, undefined, true)).rejects.toMatchObject({ invoiceId: 21, cleanup: "deleted" });
+    ] } as any, undefined, undefined, true)).rejects.toMatchObject({ invoiceId: 21, cleanup: "not_attempted" });
     expect(totalsPatch(patch)).toBeUndefined();
-    expect(del).toHaveBeenCalledWith("/purchase_invoices/21");
+    expect(del).not.toHaveBeenCalled();
     expect(patch).not.toHaveBeenCalledWith("/purchase_invoices/21/invalidate", {});
   });
 
@@ -726,7 +735,10 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
 
   function makeCreateApi(apiItems: Array<Record<string, unknown>>) {
     const post = vi.fn().mockResolvedValue({ code: 200, created_object_id: 31, messages: [] });
-    const get = vi.fn().mockResolvedValue({ id: 31, status: "PROJECT", items: apiItems });
+    const get = vi.fn(async () => {
+      const body = post.mock.calls[0]![1] as Parameters<PurchaseInvoicesApi["create"]>[0];
+      return { ...body, ...patch.mock.calls[0]?.[1], id: 31, status: "PROJECT", items: apiItems.map((row, i) => ({ ...body.items[i], ...row })) };
+    });
     const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const del = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const api = new PurchaseInvoicesApi({ cacheNamespace: "pv", post, get, patch, delete: del } as any);
@@ -981,30 +993,24 @@ describe("previewPurchaseInvoiceTotals — createAndSetTotals rules before any w
       expect(body.items[0].project_no_vat_gross_price).toBe(124.01);
     });
 
-    it("refuses after create (and deletes the draft) when the API's item VAT differs from the prediction", async () => {
+    it("refuses after create (and preserves the draft) when the API's item VAT differs from the prediction", async () => {
       const data = { ...baseData, items: [item(100, "24")] };
       expect(previewPurchaseInvoiceTotals(data as any, 24, 124, true).ok).toBe(true);
       const harness = makeCreateApi([{ id: 1, total_net_price: 100, vat_amount: 20 }]);
       await expect(harness.api.createAndSetTotals(data as any, 24, 124, true)).rejects.toThrow(/totals mismatch/);
       expect(harness.post).toHaveBeenCalledTimes(1);
       expect(totalsPatch(harness.patch)).toBeUndefined();
-      expect(deleted(harness.del)).toBe(true);
+      expect(deleted(harness.del)).toBe(false);
     });
 
-    it("after the read-back, a PATCH item count that differs from the request uses the API items for tolerance and the last-item adjustment", async () => {
-      // One requested item predicts VAT 24, so V 24.01 passes the pre-create
-      // check (tolerance 0.01). The API returns two items with VAT 23.99: the
-      // residue 0.02 is within the 2-item tolerance of the PATCH items and lands
-      // on the API's last item.
-      const { body } = await expectPasses(
-        { ...baseData, items: [item(100, "24")] },
-        [{ id: 1, total_net_price: 50, vat_amount: 12 }, { id: 2, total_net_price: 50, vat_amount: 11.99 }],
-        24.01, 124.01, true,
-      );
-      expect(body.items).toHaveLength(2);
-      expect(body.items[1].id).toBe(2);
-      expect(body.items[1].project_no_vat_gross_price).toBe(62.01);
-      expect(body.vat_price).toBe(24.01);
+    it("a changed row count cannot enlarge the approved VAT rounding tolerance", async () => {
+      const { api, patch, del } = makeCreateApi([
+        { id: 1, total_net_price: 50, vat_amount: 12 }, { id: 2, total_net_price: 50, vat_amount: 11.99 },
+      ]);
+      await expect(api.createAndSetTotals({ ...baseData, items: [item(100, "24")] }, 24.01, 124.01, true))
+        .rejects.toMatchObject({ cleanup: "not_attempted" });
+      expect(patch).not.toHaveBeenCalled();
+      expect(del).not.toHaveBeenCalled();
     });
   });
 

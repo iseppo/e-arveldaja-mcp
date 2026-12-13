@@ -241,6 +241,37 @@ describe("process_bank_input — Wise journalized_transfer_ids", () => {
   const card = `CARD_TRANSACTION-1,COMPLETED,OUT,"2026-07-05 10:00:00","2026-07-05 10:00:01",0.00,EUR,,,"Test OÜ",12.00,EUR,"Hoster",12.00,EUR,1,,,"Test Person","Software",`;
   const csv = `base64:csv:${Buffer.from(`${header}\n${card}\n`, "utf8").toString("base64")}`;
 
+  it.each([1, 2])("names the blocked Wise fee and journal in the summary and details after create #%i", async count => {
+    const { handler, api } = setup({ accountDimensions: [
+      fixtureAccountDimension({ id: 7 }), fixtureAccountDimension({ id: 9, accounts_id: 8610, title_est: "Muud finantskulud" }),
+    ] });
+    const rows: unknown[] = [];
+    api.clients.listAll.mockResolvedValue([{ id: 77, name: "Wise" }]);
+    api.transactions.listAll.mockImplementation(async () => [...rows]);
+    api.transactions.create.mockImplementation(async payload => {
+      const id = 8001 + rows.length;
+      rows.push({ ...payload, id, status: "PROJECT", is_deleted: false });
+      return { created_object_id: id };
+    });
+    api.journals.listAllWithPostings.mockImplementation(async () => rows.length >= count ? [{
+      id: 950, operation_type: "ENTRY", registered: true, is_deleted: false, effective_date: "2026-07-05", document_number: "",
+      postings: [
+        { accounts_id: 8610, accounts_dimensions_id: 9, type: "D", amount: 1.2 },
+        { accounts_id: 1020, accounts_dimensions_id: 7, type: "C", amount: 1.2 },
+      ],
+    }] : []);
+    const file_path = "base64:csv:" + Buffer.from(header + "\n" + card.replace("0.00,EUR", "1.20,EUR") + "\n").toString("base64");
+    const dry = parse(await handler({ mode: "prepare", file_path, accounts_dimensions_id: 7 }));
+    const { summary } = parse(await handler({ ...dry.summary.next_action.args, file_path }));
+    const details = parse(await handler({ mode: "show_details", ...summary.details.args }));
+    expect(summary.counts).toMatchObject({ errors: 1, needs_review: 1 });
+    expect(summary.details).toMatchObject({ total_items: count + 1, returned_items: count + 1 });
+    for (const result of [summary.blockers, details]) {
+      expect(JSON.stringify(result)).toContain("FEE:CARD_TRANSACTION-1");
+      expect(JSON.stringify(result)).toContain("journal 950");
+    }
+  });
+
   it("accepts the mapping and forwards it to the Wise import", async () => {
     const { handler } = setup();
     const server = { registerTool: vi.fn() } as any;

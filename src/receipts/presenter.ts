@@ -2,6 +2,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { toolError } from "../tool-error.js";
 import { describeIntakePostings } from "../documents/duplicate-evidence.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import { boundedRecoveryList } from "./recovery-list.js";
 import { roundMoney } from "../money.js";
 import { decimalShiftWarning } from "../ocr-decimal-shift.js";
 import { cappedWarnings, createOperationSummary, type OperationSummaryV1 } from "../operation-summary.js";
@@ -467,7 +468,8 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
   const partialCreations = !dryRun ? results.filter(row => row.creation_partial !== undefined).length : 0;
   const unconfirmed = !dryRun && executionMode === "create_and_confirm"
     ? results.filter(row => !row.creation_partial && row.created_invoice !== undefined && row.created_invoice.confirmed !== true).length : 0;
-  const partialMutations = partialCreations + unconfirmed;
+  const partialMutations = partialCreations + unconfirmed +
+    results.filter(row => row.bank_partial && !row.creation_partial && row.created_invoice?.confirmed === true).length;
 
   const counts: Record<string, number> = {
     scanned: summary.scanned_files,
@@ -621,6 +623,11 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
   for (const row of results) {
     if (!row.bank_partial) continue;
     const partial = row.bank_partial;
+    if (partial.register_attempted) {
+      blockers.push({ item_id: `invoice-${row.created_invoice?.id}`, code: partial.category, severity: "blocker",
+        message: `Invoice ${row.created_invoice?.id} is confirmed. Check transaction ${partial.transaction_id}, its client and payment link before any further action. The bank result is uncertain. Do not retry automatically.` });
+      continue;
+    }
     blockers.push({ item_id: `invoice-${row.created_invoice?.id}`, code: partial.category, severity: "blocker",
       message: `Invoice ${row.created_invoice?.id} retained unlinked; transaction ${partial.transaction_id} held (${partial.changed_fields.join(", ")}). ${partial.client_update ? `Client changed from ${partial.client_update.from} to ${partial.client_update.to}.` : partial.mutation_may_have_occurred ? "Client update may have occurred." : "No bank client update occurred."} Fresh review required; do not retry automatically.` });
   }
@@ -734,18 +741,10 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
         recovery.push(`${partial.created_invoice_id ?? `row ${index + 1} (ID unknown)`} ${partial.cleanup}`);
       }
       if (row.bank_partial) {
-        recovery.push(`${row.created_invoice?.id ?? `row ${index + 1}`} unlinked, check transaction ${row.bank_partial.transaction_id} and client`);
+        recovery.push(`${row.created_invoice?.id ?? `row ${index + 1}`} ${row.bank_partial.register_attempted ? "link uncertain" : "unlinked"}, check transaction ${row.bank_partial.transaction_id} and client`);
       }
     }
-    // Bound even a synthetic result larger than an inline approval manifest.
-    let list = "";
-    let shown = 0;
-    for (const item of recovery) {
-      if (list.length + item.length > 11000) break;
-      list += (shown ? ", " : "") + item;
-      shown++;
-    }
-    const omitted = recovery.length - shown;
+    const { list, omitted } = boundedRecoveryList(recovery);
     const compact: CompactReviewItem = {
       code: "receipt_recovery_summary", item_id: "receipt-batch", severity: "blocker",
       message: `Never retry automatically. ${recovery.length} detailed blockers abbreviated. Invoice IDs and outcomes: ${list}. ` +

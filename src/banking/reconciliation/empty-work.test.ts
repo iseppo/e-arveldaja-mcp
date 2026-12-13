@@ -87,7 +87,7 @@ describe("bank preview work selection", () => {
       bank_account_no: targetIban, bank_account_name: "Example OÜ" }, "DBIT");
     const confirmed = { id: 1, status: "CONFIRMED", type: "D", amount: 100,
       date: draft.date, cl_currencies_id: "EUR", accounts_dimensions_id: 20,
-      description: "WISE:TRANSFER-1 [source_direction=IN]" };
+      bank_account_no: sourceIban, description: "WISE:TRANSFER-1 [source_direction=IN]" };
     const api = setup([confirmed, draft, { id: 3, status: "CONFIRMED" }]);
     api.readonly.getBankAccounts.mockResolvedValue([
       { id: 1, iban_code: sourceIban, accounts_dimensions_id: 10 },
