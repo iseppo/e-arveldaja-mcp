@@ -282,13 +282,15 @@ export async function createMcpServer(
   }
 
   const invocationStorage = createInvocationStorage();
-  initAccountingRulesConnection(() => {
-    // Local rules and bundle stores must use the same company as API reads.
-    // A read-only invocation can resume after switch_connection, so reject its
-    // stale generation before resolving any other company's local knowledge.
+  // Default local reads (including the audit log) must agree with the
+  // invocation's API context, even after switching away and back.
+  const currentInvocationConfig = () => {
     const snapshot = invocationStorage.getStore();
     if (snapshot) assertSnapshotCurrent(connectionState, snapshot);
-    const config = allConfigs[snapshot?.index ?? connectionState.activeIndex];
+    return allConfigs[snapshot?.index ?? connectionState.activeIndex];
+  };
+  initAccountingRulesConnection(() => {
+    const config = currentInvocationConfig();
     const fingerprint = config ? buildConnectionFingerprint(config.config) : "setup";
     // The company store is used only once the connection's company is
     // resolved from a public register (mapping file, no network here).
@@ -304,7 +306,7 @@ export async function createMcpServer(
     allConfigs.map((config) => [config.name, buildConnectionFingerprint(config.config)]),
   );
   initAuditLog(
-    () => allConfigs[connectionState.activeIndex]?.name ?? "setup",
+    () => currentInvocationConfig()?.name ?? "setup",
     connectionFingerprints,
   );
   /**
