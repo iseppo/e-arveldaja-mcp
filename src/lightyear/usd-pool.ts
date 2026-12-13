@@ -73,6 +73,8 @@ export interface UsdPoolCheckpoint {
 }
 
 export interface UsdPoolEvent {
+  /** Approved title when this event also reserved an individual trade. */
+  trade_title?: string;
   /** Shared draft identity for a month. Member timestamps still order the USD ledger. */
   mixed_title?: string;
   mixed_zero_evidence?: ConversionEvidence;
@@ -204,6 +206,13 @@ export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
 export type UsdPoolFailure = { ok: false; code: UsdPoolReviewCode; detail?: string; deletedCheckpointId?: number; eventJournalIssue?: true };
 export type UsdPoolResult<T> = { ok: true; value: T } | UsdPoolFailure;
 
+export function poolCandidateGuidance(candidates: Iterable<number | undefined>): string {
+  const ids = [...new Set(candidates)].filter(id => id != null && Number.isSafeInteger(id) && id > 0);
+  return ids.length
+    ? `Journal ${ids.slice(0, 10).join(", ")} observed during booking or recovery. Use get_journal to reconcile the original IDs against the approved entries. Do not recreate, confirm, or edit history manually.`
+    : USD_POOL_REVIEW_MESSAGES.usd_pool_uncertain_outcome;
+}
+
 /** Pool references and document numbers may contain arbitrary CSV text. */
 export function eventJournalGuidance(id: number): string {
   const source = Number.isSafeInteger(id) && id > 0
@@ -266,12 +275,22 @@ export { poolConnectionIdentity } from "./connection-identity.js";
 
 export class UsdPoolRebindError extends Error {
   constructor(
-    readonly reason: "invalid_pool_key" | "multiple_histories" | "duplicate_record" | "checkpoint_mismatch",
+    readonly reason: "invalid_pool_key" | "multiple_histories" | "duplicate_record" | "checkpoint_mismatch" | "invalid_trade_title",
     readonly recordIndex: number,
     message: string,
   ) {
     super(message);
     this.name = "UsdPoolRebindError";
+  }
+}
+
+function validateTradeTitle(record: UsdPoolRecord, index: number): void {
+  if (record.record !== "event" || record.trade_title === undefined) return;
+  const kind = record.kind === "buy_relief" ? "Buy" : record.kind === "sell_in" ? "Sell" : undefined;
+  if (!kind || record.mixed_title !== undefined || typeof record.trade_title !== "string" ||
+      !record.trade_title.startsWith("Lightyear " + kind + ": ") ||
+      (record.reporting_method && !record.trade_title.endsWith(" [" + record.reporting_method + "]"))) {
+    throw new UsdPoolRebindError("invalid_trade_title", index, "Invalid Lightyear USD trade title.");
   }
 }
 
@@ -287,6 +306,7 @@ export function rebindUsdPoolRecords(records: readonly UsdPoolRecord[], identity
         (original.broker_dimension_id !== null && !Number.isSafeInteger(original.broker_dimension_id))) {
       throw new UsdPoolRebindError("invalid_pool_key", index, "Invalid Lightyear USD pool key.");
     }
+    validateTradeTitle(record, index);
     const pool_key = { ...original, connection_fingerprint: identity };
     const target = poolKeyId(pool_key);
     const previous = sources.get(target);
@@ -318,9 +338,9 @@ export function createUsdPoolStore(): UsdPoolStore {
     keyOf: usdPoolRecordKey,
     normalizeOwn: records => {
       const identity = getBundleRecordIdentity();
-      return identity.stableIdentity.startsWith("company:")
-        ? rebindUsdPoolRecords(records, identity.stableIdentity)
-        : [...records];
+      if (identity.stableIdentity.startsWith("company:")) return rebindUsdPoolRecords(records, identity.stableIdentity);
+      records.forEach(validateTradeTitle);
+      return [...records];
     },
   });
   bundleStores.add(store);
@@ -334,8 +354,17 @@ export const defaultUsdPoolStore: UsdPoolStore = createUsdPoolStore();
 export function lightyearAccountFromFileName(name: string | undefined): string | null {
   if (!name) return null;
   const base = name.split(/[\\/]/).pop() ?? "";
-  const match = /^AccountStatement-LY-([A-Z0-9]{3,32})-/i.exec(base);
+  const match = /^(?:Lightyear)?AccountStatement-LY-([A-Z0-9]{3,32})(?=-|(?: \(\d+\))?\.csv$)/i.exec(base);
   return match ? match[1]!.toUpperCase() : null;
+}
+
+/** Both broker export names occur, with and without the LY- account prefix. */
+export function gainsAccountConflict(name: string | undefined, account: string | undefined): boolean {
+  if (!name || !account || name.toLowerCase().startsWith("base64:")) return false;
+  const base = name.split(/[\\/]/).pop() ?? "";
+  const match = /^(?:Lightyear)?CapitalGainsStatement-LY-([A-Z0-9]{3,32})(?=-|(?: \(\d+\))?\.csv$)/i.exec(base)
+    ?? /^(?:Lightyear)?CapitalGainsStatement-([A-Z0-9]{3,32})-(?=\d{4}(?:[-_.]|$))/i.exec(base);
+  return !!match && match[1]!.toUpperCase() !== account.toUpperCase();
 }
 
 /** Statement period from the file name (`…-YYYY-MM-DD_YYYY-MM-DD_…`). */
@@ -571,10 +600,10 @@ class JournalReader {
   }
 }
 
-function eventExpectation(event: UsdPoolEvent, journalId: number | null, registration: JournalExpectation["registration"]): JournalExpectation {
+export function eventExpectation(event: Omit<UsdPoolEvent, "state" | "journal_id" | "recorded_at">, journalId: number | null, registration: JournalExpectation["registration"]): JournalExpectation {
   return {
     journal_id: journalId, document_number: event.document_number, effective_date: event.effective_date,
-    ...(event.mixed_title ? { title: event.mixed_title } : {}),
+    title: event.mixed_title ?? event.trade_title,
     postings: event.postings, broker: { key: event.pool_key, netCents: event.journal_broker_net_cents }, registration,
   };
 }
@@ -699,13 +728,31 @@ export async function recoverUsdPoolIntents(
   api: ApiContext, store: UsdPoolStore, key: PoolKey,
   /** A duplicate-only preview may verify just its listed journals, never drop an absent attempt. */
   duplicateCandidates?: ReadonlyMap<string, Journal>,
+  trades?: {
+    rows: ReadonlyMap<string, { journal_id: number | null }>;
+    matches: (event: UsdPoolEvent, journals: readonly Journal[]) => Journal[];
+    bind: (event: UsdPoolEvent, journal: Journal, listed: Journal, first?: Journal) => boolean;
+  },
 ): Promise<UsdPoolResult<{ committed: number; dropped: number }>> {
   const records = store.read();
   if (records === null) return { ok: false, code: "usd_pool_unavailable" };
-  const { intents, checkpoints } = poolRecordsFor(records, key);
+  const { intents, checkpoints, events } = poolRecordsFor(records, key);
+  // Older recovery could commit the pool alone. Reverify the original ID
+  // through the same list and detail checks before completing its trade.
+  if (trades?.rows.size) for (const event of events) {
+    if (!event.mixed_title && event.journal_id != null && trades.rows.get(event.ref)?.journal_id === null &&
+        (event.kind === "buy_relief" || event.kind === "sell_in")) intents.push(event);
+  }
   if (intents.length === 0) return { ok: true, value: { committed: 0, dropped: 0 } };
+  // An interrupted readback can leave only the trade bound. A subsequent
+  // list must never replace that ID, even temporarily in the pool store.
+  const isIndividual = (event: UsdPoolEvent) => !event.mixed_title &&
+    (event.kind === "buy_relief" || event.kind === "sell_in");
+  const originalId = (event: UsdPoolEvent) => event.journal_id ??
+    (isIndividual(event) ? trades?.rows.get(event.ref)?.journal_id : undefined);
   const candidates = new Set<number>();
-  for (const { journal_id } of intents) {
+  for (const event of intents) {
+    const journal_id = originalId(event);
     if (journal_id != null && Number.isSafeInteger(journal_id) && journal_id > 0) candidates.add(journal_id);
   }
   const uncertain = (): UsdPoolFailure => {
@@ -714,7 +761,7 @@ export async function recoverUsdPoolIntents(
       ok: false, code: "usd_pool_uncertain_outcome",
       ...(ids.length ? {
         eventJournalIssue: true as const,
-        detail: `Journal ${ids.slice(0, 10).join(", ")} observed during booking or recovery. Use get_journal to reconcile the original IDs against the approved entries. Do not recreate, confirm, or edit history manually.`,
+        detail: poolCandidateGuidance(ids),
       } : {}),
     };
   };
@@ -730,7 +777,7 @@ export async function recoverUsdPoolIntents(
     if (duplicateCandidates) {
       const bindings = intents.flatMap(intent => {
         const id = duplicateCandidates.get(intent.document_number)?.id;
-        if (intent.kind === "revaluation" || intent.journal_id != null || id === undefined ||
+        if (intent.kind === "revaluation" || originalId(intent) != null || id === undefined ||
             !Number.isSafeInteger(id) || id <= 0) return [];
         candidates.add(id);
         return [{ ...intent, journal_id: id }];
@@ -753,9 +800,16 @@ export async function recoverUsdPoolIntents(
     if (duplicateCandidates && (intent.kind === "revaluation" || !duplicateCandidates.has(intent.document_number))) continue;
     const existing = intent.kind === "revaluation" && intent.checkpoint
       ? committed.get(usdPoolRecordKey(intent.checkpoint)) : undefined;
-    const matches = journals.filter(j => j.document_number?.trim() === intent.document_number && j.is_deleted !== true);
-    if (intent.journal_id != null && (existing && existing.journal_id !== intent.journal_id ||
-        matches.some(row => row.id !== intent.journal_id))) {
+    const individual = isIndividual(intent) && trades;
+    const matches = individual ? individual.matches(intent, journals)
+      : journals.filter(j => j.document_number?.trim() === intent.document_number && j.is_deleted !== true);
+    if (individual) for (const { id } of matches) {
+      if (id != null && Number.isSafeInteger(id) && id > 0) candidates.add(id);
+    }
+    const pinned = originalId(intent);
+    if (matches.some(row => row.document_number?.trim() !== intent.document_number) ||
+        (pinned != null && (existing && existing.journal_id !== pinned ||
+        matches.some(row => row.id !== pinned)))) {
       unresolved = true;
       continue;
     }
@@ -812,6 +866,10 @@ export async function recoverUsdPoolIntents(
         continue;
       }
       check = await checkLoggedJournal(reader, expected);
+      if (check === "ok" && individual) {
+        const detail = await reader.get(journalId);
+        if (!detail || !individual.bind(intent, detail, matches[0]!, first)) check = "mismatch";
+      }
     } catch {
       unresolved = true;
       continue;
@@ -825,7 +883,7 @@ export async function recoverUsdPoolIntents(
       }
       removals.push(usdPoolRecordKey(intent));
       if (!existing) upserts.push({ ...intent.checkpoint, journal_id: journalId });
-    } else {
+    } else if (intent.state === "intent") {
       upserts.push({ ...intent, state: "committed", journal_id: journalId });
     }
     recovered++;

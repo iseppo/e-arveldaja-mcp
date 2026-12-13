@@ -55,6 +55,21 @@ function input(inv: PurchaseInvoice, c: Client, payments: LimitedVatPayment[] = 
 const counts = (...ids: number[]) => new Map(ids.map(id => [id, "counts" as const]));
 
 describe("limited VAT month computation", () => {
+  it.each([null, "false"])("holds a malformed deletion flag %s for review", flag => {
+    const row = invoice(2, aws.id!, "2026-03-05", [item(50)]);
+    Object.assign(row, { is_deleted: flag });
+    expect(computeLimitedVatMonth("2026-03", [input(row, aws)], counts(aws.id!), {}))
+      .toMatchObject({ included: [], reviews: [{ code: "limited_vat_coverage_incomplete", invoice_id: 2 }] });
+  });
+
+  it("does not fetch FX or calculate VAT for a deleted invoice", () => {
+    const deleted = invoice(2, aws.id!, "2026-03-05", [item(50)], { is_deleted: true, cl_currencies_id: "USD" });
+    const rows = [input(deleted, aws)];
+    expect(fxKeysFor(rows, "2026-03")).toEqual([]);
+    expect(computeLimitedVatMonth("2026-03", rows, counts(aws.id!), usdRate("2026-03-05", "1.1")))
+      .toMatchObject({ included: [], excluded: [], reviews: [] });
+  });
+
   it.each(["vat_price", "gross_price", "net_price", "vat_amount", "project_no_vat_gross_price"] as const)(
     "holds an unreadable %s rather than treating it as zero", field => {
       const row = item(0, 5000, null, { total_net_price: undefined, amount: 2, unit_net_price: 50 });

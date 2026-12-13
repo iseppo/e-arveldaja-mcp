@@ -58,6 +58,18 @@ function setupMissingTool(api: ApiContext) {
 }
 
 describe("find_missing_documents (extraction behavior-preserving)", () => {
+  it("omits deleted purchases and sales from document counts and rows", async () => {
+    const api = makeMissingApi();
+    const deleted = [{ id: 8, status: "CONFIRMED", is_deleted: true }];
+    vi.mocked(api.purchaseInvoices.listAll).mockResolvedValue(deleted as Awaited<ReturnType<typeof api.purchaseInvoices.listAll>>);
+    vi.mocked(api.saleInvoices.listAll).mockResolvedValue(deleted as Awaited<ReturnType<typeof api.saleInvoices.listAll>>);
+    expect(await computeMissingDocuments(api, {})).toMatchObject({
+      purchase_invoices_without_documents: { count: 0, items: [] },
+      sale_invoices_system_pdfs: { count: 0, items: [] },
+      total_missing: 2,
+    });
+  });
+
   it("computeMissingDocuments returns the UNWRAPPED core the tool wraps", async () => {
     const core = await computeMissingDocuments(makeMissingApi(), {});
     // Core is raw/unwrapped — no sandbox markers.

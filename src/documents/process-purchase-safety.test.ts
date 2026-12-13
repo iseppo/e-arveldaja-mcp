@@ -69,6 +69,26 @@ function world(titles = ["Teenus"], dimensions?: number[], currentTitle?: string
 }
 
 describe("process M1: confirm is bound to the actual reviewed draft", () => {
+  it.each([1.68, 1.67])("issues the confirm plan only for the exact half-cent conversion (read back %s EUR)", async base => {
+    const w = world();
+    const usd = { currency: "USD", currencyRate: 1.2, vatPrice: 0.48, grossPrice: 2.49,
+      items: [{ ...HISTORY_DETAIL.items[0], total_net_price: 2.01 }] };
+    const handle = await w.prepare(usd);
+    w.api.purchaseInvoices.get.mockImplementation(async (id: number) => {
+      const draft = structuredClone(w.details[id]);
+      if (id === 900) {
+        Object.assign(draft, { base_net_price: 1.68, base_vat_price: 0.4, base_gross_price: 2.08 });
+        draft.items[0].base_total_net_price = base;
+      }
+      return draft;
+    });
+    const created = await w.legacyCreate(handle, usd);
+    if (!created.ok) throw new Error(JSON.stringify(created));
+    if (base === 1.68) expect(created.value.confirmPlan?.planHandle).toEqual(expect.any(String));
+    else expect(created.value.confirmPlan).toBeUndefined();
+    expect(w.confirm).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["supplier", { clients_id: 9999 }], ["gross", { gross_price: 1240 }], ["currency", { cl_currencies_id: "USD" }],
     ["dimension", { liability_accounts_dimensions_id: 77 }], ["date", { journal_date: "2026-03-16" }],

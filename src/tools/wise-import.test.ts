@@ -9386,6 +9386,77 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
     ],
   };
 
+  const secondCard = buildM04Values({ id: "CARD_TRANSACTION-9101", date: "2026-07-05", sourceName: "Firma OÜ", targetName: "Shop", sourceAmount: "25", sourceFeeAmount: "1.20" });
+  const firstRegistration = { ...manualFeeJournal, operation_type: "TRANSACTION", operations_id: 9002 };
+
+  async function interruptedSplit() {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee, secondCard]));
+    const first = setupWiseTool([]);
+    await runApprovedWiseImport(first, args);
+    return first.api.transactions.create.mock.calls.slice(0, 2).map(([payload], i) =>
+      ({ ...payload, id: 9001 + i, status: "CONFIRMED", is_deleted: false }));
+  }
+
+  it("keeps the first main and fee together when retrying a reordered split", async () => {
+    const stored = await interruptedSplit();
+    mockedReadFile.mockResolvedValue(buildCsvRows([secondCard, cardWithFee]));
+    const retry = setupWiseTool(stored, vi.fn()
+      .mockResolvedValueOnce({ created_object_id: 9003 })
+      .mockResolvedValueOnce({ created_object_id: 9004 }), { journals: [firstRegistration] });
+    const { dry, executed } = await runApprovedWiseImport(retry, args);
+    expect(dry.execution.commands.map(command => command.wise_id)).toEqual([
+      "CARD_TRANSACTION-9101:EUR-2", "FEE:CARD_TRANSACTION-9101:EUR-2",
+    ]);
+    expect(executed.execution.errors).toEqual([]);
+    expect(retry.api.transactions.create.mock.calls.map(([payload]) => payload.amount)).toEqual([25, 1.2]);
+    expect(retry.api.transactions.confirm.mock.calls.map(([id]) => id)).toEqual([9004]);
+  });
+
+  it("holds a partial split with a different stored main and an equal registered fee", async () => {
+    const stored = await interruptedSplit();
+    mockedReadFile.mockResolvedValue(buildCsvRows([secondCard]));
+    const retry = setupWiseTool(stored, undefined, { journals: [firstRegistration] });
+    clearWiseCallHistory(retry.api);
+    const dry = parseWiseResponse(await retry.handler({ ...args, execute: false }));
+    expect(dry.execution.commands).toEqual([]);
+    expect(dry.ownership_reviews).toContainEqual(expect.objectContaining({ code: "wise_legacy_leg_ambiguous" }));
+    expectNoWiseMutations(retry.api);
+  });
+
+  it("books both equal split card fees when the first registration appears during execution", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee, secondCard]));
+    const setup = setupWiseTool([]);
+    setup.api.journals.listAllWithPostings.mockImplementation(async () =>
+      setup.api.transactions.confirm.mock.calls.length ? [firstRegistration] : []);
+    const { dry, executed } = await runApprovedWiseImport(setup, args);
+    expect(dry.execution.commands).toHaveLength(4);
+    expect(executed.execution.errors).toEqual([]);
+    expect(setup.api.transactions.confirm.mock.calls.map(([id]) => id)).toEqual([9002, 9004]);
+  });
+
+  it("recognises the first of two equal split card fees on retry", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([cardWithFee, secondCard]));
+    const first = setupWiseTool([]);
+    await runApprovedWiseImport(first, args);
+    const stored = first.api.transactions.create.mock.calls.slice(0, 3).map(([payload], i) =>
+      ({ ...payload, id: 9001 + i, status: "CONFIRMED", is_deleted: false }));
+    const retry = setupWiseTool(stored, vi.fn().mockResolvedValue({ created_object_id: 9004 }), { journals: [firstRegistration] });
+    const { dry, executed } = await runApprovedWiseImport(retry, args);
+    expect(dry.execution.commands).toMatchObject([{ wise_id: "FEE:CARD_TRANSACTION-9101:EUR-2" }]);
+    expect(executed.execution.errors).toEqual([]);
+    expect(retry.api.transactions.confirm).toHaveBeenCalledOnce();
+  });
+
+  it("holds a partial split card export when the registration cannot be linked to a sibling", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([secondCard]));
+    const setup = setupWiseTool([], undefined, { journals: [firstRegistration] });
+    const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    expect(dry.execution.commands).toEqual([]);
+    expect(dry.ownership_reviews).toContainEqual(expect.objectContaining({
+      code: "wise_fee_journal_existing_elsewhere", candidate_journal_ids: [950],
+    }));
+  });
+
   it.each([
     { items: [{ relation_table: "purchase_invoices", relation_id: 42, amount: 1.2 }] },
     { items: {} },

@@ -189,7 +189,9 @@ export async function valuePoolTrades(params: {
   // No pool key or store: a pool-affecting trade is a review, never booked unlogged (FC3).
   if (params.key === null) return reviewAll("usd_pool_account_unknown");
   const key = params.key;
-  const loaded = await loadPoolRecords(params.api, params.store, key, params.inLock);
+  const distributions = extractDistributions(params.rows, tradeReservedConversionRefsWithFunding(params.rows, params.fundingTickers));
+  const statement = statementPoolEvents(params.rows, params.extraction, distributions, params.fundingTickers);
+  const loaded = await loadPoolRecords(params.api, params.store, key, params.inLock, statement.rows);
   if (!loaded.ok) return reviewAll(loaded.code, loaded.eventJournalIssue || loaded.deletedCheckpointId !== undefined ? loaded.detail : undefined);
   const view = poolRecordsFor(loaded.records, key);
   // A journal-free conversion has no LY: journal to mark it booked: its committed pool event does.
@@ -200,8 +202,6 @@ export async function valuePoolTrades(params: {
   if (!view.opening || view.opening.approved !== true) return reviewAll("usd_pool_checkpoint_missing");
   const openingOrder = checkpointOrder("opening", view.opening.as_of);
   const frontier = poolFrontier(loaded.records.filter(record => poolKeyId(record.pool_key) === poolKeyId(key)));
-  const distributions = extractDistributions(params.rows, tradeReservedConversionRefsWithFunding(params.rows, params.fundingTickers));
-  const statement = statementPoolEvents(params.rows, params.extraction, distributions, params.fundingTickers);
   // Per-command pre-checks, frontier first (FC4), then a second holding pool inflow and outflow (Codex r1 #2).
   const mixed = checkMixedSeconds(statement.events, openingOrder);
   // Every pool command of the run: trades and conversions, by reference.

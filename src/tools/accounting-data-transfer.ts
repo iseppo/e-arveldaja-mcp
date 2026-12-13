@@ -656,6 +656,7 @@ function usdPoolNotes(plan: ImportPlan): string[] {
       multiple_histories: "Multiple histories describe one account. Verify which history agrees with the journals.",
       duplicate_record: "Two records share a key. Verify the source history before exporting again.",
       invalid_pool_key: "The account identity is invalid. Check the broker account and dimension.",
+      invalid_trade_title: "The trade title conflicts with the USD record. Verify the journal, trade type and reporting method.",
       checkpoint_mismatch: "The checkpoint belongs to a different account. Check the event and checkpoint together.",
       pending_attempt: "A pending journal attempt differs from the export. Verify the journal and recover the attempt first.",
       checkpoint_conflict: "A pending revaluation conflicts with a checkpoint. Verify the journal ID, date and postings before recovery.",
@@ -1041,8 +1042,16 @@ export function registerAccountingDataTransferTool(server: McpServer, api: ApiCo
     },
     { ...destructive, title: "Export / Import Company Data" },
     async (args) => {
-      if (args.mode === "export") return handleExport(api, args.file_path);
-      return handleImport(api, runtimeSafetyContext, args);
+      if (args.mode === "import" && args.execute) return handleImport(api, runtimeSafetyContext, args);
+      try {
+        return args.mode === "export"
+          ? await handleExport(api, args.file_path)
+          : await handleImport(api, runtimeSafetyContext, args);
+      } catch (error) {
+        if (!(error instanceof LockBusyError)) throw error;
+        const operation = args.mode === "export" ? "export" : "import preview";
+        return refuse("lock_busy", `Another operation is using this company’s records. Retry the ${operation} once it finishes.`);
+      }
     },
   );
 }

@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "path";
 import { z } from "zod";
 import { getProjectRoot } from "./paths.js";
+import { LockBusyError } from "./file-lock.js";
 import { getGlobalConfigDir, writePrivateFile } from "./config.js";
 import { normalizeCompanyName } from "./company-name.js";
 import { canonicalBusinessText } from "./mcp-json.js";
@@ -706,10 +707,7 @@ export function withBundleLock<T>(dir: string, fn: () => T): T {
       // Held by another process (we'd have short-circuited if it were ours).
       if (reclaimDeadLock(lockPath)) continue acquire;
       if (Date.now() >= deadline) {
-        throw new Error(
-          `Timed out after ${BUNDLE_LOCK_MAX_WAIT_MS}ms waiting for the accounting-knowledge lock at ${lockPath}. ` +
-          "If no other e-arveldaja process is running, remove that stale lock file.",
-        );
+        throw new LockBusyError(lockPath, BUNDLE_LOCK_MAX_WAIT_MS);
       }
       sleepSync(BUNDLE_LOCK_POLL_MS);
       continue acquire;

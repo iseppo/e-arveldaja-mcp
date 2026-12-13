@@ -207,6 +207,15 @@ describe("company VAT status", () => {
 });
 
 describe("limited_vat mode guide and status", () => {
+  it.each([null, "false"])("withholds the registration estimate for malformed deletion flag %s", async flag => {
+    const state = baseState({ vatNumber: undefined });
+    Object.assign(state.invoices[0]!, { is_deleted: flag });
+    const { call } = setup(state);
+    const status = parseToolPayload<LimitedVatStatusPayload>((await call({ mode: "status" })).text);
+    expect(status.registration_check).toBeUndefined();
+    expect(status).toMatchObject({ registration_check_error: { code: "limited_vat_coverage_incomplete", invoice_id: 1 } });
+  });
+
   it("renders the Estonian guidance with the registration path, § 21 lg 1, the 3-working-day rule, no deduction, the EX exception and the OSS caveat", async () => {
     const { call } = setup(baseState());
     const payload = parseToolPayload<LimitedVatGuidePayload>((await call({ mode: "guide" })).text);
@@ -221,7 +230,8 @@ describe("limited_vat mode guide and status", () => {
   });
 
   it("for status none reports foreign-service candidates since the first service date, read-only", async () => {
-    const state = baseState({ vatNumber: undefined, invoices: [invoice(1, 10, "2026-03-05", 50), invoice(2, 10, "2026-02-10", 10)] });
+    const state = baseState({ vatNumber: undefined, invoices: [invoice(1, 10, "2026-03-05", 50), invoice(2, 10, "2026-02-10", 10),
+      invoice(3, 10, "2026-01-01", 100, { is_deleted: true })] });
     const { call } = setup(state);
     const status = parseToolPayload<LimitedVatStatusPayload>((await call({ mode: "status" })).text);
     expect(status.status).toBe("none");
@@ -235,6 +245,35 @@ describe("limited_vat mode guide and status", () => {
 });
 
 describe("limited_vat mode month", () => {
+  it.each([null, "false"])("blocks the whole month for a malformed listed deletion flag %s", async flag => {
+    const state = baseState();
+    const { call } = setup(state);
+    await setLimited(call);
+    const args = { mode: "month", month: "2026-03", supplier_classifications: [{ clients_id: 10, classification: "counts" }] };
+    const dry = parseToolPayload<LimitedVatMonthPayload>((await call(args)).text);
+    expect(dry.status).toBe("ready_for_approval");
+    const other = invoice(2, 10, "2026-04-01", 100);
+    Object.assign(other, { is_deleted: flag });
+    state.invoices.push(other);
+    const result = await call({ ...args, execute: true, plan_handle: dry.plan_handle });
+    expect(state.writes).toEqual([]);
+    expect(result.text).toContain("limited_vat_coverage_incomplete");
+    expect((await call(args)).text).toContain("limited_vat_coverage_incomplete");
+  });
+
+  it("refuses a deleted invoice detail even when the candidate list still looks live", async () => {
+    const state = baseState();
+    const { call, api } = setup(state);
+    await setLimited(call);
+    const args = { mode: "month", month: "2026-03", supplier_classifications: [{ clients_id: 10, classification: "counts" }] };
+    const preview = parseToolPayload<LimitedVatMonthPayload>((await call(args)).text);
+    expect(preview.status).toBe("ready_for_approval");
+    vi.spyOn(api.purchaseInvoices, "get").mockResolvedValue({ ...state.invoices[0]!, is_deleted: true });
+    const result = await call({ ...args, execute: true, plan_handle: preview.plan_handle });
+    expect(state.writes).toEqual([]);
+    expect(result.text).toContain("plan_drift");
+  });
+
   it("refuses unless the company is a limited taxpayer", async () => {
     const state = baseState();
     const { call } = setup(state);

@@ -49,6 +49,7 @@ export const AUDIT_ENTITY_TYPES = [
   "invoice_info",
   // Meta (connection-switch-interrupted in-flight tool)
   "tool_execution",
+  "company_data",
 ] as const;
 
 export const AUDIT_ACTIONS = [
@@ -62,6 +63,9 @@ export const AUDIT_ACTIONS = [
   "INVALIDATED",
   "UPLOADED",
   "IMPORTED",
+  "EXPORTED",
+  "RECOVERY_ADOPTED",
+  "RECOVERY_RELEASED",
   "SENT",
   "DELETE_FAILED",
   "CONNECTION_SWITCH_INTERRUPTED",
@@ -461,13 +465,13 @@ function getLang(): Lang {
 }
 
 const ACTION_LABELS: Record<Lang, Record<string, string>> = {
-  et: { CREATED: "Loodud", UPDATED: "Muudetud", DELETED: "Kustutatud", DEACTIVATED: "Deaktiveeritud", REACTIVATED: "Taasaktiveeritud", CONFIRMED: "Kinnitatud", INVALIDATED: "Tühistatud", UPLOADED: "Üles laetud", IMPORTED: "Imporditud", SENT: "Saadetud", DELETE_FAILED: "Kustutamine ebaõnnestus", CONNECTION_SWITCH_INTERRUPTED: "Ühenduse vahetus katkestatud", MUTATION_INDETERMINATE: "Mutatsiooni tulemus määramatu", LOG_CLEARED: "Logi tühjendatud" },
-  en: { CREATED: "Created", UPDATED: "Updated", DELETED: "Deleted", DEACTIVATED: "Deactivated", REACTIVATED: "Reactivated", CONFIRMED: "Confirmed", INVALIDATED: "Invalidated", UPLOADED: "Uploaded", IMPORTED: "Imported", SENT: "Sent", DELETE_FAILED: "Delete failed", CONNECTION_SWITCH_INTERRUPTED: "Connection switch interrupted", MUTATION_INDETERMINATE: "Mutation outcome indeterminate", LOG_CLEARED: "Log cleared" },
+  et: { EXPORTED: "Eksporditud", RECOVERY_ADOPTED: "Taastamisel seostatud", RECOVERY_RELEASED: "Taastamise ootel olek lõpetatud", CREATED: "Loodud", UPDATED: "Muudetud", DELETED: "Kustutatud", DEACTIVATED: "Deaktiveeritud", REACTIVATED: "Taasaktiveeritud", CONFIRMED: "Kinnitatud", INVALIDATED: "Tühistatud", UPLOADED: "Üles laetud", IMPORTED: "Imporditud", SENT: "Saadetud", DELETE_FAILED: "Kustutamine ebaõnnestus", CONNECTION_SWITCH_INTERRUPTED: "Ühenduse vahetus katkestatud", MUTATION_INDETERMINATE: "Mutatsiooni tulemus määramatu", LOG_CLEARED: "Logi tühjendatud" },
+  en: { EXPORTED: "Exported", RECOVERY_ADOPTED: "Recovery adopted", RECOVERY_RELEASED: "Recovery released", CREATED: "Created", UPDATED: "Updated", DELETED: "Deleted", DEACTIVATED: "Deactivated", REACTIVATED: "Reactivated", CONFIRMED: "Confirmed", INVALIDATED: "Invalidated", UPLOADED: "Uploaded", IMPORTED: "Imported", SENT: "Sent", DELETE_FAILED: "Delete failed", CONNECTION_SWITCH_INTERRUPTED: "Connection switch interrupted", MUTATION_INDETERMINATE: "Mutation outcome indeterminate", LOG_CLEARED: "Log cleared" },
 };
 
 const ENTITY_LABELS: Record<Lang, Record<string, string>> = {
-  et: { client: "Klient", product: "Toode", journal: "Kanne", transaction: "Pangatehing", sale_invoice: "Müügiarve", purchase_invoice: "Ostuarve", invoice_series: "Arvete seeria", bank_account: "Pangakonto", invoice_info: "Arve seadistus", tool_execution: "Tööriista käivitus" },
-  en: { client: "Client", product: "Product", journal: "Journal", transaction: "Transaction", sale_invoice: "Sale invoice", purchase_invoice: "Purchase invoice", invoice_series: "Invoice series", bank_account: "Bank account", invoice_info: "Invoice settings", tool_execution: "Tool execution" },
+  et: { company_data: "Ettevõtte andmed", client: "Klient", product: "Toode", journal: "Kanne", transaction: "Pangatehing", sale_invoice: "Müügiarve", purchase_invoice: "Ostuarve", invoice_series: "Arvete seeria", bank_account: "Pangakonto", invoice_info: "Arve seadistus", tool_execution: "Tööriista käivitus" },
+  en: { company_data: "Company data", client: "Client", product: "Product", journal: "Journal", transaction: "Transaction", sale_invoice: "Sale invoice", purchase_invoice: "Purchase invoice", invoice_series: "Invoice series", bank_account: "Bank account", invoice_info: "Invoice settings", tool_execution: "Tool execution" },
 };
 
 const FIELD_LABELS: Record<Lang, Record<string, string>> = {
@@ -623,6 +627,20 @@ function renderDetails(entry: Omit<AuditEntry, "timestamp"> & { timestamp: strin
   };
 
   addRow("tool", entry.tool, { code: true });
+
+  // Only render known transaction fields, never arbitrary nested metadata.
+  // Put the accounting keys before long free text in size-limited entries.
+  if (entry.entity_type === "transaction" && (entry.action === "DELETED" || entry.action === "MUTATION_INDETERMINATE") &&
+      d.snapshot && typeof d.snapshot === "object") {
+    const snapshot = d.snapshot as Record<string, unknown>;
+    for (const key of ["date", "status", "accounts_id", "accounts_dimensions_id", "type", "amount", "cl_currencies_id",
+      "base_amount", "currency_rate", "clients_id", "bank_accounts_id", "bank_ref_number", "ref_number",
+      "bank_account_no", "bank_account_name", "description"]) {
+      const value = snapshot[key];
+      if (typeof value === "number" || typeof value === "string") addRow(key, value);
+    }
+    rendered.add("snapshot");
+  }
 
   // entry.summary is a top-level AuditEntry field (not part of entry.details),
   // so nothing else in renderDetails emits it — render it exactly once here.

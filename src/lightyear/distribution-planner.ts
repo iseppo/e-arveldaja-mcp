@@ -11,12 +11,15 @@ import { poolSourceDigest } from "./pool-statement.js";
 import type { Account, Journal } from "../types/api.js";
 import {
   computeDistributionsProjection,
+  distributionContentKey,
+  distributionPostings,
   findConflictedDistributionReferences,
   type DistributionsProjection,
 } from "./distribution-projection.js";
 import { BookingGuard } from "../booking-guard.js";
 import {
   findDistributionOwnRefMismatches,
+  checkExistingReferences,
   findLegacyDistributionCandidates,
   indexJournalsByDay,
   resolveExistingRefs,
@@ -122,7 +125,13 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   const { api, rows, accounts } = input;
   const guard = await BookingGuard.load(api);
   const existing = resolveExistingRefs(guard.journals, input.distributions.map(d => ({ reference: d.reference, date: d.date })));
-  // Already-booked references are duplicates: they never route into the pool.
+  const distinct = new Map(input.distributions.filter(d => existing.refs.has(d.reference))
+    .map(d => [JSON.stringify([d.reference, distributionContentKey(d)]), d]));
+  existing.issues = await checkExistingReferences(api, guard.journals, existing, [...distinct.values()].map(d => ({
+    reference: d.reference, date: d.date, cash: d.net_eur,
+    postings: isBookableDistribution(d) ? distributionPostings(d, accounts) : undefined,
+  })), accounts);
+  // Even conflicting earlier bookings reserve the reference and never route into the pool.
   const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference));
   const pool = await routeDistributionPool({ api, journals: guard.journals, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });
   const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(pool.distributions

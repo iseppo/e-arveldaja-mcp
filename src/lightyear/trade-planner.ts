@@ -7,17 +7,18 @@ import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
 import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
   computeTradesProjection,
+  tradeContent,
   IDENTITY_PROCEEDS_RELATIVE_BOUND,
   withinProceedsTolerance,
   matchSellsToCapitalGains,
   poolCommandReadiness,
   type TradesProjection,
 } from "./trade-projection.js";
-import { extractTrades, fxReviewWarning } from "./trade-extraction.js";
+import { classifyTradeIntrinsicReadiness, extractTrades, fxReviewWarning } from "./trade-extraction.js";
 import { BookingGuard } from "../booking-guard.js";
 import { extractPoolConversions, valuePoolTrades } from "./trade-valuation.js";
-import { findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } from "./journal-matching.js";
-import type { FxReviewCode, FxReviewReason } from "./fx.js";
+import { checkExistingReferences, findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } from "./journal-matching.js";
+import { fxReason, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "./fx.js";
 import { USD_POOL_OPENING_WAITING_MESSAGE, usdPoolOpeningDecision } from "./pool-barrier.js";
 import { toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import { poolHoldsForOrdinaryRows } from "./pool-records.js";
@@ -68,6 +69,24 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     throw new CostBasisError("The statement contains earlier bookings. Reconcile them and restart with the following period's opening positions.");
   }
   const micro = input.reporting_method === "efs_micro_abridged_cost";
+  // Pool events have their own journal evidence. Ordinary statement cash
+  // can be checked even when an old sale's FIFO report is unavailable.
+  const distinct = new Map(trades.filter(t => existingRefs.has(t.reference))
+    .map(t => [JSON.stringify([t.reference, tradeContent(t)]), t]));
+  const issues = await checkExistingReferences(api, guard.journals, existing, [
+    ...[...distinct.values()].map(t => {
+      const readiness = classifyTradeIntrinsicReadiness(t);
+      const cash = t.pool || readiness.kind !== "ready" ? null : t.type === "Buy"
+        ? -(t.eur_amount + t.fx_fee_eur)
+        : t.eur_amount - (normalizedCurrency(t.ccy) === "EUR" ? readiness.converted_trade_fee_eur : 0);
+      return { reference: t.reference, date: t.date, cash };
+    }),
+    ...statementConversions.map(c => ({ reference: c.reference, date: c.date, cash: null })),
+  ], input.accounts);
+  for (const [ref, issue] of issues) {
+    gainsWarnings.push(fxReviewWarning(ref, fxReason("reference_journal_conflict",
+      `${issue} Candidate journal id(s): ${existing.idsByRef.get(ref)!.join(", ")}.`)));
+  }
   if (micro && guard.journals.some(j => !j.is_deleted && /^(?:LY:)?OR-/i.test(j.document_number?.trim() ?? "") &&
       !j.title?.endsWith("[efs_micro_abridged_cost]"))) {
     gainsWarnings.push("Earlier Lightyear orders do not show the micro cost method. Reconcile their purchase fees and carrying values before approving these entries. Earlier journals are not adjusted automatically.");

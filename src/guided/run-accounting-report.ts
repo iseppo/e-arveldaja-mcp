@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { currentToolProfile, isToolVisibleForProfile } from "../tool-profile.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
@@ -157,6 +158,7 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full")
       return { report: "missing_documents", ...wrapMissingDocuments(value, detail === "full" ? Infinity : COMPACT_ITEM_CAP) };
     case "receipt_client_alignment": {
       const { items, truncated } = cap(value.mismatches, detail);
+      const missing = cap(value.payer_missing_transaction_ids, detail);
       return {
         report: "receipt_client_alignment",
         window: value.window,
@@ -164,6 +166,9 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full")
         invoice_linked: value.invoice_linked,
         aligned_count: value.aligned_count,
         invoice_client_missing: value.invoice_client_missing,
+        payer_missing_count: value.payer_missing_transaction_ids.length,
+        payer_missing_transaction_ids: missing.items,
+        ...(missing.truncated ? { payer_missing_note: "Call again with detail='full' for all transactions with no payer client." } : {}),
         mismatch_count: value.mismatches.length,
         mismatches: items.map(row => ({
           ...row,
@@ -195,7 +200,8 @@ export function registerRunAccountingReportTool(
   toolExposure: Pick<ToolExposureConfig, "enableSales">,
   options: { getActiveConnectionIndex?: () => number | undefined } = {},
 ): void {
-  const operations = createReportingOperations(api, toolExposure.enableSales !== false);
+  const operations = createReportingOperations(api, toolExposure.enableSales !== false,
+    tool => isToolVisibleForProfile(tool, currentToolProfile()));
 
   registerTool(server,
     "run_accounting_report",

@@ -652,6 +652,18 @@ describe("lightyear investments tools", () => {
     expect(payload.note).toContain("DRAFTS");
   });
 
+  it("warns about a registered trade with a different broker movement", async () => {
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["10/03/2026 11:51:35", "OR-WRONG", "AMD", "US0079031078", "Buy", "1", "EUR", "100", "100", "", "0", "100", ""]]));
+    const run = setupLightyearTool("book_lightyear_trades", {
+      journals: [{ id: 77, document_number: "LY:OR-WRONG", effective_date: "2026-03-10", registered: true,
+        postings: [{ accounts_id: 1120, type: "C", amount: 10 }, { accounts_id: 1550, type: "D", amount: 10 }] }],
+    });
+    const result = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, investment_account: 1550, dry_run: false });
+    const payload = parseToolPayload<lightyearInvestments.LightyearTradesPayload>(result.content[0]!.text);
+    expect(payload.warnings?.join(" ")).toMatch(/Journal 77 .*?-10.00 EUR/);
+    expect(run.api.journals.create).not.toHaveBeenCalled();
+  });
+
   it("surfaces earlier unregistered drafts when a rerun skips every row as a duplicate", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
       ["10/03/2026 11:51:35", "OR-BRICE-BUY", "BRICEKSP", "IE000GWTNRJ7", "Buy", "900.000000000", "EUR", "1.000000000", "900.00", "", "0.00", "900.00", ""],
@@ -860,7 +872,7 @@ describe("lightyear investments tools", () => {
     const payload = await bookJuly13Brk(realJuly13BrkGains(undefined, "13/07/2026 13:41:08"));
     const brk = payload.results.find((r) => r.reference?.includes("OR-FA2LM3FYJQ"));
     expect(brk?.status).toBe("skipped");
-    expect((payload.warnings ?? []).join("\n")).toContain("outside proceeds tolerance");
+    expect((payload.warnings ?? []).join("\n")).toContain("execution time differs");
   });
 
   it("still skips that FX sell when the identity matches but proceeds differ by more than 1 %", async () => {
@@ -3125,6 +3137,32 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(row).toContain("| USCO | USD | 100.00 | 15.00 | 0.00 | 85.00 | 90.00 | 13.50 | 0.00 | 76.50 | bookable | 0.9 eur_per_foreign via");
   });
 
+  it.each(["2026-02-02", "2026-03-02"])("reviews an inconsistent registered LY income journal on %s", async effective_date => {
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "DT-OLD", "", "", "Dividend", "0", "EUR", "0", "100", "1", "0", "100", "0"]]));
+    const journal = { id: 77, document_number: "LY:DT-OLD", effective_date, registered: true };
+    const run = setupLightyearTool("book_lightyear_distributions", { journals: [journal] });
+    run.api.journals.get = vi.fn().mockResolvedValue({ ...journal, postings: [
+      { accounts_id: 1120, type: "D", amount: 10 }, { accounts_id: 8320, type: "C", amount: 10 },
+    ] });
+    const result = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false });
+    const payload = parseToolPayload<lightyearInvestments.LightyearDistributionsPayload>(result.content[0]!.text);
+    expect(payload).toMatchObject({ review_required: 1, new_entries: 0, duplicates_skipped: 0,
+      results: [{ status: "manual_review", candidate_journal_ids: [77], review_reason: { message: expect.stringContaining("10.00 EUR") } }] });
+    expect(run.api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it.each([8320, 8330])("checks distribution postings even when broker cash matches (income account %i)", async account => {
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "DT-OLD", "", "", "Dividend", "0", "EUR", "0", "100", "1", "0", "100", "0"]]));
+    const run = setupLightyearTool("book_lightyear_distributions", { journals: [{
+      id: 77, document_number: "LY:DT-OLD", effective_date: "2026-03-02", registered: true,
+      postings: [{ accounts_id: account, type: "C", amount: 100 }, { accounts_id: 1120, type: "D", amount: 100 }],
+    }] });
+    const result = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false });
+    const payload = parseToolPayload<lightyearInvestments.LightyearDistributionsPayload>(result.content[0]!.text);
+    expect(payload).toMatchObject({ review_required: account === 8320 ? 0 : 1, new_entries: 0, duplicates_skipped: account === 8320 ? 1 : 0 });
+    expect(run.api.journals.create).not.toHaveBeenCalled();
+  });
+
   it("H17 coverage applies exact snapshot-duplicate formulas and omits duplicate results", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "SNAP-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"]]));
     const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ id: 7, document_number: "LY:SNAP-H17", effective_date: "2026-03-02", is_deleted: false }] });
@@ -3465,8 +3503,10 @@ describe("H17 distribution currency and EUR provenance", () => {
     ]));
     const run = setupLightyearTool("book_lightyear_distributions", {
       journals: [
-        { id: 8, document_number: "LY:IN-CLEARED", effective_date: "2026-03-01", is_deleted: false, registered: true },
-        { id: 9, document_number: "LY:IN-CLEARED", effective_date: "2026-03-02", is_deleted: false, registered: true },
+        { id: 8, document_number: "LY:IN-CLEARED", effective_date: "2026-03-01", is_deleted: false, registered: true,
+          postings: [{ accounts_id: 1120, type: "D", amount: 5 }, { accounts_id: 8400, type: "C", amount: 5 }] },
+        { id: 9, document_number: "LY:IN-CLEARED", effective_date: "2026-03-02", is_deleted: false, registered: true,
+          postings: [{ accounts_id: 1120, type: "D", amount: 6 }, { accounts_id: 8400, type: "C", amount: 6 }] },
       ],
     });
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false })).content[0]!.text) as any;
@@ -3485,6 +3525,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     ]));
     const journals = Array.from({ length: journalCount }, (_, i) => ({
       id: 8 + i, document_number: "LY:IN-SAMEDAY", effective_date: "2026-03-01", is_deleted: false, registered: true,
+      postings: [{ accounts_id: 1120, type: "D", amount: 5 + i }, { accounts_id: 8400, type: "C", amount: 5 + i }],
     }));
     const run = setupLightyearTool("book_lightyear_distributions", { journals });
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
@@ -3558,8 +3599,10 @@ describe("H17 distribution currency and EUR provenance", () => {
     ]));
     const run = setupLightyearTool("book_lightyear_distributions", {
       journals: [
-        { id: 60, document_number: "LY:RW-TWICE", effective_date: "2026-01-10", is_deleted: false, registered: true },
-        { id: 61, document_number: "LY:RW-TWICE", effective_date: "2026-01-20", is_deleted: false, registered: true },
+        { id: 60, document_number: "LY:RW-TWICE", effective_date: "2026-01-10", is_deleted: false, registered: true,
+          postings: [{ accounts_id: 1120, type: "D", amount: 5 }, { accounts_id: 8600, type: "C", amount: 5 }] },
+        { id: 61, document_number: "LY:RW-TWICE", effective_date: "2026-01-20", is_deleted: false, registered: true,
+          postings: [{ accounts_id: 1120, type: "D", amount: 6 }, { accounts_id: 8600, type: "C", amount: 6 }] },
         { id: 62, document_number: "RW-TWICE", effective_date: "2026-01-21", is_deleted: false, registered: true },
       ],
     });
@@ -4381,6 +4424,26 @@ describe("H18 bounded proceeds tolerance", () => {
     const payload = parseMcpResponse(response.content[0]!.text) as any;
     return { payload, run };
   }
+
+  it.each([false, true])("rejects a proceeds match at another time (conflicting timed row %s)", async conflict => {
+    const other = h18GainsRow("9990", "Apple", "US0378331005");
+    other[0] = "10/11/2025 09:51:32";
+    const { payload, run } = await h18Book([h18StatementSell("OR-TIME", "9990")],
+      conflict ? [other, h18GainsRow("11000", "Apple", "US0378331005")] : [other]);
+    expect(payload).toMatchObject({ skipped: 1, created: 0 });
+    expect(run.api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects a capital gains file naming another Lightyear account", async () => {
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedReadFile.mockResolvedValueOnce(buildStatementCsv([h18StatementSell("OR-TIME", "9990")]))
+      .mockResolvedValueOnce(buildCapitalGainsCsv([h18GainsRow("9990", "Apple", "US0378331005")]));
+    const run = setupLightyearTool("book_lightyear_trades");
+    const response = await run.handler({ file_path: "/tmp/AccountStatement-LY-TEST123-2025.csv",
+      capital_gains_file: "/tmp/LightyearCapitalGainsStatement-LY-OTHER123-2025.csv", investment_account: 1550, broker_account: 1120 });
+    expect(response.isError).toBe(true);
+    expect(response.content[0]!.text).toContain("another Lightyear account");
+  });
 
   it("H18 preserves the raw-exact gains match", async () => {
     const { payload, run } = await h18Book(

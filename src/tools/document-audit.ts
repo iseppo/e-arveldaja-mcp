@@ -73,6 +73,7 @@ export async function computeMissingDocuments(
   // Purchase invoices without documents
   const allPurchases = await api.purchaseInvoices.listAll();
   const purchasesWithout = allPurchases.filter((inv: PurchaseInvoice) => {
+    if (inv.is_deleted) return false;
     if (date_from && inv.create_date < date_from) return false;
     if (date_to && inv.create_date > date_to) return false;
     return !inv.base_document_files_id && inv.status === "CONFIRMED";
@@ -81,6 +82,7 @@ export async function computeMissingDocuments(
   // Confirmed sale invoices always have a system PDF via /pdf_system
   const allSales = await api.saleInvoices.listAll();
   const confirmedSalesWithSystemPdf = allSales.filter((inv: SaleInvoice) => {
+    if (inv.is_deleted) return false;
     if (date_from && inv.create_date < date_from) return false;
     if (date_to && inv.create_date > date_to) return false;
     return inv.status === "CONFIRMED";

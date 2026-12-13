@@ -33,7 +33,7 @@ import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord, StoredExecutionPlan } from "../plan-store.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 import { isOpeningBalanceJournal, loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
-import { calculateAnnualCashFlow, isCashFlowCashAccount, isLiabilityWorkingCapitalAccount } from "../reporting/annual-cash-flow.js";
+import { calculateAnnualCashFlow, isAdditionalOperatingBalance, isCashFlowCashAccount, isLiabilityWorkingCapitalAccount } from "../reporting/annual-cash-flow.js";
 import { loadCashFlowEvidence } from "../reporting/cash-flow-evidence.js";
 import {
   closingProfitAndLossAccountIds,
@@ -403,12 +403,14 @@ function buildUnresolvedItems(
   );
 
   const unconfirmedSales = allSales.filter((invoice) =>
+    !invoice.is_deleted &&
     invoice.status === "PROJECT" &&
     invoice.journal_date >= dateFrom &&
     invoice.journal_date <= dateTo,
   );
 
   const unconfirmedPurchases = allPurchases.filter((invoice) =>
+    !invoice.is_deleted &&
     invoice.status === "PROJECT" &&
     invoice.journal_date >= dateFrom &&
     invoice.journal_date <= dateTo,
@@ -1666,22 +1668,26 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   const closingOtherReceivables = sumStatementBalances(yearEndBalances, (balance) =>
     balance.account_type_est === "Varad" && (hasPrefix(balance.account_id, "13") || hasPrefix(balance.account_id, "14")),
   );
-  const openingShortTermInvestments = sumStatementBalances(priorYearEndBalances, (balance) =>
-    balance.account_type_est === "Varad" && hasPrefix(balance.account_id, "11"),
+  const isAdditionalOperating = (b: AccountBalance) =>
+    isAdditionalOperatingBalance(b.account_id, b.account_type_est, getCashFlowCategoryRule);
+  const additionalOperatingBalance = (balances: AccountBalance[]) =>
+    sumStatementBalances(balances, b => b.account_type_est === "Omakapital" && isAdditionalOperating(b)) -
+    sumStatementBalances(balances, b => b.account_type_est === "Varad" && isAdditionalOperating(b));
+  const additionalOperatingAdjustment = roundMoney(
+    additionalOperatingBalance(yearEndBalances) - additionalOperatingBalance(priorYearEndBalances),
   );
-  const closingShortTermInvestments = sumStatementBalances(yearEndBalances, (balance) =>
-    balance.account_type_est === "Varad" && hasPrefix(balance.account_id, "11"),
-  );
-  const openingShortTermLiabilities = sumStatementBalances(priorYearEndBalances, (balance) =>
-    balance.account_type_est === "Kohustused" && (hasPrefix(balance.account_id, "20") || hasPrefix(balance.account_id, "21")),
-  );
-  const closingShortTermLiabilities = sumStatementBalances(yearEndBalances, (balance) =>
-    balance.account_type_est === "Kohustused" && (hasPrefix(balance.account_id, "20") || hasPrefix(balance.account_id, "21")),
-  );
-  // 22xx customer prepayments, and 24xx payables an explicit rule marks
-  // operating — the same decision the per-journal bridge uses.
+  const isShortTermInvestment = (b: AccountBalance) =>
+    b.account_type_est === "Varad" && hasPrefix(b.account_id, "11") && !isAdditionalOperating(b);
+  const openingShortTermInvestments = sumStatementBalances(priorYearEndBalances, isShortTermInvestment);
+  const closingShortTermInvestments = sumStatementBalances(yearEndBalances, isShortTermInvestment);
+  const isShortTermFinancing = (b: AccountBalance) =>
+    b.account_type_est === "Kohustused" && inRange(b.account_id, 2000, 2199) &&
+    !isLiabilityWorkingCapitalAccount(b.account_id, b.account_type_est, getCashFlowCategoryRule);
+  const openingShortTermLiabilities = sumStatementBalances(priorYearEndBalances, isShortTermFinancing);
+  const closingShortTermLiabilities = sumStatementBalances(yearEndBalances, isShortTermFinancing);
+  // Payables, taxes and accruals already have dedicated lines.
   const isOperatingOtherLiability = (balance: AccountBalance) =>
-    (inRange(balance.account_id, 2200, 2299) || inRange(balance.account_id, 2400, 2499)) &&
+    !inRange(balance.account_id, 2300, 2399) && !inRange(balance.account_id, 2500, 2799) &&
     isLiabilityWorkingCapitalAccount(balance.account_id, balance.account_type_est, getCashFlowCategoryRule);
   const openingOperatingOtherLiabilities = sumStatementBalances(priorYearEndBalances, isOperatingOtherLiability);
   const closingOperatingOtherLiabilities = sumStatementBalances(yearEndBalances, isOperatingOtherLiability);
@@ -1712,7 +1718,8 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     taxLiabilitiesAdjustment +
     otherReceivablesAdjustment +
     accruedLiabilitiesAdjustment +
-    operatingOtherLiabilitiesAdjustment,
+    operatingOtherLiabilitiesAdjustment +
+    additionalOperatingAdjustment,
   );
 
   const cashFlowEvidence = await loadCashFlowEvidence(api, allJournals, cashAccountIds, from, to);
@@ -1759,6 +1766,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     invoice.status === "CONFIRMED",
   );
   const relatedPurchases = allPurchases.filter((invoice) =>
+    !invoice.is_deleted &&
     relatedPartyIds.has(invoice.clients_id) &&
     invoice.journal_date >= from &&
     invoice.journal_date <= to &&
@@ -1937,8 +1945,9 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
         change_in_tax_liabilities: taxLiabilitiesAdjustment,
         change_in_accrued_liabilities: accruedLiabilitiesAdjustment,
         // "Äritegevusega seotud kohustuste ja ettemaksete muutus": 22xx customer
-        // prepayments plus 24xx payables with an explicit operating rule.
+        // prepayments plus other liabilities with an explicit operating rule.
         change_in_customer_prepayments_and_other_operating_liabilities: operatingOtherLiabilitiesAdjustment,
+        change_in_other_operating_assets_and_equity: additionalOperatingAdjustment,
         non_cash_adjustments: cashFlow.operating_bridge.non_cash_adjustments,
         non_operating_adjustments: cashFlow.operating_bridge.non_operating_adjustments,
         unresolved_bridge_exclusions: cashFlow.operating_bridge.unresolved_exclusions,

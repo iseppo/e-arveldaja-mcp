@@ -1,5 +1,5 @@
 import type { Transaction } from "../../types/api.js";
-import { roundMoney } from "../../money.js";
+import { quotedEuroAmount, roundMoney } from "../../money.js";
 import { toCents, centsEqual, centsWithinTolerance, ONE_CENT } from "../../money-cents.js";
 import { comparableTransactionAmount } from "./match-score.js";
 
@@ -80,12 +80,16 @@ export function resolveOneSidedTransferAmount(tx: Transaction): OneSidedEurAmoun
       return oneSidedEurAmountFailure("one_sided_currency_rate_invalid");
     }
     // currency_rate is FOREIGN units per 1 EUR (ECB convention), so EUR = amount / rate.
-    const rateAmount = nominalValue / rateValue;
-    if (!Number.isFinite(rateAmount) || rateAmount <= 0) {
-      return oneSidedEurAmountFailure("one_sided_currency_rate_invalid");
+    roundedRateAmount = quotedEuroAmount(nominalValue, rateValue);
+    if (roundedRateAmount === undefined && roundedBase !== undefined) {
+      // Outside safe cent precision, retain a provable conflict diagnosis.
+      // The unrounded quotient is never used as an accepted amount.
+      const quotient = nominalValue / rateValue;
+      if (Number.isFinite(quotient) && amountsDifferByMoreThanOneCent(roundedBase, quotient)) {
+        return oneSidedEurAmountFailure("one_sided_eur_amount_conflict");
+      }
     }
-    roundedRateAmount = roundMoney(rateAmount);
-    if (!Number.isFinite(roundedRateAmount) || roundedRateAmount <= 0) {
+    if (roundedRateAmount === undefined || roundedRateAmount <= 0) {
       return oneSidedEurAmountFailure("one_sided_currency_rate_invalid");
     }
   }

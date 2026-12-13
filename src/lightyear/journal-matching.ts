@@ -4,6 +4,9 @@ import { validatePostingDimensions } from "../account-validation.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { HttpError } from "../http-client.js";
 import { scanDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
+import { canonicalPoolPostings, isEurJournal, journalBrokerNetCents } from "./journal-evidence.js";
+import type { LyPosting } from "./projection-types.js";
+import { isDeepStrictEqual } from "node:util";
 
 export interface LightyearRefLookup {
   reference: string;
@@ -24,6 +27,7 @@ export function findExistingJournalsByRef(
 
 /** Journals that claim statement references, indexed for per-row checks. */
 export interface ExistingRefMatches {
+  issues?: Map<string, string>;
   refs: Set<string>;
   /** reference → effective date → number of journals claiming it on that date. */
   journalCountByRefDate: Map<string, Map<string, number>>;
@@ -31,6 +35,65 @@ export interface ExistingRefMatches {
   idsByRef: Map<string, number[]>;
   /** Ids of every claiming journal; never a legacy candidate for another row. */
   journalIds: Set<number>;
+}
+
+/** A reference reserves the row even when the earlier booking disagrees.
+ * Check registered list stubs against detail. Draft stubs are inspected by
+ * the separate pending-journal path, never approved as a side effect here. */
+export async function checkExistingReferences(
+  api: ApiContext, journals: readonly Journal[], existing: ExistingRefMatches,
+  expected: Array<LightyearRefLookup & { cash: number | null; postings?: LyPosting[] }>,
+  accounts: { broker_account: number; broker_dimension_id?: number },
+): Promise<Map<string, string>> {
+  const issues = new Map<string, string>();
+  if (!existing.refs.size) return issues;
+  const grouped = new Map<string, typeof expected>();
+  for (const row of expected) {
+    const group = grouped.get(row.reference) ?? [];
+    group.push(row);
+    grouped.set(row.reference, group);
+  }
+  const byId = new Map(journals.map(j => [j.id, j]));
+  const target = { broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id ?? null };
+  let budget = LEGACY_DISTRIBUTION_FETCH_BUDGET;
+  for (const [ref, ids] of existing.idsByRef) {
+    const remaining = grouped.get(ref) ?? [];
+    if (ids.length !== remaining.length) {
+      issues.set(ref, "The number of claiming journals differs from the number of distinct statement rows.");
+      continue;
+    }
+    for (const id of ids) {
+      const listed = byId.get(id)!;
+      let journal = listed;
+      if (listed.registered === true && !listed.postings?.length && remaining.some(r => r.cash !== null)) {
+        if (budget-- > 0) {
+          try { journal = await api.journals.get(id); }
+          catch (error) { if (!(error instanceof HttpError)) throw error; }
+        }
+        if (!journal?.postings?.length || journal.id !== id || journal.is_deleted || journal.registered !== true ||
+            journal.document_number !== listed.document_number || journal.effective_date !== listed.effective_date) {
+          issues.set(ref, `Could not verify journal ${id}. Check its date and postings.`);
+          break;
+        }
+      }
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(journal.effective_date) ? journal.effective_date : "unknown";
+      try {
+        const cash = journal.postings?.length ? journalBrokerNetCents(journal, target) : null;
+        const index = remaining.findIndex(row => {
+          if (row.date !== date) return false;
+          if (cash === null || row.cash === null) return true;
+          if (!isEurJournal(journal) || cash !== Math.round(row.cash * 100)) return false;
+          return !row.postings || isDeepStrictEqual(canonicalPoolPostings(row.postings), canonicalPoolPostings(journal.postings!, journal));
+        });
+        if (index >= 0) { remaining.splice(index, 1); continue; }
+        issues.set(ref, `Journal ${id} dated ${date}` + (cash === null ? "." : ` has broker movement ${(cash / 100).toFixed(2)} EUR. Check the accounts and postings.`));
+      } catch {
+        issues.set(ref, `Could not verify the EUR postings of journal ${id}.`);
+      }
+      break;
+    }
+  }
+  return issues;
 }
 
 export function resolveExistingRefs(

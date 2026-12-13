@@ -27,6 +27,7 @@ import { parseCapitalGains } from "../lightyear/csv.js";
 import { BookingGuard } from "../booking-guard.js";
 import { pendingJournals, journalReservations } from "../lightyear/journal-reservations.js";
 import { HttpError } from "../http-client.js";
+import { tradeHistory } from "../lightyear/trade-history.js";
 import * as poolLocks from "../lightyear/usd-pool.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -108,6 +109,169 @@ function poolTotals(env: { store: { records: unknown[] } }, openingUsd = 0, open
 }
 
 describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (plan Q3)", () => {
+  const method = { reporting_method: "efs_fair_value" };
+  function methodBuy() {
+    load([buy("16/03/2026 14:16:27", "OR-TESTLATE", "60")]);
+    return tradesTool({ pool: [poolOpening(12000, 10000, "1.2")] });
+  }
+
+  it("releases the USD method buy intent for a duplicate found before POST", async () => {
+    const env = methodBuy();
+    env.api.journals.listAll.mockImplementation(async () => {
+      if (poolEvents(env).length) env.ledger.set(777, { id: 777, document_number: "OR-TESTLATE", effective_date: "2026-03-16", registered: true, postings: [] });
+      return [...env.ledger.values()];
+    });
+    const { exec } = await env.book(method);
+    expect(exec.payload.execution_report?.stop_reason?.code).toBe("duplicate_appeared");
+    expect(env.create).not.toHaveBeenCalled();
+    expect(poolEvents(env)).toEqual([]);
+    expect(tradeHistory.read()).toEqual([]);
+    const retry = await env.run({ ...method, dry_run: true });
+    expect(JSON.stringify(retry.payload)).not.toContain("usd_pool_uncertain_outcome");
+  });
+
+  it("releases the USD method buy intent when the locked duplicate lookup fails before POST", async () => {
+    const env = methodBuy();
+    env.api.journals.listAll.mockImplementation(async () => {
+      if (poolEvents(env).length) throw new Error("offline");
+      return [];
+    });
+    const { exec } = await env.book(method);
+    expect(env.create).not.toHaveBeenCalled();
+    expect(poolEvents(env)).toEqual([]);
+    expect(exec.payload.execution_report?.mutation_may_have_occurred).toBe(false);
+  });
+
+  it.each(["verified", "pool already committed", "commit interrupted", "wrong method", "wrong date", "changed postings", "other ID", "missing"])(
+    "recovers a USD method buy after an ambiguous POST only with matching evidence (%s)", async mode => {
+      const env = methodBuy();
+      env.create.mockImplementationOnce(async payload => {
+        if (mode !== "missing") env.ledger.set(9001, structuredClone({ ...payload, id: 9001, registered: false, is_deleted: false }) as Journal);
+        env.api.journals.listAll.mockRejectedValueOnce(new Error("offline"));
+        throw new Error("ambiguous create");
+      });
+      await env.book(method);
+      expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: null }]);
+      expect(tradeHistory.read()).toMatchObject([{ journal_id: null }]);
+      if (mode === "wrong method") env.ledger.get(9001)!.title = "Lightyear Buy: 1 NVDA [efs_micro_abridged_cost]";
+      if (mode === "wrong date") env.ledger.get(9001)!.effective_date = "2026-03-17";
+      if (mode === "changed postings") env.ledger.get(9001)!.postings![0]!.amount = 999;
+      if (mode === "other ID") env.store.upsert([{ ...poolEvents(env)[0]!, journal_id: 777 }]);
+      if (mode === "pool already committed") {
+        const { trade_title: _legacy, ...event } = poolEvents(env)[0]!;
+        env.store.upsert([{ ...event, state: "committed", journal_id: 9001 }]);
+      }
+      if (mode === "commit interrupted") {
+        const save = env.store.upsert;
+        env.store.upsert = rows => {
+          if (rows.some(row => row.record === "event" && row.state === "committed")) throw new Error("disk full");
+          save(rows);
+        };
+        const interrupted = await env.run({ ...method, dry_run: true });
+        expect(interrupted.payload.plan_handle).toBeUndefined();
+        expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
+        expect(tradeHistory.read()).toMatchObject([{ journal_id: 9001 }]);
+        env.store.upsert = save;
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const retry = await env.run({ ...method, dry_run: true });
+        if (mode === "verified" || mode === "pool already committed" || mode === "commit interrupted") {
+          expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
+          expect(tradeHistory.read()).toMatchObject([{ journal_id: 9001 }]);
+          expect(retry.payload.duplicates_skipped).toBe(1);
+        } else {
+          expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
+          if (mode === "other ID") expect(poolEvents(env)[0]!.journal_id).toBe(777);
+          expect(tradeHistory.read()).toMatchObject([{ journal_id: null }]);
+          expect(retry.payload.next_actions).toBeUndefined();
+        }
+      }
+      expect(env.create).toHaveBeenCalledOnce();
+    });
+
+  async function interruptedBuy() {
+    const env = methodBuy();
+    env.create.mockImplementationOnce(async payload => {
+      env.ledger.set(9001, structuredClone({ ...payload, id: 9001, registered: false, is_deleted: false }) as Journal);
+      env.api.journals.listAll.mockRejectedValueOnce(new Error("offline"));
+      throw new Error("ambiguous create");
+    });
+    await env.book(method);
+    return env;
+  }
+
+  it.each(["initial", "locked"])("holds a same-day raw and canonical duplicate in the %s snapshot", async snapshot => {
+    const env = await interruptedBuy();
+    const raw = { ...env.ledger.get(9001)!, id: 9002, document_number: "OR-TESTLATE", title: "untrusted-title" };
+    const canonical = [...env.ledger.values()];
+    env.api.journals.listAll.mockResolvedValueOnce(snapshot === "initial" ? [...canonical, raw] : canonical)
+      .mockResolvedValue(snapshot === "locked" ? [...canonical, raw] : canonical);
+    const retry = await env.run({ ...method, dry_run: true });
+    expect(JSON.stringify(retry.payload)).toMatch(/9001.*9002/);
+    expect(JSON.stringify(retry.payload)).not.toContain("untrusted-title");
+    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
+    expect(tradeHistory.read()).toMatchObject([{ journal_id: null }]);
+  });
+
+  it.each(["valid", "wrong title", "changed statement", "duplicate statement row", "bound valid", "bound wrong title"])(
+    "verifies legacy quantity without cost basis against the original statement (%s)", async mode => {
+      const env = await interruptedBuy();
+      const { trade_title: _title, ...legacy } = poolEvents(env)[0]!;
+      env.store.upsert([legacy]);
+      expect(tradeHistory.read()![0]!.cost_basis).toBeUndefined();
+      const bound = mode.startsWith("bound ");
+      const valid = mode === "valid" || mode === "bound valid";
+      if (bound) tradeHistory.upsert([{ ...tradeHistory.read()![0]!, journal_id: 9001 }]);
+      if (mode.endsWith("wrong title") || mode === "changed statement") {
+        const journal = env.ledger.get(9001)!;
+        journal.title = journal.title!.replace("1.000000 NVDA", "2.000000 NVDA");
+      }
+      if (mode === "changed statement") statementRows[0]![5] = "2";
+      if (mode === "duplicate statement row") statementRows.push([...statementRows[0]!]);
+      await env.run({ ...method, dry_run: true });
+      expect(tradeHistory.read()).toMatchObject([{ journal_id: valid || bound ? 9001 : null }]);
+      expect(poolEvents(env)).toMatchObject([{ state: valid ? "committed" : "intent" }]);
+    });
+
+  it.each(["ticker", "quantity"])("checks legacy trade %s in its actual title field", async field => {
+    const env = await interruptedBuy();
+    const { trade_title: _title, ...legacy } = poolEvents(env)[0]!;
+    env.store.upsert([legacy]);
+    const row = tradeHistory.read()![0]!;
+    tradeHistory.upsert([field === "ticker" ? { ...row, ticker: "USD" } : { ...row, cost_basis: {
+      quantity: "2", method: "fifo", as_of: "2026-03-15", reconciliation_id: "TEST", carrying_cents: 5000, allocations: [],
+    } }]);
+    await env.run({ ...method, dry_run: true });
+    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
+    expect(tradeHistory.read()).toMatchObject([{ journal_id: null }]);
+  });
+
+  it("preserves the original trade ID when a replacement claims its number before pool recovery", async () => {
+    const env = methodBuy();
+    env.api.journals.get.mockRejectedValueOnce(new Error("offline"));
+    await env.book(method);
+    expect(tradeHistory.read()).toMatchObject([{ journal_id: 9001 }]);
+    const original = env.ledger.get(9001)!;
+    env.ledger.clear();
+    env.ledger.set(9002, { ...original, id: 9002, title: undefined });
+    const retry = await env.run({ ...method, dry_run: true });
+    expect(JSON.stringify(retry.payload)).toMatch(/9001.*9002/);
+    expect(poolEvents(env)[0]!.journal_id).not.toBe(9002);
+    env.ledger.clear();
+    env.ledger.set(9001, original);
+    await env.run({ ...method, dry_run: true });
+    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
+  });
+
+  it("checks the approved trade title on final pool readback", async () => {
+    const env = methodBuy();
+    let reads = 0;
+    env.api.journals.get.mockImplementation(async id => ++reads === 1 ? env.ledger.get(id)! : { ...env.ledger.get(id)!, title: "changed" });
+    await env.book(method);
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
+  });
+
   const usdSale = () => {
     const ts = "16/03/2026 14:16:27";
     load([sell(ts, "OR-TESTQ3S1", "636.70", "0.64")], [gain(ts, "610.30", "555.00")]);
@@ -189,7 +353,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     await env.book(withGains);
     if (mode === "unavailable history") env.store.read = () => null;
     const { dry, exec } = await env.book(mode === "other account"
-      ? { ...withGains, file_path: "/tmp/AccountStatement-LY-TESTACCT2-2026-01-01_2026-10-30_en.csv" } : withGains);
+      ? { capital_gains_file: GAINS_PATH.replace("TESTACCT1", "TESTACCT2"), file_path: "/tmp/AccountStatement-LY-TESTACCT2-2026-01-01_2026-10-30_en.csv" } : withGains);
     for (const { payload } of [dry, exec]) {
       expect(payload.blocked_journal_ids).toEqual([9001]);
       expect(payload.next_actions).toBeUndefined();
@@ -207,7 +371,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
       const opening = poolOpening(0, 0, "1.1478", "2026-02-28");
       opening.pool_key = { ...opening.pool_key, lightyear_account: "TESTACCT2" };
       env.store.upsert([opening]);
-      args = { ...withGains, file_path: "/tmp/AccountStatement-LY-TESTACCT2-2026-01-01_2026-10-30_en.csv" };
+      args = { capital_gains_file: GAINS_PATH.replace("TESTACCT1", "TESTACCT2"), file_path: "/tmp/AccountStatement-LY-TESTACCT2-2026-01-01_2026-10-30_en.csv" };
     } else {
       env.store.read = () => null;
       load([["16/03/2026 14:16:27","OR-TESTQ3S1","AMD","US0079031078","Buy","1","EUR","51","51.00","1","0","51.00","0"]]);
@@ -302,7 +466,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     mockedResolveFileInput.mockImplementation(async (input: string) => ({ path: input }));
     mockedReadFileCapped.mockReset();
     mockedReadFileCapped.mockImplementation(async (path: string) => Buffer.from(
-      path === GAINS_PATH ? `${GAINS_HEADER}\n${gainsRows.map(row => row.map(value => `"${value}"`).join(",")).join("\n")}\n` : lightyearStatementCsv(statementRows),
+      path.includes("CapitalGainsStatement-") ? `${GAINS_HEADER}\n${gainsRows.map(row => row.map(value => `"${value}"`).join(",")).join("\n")}\n` : lightyearStatementCsv(statementRows),
       "utf8",
     ));
   });

@@ -136,6 +136,15 @@ function wiseWorkflow(body: string, data: ReturnType<typeof buildWorkflowRunData
   return source === "wise_drafts" ? body.slice(drafts + 1, csv).trimEnd() : body.slice(0, drafts).trimEnd();
 }
 
+export function buildLightyearReviewPrompt(args: unknown): string | undefined {
+  const data = buildWorkflowRunData(args);
+  if (Object.keys(data.arguments).length !== 1 || ownDataValue(data.arguments, "source") !== "lightyear_mcp") return;
+  const body = readWorkflowPromptSource("lightyear-booking");
+  const review = body.match(/^## Read-only Lightyear review\n[\s\S]*?(?=^## Choose the source before asking for downloads$)/m);
+  if (!review) throw new Error("Missing isolated Lightyear review instructions");
+  return renderPromptSurface(review[0].trimEnd(), data);
+}
+
 export function buildWorkflowPromptSourceText(
   slug: WorkflowPromptSlug,
   args: unknown,

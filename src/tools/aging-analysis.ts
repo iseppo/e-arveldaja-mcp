@@ -86,6 +86,8 @@ function bucketLabel(days: number): string {
 // or a PurchaseInvoice. Kept permissive so both entity types (and the reporting
 // op) can feed it.
 export interface AgingInvoiceInput {
+  is_deleted?: boolean;
+  journal_date?: string;
   id?: number;
   number?: string;
   client_name?: string | null;
@@ -125,16 +127,20 @@ export interface AgingComputation {
   missing_eur_amount: MissingEurAmountInvoice[];
 }
 
+/** Shared cutoff for aging and month-end, including their warnings. When the
+ * issue date is absent the journal date can still prove a row is too late.
+ * Undated invoices stay visible for the missing-date warning. */
+export function isOpenInvoiceThrough(inv: AgingInvoiceInput, cutoff: string): boolean {
+  const date = inv.create_date || inv.journal_date;
+  return !inv.is_deleted && inv.payment_status !== "PAID" && inv.status === "CONFIRMED" &&
+    (!date || date <= cutoff);
+}
+
 export function computeAgingBuckets(
   invoices: readonly AgingInvoiceInput[],
   asOfDate: string,
 ): AgingComputation {
-  const unpaid = invoices.filter(inv =>
-    inv.payment_status !== "PAID" && inv.status === "CONFIRMED" &&
-    // Exclude future-dated invoices: an invoice issued after the as-of-date
-    // cutoff must not appear in that historical aging snapshot.
-    (inv.create_date == null || inv.create_date <= asOfDate)
-  );
+  const unpaid = invoices.filter(inv => isOpenInvoiceThrough(inv, asOfDate));
   const partiallyPaidCount = unpaid.filter(inv => inv.payment_status === "PARTIALLY_PAID").length;
   const missingTermDaysCount = unpaid.filter(inv => inv.term_days == null).length;
 

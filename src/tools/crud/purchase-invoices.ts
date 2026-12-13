@@ -254,7 +254,8 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
   registerTool(server, "update_purchase_invoice", "Update draft purchase-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_purchase_invoice first.", {
     id: coerceId.describe("Invoice ID"),
     data: jsonObjectInput.describe("Object with fields to update."),
-  }, { ...mutate, title: "Update Purchase Invoice" }, async ({ id, data }) => {
+    pre_registration_vat_deduction_approved: historicalVatReviewParam,
+  }, { ...mutate, title: "Update Purchase Invoice" }, async ({ id, data, pre_registration_vat_deduction_approved }) => {
     const parsed = desandboxAllStrings(parseJsonObject(data, "data"));
     // Fresh read: merging onto a cached snapshot could revert UI edits.
     api.purchaseInvoices.invalidateListCache();
@@ -304,7 +305,10 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         return toolError({ error: "Provide a valid purchase create_date in YYYY-MM-DD format.", mutation_occurred: false });
       }
       try {
-        draftVatReg = await isCompanyVatRegistered(api, { purchaseDate, freshVatInfo: true });
+        draftVatReg = await isCompanyVatRegistered(api, {
+          purchaseDate, freshVatInfo: true,
+          preRegistrationVatDeductionApproved: pre_registration_vat_deduction_approved,
+        });
       } catch (error) {
         if (error instanceof PurchaseVatHistoricalReviewError) return toolError(error);
         throw error;

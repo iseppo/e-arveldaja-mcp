@@ -148,6 +148,8 @@ export function matchSellsToCapitalGains(
     const tolerantMatches: number[] = [];
     const outsideMatches: number[] = [];
     let isinConflict = false;
+    let timeConflict = false;
+    const hasTimedRow = gains.some(gain => sameSellIdentity(gain, sell));
 
     for (let i = 0; i < gains.length; i++) {
       if (consumedGains.has(i)) continue;
@@ -161,7 +163,13 @@ export function matchSellsToCapitalGains(
         isinConflict = true;
         continue;
       }
-      if (owner.timed && !sameSellIdentity(gain, sell)) continue;
+      // An execution time matters even when no other sale claims it.
+      // A date-only row cannot replace contradictory timed evidence.
+      if (!sameSellIdentity(gain, sell) && (owner.timed || hasTimedRow ||
+          (lightyearTimestampSeconds(gain.date) !== null && lightyearTimestampSeconds(sell.datetime) !== null))) {
+        timeConflict = true;
+        continue;
+      }
 
       if (Math.abs(gain.proceeds_eur - consideration) < 0.02) {
         exactMatches.push(i);
@@ -198,6 +206,8 @@ export function matchSellsToCapitalGains(
     } else if (outsideMatches.length > 0) {
       // Decided after every stronger match has claimed its row (see below).
       outsideTolerance.push({ sell, consideration });
+    } else if (timeConflict) {
+      warn(sell, `FIFO execution time differs for sell ${sell.reference} at ${sell.datetime}. Check the statement and capital gains file.`);
     } else if (isinConflict) {
       warn(sell, `FIFO candidate for sell ${sell.reference} names another ISIN. Review the security and cost basis manually.`);
     }
@@ -348,7 +358,7 @@ interface TradesProjectionParams {
 }
 
 /** Statement content of a trade row: same-reference rows collapse only when it is identical. */
-function tradeContent(t: InvestmentTrade): string {
+export function tradeContent(t: InvestmentTrade): string {
   return JSON.stringify([
     t.datetime, t.ticker, t.isin, t.type, t.quantity, t.ccy, t.price_per_share, t.gross_amount_ccy, t.fee_eur,
   ]);

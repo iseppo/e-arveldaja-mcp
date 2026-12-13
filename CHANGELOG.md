@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Bank reconciliation checks competing transfers across the full date window and flags currency differences on either side. Currency corrections recheck the invoice, payment dates and prior FX entries.
+- Lightyear checks FIFO timestamps and account evidence. Distribution entries with conflicting journal evidence require review.
+- Transaction deletion checks the current draft under lock and warns if logging fails. The private audit log records selected transaction fields and supports company export and sale recovery filters.
+- Company data transfers explain how to retry a busy lock. Limited VAT stops when an invoice’s deletion status is unclear.
+- Historical purchase draft edits accept a reviewed VAT decision. Month-end, aging, opening balances, receipt checks and annual cash flow use stricter coverage and classification checks.
+- Lightyear can recover a verified USD purchase across both local records after a lost response. A duplicate detected before submission no longer leaves a USD reservation behind. Balance checks work before e-arveldaja setup.
+- Wise checks split payments and their fees together on repeated imports, including reordered exports. Ambiguous matches require review.
+- Invoice settlement checks split amounts against the bank total and preserves zero VAT. Purchase invoice verification uses consistent currency rounding. Recurring invoice recovery prioritises the matching recurrence key.
 - Lightyear checks position continuity across purchases and sales, the investment account and dimension, fund execution dates, FX timing and duplicate revaluation evidence. The guide explains when to check foreign dividend withholding.
 - Bank confirmations and invoice corrections recheck invoice eligibility, currency amounts and payment links. Journal recovery checks the registered entry against the reviewed request.
 - Updated monthly export selection, receipt approval, Wise CSV review and bank matching guidance for each profile.

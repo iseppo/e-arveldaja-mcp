@@ -977,7 +977,56 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           key => api.transactions.invalidate(key), equity.exceptions)({ id });
       })));
 
-  registerTool(server, "delete_transaction", "Delete a transaction", idParam.shape, { ...destructive, title: "Delete Transaction" }, lifecycleHandler("delete_transaction", "Deleted", "transaction", (id) => api.transactions.delete(id)));
+  // Single and batch deletes share the same fresh read, lock and audit evidence.
+  const deleteDraft = (id: number, reason?: string) => api.transactions.withConfirmLock(id, async () => {
+    const tool = reason === undefined ? "delete_transaction" : "batch_delete_transactions";
+    let existing: Transaction;
+    try {
+      api.transactions.invalidateItemCache(id);
+      existing = await api.transactions.get(id);
+    } catch (error) {
+      return { status: isNotFoundHttpError(error) ? "skipped_missing" as const : "lookup_failed" as const,
+        error: error instanceof Error ? error.message : String(error) };
+    }
+    if (existing.id !== id || existing.status !== "PROJECT" || (existing.is_deleted !== undefined && existing.is_deleted !== false)) {
+      if (existing.id === id && existing.status === "CONFIRMED") {
+        return { status: "skipped_confirmed" as const, error: "Transaction is CONFIRMED. Review the registered entry before any reversal." };
+      }
+      return { status: "failed" as const, error: "Cannot verify a live PROJECT transaction with the requested ID. Refresh the transaction before continuing." };
+    }
+    const details = { reason, snapshot: existing };
+    const auditWarning = (saved: boolean) => saved === false
+      ? { audit_warning: "Audit log write failed. Record the transaction ID, reason and outcome manually. Do not retry the deletion based on this warning." }
+      : {};
+    let raw;
+    try {
+      raw = await api.transactions.delete(id);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!isMutationIndeterminate(error)) return { status: "failed" as const, error: message };
+      const saved = logAudit({
+        tool, action: "MUTATION_INDETERMINATE", entity_type: "transaction", entity_id: id,
+        summary: `Delete of transaction ${id} is indeterminate`,
+        details: { ...details, operation: "delete", mutation_may_have_occurred: true, next_action: `Freshly read transaction ${id} before retrying.` },
+      });
+      return { status: "indeterminate" as const, may_have_occurred: true as const, error: message, ...auditWarning(saved) };
+    }
+    const saved = logAudit({ tool, action: "DELETED", entity_type: "transaction", entity_id: id,
+      summary: `Deleted transaction ${id}`, details });
+    return { status: "deleted" as const, raw, ...auditWarning(saved) };
+  });
+
+  registerTool(server, "delete_transaction", "Delete a live PROJECT transaction after checking its current status.", idParam.shape,
+    { ...destructive, title: "Delete Transaction" }, async ({ id }) => {
+      const result = await deleteDraft(id);
+      const warning = "audit_warning" in result ? { audit_warning: result.audit_warning } : {};
+      if (result.status !== "deleted") {
+        const unknown = result.status === "indeterminate";
+        return toolError({ error: result.error, id, entity: "transaction", mutation_may_have_occurred: unknown, ...warning,
+          ...(unknown ? { category: "mutation_indeterminate", retry: "never", next_action: "Read the transaction again before any further action." } : {}) });
+      }
+      return toolResponse({ action: "deleted", entity: "transaction", id, message: `Deleted transaction ${id}.`, raw: result.raw, extra: warning });
+    });
 
   registerTool(server, "batch_delete_transactions",
     "Delete multiple PROJECT transactions. IRREVERSIBLE. CONFIRMED rows are skipped; lookup failures and indeterminate outcomes are reported per ID.",
@@ -993,75 +1042,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         status: "deleted" | "skipped_confirmed" | "skipped_missing" | "lookup_failed" | "failed" | "indeterminate";
         error?: string;
         may_have_occurred?: true;
+        audit_warning?: string;
       }> = [];
       for (const id of unique) {
-        let existing: Transaction | undefined;
-        try {
-          existing = await api.transactions.get(id);
-        } catch (error: unknown) {
-          const message = error instanceof Error ? error.message : String(error);
-          // Split 404-from-API vs anything else: 404 genuinely means the row is
-          // gone (skip and move on); transient errors (500/timeout/auth drop)
-          // shouldn't be treated as "gone" because the caller may drop the ID
-          // from reconciliation decisions.
-          const isNotFound = isNotFoundHttpError(error);
-          results.push({
-            id,
-            status: isNotFound ? "skipped_missing" : "lookup_failed",
-            error: message,
-          });
-          continue;
-        }
-        if (existing.status === "CONFIRMED") {
-          results.push({
-            id,
-            status: "skipped_confirmed",
-            error: "Transaction is CONFIRMED — call invalidate_transaction first, then batch_delete_transactions.",
-          });
-          continue;
-        }
-        try {
-          await api.transactions.delete(id);
-          // Capture a full snapshot so the audit log alone is enough to
-          // reconstruct the transaction if the deletion turns out to be wrong.
-          logAudit({
-            tool: "batch_delete_transactions", action: "DELETED", entity_type: "transaction", entity_id: id,
-            summary: `Deleted transaction ${id}: ${reason}`,
-            details: {
-              reason,
-              snapshot: {
-                accounts_dimensions_id: existing.accounts_dimensions_id,
-                accounts_id: existing.accounts_id,
-                type: existing.type,
-                amount: existing.amount,
-                base_amount: existing.base_amount,
-                cl_currencies_id: existing.cl_currencies_id,
-                date: existing.date,
-                description: existing.description,
-                bank_ref_number: existing.bank_ref_number,
-                bank_account_no: existing.bank_account_no,
-                bank_account_name: existing.bank_account_name,
-                clients_id: existing.clients_id,
-                ref_number: existing.ref_number,
-                status: existing.status,
-              },
-            },
-          });
-          results.push({ id, status: "deleted" });
-        } catch (error: unknown) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (isMutationIndeterminate(error)) {
-            // The delete may have committed: never report it as a plain failure.
-            logAudit({
-              tool: "batch_delete_transactions", action: "MUTATION_INDETERMINATE", entity_type: "transaction", entity_id: id,
-              summary: `Delete of transaction ${id} is indeterminate: ${reason}`,
-              details: { reason, operation: "delete", mutation_may_have_occurred: true, next_action: `Freshly read transaction ${id} before retrying.` },
-            });
-            results.push({ id, status: "indeterminate", may_have_occurred: true, error: message });
-          } else {
-            results.push({ id, status: "failed", error: message });
-          }
-        }
+        const result = await deleteDraft(id, reason);
+        results.push(result.status === "deleted" ? { id, status: "deleted", audit_warning: result.audit_warning } : { id, ...result });
       }
       const deleted = results.filter(r => r.status === "deleted").length;
       const skipped = results.filter(r => r.status === "skipped_confirmed" || r.status === "skipped_missing").length;

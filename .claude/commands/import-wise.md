@@ -282,7 +282,7 @@ Execute re-reads the Wise account's journals before it writes each transfer leg 
 
 If execution reports `mutation_indeterminate`, `confirmation_unknown`, `client_update_unknown` or `execution.errors[].outcome_unknown` set to true, stop. Report the Wise ID and any known bank transaction ID. If creation returned no ID, search the ledger by Wise ID before taking another action. Check the transaction, client and registered journal. A lost response can follow a successful write. Never replay the import to discover what happened.
 
-For `wise_legacy_leg_ambiguous`, compare each stored bank transaction and fee with the original Wise movement, including split balances. Confirm the missing legs with the owner before proposing any action. Never change a tag to force a new import.
+For `wise_legacy_leg_ambiguous`, compare each stored bank transaction and fee with the original Wise movement, including split balances. If an export covers only part of a split payment, ask for the complete activity for that Wise ID. Show which amounts and fees are still unmatched. Row order and equal fees alone cannot identify the missing payment. Confirm the missing legs with the owner before proposing any action. Never change a tag to force a new import.
 
 Report created and skipped rows, errors, fee transactions, inter-account confirmations and outstanding follow-ups. For invoice FX, apply the same reporting rules as in Step 2 to the executed result.
 

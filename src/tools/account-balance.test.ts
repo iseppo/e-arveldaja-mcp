@@ -1154,6 +1154,12 @@ describe("opening/closing with date_from and per-client groups (#16)", () => {
     expect((await dims({})).opening_balance_at_date_from).toBeUndefined();
   });
 
+  it("does not claim the opening was included when it belongs to another account", async () => {
+    seedApiOpening({ openingDate: "2025-12-31", accounts: [{ code: "1020", debit: 2_000, credit: 0 }, { code: "2900", debit: 0, credit: 2_000 }] });
+    const result = await handlers(loanJournals).dims({ date_from: "2026-07-01" });
+    expect(result.warnings.join(" ")).toContain("has no posting within this account");
+  });
+
   it("an API INITIAL dated before date_from is in the opening figure, and the warning says so", async () => {
     seedApiOpening({ openingDate: "2025-12-31", accounts: [{ code: String(LOAN), debit: 2_000, credit: 0 }, { code: "2900", debit: 0, credit: 2_000 }] });
     const windowed = await handlers(loanJournals).balance({ date_from: "2026-07-01" });

@@ -8,6 +8,7 @@ import { verifiedPostingEurAmount } from "../account-postings.js";
 import { roundMoney, effectiveGross, eurGross } from "../money.js";
 import { readOnly } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
+import { isOpenInvoiceThrough } from "./aging-analysis.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
@@ -359,12 +360,12 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
   );
 
   const unconfirmedSales = saleInvoices.filter(inv =>
-    inv.status === "PROJECT" &&
+    !inv.is_deleted && inv.status === "PROJECT" &&
     inv.journal_date >= dateFrom && inv.journal_date <= dateTo
   );
 
   const unconfirmedPurchases = purchaseInvoices.filter(inv =>
-    inv.status === "PROJECT" &&
+    !inv.is_deleted && inv.status === "PROJECT" &&
     inv.journal_date >= dateFrom && inv.journal_date <= dateTo
   );
 
@@ -404,12 +405,12 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
 
   // An unpaid credit invoice is money owed TO the customer, not a receivable:
   // listing it (at positive gross) as overdue would inflate what is owed to us.
-  const openSalesAll = saleInvoices.filter(inv => inv.payment_status !== "PAID" && inv.status === "CONFIRMED");
+  const openSalesAll = saleInvoices.filter(inv => isOpenInvoiceThrough(inv, dateTo));
   const openSales = openSalesAll
     .filter(inv => inv.sale_invoice_type !== "CREDIT_INVOICE")
     .map(inv => ({ inv, due: dueDateOf("sale_invoice", inv) }));
   const openPurchases = purchaseInvoices
-    .filter(inv => inv.payment_status !== "PAID" && inv.status === "CONFIRMED")
+    .filter(inv => isOpenInvoiceThrough(inv, dateTo))
     .map(inv => ({ inv, due: dueDateOf("purchase_invoice", inv) }));
 
   const overdueReceivables = openSales.filter(r => r.due < overdueAsOf).map(r => r.inv);

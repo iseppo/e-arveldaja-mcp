@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { registerCurrencyRoundingTools } from "./currency-rounding.js";
+import { foreignBaseAgrees } from "../purchase-invoice-policy.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
-import type { ReconcileCurrencyRoundingPayload } from "./currency-rounding.js";
+import type { CurrencyRoundingBatchStopped, ReconcileCurrencyRoundingPayload } from "./currency-rounding.js";
 import { logAudit } from "../audit-log.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 
@@ -38,7 +39,8 @@ function setupTool(options: SetupOptions, verifiedIds?: number[]) {
     }
     if (tx instanceof Error) return Promise.reject(tx);
     if (typeof tx === "function") return tx();
-    return Promise.resolve(tx);
+    // A normal confirmed bank row carries a date. Explicit undefined tests absent evidence.
+    return Promise.resolve(tx && typeof tx === "object" && !Array.isArray(tx) ? { date: "2026-05-01", ...tx } : tx);
   });
   const api = {
     readonly: {
@@ -53,7 +55,7 @@ function setupTool(options: SetupOptions, verifiedIds?: number[]) {
       listAll: vi.fn().mockResolvedValue(options.invoices),
       get: vi.fn().mockImplementation((id: number) => {
         const inv = options.invoices.find((i) => i.id === id);
-        return Promise.resolve(inv);
+        return Promise.resolve(inv && { status: "CONFIRMED", ...inv });
       }),
       update: options.invoiceUpdate ?? vi.fn().mockResolvedValue({}),
       invalidateListCache: vi.fn(),
@@ -104,6 +106,174 @@ function setupTool(options: SetupOptions, verifiedIds?: number[]) {
 }
 
 describe("reconcile_currency_rounding", () => {
+  function residualCase(diff: number, dates: (string | undefined)[] = ["2026-01-05"], existing = false) {
+    const invoice = { id: 1, number: "FX", status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+      create_date: "2025-12-10", cl_currencies_id: "USD", gross_price: 120, net_price: 120, vat_price: 0,
+      items: [{ total_net_price: 120 }], base_gross_price: 100 + diff, liability_accounts_id: 2310,
+      transactions: dates.map((_, i) => i + 2) };
+    const amount = 120 / dates.length;
+    return { invoice, ...setupTool({
+      invoices: [invoice],
+      transactionsById: Object.fromEntries(dates.map((date, i) => [i + 2, {
+        id: i + 2, date, status: "CONFIRMED", description: OUT_MARKER, type: "C",
+        amount, cl_currencies_id: "USD", base_amount: 100 / dates.length, currency_rate: 1.2,
+        items: [{ accounts_id: 2310, relation_table: "purchase_invoices", relation_id: 1, amount }],
+      }])),
+      existingJournals: existing ? [{ id: 701, document_number: "FX:1", registered: true, is_deleted: false, effective_date: "2026-01-05" }] : [],
+    }) };
+  }
+
+  it.each([0.04, 0.50])("refuses stale invoice details before applying %s", async diff => {
+    for (const change of [{ is_deleted: "false" }, { status: "VOID" }, { payment_status: "PAID" }, { is_deleted: true }, { status: undefined }, { id: 2 }]) {
+      const { invoice, api, rawHandler } = residualCase(diff);
+      const preview = parseToolPayload<ReconcileCurrencyRoundingPayload>((await rawHandler({})).content[0]!.text);
+      expect(preview.candidates[0]?.category).toBe(diff < 0.10 ? "small_rounding" : "fx_difference");
+      api.purchaseInvoices.get.mockResolvedValue({ ...invoice, ...change });
+      const result = await rawHandler({ execute: true, plan_handle: preview.plan_handle });
+      expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
+      expect(api.journals.create).not.toHaveBeenCalled();
+      expect(result.content[0]!.text).toContain("plan_drift");
+    }
+  });
+
+  it.each([0.04, 0.50])("rechecks eligibility and FX journals after scanning the batch for %s", async diff => {
+    for (const change of ["paid", "journal"]) {
+      const { invoice, api, rawHandler } = residualCase(diff);
+      const preview = parseToolPayload<ReconcileCurrencyRoundingPayload>((await rawHandler({})).content[0]!.text);
+      if (change === "paid") api.purchaseInvoices.get.mockResolvedValueOnce(invoice).mockResolvedValue({ ...invoice, payment_status: "PAID" });
+      else api.journals.listAll.mockResolvedValueOnce([]).mockResolvedValue([{ id: 700, document_number: "FX:1", registered: false }]);
+      const result = await rawHandler({ execute: true, plan_handle: preview.plan_handle });
+      expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
+      expect(api.journals.create).not.toHaveBeenCalled();
+      expect(result.content[0]!.text).toContain("plan_drift");
+    }
+  });
+
+  it("refreshes the FX ledger after the final payment read before a PATCH", async () => {
+    const { api, rawHandler } = residualCase(0.04);
+    const preview = parseToolPayload<ReconcileCurrencyRoundingPayload>((await rawHandler({})).content[0]!.text);
+    const readPayment = api.transactions.get.getMockImplementation();
+    let reads = 0;
+    api.transactions.get.mockImplementation(async (id: number) => {
+      const tx = await readPayment(id);
+      if (++reads === 2) api.journals.listAll.mockResolvedValue([{ id: 700, registered: true, document_number: "FX:1" }]);
+      return tx;
+    });
+    const result = await rawHandler({ execute: true, plan_handle: preview.plan_handle });
+    expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
+    expect(result.content[0]!.text).toContain("plan_drift");
+  });
+
+  it.each([0, 0.04])("reviews a prior FX journal even with residual %s", async diff => {
+    const { api, handler } = residualCase(diff, undefined, true);
+    const result = await handler({ execute: true });
+    expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
+    expect(api.journals.create).not.toHaveBeenCalled();
+    expect(parseToolPayload<ReconcileCurrencyRoundingPayload>(result.content[0]!.text).candidates[0])
+      .toMatchObject({ category: "review", existing_fx_journal_id: 701 });
+  });
+
+  it.each([0.04, 0.50])("requires every active settlement date before applying %s", async diff => {
+    for (const dates of [[undefined], ["2026-01-01", undefined], ["2026-02-30", "2026-01-05"]]) {
+      const { api, handler } = residualCase(diff, dates);
+      const result = await handler({ execute: true });
+      expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
+      expect(api.journals.create).not.toHaveBeenCalled();
+      expect(parseToolPayload<ReconcileCurrencyRoundingPayload>(result.content[0]!.text).candidates[0])
+        .toMatchObject({ category: "review", provenance_error: { code: "settlement_date_invalid" } });
+    }
+  });
+
+  function settlement(gross: number, paid: number | undefined, parts: number[], options: {
+    bases?: number[]; otherInvoice?: boolean; rate?: number; net?: number; vat?: number; rowBase?: number; missingSplit?: boolean;
+    row?: Record<string, unknown>;
+  } = {}) {
+    const net = options.net ?? gross;
+    return setupTool({
+      invoices: [{ id: 1, number: "FX", status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+        cl_currencies_id: "USD", gross_price: gross,
+        ...(options.missingSplit ? {} : { net_price: net, vat_price: options.vat ?? 0 }),
+        items: [{ total_net_price: net, base_total_net_price: options.rowBase, ...options.row }],
+        base_gross_price: (paid ?? 1.70) + 0.03, liability_accounts_id: 2310, transactions: [2] }],
+      transactionsById: { 2: { id: 2, status: "CONFIRMED", description: OUT_MARKER, type: "C",
+        amount: options.otherInvoice ? 2.04 : gross, base_amount: paid, cl_currencies_id: "USD", currency_rate: options.rate,
+        items: parts.map((amount, i) => ({ accounts_id: 2310, relation_table: "purchase_invoices",
+          relation_id: options.otherInvoice && i ? 3 : 1, amount, base_amount: options.bases?.[i] })) } },
+    });
+  }
+
+  it.each([1, -1])("applies one-cent tolerance after exact conversion (sign %s)", sign => {
+    for (const gross of [2 * sign, undefined]) {
+      expect(foreignBaseAgrees({ currency_rate: 1.2, base_gross_price: gross, base_net_price: 1.66 * sign },
+        [], [], 2.01 * sign, 2.40 * sign)).toBe(false);
+    }
+  });
+
+  it.each([1.70, undefined].flatMap(paid => [[2.04], [2.01, 0.03], [0.03, 2.01], [0.03, 0.03, 0.03, 1.95]]
+    .map(parts => ({ paid, parts }))))("converts the payment once for $parts (base $paid)", async ({ paid, parts }) => {
+    const { api, handler } = settlement(2.04, paid, parts, { rate: 1.2 });
+    await handler({ execute: true });
+    expect(api.purchaseInvoices.update).toHaveBeenCalledWith(1, expect.objectContaining({
+      base_gross_price: 1.70, base_net_price: 1.70, base_vat_price: 0,
+    }));
+  });
+
+  it.each([
+    ["explicit allocation conflict", () => settlement(2.04, 1.70, [2.01, 0.03], { bases: [1.68, 0.03] })],
+    ["ambiguous cent between invoices", () => settlement(2.01, 1.70, [2.01, 0.03], { otherInvoice: true, rate: 1.2 })],
+    ["two full claims", () => settlement(2.04, 1.70, [2.04, 2.04], { otherInvoice: true, rate: 1.2 })],
+    ["partial explicit evidence", () => settlement(2.01, 1.70, [2.01, 0.03], { otherInvoice: true, bases: [1.68] })],
+    ["inconsistent VAT", () => settlement(2.04, 1.70, [2.04], { vat: 0.20 })],
+    ["missing net and VAT", () => settlement(2.04, 1.70, [2.04], { missingSplit: true })],
+    ["stale line base", () => settlement(2.04, 1.70, [2.04], { rowBase: 1.73 })],
+    ["contradictory line without base", () => settlement(2.04, 1.70, [2.04], { row: { total_net_price: 1.70 } })],
+    ["conflicting unit cost", () => settlement(2.04, 1.70, [2.04], { row: { amount: 2, unit_net_price: 1.70 } })],
+  ] as const)("requires review for %s", async (_, setup) => {
+    const { api, handler } = setup();
+    const result = await handler({ execute: true });
+    expect(parseToolPayload<ReconcileCurrencyRoundingPayload>(result.content[0]!.text).candidates[0]?.category).toBe("review");
+    expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it("preserves folded VAT when the line proves its payable gross", async () => {
+    const { api, handler } = settlement(2.04, 1.70, [2.04], { net: 1.70,
+      row: { vat_rate_dropdown: "-", vat_amount: 0, project_no_vat_gross_price: 2.04 } });
+    await handler({ execute: true });
+    expect(api.purchaseInvoices.update).toHaveBeenCalledWith(1, expect.objectContaining({
+      base_gross_price: 1.70, base_net_price: 1.42, base_vat_price: 0.28,
+    }));
+  });
+
+  it.each([
+    [32769.09, 0, 27307.57, 0],
+    [0, 32769.09, 0, 27307.57],
+    [32769.08, 0.01, 27307.56, 0.01],
+  ])("pins actual payment when rounded rate drifts (net %s, VAT %s)", async (net, vat, baseNet, baseVat) => {
+    const { api, handler } = settlement(32769.09, 27307.57, [32769.09], { rate: 1.2, net, vat });
+    await handler({ execute: true });
+    expect(api.purchaseInvoices.update).toHaveBeenCalledWith(1, expect.objectContaining({
+      currency_rate: 1.2, base_gross_price: 27307.57, base_net_price: baseNet, base_vat_price: baseVat,
+    }));
+  });
+  it.each([
+    { gross: 2.4, paid: 2, vat: 0.39 },
+    { gross: 2.01, paid: 1.68, vat: 0 },
+  ])("converts the USD settlement and net at the half-cent boundary (gross $gross)", async ({ gross, paid, vat }) => {
+    const { handler } = setupVerifiedSettlement({
+      invoices: [{ id: 1, number: "FX", status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+        cl_currencies_id: "USD", gross_price: gross, net_price: 2.01, vat_price: vat, items: [{ custom_title: "Line" }],
+        base_gross_price: paid + 0.03, liability_accounts_id: 2310, transactions: [2] }],
+      transactionsById: { 2: { id: 2, status: "CONFIRMED", description: OUT_MARKER, type: "C",
+        amount: gross, cl_currencies_id: "USD", currency_rate: 1.2,
+        items: [{ accounts_id: 2310, relation_table: "purchase_invoices", relation_id: 1, amount: gross, cl_currencies_id: "USD" }] } },
+    });
+    const result = await handler({ execute: false });
+    expect(parseToolPayload<ReconcileCurrencyRoundingPayload>(result.content[0]!.text)).toMatchObject({
+      candidates: [{ category: "small_rounding", proposed_base_gross_price: paid, proposed_base_net_price: 1.68 }],
+    });
+  });
+
   it("does not infer full USD settlement from a EUR payment or accept a changed settlement approval", async () => {
     const { rawHandler, api } = setupTool({
       invoices: [{ id: 1, number: "FX", status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
@@ -238,14 +408,8 @@ describe("reconcile_currency_rounding", () => {
   });
 
   it("derives base_vat as the gross−net residual so the trio reconciles when independent rounding would drift a cent", async () => {
-    // Chosen so double-rounding actually diverges: rate (foreign units per
-    // 1 EUR) = round(25.85/25.49, 6) = 1.014123. round(net/rate) =
-    // round(11.13/1.014123) = 10.98 and round(vat/rate) =
-    // round(14.72/1.014123) = 14.52 — but 10.98 + 14.52 =
-    // 25.50 ≠ the 25.49 actually paid, so a naive per-field rounding overstates
-    // base_gross by a cent and trips the API's net+vat=gross check. The residual
-    // rule takes base_vat = round(base_gross − base_net) = round(25.49 − 10.98)
-    // = 14.51, so 10.98 + 14.51 = 25.49 exactly.
+    // 11.13 × 25.49 / 25.85 = 10.974998... . Reusing the six-decimal
+    // display rate would round the net up to 10.98 and understate VAT.
     const { handler } = setupVerifiedSettlement({
       invoices: [
         {
@@ -280,10 +444,8 @@ describe("reconcile_currency_rounding", () => {
     expect(c.category).toBe("small_rounding");
     expect(c.proposed_currency_rate).toBeCloseTo(1.014123, 5);
     expect(c.proposed_base_gross_price).toBe(25.49);
-    expect(c.proposed_base_net_price).toBe(10.98);
-    // The residual, NOT round(vat/rate)=14.52 which would break the sum.
-    expect(c.proposed_base_vat_price).toBe(14.51);
-    expect(c.proposed_base_vat_price).not.toBe(14.52);
+    expect(c.proposed_base_net_price).toBe(10.97);
+    expect(c.proposed_base_vat_price).toBe(14.52);
     // net + vat reconciles to gross to the cent.
     expect(c.proposed_base_net_price + c.proposed_base_vat_price).toBeCloseTo(25.49, 2);
   });
@@ -934,8 +1096,8 @@ describe("reconcile_currency_rounding", () => {
       linked_transaction_ids: [801],
       contributing_transaction_ids: [801],
     });
-    // Once in the reviewed dry run, once in execute's fresh rescan.
-    expect(api.transactions.get).toHaveBeenCalledTimes(2);
+    // Preview, execute rescan, and the final pre-write check.
+    expect(api.transactions.get).toHaveBeenCalledTimes(3);
     expect(journalCreate).toHaveBeenCalledWith(expect.objectContaining({
       postings: [
         { accounts_id: 2120, accounts_dimensions_id: 44, type: "D", amount: 0.5 },
@@ -1046,6 +1208,7 @@ describe("reconcile_currency_rounding", () => {
     const { handler } = setupVerifiedSettlement({
       invoices: [{
         id: 711, number: "H07-SMALL-AUDIT", client_name: "Vendor",
+        net_price: 10, vat_price: 0,
         items: [{ custom_title: "Line" }],
         payment_status: "PARTIALLY_PAID", cl_currencies_id: "USD",
         gross_price: 10, base_gross_price: 9.03, create_date: "2026-07-01",
@@ -1693,6 +1856,40 @@ describe("reconcile_currency_rounding plan binding", () => {
     expect(f.journalCreate).not.toHaveBeenCalled();
     expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   }
+
+  it.each(["invoice", "payment", "journal", "read_failure"])("stops a batch when the next %s changes after a PATCH", async change => {
+    const f = fixture();
+    f.invoices.reverse();
+    const dry = await preview(f);
+    f.invoiceUpdate.mockImplementationOnce(async () => {
+      if (change === "invoice") f.invoices[1]!.payment_status = "PAID";
+      if (change === "payment") f.fx.date = "2026-06-02";
+      if (change === "journal") f.api.journals.listAll.mockResolvedValue([{ id: 700, registered: false, document_number: "FX:990" }]);
+      if (change === "read_failure") f.api.purchaseInvoices.get.mockRejectedValue(new Error("unavailable"));
+      return {};
+    });
+    const result = await f.rawHandler({ execute: true, plan_handle: dry.plan_handle });
+    expect(f.invoiceUpdate).toHaveBeenCalledTimes(1);
+    expect(f.journalCreate).not.toHaveBeenCalled();
+    expect(result.isError).toBe(true);
+    expect(parseToolPayload<CurrencyRoundingBatchStopped>(result.content[0]!.text)).toMatchObject({
+      error_code: "plan_drift", stopped_invoice_id: 990, applied: [{ invoice_id: 980, result: "success" }],
+    });
+    expect(result.content[0]!.text).not.toContain("Nothing was written");
+  });
+
+  it("stops before the second PATCH when the first FX posting changes the payment", async () => {
+    const f = fixture();
+    const dry = await preview(f);
+    f.journalCreate.mockImplementationOnce(async () => {
+      f.transactionsById[981] = { ...smallTx(), status: "VOID" };
+      return { created_object_id: 555 };
+    });
+    const result = await f.rawHandler({ execute: true, plan_handle: dry.plan_handle });
+    expect(f.journalCreate).toHaveBeenCalledTimes(1);
+    expect(f.invoiceUpdate).not.toHaveBeenCalled();
+    expect(errorCode(result)).toBe("plan_drift");
+  });
 
   it("dry run returns a plan_handle; execute with it applies the reviewed candidates", async () => {
     const f = fixture();

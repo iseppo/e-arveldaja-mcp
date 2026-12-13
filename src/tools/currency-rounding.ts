@@ -6,7 +6,10 @@ import { toMcpJson } from "../mcp-json.js";
 import type { ApiContext } from "./crud-tools.js";
 import { mutate } from "../annotations.js";
 import { logAudit } from "../audit-log.js";
-import { roundMoney, roundTo } from "../money.js";
+import { proportionalAmount, quotedEuroAmount, roundMoney, roundTo } from "../money.js";
+import { foreignBaseAgrees, purchaseDraftTotalsAgree } from "../purchase-invoice-policy.js";
+import { invoiceDeletionClear } from "../purchase-invoice-status.js";
+import { numericPurchaseDraft, verifiedPurchaseNets } from "../purchase-invoice-readback-numbers.js";
 import {
   DEFAULT_FX_GAIN_ACCOUNT,
   DEFAULT_FX_LOSS_ACCOUNT,
@@ -17,7 +20,6 @@ import type { PurchaseInvoice, PurchaseInvoiceItem, Transaction, TransactionItem
 import { applyPurchaseItemStructuralDefaults } from "./purchase-vat-defaults.js";
 import { desandboxAllStrings } from "../external-text-renderer.js";
 import { BookingGuard } from "../booking-guard.js";
-import { todayInTallinn } from "../local-date.js";
 import { postingSignature } from "../limited-vat.js";
 import { isStrictDate } from "../strict-date.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
@@ -87,7 +89,16 @@ export interface ReconcileCurrencyRoundingPayload {
   note: string;
 }
 
+export interface CurrencyRoundingBatchStopped {
+  error_code: "plan_drift";
+  error: string;
+  stopped_invoice_id: number;
+  applied: NonNullable<ReconcileCurrencyRoundingPayload["applied"]>;
+}
+
 export type SettlementProvenanceErrorCode =
+  | "invoice_not_eligible"
+  | "settlement_date_invalid"
   | "booked_base_missing_or_invalid"
   | "invoice_liability_account_missing_or_invalid"
   | "invoice_liability_dimension_invalid"
@@ -116,6 +127,8 @@ export interface SettlementProvenanceError {
 }
 
 export const SETTLEMENT_PROVENANCE_MESSAGES: Record<SettlementProvenanceErrorCode, string> = {
+  invoice_not_eligible: "The invoice detail must match the requested ID and still be confirmed, not deleted and partially paid.",
+  settlement_date_invalid: "Every contributing payment must have a valid date to establish the settlement period.",
   booked_base_missing_or_invalid: "The invoice has no finite positive booked EUR gross amount.",
   invoice_liability_account_missing_or_invalid: "The invoice liability account is missing or invalid.",
   invoice_liability_dimension_invalid: "The invoice liability dimension is invalid.",
@@ -145,7 +158,7 @@ export type InvoiceSettlementProvenance =
       liabilityDimensionId?: number;
       paidEur: number;
       allocations: SettlementAllocation[];
-      settlementDate?: string;
+      settlementDate: string;
       contributingTransactionIds: number[];
     }
   | {
@@ -155,6 +168,7 @@ export type InvoiceSettlementProvenance =
     };
 
 const PROVENANCE_ERROR_PRECEDENCE: SettlementProvenanceErrorCode[] = [
+  "invoice_not_eligible",
   "booked_base_missing_or_invalid",
   "invoice_liability_account_missing_or_invalid",
   "invoice_liability_dimension_invalid",
@@ -174,6 +188,7 @@ const PROVENANCE_ERROR_PRECEDENCE: SettlementProvenanceErrorCode[] = [
   "allocation_eur_evidence_missing",
   "allocation_base_conflict",
   "nominal_settlement_unproven",
+  "settlement_date_invalid",
   "no_active_settlement_allocation",
 ];
 
@@ -219,12 +234,50 @@ function conflictsByMoreThanCent(values: number[]): boolean {
   return values.slice(1).some(value => Math.abs(Math.round(value * 100) - authoritativeCents) > 1);
 }
 
-function exceedsByMoreThanCent(total: number, limit: number): boolean {
-  return roundMoney(total - limit) > 0.01;
+// Convert once per invoice. A cent left over between invoices needs explicit
+// allocations. It cannot safely be awarded to whichever invoice runs first.
+function allocatedEuros(tx: Transaction, items: TransactionItem[], currency: string, invoiceId: number | undefined) {
+  const groups = new Map<number | undefined, TransactionItem[]>();
+  const explicit = items.every(item => item.base_amount != null);
+  if (!explicit && items.some(item => item.base_amount != null)) return undefined;
+  for (const item of items) {
+    const key = item.relation_table === "purchase_invoices" ? item.relation_id ?? undefined : undefined;
+    const group = groups.get(key) ?? [];
+    group.push(item);
+    groups.set(key, group);
+  }
+  const commonRate = tx.currency_rate ?? items[0]?.currency_rate;
+  const rate = tx.currency_rate ?? (items.every(item => item.currency_rate === commonRate) ? commonRate : undefined);
+  const quoted = rate == null ? undefined : quotedEuroAmount(tx.amount, rate);
+  const bank = currency === "EUR" ? tx.amount : tx.base_amount ?? quoted;
+  if (rate != null && (quoted == null || (bank != null && conflictsByMoreThanCent([bank, quoted])))) return undefined;
+  if (currency === "EUR" && tx.base_amount != null && roundMoney(tx.base_amount) !== roundMoney(tx.amount)) return undefined;
+  if (bank == null && !explicit) return undefined;
+  let allocated = 0;
+  let selected: number | undefined;
+  for (const [id, group] of groups) {
+    const nominal = roundMoney(group.reduce((sum, item) => sum + item.amount!, 0));
+    const euros = explicit ? roundMoney(group.reduce((sum, item) => sum + item.base_amount!, 0))
+      : currency === "EUR" ? nominal
+      : tx.base_amount != null ? proportionalAmount(nominal, tx.base_amount, tx.amount)
+      : quotedEuroAmount(nominal, rate!);
+    if (euros == null) return undefined;
+    if (id === invoiceId) selected = euros;
+    allocated += euros;
+  }
+  const total = roundMoney(items.reduce((sum, item) => sum + item.amount!, 0));
+  if (bank != null && (roundMoney(allocated) > roundMoney(bank) ||
+      (total === roundMoney(tx.amount) && roundMoney(allocated) !== roundMoney(bank)))) return undefined;
+  return selected;
 }
 
 function isValidSettlementDate(value: unknown): value is string {
   return typeof value === "string" && isStrictDate(value);
+}
+
+function eligibleDetail(invoice: PurchaseInvoice, id: number): boolean {
+  return isPositiveInteger(id) && invoice?.id === id && invoice.status === "CONFIRMED" &&
+    invoiceDeletionClear(invoice) && invoice.payment_status === "PARTIALLY_PAID";
 }
 
 interface SettlementAllocation {
@@ -232,7 +285,7 @@ interface SettlementAllocation {
   currency: string;
   nominal: number;
   paidEur: number;
-  settlementDate?: string;
+  settlementDate: string;
 }
 
 export async function resolveInvoiceSettlementProvenance(
@@ -339,14 +392,15 @@ export async function resolveInvoiceSettlementProvenance(
     }
 
     let nominalSum = 0;
-    let eurSum = 0;
-    for (const item of matchingItems) {
+    let allocatedNominal = 0;
+    for (const item of items) {
       let itemValid = true;
       if (!isFinitePositive(item.amount)) {
         errors.push(provenanceError("allocation_amount_invalid", requestedId));
         itemValid = false;
       } else {
-        nominalSum += item.amount;
+        allocatedNominal += item.amount;
+        if (item.relation_table === "purchase_invoices" && item.relation_id === invoice.id) nominalSum += item.amount;
       }
       const itemCurrency = normalizeCurrency(item.cl_currencies_id);
       if (itemCurrency !== undefined && txCurrency !== undefined && itemCurrency !== txCurrency) {
@@ -362,21 +416,28 @@ export async function resolveInvoiceSettlementProvenance(
         itemValid = false;
       }
 
-      const rawEvidences: number[] = [];
-      if (isFinitePositive(item.base_amount)) rawEvidences.push(item.base_amount);
-      if (isFinitePositive(item.amount) && txCurrency === "EUR") rawEvidences.push(item.amount);
-      // currency_rate is FOREIGN units per 1 EUR (ECB convention): EUR = amount / rate.
-      if (isFinitePositive(item.amount) && isFinitePositive(item.currency_rate)) rawEvidences.push(item.amount / item.currency_rate);
-      if (isFinitePositive(item.amount) && isFinitePositive(tx.currency_rate)) rawEvidences.push(item.amount / tx.currency_rate);
-      if (isFinitePositive(item.amount) && isFinitePositive(tx.base_amount) && isFinitePositive(tx.amount)) {
-        rawEvidences.push(item.amount * tx.base_amount / tx.amount);
+      const evidences: number[] = [];
+      let evidenceIsInvalid = false;
+      const addEvidence = (value: number | undefined) => {
+        if (value === undefined || !Number.isFinite(value) || value < 0) evidenceIsInvalid = true;
+        else evidences.push(roundMoney(value));
+      };
+      if (isFinitePositive(item.base_amount)) addEvidence(item.base_amount);
+      if (isFinitePositive(item.amount)) {
+        if (txCurrency === "EUR") addEvidence(item.amount);
+        for (const rate of [item.currency_rate, tx.currency_rate]) {
+          // A positive nominal payment can round to zero EUR.
+          if (isFinitePositive(rate)) addEvidence(quotedEuroAmount(item.amount, rate));
+        }
+        if (isFinitePositive(tx.base_amount) && isFinitePositive(tx.amount)) {
+          addEvidence(proportionalAmount(item.amount, tx.base_amount, tx.amount));
+        }
       }
-      const evidenceIsInvalid = rawEvidences.some(value => !Number.isFinite(value) || value <= 0);
       if (evidenceIsInvalid) {
         errors.push(provenanceError("allocation_base_invalid", requestedId));
         itemValid = false;
+        evidences.length = 0;
       }
-      const evidences = evidenceIsInvalid ? [] : rawEvidences.map(roundMoney);
       if (evidences.length === 0) {
         if (!evidenceIsInvalid) errors.push(provenanceError("allocation_eur_evidence_missing", requestedId));
         itemValid = false;
@@ -384,33 +445,29 @@ export async function resolveInvoiceSettlementProvenance(
         errors.push(provenanceError("allocation_base_conflict", requestedId));
         itemValid = false;
       }
-      if (itemValid) eurSum += evidences[0]!;
-      else transactionValid = false;
+      if (!itemValid) transactionValid = false;
     }
 
-    if (!Number.isFinite(nominalSum)) {
+    if (!Number.isFinite(allocatedNominal) || (isFinitePositive(tx.amount) && roundMoney(allocatedNominal) > roundMoney(tx.amount))) {
       errors.push(provenanceError("allocation_amount_invalid", requestedId));
-      transactionValid = false;
-    }
-    if (!Number.isFinite(eurSum)) {
-      errors.push(provenanceError("allocation_base_invalid", requestedId));
-      transactionValid = false;
-    }
-    if (Number.isFinite(nominalSum) && isFinitePositive(tx.amount) && exceedsByMoreThanCent(nominalSum, tx.amount)) {
-      errors.push(provenanceError("allocation_amount_invalid", requestedId));
-      transactionValid = false;
-    }
-    if (Number.isFinite(eurSum) && isFinitePositive(tx.base_amount) && exceedsByMoreThanCent(eurSum, tx.base_amount)) {
-      errors.push(provenanceError("allocation_base_conflict", requestedId));
       transactionValid = false;
     }
     if (transactionValid && txCurrency !== undefined) {
+      const eurSum = allocatedEuros(tx, items, txCurrency, invoice.id);
+      if (eurSum == null) {
+        errors.push(provenanceError("allocation_base_conflict", requestedId));
+        continue;
+      }
+      if (!isValidSettlementDate(tx.date)) {
+        errors.push(provenanceError("settlement_date_invalid", requestedId));
+        continue;
+      }
       contributions.push({
         transactionId: requestedId,
         currency: txCurrency,
-        nominal: nominalSum,
+        nominal: roundMoney(nominalSum),
         paidEur: roundMoney(eurSum),
-        ...(isValidSettlementDate(tx.date) ? { settlementDate: tx.date } : {}),
+        settlementDate: tx.date,
       });
     }
   }
@@ -431,15 +488,14 @@ export async function resolveInvoiceSettlementProvenance(
     };
   }
 
-  const settlementDates = contributions.flatMap(value => value.settlementDate === undefined ? [] : [value.settlementDate]);
-  settlementDates.sort();
+  const settlementDate = contributions.map(value => value.settlementDate).sort().at(-1)!;
   return {
     ok: true,
     liabilityAccountId,
     ...(isPositiveInteger(dimension) ? { liabilityDimensionId: dimension } : {}),
     paidEur: roundMoney(totalPaidEur),
     allocations: contributions.sort((a, b) => a.transactionId - b.transactionId),
-    ...(settlementDates.length === 0 ? {} : { settlementDate: settlementDates.at(-1) }),
+    settlementDate,
     contributingTransactionIds,
   };
 }
@@ -506,7 +562,7 @@ export function registerCurrencyRoundingTools(
   runtimeSafetyContext: RuntimeSafetyContext,
 ): void {
   registerTool(server, "reconcile_currency_rounding",
-    "Reconcile small PARTIALLY_PAID purchase-invoice currency residuals. DRY RUN by default and returns a plan_handle; execute=true + that plan_handle applies in-place fixes for <0.10 EUR or FX journals for 0.10-1.00 EUR only when a fresh scan still matches the reviewed candidates (otherwise plan_drift, nothing written). Existing FX drafts or journals that do not match the expected registered booking stay in review with their journal ID; no duplicate is created.",
+    "Reconcile small PARTIALLY_PAID purchase-invoice currency residuals. DRY RUN by default and returns a plan_handle. execute=true + that plan_handle applies in-place fixes for <0.10 EUR or FX journals for 0.10-1.00 EUR only when a fresh scan still matches the reviewed candidates. If the data changes, the batch stops. Check applied for earlier writes. Existing FX drafts or journals that do not match the expected registered booking stay in review with their journal ID. No duplicate is created.",
     {
       execute: z.boolean().optional().describe("Apply the proposed fixes (default false = dry run)"),
       plan_handle: z.string().optional().describe("execute=true: the plan_handle from the reviewed dry run (required)"),
@@ -580,16 +636,47 @@ export function registerCurrencyRoundingTools(
       // default `not_deleted` liveness means a deleted/invalidated FX journal
       // does NOT block re-booking — the residual is still open, so the operator
       // invalidated it precisely to re-post it.
-      const guard = await BookingGuard.load(api);
+      let guard = await BookingGuard.load(api);
 
       const candidates: ReconcileCandidate[] = [];
       // Invoice lines re-sent with a small_rounding PATCH: the API refuses an
       // invoice PATCH without items ("Products/services are missing").
       const patchItemsByInvoice = new Map<number, PurchaseInvoiceItem[]>();
       const settlements = new Map<number, SettlementAllocation[]>();
+      const pendingInvoices = new Map<number, string>();
+      const readSettlement = (invoice: PurchaseInvoice) => resolveInvoiceSettlementProvenance(
+        invoice, id => api.transactions.get(id), liability_accounts_id, tx => loadProvenBankDirection(api, tx),
+      );
+      // The first pass protects the entire batch. Each subsequent write can
+      // change the evidence for the next invoice, so repeat for that invoice.
+      async function revalidate(ids: number[]): Promise<boolean> {
+        try {
+          api.purchaseInvoices.invalidateListCache();
+          api.transactions.invalidateListCache();
+          api.journals.invalidateListCache();
+          for (const id of ids) {
+            const latest = await api.purchaseInvoices.get(id);
+            if (!eligibleDetail(latest, id) || canonicalPlanJson(latest) !== pendingInvoices.get(id)) return false;
+            const current = await readSettlement(latest);
+            if (!current.ok || canonicalPlanJson(current.allocations) !== canonicalPlanJson(settlements.get(id))) return false;
+          }
+          // Direction checks may themselves cache the ledger. Refresh it last,
+          // immediately before the PATCH or journal write.
+          api.journals.invalidateListCache();
+          guard = await BookingGuard.load(api);
+          return ids.every(id => !guard.find({ ns: "FX", id: String(id) }));
+        } catch {
+          return false;
+        }
+      }
 
       for (const inv of partiallyPaid) {
-        const full = await api.purchaseInvoices.get(inv.id!);
+        const detail = await api.purchaseInvoices.get(inv.id!);
+        const eligible = eligibleDetail(detail, inv.id!) && invoiceDeletionClear(inv) &&
+          (inv.status === undefined || inv.status === "CONFIRMED");
+        // Never attribute another invoice's data to the requested ID.
+        const full = eligible ? detail : inv;
+        const existing = guard.find({ ns: "FX", id: String(inv.id!) });
         const txIds = Array.isArray(full.transactions) ? full.transactions : [];
         const bookedEur = effectiveBaseGross(full);
         const currency = (full.cl_currencies_id ?? "EUR").toUpperCase();
@@ -626,19 +713,19 @@ export function registerCurrencyRoundingTools(
             liability_account_id: provenLiabilityAccount,
             liability_account_dimension_id: provenLiabilityDimension,
             provenance_error: error,
+            ...(existing ? { existing_fx_journal_id: existing.journal_id } : {}),
           });
         };
+        if (!eligible) {
+          pushProvenanceReview(provenanceError("invoice_not_eligible"), []);
+          continue;
+        }
         if (!isFinitePositive(bookedEur)) {
           pushProvenanceReview(provenanceError("booked_base_missing_or_invalid"), []);
           continue;
         }
 
-        const provenance = await resolveInvoiceSettlementProvenance(
-          full,
-          id => api.transactions.get(id),
-          liability_accounts_id,
-          tx => loadProvenBankDirection(api, tx),
-        );
+        const provenance = await readSettlement(full);
         if (!provenance.ok) {
           pushProvenanceReview(provenance.error, provenance.contributingTransactionIds);
           continue;
@@ -655,7 +742,7 @@ export function registerCurrencyRoundingTools(
           ? provenance.allocations.some(a => a.currency !== currency) || !isFinitePositive(full.gross_price) ||
             roundMoney(nominal) !== roundMoney(full.gross_price)
           : currency !== "EUR" && (!verifiedSettlements.has(full.id!) || !isFinitePositive(full.gross_price));
-        if (diff === 0 && !unproven) continue;
+        if (diff === 0 && !unproven && !existing) continue;
 
         const isForeignCurrency = currency !== "EUR";
         let category = categorizeDiff(diff);
@@ -663,7 +750,7 @@ export function registerCurrencyRoundingTools(
         // residual is a partial payment, an overpayment or a real rounding
         // difference the owner must decide. Never rewrite its gross (that would
         // write off a real debt and break gross = net + VAT) nor book an FX journal.
-        if (!isForeignCurrency || unproven) category = "review";
+        if (!isForeignCurrency || unproven || (existing && category !== "fx_difference")) category = "review";
         const invoiceItems = Array.isArray(full.items) ? full.items : [];
 
         let proposedAction: string;
@@ -672,7 +759,7 @@ export function registerCurrencyRoundingTools(
         let proposedBaseNetPrice: number | undefined;
         let proposedBaseVatPrice: number | undefined;
         let alreadyReconciled = false;
-        let existingFxJournalId: number | undefined;
+        const existingFxJournalId = existing?.journal_id;
 
         // A settlement that rounds to 0.00 EUR yields no rate (gross / 0) and
         // no FX basis: review it instead of proposing a correction.
@@ -680,41 +767,52 @@ export function registerCurrencyRoundingTools(
         const foreignGross = full.gross_price ?? 0;
         // The in-place fix needs a positive foreign gross for the rate and the
         // invoice lines for the PATCH; without them, review.
-        const smallRoundingBlocker = category !== "small_rounding"
+        let smallRoundingBlocker = category !== "small_rounding"
           ? undefined
           : !(foreignGross > 0)
             ? "the invoice has no positive foreign-currency gross, so no settlement rate can be derived"
             : invoiceItems.length === 0
               ? "the invoice read back no invoice lines, and the API refuses an invoice update without them"
               : undefined;
+        const settlementRate = category === "small_rounding" && !smallRoundingBlocker
+          ? roundTo(foreignGross / paidEur, 6) : undefined;
+        const component = full.net_price ?? full.vat_price;
+        if (settlementRate != null) {
+          // The six-decimal rate is for storage only. Split the actual payment
+          // by the original nominal ratio, rounding a single component.
+          const converted = component == null ? undefined : proportionalAmount(component, paidEur, foreignGross);
+          if (!isFinitePositive(settlementRate) || converted == null) {
+            smallRoundingBlocker = "the settlement rate or EUR split cannot be represented precisely";
+          } else {
+            const residual = roundMoney(paidEur - converted);
+            const net = full.net_price ?? roundMoney(foreignGross - full.vat_price!);
+            const baseNet = full.net_price != null ? converted : residual;
+            const baseVat = full.net_price != null ? residual : converted;
+            const proposed = { currency_rate: settlementRate, base_gross_price: paidEur,
+              base_net_price: baseNet, base_vat_price: baseVat };
+            const rows = numericPurchaseDraft(full).items!;
+            const priced = rows.some(row => row.total_net_price != null || row.unit_net_price != null || row.base_total_net_price != null);
+            // PATCH resends these lines. A rounded display unit cannot override
+            // a conflicting extended price, even when no line EUR bases exist.
+            const prices = priced ? verifiedPurchaseNets(rows, net) : undefined;
+            const additive = full.vat_price == null || (Number.isFinite(full.vat_price) && roundMoney(net + full.vat_price) === foreignGross);
+            const folded = !additive && full.vat_price === 0 && rows.every(row => row.vat_rate_dropdown === "-") &&
+              purchaseDraftTotalsAgree({ ...full, ...proposed }, false);
+            if ((priced && !prices) || (!additive && !folded) ||
+                !foreignBaseAgrees(proposed, rows, prices?.nets ?? [], net, foreignGross)) {
+              smallRoundingBlocker = "the invoice lines or VAT do not agree with the settlement";
+            } else {
+              proposedBaseNetPrice = baseNet;
+              proposedBaseVatPrice = baseVat;
+            }
+          }
+        }
         if (smallRoundingBlocker !== undefined) category = "review";
 
         if (category === "small_rounding") {
           patchItemsByInvoice.set(full.id!, invoiceItems);
           proposedBaseGrossPrice = paidEur;
-          // currency_rate is FOREIGN units per 1 EUR (ECB convention), so
-          // the settlement rate is foreign gross / paid EUR and EUR = foreign / rate.
-          proposedCurrencyRate = roundTo(foreignGross / paidEur, 6);
-          // Recompute base_net/base_vat from foreign-currency components so
-          // base_net + base_vat ≈ base_gross stays consistent for VAT
-          // invoices with multi-line / mixed-rate items.
-          if (full.net_price !== undefined && full.net_price !== null) {
-            proposedBaseNetPrice = roundMoney(full.net_price / proposedCurrencyRate);
-            // Derive base_vat as the residual against the pinned base_gross
-            // (paidEur) so base_net + base_vat == base_gross to the cent.
-            // Rounding net, vat, and gross independently could leave the trio
-            // off by 1 cent and re-trip this same rounding check next run.
-            if (full.vat_price !== undefined && full.vat_price !== null) {
-              proposedBaseVatPrice = roundMoney(proposedBaseGrossPrice - proposedBaseNetPrice);
-            }
-          } else if (full.vat_price !== undefined && full.vat_price !== null) {
-            proposedBaseVatPrice = roundMoney(full.vat_price / proposedCurrencyRate);
-            // Mirror the net-present branch: pin base_net as the residual so the
-            // patched trio still reconciles (base_net + base_vat == base_gross).
-            // Without this, execute mode would patch base_gross/base_vat but
-            // leave a stale base_net, re-tripping this same rounding check.
-            proposedBaseNetPrice = roundMoney(proposedBaseGrossPrice - proposedBaseVatPrice);
-          }
+          proposedCurrencyRate = settlementRate;
           proposedAction = `Update base_gross_price ${bookedEur.toFixed(2)} → ${paidEur.toFixed(2)} EUR and currency_rate to ${proposedCurrencyRate} (locks Wise actual conversion).`;
         } else if (category === "fx_difference") {
           // diff = bookedEur - paidEur. diff > 0 means we booked the supplier
@@ -724,9 +822,7 @@ export function registerCurrencyRoundingTools(
           // loss (D 8500, the same combined FX account) and credit liability.
           const isOverstated = diff > 0;
           const fxAccount = isOverstated ? fxGainAccount : fxLossAccount;
-          const existing = guard.find({ ns: "FX", id: String(full.id!) });
           if (existing) {
-            existingFxJournalId = existing.journal_id;
             if (existing.registered) {
               try {
                 const journal = await api.journals.get(existing.journal_id);
@@ -737,7 +833,7 @@ export function registerCurrencyRoundingTools(
                 alreadyReconciled = journal.id === existing.journal_id && journal.registered === true &&
                   journal.is_deleted !== true && journal.document_number === `FX:${full.id}` &&
                   journal.cl_currencies_id === "EUR" &&
-                  journal.effective_date === (provenance.settlementDate ?? full.create_date ?? todayInTallinn()) &&
+                  journal.effective_date === provenance.settlementDate &&
                   canonicalPlanJson(postingSignature(journal.postings ?? [])) === canonicalPlanJson(postingSignature(expectedPostings));
               } catch {
                 // An unavailable readback cannot prove completion; retain the
@@ -754,7 +850,9 @@ export function registerCurrencyRoundingTools(
             proposedAction = `Book ${Math.abs(diff).toFixed(2)} EUR FX adjustment journal: ${isOverstated ? `D ${provenance.liabilityAccountId} / C ${fxAccount} (FX gain — booked liability higher than Wise settlement)` : `D ${fxAccount} / C ${provenance.liabilityAccountId} (FX loss — booked liability lower than Wise settlement)`}.`;
           }
         } else {
-          proposedAction = unproven
+          proposedAction = existing
+            ? `Flag for review — existing FX journal (FX:${full.id}, id ${existing.journal_id}) conflicts with the current settlement. Check the journal before adjusting the invoice.`
+            : unproven
             ? SETTLEMENT_PROVENANCE_MESSAGES.nominal_settlement_unproven
             : smallRoundingBlocker !== undefined
             ? `Flag for review — residual ${diff.toFixed(2)} EUR, but ${smallRoundingBlocker}; check it manually.`
@@ -765,6 +863,10 @@ export function registerCurrencyRoundingTools(
             : `Flag for review — diff ${diff.toFixed(2)} EUR exceeds ${FX_DIFFERENCE_LIMIT.toFixed(2)} EUR FX threshold.`;
         }
 
+        if (!dryRun && category !== "review" && !alreadyReconciled) {
+          if (pendingInvoices.has(full.id!)) return refuse("plan_drift", "Duplicate invoice in the candidate list.");
+          pendingInvoices.set(full.id!, canonicalPlanJson(full));
+        }
         candidates.push({
           invoice_id: full.id!,
           invoice_number: full.number,
@@ -824,6 +926,11 @@ export function registerCurrencyRoundingTools(
         if (bound?.fingerprint !== fingerprint) {
           return refuse("plan_drift", "The candidates changed after the dry run (payments, invoices, FX journals or accounts). Run the dry run again and review it.");
         }
+        // A batch scan can take many reads. Check the write set again before
+        // the first mutation so a late change can still refuse the whole batch.
+        if (pendingInvoices.size && !await revalidate([...pendingInvoices.keys()].reverse())) {
+          return refuse("plan_drift", "An invoice, payment or FX journal changed or could not be verified. Review a new dry run.");
+        }
       }
 
       const applied: Array<{
@@ -842,6 +949,14 @@ export function registerCurrencyRoundingTools(
           // The paid-vs-booked residual does not clear when the journal is
           // posted, so re-running execute would otherwise double-book it.
           if (c.already_reconciled) continue;
+          if (applied.length > 0 && !await revalidate([c.invoice_id])) {
+            return toolError({
+              error_code: "plan_drift",
+              error: "The next invoice, payment or FX journal changed or could not be verified. The batch stopped. Check earlier results in applied before a new dry run.",
+              stopped_invoice_id: c.invoice_id,
+              applied,
+            } satisfies CurrencyRoundingBatchStopped);
+          }
           try {
             if (c.category === "small_rounding") {
               const items = patchItemsByInvoice.get(c.invoice_id);
@@ -885,9 +1000,9 @@ export function registerCurrencyRoundingTools(
               const isOverstated = c.diff_eur > 0;
               const fxAccount = isOverstated ? fxGainAccount : fxLossAccount;
               // Post the FX difference in the SETTLEMENT period (latest payment
-              // date), not the invoice date — a Dec invoice paid in Jan books the
-              // rate difference in Jan. Fall back to invoice date, then today.
-              const journalDate = c.settlement_date ?? c.invoice_date ?? todayInTallinn();
+              // date). Never substitute the invoice date or today's date.
+              const journalDate = c.settlement_date;
+              if (!isValidSettlementDate(journalDate)) throw new Error("Missing verified settlement date.");
               // Guarded write: find-then-create against the run snapshot. The
               // guard stamps document_number "FX:{invoice_id}", best-effort
               // confirms, and records the journal so a duplicate can never be
@@ -983,7 +1098,7 @@ export function registerCurrencyRoundingTools(
             ...(dryRun ? {} : { applied }),
             ...(planHandle !== undefined ? { plan_handle: planHandle } : {}),
             note: dryRun
-              ? "Dry run. After the owner approves, re-run with execute=true and this plan_handle (same arguments) to apply small_rounding patches and fx_difference journals; if anything changed meanwhile, execute refuses with plan_drift and writes nothing. review-bucket items are never auto-applied."
+              ? "Dry run. After the owner approves, re-run with execute=true and this plan_handle (same arguments) to apply small_rounding patches and fx_difference journals. Drift before the batch prevents all writes. Later drift stops further writes and reports earlier results in applied. Review items are never auto-applied."
               : "Applied.",
           }),
         }],

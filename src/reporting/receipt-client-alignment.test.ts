@@ -143,6 +143,7 @@ describe("computeReceiptClientAlignment", () => {
       mismatches: [],
       aligned_count: 0,
       invoice_client_missing: 0,
+      payer_missing_transaction_ids: [],
       journal_not_found: [],
       warnings: [],
     });
@@ -161,7 +162,9 @@ describe("computeReceiptClientAlignment", () => {
     expect(core.mismatches).toEqual([]);
     expect(core.aligned_count).toBe(0);
     expect(core.invoice_client_missing).toBe(1);
+    expect(core.payer_missing_transaction_ids).toEqual([1]);
     expect(core.warnings).toEqual([
+      expect.stringContaining("no payer"),
       "1 invoice link(s) have no client on the invoice, so the receipt cannot be checked against a client sub-ledger. Set the client on the invoice (update_sale_invoice / update_purchase_invoice) and re-run.",
     ]);
     expect(core.journal_not_found).toEqual([]);

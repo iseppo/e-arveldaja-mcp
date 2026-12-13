@@ -21,7 +21,7 @@ import { loadAllConfigs, loadDotenvFiles } from "../src/config.js";
 import { JournalsApi } from "../src/api/journals.api.js";
 import { ReferenceDataApi } from "../src/api/readonly.api.js";
 import { resolveEcbRate } from "../src/fx/ecb-rates.js";
-import { usdCentsToEurCents, lightyearAccountFromFileName, statementPeriodFromFileName } from "../src/lightyear/usd-pool.js";
+import { usdCentsToEurCents, lightyearAccountFromFileName, statementPeriodFromFileName, gainsAccountConflict } from "../src/lightyear/usd-pool.js";
 import {
   GetOnlyHttpClient,
   REBUILD_USAGE,
@@ -50,6 +50,11 @@ async function main(): Promise<void> {
   const lightyearAccount = args.lightyearAccount ?? lightyearAccountFromFileName(basename(args.statement));
   if (!lightyearAccount) {
     console.error(`The statement file name does not name the Lightyear account; pass --lightyear-account. ${REBUILD_USAGE}`);
+    process.exit(2);
+  }
+  const namedAccount = lightyearAccountFromFileName(basename(args.statement));
+  if ((namedAccount && namedAccount !== lightyearAccount.toUpperCase()) || gainsAccountConflict(args.gains ?? undefined, lightyearAccount)) {
+    console.error("Choose statement and capital gains files for the same Lightyear account.");
     process.exit(2);
   }
   const ecb = {};

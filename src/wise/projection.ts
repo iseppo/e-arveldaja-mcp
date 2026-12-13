@@ -749,6 +749,56 @@ function feeLegValue(leg: WiseRow): { amount: number; currency: string } | undef
     : undefined;
 }
 
+/** Split numbering is local to an export. Pair the stored main and fee
+ * by their shared tag, then identify the source row by both amounts. Never
+ * use the new CSV position to break a tie or reuse a stored suffix. */
+function assignNumberedSplit(
+  id: string, legs: WiseRow[], mains: StoredWiseLeg[], fees: StoredWiseLeg[],
+  suffixes: Map<WiseRow, string>,
+): Map<WiseRow, { main?: StoredWiseLeg; fee?: StoredWiseLeg }> | undefined {
+  type Pair = { main?: StoredWiseLeg; fee?: StoredWiseLeg };
+  const pairs = new Map<string, Pair>();
+  const ids = new Set<number>();
+  for (const kind of ["main", "fee"] as const) {
+    const prefix = kind === "main" ? `WISE:${id}` : `WISE:FEE:${id}`;
+    for (const entry of kind === "main" ? mains : fees) {
+      const suffix = entry.tag.slice(prefix.length + 1);
+      const pair = pairs.get(suffix) ?? {};
+      if (pair[kind] || entry.tx.id === undefined || ids.has(entry.tx.id)) return;
+      ids.add(entry.tx.id);
+      pair[kind] = entry;
+      pairs.set(suffix, pair);
+    }
+  }
+  const matched = new Map<WiseRow, Pair>();
+  const assigned = new Map<WiseRow, string>();
+  for (const [suffix, pair] of pairs) {
+    const candidates = legs.filter(leg => {
+      if (pair.main && !storedLegMatches(pair.main, leg, mainLegValue(leg), legs.length, [], 1)) return false;
+      const fee = feeLegValue(leg);
+      return !pair.fee || (fee && storedLegMatches(pair.fee, leg, fee, legs.length, [], 1));
+    });
+    const [leg] = candidates;
+    if (!leg || candidates.length !== 1 || matched.has(leg)) return;
+    matched.set(leg, pair);
+    assigned.set(leg, suffix);
+  }
+  const used = new Set(pairs.keys());
+  for (const leg of legs) {
+    if (assigned.has(leg)) continue;
+    const currency = bookedCurrencyForWiseRow(leg);
+    let suffix = suffixes.get(leg) ?? currency;
+    for (let n = 1; used.has(suffix); n++) suffix = `${currency}-${n}`;
+    assigned.set(leg, suffix);
+    used.add(suffix);
+  }
+  for (const [leg, suffix] of assigned) {
+    if (suffix) suffixes.set(leg, suffix);
+    else suffixes.delete(leg); // Preserve the plain tag for its missing half.
+  }
+  return matched;
+}
+
 /** Whether a stored WISE-tagged row accounts for an exported leg, by matching
  * pass: 1 currency and amount; 2 currency; 3 (plain tag) amount only — rows
  * stored before the currency fix carry EUR; 4 (plain tag, several exported
@@ -854,7 +904,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   // Stored rows carrying an identity of an exported ID, plain or leg-suffixed.
   const storedTagged = (prefix: string): StoredWiseLeg[] => existingTx.flatMap((tx): StoredWiseLeg[] => {
     const tag = wiseTag(tx.description);
-    if (tag === undefined || typeof tx.amount !== "number") return [];
+    if (tag === undefined) return [];
     const match = matchWiseLegTag(tag, prefix);
     return match ? [{ tx, tag, ...match }] : [];
   });
@@ -889,6 +939,41 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     }
   }
   const legIdOf = (row: WiseRow): string => legSuffix.has(row) ? `${row.id}:${legSuffix.get(row)}` : row.id;
+  const numberedIds = new Set<string>();
+  const unresolvedSplits = new Set<string>();
+  const claimedMainLegs = new Map<WiseRow, Transaction>();
+  const claimedFeeLegs = new Map<WiseRow, Transaction>();
+  for (const [id, legs] of legsById) {
+    const mains = storedMainLegs.get(id)!;
+    const fees = storedFeeLegs.get(id)!;
+    if ([...mains, ...fees].some(entry => !Number.isFinite(entry.tx.amount))) {
+      unresolvedSplits.add(id);
+      continue;
+    }
+    // A one-row export cannot establish whether a different amount is
+    // a legacy value or a missing sibling, even if its plain tag matches.
+    const lone = legs.length === 1 ? legs[0] : undefined;
+    const differentAmount = (entry: StoredWiseLeg, value: ReturnType<typeof feeLegValue>) =>
+      lone && value && storedLegMatches(entry, lone, value, 1, [], 2) && !storedLegMatches(entry, lone, value, 1, [], 1);
+    // Older releases stored incoming payments net of the target fee.
+    const legacyNet = lone && sourceDirectionForWiseDirection(lone.direction) === "IN"
+      ? wiseLegAmountNetOfFee(lone, bookedAmountForWiseRow(lone)) : undefined;
+    const partialConflict = lone && (mains.some(entry => differentAmount(entry, mainLegValue(lone)) &&
+      !(entry.suffixCurrency === undefined && entry.tx.amount === legacyNet)) ||
+      fees.some(entry => differentAmount(entry, feeLegValue(lone))));
+    if (new Set(legs.map(bookedCurrencyForWiseRow)).size === legs.length &&
+        !partialConflict && ![...mains, ...fees].some(entry => entry.suffixCurrency && /-\d+$/.test(entry.tag))) continue;
+    numberedIds.add(id);
+    const assignments = assignNumberedSplit(id, legs, mains, fees, legSuffix);
+    if (!assignments) {
+      unresolvedSplits.add(id);
+      continue;
+    }
+    for (const [leg, pair] of assignments) {
+      if (pair.main) claimedMainLegs.set(leg, pair.main.tx);
+      if (pair.fee) claimedFeeLegs.set(leg, pair.fee.tx);
+    }
+  }
   // Each stored row accounts for at most one exported leg of its ID, matched by
   // booked currency and amount whatever its tag form, so a one-leg export, a
   // reordered export and a ledger written by releases before split-leg tags
@@ -900,9 +985,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   const claimStoredLegs = (
     storedById: Map<string, StoredWiseLeg[]>,
     value: (leg: WiseRow) => { amount: number; currency: string } | undefined,
-  ): Map<WiseRow, Transaction> => {
-    const claimed = new Map<WiseRow, Transaction>();
+    claimed: Map<WiseRow, Transaction>,
+  ): void => {
     for (const [id, legs] of legsById) {
+      if (numberedIds.has(id) || unresolvedSplits.has(id)) continue;
       const stored = storedById.get(id) ?? [];
       // Leg-tagged rows (WISE:{id}:{CUR}) claim their legs first, then plain
       // rows run the passes against the legs left, whatever the ledger order.
@@ -930,14 +1016,14 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         }
       }
     }
-    return claimed;
   };
-  const claimedMainLegs = claimStoredLegs(storedMainLegs, mainLegValue);
-  const claimedFeeLegs = claimStoredLegs(storedFeeLegs, feeLegValue);
+  claimStoredLegs(storedMainLegs, mainLegValue, claimedMainLegs);
+  claimStoredLegs(storedFeeLegs, feeLegValue, claimedFeeLegs);
   const claimedLegs = new Map<number, WiseRow>();
   for (const [leg, tx] of [...claimedMainLegs, ...claimedFeeLegs]) {
     if (tx.id !== undefined) claimedLegs.set(tx.id, leg);
   }
+  const sourceRowOf = (tx: Transaction) => tx.id === undefined ? undefined : claimedLegs.get(tx.id);
 
   const created: WiseCreatedEntry[] = [];
   const skipped: WiseSkippedEntry[] = [];
@@ -969,8 +1055,24 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const legId = legIdOf(row);
     const wiseIdTag = `WISE:${legId}`;
     const feeWiseIdTag = wiseFeeDocumentNumber(legId);
-    const mainAlreadyImported = seenWiseIds.has(wiseIdTag) || claimedMainLegs.has(row);
-    const feeTagImported = seenWiseIds.has(feeWiseIdTag) || claimedFeeLegs.has(row);
+    if (unresolvedSplits.has(row.id)) {
+      // This hold precedes journal matching. Keep labelled fees visible
+      // without allowing a journal acknowledgement to release the split.
+      const feeIds = sortedUniqueIds(journalSnapshot.flatMap(journal =>
+        fee > 0 && !journal.is_deleted && journal.id !== undefined && labelledAsSameTransferFee(journal, row) ? [journal.id] : []));
+      const feeNote = feeIds.length
+        ? ` ${feeIds.length === 1 ? `Journal ${feeIds[0]} carries` : `Journals ${feeIds.join(", ")} carry`} this transfer's fee label in ${transactionCurrency}. Check whether any of them already books this fee.`
+        : "";
+      legacyLegReviews.push(forRow(row, {
+        wise_id: legId, code: "wise_legacy_leg_ambiguous", source_verified: false, target_verified: false,
+        approval_required: false,
+        ...(feeIds.length ? { fee_leg_journal_ids: feeIds } : {}),
+        reason: "The stored Wise payments and fees do not uniquely match this split. Compare each amount and currency against the complete Wise statement, then retry with all parts of the payment." + feeNote,
+      }));
+      continue;
+    }
+    const mainAlreadyImported = claimedMainLegs.has(row) || (!numberedIds.has(row.id) && seenWiseIds.has(wiseIdTag));
+    const feeTagImported = claimedFeeLegs.has(row) || (!numberedIds.has(row.id) && seenWiseIds.has(feeWiseIdTag));
     if (ambiguousLegacyIds.has(row.id) && (!claimedMainLegs.has(row) || (fee > 0 && !claimedFeeLegs.has(row)))) {
       legacyLegReviews.push(forRow(row, {
         wise_id: legId,
@@ -1020,7 +1122,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // Only a WISE: identity proves the row is stored: an untagged lookalike
     // gets the wise_untagged_ledger_match advisory below, never a silent skip.
     const conflict = existingTx.find(tx => {
-      const sibling = tx.id === undefined ? undefined : claimedLegs.get(tx.id);
+      const sibling = sourceRowOf(tx);
       return (!mainAlreadyImported && conflictsWithWiseLeg(tx, row, "main", sibling)) ||
         (fee > 0 && !feeTagImported && conflictsWithWiseLeg(tx, row, "fee", sibling));
     });
@@ -2199,7 +2301,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
 
   applyWiseFeeHolds(
     { eligible, transferDecisions, legIdOf, existingTx, journalSnapshot, accountsDimensionsId,
-      knownWiseLabels, wiseSideIndex, alreadyJournalized, registrationJournalIds, acknowledgedIds },
+      sourceRowOf, knownWiseLabels, wiseSideIndex, alreadyJournalized, registrationJournalIds, acknowledgedIds },
     { commands, created, acknowledgedHolds, holdRow, skipped, heldCodes, reviewRows, ownershipReviews, holdCheckRows },
   );
 
@@ -2313,6 +2415,7 @@ type WisePassEffects = Pick<WiseProjectionOutput, "commands" | "created" | "ackn
 type FeeEvidence = WisePassRows & Pick<WiseProjectionInput,
   "existingTx" | "journalSnapshot" | "accountsDimensionsId"
 > & {
+  sourceRowOf: (tx: Transaction) => WiseRow | undefined;
   knownWiseLabels: readonly string[];
   wiseSideIndex: WiseSideJournalIndex;
   alreadyJournalized: readonly WiseAlreadyJournalizedAssertion[];
@@ -2328,12 +2431,14 @@ type FeeEffects = WisePassEffects & Pick<WiseProjectionOutput, "skipped" | "owne
 /** Use identical journal evidence at preview, fee creation and confirmation. */
 export function nonTransferFeeJournalIds(
   row: WiseRow, legId: string, feeLeg: WiseLeg, ownJournals: ReadonlySet<number>,
-  { journalSnapshot, wiseSideIndex, knownWiseLabels, existingTx, accountsDimensionsId }:
-    Pick<FeeEvidence, "journalSnapshot" | "wiseSideIndex" | "knownWiseLabels" | "existingTx" | "accountsDimensionsId">,
+  { journalSnapshot, wiseSideIndex, knownWiseLabels, existingTx, accountsDimensionsId, sourceRowOf }:
+    Pick<FeeEvidence, "journalSnapshot" | "wiseSideIndex" | "knownWiseLabels" | "existingTx" | "accountsDimensionsId" | "sourceRowOf">,
 ): number[] {
+  // Only a proven sibling assignment separates same-currency split fees.
+  // The numeric tag suffix alone is unreliable in reordered or partial exports.
   const otherTaggedRegistration = (journal: Journal) => journal.operation_type === "TRANSACTION" && existingTx.some(tx =>
-    tx.id === journal.operations_id && tx.accounts_dimensions_id === accountsDimensionsId && wiseTag(tx.description) &&
-    !conflictsWithWiseLeg(tx, row, "fee"));
+    tx.id !== undefined && tx.id === journal.operations_id && tx.accounts_dimensions_id === accountsDimensionsId && wiseTag(tx.description) &&
+    !conflictsWithWiseLeg(tx, row, "fee", sourceRowOf(tx)));
   // A split ID's generated leg (FEE:<id>:<CCY>) is also matched by the unsuffixed fee reference
   // (WISE:FEE:<id>): it cannot say which leg's fee it books, so every fee leg of the ID is held (Astra rr1 C2).
   const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])
@@ -2355,7 +2460,7 @@ export function nonTransferFeeJournalIds(
 }
 
 function applyWiseFeeHolds(
-  { eligible, transferDecisions, legIdOf, existingTx, journalSnapshot, accountsDimensionsId,
+  { eligible, transferDecisions, legIdOf, existingTx, journalSnapshot, accountsDimensionsId, sourceRowOf,
     knownWiseLabels, wiseSideIndex, alreadyJournalized, registrationJournalIds, acknowledgedIds }: FeeEvidence,
   { commands, created, acknowledgedHolds, holdRow, skipped, heldCodes, reviewRows, ownershipReviews, holdCheckRows }: FeeEffects,
 ): void {
@@ -2376,7 +2481,7 @@ function applyWiseFeeHolds(
       ...existingTx.filter(tx => wiseTag(tx.description) === `WISE:${legId}`).flatMap(registrationJournalIds),
     ]);
     const evidenceIds = nonTransferFeeJournalIds(row, legId, feeLeg, ownJournals, {
-      existingTx, journalSnapshot, accountsDimensionsId, knownWiseLabels, wiseSideIndex,
+      existingTx, journalSnapshot, accountsDimensionsId, knownWiseLabels, wiseSideIndex, sourceRowOf,
     });
     const acknowledged = acknowledgedIds.get(row.id);
     if (evidenceIds.length === 0 || evidenceIds.every(id => acknowledged?.has(id))) {

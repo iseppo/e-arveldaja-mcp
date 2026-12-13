@@ -1,5 +1,5 @@
 import type { Account, PurchaseInvoice, PurchaseInvoiceItem } from "./types/api.js";
-import { parseVatRateDropdown, roundMoney, settlementRateAgrees } from "./money.js";
+import { parseVatRateDropdown, proportionalAmount, quotedEuroAmount, roundMoney, settlementRateAgrees } from "./money.js";
 export { quotedEuroAmount as purchaseEuroAmount } from "./money.js";
 import {
   chargedVatAgrees, foldedPurchaseGross, numericPurchaseDraft, purchaseItemNet,
@@ -243,10 +243,15 @@ export function foreignBaseAgrees(
   // A consistent-looking EUR split alone cannot prove either conversion.
   if (g != null && !settlementRateAgrees(gross, g, rate)) return false;
   if (g == null && n == null && v == null && rows.every(r => r.base_total_net_price == null)) return true;
-  const factor = g != null && gross !== 0 ? g / gross : 1 / rate;
-  if (!Number.isFinite(factor) || factor <= 0 || (gross === 0 && g != null && !sameCents(g, 0))) return false;
-  const agrees = (base: number | undefined, nominal: number) => base == null ||
-    (nominal === 0 ? sameCents(base, 0) : Math.abs(roundMoney(base - roundMoney(nominal * factor))) <= 0.01);
+  if (g != null && Math.sign(g) !== Math.sign(gross)) return false;
+  const agrees = (base: number | undefined, nominal: number) => {
+    if (base == null) return true;
+    if (nominal === 0) return sameCents(base, 0);
+    const expected = g != null && gross !== 0
+      ? proportionalAmount(nominal, Math.abs(g), Math.abs(gross))
+      : quotedEuroAmount(nominal, rate);
+    return expected != null && Math.abs(roundMoney(base - expected)) <= 0.01;
+  };
   if (!agrees(n, net) || !agrees(v, roundMoney(gross - net))) return false;
   if (rows.some((row, i) => !agrees(row.base_total_net_price, nets[i]!))) return false;
   if (n != null && rows.length && rows.every(row => row.base_total_net_price != null)) {

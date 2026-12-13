@@ -71,6 +71,14 @@ const purchase = {
 };
 
 describe("T5 historical purchase VAT review", () => {
+  it.each([true, false])("accepts an explicit historical decision for a header edit (%s) without forwarding it", async approved => {
+    const { api, handler } = harness("update_purchase_invoice");
+    const result = await handler({ id: 1, data: { notes: "Reviewed" }, pre_registration_vat_deduction_approved: approved });
+    expect(result.isError).not.toBe(true);
+    expect(api.purchaseInvoices.update).toHaveBeenCalledWith(1, expect.objectContaining({ notes: "Reviewed" }));
+    expect(JSON.stringify(api.purchaseInvoices.update.mock.calls)).not.toContain("pre_registration_vat");
+  });
+
   it("holds a pre-registration purchase before automatically applying input VAT", async () => {
     const { handler, createAndSetTotals } = harness("create_purchase_invoice");
     const result = await handler(purchase);

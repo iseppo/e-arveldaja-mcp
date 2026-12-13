@@ -2,9 +2,9 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 39083,
+    "toolsListBytes": 39148,
     "descriptionsBytes": 5283,
-    "inputSchemasBytes": 29168,
+    "inputSchemasBytes": 29233,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 7658
@@ -112,6 +112,9 @@
               "INVALIDATED",
               "UPLOADED",
               "IMPORTED",
+              "EXPORTED",
+              "RECOVERY_ADOPTED",
+              "RECOVERY_RELEASED",
               "SENT",
               "DELETE_FAILED",
               "CONNECTION_SWITCH_INTERRUPTED",
@@ -144,7 +147,8 @@
               "invoice_series",
               "bank_account",
               "invoice_info",
-              "tool_execution"
+              "tool_execution",
+              "company_data"
             ],
             "type": "string"
           },

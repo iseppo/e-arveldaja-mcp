@@ -241,7 +241,14 @@ export class SaleCreateRecoveryGuard {
     await previous;
     let active = true;
     const ensureActive = () => { if (!active) throw new Error("Recovery session is closed."); };
-    const find = (intent: SaleCreateIntent) => partition.markers.find(m => saleCreateMayBeSameEvent(m.intent, intent, m.clientsId));
+    const find = (intent: SaleCreateIntent) => {
+      // The early clone check knows only the date and source/month key. A
+      // same-day ordinary invoice must not hide the clone's recovery marker.
+      const exact = intent.recurringKey
+        ? partition.markers.find(m => m.intent.recurringKey === intent.recurringKey)
+        : undefined;
+      return exact ?? partition.markers.find(m => saleCreateMayBeSameEvent(m.intent, intent, m.clientsId));
+    };
     const reservation = (r: SaleCreateReservation) => {
       ensureActive();
       const row = partition.reservations.get(r.token);

@@ -6,6 +6,12 @@ import { getComparableBaseInvoiceAmount } from "./invoice-index.js";
 // e-arveldaja `currency_rate` is FOREIGN currency units per 1 EUR (ECB
 // convention, e.g. USD 1.08): the EUR amount is amount / currency_rate.
 describe("currency_rate direction (foreign units per 1 EUR)", () => {
+  it("uses the same exact half-cent conversion for invoice and transfer matching", () => {
+    const tx = { amount: 2.01, cl_currencies_id: "USD", currency_rate: 1.2, type: "C", date: "2026-01-02", accounts_dimensions_id: 1 };
+    expect.soft(getComparableBaseInvoiceAmount({ gross_price: tx.amount, currency_rate: tx.currency_rate })).toBe(1.68);
+    expect(resolveOneSidedTransferAmount(tx)).toMatchObject({ ok: true, amountEur: 1.68 });
+  });
+
   it("derives an invoice EUR base as gross / rate", () => {
     expect(getComparableBaseInvoiceAmount({ gross_price: 108, currency_rate: 1.08 })).toBe(100);
   });

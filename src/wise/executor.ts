@@ -1210,6 +1210,13 @@ async function runWiseImport(
       const blockedRows = new Set<number>();
       const reviewedById = new Map(existingTx.map(tx => [tx.id, tx]));
       const createdLegs = new Map<number, MainCreateCommand | FeeCreateCommand>();
+      const sourceRowOf = (tx: Transaction): WiseRow | undefined => {
+        if (tx.id === undefined) return undefined;
+        const created = createdLegs.get(tx.id);
+        if (created && wiseTag(tx.description) === `WISE:${created.wise_id}`) return rowsByIndex.get(created.row_index);
+        const claimed = projected.claimedLegs.get(tx.id);
+        return claimed && exactStateMatches(tx, reviewedById.get(tx.id)) ? claimed : undefined;
+      };
       // The projection has already assigned unchanged stored legs one-to-one.
       // Recheck identity on transactions even when their journals have not
       // appeared yet. Only skip the validated draft and known sibling legs.
@@ -1224,13 +1231,7 @@ async function runWiseImport(
           if (!isNonVoidTransaction(tx) || (draftId !== undefined && tx.id === draftId)) return false;
           const tag = wiseTag(tx.description);
           if (tag === expected) return true;
-          if (tx.id === undefined) return conflictsWithWiseLeg(tx, row, kind);
-          const created = createdLegs.get(tx.id);
-          const claimed = projected.claimedLegs.get(tx.id);
-          const sibling = created && tag === `WISE:${created.wise_id}`
-            ? rowsByIndex.get(created.row_index)
-            : claimed && exactStateMatches(tx, reviewedById.get(tx.id)) ? claimed : undefined;
-          return conflictsWithWiseLeg(tx, row, kind, sibling);
+          return conflictsWithWiseLeg(tx, row, kind, sourceRowOf(tx));
         });
         if (!conflict) return;
         blockedRows.add(command.row_index);
@@ -1252,6 +1253,7 @@ async function runWiseImport(
           }
           const { legId, mainJournalIds } = check.nonTransferFee;
           const ids = nonTransferFeeJournalIds(row, legId, leg.leg, new Set(mainJournalIds.filter(unchanged)), {
+            sourceRowOf,
             journalSnapshot: freshJournals, existingTx: freshTransactions.filter(isNonVoidTransaction),
             accountsDimensionsId: command.wise_dimension_id, knownWiseLabels: wiseLabels,
             wiseSideIndex: buildWiseSideJournalIndex(freshJournals, command.wise_dimension_id),

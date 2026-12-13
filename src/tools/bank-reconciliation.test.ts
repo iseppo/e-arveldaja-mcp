@@ -1878,9 +1878,9 @@ describe("reconcile_inter_account_transfers", () => {
     expect(api.transactions.delete).not.toHaveBeenCalled();
   });
 
-  it("C1 (Astra rr3): keep_side incoming keeps a held pair's journal claim, so an extra same-key transfer stays in review", async () => {
-    // Two signed A→B rows and one unsigned B→A row, same day, €500; one journal books A→B.
-    // The held pair (131/132) still claims journal 7004, so row 133 cannot be its sole claimant.
+  it.each([true, false])("C1 (Astra rr3): keep_side incoming holds an extra same-key transfer (same day: %s)", async sameDay => {
+    // On the same day the tie blocks all three. On opposite edges of the journal
+    // window, only 131/132 can pair. Their held claim must still protect 133.
     const journal = {
       id: 7004, registered: true, is_deleted: false, effective_date: "2026-03-20", operation_type: "JOURNAL",
       document_number: null,
@@ -1892,8 +1892,8 @@ describe("reconcile_inter_account_transfers", () => {
     const { handler, api } = setupInterAccountTool({
       transactions: [
         { id: 131, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T131 Transfer to SEB [source_direction=OUT]" },
-        { id: 132, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer to LHV" },
-        { id: 133, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T133 Transfer to SEB [source_direction=OUT]" },
+        { id: 132, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: sameDay ? "2026-03-20" : "2026-03-19", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer to LHV" },
+        { id: 133, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: sameDay ? "2026-03-20" : "2026-03-21", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T133 Transfer to SEB [source_direction=OUT]" },
       ],
       bankAccounts,
       journals: [journal],
@@ -1902,8 +1902,12 @@ describe("reconcile_inter_account_transfers", () => {
     const payload = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: false, keep_side: "incoming" })).content[0]!.text);
 
     expect(payload.already_handled.map(row => row.transaction_id)).not.toContain(133);
-    expect(payload.ambiguous_pairs).toEqual([expect.objectContaining({ outgoing_transaction_id: 131, candidate_incoming_transaction_ids: [132], code: "direction_unresolved" })]);
-    expect(payload.ambiguous_refless.flatMap(row => row.transaction_ids)).toContain(133);
+    if (sameDay) {
+      expect(payload.ambiguous_pairs).toEqual([expect.objectContaining({ outgoing_transaction_id: 132, candidate_incoming_transaction_ids: [131, 133] })]);
+    } else {
+      expect(payload.ambiguous_pairs).toEqual([expect.objectContaining({ outgoing_transaction_id: 131, candidate_incoming_transaction_ids: [132], code: "direction_unresolved" })]);
+      expect(payload.ambiguous_refless.flatMap(row => row.transaction_ids)).toContain(133);
+    }
     expect(api.transactions.confirm).not.toHaveBeenCalled();
     expect(api.transactions.delete).not.toHaveBeenCalled();
   });
@@ -2314,6 +2318,39 @@ describe("reconcile_inter_account_transfers", () => {
   });
 
   describe("B1 foreign pairs require authoritative EUR evidence on both legs", () => {
+    const companyLeg = (id: number, dim: number, direction: "OUT" | "IN") => wiseSigned({
+      id, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20",
+      accounts_dimensions_id: dim, bank_account_no: null, bank_account_name: "Test OÜ",
+    }, direction);
+    it("holds competing reciprocal name-only rows before choosing the first pair", async () => {
+      const rows = [companyLeg(1, 100, "OUT"), companyLeg(2, 100, "OUT"), companyLeg(3, 200, "IN")];
+      for (const transactions of [rows, [...rows].reverse()]) {
+        const { handler, api } = setupInterAccountTool({ transactions, bankAccounts, companyName: "Test OÜ" });
+        const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(done.ambiguous_pairs.length).toBeGreaterThan(0);
+      }
+    });
+
+    for (const foreignSide of ["OUT", "IN"]) {
+      it(`holds reciprocal name-only FX pairs with foreign ${foreignSide}`, async () => {
+        const usd = { amount: 540, cl_currencies_id: "USD", base_amount: 500, currency_rate: 1.08 };
+        const transactions = [
+          { ...companyLeg(1, 100, "OUT"), ...(foreignSide === "OUT" ? usd : {}) },
+          camtSigned({ ...companyLeg(2, 200, "IN"), ...(foreignSide === "IN" ? usd : {}),
+            description: "Transfer in\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
+        ];
+        for (const keep_side of ["incoming", "outgoing"]) {
+          const { handler, api } = setupInterAccountTool({ transactions, bankAccounts, companyName: "Test OÜ" });
+          const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler, { keep_side })).content[0]!.text);
+          expect(api.transactions.delete).not.toHaveBeenCalled();
+          expect(api.transactions.confirm).not.toHaveBeenCalled();
+          expect(done.cross_currency_review[0]?.transaction_ids).toEqual([1, 2]);
+        }
+      });
+    }
+
     for (const sameType of [false, true]) {
       it(`confirms ${sameType ? "same-type" : "opposite-type"} foreign pairs at their verified EUR base`, async () => {
         const { handler, api } = setupInterAccountTool({
@@ -2399,7 +2436,7 @@ describe("reconcile_inter_account_transfers", () => {
     expect(payload.matched_one_sided).toBe(0);
   });
 
-  it("matches FX pairs by base amount and does not fall back to one-sided matches", async () => {
+  it("holds FX pairs matched by base amount and does not fall back to one-sided matches", async () => {
     const { handler } = setupInterAccountTool({
       transactions: [
         {
@@ -2434,11 +2471,9 @@ describe("reconcile_inter_account_transfers", () => {
     const result = await handler({});
     const payload = parseToolPayload<ReconInterAccountPayload>(result.content[0]!.text);
 
-    expect(payload.matched_pairs).toBe(1);
+    expect(payload.matched_pairs).toBe(0);
     expect(payload.matched_one_sided).toBe(0);
-    expect(payload.pairs[0]!.outgoing_transaction_id).toBe(101);
-    expect(payload.pairs[0]!.incoming_transaction_id).toBe(102);
-    expect(payload.pairs[0]!.match_reasons).toContain("exact_base_amount");
+    expect(payload.cross_currency_review[0]?.transaction_ids).toEqual([101, 102]);
   });
 
   it("does not pair or one-side-match conflicting nominal FX amounts when both legs strongly point to each other", async () => {
@@ -2814,8 +2849,10 @@ describe("reconcile_inter_account_transfers", () => {
     const result = await handler({});
     const payload = parseToolPayload<ReconInterAccountPayload>(result.content[0]!.text);
 
-    // Only one pair matched, the second C stays unmatched
-    expect(payload.matched_pairs).toBe(1);
+    // Neither outgoing has a better claim on the single incoming row.
+    expect(payload.matched_pairs).toBe(0);
+    expect(payload.matched_one_sided).toBe(0);
+    expect(payload.ambiguous_pairs.map(row => row.outgoing_transaction_id)).toEqual([13, 14]);
   });
 
   it("skips already confirmed transactions", async () => {
@@ -5115,6 +5152,36 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
     // Live 2026-10-30: guided had no delete_transaction, so proposed mirrors
     // could not be acted on. The opt-in flag binds them into the plan.
     describe("delete_proposed_mirrors (opt-in)", () => {
+      for (const gap of [1, 2]) {
+        it(`holds mirrors on opposite edges of the journal window (max_date_gap=${gap})`, async () => {
+          const rows = [camtRow(5002, { date: `2026-09-${26 - gap}` }), camtRow(5003, { date: `2026-09-${26 + gap}` })];
+          for (const ordered of [rows, [...rows].reverse()]) {
+            const { handler, api } = setup([counterpart(), ...ordered]);
+            const args = { delete_proposed_mirrors: true, max_date_gap: gap };
+            const dry = parseToolPayload<ReconInterAccountPayload>((await handler(args)).content[0]!.text);
+            await handler({ ...args, execute: true, plan_handle: dry.plan_handle });
+            expect(api.transactions.delete).not.toHaveBeenCalled();
+            expect(api.transactions.confirm).not.toHaveBeenCalled();
+            expect(proposals(dry)).toEqual([]);
+            expect(dry.ambiguous_refless.flatMap(row => row.transaction_ids).sort()).toEqual([5002, 5003]);
+          }
+        });
+      }
+
+      it("rechecks journal window uniqueness inside the delete command", async () => {
+        const { handler, api } = setup([counterpart(), camtRow(5002, { date: "2026-09-25" })]);
+        const args = { delete_proposed_mirrors: true };
+        const dry = parseToolPayload<ReconInterAccountPayload>((await handler(args)).content[0]!.text);
+        const rows = await api.transactions.listAll();
+        const extra = { accounts_id: 1020, ...camtRow(5003, { date: "2026-09-27" }) };
+        const get = api.transactions.get.getMockImplementation()!;
+        api.transactions.get.mockImplementation(async (id: number) => id === extra.id ? extra : get(id));
+        api.transactions.listAll.mockResolvedValueOnce(rows).mockResolvedValue([...rows, extra]);
+        const executed = parseToolPayload<ReconInterAccountPayload>((await handler({ ...args, execute: true, plan_handle: dry.plan_handle })).content[0]!.text);
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+        expect(executed.execution.execution_report!.status).toBe("plan_drift");
+      });
+
       it("holds the mirror when the registered transaction names a third company account", async () => {
         const { handler, api } = setup([counterpart({ bank_account_no: "EE999999999999999999" }), camtRow(5002)]);
         const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ delete_proposed_mirrors: true })).content[0]!.text);
@@ -5368,14 +5435,13 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
     });
 
     it("makes no proposal when the journal has another claimant", async () => {
-      // A Phase 1 pair (5006 -> 5007) already claims journal 9001 by its
-      // reference; the Phase 2 row 5002 carrying the same reference is the
-      // sole same-key Phase 2 row but not the journal's only claimant.
+      // Neither outgoing can establish which one owns the incoming row.
       const withRef = (id: number) => ({ ...camtRow(id, { ref: "R1" }), bank_ref_number: "R1" });
       const wiseIn = { id: 5007, status: "PROJECT", is_deleted: false, type: "D", amount: 600, cl_currencies_id: "EUR", date: "2026-09-26", accounts_dimensions_id: 300, bank_account_name: "Näide OÜ", bank_account_no: null, description: "WISE:T5007 top-up [source_direction=IN]" };
       const { handler } = setup([counterpart(), withRef(5006), withRef(5002), wiseIn], [journal({ document_number: "R1" })]);
       const payload = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
-      expect(payload.already_handled).toEqual(expect.arrayContaining([expect.objectContaining({ transaction_id: 5002, existing_journal_id: 9001 })]));
+      expect(payload.ambiguous_pairs.map(row => row.outgoing_transaction_id).sort()).toEqual([5002, 5006]);
+      expect(payload.matched_one_sided).toBe(0);
       expect(proposals(payload)).toEqual([]);
     });
 
@@ -5691,6 +5757,72 @@ describe("reconcile_inter_account_transfers: LHV InstrId ↔ Wise reference suff
     const { handler } = setupInterAccountTool({ transactions, bankAccounts: accounts, companyName: company });
     return parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
   };
+
+  for (const reverse of [false, true]) {
+    it(`reserves an instruction match below two tied top candidates (reverse=${reverse})`, async () => {
+      const rows = [lhvOut(1, "68"), lhvOut(2, undefined, "2026-05-05"),
+        wiseIn(11, "NÄIDE OÜ/69"), wiseIn(12, "NÄIDE OÜ/68", "2026-05-05"), wiseIn(13, "NÄIDE OÜ/70")];
+      const { handler, api } = setupInterAccountTool({ transactions: reverse ? rows.reverse() : rows, bankAccounts: accounts, companyName: company });
+      const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+      expect(api.transactions.delete).not.toHaveBeenCalled();
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+      expect(done.ambiguous_pairs).toContainEqual(expect.objectContaining({
+        outgoing_transaction_id: 1, candidate_incoming_transaction_ids: [11, 13, 12], code: "instruction_id_conflict",
+      }));
+      expect(done.one_sided).toEqual([]);
+    });
+
+    it(`reserves both instruction conflict candidates before matching (reverse=${reverse})`, async () => {
+      const rows = [lhvOut(1, "68"), lhvOut(2, undefined, "2026-05-05"),
+        wiseIn(11, "NÄIDE OÜ/69"), wiseIn(12, "NÄIDE OÜ/68", "2026-05-05")];
+      const { handler, api } = setupInterAccountTool({ transactions: reverse ? rows.reverse() : rows, bankAccounts: accounts, companyName: company });
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
+      await handler({ execute: true, plan_handle: dry.plan_handle });
+      expect(api.transactions.delete).not.toHaveBeenCalled();
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+      expect(dry.ambiguous_pairs).toContainEqual(expect.objectContaining({ code: "instruction_id_conflict" }));
+      expect(dry.pairs).toEqual([]);
+      expect(dry.one_sided).toEqual([]);
+    });
+  }
+
+  for (const type of ["C", "D"]) {
+    for (const amount of [540, 500]) {
+      it(`holds EUR to USD pairs with incoming type ${type} and nominal ${amount}`, async () => {
+        const transactions = [lhvOut(1, undefined), {
+          ...wiseIn(11, "NÄIDE OÜ/69"), type, amount, base_amount: 500, currency_rate: amount / 500, cl_currencies_id: "USD",
+        }];
+        const { handler, api } = setupInterAccountTool({ transactions, bankAccounts: accounts, companyName: company });
+        const dry = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
+        await handler({ execute: true, plan_handle: dry.plan_handle });
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(dry.cross_currency_review[0]?.transaction_ids).toEqual([1, 11]);
+      });
+    }
+  }
+
+  for (const extra of [wiseIn(13, "NÄIDE OÜ/68"), lhvOut(2, "68")]) {
+    it(`keeps the mirror if competitor ${extra.id} appears after confirmation`, async () => {
+      const transactions = [lhvOut(1, "68"), wiseIn(12, "NÄIDE OÜ/68")];
+      const { handler, api } = setupInterAccountTool({ transactions, bankAccounts: accounts, companyName: company });
+      const rows = await api.transactions.listAll();
+      const get = api.transactions.get.getMockImplementation()!;
+      api.transactions.get.mockImplementation(async (id: number) => id === extra.id ? { ...extra, accounts_id: 1020 } : get(id));
+      api.transactions.listAll.mockImplementation(async () => api.transactions.confirm.mock.calls.length ? [...rows, extra] : rows);
+      const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+      expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+      expect(api.transactions.delete).not.toHaveBeenCalled();
+      expect(done.execution.execution_report!.stop_reason!.code).toBe("pair_candidates_changed");
+    });
+  }
+
+  it("still deletes the instruction-selected mirror when the other candidate has not changed", async () => {
+    const transactions = [lhvOut(1, "68"), wiseIn(11, "NÄIDE OÜ/69"), wiseIn(12, "NÄIDE OÜ/68")];
+    const { handler, api } = setupInterAccountTool({ transactions, bankAccounts: accounts, companyName: company });
+    await executeInterAccount(handler);
+    expect(api.transactions.delete.mock.calls).toEqual([[12]]);
+  });
 
   it("breaks a same-amount same-day tie by the instruction id", async () => {
     const payload = await run([lhvOut(1, "68"), wiseIn(11, "NÄIDE OÜ/69"), wiseIn(12, "NÄIDE OÜ/68")]);

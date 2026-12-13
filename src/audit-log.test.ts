@@ -385,6 +385,16 @@ describe("audit log Markdown rendering", () => {
     expect(log).not.toContain("**document_number:**");
   });
 
+  it("filters company exports and sale recovery actions written by the tools", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "audit-company-"));
+    const audit = await loadAuditLogModule(tempDir);
+    audit.initAuditLog(() => "acme");
+    for (const [action, entity_type] of [["EXPORTED", "company_data"], ["RECOVERY_ADOPTED", "sale_invoice"], ["RECOVERY_RELEASED", "sale_invoice"]] as const) {
+      audit.logAudit({ action, entity_type, summary: action, tool: "probe", details: {} });
+      expect(audit.getAuditLog({ action: audit.AuditAction.parse(action), entity_type: audit.AuditEntityType.parse(entity_type) })).toContain(action);
+    }
+  });
+
   it("renders batch reasons with a human label instead of the raw detail key", async () => {
     process.env.EARVELDAJA_AUDIT_LANG = "et";
     tempDir = await mkdtemp(join(tmpdir(), "e-arveldaja-audit-log-render-batch-"));
@@ -402,12 +412,18 @@ describe("audit log Markdown rendering", () => {
       summary: "Deleted transaction 13254705: duplicate CAMT import",
       details: {
         reason: "LHV CAMT kordusimport: alles jäi varaseim ID.",
+        snapshot: { amount: 123.45, accounts_dimensions_id: 9876, bank_ref_number: "BR-2345", description: "Test\n---\n\nrow", unrelated: "not-for-log" },
       },
     });
 
     const log = auditLog.getAuditLog();
 
     expect(log).toContain("Pangatehing #13254705 kustutatud.");
+    expect(log).toContain("123.45");
+    expect(log).toContain("9876");
+    expect(log).toContain("BR-2345");
+    expect(log).toContain("Test ---  row");
+    expect(log).not.toContain("not-for-log");
     expect(log).toContain("| Põhjus | LHV CAMT kordusimport: alles jäi varaseim ID. |");
     expect(log).not.toContain("**reason:**");
   });

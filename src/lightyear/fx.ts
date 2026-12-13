@@ -28,6 +28,7 @@ export type FxReviewCode =
   | "distribution_amount_conflict"
   | "invalid_date"
   | "reference_conflict"
+  | "reference_journal_conflict"
   | "possible_existing_journal"
   | "reference_journal_date_mismatch"
   | "legacy_check_incomplete"
@@ -68,6 +69,7 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   distribution_currency_missing: "The distribution has no explicit source currency.",
   distribution_amount_conflict: "The distribution gross, net, tax, fee, or converted EUR amounts are inconsistent.",
   invalid_date: "The statement date is not a valid calendar day.",
+  reference_journal_conflict: "A journal claims this reference but its date or postings do not agree or could not be verified. Reconcile it before proceeding. No new journal was created for this row.",
   reference_conflict: "Several statement rows share this reference with differing content; none is booked automatically. Book each row by hand with create_journal on its statement date, with document_number LY: followed by the reference (e.g. LY:RW-ABC123). The rows count as booked once every row date has exactly one such journal per differing row and no journal for the reference sits on another date.",
   possible_existing_journal: "A journal without this Lightyear reference already debits the broker account with the same net amount on or next to this date; it may be a legacy booking of this row. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
   reference_journal_date_mismatch: "A journal numbered with this row's bare Lightyear reference exists within a day of the row's date but not on it (e.g. on the settlement day); it may be this row's booking. Its amounts are not checked. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",

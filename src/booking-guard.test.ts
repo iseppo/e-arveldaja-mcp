@@ -121,6 +121,11 @@ function setup(options: SetupOptions = {}) {
 // ---- document_number parsing -------------------------------------------
 
 describe("formatDocNumber / parseDocNumber", () => {
+  it.each(["FX", "LY", "LY-FX", "YEC", "DIV", "PKM"] as const)("round-trips %s keys with embedded separators", ns => {
+    const key = { ns, id: "2026:12-A" };
+    expect(parseDocNumber(formatDocNumber(key))).toEqual(key);
+  });
+
   it("round-trips a known namespace key", () => {
     const key: DocKey = { ns: "FX", id: "123" };
     expect(formatDocNumber(key)).toBe("FX:123");

@@ -9,6 +9,7 @@ import { logAudit } from "../audit-log.js";
 import { todayInTallinn } from "../local-date.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { roundMoney } from "../money.js";
+import { invoiceDeletionClear } from "../purchase-invoice-status.js";
 import { findAccountByName } from "../account-resolution.js";
 import { resolveBundleStorePath } from "../accounting-rules.js";
 import { BookingGuard, RecoveredJournalRejectedError } from "../booking-guard.js";
@@ -136,6 +137,7 @@ export interface LimitedVatStatusPayload {
    * setting does and does not change.
    */
   settings_note?: string;
+  registration_check_error?: { code: "limited_vat_coverage_incomplete"; invoice_id?: number };
   /** Only for status `none`: foreign service candidates already in the books (read-only estimate). */
   registration_check?: {
     candidate_invoice_count: number;
@@ -276,10 +278,17 @@ async function buildStatus(api: ApiContext): Promise<LimitedVatStatusPayload> {
   let first: string | null = null;
   let count = 0;
   for (const invoice of invoices) {
-    if (invoice.status !== "CONFIRMED") continue;
+    if (invoice.status !== "CONFIRMED" || invoice.is_deleted === true) continue;
     const client = byId.get(invoice.clients_id);
     const decision = classifySupplier(client, stored.get(invoice.clients_id));
     if (decision.decision !== "counts" && decision.decision !== "unclassified") continue;
+    if (!invoiceDeletionClear(invoice)) {
+      return {
+        ...base,
+        registration_check_error: { code: "limited_vat_coverage_incomplete", invoice_id: invoice.id },
+        explanation: "Registration estimate unavailable. A candidate invoice has an invalid deletion flag. Verify it and refresh the status.",
+      };
+    }
     count += 1;
     const date = invoice.create_date;
     if (first === null || date < first) first = date;
@@ -478,6 +487,12 @@ async function loadMonthInputs(api: ApiContext, month: string, fresh: boolean): 
   const candidates = invoices
     .filter(invoice => isMonthCandidate(invoice, byId.get(invoice.clients_id), month))
     .sort((a, b) => a.create_date.localeCompare(b.create_date) || (a.id ?? 0) - (b.id ?? 0));
+  const ambiguous = candidates.find(invoice => !invoiceDeletionClear(invoice));
+  if (ambiguous) {
+    return { error: refuse("limited_vat_coverage_incomplete",
+      "A candidate has an invalid deletion flag. Verify the invoice and refresh the month before booking.",
+      { invoice_id: ambiguous.id }) };
+  }
   // Invoices dated in the month are always read; later ones (a prepayment in
   // the month may precede them) fill the remaining budget, earliest first.
   const inMonth = candidates.filter(invoice => invoice.create_date <= to);
@@ -489,7 +504,10 @@ async function loadMonthInputs(api: ApiContext, month: string, fresh: boolean): 
   const inputs: LimitedVatInvoiceInput[] = [];
   for (const candidate of read) {
     const invoice: PurchaseInvoice = await api.purchaseInvoices.get(candidate.id!);
-    if (invoice.status !== "CONFIRMED") continue;
+    if (!invoice || invoice.id !== candidate.id || invoice.status !== "CONFIRMED" || !invoiceDeletionClear(invoice)) {
+      return { error: refuse(fresh ? "plan_drift" : "limited_vat_invoice_changed",
+        "A listed invoice no longer matches a confirmed, live invoice. Refresh the month before booking.") };
+    }
     const payments: LimitedVatPayment[] = [];
     for (const transactionId of invoice.transactions ?? []) {
       const transaction = await api.transactions.get(transactionId);

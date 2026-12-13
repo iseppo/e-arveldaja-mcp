@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { makeAccount, makeJournal, makePosting } from "../__fixtures__/accounting.js";
 import { registerRunAccountingReportTool } from "./run-accounting-report.js";
+import { runWithToolProfile } from "../tool-profile.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { cache } from "../api/base-resource.js";
@@ -224,6 +225,22 @@ describe("run_accounting_report façade", () => {
     expect(result.mismatches[0].next_action).not.toContain("invalidate_transaction");
     expect(result.mismatches[0]).toMatchObject({ amount: 100, allocation_amount: 50, allocation_currency: "EUR" });
     expect(result.mismatches[0].next_action).toMatch(/manual review/i);
+  });
+
+  it.each(["guided", "guided-sales"] as const)("shows unverified payers without hidden repair tools in %s", async profile => {
+    const rows = [null, 11, 33].map((clients_id, i) => ({
+      id: 501 + i, status: "CONFIRMED", date: "2026-09-10", amount: 80, clients_id,
+      items: [{ relation_table: "purchase_invoices", relation_id: 800 + i, clients_id: i === 2 ? null : 22 }],
+    }));
+    const handler = setup(makeApi({ transactions: {
+      listAll: vi.fn().mockResolvedValue(rows), get: vi.fn(async (id: number) => rows[id - 501]),
+    } }));
+    const result = await runWithToolProfile(profile, () => handler({ report: "receipt_client_alignment" }));
+    expect(parse(result)).toMatchObject({
+      payer_missing_count: 1, payer_missing_transaction_ids: [501], invoice_client_missing: 1,
+      mismatch_count: 1, aligned_count: 0, mismatches: [{ next_action: expect.stringContaining("review") }],
+    });
+    expect(result.content[0]!.text).not.toMatch(/invalidate_transaction|confirm_transaction|update_sale_invoice|update_purchase_invoice/);
   });
 
   it("dispatches receipt_client_alignment and wraps the payer/invoice names and bank_account_name", async () => {

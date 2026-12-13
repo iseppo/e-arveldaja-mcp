@@ -103,7 +103,7 @@ function dropBookedReviewWarnings(warnings: string[], bookedRows: readonly Light
   }
 }
 
-function distributionContentKey(d: LightyearDistribution): string {
+export function distributionContentKey(d: LightyearDistribution): string {
   return JSON.stringify([d.date, d.type, d.ticker, d.isin, d.currency, d.gross_amount, d.fee, d.net_amount, d.tax_amount]);
 }
 
@@ -167,7 +167,7 @@ export function routeDistributionReviews(params: {
       contentsByDate.set(d.date, contents);
     }
     const journalsByDate = existing.journalCountByRefDate.get(reference) ?? new Map<string, number>();
-    const cleared = journalsByDate.size > 0 &&
+    const cleared = !existing.issues?.has(reference) && journalsByDate.size > 0 &&
       [...contentsByDate].every(([date, contents]) => journalsByDate.get(date) === contents.size) &&
       [...journalsByDate.keys()].every(date => contentsByDate.has(date)) &&
       refRows.every(d => !ownRefCandidates.has(d.row_index));
@@ -175,15 +175,20 @@ export function routeDistributionReviews(params: {
       clearedConflictRefs.add(reference);
       continue;
     }
-    warnings.push(distributionWarning(reference, fxReason("reference_conflict")));
+    warnings.push(distributionWarning(reference, fxReason("reference_conflict", existing.issues?.get(reference))));
     const ids = existing.idsByRef.get(reference) ?? [];
     if (ids.length > 0) for (const d of refRows) conflictCandidates.set(d.row_index, ids);
   }
-  const alreadyBooked = (d: LightyearDistribution) => existing.refs.has(d.reference) &&
+  const alreadyBooked = (d: LightyearDistribution) => existing.refs.has(d.reference) && !existing.issues?.has(d.reference) &&
     (!conflictedRefs.has(d.reference) || clearedConflictRefs.has(d.reference));
 
   const distributions = params.rows.map((d): LightyearDistribution => {
-    if (conflictedRefs.has(d.reference)) return { ...d, fx_review_reason: fxReason("reference_conflict") };
+    const issue = existing.issues?.get(d.reference);
+    if (conflictedRefs.has(d.reference)) return { ...d, fx_review_reason: fxReason("reference_conflict", issue) };
+    if (issue) {
+      conflictCandidates.set(d.row_index, existing.idsByRef.get(d.reference) ?? []);
+      return { ...d, fx_review_reason: fxReason("reference_journal_conflict", issue) };
+    }
     if (existing.refs.has(d.reference)) return d;
     if (ownRefCandidates.has(d.row_index)) {
       const mismatch = fxReason("reference_journal_date_mismatch");
@@ -198,7 +203,7 @@ export function routeDistributionReviews(params: {
   for (const d of distributions) {
     const reason = d.fx_review_reason;
     const ids = reviewCandidates.get(d.row_index);
-    if (ids && reason && (reason.code === "possible_existing_journal" || reason.code === "reference_journal_date_mismatch")) {
+    if (ids && reason && (reason.code === "possible_existing_journal" || reason.code === "reference_journal_date_mismatch" || reason.code === "reference_journal_conflict")) {
       warnings.push(`${distributionWarning(d.reference, reason)} Candidate journal id(s): ${ids.join(", ")}.`);
     } else if (reason?.code === "legacy_check_incomplete") {
       warnings.push(distributionWarning(d.reference, reason));
@@ -222,7 +227,7 @@ export function distributionManualResult(
   reviewCandidates?: ReadonlyMap<number, number[]>,
 ): Record<string, unknown> {
   const code = distribution.fx_review_reason?.code;
-  const candidates = code === "possible_existing_journal" || code === "reference_journal_date_mismatch" || code === "reference_conflict"
+  const candidates = code === "possible_existing_journal" || code === "reference_journal_date_mismatch" || code === "reference_conflict" || code === "reference_journal_conflict"
     ? reviewCandidates?.get(distribution.row_index)
     : undefined;
   return {
@@ -233,11 +238,28 @@ export function distributionManualResult(
   };
 }
 
-export function computeDistributionsProjection(params: DistributionsProjectionParams): DistributionsProjection {
+export function distributionPostings(dist: LightyearDistribution, params: Pick<DistributionsProjectionParams,
+  "broker_account" | "broker_dimension_id" | "income_account" | "interest_account" | "fund_distribution_account" | "reward_account" | "tax_account" | "fee_account">): LyPosting[] {
   const {
     broker_account, broker_dimension_id, income_account, interest_account,
     fund_distribution_account, reward_account, tax_account, fee_account,
   } = params;
+  const { net_eur: netEur, tax_eur: taxEur, fee_eur: feeEur, gross_eur: grossEur } = dist;
+  if (netEur === null || taxEur === null || feeEur === null || grossEur === null) return [];
+  const brokerDim = broker_dimension_id ? { accounts_dimensions_id: broker_dimension_id } : {};
+  const postings: LyPosting[] = [];
+  if (netEur > 0) postings.push({ accounts_id: broker_account, ...brokerDim, type: "D", amount: netEur });
+  if (taxEur > 0 && tax_account) postings.push({ accounts_id: tax_account, type: "D", amount: taxEur });
+  if (feeEur > 0) postings.push({ accounts_id: fee_account, type: "D", amount: feeEur });
+  const creditAccount = dist.type === "Reward" ? reward_account
+    : dist.type === "Interest" ? interest_account
+      : dist.type === "Distribution" ? fund_distribution_account
+        : income_account;
+  postings.push({ accounts_id: creditAccount, type: "C", amount: grossEur });
+  return postings;
+}
+
+export function computeDistributionsProjection(params: DistributionsProjectionParams): DistributionsProjection {
   const existingRefs = params.existing.refs;
   const warnings: string[] = [...params.seedWarnings];
   const { distributions, alreadyBooked, reviewCandidates } = routeDistributionReviews({
@@ -264,7 +286,6 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
     else { seenRefs.add(d.reference); newDist.push(d); }
   }
   const newSet = new Set(newDist.map(distribution => distribution.row_index));
-  const brokerDim = broker_dimension_id ? { accounts_dimensions_id: broker_dimension_id } : {};
 
   const commands: DistributionCommand[] = [];
   const manualResults: Array<Record<string, unknown>> = [];
@@ -279,15 +300,7 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
     const feeEur = dist.fee_eur;
     const grossEur = dist.gross_eur;
     if (netEur === null || taxEur === null || feeEur === null || grossEur === null) continue;
-    const postings: LyPosting[] = [];
-    if (netEur > 0) postings.push({ accounts_id: broker_account, ...brokerDim, type: "D", amount: netEur });
-    if (taxEur > 0 && tax_account) postings.push({ accounts_id: tax_account, type: "D", amount: taxEur });
-    if (feeEur > 0) postings.push({ accounts_id: fee_account, type: "D", amount: feeEur });
-    const creditAccount = dist.type === "Reward" ? reward_account
-      : dist.type === "Interest" ? interest_account
-        : dist.type === "Distribution" ? fund_distribution_account
-          : income_account;
-    postings.push({ accounts_id: creditAccount, type: "C", amount: grossEur });
+    const postings = distributionPostings(dist, params);
     const title = dist.ticker
       ? `Lightyear tulu: ${dist.ticker} (${dist.isin})`
       : `Lightyear tulu: ${dist.type === "Reward" ? "boonus" : "intress"}`;

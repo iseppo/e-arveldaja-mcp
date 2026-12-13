@@ -47,7 +47,9 @@ import { toUtcDay } from "./date-utils.js";
  * verifies ambiguous create/confirm outcomes without retrying a POST.
  */
 
-export type DocNamespace = "FX" | "LY" | "LY-FX" | "DIV" | "YEC" | "PKM";
+const DOC_PREFIX = { FX: "FX:", LY: "LY:", "LY-FX": "LY-FX:", DIV: "DIV-", YEC: "YEC:", PKM: "PKM-" } as const;
+export type DocNamespace = keyof typeof DOC_PREFIX;
+const namespaces = Object.keys(DOC_PREFIX) as DocNamespace[];
 
 export interface DocKey {
   ns: DocNamespace;
@@ -57,10 +59,8 @@ export interface DocKey {
 
 /** "FX:123" / "LY:OR-EVN9C76R7A" */
 export function formatDocNumber(key: DocKey): string {
-  return key.ns === "DIV" || key.ns === "PKM" ? `${key.ns}-${key.id}` : `${key.ns}:${key.id}`;
+  return DOC_PREFIX[key.ns] + key.id;
 }
-
-const KNOWN_NAMESPACES: readonly DocNamespace[] = ["FX", "LY", "LY-FX"];
 
 /**
  * Parse a raw `document_number` into a DocKey, or `undefined` when it does not
@@ -71,15 +71,11 @@ const KNOWN_NAMESPACES: readonly DocNamespace[] = ["FX", "LY", "LY-FX"];
  */
 export function parseDocNumber(raw: string | null | undefined): DocKey | undefined {
   if (typeof raw !== "string") return undefined;
-  if (raw.startsWith("DIV-") && raw.length > 4) return { ns: "DIV", id: raw.slice(4) };
-  if (raw.startsWith("PKM-") && raw.length > 4) return { ns: "PKM", id: raw.slice(4) };
-  const sep = raw.indexOf(":");
-  if (sep <= 0) return undefined;
-  const ns = raw.slice(0, sep);
-  const id = raw.slice(sep + 1);
-  if (id === "") return undefined;
-  if (!(KNOWN_NAMESPACES as readonly string[]).includes(ns)) return undefined;
-  return { ns: ns as DocNamespace, id };
+  for (const ns of namespaces) {
+    const prefix = DOC_PREFIX[ns];
+    if (raw.startsWith(prefix) && raw.length > prefix.length) return { ns, id: raw.slice(prefix.length) };
+  }
+  return undefined;
 }
 
 export interface ExistingArtifact {

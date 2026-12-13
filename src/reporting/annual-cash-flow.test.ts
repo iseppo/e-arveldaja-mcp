@@ -145,12 +145,11 @@ describe("auditable indirect cash flow", () => {
     expect(result.investing.net).toBe(-50); expect(result.financing.net).toBe(20);
     expect(result.operating_bridge.adjusted_total).toBe(-10); expect(result.operating_bridge.difference).toBe(0);
   });
-  it("keeps unsupported operating bridge coverage visible",()=>{
-    // An explicit operating rule on an account outside the working-capital
-    // bridge (here 28xx) leaves a visible gap; 22xx is now bridged (M3).
-    const result=calculate([j(14,[p(1020,"D",100),p(2810,"C",100)])],{categoryRule:(id:number)=>id===2810?"operating":undefined});
-    expect(result.operating_bridge.adjusted_total).toBe(0); expect(result.operating_bridge.direct_operating_cash).toBe(100);
-    expect(result.operating_bridge.difference).toBe(-100); expect(result.status).toBe("requires_review");
+  it.each([2110,2810,1100,2900])("uses the operating override for %s throughout the bridge",account=>{
+    const result=calculate([j(13,[p(5990,"D",100),p(account,"C",100)]),j(14,[p(account,"D",100),p(1020,"C",100)])],
+      {categoryRule:(id:number)=>id===account?"operating":undefined});
+    expect(result.operating_bridge).toMatchObject({adjusted_total:-100,direct_operating_cash:-100,difference:0});
+    expect(result.status).toBe("complete");
   });
   it("retains zero-net unknown gross exposure",()=>{
     const result=calculate([j(15,[p(1020,"D",100),p(9999,"C",100)]),j(16,[p(1020,"C",100),p(9999,"D",100)])]);

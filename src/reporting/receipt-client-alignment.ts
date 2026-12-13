@@ -71,6 +71,8 @@ export interface ReceiptClientAlignmentCore {
   readonly aligned_count: number;
   /** Invoice links whose invoice carries no client, so nothing can be compared. */
   readonly invoice_client_missing: number;
+  /** One entry per invoice-linked transaction, irrespective of how many invoices it pays. */
+  readonly payer_missing_transaction_ids: readonly number[];
   /** Transaction ids of mismatches whose registration journal was not found. */
   readonly journal_not_found: readonly number[];
   readonly warnings: readonly string[];
@@ -87,15 +89,19 @@ export interface ComputeReceiptClientAlignmentInput {
    * the guidance names only the purchase tool — same gating as aging/month_end.
    */
   readonly enableSales?: boolean;
+  readonly visibleTool?: (tool: string) => boolean;
 }
 
-function repairAction(transactionId: number, links: ReadonlyArray<{ item: TransactionItem }>): string {
+function repairAction(transactionId: number, links: ReadonlyArray<{ item: TransactionItem }>, visible: (tool: string) => boolean): string {
   const validId = (id: number | null | undefined) => id != null && Number.isSafeInteger(id) && id > 0;
   if (!validId(transactionId) || links.some(({ item }) => !validId(item.clients_id) || !validId(item.relation_id))) {
     return "Manual review required. Verify every linked invoice and its client before changing the transaction.";
   }
   if (new Set(links.map(({ item }) => item.clients_id)).size > 1) {
     return "Manual review required. These invoices have different clients. Keep the existing registration until an accountant has planned how to split the payment by client.";
+  }
+  if (!visible("invalidate_transaction") || !visible("confirm_transaction")) {
+    return `Manual review required. Compare transaction ${transactionId} with its linked invoices. Have the accountant verify the payer and allocations before correcting the registration in e-arveldaja.`;
   }
   return `invalidate_transaction ${transactionId}; then confirm_transaction ${transactionId} with the same distributions and reassign_client_to_invoice: true`;
 }
@@ -114,6 +120,8 @@ export function computeReceiptClientAlignment(
   input: ComputeReceiptClientAlignmentInput,
 ): ReceiptClientAlignmentCore {
   const enableSales = input.enableSales !== false;
+  const visible = input.visibleTool ?? (() => true);
+  const payerMissing: number[] = [];
   const mismatches: ReceiptClientMismatchRow[] = [];
   const journalNotFound: number[] = [];
   let scanned = 0;
@@ -132,14 +140,15 @@ export function computeReceiptClientAlignment(
     const links = enableSales ? allLinks : allLinks.filter(link => link.invoiceType === "purchase_invoice");
     if (links.length === 0) continue;
     invoiceLinked += 1;
-    const nextAction = repairAction(tx.id!, allLinks);
+    const nextAction = repairAction(tx.id!, allLinks, visible);
 
-    const payerId = tx.clients_id ?? null;
+    const payerId = tx.clients_id != null && Number.isSafeInteger(tx.clients_id) && tx.clients_id > 0 ? tx.clients_id : null;
+    if (payerId === null) payerMissing.push(tx.id!);
     let journalLookedUp = false;
     let journalId: number | null = null;
 
     for (const { item, invoiceType } of links) {
-      const invoiceClientId = item.clients_id ?? null;
+      const invoiceClientId = item.clients_id != null && Number.isSafeInteger(item.clients_id) && item.clients_id > 0 ? item.clients_id : null;
       if (invoiceClientId === null) invoiceClientMissing += 1;
       if (invoiceClientId === null || payerId === null) continue;
       if (invoiceClientId === payerId) {
@@ -177,9 +186,15 @@ export function computeReceiptClientAlignment(
   }
 
   const warnings: string[] = [];
+  if (payerMissing.length) {
+    warnings.push(`${payerMissing.length} invoice-linked transaction(s) have no payer client ID. Check the bank statement and the linked invoice before correcting anything. These links are unverified.`);
+  }
   if (invoiceClientMissing > 0) {
-    const repairTools = enableSales ? "update_sale_invoice / update_purchase_invoice" : "update_purchase_invoice";
-    warnings.push(`${invoiceClientMissing} invoice link(s) have no client on the invoice, so the receipt cannot be checked against a client sub-ledger. Set the client on the invoice (${repairTools}) and re-run.`);
+    const repairTools = enableSales ? ["update_sale_invoice", "update_purchase_invoice"] : ["update_purchase_invoice"];
+    const guidance = repairTools.every(visible)
+      ? `Set the client on the invoice (${repairTools.join(" / ")}) and re-run.`
+      : "Ask the accountant to check the client on the invoice in e-arveldaja and run the report again.";
+    warnings.push(`${invoiceClientMissing} invoice link(s) have no client on the invoice, so the receipt cannot be checked against a client sub-ledger. ${guidance}`);
   }
 
   return {
@@ -188,6 +203,7 @@ export function computeReceiptClientAlignment(
     mismatches,
     aligned_count: alignedCount,
     invoice_client_missing: invoiceClientMissing,
+    payer_missing_transaction_ids: payerMissing,
     journal_not_found: journalNotFound,
     warnings,
   };

@@ -49,6 +49,7 @@ import {
   indexJournalsByDay,
   matchJournalsByRef,
   resolveExistingRefs,
+  checkExistingReferences,
   type LightyearRefLookup,
 } from "../lightyear/journal-matching.js";
 import {
@@ -56,14 +57,16 @@ import {
   conflictsWithLoggedEvent,
   deletedCheckpointFailure,
   defaultUsdPoolStore,
+  eventExpectation,
   eventJournalGuidance,
   insertPoolEvent,
   lightyearAccountFromFileName,
+  gainsAccountConflict,
+  poolCandidateGuidance,
   poolConnectionIdentity,
   poolKeyId,
   poolRecordsFor,
   poolStateAtEnd,
-  recoverUsdPoolIntents,
   replayUsdOpening,
   statementPeriodFromFileName,
   USD_POOL_REVIEW_MESSAGES,
@@ -117,6 +120,7 @@ import {
   distributionSourceFields,
   findConflictedDistributionReferences,
   routeDistributionReviews,
+  distributionContentKey,
   type DistributionCommand,
   type DistributionsProjection,
 } from "../lightyear/distribution-projection.js";
@@ -169,8 +173,8 @@ import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-revi
 import { planLightyearDistributions } from "../lightyear/distribution-planner.js";
 import { distributionsFingerprint, distributionsReviewCommands } from "../lightyear/distribution-review.js";
 import { isStrictDate } from "../strict-date.js";
-import { loadPoolRecords, poolHoldsForOrdinaryRows, statementEventHold } from "../lightyear/pool-records.js";
-import { statementPoolEvents } from "../lightyear/statement-events.js";
+import { loadPoolRecords, poolHoldsForOrdinaryRows, recoverPoolRecords, statementEventHold } from "../lightyear/pool-records.js";
+import { statementPoolEvents, toPoolStatementRows } from "../lightyear/statement-events.js";
 import { statementCoversPoolSince } from "../lightyear/trade-valuation.js";
 
 const MAX_CSV_SIZE = LIGHTYEAR_MAX_CSV_SIZE;
@@ -409,7 +413,7 @@ export async function loadPendingDuplicateJournals(
         }
       }
       if (retryCandidates.size) {
-        const recovered = await withUsdPoolLock(key, store, () => recoverUsdPoolIntents(api, store, key, retryCandidates));
+        const recovered = await withUsdPoolLock(key, store, () => recoverPoolRecords(api, store, key, retryCandidates));
         if (!recovered.ok) for (const number of retryCandidates.keys()) unresolved.add(number);
       }
     }
@@ -675,10 +679,7 @@ async function commitPoolEvent<C>(api: ApiContext, pool: LightyearPoolExecution<
     pool.store.upsert([{ ...event, state: "intent", journal_id: journalId, recorded_at: new Date().toISOString() }]);
     api.journals.invalidateListCache();
     const journal = await api.journals.get(journalId);
-    if (checkJournalDetail(journal, {
-      journal_id: journalId, document_number: event.document_number, effective_date: event.effective_date,
-      postings: event.postings, broker: { key: pool.key, netCents: event.journal_broker_net_cents }, registration: "either",
-    }) !== "ok") {
+    if (checkJournalDetail(journal, eventExpectation(event, journalId, "either")) !== "ok") {
       pool.notes.push(`usd_pool_commit_deferred: journal ${journalId} (${event.document_number}) failed readback verification. The pool stays blocked until recovery verifies it.`);
       return false;
     }
@@ -766,8 +767,11 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
       const postings = canonicalPoolPostings(command.postings);
       // The approved effective date is bound too: a journal moved to another day no longer matches (review 2026-11-01 #4).
       const effectiveDate = pending?.source_evidence ? {} : { effective_date: command.date };
+      const methodPoolBuy = (pending?.kind === "buy_relief" && command.reporting_method !== undefined) ||
+        (!!pending && (!!command.cost_basis || !!command.conversion_reference));
       const poolEvent = pending && {
         ...pending, postings, ...effectiveDate,
+        ...(methodPoolBuy ? { trade_title: command.title } : {}),
         ...(pending.checkpoint ? { checkpoint: { ...pending.checkpoint, postings, ...effectiveDate } } : {}),
       };
       if (poolEvent && poolEvent.kind !== "revaluation" && typeof poolEvent.source_digest !== "string") {
@@ -802,11 +806,10 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
       const reservationFailed = new Error("Unable to reserve Lightyear journal");
       const tradeChanged = new Error("Lightyear orders changed before creation");
       const refs = orderRefs(command);
-      const methodPoolBuy = (poolEvent?.kind === "buy_relief" && command.reporting_method !== undefined) ||
-        (!!poolEvent && (!!command.cost_basis || !!command.conversion_reference));
       let monthlyEvents: ReturnType<typeof reserveMonthlyEvents> | undefined;
       let trade: TradeHistoryRow | undefined;
       let reserved = false;
+      let poolPostAllowed = false;
       let outcome;
       try {
         outcome = await guard.createJournalOnce(
@@ -846,6 +849,7 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
                   try { trade = reserveTrade(command, postings); } catch { throw reservationFailed; }
                   if (!trade) throw reservationFailed;
                 }
+                poolPostAllowed = true;
                 return;
               }
               let hold;
@@ -894,6 +898,11 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
           createdByIndex.set(index, { status: "failed" });
           return { outcome: "failed", error_code: error === historyChanged ? "usd_pool_history_changed" : "usd_pool_unavailable", mutation_occurred: false };
         }
+        if (poolEvent && params.pool && !poolPostAllowed) {
+          dropPoolIntent(params.pool, poolEvent);
+          createdByIndex.set(index, { status: "failed" });
+          return { outcome: "failed", error_code: "lightyear_journal_lookup_failed", mutation_occurred: false };
+        }
         const rejection = definitiveCreateRejection(error);
         if (!rejection) throw error;
         // Nothing was written: the intent goes with it.
@@ -907,7 +916,12 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
       if (outcome.status === "duplicate") {
         // A number alone cannot prove which orders this journal covers.
         // Only a fresh inspection may associate it with the reviewed month.
-        if (command.monthly || command.mixed || command.cost_basis || command.reporting_method || command.conversion_reference || methodPoolBuy) return { outcome: "failed", error_code: "duplicate_appeared", mutation_occurred: false };
+        if (command.monthly || command.mixed || command.cost_basis || command.reporting_method || command.conversion_reference || methodPoolBuy) {
+          // BookingGuard found the duplicate before reserving a trade or sending POST.
+          if (poolEvent && params.pool) dropPoolIntent(params.pool, poolEvent);
+          createdByIndex.set(index, { status: "failed" });
+          return { outcome: "failed", error_code: "duplicate_appeared", mutation_occurred: false };
+        }
         createdByIndex.set(index, { journal_id: outcome.journal_id, status: "duplicate" });
         // A journal that appeared after `prepare` holds this command's pool intent: it counts only when it is
         // exactly the approved one (read back and committed); otherwise the intent stays and later commands stop.
@@ -1963,16 +1977,19 @@ export function registerLightyearTools(
         );
         if (typeof monthly === "string") return { error: planErrorResult("lightyear_monthly_review", monthly) };
         const sourceSnapshots: FileInputSnapshot[] = statementSnapshot ? [statementSnapshot] : [];
-        let gainsRows: CapitalGainsRow[] | null = null;
-        if (gainsSource) {
-          const gainsSnapshot = await readCsvSnapshot(gainsSource, FILE_REFERENCE_OPERATIONS.lightyearGains, runtimeSafetyContext, bindings[1]);
-          sourcePaths.push(planBoundFileReference(gainsSource, gainsSnapshot, FILE_REFERENCE_OPERATIONS.lightyearGains));
-          gainsRows = parseCapitalGains(gainsSnapshot.text());
-          sourceSnapshots.push(gainsSnapshot);
-        }
         const keyResolution = resolveLightyearPoolKey(api, statementSnapshot, file_path, lightyear_account, broker_account, broker_dimension_id);
         if (!keyResolution.ok) {
           return { error: toolError({ error: keyResolution.error, category: "invalid_arguments", retry: "never", mutation_occurred: false }) };
+        }
+        let gainsRows: CapitalGainsRow[] | null = null;
+        if (gainsSource) {
+          const gainsSnapshot = await readCsvSnapshot(gainsSource, FILE_REFERENCE_OPERATIONS.lightyearGains, runtimeSafetyContext, bindings[1]);
+          if (gainsAccountConflict(gainsSnapshot.canonicalPath() ?? capital_gains_file, keyResolution.key?.lightyear_account)) {
+            return { error: toolError({ error: "The capital gains file names another Lightyear account. Select the matching export.", category: "invalid_arguments", retry: "never", mutation_occurred: false }) };
+          }
+          sourcePaths.push(planBoundFileReference(gainsSource, gainsSnapshot, FILE_REFERENCE_OPERATIONS.lightyearGains));
+          gainsRows = parseCapitalGains(gainsSnapshot.text());
+          sourceSnapshots.push(gainsSnapshot);
         }
         const { projection, fxOutcomes, guard } = await planLightyearTrades({
           api, store: usdPoolStore, verifyMixedHistory, rows, gainsRows, reporting_method, cost_basis, skipSet, fundingTickers, poolKey: keyResolution.key,
@@ -2021,6 +2038,39 @@ export function registerLightyearTools(
           .find(posting => posting.accounts_id === investment_account);
         bindPriorHistory(projection.commands, evidence, projection.cost_basis, keyResolution.key?.lightyear_account,
           investment_account, investment?.accounts_dimensions_id ?? investment_dimension_id);
+        // A duplicate-only preview skips pool valuation. Resolve a pending trade
+        // before the method check would reject its as-yet unbound journal.
+        const key = keyResolution.key;
+        if (isDryRun && key && projection.duplicates.length) {
+          const candidates = new Map<string, Journal>();
+          try {
+            tradeHistory.reset();
+            const history = tradeHistory.read() ?? [];
+            const pending = new Set(history.filter(row => row.journal_id === null).map(row => row.reference));
+            // Trade readback may have saved an ID before the pool commit.
+            usdPoolStore.reset();
+            const intents = poolRecordsFor(usdPoolStore.read() ?? [], key).intents;
+            const bound = new Set(history.map(row => row.reference));
+            for (const event of intents) if (bound.has(event.ref) && !event.mixed_title) pending.add(event.ref);
+            for (const { reference, date } of projection.duplicates) {
+              if (!pending.has(reference)) continue;
+              const number = "LY:" + reference;
+              const matches = matchJournalsByRef(evidence, [{ reference, date }]);
+              if (matches.length > 1) return { error: planErrorResult("lightyear_trade_history_review",
+                poolCandidateGuidance(matches.map(match => match.journal.id))) };
+              const candidate = matches[0]?.journal;
+              if (candidate?.document_number?.trim() === number) candidates.set(number, candidate);
+            }
+            if (candidates.size) {
+              const recovered = await withUsdPoolLock(key, usdPoolStore, () =>
+                recoverPoolRecords(api, usdPoolStore, key, candidates, toPoolStatementRows(rows)));
+              if (!recovered.ok) return { error: planErrorResult("lightyear_trade_history_review", recovered.detail ?? USD_POOL_REVIEW_MESSAGES[recovered.code]) };
+            }
+          } catch (error) {
+            if (error instanceof LockBusyError) return previewLockFailure(error);
+            return { error: planErrorResult("lightyear_trade_history_review", USD_POOL_REVIEW_MESSAGES.usd_pool_unavailable) };
+          }
+        }
         const hold = tradeHistoryHold(projection.commands, evidence, usdPoolStore, { duplicates: projection.duplicates, reporting_method });
         if (hold) return { error: planErrorResult("lightyear_trade_history_review", hold) };
         const register = monthly_register && reporting_method ? buildMonthlyRegister(
@@ -2235,6 +2285,9 @@ export function registerLightyearTools(
         const lookups = distributions.map(d => ({ reference: d.reference, date: d.date }));
         const outWarnings = [...warnings];
         const existing = resolveExistingRefs(journals, lookups);
+        const distinct = new Map(distributions.map(d => [JSON.stringify([d.reference, distributionContentKey(d)]), d]));
+        existing.issues = await checkExistingReferences(api, journals, existing,
+          [...distinct.values()].map(d => ({ reference: d.reference, date: d.date, cash: null })), { broker_account, broker_dimension_id });
         const conflictedRefs = findConflictedDistributionReferences(distributions);
         const ownRefCandidates = findDistributionOwnRefMismatches(indexJournalsByDay(journals), distributions, existing, conflictedRefs);
         const routed = routeDistributionReviews({
@@ -2538,6 +2591,9 @@ export function registerLightyearTools(
         if (!keyResolution.ok) return { error: invalid(keyResolution.error) } as const;
         if (keyResolution.key === null) return { error: invalid(USD_POOL_REVIEW_MESSAGES.usd_pool_account_unknown) } as const;
         const key = keyResolution.key;
+        if (gainsAccountConflict(gainsSnapshot?.canonicalPath() ?? capital_gains_file, key.lightyear_account)) {
+          return { error: invalid("The capital gains file names another Lightyear account. Select the matching export.") } as const;
+        }
         const fxOutcomes = frozen ?? await resolveFrozenFxOutcomes([fxOutcomeKey("USD", as_of)], deps.ecb);
         const outcome = replayFrozenFx(fxOutcomes, "USD", as_of);
         const done = (evaluation: FxRevaluationEvaluation) => ({ snapshot, gainsSnapshot, key, fxOutcomes, evaluation }) as const;

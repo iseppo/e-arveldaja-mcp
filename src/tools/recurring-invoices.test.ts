@@ -4,6 +4,7 @@ import { computeRecurringClone, registerRecurringInvoiceTools, type RecurringInv
 import { canonicalBusinessText } from "../mcp-json.js";
 import { parseMcpResponse, parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
+import { saleCreateIntent, saleCreateRecoveryFor, saleLedgerScope } from "../sales/create-recovery.js";
 
 function buildSaleInvoice(overrides: Record<string, unknown> = {}) {
   return {
@@ -64,13 +65,15 @@ function setupRecurringTool(options: {
     },
   } as any;
 
-  registerRecurringInvoiceTools(server, api, createTestRuntimeSafetyContext());
+  const runtime = createTestRuntimeSafetyContext();
+  registerRecurringInvoiceTools(server, api, runtime);
 
   const registration = server.registerTool.mock.calls.find((call: unknown[]) => call[0] === "create_recurring_sale_invoices");
   if (!registration) throw new Error("Tool was not registered");
 
   return {
     server,
+    runtime,
     api,
     // Legacy clone-behavior tests execute an approved preview automatically;
     // recurring-invoices-plan.test.ts calls the raw handler to test the gate.
@@ -84,6 +87,24 @@ function setupRecurringTool(options: {
 }
 
 describe("recurring invoices tool", () => {
+  it("reports the exact pending clone even after another client's same-day pending invoice", async () => {
+    const date = "2026-02-01";
+    const clone = buildSaleInvoice({ id: 999, create_date: date, status: "PROJECT",
+      notes: "RECURRING_SOURCE_INVOICE:1:TARGET_DATE:2026-02-01" });
+    const { api, runtime, handler } = setupRecurringTool({ listAllInvoices: [buildSaleInvoice(), clone] });
+    const recovery = await saleCreateRecoveryFor(runtime).withLock(await saleLedgerScope(runtime, api), async session => {
+      const plain = saleCreateIntent({ clients_id: 10, create_date: date });
+      session.markIndeterminate(session.reserve(plain), { clientsId: 10, intent: plain });
+      const recurring = saleCreateIntent({ clients_id: 20, create_date: date }, "1:2026-02");
+      return session.markIndeterminate(session.reserve(recurring), { clientsId: 20, intent: recurring }).publicContext;
+    });
+    const response = await handler({ source_month: "2026-01", target_date: date, target_journal_date: date, dry_run: true });
+    expect(parseToolPayload<RecurringInvoicePayload>(response.content[0]!.text)).toMatchObject({
+      results: [{ status: "indeterminate", existing_id: 999, retry: "never", recovery: { marker: recovery.marker } }],
+    });
+    expect(api.saleInvoices.create).not.toHaveBeenCalled();
+  });
+
   it("rejects impossible target dates at the schema boundary", () => {
     const { server } = setupRecurringTool();
     const registration = server.registerTool.mock.calls.find(([name]: [string]) => name === "create_recurring_sale_invoices");

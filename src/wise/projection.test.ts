@@ -325,6 +325,80 @@ describe("Wise card payment split across two balances (same ID)", () => {
   const datedEurLeg = (date: string, amount: string, fee = "0", direction = "OUT") =>
     `CARD_TRANSACTION-9101,COMPLETED,${direction},"${date} 10:00:00","${date} 10:00:01",${fee},EUR,,,"Test OÜ",${amount},EUR,"Hoster",${amount},EUR,1,,,"Test Person","Software",`;
 
+  const numbered = ["50.00", "25.00"].map(amount => datedEurLeg("2026-07-05", amount, "1.20"));
+  it("holds the missing fee when only the second of two stored mains is exported", () => {
+    const ledger = ledgerOf(project(rowsOf(numbered), []).commands);
+    const mains = [ledger[0]!, ledger[2]!];
+    const partial = project(rowsOf([numbered[1]!]), mains);
+    expect(partial.commands).toEqual([]);
+    expect(partial.ownershipReviews[0]?.reason).toMatch(/complete.*statement/i);
+    const full = project(rowsOf([...numbered].reverse()), mains);
+    expect(full.commands.map(command => command.wise_id)).toEqual([
+      "FEE:CARD_TRANSACTION-9101:EUR-2", "FEE:CARD_TRANSACTION-9101:EUR-1",
+    ]);
+  });
+
+  it("keeps a legacy plain main paired with its new fee on the next full replay", () => {
+    const main = stored(1, "WISE:CARD_TRANSACTION-9101", 50);
+    const retry = project(rowsOf(numbered), [main]);
+    expect(created(retry)).toEqual(["fee_create_and_confirm:1.2 EUR", "main_create:25 EUR", "fee_create_and_confirm:1.2 EUR"]);
+    const replay = project(rowsOf([...numbered].reverse()), [main, ...ledgerOf(retry.commands, 2)]);
+    expect(replay.skipped.filter(entry => entry.kind === "already_imported")).toHaveLength(4);
+  });
+
+  it.each([0, 1])("reserves stored suffixes across permutations and complete replay (stored index %i)", index => {
+    const ledger = ledgerOf(project(rowsOf(numbered), []).commands);
+    const remaining = ledger.slice(index * 2, index * 2 + 2);
+    for (const csv of permutations(numbered)) {
+      for (const prior of permutations(remaining)) {
+        const out = project(rowsOf(csv), prior);
+        const missing = `CARD_TRANSACTION-9101:EUR-${2 - index}`;
+        expect(out.commands.map(command => [command.wise_id, command.booked_amount])).toEqual([
+          [missing, index ? 50 : 25], [`FEE:${missing}`, 1.2],
+        ]);
+        const replay = project(rowsOf([...csv].reverse()), [...prior, ...ledgerOf(out.commands, 10)]);
+        expect(replay.commands).toEqual([]);
+        expect(replay.skipped.filter(entry => entry.kind === "already_imported")).toHaveLength(4);
+      }
+    }
+  });
+
+  it("holds equal fees without a unique paired main and explains the check", () => {
+    const rows = rowsOf(numbered);
+    const fee = ledgerOf(project(rows, []).commands)[1]!;
+    const out = project(rows, [fee]);
+    expect(out.commands).toEqual([]);
+    expect(out.ownershipReviews).toHaveLength(2);
+    expect(out.ownershipReviews[0]?.reason).toMatch(/complete.*statement/i);
+  });
+
+  it("holds an unmatched numbered amount even if one of two legs is left", () => {
+    const rows = rowsOf(numbered);
+    const ledger = ledgerOf(project(rows, []).commands);
+    const out = project(rows, [ledger[0]!, { ...ledger[2]!, amount: 99 }]);
+    expect(out.commands).toEqual([]);
+    expect(out.ownershipReviews.some(review => review.code === "wise_legacy_leg_ambiguous")).toBe(true);
+  });
+
+  it.each(["", ":EUR", ":EUR-1"])("holds a conflicting amount in a partial export even for tag suffix '%s'", suffix => {
+    const out = project(rowsOf([numbered[1]!]), [
+      stored(1, `WISE:CARD_TRANSACTION-9101${suffix}`, 50),
+      stored(2, `WISE:FEE:CARD_TRANSACTION-9101${suffix}`, 1.2),
+    ]);
+    expect(out.commands).toEqual([]);
+    expect(out.ownershipReviews.map(r => r.code)).toEqual(["wise_legacy_leg_ambiguous"]);
+  });
+
+  it("holds the split when a numbered transaction lacks the amount needed to pair it", () => {
+    const rows = rowsOf(numbered);
+    const ledger = ledgerOf(project(rows, []).commands);
+    const incomplete = { ...ledger[0]! };
+    Reflect.deleteProperty(incomplete, "amount");
+    const out = project(rows, [incomplete, ledger[1]!]);
+    expect(out.commands).toEqual([]);
+    expect(out.ownershipReviews.map(r => r.code)).toEqual(["wise_legacy_leg_ambiguous", "wise_legacy_leg_ambiguous"]);
+  });
+
   it("a leg the date filter dropped still counts: the other leg's stored row does not hide the leg exported now", () => {
     const all = rowsOf([datedEurLeg("2026-04-01", "12.00"), datedEurLeg("2026-04-02", "33.23")]);
     // A ledger written when only the first leg was in range (plain tag).
@@ -1477,6 +1551,7 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
         });
 
         it.each([0, 1])("leg %i exported alone: its fee is held, not created (Astra verify3 M2)", index => {
+          expect(feeCreates(run([legs[index]!], registrations, { existingTx }))).toEqual([]);
           const output = run([legs[index]!], [...registrations, fee1, fee2], { existingTx });
           expect(feeCreates(output)).toEqual([]);
           expect(held(output)).toEqual([[762, 763]]);

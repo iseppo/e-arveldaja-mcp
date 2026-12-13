@@ -56,7 +56,7 @@ import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { countedNamedNumbers, describeInvoiceState, invoiceLabel, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, type MatchCandidate } from "./match-score.js";
-import { hasMeaningfulComparableAmount, resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
+import { resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
 import {
   COUNTERPARTY_IBAN_NOT_REGISTERED,
   ONE_SIDED_MIN_CONFIDENCE,
@@ -1034,10 +1034,37 @@ export async function executeExactConfirm(
 
 // === Inter-account transfers =================================================
 
+function requiresCurrencyReview(a: Transaction, b: Transaction): boolean {
+  return transactionCurrency(a) !== transactionCurrency(b) || !sameAmountToTheCent(a.amount, b.amount);
+}
+
+const currencyReviewReason = "The transfer legs differ in currency or nominal amount. A shared EUR value alone cannot prove the distribution. Confirm inline with the correct per-account amounts.";
+
+// Every claimant is measured against the same journal, even if an earlier
+// matching phase has already consumed or held it. A damaged marker can veto
+// a delete, never authorize one.
+function competingMirrors(
+  pending: Transaction[], row: Transaction, target: number, amountEur: number,
+  journalDate: string, maxGap: number, lookups: InterAccountMatchLookups,
+  cache: Map<number, OneSidedInference>,
+): Transaction[] {
+  const day = toUtcDay(journalDate);
+  return pending.filter(other => {
+    if (other.id === row.id || other.accounts_dimensions_id !== row.accounts_dimensions_id ||
+      Math.abs(toUtcDay(other.date) - day) > maxGap * 86_400_000) return false;
+    const damaged = hasUnverifiableCamtMarker(other);
+    const claim = damaged ? unverifiedMarkerTransferClaim(other, lookups) : inferOneSidedTransfer(other, lookups, cache);
+    if (claim?.targetDimension !== target && !claim?.ambiguousTargetDimensions?.includes(target)) return false;
+    if (damaged) return sameAmountToTheCent(comparableTransactionAmount(other), amountEur);
+    const resolved = resolveOneSidedTransferAmount(other);
+    return resolved.ok && sameAmountToTheCent(resolved.amountEur, amountEur);
+  });
+}
+
 export async function runInterAccountMatching(
   api: ApiContext,
   input: InterAccountInput,
-  opts?: { fresh?: boolean },
+  opts?: { fresh?: boolean; pendingAtMatch?: Map<number, ReturnType<typeof snapshotBankTransaction>> },
 ): Promise<InterAccountMatchResult> {
   const maxGap = validateInterAccountDateGap(input.maxDateGap);
   const target_accounts_dimensions_id = input.targetAccountsDimensionsId;
@@ -1061,6 +1088,9 @@ export async function runInterAccountMatching(
     api.readonly.getInvoiceInfo(),
   ]);
   const unconfirmed = await loadPendingTransactions(api, listedTx);
+  if (opts?.pendingAtMatch) {
+    for (const tx of unconfirmed) opts.pendingAtMatch.set(tx.id!, snapshotBankTransaction(tx));
+  }
   const allTx = new Map(unconfirmed.map(tx => [tx.id!, tx]));
   const companyName = normalizeCompanyName(invoiceInfo.invoice_company_name ?? "");
 
@@ -1224,17 +1254,17 @@ export async function runInterAccountMatching(
   }
 
   // --- Phase 1: C↔D pair matching ---
+  // Select against the full snapshot. Consuming even a single incoming row
+  // during selection can hide a later instruction conflict or a tie.
+  type PairChoice = { confidence: number; reasons: string[]; comparableAmount: number };
+  const choices: Array<{ txOut: Transaction; bestCandidate: PairChoice & { txIn: Transaction } }> = [];
+  const incomingClaims = new Map<number, number>();
   for (let i = 0; i < outgoing.length; i++) {
     const txOut = outgoing[i]!;
     if (!txOut.id || consumedTxIds.has(txOut.id)) continue;
     await reportProgress(i, outgoing.length);
 
-    const candidates: Array<{
-      txIn: Transaction;
-      confidence: number;
-      reasons: string[];
-      comparableAmount: number;
-    }> = [];
+    const candidates: Array<PairChoice & { txIn: Transaction }> = [];
 
     for (const txIn of incoming) {
       if (!txIn.id || consumedTxIds.has(txIn.id)) continue;
@@ -1273,8 +1303,8 @@ export async function runInterAccountMatching(
     // Payment instruction id (LHV Refs/InstrId = the Wise reference's "/<id>"
     // suffix): identity evidence only among candidates that already pass every
     // amount/date/account guard. It breaks a same-confidence tie when exactly
-    // one tied candidate carries it, and sends the row to review when the sole
-    // top candidate is not the one it names; it never adds a candidate.
+    // one tied candidate carries it. If none of the top candidates is named,
+    // hold both the leaders and every named candidate, even on a tie.
     const instructionId = camtInstructionIdOf(txOut);
     const instructionMatches = instructionId === undefined
       ? []
@@ -1283,21 +1313,23 @@ export async function runInterAccountMatching(
       const tiedMatches = topCandidates.filter(candidate => instructionMatches.includes(candidate));
       if (topCandidates.length > 1 && tiedMatches.length === 1) {
         topCandidates = tiedMatches;
-      } else if (topCandidates.length === 1 && tiedMatches.length === 0) {
+      } else if (tiedMatches.length === 0) {
         const named = instructionMatches.map(candidate => candidate.txIn);
+        const leaders = topCandidates.map(candidate => candidate.txIn);
+        const disputed = [...leaders, ...named];
         ambiguousPairs.push({
           outgoing_transaction_id: txOut.id,
           amount: txOut.amount,
           date_out: txOut.date,
           from_dimension_id: txOut.accounts_dimensions_id,
-          candidate_incoming_transaction_ids: [topCandidates[0]!.txIn.id!, ...named.map(tx => tx.id!)],
-          candidate_incoming_dimension_ids: [topCandidates[0]!.txIn.accounts_dimensions_id, ...named.map(tx => tx.accounts_dimensions_id)],
+          candidate_incoming_transaction_ids: disputed.map(tx => tx.id!),
+          candidate_incoming_dimension_ids: disputed.map(tx => tx.accounts_dimensions_id),
           confidence: topConfidence,
           code: "instruction_id_conflict",
-          reason: `Outgoing transaction ${txOut.id} best matches incoming ${topCandidates[0]!.txIn.id}, but its payment instruction id names incoming ${named.map(tx => tx.id).join(", ")} instead (Wise reference suffix). Check both statements and confirm the right pair inline.`,
+          reason: `Outgoing transaction ${txOut.id} best matches incoming ${leaders.map(tx => tx.id).join(", ")}, but its payment instruction id names incoming ${named.map(tx => tx.id).join(", ")} instead (Wise reference suffix). Check both statements and confirm the right pair inline.`,
         });
         blockedOneSidedTxIds.add(txOut.id);
-        for (const candidate of [topCandidates[0]!, ...instructionMatches]) blockedOneSidedTxIds.add(candidate.txIn.id!);
+        for (const tx of disputed) blockedOneSidedTxIds.add(tx.id!);
         continue;
       }
       if (topCandidates.length === 1 && instructionMatches.includes(topCandidates[0]!)) {
@@ -1305,23 +1337,42 @@ export async function runInterAccountMatching(
       }
     }
     if (topCandidates.length > 1) {
+      const disputed = [...new Set([...topCandidates, ...instructionMatches])];
       ambiguousPairs.push({
         outgoing_transaction_id: txOut.id,
         amount: txOut.amount,
         date_out: txOut.date,
         from_dimension_id: txOut.accounts_dimensions_id,
-        candidate_incoming_transaction_ids: topCandidates.map(candidate => candidate.txIn.id!),
-        candidate_incoming_dimension_ids: topCandidates.map(candidate => candidate.txIn.accounts_dimensions_id),
+        candidate_incoming_transaction_ids: disputed.map(candidate => candidate.txIn.id!),
+        candidate_incoming_dimension_ids: disputed.map(candidate => candidate.txIn.accounts_dimensions_id),
         confidence: topConfidence,
         reason: `Multiple incoming transactions matched outgoing transaction ${txOut.id} with the same confidence ${topConfidence}.`,
       });
       blockedOneSidedTxIds.add(txOut.id);
-      for (const candidate of topCandidates) blockedOneSidedTxIds.add(candidate.txIn.id!);
+      for (const candidate of disputed) blockedOneSidedTxIds.add(candidate.txIn.id!);
       continue;
     }
 
     const bestCandidate = topCandidates[0]!;
+    choices.push({ txOut, bestCandidate });
+    const id = bestCandidate.txIn.id!;
+    incomingClaims.set(id, (incomingClaims.get(id) ?? 0) + 1);
+  }
+
+  for (const { txOut, bestCandidate } of choices) {
+    if (!txOut.id) continue;
     const txIn = bestCandidate.txIn;
+    if (blockedOneSidedTxIds.has(txOut.id) || blockedOneSidedTxIds.has(txIn.id!) || incomingClaims.get(txIn.id!) !== 1) {
+      blockedOneSidedTxIds.add(txOut.id);
+      blockedOneSidedTxIds.add(txIn.id!);
+      ambiguousPairs.push({
+        outgoing_transaction_id: txOut.id, amount: txOut.amount, date_out: txOut.date,
+        from_dimension_id: txOut.accounts_dimensions_id, candidate_incoming_transaction_ids: [txIn.id!],
+        candidate_incoming_dimension_ids: [txIn.accounts_dimensions_id], confidence: bestCandidate.confidence,
+        reason: "A transaction in this pair has competing matches or conflicting evidence. Check both statements before booking either row.",
+      });
+      continue;
+    }
 
     const fromTitle = dimensionToTitle.get(txOut.accounts_dimensions_id) ?? `dim:${txOut.accounts_dimensions_id}`;
     const toTitle = dimensionToTitle.get(txIn.accounts_dimensions_id) ?? `dim:${txIn.accounts_dimensions_id}`;
@@ -1350,16 +1401,12 @@ export async function runInterAccountMatching(
     consumedTxIds.add(txOut.id);
     consumedTxIds.add(txIn.id!);
 
-    const crossCurrencyPair =
-      bestCandidate.reasons.includes("exact_base_amount") &&
-      !bestCandidate.reasons.includes("exact_amount") &&
-      hasMeaningfulComparableAmount(txOut);
-    if (crossCurrencyPair) {
+    if (requiresCurrencyReview(txOut, txIn)) {
       crossCurrencyPairs.push({
         transaction_ids: [txOut.id, txIn.id!],
         amount_out: txOut.amount, amount_in: txIn.amount, date: txOut.date,
         source_account: fromTitle, target_account: toTitle,
-        reason: "Cross-currency inter-account pair matched on base amount only; the legs have different nominal amounts. Auto-distributing the outgoing nominal amount would misbook the target leg. Confirm inline with the correct per-account amounts.",
+        reason: currencyReviewReason,
       });
       continue;
     }
@@ -1451,21 +1498,21 @@ export async function runInterAccountMatching(
     tx => tx.id && !consumedTxIds.has(tx.id) && !blockedOneSidedTxIds.has(tx.id),
   );
 
+  // These comparisons are symmetric. Collect each selected edge once and
+  // check both endpoints for competing choices before consuming either.
+  type ReciprocalChoice = PairChoice & { counterpart: Transaction };
+  const reciprocalChoices = new Map<string, { tx: Transaction; bestCandidate: ReciprocalChoice }>();
+  const reciprocalClaims = new Map<number, number>();
   for (const tx of phaseOneRemaining) {
-    if (!tx.id || consumedTxIds.has(tx.id) || blockedOneSidedTxIds.has(tx.id)) continue;
+    if (!tx.id) continue;
 
     const txInference = inferOneSidedTransfer(tx, lookups, oneSidedInferenceCache);
     if (txInference.confidence < 50 || !txInference.targetDimension) continue;
 
-    const candidates: Array<{
-      counterpart: Transaction;
-      confidence: number;
-      reasons: string[];
-      comparableAmount: number;
-    }> = [];
+    const candidates: ReciprocalChoice[] = [];
 
     for (const other of phaseOneRemaining) {
-      if (!other.id || other.id === tx.id || consumedTxIds.has(other.id) || blockedOneSidedTxIds.has(other.id)) continue;
+      if (!other.id || other.id === tx.id) continue;
       if (isCamtCounterpartyIbanOmitted(tx) || isCamtCounterpartyIbanOmitted(other)) continue;
       if (other.type !== tx.type) continue;
       if (other.accounts_dimensions_id !== txInference.targetDimension) continue;
@@ -1480,7 +1527,7 @@ export async function runInterAccountMatching(
       if (!compatibility) continue;
 
       if (compatibility.conflictingComparableAmounts) {
-        reportBlockedPair(tx, other, compatibility.confidence, "conflicting_transfer_amounts");
+        if (tx.id < other.id) reportBlockedPair(tx, other, compatibility.confidence, "conflicting_transfer_amounts");
         continue;
       }
 
@@ -1518,9 +1565,27 @@ export async function runInterAccountMatching(
     }
 
     const bestCandidate = topCandidates[0]!;
-    const reciprocal = bestCandidate.counterpart;
+    const otherId = bestCandidate.counterpart.id!;
+    const key = `${Math.min(tx.id, otherId)}:${Math.max(tx.id, otherId)}`;
+    if (reciprocalChoices.has(key)) continue;
+    reciprocalChoices.set(key, { tx, bestCandidate });
+    for (const id of [tx.id, otherId]) reciprocalClaims.set(id, (reciprocalClaims.get(id) ?? 0) + 1);
+  }
 
-    if (!reciprocal.id || consumedTxIds.has(reciprocal.id) || blockedOneSidedTxIds.has(reciprocal.id)) {
+  for (const { tx, bestCandidate } of reciprocalChoices.values()) {
+    const reciprocal = bestCandidate.counterpart;
+    if (!tx.id || !reciprocal.id) continue;
+    if ([tx.id, reciprocal.id].some(id => blockedOneSidedTxIds.has(id) || reciprocalClaims.get(id) !== 1)) {
+      if (!blockedOneSidedTxIds.has(tx.id) || !blockedOneSidedTxIds.has(reciprocal.id)) {
+        ambiguousPairs.push({
+          outgoing_transaction_id: tx.id, amount: tx.amount, date_out: tx.date,
+          from_dimension_id: tx.accounts_dimensions_id, candidate_incoming_transaction_ids: [reciprocal.id],
+          candidate_incoming_dimension_ids: [reciprocal.accounts_dimensions_id], confidence: bestCandidate.confidence,
+          reason: "A transaction in this reciprocal pair has competing matches or conflicting evidence. Check both statements before booking either row.",
+        });
+      }
+      blockedOneSidedTxIds.add(tx.id);
+      blockedOneSidedTxIds.add(reciprocal.id);
       continue;
     }
 
@@ -1646,16 +1711,12 @@ export async function runInterAccountMatching(
     consumedTxIds.add(sourceId);
     consumedTxIds.add(counterpartId);
 
-    const crossCurrencyPair =
-      bestCandidate.reasons.includes("exact_base_amount") &&
-      !bestCandidate.reasons.includes("exact_amount") &&
-      hasMeaningfulComparableAmount(source);
-    if (crossCurrencyPair) {
+    if (requiresCurrencyReview(source, counterpart)) {
       crossCurrencyPairs.push({
         transaction_ids: [sourceId, counterpartId],
         amount_out: source.amount, amount_in: counterpart.amount, date: source.date,
         source_account: fromTitle, target_account: toTitle,
-        reason: "Cross-currency inter-account pair matched on base amount only; the legs have different nominal amounts. Auto-distributing the outgoing nominal amount would misbook the target leg. Confirm inline with the correct per-account amounts.",
+        reason: currencyReviewReason,
       });
       continue;
     }
@@ -1814,9 +1875,7 @@ export async function runInterAccountMatching(
     };
   }
   const mirrorProposals: Array<{ row: SkippedAlreadyHandledRow; proposal: NonNullable<SkippedAlreadyHandledRow["mirror_proposal"]> }> = [];
-  // Rows sent to same-key review stay candidates for later rows, and the
-  // journal each review matched counts as claimed.
-  const mirrorReviewedTxIds = new Set<number>();
+  // The journal each review matched counts as claimed.
   const mirrorReviewJournalClaims = new Map<number, number>();
 
   for (const tx of remaining) {
@@ -1900,26 +1959,13 @@ export async function runInterAccountMatching(
     }
     if (resolution.status === "matched") {
       consumedTxIds.add(tx.id);
-      // Other unhandled rows with this transfer's key (same account and
-      // target, same EUR cents, ±1 day) — including rows with an unverifiable
-      // marker. The journal covers one movement; with several candidates it
-      // cannot be told which is its mirror, so all of them go to review.
-      const sameKeyCandidates = [...remaining, ...unconfirmed.filter(hasUnverifiableCamtMarker)].filter(other =>
-        other.id !== undefined && other.id !== tx.id && (!consumedTxIds.has(other.id) || mirrorReviewedTxIds.has(other.id)) &&
-        other.accounts_dimensions_id === tx.accounts_dimensions_id &&
-        Math.abs(toUtcDay(other.date) - toUtcDay(tx.date)) / 86_400_000 <= 1 &&
-        (hasUnverifiableCamtMarker(other)
-          ? sameAmountToTheCent(comparableTransactionAmount(other), amountEur) &&
-            [unverifiedMarkerTransferClaim(other, lookups)].some(claim =>
-              claim?.targetDimension === targetDimension || claim?.ambiguousTargetDimensions?.includes(targetDimension))
-          // A row whose own EUR amount does not resolve is already an error row.
-          : [resolveOneSidedTransferAmount(other)].some(resolved => resolved.ok && sameAmountToTheCent(resolved.amountEur, amountEur)) &&
-            inferOneSidedTransfer(other, lookups, oneSidedInferenceCache).targetDimension === targetDimension));
+      const journal = guard.journals.find(j => j.id === resolution.journal_id);
+      const sameKeyCandidates = journal ? competingMirrors(unconfirmed, tx, targetDimension, amountEur,
+        journal.effective_date, maxGap, lookups, oneSidedInferenceCache) : [];
       if (sameKeyCandidates.length > 0) {
         const ids = [tx.id, ...sameKeyCandidates.map(other => other.id!)];
         for (const id of ids) {
           consumedTxIds.add(id);
-          mirrorReviewedTxIds.add(id);
         }
         // Every member's journal claim counts, not only this row's: a later
         // row must not become the sole claimant of a journal a member matched.
@@ -1946,7 +1992,7 @@ export async function runInterAccountMatching(
         ambiguousRefless.push({
           transaction_ids: ids, amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
           source_account: sourceTitle, target_account: targetTitle,
-          reason: `Transactions ${ids.join(", ")} are same-amount transfers from ${sourceTitle} to ${targetTitle} within a day of each other, but journal #${resolution.journal_id} books only one movement, so it cannot be told which of them (if any) is its mirror. Check the bank statements, then, only after the owner approves, delete the mirror row and confirm any genuine transfer inline.`,
+          reason: `Transactions ${ids.join(", ")} have the same EUR amount on ${sourceTitle} and ${targetTitle} within ±${maxGap} days of journal #${resolution.journal_id}. The journal books only one movement. Check the bank statements and obtain owner approval before deleting any mirror or confirming a separate transfer.`,
         });
         continue;
       }
@@ -2126,7 +2172,8 @@ export async function executeInterAccount(
   runtimeSafetyContext: RuntimeSafetyContext,
   input: InterAccountExecutionInput,
 ): Promise<ReconExecResult<InterAccountExecution>> {
-  const match = await runInterAccountMatching(api, input, { fresh: true });
+  const pendingAtMatch = new Map<number, ReturnType<typeof snapshotBankTransaction>>();
+  const match = await runInterAccountMatching(api, input, { fresh: true, pendingAtMatch });
   const dimensionToAccountsId = match.dimensionToAccountsId;
   const companyClientsId = match.companyClientsId;
 
@@ -2162,6 +2209,7 @@ export async function executeInterAccount(
       const lookups: InterAccountMatchLookups = {...mapping, companyName:normalizeCompanyName(match.invoiceInfo.invoice_company_name ?? ""), companyLegalName:match.invoiceInfo.invoice_company_name ?? "", targetAccountsDimensionsId:input.targetAccountsDimensionsId};
       const sourceInference = inferOneSidedTransfer(source, lookups, new Map());
       if (!mirror) return sourceInference.targetDimension === action.targetDimensionId && sourceInference.confidence >= ONE_SIDED_MIN_CONFIDENCE && !sourceInference.reasons.includes(COUNTERPARTY_IBAN_NOT_REGISTERED);
+      if (requiresCurrencyReview(source, mirror)) return false;
       const compatibility = getTransferPairCompatibility(source, mirror, action.pairEvidence.maxDateGap);
       if (!compatibility || compatibility.conflictingComparableAmounts || !sameAmountToTheCent(compatibility.txAComparableAmount, action.distributionAmount)) return false;
       // A same-type mirror is deleted only on the importer's signed direction opposite to the kept leg
@@ -2296,6 +2344,22 @@ export async function executeInterAccount(
           // Re-read source and make the reviewed mirror the final awaited read.
           const [finalBanks,finalDimensions]=await Promise.all([api.readonly.getBankAccounts({fresh:true}),api.readonly.getAccountDimensions({fresh:true})]);
           if(action.mappingMaterial!==transferMappingMaterial(finalBanks,finalDimensions)) return {outcome:"drift",error_code:"bank_mapping_drift"};
+          // A new or changed candidate on either side may invalidate the
+          // selection while confirmation is in flight. Unchanged alternatives
+          // already weighed by the matcher (e.g. InstrId ties) remain valid.
+          api.transactions.invalidateListCache();
+          const listed = await api.transactions.listAll();
+          if (!listed.some(tx => tx.id === deleteTxId && isProjectTransaction(tx))) return { outcome: "drift", error_code: "duplicate_not_project" };
+          const others = await loadPendingTransactions(api, listed.filter(tx => tx.id !== deleteTxId && tx.id !== action.confirmedTxId));
+          const maxGap = validateInterAccountDateGap(input.maxDateGap);
+          for (const other of others) {
+            if (![source, fresh].some(leg => leg.accounts_dimensions_id !== other.accounts_dimensions_id &&
+              getTransferPairCompatibility(leg, other, maxGap))) continue;
+            const previous = pendingAtMatch.get(other.id!);
+            if (!previous || !compareBankTransactionMaterial(previous, other).ok) {
+              return { outcome: "drift", error_code: "pair_candidates_changed" };
+            }
+          }
           api.transactions.invalidateListCache();
           source=await api.transactions.get(action.confirmedTxId);
           fresh=await api.transactions.get(deleteTxId);
@@ -2340,10 +2404,11 @@ export async function executeInterAccount(
     const verifyMirror = async (): Promise<string | undefined> => {
       const [bankAccounts, accountDimensions] = await Promise.all([
         api.readonly.getBankAccounts({ fresh: true }),
-        // The matching's own fresh read; the proof uses no dimension-to-account mapping.
-        api.readonly.getAccountDimensions(),
+        api.readonly.getAccountDimensions({ fresh: true }),
       ]);
-      const lookups = { ...buildBankAccountLookups(bankAccounts, accountDimensions), companyLegalName: match.invoiceInfo.invoice_company_name ?? "" };
+      const companyLegalName = match.invoiceInfo.invoice_company_name ?? "";
+      const lookups = { ...buildBankAccountLookups(bankAccounts, accountDimensions), companyLegalName,
+        companyName: normalizeCompanyName(companyLegalName), targetAccountsDimensionsId: input.targetAccountsDimensionsId };
       api.transactions.invalidateListCache();
       const row = await api.transactions.get(action.transactionId);
       if (!row || !isProjectTransaction(row)) return "mirror_not_project";
@@ -2360,6 +2425,16 @@ export async function executeInterAccount(
       // plain-EUR amount (the matching pass's journalMovesTransfer coverage).
       if (!hasMirrorPostingEvidence(row, counterpart, action.targetDimensionId, journal, lookups)
         || !journalMovesTransfer(journal, row, action.targetDimensionId, action.material.amount ?? Number.NaN)) return "mirror_journal_drift";
+      const maxGap = validateInterAccountDateGap(input.maxDateGap);
+      if (!(Math.abs(toUtcDay(row.date) - toUtcDay(journal.effective_date)) <= maxGap * 86_400_000)) return "mirror_journal_drift";
+      api.transactions.invalidateListCache();
+      const listed = await api.transactions.listAll();
+      if (!listed.some(tx => tx.id === row.id && isProjectTransaction(tx))) return "mirror_not_project";
+      // The command re-reads the reviewed row last, after this competing-row scan.
+      const pending = await loadPendingTransactions(api, listed.filter(tx => tx.id !== row.id));
+      if (competingMirrors(pending, row, action.targetDimensionId, row.amount, journal.effective_date, maxGap, lookups, new Map()).length) {
+        return "mirror_not_unique";
+      }
       return undefined;
     };
     commands.push({

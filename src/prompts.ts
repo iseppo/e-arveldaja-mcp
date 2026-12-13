@@ -10,6 +10,7 @@ import {
 import type { ToolProfile } from "./tool-profile.js";
 import {
   buildWorkflowRunData,
+  buildLightyearReviewPrompt,
   buildWorkflowPromptSourceText,
 } from "./workflow-prompt-source.js";
 import { renderPromptSurface } from "./prompt-surface.js";
@@ -79,6 +80,11 @@ function renderRegisteredPrompt(
   hasTool: PromptToolAvailability,
   toolProfile?: ToolProfile,
 ): PromptResult {
+  // Only the source-only balance/activity recommendation needs no ledger.
+  if (setupInfo && definition.slug === "lightyear-booking") {
+    const review = buildLightyearReviewPrompt(args);
+    if (review) return promptText(review);
+  }
   // The client uses its own Wise connection for this read-only route.
   const wiseReview = definition.slug === "import-wise" && typeof args === "object" && args !== null &&
     "source" in args && args.source === "wise_mcp";

@@ -10,7 +10,7 @@ import { roundMoney } from "./money.js";
 import { numericPurchaseDraft, purchaseItemNet, samePurchaseCents, verifiedPurchaseNets } from "./purchase-invoice-readback-numbers.js";
 import { replayFrozenFx, fxOutcomeKey, type FrozenFxOutcomes, type EcbRateRecord } from "./fx/ecb-rates.js";
 import { standardVatRateOn } from "./estonian-tax-rules.js";
-import { isInvalidatedPurchaseInvoice } from "./purchase-invoice-status.js";
+import { invoiceDeletionClear } from "./purchase-invoice-status.js";
 import type { Client, Journal, PurchaseInvoice, Transaction } from "./types/api.js";
 import type { LimitedVatBookingRecord, LimitedVatStoreRecord, LimitedVatSupplierRecord } from "./company-vat-status.js";
 
@@ -275,7 +275,8 @@ export interface LimitedVatMonthComputation {
  * reports any it could not read (`limited_vat_coverage_incomplete`).
  */
 export function isMonthCandidate(invoice: PurchaseInvoice, client: Client | undefined, month: string): boolean {
-  if (invoice.status !== "CONFIRMED" || isInvalidatedPurchaseInvoice(invoice)) return false;
+  // A malformed flag still needs a coverage check before the read budget is applied.
+  if (invoice.status !== "CONFIRMED" || invoice.is_deleted === true) return false;
   if (!isForeignSupplier(client)) return false;
   return invoice.create_date >= monthBounds(month).from;
 }
@@ -285,6 +286,7 @@ export function fxKeysFor(inputs: readonly LimitedVatInvoiceInput[], month: stri
   const { from, to } = monthBounds(month);
   const keys = new Set<string>();
   for (const { invoice, payments } of inputs) {
+    if (invoice.status !== "CONFIRMED" || !invoiceDeletionClear(invoice)) continue;
     const currency = (invoice.cl_currencies_id ?? "EUR").toUpperCase();
     const date = serviceReceivedDate(invoice.create_date, payments.map(payment => payment.date));
     if (currency !== "EUR" && date >= from && date <= to) keys.add(fxOutcomeKey(currency, date));
@@ -306,6 +308,7 @@ export function computeLimitedVatMonth(
   const sorted = [...inputs].sort((a, b) => (a.invoice.id ?? 0) - (b.invoice.id ?? 0));
   const inMonth = (date: string) => date >= from && date <= to;
   for (const { invoice: rawInvoice, client, payments } of sorted) {
+    if (rawInvoice.status !== "CONFIRMED" || rawInvoice.is_deleted === true) continue;
     const invoice = numericPurchaseDraft(rawInvoice);
     const serviceDate = serviceReceivedDate(invoice.create_date, payments.map(payment => payment.date));
     // A partial prepayment is a review in every month holding an early payment AND the invoice month.
@@ -328,6 +331,10 @@ export function computeLimitedVatMonth(
     }
     const review = (code: LimitedVatReviewCode, message: string) =>
       result.reviews.push({ ...base, code, service_date: serviceDate, message });
+    if (!invoiceDeletionClear(rawInvoice)) {
+      review("limited_vat_coverage_incomplete", "The invoice deletion flag is invalid. Verify the invoice before booking.");
+      continue;
+    }
     if (prepayment === "partial") {
       review("limited_vat_partial_prepayment", "Payments on the earliest prepayment date cover only part of the invoice gross. Under KMS § 11 each prepaid portion arises on its payment day (that month's VAT and that day's ECB rate); any unpaid remainder arises on the invoice date. Not included in any affected month (no automatic split): book this invoice's VAT by hand, or ask the accountant. / Esimese ettemaksupäeva maksed katavad ainult osa arve summast. KMS § 11 järgi kuulub iga ettemakstud osa selle maksepäeva kuusse ja kursiga; arve kuupäevaks tasumata osa arve kuupäeva kuusse. Arvet ei arvestata üheski puudutatud kuus — kirjenda selle arve käibemaks käsitsi või küsi raamatupidajalt.");
       continue;

@@ -592,7 +592,8 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
         ...(date_from && { date_from }),
         ...(date_to && { date_to }),
         ...cacheClearMetadata(cacheClear),
-        warnings: openingBeforeWindowWarnings(withOpeningBalanceJournalStatus(dimensionWarnings, opening, date_from, date_to), opening, date_from, true),
+        warnings: openingBeforeWindowWarnings(withOpeningBalanceJournalStatus(dimensionWarnings, opening, date_from, date_to), opening, date_from,
+          openingInFilter(opening, date_from, account_id, undefined, undefined)),
       };
       return { content: [{ type: "text", text: toMcpJson(summary) }] };
     }

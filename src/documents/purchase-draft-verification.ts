@@ -4,7 +4,7 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals } from "../purchase-invoice-totals.js";
 import { expectedPurchaseItems } from "./expected-purchase-items.js";
 import { applyPurchaseItemStructuralDefaults, classifyNonVatInvoiceForm } from "../tools/purchase-vat-defaults.js";
-import { parseVatRateDropdown, roundMoney } from "../money.js";
+import { parseVatRateDropdown, quotedEuroAmount, roundMoney } from "../money.js";
 import { asNumber, chargedVatAgrees, numericPurchaseDraft, purchaseVatResidueAllowed, READBACK_MONEY_FIELDS, READBACK_NUMERIC_FIELDS, samePurchaseCents, verifiedPurchaseNets } from "../purchase-invoice-readback-numbers.js";
 
 /** sha256 of the canonical created draft (§5.5): what the owner approved and confirm compares before register. */
@@ -141,11 +141,16 @@ export function draftReadbackMismatches(
     const residueIgnored = isVatRegistered && preview.ok && preview.lastItemGross !== undefined && index === expectedItems.length - 1
       && purchaseVatResidueAllowed(expectedItems, unabsorbedVat - vat)
       && isAbsent(actual.project_no_vat_gross_price) && sameValue("vat_amount", unabsorbedVat, actual.vat_amount);
+    const baseNet = item.base_total_net_price ?? quotedEuroAmount(net, rate);
+    if (baseNet === undefined) {
+      fields.push(`items[${index}].base_total_net_price`);
+      return;
+    }
     const expected: Record<string, unknown> = {
       ...item, total_net_price: net, vat_amount: vat,
       ...(residueIgnored ? { project_no_vat_gross_price: undefined, vat_amount: unabsorbedVat } : {}),
       vat_rate: item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown),
-      base_total_net_price: item.base_total_net_price ?? roundMoney(net / rate),
+      base_total_net_price: baseNet,
       ...(foldedNulls ? { vat_amount: null, vat_rate: null, cl_vat_articles_id: null } : {}),
       ...(foldedNulls && actual.project_no_vat_gross_price === null ? { project_no_vat_gross_price: null } : {}),
       ...(zeroRateNulls ? { vat_accounts_id: null, cl_vat_articles_id: null, vat_accounts_dimensions_id: null } : {}),

@@ -55,6 +55,7 @@ class ReportingOperationsImpl implements ReportingOperations {
   constructor(
     private readonly api: ApiContext,
     private readonly enableSales: boolean,
+    private readonly visibleTool?: (tool: string) => boolean,
   ) {}
 
   async run(input: RunAccountingReportInput): Promise<OperationOutcome<AccountingReportResult>> {
@@ -193,7 +194,7 @@ class ReportingOperationsImpl implements ReportingOperations {
 
     const clientNames = new Map<number, string>();
     for (const client of allClients) if (client.id !== undefined) clientNames.set(client.id, client.name);
-    const core = computeReceiptClientAlignment({ transactions, journals, clientNames, enableSales: this.enableSales });
+    const core = computeReceiptClientAlignment({ transactions, journals, clientNames, enableSales: this.enableSales, visibleTool: this.visibleTool });
     return ok({
       report: "receipt_client_alignment",
       window: { from, to, defaulted },
@@ -206,6 +207,6 @@ class ReportingOperationsImpl implements ReportingOperations {
   }
 }
 
-export function createReportingOperations(api: ApiContext, enableSales: boolean): ReportingOperations {
-  return new ReportingOperationsImpl(api, enableSales);
+export function createReportingOperations(api: ApiContext, enableSales: boolean, visibleTool?: (tool: string) => boolean): ReportingOperations {
+  return new ReportingOperationsImpl(api, enableSales, visibleTool);
 }

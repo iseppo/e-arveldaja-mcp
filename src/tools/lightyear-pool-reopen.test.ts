@@ -70,7 +70,7 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
     mockedResolveFileInput.mockImplementation(async (input: string) => ({ path: input }));
     mockedReadFileCapped.mockReset();
     mockedReadFileCapped.mockImplementation(async (path: string) => Buffer.from(
-      path === GAINS_PATH ? `${GAINS_HEADER}\n${gainsRows.map(row => row.map(value => `"${value}"`).join(",")).join("\n")}\n` : lightyearStatementCsv(statementRows),
+      path.includes("CapitalGainsStatement-") ? `${GAINS_HEADER}\n${gainsRows.map(row => row.map(value => `"${value}"`).join(",")).join("\n")}\n` : lightyearStatementCsv(statementRows),
       "utf8",
     ));
   });
@@ -134,6 +134,15 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
     expect(refused.payload).toMatchObject({ status: "review", review_reason: { code: "usd_pool_opening_exists", detail: expect.stringContaining("not_blocked") } });
     expect(refused.payload.review_reason?.message).toContain("cannot be replaced");
     expect(refused.payload.plan_handle).toBeUndefined();
+    expect(openings(store.records)).toEqual(["2025-12-31"]);
+  });
+
+  it("cannot prove an unmatched sale using a different account's gains export", async () => {
+    statementRows = [SELL, ...LATER];
+    const { store, revaluation } = tools();
+    const { result } = await revaluation.run({ mode: "opening", as_of: "2026-02-10",
+      capital_gains_file: "/tmp/LightyearCapitalGainsStatement-LY-OTHER123.csv", dry_run: true });
+    expect(result.content[0]!.text).toContain("another Lightyear account");
     expect(openings(store.records)).toEqual(["2025-12-31"]);
   });
 

@@ -105,6 +105,13 @@ async function bootstrapSurface(surface: Surface) {
   }
   const listed = await client.callTool({ name: "recommend_workflow", arguments: {} });
   const recommendation = await client.callTool({ name: "recommend_workflow", arguments: { goal: "Import Wise CSV" } });
+  if (surface.setupMode && prompts.includes("lightyear-booking")) {
+    const balance = await client.callTool({ name: "recommend_workflow", arguments: { goal: "Näita Lightyeari saldot" } });
+    if (balance.isError || !Array.isArray(balance.content)) throw new Error("Missing Lightyear recommendation");
+    const { recommended_workflow } = parseToolPayload<{ recommended_workflow: CompactWorkflow }>(firstText({ content: balance.content }));
+    const result = await client.getPrompt({ name: recommended_workflow.prompt, arguments: recommended_workflow.prompt_arguments });
+    promptTexts.set("lightyear-booking/balance", firstText({ content: result.messages.map(message => message.content) }));
+  }
   await client.close();
   if (listed.isError || !Array.isArray(listed.content)) throw new Error("Missing workflows on " + surface.name);
   const { available_workflows } = parseToolPayload<{ available_workflows: CompactWorkflow[] }>(firstText({ content: listed.content }));
@@ -178,6 +185,14 @@ describe.each(SURFACES.map(surface => [surface.name, surface] as const))("%s too
 });
 
 describe("profile-specific prompt content", () => {
+  it("opens the recommended Lightyear balance guide without ledger setup and keeps booking gated", async () => {
+    const { promptTexts } = await openSurface(SURFACES.find(entry => entry.name === "setup-standard")!);
+    const balance = promptTexts.get("lightyear-booking/balance");
+    expect(balance).toContain("Stop before booking");
+    expect(balance).not.toMatch(/get_setup_instructions|book_lightyear_trades|monthly_mixed/);
+    expect(promptTexts.get("lightyear-booking")).toContain("get_setup_instructions");
+  });
+
   it("hides workflows whose tools the guided profile does not expose", async () => {
     const { prompts } = await openSurface(SURFACES.find(surface => surface.name === "guided")!);
     expect(prompts).not.toContain("lightyear-booking");

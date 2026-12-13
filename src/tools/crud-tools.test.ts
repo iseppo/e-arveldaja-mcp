@@ -59,6 +59,7 @@ function getCrudToolHarness<O extends CrudToolHarnessOverrides = {}>(toolName: s
       update: vi.fn(),
       confirm: vi.fn(),
       invalidateListCache: vi.fn(),
+      invalidateItemCache: vi.fn(),
       withConfirmLock: vi.fn((_id: number, run: () => Promise<unknown>) => run()),
       ...overrides?.transactions,
     },
@@ -4706,6 +4707,42 @@ describe("F3 / minors on transactions", () => {
     expect(create.mock.calls[0]![0].type).toBe("D");
   });
 
+  it.each(["delete_transaction", "batch_delete_transactions"] as const)("warns after %s if the audit write fails", async tool => {
+    const { handler } = getCrudToolHarness(tool, {
+      transactions: { get: vi.fn().mockResolvedValue({ id: 2, status: "PROJECT" }), delete: vi.fn() },
+    });
+    vi.mocked(logAudit).mockReturnValueOnce(false);
+    const response = await handler(tool === "delete_transaction" ? { id: 2 } : { ids: [2], reason: "cleanup" }) as { content: Array<{ text: string }> };
+    const body = parseMcpResponse(response.content[0]!.text) as { results?: unknown[]; deleted_count?: number; action?: string };
+    expect(body.results?.[0] ?? body).toMatchObject({ id: 2, audit_warning: expect.stringContaining("manually") });
+    expect(body.deleted_count ?? body.action).toBe(tool === "delete_transaction" ? "deleted" : 1);
+  });
+
+  it("delete_transaction also refuses an unverified draft before deleting", async () => {
+    const del = vi.fn();
+    const { handler } = getCrudToolHarness("delete_transaction", {
+      transactions: { get: vi.fn().mockResolvedValue({ id: 2, status: "VOID" }), delete: del },
+    });
+    expect(await handler({ id: 2 })).toMatchObject({ isError: true });
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  it("batch_delete_transactions re-reads each row under lock and only deletes a live matching draft", async () => {
+    const del = vi.fn();
+    const invalidateItemCache = vi.fn();
+    const get = vi.fn(async (id: number) => ({
+      id: id === 4 ? 44 : id, status: id === 2 ? "VOID" : id === 5 ? "CONFIRMED" : "PROJECT", is_deleted: id === 3,
+    }));
+    const { handler, api } = getCrudToolHarness("batch_delete_transactions", {
+      transactions: { invalidateItemCache, get, delete: del },
+    });
+    await handler({ ids: [1, 2, 3, 4, 5], reason: "duplicates" });
+    expect(del.mock.calls).toEqual([[1]]);
+    expect(api.transactions.withConfirmLock).toHaveBeenCalledTimes(5);
+    expect(invalidateItemCache.mock.calls).toEqual(get.mock.calls);
+    get.mock.invocationCallOrder.forEach((read, i) => expect(invalidateItemCache.mock.invocationCallOrder[i]).toBeLessThan(read));
+  });
+
   it("batch_delete_transactions reports indeterminate deletes separately and audits them", async () => {
     vi.mocked(logAudit).mockClear();
     const indeterminate = new MutationIndeterminateError({
@@ -4714,7 +4751,7 @@ describe("F3 / minors on transactions", () => {
     });
     const { handler } = getCrudToolHarness("batch_delete_transactions", {
       transactions: {
-        get: vi.fn().mockResolvedValue({ id: 2, status: "PROJECT" }),
+        get: vi.fn(async (id: number) => ({ id, status: "PROJECT" })),
         delete: vi.fn().mockRejectedValueOnce(indeterminate).mockRejectedValueOnce(new Error("400")),
       },
     });

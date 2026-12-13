@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Account, Journal, SaleInvoice, PurchaseInvoice } from "../types/api.js";
 import type { ApiContext } from "./crud-tools.js";
-import { computeAllBalances, loadMonthEndScan, monthEndSummary, registerFinancialStatementTools, type MonthEndChecklistExtras } from "./financial-statements.js";
+import { computeAllBalances, gatherMonthEndScan, loadMonthEndScan, monthEndSummary, monthEndWarnings, registerFinancialStatementTools, type MonthEndChecklistExtras } from "./financial-statements.js";
 import { parseMcpResponse, parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { makeAccount, makePosting, makeJournal } from "../__fixtures__/accounting.js";
 import { clearRuntimeCaches } from "../cache-control.js";
@@ -1505,6 +1505,23 @@ describe("opening-balance warning parity (standalone tools vs run_accounting_rep
 });
 
 describe("month_end credit invoices, foreign currency, missing create_date, truncation", () => {
+  it("counts only live invoices through month-end before collecting warnings or balances", () => {
+    const january = { id: 1, create_date: "2025-01-01", journal_date: "2025-01-01", term_days: 5 };
+    const future = { id: 2, create_date: "2025-04-01", journal_date: "2025-04-01", term_days: undefined as unknown as number };
+    const deleted = { ...january, id: 3, is_deleted: true };
+    const deletedDraft = { ...deleted, id: 4, status: "PROJECT" };
+    const rows = [january, future, deleted, deletedDraft, { ...future, id: 5, create_date: "" }];
+    const scan = gatherMonthEndScan({
+      dateFrom: "2025-01-01", dateTo: "2025-01-31", today: "2025-05-01", journals: [], transactions: [],
+      saleInvoices: [...rows.map(makeSaleInvoice), makeSaleInvoice({ ...future, id: 6, sale_invoice_type: "CREDIT_INVOICE" })],
+      purchaseInvoices: rows.map(makePurchaseInvoice),
+    });
+    expect(scan.overdueReceivables.map(i => i.id)).toEqual([1]);
+    expect(scan.overduePayables.map(i => i.id)).toEqual([1]);
+    expect(scan).toMatchObject({ unconfirmedSales: [], unconfirmedPurchases: [], missingTermDays: [], missingCreateDateCount: 0, excludedCreditInvoices: 0 });
+    expect(monthEndWarnings(scan, "2025-01", "2025-01-31", "2025-05-01").join(" ")).not.toMatch(/term_days|credit invoice|create_date/);
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });

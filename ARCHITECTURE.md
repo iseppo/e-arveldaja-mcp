@@ -24,6 +24,20 @@ To add a write, expose a resource method, extend the command mapping and add an 
 
 Regression tests should introduce a change between approval and mutation, assert which API writes actually occurred and check the next action offered in the guided view.
 
+### Checking a whole transaction
+
+Test equivalent inputs together. A change in representation must preserve the accounting result or produce an explicit review when evidence is lost.
+
+| Workflow | Change the input | Check the result |
+| --- | --- | --- |
+| Wise | Reverse split rows, then retry with a partial export | Each stored payment and fee covers at most one matching leg. A tag and an amount match on the same transaction count once. |
+| Invoice settlement | Split a payment across several lines for one invoice | The allocated cents reconcile to the bank amount. Net plus VAT matches gross and a zero VAT amount stays zero. |
+| Lightyear | Interrupt a write between local records, then retry with a competing reference or changed journal | Recovery and normal booking agree on one journal identity. Conflicting evidence cannot replace an established ID or complete the pending trade. |
+| Bank transfers | Reverse candidate order, swap currency direction or add a competing row after confirmation | A disputed row stays out of other pairs. Recheck both sides before deleting a duplicate. |
+| Currency adjustments | Change a payment or add an FX journal after the first invoice in a batch | Stop before changing the affected invoice and report earlier writes. Include zero differences and cent corrections. |
+| Invoice reports | Move the closing date across an invoice or payment date and repeat with a deleted invoice | The report reflects the requested date. A missing or ambiguous record must be visible when it affects coverage. |
+| Transaction deletion | Repeat a single deletion as a batch, then simulate an audit write failure | Both paths require a fresh live draft. Report the deletion outcome separately from the audit warning. |
+
 ## Public tool catalog and profiles
 
 See the [generated standard-profile snapshot](testdata/tool-surface/standard.json) for the exposed tools.

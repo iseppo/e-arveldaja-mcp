@@ -30,14 +30,19 @@ const postingIsValued = (p:Posting,j:Journal) => (p.type==="D"||p.type==="C") &&
   !(p.base_amount!=null&&p.amount!==0&&Math.sign(p.amount)!==Math.sign(p.base_amount)) &&
   !((p.cl_currencies_id??j.cl_currencies_id??"EUR")!=="EUR"&&p.base_amount==null);
 export function isCashFlowCashAccount(account: Account): boolean { return account.account_type_est === "Varad" && String(account.id).startsWith("10"); }
-/** Liability working capital shared by the per-journal and the balance-sheet bridge.
- * 22xx customer prepayments are operating; 24xx group/related/other payables
- * enter only with an explicit "operating" account rule (else review/financing). */
+/** Both bridges include balance-sheet accounts explicitly assigned to operations.
+ * The ordinary working-capital ranges remain in the base even for non-operating
+ * cash movements, which are removed later by the per-journal adjustments. */
 export function isLiabilityWorkingCapitalAccount(accountId: number, accountType: string | undefined,
   categoryRule?: (accountId: number) => "operating" | "investing" | "financing" | undefined): boolean {
   if (accountType !== "Kohustused") return false;
   if (range(accountId,2200,2399) || range(accountId,2500,2799)) return true;
-  return range(accountId,2400,2499) && categoryRule?.(accountId) === "operating";
+  return categoryRule?.(accountId) === "operating";
+}
+
+export function isAdditionalOperatingBalance(id: number, type: string | undefined, rule: Input["categoryRule"]): boolean {
+  if (type !== "Omakapital" && !(type === "Varad" && !String(id).startsWith("10") && !range(id,1200,1699))) return false;
+  return rule?.(id) === "operating";
 }
 
 export function calculateAnnualCashFlow(input: Input) {
@@ -83,7 +88,7 @@ export function calculateAnnualCashFlow(input: Input) {
     const liabilityWC = isLiabilityWorkingCapitalAccount(id,a?.account_type_est,input.categoryRule);
     return { posting_id:p.id??null,posting_index:j.postings.indexOf(p),account_id:id,profit:pl?-n:0,
       depreciation:pl && a?.account_type_est==="Kulud" && range(id,7000,7099)?n:0,
-      working_capital:assetWC||liabilityWC?-n:0 };
+      working_capital:assetWC||liabilityWC||isAdditionalOperatingBalance(id,a?.account_type_est,input.categoryRule)?-n:0 };
   };
   const adjust = (j:Journal,slices:ComponentSlice[],kind:Adjustment["kind"],reason:string,source_ids:number[]=[]) => {
     if (!slices.some(s=>s.profit!==0||s.depreciation!==0||s.working_capital!==0)) return;

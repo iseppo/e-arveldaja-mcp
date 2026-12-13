@@ -349,7 +349,8 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
       ["18/09/2026 10:00:00", "DD-TESTOLD001", "NVDA", "US67066G1040", "Dividend", "0", "USD", "0", "10.00", "0", "0", "10.00", "0"],
       ["20/09/2026 10:00:00", "DD-TESTPRE001", "NVDA", "US67066G1040", "Dividend", "0", "USD", "0", "100.00", "0", "0", "100.00", "0"],
     ]);
-    const booked = { id: 4001, document_number: "LY:DD-TESTOLD001", effective_date: "2026-09-18", registered: true, is_deleted: false, postings: [] } as unknown as Journal;
+    const booked = { id: 4001, document_number: "LY:DD-TESTOLD001", effective_date: "2026-09-18", registered: true, is_deleted: false,
+      postings: [{ accounts_id: 1120, type: "D", amount: 8 }, { accounts_id: 8330, type: "C", amount: 8 }] } as unknown as Journal;
     const env = setup({ store, journals: [booked], fetch: rateFetch([["2026-09-17", "1.25"], ["2026-09-18", "1.25"], ["2026-09-21", "1.25"]]) });
     const dry = await env.run({ fx_source: "ecb", dry_run: true });
     expect(dry.payload.duplicates_skipped).toBe(1);

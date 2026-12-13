@@ -17,11 +17,17 @@ export function roundedFraction(numerator: bigint, denominator: bigint): number 
 
 /** Divide foreign units by units per EUR, rounding only the final cents. */
 export function quotedEuroAmount(amount: number, rate: number): number | undefined {
-  if (!Number.isFinite(amount) || !Number.isFinite(rate) || rate <= 0) return undefined;
+  return proportionalAmount(amount, 1, rate);
+}
+
+/** Allocate a settlement by nominal share without rounding an intermediate rate. */
+export function proportionalAmount(amount: number, total: number, nominal: number): number | undefined {
+  if (!Number.isFinite(amount) || !Number.isFinite(total) || !Number.isFinite(nominal) || nominal <= 0) return undefined;
   const [a, aScale] = decimalFraction(amount);
-  const [r, rScale] = decimalFraction(rate);
+  const [t, tScale] = decimalFraction(total);
+  const [n, nScale] = decimalFraction(nominal);
   try {
-    return roundedFraction(a * rScale, r * aScale);
+    return roundedFraction(a * t * nScale, n * aScale * tScale);
   } catch {
     return undefined;
   }

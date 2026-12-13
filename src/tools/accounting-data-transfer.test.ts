@@ -25,12 +25,14 @@ import {
   resolveActiveRulesBundle,
   saveAnnualReportAccountRule,
   saveAutoBookingRule,
+  withBundleLock,
 } from "../accounting-rules.js";
 import { limitedVatStore, readLimitedVatRecords, type LimitedVatStoreRecord } from "../company-vat-status.js";
 import { checkpointOrder, endOfDaySeconds } from "../lightyear/pool-order.js";
 import { withUsdPoolLock } from "../lightyear/usd-pool.js";
 import * as usdPool from "../lightyear/usd-pool.js";
 import { LockBusyError } from "../file-lock.js";
+import * as rules from "../accounting-rules.js";
 import { defaultUsdPoolStore, poolConnectionIdentity, poolRecordsFor, validateUsdPool, type UsdPoolCheckpoint, type UsdPoolEvent } from "../lightyear/usd-pool.js";
 import { recordCompanyIdentity, resetCompanyIdentityState } from "../company-identity.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -293,6 +295,34 @@ describe("accounting_data_transfer export → import", () => {
     expect(dry.text).not.toContain("plan_handle");
     expect(readFileSync(join(dir, "accounting-rules.md"), "utf8")).toBe(legacyRules);
     expect(readdirSync(target)).toEqual([]);
+  });
+
+  it("reports a bundle timeout as a retryable lock without entering the write callback", () => {
+    const bundle = join(work, "blocked");
+    writeFileSync(bundle + ".lock", process.pid + ":owner\n");
+    const now = vi.spyOn(Date, "now").mockReturnValueOnce(1).mockReturnValue(20000);
+    const write = vi.fn();
+    try {
+      expect(() => withBundleLock(bundle, write)).toThrow(LockBusyError);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each(["export", "import"] as const)("gives retry guidance on busy %s reads", async mode => {
+    useMachine("a", "fp-a");
+    const file_path = mode === "import" ? await exportFrom(ACME) : join(work, "test.json");
+    const tool = setup(ACME);
+    const lock = vi.spyOn(rules, "withBundleLock").mockImplementationOnce(() => { throw new LockBusyError("/private/history", 30000); });
+    try {
+      const { text } = await tool.call({ mode, file_path });
+      expect(text).toContain("lock_busy");
+      expect(text).toContain("Retry");
+      expect(text).not.toContain("/private/history");
+    } finally {
+      lock.mockRestore();
+    }
   });
 
   it("keeps the approved import available when a booking holds the lock", async () => {

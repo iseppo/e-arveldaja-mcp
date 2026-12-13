@@ -2,6 +2,15 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { parseMcpResponse } from "../mcp-json.js";
 import type { SaleInvoice } from "../types/api.js";
 
+it("excludes deleted invoices from aging totals, party rows and warnings", async () => {
+  const { computeAgingBuckets } = await import("./aging-analysis.js");
+  const result = computeAgingBuckets([invoice({ id: 1 }), {
+    ...invoice({ id: 2, is_deleted: true, payment_status: "PARTIALLY_PAID", cl_currencies_id: "USD" }), term_days: null,
+  }], "2024-01-31");
+  expect(result).toMatchObject({ total_invoices: 1, total_unpaid_face_value: 100, partially_paid_count: 0,
+    missing_term_days_count: 0, missing_eur_amount: [], top_parties: [{ total: 100 }] });
+});
+
 it("historical caveat formatter is pure and absent for current or omitted dates", async () => {
   const { historicalAgingWarnings } = await import("./aging-analysis.js");
   expect(historicalAgingWarnings(undefined, "2026-10-18")).toEqual([]);
