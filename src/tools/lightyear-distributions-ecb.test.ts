@@ -11,7 +11,8 @@ import type { ApiContext } from "./crud/shared.js";
 import type { Journal } from "../types/api.js";
 import type { EcbFetch, EcbFetchResponse } from "../fx/ecb-rates.js";
 import type { PlanData } from "../plan-store.js";
-import { createUsdPoolStore, endOfDaySeconds, type UsdPoolEvent, type UsdPoolStore } from "../lightyear/usd-pool.js";
+import { endOfDaySeconds } from "../lightyear/pool-order.js";
+import { createUsdPoolStore, type UsdPoolEvent, type UsdPoolStore } from "../lightyear/usd-pool.js";
 import { initAccountingRulesConnection } from "../accounting-rules.js";
 import { registerLightyearTools, type LightyearDistributionsPayload } from "./lightyear-investments.js";
 

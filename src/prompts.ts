@@ -2,8 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerPrompt as registerMcpPrompt } from "./mcp-compat.js";
 import { credentialImportUnavailableAdvice, type CredentialSetupInfo, type ToolExposureConfig } from "./config.js";
 import {
-  enabledPromptDefinitions,
-  promptToolAvailability,
+  resolvePromptSurface,
   type PromptToolAvailability,
   type RegisteredPromptDefinition,
   type SetupPromptOptions,
@@ -111,15 +110,12 @@ export function registerPrompts(
   server: McpServer,
   options: { setupInfo?: CredentialSetupInfo; toolExposure?: ToolExposureConfig; toolProfile?: ToolProfile } = {},
 ): void {
-  const surface = {
-    ...(options.toolProfile ? { toolProfile: options.toolProfile } : {}),
+  const { hasTool, definitions } = resolvePromptSurface({
+    toolProfile: options.toolProfile,
+    toolExposure: options.toolExposure,
     setupMode: options.setupInfo !== undefined,
-  };
-  const hasTool = promptToolAvailability({
-    ...surface,
-    ...(options.toolExposure ? { toolExposure: options.toolExposure } : {}),
   });
-  for (const definition of enabledPromptDefinitions(options.toolExposure, surface)) {
+  for (const definition of definitions) {
     if (definition.argsSchema) {
       registerMcpPrompt(
         server,

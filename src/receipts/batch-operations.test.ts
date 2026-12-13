@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFile, readdir, realpath, stat } from "fs/promises";
 import { getAllowedRoots, resolveFilePath, validateFilePath } from "../file-validation.js";
 import { parseDocument } from "../document-parser.js";
+import { buildKeywordSuggestion } from "./booking-keywords.js";
 import {
-  buildKeywordSuggestion,
   classifyReceiptDocument,
   extractReceiptFieldsFromText,
   hasAutoBookableReceiptFields,
@@ -101,11 +101,15 @@ vi.mock("../tools/document-text-hazards.js", async (importOriginal) => {
   return { ...actual, textHazardSignals: vi.fn(actual.textHazardSignals) };
 });
 
+vi.mock("./booking-keywords.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./booking-keywords.js")>();
+  return { ...actual, buildKeywordSuggestion: vi.fn(actual.buildKeywordSuggestion) };
+});
+
 vi.mock("../tools/receipt-extraction.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../tools/receipt-extraction.js")>();
   return {
   ...actual,
-  buildKeywordSuggestion: vi.fn(actual.buildKeywordSuggestion),
   classifyReceiptDocument: vi.fn(),
   extractReceiptFieldsFromText: vi.fn(),
   hasAutoBookableReceiptFields: vi.fn(),
@@ -2176,7 +2180,7 @@ describe("receipt batch — receipt source amount gate (live smoke 1d50fd5)", ()
       },
     } as never);
     // An unresolved supplier books through the keyword suggestion.
-    const actual = await vi.importActual<typeof import("../tools/receipt-extraction.js")>("../tools/receipt-extraction.js");
+    const actual = await vi.importActual<typeof import("./booking-keywords.js")>("./booking-keywords.js");
     vi.mocked(buildKeywordSuggestion).mockReturnValue({
       item: { custom_title: "Service", amount: 1, total_net_price: 0, cl_purchase_articles_id: 501, purchase_accounts_id: 5230 },
       source: "keyword_match",
@@ -2654,7 +2658,7 @@ describe("receipt batch — journal already references the invoice number (Messe
           },
         }) as never);
     // An unresolved supplier books through the keyword suggestion.
-    const actual = await vi.importActual<typeof import("../tools/receipt-extraction.js")>("../tools/receipt-extraction.js");
+    const actual = await vi.importActual<typeof import("./booking-keywords.js")>("./booking-keywords.js");
     vi.mocked(buildKeywordSuggestion).mockReturnValue({
       item: { custom_title: "Madrats", amount: 1, total_net_price: 125, cl_purchase_articles_id: 501, purchase_accounts_id: 5230 },
       source: "keyword_match",

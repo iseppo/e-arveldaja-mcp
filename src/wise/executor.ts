@@ -75,6 +75,7 @@ import {
   wiseRowAmounts,
   wiseRowDate,
 } from "./preflight.js";
+import { presentWiseInvoiceDecision } from "./invoice-presentation.js";
 import {
   activityJournalConflict,
   approvalDigest,
@@ -982,7 +983,7 @@ async function runWiseImport(
   const skipped = projected.skipped;
   const ownershipReviews = projected.ownershipReviews;
   ownershipReviews.push(...csvReviews);
-  const invoiceFixCandidates = projected.invoiceFixCandidates;
+  const invoiceFixCandidates = projected.invoiceFixCandidates.map(presentWiseInvoiceDecision);
   const alreadyJournalized = projected.alreadyJournalized;
   if (activity) {
     const index = buildWiseSideJournalIndex(journalSnapshot, accounts_dimensions_id);

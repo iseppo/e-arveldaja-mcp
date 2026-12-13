@@ -47,13 +47,16 @@ describe("tool profiles", () => {
     const guided = TOOL_CATALOG.filter((entry) => isToolVisibleForProfile(entry.name, "guided"));
     const guidedSales = TOOL_CATALOG.filter((entry) => isToolVisibleForProfile(entry.name, "guided-sales"));
     expect(guided).toHaveLength(19);
+    expect(TOOL_CATALOG.filter(entry => entry.audience === "guided")).toEqual(guidedSales);
+    expect(toolMeta("manage_sale_invoice").audience).toBe("guided");
+    expect(isToolVisibleForProfile("manage_sale_invoice", "guided")).toBe(false);
     expect(guidedSales.map(({ name }) => name).filter((name) => !GUIDED_TOOL_NAMES.includes(name))).toEqual([
       "manage_sale_invoice",
     ]);
   });
 
   it("has a unique, stable, reference-complete catalog", () => {
-    expect(TOOL_CATALOG_FINGERPRINT).toMatch(/^[a-f0-9]{64}$/);
+    expect(TOOL_CATALOG_FINGERPRINT).toBe("3dd9021fbc82b33e094fe599ff1d8741df00306b511a01fe644fff740dd65873");
     expect(new Set(TOOL_CATALOG.map(({ name }) => name)).size).toBe(TOOL_CATALOG.length);
     const names = new Set(TOOL_CATALOG.map(({ name }) => name));
     for (const entry of TOOL_CATALOG) {

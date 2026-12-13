@@ -27,7 +27,8 @@ import {
   saveAutoBookingRule,
 } from "../accounting-rules.js";
 import { limitedVatStore, readLimitedVatRecords, type LimitedVatStoreRecord } from "../company-vat-status.js";
-import { checkpointOrder, defaultUsdPoolStore, endOfDaySeconds, poolConnectionIdentity, poolRecordsFor, validateUsdPool, type UsdPoolCheckpoint, type UsdPoolEvent } from "../lightyear/usd-pool.js";
+import { checkpointOrder, endOfDaySeconds } from "../lightyear/pool-order.js";
+import { defaultUsdPoolStore, poolConnectionIdentity, poolRecordsFor, validateUsdPool, type UsdPoolCheckpoint, type UsdPoolEvent } from "../lightyear/usd-pool.js";
 import { recordCompanyIdentity, resetCompanyIdentityState } from "../company-identity.js";
 import type { ApiContext } from "./crud-tools.js";
 import type { Client } from "../types/api.js";

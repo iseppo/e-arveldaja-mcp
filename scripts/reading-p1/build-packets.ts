@@ -21,7 +21,7 @@ import {
   inferSupplierCountry,
 } from "../../src/tools/receipt-extraction.js";
 import { buildExtractionConfidenceSignals } from "../../src/receipts/extraction-signals.js";
-import { textItemsWithPageNums } from "../../src/tools/pdf-workflow.js";
+import { textItemsWithPageNums } from "../../src/documents/buyer-evidence.js";
 import { REPO_ROOT, argValue, dataPath, manifest, readJson, sha256Hex, writeJson, type SetName } from "./common.js";
 
 export const PARSER_VERSION: string = `liteparse@${readJson<{ version: string }>(join(REPO_ROOT, "node_modules", "@llamaindex", "liteparse", "package.json")).version}`;

@@ -73,6 +73,7 @@ const PURE_DOMAIN_FILES = [
   "src/camt/projection.ts",
   "src/wise/preflight.ts",
   "src/wise/projection.ts",
+  "src/wise/invoice-decisions.ts",
   "src/banking/reconciliation/amount-resolution.ts",
   "src/banking/reconciliation/duplicate-policy.ts",
   "src/receipts/counterparty-booking-history.ts",
@@ -195,16 +196,9 @@ describe("architecture boundary — pure domain modules stay free of transport/I
     }
   });
 
-  // Pre-existing violations the vacuous scanner hid, pinned EXACTLY: a new violation fails, and so does a
-  // fixed one until it is removed from this list. Not an allowlist to grow.
-  const KNOWN_VIOLATIONS = [
-    'src/wise/projection.ts imports forbidden module (mcp-json): "../mcp-json.js"',
-    'src/wise/projection.ts imports forbidden module (mcp-json): "../mcp-json.js"',
-  ];
-
   it("has no forbidden imports in any pure module", () => {
     const allViolations = pureFiles.flatMap((file) => forbiddenImportViolations(file));
-    expect(allViolations).toEqual(KNOWN_VIOLATIONS);
+    expect(allViolations).toEqual([]);
   });
 
   it("canary: the scanner sees every forbidden import form, even after literals with comment-like text", () => {

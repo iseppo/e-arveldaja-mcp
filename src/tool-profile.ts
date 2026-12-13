@@ -1,9 +1,10 @@
+import { GUIDED_SALES_TOOL_NAMES, GUIDED_TOOL_NAMES } from "./guided-tools.js";
 import type { ToolExposureConfig } from "./config.js";
 import { TOOL_CATALOG, toolMeta, type GranularOf } from "./tool-catalog.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 export type ToolProfile = "guided" | "guided-sales" | "standard" | "full" | "custom";
-export const GUIDED_TOOL_NAMES = Object.freeze(`recommend_workflow accounting_inbox continue_accounting_workflow receipt_batch process_accounting_document process_bank_input reconcile_bank_transactions classify_bank_transactions cleanup_camt_possible_duplicate save_auto_booking_rule run_accounting_report search_accounting_records inspect_accounting_record list_connections switch_connection get_setup_instructions get_execution_plan_page get_operation_result_page get_session_log`.split(" "));
+export { GUIDED_TOOL_NAMES };
 export const SETUP_PROFILE_CHOICES = Object.freeze([
   Object.freeze({ label: "Daily bookkeeping", profile: "guided" as const, enableLightyear: false }),
   Object.freeze({ label: "Daily bookkeeping plus sales invoices", profile: "guided-sales" as const, enableLightyear: false }),
@@ -11,7 +12,7 @@ export const SETUP_PROFILE_CHOICES = Object.freeze([
   Object.freeze({ label: "Full advanced toolset", profile: "full" as const, enableLightyear: true }),
 ]);
 const GUIDED = new Set(GUIDED_TOOL_NAMES);
-const GUIDED_SALES = new Set([...GUIDED_TOOL_NAMES, "manage_sale_invoice"]);
+const GUIDED_SALES = new Set(GUIDED_SALES_TOOL_NAMES);
 // Workflow-infra tools that ship in the `full` surface only for this release.
 // get_workflow_page pages non-plan workflow state. Task 14 folded
 // reconcile_inter_account_transfers (→ reconcile_bank_transactions inter-account

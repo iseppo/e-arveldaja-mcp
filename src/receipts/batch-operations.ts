@@ -21,13 +21,13 @@ import {
   type InvoiceExtractionFallback,
   summarizeInvoiceExtraction,
 } from "../invoice-extraction-fallback.js";
+import { CATEGORY_KEYWORD_MAP, buildKeywordSuggestion } from "./booking-keywords.js";
+import { computeTermDays } from "./term-days.js";
 import {
   type BookingSuggestion,
   type ExtractedReceiptFields,
   type ReceiptClassification,
   type TransactionClassificationCategory,
-  CATEGORY_KEYWORD_MAP,
-  buildKeywordSuggestion,
   classifyReceiptDocument,
   computeMinOcrConfidence,
   detectReverseChargeFromText,
@@ -37,7 +37,6 @@ import {
   looksLikeOfferDocument,
   normalizeCounterpartyName,
   suggestBookingInternal,
-  computeTermDays,
 } from "../tools/receipt-extraction.js";
 import { resolveSupplierInternal, type SupplierResolution } from "../tools/supplier-resolution.js";
 import {

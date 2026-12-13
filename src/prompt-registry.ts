@@ -520,7 +520,14 @@ export function enabledPromptDefinitions(
   toolExposure?: ToolExposureConfig,
   surface: Omit<PromptToolSurfaceOptions, "toolExposure"> = {},
 ): readonly RegisteredPromptDefinition[] {
-  const hasTool = promptToolAvailability({ ...surface, ...(toolExposure ? { toolExposure } : {}) });
-  return PROMPT_REGISTRY.filter(definition => definition.featurePredicate(toolExposure)
+  return resolvePromptSurface({ ...surface, toolExposure }).definitions;
+}
+
+/** Registration and recommendations use the same predicate for selecting
+ * workflows and for choosing the tools named within each workflow. */
+export function resolvePromptSurface(options: PromptToolSurfaceOptions) {
+  const hasTool = promptToolAvailability(options);
+  const definitions = PROMPT_REGISTRY.filter(definition => definition.featurePredicate(options.toolExposure)
     && (definition.requiredTools.length === 0 || definition.requiredTools.some(hasTool)));
+  return { hasTool, definitions };
 }

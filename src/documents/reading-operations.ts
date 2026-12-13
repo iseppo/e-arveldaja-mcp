@@ -51,14 +51,16 @@ import { orderReferenceNoteLine } from "../order-reference-note.js";
 import { buildExtractionConfidenceSignals } from "../receipts/extraction-signals.js";
 import { summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
 import { resolveOwnCompanyIdentifiers, type OwnCompanyIdentifiers } from "../tools/own-company-identity.js";
-import { computeBookingSuggestion, textItemsWithPageNums, type BookingSuggestionCore } from "../tools/pdf-workflow.js";
+import { computeBookingSuggestion, type BookingSuggestionCore } from "./booking-suggestion.js";
+import { textItemsWithPageNums } from "./buyer-evidence.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
 import { checkJournalReferences } from "../journal-reference-scan.js";
 import { checkIntakeCashDuplicates } from "../bank-posting-duplicate-guard.js";
-import { normalizeItemsForNonVat, predictPurchaseItemAmounts, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
+import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
+import { expectedPurchaseItems } from "./expected-purchase-items.js";
 import {
   hasVatAccountFields,
   isNonDeductibleVatItem,
@@ -74,7 +76,7 @@ import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 import { isAmbiguousPostCreateFailure } from "./create-outcome.js";
 import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
-import { uploadSourceDocumentOrDelete } from "../tools/pdf-workflow.js";
+import { uploadSourceDocumentOrDelete } from "./source-document-operations.js";
 import { assertFileInputSnapshotIdentity, FileInputSnapshotError, planBoundFileReference } from "../file-input-snapshot.js";
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { todayInTallinn } from "../local-date.js";
@@ -606,10 +608,7 @@ export async function buildReadingBooking(
   const preview = previewPurchaseInvoiceTotals(data, fields.vatPrice, fields.grossPrice, isVatReg, effective.value.accounts);
   // What createAndSetTotals sends: the form-aware non-VAT normalisation, then the last-item residue.
   const normalized = normalizeItemsForNonVat(data.items, isVatReg, fields.grossPrice, nonDeductible);
-  const finalItems = preview.ok && preview.lastItemGross !== undefined && normalized.length > 0
-    ? [...normalized.slice(0, -1), { ...normalized[normalized.length - 1]!, project_no_vat_gross_price: preview.lastItemGross }]
-    : normalized;
-  const amounts = predictPurchaseItemAmounts(finalItems);
+  const { items: finalItems, amounts } = expectedPurchaseItems(normalized, preview);
   const bookingSideSignals: string[] = [];
   for (const entry of amounts) {
     if (entry.vat > 0 && rateMatches(entry.net, entry.vat, vatRatesInForceOn(invoiceDate)).length === 0) bookingSideSignals.push("vat_rate_implausible");

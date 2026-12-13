@@ -9,7 +9,7 @@ import {
   collectNonVatItemErrors,
   refuseNonVatItemsWithVatFields,
 } from "./purchase-vat-defaults.js";
-import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrDelete } from "./pdf-workflow.js";
+import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrDelete } from "../documents/source-document-operations.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -136,6 +136,17 @@ describe("uploadSourceDocumentOrDelete", () => {
     expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({
       tool: "create_purchase_invoice_from_pdf", action: "DELETED", entity_type: "purchase_invoice", entity_id: 5,
     }));
+  });
+
+  it("does not retry or audit deletion when the delete response times out", async () => {
+    const mock = api(async () => { throw new Error("upload failed"); }, async () => { throw new Error("delete timed out"); });
+    const failure = await uploadSourceDocumentOrDelete(mock as never, 7, "a.pdf", "QQ==", "process_accounting_document");
+    expect(failure).toContain("delete timed out");
+    expect(failure).toContain("delete_purchase_invoice (id 7)");
+    expect(mock.purchaseInvoices.uploadDocument.mock.calls).toEqual([[7, "a.pdf", "QQ=="]]);
+    expect(mock.purchaseInvoices.delete.mock.calls).toEqual([[7]]);
+    expect(mock.purchaseInvoices.invalidate).not.toHaveBeenCalled();
+    expect(logAudit).not.toHaveBeenCalled();
   });
 
   it("reports both failures and names delete_purchase_invoice when the deletion also fails", async () => {

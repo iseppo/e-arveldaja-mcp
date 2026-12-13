@@ -5,7 +5,7 @@ import { join } from "path";
 import { initAccountingRulesConnection } from "../accounting-rules.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { receiptAttachmentDigestStore, recordReceiptAttachmentDigest, sha256OfBase64 } from "./attachment-digest-store.js";
-import { uploadSourceDocumentOrDelete } from "../tools/pdf-workflow.js";
+import { uploadSourceDocumentOrDelete } from "../documents/source-document-operations.js";
 
 let dir: string;
 beforeEach(() => {

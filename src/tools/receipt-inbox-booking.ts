@@ -20,7 +20,8 @@ import type { CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem, T
 import { type ApiContext, tagNotes } from "./crud/shared.js";
 import { applyPurchaseVatDefaults, normalizeVatRate } from "./purchase-vat-defaults.js";
 import type { BookingSuggestion, ExtractedReceiptFields, InvoiceSummaryForMatching } from "./receipt-extraction.js";
-import { amountConsistencyIssues, computeTermDays, extractOrderReferences, extractPaymentReferences, snapVatRate } from "./receipt-extraction.js";
+import { computeTermDays } from "../receipts/term-days.js";
+import { amountConsistencyIssues, extractOrderReferences, extractPaymentReferences, snapVatRate } from "./receipt-extraction.js";
 import { appendOrderReferenceNote, orderReferenceNoteLine } from "../order-reference-note.js";
 import { InvoiceCreationError, PurchaseInvoiceDraftVerificationError, PurchaseInvoiceTotalsCorrectionError, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
 import { sha256Hex } from "./receipt-inbox-files.js";

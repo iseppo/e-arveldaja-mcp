@@ -6,10 +6,10 @@ import { access } from "fs/promises";
 import { FILE_CHANGED_WHILE_READING_MESSAGE, readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
 import { parseDocument, parseDocumentTextLayerOnly } from "../document-parser.js";
+import { prepareInvoiceDocumentUpload } from "../documents/invoice-document-input.js";
+import { validateInvoiceData, type ValidateInvoiceDataPayload } from "../documents/invoice-validation.js";
 import {
-  prepareInvoiceDocumentUpload,
   registerPdfWorkflowTools,
-  validateInvoiceData,
   type CreatePurchaseInvoiceFromPdfFailurePayload,
   type CreatePurchaseInvoiceFromPdfPayload,
   type ExtractPdfInvoicePayload,
@@ -21,7 +21,6 @@ import {
   type ResolveSupplierReviewPayload,
   type ResolveSupplierSelfMatchPayload,
   type SuggestBookingPayload,
-  type ValidateInvoiceDataPayload,
 } from "./pdf-workflow.js";
 import { sha256Hex } from "./receipt-inbox-files.js";
 import { wrapUntrustedOcr, MAX_UNTRUSTED_TEXT_CHARS, UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";

@@ -1,34 +1,14 @@
 {
-  "cycles": [
-    {
-      "members": [
-        "camt/duplicate-identity.ts",
-        "camt/marker-render-v1.ts"
-      ],
-      "edges": [
-        "camt/duplicate-identity.ts -> camt/marker-render-v1.ts",
-        "camt/marker-render-v1.ts -> camt/duplicate-identity.ts"
-      ]
-    },
-    {
-      "members": [
-        "lightyear/pool-statement.ts",
-        "lightyear/usd-pool.ts"
-      ],
-      "edges": [
-        "lightyear/pool-statement.ts -> lightyear/usd-pool.ts",
-        "lightyear/usd-pool.ts -> lightyear/pool-statement.ts"
-      ]
-    }
-  ],
+  "cycles": [],
   "registrars": {
     "receipts/batch-operations.ts": [],
     "receipts/classification-operations.ts": [],
-    "documents/operations.ts": [
-      "tools/pdf-workflow.ts"
-    ],
-    "documents/reading-operations.ts": [
-      "tools/pdf-workflow.ts"
-    ]
+    "documents/operations.ts": [],
+    "documents/reading-operations.ts": [],
+    "lightyear/rebuild.ts": [],
+    "lightyear/trade-planner.ts": [],
+    "lightyear/distribution-planner.ts": [],
+    "wise/projection.ts": [],
+    "wise/invoice-decisions.ts": []
   }
 }

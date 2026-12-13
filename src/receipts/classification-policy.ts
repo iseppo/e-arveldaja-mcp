@@ -3,12 +3,10 @@ import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import type { getPurchaseArticlesWithVat } from "../tools/purchase-vat-defaults.js";
 import { sameCompanyIdentity } from "../company-name.js";
 import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
+import { CATEGORY_KEYWORD_MAP, findAccountByKeywords, findPurchaseArticleByKeywords } from "./booking-keywords.js";
 import {
   type BookingSuggestion,
   type TransactionClassificationCategory,
-  CATEGORY_KEYWORD_MAP,
-  findAccountByKeywords,
-  findPurchaseArticleByKeywords,
   normalizeCounterpartyName,
   scoreTransactionToInvoice,
 } from "../tools/receipt-extraction.js";

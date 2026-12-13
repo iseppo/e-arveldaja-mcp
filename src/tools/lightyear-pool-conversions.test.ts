@@ -12,7 +12,8 @@ import {
   setupPoolTool,
   type CreatedJournal,
 } from "../__fixtures__/lightyear-pool-harness.js";
-import { endOfDaySeconds, usdCentsToEurCents, type UsdPoolCheckpoint, type UsdPoolEvent } from "../lightyear/usd-pool.js";
+import { endOfDaySeconds } from "../lightyear/pool-order.js";
+import { usdCentsToEurCents, type UsdPoolCheckpoint, type UsdPoolEvent } from "../lightyear/usd-pool.js";
 import type { Journal } from "../types/api.js";
 import type { LightyearFxRevaluationPayload, LightyearTradesPayload } from "./lightyear-investments.js";
 

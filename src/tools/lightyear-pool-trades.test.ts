@@ -22,7 +22,7 @@ import type { EcbFetch } from "../fx/ecb-rates.js";
 import { ecbResponse } from "../__fixtures__/lightyear-pool-harness.js";
 import { createUsdPoolStore, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
-import { parseCapitalGains } from "./lightyear-investments.js";
+import { parseCapitalGains } from "../lightyear/csv.js";
 import { BookingGuard } from "../booking-guard.js";
 
 vi.mock("../bounded-read.js", async () => {

@@ -1,5 +1,11 @@
+import type { checkIntakeCashDuplicates } from "../bank-posting-duplicate-guard.js";
 import type { PurchaseInvoice } from "../types/api.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
+
+/** A false result can also mean unavailable or skipped. Keep those notes on the scan. */
+export function hasIntakePostingSuspects(scan: Awaited<ReturnType<typeof checkIntakeCashDuplicates>>): boolean {
+  return scan.scan_available === true && !scan.skipped_no_eur_amount && scan.suspects.length > 0;
+}
 
 export interface DetectDuplicateFilters {
   clients_id?: number;

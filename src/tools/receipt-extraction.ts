@@ -1,4 +1,12 @@
 import { basename, extname } from "path";
+import {
+  adjudicateTextAmounts, AMOUNT_TRIO_TOLERANCE, explicitAmountConflictsOf, MAX_RECEIPT_FALLBACK_AMOUNT,
+  type AmountField, type AmountProvenanceMetadata, type ExplicitAmountSnapshot, type ExtractedAmountsWithMetadata,
+  type FieldProvenance, type ReceiptAmountCandidate, type TextAmountCandidates,
+} from "../receipts/amount-adjudication.js";
+export type { ExtractedAmountsWithMetadata, FieldProvenance } from "../receipts/amount-adjudication.js";
+import { buildKeywordSuggestion } from "../receipts/booking-keywords.js";
+import { dayDiff } from "../receipts/term-days.js";
 import { normalizeCompanyName as normalizeCompanyNameShared, sameCompanyIdentity } from "../company-name.js";
 import { roundMoney } from "../money.js";
 import {
@@ -217,7 +225,6 @@ const IBAN_COUNTRY_TO_CLIENT_COUNTRY: Record<string, string> = {
   XI: "GBR", // Northern Ireland VAT prefix (post-Brexit)
 };
 
-const MAX_RECEIPT_FALLBACK_AMOUNT = 50_000;
 const AUTO_BOOKED_NET_DECIMALS = 6;
 
 // ---------------------------------------------------------------------------
@@ -239,34 +246,6 @@ export type ReceiptClassification =
   | "payment_receipt"
   | "owner_paid_expense_reimbursement"
   | "unclassifiable";
-
-export interface FieldProvenance {
-  field:
-    | "supplier_name"
-    | "supplier_vat_no"
-    | "supplier_reg_code"
-    | "invoice_number"
-    | "invoice_date"
-    | "total_net"
-    | "total_vat"
-    | "total_gross"
-    | "iban"
-    | "ref_number"
-    | "currency";
-  value: string | number;
-  source: "label" | "regex" | "coordinate" | "fallback" | "ocr" | "unknown";
-  pageNum?: number;
-  bbox?: { x: number; y: number; width: number; height: number };
-  confidence?: number;
-  rationale?: string;
-  /**
-   * supplier_name only (P2 E1): SOME text item holding the name is OCR text,
-   * whichever item `pageNum` / `bbox` / `confidence` point at.
-   */
-  ocr_occurrence?: boolean;
-  /** supplier_name only (P2 E1): the name is the file-name token, whatever its `source`. */
-  filename_occurrence?: boolean;
-}
 
 export interface ExtractedReceiptFields {
   supplier_name?: string;
@@ -397,68 +376,6 @@ export interface BookingSuggestion {
   history_conflict_note?: string;
 }
 
-export const CATEGORY_KEYWORD_MAP: Array<{
-  category: TransactionClassificationCategory;
-  pattern: RegExp;
-  receiptAutoBookingPattern?: RegExp;
-  articleKeywords: string[];
-  accountKeywords: string[];
-  classificationArticleKeywords?: string[];
-  classificationAccountKeywords?: string[];
-}> = [
-  {
-    category: "bank_fees",
-    pattern: /(bank|pank|fee|teenustasu|commission|service charge|haldustasu)/i,
-    receiptAutoBookingPattern: /(bank|pank|fee|teenustasu|commission|service charge|haldustasu)/i,
-    articleKeywords: ["bank", "teenus", "fee"],
-    accountKeywords: ["bank", "teenus", "fee"],
-    classificationArticleKeywords: ["bank", "fee", "teenus"],
-    classificationAccountKeywords: ["bank", "fee", "teenus"],
-  },
-  {
-    category: "saas_subscriptions",
-    pattern: /(software|subscription|hosting|cloud|openai|chatgpt|anthropic|claude|cursor|google|zoom|slack|github|microsoft|internet|sideteenus|api\b|credits)/i,
-    receiptAutoBookingPattern: /(software|subscription|hosting|cloud|openai|google|zoom|slack|github|microsoft|internet|sideteenus)/i,
-    articleKeywords: ["tarkvara", "software", "internet", "side", "subscription", "sideteenus", "internetikulu"],
-    accountKeywords: ["tarkvara", "software", "subscription", "internet", "sideteenus"],
-    classificationArticleKeywords: ["software", "subscription", "internet", "sideteenus"],
-    classificationAccountKeywords: ["software", "subscription", "internet", "sideteenus"],
-  },
-  {
-    category: "card_purchases",
-    pattern: /(bolt|uber|taxi|parking|transport)/i,
-    receiptAutoBookingPattern: /(bolt|uber|taxi|parking|transport)/i,
-    articleKeywords: ["transport", "sõidu", "auto"],
-    accountKeywords: ["transport", "sõidu", "auto"],
-    classificationArticleKeywords: ["transport", "sõidu", "auto"],
-    classificationAccountKeywords: ["transport", "sõidu", "auto"],
-  },
-  {
-    category: "card_purchases",
-    pattern: /(wolt|restaurant|cafe|toit|food)/i,
-    receiptAutoBookingPattern: /(wolt|restaurant|cafe|food|toit)/i,
-    articleKeywords: ["toit", "food", "representation", "esindus"],
-    accountKeywords: ["representation", "esindus", "food", "toit"],
-    classificationArticleKeywords: ["food", "toit", "representation", "esindus"],
-    classificationAccountKeywords: ["food", "toit", "representation", "esindus"],
-  },
-  {
-    category: "tax_payments",
-    pattern: /(tax|emta|maks)/i,
-    receiptAutoBookingPattern: /(tax|emta|maks)/i,
-    articleKeywords: ["maks", "tax"],
-    accountKeywords: ["maks", "tax"],
-  },
-  {
-    category: "unknown",
-    pattern: /(office|kontor|stationery|admin)/i,
-    articleKeywords: ["kontor", "office", "admin"],
-    accountKeywords: ["kontor", "office", "admin"],
-    classificationArticleKeywords: ["office", "kontor", "general", "muu"],
-    classificationAccountKeywords: ["office", "kontor", "general", "muu"],
-  },
-];
-
 export interface InvoiceSummaryForMatching {
   id?: number;
   clients_id?: number;
@@ -475,148 +392,6 @@ export interface InvoiceSummaryForMatching {
 
 /** account_distribution: confirm each row straight to the account its counterparty's consistent history names (plan-bound apply only). */
 export type ClassificationApplyMode = "purchase_invoice" | "account_distribution" | "review_only";
-
-interface ReceiptAmountCandidate {
-  amount: number;
-  lineIndex?: number;
-  blocked_as_reference: boolean;
-  has_currency_keyword: boolean;
-  has_total_like_label: boolean;
-  likely_year_amount: boolean;
-  /**
-   * Line is a cardholder-currency conversion that does not carry the document's
-   * (supported, non-EUR) currency, so its amount cannot be booked in that
-   * currency (F-GROSSPICKER).
-   */
-  cardholder_currency_mismatch: boolean;
-}
-
-type AmountField = "total_net" | "total_vat" | "total_gross";
-
-interface AmountProvenanceMetadata {
-  field: AmountField;
-  value: number;
-  lineIndex?: number;
-  source: FieldProvenance["source"];
-  textItem?: LayoutTextItem;
-  rationale: string;
-}
-
-interface ExtractedAmounts {
-  total_net?: number;
-  total_vat?: number;
-  total_gross?: number;
-  vat_explicit?: boolean;
-}
-
-export interface ExtractedAmountsWithMetadata extends ExtractedAmounts {
-  provenance: AmountProvenanceMetadata[];
-  extraction_notes?: string[];
-  /** Layout and text extraction produced different gross totals — the gross is not trustworthy for auto-booking. */
-  total_gross_conflict?: boolean;
-  /** Codes from explicitAmountConflictCodes: the document's labelled amounts contradict each other or were overridden. */
-  explicit_amount_conflicts?: string[];
-  /** Internal: every net-labelled summary amount the document prints (not only the one picked); never in the extraction output. */
-  explicit_net_candidates?: number[];
-  /** See ExtractedReceiptFields.gross_unlabelled. */
-  gross_unlabelled?: boolean;
-  /** See ExtractedReceiptFields.labelled_amount_over_max. */
-  labelled_amount_over_max?: boolean;
-  /** See ExtractedReceiptFields.zero_total_stated. */
-  zero_total_stated?: boolean;
-}
-
-/** Amounts read from explicitly labelled lines / layout cells, before any reconciliation. */
-interface ExplicitAmountSnapshot {
-  net?: number;
-  vat?: number;
-  gross?: number;
-}
-
-/** Tolerance for net + VAT = gross, shared with the reconcilers (D3). */
-const AMOUNT_TRIO_TOLERANCE = 0.02;
-
-/** A VAT of the wrong sign, or larger than the gross, cannot belong to that gross. */
-function isVatImplausibleAgainstGross(vat: number, gross: number): boolean {
-  return gross >= 0 ? (vat < 0 || vat > gross) : (vat > 0 || vat < gross);
-}
-
-/**
- * Conflicts among the explicitly labelled amounts, and labelled amounts that a
- * reconciliation replaced. Computed from the pre-reconciliation snapshot, so a
- * contradiction survives even when the derived final trio reconciles.
- */
-function explicitAmountConflictCodes(explicit: ExplicitAmountSnapshot, final: ExplicitAmountSnapshot): string[] {
-  const codes: string[] = [];
-  const { net, vat, gross } = explicit;
-  if (net !== undefined && vat !== undefined && gross !== undefined &&
-    Math.abs(roundMoney(net + vat) - gross) > AMOUNT_TRIO_TOLERANCE) {
-    codes.push("explicit_trio_mismatch");
-  }
-  if (net !== undefined && net < 0) codes.push("explicit_net_negative");
-  if (vat !== undefined && vat < 0) codes.push("explicit_vat_negative");
-  if (vat !== undefined && gross !== undefined && Math.abs(vat) > Math.abs(gross)) codes.push("explicit_vat_exceeds_gross");
-  for (const field of ["net", "vat", "gross"] as const) {
-    const explicitValue = explicit[field];
-    const finalValue = final[field];
-    if (explicitValue === undefined) continue;
-    if (finalValue === undefined || Math.abs(finalValue - explicitValue) > AMOUNT_TRIO_TOLERANCE) {
-      codes.push(`explicit_${field}_overridden`);
-    }
-  }
-  return codes;
-}
-
-/**
- * #65 part 3: `read` is `value` with its decimal point lost or moved by OCR
- * ("6,20" read as "620", "58,92" as "589,2", "1,20 €" as "1200"): the same
- * digits, 10, 100 or 1000 times larger.
- */
-function isOcrDecimalShiftOf(read: number, value: number): boolean {
-  if (!(value > 0) || !(read > value)) return false;
-  const valueCents = Math.round(value * 100);
-  const readCents = Math.round(read * 100);
-  return [10, 100, 1000].some(factor => valueCents * factor === readCents);
-}
-
-/**
- * #65 part 3: on an OCR document, one labelled amount that is a decimal shift
- * (isOcrDecimalShiftOf) of the final value counts as that value, but only when
- * the final net + VAT = gross reconciles AND the other two labelled amounts are
- * printed and equal their final values: two printed amounts confirm the third.
- * Anything else is left as read (and keeps its conflict codes).
- */
-function withOcrDecimalShiftRepaired(
-  explicit: ExplicitAmountSnapshot,
-  final: ExplicitAmountSnapshot,
-): { explicit: ExplicitAmountSnapshot; repaired?: { field: "net" | "vat" | "gross"; read: number; value: number } } {
-  const { net, vat, gross } = final;
-  if (net === undefined || vat === undefined || gross === undefined ||
-    Math.abs(roundMoney(net + vat) - gross) > AMOUNT_TRIO_TOLERANCE) return { explicit };
-  const fields = ["net", "vat", "gross"] as const;
-  const matches = (field: typeof fields[number]) =>
-    explicit[field] !== undefined && Math.abs(explicit[field]! - final[field]!) <= AMOUNT_TRIO_TOLERANCE;
-  const shifted = fields.filter(field => explicit[field] !== undefined && isOcrDecimalShiftOf(explicit[field]!, final[field]!));
-  if (shifted.length !== 1) return { explicit };
-  const field = shifted[0]!;
-  if (!fields.filter(other => other !== field).every(matches)) return { explicit };
-  return { explicit: { ...explicit, [field]: final[field] }, repaired: { field, read: explicit[field]!, value: final[field]! } };
-}
-
-/** explicitAmountConflictCodes after the OCR decimal-shift repair (OCR documents only), with its extraction note. */
-function explicitAmountConflictsOf(
-  explicit: ExplicitAmountSnapshot,
-  final: ExplicitAmountSnapshot,
-  ocr: boolean,
-): { codes: string[]; notes: string[] } {
-  const repair = ocr ? withOcrDecimalShiftRepaired(explicit, final) : { explicit };
-  return {
-    codes: explicitAmountConflictCodes(repair.explicit, final),
-    notes: repair.repaired
-      ? [`ocr_decimal_shift_${repair.repaired.field}_${repair.repaired.read}_read_as_${repair.repaired.value}_confirmed_by_net_vat_gross`]
-      : [],
-  };
-}
 
 /** An OCR document: most of its text items come from OCR (they carry a confidence), not from a text layer. */
 function isOcrDominant(textItems: readonly LayoutTextItem[] | undefined): boolean {
@@ -1022,19 +797,6 @@ function getClientCountryFromText(text?: string): string | undefined {
   return undefined;
 }
 
-function scoreReceiptAmountFallbackCandidate(candidate: ReceiptAmountCandidate): number {
-  // A cardholder figure in a currency other than the document's cannot be
-  // booked in that currency: it gets no label or currency bonus and ranks below
-  // every ordinary candidate, so the merchant amount — the one the document
-  // currency belongs to — wins (F-GROSSPICKER).
-  if (candidate.cardholder_currency_mismatch) {
-    return -1 - (candidate.likely_year_amount ? 10 : 0);
-  }
-  return (candidate.has_total_like_label ? 4 : 0) +
-    (candidate.has_currency_keyword ? 2 : 0) -
-    (candidate.likely_year_amount ? 10 : 0);
-}
-
 function scoreExplicitGrossCandidate(
   inspectionLine: string,
   ownLine: string,
@@ -1082,14 +844,6 @@ function buildAmountInspectionLine(lines: string[], index: number): string {
   const current = lines[index] ?? "";
   const next = lines[index + 1] ?? "";
   return next ? `${current} ${next}` : current;
-}
-
-function dayDiff(dateA?: string, dateB?: string): number | undefined {
-  if (!dateA || !dateB) return undefined;
-  const tsA = Date.parse(`${dateA}T00:00:00Z`);
-  const tsB = Date.parse(`${dateB}T00:00:00Z`);
-  if (!Number.isFinite(tsA) || !Number.isFinite(tsB)) return undefined;
-  return Math.round(Math.abs(tsA - tsB) / 86_400_000);
 }
 
 function normalizeYearToken(rawYear: string): number {
@@ -2497,7 +2251,7 @@ function referenceLineOverMax(line: string, overMax: (amount: number | undefined
 const OCR_STANDALONE_ZERO_LED_RE =
   /(?<![\d.,'\u2019])(?<!\d[ \t\u00A0\u202F\u2009])0\d+(?!\d|[.,'\u2019]\d|[ \t\u00A0\u202F\u2009]\d)/g;
 
-function extractAmountsFromTextWithMetadata(text: string, ocr = false): ExtractedAmountsWithMetadata {
+function discoverTextAmountCandidates(text: string, ocr: boolean): TextAmountCandidates {
   const lines = text
     .split(/\r?\n/)
     .map(clampTextLine)
@@ -2513,7 +2267,6 @@ function extractAmountsFromTextWithMetadata(text: string, ocr = false): Extracte
       .replace(/\b\d{4}([-\/])\d{2}\1\d{2}\b/g, match => " ".repeat(match.length))
       .replace(OCR_STANDALONE_ZERO_LED_RE, match => " ".repeat(match.length)) : line);
 
-  let totalGross: number | undefined;
   let totalVat: number | undefined;
   let totalNet: number | undefined;
   let vatFromExplicitLine = false;
@@ -2522,7 +2275,6 @@ function extractAmountsFromTextWithMetadata(text: string, ocr = false): Extracte
   // replaces it, and it never counts as explicit evidence.
   let vatFromNextLineOnly = false;
   let netFromExplicitLine = false;
-  let grossUnlabelled = false;
   const fallbackCandidates: ReceiptAmountCandidate[] = [];
   const componentAmounts: number[] = [];
   const netLabelAmounts: number[] = [];
@@ -2530,7 +2282,6 @@ function extractAmountsFromTextWithMetadata(text: string, ocr = false): Extracte
   const explicitGrossCandidates: Array<{ amount: number; score: number; lineIndex: number }> = [];
   let vatMetadata: AmountProvenanceMetadata | undefined;
   let netMetadata: AmountProvenanceMetadata | undefined;
-  let grossMetadata: AmountProvenanceMetadata | undefined;
   const classifiedLines = lines.map((_line, index) => classifyLine(lines, index));
   const documentContext = lines.join("\n");
   const documentCurrency = detectReceiptCurrency(text);
@@ -2659,190 +2410,15 @@ function extractAmountsFromTextWithMetadata(text: string, ocr = false): Extracte
     }
   }
 
-  // #65 part 3: on an OCR document a total that is the labelled net + VAT with
-  // its decimal point lost ("Arve summa 620" over "Tasumisele kuulub 6,20",
-  // net 5,00 + VAT 1,20) gives way to the other total label that prints that
-  // sum exactly. Without such a printed total the pick stays (and is held).
-  const grossNotes: string[] = [];
-  if (
-    ocr && bestExplicitGrossCandidate && totalNet !== undefined && totalVat !== undefined &&
-    netFromExplicitLine && vatFromExplicitLine && !vatFromNextLineOnly
-  ) {
-    const sum = roundMoney(totalNet + totalVat);
-    const confirmed = explicitGrossCandidates.find(candidate => Math.abs(candidate.amount - sum) < 0.005);
-    if (confirmed && isOcrDecimalShiftOf(bestExplicitGrossCandidate.amount, sum)) {
-      grossNotes.push(`ocr_decimal_shift_gross_${bestExplicitGrossCandidate.amount}_set_aside_for_labelled_total_${sum}_equal_to_net_plus_vat`);
-      bestExplicitGrossCandidate = confirmed;
-    }
-  }
-
-  // Snapshot the explicitly labelled amounts BEFORE any reconciliation below
-  // rewrites them: the final trio can be self-consistent while the document's
-  // own labelled figures contradict each other (180 / 48 / 248 becomes
-  // 200 / 48 / 248).
-  const explicitAmounts: ExplicitAmountSnapshot = {
-    net: netFromExplicitLine ? totalNet : undefined,
-    vat: vatFromExplicitLine && !vatFromNextLineOnly ? totalVat : undefined,
-    gross: bestExplicitGrossCandidate?.amount,
-  };
-
-  if (bestExplicitGrossCandidate) {
-    totalGross = bestExplicitGrossCandidate.amount;
-    grossMetadata = {
-      field: "total_gross",
-      value: totalGross,
-      lineIndex: bestExplicitGrossCandidate.lineIndex,
-      source: "label",
-      rationale: "line_score",
-    };
-  }
-
-  if (totalGross === undefined) {
-    const fallbackCandidate = [...fallbackCandidates]
-      .filter(candidate =>
-        candidate.amount <= MAX_RECEIPT_FALLBACK_AMOUNT &&
-        !candidate.blocked_as_reference,
-      )
-      .sort((a, b) =>
-        scoreReceiptAmountFallbackCandidate(b) - scoreReceiptAmountFallbackCandidate(a) ||
-        b.amount - a.amount,
-      )[0];
-    totalGross = fallbackCandidate?.amount;
-    if (fallbackCandidate) {
-      // G3: an unlabelled gross is evidence only when a labelled net and a
-      // labelled VAT of the document itself add up to it (never derived values).
-      grossUnlabelled = !(
-        explicitAmounts.net !== undefined &&
-        explicitAmounts.vat !== undefined &&
-        Math.abs(roundMoney(explicitAmounts.net + explicitAmounts.vat) - fallbackCandidate.amount) <= AMOUNT_TRIO_TOLERANCE
-      );
-      grossMetadata = {
-        field: "total_gross",
-        value: fallbackCandidate.amount,
-        lineIndex: fallbackCandidate.lineIndex,
-        source: "fallback",
-        rationale: "fallback_largest",
-      };
-    }
-  }
-
-  // An explicit zero VAT is authoritative only where the document does not
-  // contradict it (H11). When an explicit net AND an explicit gross are both
-  // present and differ, "VAT 0.00" cannot be reconciled with them — on OCR text
-  // that is most often a misread of the real VAT ("24.00" losing its digits).
-  // Trusting the zero would rewrite the explicit net out of the gross below
-  // (Subtotal 100 / VAT 0.00 / Total 124 -> net 124), overriding one stated
-  // amount to preserve a contradicted one. Deriving instead keeps BOTH stated
-  // amounts and reproduces the pre-H11 result exactly. A zero that IS
-  // consistent (gross - net == 0) survives untouched, which is the finding.
-  // `totalNet !== undefined` already implies the net came from an explicit
-  // line: the only write to it above is in the classification loop, which sets
-  // netFromExplicitLine in the same breath, and every other write happens below
-  // this point. Testing netFromExplicitLine as well would be an unfalsifiable
-  // condition, so it is left out.
-  if (
-    totalVat === 0 && vatFromExplicitLine &&
-    totalGross !== undefined && totalNet !== undefined
-  ) {
-    const reconciledVat = roundMoney(totalGross - totalNet);
-    if (Math.abs(reconciledVat) > 0.02) {
-      totalVat = reconciledVat;
-      vatMetadata = {
-        field: "total_vat",
-        value: totalVat,
-        lineIndex: netMetadata?.lineIndex ?? grossMetadata?.lineIndex,
-        source: "fallback",
-        rationale: "derived_from_gross_net",
-      };
-    }
-  }
-
-  // Same rule as the layout reconciler (#5): a VAT of the wrong sign or larger
-  // than the gross cannot derive a net (gross 9.99 - VAT 13.10 = net -3.11).
-  // Drop it; the gross - net derivation below supplies the VAT from an
-  // explicit net instead.
-  if (totalGross !== undefined && totalVat !== undefined && isVatImplausibleAgainstGross(totalVat, totalGross)) {
-    totalVat = undefined;
-    vatMetadata = undefined;
-    vatFromExplicitLine = false;
-  }
-
-  if (totalGross !== undefined && totalVat !== undefined) {
-    const derivedNet = roundMoney(totalGross - totalVat);
-    if (
-      totalNet === undefined ||
-      Math.abs(roundMoney(totalNet + totalVat) - totalGross) > 0.02
-    ) {
-      totalNet = derivedNet;
-      netMetadata = {
-        field: "total_net",
-        value: totalNet,
-        lineIndex: vatMetadata?.lineIndex ?? grossMetadata?.lineIndex,
-        source: "fallback",
-        rationale: "derived_from_gross_vat",
-      };
-    }
-  }
-
-  if (totalVat === undefined && totalGross !== undefined && totalNet !== undefined) {
-    totalVat = roundMoney(totalGross - totalNet);
-    vatMetadata = {
-      field: "total_vat",
-      value: totalVat,
-      lineIndex: netMetadata?.lineIndex ?? grossMetadata?.lineIndex,
-      source: "fallback",
-      rationale: "derived_from_gross_net",
-    };
-  }
-
-  if (totalGross !== undefined && componentAmounts.length > 0) {
-    const componentSum = roundMoney(componentAmounts.reduce((sum, amount) => sum + amount, 0));
-    if (Math.abs(componentSum - totalGross) < 0.02 && !hasExplicitVatLine) {
-      totalNet = totalGross;
-      totalVat = 0;
-      netMetadata = {
-        field: "total_net",
-        value: totalNet,
-        lineIndex: grossMetadata?.lineIndex,
-        source: "fallback",
-        rationale: "component_sum",
-      };
-      vatMetadata = {
-        field: "total_vat",
-        value: totalVat,
-        lineIndex: grossMetadata?.lineIndex,
-        source: "fallback",
-        rationale: "component_sum",
-      };
-      // Inferred "no VAT" from component-sum reconciliation; this is structural,
-      // not an explicit OCR statement that VAT is 0.
-      vatFromExplicitLine = false;
-      netFromExplicitLine = false;
-    }
-  }
-
-  const provenance = [netMetadata, vatMetadata, grossMetadata]
-    .filter((entry): entry is AmountProvenanceMetadata => entry !== undefined);
-  const { codes: explicitAmountConflicts, notes: conflictNotes } = explicitAmountConflictsOf(explicitAmounts, {
-    net: totalNet,
-    vat: totalVat,
-    gross: totalGross,
-  }, ocr);
-  const notes = [...grossNotes, ...conflictNotes];
-
   return {
-    total_net: totalNet,
-    total_vat: totalVat,
-    total_gross: totalGross,
-    vat_explicit: totalVat !== undefined && (vatFromExplicitLine || netFromExplicitLine),
-    provenance,
-    ...(notes.length > 0 ? { extraction_notes: notes } : {}),
-    ...(explicitAmountConflicts.length > 0 ? { explicit_amount_conflicts: explicitAmountConflicts } : {}),
-    ...(netLabelAmounts.length > 0 ? { explicit_net_candidates: netLabelAmounts } : {}),
-    ...(grossUnlabelled ? { gross_unlabelled: true } : {}),
-    ...(labelledAmountOverMax ? { labelled_amount_over_max: true } : {}),
-    ...(zeroTotalStated ? { zero_total_stated: true } : {}),
+    totalNet, totalVat, netMetadata, vatMetadata, netFromExplicitLine, vatFromExplicitLine, vatFromNextLineOnly,
+    explicitGrossCandidates, bestExplicitGrossCandidate, fallbackCandidates, componentAmounts, netLabelAmounts,
+    hasExplicitVatLine, zeroTotalStated, labelledAmountOverMax,
   };
+}
+
+function extractAmountsFromTextWithMetadata(text: string, ocr = false): ExtractedAmountsWithMetadata {
+  return adjudicateTextAmounts(discoverTextAmountCandidates(text, ocr), ocr);
 }
 
 /**
@@ -5345,156 +4921,4 @@ function pickFirstDefined<T>(...values: Array<T | undefined>): T | undefined {
     if (value !== undefined) return value;
   }
   return undefined;
-}
-
-/**
- * Prefix-at-word-boundary keyword match. The keyword has to start at the
- * beginning of a word (string start or any non-letter/non-digit), but may
- * be followed by additional letters — Estonian inflects nouns heavily and
- * a fixed keyword like `muu` should still match `muud` / `muude`.
- *
- * Why not plain `String.prototype.includes`? The canonical bug was the
- * 2-letter keyword `"it"` catching the substring inside `"Ehitised"`
- * (Buildings), miscoding OpenAI/ChatGPT receipts as fixed-asset
- * acquisitions (issue #17). Requiring a word boundary at the start kills
- * that without sacrificing Estonian suffix flexibility.
- *
- * Boundary characters use Unicode `\p{L}\p{N}` so Estonian non-ASCII
- * letters (õ, ä, ö, ü, š, ž) act as part of a word.
- */
-function matchesKeywordWithBoundary(text: string, keyword: string): boolean {
-  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}`, "iu").test(text);
-}
-
-export function findAccountByKeywords(accounts: Account[], keywords: string[]): Account | undefined {
-  const loweredKeywords = keywords.map(keyword => keyword.toLowerCase());
-  return accounts.find(account => {
-    // Sanity guard (#17): keyword matching never picks fixed-asset accounts.
-    // SaaS/services/subscriptions are categorically not fixed assets;
-    // before this guard, the substring bug routed them to "Ehitised"
-    // (Buildings, id=1810) via the `"it"` keyword.
-    if (account.is_fixed_asset) return false;
-    const text = `${account.name_est} ${account.name_eng} ${account.account_type_est} ${account.account_type_eng}`.toLowerCase();
-    return loweredKeywords.some(keyword => matchesKeywordWithBoundary(text, keyword));
-  });
-}
-
-/**
- * True when the account can take a generic receipt expense: not a fixed
- * asset, and a Kulud (expense) account. An account with no type label is let
- * through (the type may be absent or localised differently); a known
- * non-expense type — Varad incl. contra-assets such as accumulated
- * depreciation, Kohustused, Omakapital, Tulud — is refused.
- */
-export function isExpenseBookableAccount(account: Account): boolean {
-  if (account.is_fixed_asset) return false;
-  const typeEst = (account.account_type_est ?? "").trim();
-  const typeEng = (account.account_type_eng ?? "").trim();
-  if (!typeEst && !typeEng) return true;
-  return typeEst === "Kulud" || /^expense/i.test(typeEng);
-}
-
-export function findPurchaseArticleByKeywords(
-  purchaseArticles: Array<{ id: number; name_est: string; name_eng: string; accounts_id?: number; is_disabled?: boolean; priority?: number }>,
-  keywords: string[],
-): (typeof purchaseArticles)[number] | undefined {
-  const loweredKeywords = keywords.map(keyword => keyword.toLowerCase());
-  return [...purchaseArticles]
-    .filter(article => !article.is_disabled)
-    .sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999))
-    .find(article => {
-      const text = `${article.name_est} ${article.name_eng}`.toLowerCase();
-      return loweredKeywords.some(keyword => matchesKeywordWithBoundary(text, keyword));
-    });
-}
-
-// The generic "other expense" keywords: used when no category matches, and as
-// the last resort after a category's own keywords find nothing.
-const FALLBACK_ARTICLE_KEYWORDS = ["muu", "other", "general"];
-const FALLBACK_ACCOUNT_KEYWORDS = ["muu", "general", "kulud"];
-
-export function buildKeywordSuggestion(
-  purchaseArticles: Array<{ id: number; name_est: string; name_eng: string; accounts_id?: number; is_disabled?: boolean; priority?: number }>,
-  accounts: Account[],
-  hints: string,
-): BookingSuggestion | undefined {
-  const normalizedHints = hints.toLowerCase();
-  let articleKeywords = FALLBACK_ARTICLE_KEYWORDS;
-  let accountKeywords = FALLBACK_ACCOUNT_KEYWORDS;
-
-  // Merchant-specific card_purchases patterns (bolt/uber/taxi/parking/wolt/…)
-  // must be tested before the generic bank_fees pattern. Otherwise a hint like
-  // "Bolt teenustasu" / "parking fee" / "Wolt service charge" matches the
-  // bank_fees `fee|teenustasu|service charge` alternation (which is listed
-  // first in CATEGORY_KEYWORD_MAP) and is miscoded as a bank fee instead of a
-  // transport/representation expense. Restore transport-before-bank ordering
-  // for this call site the way the sibling classification functions do.
-  const orderedCategories = [
-    ...CATEGORY_KEYWORD_MAP.filter(entry => entry.category === "card_purchases"),
-    ...CATEGORY_KEYWORD_MAP.filter(entry => entry.category !== "card_purchases"),
-  ];
-  const keywordMatch = orderedCategories.find(entry => entry.pattern.test(normalizedHints));
-  if (keywordMatch) {
-    articleKeywords = keywordMatch.articleKeywords;
-    accountKeywords = keywordMatch.accountKeywords;
-  }
-
-  // A receipt fallback books an expense, so prefer articles bound to an
-  // expense account: "Arvutitarkvara" is an asset-acquisition article whose
-  // account is 1972 accumulated depreciation (a contra-asset, not flagged
-  // is_fixed_asset), and it must not win over an expense article.
-  const expenseBoundArticles = purchaseArticles.filter(candidate => {
-    if (!candidate.accounts_id) return true;
-    const bound = accounts.find(acc => acc.id === candidate.accounts_id);
-    return !bound || isExpenseBookableAccount(bound);
-  });
-  const fallbackArticle = findPurchaseArticleByKeywords(expenseBoundArticles, FALLBACK_ARTICLE_KEYWORDS)
-    ?? findPurchaseArticleByKeywords(purchaseArticles, FALLBACK_ARTICLE_KEYWORDS);
-  const article = findPurchaseArticleByKeywords(expenseBoundArticles, articleKeywords)
-    ?? findPurchaseArticleByKeywords(purchaseArticles, articleKeywords)
-    ?? fallbackArticle;
-  // Resolve the suggested account. If the article's own accounts_id points
-  // at a fixed-asset or other non-expense account (misconfiguration or an
-  // asset-acquisition article), refuse it and fall back to keyword search
-  // over expense accounts only (#17). Without this layer, a single bad
-  // purchase-article configuration could re-introduce the Ehitised
-  // miscoding through the back door.
-  const articleAccount = article?.accounts_id
-    ? accounts.find(candidate => candidate.id === article.accounts_id)
-    : undefined;
-  const articleAccountUsable = !!articleAccount && isExpenseBookableAccount(articleAccount);
-  const expenseAccounts = accounts.filter(isExpenseBookableAccount);
-  const account = articleAccountUsable
-    ? articleAccount
-    : findAccountByKeywords(expenseAccounts, accountKeywords)
-      ?? findAccountByKeywords(expenseAccounts, FALLBACK_ACCOUNT_KEYWORDS);
-
-  if (!article) return undefined;
-  // No expense account resolved: refuse to emit a suggestion rather than
-  // propagate a non-expense article account (or none) into
-  // `purchase_accounts_id`. Returning undefined forces the caller to route
-  // the row to needs_review.
-  if (!account) return undefined;
-
-  return {
-    source: article === fallbackArticle ? "fallback" : "keyword_match",
-    suggested_account: account,
-    suggested_purchase_article: { id: article.id, name: article.name_est || article.name_eng },
-    item: {
-      cl_purchase_articles_id: article.id,
-      purchase_accounts_id: account.id,
-      custom_title: "Receipt expense",
-      amount: 1,
-    },
-  };
-}
-
-export function computeTermDays(invoiceDate?: string, dueDate?: string): number {
-  if (!invoiceDate || !dueDate) return 0;
-  const diff = dayDiff(invoiceDate, dueDate);
-  // dayDiff is unsigned: a due date BEFORE the invoice date (OCR swap/misread)
-  // must clamp to 0, not become a positive term. Callers surface the warning.
-  if (diff === undefined || dueDate < invoiceDate) return 0;
-  return diff;
 }

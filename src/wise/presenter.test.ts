@@ -148,9 +148,23 @@ describe("renderWiseImportCompact", () => {
       { ...advisory, invoice_id: 701, result: "ambiguous_skipped" },
     ];
     const { summary } = renderWiseImportCompact({ data });
+    expect(summary.counts?.invoice_currency_fixes).toBe(2);
     expect(summary.warnings).toEqual([
       { item_id: "WISE-0", code: "wise_invoice_currency_advisory", message: advisory.proposed_action },
     ]);
+    data.commands = [];
+    Object.assign(data.invoiceFixCandidates[0], { internal_note: "internal only" });
+    Object.assign(advisory.proposed_correction, { internal_note: "internal only" });
+    const full = parseToolPayload<WiseImportFullPayload>(renderWiseImportFull(data).content[0]!.text);
+    const [first, second] = full.invoice_currency_fixes!.candidates;
+    expect(Object.keys(first)).toEqual([
+      "wise_id", "date", "supplier_name", "target_amount", "target_currency", "source_amount_eur",
+      "wise_currency_rate", "invoice_id", "invoice_number", "invoice_currency", "invoice_gross",
+      "category", "proposed_action", "proposed_correction", "result",
+    ]);
+    expect(first.proposed_correction).toEqual({ currency_rate: 1.171646, base_gross_price: 17.07 });
+    expect(second.proposed_action).toContain("resolve manually before applying.");
+    expect(second.proposed_action).not.toContain(second.supplier_name);
   });
 
   it("carries the statement identity: Wise dimension account + OCR-wrapped source file", () => {

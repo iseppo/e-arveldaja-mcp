@@ -15,9 +15,9 @@ import type { ApiContext } from "../tools/crud-tools.js";
 import type { Account, AccountDimension, Journal, Posting } from "../types/api.js";
 import { validatePostingDimensions } from "../account-validation.js";
 import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps } from "../fx/ecb-rates.js";
+import { endOfDaySeconds } from "./pool-order.js";
 import {
   canonicalPoolPostings,
-  endOfDaySeconds,
   usdCentsToEurCents,
   usdPoolRecordKey,
   type PoolKey,
@@ -27,18 +27,13 @@ import {
   type UsdPoolRecord,
   type UsdPoolStore,
 } from "./usd-pool.js";
-import {
-  KNOWN_CASH_EQUIVALENT_TICKERS,
-  extractLightyearDistributions,
-  lightyearFundingTickers,
-  lightyearTimestampSeconds,
-  parseAccountStatement,
-  parseCapitalGains,
-  planLightyearDistributions,
-  planLightyearTrades,
-  type AccountStatementRow,
-  type PendingPoolEvent,
-} from "../tools/lightyear-investments.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS } from "./fx.js";
+import { extractLightyearDistributions } from "./distribution-extraction.js";
+import { lightyearFundingTickers } from "./trade-extraction.js";
+import { lightyearTimestampSeconds, parseAccountStatement, parseCapitalGains, type AccountStatementRow } from "./csv.js";
+import { planLightyearDistributions } from "./distribution-planner.js";
+import { planLightyearTrades } from "./trade-planner.js";
+import type { PendingPoolEvent } from "./projection-types.js";
 
 /** HTTP client that refuses every non-GET request before it is sent. */
 export class GetOnlyHttpClient extends HttpClient {

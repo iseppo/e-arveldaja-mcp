@@ -5,11 +5,8 @@ import { describe, expect, it, vi } from "vitest";
 import { HttpError } from "../http-client.js";
 import type { Journal } from "../types/api.js";
 import type { ApiContext } from "../tools/crud-tools.js";
+import { checkpointOrder, compareOrder, endOfDaySeconds, eventOrder } from "./pool-order.js";
 import {
-  checkpointOrder,
-  compareOrder,
-  endOfDaySeconds,
-  eventOrder,
   lightyearAccountFromFileName,
   poolFrontier,
   projectPool,

@@ -8,7 +8,8 @@ import { memoryUsdPoolStore } from "../__fixtures__/usd-pool-store.js";
 import type { ApiContext } from "./crud/shared.js";
 import type { Journal } from "../types/api.js";
 import type { EcbFetch, EcbFetchResponse } from "../fx/ecb-rates.js";
-import { endOfDaySeconds, type PoolKey, type UsdPoolCheckpoint, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
+import { endOfDaySeconds } from "../lightyear/pool-order.js";
+import { type PoolKey, type UsdPoolCheckpoint, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import { registerLightyearTools, type LightyearDistributionsPayload, type LightyearFxRevaluationPayload } from "./lightyear-investments.js";
 import { rateFetch as harnessRateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 

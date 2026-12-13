@@ -1,6 +1,21 @@
 import { describe, expect, it } from "vitest";
 import type { PurchaseInvoice } from "../types/api.js";
-import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
+import { detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
+
+describe("cash posting evidence at purchase creation", () => {
+  const hit = {
+    journal_id: 555, journal_title: "Payment", document_number: null, operation_type: null,
+    date: "2026-06-15", amount: 12, type: "C" as const, dimension_id: null, day_distance: 0,
+  };
+  it.each([
+    { scan_available: false, skipped_no_eur_amount: false, suspects: [hit], expected: false },
+    { scan_available: true, skipped_no_eur_amount: true, suspects: [hit], expected: false },
+    { scan_available: true, suspects: [], expected: false },
+    { scan_available: true, suspects: [hit, { ...hit, journal_id: 556, amount: null }], expected: true },
+  ])("returns $expected for $scan_available / $skipped_no_eur_amount / $suspects", ({ expected, ...scan }) => {
+    expect(hasIntakePostingSuspects({ ...scan, window_days: 7 })).toBe(expected);
+  });
+});
 
 describe("purchase duplicate evidence", () => {
   const anchor = "2026-03-10";

@@ -7,6 +7,10 @@ import { TOOL_CATALOG } from "./tool-catalog.js";
 import type { ToolProfile } from "./tool-profile.js";
 import { promptToolAvailability, PROMPT_REGISTRY } from "./prompt-registry.js";
 import { TOOL_SURFACE_SETUP_INFO } from "./__fixtures__/tool-surface.js";
+import { parseToolPayload } from "./__fixtures__/mcp-response.js";
+import { firstText } from "./__fixtures__/mcp-result.js";
+import type { CompactWorkflow } from "./tools/workflow-recommendations.js";
+import type { WorkflowEnvelope } from "./workflow-response.js";
 import { MAXIMUM_VALID_PROMPT_ARGUMENTS } from "../scripts/prompt-surface-files.js";
 
 const DEFAULT_EXPOSURE: ToolExposureConfig = Object.freeze({
@@ -93,8 +97,24 @@ async function bootstrapSurface(surface: Surface) {
     const result = await client.getPrompt({ name, arguments: { ...args } });
     promptTexts.set(name, result.messages.map(message => (message.content as { text: string }).text).join("\n"));
   }
+  // The maximum-argument fixture selects CSV. Fileless review and draft prompts
+  // choose different bodies, including in setup mode.
+  for (const source of ["wise_mcp", "wise_drafts"]) {
+    const result = await client.getPrompt({ name: "import-wise", arguments: { source } });
+    promptTexts.set("import-wise/" + source, firstText({ content: result.messages.map(message => message.content) }));
+  }
+  const listed = await client.callTool({ name: "recommend_workflow", arguments: {} });
+  const recommendation = await client.callTool({ name: "recommend_workflow", arguments: { goal: "Import Wise CSV" } });
   await client.close();
-  return { tools, prompts, promptTexts, instructions: bootstrap.instructions };
+  if (listed.isError || !Array.isArray(listed.content)) throw new Error("Missing workflows on " + surface.name);
+  const { available_workflows } = parseToolPayload<{ available_workflows: CompactWorkflow[] }>(firstText({ content: listed.content }));
+  if (recommendation.isError || !Array.isArray(recommendation.content)) throw new Error("Missing recommendation on " + surface.name);
+  const preview = parseToolPayload<{
+    recommended_workflow: CompactWorkflow;
+    next_actions: { tool: string }[];
+    workflow: WorkflowEnvelope;
+  }>(firstText({ content: recommendation.content }));
+  return { tools, prompts, promptTexts, instructions: bootstrap.instructions, preview, available_workflows };
 }
 
 // Each surface is bootstrapped once per file; the tests only read the result.
@@ -118,6 +138,23 @@ describe.each(SURFACES.map(surface => [surface.name, surface] as const))("%s too
     });
     const derived = TOOL_CATALOG.map(entry => entry.name).filter(hasTool).sort();
     expect(derived).toEqual([...tools].sort());
+  });
+
+  it("lists exactly the registered prompts and visible primary tools in workflow recommendations", async () => {
+    const { tools, prompts, available_workflows } = await openSurface(surface);
+    expect(available_workflows.map(workflow => workflow.prompt).sort()).toEqual([...prompts].sort());
+    for (const workflow of available_workflows) {
+      expect(workflow.primary_tools.filter(tool => !tools.has(tool)), workflow.id).toEqual([]);
+    }
+  });
+
+  it("names a listed prompt and executable next action for a Wise CSV recommendation", async () => {
+    const { tools, prompts, preview } = await openSurface(surface);
+    const target = surface.toolProfile.startsWith("guided") ? "process_bank_input" : "import_wise_transactions";
+    expect(prompts).toContain(preview.recommended_workflow.prompt);
+    expect(preview.workflow.recommended_next_action.tool).toBe(target);
+    expect(preview.next_actions.map(action => action.tool)).toEqual([target]);
+    expect(tools.has(target)).toBe(true);
   });
 
   it("every rendered prompt and the server instructions name only registered tools", async () => {

@@ -20,7 +20,8 @@ import {
   summarizeWiseSkippedEntries,
   type WiseSkippedGroup,
 } from "./preflight.js";
-import { projectWiseCommand, SHA256_HEX, WISE_PLAN_DOMAIN, type WiseProjectedCommand } from "./projection.js";
+import { SHA256_HEX, WISE_PLAN_DOMAIN } from "./projection.js";
+import { projectWiseCommand, type WiseProjectedCommand } from "./command-presentation.js";
 import { WISE_COMMAND_VERSION, wiseReviewBlocksApproval, wiseSeparateFollowUp } from "./types.js";
 import type { WiseFailure } from "./executor.js";
 import type {
@@ -92,12 +93,48 @@ const WISE_CLIENT_AMBIGUOUS_MESSAGE =
 /** A skipped / errored row with its reason sandbox-wrapped (kind and record_id stay internal). */
 export type WiseImportSkippedRow = Omit<WiseSkippedEntry, "kind" | "record_id">;
 
+type WisePublicInvoiceFix = Pick<WiseInvoiceFixCandidate,
+  | "wise_id" | "date" | "supplier_name" | "target_amount" | "target_currency" | "source_amount_eur"
+  | "wise_currency_rate" | "invoice_id" | "invoice_number" | "invoice_currency" | "invoice_gross"
+  | "current_base_gross" | "current_currency_rate" | "category" | "proposed_action" | "result"
+> & {
+  proposed_correction: { currency_rate: number; base_gross_price: number } | { gross_price: number };
+};
+
+function publicInvoiceFix(c: WiseInvoiceFixCandidate): WisePublicInvoiceFix {
+  const correction = c.proposed_correction;
+  const action = c.result === "ambiguous_skipped"
+    ? `Ambiguous match — multiple unpaid invoices for ${wrapUntrustedOcr(c.supplier_name) ?? ""} match Wise row ${c.wise_id}; resolve manually before applying.`
+    : c.proposed_action;
+  return {
+    wise_id: c.wise_id,
+    date: c.date,
+    supplier_name: wrapUntrustedOcr(c.supplier_name) ?? c.supplier_name,
+    target_amount: c.target_amount,
+    target_currency: c.target_currency,
+    source_amount_eur: c.source_amount_eur,
+    wise_currency_rate: c.wise_currency_rate,
+    invoice_id: c.invoice_id,
+    invoice_number: c.invoice_number,
+    invoice_currency: c.invoice_currency,
+    invoice_gross: c.invoice_gross,
+    current_base_gross: c.current_base_gross,
+    current_currency_rate: c.current_currency_rate,
+    category: c.category,
+    proposed_action: action,
+    proposed_correction: "currency_rate" in correction
+      ? { currency_rate: correction.currency_rate, base_gross_price: correction.base_gross_price }
+      : { gross_price: correction.gross_price },
+    result: c.result,
+  };
+}
+
 export type WiseInvoiceCurrencyFixes = {
   total: number;
   foreign_currency_lock: number;
   eur_legacy_autofix: number;
   advisory_only: true;
-  candidates: Array<Omit<WiseInvoiceFixCandidate, "row_index" | "current_object_state">>;
+  candidates: WisePublicInvoiceFix[];
 };
 
 export type WiseAlreadyJournalizedRow = Pick<
@@ -163,9 +200,8 @@ export type WiseImportFullPayload = {
 /** The compact (guided-profile) envelope. */
 export type WiseImportCompactPayload = { summary: OperationSummaryV1 };
 
-// OUTPUT layer. The only Wise module that shapes MCP envelopes and applies the
-// OCR/untrusted-text sandbox (wrapUntrustedOcr). The pure preflight/projection
-// modules never sandbox — the presenter does, exactly as before. Policy:
+// The presentation modules shape MCP envelopes and sandbox external text.
+// The pure preflight/projection modules never sandbox. Policy:
 // validated identifiers (Wise IDs match WISE_ID_REGEX at preflight; FEE:/leg
 // forms only add server-built affixes) are emitted raw; free-form text
 // (counterparty, description, reference, reasons) is wrapped. Standard/full
@@ -469,13 +505,7 @@ export function renderWiseImportFull(data: WiseImportRenderData): { content: Arr
         // so it is rebuilt here with the same wrap (kept out of the pure
         // projection). Every other candidate field is a number, a trusted RIK
         // invoice value, or a server-built string.
-        candidates: invoiceFixCandidates.map(({ row_index: _rowIndex, current_object_state: _state, ...c }) => ({
-          ...c,
-          ...(c.result === "ambiguous_skipped"
-            ? { proposed_action: `Ambiguous match — multiple unpaid invoices for ${wrapUntrustedOcr(c.supplier_name) ?? ""} match Wise row ${c.wise_id}; resolve manually before applying.` }
-            : {}),
-          supplier_name: wrapUntrustedOcr(c.supplier_name) ?? c.supplier_name,
-        })),
+        candidates: invoiceFixCandidates.map(publicInvoiceFix),
       }
     : undefined;
 
@@ -845,7 +875,7 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
   }
   // Invoice FX corrections are advisory only (never applied); surface them so
   // the lean surface does not drop them. proposed_action is server-built from
-  // numbers and the upstream invoice number, which the projection sandbox-wraps.
+  // numbers and the invoice number wrapped by the shared invoice display adapter.
   for (const fix of data.invoiceFixCandidates) {
     if (fix.result !== "advisory") continue;
     warnings.push({ item_id: fix.wise_id, code: "wise_invoice_currency_advisory", message: fix.proposed_action });

@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import type { Account } from "../types/api.js";
 import type { LayoutTextItem } from "../document-identifiers.js";
+import { buildKeywordSuggestion, findAccountByKeywords, isExpenseBookableAccount, findPurchaseArticleByKeywords } from "../receipts/booking-keywords.js";
+import { computeTermDays } from "../receipts/term-days.js";
 import {
   normalizeDate,
   extractDates,
@@ -9,14 +11,9 @@ import {
   extractOrderReferences,
   toIsoDate,
   extractAmountsWithMetadata,
-  buildKeywordSuggestion,
   computeMinOcrConfidence,
-  computeTermDays,
   detectReverseChargeFromText,
   extractPdfIdentifiers,
-  findAccountByKeywords,
-  isExpenseBookableAccount,
-  findPurchaseArticleByKeywords,
   hasRecurringSimilarAmounts,
   normalizeCounterpartyName,
   looksLikePersonCounterparty,

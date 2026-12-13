@@ -8,13 +8,10 @@ import { sourceDigestOf } from "../__fixtures__/lightyear-pool-harness.js";
 import type { ApiContext } from "./crud/shared.js";
 import type { Journal } from "../types/api.js";
 import type { EcbFetch, EcbFetchResponse } from "../fx/ecb-rates.js";
-import { endOfDaySeconds, type PoolKey, type UsdPoolCheckpoint, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
-import {
-  extractTradesForTesting,
-  registerLightyearTools,
-  tradeReservedConversionRefsWithFunding,
-  type LightyearTradesPayload,
-} from "./lightyear-investments.js";
+import { endOfDaySeconds } from "../lightyear/pool-order.js";
+import { type PoolKey, type UsdPoolCheckpoint, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
+import { extractTrades as extractTradesForTesting, tradeReservedConversionRefsWithFunding } from "../lightyear/trade-extraction.js";
+import { registerLightyearTools, type LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => {
   const actual = await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js");

@@ -11,7 +11,7 @@ import { getToolExposureConfig, type ToolExposureConfig } from "../config.js";
 import { currentToolProfile, isGuidedProfile, isProfileUnavailableBlocker, isToolVisibleForProfile, projectActionForCurrentProfile, remapGuidedBankFacade } from "../tool-profile.js";
 import { parseCSV } from "../csv.js";
 import { receiptInboxReviewItem } from "../receipts/presenter.js";
-import { EXPECTED_STATEMENT_HEADERS, LIGHTYEAR_MAX_CSV_SIZE, REQUIRED_GAINS_HEADERS } from "./lightyear-investments.js";
+import { EXPECTED_STATEMENT_HEADERS, LIGHTYEAR_MAX_CSV_SIZE, REQUIRED_GAINS_HEADERS } from "../lightyear/csv.js";
 import { lightyearAccountFromFileName } from "../lightyear/usd-pool.js";
 import { uniqueActivePostingDimensions } from "../wise/preflight.js";
 import { arrayAt, isRecord, numberAt, recordAt, stringArrayAt, stringAt } from "../record-utils.js";

@@ -7,7 +7,7 @@ import { buildWorkflowEnvelope } from "../workflow-response.js";
 import { getToolExposureConfig, type ToolExposureConfig } from "../config.js";
 import { currentToolProfile, projectActionForProfile, type ToolProfile } from "../tool-profile.js";
 import { toolMeta } from "../tool-catalog.js";
-import { enabledPromptDefinitions, promptToolAvailability, type PromptToolAvailability } from "../prompt-registry.js";
+import { resolvePromptSurface, type PromptToolAvailability } from "../prompt-registry.js";
 import {
   ESTONIAN_VAT_METADATA,
   VAT_REGISTRATION_THRESHOLD_DISPLAY,
@@ -525,7 +525,7 @@ function isCatalogTool(token: string): boolean {
 /**
  * Project a recipe onto the active surface, or `null` when its prompt is not
  * registered there. The workflow is visible iff `prompts/list` carries its
- * prompt (the same `enabledPromptDefinitions` gate), and it names only tools
+ * prompt (the same `resolvePromptSurface` gate), and it names only tools
  * registered on that surface: next actions are first projected to the guided
  * façades, an action with `unless_tool` is a surface alternative dropped when
  * that tool is registered, and an input hint naming an absent tool is cut.
@@ -579,8 +579,8 @@ export function registerWorkflowRecommendationTools(
         : undefined;
       const resolvedInteractionStyle = interaction_style ?? mappedFromRisk ?? "guided";
       const surface = { toolProfile: currentToolProfile(), setupMode: options.setupMode === true };
-      const enabledPrompts = new Set<string>(enabledPromptDefinitions(exposure, surface).map(definition => definition.name));
-      const hasTool = promptToolAvailability({ ...surface, toolExposure: exposure });
+      const { definitions, hasTool } = resolvePromptSurface({ ...surface, toolExposure: exposure });
+      const enabledPrompts = new Set<string>(definitions.map(definition => definition.name));
       const visibleWorkflows = WORKFLOWS
         .map(workflow => surfaceWorkflow(workflow, enabledPrompts, hasTool, surface.toolProfile))
         .filter((workflow): workflow is WorkflowGuide => workflow !== null);

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { GUIDED_SALES_TOOL_NAMES } from "./guided-tools.js";
 
 export type ToolFeature = "core" | "workflow" | "banking" | "documents" | "reports" | "audit" | "connection" | "sales" | "products" | "tax" | "annual_report" | "lightyear" | "reference_admin" | "setup";
 export type ToolAudience = "guided" | "standard" | "advanced" | "admin";
@@ -83,7 +84,7 @@ function feature(name: string): ToolFeature {
   return "core";
 }
 
-const GUIDED = new Set(`recommend_workflow accounting_inbox continue_accounting_workflow receipt_batch process_accounting_document process_bank_input reconcile_bank_transactions classify_bank_transactions cleanup_camt_possible_duplicate save_auto_booking_rule run_accounting_report search_accounting_records inspect_accounting_record manage_sale_invoice list_connections switch_connection get_setup_instructions get_execution_plan_page get_operation_result_page get_session_log`.split(" "));
+const GUIDED = new Set(GUIDED_SALES_TOOL_NAMES);
 
 function audience(name: string): ToolAudience {
   if (GUIDED.has(name)) return "guided";

@@ -1,0 +1,312 @@
+import type { Account, AccountDimension, Journal } from "../types/api.js";
+import { isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
+import { validatePostingDimensions } from "../account-validation.js";
+import type { ApiContext } from "../tools/crud-tools.js";
+import { HttpError } from "../http-client.js";
+import { scanDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
+
+export interface LightyearRefLookup {
+  reference: string;
+  date: string;
+}
+
+// Scans a pre-loaded journal snapshot (from the BookingGuard) rather than
+// issuing its own listAll — this keeps the legacy raw-ref date-cross-check
+// (which the guard's LY:-prefix Lane A does not model) while sharing the single
+// per-run snapshot. The guard handles the canonical LY: prefix at create time;
+// this function additionally catches legacy journals booked with a bare ref.
+export function findExistingJournalsByRef(
+  allJournals: readonly Journal[],
+  lookups: LightyearRefLookup[],
+): Set<string> {
+  return new Set(matchJournalsByRef(allJournals, lookups).map(match => match.reference));
+}
+
+/** Journals that claim statement references, indexed for per-row checks. */
+export interface ExistingRefMatches {
+  refs: Set<string>;
+  /** reference → effective date → number of journals claiming it on that date. */
+  journalCountByRefDate: Map<string, Map<string, number>>;
+  /** reference → ids of the journals claiming it (ascending). */
+  idsByRef: Map<string, number[]>;
+  /** Ids of every claiming journal; never a legacy candidate for another row. */
+  journalIds: Set<number>;
+}
+
+export function resolveExistingRefs(
+  allJournals: readonly Journal[],
+  lookups: LightyearRefLookup[],
+): ExistingRefMatches {
+  const result: ExistingRefMatches = { refs: new Set(), journalCountByRefDate: new Map(), idsByRef: new Map(), journalIds: new Set() };
+  for (const { reference, journal } of matchJournalsByRef(allJournals, lookups)) {
+    result.refs.add(reference);
+    if (typeof journal.id === "number") {
+      if (result.journalIds.has(journal.id)) continue;
+      const counts = result.journalCountByRefDate.get(reference) ?? new Map<string, number>();
+      counts.set(journal.effective_date, (counts.get(journal.effective_date) ?? 0) + 1);
+      result.journalCountByRefDate.set(reference, counts);
+      result.journalIds.add(journal.id);
+      const ids = result.idsByRef.get(reference) ?? [];
+      if (!ids.includes(journal.id)) ids.push(journal.id);
+      result.idsByRef.set(reference, ids.sort((a, b) => a - b));
+    }
+  }
+  return result;
+}
+
+export function matchJournalsByRef(
+  allJournals: readonly Journal[],
+  lookups: LightyearRefLookup[],
+): Array<{ reference: string; journal: Journal }> {
+  if (lookups.length === 0) return [];
+
+  const matches: Array<{ reference: string; journal: Journal }> = [];
+
+  // Two document_number forms:
+  // - `LY:{ref}` — our canonical prefix. Collision-free with hand-entered
+  //   journals (the `LY:` namespace is ours), so a match is authoritative.
+  // - Raw `{ref}` — legacy. Lightyear references use fixed prefixes (OR-, CN-,
+  //   DT-, WL-, IN-, RW-) but a hand-entered journal could accidentally use
+  //   the same string. Require the journal's effective_date to match the
+  //   trade date before treating a raw match as a duplicate. Without the
+  //   date cross-check, a pasted broker reference on an unrelated journal
+  //   would silently suppress a real import.
+  const prefixedTargets = new Set(lookups.map(l => `LY:${l.reference}`));
+  // A reference can occur on several rows (and dates); keep every date so a
+  // raw-ref journal matches whichever row it was booked for.
+  const rawRefToDates = new Map<string, Set<string>>();
+  for (const l of lookups) {
+    const dates = rawRefToDates.get(l.reference) ?? new Set<string>();
+    dates.add(l.date);
+    rawRefToDates.set(l.reference, dates);
+  }
+
+  for (const journal of allJournals) {
+    if (journal.is_deleted) continue;
+    if (!journal.document_number) continue;
+    const documentNumber = String(journal.document_number).trim();
+
+    if (prefixedTargets.has(documentNumber)) {
+      matches.push({ reference: documentNumber.substring(3), journal });
+      continue;
+    }
+
+    const expectedDates = rawRefToDates.get(documentNumber);
+    if (expectedDates !== undefined) {
+      // Raw-ref match: require date alignment as a cross-check.
+      if (journal.effective_date !== undefined && expectedDates.has(journal.effective_date)) {
+        matches.push({ reference: documentNumber, journal });
+      }
+    }
+  }
+
+  return matches;
+}
+
+const LEGACY_DISTRIBUTION_DATE_WINDOW_DAYS = 1;
+/** Max journal detail GETs per run (~30 s at the client's 10 req/s). */
+export const LEGACY_DISTRIBUTION_FETCH_BUDGET = 300;
+/**
+ * Journal kinds that never debit a broker account with an income receipt.
+ * `operation_type` values as the live journal list returns them (verified
+ * against a production ledger 2026-10-13: INITIAL, SALE_INVOICE,
+ * PURCHASE_INVOICE, TRANSACTION, …). An unknown value is simply checked.
+ */
+const NON_LEGACY_OPERATION_TYPES: ReadonlySet<string> = new Set(["SALE_INVOICE", "PURCHASE_INVOICE", "INITIAL"]);
+
+function utcDayNumber(date: string): number {
+  return Date.parse(`${date.slice(0, 10)}T00:00:00Z`) / 86_400_000;
+}
+
+/** Live journals bucketed by effective day, for the ±1-day lookups below. */
+type JournalDayIndex = Map<number, Journal[]>;
+
+export function indexJournalsByDay(allJournals: readonly Journal[]): JournalDayIndex {
+  const index: JournalDayIndex = new Map();
+  for (const journal of allJournals) {
+    if (journal.is_deleted || typeof journal.id !== "number" || !journal.effective_date) continue;
+    const day = utcDayNumber(journal.effective_date);
+    if (!Number.isFinite(day)) continue;
+    const bucket = index.get(day) ?? [];
+    bucket.push(journal);
+    index.set(day, bucket);
+  }
+  return index;
+}
+
+function journalsNear(index: JournalDayIndex, date: string): Journal[] {
+  const day = utcDayNumber(date);
+  const near: Journal[] = [];
+  for (let offset = -LEGACY_DISTRIBUTION_DATE_WINDOW_DAYS; offset <= LEGACY_DISTRIBUTION_DATE_WINDOW_DAYS; offset++) {
+    near.push(...(index.get(day + offset) ?? []));
+  }
+  return near;
+}
+
+function journalDocumentNumber(journal: Journal): string {
+  return String(journal.document_number ?? "").trim();
+}
+
+/**
+ * Journals numbered with a row's bare reference, dated within ±1 day of the
+ * row but not on it (e.g. booked on the settlement day), that no exact
+ * reference match claims. The exact-date raw-ref match misses them, so the
+ * row would otherwise be booked again. `check` selects the rows to look at
+ * (every row not already booked); needs no API reads.
+ */
+export function findOwnRefDateMismatches<T extends { reference: string; date: string }, K>(
+  index: JournalDayIndex,
+  rows: readonly T[],
+  key: (row: T) => K,
+  check: (row: T) => boolean,
+  claimedJournalIds: ReadonlySet<number>,
+): Map<K, number[]> {
+  const result = new Map<K, number[]>();
+  for (const row of rows) {
+    if (!check(row)) continue;
+    const ids = journalsNear(index, row.date)
+      .filter(journal => journal.effective_date !== row.date &&
+        !claimedJournalIds.has(journal.id!) &&
+        journalDocumentNumber(journal) === row.reference)
+      .map(journal => journal.id!);
+    if (ids.length > 0) result.set(key(row), [...new Set([...(result.get(key(row)) ?? []), ...ids])].sort((a, b) => a - b));
+  }
+  return result;
+}
+
+export function findDistributionOwnRefMismatches(
+  index: JournalDayIndex,
+  distributions: readonly LightyearDistribution[],
+  existing: ExistingRefMatches,
+  conflictedRefs: ReadonlySet<string>,
+): Map<number, number[]> {
+  return findOwnRefDateMismatches(index, distributions, d => d.row_index,
+    d => !existing.refs.has(d.reference) || conflictedRefs.has(d.reference), existing.journalIds);
+}
+
+/**
+ * Dimension scope of the legacy posting match: the given broker dimension,
+ * else any dimension (`null`). When posting-dimension validation itself
+ * refuses a dimensionless broker posting (a shared multi-dimension account),
+ * the check is skipped: any same-amount receipt would match, and every
+ * booking of such a row is refused by that same validation anyway.
+ */
+function legacyCheckDimensionScope(
+  accounts: Account[],
+  accountDimensions: AccountDimension[],
+  brokerAccount: number,
+  brokerDimensionId: number | undefined,
+): number | null | "skip" {
+  if (brokerDimensionId !== undefined) return brokerDimensionId;
+  const probe = [{ accounts_id: brokerAccount, type: "D" as const, amount: 1 }];
+  return validatePostingDimensions(probe, accounts, accountDimensions).length > 0 ? "skip" : null;
+}
+
+/**
+ * Legacy-booking candidates for bookable distributions that no `LY:{ref}` /
+ * raw-ref journal claims and that have no own-reference date mismatch: live
+ * journals within ±1 day (any status), not `LY:`-numbered and not numbered
+ * with a statement reference, that debit the broker account (scoped by
+ * `legacyCheckDimensionScope`) with the row's net EUR amount — e.g.
+ * historical rows booked by hand under a generic document number such as
+ * `reward`. A match is a SUSPECT, not proof, so the caller routes the row to
+ * review. Postings are fetched only for the date-window shortlist, cheapest
+ * rows first, within `LEGACY_DISTRIBUTION_FETCH_BUDGET`. A row whose
+ * shortlist could not be fetched (budget spent or a failed read) is
+ * `incomplete`: the check is advisory and never fails the run.
+ */
+export async function findLegacyDistributionCandidates(
+  api: ApiContext,
+  index: JournalDayIndex,
+  distributions: readonly LightyearDistribution[],
+  existing: ExistingRefMatches,
+  conflictedRefs: ReadonlySet<string>,
+  ownRefRows: ReadonlyMap<number, number[]>,
+  accounts: Account[],
+  brokerAccount: number,
+  brokerDimensionId: number | undefined,
+): Promise<{ candidates: Map<number, number[]>; incomplete: Set<number> }> {
+  const candidates = new Map<number, number[]>();
+  const incomplete = new Set<number>();
+  const statementRefs = new Set(distributions.map(d => d.reference));
+  const journalsById = new Map<number, Journal>();
+  const rows: Array<{ distribution: LightyearDistribution; shortlist: number[] }> = [];
+  for (const distribution of distributions) {
+    if (!isBookableDistribution(distribution) || (distribution.net_eur ?? 0) <= 0) continue;
+    if (existing.refs.has(distribution.reference) || conflictedRefs.has(distribution.reference)) continue;
+    if (ownRefRows.has(distribution.row_index)) continue;
+    const shortlist: number[] = [];
+    for (const journal of journalsNear(index, distribution.date)) {
+      if (existing.journalIds.has(journal.id!)) continue;
+      // `LY:` journals and journals numbered with a statement reference
+      // belong to their own row, never a legacy booking of this one.
+      const documentNumber = journalDocumentNumber(journal);
+      if (documentNumber.startsWith("LY:") || statementRefs.has(documentNumber)) continue;
+      if (NON_LEGACY_OPERATION_TYPES.has(journal.operation_type ?? "")) continue;
+      shortlist.push(journal.id!);
+      journalsById.set(journal.id!, journal);
+    }
+    if (shortlist.length > 0) rows.push({ distribution, shortlist });
+  }
+  if (rows.length === 0) return { candidates, incomplete };
+
+  let scope: number | null | "skip";
+  try {
+    scope = legacyCheckDimensionScope(accounts, await api.readonly.getAccountDimensions(), brokerAccount, brokerDimensionId);
+  } catch (error) {
+    // Advisory check: an API refusal leaves these rows unchecked, not the run
+    // failed. Anything else (e.g. an interrupted connection switch) propagates.
+    if (!(error instanceof HttpError)) throw error;
+    for (const { distribution } of rows) incomplete.add(distribution.row_index);
+    return { candidates, incomplete };
+  }
+  if (scope === "skip") return { candidates, incomplete };
+
+  // Postings are fetched once per journal, in parallel batches of 5 (as
+  // listAllWithPostings does), cheapest rows first so one busy date cannot
+  // starve the rest of the statement.
+  const fetched = new Set<number>();
+  const failed = new Set<number>();
+  const needsFetch = (id: number) => !fetched.has(id) && (journalsById.get(id)?.postings?.length ?? 0) === 0;
+  const ordered = rows
+    .map(row => ({ ...row, cost: row.shortlist.filter(needsFetch).length }))
+    .sort((a, b) => a.cost - b.cost || a.distribution.row_index - b.distribution.row_index);
+  let budget = LEGACY_DISTRIBUTION_FETCH_BUDGET;
+  for (const { distribution, shortlist } of ordered) {
+    const missing = shortlist.filter(id => needsFetch(id) && !failed.has(id));
+    if (missing.length > budget) {
+      incomplete.add(distribution.row_index);
+      continue;
+    }
+    budget -= missing.length;
+    for (let i = 0; i < missing.length; i += 5) {
+      const batch = missing.slice(i, i + 5);
+      const outcomes = await Promise.allSettled(batch.map(id => api.journals.get(id)));
+      batch.forEach((id, k) => {
+        const outcome = outcomes[k]!;
+        if (outcome.status === "fulfilled") {
+          journalsById.set(id, outcome.value);
+          fetched.add(id);
+        } else if (outcome.reason instanceof HttpError) {
+          // A per-journal API failure (e.g. deleted meanwhile) leaves the row unchecked.
+          failed.add(id);
+        } else {
+          throw outcome.reason;
+        }
+      });
+    }
+    if (shortlist.some(id => failed.has(id))) {
+      incomplete.add(distribution.row_index);
+      continue;
+    }
+    const { suspects, unverified_journal_ids } = scanDuplicatePostingsInJournals(
+      shortlist.map(id => journalsById.get(id)!),
+      { accountId: brokerAccount, dimensionId: scope, amount: distribution.net_eur!, direction: "D", date: distribution.date },
+      { windowDays: LEGACY_DISTRIBUTION_DATE_WINDOW_DAYS, amountTolerance: 0.005, includeUnregistered: true },
+    );
+    if (unverified_journal_ids.length > 0) incomplete.add(distribution.row_index);
+    const hits = [...new Set(suspects.filter(s => s.amount !== null).map(suspect => suspect.journal_id))].sort((a, b) => a - b);
+    if (hits.length > 0) candidates.set(distribution.row_index, hits);
+  }
+  return { candidates, incomplete };
+}

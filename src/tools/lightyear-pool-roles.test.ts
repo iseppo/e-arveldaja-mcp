@@ -10,7 +10,8 @@ import {
   poolOpening,
   setupPoolTool,
 } from "../__fixtures__/lightyear-pool-harness.js";
-import { classifyLightyearStatementPool, type LightyearTradesPayload } from "./lightyear-investments.js";
+import { classifyLightyearStatementPool } from "../lightyear/statement-events.js";
+import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => {
   const actual = await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js");

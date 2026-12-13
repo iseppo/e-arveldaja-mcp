@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFile, readdir, realpath, stat } from "fs/promises";
 import { getAllowedRoots, resolveFilePath, validateFilePath } from "../file-validation.js";
 import { parseDocument } from "../document-parser.js";
-import { buildKeywordSuggestion, suggestBookingInternal } from "../tools/receipt-extraction.js";
+import { buildKeywordSuggestion } from "./booking-keywords.js";
+import { suggestBookingInternal } from "../tools/receipt-extraction.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { ARIREGISTER_AUTOCOMPLETE_TELIA } from "../__fixtures__/ariregister-autocomplete.js";
 import { createReceiptBatchOperations } from "./batch-operations.js";
@@ -71,9 +72,14 @@ vi.mock("../file-validation.js", async (importOriginal) => ({
 
 vi.mock("../document-parser.js", () => ({ parseDocument: vi.fn() }));
 
+vi.mock("./booking-keywords.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./booking-keywords.js")>();
+  return { ...actual, buildKeywordSuggestion: vi.fn(actual.buildKeywordSuggestion) };
+});
+
 vi.mock("../tools/receipt-extraction.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../tools/receipt-extraction.js")>();
-  return { ...actual, buildKeywordSuggestion: vi.fn(), suggestBookingInternal: vi.fn() };
+  return { ...actual, suggestBookingInternal: vi.fn() };
 });
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));

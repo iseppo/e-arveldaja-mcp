@@ -2,6 +2,7 @@
 // non-deductible VAT form through the real PurchaseInvoicesApi over an HTTP double.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InvoiceCreationError, PurchaseInvoiceTotalsCorrectionError, previewPurchaseInvoiceTotals } from "./purchase-invoices.api.js";
+import { HttpError } from "../http-client.js";
 import { chart, COST_ACCOUNT, COST_DIMENSION, fakeEarveldaja, nonDeductibleItem, resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
@@ -45,6 +46,45 @@ async function expectDeleted(promise: Promise<unknown>, fake: ReturnType<typeof 
   expect(fake.invalidations()).toEqual([]);
   expect(fake.registers()).toEqual([]);
 }
+
+describe.each(["ordinary", "non-deductible"] as const)("%s draft after failed totals PATCH", form => {
+  it.each(["deleted", "failed", "unknown"] as const)("reports %s cleanup and never registers", async cleanup => {
+    const fake = fakeEarveldaja();
+    const id = fake.state.nextId;
+    const path = `/purchase_invoices/${id}`;
+    const patchError = new HttpError("totals rejected", 409, "PATCH", path);
+    fake.patch.mockRejectedValueOnce(patchError);
+    const remove = vi.mocked(fake.client.delete);
+    const deleteError = cleanup === "deleted" ? undefined
+      : new HttpError("deletion failed", cleanup === "failed" ? 409 : "network", "DELETE", path);
+    if (deleteError) remove.mockRejectedValueOnce(deleteError);
+    const ordinary = form === "ordinary";
+    const row = ordinary ? row24(100, 6000, { vat_accounts_id: 1510, cl_vat_articles_id: 1 }) : row24(100);
+    const failure: unknown = await fake.purchaseInvoices.createAndSetTotals(data([row]), 24, 124, ordinary, chart())
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(InvoiceCreationError);
+    if (!(failure instanceof InvoiceCreationError)) throw new Error("expected a draft creation error");
+    expect(failure.invoiceId).toBe(id);
+    expect(failure.cleanup).toBe(cleanup);
+    expect(failure.cause).toBe(patchError);
+    if (cleanup === "unknown") {
+      expect(failure.cleanupError).toMatchObject({
+        name: "MutationIndeterminateError", operation: "delete", entityId: id, mutationMayHaveOccurred: true,
+      });
+    } else {
+      expect(failure.cleanupError).toBe(deleteError);
+    }
+    expect(fake.posts()).toHaveLength(1);
+    expect(fake.state.getCounts.get(id)).toBe(1);
+    expect(fake.patch.mock.calls).toEqual([[path, expect.objectContaining({
+      vat_price: 24, gross_price: 124, items: [expect.objectContaining({ id: 7000 })],
+    })]]);
+    expect(remove.mock.calls).toEqual([[path]]);
+    expect(fake.patch).toHaveBeenCalledBefore(remove);
+    expect(fake.state.invoices.has(id)).toBe(cleanup !== "deleted");
+    expect(fake.registers()).toEqual([]);
+  });
+});
 
 describe("5. happy path 11.92 @9", () => {
   it("POSTs the row unchanged (no gross override), PATCHes vat_price 1.07 and returns the proven draft", async () => {

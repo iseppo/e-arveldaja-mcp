@@ -7,7 +7,7 @@ import { readOnly, destructive } from "../annotations.js";
 import { AUDIT_ENTITY_TYPES, logAudit } from "../audit-log.js";
 import { coerceId } from "./crud/shared.js";
 import type { ApiContext } from "./crud/shared.js";
-import { prepareInvoiceDocumentUpload } from "./pdf-workflow.js";
+import { prepareInvoiceDocumentUpload } from "../documents/invoice-document-input.js";
 import type { BaseResource } from "../api/base-resource.js";
 import { HttpError } from "../http-client.js";
 import { toolError } from "../tool-error.js";

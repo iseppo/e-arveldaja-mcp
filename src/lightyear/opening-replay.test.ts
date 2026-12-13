@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseLightyearRowsForTest } from "../__fixtures__/lightyear-rows.js";
 import { replayUsdOpening } from "./usd-pool.js";
-import { openingReplayRowsForTesting, statementRowCashDeltaForTesting } from "../tools/lightyear-investments.js";
+import { openingReplayRows as openingReplayRowsForTesting, getStatementRowCashDelta as statementRowCashDeltaForTesting } from "./statement-cash.js";
 
 const FUND = new Set(["ICSUSSDP"]);
 const END = Date.parse("2026-12-31T23:59:59Z") / 1000;

@@ -6,6 +6,7 @@ import { PurchaseInvoicesApi, InvoiceCreationError } from "../api/purchase-invoi
 import { cache } from "../api/base-resource.js";
 import { HttpError } from "../http-client.js";
 import { createAndMaybeMatchPurchaseInvoice, prepareReceiptInvoiceItem } from "./receipt-inbox-booking.js";
+import * as draftVerification from "../documents/purchase-draft-verification.js";
 import { draftReadbackMismatches, draftFingerprint } from "../documents/purchase-draft-verification.js";
 import { sha256Hex } from "./receipt-inbox-files.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -62,7 +63,14 @@ describe("recorded folded receipt representation", () => {
     if (!prepared.ok) throw new Error("held");
     expect(prepared.item.total_net_price).toBe(gross);
     const fake = transport(gross);
+    const create = vi.spyOn(fake.purchaseInvoices, "createAndSetTotals");
+    const readback = vi.spyOn(draftVerification, "draftReadbackMismatches");
     const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: [] }, snapshot, extracted, supplier, suggestion, bank(fake, gross), "create_and_confirm", false, new Set());
+    const checks = readback.mock.calls.slice();
+    readback.mockRestore();
+    expect(create.mock.calls).toEqual([[expect.any(Object), vat, gross, false]]);
+    expect(checks).toHaveLength(1);
+    expect(checks[0]![4]).toBe(context.accounts);
     expect(result.status).toBe("matched");
     expect(result.created_invoice?.confirmed).toBe(true);
     expect(fake.read()).toMatchObject({ net_price: gross, vat_price: 0, gross_price: gross, items: [{ total_net_price: gross, vat_amount: null, cl_vat_articles_id: null }] });

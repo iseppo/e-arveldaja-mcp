@@ -487,7 +487,7 @@ describe("AccountingDocumentOperations.create", () => {
     api.journals.listAllWithPostings.mockResolvedValue([{ id: 555, effective_date: "2026-06-15", registered: true,
       postings: [{ accounts_id: 1020, type: "C", amount: 12, accounts_dimensions_id: 5001, is_deleted: false }] }]);
     const outcome = await ops.create({ ...baseCreateInput(path, sha256), ...booking, planHandle: handle });
-    expect(outcome).toMatchObject({ ok: false, error: { code: "possible_duplicate_posting" } });
+    expect(outcome).toMatchObject({ ok: false, error: { code: "possible_duplicate_posting", message: expect.stringContaining("555") } });
     expectNoWrites(api);
   });
 

@@ -13,6 +13,8 @@ type Snapshot = {
 const roots = [
   "receipts/batch-operations.ts", "receipts/classification-operations.ts",
   "documents/operations.ts", "documents/reading-operations.ts",
+  "lightyear/rebuild.ts", "lightyear/trade-planner.ts", "lightyear/distribution-planner.ts",
+  "wise/projection.ts", "wise/invoice-decisions.ts",
 ];
 
 // These own tool registration through delegation. Other registrars are

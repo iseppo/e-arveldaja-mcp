@@ -35,15 +35,11 @@ import { normalizeCompanyName } from "../company-name.js";
 import { buildExtractionConfidenceSignals } from "../receipts/extraction-signals.js";
 import { isInvoiceImage, pageCoverageGap, textHazardSignals } from "../tools/document-text-hazards.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
-import {
-  computeBookingSuggestion,
-  logDocumentPurchaseInvoiceAudit,
-  textItemsWithPageNums,
-  parsedBuyerMismatch,
-  uploadSourceDocumentOrDelete,
-  validateInvoiceData,
-} from "../tools/pdf-workflow.js";
-import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
+import { computeBookingSuggestion } from "./booking-suggestion.js";
+import { parsedBuyerMismatch, textItemsWithPageNums } from "./buyer-evidence.js";
+import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrDelete } from "./source-document-operations.js";
+import { validateInvoiceData } from "./invoice-validation.js";
+import { detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import {
   checkIntakeCashDuplicates,
@@ -927,12 +923,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         grossAmountEur,
         invoiceDate: input.invoiceDate,
       });
-      if (
-        blockOnDuplicate
-        && duplicateScan.scan_available === true
-        && !duplicateScan.skipped_no_eur_amount
-        && duplicateScan.suspects.length > 0
-      ) {
+      if (blockOnDuplicate && hasIntakePostingSuspects(duplicateScan)) {
         return fail("possible_duplicate_posting", `Possible duplicate bank posting: journal(s) ${duplicateScan.suspects.map(s => s.journal_id).join(", ")}.`, "never");
       }
       // Advisory only (never blocks; block_on_duplicate stays scoped to bank

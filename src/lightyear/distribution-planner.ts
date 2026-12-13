@@ -1,0 +1,125 @@
+import type { ApiContext } from "../tools/crud-tools.js";
+import { poolFrontier, poolKeyId, poolRecordsFor, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
+import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
+import { isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
+import type { PendingPoolEvent } from "./projection-types.js";
+import { fxReason, moneyToSafeCents, type FxReviewReason } from "./fx.js";
+import { loadPoolRecords } from "./pool-records.js";
+import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
+import { toPoolStatementRows } from "./statement-events.js";
+import { poolSourceDigest } from "./pool-statement.js";
+import type { Account } from "../types/api.js";
+import {
+  computeDistributionsProjection,
+  findConflictedDistributionReferences,
+  type DistributionsProjection,
+} from "./distribution-projection.js";
+import { BookingGuard } from "../booking-guard.js";
+import {
+  findDistributionOwnRefMismatches,
+  findLegacyDistributionCandidates,
+  indexJournalsByDay,
+  resolveExistingRefs,
+} from "./journal-matching.js";
+
+/**
+ * Pool routing for retained USD distributions valued at the ECB rate (C3).
+ * A row dated after the opening is logged as `distribution_in` unless a later
+ * state-dependent record (buy relief, checkpoint) is already committed — then
+ * it is a review (`usd_pool_backdated_event`); a row on or before an approved
+ * opening is a review too (`usd_pool_before_opening`): the opening already
+ * holds its USD, and a new journal for it would leave books and pool apart.
+ * The frontier check runs first; there is no exemption. Without a pool key
+ * (`usd_pool_account_unknown`) or store (`usd_pool_unavailable`) the rows are
+ * reviews: a retained USD distribution is never booked without its pool log.
+ */
+async function routeDistributionPool(params: {
+  api: ApiContext;
+  store: UsdPoolStore;
+  key: PoolKey | null;
+  rows: readonly AccountStatementRow[];
+  distributions: LightyearDistribution[];
+  inLock: boolean;
+}): Promise<{ distributions: LightyearDistribution[]; poolEvents: Map<number, PendingPoolEvent> }> {
+  const poolEvents = new Map<number, PendingPoolEvent>();
+  const candidates = params.distributions.filter(d =>
+    d.currency === "USD" && d.fx_provenance?.source === "ecb" && isBookableDistribution(d));
+  if (candidates.length === 0) return { distributions: params.distributions, poolEvents };
+  const review = new Map<number, FxReviewReason>();
+  const key = params.key;
+  const loaded = key === null ? { ok: false as const, code: "usd_pool_account_unknown" as const } : await loadPoolRecords(params.api, params.store, key, params.inLock);
+  if (!loaded.ok || key === null) {
+    for (const d of candidates) review.set(d.row_index, fxReason(loaded.ok ? "usd_pool_account_unknown" : loaded.code));
+  } else {
+    const view = poolRecordsFor(loaded.records, key);
+    const frontier = poolFrontier(loaded.records.filter(record => poolKeyId(record.pool_key) === poolKeyId(key)));
+    const openingOrder = view.opening ? checkpointOrder("opening", view.opening.as_of) : null;
+    const rowsByIndex = new Map(params.rows.map(row => [row.row_index, row]));
+    const poolRows = toPoolStatementRows(params.rows);
+    for (const d of candidates) {
+      const ts = lightyearTimestampSeconds(rowsByIndex.get(d.row_index)?.date ?? "");
+      if (ts === null) { review.set(d.row_index, fxReason("invalid_date")); continue; }
+      const order = eventOrder(d.reference, ts);
+      if (frontier !== null && compareOrder(order, frontier.order) <= 0) {
+        const beforeOpening = openingOrder !== null && compareOrder(order, openingOrder) <= 0;
+        review.set(d.row_index, fxReason(beforeOpening ? "usd_pool_before_opening" : "usd_pool_backdated_event"));
+        continue;
+      }
+      const usdCents = moneyToSafeCents(d.net_amount);
+      const eurCents = moneyToSafeCents(d.net_eur ?? Number.NaN);
+      if (usdCents === null || eurCents === null) { review.set(d.row_index, fxReason("distribution_amount_conflict")); continue; }
+      const sourceDigest = poolSourceDigest(poolRows, d.reference);
+      if (sourceDigest === null) { review.set(d.row_index, fxReason("usd_pool_source_unbound")); continue; }
+      poolEvents.set(d.row_index, {
+        record: "event", pool_key: key, ref: d.reference, ts, kind: "distribution_in",
+        usd_cents: usdCents, eur_cents: eurCents, document_number: `LY:${d.reference}`, journal_broker_net_cents: eurCents,
+        source_digest: sourceDigest,
+      });
+    }
+  }
+  return {
+    distributions: params.distributions.map(d => review.has(d.row_index) ? { ...d, fx_review_reason: review.get(d.row_index)! } : d),
+    poolEvents,
+  };
+}
+
+/** Inputs of one distributions run after the statement is read (shared by book_lightyear_distributions and the Q5 rebuild). */
+export interface LightyearDistributionsPlanInput {
+  api: ApiContext;
+  store: UsdPoolStore;
+  poolKey: PoolKey | null;
+  rows: AccountStatementRow[];
+  distributions: LightyearDistribution[];
+  warnings: string[];
+  inLock: boolean;
+  /** The chart, for the legacy-booking check. */
+  chart: Account[];
+  accounts: {
+    broker_account: number; broker_dimension_id?: number; income_account: number; interest_account: number;
+    fund_distribution_account: number; reward_account: number; tax_account?: number; fee_account: number;
+  };
+}
+
+/** The distributions projection of one run: existing-journal checks, USD-pool routing, legacy candidates, journals. */
+export async function planLightyearDistributions(input: LightyearDistributionsPlanInput): Promise<{ projection: DistributionsProjection; guard: BookingGuard }> {
+  const { api, rows, accounts } = input;
+  const guard = await BookingGuard.load(api);
+  const existing = resolveExistingRefs(guard.journals, input.distributions.map(d => ({ reference: d.reference, date: d.date })));
+  // Already-booked references are duplicates: they never route into the pool.
+  const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference));
+  const pool = await routeDistributionPool({ api, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });
+  const routedByIndex = new Map(pool.distributions.map(d => [d.row_index, d]));
+  const distributions = input.distributions.map(d => routedByIndex.get(d.row_index) ?? d);
+  const conflictedRefs = findConflictedDistributionReferences(distributions);
+  const dayIndex = indexJournalsByDay(guard.journals);
+  const ownRefCandidates = findDistributionOwnRefMismatches(dayIndex, distributions, existing, conflictedRefs);
+  const legacy = await findLegacyDistributionCandidates(
+    api, dayIndex, distributions, existing, conflictedRefs, ownRefCandidates, input.chart, accounts.broker_account, accounts.broker_dimension_id,
+  );
+  const projection = computeDistributionsProjection({
+    distributions, existing, conflictedRefs,
+    legacyCandidates: legacy.candidates, ownRefCandidates, legacyCheckIncomplete: legacy.incomplete, seedWarnings: input.warnings,
+    ...accounts, poolEvents: pool.poolEvents,
+  });
+  return { projection, guard };
+}

@@ -8,7 +8,7 @@ import {
   markerSafeDescription,
   normalizeOptionalReference,
   stripCamtDescriptionMetadata,
-} from "./duplicate-identity.js";
+} from "./marker-identity.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import type { CamtRenderEntry } from "./types.js";
 

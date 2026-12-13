@@ -952,6 +952,8 @@ describe("runAccountingInboxDryRunPipeline", () => {
       ],
       invoiceFixCandidates: [
         { wise_id: "TRANSFER-3", invoice_id: 42, invoice_number: "INV-42", proposed_action: "Advisory, not applied: lock invoice INV-42 to Wise rate." },
+        { wise_id: "TRANSFER-4", invoice_id: 43, invoice_number: "INV-43", result: "ambiguous_skipped", proposed_action: "Original advice 43" },
+        { wise_id: "TRANSFER-4", invoice_id: 44, invoice_number: "INV-44", result: "ambiguous_skipped", proposed_action: "Original advice 44" },
       ],
     };
     const run = () => runAccountingInboxDryRunPipeline({
@@ -968,14 +970,16 @@ describe("runAccountingInboxDryRunPipeline", () => {
     const second = await run();
 
     expect(first.executed_steps[0]!.preview).toMatchObject({ created: 2, needs_review: 2, command_count: 3 });
-    expect(first.needs_accountant_review).toHaveLength(3);
+    expect(first.needs_accountant_review).toHaveLength(5);
     expect(first.needs_accountant_review.map(item => item.summary)).toEqual([
       expect.stringContaining("wise_transfer_ownership_unverified"),
       expect.stringContaining("wise_transfer_dimensions_unverified"),
       expect.stringContaining("Advisory, not applied"),
+      "Wise row TRANSFER-4 settles invoice INV-43: Original advice 43",
+      "Wise row TRANSFER-4 settles invoice INV-44: Original advice 44",
     ]);
     const ids = first.needs_accountant_review.map(item => item.id);
-    expect(new Set(ids).size).toBe(3);
+    expect(new Set(ids).size).toBe(5);
     expect(ids.every(id => typeof id === "string" && id.startsWith("import_wise_transactions:"))).toBe(true);
     expect(second.needs_accountant_review.map(item => item.id)).toEqual(ids);
   });

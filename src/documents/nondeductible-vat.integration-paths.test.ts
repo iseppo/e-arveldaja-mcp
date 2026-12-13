@@ -49,7 +49,11 @@ function world() {
   api.readonly.getVatInfo = fake.readonly.getVatInfo.bind(fake.readonly) as never;
   api.readonly.getPurchaseArticles = fake.readonly.getPurchaseArticles.bind(fake.readonly) as never;
   const runtime = createTestRuntimeSafetyContext();
-  return { fake, api, runtime };
+  const create = vi.spyOn(fake.purchaseInvoices, "createAndSetTotals");
+  const expectChartAtCreate = () => {
+    expect(create.mock.calls).toEqual([[expect.any(Object), 24, 124, false, fake.state.accounts]]);
+  };
+  return { fake, api, runtime, expectChartAtCreate };
 }
 
 const folded = () => ({ custom_title: "Teenus", cl_purchase_articles_id: 45, purchase_accounts_id: 6000, total_net_price: 100, amount: 1, cl_vat_articles_id: 11, vat_rate_dropdown: "-" });
@@ -69,6 +73,7 @@ describe("non-deductible VAT through real API entry points", () => {
     const w = world();
     const result = await handler(registerPurchaseInvoiceTools, w.api, "create_purchase_invoice")(toolArgs());
     expect(result.isError).not.toBe(true);
+    w.expectChartAtCreate();
     expect(w.fake.posts()).toHaveLength(1);
     expect(w.fake.posts()[0]!.body).toMatchObject({ items: [{ vat_accounts_id: COST_ACCOUNT, vat_rate_dropdown: "24" }] });
     expect(w.fake.totalsPatches()[0]!.body).toMatchObject({ vat_price: 24, gross_price: 124 });
@@ -144,6 +149,7 @@ describe("non-deductible VAT through real API entry points", () => {
     expect(created.ok, JSON.stringify(created)).toBe(true);
     if (!created.ok || created.value.status !== "created") throw new Error(JSON.stringify(created));
     expect(created.value.confirmPlan).toBeTruthy();
+    w.expectChartAtCreate();
     expect(w.fake.totalsPatches()[0]!.body).toMatchObject({ vat_price: 24 });
     if (changed) w.fake.state.accounts = w.fake.state.accounts.map(account => ({ ...account, is_vat_account: true }));
     const confirmed = await ops.confirm(created.value.confirmPlan!);
@@ -159,6 +165,7 @@ describe("non-deductible VAT through real API entry points", () => {
       term_days: 0, items: [item()], vat_price: 24, gross_price: 124, file_path: file.path, source_sha256: file.sha256,
     });
     expect(result.isError, JSON.stringify(parseMcpResponse(result.content[0].text))).not.toBe(true);
+    w.expectChartAtCreate();
     expect(w.fake.posts()).toHaveLength(1);
     expect(w.fake.totalsPatches()[0]!.body).toMatchObject({ vat_price: 24 });
   });
@@ -175,6 +182,7 @@ describe("non-deductible VAT through real API entry points", () => {
     expect(created.ok, JSON.stringify(created)).toBe(true);
     if (!created.ok) return;
     const plan = created.value.confirmPlan!;
+    w.expectChartAtCreate();
     expect(plan).toBeTruthy();
     const draft = w.fake.state.invoices.get(plan.invoiceId)!;
     if (tamper === "vat") draft.vat_price = 0;

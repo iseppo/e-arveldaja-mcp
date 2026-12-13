@@ -5,7 +5,7 @@ import type { SupplierRef } from "../resolution/supplier-default-resolution.js";
 import type { ExtractedReceiptFields } from "../tools/receipt-extraction.js";
 import type { ExtractionConfidenceSignals, InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
 import type { FileInputSnapshot, FileInputSource } from "../file-input-snapshot.js";
-import type { BookingSuggestionCore } from "../tools/pdf-workflow.js";
+import type { BookingSuggestionCore } from "./booking-suggestion.js";
 import type { DuplicatePostingCandidate, DuplicatePostingScanResult, DuplicatePostingSuspect } from "../bank-posting-duplicate-guard.js";
 import type { JournalReferenceScanResult } from "../journal-reference-scan.js";
 import type { ApiResponse, PurchaseInvoice } from "../types/api.js";

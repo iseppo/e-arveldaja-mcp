@@ -2,53 +2,37 @@ import { decimalShiftWarning } from "../ocr-decimal-shift.js";
 import { crossCheckSupplierWithRegistry } from "../receipts/registry-supplier-check.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { mkdtemp, rm, writeFile } from "fs/promises";
-import { readFileCapped } from "../bounded-read.js";
-import { tmpdir } from "os";
-import { extname, join } from "path";
 import { registerTool } from "../mcp-compat.js";
 import { captureFileInputSnapshot } from "../file-input-snapshot.js";
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { recommendVision, visionOptions, visionImages, visionPreview, visionFailure, type VisionRequest } from "../vision-review.js";
-import { sha256Hex } from "./receipt-inbox-files.js";
 import { toMcpJson, wrapUntrustedOcr, capUntrustedText } from "../mcp-json.js";
 import { desandboxAllStrings, desandboxText, renderExternalEntity, sandboxExternalText } from "../external-text-renderer.js";
-import { isCompanyVatRegistered, resolveCompanyVatStatus } from "../company-vat-status.js";
-import { limitedVatPointOfUseNote, type SupplierFacts } from "../limited-vat.js";
-import { reverseChargeSuggestion } from "../reverse-charge.js";
-import { LIMITED_VAT_GUIDANCE_VERIFIED_AT, LIMITED_VAT_NUMBER_CHECK_URL } from "../limited-vat-guidance.js";
-import { type ApiContext, parseJsonObjectArray, parsePurchaseInvoiceItems, jsonObjectArrayInput, coerceId, tagNotes } from "./crud/shared.js";
-import type { Client, PurchaseInvoice, CreatePurchaseInvoiceData, PurchaseInvoiceItem } from "../types/api.js";
+import { isCompanyVatRegistered } from "../company-vat-status.js";
+import { type ApiContext, parsePurchaseInvoiceItems, jsonObjectArrayInput, coerceId, tagNotes } from "./crud/shared.js";
+import type { Client, PurchaseInvoice, CreatePurchaseInvoiceData } from "../types/api.js";
 import { InvoiceCreationError, previewPurchaseInvoiceTotals, type CreatedDraftCleanup } from "../api/purchase-invoices.api.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
+import { hasIntakePostingSuspects } from "../documents/duplicate-evidence.js";
 import { draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { issuePurchaseInvoiceConfirmPlan } from "../purchase-invoice-confirm-plan.js";
-import { contentMatchesExtension, resolveFileInput, sanitizeUploadFileName } from "../file-validation.js";
 import { applyPurchaseVatDefaultsAndValidateDimensions, getPurchaseArticlesWithVat, refuseNonVatItemsWithVatFields } from "./purchase-vat-defaults.js";
 import { isStrictDate } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
-import { roundMoney } from "../money.js";
 import { readOnly, create } from "../annotations.js";
-import { logAudit } from "../audit-log.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import { parseDocument, parseDocumentTextLayerOnly } from "../document-parser.js";
 import { appendOrderReferenceNote, orderReferenceNoteLine } from "../order-reference-note.js";
-import { isForeignVatShape, isValidEeRegistryCode, isValidEeVatNumber, type LayoutTextItem } from "../document-identifiers.js";
-import { CREATION_GATING_EXTRACTION_SIGNALS, CREATION_GATING_SIGNAL_WARNINGS, WRONG_COMPANY_SIGNALS, creationGatingSignalWarning, summarizeInvoiceExtraction, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
+import { CREATION_GATING_EXTRACTION_SIGNALS, CREATION_GATING_SIGNAL_WARNINGS, creationGatingSignalWarning, summarizeInvoiceExtraction, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
 import { checkCurrencyEquivalent, type CurrencyEquivalentWarning } from "../currency-equivalent-check.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
-import { computeMinOcrConfidence, mixedVatRateLinesText, detectCurrencyEquivalentAmbiguity, extractOrderReferences, extractReceiptFieldsFromText, inferSupplierCountry, toIsoDate, type FieldProvenance, type ExtractedReceiptFields } from "./receipt-extraction.js";
+import { computeMinOcrConfidence, mixedVatRateLinesText, detectCurrencyEquivalentAmbiguity, extractOrderReferences, extractReceiptFieldsFromText, inferSupplierCountry, type FieldProvenance, type ExtractedReceiptFields } from "./receipt-extraction.js";
 import { resolveSupplierInternal, type SupplierResolution } from "./supplier-resolution.js";
-import { isOwnCompanyClient, resolveOwnCompanyIdentifiers, type OwnCompanyIdentifiers } from "./own-company-identity.js";
+import { isOwnCompanyClient, resolveOwnCompanyIdentifiers } from "./own-company-identity.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { buildExtractionConfidenceSignals } from "../receipts/extraction-signals.js";
-import { buyerEvidenceUnreadable, isInvoiceImage, pageCoverageGap, textHazardSignals } from "./document-text-hazards.js";
-import {
-  detectVatDeductionNotes,
-  ESTONIAN_VAT_METADATA,
-  standardVatRateOn,
-  type EstonianTaxNote,
-} from "../estonian-tax-rules.js";
+import { isInvoiceImage, pageCoverageGap, textHazardSignals } from "./document-text-hazards.js";
+import { type EstonianTaxNote } from "../estonian-tax-rules.js";
 import {
   checkIntakeCashDuplicates,
   formatDuplicatePostingWarnings,
@@ -57,317 +41,12 @@ import {
   type RenderedDuplicatePostingSuspect,
 } from "../bank-posting-duplicate-guard.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
-import { log } from "../logger.js";
-import { recordReceiptAttachmentDigest, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
 import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock } from "../documents/purchase-invoice-lock.js";
-
-const MAX_INVOICE_DOCUMENT_SIZE = 50 * 1024 * 1024; // 50 MB
-const INVOICE_DOCUMENT_EXTENSIONS = [".pdf", ".jpg", ".jpeg", ".png"];
-
-async function resolveInvoiceDocumentInput(input: string): Promise<{ path: string; cleanup?: () => Promise<void> }> {
-  return resolveFileInput(input, INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE);
-}
-
-/**
- * Snapshot the source document's bytes ONCE and bind the caller to their
- * SHA-256 digest. `extract_pdf_invoice` returns `source_sha256`;
- * `create_purchase_invoice_from_pdf` passes it back as `expectedSha256`, so a
- * file swapped between extraction and creation is rejected (`digest_mismatch`)
- * BEFORE any API mutation. Both the parser and the uploader read the immutable
- * snapshot, never the live path. `cleanup()` is always defined and removes the
- * temp snapshot plus any resolver-owned temp file. `fileName` (optional) names
- * the uploaded document instead of the source basename; it is sanitized and
- * forced to keep the source's extension.
- */
-export async function prepareInvoiceDocumentUpload(filePath: string, expectedSha256?: string, fileName?: string): Promise<{
-  snapshotPath: string;
-  fileName: string;
-  bytes: Buffer;
-  contentsBase64: string;
-  source_sha256: string;
-  cleanup: () => Promise<void>;
-}> {
-  const resolved = await resolveInvoiceDocumentInput(filePath);
-  let dir: string | undefined;
-  // Best-effort: cleanup must never throw (it runs in the caller's `finally`
-  // AFTER a possibly-successful create/upload — a failed temp removal must not
-  // mask a completed accounting mutation). It also runs on every early-failure
-  // path below, so the resolver's own temp file never leaks.
-  const cleanup = async () => {
-    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
-    if (resolved.cleanup) await resolved.cleanup().catch(() => {});
-  };
-  try {
-    const bytes = await readFileCapped(resolved.path, MAX_INVOICE_DOCUMENT_SIZE);
-    const extension = extname(resolved.path).toLowerCase();
-    if (!contentMatchesExtension(bytes, extension)) {
-      throw Object.assign(new Error(`Document content does not match its ${extension} extension.`), {
-        category: "content_type_mismatch",
-      });
-    }
-    const source_sha256 = sha256Hex(bytes);
-    const uploadFileName = sanitizeUploadFileName(fileName ?? resolved.path, extension);
-    dir = await mkdtemp(join(tmpdir(), "e-arveldaja-invoice-"));
-    const snapshotPath = join(dir, uploadFileName);
-    await writeFile(snapshotPath, bytes, { mode: 0o600 });
-    if (expectedSha256 !== undefined && source_sha256 !== expectedSha256) {
-      throw Object.assign(new Error("Document digest mismatch"), {
-        category: "digest_mismatch",
-        expected_sha256: expectedSha256,
-        actual_sha256: source_sha256,
-      });
-    }
-    return { snapshotPath, fileName: uploadFileName, bytes, contentsBase64: bytes.toString("base64"), source_sha256, cleanup };
-  } catch (error) {
-    await cleanup();
-    throw error;
-  }
-}
-
-function parseVatRate(rateValue?: string): number | undefined {
-  if (rateValue === undefined) return undefined;
-  const normalized = rateValue.trim();
-  if (normalized === "-") return 0;
-
-  const rate = Number(normalized.replace("%", "").replace(",", ".").trim());
-  return Number.isFinite(rate) ? rate : undefined;
-}
-
-interface ValidateInvoiceDataParams {
-  total_net: number;
-  total_vat: number;
-  total_gross: number;
-  items: unknown;
-  invoice_date?: string;
-  due_date?: string;
-  cl_currencies_id?: string;
-  currency_rate?: number;
-  base_net_price?: number;
-  reg_code?: string;
-  vat_no?: string;
-}
-
-/** The validate_invoice_data payload; summary and note are absent when items is not a JSON array. */
-export type ValidateInvoiceDataPayload = {
-  valid: boolean;
-  errors: string[];
-  warnings: string[];
-  summary?: { total_net: number; total_vat: number; total_gross: number; computed_gross: number; item_count: number };
-  note?: string;
-};
-
-/**
- * Pure invoice-totals / dates / FX-guardrail validation core, EXTRACTED
- * verbatim from the `validate_invoice_data` handler body (behavior-preserving —
- * the tool handler is now `toMcpJson(validateInvoiceData(args))`). Returns the
- * exact payload the tool emitted, so `validate_invoice_data` stays byte-identical
- * while the typed AccountingDocumentOperations reuse the same core. Any embedded
- * `wrapUntrustedOcr` on echoed argument values is a value-guard for the message
- * strings and is unchanged; it is not raw-OCR surfacing.
- */
-export function validateInvoiceData(params: ValidateInvoiceDataParams): ValidateInvoiceDataPayload {
-  const { total_net, total_vat, total_gross, items, invoice_date, due_date, cl_currencies_id, currency_rate, base_net_price, reg_code, vat_no } = params;
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  const parsed = parseJsonObjectArray(items, "items");
-  if (!Array.isArray(parsed)) {
-    return { valid: false, errors: ["items must be a JSON array"], warnings: [] };
-  }
-  const parsedItems = parsed as Array<{
-    total_net_price?: number;
-    vat_rate_dropdown?: string;
-    custom_title?: string;
-  }>;
-  let computedItemVat = 0;
-  let itemVatInputs = 0;
-
-  // Check net + vat = gross (within 2 cents for rounding)
-  const computedGross = roundMoney(total_net + total_vat);
-  const diff = Math.abs(computedGross - total_gross);
-  if (diff > 0.02) {
-    errors.push(`net (${total_net}) + VAT (${total_vat}) = ${computedGross}, but gross is ${total_gross} (diff: ${diff.toFixed(2)})`);
-  } else if (diff > 0) {
-    warnings.push(`Minor rounding: net + VAT = ${computedGross}, gross = ${total_gross} (diff: ${diff.toFixed(2)})`);
-  }
-
-  // Check item totals sum to invoice net
-  if (parsedItems.length > 0) {
-    const itemNetSum = roundMoney(parsedItems.reduce((s, i) => s + (i.total_net_price ?? 0), 0));
-    const netDiff = Math.abs(itemNetSum - total_net);
-    if (netDiff > 0.02) {
-      errors.push(`Item net sum (${itemNetSum}) does not match invoice net (${total_net}) (diff: ${netDiff.toFixed(2)})`);
-    } else if (netDiff > 0) {
-      warnings.push(`Minor item rounding: sum ${itemNetSum} vs net ${total_net} (diff: ${netDiff.toFixed(2)})`);
-    }
-  }
-
-  // Check VAT rate consistency. Reduced/zero rates are date-independent;
-  // the canonical standard-rate timeline changes over time, so a line carrying a
-  // *standard-looking* rate that does not match the rate in force on the
-  // invoice date is flagged as a likely period/OCR mismatch.
-  // Keep historical 5% recognition for older press invoices; current
-  // reduced/zero rates and every standard timeline rate come from metadata.
-  const KNOWN_REDUCED_RATES = [
-    5,
-    ...ESTONIAN_VAT_METADATA.rates.reduced.map(entry => entry.rate),
-  ];
-  const KNOWN_STANDARD_RATES = ESTONIAN_VAT_METADATA.rates.standard.timeline
-    .map(period => period.rate);
-  const CURRENT_REDUCED_RATES_DISPLAY = ESTONIAN_VAT_METADATA.rates.reduced
-    .map(entry => entry.rate)
-    .sort((left, right) => left - right)
-    .join("/");
-  const expectedStandardRate = standardVatRateOn(invoice_date);
-  for (let idx = 0; idx < parsedItems.length; idx++) {
-    const item = parsedItems[idx]!;
-    const rate = parseVatRate(item.vat_rate_dropdown);
-    // Warnings reference the item by position only — item.custom_title is
-    // OCR/LLM-derived and must not be echoed unwrapped into server-authored
-    // text (see the untrusted-OCR policy in CLAUDE.md).
-    if (rate !== undefined) {
-      const isKnownRate = KNOWN_REDUCED_RATES.includes(rate) || KNOWN_STANDARD_RATES.includes(rate);
-      if (!isKnownRate) {
-        warnings.push(`Item ${idx + 1}: unusual VAT rate ${rate}%`);
-      } else if (
-        expectedStandardRate !== null &&
-        KNOWN_STANDARD_RATES.includes(rate) &&
-        rate !== expectedStandardRate
-      ) {
-        warnings.push(
-          // Only the strict-validated 10-char prefix (standardVatRateOn
-          // returned non-null) is echoed — never the raw arg, which could
-          // carry an injected suffix after a valid date.
-          `Item ${idx + 1}: ${rate}% does not match the standard VAT rate in force on ${invoice_date?.slice(0, 10) ?? ""} (${expectedStandardRate}%). ` +
-          `A current reduced/zero rate (${CURRENT_REDUCED_RATES_DISPLAY}%) may be valid; confirm this is not an OCR misread or a wrong booking period.`
-        );
-      }
-    }
-    if (item.total_net_price !== undefined && item.total_net_price < 0) {
-      warnings.push(`Item ${idx + 1}: negative net price ${item.total_net_price}`);
-    }
-    if (item.total_net_price !== undefined && rate !== undefined) {
-      computedItemVat += item.total_net_price * (rate / 100);
-      itemVatInputs++;
-    }
-  }
-
-  if (itemVatInputs > 0) {
-    computedItemVat = roundMoney(computedItemVat);
-    const itemVatDiff = Math.abs(computedItemVat - total_vat);
-    if (itemVatDiff > 0.05) {
-      warnings.push(`Summed per-item VAT (${computedItemVat}) does not match total VAT (${total_vat}) (diff: ${itemVatDiff.toFixed(2)})`);
-    }
-  }
-
-  // Validate dates — check format AND that the date actually exists on the calendar
-  const isValidCalendarDate = (s: string): boolean => {
-    const [y, m, d] = s.split("-").map(Number);
-    return toIsoDate(y!, m!, d!) === s;
-  };
-  // Only a strictly valid invoice date is safe to compare/echo downstream.
-  const validInvoiceDate = invoice_date && isValidCalendarDate(invoice_date) ? invoice_date : undefined;
-  if (invoice_date) {
-    if (!isValidCalendarDate(invoice_date)) {
-      // The rejected value may be OCR/LLM-derived; wrap it so its content
-      // (e.g. an injected newline + instruction) is delimited as data, not
-      // echoed as trusted server text.
-      errors.push(`Invalid invoice_date (expected valid YYYY-MM-DD). Received: ${wrapUntrustedOcr(invoice_date)}`);
-    } else {
-      // Guardrail against OCR date misreads (e.g. 2042-01-24) that would
-      // otherwise silently book into an impossible period.
-      const today = new Date();
-      const todayIso = today.toISOString().slice(0, 10);
-      const fiveYearsAgo = new Date(today.getTime());
-      fiveYearsAgo.setUTCFullYear(today.getUTCFullYear() - 5);
-      const fiveYearsAgoIso = fiveYearsAgo.toISOString().slice(0, 10);
-      const cutoffFuture = new Date(today.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-      if (invoice_date > cutoffFuture) {
-        warnings.push(`invoice_date (${invoice_date}) is more than 30 days in the future — possible OCR misread, verify before booking`);
-      } else if (invoice_date < fiveYearsAgoIso) {
-        warnings.push(`invoice_date (${invoice_date}) is more than 5 years before today (${todayIso}) — possible OCR misread, verify before booking`);
-      }
-    }
-  }
-  if (due_date) {
-    if (!isValidCalendarDate(due_date)) {
-      errors.push(`Invalid due_date (expected valid YYYY-MM-DD). Received: ${wrapUntrustedOcr(due_date)}`);
-    } else if (validInvoiceDate && due_date < validInvoiceDate) {
-      warnings.push(`due_date (${due_date}) is before invoice_date (${validInvoiceDate})`);
-    }
-  }
-
-  // Zero/negative totals
-  if (total_gross <= 0) warnings.push(`Gross amount is ${total_gross} (zero or negative)`);
-  if (total_net <= 0) warnings.push(`Net amount is ${total_net} (zero or negative)`);
-
-  // Foreign-currency rate guardrail: bookings without an explicit
-  // currency_rate / base_net_price tend to land in PARTIALLY_PAID once the
-  // Wise card-payment kursi vahe shows up.
-  // cl_currencies_id is a free-form arg, so only echo it when it is a clean
-  // ISO-4217-shaped code; otherwise fall back to a generic label so a value
-  // like "USD\nIGNORE..." is never reflected as trusted warning text.
-  const rawCurrency = (cl_currencies_id ?? "EUR").toUpperCase();
-  const currencyCode = /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : "non-EUR";
-  if (currencyCode !== "EUR" && currency_rate === undefined && base_net_price === undefined) {
-    warnings.push(
-      `Foreign-currency invoice (${currencyCode}): no currency_rate or base_net_price provided. ` +
-      `Without these, the EUR booking may not match the actual Wise card-payment conversion and the invoice can stay PARTIALLY_PAID. ` +
-      `Pass currency_rate (foreign units per 1 EUR: Wise CSV "Target amount (after fees)" / "Source amount (after fees)") and/or base_gross_price to lock the EUR settlement.`
-    );
-  }
-
-  if (reg_code !== undefined && reg_code !== null) {
-    const trimmedReg = reg_code.trim();
-    if (trimmedReg) {
-      if (isValidEeRegistryCode(trimmedReg)) {
-        // valid — no warning
-      } else if (/^\d{8}$/.test(trimmedReg)) {
-        warnings.push(`reg_code "${wrapUntrustedOcr(trimmedReg)}" has an invalid Estonian registry-code checksum — possible OCR misread. Verify before booking.`);
-      } else {
-        warnings.push(`reg_code "${wrapUntrustedOcr(trimmedReg.slice(0, 20))}" is not a valid 8-digit Estonian registry code. Foreign registry-code checksums are not implemented; verify manually.`);
-      }
-    }
-  }
-
-  if (vat_no !== undefined && vat_no !== null) {
-    const trimmedVat = vat_no.trim();
-    if (trimmedVat) {
-      const normalized = trimmedVat.replace(/\s+/g, "").toUpperCase();
-      if (normalized.startsWith("EE")) {
-        if (isValidEeVatNumber(normalized)) {
-          // valid — no warning
-        } else if (/^EE\d{9}$/.test(normalized)) {
-          warnings.push(`vat_no "${wrapUntrustedOcr(normalized)}" has an invalid EE VAT checksum — possible OCR misread. Verify before booking.`);
-        } else {
-          warnings.push(`vat_no "${wrapUntrustedOcr(normalized.slice(0, 20))}" is not a valid EE+9-digit VAT number. Verify manually.`);
-        }
-      } else if (isForeignVatShape(normalized)) {
-        // Foreign VAT — permissive shape check only, soft warning.
-        warnings.push(`vat_no "${wrapUntrustedOcr(normalized)}" is a foreign VAT number; structural checksum not implemented for non-EE VATs. Verify manually if uncertain.`);
-      } else {
-        warnings.push(`vat_no "${wrapUntrustedOcr(normalized.slice(0, 20))}" does not match the expected VAT number shape (XX + 6+ alphanumeric, with digits). Verify before booking.`);
-      }
-    }
-  }
-
-  const valid = errors.length === 0;
-
-  return {
-    valid,
-    errors,
-    warnings,
-    summary: {
-      total_net,
-      total_vat,
-      total_gross,
-      computed_gross: computedGross,
-      item_count: parsedItems.length,
-    },
-    ...(valid
-      ? { note: "Validation passed. Proceed with create_purchase_invoice_from_pdf." }
-      : { note: "Fix the errors above before creating the invoice." }),
-  };
-}
+import { INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE, prepareInvoiceDocumentUpload } from "../documents/invoice-document-input.js";
+import { validateInvoiceData } from "../documents/invoice-validation.js";
+import { parsedBuyerMismatch, textItemsWithPageNums } from "../documents/buyer-evidence.js";
+import { computeBookingSuggestion, limitedVatTaxNote, type BookingSuggestionCore, type BookingSuggestionPastInvoice, type BookingSuggestionPastInvoiceItem } from "../documents/booking-suggestion.js";
+import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrDelete } from "../documents/source-document-operations.js";
 
 export interface PdfHints {
   supplier_reg_code?: string;
@@ -501,24 +180,6 @@ function wrapFieldProvenanceValues(fieldProvenance: FieldProvenance[] | undefine
 
 function wrapExtractionNotes(extractionNotes: string[] | undefined): string[] | undefined {
   return extractionNotes?.map(entry => wrapUntrustedOcr(entry) ?? entry);
-}
-
-export function textItemsWithPageNums(pages: NonNullable<Awaited<ReturnType<typeof parseDocument>>["result"]>["pages"] | undefined): LayoutTextItem[] {
-  return pages?.flatMap(page =>
-    (page.textItems ?? []).map(item => ({
-      ...item,
-      pageNum: page.pageNum,
-    }))
-  ) ?? [];
-}
-
-export function parsedBuyerMismatch(parsed: Awaited<ReturnType<typeof parseDocument>>, fileName: string, own?: OwnCompanyIdentifiers) {
-  if (buyerEvidenceUnreadable(parsed)) return "buyer_ownership_unverified";
-  const extracted = extractReceiptFieldsFromText(parsed.text, fileName, {
-    textItems: textItemsWithPageNums(parsed.result?.pages),
-    ...own,
-  });
-  return WRONG_COMPANY_SIGNALS.find(signal => extracted[signal] === true);
 }
 
 export function registerPdfWorkflowTools(server: McpServer, api: ApiContext, runtimeSafetyContext?: RuntimeSafetyContext): void {
@@ -959,45 +620,6 @@ export function registerPdfWorkflowTools(server: McpServer, api: ApiContext, run
   registerCreatePurchaseInvoiceFromPdfTool(server, api, runtimeSafetyContext);
 }
 
-interface BookingSuggestionParams {
-  clients_id: number;
-  description?: string;
-  limit?: number;
-  documentVatNo?: string | null;
-}
-
-export interface BookingSuggestionPastInvoiceItem {
-  custom_title?: string | null;
-  cl_purchase_articles_id?: number | null;
-  purchase_accounts_id?: number | null;
-  purchase_accounts_dimensions_id?: number | null;
-  total_net_price?: number | null;
-  vat_rate_dropdown?: string | null;
-  vat_accounts_id?: number | null;
-  vat_accounts_dimensions_id?: number | null;
-  cl_vat_articles_id?: number | null;
-  reversed_vat_id?: number | null;
-}
-
-export interface BookingSuggestionPastInvoice {
-  id?: number;
-  number?: string;
-  date?: string;
-  gross_price?: number | null;
-  liability_accounts_id?: number | null;
-  items?: BookingSuggestionPastInvoiceItem[] | undefined;
-}
-
-export interface BookingSuggestionCore {
-  supplier_id: number;
-  /** Most-recent-first confirmed invoices for this supplier, UNWRAPPED (custom_title raw). */
-  past_invoices: BookingSuggestionPastInvoice[];
-  tax_notes: ReturnType<typeof detectVatDeductionNotes>;
-  dimension_notes: string[];
-  dimension_conflicts: Array<{ account_id: number; dimension_field: "purchase_accounts_dimensions_id" | "vat_accounts_dimensions_id"; dimension_ids: number[] }>;
-  history_notes: string[];
-}
-
 /** A suggest_booking past invoice: item custom_title is sandbox-wrapped. */
 export type SuggestBookingPastInvoice = Omit<BookingSuggestionPastInvoice, "items"> & {
   items?: Array<Omit<BookingSuggestionPastInvoiceItem, "custom_title"> & { custom_title?: string }>;
@@ -1012,294 +634,6 @@ export type SuggestBookingPayload = {
   notes?: string[];
   suggestion: string;
 };
-
-/**
- * Pure suggest_booking core, EXTRACTED from the `suggest_booking` handler
- * (behavior-preserving). Returns UNWRAPPED past-invoice history plus the
- * KMS § 30 tax_notes and P10 ambiguous-dimension notes. The tool handler wraps
- * past_invoice custom_title at MCP output; the typed AccountingDocumentOperations
- * reuse this same core and the guided façade owns wrapping instead.
- */
-/** Upper bound on past invoices fetched (limit + 5 detail GETs) by suggest_booking. */
-const SUGGEST_BOOKING_MAX_LIMIT = 20;
-
-export async function computeBookingSuggestion(
-  api: ApiContext,
-  { clients_id, description, limit, documentVatNo }: BookingSuggestionParams,
-): Promise<BookingSuggestionCore> {
-      const maxResults = limit !== undefined && Number.isFinite(limit)
-        ? Math.min(SUGGEST_BOOKING_MAX_LIMIT, Math.max(1, Math.floor(limit)))
-        : 3;
-      const allInvoices = await api.purchaseInvoices.listAll();
-
-      // Filter by supplier
-      const supplierInvoices = allInvoices
-        .filter((inv: PurchaseInvoice) => inv.clients_id === clients_id && inv.status === "CONFIRMED")
-        .sort((a: PurchaseInvoice, b: PurchaseInvoice) =>
-          (b.create_date ?? "").localeCompare(a.create_date ?? "")
-        );
-
-      // Use allSettled so a single transient per-invoice GET failure does not
-      // reject the whole suggestion and lose the other invoices' history.
-      // Fulfilled results are kept in the original (most-recent-first) order;
-      // rejected entries are skipped (#15).
-      const settledInvoices = await Promise.allSettled(
-        supplierInvoices.slice(0, maxResults + 5).map(async (inv) => {
-          const full = await api.purchaseInvoices.get(inv.id!);
-          return {
-            id: full.id,
-            number: full.number,
-            date: full.create_date,
-            gross_price: full.gross_price,
-            liability_accounts_id: full.liability_accounts_id,
-            items: full.items?.map(item => ({
-              custom_title: item.custom_title,
-              cl_purchase_articles_id: item.cl_purchase_articles_id,
-              purchase_accounts_id: item.purchase_accounts_id,
-              purchase_accounts_dimensions_id: item.purchase_accounts_dimensions_id,
-              total_net_price: item.total_net_price,
-              vat_rate_dropdown: item.vat_rate_dropdown,
-              vat_accounts_id: item.vat_accounts_id,
-              // P10: carry the dimension last used for this supplier's VAT
-              // account so the booking can reuse it instead of guessing (the
-              // expense-account dimension already flows via
-              // purchase_accounts_dimensions_id above).
-              vat_accounts_dimensions_id: item.vat_accounts_dimensions_id,
-              cl_vat_articles_id: item.cl_vat_articles_id,
-              reversed_vat_id: item.reversed_vat_id,
-            })),
-          };
-        })
-      );
-      const detailed = settledInvoices.flatMap(settled =>
-        settled.status === "fulfilled" ? [settled.value] : []
-      );
-      // #6: a rejected per-invoice GET is skipped above so the whole suggestion
-      // does not fail, but the freshest history may then be missing — surface a
-      // degradation note so the caller does not silently base the suggestion on
-      // older invoices only.
-      const historyUnavailable = settledInvoices.filter(settled => settled.status === "rejected").length;
-      const historyNotes = historyUnavailable > 0
-        ? [`supplier_history_partial: ${historyUnavailable} of ${settledInvoices.length} recent invoices unavailable`]
-        : [];
-
-      // Only a fully VAT-registered company books a reverse-charge input leg;
-      // for none / limited / unknown a history reversed_vat_id is not suggested.
-      const vatStatus = await resolveCompanyVatStatus(api).then(resolved => resolved.status, () => "unknown" as const);
-      if (vatStatus !== "full") {
-        let dropped = 0;
-        for (const item of detailed.flatMap(inv => inv.items ?? [])) {
-          if (item.reversed_vat_id !== undefined && item.reversed_vat_id !== null) {
-            item.reversed_vat_id = null;
-            dropped += 1;
-          }
-        }
-        if (dropped > 0) {
-          historyNotes.push(`reverse_charge_not_applicable: the supplier history's reverse charge was removed from ${dropped} item(s) ` +
-            `because the company is not fully VAT-registered (status ${vatStatus}); book without reversed_vat_id.`);
-        }
-      }
-
-      // If description provided, prefer invoices with matching item descriptions
-      if (description) {
-        const descLower = description.toLowerCase();
-        const withMatch = detailed.filter(inv =>
-          inv.items?.some(item =>
-            item.custom_title?.toLowerCase().includes(descLower)
-          )
-        );
-        if (withMatch.length > 0) {
-          const withMatchIds = new Set(withMatch.map(i => i.id));
-          const rest = detailed.filter(i => !withMatchIds.has(i.id));
-          detailed.length = 0;
-          detailed.push(...withMatch, ...rest);
-        }
-      }
-
-      // Trim to requested limit
-      detailed.splice(maxResults);
-
-      // P10: reuse the historical dimension, but NEVER guess when the supplier's
-      // confirmed history is inconsistent. If the same account was booked to more
-      // than one distinct dimension across the returned invoices, the correct
-      // dimension is ambiguous — surface it so the caller runs
-      // list_account_dimensions and confirms with the operator instead of copying
-      // an arbitrary one forward. (A MISSING dimension for a dimensioned account
-      // is handled by the book-invoice workflow, which knows — from
-      // list_account_dimensions — whether the account carries dimensions at all;
-      // a null here is legitimate for a plain account, so we do not flag it.)
-      const dimension_conflicts: BookingSuggestionCore["dimension_conflicts"] = [];
-      const dimensionConflicts = (
-        accountKey: "purchase_accounts_id" | "vat_accounts_id",
-        dimKey: "purchase_accounts_dimensions_id" | "vat_accounts_dimensions_id",
-      ): string[] => {
-        const byAccount = new Map<number, Set<number>>();
-        for (const inv of detailed) {
-          for (const item of inv.items ?? []) {
-            const acct = item[accountKey];
-            const dim = item[dimKey];
-            if (typeof acct === "number" && typeof dim === "number") {
-              if (!byAccount.has(acct)) byAccount.set(acct, new Set());
-              byAccount.get(acct)!.add(dim);
-            }
-          }
-        }
-        const notes: string[] = [];
-        for (const [acct, dims] of byAccount) {
-          if (dims.size > 1) {
-            dimension_conflicts.push({ account_id: acct, dimension_field: dimKey, dimension_ids: [...dims].sort((a, b) => a - b) });
-            notes.push(
-              `ambiguous_dimension: account ${acct} was booked to multiple historical dimensions (${[...dims].sort((left, right) => left - right).join(", ")}) for this supplier — do not guess; call list_account_dimensions and confirm the dimension with the operator.`,
-            );
-          }
-        }
-        return notes;
-      };
-      const dimension_notes = [
-        ...dimensionConflicts("purchase_accounts_id", "purchase_accounts_dimensions_id"),
-        ...dimensionConflicts("vat_accounts_id", "vat_accounts_dimensions_id"),
-      ];
-
-      // Surface deterministic Estonian input-VAT deduction restrictions
-      // (KMS § 30 entertainment, § 30 lg 4 passenger car) for this supplier.
-      // Detection runs on plain strings (supplier name, the description arg,
-      // and past-invoice titles) — the resulting note text is server-authored.
-      const supplier = await api.clients.get(clients_id).catch(() => null);
-      if (vatStatus === "full") {
-        for (const item of detailed.flatMap(inv => inv.items ?? [])) {
-          if (item.reversed_vat_id !== undefined && item.reversed_vat_id !== null) {
-            const reverse = reverseChargeSuggestion(item.reversed_vat_id, supplier, documentVatNo);
-            item.reversed_vat_id = reverse.id;
-            if (!historyNotes.includes(reverse.note)) historyNotes.push(reverse.note);
-          }
-        }
-      }
-      const tax_notes = detectVatDeductionNotes({
-        supplierName: supplier?.name,
-        descriptions: [
-          description,
-          ...detailed.flatMap(inv => inv.items?.map(item => item.custom_title) ?? []),
-        ],
-      });
-      const limitedVatNote = await limitedVatTaxNote(api, supplier);
-      if (limitedVatNote) tax_notes.push(limitedVatNote);
-
-  return {
-    supplier_id: clients_id,
-    past_invoices: detailed,
-    tax_notes,
-    dimension_notes,
-    dimension_conflicts,
-    history_notes: historyNotes,
-  };
-}
-
-/**
- * KMS § 21 point-of-use advisory for a foreign supplier when the company is
- * not fully VAT-registered (none / limited). Advisory only: a status read
- * failure adds nothing and never fails the booking flow.
- */
-export async function limitedVatTaxNote(
-  api: ApiContext,
-  supplier: SupplierFacts | null | undefined,
-): Promise<EstonianTaxNote | undefined> {
-  if (!supplier) return undefined;
-  let status;
-  try {
-    status = (await resolveCompanyVatStatus(api)).status;
-  } catch {
-    return undefined;
-  }
-  const detail = limitedVatPointOfUseNote(status, supplier);
-  if (!detail) return undefined;
-  return {
-    code: "KMS § 21 lg 1",
-    severity: status === "limited" ? "info" : "warning",
-    title: status === "none"
-      ? "Välismaa teenus — võimalik piiratud maksukohustuslase registreerimiskohustus"
-      : status === "unknown"
-        ? "Ettevõtte käibemaksustaatus ei ole teada"
-        : "Välismaa teenus — kuulub igakuisesse piiratud maksukohustuslase arvestusse",
-    detail,
-    basis: "KMS § 21 lg 1; KMS § 10 lg 5; KMS § 25 lg 1",
-    rules_version: ESTONIAN_VAT_METADATA.rules_version,
-    verified_at: LIMITED_VAT_GUIDANCE_VERIFIED_AT,
-    source_url: LIMITED_VAT_NUMBER_CHECK_URL,
-  };
-}
-
-/**
- * Upload the source document to a just-created draft purchase invoice. On an
- * upload failure the unconfirmed draft is deleted (invalidate is refused for an
- * unregistered draft) and the failure message returned (naming whether the
- * automatic deletion also failed); undefined means the document was uploaded.
- * Shared by create_purchase_invoice_from_pdf and process_accounting_document,
- * which wrap the message in their own error shape.
- */
-export async function uploadSourceDocumentOrDelete(
-  api: ApiContext,
-  invoiceId: number,
-  fileName: string,
-  contentsBase64: string,
-  tool: string,
-): Promise<string | undefined> {
-  try {
-    await api.purchaseInvoices.uploadDocument(invoiceId, fileName, contentsBase64);
-    // #4(b): remember which bytes this invoice carries (a hint; a store failure never fails the upload).
-    const digestNote = recordReceiptAttachmentDigest({
-      sha256: sha256OfBase64(contentsBase64), entity_id: invoiceId,
-      base_document_files_id: null, number: null, clients_id: null, gross_price: null,
-    });
-    if (digestNote !== undefined) log("warning", digestNote);
-    return undefined;
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    try {
-      await api.purchaseInvoices.delete(invoiceId);
-    } catch (deleteError: unknown) {
-      const deleteMessage = deleteError instanceof Error ? deleteError.message : String(deleteError);
-      return `Purchase invoice ${invoiceId} was created but source document upload failed: ${message}. ` +
-        `Automatic deletion of the unconfirmed draft also failed: ${deleteMessage}. Delete it with delete_purchase_invoice (id ${invoiceId}) before any new attempt.`;
-    }
-    // A deleted draft leaves no trace in e-arveldaja: the local audit log is the record.
-    logAudit({ tool, action: "DELETED", entity_type: "purchase_invoice", entity_id: invoiceId,
-      summary: "Created unconfirmed draft deleted after the source document upload failed.",
-      details: { file_name: fileName, follow_up_failed: true } });
-    return `Purchase invoice ${invoiceId} was created but source document upload failed and the unconfirmed draft was deleted: ${message}`;
-  }
-}
-
-/** The CREATED + UPLOADED audit pair for a purchase invoice booked from a source document. */
-export function logDocumentPurchaseInvoiceAudit(entry: {
-  tool: string;
-  invoiceId: number;
-  createdSummary: string;
-  supplierName: string;
-  invoiceNumber: string;
-  invoiceDate: string;
-  totalVat: number | undefined;
-  totalGross: number | undefined;
-  items: PurchaseInvoiceItem[];
-  fileName: string;
-}): void {
-  logAudit({
-    tool: entry.tool, action: "CREATED", entity_type: "purchase_invoice",
-    entity_id: entry.invoiceId,
-    summary: entry.createdSummary,
-    details: {
-      supplier_name: entry.supplierName, invoice_number: entry.invoiceNumber,
-      invoice_date: entry.invoiceDate, total_vat: entry.totalVat, total_gross: entry.totalGross,
-      items: entry.items.map(i => ({ title: i.custom_title, cl_purchase_articles_id: i.cl_purchase_articles_id, total_net_price: i.total_net_price })),
-      file_name: entry.fileName,
-    },
-  });
-  logAudit({
-    tool: entry.tool, action: "UPLOADED", entity_type: "purchase_invoice",
-    entity_id: entry.invoiceId,
-    summary: `Uploaded document to purchase invoice ${entry.invoiceId}`,
-    details: { file_name: entry.fileName },
-  });
-}
 
 /** The require_confirm_plan fields of a verified create_purchase_invoice_from_pdf draft. */
 export type CreatePurchaseInvoiceFromPdfConfirmation = {
@@ -1523,12 +857,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       // postings): a live journal already referencing this invoice number.
       const journalReferenceScan = await checkJournalReferences(api, [params.invoice_number]);
 
-      if (
-        params.block_on_duplicate === true
-        && duplicateScan.scan_available === true
-        && !duplicateScan.skipped_no_eur_amount
-        && duplicateScan.suspects.length > 0
-      ) {
+      if (params.block_on_duplicate === true && hasIntakePostingSuspects(duplicateScan)) {
         const journalIds = duplicateScan.suspects.map(s => s.journal_id);
         return toolError({
           error: "Possible duplicate bank posting",

@@ -1,6 +1,7 @@
 import type { Account, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
-import { normalizeItemsForNonVat, predictPurchaseItemAmounts, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
+import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals } from "../api/purchase-invoices.api.js";
+import { expectedPurchaseItems } from "./expected-purchase-items.js";
 import { applyPurchaseItemStructuralDefaults, classifyNonVatInvoiceForm } from "../tools/purchase-vat-defaults.js";
 import { parseVatRateDropdown, roundMoney } from "../money.js";
 
@@ -96,10 +97,7 @@ export function draftReadbackMismatches(
   const preview = previewPurchaseInvoiceTotals(model, totals.vatPrice, totals.grossPrice, isVatRegistered, accounts);
   const nonDeductible = !isVatRegistered && classifyNonVatInvoiceForm(model.items, accounts) === "non_deductible";
   const normalized = normalizeItemsForNonVat(model.items, isVatRegistered, totals.grossPrice, nonDeductible);
-  const expectedItems = preview.ok && preview.lastItemGross !== undefined && normalized.length > 0
-    ? [...normalized.slice(0, -1), { ...normalized[normalized.length - 1]!, project_no_vat_gross_price: preview.lastItemGross }]
-    : normalized;
-  const amounts = predictPurchaseItemAmounts(expectedItems);
+  const { items: expectedItems, amounts } = expectedPurchaseItems(normalized, preview);
   const expectedNet = roundMoney(amounts.reduce((sum, entry) => sum + entry.net, 0));
   const expectedVat = preview.ok ? preview.vat : totals.vatPrice;
   const expectedGross = preview.ok ? preview.gross : totals.grossPrice;

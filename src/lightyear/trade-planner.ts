@@ -1,0 +1,113 @@
+import type { ApiContext } from "../tools/crud-tools.js";
+import type { PoolKey, UsdPoolStore } from "./usd-pool.js";
+import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
+import { fxOutcomeKey, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import {
+  computeTradesProjection,
+  matchSellsToCapitalGains,
+  poolCommandReadiness,
+  type TradesProjection,
+} from "./trade-projection.js";
+import { extractTrades, fxReviewWarning } from "./trade-extraction.js";
+import { BookingGuard } from "../booking-guard.js";
+import { extractPoolConversions, valuePoolTrades } from "./trade-valuation.js";
+import { findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } from "./journal-matching.js";
+import type { FxReviewCode, FxReviewReason } from "./fx.js";
+import { USD_POOL_OPENING_WAITING_MESSAGE, usdPoolOpeningDecision } from "./pool-barrier.js";
+import { toPoolStatementRows, withPoolSource } from "./statement-events.js";
+
+/** Inputs of one trades run after its files are read (shared by book_lightyear_trades and the Q5 rebuild). */
+export interface LightyearTradesPlanInput {
+  api: ApiContext;
+  store: UsdPoolStore;
+  rows: AccountStatementRow[];
+  /** Parsed capital-gains rows; null without a gains file. */
+  gainsRows: CapitalGainsRow[] | null;
+  skipSet: ReadonlySet<string>;
+  fundingTickers: ReadonlySet<string>;
+  poolKey: PoolKey | null;
+  period: { from: string; to: string } | null;
+  /** Execute: the plan's frozen ECB outcomes (never refetched). */
+  frozen?: FrozenFxOutcomes;
+  ecb?: EcbRateDeps;
+  inLock: boolean;
+  accounts: {
+    investment_account: number; investment_dimension_id?: number; broker_account: number; broker_dimension_id?: number;
+    gainAccount: number; lossAccount: number; feeAccount: number; fxAccount: number;
+  };
+}
+
+/** The trades projection of one run: existing-journal checks, FIFO match, USD-pool valuation, journals. */
+export async function planLightyearTrades(input: LightyearTradesPlanInput): Promise<{ projection: TradesProjection; fxOutcomes: FrozenFxOutcomes }> {
+  const { api, rows, skipSet, fundingTickers, gainsRows, frozen } = input;
+  const extraction = extractTrades(rows, { fundingTickers });
+  const trades = extraction.trades.filter(t => !skipSet.has(t.ticker));
+  const gainsWarnings: string[] = [];
+  const guard = await BookingGuard.load(api);
+  // USD→EUR conversions no trade or distribution claims relieve the pool (plan Q4).
+  const statementConversions = extractPoolConversions(rows, extraction, fundingTickers);
+  const existing = resolveExistingRefs(guard.journals, [
+    ...trades.map(t => ({ reference: t.reference, date: t.date })),
+    ...statementConversions.map(c => ({ reference: c.reference, date: c.date })),
+  ]);
+  const existingRefs = existing.refs;
+  const gainsMap = gainsRows === null ? new Map<string, CapitalGainsRow>() : matchSellsToCapitalGains(trades.filter(t => t.type === "Sell"), gainsRows, gainsWarnings, existingRefs);
+  const journalsByDay = indexJournalsByDay(guard.journals);
+  const ownRefCandidates = findOwnRefDateMismatches(
+    journalsByDay, trades, t => t.reference, t => !existingRefs.has(t.reference), existing.journalIds,
+  );
+  const conversions = statementConversions.filter(c => !existingRefs.has(c.reference));
+  const conversionDateMismatches = findOwnRefDateMismatches(
+    journalsByDay, conversions, c => c.reference, () => true, existing.journalIds,
+  );
+  for (const [reference, ids] of conversionDateMismatches) ownRefCandidates.set(reference, ids);
+  const heldConversions = new Map<string, FxReviewCode>([...conversionDateMismatches.keys()].map(reference => [reference, "reference_journal_date_mismatch"]));
+  // FX warnings matter only for rows this run can still book: drop the
+  // ones for skipped tickers and already-booked references, and count them.
+  const suppressedWarnings = { already_booked: 0, skipped_ticker: 0 };
+  // Value the USD-pool trades still to book (ECB rates frozen at the dry run, pool projection).
+  const readiness = poolCommandReadiness(trades, existingRefs, ownRefCandidates, gainsMap);
+  const poolTrades = readiness.pool;
+  const fxOutcomes = frozen ?? (poolTrades.length > 0
+    ? await resolveFrozenFxOutcomes(new Set(poolTrades.map(t => fxOutcomeKey("USD", t.date))), input.ecb)
+    : {});
+  await valuePoolTrades({
+    api, store: input.store, key: input.poolKey, rows, extraction, pool: poolTrades, fundingTickers, fxOutcomes, inLock: input.inLock, held: readiness.held,
+    period: input.period, conversions, heldConversions,
+  });
+  // Rows waiting for the pool opening get one aggregated decision; their per-row text points to it (code kept).
+  const isWaiting = (reason: FxReviewReason | null) => reason?.code === "usd_pool_checkpoint_missing";
+  const waitingTrades = poolTrades.filter(t => isWaiting(t.fx_review_reason) && readiness.held.get(t.reference) !== "reference_conflict" && readiness.held.get(t.reference) !== "reference_journal_date_mismatch");
+  const waitingConversions = conversions.filter(c => isWaiting(c.review_reason) && !ownRefCandidates.has(c.reference));
+  const waitingDates = [...waitingTrades.map(t => t.date), ...waitingConversions.map(c => c.date)];
+  const usdPoolOpening = waitingDates.length > 0
+    ? usdPoolOpeningDecision(rows, guard.journals, waitingDates, { account: input.accounts.broker_account, dimensionId: input.accounts.broker_dimension_id })
+    : undefined;
+  if (usdPoolOpening) {
+    const waiting: FxReviewReason = { code: "usd_pool_checkpoint_missing", message: USD_POOL_OPENING_WAITING_MESSAGE };
+    for (const trade of waitingTrades) trade.fx_review_reason = waiting;
+    for (const conversion of waitingConversions) conversion.review_reason = waiting;
+  }
+  const poolRefs = new Set(poolTrades.map(t => t.reference));
+  const relevantFxWarnings = extraction.warnings.filter(warning => {
+    if (skipSet.has(warning.ticker)) { suppressedWarnings.skipped_ticker += 1; return false; }
+    if (existingRefs.has(warning.reference)) { suppressedWarnings.already_booked += 1; return false; }
+    return !poolRefs.has(warning.reference);
+  });
+  for (const trade of poolTrades) {
+    // A held conflict / date-mismatch row gets its warning from the projection itself.
+    const heldCode = readiness.held.get(trade.reference);
+    if (trade.fx_review_reason !== null && heldCode !== "reference_conflict" && heldCode !== "reference_journal_date_mismatch") relevantFxWarnings.push({ reference: trade.reference, ticker: trade.ticker, text: fxReviewWarning(trade.reference, trade.fx_review_reason, trade.conversion_ref ?? undefined) });
+  }
+  const projection = computeTradesProjection({
+    trades, gainsMap, existingRefs, ownRefCandidates,
+    seedWarnings: [...relevantFxWarnings.map(warning => warning.text), ...gainsWarnings],
+    gainsRows,
+    ...input.accounts, poolKey: input.poolKey, conversions,
+  });
+  projection.suppressedWarnings = suppressedWarnings;
+  if (usdPoolOpening) projection.usdPoolOpening = usdPoolOpening;
+  const poolRows = toPoolStatementRows(rows);
+  for (const command of projection.commands) if (command.poolEvent) command.poolEvent = withPoolSource(command.poolEvent, poolRows);
+  return { projection, fxOutcomes };
+}

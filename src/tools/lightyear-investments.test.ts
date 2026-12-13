@@ -3,6 +3,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { logAudit } from "../audit-log.js";
 import { resolveFileInput } from "../file-validation.js";
 import { parseMcpResponse, MAX_UNTRUSTED_TEXT_CHARS } from "../mcp-json.js";
+import { FX_REVIEW_MESSAGES, resolveFxPair } from "../lightyear/fx.js";
+import { classifyTradeIntrinsicReadiness, extractTrades, tradeFeeInEur } from "../lightyear/trade-extraction.js";
+import { collectTradeReservedConversionRefs, statementDay } from "../lightyear/conversion-reservations.js";
+import { LEGACY_DISTRIBUTION_FETCH_BUDGET } from "../lightyear/journal-matching.js";
+import { withinProceedsTolerance } from "../lightyear/trade-projection.js";
 import * as lightyearInvestments from "./lightyear-investments.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { createExecutionPlanPageHandler } from "../plan-tools.js";
@@ -17,7 +22,7 @@ import { firstText } from "../__fixtures__/mcp-result.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { Journal } from "../types/api.js";
 
-const { registerLightyearTools, tradeFeeInEur, withinProceedsTolerance, LEGACY_DISTRIBUTION_FETCH_BUDGET } = lightyearInvestments;
+const { registerLightyearTools } = lightyearInvestments;
 
 vi.mock("fs/promises", async importOriginal => ({
   ...(await importOriginal<typeof import("fs/promises")>()),
@@ -170,7 +175,7 @@ const H17_MESSAGES = {
 } as const;
 
 function h16Resolve(eurNet: number, foreignNet: number, rates: number[]): unknown {
-  return (lightyearInvestments as any).resolveFxPair(eurNet, foreignNet, rates);
+  return resolveFxPair(eurNet, foreignNet, rates);
 }
 
 function h16Reason(code: keyof typeof H16_MESSAGES) {
@@ -1724,13 +1729,13 @@ describe("H17 distribution currency and EUR provenance", () => {
       ["06/03/2026", "OR-B-AMB", "A", "I", "Buy", "1", "USD", "1", "85.000", "", "0", "85.000", ""],
     ], ["CN-B-AMB-A", "CN-B-AMB-B"]],
   ])("H17 reservation union exposes %s", (_label, rows, expectedReferences) => {
-    const collect = (lightyearInvestments as any).collectTradeReservedConversionRefs;
+    const collect = collectTradeReservedConversionRefs;
     expect(collect).toBeTypeOf("function");
     expect([...collect(statementRowsForInternalTest(rows as string[][]))].sort()).toEqual(expectedReferences);
   });
 
   it("pairs a trade only with a conversion in its own FX direction (buy: foreign in, sell: foreign out)", () => {
-    const extract = (lightyearInvestments as any).extractTradesForTesting;
+    const extract = extractTrades;
     // A: a USD buy funded from an existing USD balance must not take a same-day USD→EUR conversion.
     const wrongWay = extract(statementRowsForInternalTest([
       ["01/03/2026 12:00:00", "OR-BUY", "AAPL", "US0378331005", "Buy", "1", "USD", "100", "100.00", "", "0", "100.00", ""],
@@ -1760,7 +1765,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       ["22/04/2026", "CN-SELL-FUNDED", "", "", "Conversion", "", "USD", "", "-99.90", "", "0", "-99.90", ""],
       ["22/04/2026", "OR-SELL-FUNDED", "AMD", "US0079031078", "Sell", "1", "USD", "100", "100.00", "", "0.10", "99.90", ""],
     ]);
-    expect([...lightyearInvestments.collectTradeReservedConversionRefs(rows as any)]).toEqual(["CN-SELL-FUNDED"]);
+    expect([...collectTradeReservedConversionRefs(rows as any)]).toEqual(["CN-SELL-FUNDED"]);
   });
 
   it.each([
@@ -1773,7 +1778,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       ["06/03/2026", "CN-A-FRINGE", "", "", "Conversion", "", "USD", "", String(conversionGross), "", "0", String(conversionGross), ""],
       ["06/03/2026", "OR-A-FRINGE", "A", "I", "Buy", "1", "USD", "1", String(tradeGross), "", "2", "1", ""],
     ]);
-    const reserved = [...lightyearInvestments.collectTradeReservedConversionRefs(rows as any)];
+    const reserved = [...collectTradeReservedConversionRefs(rows as any)];
     expect(reserved).toEqual(expectedReserved ? ["CN-A-FRINGE"] : []);
   });
 
@@ -1787,7 +1792,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       ["06/03/2026", "CN-A-ENDPOINT", "", "", "Conversion", "", "USD", "", String(conversionGross), "", "0", String(conversionGross), ""],
       ["06/03/2026", "OR-A-ENDPOINT", "A", "I", "Buy", "1", "USD", "1", String(tradeGross), "", "2", "1", ""],
     ]);
-    expect([...lightyearInvestments.collectTradeReservedConversionRefs(rows as any)]).toEqual(
+    expect([...collectTradeReservedConversionRefs(rows as any)]).toEqual(
       expectedReserved ? ["CN-A-ENDPOINT"] : [],
     );
   });
@@ -1823,7 +1828,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       ]),
       ["06/03/2026", "OR-A-PARITY", "A", "I", "Buy", "1", "USD", "1", String(tradeGross), "", "2", "1", ""],
     ]);
-    const actual = [...lightyearInvestments.collectTradeReservedConversionRefs(rows as any)].sort();
+    const actual = [...collectTradeReservedConversionRefs(rows as any)].sort();
     expect(actual).toEqual(expected);
   });
 
@@ -1857,7 +1862,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       ["06/03/2026", "CN-A-ORDER", "", "", "Conversion", "", "USD", "", "85.014", "", "0", "85.014", ""],
       ...trades,
     ]);
-    expect([...lightyearInvestments.collectTradeReservedConversionRefs(rows as any)]).toEqual(["CN-A-ORDER"]);
+    expect([...collectTradeReservedConversionRefs(rows as any)]).toEqual(["CN-A-ORDER"]);
   });
 
   it("H17 strict A leaves the ordinary IEEE fringe available to its distribution", async () => {
@@ -2454,9 +2459,9 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
 
-    const extractTradesForTesting = (lightyearInvestments as any).extractTradesForTesting;
+    const extractTradesForTesting = extractTrades;
     expect(extractTradesForTesting).toBeTypeOf("function");
-    const extractedTrade = extractTradesForTesting(statementRowsForInternalTest(rows)).trades[0];
+    const extractedTrade = extractTradesForTesting(statementRowsForInternalTest(rows)).trades[0]!;
     expect({
       reference: extractedTrade.reference,
       conversion_ref: extractedTrade.conversion_ref,
@@ -2577,7 +2582,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload.warnings[0]).toContain(`distribution review [invalid_conversion_pair] ${H17_MESSAGES.invalid_conversion_pair}`);
     expect(payload.warnings[0]).toMatch(/^<<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nD\n<<UNTRUSTED_OCR_END:\1>>:/);
     expect(payload.warnings[0]).toMatch(/Conversion <<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nS\n<<UNTRUSTED_OCR_END:\1>>\.$/);
-    const collect = (lightyearInvestments as any).collectTradeReservedConversionRefs;
+    const collect = collectTradeReservedConversionRefs;
     expect(collect).toBeTypeOf("function");
     const diagnostics: Record<string, number> = {};
     expect([...collect(statementRowsForInternalTest(rows), diagnostics)]).toEqual(["S"]);
@@ -2606,7 +2611,7 @@ describe("H17 distribution currency and EUR provenance", () => {
 
     // No wall-clock assertion here: the O(n) guarantee is pinned deterministically
     // by strict_candidate_visits <= cardinality*2 below, which does not flake under load.
-    const reserved = [...(lightyearInvestments.collectTradeReservedConversionRefs as any)(rows, diagnostics)];
+    const reserved = [...(collectTradeReservedConversionRefs as any)(rows, diagnostics)];
 
     expect(reserved).toEqual([]);
     expect(diagnostics.strict_candidate_visits).toBeGreaterThan(0);
@@ -2629,7 +2634,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     ]);
     const rows = statementRowsForInternalTest(reversed ? [...trades, ...conversions] : [...conversions, ...trades]);
     const diagnostics: Record<string, number> = {};
-    const reserved = [...(lightyearInvestments.collectTradeReservedConversionRefs as any)(rows, diagnostics)].sort();
+    const reserved = [...(collectTradeReservedConversionRefs as any)(rows, diagnostics)].sort();
 
     expect(reserved).toEqual(conversions.map(row => row[1]!).sort());
     expect(diagnostics.strict_candidate_visits).toBe(cardinality);
@@ -3553,7 +3558,7 @@ describe("H17 distribution currency and EUR provenance", () => {
   });
 
   it("fills no literal placeholder into the review guidance", () => {
-    for (const message of Object.values(lightyearInvestments.FX_REVIEW_MESSAGES)) expect(message).not.toContain("{reference}");
+    for (const message of Object.values(FX_REVIEW_MESSAGES)) expect(message).not.toContain("{reference}");
   });
 
   it("marks rows incomplete instead of failing the run when the chart read for the dimension scope fails", async () => {
@@ -4780,7 +4785,7 @@ describe("M26 intrinsic portfolio outcomes", () => {
   });
 
   it("M26 shares one intrinsic readiness classifier with booking dry-run", async () => {
-    const classify = (lightyearInvestments as any).classifyTradeIntrinsicReadiness;
+    const classify = classifyTradeIntrinsicReadiness;
     expect(classify).toBeTypeOf("function");
 
     const invalidPair = { code: "invalid_conversion_pair", message: H16_MESSAGES.invalid_conversion_pair };
@@ -4801,7 +4806,7 @@ describe("M26 intrinsic portfolio outcomes", () => {
       [intrinsic({ ccy: "EUR", eur_amount: 100, fee_eur: Number.POSITIVE_INFINITY, fx_rate: null, fx_orientation: null, fx_review_reason: null }), { kind: "review_required", reason: { code: "trade_fee_unresolved", message: H16_MESSAGES.trade_fee_unresolved } }],
     ] as const;
     for (const [trade, expected] of directCases) {
-      expect(classify(trade)).toEqual(expected);
+      expect(classify(trade as Parameters<typeof classify>[0])).toEqual(expected);
     }
 
     const publicCases = [
@@ -6169,7 +6174,6 @@ describe("Lightyear CSV text with planted sandbox delimiters (F-IMPORT-SOURCE-MA
 
 describe("Lightyear statement day validation", () => {
   it("accepts only real calendar days, judging years 0000-0099 by their own calendar", () => {
-    const statementDay = (lightyearInvestments as any).statementDayForTesting as (value: string) => string | null;
     expect(statementDay("29/02/2024 10:00:00")).toBe("2024-02-29");
     expect(statementDay("31/02/2026 10:00:00")).toBeNull();
     expect(statementDay("29/02/2026 10:00:00")).toBeNull();

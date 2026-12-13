@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { compareOrder, eventOrder, type PoolOrder, type UsdPoolResult } from "./usd-pool.js";
+import { compareOrder, eventOrder, type PoolOrder } from "./pool-order.js";
+import type { UsdPoolResult } from "./usd-pool.js";
 
 /**
  * Statement side of the USD cash-fund pool (plan Q2, Codex r1 #1–#4): one role
