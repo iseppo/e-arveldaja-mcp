@@ -78,7 +78,9 @@ import {
   computeCamtDayHolds,
   computeCamtImportProjection,
   heldRowParty,
+  LHV_BOOKED_ROW_MISMATCH,
   LHV_CURRENCY_MISMATCH,
+  lhvBookedRowMismatches,
 } from "./projection.js";
 import { pendingCamtWriteDays, recordPendingCamtWrite, resolvePendingCamtWrite, unlistedPendingCamtWriteIds } from "./pending-writes.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
@@ -1138,6 +1140,8 @@ async function executeLockedCamtImport(
   interface FreshRunState {
     readonly possible: ReturnType<typeof buildPossibleDuplicateLookup>;
     readonly lookup: ReturnType<typeof buildDuplicateLookup>;
+    /** The fresh ledger without this run's own rows. */
+    readonly external: readonly Transaction[];
     readonly lossyKeys: ReadonlySet<string>;
     readonly partial: ReadonlySet<ParsedCamtEntry>;
     readonly coverageContext: ReturnType<typeof buildCamtJournalCoverageContext>;
@@ -1241,7 +1245,7 @@ async function executeLockedCamtImport(
         changedSincePreview.add(entries[index]!);
       }
     });
-    return { lookup, possible, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts, changedSincePreview, crossSourceMode };
+    return { lookup, external, possible, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts, changedSincePreview, crossSourceMode };
   };
   const executionReport = await executeCamtCommands({
     count: projection.descriptors.length,
@@ -1263,6 +1267,11 @@ async function executeLockedCamtImport(
       if (duplicateIds.length > 0) return { outcome: "drift", error_code: "duplicate_appeared" };
       if (findPoisonedMarkerHolds(descriptor.entry, lookup).length > 0) {
         return { outcome: "drift", error_code: "poisoned_marker_appeared" };
+      }
+      // A stored LHV row that took this row's bank reference with another
+      // amount, currency or date since the preview (as the projection holds it).
+      if (lhvBookedRowMismatches(descriptor.entry, fresh.external, accountsDimensionsId).length > 0) {
+        return { outcome: "drift", error_code: LHV_BOOKED_ROW_MISMATCH };
       }
       // The group-level partial-legacy check: an old aggregate row of this
       // entry's split group may have appeared too.
