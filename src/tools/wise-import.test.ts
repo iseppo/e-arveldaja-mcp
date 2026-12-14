@@ -6837,9 +6837,9 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
       const secondRun = second.handler({
         ...transferArgs, execute: true, approved_command_digest: secondDry.approved_command_digest, plan_handle: secondDry.plan_handle,
       });
-      await vi.waitFor(() => expect(second.api.journals.listAllWithPostings).toHaveBeenCalledTimes(1));
-      await new Promise(resolve => setTimeout(resolve, 20));
-      // The second execute has done its reads but waits on the lock.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      // The second execute waits on the lock before it reads or uses its plan (R2-O5).
+      expect(second.api.journals.listAllWithPostings).not.toHaveBeenCalled();
       expect(second.api.transactions.create).not.toHaveBeenCalled();
 
       releaseRecheck();
