@@ -22,6 +22,7 @@ import {
   CAMT_DAY_REVIEW_CODES,
   CAMT_SPLIT_ENTRY_DAY,
   CROSS_SOURCE_AMBIGUOUS,
+  CROSS_SOURCE_POSSIBLE_DUPLICATE,
   dayHoldReason,
   findCrossSourceMatches,
   findDayHolds,
@@ -464,7 +465,11 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         amount: entry.amount,
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: ambiguity.ids,
-        reason: ambiguity.kind === "after_close"
+        reason: ambiguity.kind === "possible_duplicate"
+          ? `The books already hold a row of ${entry.date} with this amount and direction (transaction ${list || "without an id yet"}) that no statement row was matched to. ` +
+            "It may be this movement imported from the other statement source, so this row was not created, whatever the closing balance. " +
+            "Compare it with the bank statement; if it is a separate payment, create it by hand."
+          : ambiguity.kind === "after_close"
           ? `Possible booking after the closing date (candidates: ${list}). Check a statement covering both dates before importing.`
           : ambiguity.kind === "opposite_replays"
           ? `Possible duplicate of transaction ${list}. Possible duplicate credits and debits can cancel in the closing balance. Compare both sides before importing.`
@@ -474,7 +479,8 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
             ? `The books hold split legs of a CAMT entry on ${entry.date} (transaction ${list}); this movement may be their total, which never matches a leg. Not created or counted as booked; compare the day with the bank statement.`
             : `No unique verified match for this statement row${list ? ` (transaction ${list})` : ""}. ` +
               "Not created or counted as booked; compare it with the bank statement.",
-        skip_code: ambiguity.kind === "split_entry" ? CAMT_SPLIT_ENTRY_DAY : CROSS_SOURCE_AMBIGUOUS,
+        skip_code: ambiguity.kind === "split_entry" ? CAMT_SPLIT_ENTRY_DAY
+          : ambiguity.kind === "possible_duplicate" ? CROSS_SOURCE_POSSIBLE_DUPLICATE : CROSS_SOURCE_AMBIGUOUS,
       });
       continue;
     }

@@ -279,14 +279,15 @@ describe("replay of the live shape (synthetic)", () => {
     expect(mcp.skipped.filter(row => row.skip_code === undefined).map(row => row.duplicate_transaction_ids)).toEqual([[9001], [9002], [9003], [9004], [9005]]);
   });
 
-  it("a hand-made row the statement does not show blocks the creates through the balance", async () => {
+  it("a hand-made row of a new row's date and amount holds that row as a possible duplicate; its unknown direction blocks the rest through the balance", async () => {
     const env = setup();
     await env.importOnce(legacyCamt(env));
     env.land({ accounts_dimensions_id: DIMENSION, date: "2026-12-10", amount: 215, cl_currencies_id: "EUR",
       description: "Hand entry\n[source_direction=DBIT]" });
     const mcp = await env.importOnce(env.lhvOf(PERIOD, ...history, ...fresh), PERIOD);
     expect(mcp.created).toBe(0);
-    expect(mcp.skipped.filter(row => row.skip_code === "cross_source_balance_gate")).toHaveLength(3);
+    expect(mcp.skipped.filter(row => row.skip_code === "cross_source_possible_duplicate").map(row => [row.amount, row.duplicate_transaction_ids])).toEqual([[215, [9006]]]);
+    expect(mcp.skipped.filter(row => row.skip_code === "cross_source_balance_gate").map(row => row.amount)).toEqual([210, 0.02]);
   });
 });
 
@@ -309,14 +310,13 @@ describe("the exact match", () => {
     expect(replay.skipped.filter(isReview)).toHaveLength(1);
   });
 
-  it("different text is no match: the MCP row would book the movement twice, so the balance stops it", async () => {
+  it("different text is no match: the MCP row is held as a possible duplicate of the booked row, whatever the balance", async () => {
     const env = setup();
     await env.importOnce(env.camtFor([movementAsCamtEntry(M1)], "2026-03-10", "2026-03-10", [M1]));
     const edited = { ...M1, text: `${M1.text} (edited)` };
     const changed = await env.importOnce(env.lhvRows([movementAsLhvRow(edited)], DAY_10), DAY_10);
     expect(changed.created).toBe(0);
-    expect(changed.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [], skip_code: "cross_source_balance_gate" })]);
-    expect(changed.skipped[0]!.reason).toMatch(/by -24\.50/);
+    expect(changed.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001], skip_code: "cross_source_possible_duplicate" })]);
   });
 
   it("another settlement second, when both sides have one, is no match: review", async () => {
@@ -406,14 +406,15 @@ describe("the exact match", () => {
 
     // A CAMT row whose reference is its EndToEndId (no structured reference)
     // against the same movement from the MCP (no customer reference): keys
-    // differ, so no match; the balance then stops a second booking.
+    // differ, so no match; the booked row of its date, amount and direction
+    // holds the MCP row as a possible duplicate (not only the balance).
     const storedE2e = setup();
     const entry = movementAsCamtEntry(M1);
     await storedE2e.importOnce(storedE2e.camtFor([{ ...entry, legs: [{ amount: entry.amount, text: M1.text, counterparty: SUPPLIER, ref: entry.ref, endToEndId: "E2E-SYNTH-1" }] }], "2026-03-10", "2026-03-10", [M1]));
     expect(storedE2e.ledger[0]!.ref_number).toBe("E2E-SYNTH-1");
     const mcp = await storedE2e.importOnce(storedE2e.lhvOf(DAY_10, M1), DAY_10);
     expect(mcp.created).toBe(0);
-    expect(mcp.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [], skip_code: "cross_source_balance_gate" })]);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001], skip_code: "cross_source_possible_duplicate" })]);
 
     // A CAMT entry whose only "reference" is its EndToEndId 1234561 against a
     // stored MCP row with customer reference 1234561: the EndToEndId is no reference.
@@ -716,6 +717,77 @@ describe("journal coverage across sources", () => {
     expect(mcp.skipped.map(row => row.amount).sort()).toEqual([40, 60]);
     expect(mcp.skipped.every(isReview)).toBe(true);
     expect(mcp.created).toBe(1);
+  });
+});
+
+describe("an unproved LHV row next to a booked row of its date, amount and direction (live 2026-12-14 shape)", () => {
+  // Books imported earlier from CAMT files without settlement times: broker
+  // receipts whose stored ref_number is the CAMT EndToEndId (old marker, no
+  // payment-reference flag), still PROJECT. LHV MCP sends no reference for
+  // them, so the exact match cannot prove them.
+  const BROKER = { name: "Synthetic Broker AS", iban: "DE11500000000000000001" };
+  const receipt = (id: number, amount: number, text: string): CrossSourceMovement =>
+    ({ id, dtime: "2026-12-07T10:00:00Z", amount, text, counterparty: BROKER });
+  const r1300 = receipt(1301, 1300, "WL-SYNTH1300");
+  const r50 = receipt(1302, 50, "WL-SYNTH0050");
+  const fresh: CrossSourceMovement[] = [
+    { id: 1401, dtime: "2026-12-09T18:00:00Z", amount: 4031.08, text: "Synthetic loan back", counterparty: BUYER },
+    { id: 1402, dtime: "2026-12-09T18:10:00Z", amount: -2071.14, text: "Synthetic tax", counterparty: SUPPLIER },
+    { id: 1403, dtime: "2026-12-09T18:20:00Z", amount: -2400, text: "Synthetic dividend", counterparty: SUPPLIER },
+  ];
+  const PERIOD = { from: "2026-12-01", to: "2026-12-10" };
+  const camtWithEndToEndIds = (env: ReturnType<typeof setup>, movements: CrossSourceMovement[]) => env.camtFor(movements.map(movement => {
+    const entry = { ...movementAsCamtEntry(movement), dtime: undefined };
+    return { ...entry, legs: [{ amount: entry.amount, text: movement.text, counterparty: BROKER, ref: entry.ref, endToEndId: `HX${movement.id}E2E` }] };
+  }), "2026-12-01", "2026-12-07", movements);
+
+  it("holds both LHV rows as possible duplicates and creates only the missing movements when the balance reconciles", async () => {
+    const env = setup();
+    expect((await env.importOnce(camtWithEndToEndIds(env, [r1300, r50]))).created).toBe(2);
+    expect(env.ledger.map(row => [row.ref_number, row.status])).toEqual([["HX1301E2E", "PROJECT"], ["HX1302E2E", "PROJECT"]]);
+    const mcp = await env.importOnce(env.lhvOf(PERIOD, r1300, r50, ...fresh), PERIOD);
+    const held = mcp.skipped.filter(row => row.skip_code === "cross_source_possible_duplicate");
+    expect(held.map(row => [row.amount, row.duplicate_transaction_ids])).toEqual([[1300, [9001]], [50, [9002]]]);
+    expect(mcp.created).toBe(3);
+    expect(env.ledger.slice(2).map(row => row.amount)).toEqual([4031.08, 2071.14, 2400]);
+  });
+
+  it("holds them even when a missing movement of the same total would make the balance reconcile with the replays", async () => {
+    const env = setup();
+    await env.importOnce(camtWithEndToEndIds(env, [r1300, r50]));
+    // The books never got an earlier +1350 receipt: creating both replays
+    // would close the balance exactly and book 1350 twice.
+    env.record([{ id: 1299, dtime: "2026-11-20T10:00:00Z", amount: 1350, text: "Synthetic earlier receipt" }]);
+    const mcp = await env.importOnce(env.lhvOf(PERIOD, r1300, r50), PERIOD);
+    expect(mcp.created).toBe(0);
+    expect(mcp.skipped.map(row => row.skip_code)).toEqual(["cross_source_possible_duplicate", "cross_source_possible_duplicate"]);
+    expect(env.ledger).toHaveLength(2);
+  });
+
+  it("one-to-one: one booked row absorbs one of two identical LHV rows; the other is created only when the balance reconciles", async () => {
+    const env = setup();
+    await env.importOnce(camtWithEndToEndIds(env, [r50]));
+    const twin = receipt(1303, 50, "WL-SYNTH0050");
+    const mcp = await env.importOnce(env.lhvOf(PERIOD, r50, twin), PERIOD);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ amount: 50, skip_code: "cross_source_possible_duplicate", duplicate_transaction_ids: [9001] })]);
+    expect(mcp.created).toBe(1);
+
+    const unbalanced = setup();
+    await unbalanced.importOnce(camtWithEndToEndIds(unbalanced, [r50]));
+    // The bank opens at -50 and closes at 50, so the books (50) plus the second row (100) do not reconcile.
+    const wrong = await unbalanced.importOnce(lhvInline(lhvStatement({ ...PERIOD, rows: [movementAsLhvRow(r50), movementAsLhvRow(twin)], opening: -50 })), PERIOD);
+    expect(wrong.created).toBe(0);
+    expect(wrong.skipped.map(row => row.skip_code)).toEqual(["cross_source_possible_duplicate", "cross_source_balance_gate"]);
+  });
+
+  it("a same-day row of the opposite direction or another amount does not hold the LHV row", async () => {
+    const env = setup();
+    // Signed direction tags (a Wise-style tag here): an unsigned row could be either direction.
+    env.land({ accounts_dimensions_id: DIMENSION, date: "2026-12-09", amount: 2400, cl_currencies_id: "EUR", description: "WISE:SYNTH-IN Hand entry [source_direction=IN]" });
+    env.land({ accounts_dimensions_id: DIMENSION, date: "2026-12-09", amount: 2071.15, cl_currencies_id: "EUR", description: "WISE:SYNTH-OUT Hand entry [source_direction=OUT]" });
+    env.record([{ id: 1398, dtime: "2026-12-09T08:00:00Z", amount: 2400, text: "Hand" }, { id: 1399, dtime: "2026-12-09T08:01:00Z", amount: -2071.15, text: "Hand" }]);
+    const mcp = await env.importOnce(env.lhvOf(PERIOD, ...fresh), PERIOD);
+    expect(mcp.skipped.filter(row => row.skip_code === "cross_source_possible_duplicate")).toEqual([]);
   });
 });
 

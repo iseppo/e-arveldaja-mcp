@@ -1,4 +1,5 @@
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
+import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { centsKey } from "../money-cents.js";
 import { canonicalRefNumber, REF_NUMBER_MAX_LENGTH } from "../ref-number.js";
 import { encodeMarkerTime } from "../settlement-time.js";
@@ -23,6 +24,8 @@ import type { ParsedCamtEntry, Transaction } from "./types.js";
 
 export const CROSS_SOURCE_AMBIGUOUS = "cross_source_ambiguous";
 export const CROSS_SOURCE_BALANCE_GATE = "cross_source_balance_gate";
+/** An LHV row the exact match did not prove, next to a booked row of its date, amount and direction. */
+export const CROSS_SOURCE_POSSIBLE_DUPLICATE = "cross_source_possible_duplicate";
 export const CAMT_BOOKING_DATE_MISMATCH = "camt_booking_date_mismatch";
 export const PROVISIONAL_DAY = "provisional_day";
 export const CAMT_SPLIT_ENTRY_DAY = "camt_split_entry_day";
@@ -37,6 +40,7 @@ export type CamtDayHoldCode =
 export const CAMT_DAY_REVIEW_CODES: readonly string[] = [
   CROSS_SOURCE_AMBIGUOUS,
   CROSS_SOURCE_BALANCE_GATE,
+  CROSS_SOURCE_POSSIBLE_DUPLICATE,
   CAMT_BOOKING_DATE_MISMATCH,
   PROVISIONAL_DAY,
   CAMT_SPLIT_ENTRY_DAY,
@@ -51,7 +55,7 @@ export interface CamtCrossSourceProof {
 export interface CamtCrossSourceAmbiguity {
   readonly ids: number[];
   /** Reason the row cannot safely be counted as booked or created. */
-  readonly kind: "key" | "split_entry" | "split_legs" | "after_close" | "opposite_replays";
+  readonly kind: "key" | "split_entry" | "split_legs" | "after_close" | "opposite_replays" | "possible_duplicate";
 }
 
 export interface CamtCrossSourceResult {
@@ -293,6 +297,37 @@ export function findCrossSourceMatches(input: {
     if (new Set(Array.from(overlaps.keys(), entry => entry.direction)).size > 1) {
       for (const [entry, rows] of overlaps) ambiguous.set(entry, { ids: rows, kind: "opposite_replays" });
     }
+  }
+  // An LHV row the exact match did not prove is never created while the books
+  // hold a row of its date, amount and direction that no statement entry was
+  // matched to (any source or status, with or without an id): the closing
+  // balance cannot rule out such a replay. One booked row holds at most one
+  // LHV row, in statement order; LHV rows beyond that count stay candidates.
+  const accounted = new Set([...input.consumed, ...Array.from(matches.values(), proof => proof.transaction_id)]);
+  const sameKeyRows = new Map<string, Transaction[]>();
+  for (const row of input.ledger) {
+    if (row.accounts_dimensions_id !== input.dimension || row.is_deleted || !Number.isFinite(row.amount)) continue;
+    if (row.id !== undefined && accounted.has(row.id)) continue;
+    // Only a signed marker proves a direction (the API reads every row back as "C").
+    const signed = signedBankTransactionDirection(row);
+    for (const direction of signed === undefined ? ["CRDT", "DBIT"] : [signed === "incoming" ? "CRDT" : "DBIT"]) {
+      const key = [row.date, centsKey(row.amount), direction, row.cl_currencies_id ?? "EUR"].join("\0");
+      const rows = sameKeyRows.get(key) ?? [];
+      rows.push(row);
+      sameKeyRows.set(key, rows);
+    }
+  }
+  const absorbed = new Map<string, number>();
+  for (const entry of input.entries) {
+    if (entry.source !== "lhv" || entry.duplicate || entry.hold !== undefined || matches.has(entry)) continue;
+    const earlier = ambiguous.get(entry);
+    if (earlier !== undefined && earlier.kind !== "opposite_replays") continue;
+    const key = [entry.date, centsKey(entry.amount), entry.direction, entry.currency].join("\0");
+    const rows = sameKeyRows.get(key) ?? [];
+    const used = absorbed.get(key) ?? 0;
+    if (used >= rows.length) continue;
+    absorbed.set(key, used + 1);
+    ambiguous.set(entry, { ids: ids(rows.filter((row): row is Transaction & { id: number } => row.id !== undefined && row.id > 0)), kind: "possible_duplicate" });
   }
   return { matches, ambiguous };
 }
