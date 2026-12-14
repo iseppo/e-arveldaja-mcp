@@ -106,6 +106,22 @@ describe("applyPurchaseVatDefaultsAndValidateDimensions", () => {
     expect(items[0]).toMatchObject({ cl_vat_articles_id: 11, vat_rate_dropdown: "-", amount: 1, cl_fringe_benefits_id: 1 });
   });
 
+  it("non-VAT lines with different rates get their gross from their own rate before the fold (R1-P2)", async () => {
+    const line = (net: number, rate?: string) => ({ custom_title: "x", purchase_accounts_id: 5230, total_net_price: net,
+      ...(rate !== undefined ? { vat_rate_dropdown: rate } : {}) }) as PurchaseInvoiceItem;
+    const { items, dimErrors } = await applyPurchaseVatDefaultsAndValidateDimensions(
+      api([{ id: 5230, is_valid: true }]), [], [line(100, "24"), line(50, "9"), line(10, "-")], false,
+    );
+    expect(dimErrors).toEqual([]);
+    expect(items.map(item => [item.vat_rate_dropdown, item.project_no_vat_gross_price])).toEqual([["-", 124], ["-", 54.5], ["-", 10]]);
+    // The same rate on every line: the gross is still spread by net later (exact).
+    const same = await applyPurchaseVatDefaultsAndValidateDimensions(api([{ id: 5230, is_valid: true }]), [], [line(100, "24"), line(50, "24")], false);
+    expect(same.items.map(item => item.project_no_vat_gross_price)).toEqual([undefined, undefined]);
+    // A rate on one line and none on the other: refused, each line needs its gross.
+    const partial = await applyPurchaseVatDefaultsAndValidateDimensions(api([{ id: 5230, is_valid: true }]), [], [line(100, "24"), line(50)], false);
+    expect(partial.dimErrors).toEqual([expect.stringContaining("project_no_vat_gross_price")]);
+  });
+
   it("reports an unknown account by item position", async () => {
     const { dimErrors } = await applyPurchaseVatDefaultsAndValidateDimensions(
       api([]), [], [{ custom_title: "x", purchase_accounts_id: 99999, total_net_price: 5 } as PurchaseInvoiceItem], false,

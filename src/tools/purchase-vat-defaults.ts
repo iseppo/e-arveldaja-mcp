@@ -5,7 +5,8 @@ import { log } from "../logger.js";
 import { DEFAULT_VAT_ACCOUNT } from "../accounting-defaults.js";
 import { validateItemDimensions } from "../account-validation.js";
 import { toolError } from "../tool-error.js";
-import { parseVatRateDropdown } from "../money.js";
+import { parseVatRateDropdown, roundMoneyExact } from "../money.js";
+import { purchaseItemNet } from "../purchase-invoice-readback-numbers.js";
 import { classifyNonVatInvoiceForm, hasVatAccountFields, isNonDeductibleVatItem, normalizeVatRate } from "../purchase-invoice-policy.js";
 export {
   classifyNonVatInvoiceForm, hasVatAccountFields, isNonDeductibleVatItem, nonVatRegisterRefusal, normalizeVatRate,
@@ -178,6 +179,40 @@ export async function getPurchaseArticlesWithVat(api: ApiContext): Promise<Purch
 }
 
 /**
+ * A non-VAT company folds every line's VAT rate to "-", after which a
+ * multi-line invoice's gross can only be spread by net. That is exact only
+ * when every line has the same rate. When the caller's lines carry different
+ * rates, each line's gross is set from its own rate before the fold; when
+ * some lines carry a rate above 0 and others none, the split cannot be known
+ * and the caller must give each line's gross. Lines that already carry
+ * `project_no_vat_gross_price`, and the opted-in non-deductible form, are left
+ * as they are.
+ */
+function nonVatLineGross(
+  rawItems: PurchaseInvoiceItem[],
+  options: { allowNonDeductible?: boolean },
+): { items: PurchaseInvoiceItem[]; error?: string } {
+  if (rawItems.length < 2 || rawItems.some(item => item.project_no_vat_gross_price != null)) return { items: rawItems };
+  if (options.allowNonDeductible === true && rawItems.some(isNonDeductibleVatItem)) return { items: rawItems };
+  const rates = rawItems.map(item => item.vat_rate_dropdown == null || String(item.vat_rate_dropdown).trim() === ""
+    ? undefined : parseVatRateDropdown(item.vat_rate_dropdown));
+  const known = rates.filter((rate): rate is number => rate !== undefined);
+  if (known.length === 0 || new Set(known).size === 1 && known.length === rates.length) return { items: rawItems };
+  if (known.length < rates.length) {
+    return known.some(rate => rate > 0)
+      ? { items: rawItems, error: "The lines of this non-VAT invoice carry different VAT rates and some carry none, so the invoice gross cannot be split between them. Give every line its gross in project_no_vat_gross_price." }
+      : { items: rawItems };
+  }
+  const items: PurchaseInvoiceItem[] = [];
+  for (const [index, item] of rawItems.entries()) {
+    const net = purchaseItemNet(item);
+    if (net === undefined) return { items: rawItems, error: "A line of this non-VAT invoice has no net amount, so its gross cannot be set from its VAT rate. Give every line its gross in project_no_vat_gross_price." };
+    items.push({ ...item, project_no_vat_gross_price: roundMoneyExact([net, 100 + rates[index]!], [100]) });
+  }
+  return { items };
+}
+
+/**
  * Compatible structural defaults for PATCH/POST rows: `cl_fringe_benefits_id`
  * (1 = no fringe benefit) and `amount` (1). RIK now handles a missing fringe
  * classifier without HTTP 500; keep the existing default and preserve explicit
@@ -259,13 +294,15 @@ export async function applyPurchaseVatDefaultsAndValidateDimensions(
   isVatRegistered: boolean,
   options: { allowNonDeductible?: boolean } = {},
 ): Promise<{ items: PurchaseInvoiceItem[]; dimErrors: string[]; accounts: Account[] }> {
-  const items = rawItems.map(item => applyPurchaseVatDefaults(purchaseArticles, item, isVatRegistered, options));
+  const lineGross = isVatRegistered ? { items: rawItems } : nonVatLineGross(rawItems, options);
+  const items = lineGross.items.map(item => applyPurchaseVatDefaults(purchaseArticles, item, isVatRegistered, options));
   const freshChart = !isVatRegistered && items.some(hasVatAccountFields);
   const [accounts, accountDimensions] = await Promise.all([
     freshChart ? api.readonly.getAccounts({ fresh: true }) : api.readonly.getAccounts(),
     api.readonly.getAccountDimensions(),
   ]);
   const dimErrors = validateItemDimensions(items, accounts, accountDimensions);
+  if (lineGross.error) dimErrors.push(lineGross.error);
   if (!isVatRegistered && classifyNonVatInvoiceForm(items, accounts) === "unproven") {
     dimErrors.push("Non-VAT items carrying a VAT account must all be the non-deductible form: VAT account and dimension = the item's cost account and dimension " +
       "(a chart account with is_vat_account false), article 11, one VAT rate above 0.");
