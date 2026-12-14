@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { takeLhvMcpTip } from "../lhv/lhv-tip.js";
+import { buildSourceUpdates } from "../source-updates.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "crypto";
 import { open, opendir, realpath, stat } from "fs/promises";
@@ -2429,6 +2430,13 @@ function dedupeAutopilotReviewItems(workflow: unknown, publicAutopilot: Record<s
   };
 }
 
+/** Presentation-only connected-source offers, outside the workflow envelope and every plan. */
+function inboxSourceUpdates(api: ApiContext, prepared: PreparedInboxData, exposure: ToolExposureConfig) {
+  return buildSourceUpdates(api, lightyearToolsVisible(exposure)
+    ? { fileAccounts: prepared.lightyearFiles.flatMap(file => lightyearAccountFromFileName(file.path) ?? []) }
+    : null);
+}
+
 async function buildAccountingInboxScanResponse(
   api: ApiContext,
   params: AccountingInboxToolParams,
@@ -2441,6 +2449,7 @@ async function buildAccountingInboxScanResponse(
   Object.assign(payload, references.note());
   // §7: presentation-only LHV MCP pointer, outside the workflow state.
   const tips = await takeLhvMcpTip(api);
+  const sourceUpdates = await inboxSourceUpdates(api, prepared, exposure);
 
   return {
     content: [{
@@ -2457,6 +2466,7 @@ async function buildAccountingInboxScanResponse(
           { mode: "scan", ...params },
         ),
         ...(tips !== undefined ? { tips } : {}),
+        ...(sourceUpdates !== undefined ? { source_updates: sourceUpdates } : {}),
       }),
     }],
   };
@@ -2528,6 +2538,7 @@ async function buildAccountingInboxDryRunResponse(
     runtimeSafetyContext,
     { mode: "dry_run", ...params },
   ), publicAutopilot);
+  const sourceUpdates = await inboxSourceUpdates(api, prepared, exposure);
 
   return {
     content: [{
@@ -2535,6 +2546,7 @@ async function buildAccountingInboxDryRunResponse(
       text: toMcpJson({
         ...payload,
         workflow,
+        ...(sourceUpdates !== undefined ? { source_updates: sourceUpdates } : {}),
       }),
     }],
   };

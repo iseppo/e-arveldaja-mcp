@@ -60,6 +60,14 @@ Treat the tool response as the first-pass source of truth:
 
 Check coverage before drawing conclusions. If `prepared_inbox.scan.truncated` is true, `autopilot.review_page.complete` is false or the returned review list is shorter than `autopilot.review_page.total`, report the partial scan or review. If `prepared_inbox.camt_overlap.budget_exceeded` is true, CAMT duplicate and overlap checks are incomplete even if counts are zero. Keep affected bookings on hold. Re-run the dry run on smaller folders, reconcile coverage and compare overlapping statements across folders before proceeding.
 
+### Step 1b: Offer fresh data from connected sources
+
+`source_updates` lists the company's sources that a provider's own MCP can refresh: `provider` (`lhv`, `wise` or `lightyear`), the host tools it needs (`mcp_tools`), the route (`workflow`, `workflow_source`), `accounts` and fixed `message` / `message_et`. It is information only and changes no plan.
+- When an entry's `mcp_tools` are in your tool list, offer once per conversation, before working from older files, in one grouped question for all such providers with the recommended default yes, to fetch updates through those MCPs. Say what each fetch covers: LHV through yesterday in Tallinn, never today, from `suggested_fetch_window` when given; Wise activity of the last 90 days for review (a full import still needs the Wise CSV); Lightyear as in the **Lightyear Booking** workflow's "Connected-source offer".
+- After the owner's yes, follow each provider's route: the **Import CAMT.053** section "LHV MCP statement instead of a CAMT file" for `lhv`, **Import Wise** with `source=wise_mcp` for `wise` (`wise_drafts` only on an explicit request), **Lightyear Booking** with `source=lightyear_mcp` for `lightyear`. Their previews and approvals are unchanged. Then re-run `accounting_inbox`.
+- Never fetch without the owner's yes. A missing or old file is never permission by itself. If the owner declines, continue with the files found.
+- When the tools are not in your tool list, offer no fetch. Mention the MCP option once instead: pass on a `tips` entry with `id: "lhv_mcp_available"` when present, otherwise the entry's `message_et` or `message`.
+
 ### Step 2: Explain the plan in plain language
 
 Present:

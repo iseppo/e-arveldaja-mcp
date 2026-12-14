@@ -70,7 +70,7 @@ For an LHV import without a file, use the connected LHV MCP.
 - On expired authentication or missing `statements:read` (`INSUFFICIENT_SCOPE`), stop and ask the owner to reconnect LHV MCP with `statements:read` or provide a CAMT file.
 - A range ending today blocks **all** new rows. Refetch through yesterday. Fetch today's rows (`provisional_day`) tomorrow.
 - MCP imports leave the client unset for reconciliation. `accounting_inbox` and journal acknowledgements exclude MCP statements.
-- A `tips` entry with `id: "lhv_mcp_available"` is a one-time pointer to the LHV MCP. Pass it on to the user only when no LHV tools are in your tool list; it changes nothing in the plan.
+- A `tips` entry with `id: "lhv_mcp_available"` is a one-time pointer to the LHV MCP; it changes nothing in the plan. When the LHV tools are in your tool list, do not pass it on: offer the fetch instead, once per conversation in one grouped question with the default yes, as in the **Accounting Inbox** workflow (`source_updates`). Otherwise pass it on once. Never fetch without the owner's yes.
 
 Skip same-source bank references (LHV transaction IDs). Across sources require one unique match on Tallinn booking date, amount, direction, payment reference (both empty counts, EndToEndId excluded) and byte-identical text. Settlement seconds must agree when both known. For MCP statements and CAMT near stored MCP rows, new rows require a closed range and a closing balance equal to the ledger plus their signed sum to the cent.
 - `cross_source_balance_gate` means no usable close or a mismatch. Show the difference when available.

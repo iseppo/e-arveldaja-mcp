@@ -39,7 +39,7 @@ import {
   resolveBankAccount,
   type BankResolutionInput,
 } from "../resolution/bank-account-resolution.js";
-import type { AccountDimension, BankAccount } from "../types/api.js";
+import type { AccountDimension } from "../types/api.js";
 import { ambiguous, notFound, type Resolution } from "../resolution/types.js";
 import type { Elicitor } from "../elicitation.js";
 import type { ConnectionDefaultsStore } from "../connection-defaults-store.js";
@@ -49,6 +49,7 @@ import { failureResponsePayload } from "../operation-outcome.js";
 import { statementPeriodSchema } from "../tools/camt-import.js";
 import type { LhvStatementPeriod } from "../lhv/statement-adapter.js";
 import { recordLhvMcpStatementUse, takeLhvMcpTip } from "../lhv/lhv-tip.js";
+import { wiseIdentifiedDimensionIds } from "../wise/bank-account-identity.js";
 
 // GUIDED FAÇADE. `process_bank_input` unifies CAMT.053 and Wise import behind one
 // guided-visible tool. It captures the immutable source ONCE under the unified
@@ -546,22 +547,3 @@ export function registerProcessBankInputTool(
   );
 }
 
-// The name pattern the Accounting Inbox uses to pick the Wise dimension, plus
-// Wise's own BIC prefix (TRWI…).
-const WISE_NAME = /\bwise\b/i;
-const WISE_BIC = /^TRWI/i;
-
-function wiseIdentifiedDimensionIds(bankAccounts: BankAccount[], accountDimensions: AccountDimension[]): Set<number> {
-  const titles = new Map<number, string | undefined>();
-  for (const dimension of accountDimensions) {
-    if (dimension.id !== undefined && !dimension.is_deleted) titles.set(dimension.id, dimension.title_est);
-  }
-  const ids = new Set<number>();
-  for (const account of bankAccounts) {
-    const id = account.accounts_dimensions_id;
-    if (id === undefined) continue;
-    const names = [account.account_name_est, account.account_name_eng, account.bank_name, titles.get(id)];
-    if (WISE_BIC.test(account.swift_code?.trim() ?? "") || names.some(name => name != null && WISE_NAME.test(name))) ids.add(id);
-  }
-  return ids;
-}

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+**What changes for you.** When you ask the assistant to do the bookkeeping and your LHV bank, Wise or Lightyear is connected to it through that provider's own MCP, it now first offers, in one question, to fetch the latest data from there instead of working from old files. Nothing is fetched without your yes, and the usual previews and approvals stay. For LHV it also says from which day the fetch should start (the day after the last imported statement) through yesterday.
+
+### Added
+
+- **`accounting_inbox` lists the company's connected-source options (`source_updates`).** In `scan` and `dry_run`, one entry per detected provider: `provider` (`lhv`, `wise`, `lightyear`), the host MCP tools it needs (`mcp_tools`: `get_account_statement`; `wise_list_profiles`, `wise_list_activities`; `listAccounts`, `listActivity`), the route (`workflow` + `workflow_source`: `import-camt`/`lhv_mcp`, `import-wise`/`wise_mcp`, `lightyear-booking`/`lightyear_mcp`), `accounts` and fixed bilingual `message` / `message_et`. Details:
+  - `lhv`: bank accounts with an LHV IBAN (`isLhvIban`), with `accounts_dimensions_id`, `iban`, and when this server stored an imported statement's closing date (statement-balances store), `last_imported_statement_date` and `suggested_fetch_window` (day after → yesterday in Tallinn; absent when already through yesterday).
+  - `wise`: the bank accounts the guided bank tool identifies as Wise (name or bank "Wise", or BIC `TRWI…`; `wiseIdentifiedDimensionIds`, moved to `src/wise/bank-account-identity.ts`).
+  - `lightyear` (only when the Lightyear tools are on the surface): accounts from the inbox's Lightyear statement file names, the Lightyear trade history and the USD pool store; from the trade history `booked_through`, `last_booking_style` (`monthly` / `per_trade`) and `next_closed_month` when that month has ended.
+  - Presentation only: added after the workflow envelope, never in a plan, digest, workflow state or execution handle. Each read is best-effort; a failed read omits that entry and never fails the inbox. The one-time `lhv_mcp_available` tip is unchanged.
+- **Workflow prompts offer the fetch once.** `accounting-inbox` (new Step 1b) and `month-end` (new Step 0): when a `source_updates` provider's MCP tools are in the host's tool list, offer once per conversation in one grouped question (default yes), then follow that provider's route; otherwise mention the MCP option once. `import-camt` now says to offer the LHV fetch instead of passing on the tip when the LHV tools are present. `lightyear-booking` has a short "Connected-source offer" paragraph.
+
 ## [0.51.0] - 2026-12-14
 
 **What changes for you.** You can import LHV statements straight from the [LHV MCP](https://lhv.ai), without downloading a CAMT file, and mix them safely with CAMT imports: a payment already in the books is not booked again, and a row the import cannot prove is held for you instead of being skipped. Own transfers between your bank accounts, Lightyear distributions and Wise transfers produce fewer needless review items. Amounts are computed exactly in cents, damaged bank statement and CSV files are refused instead of read in part, and several messages say more clearly what to do. **The server now needs Node.js 22.12 or newer** (Node 18 and 20 no longer get security fixes).

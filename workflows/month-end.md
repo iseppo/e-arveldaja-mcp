@@ -21,6 +21,10 @@ If the user says they recently changed data in the e-arveldaja web UI or asks fo
 If the user says they recently changed data in the e-arveldaja web UI or asks for fresh numbers, pass `fresh: true` on the first `run_accounting_report` call (it clears this company's cached data first); the later calls need no refresh.
 <!-- E_ARVELDAJA_FEATURE_END:guided -->
 
+## Step 0: Offer fresh data from connected sources
+
+If the company uses LHV, Wise or Lightyear (`accounting_inbox` lists them under `source_updates`) and that provider's MCP tools are in your tool list, offer once per conversation, before the checklist, in one grouped question with the recommended default yes, to fetch the month's updates through those MCPs. Follow the **Accounting Inbox** workflow's Step 1b. The month's Lightyear activity becomes bookable once the month has ended. Never fetch without the owner's yes.
+
 ## Step 1: Run the checklist
 
 Verify the fiscal-year start from the closing records or with the owner. Check the target month and each earlier month back to the verified fiscal-year start, including months in the previous calendar year. For example, a January 2026 close for a December–November year must include December 2025. Any earlier draft, unknown start or gap in coverage blocks the close.
