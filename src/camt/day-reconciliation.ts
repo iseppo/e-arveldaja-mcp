@@ -148,13 +148,15 @@ function storedTextMayBeCut(description: string | null | undefined): boolean {
 /**
  * A CAMT row's stored reference without `r=p` may be an EndToEndId (older
  * markers never told them apart, and a full marker leaves the flag out). It
- * still stands for an LHV entry's payment reference when the entry's
- * counterparty name and IBAN are both stored on the row too: the key already
- * requires the same date, amount, direction, reference and full text, and the
- * match must be unique both ways. A reference at the storage cap may be cut.
+ * still stands for an LHV entry's payment reference when the row's marker
+ * makes it a CAMT-imported row and the entry's counterparty name and IBAN are
+ * both stored on the row too: the key already requires the same date, amount,
+ * direction, reference and full text, and the match must be unique both ways.
+ * An unmarked or hand-made row with a reference proves nothing this way. A
+ * reference at the storage cap may be cut.
  */
 function legacyReferenceAgrees(row: Transaction, entry: ParsedCamtEntry): boolean {
-  if (entry.source !== "lhv" || !row.ref_number || row.ref_number.length >= REF_NUMBER_MAX_LENGTH) return false;
+  if (entry.source !== "lhv" || transactionStatementSource(row) !== "camt" || !row.ref_number || row.ref_number.length >= REF_NUMBER_MAX_LENGTH) return false;
   const name = plainText(entry.counterparty_name);
   const iban = normalizeIban(entry.counterparty_iban);
   if (!name || !iban || name !== plainText(row.bank_account_name)) return false;

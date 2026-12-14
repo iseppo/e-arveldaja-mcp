@@ -441,6 +441,26 @@ describe("the exact match", () => {
       expect(result.created).toBe(0);
       expect(result.skipped[0]?.skip_code).toBe("cross_source_ambiguous");
     });
+
+    it("an unmarked (hand-made) row with that reference, name and IBAN does not prove the LHV row", async () => {
+      const env = setup();
+      env.land({
+        accounts_dimensions_id: DIMENSION, date: DAY_10.from, amount: -M1.amount, cl_currencies_id: "EUR", status: "CONFIRMED",
+        description: M1.text, ref_number: legacy.reference, bank_account_name: SUPPLIER.name, bank_account_no: SUPPLIER.iban,
+      });
+      env.ledger[0]!.status = "CONFIRMED";
+      env.record([M1]);
+      // Even when the API reads the counterparty IBAN back on a hand-made row.
+      env.api.transactions.listAll.mockImplementation(async () =>
+        env.ledger.map(row => ({ ...row, bank_ref_number: null, type: "C" })));
+      env.api.journals.listAllWithPostings.mockResolvedValue([{
+        id: 801, effective_date: DAY_10.from, registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 9001, document_number: null,
+        postings: [{ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount: -M1.amount, base_amount: -M1.amount, cl_currencies_id: "EUR", is_deleted: false }],
+      }]);
+      const result = await env.importOnce(env.lhvOf(DAY_10, legacy), DAY_10);
+      expect(result.created).toBe(0);
+      expect(isBookedAs(result.skipped[0]!, 9001)).toBe(false);
+    });
   });
 
   it("a structured payment reference equal to EndToEndId still proves a payment reference", async () => {
