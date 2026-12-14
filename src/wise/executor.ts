@@ -293,7 +293,7 @@ export interface WisePrepareRunInput extends WiseRunInput {
 }
 
 // Signed tags alone cannot settle a disagreement with a confirmed posting.
-function reviewedMovementConflicts(row: WiseRow, tx: Transaction, bank: AccountDimension, journals: Journal[]): string[] {
+function reviewedMovementConflicts(row: WiseRow, tx: Transaction, bank: AccountDimension, journals: Journal[], otherLegJournal?: Journal): string[] {
   const incoming = normalizeWiseDirection(row.direction) === "IN";
   const direction = incoming ? "incoming" : "outgoing";
   const fields: string[] = [];
@@ -307,7 +307,7 @@ function reviewedMovementConflicts(row: WiseRow, tx: Transaction, bank: AccountD
   if (!isPositiveSafeInteger(tx.id)) return [...fields, "stored transaction ID"];
   if (fields.length) return fields;
   const registration = findRegistrationJournal(journals, tx.id);
-  if (journals.some(j => !j.is_deleted && j !== registration[0] && journalClaimsActivityId(j, row.id))) return ["additional journal"];
+  if (journals.some(j => !j.is_deleted && j !== registration[0] && j !== otherLegJournal && journalClaimsActivityId(j, row.id))) return ["additional journal"];
   if (tx.status === "PROJECT") return registration.length ? ["unexpected registration journal"] : [];
   if (tx.status !== "CONFIRMED") return ["stored transaction status"];
   if (registration.length !== 1) return ["registration journal count"];
@@ -354,6 +354,9 @@ function reviewedDraftConflicts(rows: WiseRow[], transactions: Transaction[], ba
     if (!tx) continue;
     const fields: string[] = [];
     if (row.id !== key || !tx.description?.startsWith("WISE:" + key + " [wise_reviewed]")) fields.push("Wise ID");
+    // The reviewed draft books this Wise ID alone: any other leg of it
+    // (a stray WISE:FEE:<id> or a second WISE:<id> row) would double-book.
+    if (transactions.some(other => other !== tx && reviewedKey(other) !== key && activityTagKey(other) === key)) fields.push("additional Wise leg");
     const direction = normalizeWiseDirection(row.direction);
     if (repeated.has(key)) fields.push("duplicate Wise ID");
     if (row.status !== "COMPLETED") fields.push("status");
@@ -432,23 +435,27 @@ const activityTagKey = (tx: Transaction) => {
 // up to the EUR debited plus max(1 %, 0.10 EUR) (a typo or rounding). Two
 // untagged rows on one day that sum exactly to the EUR debited count as
 // principal + fee. A EUR row also counts an untagged row within 1 % that
-// names the counterparty (a typo in the amount). A candidate with any WISE:
-// marker in its description or reference is `tagged`: the owner cannot
-// release it with not_duplicate_of.
+// names the counterparty (a typo in the amount). Only a row carrying the
+// importer's strict signed tag of another Wise ID (its main, fee, split or
+// return leg) is no candidate. A candidate with any other WISE: marker in
+// its description or reference is `tagged`: the owner cannot release it
+// with not_duplicate_of. A row with an unreadable date counts as near.
+const markedWise = (tx: Transaction) => [tx.description, tx.ref_number].some(text => /WISE:/i.test(text ?? ""));
+const strictOtherWiseTag = /^WISE:(?:FEE:)?(?:CARD_TRANSACTION|TRANSFER|BANK_DETAILS_PAYMENT_RETURN)-[1-9]\d{0,18}(?::[A-Z]{3}(?:-\d+)?)? (?:.* )?\[source_direction=(?:IN|OUT)\]$/;
 function manualLookalikes(row: WiseRow, transactions: Transaction[], bank: AccountDimension): { untagged: Transaction[]; tagged: Transaction[] } {
   const day = Date.parse(wiseRowDate(row));
   const debited = Math.round(row.sourceAmount * 100);
-  const marked = (tx: Transaction) => [tx.description, tx.ref_number].some(text => /WISE:/i.test(text ?? ""));
-  const near = transactions.filter(tx => tx.accounts_dimensions_id === bank.id &&
-    Math.abs(Date.parse(tx.date) - day) <= 2 * 86_400_000 && activityTagKey(tx) !== row.id);
-  const found = new Set(near.filter(tx =>
-    !/^WISE:(?:CARD_TRANSACTION|TRANSFER)-[1-9]\d{0,18} (?:.* )?\[source_direction=(?:IN|OUT)\]$/.test(tx.description ?? "") &&
-    [tx.amount, tx.base_amount].some(n => n !== undefined && Math.round(n * 100) === debited)));
+  const near = transactions.filter(tx => {
+    const gap = Date.parse(tx.date) - day;
+    return tx.accounts_dimensions_id === bank.id && (!Number.isFinite(gap) || Math.abs(gap) <= 2 * 86_400_000) &&
+      activityTagKey(tx) !== row.id && !strictOtherWiseTag.test(tx.description ?? "");
+  });
   const eur = (tx: Transaction) => {
     const amount = (tx.cl_currencies_id ?? "EUR") === "EUR" ? tx.amount : tx.base_amount;
     return amount === undefined || !Number.isFinite(amount) ? undefined : Math.round(Math.abs(amount) * 100);
   };
-  const untagged = near.filter(tx => !marked(tx) && eur(tx));
+  const found = new Set(near.filter(tx => eur(tx) === debited));
+  const untagged = near.filter(tx => eur(tx));
   if (row.reviewedFx) {
     const floor = debited - Math.max(Math.round(debited * 0.03), 50);
     const ceiling = debited + Math.max(Math.round(debited * 0.01), 10);
@@ -463,7 +470,7 @@ function manualLookalikes(row: WiseRow, transactions: Transaction[], bank: Accou
       if (Math.abs(eur(tx)! - debited) * 100 <= debited && storedRowNamesWiseCounterparty(row, tx)) found.add(tx);
     }
   }
-  return { untagged: [...found].filter(tx => !marked(tx)), tagged: [...found].filter(marked) };
+  return { untagged: [...found].filter(tx => !markedWise(tx)), tagged: [...found].filter(markedWise) };
 }
 
 const describeIds = (txs: Transaction[]) => {
@@ -474,11 +481,14 @@ const describeIds = (txs: Transaction[]) => {
 
 function manualDuplicateHold(row: WiseRow, lookalikes: Transaction[]) {
   const { ids, text } = describeIds(lookalikes);
+  const release = ids.length === lookalikes.length
+    ? `otherwise confirm it is a different payment by setting verified.not_duplicate_of to [${ids.join(", ")}] on this row ` +
+      "(a transaction without an ID can never be released this way)"
+    : "a transaction without an ID can never be released with verified.not_duplicate_of, so resolve it with the owner in e-arveldaja first";
   return activityHold(row.rowIndex, `a possible manual duplicate (wise_possible_manual_duplicate) of ${row.id}: ` +
     `untagged ledger transaction(s) ${text} on the Wise account ` +
     `within two days of ${wiseRowDate(row)} look like this payment. If this payment was already entered by hand, do not import it; ` +
-    `otherwise confirm it is a different payment by setting verified.not_duplicate_of to [${ids.join(", ")}] on this row ` +
-    `(a transaction without an ID can never be released this way)`);
+    release);
 }
 
 // Activity is not a statement. Even a verified manual payment is draft-only.
@@ -495,10 +505,39 @@ function activityConflict(row: WiseRow, transactions: Transaction[], bank: Accou
   if (main.length !== 1 || fees.length > 1 || main.length + fees.length !== tagged.length) return true;
   const fee = fees[0];
   if (!fee) return reviewedMovementConflicts(row, main[0]!, bank, journals).length > 0;
+  // The fee leg needs the same stored-state proof as the principal.
+  if (!isPositiveSafeInteger(fee.id) || !(main[0]!.amount > 0)) return true;
+  const feeRegistration = findRegistrationJournal(journals, fee.id);
+  if (fee.status === "PROJECT" ? feeRegistration.length !== 0
+    : fee.status !== "CONFIRMED" || feeRegistration.length !== 1 || feeRegistration[0]!.effective_date !== fee.date ||
+      journalBankDirection(fee, feeRegistration, bank.accounts_id) !== "outgoing" ||
+      dimensionNetEurCents(feeRegistration[0]!, fee.accounts_dimensions_id) !== -Math.round(fee.amount * 100)) return true;
   return fee.accounts_dimensions_id !== bank.id || (fee.cl_currencies_id ?? "EUR") !== "EUR" || fee.date !== main[0]!.date ||
     !(fee.amount > 0) || !/\[source_direction=OUT\]$/.test(fee.description ?? "") ||
     Math.round(main[0]!.amount * 100) + Math.round(fee.amount * 100) !== Math.round(row.sourceAmount * 100) ||
-    reviewedMovementConflicts({ ...row, sourceAmount: main[0]!.amount }, main[0]!, bank, journals).length > 0;
+    reviewedMovementConflicts({ ...row, sourceAmount: main[0]!.amount }, main[0]!, bank, journals, feeRegistration[0]).length > 0;
+}
+
+// A ledger row whose reference names this Wise ID is this payment, whatever
+// its amount or date (the description tag is checked by activityConflict).
+function referenceNamesWiseId(row: WiseRow, transactions: Transaction[]): Transaction[] {
+  return transactions.filter(tx => activityTagKey(tx) !== row.id &&
+    (tx.ref_number ?? "").split(/\s+/).some(token => token !== "" && wiseActivityConflictKey(token) === row.id));
+}
+
+// The owner's not_duplicate_of also releases the registration journal of a
+// named confirmed, unmarked row on the Wise account: exactly one, and only
+// when it does not itself claim this Wise ID.
+function releasedRegistrationJournals(row: WiseRow | undefined, wiseId: string, transactions: Transaction[], journals: Journal[], dimension: number): Set<Journal> {
+  const released = new Set<Journal>();
+  for (const id of row?.reviewedNotDuplicateOf ?? []) {
+    const named = transactions.filter(tx => tx.id === id);
+    const tx = named[0];
+    if (named.length !== 1 || !tx || tx.status !== "CONFIRMED" || tx.accounts_dimensions_id !== dimension || markedWise(tx)) continue;
+    const registration = findRegistrationJournal(journals, id);
+    if (registration.length === 1 && !journalClaimsActivityId(registration[0]!, wiseId)) released.add(registration[0]!);
+  }
+  return released;
 }
 
 const currencies = new Set(Intl.supportedValuesOf("currency"));
@@ -779,6 +818,8 @@ async function runWiseImport(
   let invoiceInfoSnapshot: Awaited<ReturnType<typeof api.readonly.getInvoiceInfo>> | undefined;
   const csvReviews: WiseTransferReview[] = [];
   const fxSkipped: WiseSkippedEntry[] = [];
+  // Eligible rows skipped as already imported before projection still count as eligible.
+  let preSkippedEligible = 0;
   let recheckRows = rows;
   if (!activity) {
     const conflicts = reviewedDraftConflicts(rows, existingTx, wiseBank, journalSnapshot);
@@ -799,6 +840,7 @@ async function runWiseImport(
     const fxDrafts = new Map(existingTx.flatMap(tx => reviewedFxOf(tx.description) ? [[reviewedKey(tx)!, tx] as const] : []));
     for (const row of eligible.filter(row => fxDrafts.has(row.id))) {
       const tx = fxDrafts.get(row.id)!;
+      preSkippedEligible++;
       fxSkipped.push({ wise_id: row.id, kind: "already_imported",
         reason: "Already imported (Wise ID match): reviewed draft at the EUR amount debited" });
       if (row.sourceFeeAmount > 0) fxSkipped.push({ wise_id: `FEE:${row.id}`, kind: "already_imported",
@@ -824,6 +866,10 @@ async function runWiseImport(
       if (activityConflict(row, existingTx, wiseBank, journalSnapshot)) {
         return activityHold(row.rowIndex, "a conflicting or similar ledger transaction");
       }
+      const referenced = referenceNamesWiseId(row, existingTx);
+      if (referenced.length) {
+        return activityHold(row.rowIndex, `a conflicting or similar ledger transaction (candidate_transaction_ids: ${describeIds(referenced).text}): its reference names ${row.id}`);
+      }
       // The owner's not_duplicate_of releases only the rows it names, every one of them.
       // A row carrying any WISE: marker is never released by the owner.
       const lookalikes = manualLookalikes(row, existingTx, wiseBank);
@@ -837,6 +883,7 @@ async function runWiseImport(
     // activityConflict proved the CSV principal + fee equal this EUR debit.
     const csvFeePair = (row: WiseRow) => !!row.reviewedFx && existingTx.some(tx => tx.description?.split(" ", 1)[0] === `WISE:FEE:${row.id}`);
     for (const row of eligible.filter(csvFeePair)) {
+      preSkippedEligible++;
       fxSkipped.push({ wise_id: row.id, kind: "already_imported",
         reason: "Already imported (Wise ID match): the CSV booked this card payment as principal plus Wise fee, together the EUR amount debited" });
     }
@@ -1158,10 +1205,21 @@ async function runWiseImport(
   const invoiceFixCandidates = projected.invoiceFixCandidates.map(presentWiseInvoiceDecision);
   const alreadyJournalized = projected.alreadyJournalized;
   if (activity) {
+    // manualLookalikes already held every exact-amount untagged row of the
+    // movement until the owner named it in not_duplicate_of: such a row is
+    // released here too, never by a partial naming.
+    for (let i = ownershipReviews.length - 1; i >= 0; i--) {
+      const review = ownershipReviews[i]!;
+      const named = rows.find(row => row.id === review.wise_id)?.reviewedNotDuplicateOf;
+      if (review.code === "wise_untagged_ledger_match" && review.ledger_transaction_ids?.length &&
+          review.ledger_transaction_ids.every(id => named?.includes(id))) ownershipReviews.splice(i, 1);
+    }
     const index = buildWiseSideJournalIndex(journalSnapshot, accounts_dimensions_id);
     for (const command of [...commands, ...alreadyJournalized]) {
       if ("action" in command && command.action !== "main_create") continue;
-      const journalConflict = activityJournalConflict(command, journalSnapshot, index, accounts_dimensions_id);
+      const released = releasedRegistrationJournals(rows.find(row => row.rowIndex === command.row_index), command.wise_id,
+        existingTx, journalSnapshot, accounts_dimensions_id);
+      const journalConflict = activityJournalConflict(command, journalSnapshot, index, accounts_dimensions_id, released);
       if (journalConflict) {
         const { journalIds } = journalConflict;
         return activityHold(command.row_index, `a conflicting ledger journal${journalIds.length ? ` (candidate_journal_ids: ${journalIds.join(", ")})` : ""}`);
@@ -1273,8 +1331,8 @@ async function runWiseImport(
       })),
       counts: {
         total_csv_rows: rows.length,
-        eligible: eligible.length,
-        filtered_out: rows.length - eligible.length,
+        eligible: eligible.length + preSkippedEligible,
+        filtered_out: rows.length - eligible.length - preSkippedEligible,
         would_create: created.length,
         command_count: commands.length,
         already_journalized: alreadyJournalized.length,
@@ -2031,7 +2089,7 @@ async function runWiseImport(
     sourceIdentity,
     accountsDimensionsId: accounts_dimensions_id,
     totalCsvRows: rows.length,
-    eligibleCount: eligible.length,
+    eligibleCount: eligible.length + preSkippedEligible,
     skippedJarCount,
     skippedJarRows,
     created,

@@ -435,6 +435,27 @@ describe("WiseOperations", () => {
       expect(api.transactions.create).not.toHaveBeenCalled();
     });
 
+    it("CSV after MCP counts a row skipped against the reviewed draft as eligible", async () => {
+      const { api, operations } = setup();
+      api.transactions.listAll.mockResolvedValue([stored(7, 18.64, DRAFT)]);
+      const result = await operations.prepare(baseInput(inline(fxCsv("18.50", "0.14"))));
+      if (!result.ok) throw new Error(result.error.code);
+      expect(result.value.totalCsvRows).toBe(1);
+      expect(result.value.eligibleCount).toBe(1);
+    });
+
+    it.each([
+      ["a stray fee leg", `WISE:FEE:${ID} Wise teenustasu [source_direction=OUT]`, 0.14],
+      ["a second main leg", `WISE:${ID} Vendor AS [20 USD @ 1.0811] [source_direction=OUT]`, 18.5],
+    ])("CSV after MCP holds a reviewed draft that coexists with %s of the same Wise ID", async (_, description, amount) => {
+      const { api, operations } = setup();
+      api.transactions.listAll.mockResolvedValue([stored(7, 18.64, DRAFT), stored(8, amount, description, "Wise")]);
+      const result = await operations.prepare(baseInput(inline(fxCsv("18.50", "0.14"))));
+      expect(!result.ok && result.error.code).toBe("wise_activity_csv_conflict");
+      expect(!result.ok && result.error.message).toContain("additional Wise leg");
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+
     it.each([["total", "18.64", "0.14", "20"], ["foreign amount", "18.50", "0.14", "21"]])(
       "CSV after MCP holds a card payment whose %s disagrees with the reviewed draft", async (_, principal, fee, usd) => {
         const { api, operations } = setup();
@@ -457,6 +478,54 @@ describe("WiseOperations", () => {
       expect(dry.value.commands).toEqual([]);
       expect(dry.value.skipped.map(entry => [entry.wise_id, entry.kind])).toEqual([[ID, "already_imported"]]);
       expect(dry.value.planHandle).toBeUndefined();
+    });
+
+    describe("MCP after CSV with confirmed legs", () => {
+      const confirmed = (id: number, amount: number, description: string, bankName = "Vendor AS") =>
+        ({ ...stored(id, amount, description, bankName), status: "CONFIRMED" });
+      const journal = (txId: number, amount: number, extra: object = {}) => ({
+        id: 800 + txId, effective_date: "2026-03-01", registered: true, operation_type: "TRANSACTION", operations_id: txId,
+        postings: [{ accounts_id: 1010, accounts_dimensions_id: 5, type: "C", amount }, { accounts_id: 8610, type: "D", amount }],
+        ...extra,
+      });
+      const ledger = [
+        confirmed(33, 18.5, `WISE:${ID} Vendor AS [20 USD @ 1.0811] [source_direction=OUT]`),
+        confirmed(34, 0.14, `WISE:FEE:${ID} Wise teenustasu [source_direction=OUT]`, "Wise"),
+      ];
+      const prepare = async (journals: object[], transactions: object[] = ledger) => {
+        const { api, operations } = setup();
+        api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+        api.transactions.listAll.mockResolvedValue(transactions);
+        api.journals.listAllWithPostings.mockResolvedValue(journals);
+        return { api, dry: await operations.prepare(fxInput()) };
+      };
+
+      it("skips when both legs carry their own registration journal (the fee's labelled WISE:FEE:)", async () => {
+        const { dry } = await prepare([journal(33, 18.5), journal(34, 0.14, { document_number: `WISE:FEE:${ID}` })]);
+        if (!dry.ok) throw new Error(dry.error.message);
+        expect(dry.value.commands).toEqual([]);
+        expect(dry.value.skipped.map(entry => [entry.wise_id, entry.kind])).toEqual([[ID, "already_imported"]]);
+        expect(dry.value.eligibleCount).toBe(1);
+      });
+
+      it.each([
+        ["has no registration journal", [journal(33, 18.5)]],
+        ["is booked for another amount", [journal(33, 18.5), journal(34, 0.15)]],
+        ["is booked on another date", [journal(33, 18.5), journal(34, 0.14, { effective_date: "2026-03-02" })]],
+        ["is booked in the other direction", [journal(33, 18.5), journal(34, 0.14, {
+          postings: [{ accounts_id: 1010, accounts_dimensions_id: 5, type: "D", amount: 0.14 }, { accounts_id: 8610, type: "C", amount: 0.14 }] })]],
+      ])("holds when the confirmed fee leg %s", async (_, journals) => {
+        const { dry, api } = await prepare(journals);
+        expect(!dry.ok && dry.error.code).toBe("wise_activity_review_required");
+        expect(api.transactions.create).not.toHaveBeenCalled();
+      });
+
+      it("holds a fee leg without an ID or with an unexpected status", async () => {
+        for (const fee of [{ ...ledger[1]!, id: undefined }, { ...ledger[1]!, status: "VOID_PENDING" }]) {
+          const { dry } = await prepare([journal(33, 18.5), journal(34, 0.14)], [ledger[0]!, fee]);
+          expect(!dry.ok && dry.error.code).toBe("wise_activity_review_required");
+        }
+      });
     });
 
     it("MCP after CSV holds when principal plus fee is not the EUR debited", async () => {
@@ -484,12 +553,19 @@ describe("WiseOperations", () => {
       id, status: "CONFIRMED", accounts_dimensions_id: 5, amount, date, cl_currencies_id: "EUR", type: "C",
       bank_account_name: bankName, description,
     });
-    const run = async (ledger: object[], input: ReturnType<typeof reviewedInput> = fxInput()) => {
+    const run = async (ledger: object[], input: ReturnType<typeof reviewedInput> = fxInput(), journals: object[] = []) => {
       const { api, operations } = setup();
       api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
       api.transactions.listAll.mockResolvedValue(ledger);
+      api.journals.listAllWithPostings.mockResolvedValue(journals);
       return { api, operations, dry: await operations.prepare(input) };
     };
+    // The live registration journal every confirmed bank row carries (operations_id = row id).
+    const registration = (txId: number, amount: number, extra: object = {}) => ({
+      id: 700 + txId, effective_date: "2026-03-01", registered: true, operation_type: "TRANSACTION", operations_id: txId,
+      postings: [{ accounts_id: 1010, accounts_dimensions_id: 5, type: "C", amount }, { accounts_id: 5000, type: "D", amount }],
+      ...extra,
+    });
     const HOLD = "If this payment was already entered by hand, do not import it; otherwise confirm it is a different payment";
 
     it("holds a principal-only manual entry in the fee band", async () => {
@@ -535,12 +611,76 @@ describe("WiseOperations", () => {
     it.each([
       ["a tagged row of another Wise ID", "WISE:CARD_TRANSACTION-99 Vendor [source_direction=OUT]", null],
       ["a fee leg of another Wise ID", "WISE:FEE:CARD_TRANSACTION-99 Wise fee [source_direction=OUT]", null],
-      ["a row whose reference carries the tag", "Card payment", "WISE:CARD_TRANSACTION-99"],
     ])("never counts %s as a candidate", async (_, description, ref) => {
       const { dry } = await run([{ ...manual(81, 18.50, "2026-03-01", description), ref_number: ref },
         { ...manual(82, 0.14, "2026-03-01", description), ref_number: ref }]);
       if (!dry.ok) throw new Error(dry.error.message);
       expect(dry.value.commands).toHaveLength(1);
+    });
+
+    it.each([
+      ["a reference carrying another Wise ID", { description: "Card payment", ref_number: "WISE:CARD_TRANSACTION-99" }],
+      ["free text \"Wise:\" in the description", { description: "Wise: Vendor AS" }],
+    ])("holds a WISE:-marked row in the fee band (%s) and never releases it", async (_, fields) => {
+      const { dry, api } = await run([{ ...manual(81, 18.50), ...fields }], fxInput([81]));
+      expect(!dry.ok && dry.error.message).toContain("conflicting or similar ledger transaction (candidate_transaction_ids: 81)");
+      expect(!dry.ok && dry.error.message).not.toContain("not_duplicate_of");
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+
+    it("holds a row whose reference names this Wise ID at any amount", async () => {
+      const { dry, api } = await run([{ ...manual(81, 5.00, "2026-03-20"), ref_number: `WISE:${ID}` }], fxInput([81]));
+      expect(!dry.ok && dry.error.message).toContain(`candidate_transaction_ids: 81): its reference names ${ID}`);
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a fee leg", "WISE:FEE:TRANSFER-999 Wise teenustasu [source_direction=OUT]"],
+      ["a split leg", "WISE:CARD_TRANSACTION-99:EUR Vendor [source_direction=OUT]"],
+      ["a numbered split leg", "WISE:CARD_TRANSACTION-99:EUR-1 Vendor [source_direction=OUT]"],
+      ["a payment return", "WISE:BANK_DETAILS_PAYMENT_RETURN-99 Vendor [source_direction=IN]"],
+    ])("an exact-amount strict %s of another Wise ID is no candidate", async (_, description) => {
+      const { dry } = await run([manual(81, 18.64, "2026-03-01", description)]);
+      if (!dry.ok) throw new Error(dry.error.message);
+      expect(dry.value.commands).toHaveLength(1);
+    });
+
+    it("a non-EUR row's nominal amount never matches the EUR debited exactly", async () => {
+      const { dry } = await run([{ ...manual(81, 18.64), cl_currencies_id: "USD", base_amount: 16.00 }]);
+      if (!dry.ok) throw new Error(dry.error.message);
+      expect(dry.value.commands).toHaveLength(1);
+    });
+
+    it("an undated lookalike counts as near (fails closed)", async () => {
+      const { dry } = await run([manual(81, 18.50, "")]);
+      expect(!dry.ok && dry.error.message).toContain("wise_possible_manual_duplicate");
+    });
+
+    it("never suggests not_duplicate_of when a lookalike has no ID", async () => {
+      const { dry } = await run([{ ...manual(81, 18.50), id: undefined }]);
+      expect(!dry.ok && dry.error.message).toContain("wise_possible_manual_duplicate");
+      expect(!dry.ok && dry.error.message).not.toContain("not_duplicate_of to [");
+      expect(!dry.ok && dry.error.message).toContain("a transaction without an ID can never be released");
+    });
+
+    it.each(["2026-03-01", "2026-03-02"])("not_duplicate_of releases a confirmed exact-amount row on %s with its registration journal", async date => {
+      const ledger = [manual(81, 18.64, date)];
+      const journals = [registration(81, 18.64, { effective_date: date })];
+      const held = await run(ledger, fxInput(), journals);
+      expect(!held.dry.ok && held.dry.error.message).toContain("verified.not_duplicate_of to [81]");
+      const { dry } = await run(ledger, fxInput([81]), journals);
+      if (!dry.ok) throw new Error(dry.error.message);
+      expect(dry.value.commands).toHaveLength(1);
+    });
+
+    it.each([
+      ["a registration journal that claims this Wise ID", [registration(81, 18.64, { document_number: `WISE:${ID}` })]],
+      ["a second registration journal of the named row", [registration(81, 18.64), registration(81, 18.64, { id: 990 })]],
+      ["another unnamed journal of the same amount", [registration(81, 18.64), registration(82, 18.64)]],
+    ])("not_duplicate_of does not release %s", async (_, journals) => {
+      const { dry, api } = await run([manual(81, 18.64)], fxInput([81]), journals);
+      expect(!dry.ok && dry.error.message).toContain("a conflicting ledger journal (candidate_journal_ids: ");
+      expect(api.transactions.create).not.toHaveBeenCalled();
     });
 
     it("the fee band reaches max(1 %, 0.10 EUR) above the EUR debited", async () => {

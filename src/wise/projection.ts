@@ -584,11 +584,14 @@ export function journalClaimsActivityId(journal: Journal, wiseId: string): boole
 // number like INV-123. Only exclude the exact journal that proves coverage.
 // Any other label for this resource (including fees and split legs) conflicts
 // even outside the amount/date window used for unlabelled movements.
+// `released`: registration journals of rows the owner named in
+// not_duplicate_of (never one claiming this Wise ID; the caller checks).
 export function activityJournalConflict(
   command: MainCreateCommand | WiseAlreadyJournalizedAssertion,
   journals: readonly Journal[],
   index: WiseSideJournalIndex,
   dimension: number,
+  released: ReadonlySet<Journal> = new Set(),
 ): { readonly journalIds: readonly number[] } | undefined {
   const covered = "existing_journal_id" in command
     ? journals.find(journal => !journal.is_deleted && journal.id === command.existing_journal_id)
@@ -602,14 +605,16 @@ export function activityJournalConflict(
     if (journalClaimsActivityId(journal, command.wise_id)) {
       conflict = true;
       if (journal.id !== undefined) ids.add(journal.id);
+      continue;
     }
+    if (released.has(journal)) continue;
     // The indexed evidence below omits journals without a record ID.
     if (journal.id === undefined && journal.registered && withinOneDay(journal.effective_date, command.date) &&
         journal.postings?.some(p => !p.is_deleted && p.accounts_dimensions_id === dimension)) conflict = true;
   }
   const evidence = wiseLegEvidence(index, {
     date: command.date, direction: command.source_direction, currency: command.booked_currency, amounts: [command.booked_amount],
-  }, journal => journal === covered);
+  }, journal => journal === covered || (released.has(journal) && !journalClaimsActivityId(journal, command.wise_id)));
   for (const id of [...evidence.certain, ...evidence.uncertain]) { conflict = true; ids.add(id); }
   return conflict ? { journalIds: sortedUniqueIds(ids) } : undefined;
 }
