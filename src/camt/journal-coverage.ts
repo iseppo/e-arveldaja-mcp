@@ -26,6 +26,8 @@ import type { ParsedCamtEntry, Transaction } from "./types.js";
 const IDENTITY_WINDOW_DAYS = 3;
 const LANE_B_WINDOW_DAYS = 1;
 const POSTING_SCAN_WINDOW_DAYS = 1;
+/** Days a bank movement can lie from its own-transfer journal (weekend settlement). */
+const SETTLEMENT_WINDOW_DAYS = 3;
 
 export type CamtJournalReviewCode =
   | "camt_journal_conflict"
@@ -82,6 +84,8 @@ export interface CamtJournalCoverageContext {
   readonly entryAmountOccurrences: Map<string, number>;
   /** Snapshot-wide one-to-one Lane B assignment; no journal is consumed by row order. */
   readonly interAccountAssignments: Map<string, { candidates: number[]; journalId?: number }>;
+  /** Every statement entry, whatever its status (duplicate, held, without an own IBAN). */
+  readonly statementEntries: readonly ParsedCamtEntry[];
 }
 
 const REVIEW_PRIORITY: CamtJournalReviewCode[] = [
@@ -176,6 +180,7 @@ export function buildCamtJournalCoverageContext(input: CamtJournalCoverageInput)
     laneB: snapshot.interAccountResolver(laneBJournals, lookups.ownDimensionIds),
     entryAmountOccurrences,
     interAccountAssignments: new Map(),
+    statementEntries: entries,
   };
   assignInterAccountJournals(input, context, laneBJournals, lookups.ownDimensionIds);
   return context;
@@ -429,8 +434,11 @@ export function classifyCamtJournalCoverage(
  * booking on this dimension (not the registration journal of a bank row here,
  * which is that row's movement), the statement-wide one-to-one assignment gave
  * it to this entry as its only candidate, no other entry lists it as a
- * candidate, and every day it could match lies inside the statement's complete
- * days, so any other movement it could stand for would be in this statement.
+ * candidate, no other statement entry of any status (matched as a duplicate,
+ * held, without an own IBAN — none of which get an assignment) has its
+ * direction and amount within the settlement window of the journal's date, and
+ * every day it could match lies inside the statement's complete days, so any
+ * other movement it could stand for would be in this statement.
  */
 export function interAccountCoverageIsExclusive(
   entry: ParsedCamtEntry,
@@ -449,6 +457,9 @@ export function interAccountCoverageIsExclusive(
   const claims = [...context.interAccountAssignments.values()].filter(other => other.candidates.includes(journalId));
   if (claims.length !== 1) return false;
   const day = toUtcDay(journal.effective_date);
+  if (context.statementEntries.some(other => other !== entry && other.direction === entry.direction &&
+    (other.currency || "EUR") === (entry.currency || "EUR") && cents(other.amount) === cents(entry.amount) &&
+    Math.abs(toUtcDay(other.date) - day) <= SETTLEMENT_WINDOW_DAYS * 86_400_000)) return false;
   return day - LANE_B_WINDOW_DAYS * 86_400_000 >= toUtcDay(completeDays.from) &&
     day + LANE_B_WINDOW_DAYS * 86_400_000 <= toUtcDay(completeDays.to);
 }

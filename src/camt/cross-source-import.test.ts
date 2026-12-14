@@ -1373,6 +1373,30 @@ describe("MCP-sourced rows", () => {
       expect(result.created).toBe(0);
       expect(env.ledger).toHaveLength(2);
     });
+
+    /** The journal's own movement is an LHV row (an unconfirmed mirror) the CAMT import matches as a duplicate. */
+    const mirrorNeighbourResult = async (journalDay: string, mirrorDay: string, missingDay: string, to: string) => {
+      const env = await crossSourceSetup();
+      const missing = transfer(401, missingDay);
+      const booked = transfer(402, mirrorDay);
+      const mirrorPeriod = { from: mirrorDay, to: mirrorDay };
+      expect((await env.importOnce(env.lhvOf(mirrorPeriod, booked), mirrorPeriod)).created).toBe(1);
+      env.api.journals.listAllWithPostings.mockResolvedValue([otherSideJournal(801, journalDay)]);
+      const result = await env.importOnce(env.camtFor([M2, missing, booked].map(movementAsCamtEntry), "2026-03-10", to, [missing]));
+      return { result, missingRow: result.skipped.find(row => row.date === missingDay) };
+    };
+
+    it("silent skip guard: the journal's own movement matched as a duplicate is a rival; the missing neighbour transfer is not skipped as booked (review REV5 L3)", async () => {
+      const { result, missingRow } = await mirrorNeighbourResult("2026-03-12", "2026-03-12", "2026-03-11", "2026-03-13");
+      // Journal 801 books the 03-12 transfer: the 03-11 transfer is genuinely missing and must be held or created.
+      expect(result.created === 1 || (missingRow !== undefined && isReview(missingRow))).toBe(true);
+    });
+
+    it("silent skip guard: a rival three days from the journal (weekend settlement) still holds the entry", async () => {
+      // Journal dated Friday 03-13; its movement's LHV row lands Monday 03-16.
+      const { result, missingRow } = await mirrorNeighbourResult("2026-03-13", "2026-03-16", "2026-03-12", "2026-03-16");
+      expect(result.created === 1 || (missingRow !== undefined && isReview(missingRow))).toBe(true);
+    });
   });
 
   it("never carry a client", async () => {
