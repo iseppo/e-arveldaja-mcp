@@ -7,6 +7,7 @@ import {
   buildPossibleDuplicateLookup,
   camtMovementIdentity,
   exactUnsplitCoverage,
+  extractCamtDescriptionMetadata,
   findDuplicateTransactionIds,
   findExactKeyOccurrences,
   findLossyIdentityConflicts,
@@ -255,6 +256,29 @@ function confirmedBookingOf(
 export function isQuietSkipNeedingReview(row: CamtSkippedRow, balance: StatementBalanceCheckResult | undefined): boolean {
   const check = balance?.check;
   return row.quiet_cross_source === true && !(check?.within_tolerance === true && Math.round(check.difference * 100) === 0);
+}
+
+/**
+ * Why a stored CAMT row of the entry's key proves nothing when its reference
+ * has no `r=p` flag (a marker of an older release, or one too full for it),
+ * and whether that row is booked: an empty string when no such row is named.
+ */
+function unflaggedReferenceNote(
+  ids: readonly number[],
+  ledgerById: ReadonlyMap<number | undefined, Transaction>,
+  context: CamtJournalCoverageContext,
+): string {
+  return ids.map(id => {
+    const row = ledgerById.get(id);
+    if (!row?.ref_number || transactionStatementSource(row) !== "camt" || extractCamtDescriptionMetadata(row.description).paymentReference) return "";
+    const journals = context.registrationJournals.get(id) ?? [];
+    const state = row.status === "CONFIRMED"
+      ? journals.length === 1 ? `it is CONFIRMED with registration journal ${journals[0]!.id}` : "it is CONFIRMED"
+      : "it is not confirmed";
+    return ` Transaction ${id} was imported from a CAMT file and stores this reference, but its marker predates the payment-reference flag (or had no room for it), ` +
+      "so the stored reference cannot be proven to be the complete payment reference rather than the EndToEndId; it would count only with the same counterparty name and IBAN " +
+      `and no other row or entry of this key. ${state[0]!.toUpperCase()}${state.slice(1)}.`;
+  }).join("");
 }
 
 /** The dates of the rows an entry is held against (the entry's own date when they share it or have no id yet). */
@@ -568,8 +592,9 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
           ? `This statement entry is split into ${entry.leg_count} legs, which never match rows of the other statement source. Not created or counted as booked; compare it with the bank statement.`
           : ambiguity.kind === "split_legs"
             ? `The books hold split legs of a CAMT entry on ${entry.date} (transaction ${list}); this movement may be their total, which never matches a leg. Not created or counted as booked; compare the day with the bank statement.`
-            : `No unique verified match for this statement row${list ? ` (transaction ${list})` : ""}. ` +
-              "Not created or counted as booked; compare it with the bank statement.",
+            : `No unique verified match for this statement row${list ? ` (transaction ${list})` : ""}.` +
+              unflaggedReferenceNote(ambiguity.ids, ledgerById, journalCoverage) +
+              " Not created or counted as booked; compare it with the bank statement.",
         skip_code: ambiguity.kind === "split_entry" ? CAMT_SPLIT_ENTRY_DAY
           : ambiguity.kind === "possible_duplicate" ? CROSS_SOURCE_POSSIBLE_DUPLICATE : CROSS_SOURCE_AMBIGUOUS,
       });

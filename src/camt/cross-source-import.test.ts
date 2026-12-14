@@ -391,13 +391,56 @@ describe("the exact match", () => {
     expect(env.ledger).toHaveLength(1);
   });
 
-  it("a stored CAMT EndToEndId cannot prove an LHV customer reference", async () => {
+  it("a stored CAMT EndToEndId cannot prove an LHV customer reference of another counterparty", async () => {
     const env = setup();
     const entry = movementAsCamtEntry(M1);
     await env.importOnce(env.camtFor([{ ...entry, legs: [{ ...entry, endToEndId: "1234561" }] }], DAY_10.from, DAY_10.to, [M1]));
-    const result = await env.importOnce(env.lhvOf(DAY_10, { ...M1, reference: "1234561" }), DAY_10);
-    expect(result.skipped[0]?.skip_code).toBe("cross_source_ambiguous");
-    expect(env.ledger).toHaveLength(1);
+    for (const counterparty of [{ ...SUPPLIER, name: "Synthetic Other OÜ" }, { ...SUPPLIER, iban: BUYER.iban }]) {
+      const result = await env.importOnce(env.lhvOf(DAY_10, { ...M1, reference: "1234561", counterparty }), DAY_10);
+      expect(result.skipped[0]?.skip_code).toBe("cross_source_ambiguous");
+      // L1: the note says why the stored reference proves nothing and whether the row is booked.
+      expect(result.skipped[0]?.reason).toContain("Transaction 9001 was imported from a CAMT file and stores this reference, but its marker predates the payment-reference flag");
+      expect(result.skipped[0]?.reason).toContain("It is not confirmed.");
+      expect(result.created).toBe(0);
+      expect(env.ledger).toHaveLength(1);
+    }
+  });
+
+  describe("a stored reference without the r=p flag (live 2026-12-14b F2)", () => {
+    const legacy: CrossSourceMovement = { ...M1, reference: "1234561" };
+    /** A trusted CAMT row whose stored reference carries no r=p flag (as older releases stored every reference). */
+    const legacyRow = async () => {
+      const env = setup();
+      const entry = movementAsCamtEntry(M1);
+      await env.importOnce(env.camtFor([{ ...entry, legs: [{ ...entry, endToEndId: legacy.reference }] }], DAY_10.from, DAY_10.to, [M1]));
+      expect(env.ledger[0]!.ref_number).toBe(legacy.reference);
+      expect(String(env.ledger[0]!.description)).not.toContain(" r=p");
+      return env;
+    };
+
+    it("proves the LHV row when reference, text, counterparty name and IBAN all agree: nothing created", async () => {
+      const env = await legacyRow();
+      const result = await env.importOnce(env.lhvOf(DAY_10, legacy), DAY_10);
+      expect(result.created).toBe(0);
+      expect(isBookedAs(result.skipped[0]!, 9001)).toBe(true);
+      expect(env.ledger).toHaveLength(1);
+    });
+
+    it("duplicate-create guard: two LHV rows of that key against one legacy row: both held, none created", async () => {
+      const env = await legacyRow();
+      const again = { ...legacy, id: 299, dtime: "2026-03-10T15:00:00Z" };
+      const result = await env.importOnce(env.lhvOf(DAY_10, legacy, again), DAY_10);
+      expect(result.created).toBe(0);
+      expect(result.skipped.every(isReview)).toBe(true);
+      expect(env.ledger).toHaveLength(1);
+    });
+
+    it("an LHV row without a counterparty IBAN is not proved by a legacy reference", async () => {
+      const env = await legacyRow();
+      const result = await env.importOnce(env.lhvOf(DAY_10, { ...legacy, counterparty: { name: SUPPLIER.name } as never }), DAY_10);
+      expect(result.created).toBe(0);
+      expect(result.skipped[0]?.skip_code).toBe("cross_source_ambiguous");
+    });
   });
 
   it("a structured payment reference equal to EndToEndId still proves a payment reference", async () => {
@@ -949,8 +992,9 @@ describe("possible duplicates are absorbed by identity (review R1-L1, R1-L2)", (
 
   it("a row another entry's key ambiguity names holds every entry of its key (fail closed, R2-L1)", async () => {
     const env = await bookedBrokerReceipt();
-    // The twin carries the reference the CAMT row stored (key ambiguity), and a second, genuinely missing 500 receipt.
-    const twin = { ...r500, reference: "HX1304E2E" };
+    // The twin carries the reference the CAMT row stored (key ambiguity; another counterparty name, so the
+    // stored EndToEndId proves nothing), and a second, genuinely missing 500 receipt.
+    const twin = { ...r500, reference: "HX1304E2E", counterparty: { ...BROKER, name: "Synthetic Broker Ltd" } };
     const missing: CrossSourceMovement = { id: 1306, dtime: "2026-12-01T14:00:00Z", amount: 500, text: "Synthetic other receipt", counterparty: BUYER };
     const out = await env.importOnce(env.lhvOf(PERIOD, twin, missing), PERIOD);
     expect(out.created).toBe(0);

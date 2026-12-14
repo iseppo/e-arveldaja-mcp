@@ -146,11 +146,29 @@ function storedTextMayBeCut(description: string | null | undefined): boolean {
 }
 
 /**
+ * A CAMT row's stored reference without `r=p` may be an EndToEndId (older
+ * markers never told them apart, and a full marker leaves the flag out). It
+ * still stands for an LHV entry's payment reference when the entry's
+ * counterparty name and IBAN are both stored on the row too: the key already
+ * requires the same date, amount, direction, reference and full text, and the
+ * match must be unique both ways. A reference at the storage cap may be cut.
+ */
+function legacyReferenceAgrees(row: Transaction, entry: ParsedCamtEntry): boolean {
+  if (entry.source !== "lhv" || !row.ref_number || row.ref_number.length >= REF_NUMBER_MAX_LENGTH) return false;
+  const name = plainText(entry.counterparty_name);
+  const iban = normalizeIban(entry.counterparty_iban);
+  if (!name || !iban || name !== plainText(row.bank_account_name)) return false;
+  return iban === normalizeIban(row.bank_account_no) ||
+    iban === normalizeIban(extractCamtDescriptionMetadata(row.description).bank_account_no);
+}
+
+/**
  * A ledger row that may stand for an entry of the other source: an unmarked
  * row, or a row with a trusted marker that is not a split leg (§3.9), whose
  * text is not possibly cut.
  */
-function mayProveOtherSource(row: Transaction & { id: number }, entrySource: "lhv" | "camt"): boolean {
+function mayProveOtherSource(row: Transaction & { id: number }, entry: ParsedCamtEntry): boolean {
+  const entrySource = entry.source === "lhv" ? "lhv" : "camt";
   if (storedTextMayBeCut(row.description)) return false;
   const metadata = extractCamtDescriptionMetadata(row.description);
   // Confirmed rows also undergo the registration-journal check. PROJECT
@@ -158,8 +176,9 @@ function mayProveOtherSource(row: Transaction & { id: number }, entrySource: "lh
   if (row.status === "PROJECT" && !metadata.source_direction) return false;
   // Older CAMT markers never distinguished a payment reference from an
   // EndToEndId. Even LHV rows may have been shortened at the storage cap.
-  if (row.ref_number && !metadata.paymentReference &&
-      (metadata.source !== "lhv" || row.ref_number.length >= REF_NUMBER_MAX_LENGTH)) return false;
+  if (row.ref_number && !metadata.paymentReference && (metadata.source === "lhv"
+    ? row.ref_number.length >= REF_NUMBER_MAX_LENGTH
+    : !legacyReferenceAgrees(row, entry))) return false;
   if (!STORED_MARKER_BODY.test(row.description ?? "") && !metadata.entry_sig && !metadata.source_direction && !metadata.poisoned) return true;
   if (metadata.poisoned || metadata.leg !== undefined || !isTrustedCamtDescriptionMetadata(row, metadata)) return false;
   return rowSource(row) !== entrySource;
@@ -262,10 +281,9 @@ export function findCrossSourceMatches(input: {
       continue;
     }
     if (keyRows.length === 0) continue;
-    const entrySource = entry.source === "lhv" ? "lhv" : "camt";
     const entryTime = encodeMarkerTime(entry.settlement_time);
     const candidates = keyRows.filter((row) => {
-      if (input.consumed.has(row.id) || !mayProveOtherSource(row, entrySource)) return false;
+      if (input.consumed.has(row.id) || !mayProveOtherSource(row, entry)) return false;
       if (row.cl_currencies_id !== entry.currency) return false;
       if (entryReference(entry) && canonicalRefNumber(entry.reference_number).truncated) return false;
       // A stored text another statement entry of the movement extends may be
