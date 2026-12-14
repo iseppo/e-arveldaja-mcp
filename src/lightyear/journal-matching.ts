@@ -42,7 +42,7 @@ export interface ExistingRefMatches {
  * the separate pending-journal path, never approved as a side effect here. */
 export async function checkExistingReferences(
   api: ApiContext, journals: readonly Journal[], existing: ExistingRefMatches,
-  expected: Array<LightyearRefLookup & { cash: number | null; postings?: LyPosting[] }>,
+  expected: Array<LightyearRefLookup & { cash: number | null; postings?: LyPosting[]; filled_postings?: LyPosting[] }>,
   accounts: { broker_account: number; broker_dimension_id?: number },
 ): Promise<Map<string, string>> {
   const issues = new Map<string, string>();
@@ -83,7 +83,13 @@ export async function checkExistingReferences(
           if (row.date !== date) return false;
           if (cash === null || row.cash === null) return true;
           if (!isEurJournal(journal) || cash !== Math.round(row.cash * 100)) return false;
-          return !row.postings || isDeepStrictEqual(canonicalPoolPostings(row.postings), canonicalPoolPostings(journal.postings!, journal));
+          if (!row.postings) return true;
+          const actual = canonicalPoolPostings(journal.postings!, journal);
+          // RIK fills an account's only dimension on create (as the booking does
+          // before it), so the expected postings with that dimension filled in
+          // are the same booking. A dimension-less journal still matches as before.
+          return isDeepStrictEqual(canonicalPoolPostings(row.postings), actual) ||
+            (!!row.filled_postings && isDeepStrictEqual(canonicalPoolPostings(row.filled_postings), actual));
         });
         if (index >= 0) { remaining.splice(index, 1); continue; }
         issues.set(ref, `Journal ${id} dated ${date}` + (cash === null ? "." : ` has broker movement ${(cash / 100).toFixed(2)} EUR. Check the accounts and postings.`));

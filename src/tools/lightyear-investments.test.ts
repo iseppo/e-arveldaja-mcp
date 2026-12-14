@@ -3164,6 +3164,37 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(run.api.journals.create).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["its own journal with the fee account's only dimension", [942302], { amount: 0.1, dim: 942302 }, 0],
+    ["a dimension-less journal on the same account", [942302], { amount: 0.1, dim: undefined }, 0],
+    ["a different fee amount", [942302], { amount: 0.2, dim: 942302 }, 1],
+    ["a different dimension", [942302], { amount: 0.1, dim: 942399 }, 1],
+    ["a dimension of a multi-dimension account", [942302, 942303], { amount: 0.1, dim: 942302 }, 1],
+  ] as const)("B1: a distribution journal on a dimensioned fee account — %s", async (_label, dims, fee, review) => {
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["01/12/2026", "IN-B1FEE", "", "", "Interest", "0", "EUR", "0", "2.47", "1", "0.10", "2.37", "0"]]));
+    const run = setupLightyearTool("book_lightyear_distributions", {
+      accounts: [
+        { id: 1120, is_deleted: false, is_valid: true, code: "1120", title_est: "Lightyear konto", name_est: "Lightyear konto" },
+        { id: 8320, is_deleted: false, is_valid: true, code: "8320", title_est: "Investeeringutulu", name_est: "Investeeringutulu" },
+        { id: 8400, is_deleted: false, is_valid: true, code: "8400", title_est: "Intressitulu hoiustelt", name_est: "Intressitulu hoiustelt" },
+        { id: 8600, is_deleted: false, is_valid: true, code: "8600", title_est: "Muud finantstulud", name_est: "Muud finantstulud" },
+        { id: 8610, is_deleted: false, is_valid: true, allows_dimensions: true, code: "8610", title_est: "Muud finantskulud", name_est: "Muud finantskulud" },
+      ],
+      accountDimensions: dims.map(id => ({ id, accounts_id: 8610, title_est: `Dim ${id}`, is_deleted: false })),
+      journals: [{
+        id: 30208914, document_number: "LY:IN-B1FEE", effective_date: "2026-12-01", registered: true, is_deleted: false,
+        postings: [
+          { accounts_id: 1120, type: "D", amount: 2.37 },
+          { accounts_id: 8610, ...(fee.dim !== undefined ? { accounts_dimensions_id: fee.dim } : {}), type: "D", amount: fee.amount },
+          { accounts_id: 8400, type: "C", amount: 2.37 + fee.amount },
+        ],
+      }],
+    });
+    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
+    expect(payload).toMatchObject({ review_required: review, new_entries: 0, duplicates_skipped: 1 - review });
+    if (review) expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "reference_journal_conflict" }, candidate_journal_ids: [30208914] });
+  });
+
   it("H17 coverage applies exact snapshot-duplicate formulas and omits duplicate results", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "SNAP-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"]]));
     const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ id: 7, document_number: "LY:SNAP-H17", effective_date: "2026-03-02", is_deleted: false }] });
