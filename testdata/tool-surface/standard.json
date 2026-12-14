@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 190943,
-    "descriptionsBytes": 29852,
-    "inputSchemasBytes": 129497,
+    "toolsListBytes": 191164,
+    "descriptionsBytes": 29884,
+    "inputSchemasBytes": 129686,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 9929
+      "bytes": 10060
     },
     "serverInstructionsBytes": 1077,
     "promptMetadataBytes": 12824,
@@ -5329,7 +5329,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Review one Lightyear MCP activity month supplied by the host or an original statement CSV. Set include_rows=true for details.",
+      "description": "Review Lightyear MCP activity supplied by the host (a closed month or a from/through window) or an original statement CSV. Set include_rows=true for details.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -5358,7 +5358,7 @@
             "type": "boolean"
           },
           "lightyear_account": {
-            "description": "Short Lightyear account code (e.g. CHZELUU). With mcp_activity, shows the company's booking frequency and what is bookable.",
+            "description": "Short Lightyear account code (e.g. CHZELUU). Shows the company's booking frequency (bookable); with mcp_activity also what is bookable. A CSV with its original file name carries it.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
           },
@@ -5671,7 +5671,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Fileless monthly_mixed draft with explicit cost_basis, verified account mapping and no USD pool movements. Pass freshly checked pages on both calls. No CSV or gains file.",
+            "description": "Fileless Lightyear MCP activity. Per trade: a closed month or a from/through window ending yesterday UTC, without monthly_mixed. Monthly: a monthly_mixed draft with explicit cost_basis, verified account mapping and no USD pool movements. Pass freshly checked pages on both calls. No CSV or gains file.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",

@@ -50,6 +50,8 @@ interface DistributionsProjectionParams {
   ownRefCandidates?: ReadonlyMap<number, number[]>;
   /** row_index of rows whose legacy-booking check hit the request budget. */
   legacyCheckIncomplete?: ReadonlySet<number>;
+  /** row_index → journals of the other Lightyear source (CSV / MCP) that may book the row. */
+  otherSourceCandidates?: ReadonlyMap<number, number[]>;
   seedWarnings: string[];
   broker_account: number;
   broker_dimension_id?: number;
@@ -149,6 +151,7 @@ export function routeDistributionReviews(params: {
   ownRefCandidates: ReadonlyMap<number, number[]>;
   legacyCandidates: ReadonlyMap<number, number[]>;
   incompleteRows: ReadonlySet<number>;
+  otherSourceCandidates?: ReadonlyMap<number, number[]>;
   warnings: string[];
 }): {
   distributions: LightyearDistribution[];
@@ -199,11 +202,12 @@ export function routeDistributionReviews(params: {
     if (incompleteRows.has(d.row_index) && isBookableDistribution(d)) return { ...d, fx_review_reason: fxReason("legacy_check_incomplete") };
     return d;
   });
-  const reviewCandidates = mergeCandidateMaps(legacyCandidates, ownRefCandidates, conflictCandidates);
+  const reviewCandidates = mergeCandidateMaps(legacyCandidates, ownRefCandidates, conflictCandidates, params.otherSourceCandidates ?? new Map());
   for (const d of distributions) {
     const reason = d.fx_review_reason;
     const ids = reviewCandidates.get(d.row_index);
-    if (ids && reason && (reason.code === "possible_existing_journal" || reason.code === "reference_journal_date_mismatch" || reason.code === "reference_journal_conflict")) {
+    if (ids && reason && (reason.code === "possible_existing_journal" || reason.code === "reference_journal_date_mismatch" || reason.code === "reference_journal_conflict" ||
+        reason.code === "lightyear_other_source_journal")) {
       warnings.push(`${distributionWarning(d.reference, reason)} Candidate journal id(s): ${ids.join(", ")}.`);
     } else if (reason?.code === "legacy_check_incomplete") {
       warnings.push(distributionWarning(d.reference, reason));
@@ -227,7 +231,8 @@ export function distributionManualResult(
   reviewCandidates?: ReadonlyMap<number, number[]>,
 ): Record<string, unknown> {
   const code = distribution.fx_review_reason?.code;
-  const candidates = code === "possible_existing_journal" || code === "reference_journal_date_mismatch" || code === "reference_conflict" || code === "reference_journal_conflict"
+  const candidates = code === "possible_existing_journal" || code === "reference_journal_date_mismatch" || code === "reference_conflict" ||
+      code === "reference_journal_conflict" || code === "lightyear_other_source_journal"
     ? reviewCandidates?.get(distribution.row_index)
     : undefined;
   return {
@@ -269,6 +274,7 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
     ownRefCandidates: params.ownRefCandidates ?? new Map(),
     legacyCandidates: params.legacyCandidates ?? new Map(),
     incompleteRows: params.legacyCheckIncomplete ?? new Set(),
+    otherSourceCandidates: params.otherSourceCandidates,
     warnings,
   });
   const bookable = distributions.filter(isBookableDistribution);

@@ -174,7 +174,7 @@ import { dayBefore } from "../financial-period.js";
 import { groupMonthlyBuys, monthEnd, monthlyBuysSchema, monthlySummary, type MonthlySummary } from "../lightyear/monthly-buys.js";
 import { inspectMonthlyDuplicate, monthlyTitlesMatch, readMonthlyJournal } from "../lightyear/monthly-inspection.js";
 import { reserveMonthlyEvents } from "../lightyear/monthly-mixed-events.js";
-import { bindPriorHistory, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, releaseDeletedTradeClaims, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { bindPriorHistory, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, monthlyMembers, releaseDeletedTradeClaims, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { planLightyearDistributions } from "../lightyear/distribution-planner.js";
 import { distributionsFingerprint, distributionsReviewCommands } from "../lightyear/distribution-review.js";
@@ -1576,7 +1576,7 @@ export function registerLightyearTools(
   assertRuntimeSafetyContext(runtimeSafetyContext);
 
   registerTool(server, "parse_lightyear_statement",
-    "Review one Lightyear MCP activity month supplied by the host or an original statement CSV. Set include_rows=true for details.",
+    "Review Lightyear MCP activity supplied by the host (a closed month or a from/through window) or an original statement CSV. Set include_rows=true for details.",
     {
       mcp_activity: activitySchema.optional().describe("Alternative to files and date filters. Use original listActivity pages, never invented transactions."),
       file_path: z.string().optional().describe("CSV only. Provide file_path or file_ref. Omit both with mcp_activity."),
@@ -1584,7 +1584,7 @@ export function registerLightyearTools(
       date_from: z.string().optional().describe("Only include entries from this date (YYYY-MM-DD)"),
       date_to: z.string().optional().describe("Only include entries up to this date (YYYY-MM-DD)"),
       include_rows: z.boolean().optional().describe("Include individual trade/distribution rows (default false — summary only)"),
-      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Short Lightyear account code (e.g. CHZELUU). With mcp_activity, shows the company's booking frequency and what is bookable."),
+      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Short Lightyear account code (e.g. CHZELUU). Shows the company's booking frequency (bookable); with mcp_activity also what is bookable. A CSV with its original file name carries it."),
     },
     { ...readOnly, openWorldHint: true, title: "Parse Lightyear Account Statement" },
     async ({ file_path, file_ref, mcp_activity, date_from, date_to, include_rows, lightyear_account }) => {
@@ -1782,6 +1782,18 @@ export function registerLightyearTools(
             : { month: null, reason: activity.window ? "A monthly journal needs a closed calendar month (month form), not a window." : "Not eligible for one monthly journal; see mcp_activity.note." },
           note: "Each month is bookable only with the frequency recorded for it (months[].frequency); null = not decided yet. Income is booked separately in both modes.",
         };
+      } else {
+        // CSV route: the recorded frequency when the account is known (argument or original file name).
+        const account = lightyear_account?.toUpperCase() ?? lightyearAccountFromFileName(file_path) ?? undefined;
+        if (account) {
+          let history: LightyearBookingFrequencyEntry[];
+          try { history = frequencyStore.history(account); }
+          catch (error) { return toolError({ error: error instanceof Error ? error.message : String(error), code: "lightyear_booking_frequency_unreadable" }); }
+          bookable = {
+            ...bookingFrequencyView(history, account, bookableTrades.map(t => t.date.slice(0, 7))),
+            note: "Each month is bookable only with the frequency recorded for it (months[].frequency); null = not decided yet. Income is booked separately in both modes.",
+          };
+        }
       }
       const summaryJson = {
         ...(activity ? { mcp_activity: activity.evidence } : {}),
@@ -1898,10 +1910,10 @@ export function registerLightyearTools(
         return refuse("lightyear_booking_frequency_backdated", `Account ${account} already has ${newest.frequency} from ${newest.effective_from}. A change can start on or after that date; earlier entries stay as recorded.`);
       }
       const fromMonth = effective_from.slice(0, 7);
-      const throughMonth = new Date().toISOString().slice(0, 7);
+      // Every month from effective_from on, also journals dated after today's UTC month.
       const found = await frequencyJournals({ api, journals: await api.journals.listAll(), lightyearAccount: account,
         target: { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) },
-        fromMonth, throughMonth: throughMonth < fromMonth ? fromMonth : throughMonth, byNumber: true });
+        fromMonth, throughMonth: "9999-12", byNumber: true });
       const other = frequency === "monthly" ? found.per_trade : found.monthly;
       const conflicts = [...other.entries()].sort(([a], [b]) => a.localeCompare(b));
       if (conflicts.length || (frequency === "monthly" && found.unverified.length)) {
@@ -1979,7 +1991,7 @@ export function registerLightyearTools(
     {
       file_path: z.string().optional().describe("CSV only. Provide file_path or file_ref. Omit both with mcp_activity."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
-      mcp_activity: activitySchema.optional().describe("Fileless monthly_mixed draft with explicit cost_basis, verified account mapping and no USD pool movements. Pass freshly checked pages on both calls. No CSV or gains file."),
+      mcp_activity: activitySchema.optional().describe("Fileless Lightyear MCP activity. Per trade: a closed month or a from/through window ending yesterday UTC, without monthly_mixed. Monthly: a monthly_mixed draft with explicit cost_basis, verified account mapping and no USD pool movements. Pass freshly checked pages on both calls. No CSV or gains file."),
       capital_gains_file: z.string().optional().describe("Lightyear FIFO gains CSV for legacy sales. Omit when using reconciled cost_basis."),
       capital_gains_file_ref: z.string().optional().describe("Opaque Lightyear capital-gains file reference; exclusive with capital_gains_file."),
       investment_account: z.number().describe("Investment/securities account (e.g. 1550 Finantsinvesteeringud)"),
@@ -2025,29 +2037,6 @@ export function registerLightyearTools(
       if (mcpPerTrade && cost_basis && activity!.perTradeHeld.some(row => (row.type === "Buy" || row.type === "Sell") && !KNOWN_CASH_EQUIVALENT_TICKERS.has(row.ticker))) {
         return planErrorResult("lightyear_cost_basis_review", "A held non-EUR trade in this window would change the closing positions. Book this period from the Account Statement CSV, or choose a window without it. Held: " +
           activity!.perTradeHeld.map(row => `${row.date} ${row.type} ${row.ticker} ${row.ccy}`).join("; ") + ".");
-      }
-      // With cost_basis, rows filled before the window (settled after the
-      // previous read) are outside the opening lots' period: an already booked
-      // one is left out, a new trade refuses the plan.
-      let perTradeRows = activity?.perTradeRows;
-      if (mcpPerTrade && cost_basis && perTradeRows!.some(row => parseLightyearDate(row.date) < activity!.period.from)) {
-        const journals = await api.journals.listAll();
-        const numbers = new Set(journals.filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim()));
-        const early = perTradeRows!.filter(row => parseLightyearDate(row.date) < activity!.period.from);
-        // Booked from the CSV (`LY:OR-…`) counts as booked when the content matches.
-        const byContent = await contentBookedReferences({ api, journals,
-          target: { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) },
-          trades: early.filter(row => (row.type === "Buy" || row.type === "Sell") && !numbers.has("LY:" + row.reference)).map(row => ({
-            reference: row.reference, date: parseLightyearDate(row.date), side: row.type as "Buy" | "Sell", quantity: row.quantity, ticker: row.ticker,
-            brokerCents: row.ccy !== "EUR" ? undefined : Math.round((row.type === "Buy" ? -row.gross_amount : row.net_amount) * 100) })) });
-        const isBooked = (reference: string) => numbers.has("LY:" + reference) || byContent.has(reference);
-        const earlyTrades = early.filter(row => (row.type === "Buy" || row.type === "Sell") && !isBooked(row.reference));
-        if (earlyTrades.length) {
-          return planErrorResult("lightyear_cost_basis_review", `${earlyTrades.length} trade(s) filled before ${activity!.period.from} settled inside this window (${
-            earlyTrades.map(row => `${parseLightyearDate(row.date)} ${row.type} ${row.ticker}`).join("; ")}) and are not booked yet. Opening lots as of the day before the window do not cover them, so nothing is booked. Book them from the Account Statement CSV or with a window and opening lots that include their fill day.`);
-        }
-        const booked = new Set(early.filter(row => isBooked(row.reference)).map(row => row.reference));
-        perTradeRows = perTradeRows!.filter(row => !booked.has(row.reference)).map((row, row_index) => ({ ...row, row_index }));
       }
       const gainsSource = hasGainsFile ? fileInputSource(capital_gains_file, capital_gains_file_ref) : null;
       if (cost_basis !== undefined && (!reporting_method || hasGainsFile || skip_tickers !== undefined || !costBasisSchema.safeParse(cost_basis).success)) {
@@ -2123,15 +2112,19 @@ export function registerLightyearTools(
           catch (error) { return planErrorResult("lightyear_booking_frequency_unreadable", error instanceof Error ? error.message : String(error)); }
         }
         const monthlySources = new Map<string, "mcp" | "csv">();
+        let members = new Map<string, Set<string>>();
         let historyRows: TradeHistoryRow[] | undefined;
         try {
+          tradeHistory.reset();
           historyRows = tradeHistory.read() ?? [];
           for (const row of historyRows) {
             if (row.kind === "Monthly") monthlySources.set(row.reference, "csv");
             if (row.kind === "Mixed") monthlySources.set(row.reference, row.mixed_summary?.source === "lightyear_mcp" ? "mcp" : "csv");
           }
+          members = monthlyMembers(historyRows);
         } catch {
           monthlySources.clear(); // unknown source: month-edge rows are held
+          members = new Map();
         }
         // Source switch CSV -> MCP: a fill late on the day before this period
         // (UTC) that settled that day is not in these pages, and the CSV dated
@@ -2146,12 +2139,16 @@ export function registerLightyearTools(
             if (row.kind === "Distribution" || (row.lightyear_account && row.lightyear_account.toUpperCase() !== frequencyAccount)) continue;
             dated.push({ date: row.date.slice(0, 10), csv: row.kind === "Mixed" ? row.mixed_summary?.source !== "lightyear_mcp" : row.kind === "Monthly" || !isMcpReference(row.reference) });
           }
+          // A per-trade journal whose postings miss this broker account (or its
+          // dimension) belongs to another Lightyear account.
+          const otherBroker = (journal: Journal) => !!journal.postings?.length && !journal.postings.some(p => p.accounts_id === broker_account &&
+            (broker_dimension_id === undefined || p.accounts_dimensions_id === broker_dimension_id));
           for (const journal of guard.journals) {
             const number = String(journal.document_number ?? "").trim();
-            if (journal.is_deleted || !journal.effective_date || known.has(number.slice(3))) continue;
-            // Unknown monthly journals count as CSV; per-trade ones by their number form.
+            if (journal.is_deleted || !journal.effective_date || known.has(number.replace(/^LY:/, ""))) continue;
+            // Unknown monthly journals count as CSV; per-trade ones (also legacy bare `OR-…`) by their number form.
             if (number.startsWith(`LY:MONTH:${frequencyAccount}:`)) dated.push({ date: journal.effective_date.slice(0, 10), csv: true });
-            else if (number.startsWith("LY:OR-")) dated.push({ date: journal.effective_date.slice(0, 10), csv: !isMcpReference(number) });
+            else if (/^(?:LY:)?OR-/.test(number) && !otherBroker(journal)) dated.push({ date: journal.effective_date.slice(0, 10), csv: !isMcpReference(number) });
           }
           const newest = dated.filter(d => d.date < from).reduce<string | undefined>((max, d) => max === undefined || d.date > max ? d.date : max, undefined);
           if (newest !== undefined && dated.some(d => d.date === newest && d.csv) && !dated.some(d => d.date >= from)) {
@@ -2178,6 +2175,17 @@ export function registerLightyearTools(
           applyCrossSourceOutcome(projection, outcome);
         }
         const months = projection.commands.map(command => command.date.slice(0, 7));
+        if (!frequencyAccount && months.length) {
+          // Without the account (a renamed CSV, no lightyear_account) the recorded
+          // frequency cannot be checked: refuse when any account has one for these months.
+          let recorded: LightyearBookingFrequencyEntry[];
+          try { recorded = frequencyStore.history(); }
+          catch (error) { return planErrorResult("lightyear_booking_frequency_unreadable", error instanceof Error ? error.message : String(error)); }
+          const accounts = [...new Set(recorded.map(entry => entry.lightyear_account))].filter(account =>
+            months.some(month => effectiveLightyearBookingFrequency(recorded.filter(entry => entry.lightyear_account === account), month)));
+          if (accounts.length) return planErrorResult("lightyear_booking_frequency_mismatch",
+            `A Lightyear booking frequency is recorded for ${accounts.join(", ")} in ${[...new Set(months)].sort().join(", ")}, but this statement does not name its Lightyear account. Pass lightyear_account (or use the original AccountStatement-LY-<ACCOUNT>-… file name) so the recorded frequency can be checked. Nothing is booked.`);
+        }
         if (frequencyAccount) {
           const mismatch = bookingFrequencyMismatch(history, frequencyAccount, months, monthlyMode ? "monthly" : "per_trade");
           if (mismatch) return planErrorResult("lightyear_booking_frequency_mismatch", mismatch);
@@ -2206,29 +2214,35 @@ export function registerLightyearTools(
             if (hits.length) return planErrorResult("lightyear_booking_frequency_mismatch",
               `${hits.map(([reference, ids]) => `${reference} (journal ${ids.join(", ")})`).join("; ")}: a trade on the edge of ${month} may already be booked by the other Lightyear source, as an individual entry or in the neighbouring month's monthly journal, dated one day apart (the CSV uses Tallinn time, Lightyear MCP UTC). Reconcile it before booking ${month} as one journal.`);
           }
-          // MCP month form: an order filled before the month but booked in it
-          // is not in this draft. It must already be booked in its own month.
-          if (activity && !activity.window) {
-            const numbers = new Set(guard.journals.filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim()));
-            // A monthly journal of the fill's month covers it when it came from
-            // MCP (UTC dates). One from the CSV (or unknown) dates a fill late on
-            // the last day in the next month (Tallinn time), so it covers only
-            // fills before the last day. Cash-fund sweeps are not booked.
-            const covered = (o: typeof activity.earlyOrders[number]) => {
-              const own = o.date.slice(0, 7);
-              return !!frequencyAccount && numbers.has(`LY:MONTH:${frequencyAccount}:${own}`) &&
-                (monthlySources.get(`MONTH:${frequencyAccount}:${own}`) === "mcp" || o.date !== monthEnd(own));
-            };
-            const open = activity.earlyOrders.filter(o => !skipSet.has(o.ticker) && !numbers.has("LY:" + o.reference) && !covered(o));
-            const byContent = await contentBookedReferences({ api, journals: guard.journals, target,
-              trades: open.map(o => ({ ...o, brokerCents: o.ccy === "EUR" ? o.cents : undefined })) });
-            const missing = open.filter(o => !byContent.has(o.reference));
-            if (missing.length) return planErrorResult("lightyear_booking_frequency_mismatch",
-              `${missing.map(o => `${o.reference} ${o.side} ${o.ticker} filled ${o.date} (UTC)`).join("; ")}: filled before ${month} but settled in it, and no entry of its own month clearly books it. ` +
-              (missing.some(o => frequencyAccount && numbers.has(`LY:MONTH:${frequencyAccount}:${o.date.slice(0, 7)}`))
-                ? `Its month was booked as one journal from the Account Statement CSV (or an unknown source), which dates a fill late on the last day (UTC) in the next month (Tallinn time), so that journal does not include it, and this MCP draft leaves out fills before ${month}. Book ${month} from the Account Statement CSV instead, or reconcile the fill first.`
+        }
+        // MCP month form: an order filled before the month but booked in it is
+        // not in this month's rows (monthly draft or per trade). It must already
+        // be booked in its own month.
+        if (activity && !activity.window && (!monthlyMode || months.length)) {
+          const month = activity.period.from.slice(0, 7);
+          const numbers = new Set(guard.journals.filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim()));
+          const monthRef = (o: typeof activity.earlyOrders[number]) => `MONTH:${frequencyAccount}:${o.date.slice(0, 7)}`;
+          // A monthly journal of the fill's month covers it when it came from
+          // MCP and its saved rows hold this order (a fill can settle after
+          // that month was read). One from the CSV (or unknown) dates a fill
+          // late on the last day in the next month (Tallinn time), so it covers
+          // only fills before the last day. Cash-fund sweeps are not booked.
+          const covered = (o: typeof activity.earlyOrders[number]) => {
+            if (!frequencyAccount || !numbers.has("LY:" + monthRef(o))) return false;
+            return monthlySources.get(monthRef(o)) === "mcp" ? !!members.get(monthRef(o))?.has(o.reference) : o.date !== monthEnd(o.date.slice(0, 7));
+          };
+          const open = activity.earlyOrders.filter(o => !skipSet.has(o.ticker) && !numbers.has("LY:" + o.reference) && !covered(o));
+          const byContent = await contentBookedReferences({ api, journals: guard.journals, target,
+            trades: open.map(o => ({ ...o, brokerCents: o.ccy === "EUR" ? o.cents : undefined })) });
+          const missing = open.filter(o => !byContent.has(o.reference));
+          const inMonthJournal = (o: typeof activity.earlyOrders[number]) => !!frequencyAccount && numbers.has("LY:" + monthRef(o));
+          if (missing.length) return planErrorResult("lightyear_booking_frequency_mismatch",
+            `${missing.map(o => `${o.reference} ${o.side} ${o.ticker} filled ${o.date} (UTC)`).join("; ")}: filled before ${month} but settled in it, and no entry of its own month clearly books it. ` +
+            (missing.some(o => inMonthJournal(o) && monthlySources.get(monthRef(o)) === "mcp")
+              ? `Its month was booked as one journal from Lightyear MCP activity read before this fill settled, so that journal does not include it, and this ${monthlyMode ? "MCP draft" : "booking"} leaves out fills before ${month}. Reconcile the fill with the owner and book it by hand, then book ${month}.`
+              : missing.some(inMonthJournal)
+                ? `Its month was booked as one journal from the Account Statement CSV (or an unknown source), which dates a fill late on the last day (UTC) in the next month (Tallinn time), so that journal does not include it, and this ${monthlyMode ? "MCP draft" : "booking"} leaves out fills before ${month}. Book ${month} from the Account Statement CSV instead, or reconcile the fill first.`
                 : `Book it first (per trade from a window that includes its fill day, or from the Account Statement CSV), then book ${month}.`));
-          }
         }
         return undefined;
       };
@@ -2246,6 +2260,42 @@ export function registerLightyearTools(
       } | { error: ReturnType<typeof toolError> }> => {
         const statementSnapshot = activity ? undefined : await readCsvSnapshot(statementSource, FILE_REFERENCE_OPERATIONS.lightyearStatement, runtimeSafetyContext, bindings[0]);
         const sourcePaths: PlanData[] = statementSnapshot ? [planBoundFileReference(statementSource, statementSnapshot, FILE_REFERENCE_OPERATIONS.lightyearStatement)] : [];
+        // With cost_basis, rows filled before the window (settled after the
+        // previous read) are outside the opening lots' period: a trade not
+        // booked yet refuses the plan. Once every earlier trade is booked (per
+        // trade, from the CSV or inside a live monthly journal), every row
+        // dated before the window is left out: income, cash-fund sweeps and the
+        // conversions of those trades (a conversion pairs only on its trade's
+        // day). Journals are read here, after execute dropped the list cache.
+        let perTradeRows = activity?.perTradeRows;
+        if (mcpPerTrade && cost_basis && perTradeRows!.some(row => parseLightyearDate(row.date) < activity!.period.from)) {
+          const from = activity!.period.from;
+          const journals = await api.journals.listAll();
+          const numbers = new Set(journals.filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim()));
+          let inMonthly = new Set<string>();
+          try {
+            tradeHistory.reset();
+            for (const [reference, refs] of monthlyMembers(tradeHistory.read() ?? [])) {
+              if (numbers.has("LY:" + reference)) for (const ref of refs) inMonthly.add(ref);
+            }
+          } catch {
+            inMonthly = new Set(); // unreadable history: only journals prove a booking
+          }
+          const early = perTradeRows!.filter(row => parseLightyearDate(row.date) < from && (row.type === "Buy" || row.type === "Sell") &&
+            !skipSet.has(row.ticker) && !numbers.has("LY:" + row.reference) && !inMonthly.has(row.reference));
+          // Booked from the CSV (`LY:OR-…`) counts as booked when the content matches.
+          const byContent = await contentBookedReferences({ api, journals,
+            target: { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) },
+            trades: early.map(row => ({
+              reference: row.reference, date: parseLightyearDate(row.date), side: row.type as "Buy" | "Sell", quantity: row.quantity, ticker: row.ticker,
+              brokerCents: row.ccy !== "EUR" ? undefined : Math.round((row.type === "Buy" ? -row.gross_amount : row.net_amount) * 100) })) });
+          const earlyTrades = early.filter(row => !byContent.has(row.reference));
+          if (earlyTrades.length) {
+            return { error: planErrorResult("lightyear_cost_basis_review", `${earlyTrades.length} trade(s) filled before ${from} settled inside this window (${
+              earlyTrades.map(row => `${parseLightyearDate(row.date)} ${row.type} ${row.ticker}`).join("; ")}) and are not booked yet. Opening lots as of the day before the window do not cover them, so nothing is booked. Book them from the Account Statement CSV or with a window and opening lots that include their fill day.`) };
+          }
+          perTradeRows = perTradeRows!.filter(row => parseLightyearDate(row.date) >= from).map((row, row_index) => ({ ...row, row_index }));
+        }
         const rows = activity ? (mcpPerTrade ? perTradeRows! : activity.rows) : parseAccountStatement(statementSnapshot!.text());
         const path = statementSnapshot?.canonicalPath();
         const digest = activity?.evidence.activity_sha256 ?? statementSnapshot!.identity.digest_sha256;
@@ -2538,6 +2588,19 @@ export function registerLightyearTools(
         const failure = activity ? undefined : activityFailure(mcp_activity);
         return planErrorResult("lightyear_activity_review", (failure ? `${failure.code}: ${failure.reason} ` : "") +
           "For income from MCP pass reconciled pages read through today UTC (booked_through = today), a closed month or a from/through window ending yesterday at the latest, and lightyear_account. Omit files and fx_source ecb; non-EUR income needs the Account Statement CSV. " + activityHelp);
+      }
+      // Month form: income dated before the month that settled in it is not in
+      // this month's rows. Unless it is already booked from MCP, refuse rather
+      // than leave it out; a from/through window that includes its day keeps it
+      // in scope with the usual duplicate and other-source checks.
+      if (activity?.earlyIncome.length) {
+        const numbers = new Set((await api.journals.listAll()).filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim()));
+        const open = activity.earlyIncome.filter(item => !numbers.has("LY:" + item.reference));
+        if (open.length) {
+          return planErrorResult("lightyear_activity_review", `${open.map(item => `${item.reference} ${item.type} ${item.ccy} ${(item.cents / 100).toFixed(2)} dated ${item.date} (UTC)`).join("; ")}: ` +
+            `income dated before ${activity.period.from} that settled in this month, so it is not in this month's rows and no journal books it yet. Nothing is booked. ` +
+            `Book this income with a from/through window that starts on or before ${open.map(item => item.date).sort()[0]} (it keeps such rows in scope and skips what is already booked), or from the Account Statement CSV.`);
+        }
       }
       const statementSource = activity ? undefined : fileInputSource(file_path, file_ref);
       const fxSource: LightyearFxSource = fx_source ?? "statement";

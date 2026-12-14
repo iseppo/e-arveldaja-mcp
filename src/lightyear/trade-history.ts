@@ -76,6 +76,13 @@ function historyRefs(row: TradeHistoryRow): string[] {
     ...(row.mixed_summary ? mixedRefs(row.mixed_summary) : row.monthly_summary?.rows.map(r => r.reference) ?? [])];
 }
 
+/** Order references inside each saved monthly or mixed-month journal, keyed by its reference (`MONTH:<account>:<month>`). */
+export function monthlyMembers(rows: readonly TradeHistoryRow[]): Map<string, Set<string>> {
+  const members = new Map<string, Set<string>>();
+  for (const row of rows) if (row.kind === "Mixed" || row.kind === "Monthly") members.set(row.reference, new Set(historyRefs(row)));
+  return members;
+}
+
 function validCheckpoint(row: TradeHistoryRow, point: PositionCheckpoint): boolean {
   const cost = row.cost_basis ?? row.mixed_summary?.rows.find(r => r.cost_basis)?.cost_basis;
   return !!cost && cost.method === point.method && cost.as_of === point.as_of &&
@@ -151,8 +158,10 @@ export function orderRefs(command: TradeClaim): Set<string> {
 
 /** Free per-trade claims whose journal RIK proves deleted: a GET answering
  * 404 / 409 "No such object.", or a readback with is_deleted. A read error, a
- * pooled (USD) order and any monthly, mixed, linked or checkpoint row keep their
- * claim, so the history hold still fails closed. Returns one note per freed row. */
+ * pooled (USD) order and any monthly, mixed, linked, checkpoint or cost_basis row
+ * keep their claim, so the history hold still fails closed: a cost_basis row is
+ * part of a reconciled position ledger even when the checkpoint sits on a later
+ * row of its batch. Returns one note per freed row. */
 export async function releaseDeletedTradeClaims(
   commands: readonly TradeClaim[], pool: UsdPoolStore, get: (id: number) => Promise<Journal>,
 ): Promise<string[]> {
@@ -173,7 +182,7 @@ export async function releaseDeletedTradeClaims(
   const notes: string[] = [];
   for (const row of history) {
     if ((row.kind !== "Buy" && row.kind !== "Sell") || row.journal_id === null || row.monthly_summary || row.mixed_summary ||
-        row.conversion_reference || row.position_checkpoint || pooled.has(row.reference) || !creating.has(row.reference)) continue;
+        row.conversion_reference || row.position_checkpoint || row.cost_basis || pooled.has(row.reference) || !creating.has(row.reference)) continue;
     let deleted = false;
     try {
       const journal = await get(row.journal_id);

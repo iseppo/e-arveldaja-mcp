@@ -151,11 +151,9 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
       .map(d => ({ row_index: d.row_index, reference: d.reference, date: d.date, net_eur: d.net_eur, bookable: isBookableDistribution(d),
         type: d.type, ticker: d.ticker, isin: d.isin })),
   });
-  const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference)).map(d => {
-    const ids = otherSource.get(d.row_index);
-    return ids ? { ...d, fx_review_reason: { code: "lightyear_other_source_journal" as const,
-      message: `${fxReason("lightyear_other_source_journal").message} Candidate journal id(s): ${ids.join(", ")}.` } } : d;
-  });
+  // The candidate ids go to candidate_journal_ids (result row, warning and plan fingerprint).
+  const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference))
+    .map(d => otherSource.has(d.row_index) ? { ...d, fx_review_reason: fxReason("lightyear_other_source_journal") } : d);
   const pool = await routeDistributionPool({ api, journals: guard.journals, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });
   const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(pool.distributions
     .filter(d => !pool.poolEvents.has(d.row_index) && isBookableDistribution(d))
@@ -173,7 +171,7 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   );
   const projection = computeDistributionsProjection({
     distributions, existing, conflictedRefs,
-    legacyCandidates: legacy.candidates, ownRefCandidates, legacyCheckIncomplete: legacy.incomplete, seedWarnings: input.warnings,
+    legacyCandidates: legacy.candidates, ownRefCandidates, legacyCheckIncomplete: legacy.incomplete, otherSourceCandidates: otherSource, seedWarnings: input.warnings,
     ...accounts, poolEvents: pool.poolEvents,
   });
   return { projection, guard };
