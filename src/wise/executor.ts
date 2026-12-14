@@ -36,7 +36,10 @@ import type { ReviewedActivity } from "./activity.js";
 import { createBankTransaction } from "../bank-transaction-create.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
 import { isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
-import { BookingGuard } from "../booking-guard.js";
+import { BookingGuard, companyLedgerLockScope } from "../booking-guard.js";
+import { withOwnedFileLock } from "../file-lock.js";
+import { tmpdir } from "node:os";
+import { resolve as resolvePath } from "node:path";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { buildBankDimensionCandidates } from "../resolution/bank-account-resolution.js";
 import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
@@ -134,17 +137,36 @@ const WISE_MAX_FILE_SIZE = 10 * 1024 * 1024;
 // windows. Kept module-level (not per-instance) exactly as before.
 const wiseExecutionLocks = new Map<string, Promise<void>>();
 
-async function acquireWiseExecutionLock(connectionFingerprint: string): Promise<() => void> {
-  const previous = wiseExecutionLocks.get(connectionFingerprint) ?? Promise.resolve();
+async function acquireWiseExecutionLock(key: string): Promise<() => Promise<void>> {
+  const previous = wiseExecutionLocks.get(key) ?? Promise.resolve();
   let releaseGate!: () => void;
   const gate = new Promise<void>(resolve => { releaseGate = resolve; });
   const tail = previous.then(() => gate);
-  wiseExecutionLocks.set(connectionFingerprint, tail);
+  wiseExecutionLocks.set(key, tail);
   await previous;
-  return () => {
+  const releaseQueue = () => {
     releaseGate();
-    if (wiseExecutionLocks.get(connectionFingerprint) === tail) wiseExecutionLocks.delete(connectionFingerprint);
+    if (wiseExecutionLocks.get(key) === tail) wiseExecutionLocks.delete(key);
   };
+  // Another process (a second MCP client of the same company) waits on the file.
+  const lockPath = resolvePath(
+    process.env.EARVELDAJA_LOCK_DIR ?? resolvePath(tmpdir(), "e-arveldaja-mcp-locks"),
+    `${createHash("sha256").update(key).digest("hex")}.lock`,
+  );
+  try {
+    return await new Promise<() => Promise<void>>((acquired, failed) => {
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const done = withOwnedFileLock(lockPath, async () => {
+        acquired(async () => { release(); await done.catch(() => undefined); releaseQueue(); });
+        await held;
+      }, { timeoutMs: 30_000, pollMs: 25 });
+      done.catch(failed);
+    });
+  } catch (error) {
+    releaseQueue();
+    throw error;
+  }
 }
 
 /** What to do with an own-transfer Wise row left in PROJECT. When a
@@ -462,6 +484,8 @@ async function runWiseImport(
   executeRequested: boolean,
   storedWisePlan: StoredExecutionPlan | undefined,
   mintPlanHandle = true,
+  /** Execute: the company ledger lock scope (companyLedgerLockScope), resolved before the plan was consumed. */
+  lockScope?: string,
 ): Promise<WiseRunResult> {
   const {
     source,
@@ -1188,7 +1212,10 @@ async function runWiseImport(
   const interAccountResults: WiseInterAccountResult[] = [];
 
   if (executeRequested) {
-    const releaseExecutionLock = await acquireWiseExecutionLock(api.transactions.connectionFingerprint);
+    // Per company (not per credential) and Wise dimension, across processes:
+    // the in-process queue plus a file lock, like the CAMT row lock.
+    const scope = lockScope ?? api.transactions.connectionFingerprint;
+    const releaseExecutionLock = await acquireWiseExecutionLock(`${scope}\0wise\0${accounts_dimensions_id}`);
     try {
       created.splice(0, created.length);
       const runtimeIds = new Map<string, number>();
@@ -1847,7 +1874,7 @@ async function runWiseImport(
         }
       }
     } finally {
-      releaseExecutionLock();
+      await releaseExecutionLock();
     }
   }
 
@@ -1930,6 +1957,14 @@ export async function executeWiseImport(
   if (typeof planHandle !== "string" || planHandle.length === 0) {
     return { ok: false, failure: { kind: "plan_handle_required" } };
   }
+  // Resolved before the plan is consumed: a failed company lookup leaves the
+  // reviewed plan usable for the retry.
+  let lockScope: string;
+  try {
+    lockScope = await companyLedgerLockScope(api);
+  } catch (error) {
+    return { ok: false, failure: { kind: "plan_store_error", code: "company_identity_unavailable", message: (error as Error).message } };
+  }
   let storedWisePlan: StoredExecutionPlan;
   try {
     storedWisePlan = runtimeSafetyContext.planStore.consume(planHandle, WISE_PLAN_DOMAIN);
@@ -1937,5 +1972,5 @@ export async function executeWiseImport(
     if (error instanceof PlanStoreError) return { ok: false, failure: { kind: "plan_store_error", code: error.code, message: error.message } };
     throw error;
   }
-  return runWiseImport(api, runtimeSafetyContext, input, true, storedWisePlan);
+  return runWiseImport(api, runtimeSafetyContext, input, true, storedWisePlan, true, lockScope);
 }

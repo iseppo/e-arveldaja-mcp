@@ -44,7 +44,10 @@ vi.mock("../wise/projection.js", async (importOriginal) => {
 const wrapped = (text: string): RegExp =>
   new RegExp(`^<<UNTRUSTED_OCR_START:[0-9a-f]+>>\\n${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n<<UNTRUSTED_OCR_END:[0-9a-f]+>>$`);
 
-vi.mock("fs/promises", () => ({
+// readFile serves the fake-path fixtures; the rest stays real (the execute
+// lock writes its lock file).
+vi.mock("fs/promises", async (importOriginal) => ({
+  ...await importOriginal<typeof import("fs/promises")>(),
   readFile: vi.fn(),
 }));
 

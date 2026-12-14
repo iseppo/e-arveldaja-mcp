@@ -43,6 +43,7 @@ function setup() {
       ]),
       getBankAccounts: vi.fn().mockResolvedValue([{ accounts_dimensions_id: 5, account_name_est: "Wise EUR" }]),
       getInvoiceInfo: vi.fn().mockResolvedValue({}),
+      getVatInfo: vi.fn().mockResolvedValue({}),
     },
     journals: { listAllWithPostings: vi.fn().mockResolvedValue([]) },
     transactions: {

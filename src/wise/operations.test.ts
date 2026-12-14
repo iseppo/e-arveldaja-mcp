@@ -523,6 +523,46 @@ describe("WiseOperations", () => {
     expect(api.transactions.create).not.toHaveBeenCalled();
   });
 
+  it("serializes executes of two credentials of the same company (R1-B2)", async () => {
+    const first = setup();
+    const second = setup();
+    second.api.transactions.connectionFingerprint = "wise-ops-test-other-key";
+    for (const env of [first, second]) env.api.readonly.getVatInfo.mockResolvedValue({ tax_refnumber: "12345678" });
+    const source = inline(oneRowCsv());
+    const approved = async (env: ReturnType<typeof setup>) => {
+      const dry = await env.operations.prepare(baseInput(source));
+      if (!dry.ok) throw new Error("dry run failed");
+      return { ...baseInput(source), approvedCommandDigest: dry.value.approvedCommandDigest, planHandle: dry.value.planHandle };
+    };
+    const [firstInput, secondInput] = [await approved(first), await approved(second)];
+    let releaseFirst!: () => void;
+    const firstCreateHeld = new Promise<void>(resolve => { releaseFirst = resolve; });
+    first.api.transactions.create.mockImplementationOnce(async () => {
+      await firstCreateHeld;
+      return { created_object_id: 9001 };
+    });
+    const firstRun = first.operations.execute(firstInput);
+    await vi.waitFor(() => expect(first.api.transactions.create).toHaveBeenCalled());
+    const secondRun = second.operations.execute(secondInput);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(second.api.transactions.create).not.toHaveBeenCalled();
+    releaseFirst();
+    await firstRun;
+    await secondRun;
+    expect(second.api.transactions.create).toHaveBeenCalled();
+  });
+
+  it("a failed company lookup refuses the execute before the plan is consumed (R1-B2)", async () => {
+    const { api, operations } = setup();
+    const source = inline(oneRowCsv());
+    const dry = await operations.prepare(baseInput(source));
+    if (!dry.ok) throw new Error("dry run failed");
+    const input = { ...baseInput(source), approvedCommandDigest: dry.value.approvedCommandDigest, planHandle: dry.value.planHandle };
+    api.readonly.getVatInfo.mockRejectedValueOnce(new Error("503"));
+    await expect(operations.execute(input)).rejects.toMatchObject({ failure: { kind: "plan_store_error", code: "company_identity_unavailable" } });
+    expect((await operations.execute(input)).ok).toBe(true);
+  });
+
   it("burns the plan handle on consume: a replayed execute is rejected by the store", async () => {
     const { operations } = setup();
     const source = inline(oneRowCsv());

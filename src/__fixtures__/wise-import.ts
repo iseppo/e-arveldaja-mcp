@@ -90,6 +90,7 @@ export function createWiseImportFixture(
         ]),
         getBankAccounts: vi.fn<() => Promise<unknown[]>>().mockResolvedValue(options.bankAccounts ?? [DEFAULT_WISE_BANK_ACCOUNT]),
         getInvoiceInfo: vi.fn<() => Promise<unknown>>().mockResolvedValue(options.invoiceInfo ?? {}),
+        getVatInfo: vi.fn<() => Promise<unknown>>().mockResolvedValue({}),
       },
       journals: {
         listAllWithPostings: vi.fn<() => Promise<readonly unknown[]>>().mockResolvedValue(options.journals ?? []),
