@@ -2080,6 +2080,39 @@ export function registerLightyearTools(
         });
       }
 
+      const monthlyMode = monthly_mixed !== undefined || monthly_eur_buys !== undefined;
+      /** Content check against the other source (per trade) and the recorded booking frequency. */
+      const frequencyCheck = async (projection: TradesProjection, guard: BookingGuard, key: PoolKey | null) => {
+        const frequencyAccount = key?.lightyear_account ?? lightyear_account?.toUpperCase();
+        if (!monthlyMode) {
+          applyCrossSourceOutcome(projection, await crossSourceTradeCheck({
+            api, journals: guard.journals, commands: projection.commands,
+            target: { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) },
+            lightyearAccount: frequencyAccount,
+          }));
+        }
+        if (frequencyAccount) {
+          let history: LightyearBookingFrequencyEntry[];
+          try { history = frequencyStore.history(frequencyAccount); }
+          catch (error) { return planErrorResult("lightyear_booking_frequency_unreadable", error instanceof Error ? error.message : String(error)); }
+          const months = projection.commands.map(command => command.date.slice(0, 7));
+          const mismatch = bookingFrequencyMismatch(history, frequencyAccount, months, monthlyMode ? "monthly" : "per_trade");
+          if (mismatch) return planErrorResult("lightyear_booking_frequency_mismatch", mismatch);
+          projection.bookingFrequency = bookingFrequencyView(history, frequencyAccount, months);
+          if (monthlyMode && months.length) {
+            // Finish a partially booked month with its old frequency: never add
+            // a monthly journal on top of individual entries of the same month.
+            const month = months[0]!;
+            const found = await frequencyJournals({ api, journals: guard.journals, lightyearAccount: frequencyAccount,
+              target: { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) }, fromMonth: month, throughMonth: month });
+            const ids = [...(found.per_trade.get(month) ?? []), ...found.unverified];
+            if (ids.length) return planErrorResult("lightyear_booking_frequency_mismatch",
+              `${month} already has individual Lightyear entries for this broker account (${ids.join(", ")}${found.unverified.length ? "; some could not be read" : ""}). Finish this month with one journal per trade; a monthly journal can start from the next full month.`);
+          }
+        }
+        return undefined;
+      };
+
       const buildTradesProjection = async (bindings: readonly unknown[] = [], frozen?: FrozenFxOutcomes, inLock = false): Promise<{
         register?: MonthlyRegister;
         inspection?: LightyearTradesPayload;
@@ -2121,6 +2154,10 @@ export function registerLightyearTools(
           period, frozen, ecb: deps.ecb, inLock,
           accounts: { investment_account, investment_dimension_id, broker_account, broker_dimension_id, gainAccount, lossAccount, feeAccount, fxAccount },
         });
+        if (monthlyMode) {
+          const issue = await frequencyCheck(projection, guard, keyResolution.key);
+          if (issue) return { error: issue };
+        }
         const error = await reservationFailure(api, projection, isDryRun);
         if (error) return { error };
         const evidence = await transitionEvidence(guard.journals, monthly, id => api.journals.get(id), !!(monthly_mixed || cost_basis || monthly));
@@ -2198,33 +2235,9 @@ export function registerLightyearTools(
         }
         const hold = tradeHistoryHold(projection.commands, evidence, usdPoolStore, { duplicates: projection.duplicates, reporting_method });
         if (hold) return { error: planErrorResult("lightyear_trade_history_review", hold) };
-        const frequencyAccount = keyResolution.key?.lightyear_account ?? lightyear_account?.toUpperCase();
-        const monthlyMode = monthly_mixed !== undefined || monthly_eur_buys !== undefined;
         if (!monthlyMode) {
-          applyCrossSourceOutcome(projection, await crossSourceTradeCheck({
-            api, journals: guard.journals, commands: projection.commands,
-            target: { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) },
-            lightyearAccount: frequencyAccount,
-          }));
-        }
-        if (frequencyAccount) {
-          let history: LightyearBookingFrequencyEntry[];
-          try { history = frequencyStore.history(frequencyAccount); }
-          catch (error) { return { error: planErrorResult("lightyear_booking_frequency_unreadable", error instanceof Error ? error.message : String(error)) }; }
-          const months = projection.commands.map(command => command.date.slice(0, 7));
-          const mismatch = bookingFrequencyMismatch(history, frequencyAccount, months, monthlyMode ? "monthly" : "per_trade");
-          if (mismatch) return { error: planErrorResult("lightyear_booking_frequency_mismatch", mismatch) };
-          projection.bookingFrequency = bookingFrequencyView(history, frequencyAccount, months);
-          if (monthlyMode && months.length) {
-            // Finish a partially booked month with its old frequency: never add
-            // a monthly journal on top of individual entries of the same month.
-            const month = months[0]!;
-            const found = await frequencyJournals({ api, journals: guard.journals, lightyearAccount: frequencyAccount,
-              target: { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) }, fromMonth: month, throughMonth: month });
-            const ids = [...(found.per_trade.get(month) ?? []), ...found.unverified];
-            if (ids.length) return { error: planErrorResult("lightyear_booking_frequency_mismatch",
-              `${month} already has individual Lightyear entries for this broker account (${ids.join(", ")}${found.unverified.length ? "; some could not be read" : ""}). Finish this month with one journal per trade; a monthly journal can start from the next full month.`) };
-          }
+          const issue = await frequencyCheck(projection, guard, keyResolution.key);
+          if (issue) return { error: issue };
         }
         if (mcpPerTrade) {
           projection.mcpHeld = activity!.perTradeHeld;
