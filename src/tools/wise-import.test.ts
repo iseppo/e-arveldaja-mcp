@@ -8449,6 +8449,50 @@ describe("Wise transfer to a third party is imported as an ordinary payment (okt
     }
   });
 
+  describe("with two other banks and no inter_account_dimension_id (live 2026-12-14b W3)", () => {
+    const twoOtherBanks = () => options({
+      accountDimensions: [...configuredTransferDimensions(), { id: 30, accounts_id: 1030, title_est: "Third bank", is_deleted: false }, FEE_DIMENSION],
+      bankAccounts: [...configuredTransferBankAccounts(5, 20, COMPANY, "LHV Own Account"), { accounts_dimensions_id: 30, beneficiary_name: COMPANY }],
+    });
+
+    it("a transfer to a person with no own-account evidence is a plain payment, not an own transfer to hold", async () => {
+      mockedReadFile.mockResolvedValue(buildCsvRows([personOut()]));
+      const setup = setupWiseTool([], undefined, twoOtherBanks());
+      const { dry } = await runApprovedWiseImport(setup, onlyOtherBankArgs);
+
+      expect(commandsOf(dry)).toEqual([["main_create", "TRANSFER-900001"]]);
+      expect(dry.ownership_reviews).toBeUndefined();
+      expect(dry.transfers_treated_as_payments).toEqual([{ wise_id: "TRANSFER-900001", basis: "automatic" }]);
+      expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+    });
+
+    it("a transfer to the company's own name is still held for its counterpart bank", async () => {
+      mockedReadFile.mockResolvedValue(buildCsvRows([personOut({ targetName: COMPANY })]));
+      const setup = setupWiseTool([], undefined, twoOtherBanks());
+      const dry = parseWiseResponse(await setup.handler({ ...onlyOtherBankArgs, execute: false }));
+
+      expect(dry.ownership_reviews).toEqual([expect.objectContaining({ wise_id: "TRANSFER-900001", code: "wise_transfer_dimensions_unverified" })]);
+      expect(dry.execution.commands).toEqual([]);
+    });
+
+    it("a transfer to a person next to a bank row that may be it stays held", async () => {
+      mockedReadFile.mockResolvedValue(buildCsvRows([personOut()]));
+      const lhvRow = {
+        id: 702, status: "PROJECT", is_deleted: false, type: "D", amount: 100, cl_currencies_id: "EUR", date: "2026-10-15",
+        accounts_dimensions_id: 20, bank_account_name: "Indrek Seppo", bank_account_no: null, bank_ref_number: null,
+        description: buildCamtDescriptionWithMetadata("Transfer", {
+          date: "2026-10-15", amount: 100, currency: "EUR", direction: "CRDT",
+          counterparty_name: "Indrek Seppo", counterparty_iban: "EE999999999999999998", bank_reference: "REF702", description: "Transfer",
+        }),
+      };
+      const setup = setupWiseTool([lhvRow], undefined, twoOtherBanks());
+      const dry = parseWiseResponse(await setup.handler({ ...onlyOtherBankArgs, execute: false }));
+
+      expect(dry.ownership_reviews).toEqual([expect.objectContaining({ wise_id: "TRANSFER-900001", evidence_transaction_ids: [702] })]);
+      expect(dry.execution.commands).toEqual([]);
+    });
+  });
+
   it("the ownership review stays when the automatic condition does not hold", async () => {
     const weakLhvEvidence = {
       id: 701, status: "PROJECT", is_deleted: false, type: "C", amount: 100, cl_currencies_id: "EUR", date: "2026-10-15",

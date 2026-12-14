@@ -777,6 +777,21 @@ async function runWiseImport(
         });
         continue;
       }
+      // No inter_account_dimension_id, no own-account evidence of any kind and
+      // an external endpoint that is provably not an own account: a payment to
+      // or from a third party, as with a fallback counterpart below, not an
+      // own transfer to hold.
+      if (inter_account_dimension_id === undefined && resolution !== undefined && "hold" in resolution && !approvedSet.has(row.id) &&
+        resolution.hold.code === "wise_transfer_dimensions_unverified" &&
+        resolution.hold.evidence_transaction_ids.length === 0 &&
+        wiseExternalEndpointIsForeign(row, identityDimensions, ownCompanyIdentity, invoiceInfoSnapshot.invoice_company_name ?? undefined)) {
+        transferDecisions.set(row, {
+          sourceVerified: decision.sourceVerified,
+          targetVerified: decision.targetVerified,
+          externalPayment: "automatic",
+        });
+        continue;
+      }
       if (resolution !== undefined && "hold" in resolution) {
         transferDecisions.set(row, {
           sourceVerified: decision.sourceVerified,
