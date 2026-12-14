@@ -33,7 +33,9 @@ export function afterRegistration(
     transaction_id: id, category: error instanceof MutationIndeterminateError ? "mutation_indeterminate" : "registration_failed",
     register_attempted: true, registration, rollback,
     observed_status: status === "PROJECT" || status === "CONFIRMED" || status === "VOID" ? status : "UNKNOWN",
-    mutation_occurred: !!written, mutation_may_have_occurred: !!written || registration === "unknown",
+    // A lost reply whose readback already shows CONFIRMED must not claim "no mutation".
+    mutation_occurred: !!written || (registration === "unknown" && status === "CONFIRMED"),
+    mutation_may_have_occurred: !!written || registration === "unknown",
     changed_fields: changedFields, known_objects: written ? [{ entity_type: "transaction", entity_id: id, outcome: "updated" }] : [],
     client_update: written ? { ...written, outcome: "updated" } : null,
     automatic_retry_forbidden: true, fresh_preview_required: true,

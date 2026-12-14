@@ -187,9 +187,17 @@ it("reads the transaction live even when a concurrent lookup repopulates the cac
   expect(api.dispatch).toHaveBeenCalledOnce();
 });
 
+it("does not report mutation_occurred false when an uncertain confirm reads back CONFIRMED", async () => {
+  const api = fixture(new HttpError("lost", "network", "PATCH", "/transactions/7/register"));
+  api.get.mockReset().mockResolvedValueOnce({ id: 7, status: "PROJECT", amount: 25 }).mockResolvedValueOnce({ id: 7, status: "CONFIRMED" });
+  await expect(api.transactions.confirm(7, distributions)).rejects.toMatchObject({
+    observed_status: "CONFIRMED", mutation_occurred: true, mutation_may_have_occurred: true, automatic_retry_forbidden: true,
+  });
+});
+
 it("discards even the PROJECT observation made after an uncertain registration", async () => {
   const api = fixture(new HttpError("lost", "network", "PATCH", "/transactions/7/register"));
-  await expect(api.transactions.confirm(7, distributions)).rejects.toMatchObject({ observed_status: "PROJECT" });
+  await expect(api.transactions.confirm(7, distributions)).rejects.toMatchObject({ observed_status: "PROJECT", mutation_occurred: false });
   expect(api.get).toHaveBeenCalledTimes(2);
   api.get.mockResolvedValueOnce({ id: 7, status: "CONFIRMED" });
   await expect(api.transactions.get(7)).resolves.toMatchObject({ status: "CONFIRMED" });
