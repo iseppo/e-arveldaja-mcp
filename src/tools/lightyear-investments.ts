@@ -174,7 +174,7 @@ import { dayBefore } from "../financial-period.js";
 import { groupMonthlyBuys, monthEnd, monthlyBuysSchema, monthlySummary, type MonthlySummary } from "../lightyear/monthly-buys.js";
 import { inspectMonthlyDuplicate, monthlyTitlesMatch, readMonthlyJournal } from "../lightyear/monthly-inspection.js";
 import { reserveMonthlyEvents } from "../lightyear/monthly-mixed-events.js";
-import { bindPriorHistory, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { bindPriorHistory, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, releaseDeletedTradeClaims, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { planLightyearDistributions } from "../lightyear/distribution-planner.js";
 import { distributionsFingerprint, distributionsReviewCommands } from "../lightyear/distribution-review.js";
@@ -2347,6 +2347,8 @@ export function registerLightyearTools(
             return { error: planErrorResult("lightyear_trade_history_review", USD_POOL_REVIEW_MESSAGES.usd_pool_unavailable) };
           }
         }
+        // A per-trade journal deleted in e-arveldaja must not block its order forever.
+        projection.warnings.push(...await releaseDeletedTradeClaims(projection.commands, usdPoolStore, id => api.journals.get(id)));
         const hold = tradeHistoryHold(projection.commands, evidence, usdPoolStore, { duplicates: projection.duplicates, reporting_method });
         if (hold) return { error: planErrorResult("lightyear_trade_history_review", hold) };
         if (!monthlyMode) {

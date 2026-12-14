@@ -259,3 +259,43 @@ describe("Lightyear monthly EUR buys", () => {
     expect(env.create).toHaveBeenCalledOnce();
   });
 });
+
+describe("Lightyear per-trade journal deleted in e-arveldaja", () => {
+  const failRead = (env: ReturnType<typeof tool>, error: unknown) =>
+    env.api.journals.get.mockImplementation(async (id: number) => {
+      if (id === 9001) throw error;
+      return env.ledger.get(id)!;
+    });
+
+  it("keeps the claim on a read error and names it, then frees it once RIK answers No such object", async () => {
+    const env = tool();
+    await env.book({});
+    expect(env.created.map(j => j.document_number)).toEqual(["LY:OR-ONE", "LY:OR-TWO"]);
+    env.ledger.delete(9001);
+    failRead(env, new HttpError("timeout", "network", "GET", "/journals/9001"));
+    const held = (await env.run({ dry_run: true })).payload as unknown as { category?: string; error?: string };
+    expect(held.category).toBe("lightyear_trade_history_review");
+    expect(held.error).toMatch(/OR-ONE[^,]*\(journal 9001\)/);
+    expect(tradeHistory.read()?.map(row => row.reference)).toEqual(["OR-ONE", "OR-TWO"]);
+
+    failRead(env, new HttpError("conflict", 409, "GET", "/journals/9001", { upstream_not_found: true }));
+    const dry = (await env.run({ dry_run: true })).payload;
+    expect(dry.plan_handle).toBeDefined();
+    expect(dry.warnings?.join(" ")).toMatch(/OR-ONE[\s\S]*journal 9001 was deleted/);
+    expect(tradeHistory.read()?.map(row => row.reference)).toEqual(["OR-TWO"]);
+    await env.run({ dry_run: false, plan_handle: dry.plan_handle });
+    expect(env.created.map(j => j.document_number)).toEqual(["LY:OR-ONE", "LY:OR-TWO", "LY:OR-ONE"]);
+  });
+
+  it("frees the claim when the journal reads back is_deleted, but not while it exists", async () => {
+    const env = tool();
+    await env.book({});
+    const before = (await env.run({ dry_run: true })).payload;
+    expect(before.created).toBe(0);
+    expect(tradeHistory.read()).toHaveLength(2);
+    env.ledger.set(9001, { ...env.ledger.get(9001)!, is_deleted: true });
+    const dry = (await env.run({ dry_run: true })).payload;
+    expect(dry.created).toBe(1);
+    expect(tradeHistory.read()?.map(row => row.reference)).toEqual(["OR-TWO"]);
+  });
+});

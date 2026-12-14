@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { LockBusyError } from "../file-lock.js";
+import { isNotFoundHttpError } from "../http-client.js";
+import { sandboxExternalText } from "../external-text-renderer.js";
 import { isStrictDate } from "../strict-date.js";
 import { mixedEventsMatch } from "./mixed-event-integrity.js";
 import type { Journal } from "../types/api.js";
@@ -145,6 +147,46 @@ export interface TradeClaim {
 export function orderRefs(command: TradeClaim): Set<string> {
   return new Set([command.reference, ...(command.conversion_reference ? [command.conversion_reference] : []),
     ...(command.mixed ? mixedRefs(command.mixed.summary) : command.monthly?.rows.map(r => r.reference) ?? [])]);
+}
+
+/** Free per-trade claims whose journal RIK proves deleted: a GET answering
+ * 404 / 409 "No such object.", or a readback with is_deleted. A read error, a
+ * pooled (USD) order and any monthly, mixed, linked or checkpoint row keep their
+ * claim, so the history hold still fails closed. Returns one note per freed row. */
+export async function releaseDeletedTradeClaims(
+  commands: readonly TradeClaim[], pool: UsdPoolStore, get: (id: number) => Promise<Journal>,
+): Promise<string[]> {
+  const creating = new Set(commands.flatMap(command => [...orderRefs(command)]));
+  if (!creating.size) return [];
+  let history: TradeHistoryRow[] | null;
+  let records;
+  try {
+    tradeHistory.reset();
+    history = tradeHistory.read();
+    pool.reset();
+    records = pool.read();
+  } catch {
+    return [];
+  }
+  if (!history || !records) return [];
+  const pooled = new Set(records.flatMap(record => record.record === "event" ? [record.ref] : []));
+  const notes: string[] = [];
+  for (const row of history) {
+    if ((row.kind !== "Buy" && row.kind !== "Sell") || row.journal_id === null || row.monthly_summary || row.mixed_summary ||
+        row.conversion_reference || row.position_checkpoint || pooled.has(row.reference) || !creating.has(row.reference)) continue;
+    let deleted = false;
+    try {
+      const journal = await get(row.journal_id);
+      deleted = journal?.id === row.journal_id && journal.is_deleted === true;
+    } catch (error) {
+      deleted = isNotFoundHttpError(error);
+    }
+    if (!deleted) continue;
+    // Only the unchanged row may go: a concurrent rebooking keeps its new claim.
+    if (!tradeHistory.removeIf([row.reference], own => own.some(saved => isDeepStrictEqual(saved, row)))) continue;
+    notes.push(`Released the local Lightyear history row for ${sandboxExternalText("LY:" + row.reference)}: its journal ${row.journal_id} was deleted in e-arveldaja, so the order can be booked again.`);
+  }
+  return notes;
 }
 
 export const POOL_HISTORY_UNAVAILABLE = "Lightyear USD pool history is unavailable. Restore the company history and repeat the preview.";
@@ -340,7 +382,12 @@ export function tradeHistoryHold(
     }
   }
   const methods = new Map(history.filter(h => (h.kind === "Buy" || h.kind === "Sell") && h.journal_id).map(h => [h.journal_id, h.reporting_method]));
-  if (history.some(h => historyRefs(h).some(ref => creating.has(ref)))) return overlap;
+  const claimed = history.filter(h => historyRefs(h).some(ref => creating.has(ref)));
+  if (claimed.length) {
+    return overlap + " Already recorded: " + claimed.map(h => sandboxExternalText("LY:" + h.reference) +
+      (h.journal_id === null ? " (no journal id: unresolved attempt)" : " (journal " + h.journal_id + ")")).join(", ") +
+      ". Check each journal with get_journal. Only a per-trade journal that e-arveldaja reports deleted frees its order on the next preview; a failed read keeps the hold.";
+  }
   for (const h of history) {
     if (h.kind === "Distribution") continue;
     if (h.kind === "Sell" && h.cost_basis && !review?.created?.has(h.journal_id ?? 0) && members.some(m => m.tradeType === "Buy" &&
