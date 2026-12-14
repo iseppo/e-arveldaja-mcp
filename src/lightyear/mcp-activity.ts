@@ -67,7 +67,10 @@ function readActivity(input: unknown) {
   requireEvidence(parseStrictMonth(data.month) && isStrictDate(data.booked_through));
   const from = data.month + "-01", to = monthEnd(data.month);
   const todayUtc = new Date().toISOString().slice(0, 10);
-  requireEvidence(data.booked_through >= to);
+  if (data.booked_through < to) {
+    throw new ActivityCheckError("month_not_closed",
+      `booked_through ${data.booked_through} is before the month end ${to}. A month can be read only once it has ended: the first allowed booked_through is ${to}, on or after that UTC date.`);
+  }
   if (data.booked_through > todayUtc) {
     throw new ActivityCheckError("booked_through_after_today_utc",
       `booked_through ${data.booked_through} is after today's UTC date ${todayUtc}; Lightyear dates are UTC.`);

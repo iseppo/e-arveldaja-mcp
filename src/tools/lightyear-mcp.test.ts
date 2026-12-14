@@ -124,6 +124,19 @@ describe("host supplied Lightyear activity", () => {
     expect(String(result.payload.error)).toContain(`booked_through ${tomorrow} is after today's UTC date ${today}`);
   });
 
+  it("names a booked_through before the month end as month_not_closed (F1)", async () => {
+    const open = { ...activity(), booked_through: "2026-02-27" };
+    expect(parseActivity(open)).toBeUndefined();
+    expect(activityFailure(open)).toEqual({
+      code: "month_not_closed",
+      reason: "booked_through 2026-02-27 is before the month end 2026-02-28. A month can be read only once it has ended: the first allowed booked_through is 2026-02-28, on or after that UTC date.",
+    });
+    const parser = setupPoolTool<Record<string, unknown>>("parse_lightyear_statement", { file_path: undefined });
+    const result = await parser.run({ mcp_activity: open });
+    expect(result.payload).toMatchObject({ code: "month_not_closed" });
+    expect(String(result.payload.error)).toContain("first allowed booked_through is 2026-02-28");
+  });
+
   it("uses execution time for review and requires CSV for a retained USD purchase",async () => {
     const mcp_activity = activity([fill("USD")],"USD");
     const parser = setupPoolTool<{mcp_activity:NonNullable<ReturnType<typeof parseActivity>>["evidence"]}>("parse_lightyear_statement",{file_path:undefined});
