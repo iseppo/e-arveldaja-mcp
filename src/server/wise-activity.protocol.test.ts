@@ -65,6 +65,40 @@ describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed W
     }
   });
 
+  it("returns the FX-at-reconciliation note for a fileless foreign card payment of a foreign invoice", async () => {
+    const { api, runtimeSafetyContext } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    Object.assign(api, { purchaseInvoices: { listAll: vi.fn().mockResolvedValue([{
+      id: 61, number: "USD-61", client_name: "Store", create_date: "2026-03-02", status: "CONFIRMED",
+      cl_currencies_id: "USD", gross_price: 20, base_gross_price: 18.52,
+    }]) } });
+    const card = {
+      id: "fx1=", type: "CARD_PAYMENT", resource: { type: "CARD_TRANSACTION", id: "201" },
+      title: "<strong>Store</strong>", status: "COMPLETED", primaryAmount: "20 USD", secondaryAmount: "18.64 EUR",
+      visibleOn: "2026-03-02T00:00:00Z",
+      verified: { wise_id: "CARD_TRANSACTION-201", direction: "OUT", amount_eur: "18.64", booking_date: "2026-03-02",
+        counterparty: "Store", foreign_card_payment_settled_in_eur: true, foreign_amount: "20.00", foreign_currency: "USD" },
+    };
+    const wiseActivity = { ...selection(), outgoingIds: ["fx1="], activities: [card] };
+    const server = new McpServer({ name: "test", version: "1" });
+    const register = name === "process_bank_input" ? registerProcessBankInputTool : registerWiseImportTools;
+    register(server, api as never, runtimeSafetyContext);
+    const client = new Client({ name: "test", version: "1" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), server.connect(st)]);
+    try {
+      const result = await client.callTool({ name, arguments: { accounts_dimensions_id: 5, wise_activity: wiseActivity } });
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      const payload = parseToolPayload<WiseActivityPayload>((result.content as Array<{text: string}>)[0]!.text);
+      expect(payload.drafts).toMatchObject([{ wise_id: "CARD_TRANSACTION-201", amount_eur: 18.64 }]);
+      expect(payload.foreign_invoice_notes).toEqual([{ wise_id: "CARD_TRANSACTION-201", invoice_id: 61,
+        message: expect.stringContaining("rule foreign_amount_exact") }]);
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    } finally {
+      await Promise.allSettled([client.close(), server.close()]);
+    }
+  });
+
   it("holds unsupported rows, binds the entire selection, and creates only an approved draft once", async () => {
     const server = new McpServer({ name: "test", version: "1" });
     const create = vi.fn().mockResolvedValue({ created_object_id: 9001 });

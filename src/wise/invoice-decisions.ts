@@ -71,7 +71,8 @@ export function decideWiseInvoiceFixes(
       // Preserve the open sub-cent window. Allow for subtraction error at
       // the boundary (10.01 - 10 can be just below one cent).
       const roundingError = Number.EPSILON * Math.max(Math.abs(invGross), targetAmount, 1);
-      if (isForeignCardPayment && invCurrency === targetCurrency &&
+      // Reconciliation never settles a partially paid invoice at its foreign amount.
+      if (isForeignCardPayment && invCurrency === targetCurrency && inv.payment_status !== "PARTIALLY_PAID" &&
           Math.abs(invGross - targetAmount) + roundingError < 0.01) {
         foreignInvoiceNotes.push({
           row_index: row.rowIndex,

@@ -3134,8 +3134,9 @@ describe("wise import tool", () => {
       expect(result.invoice_currency_fixes).toBeUndefined();
       const note = result.foreign_invoice_notes![0]!;
       note.message = label(note.message, number, "Wise payment M04-ADVICE of 90.00 EUR matches the 100.00 USD of purchase invoice ID 741 ",
-        ". The invoice keeps its ECB rate and its EUR base 95.00; nothing on it is changed. Once the row is imported, "
-        + "reconcile_bank_transactions books the difference to the EUR paid as exchange difference (rule foreign_amount_exact).");
+        ". The invoice keeps its ECB rate and its EUR base 95.00; nothing on it is changed. A row imported from the Wise CSV is not settled automatically at the foreign amount "
+        + "(rule foreign_amount_exact covers only fileless reviewed drafts): after the import, link the payment to this invoice with the owner "
+        + "and book the difference to the EUR paid as exchange difference.");
       const order = orderedCalls({
         dimensions: api.readonly.getAccountDimensions, banks: api.readonly.getBankAccounts,
         transactions: api.transactions.listAll, invoices: api.purchaseInvoices!.listAll,
@@ -4681,7 +4682,7 @@ describe("wise import tool", () => {
       const purchaseInvoiceUpdate = vi.fn().mockResolvedValue({});
       const { handler } = setupWiseTool([], undefined, {
         purchaseInvoices: [{
-          id: 700, status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+          id: 700, status: "CONFIRMED", payment_status: "",
           number: "USD-700", client_name: "OpenAI",
           cl_currencies_id: "USD", gross_price: 20,
           base_gross_price: 17.10, currency_rate: 1.169591,
@@ -4704,7 +4705,7 @@ describe("wise import tool", () => {
       expect(payload.foreign_invoice_notes).toEqual([{
         wise_id: "usd-2026-05-01",
         invoice_id: 700,
-        message: expect.stringMatching(/17\.07 EUR matches the 20\.00 USD .*keeps its ECB rate and its EUR base 17\.10.*reconcile_bank_transactions.*foreign_amount_exact/s),
+        message: expect.stringMatching(/17\.07 EUR matches the 20\.00 USD .*keeps its ECB rate and its EUR base 17\.10.*not settled automatically.*foreign_amount_exact covers only fileless reviewed drafts/s),
       }]);
       expect(purchaseInvoiceUpdate).not.toHaveBeenCalled();
     });
@@ -4714,7 +4715,7 @@ describe("wise import tool", () => {
       const purchaseInvoiceUpdate = vi.fn().mockResolvedValue({});
       const { handler } = setupWiseTool([], undefined, {
         purchaseInvoices: [{
-          id: 701, status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+          id: 701, status: "CONFIRMED", payment_status: "",
           number: "USD-701", client_name: "OpenAI",
           cl_currencies_id: "USD", gross_price: 20,
           base_gross_price: 17.10, currency_rate: 1.169591,
@@ -4734,6 +4735,28 @@ describe("wise import tool", () => {
       expect(payload.execution.commands.map(command => command.action)).toEqual(["main_create"]);
       expect(payload.invoice_currency_fixes).toBeUndefined();
       expect(payload.foreign_invoice_notes).toEqual([expect.objectContaining({ invoice_id: 701 })]);
+    });
+
+    it("gives no reconciliation note for a partially paid foreign invoice (foreign_amount_exact skips it)", async () => {
+      mockedReadFile.mockResolvedValue(usdRow("17.07", "20", "OpenAI", "2026-05-01"));
+      const { handler } = setupWiseTool([], undefined, {
+        purchaseInvoices: [{
+          id: 705, status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+          number: "USD-705", client_name: "OpenAI",
+          cl_currencies_id: "USD", gross_price: 20,
+          base_gross_price: 17.10, currency_rate: 1.169591,
+          create_date: "2026-05-01",
+        }],
+      });
+
+      const payload = parseToolPayload<WiseImportFullPayload>((await handler({
+        file_path: "/tmp/wise.csv",
+        accounts_dimensions_id: 5,
+        fee_account_dimensions_id: 9,
+      })).content[0]!.text);
+
+      expect(payload.foreign_invoice_notes).toBeUndefined();
+      expect(payload.invoice_currency_fixes).toBeUndefined();
     });
 
     it("skips when invoice already carries the Wise rate (idempotent re-import)", async () => {
@@ -4768,13 +4791,13 @@ describe("wise import tool", () => {
       const { handler } = setupWiseTool([], undefined, {
         purchaseInvoices: [
           {
-            id: 703, status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+            id: 703, status: "CONFIRMED", payment_status: "",
             number: "USD-703-A", client_name: "OpenAI",
             cl_currencies_id: "USD", gross_price: 20,
             base_gross_price: 17.10, create_date: "2026-05-01",
           },
           {
-            id: 704, status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+            id: 704, status: "CONFIRMED", payment_status: "",
             number: "USD-703-B", client_name: "OpenAI",
             cl_currencies_id: "USD", gross_price: 20,
             base_gross_price: 17.10, create_date: "2026-05-02",
