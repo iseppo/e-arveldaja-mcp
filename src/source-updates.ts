@@ -1,5 +1,6 @@
 import { isLhvIban } from "./lhv/lhv-tip.js";
 import { todayInTallinn } from "./local-date.js";
+import { effectiveLightyearBookingFrequency, getLightyearBookingFrequencyHistory } from "./accounting-rules.js";
 import { isMcpReference } from "./lightyear/cross-source.js";
 import { tradeHistory } from "./lightyear/trade-history.js";
 import { defaultUsdPoolStore } from "./lightyear/usd-pool.js";
@@ -35,11 +36,15 @@ export interface LightyearSourceAccount {
   booked_through?: string;
   /** Whether that newest booking was a monthly journal or a per-trade entry. */
   last_booking_style?: "monthly" | "per_trade";
-  /** Monthly style: the first full calendar month after `booked_through`, when that month has already ended. */
+  /**
+   * Monthly frequency for the next period (the recorded setting, else the last booking style): the first full
+   * calendar month after `booked_through`, when that month has already ended (UTC).
+   */
   next_closed_month?: string;
   /**
-   * Per-trade style: the day after `booked_through`, or `booked_through` itself when that booking came from the
-   * Account Statement CSV (Tallinn dates), so the window overlaps it; the duplicate check handles the overlap.
+   * Per-trade frequency for the next period: the day after `booked_through`, or `booked_through` itself when that
+   * per-trade booking came from the Account Statement CSV (Tallinn dates), so the window overlaps it; the duplicate
+   * check handles the overlap. Absent when that day is today UTC or later (nothing closed to book yet).
    */
   next_from?: string;
 }
@@ -141,20 +146,33 @@ function lhvAccounts(
   });
 }
 
-function lightyearAccounts(fileAccounts: readonly string[], today: string): LightyearSourceAccount[] {
+/** The recorded booking frequency of `account` for `month`, when one is readable. */
+function recordedFrequency(account: string, month: string): "monthly" | "per_trade" | undefined {
+  try {
+    return effectiveLightyearBookingFrequency(getLightyearBookingFrequencyHistory(account), month)?.frequency;
+  } catch {
+    return undefined; // optional evidence; the last booking style still applies
+  }
+}
+
+/** `todayUtc`: Lightyear dates and the booking tools' closed-period rules are UTC. */
+function lightyearAccounts(fileAccounts: readonly string[], todayUtc: string): LightyearSourceAccount[] {
   const accounts = new Set(fileAccounts.filter(account => LIGHTYEAR_ACCOUNT.test(account)));
   const latest = new Map<string, { date: string; style: "monthly" | "per_trade"; csv: boolean }>();
   try {
+    tradeHistory.reset(); // another process may have booked since the last read
     for (const row of tradeHistory.read() ?? []) {
       const account = row.lightyear_account;
       if (account === undefined || !LIGHTYEAR_ACCOUNT.test(account)) continue;
       accounts.add(account);
-      if (row.kind === "Distribution") continue; // always booked separately
+      // Income is always booked separately; an unresolved attempt (no journal) books nothing.
+      if (row.kind === "Distribution" || row.journal_id === null) continue;
       const known = latest.get(account);
-      if (known === undefined || row.date > known.date) {
-        latest.set(account, { date: row.date, style: row.kind === "Mixed" || row.kind === "Monthly" ? "monthly" : "per_trade",
-          csv: row.kind === "Mixed" ? row.mixed_summary?.source !== "lightyear_mcp" : row.kind === "Monthly" || !isMcpReference(row.reference) });
-      }
+      const style = row.kind === "Mixed" || row.kind === "Monthly" ? "monthly" : "per_trade";
+      const csv = row.kind === "Mixed" ? row.mixed_summary?.source !== "lightyear_mcp" : row.kind === "Monthly" || !isMcpReference(row.reference);
+      if (known === undefined || row.date > known.date) latest.set(account, { date: row.date, style, csv });
+      // Same day: a CSV booking there keeps the overlap (its Tallinn date can hide a later UTC fill).
+      else if (row.date === known.date && csv && !known.csv) latest.set(account, { ...known, csv: true });
     }
   } catch {
     latest.clear(); // dates are optional; detection still uses the other evidence
@@ -167,15 +185,23 @@ function lightyearAccounts(fileAccounts: readonly string[], today: string): Ligh
   } catch {
     // optional evidence
   }
-  const lastClosedMonth = addMonths(today.slice(0, 7), -1);
+  const lastClosedMonth = addMonths(todayUtc.slice(0, 7), -1);
+  const yesterdayUtc = addDays(todayUtc, -1);
   return [...accounts].sort().map(lightyear_account => {
     const booked = latest.get(lightyear_account);
-    const next = booked === undefined ? undefined : addMonths(booked.date.slice(0, 7), 1);
+    if (booked === undefined) return { lightyear_account };
+    const nextDay = addDays(booked.date, 1);
+    // A recorded change applies from a full month; a partly booked month is finished with its old style.
+    const recorded = nextDay.endsWith("-01") ? recordedFrequency(lightyear_account, nextDay.slice(0, 7)) : undefined;
+    const style = recorded ?? booked.style;
+    const next = nextDay.endsWith("-01") ? nextDay.slice(0, 7) : addMonths(booked.date.slice(0, 7), 1);
+    const from = booked.style === "per_trade" && booked.csv ? booked.date : nextDay;
     return {
       lightyear_account,
-      ...(booked !== undefined ? { booked_through: booked.date, last_booking_style: booked.style } : {}),
-      ...(booked?.style === "monthly" && next !== undefined && next <= lastClosedMonth ? { next_closed_month: next } : {}),
-      ...(booked?.style === "per_trade" ? { next_from: booked.csv ? booked.date : addDays(booked.date, 1) } : {}),
+      booked_through: booked.date,
+      last_booking_style: booked.style,
+      ...(style === "monthly" && next <= lastClosedMonth ? { next_closed_month: next } : {}),
+      ...(style === "per_trade" && from <= yesterdayUtc ? { next_from: from } : {}),
     };
   });
 }
@@ -190,6 +216,7 @@ export async function buildSourceUpdates(
   now: Date = new Date(),
 ): Promise<SourceUpdate[] | undefined> {
   const today = todayInTallinn(now);
+  const todayUtc = now.toISOString().slice(0, 10);
   const updates: SourceUpdate[] = [];
   try {
     const [bankAccounts, accountDimensions] = await Promise.all([
@@ -214,7 +241,7 @@ export async function buildSourceUpdates(
     // A failed bank-account read omits the bank entries; it never fails the inbox.
   }
   if (lightyear !== null) {
-    const accounts = lightyearAccounts(lightyear.fileAccounts, today);
+    const accounts = lightyearAccounts(lightyear.fileAccounts, todayUtc);
     if (accounts.length > 0) {
       updates.push({
         provider: "lightyear", mcp_tools: ["listAccounts", "listActivity"], workflow: "lightyear-booking", workflow_source: "lightyear_mcp",
