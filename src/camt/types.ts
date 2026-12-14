@@ -244,6 +244,12 @@ export interface CamtSkippedRow {
   review_code?: string;
   /** Machine-readable reason for an automatic skip (e.g. `camt_native_import_match`). */
   skip_code?: string;
+  /**
+   * A `cross_source_ambiguous` skip whose one same-key row agrees with it by
+   * identity and is booked by its confirmed registration journal: raised for
+   * review only when the closing balance does not reconcile.
+   */
+  quiet_cross_source?: true;
   /** Review rows only: opaque sha256 leg identity (camtMovementIdentity), so
    * the same leg raised from overlapping statements can be recognised. */
   movement_identity?: string;

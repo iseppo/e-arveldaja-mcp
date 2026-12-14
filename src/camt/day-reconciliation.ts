@@ -2,6 +2,7 @@ import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.j
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { centsKey } from "../money-cents.js";
 import { canonicalRefNumber, REF_NUMBER_MAX_LENGTH } from "../ref-number.js";
+import { normalizeIban } from "../resolution/bank-account-resolution.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import {
   extractCamtDescriptionMetadata,
@@ -56,6 +57,12 @@ export interface CamtCrossSourceAmbiguity {
   readonly ids: number[];
   /** Reason the row cannot safely be counted as booked or created. */
   readonly kind: "key" | "split_entry" | "split_legs" | "after_close" | "opposite_replays" | "possible_duplicate";
+  /**
+   * possible_duplicate only: the one statement entry of its date, amount and
+   * direction agrees by counterparty or text with the one booked row of the
+   * other source (or unmarked), and no other entry's review names that row.
+   */
+  readonly identity_agreed?: true;
 }
 
 export interface CamtCrossSourceResult {
@@ -90,6 +97,10 @@ function isLiveRow(row: Transaction, dimension: number): row is Transaction & { 
 }
 
 /** The statement source a ledger row's marker claims ("lhv", "camt"), or undefined when unmarked. */
+export function transactionStatementSource(row: Transaction): "lhv" | "camt" | undefined {
+  return rowSource(row);
+}
+
 function rowSource(row: Transaction): "lhv" | "camt" | undefined {
   const metadata = extractCamtDescriptionMetadata(row.description);
   if (metadata.source === "lhv") return "lhv";
@@ -152,6 +163,25 @@ function mayProveOtherSource(row: Transaction & { id: number }, entrySource: "lh
   if (!STORED_MARKER_BODY.test(row.description ?? "") && !metadata.entry_sig && !metadata.source_direction && !metadata.poisoned) return true;
   if (metadata.poisoned || metadata.leg !== undefined || !isTrustedCamtDescriptionMetadata(row, metadata)) return false;
   return rowSource(row) !== entrySource;
+}
+
+const IDENTITY_PREFIX_MIN_LENGTH = 16;
+const plainText = (value: string | null | undefined) => (value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+
+/** The entry's counterparty name or IBAN, or its text, equals what the booked row stored. */
+function identityAgrees(entry: ParsedCamtEntry, row: Transaction): boolean {
+  const name = plainText(entry.counterparty_name);
+  if (name && name === plainText(row.bank_account_name)) return true;
+  const iban = normalizeIban(entry.counterparty_iban);
+  if (iban && iban === normalizeIban(row.bank_account_no)) return true;
+  // One source may carry a shorter text than the other (a CAMT export cut a
+  // card text the LHV MCP lists whole): a long enough prefix still agrees.
+  const text = plainText(markerSafeDescription(entry.description));
+  const stored = plainText(stripCamtDescriptionMetadata(row.description ?? undefined));
+  if (text === "" || stored === "") return false;
+  if (text === stored) return true;
+  const [shorter, longer] = text.length < stored.length ? [text, stored] : [stored, text];
+  return shorter.length >= IDENTITY_PREFIX_MIN_LENGTH && longer.startsWith(shorter);
 }
 
 function normalizeReference(value: string | null | undefined): string {
@@ -298,12 +328,22 @@ export function findCrossSourceMatches(input: {
       for (const [entry, rows] of overlaps) ambiguous.set(entry, { ids: rows, kind: "opposite_replays" });
     }
   }
-  // An LHV row the exact match did not prove is never created while the books
-  // hold a row of its date, amount and direction that no statement entry was
-  // matched to (any source or status, with or without an id): the closing
-  // balance cannot rule out such a replay. One booked row holds at most one
-  // LHV row, in statement order; LHV rows beyond that count stay candidates.
+  // A statement row the exact match did not prove is never created while the
+  // books hold a row of its date, amount and direction that no statement
+  // entry was matched to (any source or status, with or without an id): the
+  // closing balance cannot rule out such a replay. A CAMT row is held only
+  // against rows the LHV MCP source stored. Rows another review already names
+  // (key, split and after-close ambiguities) count as accounted: they are not
+  // absorbed a second time. When a key's rows are at least as many as its
+  // entries, every entry is held; otherwise each booked row is absorbed by the
+  // one entry whose identity (stored counterparty name or IBAN, or text)
+  // agrees with it, and when a row agrees with no entry or with several, every
+  // entry of the key is held.
   const accounted = new Set([...input.consumed, ...Array.from(matches.values(), proof => proof.transaction_id)]);
+  for (const ambiguity of ambiguous.values()) {
+    if (ambiguity.kind === "opposite_replays" || ambiguity.kind === "possible_duplicate") continue;
+    for (const id of ambiguity.ids) accounted.add(id);
+  }
   const sameKeyRows = new Map<string, Transaction[]>();
   for (const row of input.ledger) {
     if (row.accounts_dimensions_id !== input.dimension || row.is_deleted || !Number.isFinite(row.amount)) continue;
@@ -317,17 +357,49 @@ export function findCrossSourceMatches(input: {
       sameKeyRows.set(key, rows);
     }
   }
-  const absorbed = new Map<string, number>();
+  const movementKey = (entry: ParsedCamtEntry) => [entry.date, centsKey(entry.amount), entry.direction, entry.currency].join("\0");
+  const statementKeyCounts = new Map<string, number>();
+  for (const entry of input.entries) statementKeyCounts.set(movementKey(entry), (statementKeyCounts.get(movementKey(entry)) ?? 0) + 1);
+  const groups = new Map<string, ParsedCamtEntry[]>();
   for (const entry of input.entries) {
-    if (entry.source !== "lhv" || entry.duplicate || entry.hold !== undefined || matches.has(entry)) continue;
+    if (entry.duplicate || entry.hold !== undefined || matches.has(entry)) continue;
     const earlier = ambiguous.get(entry);
     if (earlier !== undefined && earlier.kind !== "opposite_replays") continue;
-    const key = [entry.date, centsKey(entry.amount), entry.direction, entry.currency].join("\0");
-    const rows = sameKeyRows.get(key) ?? [];
-    const used = absorbed.get(key) ?? 0;
-    if (used >= rows.length) continue;
-    absorbed.set(key, used + 1);
-    ambiguous.set(entry, { ids: ids(rows.filter((row): row is Transaction & { id: number } => row.id !== undefined && row.id > 0)), kind: "possible_duplicate" });
+    const source = entry.source === "lhv" ? "lhv" : "camt";
+    const group = `${source}\0${movementKey(entry)}`;
+    groups.set(group, [...groups.get(group) ?? [], entry]);
+  }
+  const withId = (rows: readonly Transaction[]) => ids(rows.filter((row): row is Transaction & { id: number } => row.id !== undefined && row.id > 0));
+  const quiet: Array<[ParsedCamtEntry, Transaction]> = [];
+  for (const entries of groups.values()) {
+    const [first] = entries;
+    if (first === undefined) continue;
+    const source = first.source === "lhv" ? "lhv" : "camt";
+    const rows = (sameKeyRows.get(movementKey(first)) ?? []).filter(row => source === "lhv" || rowSource(row) === "lhv");
+    if (rows.length === 0) continue;
+    const holdAll = () => {
+      for (const entry of entries) ambiguous.set(entry, { ids: withId(rows), kind: "possible_duplicate" });
+    };
+    if (entries.length <= rows.length && entries.length > 1) {
+      holdAll();
+      continue;
+    }
+    const owners = rows.map(row => entries.filter(entry => identityAgrees(entry, row)));
+    if (owners.some(owner => owner.length !== 1) || new Set(owners.map(owner => owner[0])).size !== rows.length) {
+      holdAll();
+      continue;
+    }
+    rows.forEach((row, index) => {
+      const entry = owners[index]![0]!;
+      ambiguous.set(entry, { ids: withId([row]), kind: "possible_duplicate" });
+      if (entries.length === 1 && statementKeyCounts.get(movementKey(entry)) === 1 && rowSource(row) !== source) quiet.push([entry, row]);
+    });
+  }
+  // A quiet skip only for a row no other entry's review names.
+  for (const [entry, row] of quiet) {
+    if (row.id === undefined) continue;
+    const named = [...ambiguous].some(([other, ambiguity]) => other !== entry && ambiguity.ids.includes(row.id!));
+    if (!named) ambiguous.set(entry, { ...ambiguous.get(entry)!, identity_agreed: true });
   }
   return { matches, ambiguous };
 }

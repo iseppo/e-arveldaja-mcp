@@ -32,6 +32,7 @@ import {
   PROVISIONAL_DAY,
   WRITE_OUTCOME_PENDING,
   type CamtCrossSourceAmbiguity,
+  transactionStatementSource,
   type CamtCrossSourceProof,
   type CamtDayHold,
 } from "./day-reconciliation.js";
@@ -64,6 +65,7 @@ import type {
   ClientResolutionCache,
   CreateTransactionPayload,
   ParsedCamtEntry,
+  StatementBalanceCheckResult,
   Transaction,
 } from "./types.js";
 
@@ -219,22 +221,33 @@ function journalCoverageSkip(entry: ParsedCamtEntry, coverage: Exclude<CamtJourn
 }
 
 /**
- * A possible duplicate whose single same-key row is CONFIRMED with exactly one
+ * A possible duplicate whose identity agrees with its single same-key row
+ * (see findCrossSourceMatches), that row being CONFIRMED with exactly one
  * registration journal that moves the entry's signed EUR cents on this bank
  * dimension: the transaction and journal, else undefined.
  */
 function confirmedBookingOf(
   entry: ParsedCamtEntry,
-  ids: readonly number[],
+  ambiguity: CamtCrossSourceAmbiguity,
   ledgerById: ReadonlyMap<number | undefined, Transaction>,
   context: CamtJournalCoverageContext,
-): { transaction_id: number; journal_id: number } | undefined {
-  const [id] = ids;
-  if (id === undefined || ids.length !== 1 || ledgerById.get(id)?.status !== "CONFIRMED") return undefined;
+): { transaction_id: number; journal_id: number; marked: boolean } | undefined {
+  const [id] = ambiguity.ids;
+  if (ambiguity.kind !== "possible_duplicate" || ambiguity.identity_agreed !== true) return undefined;
+  const row = id === undefined ? undefined : ledgerById.get(id);
+  if (id === undefined || ambiguity.ids.length !== 1 || row?.status !== "CONFIRMED") return undefined;
   const journals = context.registrationJournals.get(id) ?? [];
   if (journals.length !== 1) return undefined;
   if (checkCamtDuplicateRegistration({ ...entry, duplicate_transaction_ids: [id] }, context).kind !== "covered") return undefined;
-  return { transaction_id: id, journal_id: journals[0]!.id! };
+  return { transaction_id: id, journal_id: journals[0]!.id!, marked: transactionStatementSource(row) !== undefined };
+}
+
+/**
+ * A quiet cross-source skip that must still be reviewed: the closing balance
+ * was not verified to reconcile (no comparison, or outside the tolerance).
+ */
+export function isQuietSkipNeedingReview(row: CamtSkippedRow, balance: StatementBalanceCheckResult | undefined): boolean {
+  return row.quiet_cross_source === true && balance?.check?.within_tolerance !== true;
 }
 
 /** The direction and counterparty a held new row shows in the review list. */
@@ -500,7 +513,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // booked as far as the books can tell. Without a matching reference that
     // is no exact proof, so it is neither created nor counted as booked, but
     // it is not raised for review either (only a journal-only booking is).
-    const confirmed = ambiguity?.kind === "possible_duplicate" ? confirmedBookingOf(entry, ambiguity.ids, ledgerById, journalCoverage) : undefined;
+    const confirmed = ambiguity !== undefined ? confirmedBookingOf(entry, ambiguity, ledgerById, journalCoverage) : undefined;
     if (confirmed) {
       skipped.push({
         date: entry.date,
@@ -508,9 +521,11 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: [confirmed.transaction_id],
         journal_ids: [confirmed.journal_id],
-        reason: `Confirmed transaction ${confirmed.transaction_id} from the other statement source has this date, amount and direction, and its registration journal ${confirmed.journal_id} books it. ` +
+        reason: `Confirmed transaction ${confirmed.transaction_id} ${confirmed.marked ? "from the other statement source" : "(entered without a statement marker)"} has this date, amount, direction and ` +
+          `counterparty or text, and its registration journal ${confirmed.journal_id} books it. ` +
           "Without a matching reference that is no exact proof: not created and not counted as booked. Compare it with the bank statement only if the closing balance differs.",
         skip_code: CROSS_SOURCE_AMBIGUOUS,
+        quiet_cross_source: true,
       });
       continue;
     }

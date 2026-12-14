@@ -14,7 +14,7 @@ import type { OperationOutcome } from "../operation-outcome.js";
 import type { AccountingOperations } from "../accounting-operations.js";
 import type { CamtParseResult } from "../camt/types.js";
 import { journalReviewClause, type CamtImportPreview } from "../camt/presenter.js";
-import { CAMT_HOLD_SKIP_CODES, CAMT_LEGACY_AMOUNT_MISMATCH, CAMT_UNSPLIT_ENTRY, isCamtJournalReviewRow } from "../camt/projection.js";
+import { CAMT_HOLD_SKIP_CODES, CAMT_LEGACY_AMOUNT_MISMATCH, CAMT_UNSPLIT_ENTRY, isCamtJournalReviewRow, isQuietSkipNeedingReview } from "../camt/projection.js";
 import { CAMT_DAY_REVIEW_CODES } from "../camt/day-reconciliation.js";
 import type { WiseImportPreview } from "../wise/presenter.js";
 import { wiseReviewBlocksApproval, wiseSeparateFollowUp } from "../wise/types.js";
@@ -490,7 +490,8 @@ function summarizeAutopilotToolResult(
       // Skipped rows an existing journal may already book stay unimported;
       // the approval summary must name them (see DRY_RUN_TOOL_REGISTRY).
       const journalReviewCount = preview.projection.skipped.filter(isCamtJournalReviewRow).length;
-      const held = preview.projection.skipped.filter(row => row.allocation_unverified || (row.skip_code && CAMT_HOLD_SKIP_CODES.includes(row.skip_code)));
+      const held = preview.projection.skipped.filter(row => row.allocation_unverified || (row.skip_code && CAMT_HOLD_SKIP_CODES.includes(row.skip_code) &&
+        (row.quiet_cross_source !== true || isQuietSkipNeedingReview(row, preview.statementBalanceCheck))));
       const heldClause = held.length ? ` (${held.length} held for review)` : "";
       return {
         summary: `CAMT dry run would create ${createdCount} transaction(s), skip ${skippedCount}${heldClause}${journalReviewClause(journalReviewCount)}, raise ${reviewCount} possible duplicate review item(s), and report ${errorCount} error(s).${partial ? " " + partial.message : ""}`,
@@ -613,7 +614,10 @@ function summarizeAutopilotToolResult(
         // §3: rows held because their day does not reconcile with the ledger.
         // Never created; the owner checks the listed ledger rows of that day.
         ...preview.projection.skipped
-          .filter((row) => row.skip_code !== undefined && CAMT_DAY_REVIEW_CODES.includes(row.skip_code))
+          // A quiet cross-source skip is booked as far as the books can tell:
+          // a follow-up only when the closing balance was not verified.
+          .filter((row) => row.skip_code !== undefined && CAMT_DAY_REVIEW_CODES.includes(row.skip_code) &&
+            (row.quiet_cross_source !== true || isQuietSkipNeedingReview(row, preview.statementBalanceCheck)))
           .map((row) => {
             const ledgerIds = row.reconciliation?.unmatched_ledger_transaction_ids ?? row.duplicate_transaction_ids;
             const id = stableReviewId(tool, {

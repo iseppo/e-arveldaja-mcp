@@ -184,6 +184,32 @@ describe("runAccountingInboxDryRunPipeline", () => {
     expect(envelope.available_actions.map(action => [action.kind, action.tool])).toEqual([["review_item", undefined], ["review_item", undefined]]);
   });
 
+  it.each([
+    ["reconciles", true, 0],
+    ["does not reconcile", false, 1],
+  ] as const)("a quiet cross-source skip is a follow-up only when the closing balance %s… (R1-L6)", async (_, withinTolerance, expected) => {
+    const prepareCamtImport = vi.fn().mockResolvedValue(ok({
+      projection: { skipped: [
+        { date: "2026-12-01", amount: 500, duplicate_transaction_ids: [9001], journal_ids: [801], reason: "Confirmed transaction 9001 …",
+          skip_code: "cross_source_ambiguous", quiet_cross_source: true },
+      ] },
+      createdCount: 0, errorCount: 0, possibleDuplicates: [],
+      statementBalanceCheck: { check: { within_tolerance: withinTolerance, warnings: [] }, persisted: false, notes: [] },
+    }));
+    const result = await runAccountingInboxDryRunPipeline({
+      prepared: preparedInbox({
+        steps: [{
+          step: 1, tool: "import_camt053", purpose: "Import CAMT", recommended: true,
+          suggested_args: { file_path: "/tmp/a.xml", accounts_dimensions_id: 101, execute: false },
+          missing_inputs: [], reason: "CAMT found",
+        }],
+      }),
+      operations: mockOperations({ prepareCamtImport }),
+    });
+    expect(result.needs_accountant_review).toHaveLength(expected);
+    expect(result.executed_steps[0]!.preview).toMatchObject({ held_count: expected });
+  });
+
   it("an acknowledgeable CAMT journal review carries a camt_journal_review resolver_input (#10b)", async () => {
     const acknowledgement = {
       accounts_dimensions_id: 101, movement_identity: "a".repeat(64), review_code: "camt_journal_posting_review",

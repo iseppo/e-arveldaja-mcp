@@ -26,6 +26,7 @@ import {
   type LhvFixtureRow,
 } from "../__fixtures__/lhv-statement.js";
 import { todayInTallinn } from "../local-date.js";
+import { runWithToolProfile } from "../tool-profile.js";
 import { preflightLhvStatementJson } from "../lhv/statement-adapter.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { preflightCamt053Xml } from "./parser.js";
@@ -449,7 +450,8 @@ describe("the exact match", () => {
     expect((await entryE2e.importOnce(entryE2e.lhvOf(DAY_10, withReference), DAY_10)).created).toBe(1);
     const camt = await entryE2e.importOnce(entryE2e.camtFor([{ ...entry, legs: [{ amount: entry.amount, text: M1.text, counterparty: SUPPLIER, ref: entry.ref, endToEndId: "1234561" }] }], "2026-03-10", "2026-03-10"));
     expect(camt.created).toBe(0);
-    expect(camt.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [], skip_code: "cross_source_balance_gate" })]);
+    // The LHV-sourced row of its date, amount and direction holds the CAMT row too (R1-L4).
+    expect(camt.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [9001], skip_code: "cross_source_possible_duplicate" })]);
   });
 
   it("source-scoped P1: an LHV reference never matches a CAMT row carrying the same reference text", async () => {
@@ -791,20 +793,16 @@ describe("an unproved LHV row next to a booked row of its date, amount and direc
     expect(env.ledger).toHaveLength(2);
   });
 
-  it("one-to-one: one booked row absorbs one of two identical LHV rows; the other is created only when the balance reconciles", async () => {
+  it("two identical LHV rows next to one booked row: both agree with it by identity, so both are held (R1-L1)", async () => {
     const env = setup();
     await env.importOnce(camtWithEndToEndIds(env, [r50]));
     const twin = receipt(1303, 50, "WL-SYNTH0050");
     const mcp = await env.importOnce(env.lhvOf(PERIOD, r50, twin), PERIOD);
-    expect(mcp.skipped).toEqual([expect.objectContaining({ amount: 50, skip_code: "cross_source_possible_duplicate", duplicate_transaction_ids: [9001] })]);
-    expect(mcp.created).toBe(1);
-
-    const unbalanced = setup();
-    await unbalanced.importOnce(camtWithEndToEndIds(unbalanced, [r50]));
-    // The bank opens at -50 and closes at 50, so the books (50) plus the second row (100) do not reconcile.
-    const wrong = await unbalanced.importOnce(lhvInline(lhvStatement({ ...PERIOD, rows: [movementAsLhvRow(r50), movementAsLhvRow(twin)], opening: -50 })), PERIOD);
-    expect(wrong.created).toBe(0);
-    expect(wrong.skipped.map(row => row.skip_code)).toEqual(["cross_source_possible_duplicate", "cross_source_balance_gate"]);
+    expect(mcp.skipped).toEqual([
+      expect.objectContaining({ amount: 50, skip_code: "cross_source_possible_duplicate", duplicate_transaction_ids: [9001] }),
+      expect.objectContaining({ amount: 50, skip_code: "cross_source_possible_duplicate", duplicate_transaction_ids: [9001] }),
+    ]);
+    expect(mcp.created).toBe(0);
   });
 
   it("a confirmed row whose registration journal books the movement is not raised for review; a journal-only booking still is", async () => {
@@ -856,6 +854,105 @@ describe("an unproved LHV row next to a booked row of its date, amount and direc
     env.record([{ id: 1398, dtime: "2026-12-09T08:00:00Z", amount: 2400, text: "Hand" }, { id: 1399, dtime: "2026-12-09T08:01:00Z", amount: -2071.15, text: "Hand" }]);
     const mcp = await env.importOnce(env.lhvOf(PERIOD, ...fresh), PERIOD);
     expect(mcp.skipped.filter(row => row.skip_code === "cross_source_possible_duplicate")).toEqual([]);
+  });
+});
+
+describe("possible duplicates are absorbed by identity (review R1-L1, R1-L2)", () => {
+  const BROKER = { name: "Synthetic Broker AS", iban: "DE11500000000000000001" };
+  const PERIOD = { from: "2026-12-01", to: "2026-12-10" };
+  const r500: CrossSourceMovement = { id: 1304, dtime: "2026-12-01T10:00:00Z", amount: 500, text: "WL-SYNTH0500", counterparty: BROKER };
+
+  /** A confirmed CAMT row of r500 (transaction 9001) with its registration journal 801. */
+  async function bookedBrokerReceipt() {
+    const env = setup();
+    const camt = env.camtFor([r500].map(movement => {
+      const entry = { ...movementAsCamtEntry(movement), dtime: undefined };
+      return { ...entry, legs: [{ amount: entry.amount, text: movement.text, counterparty: BROKER, ref: entry.ref, endToEndId: `HX${movement.id}E2E` }] };
+    }), "2026-12-01", "2026-12-07", [r500]);
+    expect((await env.importOnce(camt)).created).toBe(1);
+    env.ledger[0]!.status = "CONFIRMED";
+    env.api.journals.listAllWithPostings.mockResolvedValue([
+      { id: 801, effective_date: "2026-12-01", registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 9001, document_number: null,
+        postings: [{ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "D", amount: 500, base_amount: 500, cl_currencies_id: "EUR", is_deleted: false }] },
+    ]);
+    return env;
+  }
+
+  it("a missing same-amount row listed before the booked twin is created; the twin is held, not the missing row", async () => {
+    const env = await bookedBrokerReceipt();
+    const missing: CrossSourceMovement = { id: 1303, dtime: "2026-12-01T08:00:00Z", amount: 500, text: "Synthetic other receipt", counterparty: BUYER };
+    const out = await env.importOnce(env.lhvOf(PERIOD, missing, r500), PERIOD);
+    expect(out.created).toBe(1);
+    expect(env.ledger.map(row => String(row.description).split("\n")[0])).toEqual(["WL-SYNTH0500", "Synthetic other receipt"]);
+    // Two statement rows carry the key: the twin is held for review, never quietly skipped.
+    expect(out.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_possible_duplicate", duplicate_transaction_ids: [9001], counterparty: expect.stringContaining(BROKER.name) })]);
+  });
+
+  it("two same-amount rows neither of which agrees with the booked row by identity: both held", async () => {
+    const env = await bookedBrokerReceipt();
+    const a: CrossSourceMovement = { id: 1303, dtime: "2026-12-01T08:00:00Z", amount: 500, text: "Synthetic other receipt", counterparty: BUYER };
+    const b: CrossSourceMovement = { id: 1305, dtime: "2026-12-01T12:00:00Z", amount: 500, text: "Synthetic third receipt", counterparty: SUPPLIER };
+    const out = await env.importOnce(env.lhvOf(PERIOD, a, b), PERIOD);
+    expect(out.created).toBe(0);
+    expect(out.skipped).toHaveLength(2);
+    expect(out.skipped.every(row => row.skip_code === "cross_source_possible_duplicate")).toBe(true);
+  });
+
+  it("the only row of its key that agrees with the confirmed row is skipped quietly and names the source", async () => {
+    const env = await bookedBrokerReceipt();
+    const out = await env.importOnce(env.lhvOf(PERIOD, r500), PERIOD);
+    expect(out.created).toBe(0);
+    expect(out.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_ambiguous", duplicate_transaction_ids: [9001], journal_ids: [801] })]);
+    expect(out.skipped[0]!.reason).toContain("from the other statement source");
+  });
+
+  it("the only row of its key that does not agree with the confirmed row is held, not skipped quietly", async () => {
+    const env = await bookedBrokerReceipt();
+    const other: CrossSourceMovement = { id: 1303, dtime: "2026-12-01T08:00:00Z", amount: 500, text: "Synthetic other receipt", counterparty: BUYER };
+    const out = await env.importOnce(env.lhvOf(PERIOD, other), PERIOD);
+    expect(out.created).toBe(0);
+    expect(out.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_possible_duplicate", duplicate_transaction_ids: [9001] })]);
+  });
+
+  it("a quiet skip is listed for review and named in the compact balance warning when the closing balance does not reconcile (R1-B4, R1-L7)", async () => {
+    const env = await bookedBrokerReceipt();
+    // The books never got an earlier receipt: the closing balance differs.
+    env.record([{ id: 1299, dtime: "2026-11-20T10:00:00Z", amount: 75, text: "Synthetic earlier receipt" }]);
+    const input = env.lhvOf(PERIOD, r500);
+    const dry = await env.dryRun(input, PERIOD);
+    expect(dry.payload.result.execution.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_ambiguous", quiet_cross_source: true })]);
+    const reviewed = (dry.payload.result.workflow.needs_review as Array<Record<string, unknown>>).map(item => [item.code, item.skip_code, item.amount]);
+    expect(reviewed).toEqual([["camt_held_row", "cross_source_ambiguous", 500]]);
+    const compact = await runWithToolProfile("guided", () => env.call({ mode: "dry_run", file_path: input, accounts_dimensions_id: DIMENSION, statement_period: PERIOD }));
+    expect(compact.text).toMatch(/"code":"closing_balance","message":"[^"]*2026-12-01 500\.00 \(transaction 9001\)/);
+  });
+
+  it("a quiet skip over a confirmed row without a statement marker says so (R1-L5)", async () => {
+    const env = setup();
+    env.land({ accounts_dimensions_id: DIMENSION, date: "2026-12-01", amount: 500, cl_currencies_id: "EUR", description: "Broker payout by hand",
+      bank_account_name: BROKER.name });
+    env.ledger[0]!.status = "CONFIRMED";
+    env.record([r500]);
+    env.api.journals.listAllWithPostings.mockResolvedValue([
+      { id: 801, effective_date: "2026-12-01", registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 9001, document_number: null,
+        postings: [{ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "D", amount: 500, base_amount: 500, cl_currencies_id: "EUR", is_deleted: false }] },
+    ]);
+    const out = await env.importOnce(env.lhvRows([movementAsLhvRow(r500)], PERIOD), PERIOD);
+    expect(out.created).toBe(0);
+    expect(out.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_ambiguous", duplicate_transaction_ids: [9001] })]);
+    expect(out.skipped[0]!.reason).toContain("entered without a statement marker");
+  });
+
+  it("a row another entry's key ambiguity names is not absorbed again: the genuinely missing row is created", async () => {
+    const env = await bookedBrokerReceipt();
+    // The twin carries the reference the CAMT row stored (key ambiguity), and a second, genuinely missing 500 receipt.
+    const twin = { ...r500, reference: "HX1304E2E" };
+    const missing: CrossSourceMovement = { id: 1306, dtime: "2026-12-01T14:00:00Z", amount: 500, text: "Synthetic other receipt", counterparty: BUYER };
+    const out = await env.importOnce(env.lhvOf(PERIOD, twin, missing), PERIOD);
+    expect(out.created).toBe(1);
+    expect(String(env.ledger[1]!.description)).toContain("Synthetic other receipt");
+    expect(out.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_ambiguous", duplicate_transaction_ids: [9001] })]);
+    expect(out.skipped[0]!.journal_ids).toBeUndefined();
   });
 });
 

@@ -42,6 +42,7 @@ import {
   CAMT_MARKER_IDENTITY_UNFIT,
   CAMT_UNSPLIT_ENTRY,
   isCamtJournalReviewRow,
+  isQuietSkipNeedingReview,
   LHV_CURRENCY_MISMATCH,
 } from "./projection.js";
 import {
@@ -484,7 +485,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
       registry_code: row.registry_code, candidate_client_ids: row.candidate_client_ids,
     }];
   });
-  const heldReviews = sanitizedSkipped.flatMap<CamtHeldRowReviewItem>(row => !isHeldNewRow(row) ? [] : [{
+  const heldReviews = sanitizedSkipped.flatMap<CamtHeldRowReviewItem>(row => !isHeldNewRow(row) && !isQuietSkipNeedingReview(row, input.statementBalanceCheck) ? [] : [{
     code: "camt_held_row",
     skip_code: row.skip_code!,
     date: row.date,
@@ -789,8 +790,18 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     debit_total: data.projection.parsed.summary.debit_total,
   };
 
-  const warnings: CompactWarning[] = (data.statementBalanceCheck?.check?.warnings ?? [])
-    .map(message => ({ code: "closing_balance", message }));
+  // Rows skipped quietly as booked by another source's confirmed row are named
+  // whenever the closing balance was not verified, so a difference can be traced.
+  const quietRows = data.projection.skipped.filter(row => isQuietSkipNeedingReview(row, data.statementBalanceCheck));
+  const quietClause = quietRows.length === 0 ? "" :
+    ` Rows not created because a confirmed transaction of the same day, amount and counterparty may book them (check these first): ${quietRows.slice(0, 3)
+      .map(row => `${row.date} ${row.amount.toFixed(2)} (transaction ${row.duplicate_transaction_ids.join(", ")})`).join("; ")}${quietRows.length > 3 ? `; +${quietRows.length - 3} more` : ""}.`;
+  const balanceWarnings = data.statementBalanceCheck?.check?.warnings ?? [];
+  const warnings: CompactWarning[] = balanceWarnings.map((message, index) =>
+    ({ code: "closing_balance", message: index === balanceWarnings.length - 1 ? message + quietClause : message }));
+  if (balanceWarnings.length === 0 && quietRows.length > 0) {
+    warnings.push({ code: "camt_quiet_cross_source_rows", message: quietClause.trim() });
+  }
   if (meta.incomplete_day) {
     warnings.push({ code: "camt_incomplete_day", message: meta.incomplete_day.message });
   } else if (data.statementBalanceCheck?.comparisonUnavailable) {
