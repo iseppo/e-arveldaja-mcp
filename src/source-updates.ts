@@ -1,5 +1,6 @@
 import { isLhvIban } from "./lhv/lhv-tip.js";
 import { todayInTallinn } from "./local-date.js";
+import { isMcpReference } from "./lightyear/cross-source.js";
 import { tradeHistory } from "./lightyear/trade-history.js";
 import { defaultUsdPoolStore } from "./lightyear/usd-pool.js";
 import { readStatementBalances } from "./statement-balance-store.js";
@@ -33,7 +34,10 @@ export interface LightyearSourceAccount {
   last_booking_style?: "monthly" | "per_trade";
   /** Monthly style: the first full calendar month after `booked_through`, when that month has already ended. */
   next_closed_month?: string;
-  /** Per-trade style: the day after `booked_through` (the next window may overlap; the duplicate check handles it). */
+  /**
+   * Per-trade style: the day after `booked_through`, or `booked_through` itself when that booking came from the
+   * Account Statement CSV (Tallinn dates), so the window overlaps it; the duplicate check handles the overlap.
+   */
   next_from?: string;
 }
 
@@ -114,7 +118,7 @@ function lhvAccounts(
 
 function lightyearAccounts(fileAccounts: readonly string[], today: string): LightyearSourceAccount[] {
   const accounts = new Set(fileAccounts.filter(account => LIGHTYEAR_ACCOUNT.test(account)));
-  const latest = new Map<string, { date: string; style: "monthly" | "per_trade" }>();
+  const latest = new Map<string, { date: string; style: "monthly" | "per_trade"; csv: boolean }>();
   try {
     for (const row of tradeHistory.read() ?? []) {
       const account = row.lightyear_account;
@@ -123,7 +127,8 @@ function lightyearAccounts(fileAccounts: readonly string[], today: string): Ligh
       if (row.kind === "Distribution") continue; // always booked separately
       const known = latest.get(account);
       if (known === undefined || row.date > known.date) {
-        latest.set(account, { date: row.date, style: row.kind === "Mixed" || row.kind === "Monthly" ? "monthly" : "per_trade" });
+        latest.set(account, { date: row.date, style: row.kind === "Mixed" || row.kind === "Monthly" ? "monthly" : "per_trade",
+          csv: row.kind === "Mixed" ? row.mixed_summary?.source !== "lightyear_mcp" : row.kind === "Monthly" || !isMcpReference(row.reference) });
       }
     }
   } catch {
@@ -145,7 +150,7 @@ function lightyearAccounts(fileAccounts: readonly string[], today: string): Ligh
       lightyear_account,
       ...(booked !== undefined ? { booked_through: booked.date, last_booking_style: booked.style } : {}),
       ...(booked?.style === "monthly" && next !== undefined && next <= lastClosedMonth ? { next_closed_month: next } : {}),
-      ...(booked?.style === "per_trade" ? { next_from: addDays(booked.date, 1) } : {}),
+      ...(booked?.style === "per_trade" ? { next_from: booked.csv ? booked.date : addDays(booked.date, 1) } : {}),
     };
   });
 }

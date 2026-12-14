@@ -92,6 +92,33 @@ describe("Lightyear cross-source checks", () => {
     expect(midMonth.holds.size).toBe(0);
   });
 
+  it("MINOR-4: holds a month-edge row only in the direction Tallinn time allows", async () => {
+    // Tallinn is ahead of UTC: a CSV row on the last day is never in the next
+    // month's MCP journal, an MCP row on day 01 never in the previous month's CSV journal.
+    const april = csvJournal(6, "2026-04-30", "Lightyear 2026-04 trades", -10100, "LY:MONTH:ACCT1:2026-04");
+    const march = csvJournal(5, "2026-03-31", "Lightyear 2026-03 trades", -10100, "LY:MONTH:ACCT1:2026-03");
+    const csvLastDay = await crossSourceTradeCheck({ api: unused, target, lightyearAccount: "ACCT1", journals: [april],
+      commands: [command("OR-CSV1", "2026-03-31", "Lightyear Buy: 1.000000 SAP", 10100)], monthlySources: new Map([["MONTH:ACCT1:2026-04", "mcp" as const]]) });
+    expect(csvLastDay.holds.size).toBe(0);
+    const mcpFirstDay = await crossSourceTradeCheck({ api: unused, target, lightyearAccount: "ACCT1", journals: [march],
+      commands: [command("OR-MCP-A", "2026-04-01", "Lightyear Buy: 1.000000 SAP", 10100)], monthlySources: new Map([["MONTH:ACCT1:2026-03", "csv" as const]]) });
+    expect(mcpFirstDay.holds.size).toBe(0);
+    // neighbourOnly (a monthly draft) keeps the possible direction and drops the same-month hold.
+    const draft = await crossSourceTradeCheck({ api: unused, target, lightyearAccount: "ACCT1", journals: [march, april], neighbourOnly: true,
+      commands: [command("OR-CSV2", "2026-04-01", "Lightyear Buy: 1.000000 SAP", 10100)], monthlySources: new Map([["MONTH:ACCT1:2026-03", "mcp" as const]]) });
+    expect([...draft.holds.keys()]).toEqual(["OR-CSV2"]);
+    expect(draft.holds.get("OR-CSV2")).toMatchObject({ ids: [5] });
+  });
+
+  it("n9: reads each journal's postings at most once per call", async () => {
+    const bare: Journal = { id: 11, document_number: "LY:OR-CSV11", effective_date: "2026-03-10", title: "renamed", postings: [] };
+    const get = vi.fn(async () => csvJournal(11, "2026-03-10", "renamed", -999));
+    const read = { journals: { get } } as unknown as ApiContext;
+    await crossSourceTradeCheck({ api: read, target, journals: [bare], commands: [
+      command("OR-MCP-A", "2026-03-10", "Lightyear Buy: 1.000000 SAP", 10100), command("OR-MCP-B", "2026-03-10", "Lightyear Buy: 1.000000 AAPL", 10200)] });
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
   it("m6: without a Lightyear account, holds rows in a month with any monthly journal on the broker account", async () => {
     const onBroker = csvJournal(7, "2026-03-31", "Lightyear 2026-03 trades", -10100, "LY:MONTH:OTHER1:2026-03");
     const elsewhere: Journal = { ...csvJournal(8, "2026-03-31", "Lightyear 2026-03 trades", -10100, "LY:MONTH:OTHER2:2026-03"),

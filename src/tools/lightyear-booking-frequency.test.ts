@@ -415,3 +415,133 @@ describe("review fixes: windows, month edges and identities", () => {
   });
 });
 
+
+describe("round 2: CSV and MCP switches at a month boundary", () => {
+  const sign = (reconciliation_id: string) => ({ complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id });
+  const late = (fill: string, booked: string, value = 100) => ({ ...order(fill, "BUY", value, 1), bookedTime: booked });
+  const csvRow = (date: string, reference: string, value = 100) =>
+    [date, reference, "SAP", EUR_ASSET.isin, "Buy", "1", "EUR", String(value), String(value + 1), "0", "1", String(value), "0"];
+  const csvFile = (month: string) => `/tmp/AccountStatement-LY-${ACCOUNT}-${month}-01_${month === "2026-01" ? "2026-01-31" : "2026-02-28"}_en.csv`;
+  const monthArgs = (month: string, as_of: string, lots: unknown[] = []) => ({ reporting_method: "efs_micro_abridged_cost",
+    monthly_mixed: { ...sign(`${month}-OPEN`), month }, cost_basis: { ...sign(`${month}-OPEN`), method: "fifo", as_of, lots } });
+  const mcpMonth = (items: Array<{ bookedTime: string }>, month: string, as_of: string, lots: unknown[] = []) =>
+    ({ mcp_activity: activity(items, { month }), ...monthArgs(month, as_of, lots) });
+  const csvMonth = (month: string, as_of: string, lots: unknown[] = []) => ({ file_path: csvFile(month), ...monthArgs(month, as_of, lots) });
+
+  it("MAJOR-1: MCP-monthly January then CSV-monthly February refuses a 31 Jan 22:30 UTC fill the CSV dates 1 Feb", async () => {
+    const tool = trades();
+    const january = await tool.book(mcpMonth([order("2026-01-31T22:30:00Z", "BUY", 100, 1)], "2026-01", "2025-12-31"));
+    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    statementRows = [csvRow("01/02/2026 00:30:00", "OR-CSVBAND"), csvRow("10/02/2026 10:00:00", "OR-CSVMID", 50)];
+    const february = await tool.run(csvMonth("2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots));
+    expect((february.payload as Payload).category, JSON.stringify(february.payload)).toBe("lightyear_booking_frequency_mismatch");
+    expect(String((february.payload as Payload).error)).toContain("OR-CSVBAND (journal 9001)");
+    expect(tool.created).toHaveLength(1);
+  });
+
+  it("single source: pure CSV monthly books a 1 Feb 00:30 Tallinn row after a CSV January", async () => {
+    const tool = trades();
+    statementRows = [csvRow("31/01/2026 10:00:00", "OR-CSVJAN")];
+    const january = await tool.book(csvMonth("2026-01", "2025-12-31"));
+    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    tool.ledger.get(9001)!.registered = true;
+    statementRows = [csvRow("01/02/2026 00:30:00", "OR-CSVBAND")];
+    const february = await tool.book(csvMonth("2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots));
+    expect(february.exec.payload.mixed_summary?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
+  });
+
+  it("single source: pure MCP monthly books a month with a late-settled band fill from the month before and a last-day band fill", async () => {
+    const tool = trades();
+    const lateJan = late("2026-01-31T23:00:00Z", "2026-02-01T08:00:00Z", 50);
+    const january = await tool.book(mcpMonth([order("2026-01-10T10:00:00Z", "BUY", 100, 1), lateJan], "2026-01", "2025-12-31"));
+    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    tool.ledger.get(9001)!.registered = true;
+    const february = await tool.book(mcpMonth([lateJan, order("2026-02-28T22:30:00Z", "BUY", 100, 1)], "2026-02", "2026-01-31",
+      january.exec.payload.cost_basis!.closing_lots));
+    expect(february.exec.payload.mixed_summary?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
+  });
+
+  it("single source: pure MCP per trade books across a month boundary without a hold or a confirmation", async () => {
+    const tool = trades();
+    const january = await tool.book({ mcp_activity: activity([order("2026-01-31T22:30:00Z", "BUY", 100, 1)], { from: "2026-01-20", through: "2026-01-31" }) });
+    expect(january.exec.payload.created, JSON.stringify(january.dry.payload)).toBe(1);
+    const february = await tool.book({ mcp_activity: activity([order("2026-02-01T00:30:00Z", "BUY", 100, 1)], { from: "2026-02-01", through: "2026-03-19" }) });
+    expect(february.exec.payload.created, JSON.stringify(february.dry.payload)).toBe(1);
+    expect(february.dry.payload.results.every(row => row.status !== "skipped")).toBe(true);
+  });
+
+  it("MAJOR-2a: after a CSV-monthly January, a last-day fill settled in February refuses the MCP February unless booked by content", async () => {
+    const tool = trades();
+    statementRows = [csvRow("30/01/2026 10:00:00", "OR-CSVJAN")];
+    const january = await tool.book(csvMonth("2026-01", "2025-12-31"));
+    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    tool.ledger.get(9001)!.registered = true;
+    const items = [order("2026-02-10T10:00:00Z", "BUY", 100, 1), late("2026-01-31T22:30:00Z", "2026-02-01T08:00:00Z", 50)];
+    const february = { ...mcpMonth(items, "2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots), source_switch_boundary_confirmed: true };
+    const refused = await tool.run(february);
+    expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_booking_frequency_mismatch");
+    expect(String((refused.payload as Payload).error)).toContain("filled 2026-01-31 (UTC)");
+    expect(String((refused.payload as Payload).error)).toContain("Account Statement CSV");
+    // Booked separately (same day, security, quantity and cash): no longer refused by this check.
+    tool.ledger.set(95, brokerJournal(95, "LY:OR-CSVLATE", "2026-01-31", "Lightyear Buy: 1.000000 SAP [efs_micro_abridged_cost]", -5100));
+    const allowed = await tool.run(february);
+    expect((allowed.payload as Payload).category, JSON.stringify(allowed.payload)).not.toBe("lightyear_booking_frequency_mismatch");
+  });
+
+  it("MAJOR-2b: the first MCP month after a CSV month needs a bound confirmation about the boundary band", async () => {
+    const tool = trades();
+    statementRows = [csvRow("30/01/2026 10:00:00", "OR-CSVJAN")];
+    const january = await tool.book(csvMonth("2026-01", "2025-12-31"));
+    tool.ledger.get(9001)!.registered = true;
+    const february = mcpMonth([order("2026-02-10T10:00:00Z", "BUY", 100, 1)], "2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots);
+    const refused = await tool.run(february);
+    expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_source_switch_boundary");
+    expect(String((refused.payload as Payload).error)).toContain("2026-01-31 between 22:00 and 24:00 UTC");
+    const dry = await tool.run({ ...february, source_switch_boundary_confirmed: true });
+    expect(dry.payload.plan_handle, JSON.stringify(dry.payload)).toBeDefined();
+    // Bound into the plan: executing without the confirmation does not run the plan.
+    const unbound = await tool.run({ ...february, dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(unbound.result.isError).toBe(true);
+    expect(tool.created).toHaveLength(1);
+    const { exec } = await tool.book({ ...february, source_switch_boundary_confirmed: true });
+    expect(exec.payload.mixed_summary?.journal_id, JSON.stringify(exec.payload)).toBe(9002);
+  });
+
+  it("MAJOR-2b: the first MCP window after CSV per-trade entries needs the confirmation unless it overlaps the CSV", async () => {
+    const tool = trades();
+    statementRows = [csvRow("31/01/2026 10:00:00", "OR-CSVJAN")];
+    const csv = await tool.book({ file_path: csvFile("2026-01") });
+    expect(csv.exec.payload.created, JSON.stringify(csv.dry.payload)).toBe(1);
+    const buy = order("2026-02-10T10:00:00Z", "BUY", 100, 1);
+    const refused = await tool.run({ mcp_activity: activity([buy], { from: "2026-02-01", through: "2026-03-19" }) });
+    expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_source_switch_boundary");
+    expect(String((refused.payload as Payload).error)).toContain("start the window on 2026-01-31");
+    const overlap = await tool.book({ mcp_activity: activity([buy], { from: "2026-01-31", through: "2026-03-19" }) });
+    expect(overlap.exec.payload.created, JSON.stringify(overlap.dry.payload)).toBe(1);
+  });
+
+  it("MINOR-5: a cash-fund sweep filled before the month is tracked but not held, as sweeps are not booked", async () => {
+    const sweep = { ...order("2026-01-31T23:00:00Z", "BUY", 20, 0, "EUR", "fund"), type: "SAVINGS_DEPOSIT", bookedTime: "2026-02-01T08:00:00Z" };
+    const feb = mcpMonth([order("2026-02-10T10:00:00Z", "BUY", 100, 1), sweep], "2026-02", "2026-01-31");
+    const pages = feb.mcp_activity.pages.map(page => ({ ...page, response: { ...page.response,
+      instruments: { ...page.response.instruments, fund: { type: "ETF", currency: "EUR", symbol: "BRICEKSP", isin: "IE00BK5BCD43" } } } }));
+    const mcp_activity = { ...feb.mcp_activity, pages };
+    expect(parseActivity(mcp_activity)?.earlyOrders).toEqual([expect.objectContaining({ ticker: "BRICEKSP", side: "Buy", date: "2026-01-31" })]);
+    const dry = await trades().run({ ...feb, mcp_activity });
+    expect(dry.payload.plan_handle, JSON.stringify(dry.payload)).toBeDefined();
+  });
+
+  it("MINOR-3: an early fill booked from the CSV (LY:OR-…) counts as booked in a cost_basis window", async () => {
+    const tool = trades();
+    statementRows = [csvRow("10/03/2026 10:00:00", "OR-CSVX")];
+    const csv = await tool.book({ file_path: `/tmp/AccountStatement-LY-${ACCOUNT}-2026-03-01_2026-03-10_en.csv`, reporting_method: "efs_fair_value",
+      cost_basis: { ...sign("MAR-OPEN"), method: "fifo", as_of: "2026-02-28", lots: [] } });
+    expect(csv.exec.payload.created, JSON.stringify(csv.dry.payload)).toBe(1);
+    tool.ledger.get(9001)!.registered = true;
+    const second = await tool.book({ mcp_activity: activity([late("2026-03-10T10:00:00Z", "2026-03-12T09:00:00Z"), order("2026-03-15T10:00:00Z", "BUY", 50, 0)],
+      { from: "2026-03-11", through: "2026-03-19" }), reporting_method: "efs_fair_value", source_switch_boundary_confirmed: true,
+    cost_basis: { ...sign("MAR-11"), method: "fifo", as_of: "2026-03-10", lots: csv.exec.payload.cost_basis!.closing_lots } });
+    expect(second.exec.payload.created, JSON.stringify(second.dry.payload)).toBe(1);
+    expect((tool.created[1] as { effective_date?: string }).effective_date).toBe("2026-03-15");
+  });
+});

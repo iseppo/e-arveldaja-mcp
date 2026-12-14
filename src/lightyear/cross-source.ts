@@ -68,7 +68,8 @@ function shiftDay(date: string, days: number): string {
 /**
  * Content check of per-trade commands against the other source's journals and
  * against a monthly journal of the same account and month. `contentOnly`
- * skips the monthly-journal holds (used before a monthly journal is drafted).
+ * skips the monthly-journal holds; `neighbourOnly` keeps only the month-edge
+ * hold next to another month's monthly journal (used for a monthly draft).
  */
 export async function crossSourceTradeCheck(params: {
   api: ApiContext;
@@ -77,22 +78,27 @@ export async function crossSourceTradeCheck(params: {
   target: { broker_account: number; broker_dimension_id?: number };
   lightyearAccount?: string;
   contentOnly?: boolean;
+  neighbourOnly?: boolean;
   /** Source of recorded monthly journals by reference (`MONTH:<account>:<month>`); missing = unknown. */
   monthlySources?: ReadonlyMap<string, "mcp" | "csv">;
 }): Promise<CrossSourceOutcome> {
   const outcome: CrossSourceOutcome = { duplicates: new Map(), holds: new Map() };
   const live = params.journals.filter(j => !j.is_deleted && typeof j.id === "number");
   let budget = FETCH_BUDGET;
+  const cache = new Map<number, Journal | undefined>();
   const readDetail = async (journal: Journal): Promise<Journal | undefined> => {
     if (journal.postings?.length) return journal;
+    if (cache.has(journal.id!)) return cache.get(journal.id!);
     if (budget-- <= 0) return undefined;
+    let detail: Journal | undefined;
     try {
-      const detail = await params.api.journals.get(journal.id!);
-      return detail?.id === journal.id && !detail.is_deleted && detail.postings?.length ? detail : undefined;
+      const fetched = await params.api.journals.get(journal.id!);
+      detail = fetched?.id === journal.id && !fetched.is_deleted && fetched.postings?.length ? fetched : undefined;
     } catch (error) {
-      if (error instanceof HttpError) return undefined;
-      throw error;
+      if (!(error instanceof HttpError)) throw error;
     }
+    cache.set(journal.id!, detail);
+    return detail;
   };
   const monthly = new Map<string, number[]>();
   const monthlySource = new Map<number, "mcp" | "csv" | undefined>();
@@ -119,16 +125,17 @@ export async function crossSourceTradeCheck(params: {
     if (command.tradeType !== "Buy" && command.tradeType !== "Sell") continue;
     const source = isMcpReference(command.reference) ? "mcp" as const : "csv" as const;
     const month = command.date.slice(0, 7);
-    const monthIds = monthly.get(month);
+    const monthIds = params.neighbourOnly ? undefined : monthly.get(month);
     if (monthIds) {
       outcome.holds.set(command.reference, { ids: monthIds, message:
         `The month ${month} already has a monthly Lightyear journal for this account (${monthIds.join(", ")}). Finish a month with one frequency; do not add individual entries to it.` });
       continue;
     }
-    // The CSV dates trades in Tallinn time, MCP activity in UTC: a trade near
-    // midnight at a month edge can sit in the neighbouring month's journal
+    // The CSV dates trades in Tallinn time, MCP activity in UTC, and Tallinn
+    // is ahead: a CSV row on day 01 can be in the previous month's MCP
+    // journal, an MCP row on the last day in the next month's CSV journal,
     // when that journal came from the other (or an unknown) source.
-    const neighbour = command.date.slice(8) === "01" ? shiftDay(command.date, -1).slice(0, 7)
+    const neighbour = source === "csv" ? (command.date.slice(8) === "01" ? shiftDay(command.date, -1).slice(0, 7) : undefined)
       : shiftDay(command.date, 1).slice(0, 7) !== month ? shiftDay(command.date, 1).slice(0, 7) : undefined;
     const neighbourIds = neighbour === undefined ? undefined : monthly.get(neighbour)?.filter(id => monthlySource.get(id) !== source);
     if (neighbourIds?.length) {
@@ -199,6 +206,29 @@ export async function crossSourceTradeCheck(params: {
     left.forEach((e, i) => outcome.duplicates.set(e.ref, right[i]!.id));
   }
   return outcome;
+}
+
+/**
+ * References of trades that the other source has clearly booked as a per-trade
+ * journal (same day, side, ticker, quantity and broker cash). Used for fills
+ * that are outside the current draft. `brokerCents` undefined (a non-EUR
+ * fill) is never proven booked.
+ */
+export async function contentBookedReferences(params: {
+  api: ApiContext;
+  journals: readonly Journal[];
+  target: { broker_account: number; broker_dimension_id?: number };
+  trades: ReadonlyArray<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string; brokerCents?: number }>;
+}): Promise<Set<string>> {
+  const commands = params.trades.filter(t => t.brokerCents !== undefined).map(t => ({
+    reference: t.reference, date: t.date, ticker: t.ticker, tradeType: t.side,
+    title: `Lightyear ${t.side}: ${t.quantity.toFixed(6)} ${t.ticker}`,
+    postings: [{ accounts_id: params.target.broker_account, ...(params.target.broker_dimension_id !== undefined ? { accounts_dimensions_id: params.target.broker_dimension_id } : {}),
+      type: t.brokerCents! < 0 ? "C" as const : "D" as const, amount: Math.abs(t.brokerCents!) / 100 }],
+  }) as unknown as TradeCommand);
+  if (!commands.length) return new Set();
+  const outcome = await crossSourceTradeCheck({ api: params.api, journals: params.journals, commands, target: params.target, contentOnly: true });
+  return new Set(outcome.duplicates.keys());
 }
 
 /**

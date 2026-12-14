@@ -105,7 +105,7 @@ function readActivity(input: unknown) {
   const instruments = new Map<string,string>();
   let ignored = 0, later = 0, before = 0, last = Infinity;
   /** Month form: orders filled before the month but booked in it (not in this draft; see earlyOrders). */
-  const earlyOrders: Array<{ reference: string; date: string }> = [];
+  const earlyOrders: Array<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string; ccy: string; cents: number }> = [];
   for (const [index,p] of data.pages.entries()) {
     const page = pageSchema.parse(p.response);
     requireEvidence(index === p.page && page.hasMore === (index < data.pages.length - 1) &&
@@ -130,13 +130,19 @@ function readActivity(input: unknown) {
       const effective = utc(filled);
       if (execution) requireEvidence(day <= effective && effective <= booked);
       // The identity hashes the fill instant in one canonical form, so the same
-      // execution keeps its reference however the timestamp is written.
+      // execution keeps its reference however the timestamp is written. This
+      // normalisation changed `-MCP-` references only for pre-release per-trade
+      // and income journals; v0.51.0 never created such journals.
       const instant = new Date(filled).toISOString().replace(/\.000Z$/, "Z");
       const identity = (ccy: string, amount: number) => digest(JSON.stringify([account_digest,i.type,instant,i.instrumentId,ccy,amount]));
       if (effective > to || (effective < from && data.month !== undefined)) {
         later++;
-        if (effective < from && execution && i.type === "ORDER" && i.amount) {
-          earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, cents(i.amount, i.amount.currency)).slice(0,32).toUpperCase(), date: effective });
+        if (effective < from && execution && i.amount) {
+          const amount = cents(i.amount, i.amount.currency);
+          const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
+          earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(), date: effective,
+            side: execution.side === "BUY" ? "Buy" : "Sell", quantity: execution.filledQuantity,
+            ticker: security?.success ? security.data.symbol : "", ccy: i.amount.currency, cents: amount });
         }
         continue;
       }

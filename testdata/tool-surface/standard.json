@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 188460,
+    "toolsListBytes": 188720,
     "descriptionsBytes": 29327,
-    "inputSchemasBytes": 127539,
+    "inputSchemasBytes": 127799,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 9669
+      "bytes": 9929
     },
     "serverInstructionsBytes": 1077,
     "promptMetadataBytes": 12824,
@@ -5816,6 +5816,10 @@
           "skip_tickers": {
             "description": "Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default.",
             "type": "string"
+          },
+          "source_switch_boundary_confirmed": {
+            "description": "MCP only. The owner checked that late-evening fills (UTC) on the day before this period, after a booking from the Account Statement CSV, are booked or did not happen. Asked for when needed.",
+            "type": "boolean"
           }
         },
         "required": [
