@@ -496,6 +496,20 @@ export function findDayHolds(input: {
   return holds;
 }
 
+/**
+ * The day hold that applies to one create: the provisional day does not hold
+ * a row the owner listed in `provisional_row_ids` (the adapter checked it is a
+ * booked outgoing EUR row of today) unless the books hold a possible duplicate
+ * of it.
+ */
+export function dayHoldFor(
+  hold: CamtDayHold | undefined,
+  entry: ParsedCamtEntry,
+  possibleDuplicateCount = 0,
+): CamtDayHold | undefined {
+  return hold?.code === PROVISIONAL_DAY && entry.provisional_opt_in === true && possibleDuplicateCount === 0 ? undefined : hold;
+}
+
 export function dayHoldReason(code: CamtDayHoldCode, day: string): string {
   switch (code) {
     case WRITE_OUTCOME_PENDING:

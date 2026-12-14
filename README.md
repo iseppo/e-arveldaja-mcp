@@ -287,7 +287,7 @@ The assistant will parse the ISO 20022 XML, create bank transactions with correc
 
 > "Import my LHV transactions for November into e-arveldaja"
 
-The assistant fetches the requested dates through yesterday in Tallinn and shows a dry run for approval. CAMT files and LHV MCP statements can overlap. The importer skips unique exact matches across sources and flags ambiguous rows for review. New rows must bring the books to the statement's closing balance to the cent. A range ending today creates nothing. Ask again tomorrow for today's rows.
+The assistant fetches the requested dates through yesterday in Tallinn and shows a dry run for approval. CAMT files and LHV MCP statements can overlap. The importer skips unique exact matches across sources and flags ambiguous rows for review. New rows must bring the books to the statement's closing balance to the cent. A range ending today creates nothing, except an outgoing payment you made today and approve for import so it can be matched to its invoice right away (the next day's import recognises it). Ask again tomorrow for today's other rows.
 
 ### Review Wise activity without a file
 

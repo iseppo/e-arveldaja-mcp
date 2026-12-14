@@ -57,6 +57,8 @@ If `summary.counts.matched` exceeds `summary.samples.length`, `summary.counts.du
 
 If the unconfirmed total is 0, everything is reconciled — stop here.
 
+**Payment not in the bank rows yet.** When the owner asks to match a payment whose bank row is not in e-arveldaja yet and the account is at LHV with the LHV MCP connected (`get_account_statement` in your tool list), do not ask for a CAMT file or tell the owner to wait for one. Import the statement through the **Import CAMT.053** workflow, section "LHV MCP statement instead of a CAMT file": through yesterday as usual, and for a payment made today with `statement_period.provisional_row_ids` naming that row, after the owner's approval. Then run this workflow again for the new row. Ask for a CAMT file only when no LHV MCP is connected.
+
 ## Step 2: Present matches
 
 Show a summary grouped by confidence level:

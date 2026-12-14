@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 189341,
+    "toolsListBytes": 189733,
     "descriptionsBytes": 29557,
-    "inputSchemasBytes": 128190,
+    "inputSchemasBytes": 128582,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 9929
@@ -6534,12 +6534,22 @@
           },
           "statement_period": {
             "additionalProperties": false,
-            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.",
+            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn (to today only for provisional_row_ids). Reuse the same object at execute.",
             "properties": {
               "from": {
                 "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
+              },
+              "provisional_row_ids": {
+                "description": "Owner-approved, range ending today only: accountsTransactionId of today's booked outgoing payments to create now instead of tomorrow (e.g. one just paid, to match to its invoice). Every other row of today stays held. Reuse at execute.",
+                "items": {
+                  "pattern": "^(?:LHVT)?[1-9]\\d{0,17}$",
+                  "type": "string"
+                },
+                "maxItems": 10,
+                "minItems": 1,
+                "type": "array"
               },
               "to": {
                 "description": "dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)",

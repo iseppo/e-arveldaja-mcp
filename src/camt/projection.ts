@@ -26,6 +26,7 @@ import {
   CROSS_SOURCE_AMBIGUOUS,
   CROSS_SOURCE_BALANCE_GATE,
   CROSS_SOURCE_POSSIBLE_DUPLICATE,
+  dayHoldFor,
   dayHoldReason,
   findCrossSourceMatches,
   findDayHolds,
@@ -61,6 +62,7 @@ import type {
   CamtImportProjection,
   CamtInterAccountTransferTag,
   CamtParseResult,
+  CamtProvisionalRowOptIn,
   CamtSkipInterAccountLegs,
   CamtSkippedRow,
   ClientResolution,
@@ -411,6 +413,29 @@ function applyReviewAcknowledgements(
       ...(refused !== undefined ? { refused } : {}),
     };
   });
+}
+
+/**
+ * `provisional_row_ids` after the projection: the listed rows it creates, and
+ * every other listed id with the reason it is not created (the adapter's
+ * refusals, else the reason the row was skipped).
+ */
+function settleProvisionalOptIn(
+  optIn: CamtProvisionalRowOptIn,
+  descriptors: readonly CamtCreateDescriptor[],
+  skipped: readonly CamtSkippedRow[],
+): CamtProvisionalRowOptIn {
+  const created = descriptors.filter(descriptor => descriptor.entry.provisional_opt_in === true).map(descriptor => descriptor.entry.bank_reference!);
+  const held = [...optIn.held];
+  for (const reference of optIn.requested) {
+    if (created.includes(reference) || held.some(row => row.bank_reference === reference)) continue;
+    const row = skipped.find(other => other.bank_reference === reference);
+    held.push({
+      bank_reference: reference,
+      reason: `${reference} was listed in provisional_row_ids but was not created: ${row?.reason ?? "it is outside date_from/date_to."}`,
+    });
+  }
+  return { requested: optIn.requested, created, held };
 }
 
 export async function computeCamtImportProjection(input: CamtProjectionInput): Promise<CamtImportProjection> {
@@ -815,9 +840,12 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     createdPerDay.set(descriptor.entry.date, (createdPerDay.get(descriptor.entry.date) ?? 0) + 1);
   }
   const keptDescriptors = descriptors.filter(descriptor => {
-    const hold = dayHolds.get(descriptor.entry.date);
-    if (!hold) return true;
     const entry = descriptor.entry;
+    const hold = dayHoldFor(dayHolds.get(entry.date), entry, descriptor.possibleDuplicateMatches.length);
+    if (!hold) return true;
+    const listedWithDuplicates = entry.provisional_opt_in === true && hold.code === PROVISIONAL_DAY
+      ? ` It was listed in provisional_row_ids, but the books hold a possible duplicate (transaction ${descriptor.possibleDuplicateMatches.map(match => match.id).join(", ")}).`
+      : "";
     skipped.push({
       date: entry.date,
       amount: entry.amount,
@@ -825,7 +853,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       ...heldRowParty(entry),
       duplicate_transaction_ids: [],
       movement_identity: camtMovementIdentity(entry),
-      reason: dayHoldReason(hold.code, entry.date),
+      reason: dayHoldReason(hold.code, entry.date) + listedWithDuplicates,
       skip_code: hold.code,
       reconciliation: {
         day: entry.date,
@@ -836,9 +864,12 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     return false;
   });
 
+  const optIn = parsed.statement_metadata.provisional_row_opt_in;
   return {
     parsed,
-    statementMetadata: parsed.statement_metadata,
+    statementMetadata: optIn === undefined
+      ? parsed.statement_metadata
+      : { ...parsed.statement_metadata, provisional_row_opt_in: settleProvisionalOptIn(optIn, keptDescriptors, skipped) },
     descriptors: keptDescriptors,
     skipped,
     crossSourceMode,

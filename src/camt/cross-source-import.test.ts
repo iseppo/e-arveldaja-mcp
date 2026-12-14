@@ -1722,3 +1722,156 @@ describe("a quiet cross-source skip is released only by an exact closing balance
     expect(isQuietSkipNeedingReview(quiet, undefined)).toBe(true);
   });
 });
+
+describe("statement_period.provisional_row_ids: an outgoing payment of today, created before the day ends", () => {
+  // A fixed "today" (Tallinn): 2026-03-20 15:00. Only Date is faked.
+  const TODAY = "2026-03-20";
+  const TOMORROW = "2026-03-21";
+  const PAID: CrossSourceMovement = { id: 501, dtime: tallinnInstant(TODAY, "10:15:00.000"), amount: -120, text: "Synthetic invoice 77", counterparty: SUPPLIER };
+  const OTHER_OUT: CrossSourceMovement = { id: 502, dtime: tallinnInstant(TODAY, "11:00:00.000"), amount: -9.9, text: "Synthetic invoice 78", counterparty: SUPPLIER };
+  const INCOMING: CrossSourceMovement = { id: 503, dtime: tallinnInstant(TODAY, "12:00:00.000"), amount: 50, text: "Synthetic sale 12", counterparty: BUYER };
+  const LATER: CrossSourceMovement = { id: 504, dtime: tallinnInstant(TODAY, "18:30:00.000"), amount: 30, text: "Synthetic sale 13", counterparty: BUYER };
+  const YESTERDAY_ROW: CrossSourceMovement = { id: 500, dtime: tallinnInstant("2026-03-19", "09:00:00.000"), amount: -3, text: "Synthetic fee" };
+  const DAY = { from: TODAY, to: TODAY };
+  const withIds = (period: { from: string; to: string }, ids: string[]) => ({ ...period, provisional_row_ids: ids });
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(tallinnInstant(TODAY, "15:00:00.000")));
+    resetPendingCamtWritesForTests();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** An LHV MCP statement of a range ending today (no FINAL balance), opening 0. */
+  const todayStatement = (movements: CrossSourceMovement[], period = DAY, mutate?: (statement: Record<string, unknown>) => void) => {
+    const statement = lhvStatement({ ...period, rows: movements.map(movementAsLhvRow), opening: 0, today: TODAY });
+    mutate?.(statement.statement as Record<string, unknown>);
+    return lhvInline(statement);
+  };
+  const ref = (row: CamtSkippedRow) => row.bank_reference?.match(/LHVT\d+/)?.[0];
+  const heldCodes = (outcome: ImportOutcome) => outcome.skipped.map(row => [ref(row), row.skip_code]);
+
+  it("creates the listed outgoing row of today; every other row of the range stays held as before", async () => {
+    const env = setup();
+    const period = { from: "2026-03-19", to: TODAY };
+    const statement = todayStatement([YESTERDAY_ROW, PAID, OTHER_OUT, INCOMING], period);
+    const outcome = await env.importOnce(statement, withIds(period, ["501"]));
+    expect(outcome.created).toBe(1);
+    expect(env.ledger).toHaveLength(1);
+    expect(env.ledger[0]).toMatchObject({ date: TODAY, amount: 120, type: "C" });
+    expect(String(env.ledger[0]!.description)).toContain("src=lhv");
+    expect(heldCodes(outcome).sort()).toEqual([
+      ["LHVT500", "cross_source_balance_gate"], ["LHVT502", "provisional_day"], ["LHVT503", "provisional_day"],
+    ]);
+    const dry = parseToolPayload<Envelope>(outcome.dryText).result;
+    expect(dry.workflow.summary).toContain("Listed in provisional_row_ids, created on approval although today is not over: LHVT501.");
+    expect(dry.workflow.summary).toContain(`The balance of ${TODAY} is checked on its import after the day has ended (tomorrow)`);
+    // The approved list is part of the suggested execute arguments.
+    expect(JSON.stringify(dry)).toContain('"provisional_row_ids":["501"]');
+  });
+
+  it("without the opt-in the same row is held (unchanged)", async () => {
+    const env = setup();
+    const outcome = await env.importOnce(todayStatement([PAID]), DAY);
+    expect(outcome.created).toBe(0);
+    expect(heldCodes(outcome)).toEqual([["LHVT501", "provisional_day"]]);
+  });
+
+  it("accepts the id as the bank reference LHVT<id> too", async () => {
+    const env = setup();
+    expect((await env.importOnce(todayStatement([PAID]), withIds(DAY, ["LHVT501"]))).created).toBe(1);
+  });
+
+  it("an incoming row of today listed is held with a reason naming it", async () => {
+    const env = setup();
+    const outcome = await env.importOnce(todayStatement([INCOMING]), withIds(DAY, ["503"]));
+    expect(outcome.created).toBe(0);
+    expect(heldCodes(outcome)).toEqual([["LHVT503", "provisional_day"]]);
+    expect(parseToolPayload<Envelope>(outcome.dryText).result.workflow.summary)
+      .toContain("LHVT503 was listed in provisional_row_ids but is an incoming payment");
+  });
+
+  it("a row whose status is not booked, or that is only a pending reservation, is held", async () => {
+    const env = setup();
+    const pending = todayStatement([PAID, OTHER_OUT], DAY, statement => {
+      (statement.transactions as Array<Record<string, unknown>>)[0]!.status = "PENDING";
+      statement.reservations = [{ accountsTransactionId: 599, amount: -5, currency: "EUR", direction: "DEBIT" }];
+    });
+    const outcome = await env.importOnce(pending, withIds(DAY, ["501", "599"]));
+    expect(outcome.created).toBe(0);
+    const summary = parseToolPayload<Envelope>(outcome.dryText).result.workflow.summary;
+    expect(summary).toContain('LHVT501 was listed in provisional_row_ids but carries a status other than booked (pending or unknown). Not created.');
+    expect(summary).toContain("LHVT599 was listed in provisional_row_ids but is not a booked transaction of this statement");
+  });
+
+  it("an id the statement does not carry is named in the hold reasons; the listed rows that qualify are still created", async () => {
+    const env = setup();
+    const outcome = await env.importOnce(todayStatement([PAID]), withIds(DAY, ["501", "777"]));
+    expect(outcome.created).toBe(1);
+    expect(parseToolPayload<Envelope>(outcome.dryText).result.workflow.summary)
+      .toContain("LHVT777 was listed in provisional_row_ids but is not a booked transaction of this statement");
+  });
+
+  it("a row the books already hold under its bank reference is not created again", async () => {
+    const env = setup();
+    expect((await env.importOnce(todayStatement([PAID]), withIds(DAY, ["501"]))).created).toBe(1);
+    const again = await env.importOnce(todayStatement([PAID, OTHER_OUT]), withIds(DAY, ["501"]));
+    expect(again.created).toBe(0);
+    expect(again.skipped.filter(row => ref(row) === "LHVT501").map(row => [row.duplicate_transaction_ids, row.skip_code])).toEqual([[[9001], undefined]]);
+    expect(parseToolPayload<Envelope>(again.dryText).result.workflow.summary)
+      .toContain("LHVT501 was listed in provisional_row_ids but was not created: Existing transaction matched by bank reference");
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("a booked row of the other source or a hand-made row of its date, amount and direction holds it", async () => {
+    const env = setup();
+    env.land({ accounts_dimensions_id: DIMENSION, date: TODAY, amount: 120, cl_currencies_id: "EUR", description: "Paid by hand" });
+    const outcome = await env.importOnce(todayStatement([PAID]), withIds(DAY, ["501"]));
+    expect(outcome.created).toBe(0);
+    expect(heldCodes(outcome)).toEqual([["LHVT501", "cross_source_possible_duplicate"]]);
+    expect(env.ledger).toHaveLength(1);
+  });
+
+  it("changing the list after the preview is plan drift", async () => {
+    const env = setup();
+    const statement = todayStatement([PAID, OTHER_OUT]);
+    const dry = await env.dryRun(statement, withIds(DAY, ["501"]));
+    const executed = await env.execute(statement, withIds(DAY, ["501", "502"]), dry.payload.result.plan_handle!);
+    expect(executed.isError).toBe(true);
+    expect(executed.payload.result.category).toBe("plan_drift");
+    expect(env.ledger).toHaveLength(0);
+  });
+
+  it("a range that does not end today refuses the opt-in", async () => {
+    const env = setup();
+    const yesterday = { from: "2026-03-19", to: "2026-03-19" };
+    const statement = lhvInline(lhvStatement({ ...yesterday, rows: [movementAsLhvRow(YESTERDAY_ROW)], opening: 0, today: TODAY }));
+    const dry = await env.call({ mode: "dry_run", file_path: statement, accounts_dimensions_id: DIMENSION, statement_period: withIds(yesterday, ["500"]) });
+    expect(dry.isError).toBe(true);
+    expect(dry.payload.result.category).toBe("provisional_row_ids_not_applicable");
+    expect(env.ledger).toHaveLength(0);
+  });
+
+  it("tomorrow's closed import of the day recognises the row by bank reference and passes the balance gate with it", async () => {
+    const env = setup();
+    env.record([PAID]);
+    expect((await env.importOnce(todayStatement([PAID, OTHER_OUT]), withIds(DAY, ["501"]))).created).toBe(1);
+
+    vi.setSystemTime(new Date(tallinnInstant(TOMORROW, "09:00:00.000")));
+    // The closed day: only the listed row → nothing to create, the balance reconciles.
+    const only = await env.importOnce(env.lhvOf(DAY, PAID), DAY);
+    expect(only.created).toBe(0);
+    expect(only.skipped.map(row => [ref(row), row.duplicate_transaction_ids, row.skip_code])).toEqual([["LHVT501", [9001], undefined]]);
+    const check = (JSON.parse(only.dryText) as { result: { statement_balance_check?: { within_tolerance: boolean; difference: number } } }).result.statement_balance_check;
+    expect(check).toMatchObject({ within_tolerance: true, difference: 0 });
+
+    // The whole closed day, with the rows held yesterday and one booked later: the listed row
+    // counts in the balance gate, so the others are created; it is not created twice.
+    const whole = await env.importOnce(env.lhvOf(DAY, PAID, OTHER_OUT, LATER), DAY);
+    expect(whole.created).toBe(2);
+    expect(whole.skipped.map(row => [ref(row), row.duplicate_transaction_ids, row.skip_code])).toEqual([["LHVT501", [9001], undefined]]);
+    expect(env.ledger.map(row => row.amount).sort((a, b) => Number(a) - Number(b))).toEqual([9.9, 30, 120]);
+  });
+});

@@ -448,7 +448,7 @@ export function registerProcessBankInputTool(
       approved_command_digest: z.string().regex(SHA256_HEX).optional().describe("Wise only: exact lowercase SHA-256 command digest from the reviewed dry run. Required for Wise mode='execute'."),
       skip_jar_transfers: z.boolean().optional().describe("Wise only: skip Jar (savings pot) transfers (default true)."),
       skip_inter_account_legs: z.enum(["none", "outgoing", "incoming"]).optional().describe("CAMT or LHV MCP: leave out own-account transfer legs of this direction (counterparty IBAN = another own bank account) because the other account's statement books them. Default none; bound into the plan."),
-      statement_period: statementPeriodSchema.optional().describe("Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute."),
+      statement_period: statementPeriodSchema.optional().describe("Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn (to today only for provisional_row_ids). Reuse the same object at execute."),
       operation_handle: z.string().regex(HANDLE_PATTERN).optional().describe("mode='show_details' only: operation-result handle from a prior execute."),
       cursor: z.string().max(128).optional().describe("mode='show_details' only: opaque cursor returned by the preceding page."),
       page_size: z.number().int().min(1).max(50).optional().describe("mode='show_details' only: maximum items to return (default 20, max 50)."),

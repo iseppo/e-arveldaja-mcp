@@ -17,7 +17,7 @@ import { checkStatementClosingBalance } from "../statement-balance-check.js";
 import { EurValuationError } from "../account-postings.js";
 import { HttpError, isNotFoundHttpError } from "../http-client.js";
 import { roundMoney } from "../money.js";
-import { CROSS_SOURCE_BALANCE_GATE, isCrossSourceSituation } from "./day-reconciliation.js";
+import { CROSS_SOURCE_BALANCE_GATE, dayHoldFor, isCrossSourceSituation } from "./day-reconciliation.js";
 import { appendStatementBalance, getStatementBalanceIdentityWarning, readStatementBalances } from "../statement-balance-store.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
 import {
@@ -65,6 +65,7 @@ import { camtDateDay, camtTallinnDay, closeExclusiveMidnight, preflightCamt053Xm
 import { centsKey, toCents } from "../money-cents.js";
 import {
   LhvStatementRefusedError,
+  lhvProvisionalRowReferences,
   preflightLhvStatementJson,
   probeLhvStatementJson,
   tallinnLocalTime,
@@ -642,9 +643,19 @@ export async function buildImportProjection(
       ? { otherStatementOccurrences: (identity: string) => retainedCamtMovementOccurrences(identity, statementDigest) }
       : {}),
   });
-  if (!projection.crossSourceMode || projection.descriptors.length === 0) return projection;
-  const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, projection.descriptors);
-  return gate.pass ? projection : applyCrossSourceBalanceGate(projection, gate.reason);
+  // A row of today the owner listed (provisional_row_ids) is outside the gate:
+  // today has no closing balance yet; tomorrow's closed import checks the day.
+  const gated = projection.descriptors.filter(descriptor => !isProvisionalOptInCreate(descriptor, loaded));
+  if (!projection.crossSourceMode || gated.length === 0) return projection;
+  const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, gated);
+  if (gate.pass) return projection;
+  const held = applyCrossSourceBalanceGate({ ...projection, descriptors: gated }, gate.reason);
+  return { ...held, descriptors: projection.descriptors.filter(descriptor => !gated.includes(descriptor)) };
+}
+
+/** A create of a row listed in provisional_row_ids, on the statement's provisional day. */
+function isProvisionalOptInCreate(descriptor: CamtCreateDescriptor, loaded: CamtParseResult): boolean {
+  return descriptor.entry.provisional_opt_in === true && descriptor.entry.date === loaded.statement_metadata.provisional_day;
 }
 
 // --- Plan input (planner) ----------------------------------------------------
@@ -662,7 +673,12 @@ export function camtNormalizedArgs(
     date_to: dateTo,
     // Bound only when set, so a default plan's arguments are unchanged.
     skip_inter_account_legs: skipInterAccountLegs === "none" ? undefined : skipInterAccountLegs,
-    statement_period: statementPeriod === undefined ? undefined : { from: statementPeriod.from, to: statementPeriod.to },
+    statement_period: statementPeriod === undefined ? undefined : {
+      from: statementPeriod.from,
+      to: statementPeriod.to,
+      // Bound only when set (a plan without the opt-in keeps its arguments).
+      provisional_row_ids: statementPeriod.provisional_row_ids === undefined ? undefined : lhvProvisionalRowReferences(statementPeriod.provisional_row_ids),
+    },
   }) as PlanRecord;
 }
 
@@ -1218,7 +1234,7 @@ async function executeLockedCamtImport(
     });
     const changedSincePreview = new Set<ParsedCamtEntry>();
     crossSource.parsed.entries.forEach((freshEntry, index) => {
-      if (crossSource.proofs.has(freshEntry) || crossSource.ambiguous.has(freshEntry) || dayHolds.has(freshEntry.date)) {
+      if (crossSource.proofs.has(freshEntry) || crossSource.ambiguous.has(freshEntry) || dayHoldFor(dayHolds.get(freshEntry.date), freshEntry) !== undefined) {
         changedSincePreview.add(entries[index]!);
       }
     });
@@ -1283,10 +1299,13 @@ async function executeLockedCamtImport(
       // §3 balance gate, under the lock before every write: the fresh books
       // (rows this run created included) plus the rows still to create must
       // equal the closing balance. A row of this plan not created stops it.
-      if (crossSourceMode) {
+      // A row listed in provisional_row_ids is outside the gate (today has no
+      // closing balance); the next closed import of its day checks it.
+      if (crossSourceMode && !isProvisionalOptInCreate(descriptor, loaded)) {
         // Rows this run created that the API does not list yet are still pending
         // in the books the gate reads.
-        const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, [...unlistedCreated, ...projection.descriptors.slice(index)], latestListed);
+        const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId,
+          [...unlistedCreated, ...projection.descriptors.slice(index)].filter(other => !isProvisionalOptInCreate(other, loaded)), latestListed);
         if (!gate.pass) return { outcome: "drift", error_code: CROSS_SOURCE_BALANCE_GATE };
       }
       return { outcome: "ready" };

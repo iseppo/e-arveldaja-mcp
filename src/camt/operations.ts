@@ -172,7 +172,13 @@ class CamtOperationsImpl implements CamtOperations {
       ...(dateFrom ? { date_from: dateFrom } : {}),
       ...(dateTo ? { date_to: dateTo } : {}),
       ...(skipInterAccountLegs !== "none" ? { skip_inter_account_legs: skipInterAccountLegs } : {}),
-      ...(input.statementPeriod !== undefined ? { statement_period: { from: input.statementPeriod.from, to: input.statementPeriod.to } } : {}),
+      ...(input.statementPeriod !== undefined ? {
+        statement_period: {
+          from: input.statementPeriod.from,
+          to: input.statementPeriod.to,
+          ...(input.statementPeriod.provisional_row_ids !== undefined ? { provisional_row_ids: [...input.statementPeriod.provisional_row_ids] } : {}),
+        },
+      } : {}),
       execute: false,
       ...(planHandle !== undefined ? { plan_handle: planHandle } : {}),
     };

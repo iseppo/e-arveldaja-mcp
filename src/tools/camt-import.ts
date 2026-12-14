@@ -10,7 +10,7 @@ import { getToolExposureConfig, type ToolExposureConfig } from "../config.js";
 import { isGranularTool } from "../tool-catalog.js";
 import { type ApiContext, coerceId } from "./crud-tools.js";
 import { echoableSourcePath, type FileInputSource } from "../file-input-snapshot.js";
-import type { LhvStatementPeriod } from "../lhv/statement-adapter.js";
+import { LHV_PROVISIONAL_ROW_ID_PATTERN, LHV_PROVISIONAL_ROW_IDS_MAX, type LhvStatementPeriod } from "../lhv/statement-adapter.js";
 import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { readOnly, batch } from "../annotations.js";
 import { remapHiddenGranularWorkflowResult, type RemappedWorkflowEnvelope } from "../workflow-response.js";
@@ -71,9 +71,11 @@ export type ProcessCamt053Payload<R> = {
 export const statementPeriodSchema = z.object({
   from: isoDateString("dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)"),
   to: isoDateString("dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)"),
+  provisional_row_ids: z.array(z.string().regex(LHV_PROVISIONAL_ROW_ID_PATTERN)).min(1).max(LHV_PROVISIONAL_ROW_IDS_MAX).optional()
+    .describe("Owner-approved, range ending today only: accountsTransactionId of today's booked outgoing payments to create now instead of tomorrow (e.g. one just paid, to match to its invoice). Every other row of today stays held. Reuse at execute."),
 }).strict();
 
-const STATEMENT_PERIOD_DESCRIPTION = "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.";
+const STATEMENT_PERIOD_DESCRIPTION = "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn (to today only for provisional_row_ids). Reuse the same object at execute.";
 const FILE_PATH_DESCRIPTION = "Absolute path or base64 (CAMT XML or LHV MCP .json / json:<raw JSON> / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.";
 
 interface AdapterResult {

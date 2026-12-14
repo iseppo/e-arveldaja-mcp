@@ -20,6 +20,12 @@ export interface CamtStatementMetadata {
   source?: "lhv_mcp";
   /** LHV MCP range ending today: that day is provisional (P1 matches only; the rest is review). */
   provisional_day?: string;
+  /**
+   * LHV MCP range ending today with `statement_period.provisional_row_ids`:
+   * the listed outgoing rows of today that may be created now, and the listed
+   * ids that are not created, each with its reason.
+   */
+  provisional_row_opt_in?: CamtProvisionalRowOptIn;
   statement_id?: string;
   iban: string;
   currency?: string;
@@ -39,6 +45,15 @@ export interface CamtStatementMetadata {
     reason: "early_creation" | "partial_period" | "partial_balance" | "invalid_creation_time";
     message: string;
   };
+}
+
+export interface CamtProvisionalRowOptIn {
+  /** The listed rows as bank references (`LHVT<accountsTransactionId>`), in the order given. */
+  readonly requested: readonly string[];
+  /** Listed rows the import creates now (set by the projection). */
+  readonly created?: readonly string[];
+  /** Listed rows not created, each with its reason. */
+  readonly held: ReadonlyArray<{ readonly bank_reference: string; readonly reason: string }>;
 }
 
 export interface ParsedCamtEntry {
@@ -91,6 +106,13 @@ export interface ParsedCamtEntry {
   booking_date_mismatch?: true;
   /** A row that must not be created and goes to review (fixed text, positional id). */
   hold?: { code: string; note: string };
+  /**
+   * An LHV MCP row of the provisional day the owner listed in
+   * `statement_period.provisional_row_ids` and the adapter found eligible
+   * (booked, outgoing, EUR, today): the provisional-day hold does not apply to
+   * it. Every other check still does.
+   */
+  provisional_opt_in?: true;
   /**
    * The identity fields an earlier release stored for this leg where they
    * differ from today's (1007fde split multi-currency legs by bare originals

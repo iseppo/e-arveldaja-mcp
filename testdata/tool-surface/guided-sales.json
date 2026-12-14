@@ -2,12 +2,12 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 44422,
+    "toolsListBytes": 44814,
     "descriptionsBytes": 6354,
-    "inputSchemasBytes": 33198,
+    "inputSchemasBytes": 33590,
     "largestTool": {
       "name": "process_bank_input",
-      "bytes": 8557
+      "bytes": 8949
     },
     "serverInstructionsBytes": 1045,
     "promptMetadataBytes": 8559,
@@ -629,12 +629,22 @@
           },
           "statement_period": {
             "additionalProperties": false,
-            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.",
+            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn (to today only for provisional_row_ids). Reuse the same object at execute.",
             "properties": {
               "from": {
                 "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
+              },
+              "provisional_row_ids": {
+                "description": "Owner-approved, range ending today only: accountsTransactionId of today's booked outgoing payments to create now instead of tomorrow (e.g. one just paid, to match to its invoice). Every other row of today stays held. Reuse at execute.",
+                "items": {
+                  "pattern": "^(?:LHVT)?[1-9]\\d{0,17}$",
+                  "type": "string"
+                },
+                "maxItems": 10,
+                "minItems": 1,
+                "type": "array"
               },
               "to": {
                 "description": "dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)",

@@ -8,6 +8,7 @@ import { stripSandboxMarkers } from "../sandbox-markers.js";
 export { instantMs, tallinnDateOf, tallinnLocalTime };
 import type {
   CamtBalance,
+  CamtProvisionalRowOptIn,
   CamtParseResult,
   ImportRejectedField,
   ParsedCamtEntry,
@@ -28,12 +29,30 @@ const LHV_ACCOUNT_CURRENCY = "EUR";
 export interface LhvStatementPeriod {
   readonly from: string;
   readonly to: string;
+  /**
+   * Owner opt-in for a range ending today: the accountsTransactionId values
+   * (bare or as `LHVT<id>`) of today's outgoing booked rows to create now
+   * instead of holding them until tomorrow. Bound into the plan.
+   */
+  readonly provisional_row_ids?: readonly string[];
+}
+
+/** At most this many rows of today may be listed in `provisional_row_ids`. */
+export const LHV_PROVISIONAL_ROW_IDS_MAX = 10;
+/** One `provisional_row_ids` value: an accountsTransactionId, bare or as the bank reference `LHVT<id>`. */
+export const LHV_PROVISIONAL_ROW_ID_PATTERN = /^(?:LHVT)?[1-9]\d{0,17}$/;
+
+/** The bank references (`LHVT<id>`) of `provisional_row_ids`, in order, without repeats. */
+export function lhvProvisionalRowReferences(ids: readonly string[] | undefined): string[] {
+  return [...new Set((ids ?? []).map(id => id.startsWith("LHVT") ? id : `LHVT${id}`))];
 }
 
 export type LhvStatementRefusalCode =
   | "statement_period_required"
   | "statement_period_invalid"
   | "statement_period_not_applicable"
+  | "provisional_row_ids_not_applicable"
+  | "provisional_row_ids_invalid"
   | "lhv_statement_has_more"
   | "lhv_statement_row_outside_period"
   | "lhv_statement_duplicate_transaction_id"
@@ -115,6 +134,22 @@ export function validateLhvStatementPeriod(period: LhvStatementPeriod | undefine
       "statement_period_invalid",
       `statement_period must satisfy from ≤ to ≤ today (${today}) with real YYYY-MM-DD dates.`,
     );
+  }
+  const ids = period.provisional_row_ids;
+  if (ids !== undefined) {
+    if (ids.length === 0 || ids.length > LHV_PROVISIONAL_ROW_IDS_MAX || ids.some(id => !LHV_PROVISIONAL_ROW_ID_PATTERN.test(id))) {
+      throw new LhvStatementRefusedError(
+        "provisional_row_ids_invalid",
+        `statement_period.provisional_row_ids must list 1–${LHV_PROVISIONAL_ROW_IDS_MAX} LHV transaction ids (accountsTransactionId, bare or as LHVT<id>).`,
+      );
+    }
+    if (period.to !== today) {
+      throw new LhvStatementRefusedError(
+        "provisional_row_ids_not_applicable",
+        `statement_period.provisional_row_ids applies only to a statement whose range ends today (${today}); this range ends ${period.to}, ` +
+        "so its rows are imported by the ordinary closed-range rules. Leave provisional_row_ids out.",
+      );
+    }
   }
   return period;
 }
@@ -258,6 +293,43 @@ function mapTransaction(item: unknown, index: number, rejected: ImportRejectedFi
   return entry;
 }
 
+/** The values of a row's status fields that mean booked. The LHV MCP transactions carry no status field today. */
+const BOOKED_STATUSES: ReadonlySet<unknown> = new Set(["BOOKED", "BOOK"]);
+
+/**
+ * `provisional_row_ids`: flags each listed row of today that is booked (a
+ * `transactions` row; a status field, if the bank ever sends one, must say
+ * booked), outgoing, in EUR and not a split leg. The bank reference is unique
+ * in the statement (checked before). Every other listed id is returned as held
+ * with its reason; the projection applies the ledger checks.
+ */
+function markProvisionalOptIn(
+  entries: ParsedCamtEntry[],
+  rawRows: ReadonlyMap<ParsedCamtEntry, JsonRecord>,
+  references: readonly string[],
+  today: string,
+): CamtProvisionalRowOptIn {
+  const held: Array<{ bank_reference: string; reason: string }> = [];
+  for (const reference of references) {
+    const index = entries.findIndex(entry => entry.bank_reference === reference);
+    const entry = entries[index];
+    const refuse = (why: string) => held.push({ bank_reference: reference, reason: `${reference} was listed in provisional_row_ids but ${why} Not created.` });
+    if (entry === undefined) {
+      refuse("is not a booked transaction of this statement (a pending card reservation is never created).");
+      continue;
+    }
+    const raw = rawRows.get(entry) ?? {};
+    const unbooked = Object.keys(raw).some(key => /status/i.test(key) && !BOOKED_STATUSES.has(raw[key]));
+    if (entry.date !== today) refuse(`is dated ${entry.date}, not today (${today}); only today's rows can be listed.`);
+    else if (entry.direction !== "DBIT") refuse("is an incoming payment; only an outgoing payment of today can be created before the day ends.");
+    else if (entry.currency !== LHV_ACCOUNT_CURRENCY || entry.hold !== undefined) refuse(`is in ${entry.currency}, not ${LHV_ACCOUNT_CURRENCY}.`);
+    else if (unbooked) refuse("carries a status other than booked (pending or unknown).");
+    else if (entry.leg_count !== undefined) refuse("is part of a split entry.");
+    else entries[index] = { ...entry, provisional_opt_in: true };
+  }
+  return { requested: references, held };
+}
+
 /**
  * Validates an LHV MCP statement and maps it to a CamtParseResult. Malformed
  * rows are accumulated as rejected fields (like the CAMT preflight); the
@@ -290,9 +362,13 @@ export function preflightLhvStatementJson(
     capture(rejected, () => reject("lhv:statement", "iban", iban, "Expected an IBAN"));
   }
   const entries: ParsedCamtEntry[] = [];
+  const rawRows = new Map<ParsedCamtEntry, JsonRecord>();
   (statement.transactions as unknown[]).forEach((item, index) => {
     const entry = mapTransaction(item, index, rejected);
-    if (entry) entries.push(entry);
+    if (entry) {
+      entries.push(entry);
+      rawRows.set(entry, item as JsonRecord);
+    }
   });
   const balances = readBalances(statement, rejected);
   if (rejected.length > 0) return { ok: false, source: "lhv_json", rejected_fields: rejected };
@@ -347,6 +423,10 @@ export function preflightLhvStatementJson(
     }
   }
 
+  const optIn = provisional && validPeriod.provisional_row_ids !== undefined
+    ? markProvisionalOptIn(entries, rawRows, lhvProvisionalRowReferences(validPeriod.provisional_row_ids), today)
+    : undefined;
+
   return {
     ok: true,
     source: "lhv_json",
@@ -358,6 +438,7 @@ export function preflightLhvStatementJson(
         bank_name: "LHV",
         period: { from: validPeriod.from, to: validPeriod.to },
         ...(provisional ? { provisional_day: validPeriod.to } : {}),
+        ...(optIn !== undefined ? { provisional_row_opt_in: optIn } : {}),
         ...(starting.length === 1 ? { opening_balance: camtBalance(starting[0]!, validPeriod.from) } : {}),
         ...(!provisional && final.length === 1 ? { closing_balance: camtBalance(final[0]!, validPeriod.to) } : {}),
       },

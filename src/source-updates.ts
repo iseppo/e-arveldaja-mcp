@@ -58,8 +58,8 @@ export type SourceUpdate =
   | SourceUpdateBase & { provider: "lightyear"; accounts: LightyearSourceAccount[] };
 
 const LHV_TEXT = {
-  message: "Fresh LHV bank statement rows can be fetched through the LHV MCP (when connected) for the LHV accounts your LHV MCP can read, through yesterday in Tallinn time, and imported after the usual preview and approval.",
-  message_et: "Värsked LHV konto väljavõtte read saab tuua LHV MCP kaudu (kui see on ühendatud) nende LHV kontode kohta, mida sinu LHV MCP lugeda saab, kuni eilseni Tallinna aja järgi, ja importida pärast tavapärast eelvaadet ja kinnitust.",
+  message: "Fresh LHV bank statement rows can be fetched through the LHV MCP (when connected) for the LHV accounts your LHV MCP can read, through yesterday in Tallinn time, and imported after the usual preview and approval. An outgoing payment made today can be imported right away to match it to its invoice (statement_period.provisional_row_ids). With the LHV MCP connected, no CAMT file is needed.",
+  message_et: "Värsked LHV konto väljavõtte read saab tuua LHV MCP kaudu (kui see on ühendatud) nende LHV kontode kohta, mida sinu LHV MCP lugeda saab, kuni eilseni Tallinna aja järgi, ja importida pärast tavapärast eelvaadet ja kinnitust. Täna tehtud väljamakse saab kohe importida ja arvega siduda (statement_period.provisional_row_ids). Kui LHV MCP on ühendatud, pole CAMT-faili vaja.",
 };
 const WISE_TEXT = {
   message: "Recent Wise activity (last 90 days) can be read through the Wise MCP (when connected) for review, with verified fee-free EUR payments, and card payments in other currencies at the EUR amount debited, drafted as unconfirmed bank transactions on request. The full import with fees and transfers still uses the Wise CSV statement.",
