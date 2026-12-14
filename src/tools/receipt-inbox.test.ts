@@ -1620,8 +1620,9 @@ describe("sanitizeReceiptResultForOutput OCR trust boundary", () => {
     expect(out.extracted!.supplier_name).toMatch(WRAP_START);
     expect(out.extracted!.supplier_name).toContain("Evil Corp");
 
-    // Structured non-OCR fields stay untouched.
-    expect(out.extracted!.invoice_number).toBe("INV-1");
+    // Identifiers are read from the document too: wrapped (R1-P3).
+    expect(out.extracted!.invoice_number).toMatch(WRAP_START);
+    expect(out.extracted!.invoice_number).toContain("INV-1");
   });
 
   it("wraps duplicate_candidates client_name and invoice_number, keeps ids", () => {
@@ -1775,7 +1776,7 @@ describe("sanitizeReceiptResultForOutput OCR trust boundary", () => {
     expect(supplier).toContain("Evil Corp");
     // Wrapped value carries at most the budget plus the nonce delimiters.
     expect(supplier.length).toBeLessThan(MAX_UNTRUSTED_TEXT_CHARS + 200);
-    expect(out.extracted!.invoice_number).toBe("INV-4");
+    expect(out.extracted!.invoice_number).toContain("\nINV-4\n");
   });
 
   it("caps an oversized raw_text and flags the truncation", () => {
@@ -1795,7 +1796,7 @@ describe("sanitizeReceiptResultForOutput OCR trust boundary", () => {
     expect(out.extracted!.raw_text).toMatch(WRAP_START);
     // Wrapped value carries at most the budget plus the nonce delimiters.
     expect((out.extracted!.raw_text as string).length).toBeLessThan(MAX_UNTRUSTED_TEXT_CHARS + 200);
-    expect(out.extracted!.invoice_number).toBe("INV-2");
+    expect(out.extracted!.invoice_number).toContain("\nINV-2\n");
   });
 
   it("does not flag truncation for a normal-sized raw_text", () => {

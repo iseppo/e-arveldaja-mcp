@@ -853,7 +853,7 @@ describe("receipt_batch when the own-company identity read fails (identity revie
       expect(row.notes.join(" ")).toContain("own company's name could not be read");
     }
     // The owner still sees what was read.
-    expect((rows[0] as unknown as { extracted?: { invoice_number?: string } }).extracted?.invoice_number).toBe("B-5");
+    expect((rows[0] as unknown as { extracted?: { invoice_number?: string } }).extracted?.invoice_number).toContain("\nB-5\n");
 
     for (const mode of ["create", "create_and_confirm"] as const) {
       if (!dry.approved_manifest || !dry.plan_handles) break;

@@ -21,6 +21,11 @@ export function sanitizeReceiptResultForOutput(result: ReceiptBatchFileResult): 
     const { raw_text, description, supplier_name, field_provenance, extraction_notes } = next.extracted;
     const hasProvenance = field_provenance !== undefined && field_provenance.length > 0;
     const hasExtractionNotes = extraction_notes !== undefined && extraction_notes.length > 0;
+    // Identifier fields are read from the document too: a printed "invoice
+    // number" can carry text, so they are wrapped like the free-form fields.
+    const identifiers = Object.fromEntries((["invoice_number", "ref_number", "supplier_iban", "supplier_vat_no", "supplier_reg_code"] as const)
+      .flatMap(key => typeof next.extracted![key] === "string" ? [[key, capThenWrap(next.extracted![key])]] : []));
+    if (Object.keys(identifiers).length > 0) next = { ...next, extracted: { ...next.extracted, ...identifiers } };
     if (raw_text !== undefined || description !== undefined || supplier_name !== undefined || hasProvenance || hasExtractionNotes) {
       // Cap the OCR blob before wrapping so an oversized/pathological document
       // cannot flood the consuming LLM's context; mark when it was truncated.
