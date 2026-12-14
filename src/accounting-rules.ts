@@ -1690,7 +1690,11 @@ const MONTH_START = /^\d{4}-(?:0[1-9]|1[0-2])-01$/;
 
 function readLightyearFrequencyRows(file: string): LightyearBookingFrequencyEntry[] {
   if (!existsSync(file)) return [];
-  const { body } = parseFrontmatter(readFileSync(file, "utf8"));
+  return parseLightyearFrequencyRows(readFileSync(file, "utf8"), file);
+}
+
+function parseLightyearFrequencyRows(content: string, file: string): LightyearBookingFrequencyEntry[] {
+  const { body } = parseFrontmatter(content);
   const rows: LightyearBookingFrequencyEntry[] = [];
   for (const row of parseMarkdownTable(body.split(/\r?\n/))) {
     const account = row.lightyear_account?.trim().toUpperCase() ?? "";
@@ -1703,6 +1707,16 @@ function readLightyearFrequencyRows(file: string): LightyearBookingFrequencyEntr
     rows.push({ lightyear_account: account, frequency: frequency as LightyearBookingFrequency, effective_from: from });
   }
   return rows;
+}
+
+/** Why the booking-frequency reader would reject `content` (an imported `lightyear/booking-frequency.md`), else undefined. */
+export function lightyearFrequencyFileProblem(content: string): string | undefined {
+  try {
+    parseLightyearFrequencyRows(content, "lightyear/booking-frequency.md");
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }
 
 function sortFrequencyRows(rows: LightyearBookingFrequencyEntry[]): LightyearBookingFrequencyEntry[] {
