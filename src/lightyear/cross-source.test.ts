@@ -41,7 +41,7 @@ describe("Lightyear cross-source checks", () => {
       { id: 8, document_number: "LY:OR-Y", effective_date: "2026-04-03", postings: [{ accounts_id: 1120, type: "C", amount: 5 }] },
       { id: 9, document_number: "LY:OR-Z", effective_date: "2026-04-03", postings: [{ accounts_id: 1999, type: "C", amount: 5 }] },
     ];
-    const found = await frequencyJournals({ api: api(async () => { throw new HttpError(404, "gone"); }), journals, lightyearAccount: "ACCT1",
+    const found = await frequencyJournals({ api: api(async () => { throw new HttpError("gone", 404, "GET", "/journals/7"); }), journals, lightyearAccount: "ACCT1",
       target, fromMonth: "2026-04", throughMonth: "2026-04" });
     expect(found.unverified).toEqual([7]);
     expect(found.per_trade.get("2026-04")).toEqual([8]);
