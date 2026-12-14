@@ -581,7 +581,10 @@ function purchaseItemEquityRefusal(accountId: number | null | undefined, account
  * A booking VAT rate (above 0, not reverse charge) from supplier history or a
  * rule that is not in force on the transaction date (a 22% history row on a
  * 2025-09 payment): the reason, else undefined. The receipt path checks the
- * same through resolveReceiptVatRateDropdown.
+ * same through resolveReceiptVatRateDropdown. Only that the rate exists on the
+ * date is checked, not that it applies to this kind of supply: a 9% history
+ * row of a supply that moved to 13% (accommodation) still passes, because 9%
+ * is still in force for other supplies.
  */
 function vatRateNotInForceRefusal(
   vatConfig: Pick<PurchaseInvoiceItem, "vat_rate_dropdown" | "reversed_vat_id">,

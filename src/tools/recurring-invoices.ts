@@ -183,6 +183,9 @@ function buildRecurringClonePayload(
  * A source line whose VAT rate (above 0) is not in force on the clone's
  * invoice or journal date (a June 2025 22% line cloned into July 2025): the
  * refusal, else undefined. Copying it would charge the wrong output VAT.
+ * Only that the rate exists on the date is checked, not that it applies to
+ * the line's supply: a 9% accommodation line cloned past the move to 13%
+ * still passes, because 9% is still in force for other supplies.
  */
 function staleCloneVatRate(source: SaleInvoice, targetDate: string, targetJournalDate: string): string | undefined {
   for (const date of new Set([targetDate, targetJournalDate])) {
