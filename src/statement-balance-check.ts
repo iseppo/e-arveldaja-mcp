@@ -57,6 +57,8 @@ export async function checkStatementClosingBalance(
     fallbackDate: string;
     /** Signed (incoming +) amount of rows not yet created, e.g. a dry-run import. */
     pendingImportAmount?: number;
+    /** A ledger read to use instead of a new one (the caller counted pendingImportAmount against it). */
+    transactions?: readonly Transaction[];
   },
   /**
    * `strict` (the cross-source balance gate): an incomplete comparison
@@ -85,7 +87,7 @@ export async function checkStatementClosingBalance(
 
   // Unconfirmed side: signed sum (incoming +, outgoing −) of non-void PROJECT
   // transactions in the dimension dated on or before the balance date.
-  const transactions = (await api.transactions.listAll()) as Transaction[];
+  const transactions = input.transactions ?? (await api.transactions.listAll()) as Transaction[];
   let unconfirmedRaw = 0;
   // In-scope PROJECT rows whose direction cannot be determined are added to
   // neither sum. Count them so their silent exclusion can be surfaced — we must

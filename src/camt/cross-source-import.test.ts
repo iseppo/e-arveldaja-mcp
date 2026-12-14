@@ -1089,6 +1089,43 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(executed.payload.result.execution.execution_report?.stop_reason ?? null).toBeNull();
   });
 
+  it.each([0, 1, 5])("the balance gate counts a row this run created once while the list catches up (lag %i reads, R2-L2)", async lag => {
+    const env = setup();
+    const input = env.lhvOf(DAY_10, M1, M2);
+    const dry = await env.dryRun(input, DAY_10);
+    expect(dry.payload.result.created_count).toBe(2);
+    let hidden: number | undefined;
+    let readsSince = 0;
+    const land = env.api.transactions.create.getMockImplementation()!;
+    env.api.transactions.create.mockImplementation(async (payload: Record<string, unknown>) => {
+      const response = await land(payload);
+      hidden = response.created_object_id as number;
+      readsSince = 0;
+      return response;
+    });
+    env.api.transactions.listAll.mockImplementation(async () => env.ledger
+      .filter(row => !(row.id === hidden && readsSince++ < lag))
+      .map(row => ({ ...row, bank_ref_number: null, bank_account_no: null, type: "C" })));
+    const executed = await env.execute(input, DAY_10, dry.payload.result.plan_handle!);
+    expect(executed.payload.result.execution.execution_report?.stop_reason ?? null).toBeNull();
+    expect(executed.payload.result.created_count).toBe(2);
+  });
+
+  it("a create that returned no usable id counts once in the balance gate when its row is listed (R2-L2)", async () => {
+    const env = setup();
+    const input = env.lhvOf(DAY_10, M1, M2);
+    const dry = await env.dryRun(input, DAY_10);
+    const land = env.api.transactions.create.getMockImplementation()!;
+    env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+      await land(payload);
+      return { code: 200, messages: [] };
+    });
+    const executed = await env.execute(input, DAY_10, dry.payload.result.plan_handle!);
+    expect(executed.payload.result.execution.execution_report?.stop_reason ?? null).toBeNull();
+    expect(executed.payload.result.created_count).toBe(2);
+    expect(env.ledger).toHaveLength(2);
+  });
+
   it("a pending day survives a switch to another credential of the same company", async () => {
     const credentialA = setup();
     const credentialB = setup();

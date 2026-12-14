@@ -61,7 +61,7 @@ import {
   type CamtJournalSnapshot,
 } from "./journal-coverage.js";
 import { camtDateDay, camtTallinnDay, closeExclusiveMidnight, preflightCamt053Xml } from "./parser.js";
-import { toCents } from "../money-cents.js";
+import { centsKey, toCents } from "../money-cents.js";
 import {
   LhvStatementRefusedError,
   preflightLhvStatementJson,
@@ -459,6 +459,8 @@ export async function crossSourceBalanceGate(
   loaded: CamtParseResult,
   accountsDimensionsId: number,
   descriptors: readonly CamtCreateDescriptor[],
+  /** The ledger read the descriptors were counted against (execute: the fresh read); else the gate reads it. */
+  transactions?: readonly Transaction[],
 ): Promise<{ readonly pass: true } | { readonly pass: false; readonly reason: string }> {
   // A statement generated before its last day ended has a provisional close.
   const incomplete = loaded.statement_metadata.incomplete_day;
@@ -490,6 +492,7 @@ export async function crossSourceBalanceGate(
       closing: { amount: closing.amount, direction: closing.direction, date: closing.date, currency: "EUR" },
       fallbackDate: closing.date,
       pendingImportAmount: pendingCents / 100,
+      ...(transactions !== undefined ? { transactions } : {}),
     }, { tolerance: 0, strict: true });
     // Strict: a PROJECT row of unknown direction or an opening balance
     // without a dimension leaves the expected balance incomplete: no pass.
@@ -1021,14 +1024,29 @@ export async function executeCamtImport(
   const createdDescriptors: CamtCreateDescriptor[] = [];
   /** createdThisRun rows the latest fresh read did not list (an unknown id counts as unlisted). */
   let unlistedCreated: CamtCreateDescriptor[] = [];
+  /** The latest fresh read: the balance gate counts unlistedCreated against this same read. */
+  let latestListed: Transaction[] = [];
   /** Tags this run's pending records: they do not hold its own later rows. */
   const runToken = {};
   const loadFreshRunState = async (): Promise<FreshRunState | { readonly error_code: string }> => {
     api.transactions.invalidateListCache();
     const listed = (await api.transactions.listAll()).filter(isNonVoidTransaction);
+    latestListed = listed;
     const listedIds = new Set(listed.map(row => row.id));
-    const ledger = [...listed, ...createdThisRun.filter(row => row.id === -1 || !listedIds.has(row.id))];
-    unlistedCreated = createdDescriptors.filter((_, i) => createdThisRun[i]!.id === -1 || !listedIds.has(createdThisRun[i]!.id));
+    // A create without a usable id (-1) is listed when a row of its payload
+    // (dimension, date, cents, description) is, one listed row per create.
+    const knownIds = new Set(createdThisRun.map(row => row.id).filter(id => id !== -1));
+    const claimed = new Set<number>();
+    const listedAs = createdThisRun.map(row => {
+      if (row.id !== -1) return listedIds.has(row.id) ? row.id : undefined;
+      const twin = listed.find(other => other.id !== undefined && !knownIds.has(other.id) && !claimed.has(other.id) &&
+        other.accounts_dimensions_id === row.accounts_dimensions_id && other.date === row.date &&
+        centsKey(other.amount) === centsKey(row.amount) && (other.description ?? null) === (row.description ?? null));
+      if (twin?.id !== undefined) claimed.add(twin.id);
+      return twin?.id;
+    });
+    const ledger = [...listed, ...createdThisRun.filter((_, i) => listedAs[i] === undefined)];
+    unlistedCreated = createdDescriptors.filter((_, i) => listedAs[i] === undefined);
     const lookup = buildDuplicateLookup(ledger, accountsDimensionsId);
     const entries = projection.parsed.entries;
     const lossyKeys = findLossyIdentityConflicts(entries, lookup, accountsDimensionsId);
@@ -1042,7 +1060,7 @@ export async function executeCamtImport(
     // The rows this run created belong to their own entries: possible
     // duplicates are compared against the ledger as the preview saw it,
     // apart from them (a run's identical second leg is not its own duplicate).
-    const ownIds = new Set(createdThisRun.map(row => row.id));
+    const ownIds = new Set([...createdThisRun.map(row => row.id), ...claimed]);
     const external = ledger.filter(row => !ownIds.has(row.id));
     const possible = buildPossibleDuplicateLookup(external, accountsDimensionsId);
     const partialFresh = findPartialLegacyEntries(freshEntries, lookup, accountsDimensionsId, possible);
@@ -1156,7 +1174,7 @@ export async function executeCamtImport(
       if (crossSourceMode) {
         // Rows this run created that the API does not list yet are still pending
         // in the books the gate reads.
-        const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, [...unlistedCreated, ...projection.descriptors.slice(index)]);
+        const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, [...unlistedCreated, ...projection.descriptors.slice(index)], latestListed);
         if (!gate.pass) return { outcome: "drift", error_code: CROSS_SOURCE_BALANCE_GATE };
       }
       return { outcome: "ready" };
