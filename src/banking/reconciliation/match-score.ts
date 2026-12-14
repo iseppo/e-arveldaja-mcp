@@ -199,6 +199,12 @@ export function matchScore(
   if (tierA) {
     confidence += 40;
     reasons.push(EXACT_INVOICE_BASE_AMOUNT);
+  } else if (foreignAmountMatch(tx, invoice)) {
+    // Before the nominal checks: a reviewed foreign amount near parity (20 EUR
+    // paying 20.00 CHF) is still a foreign settlement, not a cross-currency
+    // conflict. Never admitted by score (see collectExactMatchCandidates).
+    confidence += 40;
+    reasons.push(EXACT_FOREIGN_AMOUNT);
   } else if (conflictingBase) {
     confidence += 40;
     reasons.push("cross_currency_conflict");
@@ -208,9 +214,6 @@ export function matchScore(
   } else if (baseMatch && txHasMeaningfulBase) {
     confidence += 40;
     reasons.push("exact_base_amount");
-  } else if (foreignAmountMatch(tx, invoice)) {
-    confidence += 40;
-    reasons.push(EXACT_FOREIGN_AMOUNT);
   } else if (
     txCents !== undefined && invoiceCents !== undefined &&
     // "Close" is a genuine tolerance (under 1.00 EUR), not an equality test, and

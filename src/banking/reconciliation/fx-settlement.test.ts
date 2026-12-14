@@ -220,6 +220,72 @@ describe("computeExactMatchProjection foreign_amount_exact", () => {
     expect(fxInvoiceDateProblem("2026-12-08", "2026-12-03")).toBeUndefined();
   });
 
+  describe("score admission never bypasses the foreign_amount_exact guards (Neon #1)", () => {
+    const stale = { create_date: "2026-08-01" } as Partial<PurchaseInvoice>;
+    const secondRow = (overrides: Partial<Transaction> = {}) => wiseRow({ id: 4002, amount: 18.60, description: "WISE:CARD_TRANSACTION-123457 [wise_reviewed] fx=USD:20.00 Wise fee not separated (included) Acme Cloud LLC [source_direction=OUT]", ...overrides });
+
+    it.each([90, 95])("holds a stale invoice reached by ref_number + foreign amount + client (score 95, min_confidence %i)", (threshold) => {
+      const projection = computeExactMatchProjection([wiseRow({ ref_number: "1234561" })], [], [usdInvoice({ ...stale, bank_ref_number: "1234561" } as Partial<PurchaseInvoice>)], threshold, undefined, undefined, FX_OK);
+      expect(projection.confirms).toEqual([]);
+      if (threshold === 90) expect(projection.skipped).toEqual([{ transaction_id: 4001, reason: expect.stringMatching(/^fx_difference_review: .*days before the payment/) }]);
+    });
+
+    it.each([["first row first", false], ["second row first", true]])("holds rival rows sharing a ref_number regardless of order (%s)", (_label, reversed) => {
+      const rows = [wiseRow({ ref_number: "1234561" }), secondRow({ ref_number: "1234561" })];
+      const projection = computeExactMatchProjection(reversed ? rows.reverse() : rows, [], [usdInvoice({ bank_ref_number: "1234561" } as Partial<PurchaseInvoice>)], DEFAULT, undefined, undefined, FX_OK);
+      expect(projection.confirms).toEqual([]);
+      expect(projection.skipped.map(row => row.transaction_id).sort()).toEqual([4001, 4002]);
+    });
+
+    it("counts a draft competitor when the open invoice scores by ref_number", () => {
+      const open = usdInvoice({ bank_ref_number: "1234561" } as Partial<PurchaseInvoice>);
+      const draft = usdInvoice({ id: 7002, number: "INV-7002", status: "PROJECT" });
+      const projection = computeExactMatchProjection([wiseRow({ ref_number: "1234561" })], [], [open], DEFAULT, [open, draft], [], FX_OK);
+      expect(projection.confirms).toEqual([]);
+      expect(projection.skipped[0]?.reason).toContain("purchase_invoice #7002");
+    });
+
+    it("holds a stale invoice at min_confidence 55 (foreign amount + client alone reach the threshold)", () => {
+      const projection = computeExactMatchProjection([wiseRow()], [], [usdInvoice(stale)], 55, undefined, undefined, FX_OK);
+      expect(projection.confirms).toEqual([]);
+      expect(projection.skipped[0]?.reason).toMatch(/^fx_difference_review:/);
+    });
+
+    it("still confirms through the guarded rule when the score reaches the threshold", () => {
+      for (const [row, threshold] of [[wiseRow(), 55], [wiseRow({ ref_number: "1234561" }), DEFAULT]] as const) {
+        const projection = computeExactMatchProjection([row], [], [usdInvoice({ bank_ref_number: "1234561" } as Partial<PurchaseInvoice>)], threshold, undefined, undefined, FX_OK);
+        expect(projection.confirms).toHaveLength(1);
+        expect(projection.confirms[0]).toMatchObject({ invoiceId: 7001, autoConfirmRule: "foreign_amount_exact" });
+      }
+    });
+
+    it("keeps the min_confidence opt-out above 90", () => {
+      const projection = computeExactMatchProjection([wiseRow({ ref_number: "1234561" })], [], [usdInvoice({ bank_ref_number: "1234561" } as Partial<PurchaseInvoice>)], 95, undefined, undefined, FX_OK);
+      expect(projection.confirms).toEqual([]);
+    });
+  });
+
+  describe("near-parity foreign settlement (Neon #4)", () => {
+    const chfRow = wiseRow({ amount: 20, description: "WISE:CARD_TRANSACTION-1 [wise_reviewed] fx=CHF:20.00 Wise fee not separated (included) Acme Cloud LLC [source_direction=OUT]" });
+    const chfInvoice = usdInvoice({ cl_currencies_id: "CHF", gross_price: 20, currency_rate: 1.0204, base_gross_price: 19.60 });
+
+    it("scores a 20 EUR payment of a 20 CHF invoice as a foreign amount, not a cross-currency conflict", () => {
+      expect(matchScore(chfRow, chfInvoice, 20).reasons).toEqual([EXACT_FOREIGN_AMOUNT, "client_id"]);
+    });
+
+    it("confirms 19.60 to the invoice plus a 0.40 EUR loss row", () => {
+      const projection = computeExactMatchProjection([chfRow], [], [chfInvoice], DEFAULT, undefined, undefined, FX_OK);
+      expect(projection.skipped).toEqual([]);
+      expect(projection.confirms[0]).toMatchObject({ autoConfirmRule: "foreign_amount_exact", fxDifference: { invoiceAmount: 19.6, amount: 0.4, direction: "loss" } });
+    });
+
+    it("still holds a stale near-parity invoice reached by ref_number (cannot reopen #1)", () => {
+      const projection = computeExactMatchProjection([{ ...chfRow, ref_number: "1234561" } as Transaction], [], [usdInvoice({ cl_currencies_id: "CHF", gross_price: 20, currency_rate: 1.0204, base_gross_price: 19.60, create_date: "2026-08-01", bank_ref_number: "1234561" } as Partial<PurchaseInvoice>)], DEFAULT, undefined, undefined, FX_OK);
+      expect(projection.confirms).toEqual([]);
+      expect(projection.skipped[0]?.reason).toMatch(/^fx_difference_review:/);
+    });
+  });
+
   it("never lets confirm_transaction opt in to a negative FX row", () => {
     const source = readFileSync(new URL("../../tools/crud/transactions.ts", import.meta.url), "utf8");
     expect(source).not.toContain("fxDifferenceAccountsId");
