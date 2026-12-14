@@ -1,12 +1,3 @@
-/** Exact decimal fractions of JSON numbers, shared by purchase and sale lines. */
-export function decimalFraction(value: number): [bigint, bigint] {
-  const [coefficient, exponent = "0"] = String(value).split("e");
-  const decimals = coefficient!.split(".")[1]?.length ?? 0;
-  const integer = BigInt(coefficient!.replace(".", ""));
-  const scale = decimals - Number(exponent);
-  return scale < 0 ? [integer * 10n ** BigInt(-scale), 1n] : [integer, 10n ** BigInt(scale)];
-}
-
 export function roundedFraction(numerator: bigint, denominator: bigint): number {
   const magnitude = numerator < 0n ? -numerator : numerator;
   const cents = (200n * magnitude + denominator) / (2n * denominator);
@@ -68,6 +59,51 @@ export const roundMoney = (v: number): number => {
   const rounded = Number(Math.round(parseFloat(abs + "e2")) + "e-2");
   return (v < 0 ? -rounded : rounded) || 0;
 };
+
+/**
+ * Exact decimal value of a number's shortest round-trip form (what the caller
+ * wrote: `String(0.15)` is "0.15") or of a plain decimal string, as
+ * [numerator, power-of-ten denominator].
+ */
+export function decimalFraction(value: number | string): [bigint, bigint] {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("decimalFraction received a non-finite value — indicates a bug in the caller");
+  const text = String(value);
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/.exec(text);
+  if (!match) throw new Error(`Not a decimal number: "${text}"`);
+  const fraction = match[3] ?? "";
+  const integer = BigInt(`${match[1]}${match[2]}${fraction}`);
+  const scale = fraction.length - Number(match[4] ?? 0);
+  return scale < 0 ? [integer * 10n ** BigInt(-scale), 1n] : [integer, 10n ** BigInt(scale)];
+}
+
+/**
+ * Product of `factors` divided by the product of `divisors`, computed exactly
+ * from the decimal operands and rounded ONCE to cents, half-up and
+ * sign-symmetric like `roundMoney`. Use it instead of `roundMoney(a * b)` /
+ * `roundMoney(a / b)`: a binary float product can land just below a .5 tie
+ * (0.15 × 1.5 = 0.22499…) and `roundMoney` cannot recover it.
+ */
+export function roundMoneyExact(factors: ReadonlyArray<number | string>, divisors: ReadonlyArray<number | string> = []): number {
+  let numerator = 1n;
+  let denominator = 1n;
+  for (const factor of factors) {
+    const [n, d] = decimalFraction(factor);
+    numerator *= n;
+    denominator *= d;
+  }
+  for (const divisor of divisors) {
+    const [n, d] = decimalFraction(divisor);
+    if (n === 0n) throw new Error("roundMoneyExact divisor is zero — indicates a bug in the caller");
+    numerator *= d;
+    denominator *= n;
+  }
+  const negative = (numerator < 0n) !== (denominator < 0n);
+  const magnitude = numerator < 0n ? -numerator : numerator;
+  const divisor = denominator < 0n ? -denominator : denominator;
+  const cents = (200n * magnitude + divisor) / (2n * divisor);
+  if (cents === 0n) return 0;
+  return Number(`${negative ? "-" : ""}${cents}e-2`);
+}
 
 /**
  * Round to N decimals. Use for non-money quantities (exchange rates, ratios)

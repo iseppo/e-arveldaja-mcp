@@ -58,7 +58,34 @@ export interface EcbFetchResponse {
   ok: boolean;
   status: number;
   headers: { get(name: string): string | null };
+  /** Streamed and cut off at the cap when present (a real fetch Response); test fakes may omit it. */
+  body?: ReadableStream<Uint8Array> | null;
   text(): Promise<string>;
+}
+
+/** The body as UTF-8 text, never holding more than `ECB_MAX_BODY_BYTES` (+ one chunk); null = too large. */
+async function readCappedBody(response: EcbFetchResponse): Promise<string | null> {
+  if (response.body === undefined) {
+    const text = await response.text();
+    return Buffer.byteLength(text, "utf8") > ECB_MAX_BODY_BYTES ? null : text;
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (response.body) {
+    const reader = response.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > ECB_MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  }
+  // Decoded as Response.text() does: UTF-8, BOM stripped, invalid bytes replaced.
+  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 export type EcbFetch = (url: string, init: { signal: AbortSignal }) => Promise<EcbFetchResponse>;
@@ -152,12 +179,17 @@ export async function fetchEcbObservations(
   try {
     const response = await fetchImpl(url, { signal: controller.signal });
     // The ECB answers 404 "No results found" for an empty window.
-    if (response.status === 404) return { ok: true, observations: [], url };
-    if (!response.ok) return { ok: false, code: "ecb_rate_unavailable" };
+    if (response.status === 404 || !response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return response.status === 404 ? { ok: true, observations: [], url } : { ok: false, code: "ecb_rate_unavailable" };
+    }
     const declared = Number(response.headers.get("content-length") ?? "0");
-    if (!Number.isFinite(declared) || declared > ECB_MAX_BODY_BYTES) return { ok: false, code: "ecb_response_invalid" };
-    const body = await response.text();
-    if (Buffer.byteLength(body, "utf8") > ECB_MAX_BODY_BYTES) return { ok: false, code: "ecb_response_invalid" };
+    if (!Number.isFinite(declared) || declared > ECB_MAX_BODY_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      return { ok: false, code: "ecb_response_invalid" };
+    }
+    const body = await readCappedBody(response);
+    if (body === null) return { ok: false, code: "ecb_response_invalid" };
     const observations = parseEcbCsv(body, currency, startDate, endDate);
     return observations === null ? { ok: false, code: "ecb_response_invalid" } : { ok: true, observations, url };
   } catch {

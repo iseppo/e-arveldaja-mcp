@@ -319,6 +319,14 @@ describe("reverseChargeRegisterRefusal", () => {
     expect(reverseChargeRegisterRefusal({ vat_price: 24, items: [rc] }, true)).toMatch(/charged invoice VAT 24/);
     expect(reverseChargeRegisterRefusal({ vat_price: 48, items: [ordinary, rc] }, true)).toBeDefined();
   });
+  it("predicts an ordinary row's net from unit price × quantity exactly (0.15 × 1.5 = 0.23, VAT 0.06; floats gave 0.22 / 0.05)", () => {
+    const unitRow = { custom_title: "Other", unit_net_price: 0.15, amount: 1.5, vat_rate_dropdown: "24" } as PurchaseInvoiceItem;
+    // The ordinary row is last, so it may absorb one cent of supplier residue: 0.07 is one cent from the
+    // exact 0.06 (passes) but two from the float 0.05; 0.08 is refused either way.
+    expect(reverseChargeRegisterRefusal({ vat_price: 0.06, items: [rc, unitRow] }, true)).toBeUndefined();
+    expect(reverseChargeRegisterRefusal({ vat_price: 0.07, items: [rc, unitRow] }, true)).toBeUndefined();
+    expect(reverseChargeRegisterRefusal({ vat_price: 0.08, items: [rc, unitRow] }, true)).toBeDefined();
+  });
 });
 
 describe("M21 validateNonVatItem", () => {
@@ -484,6 +492,12 @@ describe("GitHub #63: the non-deductible VAT form for non-VAT companies", () => 
     it("11.92 @9 → 1.07 / 12.99 and 609.20 @24 → 146.21 / 755.41 are proven", () => {
       expect(proveNonDeductibleInvoice([ui()], header(11.92, 1.07, 12.99), CHART)).toEqual({ ok: true, rate: "9" });
       ok([row24(609.2, 146.21)], header(609.2, 146.21, 755.41));
+    });
+
+    it("an intended unit price × quantity row is proven at the exact net (0.15 × 1.5 = 0.23 @24 → 0.06 / 0.29)", () => {
+      const unitRow = row24(0, 0, { total_net_price: undefined, vat_amount: undefined, unit_net_price: 0.15, amount: 1.5 });
+      expect(proveNonDeductibleInvoice([unitRow], header(0.23, 0.06, 0.29), CHART, { intended: true })).toEqual({ ok: true, rate: "24" });
+      expect(proveNonDeductibleInvoice([unitRow], header(0.22, 0.05, 0.27), CHART, { intended: true })).toMatchObject({ ok: false });
     });
 
     it("a last-row residue of 0.01 is proven; 0.02 is not", () => {

@@ -1,5 +1,5 @@
 import type { Account, PurchaseInvoice, PurchaseInvoiceItem } from "./types/api.js";
-import { parseVatRateDropdown, proportionalAmount, quotedEuroAmount, roundMoney, settlementRateAgrees } from "./money.js";
+import { parseVatRateDropdown, proportionalAmount, quotedEuroAmount, roundMoney, roundMoneyExact, settlementRateAgrees } from "./money.js";
 export { quotedEuroAmount as purchaseEuroAmount } from "./money.js";
 import {
   chargedVatAgrees, foldedPurchaseGross, numericPurchaseDraft, purchaseItemNet,
@@ -112,11 +112,11 @@ export function proveNonDeductibleInvoice(
       return { ok: false, reason: `items[${index}] has a non-finite amount` };
     }
     const vat = options.intended
-      ? (override !== null ? roundMoney(override - net) : roundMoney(net * r / 100))
+      ? (override !== null ? roundMoney(override - net) : roundMoneyExact([net, r], [100]))
       : row.vat_amount;
     if (!isFiniteNumber(vat)) return { ok: false, reason: `items[${index}].vat_amount is not a finite number` };
     // c. per row: VAT cent-exact to net × rate; only the last row may be one cent off
-    const offBy = Math.abs(toCents(vat) - toCents(roundMoney(net * r / 100)));
+    const offBy = Math.abs(toCents(vat) - toCents(roundMoneyExact([net, r], [100])));
     if (index < rows.length - 1 ? offBy !== 0 : offBy > 1) {
       return { ok: false, reason: `items[${index}] VAT ${vat} is not net ${net} × ${rate}%` };
     }
@@ -186,7 +186,7 @@ export function reverseChargeRegisterRefusal(
     if (net == null || !Number.isFinite(item.project_no_vat_gross_price ?? 0)) return item;
     const vat = item.project_no_vat_gross_price != null
       ? roundMoney(item.project_no_vat_gross_price - net)
-      : roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
+      : roundMoneyExact([net, parseVatRateDropdown(item.vat_rate_dropdown)], [100]);
     return { ...item, vat_amount: vat };
   });
   const invoiceVat = invoice.vat_price ?? 0;

@@ -114,6 +114,16 @@ describe("limited VAT month computation", () => {
     expect(result.included[0]).toMatchObject({ base_eur: 92.59, vat: 22.22, vat_rate: 24, supplier_area: "non_eu", ecb: { rate: "1.0800" } });
   });
 
+  it("computes base and VAT from the decimal operands (4.77 USD @ 1.2000 → 3.98, VAT 0.96; floats gave 3.97 / 0.95)", () => {
+    const usd = invoice(1, openai.id!, "2026-03-10", [item(4.77)], { cl_currencies_id: "USD" });
+    const result = computeLimitedVatMonth("2026-03", [input(usd, openai)], counts(openai.id!), usdRate("2026-03-10", "1.2000"));
+    expect(result.included[0]).toMatchObject({ base_eur: 3.98, vat: 0.96 });
+    expect(buildLimitedVatPostings(result.included, LIABILITY)).toEqual([
+      { accounts_id: 5000, accounts_dimensions_id: null, type: "D", amount: 0.96 },
+      { accounts_id: LIABILITY, accounts_dimensions_id: null, type: "C", amount: 0.96 },
+    ]);
+  });
+
   it("holds an invoice row on an equity account for review (A8): no 240.00 VAT", () => {
     const equity = new Set([2960]);
     const onEquity = invoice(30, aws.id!, "2026-03-05", [item(1000, 2960)]);
@@ -418,6 +428,27 @@ describe("limited VAT month idempotency", () => {
   it("is a conflict when a booked invoice now computes a different amount", () => {
     const changed = input(invoice(2, aws.id!, "2026-03-05", [item(60)]), aws);
     expect(resolveLimitedVatMonthState(month, computeWith(changed), [journal(900, "PKM-2026-03", mainPostings)], [record(900, "PKM-2026-03", [2], mainSignature)], LIABILITY).kind).toBe("conflict");
+  });
+
+  it("still matches a month booked at the old float rounding (4.77 USD @ 1.2000 → VAT 0.95), and only that cent", () => {
+    const usd = input(invoice(4, openai.id!, "2026-03-10", [item(4.77)], { cl_currencies_id: "USD" }), openai);
+    const computed = computeLimitedVatMonth(month, [usd], counts(openai.id!), usdRate("2026-03-10", "1.2000"));
+    expect(computed.included[0]!.vat).toBe(0.96);
+    const oldPostings: Array<[number, "D" | "C", number]> = [[5000, "D", 0.95], [LIABILITY, "C", 0.95]];
+    const oldSignature = postingSignature(oldPostings.map(([accounts_id, type, amount]) => ({ accounts_id, type, amount })));
+    const oldJournal = journal(901, "PKM-2026-03", oldPostings);
+    expect(resolveLimitedVatMonthState(month, computed, [oldJournal], [record(901, "PKM-2026-03", [4], oldSignature)], LIABILITY))
+      .toEqual({ kind: "already_booked", journal_ids: [901] });
+    // An unrecorded old journal is adopted too.
+    expect(resolveLimitedVatMonthState(month, computed, [oldJournal], [], LIABILITY)).toMatchObject({ kind: "already_booked", adopt: { postings: oldSignature } });
+    // A late invoice becomes a -P1 delta, not a conflict.
+    const lateState = resolveLimitedVatMonthState(month, computeLimitedVatMonth(month, [usd, late], counts(openai.id!, aws.id!), usdRate("2026-03-10", "1.2000")),
+      [oldJournal], [record(901, "PKM-2026-03", [4], oldSignature)], LIABILITY);
+    expect(lateState).toMatchObject({ kind: "delta", document_number: "PKM-2026-03-P1" });
+    // Neither rounding gives 0.94: still a conflict.
+    const off: Array<[number, "D" | "C", number]> = [[5000, "D", 0.94], [LIABILITY, "C", 0.94]];
+    const offSignature = postingSignature(off.map(([accounts_id, type, amount]) => ({ accounts_id, type, amount })));
+    expect(resolveLimitedVatMonthState(month, computed, [journal(901, "PKM-2026-03", off)], [record(901, "PKM-2026-03", [4], offSignature)], LIABILITY).kind).toBe("conflict");
   });
 
   it("proposes a correction delta for an invoice added after booking, never a second full journal", () => {

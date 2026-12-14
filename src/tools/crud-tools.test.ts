@@ -2276,6 +2276,23 @@ describe("update_* post-confirmation audit lock", () => {
     expect(update).toHaveBeenCalledTimes(1);
   });
 
+  it("update_purchase_invoice keeps an unchanged unit price × quantity row's stored VAT on a half-cent tie (0.15 × 1.5 = 0.23)", async () => {
+    const update = vi.fn().mockResolvedValue({ code: 200, messages: [] });
+    const stored = [
+      { id: 1, custom_title: "Ordinary", cl_purchase_articles_id: 66, purchase_accounts_id: 7910, total_net_price: 0.23, vat_rate_dropdown: "24", vat_amount: 0.06 },
+      { id: 2, custom_title: "Reverse", cl_purchase_articles_id: 66, purchase_accounts_id: 7910, total_net_price: 50, vat_rate_dropdown: "24", vat_amount: 12, reversed_vat_id: 1 },
+    ];
+    const { handler } = getCrudToolHarness("update_purchase_invoice", {
+      readonly: purchaseUpdateReadonly(),
+      purchaseInvoices: { get: vi.fn().mockResolvedValue({ id: 7, status: "PROJECT", vat_price: 0.06, gross_price: 50.29, items: stored }), update },
+    });
+    // The caller re-sends row 1 as unit price × quantity: the same 0.23 net, so its stored VAT 0.06 counts and
+    // equals the header VAT 0.06 (a float 0.22 net would predict 0.05 and refuse).
+    const { total_net_price: _net, ...asUnit } = stored[0]!;
+    await handler({ id: 7, data: { items: [{ ...asUnit, unit_net_price: 0.15, amount: 1.5 }, stored[1]] } });
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
   // GitHub #62: create_purchase_invoice defaults cl_fringe_benefits_id (NOT NULL
   // in the API) but update did not, so the create payload 500'd on update.
   it("checks re-sent row base amounts in the new currency on a header-only update", async () => {
@@ -4627,6 +4644,32 @@ describe("create_journal remediation", () => {
     });
     const result = await handler({ effective_date: "2026-07-01", postings: [{ accounts_id: 4000, type: "D", amount: 10 }] }) as { content: Array<{ text: string }> };
     expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ error: "Posting validation failed" });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("refuses sub-cent posting amounts at input and balances on whole cents", async () => {
+    const { parsePostings, validatePostingsBalanced } = await import("./crud/shared.js");
+    expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1.005 }, { accounts_id: 1020, type: "C", amount: 1 }]))
+      .toThrow(/"postings" item 1 field "amount" has more than 2 decimals \(1\.005\)/);
+    expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1, base_amount: 0.905 }]))
+      .toThrow(/field "base_amount" has more than 2 decimals/);
+    expect(parsePostings([{ accounts_id: 4000, type: "D", amount: "12.34" }, { accounts_id: 1020, type: "C", amount: 0.1 + 0.2, base_amount: 0.1 + 0.2 }]))
+      .toEqual([{ accounts_id: 4000, type: "D", amount: 12.34 }, { accounts_id: 1020, type: "C", amount: 0.3, base_amount: 0.3 }]);
+    // A caller that bypasses parsePostings is still balanced on canonical cents.
+    expect(validatePostingsBalanced([{ accounts_id: 4000, type: "D", amount: 1.005 } as never, { accounts_id: 1020, type: "C", amount: 1 } as never]))
+      .toMatch(/unbalanced: debit 1\.01 != credit 1\.00/);
+    expect(validatePostingsBalanced([{ accounts_id: 4000, type: "D", amount: 0.1 + 0.2 } as never, { accounts_id: 1020, type: "C", amount: 0.3 } as never]))
+      .toBeUndefined();
+  });
+
+  it("create_journal refuses a sub-cent posting before any write", async () => {
+    const create = vi.fn();
+    const { handler } = getCrudToolHarness("create_journal", {
+      readonly: { getAccounts: vi.fn().mockResolvedValue(accounts) },
+      journals: { create },
+    });
+    await expect(handler({ effective_date: "2026-07-01", postings: [{ accounts_id: 4000, type: "D", amount: 1.005 }, { accounts_id: 1020, type: "C", amount: 1 }] }))
+      .rejects.toThrow(/more than 2 decimals/);
     expect(create).not.toHaveBeenCalled();
   });
 

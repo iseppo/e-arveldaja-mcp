@@ -8,7 +8,7 @@ import { toolError } from "../tool-error.js";
 import { logAudit } from "../audit-log.js";
 import { todayInTallinn } from "../local-date.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
-import { roundMoney } from "../money.js";
+import { roundMoney, roundMoneyExact } from "../money.js";
 import { invoiceDeletionClear } from "../purchase-invoice-status.js";
 import { findAccountByName } from "../account-resolution.js";
 import { resolveBundleStorePath } from "../accounting-rules.js";
@@ -300,7 +300,7 @@ async function buildStatus(api: ApiContext): Promise<LimitedVatStatusPayload> {
     const rate = standardVatRateOn(date);
     if (typeof baseEur === "number" && rate !== null) {
       row.base_eur_estimate = roundMoney(row.base_eur_estimate + baseEur);
-      row.vat_estimate = roundMoney(row.vat_estimate + roundMoney(baseEur * rate / 100));
+      row.vat_estimate = roundMoney(row.vat_estimate + roundMoneyExact([baseEur, rate], [100]));
     } else {
       row.unvalued_invoice_count += 1;
     }

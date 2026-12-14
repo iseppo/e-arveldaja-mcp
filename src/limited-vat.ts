@@ -6,7 +6,7 @@
  * month's `PKM-YYYY-MM` journal family. No IO here — the tool module reads and
  * writes.
  */
-import { roundMoney } from "./money.js";
+import { roundMoney, roundMoneyExact } from "./money.js";
 import { numericPurchaseDraft, purchaseItemNet, samePurchaseCents, verifiedPurchaseNets } from "./purchase-invoice-readback-numbers.js";
 import { replayFrozenFx, fxOutcomeKey, type FrozenFxOutcomes, type EcbRateRecord } from "./fx/ecb-rates.js";
 import { standardVatRateOn } from "./estonian-tax-rules.js";
@@ -400,13 +400,13 @@ export function computeLimitedVatMonth(
     }
     const lines: LimitedVatLine[] = items.map((item, index) => {
       const net = prices.nets[index]!;
-      const baseEur = ecb ? roundMoney(net / Number(ecb.rate)) : net;
+      const baseEur = ecb ? roundMoneyExact([net], [ecb.rate]) : net;
       return {
         accounts_id: item.purchase_accounts_id!,
         accounts_dimensions_id: item.purchase_accounts_dimensions_id ?? null,
         net,
         base_eur: baseEur,
-        vat: roundMoney(baseEur * rate / 100),
+        vat: roundMoneyExact([baseEur, rate], [100]),
       };
     });
     result.included.push({
@@ -480,6 +480,29 @@ function sameNet(left: Map<string, number>, right: Map<string, number>): boolean
 }
 
 /**
+ * The invoice at the float rounding used before the exact-cents fix (roundMoney(net / rate),
+ * then roundMoney(base × rate / 100)). On an exact half-cent tie it is one cent
+ * below the exact amount, so a month booked then still matches its journal.
+ */
+function legacyFloatInvoice(invoice: LimitedVatIncludedInvoice): LimitedVatIncludedInvoice {
+  return {
+    ...invoice,
+    lines: invoice.lines.map(line => {
+      const baseEur = invoice.ecb ? roundMoney(line.net / Number(invoice.ecb.rate)) : line.net;
+      return { ...line, base_eur: baseEur, vat: roundMoney(baseEur * invoice.vat_rate / 100) };
+    }),
+  };
+}
+
+/** Postings of `invoices` at the exact rounding, else at the older float rounding when that is what `recorded` holds. */
+function recomputedSignature(invoices: readonly LimitedVatIncludedInvoice[], liabilityAccount: number, recorded: readonly string[]): string[] {
+  const exact = postingSignature(buildLimitedVatPostings(invoices, liabilityAccount));
+  if (sameNet(netBySlice([exact]), netBySlice([[...recorded]]))) return exact;
+  const legacy = postingSignature(buildLimitedVatPostings(invoices.map(legacyFloatInvoice), liabilityAccount));
+  return sameNet(netBySlice([legacy]), netBySlice([[...recorded]])) ? legacy : exact;
+}
+
+/**
  * Why an existing PKM journal cannot count as booked: it must be registered
  * (confirmed), not deleted and dated on its approved effective date.
  * Undefined = acceptable.
@@ -538,9 +561,9 @@ export function resolveLimitedVatMonthState(
     return { kind: "conflict", journal_ids: journalIds, reason: "A recorded VAT journal is missing or changed, or multiple journals claim the same number. Reconcile the original entries first." };
   }
   if (family.length === 0) return { kind: "new", document_number: main, invoices: computation.included };
-  const full = postingSignature(buildLimitedVatPostings(computation.included, liabilityAccount));
   const bookedIds = new Set<number>();
   const recordedSignatures: string[][] = [];
+  const bookedRecords: LimitedVatBookingRecord[] = [];
   for (const journal of family) {
     const record = bookings.find(booking => booking.journal_id === journal.id);
     const signature = postingSignature(journal.postings ?? []);
@@ -549,7 +572,7 @@ export function resolveLimitedVatMonthState(
       return { kind: "conflict", journal_ids: journalIds, reason: `Journal ${journal.id} (${journal.document_number}) ${unacceptable}.` };
     }
     if (!record) {
-      if (family.length === 1 && journal.document_number === main && signature.join() === full.join()) {
+      if (family.length === 1 && journal.document_number === main && recomputedSignature(computation.included, liabilityAccount, signature).join() === signature.join()) {
         return {
           kind: "already_booked",
           journal_ids: journalIds,
@@ -563,6 +586,7 @@ export function resolveLimitedVatMonthState(
     }
     record.invoice_ids.forEach(id => bookedIds.add(id));
     recordedSignatures.push(record.postings);
+    bookedRecords.push(record);
   }
   const included = new Map(computation.included.map(invoice => [invoice.invoice_id, invoice]));
   const missing = [...bookedIds].filter(id => !included.has(id));
@@ -574,8 +598,9 @@ export function resolveLimitedVatMonthState(
     }
     return { kind: "conflict", journal_ids: journalIds, reason: `Booked invoice(s) ${missing.join(", ")} no longer compute into this month (deleted, re-dated or reclassified).` };
   }
-  const recomputed = postingSignature(buildLimitedVatPostings([...bookedIds].map(id => included.get(id)!), liabilityAccount));
-  if (!sameNet(netBySlice([recomputed]), netBySlice(recordedSignatures))) {
+  // Each booking is recomputed at the exact rounding, or at the float rounding it was booked with before the exact-cents fix.
+  const recomputed = bookedRecords.map(record => recomputedSignature(record.invoice_ids.map(id => included.get(id)!), liabilityAccount, record.postings));
+  if (!sameNet(netBySlice(recomputed), netBySlice(recordedSignatures))) {
     return { kind: "conflict", journal_ids: journalIds, reason: "The booked invoices now compute different amounts than the booked journals." };
   }
   const added = computation.included.filter(invoice => !bookedIds.has(invoice.invoice_id));

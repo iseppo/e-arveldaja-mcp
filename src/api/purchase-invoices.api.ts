@@ -7,7 +7,7 @@ import { BaseResource } from "./base-resource.js";
 import { draftFingerprint } from "../purchase-invoice-draft-fingerprint.js";
 import { invoiceDeletionClear } from "../purchase-invoice-status.js";
 import { chargedVatAgrees, foldedPurchaseGross, numericPurchaseDraft, purchaseItemNet, samePurchaseCents as sameCents, verifiedPurchaseNets } from "../purchase-invoice-readback-numbers.js";
-import { roundMoney, parseVatRateDropdown } from "../money.js";
+import { roundMoney, roundMoneyExact, parseVatRateDropdown } from "../money.js";
 import { classifyMutationFailure, MutationIndeterminateError } from "../mutation-outcome.js";
 import { applyPurchaseItemStructuralDefaults } from "../tools/purchase-vat-defaults.js";
 import {
@@ -306,11 +306,16 @@ function verifyCreatedDraft(
     const unabsorbed = after && isVatRegistered && index === data.items.length - 1 &&
       patch.items?.[index]?.project_no_vat_gross_price != null && patch.items[index]?.project_no_vat_gross_price !== item.project_no_vat_gross_price &&
       row.project_no_vat_gross_price == null &&
-      sameCents(row.vat_amount, amount.net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
+      (sameCents(row.vat_amount, amount.net * parseVatRateDropdown(item.vat_rate_dropdown) / 100) ||
+        sameCents(row.vat_amount, roundMoneyExact([amount.net, parseVatRateDropdown(item.vat_rate_dropdown)], [100])));
     // The RIK schema specifies no decimal scale. Preserve every supplied
     // digit and diagnose any rounding without assuming it was server-side.
     if ((row.unit_net_price != null || item.unit_net_price != null) &&
-        row.unit_net_price !== (item.unit_net_price ?? roundMoney(amount.net / (item.amount ?? 1)))) {
+        (item.unit_net_price != null
+          ? row.unit_net_price !== item.unit_net_price
+          // An unsent unit price is server-derived: a half-cent tie may read back at either rounding.
+          : row.unit_net_price !== roundMoneyExact([amount.net], [item.amount ?? 1]) &&
+            row.unit_net_price !== roundMoney(amount.net / (item.amount ?? 1)))) {
       const error = new PurchaseInvoiceDraftVerificationError("draft_changed");
       error.message += ` Check unit_net_price on row ${index + 1} against the original invoice before correcting this draft.`;
       throw error;

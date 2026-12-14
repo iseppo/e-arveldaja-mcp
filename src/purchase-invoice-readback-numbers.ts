@@ -1,5 +1,5 @@
 import type { PurchaseInvoice, PurchaseInvoiceItem } from "./types/api.js";
-import { parseVatRateDropdown, roundedProduct, roundMoney } from "./money.js";
+import { parseVatRateDropdown, roundedProduct, roundMoney, roundMoneyExact } from "./money.js";
 
 /** Extended amounts are compared in cents. Unit prices retain all decimals. */
 export const READBACK_MONEY_FIELDS: ReadonlySet<string> = new Set([
@@ -50,7 +50,8 @@ export function verifiedPurchaseNets(
       if (!options.allowDerivedUnit || headerNet == null || usedDisplayResidue ||
           extended == null || Math.sign(extended) !== Math.sign(net) || quantity === 0 ||
           Math.abs(roundMoney(roundMoney(net) - extended)) !== 0.01 ||
-          item.unit_net_price !== roundMoney(net / quantity)) return undefined;
+          // The display unit may be rounded exactly or at binary-float rounding of a tie.
+          (item.unit_net_price !== roundMoneyExact([net], [quantity]) && item.unit_net_price !== roundMoney(net / quantity))) return undefined;
       usedDisplayResidue = true;
     }
     nets.push(roundMoney(net));
@@ -118,7 +119,10 @@ export function chargedVatAgrees(items: readonly PurchaseInvoiceItem[], headerVa
     if (!Number.isFinite(vat) || net * vat < 0) return false;
     // The final ordinary line alone can absorb the supplier's rounding
     // residue. Never let a matching header legitimize a wrong line rate.
-    const expected = roundMoney(net * rate / 100);
+    // RIK's rounding of an exact half-cent tie is not observed live: accept the
+    // exact or the binary-float rounding of a server-derived line VAT.
+    const exactVat = roundMoneyExact([net, rate], [100]);
+    const expected = samePurchaseCents(vat, exactVat) ? exactVat : roundMoney(net * rate / 100);
     if (!samePurchaseCents(vat, expected) &&
         (index !== items.length - 1 || !purchaseVatResidueAllowed(items, vat - expected))) return false;
     if (item.project_no_vat_gross_price != null &&

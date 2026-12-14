@@ -2,6 +2,7 @@ import { z } from "zod";
 import { decimalFraction, roundedFraction } from "../../money.js";
 import { isRecord } from "../../record-utils.js";
 import { isStrictDate } from "../../strict-date.js";
+import { exactCents, fromCents, toCents } from "../../money-cents.js";
 import type { ClientsApi } from "../../api/clients.api.js";
 import type { ProductsApi } from "../../api/products.api.js";
 import type { JournalsApi } from "../../api/journals.api.js";
@@ -126,6 +127,18 @@ export function parsePostings(input: unknown): Posting[] {
     if (posting.type !== "D" && posting.type !== "C") {
       throw new Error(`"postings" item ${index + 1} has invalid type "${String(posting.type)}" (expected "D" or "C")`);
     }
+    // Ledger amounts are whole cents; a sub-cent amount is refused, never
+    // silently rounded, so the caller decides which cent the line gets.
+    for (const field of ["amount", "base_amount"] as const) {
+      const value = posting[field];
+      if (typeof value !== "number") continue;
+      try {
+        // Stored canonical: float noise such as 0.30000000000000004 is sent as 0.3.
+        posting[field] = fromCents(exactCents(value));
+      } catch {
+        throw new Error(`"postings" item ${index + 1} field "${field}" has more than 2 decimals (${value}). Postings are booked in whole cents: round it and keep debits equal to credits.`);
+      }
+    }
   });
 
   return postings as unknown as Posting[];
@@ -141,7 +154,7 @@ export function validatePostingsBalanced(postings: Posting[]): string | undefine
   let debitCents = 0;
   let creditCents = 0;
   for (const posting of postings) {
-    const cents = Math.round((posting.base_amount ?? posting.amount) * 100);
+    const cents = toCents(posting.base_amount ?? posting.amount);
     if (posting.type === "D") debitCents += cents;
     else creditCents += cents;
   }

@@ -1,5 +1,5 @@
 import type { Account, CreatePurchaseInvoiceData, PurchaseInvoiceItem } from "./types/api.js";
-import { parseVatRateDropdown, roundMoney } from "./money.js";
+import { parseVatRateDropdown, roundMoney, roundMoneyExact } from "./money.js";
 import {
   chargedVatAgrees, foldedPurchaseGross, purchaseItemNet, purchaseVatResidueAllowed, samePurchaseCents as sameCents, verifiedPurchaseNets,
 } from "./purchase-invoice-readback-numbers.js";
@@ -58,7 +58,7 @@ export function normalizeItemsForNonVat(
     // Single-item invoice: use explicit gross_price if available
     const derivedGross =
       items.length === 1 && grossPrice !== undefined ? grossPrice :
-      net !== undefined && rate !== undefined ? roundMoney(net * (1 + rate / 100)) :
+      net !== undefined && rate !== undefined ? roundMoneyExact([net, 100 + rate], [100]) :
       undefined;
 
     if (derivedGross === undefined) return item; // best-effort: skip if not derivable
@@ -233,7 +233,7 @@ export function resolvePurchaseInvoiceTotals(input: {
   // the nominal rate — otherwise a 0-VAT invoice gets a phantom base VAT.
   const baseNet = data.base_net_price ?? (
     data.base_gross_price !== undefined && gross !== 0
-      ? roundMoney(net * baseGross / gross)
+      ? roundMoneyExact([net, baseGross], [gross])
       : purchaseEuroAmount(net, rate)
   );
   if (baseNet == null) return { ok: false, code: "purchase_totals_mismatch", message: "Check the foreign net amount and exchange rate." };
@@ -292,7 +292,7 @@ export function predictPurchaseItemAmounts(items: readonly PurchaseInvoiceItem[]
     const net = purchaseItemNet(item) ?? 0;
     const vat = item.project_no_vat_gross_price != null
       ? roundMoney(item.project_no_vat_gross_price - net)
-      : roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
+      : roundMoneyExact([net, parseVatRateDropdown(item.vat_rate_dropdown)], [100]);
     return { net, vat };
   });
 }

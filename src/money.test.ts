@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { roundMoney, parseVatRateDropdown, effectiveGross } from "./money.js";
+import { roundMoney, roundMoneyExact, parseVatRateDropdown, effectiveGross } from "./money.js";
 
 describe("roundMoney", () => {
   it("rounds to 2 decimal places", () => {
@@ -122,5 +122,39 @@ describe("effectiveGross", () => {
     effectiveGross({ base_gross_price: null, gross_price: null });
     expect(stderrSpy.mock.calls[0]![0]).toContain("unknown");
     stderrSpy.mockRestore();
+  });
+});
+
+describe("roundMoneyExact (decimal operands, one rounding)", () => {
+  it("rounds products and quotients of the decimal operands, not of their float result", () => {
+    expect(roundMoneyExact([0.15, 1.5])).toBe(0.23); // float: 0.15 * 1.5 = 0.22499…
+    expect(roundMoneyExact([14.25, 122], [100])).toBe(17.39); // float: 14.25 * 1.22 = 17.384999…
+    expect(roundMoneyExact([4.77], ["1.2000"])).toBe(3.98); // float: 4.77 / 1.2 = 3.97499…
+    expect(roundMoneyExact([3.98, 24], [100])).toBe(0.96);
+  });
+
+  it("matches roundMoney's mode: half-up, sign-symmetric, never -0", () => {
+    for (const tie of [1.005, 2.675, 0.005, 1.235, 0.125]) {
+      expect(roundMoneyExact([tie])).toBe(roundMoney(tie));
+      expect(roundMoneyExact([-tie])).toBe(roundMoney(-tie));
+    }
+    expect(roundMoneyExact([-0.15, 1.5])).toBe(-0.23);
+    expect(roundMoneyExact([0.15], [-2])).toBe(-0.08);
+    expect(Object.is(roundMoneyExact([-0.001]), 0)).toBe(true);
+    expect(roundMoneyExact([0, 24], [100])).toBe(0);
+  });
+
+  it("reads exponent-form numbers and decimal strings exactly", () => {
+    expect(roundMoneyExact([1e-7])).toBe(0);
+    expect(roundMoneyExact([5e-3])).toBe(0.01);
+    expect(roundMoneyExact([1e21], [1e19])).toBe(100);
+    expect(roundMoneyExact(["-2.5"], ["2"])).toBe(-1.25);
+  });
+
+  it("refuses non-finite operands, malformed strings and a zero divisor", () => {
+    expect(() => roundMoneyExact([Number.NaN])).toThrow();
+    expect(() => roundMoneyExact([Number.POSITIVE_INFINITY])).toThrow();
+    expect(() => roundMoneyExact(["1,20"])).toThrow();
+    expect(() => roundMoneyExact([1], [0])).toThrow();
   });
 });

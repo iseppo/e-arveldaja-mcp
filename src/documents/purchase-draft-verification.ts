@@ -1,10 +1,10 @@
-import type { Account, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
+import type { Account, CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem } from "../types/api.js";
 import { invoiceDeletionClear } from "../purchase-invoice-status.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import { normalizeItemsForNonVat, previewPurchaseInvoiceTotals } from "../purchase-invoice-totals.js";
 import { expectedPurchaseItems } from "./expected-purchase-items.js";
 import { applyPurchaseItemStructuralDefaults, classifyNonVatInvoiceForm } from "../tools/purchase-vat-defaults.js";
-import { parseVatRateDropdown, quotedEuroAmount, roundMoney } from "../money.js";
+import { parseVatRateDropdown, quotedEuroAmount, roundMoney, roundMoneyExact } from "../money.js";
 import { asNumber, chargedVatAgrees, numericPurchaseDraft, purchaseVatResidueAllowed, READBACK_MONEY_FIELDS, READBACK_NUMERIC_FIELDS, samePurchaseCents, verifiedPurchaseNets } from "../purchase-invoice-readback-numbers.js";
 
 /** sha256 of the canonical created draft (§5.5): what the owner approved and confirm compares before register. */
@@ -57,17 +57,33 @@ const READBACK_HEADER_DEFAULTS: Readonly<Record<string, readonly unknown[]>> = {
   term_days: [0], currency_rate: [1], paid_in_cash: [false], overdue_charge: [0],
 };
 
-function readbackFieldMatches(key: string, expected: unknown, actual: unknown, defaults: readonly unknown[]): boolean {
+function readbackFieldMatches(key: string, expected: unknown, actual: unknown, defaults: readonly unknown[], alternatives: readonly unknown[]): boolean {
   if (isAbsent(expected)) return isAbsent(actual) || defaults.some((entry) => sameValue(key, entry, actual));
-  return !isAbsent(actual) && sameValue(key, expected, actual);
+  return !isAbsent(actual) && [expected, ...alternatives].some((entry) => sameValue(key, entry, actual));
 }
 
 /** Fields of `actual` or `expected`, minus those allowed to differ, that do not match. */
 function recordMismatches(
   expected: Record<string, unknown>, actual: Record<string, unknown>, allowed: ReadonlySet<string>, defaultsOf: (key: string) => readonly unknown[],
+  alternativesOf: (key: string) => readonly unknown[] = () => [],
 ): string[] {
   const keys = [...new Set([...Object.keys(expected), ...Object.keys(actual)])].filter((key) => !allowed.has(key));
-  return keys.filter((key) => !readbackFieldMatches(key, expected[key], actual[key], defaultsOf(key)));
+  return keys.filter((key) => !readbackFieldMatches(key, expected[key], actual[key], defaultsOf(key), alternativesOf(key)));
+}
+
+/**
+ * Item net/VAT at binary-float rounding (roundMoney(unit × quantity), roundMoney(net × rate / 100)). How RIK rounds
+ * an exact half-cent tie is not observed live, so a server-derived amount may read back at either rounding; on any
+ * other input both predictions are equal.
+ */
+function floatItemAmounts(items: readonly PurchaseInvoiceItem[]): Array<{ net: number; vat: number }> {
+  return items.map(item => {
+    const net = item.total_net_price ?? (item.unit_net_price !== undefined ? roundMoney(item.unit_net_price * (item.amount ?? 1)) : 0);
+    const vat = item.project_no_vat_gross_price != null
+      ? roundMoney(item.project_no_vat_gross_price - net)
+      : roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
+    return { net, vat };
+  });
 }
 
 /**
@@ -87,6 +103,8 @@ export function draftReadbackMismatches(
   const normalized = normalizeItemsForNonVat(model.items, isVatRegistered, totals.grossPrice, nonDeductible);
   const { items: expectedItems, amounts } = expectedPurchaseItems(normalized, preview);
   const expectedNet = roundMoney(amounts.reduce((sum, entry) => sum + entry.net, 0));
+  const floatAmounts = floatItemAmounts(expectedItems);
+  const floatNet = roundMoney(floatAmounts.reduce((sum, entry) => sum + entry.net, 0));
   const expectedVat = preview.ok ? preview.vat : totals.vatPrice;
   const expectedGross = preview.ok ? preview.gross : totals.grossPrice;
   const base = preview.ok ? preview.base : undefined;
@@ -104,7 +122,8 @@ export function draftReadbackMismatches(
     payment_type: (modelHeader as Record<string, unknown>).payment_type ?? draft.payment_type,
   };
   const fields = recordMismatches(expectedHeader, draftHeader as Record<string, unknown>, READBACK_HEADER_ALLOWED_TO_DIFFER,
-    (key) => READBACK_HEADER_DEFAULTS[key] ?? []);
+    (key) => READBACK_HEADER_DEFAULTS[key] ?? [],
+    (key) => (key === "net_price" || (key === "base_net_price" && model.base_net_price == null && base === undefined) ? [floatNet] : []));
 
   const items = draftItems ?? [];
   if (items.length !== expectedItems.length) return [...fields, "items"];
@@ -137,7 +156,7 @@ export function draftReadbackMismatches(
     // Observed live (2026-10-28, Tele2 94905034: net 483.07 at 24%, invoice VAT 115.93): on a VAT-registered row the
     // API ignores the residue's project_no_vat_gross_price, reads it back empty and keeps the item VAT at net × rate
     // (115.94); the invoice VAT stays the approved one (checked on the header). Only the last row carries the residue.
-    const unabsorbedVat = roundMoney(net * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
+    const unabsorbedVat = roundMoneyExact([net, parseVatRateDropdown(item.vat_rate_dropdown)], [100]);
     const residueIgnored = isVatRegistered && preview.ok && preview.lastItemGross !== undefined && index === expectedItems.length - 1
       && purchaseVatResidueAllowed(expectedItems, unabsorbedVat - vat)
       && isAbsent(actual.project_no_vat_gross_price) && sameValue("vat_amount", unabsorbedVat, actual.vat_amount);
@@ -157,8 +176,16 @@ export function draftReadbackMismatches(
     };
     // Not sent: the API leaves it empty or echoes the predicted value (live 2026-10-18: unit_net_price reads back null).
     const defaults = (field: string) => (field === "project_no_vat_gross_price" ? [roundMoney(net + vat)]
-      : field === "unit_net_price" ? [roundMoney(net / (item.amount ?? 1))] : []);
-    for (const key of recordMismatches(expected, actual, READBACK_ITEM_ALLOWED_TO_DIFFER, defaults)) fields.push(`items[${index}].${key}`);
+      : field === "unit_net_price" ? [roundMoneyExact([net], [item.amount ?? 1]), roundMoney(net / (item.amount ?? 1))] : []);
+    // A server-derived amount may read back at the float rounding of a tie (floatItemAmounts).
+    const float = floatAmounts[index]!;
+    const alternatives = (field: string) => (field === "total_net_price" ? [float.net]
+      : field === "vat_amount" && !residueIgnored && !foldedNulls ? [float.vat]
+      // An EUR line's base is its net (either rounding, as above); a foreign line's EUR base must be the exact
+      // conversion: a float-rounded tie gets no confirm plan.
+      : field === "base_total_net_price" && item.base_total_net_price == null && (model.cl_currencies_id ?? "EUR").toUpperCase() === "EUR" ? [float.net]
+      : []);
+    for (const key of recordMismatches(expected, actual, READBACK_ITEM_ALLOWED_TO_DIFFER, defaults, alternatives)) fields.push(`items[${index}].${key}`);
   });
   if (!fields.length) {
     const numeric = numericPurchaseDraft(draft);

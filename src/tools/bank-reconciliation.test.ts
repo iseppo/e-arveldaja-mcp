@@ -4341,6 +4341,8 @@ describe("matchScore", () => {
 
   it("pins the currency_rate fallback as base = gross / rate (foreign units per 1 EUR)", () => {
     expect(getComparableBaseInvoiceAmount({ gross_price: 108, currency_rate: 1.08 })).toBe(100);
+    // 2.01 / 1.2 = 1.675 exactly → 1.68 (the float quotient 1.67499… gave 1.67).
+    expect(getComparableBaseInvoiceAmount({ gross_price: 2.01, currency_rate: 1.2 })).toBe(1.68);
     // The inverted (EUR-per-foreign) reading would give 116.64 and must not match.
     const tx = { ...baseTx, amount: 1000, base_amount: 116.64, cl_currencies_id: "SEK" };
     expect(matchScore(tx, { gross_price: 108, currency_rate: 1.08 }, 1000).reasons).not.toContain("exact_base_amount");
