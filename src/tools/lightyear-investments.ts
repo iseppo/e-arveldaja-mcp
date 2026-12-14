@@ -1766,10 +1766,16 @@ export function registerLightyearTools(
         for (let month = from.slice(0, 7); month <= to.slice(0, 7);
           month = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 1)).toISOString().slice(0, 7)) months.push(month);
         const view = bookingFrequencyView(history, lightyear_account?.toUpperCase(), months);
+        const monthlyMonths = view.months.filter(m => m.frequency === "monthly").map(m => m.month);
         bookable = {
           ...view,
           per_trade: activity.evidence.current_coverage
-            ? { from, through: to, held_rows: activity.perTradeHeld.map(row => sandboxResultRow({ ...row })) }
+            ? {
+              from,
+              // Every month recorded as monthly: nothing here is bookable per trade, so no held_rows.
+              ...(monthlyMonths.length === view.months.length ? { through: null } : { through: to, held_rows: activity.perTradeHeld.map(row => sandboxResultRow({ ...row })) }),
+              ...(monthlyMonths.length ? { refused_months: monthlyMonths, reason: `The recorded frequency for ${monthlyMonths.join(", ")} is monthly: book_lightyear_trades refuses per-trade booking of trades in ${monthlyMonths.length > 1 ? "those months" : "that month"} (lightyear_booking_frequency_mismatch). Book ${monthlyMonths.length > 1 ? "them" : "it"} with monthly_mixed, or change the setting with save_lightyear_booking_frequency.` } : {}),
+            }
             : { from, through: null, reason: "Read all pages through today UTC (booked_through = today) before booking." },
           monthly: activity.evidence.eligible_for_mixed_draft && "month" in activity.evidence
             ? { month: activity.evidence.month }

@@ -304,8 +304,18 @@ describe("parse_lightyear_statement with a window", () => {
     expect(result.payload.bookable).toMatchObject({
       decided: true,
       months: [{ month: "2026-02", frequency: null }, { month: "2026-03", frequency: "monthly" }],
-      per_trade: { from: "2026-02-20", through: "2026-03-19" },
+      per_trade: { from: "2026-02-20", through: "2026-03-19", refused_months: ["2026-03"], reason: expect.stringContaining("refuses per-trade booking") },
       monthly: { month: null },
+    });
+  });
+
+  it("F4: says per-trade booking is refused, without empty held_rows, when every month is recorded as monthly", async () => {
+    saveLightyearBookingFrequency({ lightyear_account: ACCOUNT, frequency: "monthly", effective_from: "2026-03-01" });
+    const parser = setupPoolTool<Payload & { bookable?: { per_trade?: Record<string, unknown> } }>("parse_lightyear_statement", { file_path: undefined });
+    const result = await parser.run({ mcp_activity: activity([order("2026-03-10T10:00:00Z", "BUY", 100, 1)]), lightyear_account: ACCOUNT });
+    expect(result.payload.bookable?.per_trade).toEqual({
+      from: "2026-03-01", through: null, refused_months: ["2026-03"],
+      reason: expect.stringMatching(/2026-03 is monthly: book_lightyear_trades refuses per-trade booking.*lightyear_booking_frequency_mismatch/),
     });
   });
 });
