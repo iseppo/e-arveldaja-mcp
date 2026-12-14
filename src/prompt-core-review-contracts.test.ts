@@ -183,8 +183,9 @@ describe("reconcile-bank duplicate and document-reference handling (fix review 2
   const standard = render("reconcile-bank", "standard");
   const guided = render("reconcile-bank", "guided");
 
-  it("resends the dry run's min_confidence and block_on_duplicate on standard execute", () => {
-    expect(standard).toContain("the dry run's `min_confidence` and `block_on_duplicate` unchanged");
+  it("resends the dry run's min_confidence, block_on_duplicate and transaction_ids on standard execute", () => {
+    expect(standard).toContain("the dry run's `min_confidence`, `block_on_duplicate` and `transaction_ids` unchanged");
+    expect(standard).toContain("pass `transaction_ids: [<id>, …]` (1–100 IDs)");
     expect(standard).toContain("`min_confidence: 90` and `block_on_duplicate: true`");
   });
 

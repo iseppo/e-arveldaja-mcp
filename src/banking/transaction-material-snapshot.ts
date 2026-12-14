@@ -226,6 +226,11 @@ export class TransactionMaterialDriftError extends Error {
   constructor(readonly transaction_id: number, readonly changed_fields: readonly string[], readonly invoice_key: `${InvoiceTable}:${number}` | null = null, transition?: { from: number | null; to: number }, observed?: Transaction) {
     super(`Transaction ${transaction_id} material changed before registration; obtain a fresh review.`);
     this.name = "TransactionMaterialDriftError";
+    if (changed_fields.includes("negative_distribution_row")) {
+      this.next_action = "A negative distribution row next to an invoice is allowed only for the reviewed exchange-difference settlement of a foreign-currency purchase invoice, "
+        + "which bank reconciliation books itself (reconcile_bank_transactions, mode dry_run_auto_confirm then execute_auto_confirm, rule foreign_amount_exact; "
+        + "transaction_ids limits it to this payment). Otherwise confirm with positive rows only.";
+    }
     if (changed_fields.includes("open_balance_unproven")) {
       this.next_action = "The allocation exceeds the proven unpaid amount or the remaining balance is unknown. Check the currency, invoice total, payments and settlements in e-arveldaja before allocating.";
     }

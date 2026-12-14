@@ -146,6 +146,12 @@ export function registerBankReconciliationTools(
   // tools/list (a fixed per-session token cost) only when
   // EARVELDAJA_EXPOSE_GRANULAR_TOOLS=1. reconcile_inter_account_transfers is
   // never gated: the merged tool has no inter-account execute mode.
+  // Limits the invoice-matching modes to named bank rows (e.g. one payment):
+  // bound into the reviewed plan's arguments, so execute must resend it unchanged.
+  const transactionIdsParam = z.array(z.number().int().positive()).min(1).max(100).optional().describe(
+    "Optional: only these bank transaction IDs (1-100) are evaluated; every other pending row is left untouched. Bound into the plan: execute must pass the same list. IDs that are not pending are reported.",
+  );
+
   function registerReconTool<Args extends z.ZodRawShape>(
     name: string,
     description: string,
@@ -165,10 +171,11 @@ export function registerBankReconciliationTools(
       block_on_duplicate: z.boolean().optional().describe(
         "Read-only: annotate any match whose cash movement appears already booked by another journal with duplicate_blocked=true. Suggest mode never confirms, so this only labels the row."
       ),
+      transaction_ids: transactionIdsParam,
     },
     { ...readOnly, title: "Reconcile Transactions" },
-    async ({ min_confidence, block_on_duplicate }) => {
-      const outcome = await operations.suggestMatches({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate });
+    async ({ min_confidence, block_on_duplicate, transaction_ids }) => {
+      const outcome = await operations.suggestMatches({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, transactionIds: transaction_ids });
       if (outcome.ok) return response(renderSuggestPayload(outcome.value));
       return reconPlanError(outcome.error.code, outcome.error.message);
     }
@@ -183,16 +190,17 @@ export function registerBankReconciliationTools(
         "Refuse (partition out of the confirm set) any exact match whose cash movement appears already booked by another journal (an available cross-mechanism duplicate scan finds a suspect). Default false = advisory only."
       ),
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for execute=true."),
+      transaction_ids: transactionIdsParam,
     },
     { ...batch, title: "Auto-Confirm Bank Matches" },
-    async ({ execute, min_confidence, block_on_duplicate, plan_handle }) => {
+    async ({ execute, min_confidence, block_on_duplicate, plan_handle, transaction_ids }) => {
       try {
         if (execute !== true) {
-          const outcome = await operations.prepareExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate });
+          const outcome = await operations.prepareExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, transactionIds: transaction_ids });
           if (outcome.ok) return response(renderExactMatchPayload({ mode: "DRY_RUN", projection: outcome.value.projection, planHandle: outcome.value.planHandle }));
           return reconPlanError(outcome.error.code, outcome.error.message);
         }
-        const outcome = await operations.executeExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, planHandle: plan_handle });
+        const outcome = await operations.executeExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, planHandle: plan_handle, transactionIds: transaction_ids });
         if (outcome.ok) return response(renderExactMatchPayload({ mode: "EXECUTED", projection: outcome.value.projection, executionReport: outcome.value.executionReport, ledgerChecks: outcome.value.ledgerChecks }));
         return reconPlanError(outcome.error.code, outcome.error.message);
       } catch (error) {
@@ -270,13 +278,18 @@ export function registerBankReconciliationTools(
       block_on_duplicate: z.boolean().optional().describe(
         "For the invoice-matching modes (suggest / dry_run_auto_confirm / execute_auto_confirm): refuse (or, in suggest, flag) an exact match whose cash movement appears already booked by another journal. Default false = advisory only."
       ),
+      transaction_ids: transactionIdsParam.describe(
+        "Optional, for suggest / dry_run_auto_confirm / execute_auto_confirm: only these bank transaction IDs (1-100) are evaluated, e.g. one payment; every other pending row is left untouched. Bound into the plan: execute_auto_confirm must pass the same list. IDs that are not pending are reported.",
+      ),
       plan_handle: z.string().optional().describe(
         "Execution-plan handle from the reviewed dry run. Required for mode='execute_auto_confirm' and mode='execute_inter_account', and forwarded to the executor."
       ),
     },
     { ...batch, title: "Reconcile Bank Transactions" },
-    async ({ mode, min_confidence, max_date_gap, target_accounts_dimensions_id, delete_proposed_mirrors, keep_side, block_on_duplicate, plan_handle }) => {
+    async ({ mode, min_confidence, max_date_gap, target_accounts_dimensions_id, delete_proposed_mirrors, keep_side, block_on_duplicate, plan_handle, transaction_ids }) => {
       const selectedMode = mode ?? "suggest";
+      const transactionIds = transaction_ids;
+      const idsArg = transaction_ids !== undefined ? { transaction_ids } : {};
 
       // Guided surface: emit the token-lean compact operation summary and return
       // early. Rich domain failures still surface as the full non-mutating error
@@ -286,12 +299,12 @@ export function registerBankReconciliationTools(
         try {
           switch (selectedMode) {
             case "dry_run_auto_confirm": {
-              const outcome = await operations.prepareExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate });
+              const outcome = await operations.prepareExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, transactionIds });
               if (!outcome.ok) return reconPlanError(outcome.error.code, outcome.error.message);
-              return compactResponse(renderExactMatchCompact({ mode: "DRY_RUN", projection: outcome.value.projection, planHandle: outcome.value.planHandle, connectionName, minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate }));
+              return compactResponse(renderExactMatchCompact({ mode: "DRY_RUN", projection: outcome.value.projection, planHandle: outcome.value.planHandle, connectionName, minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, transactionIds }));
             }
             case "execute_auto_confirm": {
-              const outcome = await operations.executeExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, planHandle: plan_handle });
+              const outcome = await operations.executeExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, planHandle: plan_handle, transactionIds });
               if (!outcome.ok) return reconPlanError(outcome.error.code, outcome.error.message);
               const operationHandle = issueReconResultHandle(
                 buildReconExactResultDetailItems(outcome.value.projection, outcome.value.executionReport),
@@ -316,7 +329,7 @@ export function registerBankReconciliationTools(
               return compactResponse(renderInterAccountCompact({ mode: "EXECUTED", match: outcome.value.match, executionReport: outcome.value.executionReport, operationHandle, connectionName }));
             }
             default: {
-              const outcome = await operations.suggestMatches({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate });
+              const outcome = await operations.suggestMatches({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, transactionIds });
               if (!outcome.ok) return reconPlanError(outcome.error.code, outcome.error.message);
               // §7: presentation-only LHV MCP pointer on the read-only suggest mode.
               const tips = await takeLhvMcpTip(api);
@@ -338,6 +351,7 @@ export function registerBankReconciliationTools(
           delegatedArgs = {
             ...(min_confidence !== undefined ? { min_confidence } : {}),
             ...(block_on_duplicate !== undefined ? { block_on_duplicate } : {}),
+            ...idsArg,
           };
           break;
         case "dry_run_auto_confirm":
@@ -346,6 +360,7 @@ export function registerBankReconciliationTools(
             execute: false,
             ...(min_confidence !== undefined ? { min_confidence } : {}),
             ...(block_on_duplicate !== undefined ? { block_on_duplicate } : {}),
+            ...idsArg,
           };
           break;
         case "execute_auto_confirm":
@@ -354,6 +369,7 @@ export function registerBankReconciliationTools(
             execute: true,
             ...(min_confidence !== undefined ? { min_confidence } : {}),
             ...(block_on_duplicate !== undefined ? { block_on_duplicate } : {}),
+            ...idsArg,
             ...(plan_handle !== undefined ? { plan_handle } : {}),
           };
           break;
@@ -384,19 +400,19 @@ export function registerBankReconciliationTools(
       try {
         switch (selectedMode) {
           case "suggest": {
-            const outcome = await operations.suggestMatches({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate });
+            const outcome = await operations.suggestMatches({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, transactionIds });
             result = outcome.ok ? renderSuggestPayload(outcome.value) : reconPlanErrorPayload(outcome.error.code, outcome.error.message);
             break;
           }
           case "dry_run_auto_confirm": {
-            const outcome = await operations.prepareExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate });
+            const outcome = await operations.prepareExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, transactionIds });
             result = outcome.ok
               ? renderExactMatchPayload({ mode: "DRY_RUN", projection: outcome.value.projection, planHandle: outcome.value.planHandle })
               : reconPlanErrorPayload(outcome.error.code, outcome.error.message);
             break;
           }
           case "execute_auto_confirm": {
-            const outcome = await operations.executeExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, planHandle: plan_handle });
+            const outcome = await operations.executeExactConfirm({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate, planHandle: plan_handle, transactionIds });
             result = outcome.ok
               ? renderExactMatchPayload({ mode: "EXECUTED", projection: outcome.value.projection, executionReport: outcome.value.executionReport, ledgerChecks: outcome.value.ledgerChecks })
               : reconPlanErrorPayload(outcome.error.code, outcome.error.message);

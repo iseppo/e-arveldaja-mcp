@@ -173,6 +173,19 @@ describe("TransactionsApi.confirm", () => {
     expect(patchCalls).toHaveLength(allowed ? 1 : 0);
   });
 
+  it("names the exchange-difference settlement when a manual confirm carries a negative row", async () => {
+    const { call, patchCalls } = fxConfirm({ amount: 18.40 }, {}, [inv(18.52), fxRow(-0.12)]);
+    await expect(call).rejects.toMatchObject({
+      category: "transaction_material_drift",
+      changed_fields: ["negative_distribution_row"],
+      next_action: expect.stringMatching(/only for the reviewed exchange-difference settlement.*reconcile_bank_transactions, mode dry_run_auto_confirm.*foreign_amount_exact/s),
+    });
+    expect(patchCalls).toEqual([]);
+    // With the reconciliation opt-in, a misfit is still the generic open-balance refusal.
+    const optIn = fxConfirm({ amount: 18.40 }, {}, [inv(18.52), fxRow(-0.10)], 8500);
+    await expect(optIn.call).rejects.toMatchObject({ changed_fields: ["open_balance_unproven"] });
+  });
+
   it("refuses a negative invoice row even when the rows add up", async () => {
     const { call, patchCalls } = fxConfirm({ amount: 18.40 }, {}, [fxRow(18.52), inv(-0.12)], 8500);
     await expect(call).rejects.toMatchObject({ category: "transaction_material_drift" });

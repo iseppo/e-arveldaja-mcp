@@ -4693,6 +4693,20 @@ describe("exact-match confirm duplicate-posting guard", () => {
     ]);
   });
 
+  it("merged tool forwards transaction_ids to the dry run, binds them into the plan and the execute args", async () => {
+    const { handler: merged } = setupGuardAutoConfirm({ journals: [], toolName: "reconcile_bank_transactions" });
+    const limited = parseToolPayload<ReconcileBankTransactionsPayload<ReconExactMatchPayload>>(
+      (await merged({ mode: "dry_run_auto_confirm", min_confidence: 50, transaction_ids: [matchingTx.id] })).content[0]!.text,
+    );
+    expect(limited.delegated_args).toMatchObject({ execute: false, transaction_ids: [matchingTx.id] });
+    expect(limited.result.results.map(row => row.transaction_id)).toEqual([matchingTx.id]);
+    const excluded = parseToolPayload<ReconcileBankTransactionsPayload<ReconExactMatchPayload>>(
+      (await merged({ mode: "dry_run_auto_confirm", min_confidence: 50, transaction_ids: [matchingTx.id + 1000] })).content[0]!.text,
+    );
+    expect(excluded.result.results).toEqual([]);
+    expect(excluded.result.errors).toEqual([expect.objectContaining({ transaction_id: matchingTx.id + 1000, reason: expect.stringMatching(/^transaction_not_pending:/) })]);
+  });
+
   // Another statement row of the same bank (transaction 2, LHV-REF-1) already
   // registered the same 100 € inflow; the matched row carries LHV-REF-2.
   const otherRowRegistration = { ...duplicateJournal, document_number: null, operation_type: "TRANSACTION", operations_id: 2 };

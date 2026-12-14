@@ -138,7 +138,7 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 
 ### Auto mode
 
-Call `reconcile_bank_transactions` with `mode: "dry_run_auto_confirm"`, `min_confidence: 90` and `block_on_duplicate: true`. Every row with a possible-duplicate suspect (including `distinct_source_reference` ones) is then held as `blocked_duplicate_suspect`: it is not in the plan and is never confirmed by execute. Present those rows as in Review mode once the owner has checked the suspect journal.
+Call `reconcile_bank_transactions` with `mode: "dry_run_auto_confirm"`, `min_confidence: 90` and `block_on_duplicate: true`. Without `transaction_ids` the plan covers every admitted pending row of the company. When the owner asks about one payment (or a few), pass `transaction_ids: [<id>, …]` (1–100 IDs): only those rows are evaluated and can be confirmed, every other row is left untouched, and an ID that is not a pending bank transaction is reported as `transaction_not_pending`. Every row with a possible-duplicate suspect (including `distinct_source_reference` ones) is then held as `blocked_duplicate_suspect`: it is not in the plan and is never confirmed by execute. Present those rows as in Review mode once the owner has checked the suspect journal.
 
 A `payment_text_names_other_invoice` skip means the payment text names another invoice of the same client, or names several invoice numbers (one payment for several invoices), or no single invoice matches but the invoices the text names add up exactly to the payment (a proposed split). Present it as described under "Payment text naming invoices" in Step 2.
 
@@ -171,7 +171,11 @@ Show what would be confirmed. Ask user for approval. The approval card must incl
 - how many bank transactions would be confirmed
 - invoice numbers and counterparties
 - source confidence and match reasons
-- every `fx_difference` line (`fx_difference_line` warnings: invoice row, gain or loss, amount and FX account) and every `fx_difference_review` hold;
+- every `fx_difference` line (`fx_difference_line` warnings<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
+Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
+
+ in `result.warnings`, with the row's `fx_difference`
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->: invoice row, gain or loss, amount and FX account) and every `fx_difference_review` hold;
 - the rows admitted by `auto_confirm_rule: "ref_number_exact"`, `"document_reference_exact"`, `"payment_text_invoice_number"` or `"foreign_amount_exact"` (count, transaction and invoice IDs, and for the latter two the matched invoice or order number; page the full plan with `get_execution_plan_page` when the preview shows only samples). If the owner approves only part of the batch, leave the batch unexecuted and use individually reviewed confirmations on `standard` or `full`. Raising `min_confidence` above 90 disables rule admission but preserves conflict checks.
 - skipped rows and their reasons (<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
@@ -196,11 +200,11 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 
 If the user does not explicitly approve, stop. The plan handle is not approval — never treat holding it as permission to execute.
 
-If approved, call `reconcile_bank_transactions` with `mode: "execute_auto_confirm"`, `plan_handle` (the handle from the reviewed dry run; required, consumed once) and the dry run's `min_confidence` and `block_on_duplicate` unchanged — execute recomputes the reviewed set with them, and a different value is refused with `plan_drift`.
+If approved, call `reconcile_bank_transactions` with `mode: "execute_auto_confirm"`, `plan_handle` (the handle from the reviewed dry run; required, consumed once) and the dry run's `min_confidence`, `block_on_duplicate` and `transaction_ids` unchanged — execute recomputes the reviewed set with them, and a different value is refused with `plan_drift`.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `reconcile_bank_transactions`, and none of these is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
-`summary.next_action` is that ready-to-send execute call (`mode: "execute_auto_confirm"` with the `plan_handle` and the dry run's `min_confidence` / `block_on_duplicate`); send its `args` unchanged, only after approval.
+`summary.next_action` is that ready-to-send execute call (`mode: "execute_auto_confirm"` with the `plan_handle` and the dry run's `min_confidence` / `block_on_duplicate` / `transaction_ids`); send its `args` unchanged, only after approval.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->
 
 If execute returns `plan_drift`, `plan_handle_required`, or another `plan_*` error, nothing was confirmed: re-run the dry run to review a fresh plan and get a new handle, then ask for approval again.
@@ -234,6 +238,7 @@ For approved matches, call `confirm_transaction`:
 Only do this when a `distribution` key is present.
 - If no `distribution` key is present or the invoice is partially paid, inspect the invoice first and prepare the distribution manually instead of reusing `match.distribution`.
 - Pass the distributions as a top-level array (JSON strings are legacy compatibility only).
+- A manual confirm takes positive rows only; a negative row next to an invoice is refused (`negative_distribution_row`). An exchange gain on a foreign invoice is booked only by the Auto-mode exact-match plan (`foreign_amount_exact`, limited to the payment with `transaction_ids`).
 - Only confirm one explicitly approved match at a time; do not auto-confirm ambiguous transactions.
 - Choose one client source. Omit `clients_id` when using `reassign_client_to_invoice: true`. If a response is lost, check the transaction, its client and the journal postings against the approved distribution. A status alone cannot establish what was booked. Never repeat confirmation automatically.
 - When `manual_review_required` says invoices score equally, `best_match` and `other_candidate_count` do not identify all tied invoices. Look up the open invoices and compare numbers, periods, clients and amounts against the payment before asking the user to choose. If you cannot identify all tied candidates, leave the transaction unresolved.

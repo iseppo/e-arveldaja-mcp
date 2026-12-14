@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createBankReconciliationOperations } from "./operations.js";
 import { ReconciliationOperationFailedError } from "./executor.js";
-import { renderExactMatchPayload } from "./presenter.js";
+import { renderExactMatchCompact, renderExactMatchPayload, renderSuggestPayload } from "./presenter.js";
 import { MutationIndeterminateError } from "../../mutation-outcome.js";
 import { createTestRuntimeSafetyContext } from "../../__fixtures__/runtime-safety.js";
 import { wiseEcbFetch } from "../../__fixtures__/wise-ecb.js";
@@ -108,6 +108,69 @@ it("rechecks a paid sales invoice named by the payment before executing its earl
     .rejects.toMatchObject({ failure: { category: "plan_drift" } });
   expect(api.transactions.update).not.toHaveBeenCalled();
   expect(confirm).not.toHaveBeenCalled();
+});
+
+// --- transaction_ids: limit a run to named bank rows (live 2026-12-14 R1) -----
+describe("transaction_ids limit", () => {
+  // Two independent exact matches: tx 1 → sale 501, tx 2 → sale 502.
+  function setupTwo() {
+    const second = { ...matchingTx(), id: 2, amount: 250, base_amount: 250, ref_number: "REF2" };
+    const rows = [matchingTx(), second];
+    const sales = [matchingSale(), { ...matchingSale(), id: 502, number: "INV-2", gross_price: 250, base_gross_price: 250, bank_ref_number: "REF2" }];
+    return setup({
+      transactions: {
+        invalidateListCache: vi.fn(),
+        listAll: vi.fn().mockResolvedValue(rows),
+        get: vi.fn(async (id: number) => rows.find(row => row.id === id)),
+        update: vi.fn().mockResolvedValue({}),
+        confirm: vi.fn().mockResolvedValue({}),
+        delete: vi.fn().mockResolvedValue({}),
+      },
+      saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue(sales) },
+    });
+  }
+  const base = { minConfidence: undefined, blockOnDuplicate: undefined };
+
+  it("plans and confirms only the listed rows and reports ids that are not pending", async () => {
+    const { api, operations } = setupTwo();
+    const all = await operations.prepareExactConfirm(base);
+    expect(all.ok && all.value.projection.confirms.map(row => row.transactionId)).toEqual([1, 2]);
+
+    const dry = await operations.prepareExactConfirm({ ...base, transactionIds: [2, 999] });
+    if (!dry.ok) throw new Error("prepare failed");
+    expect(dry.value.projection.confirms.map(row => row.transactionId)).toEqual([2]);
+    expect(dry.value.projection.skipped).toEqual([{ transaction_id: 999, reason: expect.stringMatching(/^transaction_not_pending: transaction 999 /) }]);
+    expect(dry.value.projection.totalUnconfirmed).toBe(1);
+    const compact = renderExactMatchCompact({ mode: "DRY_RUN", projection: dry.value.projection, planHandle: dry.value.planHandle, transactionIds: [2, 999] });
+    expect(compact.summary.next_action?.args).toMatchObject({ mode: "execute_auto_confirm", transaction_ids: [2, 999] });
+    expect(compact.summary.warnings).toContainEqual(expect.objectContaining({ item_id: "999", code: "transaction_not_pending" }));
+
+    const outcome = await operations.executeExactConfirm({ ...base, transactionIds: [999, 2], planHandle: dry.value.planHandle });
+    expect(outcome.ok).toBe(true);
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm.mock.calls[0][0]).toBe(2);
+  });
+
+  it("refuses execute as plan drift when the list changes or is dropped", async () => {
+    const { api, operations } = setupTwo();
+    for (const changed of [[1, 2], undefined]) {
+      const dry = await operations.prepareExactConfirm({ ...base, transactionIds: [2] });
+      if (!dry.ok) throw new Error("prepare failed");
+      await expect(operations.executeExactConfirm({ ...base, transactionIds: changed, planHandle: dry.value.planHandle }))
+        .rejects.toMatchObject({ failure: { category: "plan_drift" } });
+    }
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("suggests only for the listed rows", async () => {
+    const { operations } = setupTwo();
+    const outcome = await operations.suggestMatches({ ...base, transactionIds: [1, 7] });
+    if (!outcome.ok) throw new Error("suggest failed");
+    expect(outcome.value.matches.map(row => row.transaction_id)).toEqual([1]);
+    expect(outcome.value.totalUnconfirmed).toBe(1);
+    expect(outcome.value.notPendingTransactionIds).toEqual([7]);
+    expect(renderSuggestPayload(outcome.value).not_pending_transaction_ids).toEqual([7]);
+  });
 });
 
 // --- Third-party payer (EIS case, verified live) ------------------------------
@@ -1191,6 +1254,18 @@ describe("exchange-difference line on a EUR payment of a foreign invoice", () =>
     await expect(operations.executeExactConfirm({ minConfidence: undefined, blockOnDuplicate: undefined, planHandle: dry.value.planHandle }))
       .rejects.toMatchObject({ failure: { category: "plan_drift" } });
     expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("lists the exchange-difference line as a warning in the full dry-run output too", async () => {
+    const { operations } = setupFx(18.64);
+    const dry = await operations.prepareExactConfirm({ minConfidence: undefined, blockOnDuplicate: undefined });
+    if (!dry.ok) throw new Error("prepare failed");
+    const payload = renderExactMatchPayload({ mode: "DRY_RUN", projection: dry.value.projection, planHandle: dry.value.planHandle });
+    const compact = renderExactMatchCompact({ mode: "DRY_RUN", projection: dry.value.projection, planHandle: dry.value.planHandle });
+    const compactLine = compact.summary.warnings?.find(warning => warning.code === "fx_difference_line")?.message;
+    expect(compactLine).toBeDefined();
+    expect(payload.warnings).toContain(`fx_difference_line: ${compactLine}`);
+    expect(payload.results[0]).toHaveProperty("fx_difference");
   });
 
   it("suggests the invoice base and the FX row instead of the bank amount", async () => {

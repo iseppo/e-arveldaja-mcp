@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 44880,
+    "toolsListBytes": 45325,
     "descriptionsBytes": 6354,
-    "inputSchemasBytes": 33656,
+    "inputSchemasBytes": 34101,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 8964
@@ -225,6 +225,17 @@
           "target_accounts_dimensions_id": {
             "description": "For inter_account_dry_run one-sided transfers, specify the target bank account dimension ID when it cannot be inferred.",
             "type": "number"
+          },
+          "transaction_ids": {
+            "description": "Optional, for suggest / dry_run_auto_confirm / execute_auto_confirm: only these bank transaction IDs (1-100) are evaluated, e.g. one payment; every other pending row is left untouched. Bound into the plan: execute_auto_confirm must pass the same list. IDs that are not pending are reported.",
+            "items": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
           }
         },
         "type": "object"

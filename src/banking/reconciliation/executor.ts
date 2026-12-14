@@ -237,6 +237,10 @@ export async function runSuggestMatches(
   // Get all unconfirmed transactions
   const allTx = await api.transactions.listAll();
   const unconfirmed = allTx.filter(isProjectTransaction);
+  const requested = input.transactionIds !== undefined ? new Set(input.transactionIds) : undefined;
+  const notPendingTransactionIds = requested === undefined ? undefined
+    : [...requested].filter(id => !unconfirmed.some(tx => tx.id === id)).sort((a, b) => a - b);
+  const evaluated = requested === undefined ? unconfirmed : unconfirmed.filter(tx => tx.id !== undefined && requested.has(tx.id));
 
   // Get unpaid invoices (including partially paid)
   const allSales = await api.saleInvoices.listAll();
@@ -273,7 +277,7 @@ export async function runSuggestMatches(
   let matchedDateFrom: string | undefined;
   let matchedDateTo: string | undefined;
 
-  for (const tx of unconfirmed) {
+  for (const tx of evaluated) {
     const candidates: MatchCandidate[] = [];
     // Invoice date per candidate, for the tie-break below (not part of the payload).
     const invoiceDateOf = new Map<string, string | undefined>();
@@ -630,10 +634,11 @@ export async function runSuggestMatches(
   }
 
   return {
-    totalUnconfirmed: unconfirmed.length,
+    totalUnconfirmed: evaluated.length,
     matched: results.length,
-    unmatched: unconfirmed.length - results.length,
+    unmatched: evaluated.length - results.length,
     matches: results,
+    ...(notPendingTransactionIds !== undefined && notPendingTransactionIds.length > 0 ? { notPendingTransactionIds } : {}),
     ...(documentReferenceCandidates.length > 0 ? { documentReferenceCandidates } : {}),
     ...(suggestBankDimsResult.scanAvailable ? {} : { duplicateScanNote: suggestBankDimsResult.scanNote }),
     compact: {
@@ -743,14 +748,23 @@ async function enrichExactMatchProjectionWithDuplicateGuard(
   if (warningInputs.length > 0) projection.duplicateWarningInputs = warningInputs;
 }
 
+/** The reviewed arguments; transaction_ids only when given, so unlimited plans keep their bytes. */
+function exactMatchPlanArgs(threshold: number, blockOnDuplicate: boolean, transactionIds: readonly number[] | undefined): Record<string, unknown> {
+  return {
+    min_confidence: threshold, block_on_duplicate: blockOnDuplicate,
+    ...(transactionIds !== undefined ? { transaction_ids: [...new Set(transactionIds)].sort((a, b) => a - b) } : {}),
+  };
+}
+
 function issueExactMatchPlan(
   runtimeSafetyContext: RuntimeSafetyContext,
   projection: ExactMatchProjection,
   threshold: number,
   blockOnDuplicate: boolean,
+  transactionIds: readonly number[] | undefined,
 ): string {
   const planInput = buildReconciliationExecutionPlanInput({
-    normalizedArgs: { min_confidence: threshold, block_on_duplicate: blockOnDuplicate },
+    normalizedArgs: exactMatchPlanArgs(threshold, blockOnDuplicate, transactionIds) as PlanRecord,
     sourceIdentities: [],
     liveSnapshot: { kind: "exact_match_confirm" },
     reviewCommands: exactMatchReviewCommands(projection),
@@ -1015,7 +1029,9 @@ async function loadExactMatchProjection(
   for (let i = 0; i < total; i++) await reportProgress(i, total);
 
   if (total === 0) {
-    return { projection: computeExactMatchProjection([], [], [], threshold), threshold };
+    const projection = computeExactMatchProjection([], [], [], threshold);
+    if (input.transactionIds !== undefined) limitProjectionToTransactions(projection, input.transactionIds, []);
+    return { projection, threshold };
   }
 
   // Same fail-closed decode as the read-only suggest path above. A raw read is
@@ -1039,11 +1055,34 @@ async function loadExactMatchProjection(
   // invoice naming the same reference makes an open one ambiguous.
   const fxAccount = await resolveFxLineAccount(api, unconfirmed, opts?.fresh === true);
   const projection = computeExactMatchProjection(unconfirmed, openSales, openPurchases, threshold, allPurchases, allSales, fxAccount);
+  if (input.transactionIds !== undefined) limitProjectionToTransactions(projection, input.transactionIds, unconfirmed);
   await enrichExactMatchProjectionWithDuplicateGuard(api, projection, input.blockOnDuplicate === true, allTx, unconfirmed);
   // Dry run only (execute never fetches): a held foreign invoice says whether
   // its rate agrees with ECB. Exclusion text only; not in the plan fingerprint.
   if (!opts?.fresh) await annotateFxReviewsWithEcb(projection, allPurchases);
   return { projection, threshold };
+}
+
+/**
+ * transaction_ids: only the requested rows stay in the plan. Every pending row
+ * is still projected first, so competing rows (same invoice, same foreign
+ * amount) keep holding a requested row exactly as in a company-wide run.
+ * Requested ids that are not pending bank transactions are reported.
+ */
+function limitProjectionToTransactions(projection: ExactMatchProjection, ids: readonly number[], pending: readonly Transaction[]): void {
+  const requested = new Set(ids);
+  const inScope = (id: number | undefined) => id !== undefined && requested.has(id);
+  projection.confirms = projection.confirms.filter(descriptor => inScope(descriptor.transactionId));
+  projection.skipped = projection.skipped.filter(row => inScope(row.transaction_id));
+  projection.thirdPartyPayerReviews = projection.thirdPartyPayerReviews.filter(review => inScope(review.transaction_id));
+  if (projection.paymentTextNotes !== undefined) projection.paymentTextNotes = projection.paymentTextNotes.filter(note => inScope(note.transaction_id));
+  const pendingIds = new Set(pending.map(tx => tx.id));
+  for (const id of [...requested].sort((a, b) => a - b)) {
+    if (!pendingIds.has(id)) {
+      projection.skipped.push({ transaction_id: id, reason: `transaction_not_pending: transaction ${id} is not a pending (unconfirmed) bank transaction; nothing is confirmed for it.` });
+    }
+  }
+  projection.totalUnconfirmed = [...requested].filter(id => pendingIds.has(id)).length;
 }
 
 /** The rate-check input for a stored purchase invoice. */
@@ -1095,7 +1134,7 @@ export async function prepareExactConfirm(
   input: ExactConfirmInput,
 ): Promise<ExactConfirmPreview> {
   const { projection, threshold } = await loadExactMatchProjection(api, input);
-  const planHandle = issueExactMatchPlan(runtimeSafetyContext, projection, threshold, input.blockOnDuplicate === true);
+  const planHandle = issueExactMatchPlan(runtimeSafetyContext, projection, threshold, input.blockOnDuplicate === true, input.transactionIds);
   return { projection, planHandle, threshold };
 }
 
@@ -1122,7 +1161,7 @@ export async function executeExactConfirm(
   if (typeof storedFingerprint !== "string" || storedFingerprint !== exactMatchFingerprint(projection, threshold)) {
     return { ok: false, failure: { kind: "plan_drift", category: "plan_drift", message: "The reviewed reconciliation plan no longer matches the current ledger." } };
   }
-  if (canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson({ min_confidence: threshold, block_on_duplicate: input.blockOnDuplicate === true })) {
+  if (canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson(exactMatchPlanArgs(threshold, input.blockOnDuplicate === true, input.transactionIds) as PlanRecord)) {
     return { ok: false, failure: { kind: "plan_drift", category: "plan_drift", message: "The reconciliation arguments changed since the plan was reviewed." } };
   }
 

@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 189856,
+    "toolsListBytes": 190301,
     "descriptionsBytes": 29671,
-    "inputSchemasBytes": 128591,
+    "inputSchemasBytes": 129036,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 9929
@@ -4123,6 +4123,17 @@
           "target_accounts_dimensions_id": {
             "description": "For inter_account_dry_run one-sided transfers, specify the target bank account dimension ID when it cannot be inferred.",
             "type": "number"
+          },
+          "transaction_ids": {
+            "description": "Optional, for suggest / dry_run_auto_confirm / execute_auto_confirm: only these bank transaction IDs (1-100) are evaluated, e.g. one payment; every other pending row is left untouched. Bound into the plan: execute_auto_confirm must pass the same list. IDs that are not pending are reported.",
+            "items": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
           }
         },
         "type": "object"

@@ -230,6 +230,8 @@ export interface ReconciliationSuggestions {
   // RAW rows — the presenter wraps free-text. Absent when the group is off or empty.
   documentReferenceCandidates?: DocumentReferenceCandidateRow[];
   duplicateScanNote?: string;
+  /** Requested transaction_ids that are not pending (unconfirmed) bank transactions. */
+  notPendingTransactionIds?: number[];
   compact?: ReconciliationSuggestCompact;
 }
 
@@ -414,11 +416,15 @@ export interface InterAccountMatchResult {
 export interface SuggestMatchesInput {
   readonly minConfidence: number | undefined;
   readonly blockOnDuplicate: boolean | undefined;
+  /** Only these bank transactions are suggested for; absent = every pending row. */
+  readonly transactionIds?: readonly number[];
 }
 
 export interface ExactConfirmInput {
   readonly minConfidence: number | undefined;
   readonly blockOnDuplicate: boolean | undefined;
+  /** Only these bank transactions can be confirmed (bound into the plan args); absent = every pending row. */
+  readonly transactionIds?: readonly number[];
 }
 
 export interface ExactConfirmExecutionInput extends ExactConfirmInput {

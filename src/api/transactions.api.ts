@@ -446,6 +446,13 @@ export class TransactionsApi extends BaseResource<Transaction> {
     distributions?: TransactionDistribution[],
     options?: TransactionConfirmOptions,
   ): Promise<ApiResponse> {
+    // A negative row next to an invoice is only ever the reviewed exchange-difference
+    // settlement (bank reconciliation opts in with fxDifferenceAccountsId): say so
+    // up front instead of the generic open-balance refusal. Nothing is read or written.
+    if (options?.fxDifferenceAccountsId === undefined && distributions?.some(row => row.amount < 0)
+      && distributions.some(row => row.related_table === "purchase_invoices" || row.related_table === "sale_invoices")) {
+      throw new TransactionMaterialDriftError(id, ["negative_distribution_row"]);
+    }
     return this.withConfirmLock(id, async () => {
       // The equity guard's lock, held through registration and cache invalidation (Astra rr1 A1).
       const equityLock: { release?: () => void } = {};

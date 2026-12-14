@@ -70,6 +70,8 @@ export type ReconSuggestPayload = {
   document_reference_candidates?: DocumentReferenceCandidateRow[];
   document_reference_note?: string;
   duplicate_scan_note?: string;
+  /** Requested transaction_ids that are not pending (unconfirmed) bank transactions. */
+  not_pending_transaction_ids?: number[];
 };
 
 /** A proposed / executed exact-match confirm row. */
@@ -381,6 +383,7 @@ export function renderSuggestPayload(data: ReconciliationSuggestions): ReconSugg
         }
       : {}),
     ...(data.duplicateScanNote !== undefined ? { duplicate_scan_note: data.duplicateScanNote } : {}),
+    ...(data.notPendingTransactionIds !== undefined ? { not_pending_transaction_ids: data.notPendingTransactionIds } : {}),
   };
 }
 
@@ -475,6 +478,9 @@ export function renderExactMatchPayload(input: {
   };
   const confirmedTransactionIds = new Set(projection.confirms.map(descriptor => descriptor.transactionId));
   const duplicateWarnings = [
+    // The exchange-difference row is part of what the owner approves: listed like on the compact card.
+    ...projection.confirms.filter(descriptor => descriptor.fxDifference !== undefined)
+      .map(descriptor => `fx_difference_line: ${fxDifferenceMessage(descriptor, dryRun)}`),
     ...reconDuplicateWarnings(projection),
     ...(input.ledgerChecks?.warnings ?? []),
     // Server text only (ids and a plain number token): a voided invoice named in the text did not hold the row.
@@ -657,6 +663,9 @@ export function renderSuggestCompact(
   if (data.duplicateScanNote !== undefined) {
     warnings.push({ code: "duplicate_scan_unavailable", message: data.duplicateScanNote });
   }
+  for (const id of data.notPendingTransactionIds ?? []) {
+    warnings.push({ item_id: String(id), code: "transaction_not_pending", message: `Transaction ${id} is not a pending (unconfirmed) bank transaction; it was not evaluated.` });
+  }
   // Server text only (ids and a plain number token): a voided invoice named in the text did not hold the row.
   warnings.push(...cappedWarnings(PAYMENT_TEXT_NAMES_VOIDED_INVOICE, matches.flatMap(row => (row.notes ?? []).map(note => ({
     item_id: String(row.transaction_id ?? ""),
@@ -741,6 +750,7 @@ export interface ExactMatchCompactInput {
    * execute_auto_confirm next_action must resend them unchanged (plan_drift). */
   readonly minConfidence?: number;
   readonly blockOnDuplicate?: boolean;
+  readonly transactionIds?: readonly number[];
 }
 
 /** Scalar-only per-confirm details for the operation-result store. Free-form
@@ -823,6 +833,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   const foreignAmountConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "foreign_amount_exact");
   const fxLineConfirms = projection.confirms.filter(descriptor => descriptor.fxDifference !== undefined);
   const fxReviews = projection.skipped.filter(row => row.reason.startsWith("fx_difference_review:"));
+  const notPending = projection.skipped.filter(row => row.reason.startsWith("transaction_not_pending:"));
   const directionUnproven = projection.skipped.filter(row => row.reason.startsWith("direction_unproven:"));
   // Rows withheld because several invoices, or one ineligible named invoice,
   // compete for the payment: itemised so the operator reviews them inline.
@@ -899,6 +910,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     ["document_reference_review", documentReviews],
     ["fx_difference_review", fxReviews],
     [PAYMENT_TEXT_NAMES_OTHER_INVOICE, paymentTextConflicts],
+    ["transaction_not_pending", notPending],
   ] as const) {
     warnings.push(...cappedWarnings(code, rows.map(row => ({
       ...(row.transaction_id !== undefined ? { item_id: String(row.transaction_id) } : {}),
@@ -1043,6 +1055,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
               plan_handle: input.planHandle,
               ...(input.minConfidence !== undefined ? { min_confidence: input.minConfidence } : {}),
               ...(input.blockOnDuplicate !== undefined ? { block_on_duplicate: input.blockOnDuplicate } : {}),
+              ...(input.transactionIds !== undefined ? { transaction_ids: [...input.transactionIds] } : {}),
             },
             approval_required: true,
           },
