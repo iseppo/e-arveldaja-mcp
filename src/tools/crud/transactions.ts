@@ -308,21 +308,33 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     // statement-proven direction and import identity. One against `type` is
     // refused; any other is removed. A WISE:<id> source reference stays (it is
     // the duplicate key of a hand-booked Wise row).
-    const markerDirection = bankTransactionDirection({ description: unmarked.description });
     const typeDirection = unmarked.type === "D" ? "incoming" : "outgoing";
-    if (markerDirection !== "unknown" && markerDirection !== typeDirection) {
+    const conflict = (markerDirection: string) => toolError({
+      error: "The description's importer direction marker contradicts type",
+      category: "direction_marker_conflict",
+      details: { type: unmarked.type ?? "C", marker_direction: markerDirection },
+      next_action: "Set type to the real statement direction ('D' money in, 'C' money out) and leave importer markers out of the description.",
+    });
+    // Trailing markers are removed one at a time (a description can carry
+    // several); each must agree with type. What remains must prove no direction.
+    const description = unmarked.description;
+    let stripped = description;
+    while (stripped !== undefined && (WISE_DIRECTION_MARKER.test(stripped) || CAMT_METADATA_MARKER.test(stripped))) {
+      const markerDirection = bankTransactionDirection({ description: stripped });
+      if (markerDirection !== "unknown" && markerDirection !== typeDirection) return conflict(markerDirection);
+      stripped = stripped.replace(CAMT_METADATA_MARKER, "").replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "").trim();
+    }
+    const residual = bankTransactionDirection({ description: stripped });
+    if (residual !== "unknown") {
       return toolError({
-        error: "The description's importer direction marker contradicts type",
+        error: "The description carries an importer direction marker that cannot be removed",
         category: "direction_marker_conflict",
-        details: { type: unmarked.type ?? "C", marker_direction: markerDirection },
-        next_action: "Set type to the real statement direction ('D' money in, 'C' money out) and leave importer markers out of the description.",
+        details: { type: unmarked.type ?? "C", marker_direction: residual },
+        next_action: "Leave importer markers ([source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; set the direction with type.",
       });
     }
-    const description = unmarked.description;
-    const hasImporterMarker = description !== undefined && (WISE_DIRECTION_MARKER.test(description) || CAMT_METADATA_MARKER.test(description));
-    const params = hasImporterMarker
-      ? { ...unmarked, description: description.replace(CAMT_METADATA_MARKER, "").replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "").trim() }
-      : unmarked;
+    const hasImporterMarker = stripped !== description;
+    const params = hasImporterMarker ? { ...unmarked, description: stripped } : unmarked;
     // The direction lives in `type`; the amount is always the positive statement
     // magnitude. Zero or a signed amount would book a meaningless or reversed row.
     if (!Number.isFinite(params.amount) || params.amount <= 0) {

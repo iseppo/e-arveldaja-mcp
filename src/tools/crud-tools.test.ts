@@ -3012,6 +3012,26 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     expect((create.mock.calls[1]![0] as { description: string; type: string })).toMatchObject({ description: "Synthetic payment", type: "C" });
   });
 
+  it("create_transaction removes every trailing importer marker and refuses any that contradicts type (R2-O1)", async () => {
+    const create = vi.fn().mockResolvedValue({ created_object_id: 9 });
+    const { handler } = getCrudToolHarness("create_transaction", { transactions: { create } });
+    type Result = { isError?: boolean; content: Array<{ text: string }> };
+    // Two Wise markers: the inner one claims the other direction.
+    const doubled = await handler({ accounts_dimensions_id: 1, type: "C", amount: 10, date: "2026-07-17", description: "WISE:T-1 x [source_direction=IN] [source_direction=OUT]" }) as Result;
+    expect(doubled.isError).toBe(true);
+    expect(doubled.content[0]!.text).toContain("direction_marker_conflict");
+    // A CAMT marker under a Wise marker, both agreeing with type: both removed.
+    await handler({ accounts_dimensions_id: 1, type: "C", amount: 10, date: "2026-07-17",
+      description: "Pay\n[e-arveldaja-mcp:camt b=AAAAAAAAAAAAAAAAAAAAAA d=DBIT s=0123456789abcdef] [source_direction=OUT]" });
+    await handler({ accounts_dimensions_id: 1, type: "C", amount: 10, date: "2026-07-17", description: "WISE:T-2 y [source_direction=OUT] [source_direction=OUT]" });
+    expect(create.mock.calls.map(([payload]) => (payload as { description: string }).description)).toEqual(["Pay", "WISE:T-2 y"]);
+    // The CAMT marker under the Wise one contradicts type: refused.
+    const inner = await handler({ accounts_dimensions_id: 1, type: "C", amount: 10, date: "2026-07-17",
+      description: "Pay\n[e-arveldaja-mcp:camt b=AAAAAAAAAAAAAAAAAAAAAA d=CRDT s=0123456789abcdef] [source_direction=OUT]" }) as Result;
+    expect(inner.isError).toBe(true);
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
   it("strips sandbox markers from update_transaction data fields before API", async () => {
     const update = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const { handler } = getCrudToolHarness("update_transaction", {
