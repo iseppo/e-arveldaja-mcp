@@ -168,6 +168,7 @@ purchase_article_id: 100
     expect(lookupError("acmewidgets ltd")).toBeInstanceOf(AccountingRulesInvalidError);
     expect(lookupError("acme corp")).toBeInstanceOf(AccountingRulesInvalidError);
     expect(lookupError("unrelated supplier")).toBeInstanceOf(AccountingRulesInvalidError);
+    expect((lookupError("unrelated supplier") as Error).message).toContain("holds every counterparty, not only its own");
     rmSync(root, { recursive: true, force: true });
   });
 

@@ -1127,6 +1127,9 @@ export class AccountingRulesInvalidError extends Error {
   constructor(readonly files: readonly InvalidRuleFile[]) {
     super(
       `Saved booking rules are unreadable, so no rule can be chosen safely: ${files.map(entry => `${entry.file} (${entry.problem})`).join(", ")}. ` +
+      (files.some(entry => entry.match === undefined)
+        ? "The counterparty a file applies to could not be read either, so it holds every counterparty, not only its own. "
+        : "") +
       "Fix or delete the file (or save the rule again with save_auto_booking_rule), then retry.",
     );
     this.name = "AccountingRulesInvalidError";
