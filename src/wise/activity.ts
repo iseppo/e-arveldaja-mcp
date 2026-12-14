@@ -5,6 +5,7 @@ import { isStrictDate } from "../strict-date.js";
 import { isWiseCounterpartyName, WISE_BANK_ACCOUNT_NAME_MAX_LENGTH } from "./preflight.js";
 import { approvalDigest } from "./projection.js";
 import type { WiseRow } from "./types.js";
+import type { ReviewedFx } from "./activity-identity.js";
 
 const name = z.string().min(1).max(WISE_BANK_ACCOUNT_NAME_MAX_LENGTH)
   .refine(value => value === value.trim() && !/[<>\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value));
@@ -36,7 +37,13 @@ export const activitySchema = z.object({
       amount_eur: z.string().max(32),
       counterparty: name,
       direction: z.enum(["IN", "OUT"]),
-      fee_free_third_party_settled_on_balance: z.boolean(),
+      // EUR-only third-party payments.
+      fee_free_third_party_settled_on_balance: z.boolean().optional(),
+      // Outgoing card payment in another currency, debited from this EUR
+      // balance: amount_eur is the EUR debited, fee included and not separated.
+      foreign_card_payment_settled_in_eur: z.boolean().optional(),
+      foreign_amount: z.string().max(32).optional(),
+      foreign_currency: z.string().max(3).optional(),
     }).strict().optional(),
   }).strict()).min(1).max(40),
 }).strict();
@@ -59,12 +66,31 @@ export interface ActivityReview {
 
 // Display text can only corroborate independently verified cents. Accept
 // exactly the English grouping and positive marker for the filtered direction.
+function displayAmount(display: string, direction: "IN" | "OUT"): ReviewedFx | undefined {
+  const match = direction === "IN" ? /^<positive>\+ ([\d,.]+) ([A-Z]{3})<\/positive>$/.exec(display)
+    : /^([\d,.]+) ([A-Z]{3})$/.exec(display);
+  const amount = match && /^(0|[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)(?:\.(\d{1,2}))?$/.exec(match[1]!);
+  return amount ? { currency: match[2]!, amount: amount[1]!.replaceAll(",", "") + "." + (amount[2] ?? "").padEnd(2, "0") } : undefined;
+}
+
 function matchesAmount(display: string, direction: "IN" | "OUT", verified: string): boolean {
-  const match = direction === "IN" ? /^<positive>\+ ([\d,.]+) EUR<\/positive>$/.exec(display)
-    : /^([\d,.]+) EUR$/.exec(display);
-  if (!match || !/^(?:0|[1-9]\d{0,9})\.\d{2}$/.test(verified) || verified === "0.00") return false;
-  const amount = /^(0|[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)(?:\.(\d{1,2}))?$/.exec(match[1]!);
-  return !!amount && amount[1]!.replaceAll(",", "") + "." + (amount[2] ?? "").padEnd(2, "0") === verified;
+  if (!/^(?:0|[1-9]\d{0,9})\.\d{2}$/.test(verified) || verified === "0.00") return false;
+  const shown = displayAmount(display, direction);
+  return shown?.currency === "EUR" && shown.amount === verified;
+}
+
+// Exactly one EUR and one foreign amount on an outgoing-only card payment.
+// Anything else, or an amount that cannot be read, stays multiple_amounts.
+function foreignCardSides(input: ActivityInput, activity: Activity): { eur: string; fx: ReviewedFx } | undefined {
+  if (input.outgoingIds.filter(id => id === activity.id).length !== 1 || input.incomingIds.includes(activity.id)) return undefined;
+  const displays = [activity.primaryAmount ?? "", activity.secondaryAmount ?? ""];
+  const sides = displays.map(display => displayAmount(display, "OUT"));
+  const eur = sides.findIndex(side => side?.currency === "EUR");
+  const fx = sides.find(side => side !== undefined && side.currency !== "EUR");
+  if (sides.some(side => !side || side.amount === "0.00") || eur < 0 || !fx || sides.filter(side => side?.currency === "EUR").length !== 1) {
+    return undefined;
+  }
+  return { eur: displays[eur]!, fx };
 }
 
 const utc = z.iso.datetime({ offset: true });
@@ -91,14 +117,23 @@ function classify(input: ActivityInput, activity: Activity, index: number, today
   if (!resource || !/^[1-9]\d{0,18}$/.test(resource.id)) return "unverified_resource";
   const card = activity.type === "CARD_PAYMENT" && resource.type === "CARD_TRANSACTION";
   if (!card && !(activity.type === "TRANSFER" && resource.type === "TRANSFER")) return "unsupported_activity";
-  if (activity.secondaryAmount !== undefined) return "multiple_amounts";
-  if (!verified?.fee_free_third_party_settled_on_balance) return "owner_verification_required";
+  const foreign = activity.secondaryAmount === undefined ? undefined : card ? foreignCardSides(input, activity) : undefined;
+  if (activity.secondaryAmount !== undefined && !foreign) return "multiple_amounts";
+  if (!verified || !(foreign ? verified.foreign_card_payment_settled_in_eur : verified.fee_free_third_party_settled_on_balance)) {
+    return "owner_verification_required";
+  }
+  // The two attestations are exclusive, and the foreign side must match exactly.
+  if (foreign ? verified.fee_free_third_party_settled_on_balance || verified.foreign_currency !== foreign.fx.currency ||
+        verified.foreign_amount !== foreign.fx.amount
+    : verified.foreign_card_payment_settled_in_eur || verified.foreign_currency !== undefined || verified.foreign_amount !== undefined) {
+    return "foreign_amount_mismatch";
+  }
   if (verified.wise_id !== resource.type + "-" + resource.id) return "resource_mismatch";
   const incoming = input.incomingIds.filter(id => id === activity.id).length;
   const outgoing = input.outgoingIds.filter(id => id === activity.id).length;
   const isIn = verified.direction === "IN";
   if (incoming + outgoing !== 1 || (incoming === 1) !== isIn || (card && isIn)) return "direction_mismatch";
-  if (!matchesAmount(activity.primaryAmount ?? "", verified.direction, verified.amount_eur)) return "amount_mismatch";
+  if (!matchesAmount(foreign?.eur ?? activity.primaryAmount ?? "", verified.direction, verified.amount_eur)) return "amount_mismatch";
   if (!consistentDate(activity, verified.booking_date, input, today)) return "date_mismatch";
   if (!consistentCounterparty(activity.title ?? "", verified.counterparty, input.companyName)) return "counterparty_mismatch";
 
@@ -113,6 +148,7 @@ function classify(input: ActivityInput, activity: Activity, index: number, today
     sourceAmount: amount, targetAmount: amount, sourceCurrency: "EUR", targetCurrency: "EUR",
     sourceFeeAmount: 0, targetFeeAmount: 0, sourceFeeCurrency: "EUR", targetFeeCurrency: "EUR",
     exchangeRate: 1, reference: "", note: "", category: "",
+    ...(foreign ? { reviewedFx: foreign.fx } : {}),
   };
 }
 

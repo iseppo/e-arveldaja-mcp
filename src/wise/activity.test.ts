@@ -134,3 +134,99 @@ describe("reviewed Wise activity selection", () => {
     }
   });
 });
+
+// Real shape (live 2026-12-14c, CARD_TRANSACTION-4742041692): the foreign
+// amount is primaryAmount and the EUR debited is secondaryAmount, both plain.
+function foreignCard(): ActivityInput {
+  const input = sample();
+  input.activities[1] = {
+    id: "paid=", status: "COMPLETED", type: "CARD_PAYMENT",
+    title: "<strong>X</strong>", resource: { type: "CARD_TRANSACTION", id: "4742041692" },
+    visibleOn: "2025-03-13T15:50:08Z", primaryAmount: "20 USD", secondaryAmount: "18.64 EUR",
+    verified: {
+      wise_id: "CARD_TRANSACTION-4742041692", amount_eur: "18.64", booking_date: "2025-03-13",
+      counterparty: "X", direction: "OUT", foreign_card_payment_settled_in_eur: true,
+      foreign_amount: "20.00", foreign_currency: "USD",
+    },
+  };
+  return input;
+}
+
+describe("foreign-currency card payment settled on the EUR balance", () => {
+  it("drafts the X shape at the EUR amount debited and keeps the foreign side", () => {
+    const { reviewed, held } = reviewActivity(foreignCard());
+    expect(held).toEqual([]);
+    expect(reviewed.rows[1]).toMatchObject({
+      id: "CARD_TRANSACTION-4742041692", direction: "OUT", finishedOn: "2025-03-13", targetName: "X",
+      sourceAmount: 18.64, targetAmount: 18.64, sourceCurrency: "EUR", targetCurrency: "EUR",
+      sourceFeeAmount: 0, reviewedFx: { currency: "USD", amount: "20.00" },
+    });
+  });
+
+  it("accepts the EUR amount as primaryAmount too", () => {
+    const input = foreignCard();
+    Object.assign(input.activities[1]!, { primaryAmount: "18.64 EUR", secondaryAmount: "20 USD" });
+    expect(reviewActivity(input).reviewed.rows[1]).toMatchObject({ sourceAmount: 18.64, reviewedFx: { currency: "USD", amount: "20.00" } });
+  });
+
+  it("asks for the owner's foreign-card attestation before anything else", () => {
+    const input = foreignCard();
+    delete input.activities[1]!.verified;
+    expect(reviewActivity(input).held).toEqual([{ index: 1, reason: "owner_verification_required" }]);
+  });
+
+  const ambiguous: Record<string, (a: ActivityInput, row: ActivityInput["activities"][number]) => void> = {
+    bothEur: (_, row) => { row.primaryAmount = "20 EUR"; },
+    neitherEur: (_, row) => { row.secondaryAmount = "18.64 GBP"; },
+    unreadable: (_, row) => { row.secondaryAmount = "18,64 EUR"; },
+    markup: (_, row) => { row.secondaryAmount = "<positive>+ 18.64 EUR</positive>"; },
+    zero: (_, row) => { row.primaryAmount = "0 USD"; },
+    incomingForeign: (input, row) => {
+      input.outgoingIds = [];
+      input.incomingIds.push(row.id);
+      row.primaryAmount = "<positive>+ 20 USD</positive>";
+      row.secondaryAmount = "<positive>+ 18.64 EUR</positive>";
+      row.verified!.direction = "IN";
+    },
+    foreignTransfer: (_, row) => {
+      row.type = "TRANSFER";
+      row.resource!.type = "TRANSFER";
+      row.verified!.wise_id = "TRANSFER-4742041692";
+    },
+    bothDirections: input => { input.incomingIds.push("paid="); },
+  };
+  it.each(Object.keys(ambiguous))("holds %s as multiple_amounts", key => {
+    const input = foreignCard();
+    ambiguous[key]!(input, input.activities[1]!);
+    const { reviewed, held } = reviewActivity(input);
+    expect(held).toEqual([{ index: 1, reason: "multiple_amounts" }]);
+    expect(reviewed.rows.map(r => r.id)).toEqual(["TRANSFER-124"]);
+  });
+
+  const refused: Record<string, [string, (row: ActivityInput["activities"][number]) => void]> = {
+    eurCents: ["amount_mismatch", row => { row.verified!.amount_eur = "18.65"; }],
+    eurAsForeign: ["amount_mismatch", row => { row.verified!.amount_eur = "20.00"; }],
+    foreignAmount: ["foreign_amount_mismatch", row => { row.verified!.foreign_amount = "20.01"; }],
+    foreignCurrency: ["foreign_amount_mismatch", row => { row.verified!.foreign_currency = "EUR"; }],
+    missingForeign: ["foreign_amount_mismatch", row => { delete row.verified!.foreign_amount; }],
+    feeFreeClaim: ["foreign_amount_mismatch", row => { row.verified!.fee_free_third_party_settled_on_balance = true; }],
+    eurOnlyAttestation: ["owner_verification_required", row => {
+      row.verified!.foreign_card_payment_settled_in_eur = false;
+      row.verified!.fee_free_third_party_settled_on_balance = true;
+    }],
+    date: ["date_mismatch", row => { row.verified!.booking_date = "2025-03-16"; }],
+    merchant: ["counterparty_mismatch", row => { row.verified!.counterparty = "Y"; }],
+  };
+  it.each(Object.keys(refused))("refuses a foreign card payment with %s", key => {
+    const input = foreignCard();
+    const [reason, change] = refused[key]!;
+    change(input.activities[1]!);
+    expect(reviewActivity(input).held).toEqual([{ index: 1, reason }]);
+  });
+
+  it("refuses a foreign-card attestation on an EUR-only row", () => {
+    const input = sample();
+    Object.assign(input.activities[1]!.verified!, { foreign_card_payment_settled_in_eur: true });
+    expect(reviewActivity(input).held).toEqual([{ index: 1, reason: "foreign_amount_mismatch" }]);
+  });
+});

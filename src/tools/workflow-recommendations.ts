@@ -444,7 +444,7 @@ const WISE_DRAFTS: WorkflowGuide = {
   prompt_arguments: { source: "wise_drafts" },
   when_to_use: ["explicit request to prepare verified Wise drafts"],
   title: "Preview verified Wise payments as drafts",
-  summary: "Only independently verified, fee-free third-party EUR payments qualify. Review and approve the exact drafts before creation.",
+  summary: "Only independently verified, fee-free third-party EUR payments and outgoing foreign-currency card payments settled in EUR (booked at the EUR debited, fee not separated) qualify. Review and approve the exact drafts before creation.",
   required_inputs: [...WISE_REVIEW.required_inputs, "selected EUR balance and bank dimension", "owner-verified payment details"],
   risk_policy: { default_mode: "dry_run", interrupt_when: ["missing independent verification", "ledger conflict", "missing final approval"] },
 };

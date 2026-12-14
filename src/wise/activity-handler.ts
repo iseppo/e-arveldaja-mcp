@@ -7,7 +7,7 @@ import { renderWiseFailure, renderWiseOperationFailure, wiseDigestInputRejection
 import { isWiseTransferCandidate } from "./preflight.js";
 
 export const activityInputs = {
-  wise_activity: activitySchema.optional().describe("Fileless selection for independently owner-verified, fee-free third-party EUR drafts. Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts."),
+  wise_activity: activitySchema.optional().describe("Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts."),
   approved_wise_ids: z.array(z.string().regex(/^(TRANSFER|CARD_TRANSACTION)-[1-9]\d*$/)).min(1).max(40).optional()
     .describe("Fileless execution only. Exact ordered Wise IDs of every draft explicitly approved after preview."),
 };
@@ -23,9 +23,13 @@ export interface ActivityArgs {
 function report(input: ActivityInput, dimension: number, held: ReturnType<typeof reviewActivity>["held"], data?: WiseImportRenderData) {
   const drafts = data?.commands.map(c => {
     const preview = data.created.find(row => row.wise_id === c.wise_id);
+    const verified = input.activities[c.row_index]!.verified!;
     return {
       wise_id: c.wise_id, booking_date: c.date, amount_eur: c.booked_amount, direction: c.source_direction,
-      counterparty: wrapUntrustedOcr(input.activities[c.row_index]!.verified!.counterparty),
+      counterparty: wrapUntrustedOcr(verified.counterparty),
+      ...(verified.foreign_card_payment_settled_in_eur ? {
+        original_amount: `${verified.foreign_amount} ${verified.foreign_currency}`, wise_fee: "not separated (included)",
+      } : {}),
       clients_id: c.action === "main_create" ? c.create_payload.clients_id : undefined,
       client_match: preview?.client_match, client_ambiguous: preview?.client_ambiguous,
       matched_client_name: preview?.matched_client_name ? wrapUntrustedOcr(preview.matched_client_name) : undefined,

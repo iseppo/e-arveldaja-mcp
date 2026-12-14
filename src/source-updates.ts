@@ -62,8 +62,8 @@ const LHV_TEXT = {
   message_et: "Värsked LHV konto väljavõtte read saab tuua LHV MCP kaudu (kui see on ühendatud) nende LHV kontode kohta, mida sinu LHV MCP lugeda saab, kuni eilseni Tallinna aja järgi, ja importida pärast tavapärast eelvaadet ja kinnitust.",
 };
 const WISE_TEXT = {
-  message: "Recent Wise activity (last 90 days) can be read through the Wise MCP (when connected) for review, with verified fee-free EUR payments drafted as unconfirmed bank transactions on request. The full import with fees and transfers still uses the Wise CSV statement.",
-  message_et: "Wise viimase 90 päeva tegevust saab lugeda Wise MCP kaudu (kui see on ühendatud) ülevaatuseks ning soovi korral teha kontrollitud tasudeta EUR maksetest kinnitamata pangatehingute mustandid. Täielik import tasude ja ülekannetega käib endiselt Wise CSV väljavõttega.",
+  message: "Recent Wise activity (last 90 days) can be read through the Wise MCP (when connected) for review, with verified fee-free EUR payments, and card payments in other currencies at the EUR amount debited, drafted as unconfirmed bank transactions on request. The full import with fees and transfers still uses the Wise CSV statement.",
+  message_et: "Wise viimase 90 päeva tegevust saab lugeda Wise MCP kaudu (kui see on ühendatud) ülevaatuseks ning soovi korral teha kontrollitud tasudeta EUR maksetest ja muus valuutas kaardimaksetest (EUR-is maha läinud summas) kinnitamata pangatehingute mustandid. Täielik import tasude ja ülekannetega käib endiselt Wise CSV väljavõttega.",
 };
 const LIGHTYEAR_TEXT = {
   message: "Lightyear activity can be read through the Lightyear MCP (when connected). Trades are booked per trade (through yesterday) or as one journal per closed month, as the company has chosen; EUR income too. Dollar trades without their exchange, money kept in USD and non-EUR income are held and still need the CSV.",

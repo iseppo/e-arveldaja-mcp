@@ -31,7 +31,7 @@ import { signedBankTransactionDirection } from "../bank-transaction-direction.js
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
 import { journalBankDirection } from "../bank-transaction-journal-direction.js";
 import { findRegistrationJournal } from "../banking/receipt-ledger-check.js";
-import { wiseActivityConflictKey } from "./activity-identity.js";
+import { reviewedFxOf, wiseActivityConflictKey } from "./activity-identity.js";
 import type { ReviewedActivity } from "./activity.js";
 import { createBankTransaction } from "../bank-transaction-create.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
@@ -123,6 +123,7 @@ import type {
   WiseClientResolution,
   WiseJournalizedTransferMapping,
   WiseRow,
+  WiseSkippedEntry,
   WiseSkippedJarRow,
   WiseTransferDecision,
   WiseTransferReview,
@@ -357,10 +358,24 @@ function reviewedDraftConflicts(rows: WiseRow[], transactions: Transaction[], ba
     if (row.status !== "COMPLETED") fields.push("status");
     if (direction !== "IN" && direction !== "OUT") fields.push("direction");
     if (isJarTransfer(row)) fields.push("Jar transfer");
-    if (row.sourceFeeAmount || row.targetFeeAmount) fields.push("fee");
-    if (row.sourceCurrency !== "EUR" || row.targetCurrency !== "EUR") fields.push("currency");
-    if (row.sourceAmount !== row.targetAmount) fields.push("amount");
-    fields.push(...reviewedMovementConflicts(row, tx, bank, journals));
+    const fx = reviewedFxOf(tx.description);
+    if (fx) {
+      // A foreign card payment drafted at the EUR debited: the CSV principal
+      // and its EUR fee together must equal that draft, so the fee is not
+      // booked twice. The stored draft is then the principal's identity.
+      const debited = Math.round(row.sourceAmount * 100) + Math.round(row.sourceFeeAmount * 100);
+      if (!row.id.startsWith("CARD_TRANSACTION-")) fields.push("Wise ID");
+      if (row.targetFeeAmount || (row.sourceFeeAmount && row.sourceFeeCurrency !== "EUR")) fields.push("fee");
+      if (row.sourceCurrency !== "EUR" || row.targetCurrency !== fx.currency ||
+          Math.round(row.targetAmount * 100) !== Math.round(Number(fx.amount) * 100)) fields.push("currency");
+      if (debited !== Math.round(tx.amount * 100)) fields.push("amount");
+      fields.push(...reviewedMovementConflicts({ ...row, sourceAmount: tx.amount }, tx, bank, journals));
+    } else {
+      if (row.sourceFeeAmount || row.targetFeeAmount) fields.push("fee");
+      if (row.sourceCurrency !== "EUR" || row.targetCurrency !== "EUR") fields.push("currency");
+      if (row.sourceAmount !== row.targetAmount) fields.push("amount");
+      fields.push(...reviewedMovementConflicts(row, tx, bank, journals));
+    }
     if (fields.length && !conflicts.has(key)) conflicts.set(key, new ReviewedDraftConflict(key, row.rowIndex, fields));
     repeated.add(row.id);
   }
@@ -404,19 +419,30 @@ function activityHold(index: number, reason: string) {
 // The CSV path can tolerate a tag-only skip or an advisory lookalike. Here
 // require a unique, signed match and hold an unlabelled movement within a day.
 function activityConflict(row: WiseRow, transactions: Transaction[], bank: AccountDimension, journals: Journal[]): boolean {
-  let matches = 0;
   const date = wiseRowDate(row);
+  const tagged: Transaction[] = [];
   for (const tx of transactions) {
     const tag = /^\s*WISE:\s*(?:FEE:\s*)?(\S+)/i.exec(tx.description ?? "")?.[1];
     if (tag && wiseActivityConflictKey(tag) === row.id) {
-      if (++matches > 1 || tx.description?.split(" ", 1)[0] !== `WISE:${row.id}` ||
-          reviewedMovementConflicts(row, tx, bank, journals).length > 0) return true;
+      tagged.push(tx);
     } else if (tx.accounts_dimensions_id === bank.id &&
         !/^WISE:(?:CARD_TRANSACTION|TRANSFER)-[1-9]\d{0,18} (?:.* )?\[source_direction=(?:IN|OUT)\]$/.test(tx.description ?? "") &&
         Math.abs(Date.parse(tx.date) - Date.parse(date)) <= 86_400_000 &&
         [tx.amount, tx.base_amount].some(n => n !== undefined && Math.round(n * 100) === Math.round(row.sourceAmount * 100))) return true;
   }
-  return false;
+  if (!tagged.length) return false;
+  const first = (tx: Transaction) => tx.description?.split(" ", 1)[0];
+  const main = tagged.filter(tx => first(tx) === `WISE:${row.id}`);
+  // A foreign card payment the CSV booked as principal + Wise fee is this
+  // EUR debit only when both legs together equal it exactly.
+  const fees = row.reviewedFx ? tagged.filter(tx => first(tx) === `WISE:FEE:${row.id}`) : [];
+  if (main.length !== 1 || fees.length > 1 || main.length + fees.length !== tagged.length) return true;
+  const fee = fees[0];
+  if (!fee) return reviewedMovementConflicts(row, main[0]!, bank, journals).length > 0;
+  return fee.accounts_dimensions_id !== bank.id || (fee.cl_currencies_id ?? "EUR") !== "EUR" || fee.date !== main[0]!.date ||
+    !(fee.amount > 0) || !/\[source_direction=OUT\]$/.test(fee.description ?? "") ||
+    Math.round(main[0]!.amount * 100) + Math.round(fee.amount * 100) !== Math.round(row.sourceAmount * 100) ||
+    reviewedMovementConflicts({ ...row, sourceAmount: main[0]!.amount }, main[0]!, bank, journals).length > 0;
 }
 
 const currencies = new Set(Intl.supportedValuesOf("currency"));
@@ -526,6 +552,9 @@ async function runWiseImport(
           r.status !== "COMPLETED" || !["IN", "OUT"].includes(r.direction) ||
           r.sourceCurrency !== "EUR" || r.targetCurrency !== "EUR" || r.sourceFeeAmount !== 0 || r.targetFeeAmount !== 0 ||
           r.sourceAmount !== r.targetAmount || !Number.isFinite(r.sourceAmount) || r.sourceAmount <= 0 || isJarTransfer(r) ||
+          (r.reviewedFx !== undefined && (!r.id.startsWith("CARD_TRANSACTION-") || r.direction !== "OUT" ||
+            !/^[A-Z]{3}$/.test(r.reviewedFx.currency) || r.reviewedFx.currency === "EUR" ||
+            !/^(?:0|[1-9]\d{0,9})\.\d{2}$/.test(r.reviewedFx.amount) || r.reviewedFx.amount === "0.00")) ||
           (isWiseTransferCandidate(r) && !not_own_transfer_ids?.includes(r.id)))) {
       return { ok: false, failure: { kind: "wise_activity_review_required" } };
     }
@@ -681,6 +710,7 @@ async function runWiseImport(
 
   let invoiceInfoSnapshot: Awaited<ReturnType<typeof api.readonly.getInvoiceInfo>> | undefined;
   const csvReviews: WiseTransferReview[] = [];
+  const fxSkipped: WiseSkippedEntry[] = [];
   let recheckRows = rows;
   if (!activity) {
     const conflicts = reviewedDraftConflicts(rows, existingTx, wiseBank, journalSnapshot);
@@ -696,6 +726,21 @@ async function runWiseImport(
       }
     }
     csvReviews.push(...filteredMovementReviews(recheckRows.filter(inDateRange), existingTx));
+    // A consistent foreign card payment drafted at the EUR debited already
+    // books the CSV principal and its fee: plan neither leg.
+    const fxDrafts = new Map(existingTx.flatMap(tx => reviewedFxOf(tx.description) ? [[reviewedKey(tx)!, tx] as const] : []));
+    for (const row of eligible.filter(row => fxDrafts.has(row.id))) {
+      const tx = fxDrafts.get(row.id)!;
+      fxSkipped.push({ wise_id: row.id, kind: "already_imported",
+        reason: "Already imported (Wise ID match): reviewed draft at the EUR amount debited" });
+      if (row.sourceFeeAmount > 0) fxSkipped.push({ wise_id: `FEE:${row.id}`, kind: "already_imported",
+        reason: "Fee included in the reviewed draft at the EUR amount debited (Wise fee not separated)" });
+      if (tx.status === "PROJECT") csvReviews.push({ wise_id: row.id, code: "wise_leg_unconfirmed", approval_required: false,
+        source_verified: false, target_verified: false, ...(tx.id === undefined ? {} : { ledger_transaction_ids: [tx.id] }),
+        reason: `Stored Wise transaction ${tx.id ?? "(unknown ID)"} is still a draft. Check its booking and confirmation with the owner before retrying. No duplicate will be created.` });
+    }
+    eligible = eligible.filter(row => !fxDrafts.has(row.id));
+    hintedRows = hintedRows.filter(row => !fxDrafts.has(row.id));
   }
   if (activity) {
     invoiceInfoSnapshot = await api.readonly.getInvoiceInfo();
@@ -712,6 +757,13 @@ async function runWiseImport(
         return activityHold(row.rowIndex, "a conflicting or similar ledger transaction");
       }
     }
+    // activityConflict proved the CSV principal + fee equal this EUR debit.
+    const csvFeePair = (row: WiseRow) => !!row.reviewedFx && existingTx.some(tx => tx.description?.split(" ", 1)[0] === `WISE:FEE:${row.id}`);
+    for (const row of eligible.filter(csvFeePair)) {
+      fxSkipped.push({ wise_id: row.id, kind: "already_imported",
+        reason: "Already imported (Wise ID match): the CSV booked this card payment as principal plus Wise fee, together the EUR amount debited" });
+    }
+    eligible = eligible.filter(row => !csvFeePair(row));
   }
   let autoDetectedInterAccountDimId: number | undefined;
   const otherDimensions = new Set([...configuredDimensions].filter(id => id !== accounts_dimensions_id));
@@ -1023,6 +1075,7 @@ async function runWiseImport(
   const commands = projected.commands;
   const created = projected.created;
   const skipped = projected.skipped;
+  skipped.push(...fxSkipped);
   const ownershipReviews = projected.ownershipReviews;
   ownershipReviews.push(...csvReviews);
   const invoiceFixCandidates = projected.invoiceFixCandidates.map(presentWiseInvoiceDecision);

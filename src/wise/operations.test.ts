@@ -370,6 +370,91 @@ describe("WiseOperations", () => {
     expect(dry.value.planHandle).toBeUndefined();
   });
 
+  describe("foreign card payment settled in EUR", () => {
+    const ID = "CARD_TRANSACTION-4742041692";
+    const DRAFT = `WISE:${ID} [wise_reviewed] fx=USD:20.00 Wise fee not separated (included) Vendor AS [source_direction=OUT]`;
+    const fxInput = () => {
+      const input = reviewedInput(ID, 18.64);
+      const row = { ...input.reviewedActivity.rows[0]!, reviewedFx: { currency: "USD", amount: "20.00" } };
+      return { ...input, reviewedActivity: { ...input.reviewedActivity, rows: [row] } };
+    };
+    const fxCsv = (principal: string, fee: string) => CSV_HEADER + "\n" + [
+      ID, "COMPLETED", "OUT", "2026-03-01 10:00:00", "2026-03-01 10:00:00", fee, "EUR", "0", "EUR",
+      "Example OÜ", principal, "EUR", "Vendor AS", "20", "USD", "1.0811", "", "", "", "General", "",
+    ].join(",");
+    const stored = (id: number, amount: number, description: string, bankName = "Vendor AS") => ({
+      id, status: "PROJECT", accounts_dimensions_id: 5, amount, date: "2026-03-01", cl_currencies_id: "EUR",
+      bank_account_name: bankName, description,
+    });
+
+    it("drafts one EUR transaction at the amount debited with the fx marker and no fee leg", async () => {
+      const { api, operations } = setup();
+      api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+      const dry = await operations.prepare(fxInput());
+      if (!dry.ok) throw new Error(dry.error.code);
+      expect(dry.value.commands).toHaveLength(1);
+      expect(dry.value.commands[0]).toMatchObject({ action: "main_create", wise_id: ID,
+        create_payload: { amount: 18.64, cl_currencies_id: "EUR", type: "C", description: DRAFT } });
+    });
+
+    it("refuses a reviewed fx marker on a non-card or incoming row", async () => {
+      const { api, operations } = setup();
+      api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+      const input = fxInput();
+      input.reviewedActivity.rows[0]!.direction = "IN";
+      const dry = await operations.prepare(input);
+      expect(!dry.ok && dry.error.code).toBe("wise_activity_review_required");
+    });
+
+    it.each([["no fee", "18.64", "0"], ["fee", "18.50", "0.14"]])("CSV after MCP sees the reviewed draft as imported (%s)", async (_, principal, fee) => {
+      const { api, operations } = setup();
+      api.transactions.listAll.mockResolvedValue([stored(7, 18.64, DRAFT)]);
+      const result = await operations.prepare(baseInput(inline(fxCsv(principal, fee))));
+      if (!result.ok) throw new Error(result.error.code);
+      expect(result.value.commands).toEqual([]);
+      expect(result.value.skipped.map(entry => [entry.wise_id, entry.kind])).toEqual([
+        [ID, "already_imported"], ...(fee === "0" ? [] : [[`FEE:${ID}`, "already_imported"]]),
+      ]);
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+
+    it.each([["total", "18.64", "0.14", "20"], ["foreign amount", "18.50", "0.14", "21"]])(
+      "CSV after MCP holds a card payment whose %s disagrees with the reviewed draft", async (_, principal, fee, usd) => {
+        const { api, operations } = setup();
+        api.transactions.listAll.mockResolvedValue([stored(7, 18.64, DRAFT)]);
+        const csv = fxCsv(principal, fee).replace(",20,USD,", `,${usd},USD,`);
+        const result = await operations.prepare(baseInput(inline(csv)));
+        expect(!result.ok && result.error.code).toBe("wise_activity_csv_conflict");
+        expect(api.transactions.create).not.toHaveBeenCalled();
+      });
+
+    it("MCP after CSV skips a card payment the CSV booked as principal plus fee", async () => {
+      const { api, operations } = setup();
+      api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+      api.transactions.listAll.mockResolvedValue([
+        stored(33, 18.5, `WISE:${ID} Vendor AS [20 USD @ 1.0811] [source_direction=OUT]`),
+        stored(34, 0.14, `WISE:FEE:${ID} Wise teenustasu [source_direction=OUT]`, "Wise"),
+      ]);
+      const dry = await operations.prepare(fxInput());
+      if (!dry.ok) throw new Error(dry.error.code);
+      expect(dry.value.commands).toEqual([]);
+      expect(dry.value.skipped.map(entry => [entry.wise_id, entry.kind])).toEqual([[ID, "already_imported"]]);
+      expect(dry.value.planHandle).toBeUndefined();
+    });
+
+    it("MCP after CSV holds when principal plus fee is not the EUR debited", async () => {
+      const { api, operations } = setup();
+      api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+      api.transactions.listAll.mockResolvedValue([
+        stored(33, 18.64, `WISE:${ID} Vendor AS [20 USD @ 1.0811] [source_direction=OUT]`),
+        stored(34, 0.14, `WISE:FEE:${ID} Wise teenustasu [source_direction=OUT]`, "Wise"),
+      ]);
+      const dry = await operations.prepare(fxInput());
+      expect(!dry.ok && dry.error.code).toBe("wise_activity_review_required");
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+  });
+
   it.each([[], ["TRANSFER-11"], ["TRANSFER-101", "TRANSFER-101"]])("requires exact ordered approval for the planned IDs (%s)", async (...approvedWiseIds) => {
     const { api, operations } = setup();
     api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });

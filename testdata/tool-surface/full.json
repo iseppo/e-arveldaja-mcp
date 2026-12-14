@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 230256,
+    "toolsListBytes": 230718,
     "descriptionsBytes": 35784,
-    "inputSchemasBytes": 157964,
+    "inputSchemasBytes": 158426,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 9929
@@ -6719,7 +6719,7 @@
           },
           "wise_activity": {
             "additionalProperties": false,
-            "description": "Fileless selection for independently owner-verified, fee-free third-party EUR drafts. Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts.",
+            "description": "Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts.",
             "properties": {
               "activities": {
                 "items": {
@@ -6804,6 +6804,17 @@
                         "fee_free_third_party_settled_on_balance": {
                           "type": "boolean"
                         },
+                        "foreign_amount": {
+                          "maxLength": 32,
+                          "type": "string"
+                        },
+                        "foreign_card_payment_settled_in_eur": {
+                          "type": "boolean"
+                        },
+                        "foreign_currency": {
+                          "maxLength": 3,
+                          "type": "string"
+                        },
                         "wise_id": {
                           "maxLength": 512,
                           "minLength": 1,
@@ -6816,8 +6827,7 @@
                         "booking_date",
                         "amount_eur",
                         "counterparty",
-                        "direction",
-                        "fee_free_third_party_settled_on_balance"
+                        "direction"
                       ],
                       "type": "object"
                     },
@@ -7358,7 +7368,7 @@
           },
           "wise_activity": {
             "additionalProperties": false,
-            "description": "Fileless selection for independently owner-verified, fee-free third-party EUR drafts. Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts.",
+            "description": "Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts.",
             "properties": {
               "activities": {
                 "items": {
@@ -7443,6 +7453,17 @@
                         "fee_free_third_party_settled_on_balance": {
                           "type": "boolean"
                         },
+                        "foreign_amount": {
+                          "maxLength": 32,
+                          "type": "string"
+                        },
+                        "foreign_card_payment_settled_in_eur": {
+                          "type": "boolean"
+                        },
+                        "foreign_currency": {
+                          "maxLength": 3,
+                          "type": "string"
+                        },
                         "wise_id": {
                           "maxLength": 512,
                           "minLength": 1,
@@ -7455,8 +7476,7 @@
                         "booking_date",
                         "amount_eur",
                         "counterparty",
-                        "direction",
-                        "fee_free_third_party_settled_on_balance"
+                        "direction"
                       ],
                       "type": "object"
                     },

@@ -106,6 +106,12 @@ describe("buildSourceUpdates", () => {
     expect(wise!.message_et).not.toContain("tasuta");
   });
 
+  it("offers foreign-currency card payments at the EUR amount debited in both languages", async () => {
+    const [wise] = (await buildSourceUpdates(api([wiseBank()]), null, NOW))!;
+    expect(wise!.message).toContain("card payments in other currencies at the EUR amount debited");
+    expect(wise!.message_et).toContain("muus valuutas kaardimaksetest (EUR-is maha läinud summas)");
+  });
+
   it("detects Wise the way the guided bank tool does: by name or BIC TRWI", async () => {
     const byName = await buildSourceUpdates(api([wiseBank()]), null, NOW);
     expect(byName).toEqual([expect.objectContaining({

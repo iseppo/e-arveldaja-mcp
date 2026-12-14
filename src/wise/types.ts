@@ -1,3 +1,4 @@
+import type { ReviewedFx } from "./activity-identity.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { PurchaseInvoice } from "../types/api.js";
 import type { ImportRejectedField } from "../camt/preflight.js";
@@ -25,6 +26,9 @@ export interface WiseRow {
   reference: string;
   category: string;
   note: string;
+  /** Fileless route only: the foreign side of an owner-verified card payment
+   * booked at the EUR amount debited (fee not separated). Never from a CSV. */
+  reviewedFx?: ReviewedFx;
 }
 
 export type WiseTransferOwnershipBasis = "verified_endpoints" | "operator_approved";
