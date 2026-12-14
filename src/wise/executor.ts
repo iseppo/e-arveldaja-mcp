@@ -2045,7 +2045,7 @@ async function runWiseImport(
     interAccountResults,
     ownershipReviews,
     invoiceFixCandidates,
-    ...(projected.foreignInvoiceNotes.length > 0 ? { foreignInvoiceNotes: projected.foreignInvoiceNotes.map(presentWiseForeignInvoiceNote) } : {}),
+    ...(projected.foreignInvoiceNotes.length > 0 ? { foreignInvoiceNotes: projected.foreignInvoiceNotes.map(note => presentWiseForeignInvoiceNote(note, !!activity)) } : {}),
     ...(projected.acknowledgedHolds.length > 0 ? { acknowledgedHolds: projected.acknowledgedHolds } : {}),
     ...(projected.transfersTreatedAsPayments.length > 0 ? { transfersTreatedAsPayments: projected.transfersTreatedAsPayments } : {}),
     ...(counterpartHoldReviews.length > 0

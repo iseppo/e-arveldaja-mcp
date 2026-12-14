@@ -46,6 +46,9 @@ function report(input: ActivityInput, dimension: number, held: ReturnType<typeof
     date_from: input.date_from, date_to: input.date_to, selected: input.activities.length,
     mode: data?.mode ?? "DRY_RUN", held, drafts, skipped, created,
     reviews: data?.ownershipReviews.map(r => ({ wise_id: r.wise_id, code: r.code })) ?? [],
+    ...(data?.foreignInvoiceNotes?.length ? {
+      foreign_invoice_notes: data.foreignInvoiceNotes.map(note => ({ wise_id: note.wise_id, invoice_id: note.invoice_id, message: note.message ?? "" })),
+    } : {}),
     ...(data?.planHandle && data.approvedCommandDigest ? {
       plan_handle: data.planHandle, approved_command_digest: data.approvedCommandDigest,
     } : {}),

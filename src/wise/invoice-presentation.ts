@@ -21,8 +21,10 @@ export function presentWiseInvoiceDecision(fix: WiseInvoiceDecision): WiseInvoic
   return { ...fix, invoice_number, proposed_action };
 }
 
-/** The invoice keeps its ECB rate; reconciliation books the exchange difference. */
-export function presentWiseForeignInvoiceNote(note: WiseForeignInvoiceNote): WiseForeignInvoiceNote {
+/** The invoice keeps its ECB rate. Only a fileless reviewed draft (one EUR row
+ * carrying the reviewed foreign amount) is settled by reconciliation's
+ * foreign_amount_exact rule; a CSV row (principal + separate fee) is not. */
+export function presentWiseForeignInvoiceNote(note: WiseForeignInvoiceNote, reviewedDraft: boolean): WiseForeignInvoiceNote {
   const invoice_number = wrapUntrustedOcr(note.invoice_number) ?? note.invoice_number;
   const number = note.invoice_number ? `ID ${note.invoice_id} ${invoice_number}` : `ID ${note.invoice_id}`;
   const base = note.current_base_gross !== undefined ? ` and its EUR base ${note.current_base_gross.toFixed(2)}` : "";
@@ -30,7 +32,10 @@ export function presentWiseForeignInvoiceNote(note: WiseForeignInvoiceNote): Wis
     ...note,
     invoice_number,
     message: `Wise payment ${note.wise_id} of ${note.source_amount_eur.toFixed(2)} EUR matches the ${note.invoice_gross.toFixed(2)} ${note.invoice_currency} of purchase invoice ${number}. `
-      + `The invoice keeps its ECB rate${base}; nothing on it is changed. Once the row is imported, reconcile_bank_transactions books the difference `
-      + "to the EUR paid as exchange difference (rule foreign_amount_exact).",
+      + `The invoice keeps its ECB rate${base}; nothing on it is changed. `
+      + (reviewedDraft
+        ? "Once the row is imported, reconcile_bank_transactions books the difference to the EUR paid as exchange difference (rule foreign_amount_exact)."
+        : "A row imported from the Wise CSV is not settled automatically at the foreign amount (rule foreign_amount_exact covers only fileless reviewed drafts): "
+          + "after the import, link the payment to this invoice with the owner and book the difference to the EUR paid as exchange difference."),
   };
 }
