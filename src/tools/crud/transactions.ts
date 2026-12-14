@@ -302,7 +302,27 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     ref_number: z.string().optional().describe("Reference number"),
     block_on_duplicate: z.boolean().optional().describe("Refuse creation when a possible duplicate bank posting is found (default false: warn only)."),
   }, { ...create, title: "Create Transaction" }, async (rawParams) => {
-    const params = desandboxAllStrings(rawParams);
+    const unmarked = desandboxAllStrings(rawParams);
+    // Direction markers ([source_direction=…], the CAMT metadata line) are
+    // written only by the importers: a caller-supplied one would claim a
+    // statement-proven direction and import identity. One against `type` is
+    // refused; any other is removed. A WISE:<id> source reference stays (it is
+    // the duplicate key of a hand-booked Wise row).
+    const markerDirection = bankTransactionDirection({ description: unmarked.description });
+    const typeDirection = unmarked.type === "D" ? "incoming" : "outgoing";
+    if (markerDirection !== "unknown" && markerDirection !== typeDirection) {
+      return toolError({
+        error: "The description's importer direction marker contradicts type",
+        category: "direction_marker_conflict",
+        details: { type: unmarked.type ?? "C", marker_direction: markerDirection },
+        next_action: "Set type to the real statement direction ('D' money in, 'C' money out) and leave importer markers out of the description.",
+      });
+    }
+    const description = unmarked.description;
+    const hasImporterMarker = description !== undefined && (WISE_DIRECTION_MARKER.test(description) || CAMT_METADATA_MARKER.test(description));
+    const params = hasImporterMarker
+      ? { ...unmarked, description: description.replace(CAMT_METADATA_MARKER, "").replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "").trim() }
+      : unmarked;
     // The direction lives in `type`; the amount is always the positive statement
     // magnitude. Zero or a signed amount would book a meaningless or reversed row.
     if (!Number.isFinite(params.amount) || params.amount <= 0) {
@@ -422,6 +442,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       params.block_on_duplicate === true && duplicateScan?.scan_available !== true;
 
     const extra: Record<string, unknown> = {};
+    if (hasImporterMarker) {
+      extra.description_note = "Importer direction markers were removed from the description; only the importers write them. The direction is the type you passed.";
+    }
     if (blockRequestedButUnevaluated) {
       extra.duplicate_guard_note =
         "block_on_duplicate was requested but the duplicate block could not be evaluated " +

@@ -2996,6 +2996,21 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     expect(arg.type).toBe("D");
   });
 
+  it("create_transaction removes caller-supplied importer markers and refuses one against type (R1-B1)", async () => {
+    const create = vi.fn().mockResolvedValue({ created_object_id: 9 });
+    const { handler } = getCrudToolHarness("create_transaction", { transactions: { create } });
+    const signed = "Synthetic payment\n[e-arveldaja-mcp:camt b=AAAAAAAAAAAAAAAAAAAAAA d=DBIT s=0123456789abcdef]";
+    const refused = await handler({ accounts_dimensions_id: 1, type: "D", amount: 10, date: "2026-07-17", description: signed });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]!.text).toContain("direction_marker_conflict");
+    const wise = await handler({ accounts_dimensions_id: 1, type: "D", amount: 10, date: "2026-07-17", description: "WISE:TRANSFER-123 Refund [source_direction=IN]" });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect((create.mock.calls[0]![0] as { description: string }).description).toBe("WISE:TRANSFER-123 Refund");
+    expect(wise.content[0]!.text).toContain("markers were removed");
+    await handler({ accounts_dimensions_id: 1, amount: 10, date: "2026-07-17", description: signed });
+    expect((create.mock.calls[1]![0] as { description: string; type: string })).toMatchObject({ description: "Synthetic payment", type: "C" });
+  });
+
   it("strips sandbox markers from update_transaction data fields before API", async () => {
     const update = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const { handler } = getCrudToolHarness("update_transaction", {
