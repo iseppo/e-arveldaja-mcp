@@ -110,6 +110,16 @@ describe("P01/P03-P08 rendered business instructions", () => {
     expect(render("import-camt", "standard")).toContain("Tool-only");
   });
 
+  it("names the cross-source holds on the approval card as held, not created (R2-F3)", () => {
+    for (const profile of ["standard", "guided"] as const) {
+      const body = render("import-camt", profile);
+      expect(body).toContain("`cross_source_possible_duplicate` with the transaction it may duplicate");
+      expect(body).toContain("The row is held, not created, whatever the closing balance.");
+      expect(body).toContain("offer to confirm that existing draft instead");
+      expect(body).toContain("`quiet_cross_source: true`");
+    }
+  });
+
   it("asks only for missing Lightyear reports and distinguishes the two FIFO paths", () => {
     const body = render("lightyear-booking", "standard");
     for (const phrase of ["listAccounts", "listActivity", "bookedTime", "mcp_activity", "eligible_for_mixed_draft", "adjustment_id", "No download", "AccountStatement-LY-", "LightyearCapitalGainsStatement-",

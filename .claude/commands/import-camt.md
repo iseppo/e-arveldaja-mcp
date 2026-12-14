@@ -74,7 +74,9 @@ For an LHV import without a file, use the connected LHV MCP.
 
 Skip same-source bank references (LHV transaction IDs). Across sources require one unique match on Tallinn booking date, amount, direction, payment reference (both empty counts, EndToEndId excluded) and byte-identical text. Settlement seconds must agree when both known. For MCP statements and CAMT near stored MCP rows, new rows require a closed range and a closing balance equal to the ledger plus their signed sum to the cent.
 - `cross_source_balance_gate` means no usable close or a mismatch. Show the difference when available.
-- `cross_source_ambiguous` includes competing matches, stored split legs, possible bookings after the close or possible duplicate debits and credits that cancel.
+- `cross_source_ambiguous` includes competing matches, stored split legs, possible bookings after the close or possible duplicate debits and credits that cancel. These rows are held, not created, and listed in `needs_review` as `camt_held_row`.
+- `cross_source_possible_duplicate`: the books already hold a row of that date, amount and direction (`duplicate_transaction_ids`) that no statement row was matched to. The row is held, not created, whatever the closing balance. Compare the named transaction with the statement row. If it is the same movement and still a draft, offer to confirm that existing draft instead; if it is a separate payment, the owner books it by hand. Never delete the existing row to get the statement row created.
+- A `cross_source_ambiguous` row with `quiet_cross_source: true` is a payment already booked as a confirmed transaction with its own journal: nothing to do while the closing balance reconciles. When the balance check does not reconcile (or could not run), the same row comes back in `needs_review` and in the closing-balance warning: check it against the statement first.
 - `camt_split_entry_day`: a CAMT entry split into legs, which never match MCP rows.
 - `camt_booking_date_mismatch`: a CAMT booking date that is not the settlement day.
 - `write_outcome_pending` means a prior write is unverified. Check the ledger and never retry it manually. If you deleted or invalidated that row, the hold lifts on the next preview; a hold from a write with no known id lasts until the server restarts.
@@ -189,7 +191,7 @@ The approval card must include:
 - rows skipped as exact duplicates
 - rows skipped by an automatic match (`camt_native_import_match`), each with the transaction ID it matched
 - journal review items by `review_code` (not created; for `camt_duplicate_journal_conflict` / `camt_journal_direction_conflict`, show whether the same-movement identity and booking error are proved before proposing any repair)
-- possible duplicate review items (created as PROJECT rows; cleaned up after execute)
+- possible duplicate review items (created as PROJECT rows; cleaned up after execute). These are not the cross-source holds below, which are never created
 - rows held for review and not created. <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
@@ -199,7 +201,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
 Check `result.execution.held` for each row's `skip_code` or `review_note`.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
-- rows held by the cross-source checks (`cross_source_balance_gate` with its difference, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`, `lhv_currency_mismatch`)
+- rows held by the cross-source checks, not created (`cross_source_balance_gate` with its difference, `cross_source_possible_duplicate` with the transaction it may duplicate, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`, `lhv_currency_mismatch`)
 - unsplit entries and existing allocations that need review (`camt_unsplit_entry`, `camt_legacy_amount_mismatch`, `camt_allocation_unverified`). These rows create no new transaction. Compare the individual amounts and directions with the statement and any listed transactions before confirmation. Do not book a covered payment again.
 - the closing-balance check result when it warns (<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
