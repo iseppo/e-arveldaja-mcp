@@ -20,7 +20,10 @@ export { TransactionMaterialDriftError } from "../banking/transaction-material-s
 import type { AccountDistributionGuard, EquityBankApproval, EquityBankTransaction } from "../equity-journal-policy.js";
 
 /** A foreign bank row can be allocated in its own currency or the verified
- * EUR base. Its distribution has no per-line unit and cannot mix the two. */
+ * EUR base. Its distribution has no per-line unit and cannot mix the two.
+ * A EUR row may carry one negative `accounts` row (an exchange gain credited
+ * to the FX account) when all rows add up to the bank amount exactly; the
+ * invoice rows may then use that much more than the bank amount. */
 function bankAllocationFits(bank: BankTransactionMaterialSnapshot, invoices: Iterable<LinkedInvoiceMaterialSnapshot>, rows: TransactionDistribution[]): boolean {
   const units = new Set(Array.from(invoices, inv => inv.cl_currencies_id));
   if (!units.size) return true;
@@ -28,9 +31,16 @@ function bankAllocationFits(bank: BankTransactionMaterialSnapshot, invoices: Ite
   try {
     let remaining: number = exactCents(bank.amount);
     const usesBase = bank.cl_currencies_id !== "EUR" && units.has("EUR");
+    const credits = rows.filter(row => exactCents(row.amount) < 0);
     if (bank.cl_currencies_id === "EUR") {
       if (bank.currency_rate != null && bank.currency_rate !== 1) return false;
       if (bank.base_amount != null && remaining !== exactCents(bank.base_amount)) return false;
+      if (credits.length > 0) {
+        if (credits.length !== 1 || credits[0]!.related_table !== "accounts" ||
+            rows.reduce((sum, row) => sum + exactCents(row.amount), 0) !== remaining) return false;
+        remaining -= exactCents(credits[0]!.amount);
+        rows = rows.filter(row => row !== credits[0]);
+      }
     } else {
       if (bank.base_amount != null && !settlementRateAgrees(bank.amount, bank.base_amount, bank.currency_rate)) return false;
       if (usesBase) {

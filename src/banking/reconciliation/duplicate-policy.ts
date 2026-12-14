@@ -6,12 +6,15 @@ import {
   matchScore,
   getInvoiceMatchEligibility,
   EXACT_INVOICE_BASE_AMOUNT,
+  EXACT_FOREIGN_AMOUNT,
+  foreignSettlementOf,
   isAmbiguousForeignInvoiceBase,
   isUnpaidPaymentStatus,
   sameAmountToTheCent,
   type MatchCandidate,
 } from "./match-score.js";
 import { transactionCurrency } from "./amount-resolution.js";
+import { fxLineDistributionAmount, planFxSettlement } from "./fx-settlement.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
@@ -19,6 +22,7 @@ import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNum
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
+  ExactConfirmFxDifference,
   ExactMatchProjection,
   ThirdPartyPayerReview,
   ThirdPartyPayerReviewReason,
@@ -114,7 +118,9 @@ function explicitCurrency(value: unknown): string | undefined {
  * - both currencies explicit and equal, cents-exact (`exact_amount`);
  * - an explicit EUR row vs a foreign invoice's structured EUR base (Tier A,
  *   `exact_invoice_base_amount`);
- * - a foreign row whose finite `base_amount` equals a EUR invoice to the cent.
+ * - a foreign row whose finite `base_amount` equals a EUR invoice to the cent;
+ * - an explicit EUR row whose reviewed foreign amount equals a foreign
+ *   invoice's gross in that currency (`exact_foreign_amount`).
  */
 function currencyEvidenceGap(tx: Transaction, inv: SaleInvoice | PurchaseInvoice | undefined, reasons: readonly string[]): string | undefined {
   const txCurrency = explicitCurrency(tx.cl_currencies_id);
@@ -125,6 +131,9 @@ function currencyEvidenceGap(tx: Transaction, inv: SaleInvoice | PurchaseInvoice
     return reasons.includes("exact_amount") ? undefined : `${txCurrency} amounts are not cents-exact`;
   }
   if (reasons.includes(EXACT_INVOICE_BASE_AMOUNT)) return undefined;
+  // An explicit EUR row whose reviewed foreign amount equals the invoice gross
+  // in the invoice's currency; the EUR difference is booked as an FX line.
+  if (reasons.includes(EXACT_FOREIGN_AMOUNT)) return undefined;
   const baseMatchesEurInvoice = invoiceCurrency === "EUR" &&
     typeof tx.base_amount === "number" && Number.isFinite(tx.base_amount) &&
     sameAmountToTheCent(tx.base_amount, inv?.gross_price ?? Number.NaN);
@@ -287,6 +296,12 @@ export function computeExactMatchProjection(
    */
   referencePurchases: readonly PurchaseInvoice[] = openPurchases,
   referenceSales: readonly SaleInvoice[] = openSales,
+  /**
+   * The FX account an exchange-difference line posts to (name-resolved like
+   * reconcile_currency_rounding), with the reason it cannot take the line, if
+   * any. Without it a payment that needs an FX line is held for review.
+   */
+  fxAccount?: { accountsId: number; problem?: string },
 ): ExactMatchProjection {
   const saleIndex = buildInvoiceIndex(openSales);
   const purchaseIndex = buildInvoiceIndex(openPurchases);
@@ -435,6 +450,36 @@ export function computeExactMatchProjection(
         }];
       }
     }
+    if (candidates.length === 0 && documentRuleApplies && eligibility.allowPurchaseInvoices && foreignSettlementOf(tx) !== undefined) {
+      // The row's owner-reviewed foreign amount and currency equal one open
+      // invoice of the payee (client id or the same full name) to the cent: the
+      // payment settles that invoice in full. Counted before consumed-key
+      // filtering, so the outcome does not depend on row order.
+      const payee = normalizeCompanyName(tx.bank_account_name ?? "");
+      const hits = openPurchases.filter(inv => inv.status === "CONFIRMED" && !isInvalidatedPurchaseInvoice(inv)
+        && ((tx.clients_id != null && tx.clients_id === inv.clients_id) || (payee !== "" && payee === normalizeCompanyName(inv.client_name ?? "")))
+        && planFxSettlement(tx, inv) !== undefined);
+      if (hits.length > 1) {
+        skipped.push({ transaction_id: tx.id, reason: ambiguousInvoiceCandidatesReason(hits.map(inv => ({ type: "purchase_invoice" as const, id: inv.id! }))) });
+        continue;
+      }
+      const inv = hits[0];
+      const plan = inv === undefined ? undefined : planFxSettlement(tx, inv);
+      if (inv !== undefined && plan?.kind === "hold") {
+        skipped.push({ transaction_id: tx.id, reason: `fx_difference_review: purchase_invoice #${inv.id} matches the payment's foreign amount, but ${plan.reason}` });
+        continue;
+      }
+      if (inv !== undefined && !consumedInvoiceKeys.has(`purchase:${inv.id!}`)) {
+        const { confidence, reasons } = matchScore(tx, inv, tx.amount);
+        candidates = [{
+          type: "purchase_invoice", id: inv.id!, number: inv.number ?? "",
+          client_name: inv.client_name ?? "", clients_id: inv.clients_id,
+          gross_price: inv.gross_price ?? 0, payment_status: inv.payment_status ?? "NOT_PAID",
+          partially_paid_warning: false, confidence, match_reasons: reasons,
+          auto_confirm_rule: "foreign_amount_exact",
+        }];
+      }
+    }
     if (candidates.length > 1) {
       skipped.push({ transaction_id: tx.id, reason: ambiguousInvoiceCandidatesReason(candidates) });
       continue;
@@ -527,6 +572,33 @@ export function computeExactMatchProjection(
       continue;
     }
 
+    // A EUR payment of a foreign invoice's whole foreign amount: the invoice
+    // row is its EUR base and the difference goes to the FX account.
+    let fxDifference: ExactConfirmFxDifference | undefined;
+    if (match.match_reasons.includes(EXACT_FOREIGN_AMOUNT)) {
+      const plan = invoice !== undefined && match.type === "purchase_invoice" ? planFxSettlement(tx, invoice) : undefined;
+      const hold = plan === undefined ? "the payment's foreign amount cannot be proven to settle it in full"
+        : plan.kind === "hold" ? plan.reason
+        : plan.kind === "line" && (fxAccount === undefined || fxAccount.problem !== undefined)
+          ? `it needs a ${plan.difference.toFixed(2)} EUR exchange-${plan.direction} line and ${fxAccount?.problem ?? "the FX account could not be read"}`
+          : undefined;
+      if (hold !== undefined) {
+        skipped.push({ transaction_id: tx.id, reason: `fx_difference_review: ${match.type} #${match.id} matches the payment's foreign amount, but ${hold}` });
+        continue;
+      }
+      if (plan?.kind === "line") {
+        fxDifference = {
+          invoiceAmount: plan.invoiceAmount,
+          accountsId: fxAccount!.accountsId,
+          amount: plan.difference,
+          direction: plan.direction,
+          distributionAmount: fxLineDistributionAmount(plan),
+          foreignCurrency: plan.foreignCurrency,
+          foreignAmount: plan.foreignAmount,
+        };
+      }
+    }
+
     const voidedNote = voidedNamedInvoiceNote(match, namedNumbers, readingPool);
     if (voidedNote !== undefined) paymentTextNotes.push({ transaction_id: tx.id!, message: voidedNote });
     const clientResolution: ExactConfirmClientResolution = clientsId == null ? "set_missing" : "unchanged";
@@ -547,6 +619,7 @@ export function computeExactMatchProjection(
       confidence: match.confidence,
       ...(match.auto_confirm_rule !== undefined ? { autoConfirmRule: match.auto_confirm_rule } : {}),
       ...(match.matched_document_reference !== undefined ? { matchedDocumentReference: match.matched_document_reference } : {}),
+      ...(fxDifference !== undefined ? { fxDifference } : {}),
       clientResolution,
       needsClientUpdate: clientResolution === "set_missing",
       accountsDimensionsId: tx.accounts_dimensions_id,

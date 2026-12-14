@@ -82,13 +82,46 @@ export type ReconExactMatchConfirmRow = {
     id: number;
     number: string;
     confidence: number;
-    auto_confirm_rule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number";
+    auto_confirm_rule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number" | "foreign_amount_exact";
     /** document_reference_exact: the invoice or order number the payment text names (sandbox-wrapped). */
     matched_document_reference?: string;
   };
+  /** The confirm's rows when the payment settles a foreign-currency invoice in full. */
+  fx_difference?: RenderedFxDifference;
   status: "would_confirm" | "confirmed" | "not_confirmed";
   possible_duplicate_postings?: RenderedDuplicatePostingSuspect[];
 };
+
+/** The invoice row (EUR base) and the exchange-difference row of one confirm. */
+export type RenderedFxDifference = {
+  invoice_amount: number;
+  fx_accounts_id: number;
+  fx_amount: number;
+  kind: "exchange_loss" | "exchange_gain";
+  /** Signed `accounts` row amount sent with the confirm. */
+  fx_distribution_amount: number;
+  foreign_amount: number;
+  foreign_currency: string;
+};
+
+function renderFxDifference(fx: NonNullable<ExactMatchProjection["confirms"][number]["fxDifference"]>): RenderedFxDifference {
+  return {
+    invoice_amount: fx.invoiceAmount,
+    fx_accounts_id: fx.accountsId,
+    fx_amount: fx.amount,
+    kind: fx.direction === "loss" ? "exchange_loss" : "exchange_gain",
+    fx_distribution_amount: fx.distributionAmount,
+    foreign_amount: fx.foreignAmount,
+    foreign_currency: fx.foreignCurrency,
+  };
+}
+
+function fxDifferenceMessage(descriptor: ExactMatchProjection["confirms"][number], dryRun: boolean): string {
+  const fx = descriptor.fxDifference!;
+  return `Transaction ${descriptor.transactionId} (${descriptor.amount.toFixed(2)} ${descriptor.currency}, ${fx.foreignAmount.toFixed(2)} ${fx.foreignCurrency}) `
+    + `${dryRun ? "would settle" : "settles"} ${descriptor.invoiceType} #${descriptor.invoiceId} in full: invoice row ${fx.invoiceAmount.toFixed(2)} EUR `
+    + `(the invoice's own EUR base; its rate is not changed) plus an exchange ${fx.direction} of ${fx.amount.toFixed(2)} EUR on account ${fx.accountsId}.`;
+}
 
 /** A row partitioned out of the confirm set by block_on_duplicate. */
 export type ReconExactMatchBlockedRow = {
@@ -262,6 +295,7 @@ export function exactMatchReviewCommands(projection: ExactMatchProjection): Reco
         confidence: descriptor.confidence,
         ...(descriptor.autoConfirmRule !== undefined ? { auto_confirm_rule: descriptor.autoConfirmRule } : {}),
         ...(descriptor.matchedDocumentReference !== undefined ? { matched_document_reference: wrapUntrustedOcr(descriptor.matchedDocumentReference) } : {}),
+        ...(descriptor.fxDifference !== undefined ? { fx_difference: renderFxDifference(descriptor.fxDifference) } : {}),
         ...(descriptor.possibleDuplicatePostings && descriptor.possibleDuplicatePostings.length > 0
           ? { possible_duplicate_postings: renderDuplicatePostingSuspects(descriptor.possibleDuplicatePostings) }
           : {}),
@@ -382,6 +416,7 @@ export function renderExactMatchPayload(input: {
         ...(descriptor.autoConfirmRule !== undefined ? { auto_confirm_rule: descriptor.autoConfirmRule } : {}),
         ...(descriptor.matchedDocumentReference !== undefined ? { matched_document_reference: wrapUntrustedOcr(descriptor.matchedDocumentReference) ?? "" } : {}),
       },
+      ...(descriptor.fxDifference !== undefined ? { fx_difference: renderFxDifference(descriptor.fxDifference) } : {}),
       status: dryRun ? "would_confirm" : confirmed ? "confirmed" : "not_confirmed",
       ...(descriptor.possibleDuplicatePostings && descriptor.possibleDuplicatePostings.length > 0
         ? { possible_duplicate_postings: renderDuplicatePostingSuspects(descriptor.possibleDuplicatePostings) }
@@ -782,6 +817,9 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   const refRuleConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "ref_number_exact");
   const documentRuleConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "document_reference_exact");
   const textNumberConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "payment_text_invoice_number");
+  const foreignAmountConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "foreign_amount_exact");
+  const fxLineConfirms = projection.confirms.filter(descriptor => descriptor.fxDifference !== undefined);
+  const fxReviews = projection.skipped.filter(row => row.reason.startsWith("fx_difference_review:"));
   const directionUnproven = projection.skipped.filter(row => row.reason.startsWith("direction_unproven:"));
   // Rows withheld because several invoices, or one ineligible named invoice,
   // compete for the payment: itemised so the operator reviews them inline.
@@ -795,10 +833,13 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     ref_number_exact: refRuleConfirms.length,
     document_reference_exact: documentRuleConfirms.length,
     payment_text_invoice_number: textNumberConfirms.length,
+    foreign_amount_exact: foreignAmountConfirms.length,
+    fx_difference_lines: fxLineConfirms.length,
     skipped: projection.skipped.length,
     direction_unproven: directionUnproven.length,
     ambiguous_invoice_candidates: ambiguousCandidates.length,
     document_reference_review: documentReviews.length,
+    fx_difference_review: fxReviews.length,
     [PAYMENT_TEXT_NAMES_OTHER_INVOICE]: paymentTextConflicts.length,
     third_party_payer_reviews: projection.thirdPartyPayerReviews.length,
     blocked_duplicates: projection.blockedDuplicateSuspects.length,
@@ -837,10 +878,23 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       + "it is the payee's only open EUR invoice of that number, the amount is exact and the direction is verified; the bank reference identifies no other unpaid invoice. "
       + "Approve this batch only if every proposed match is acceptable.",
   })), moreHint));
+  warnings.push(...cappedWarnings("foreign_amount_exact", foreignAmountConfirms.map(descriptor => ({
+    item_id: String(descriptor.transactionId),
+    code: "foreign_amount_exact",
+    message: `Transaction ${descriptor.transactionId} is in the ${dryRun ? "proposed" : "executed"} confirm set against ${descriptor.invoiceType} #${descriptor.invoiceId} `
+      + `by the foreign_amount_exact rule (confidence ${descriptor.confidence}): its owner-reviewed foreign amount and currency equal this one open unpaid invoice of the payee to the cent. `
+      + "Approve this batch only if every proposed match is acceptable.",
+  })), moreHint));
+  warnings.push(...cappedWarnings("fx_difference_line", fxLineConfirms.map(descriptor => ({
+    item_id: String(descriptor.transactionId),
+    code: "fx_difference_line",
+    message: fxDifferenceMessage(descriptor, dryRun),
+  })), moreHint));
   for (const [code, rows] of [
     ["direction_unproven", directionUnproven],
     ["ambiguous_invoice_candidates", ambiguousCandidates],
     ["document_reference_review", documentReviews],
+    ["fx_difference_review", fxReviews],
     [PAYMENT_TEXT_NAMES_OTHER_INVOICE, paymentTextConflicts],
   ] as const) {
     warnings.push(...cappedWarnings(code, rows.map(row => ({
@@ -931,6 +985,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       confidence: descriptor.confidence,
       ...(descriptor.autoConfirmRule !== undefined ? { auto_confirm_rule: descriptor.autoConfirmRule } : {}),
     },
+    ...(descriptor.fxDifference !== undefined ? { fx_difference: renderFxDifference(descriptor.fxDifference) } : {}),
     status: dryRun ? "would_confirm" : (completedIds.has(reconInvoiceConfirmCommandId(descriptor.transactionId)) ? "confirmed" : "not_confirmed"),
   }));
 

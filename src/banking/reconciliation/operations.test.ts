@@ -1125,3 +1125,89 @@ describe("executeExactConfirm document_reference_exact", () => {
     ]);
   });
 });
+
+// --- Exchange-difference line (owner decision 2026-12-14) ----------------------
+// Wise card payment of 20 USD debited 18.64 EUR; the USD invoice is booked at
+// the ECB rate: 18.52 EUR base. The confirm pays the invoice its base and books
+// the difference on the FX account, so the invoice ends PAID.
+describe("exchange-difference line on a EUR payment of a foreign invoice", () => {
+  const wiseFxRow = (amount: number) => ({
+    id: 4001, status: "PROJECT", is_deleted: false, type: "C", amount, cl_currencies_id: "EUR",
+    clients_id: 77, date: "2026-12-03", accounts_dimensions_id: 9, accounts_id: 1020, bank_account_name: "Acme Cloud LLC",
+    description: "WISE:CARD_TRANSACTION-123456 [wise_reviewed] fx=USD:20.00 Wise fee not separated (included) Acme Cloud LLC [source_direction=OUT]",
+  });
+  const usdInvoice = () => ({
+    id: 7001, number: "INV-7001", clients_id: 77, client_name: "Acme Cloud LLC", cl_currencies_id: "USD",
+    gross_price: 20, currency_rate: 1.0799, base_gross_price: 18.52, payment_status: "", status: "CONFIRMED", liability_accounts_id: 2310,
+  });
+  const fxAccount = { id: 8500, name_est: "Kasum/kahjum valuutakursi muutustest", account_type_est: "Tulud", is_valid: true, allows_dimensions: false, transaction_out_bindable: true };
+
+  function setupFx(amount: number) {
+    return setup({
+      transactions: {
+        invalidateListCache: vi.fn(),
+        listAll: vi.fn().mockResolvedValue([wiseFxRow(amount)]),
+        get: vi.fn().mockResolvedValue(wiseFxRow(amount)),
+        update: vi.fn().mockResolvedValue({}),
+        confirm: vi.fn().mockResolvedValue({}),
+        delete: vi.fn().mockResolvedValue({}),
+      },
+      saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },
+      purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([usdInvoice()]) },
+      readonly: {
+        getBankAccounts: vi.fn().mockResolvedValue([]),
+        getAccountDimensions: vi.fn().mockResolvedValue([]),
+        getInvoiceInfo: vi.fn().mockResolvedValue({ invoice_company_name: "Test OÜ" }),
+        getAccounts: vi.fn().mockResolvedValue([fxAccount]),
+      },
+    });
+  }
+
+  it.each([
+    [18.64, 0.12, "loss"],
+    [18.40, -0.12, "gain"],
+  ] as const)("executes the reviewed plan with the invoice base plus the FX row (%s EUR → %s %s)", async (amount, fxRow, direction) => {
+    const { api, operations } = setupFx(amount);
+    const dry = await operations.prepareExactConfirm({ minConfidence: undefined, blockOnDuplicate: undefined });
+    if (!dry.ok) throw new Error("prepare failed");
+    expect(dry.value.projection.confirms[0]?.fxDifference).toMatchObject({ invoiceAmount: 18.52, accountsId: 8500, direction });
+    const outcome = await operations.executeExactConfirm({ minConfidence: undefined, blockOnDuplicate: undefined, planHandle: dry.value.planHandle });
+    expect(outcome.ok).toBe(true);
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm.mock.calls[0][1]).toEqual([
+      { related_table: "purchase_invoices", related_id: 7001, amount: 18.52 },
+      { related_table: "accounts", related_id: 8500, amount: fxRow },
+    ]);
+    expect(api.readonly.getAccounts).toHaveBeenLastCalledWith({ fresh: true });
+  });
+
+  it("refuses execute as plan drift when the FX account changes after review", async () => {
+    const { api, operations } = setupFx(18.64);
+    const dry = await operations.prepareExactConfirm({ minConfidence: undefined, blockOnDuplicate: undefined });
+    if (!dry.ok) throw new Error("prepare failed");
+    api.readonly.getAccounts.mockResolvedValue([{ ...fxAccount, is_valid: false }]);
+    await expect(operations.executeExactConfirm({ minConfidence: undefined, blockOnDuplicate: undefined, planHandle: dry.value.planHandle }))
+      .rejects.toMatchObject({ failure: { category: "plan_drift" } });
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("suggests the invoice base and the FX row instead of the bank amount", async () => {
+    const { operations } = setupFx(18.64);
+    const outcome = await operations.suggestMatches({ minConfidence: undefined, blockOnDuplicate: undefined });
+    if (!outcome.ok) throw new Error("suggest failed");
+    const row = outcome.value.matches[0]!;
+    expect(row.distribution).toEqual({ related_table: "purchase_invoices", related_id: 7001, amount: 18.52 });
+    expect(row.fx_difference_distribution).toEqual({ related_table: "accounts", related_id: 8500, amount: 0.12 });
+    expect(row.notes?.[0]).toContain("0.12 EUR exchange loss goes to account 8500");
+  });
+
+  it("suggests no distribution and asks for review above the limit", async () => {
+    const { operations } = setupFx(19.60);
+    const outcome = await operations.suggestMatches({ minConfidence: undefined, blockOnDuplicate: undefined });
+    if (!outcome.ok) throw new Error("suggest failed");
+    const row = outcome.value.matches[0]!;
+    expect(row.distribution).toBeUndefined();
+    expect(row.fx_difference_distribution).toBeUndefined();
+    expect(row.manual_review_required).toContain("fx_difference_review");
+  });
+});

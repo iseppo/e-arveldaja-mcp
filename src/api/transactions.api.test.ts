@@ -139,6 +139,38 @@ describe("TransactionsApi.confirm", () => {
     expect(patchCalls).toEqual([]);
   });
 
+  // Exchange difference on a EUR payment of a 20 USD invoice booked at 18.52 EUR:
+  // the invoice row is its base, the FX row the rest (negative = exchange gain).
+  it.each([
+    ["loss row", 18.64, "EUR", [18.52, 0.12], true],
+    ["gain row", 18.40, "EUR", [18.52, -0.12], true],
+    ["gain row not adding up", 18.40, "EUR", [18.52, -0.10], false],
+    ["two credit rows", 18.40, "EUR", [18.52, -0.06, -0.06], false],
+    ["gain row on a foreign bank row", 18.40, "GBP", [18.52, -0.12], false],
+  ] as const)("checks an FX %s with a foreign invoice allocation", async (_label, amount, currency, [invoiceRow, ...fxRows], allowed) => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount, clients_id: 7, cl_currencies_id: currency }
+      : { id: 8, clients_id: 7, cl_currencies_id: "USD", currency_rate: 1.0799, gross_price: 20, base_gross_price: 18.52, payment_status: null } });
+    const call = new TransactionsApi(client).confirm(1, [
+      { related_table: "purchase_invoices", related_id: 8, amount: invoiceRow },
+      ...fxRows.map(fx => ({ related_table: "accounts", related_id: 8500, amount: fx })),
+    ]);
+    if (allowed) await call;
+    else await expect(call).rejects.toMatchObject({ category: "transaction_material_drift" });
+    expect(patchCalls).toHaveLength(allowed ? 1 : 0);
+  });
+
+  it("refuses a negative invoice row even when the rows add up", async () => {
+    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
+      ? { id: 1, amount: 18.40, clients_id: 7 }
+      : { id: 8, clients_id: 7, cl_currencies_id: "USD", currency_rate: 1.0799, gross_price: 20, base_gross_price: 18.52, payment_status: null } });
+    await expect(new TransactionsApi(client).confirm(1, [
+      { related_table: "accounts", related_id: 8500, amount: 18.52 },
+      { related_table: "purchase_invoices", related_id: 8, amount: -0.12 },
+    ])).rejects.toMatchObject({ category: "transaction_material_drift" });
+    expect(patchCalls).toEqual([]);
+  });
+
   it("accepts a verified six-decimal Wise settlement rate for an EUR allocation", async () => {
     const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
       ? { id: 1, amount: 90000, clients_id: 7 }

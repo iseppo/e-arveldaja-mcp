@@ -55,7 +55,9 @@ import { journalReferenceKey } from "../../journal-reference-scan.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { countedNamedNumbers, describeInvoiceState, invoiceLabel, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
-import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, type MatchCandidate } from "./match-score.js";
+import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, foreignSettlementOf, EXACT_FOREIGN_AMOUNT, type MatchCandidate } from "./match-score.js";
+import { fxAccountProblem, fxLineDistributionAmount, planFxSettlement } from "./fx-settlement.js";
+import { resolveFxAccount } from "../../account-resolution.js";
 import { resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
 import {
   COUNTERPARTY_IBAN_NOT_REGISTERED,
@@ -262,6 +264,7 @@ export async function runSuggestMatches(
   // Cross-mechanism duplicate guard (Task 3): resolve bank dimensions once so
   // each matched row can be checked against already-booked cash movements.
   const suggestBankDimsResult = await resolveBankDimensionsSafe(api);
+  const fxAccount = await resolveFxLineAccount(api, unconfirmed);
   const suggestDimById = new Map(suggestBankDimsResult.dimensions.map(d => [d.dimensionId, d]));
   const results: SuggestMatchRow[] = [];
   // Compact-only aggregates (guided surface). The FULL envelope ignores these,
@@ -303,7 +306,17 @@ export async function runSuggestMatches(
     }
 
     if (allowPurchaseInvoices) {
-      for (const inv of getIndexedCandidates(purchaseIndex, tx.ref_number, tx.amount, tx.base_amount)) {
+      const purchasePool = getIndexedCandidates(purchaseIndex, tx.ref_number, tx.amount, tx.base_amount);
+      // A reviewed foreign amount finds its invoice by that amount: the EUR
+      // amounts differ by the exchange difference, which the index cannot bound.
+      const settled = foreignSettlementOf(tx);
+      if (settled !== undefined) {
+        for (const inv of openPurchases) {
+          if (inv.cl_currencies_id === settled.currency && sameAmountToTheCent(inv.gross_price ?? Number.NaN, settled.amount) &&
+              !purchasePool.includes(inv)) purchasePool.push(inv);
+        }
+      }
+      for (const inv of purchasePool) {
         const scored = matchScore(tx, inv, tx.amount);
         const { reasons, partiallyPaidWarning } = scored;
         let confidence = scored.confidence;
@@ -446,12 +459,36 @@ export async function runSuggestMatches(
       // The bank reference's invoices all being paid already leaves the invoice the text names as the payment's
       // likely target: its distribution is offered, the row still needs review.
       const referencedAllPaid = referencedOthers.length > 0 && referencedOthers.every(invoice => invoice.payment_status === "PAID");
-      const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || (referencedOthers.length > 0 && !referencedAllPaid)
+      // The payment's reviewed foreign amount settles this foreign invoice in
+      // full: its row is the invoice's EUR base, the difference an FX row.
+      let invoiceAmount = tx.amount;
+      let fxDistribution: { related_table: "accounts"; related_id: number; amount: number } | undefined;
+      let fxNote: string | undefined;
+      let fxHold: string | undefined;
+      if (bestMatch.match_reasons.includes(EXACT_FOREIGN_AMOUNT)) {
+        const invoice = bestMatch.type === "purchase_invoice" ? openPurchases.find(inv => inv.id === bestMatch.id) : undefined;
+        const plan = invoice === undefined ? undefined : planFxSettlement(tx, invoice);
+        if (plan?.kind === "exact") {
+          invoiceAmount = plan.invoiceAmount;
+        } else if (plan?.kind === "line" && fxAccount !== undefined && fxAccount.problem === undefined) {
+          invoiceAmount = plan.invoiceAmount;
+          fxDistribution = { related_table: "accounts", related_id: fxAccount.accountsId, amount: fxLineDistributionAmount(plan) };
+          fxNote = `This payment of ${plan.foreignAmount.toFixed(2)} ${plan.foreignCurrency} settles ${bestMatch.type} #${bestMatch.id} in full: `
+            + `the invoice row is its EUR base ${plan.invoiceAmount.toFixed(2)} (the invoice keeps its own rate) and the `
+            + `${plan.difference.toFixed(2)} EUR exchange ${plan.direction} goes to account ${fxAccount.accountsId} (fx_difference_distribution). `
+            + "Confirm with both rows.";
+        } else {
+          fxHold = plan === undefined ? "the payment's foreign amount cannot be proven to settle it in full"
+            : plan.kind === "hold" ? plan.reason
+            : `it needs a ${plan.difference.toFixed(2)} EUR exchange-${plan.direction} line and ${fxAccount?.problem ?? "the FX account could not be read"}`;
+        }
+      }
+      const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
         ? undefined
         : buildSuggestedDistribution(
             bestMatch.type,
             bestMatch.id,
-            tx.amount,
+            invoiceAmount,
             bestMatch.partially_paid_warning,
           );
       // Cross-mechanism duplicate guard (Task 3): read-only annotation.
@@ -533,6 +570,9 @@ export async function runSuggestMatches(
           `ambiguous_foreign_invoice_base: ${candidates.map(c => `${c.type} #${c.id}`).join(", ")} `
           + "compete on a foreign-currency invoice base amount; pick the invoice manually.");
       }
+      if (fxHold !== undefined) {
+        manualReviewNotes.push(`fx_difference_review: ${bestMatch.type} #${bestMatch.id} matches the payment's foreign amount, but ${fxHold}`);
+      }
       if (crossCurrency) {
         manualReviewNotes.push("Cross-currency match: tx amount is in a different currency than the invoice gross. Compute the correct distribution amount manually before confirming.");
       }
@@ -562,8 +602,9 @@ export async function runSuggestMatches(
         },
         other_candidate_count: candidates.length - 1,
         ...(distribution ? { distribution } : {}),
+        ...(distribution && fxDistribution ? { fx_difference_distribution: fxDistribution } : {}),
         ...(splitDistribution ? { split_distribution: splitDistribution } : {}),
-        ...(voidedNote ? { notes: [voidedNote] } : {}),
+        ...(voidedNote || (distribution && fxNote) ? { notes: [voidedNote, distribution ? fxNote : undefined].filter((note): note is string => note !== undefined) } : {}),
         ...(possibleDuplicatePostings
           ? { possible_duplicate_postings: possibleDuplicatePostings }
           : {}),
@@ -781,10 +822,15 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
         return { outcome: "ready" };
       },
       mutate: async () => {
+        const fx = descriptor.fxDifference;
+        const distributions = [
+          { related_table: descriptor.invoiceTable, related_id: descriptor.invoiceId, amount: fx?.invoiceAmount ?? descriptor.amount },
+          ...(fx ? [{ related_table: "accounts", related_id: fx.accountsId, amount: fx.distributionAmount }] : []),
+        ];
         try {
           await api.transactions.confirm(
             descriptor.transactionId,
-            [{ related_table: descriptor.invoiceTable, related_id: descriptor.invoiceId, amount: descriptor.amount }],
+            distributions,
             { autoFixClientsId: false,
               expectedTransaction: descriptor.transactionMaterial && {...descriptor.transactionMaterial, clients_id: clientWritten ? descriptor.invoiceClientsId : descriptor.clientsId},
               expectedLinkedInvoices: descriptor.invoiceMaterial ? {[`${descriptor.invoiceTable}:${descriptor.invoiceId}`]: descriptor.invoiceMaterial} : {},
@@ -794,7 +840,7 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
             tool: "auto_confirm_exact_matches", action: "CONFIRMED", entity_type: "transaction",
             entity_id: descriptor.transactionId,
             summary: `Confirmed transaction ${descriptor.transactionId} against ${descriptor.invoiceType} #${descriptor.invoiceId} (${descriptor.invoiceNumber})`,
-            details: { amount: descriptor.amount, distributions: [{ related_table: descriptor.invoiceTable, related_id: descriptor.invoiceId, amount: descriptor.amount }] },
+            details: { amount: descriptor.amount, distributions, ...(fx ? { fx_difference: { direction: fx.direction, amount: fx.amount, foreign_amount: fx.foreignAmount, foreign_currency: fx.foreignCurrency } } : {}) },
           });
           return { outcome: "completed", known_objects: [{ entity_type: "transaction", entity_id: descriptor.transactionId, outcome: "confirmed" }] };
         } catch (err) {
@@ -986,9 +1032,31 @@ async function loadExactMatchProjection(
 
   // The document rule searches every purchase invoice: a paid or draft
   // invoice naming the same reference makes an open one ambiguous.
-  const projection = computeExactMatchProjection(unconfirmed, openSales, openPurchases, threshold, allPurchases, allSales);
+  const fxAccount = await resolveFxLineAccount(api, unconfirmed, opts?.fresh === true);
+  const projection = computeExactMatchProjection(unconfirmed, openSales, openPurchases, threshold, allPurchases, allSales, fxAccount);
   await enrichExactMatchProjectionWithDuplicateGuard(api, projection, input.blockOnDuplicate === true, allTx, unconfirmed);
   return { projection, threshold };
+}
+
+/**
+ * The FX account for exchange-difference lines (the same name-resolved
+ * "Kasum/kahjum valuutakursi muutustest", default 8500, that
+ * reconcile_currency_rounding uses), read only when a pending row carries a
+ * reviewed foreign amount. `undefined` when none does or the chart cannot be
+ * read; a row needing an FX line is then held for review.
+ */
+async function resolveFxLineAccount(
+  api: ApiContext, pending: readonly Transaction[], fresh = false,
+): Promise<{ accountsId: number; problem?: string } | undefined> {
+  if (!pending.some(tx => foreignSettlementOf(tx) !== undefined)) return undefined;
+  try {
+    const accounts = await api.readonly.getAccounts(fresh ? { fresh: true } : {});
+    const accountsId = resolveFxAccount(accounts);
+    const problem = fxAccountProblem(accounts, accountsId);
+    return { accountsId, ...(problem !== undefined ? { problem } : {}) };
+  } catch {
+    return undefined;
+  }
 }
 
 export async function prepareExactConfirm(

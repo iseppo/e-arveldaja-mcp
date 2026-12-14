@@ -53,6 +53,11 @@ export function exactMatchFingerprint(projection: ExactMatchProjection, threshol
         // different approval: a switch either way is plan drift.
         ...(descriptor.autoConfirmRule !== undefined ? { auto_confirm_rule: descriptor.autoConfirmRule } : {}),
         ...(descriptor.matchedDocumentReference !== undefined ? { matched_document_reference: descriptor.matchedDocumentReference } : {}),
+        // The exchange-difference line is part of what the operator approved:
+        // a changed invoice row, FX account, amount or side is plan drift.
+        ...(descriptor.fxDifference !== undefined
+          ? { invoice_amount: descriptor.fxDifference.invoiceAmount, fx_line: { accounts_id: descriptor.fxDifference.accountsId, amount: descriptor.fxDifference.distributionAmount } }
+          : {}),
         // A cross-mechanism duplicate suspect that appears (or vanishes) after
         // review changes what the operator approved: plan drift.
         ...(descriptor.possibleDuplicatePostings && descriptor.possibleDuplicatePostings.length > 0

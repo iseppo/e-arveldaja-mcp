@@ -4,11 +4,13 @@ import { type Cents, centsEqual, toCents } from "../../money-cents.js";
 import { normalizeCompanyName } from "../../company-name.js";
 import { bankTransactionDirection, signedBankTransactionDirection } from "../../bank-transaction-direction.js";
 import { getComparableBaseInvoiceAmount } from "./invoice-index.js";
+import { reviewedFxOf } from "../../wise/activity-identity.js";
 
 // ---------------------------------------------------------------------------
 // Candidate scoring / ranking. PURE: imports only ../../money,
 // ../../company-name, ../../bank-transaction-direction, and the sibling
-// invoice-index module. No MCP/HTTP/fs/audit/env.
+// invoice-index module, and the pure Wise reviewed-FX marker reader.
+// No MCP/HTTP/fs/audit/env.
 // ---------------------------------------------------------------------------
 
 export interface MatchCandidate {
@@ -25,7 +27,7 @@ export interface MatchCandidate {
   match_reasons: string[];
   /** Set when the candidate is admitted to (or chosen within) the
    * exact-confirm set by a guarded rule rather than by its score alone. */
-  auto_confirm_rule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number";
+  auto_confirm_rule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number" | "foreign_amount_exact";
   /** document_reference_exact: the invoice or order number the payment text names. */
   matched_document_reference?: string;
 }
@@ -92,6 +94,27 @@ export function isUnpaidPaymentStatus(status: string | null | undefined): boolea
 const TIER_A_CONFIDENCE_CAP = 85;
 
 /**
+ * Amount reason for an explicit-EUR bank row whose owner-reviewed foreign
+ * amount (Wise `[wise_reviewed] fx=<CCY>:<amount>` marker) equals an unpaid
+ * foreign invoice's gross in the same currency to the cent. The EUR amounts
+ * differ by the exchange difference, which the confirm books on its own row.
+ */
+export const EXACT_FOREIGN_AMOUNT = "exact_foreign_amount";
+
+/**
+ * The foreign amount an explicit-EUR bank row settled, from owner-reviewed
+ * evidence on the row: the Wise reviewed card-payment marker. A row with a
+ * differing EUR base amount or a non-EUR currency has none.
+ */
+export function foreignSettlementOf(tx: Pick<Transaction, "amount" | "base_amount" | "cl_currencies_id" | "description">):
+  { currency: string; amount: number } | undefined {
+  if (tx.cl_currencies_id !== "EUR") return undefined;
+  if (tx.base_amount != null && !sameAmountToTheCent(tx.base_amount, tx.amount)) return undefined;
+  const fx = reviewedFxOf(tx.description);
+  return fx ? { currency: fx.currency, amount: Number(fx.amount) } : undefined;
+}
+
+/**
  * True when a candidate set cannot pick one invoice because Tier A is involved:
  * a top-score tie in which any candidate is Tier A (whatever the other's
  * reason), or a Tier A top candidate while another Tier A candidate exists.
@@ -109,6 +132,16 @@ function explicitCurrencyCode(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const code = value.trim().toUpperCase();
   return /^[A-Z]{3}$/.test(code) ? code : undefined;
+}
+
+function foreignAmountMatch(
+  tx: Transaction,
+  invoice: { gross_price?: number; cl_currencies_id?: string | null; payment_status?: string | null },
+): boolean {
+  const settled = foreignSettlementOf(tx);
+  return settled !== undefined && invoice.cl_currencies_id === settled.currency &&
+    isUnpaidPaymentStatus(invoice.payment_status) &&
+    sameCents(amountCents(settled.amount), amountCents(invoice.gross_price ?? Number.NaN));
 }
 
 export function matchScore(
@@ -175,6 +208,9 @@ export function matchScore(
   } else if (baseMatch && txHasMeaningfulBase) {
     confidence += 40;
     reasons.push("exact_base_amount");
+  } else if (foreignAmountMatch(tx, invoice)) {
+    confidence += 40;
+    reasons.push(EXACT_FOREIGN_AMOUNT);
   } else if (
     txCents !== undefined && invoiceCents !== undefined &&
     // "Close" is a genuine tolerance (under 1.00 EUR), not an equality test, and

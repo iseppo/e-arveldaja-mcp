@@ -76,9 +76,13 @@ export interface ExactConfirmDescriptor {
   /** Set when the match was admitted by the ref-number + exact-amount rule
    * (see duplicate-policy isRefNumberExactMatch) or chosen by the
    * document-reference rule (documentReferenceRuleGap), not by its score. */
-  autoConfirmRule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number";
+  autoConfirmRule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number" | "foreign_amount_exact";
   /** document_reference_exact: the invoice or order number the payment text names. */
   matchedDocumentReference?: string;
+  /** A EUR payment settling a foreign-currency invoice in full: the invoice
+   * row is the invoice's EUR base and the rest is an exchange-difference row
+   * to the FX account. Absent for every other confirm (invoice row = amount). */
+  fxDifference?: ExactConfirmFxDifference;
   /** How the confirm reconciles the transaction's client with the invoice's.
    * "set_missing": the transaction carries no client, so the invoice's is
    * copied onto it before registering. "unchanged": it already carries the
@@ -100,6 +104,20 @@ export interface ExactConfirmDescriptor {
   // for the actual confirm distribution).
   baseAmount: number;
   possibleDuplicatePostings?: DuplicatePostingSuspect[];
+}
+
+export interface ExactConfirmFxDifference {
+  /** The invoice row: the invoice's EUR base (ECB rate), its whole open balance. */
+  invoiceAmount: number;
+  /** FX account (`accounts` row related_id). */
+  accountsId: number;
+  /** |bank EUR − invoice EUR base| (> 0). */
+  amount: number;
+  direction: "loss" | "gain";
+  /** Signed `accounts` row amount: + debits the FX account (loss), − credits it (gain). */
+  distributionAmount: number;
+  foreignCurrency: string;
+  foreignAmount: number;
 }
 
 export interface BlockedDuplicateSuspect {
@@ -158,6 +176,9 @@ export interface SuggestMatchRow {
   best_match: SuggestBestMatch;
   other_candidate_count: number;
   distribution?: { related_table: string; related_id: number; amount: number };
+  /** With `distribution` only: the exchange-difference row when this EUR payment settles a
+   * foreign-currency invoice in full (+ loss debits the FX account, − gain credits it). */
+  fx_difference_distribution?: { related_table: "accounts"; related_id: number; amount: number };
   /** Several invoices the payment text names that add up to the payment exactly: a proposal for the owner to approve. */
   split_distribution?: Array<{ related_table: "sale_invoices" | "purchase_invoices"; related_id: number; amount: number }>;
   /** Informational notes that do not hold the row (a voided invoice also named in the text). */

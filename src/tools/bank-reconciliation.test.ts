@@ -215,7 +215,7 @@ describe("reconcile_transactions", () => {
       expect(text).toContain("document_reference_exact");
       expect(text).toContain("purchase invoice");
       expect(text).toContain("payment_text_invoice_number");
-      expect(text).toMatch(/Above 90, ref_number_exact, document_reference_exact and payment_text_invoice_number no longer admit rows; the conflict checks/i);
+      expect(text).toMatch(/Above 90, ref_number_exact, document_reference_exact, payment_text_invoice_number and foreign_amount_exact no longer admit rows; the conflict checks/i);
     }
   });
 
