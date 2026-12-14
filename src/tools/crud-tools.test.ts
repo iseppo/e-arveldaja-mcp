@@ -4670,6 +4670,14 @@ describe("create_journal remediation", () => {
       .toThrow(/field "base_amount" has more than 2 decimals/);
     expect(parsePostings([{ accounts_id: 4000, type: "D", amount: "12.34" }, { accounts_id: 1020, type: "C", amount: 0.1 + 0.2, base_amount: 0.1 + 0.2 }]))
       .toEqual([{ accounts_id: 4000, type: "D", amount: 12.34 }, { accounts_id: 1020, type: "C", amount: 0.3, base_amount: 0.3 }]);
+    // A foreign amount may carry a third decimal (KWD); its EUR base stays whole cents (R1-A3).
+    expect(parsePostings([{ accounts_id: 4000, type: "D", amount: 1.005, base_amount: 3.27 }], "KWD"))
+      .toEqual([{ accounts_id: 4000, type: "D", amount: 1.005, base_amount: 3.27 }]);
+    expect(parsePostings([{ accounts_id: 4000, type: "D", amount: 1.005, cl_currencies_id: "BHD", base_amount: 2.45 }]))
+      .toMatchObject([{ amount: 1.005 }]);
+    expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1.0005 }], "KWD")).toThrow(/more than 3 decimals \(1\.0005\) for currency KWD/);
+    expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1.005, base_amount: 3.275 }], "KWD")).toThrow(/field "base_amount" has more than 2 decimals/);
+    expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1e30 }])).toThrow(/field "amount" is out of range/);
     // A caller that bypasses parsePostings is still balanced on canonical cents.
     expect(validatePostingsBalanced([{ accounts_id: 4000, type: "D", amount: 1.005 } as never, { accounts_id: 1020, type: "C", amount: 1 } as never]))
       .toMatch(/unbalanced: debit 1\.01 != credit 1\.00/);

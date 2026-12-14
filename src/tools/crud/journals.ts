@@ -258,7 +258,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     const params = desandboxAllStrings(rawParams);
     const titleError = journalTitleLengthError(params.title);
     if (titleError) return titleError;
-    const postings = parsePostings(params.postings);
+    const postings = parsePostings(params.postings, params.cl_currencies_id);
     const [accounts, accountDimensions] = await Promise.all([
       api.readonly.getAccounts(),
       api.readonly.getAccountDimensions(),
@@ -542,7 +542,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       }
       // Draft postings get the same validation as create_journal.
       if (parsed.postings !== undefined) {
-        const postings = parsePostings(parsed.postings);
+        const postings = parsePostings(parsed.postings, (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id);
         const [accounts, accountDimensions] = await Promise.all([
           api.readonly.getAccounts(),
           api.readonly.getAccountDimensions(),

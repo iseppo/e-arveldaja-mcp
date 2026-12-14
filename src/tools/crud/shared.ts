@@ -114,7 +114,7 @@ export function requireNumericFields(items: Record<string, unknown>[], label: st
   });
 }
 
-export function parsePostings(input: unknown): Posting[] {
+export function parsePostings(input: unknown, journalCurrency?: string | null): Posting[] {
   const postings = parseJsonObjectArray(input, "postings");
   requireFields(postings, "postings", ["accounts_id", "type", "amount"]);
   requireNumericFields(postings, "postings", [
@@ -127,17 +127,29 @@ export function parsePostings(input: unknown): Posting[] {
     if (posting.type !== "D" && posting.type !== "C") {
       throw new Error(`"postings" item ${index + 1} has invalid type "${String(posting.type)}" (expected "D" or "C")`);
     }
-    // Ledger amounts are whole cents; a sub-cent amount is refused, never
-    // silently rounded, so the caller decides which cent the line gets.
+    // EUR ledger amounts are whole cents; a sub-cent amount is refused, never
+    // silently rounded, so the caller decides which cent the line gets. A
+    // foreign amount may carry the currency's third decimal (KWD, BHD, ...);
+    // its EUR side (base_amount) is still whole cents.
+    const currency = typeof posting.cl_currencies_id === "string" && posting.cl_currencies_id.trim()
+      ? posting.cl_currencies_id : journalCurrency ?? "EUR";
+    const foreign = currency.trim().toUpperCase() !== "EUR";
     for (const field of ["amount", "base_amount"] as const) {
       const value = posting[field];
       if (typeof value !== "number") continue;
-      try {
-        // Stored canonical: float noise such as 0.30000000000000004 is sent as 0.3.
-        posting[field] = fromCents(exactCents(value));
-      } catch {
-        throw new Error(`"postings" item ${index + 1} field "${field}" has more than 2 decimals (${value}). Postings are booked in whole cents: round it and keep debits equal to credits.`);
+      const decimals = field === "amount" && foreign ? 3 : 2;
+      const scale = 10 ** decimals;
+      const scaled = Math.round(value * scale);
+      if (!Number.isSafeInteger(scaled)) {
+        throw new Error(`"postings" item ${index + 1} field "${field}" is out of range (${value}).`);
       }
+      if (Math.abs(value * scale - scaled) > 1e-4) {
+        throw new Error(decimals === 2
+          ? `"postings" item ${index + 1} field "${field}" has more than 2 decimals (${value}). ${field === "amount" ? "EUR postings" : "EUR amounts (base_amount)"} are booked in whole cents: round it and keep debits equal to credits.`
+          : `"postings" item ${index + 1} field "amount" has more than 3 decimals (${value}) for currency ${currency.trim().toUpperCase()}.`);
+      }
+      // Stored canonical: float noise such as 0.30000000000000004 is sent as 0.3.
+      posting[field] = decimals === 2 ? fromCents(exactCents(value)) : scaled / scale;
     }
   });
 
