@@ -158,6 +158,8 @@ export type ReconInterAccountSummary = {
   needs_review_ambiguous_refless: number;
   needs_review_cross_currency: number;
   error_count: number;
+  /** Dry run only: proposed mirror rows this plan deletes (delete_proposed_mirrors). */
+  mirror_deletions_planned?: number;
 };
 
 export type ReconInterAccountPayload = {
@@ -485,6 +487,7 @@ export function buildInterAccountPayload(input: {
     needs_review_ambiguous_refless: m.ambiguousRefless.length,
     needs_review_cross_currency: m.crossCurrencyPairs.length,
     error_count: m.errors.length,
+    ...(input.mode === "DRY_RUN" && (m.mirrorDeleteActions?.length ?? 0) > 0 ? { mirror_deletions_planned: m.mirrorDeleteActions!.length } : {}),
   };
   // Wrap the RAW transaction descriptions here (the sole sandbox site), once
   // each, in the same position they hold today — the decoded structure is

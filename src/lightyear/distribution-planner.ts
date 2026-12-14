@@ -8,7 +8,9 @@ import { loadPoolRecords, poolHoldsForOrdinaryRows, statementEventHold } from ".
 import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
 import { toPoolStatementRows } from "./statement-events.js";
 import { poolSourceDigest } from "./pool-statement.js";
-import type { Account, Journal } from "../types/api.js";
+import type { Account, Journal, Posting } from "../types/api.js";
+import { validatePostingDimensions } from "../account-validation.js";
+import { HttpError } from "../http-client.js";
 import {
   computeDistributionsProjection,
   distributionContentKey,
@@ -127,10 +129,18 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   const existing = resolveExistingRefs(guard.journals, input.distributions.map(d => ({ reference: d.reference, date: d.date })));
   const distinct = new Map(input.distributions.filter(d => existing.refs.has(d.reference))
     .map(d => [JSON.stringify([d.reference, distributionContentKey(d)]), d]));
-  existing.issues = await checkExistingReferences(api, guard.journals, existing, [...distinct.values()].map(d => ({
-    reference: d.reference, date: d.date, cash: d.net_eur,
-    postings: isBookableDistribution(d) ? distributionPostings(d, accounts) : undefined,
-  })), accounts);
+  // The booking fills an account's only dimension (validateProjectedPostings), so
+  // the expected postings get the same fill before they are compared. Without the
+  // chart the comparison stays as strict as before (unfilled postings only).
+  const dimensions = distinct.size > 0 && input.chart.length > 0
+    ? await api.readonly.getAccountDimensions().catch((error: unknown) => { if (error instanceof HttpError) return []; throw error; })
+    : [];
+  existing.issues = await checkExistingReferences(api, guard.journals, existing, [...distinct.values()].map(d => {
+    if (!isBookableDistribution(d)) return { reference: d.reference, date: d.date, cash: d.net_eur };
+    const filled = distributionPostings(d, accounts);
+    validatePostingDimensions(filled as Posting[], input.chart, dimensions);
+    return { reference: d.reference, date: d.date, cash: d.net_eur, postings: distributionPostings(d, accounts), filled_postings: filled };
+  }), accounts);
   // Even conflicting earlier bookings reserve the reference and never route into the pool.
   const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference));
   const pool = await routeDistributionPool({ api, journals: guard.journals, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });

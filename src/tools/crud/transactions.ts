@@ -26,6 +26,7 @@ import { isStrictDate } from "../../strict-date.js";
 import { bankConfirmationPartial } from "../../banking/confirmation-outcome.js";
 import { bankTransactionDirection } from "../../bank-transaction-direction.js";
 import {
+  findRegistrationJournal,
   verifyInvoiceReceiptLedger,
   type ReceiptLedgerCheckResult,
 } from "../../banking/receipt-ledger-check.js";
@@ -896,6 +897,18 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       }
     }
     const clientsIdChanged = clientsIdAfter !== undefined && clientsIdBefore !== clientsIdAfter;
+    // Account-only confirms run no ledger check; read the registration journal
+    // id back (best effort, exactly one match) so the caller gets it as well.
+    let accountJournalId: number | undefined;
+    if (!ledgerCheck && dist?.some(d => d.related_table === "accounts")) {
+      try {
+        const confirmedTx = await api.transactions.get(id);
+        const matches = findRegistrationJournal(await api.journals.listAll({ start_date: confirmedTx.date, end_date: confirmedTx.date }), id);
+        if (matches.length === 1 && typeof matches[0]!.id === "number") accountJournalId = matches[0]!.id;
+      } catch {
+        // Informational only: the confirm already committed.
+      }
+    }
 
     logAudit({
       tool: "confirm_transaction", action: "CONFIRMED", entity_type: "transaction", entity_id: id,
@@ -945,7 +958,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       message: `Confirmed transaction ${id}.`,
       raw: result,
       ...(warnings.length > 0 ? { warnings } : {}),
-      ...(clientsIdChanged || (ledgerCheck?.ok === true && ledgerCheck.journal_id !== undefined)
+      ...(clientsIdChanged || (ledgerCheck?.ok === true && ledgerCheck.journal_id !== undefined) || accountJournalId !== undefined
         || (hadInvoiceDistribution && (!ledgerCheck || ledgerCheck.ok && (ledgerCheck.skipped || ledgerCheck.unverified?.length)))
         || Object.keys(interAccountExtra).length > 0
         ? {
@@ -955,7 +968,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             ...(clientsIdChanged ? { clients_id_before: clientsIdBefore ?? null, clients_id_after: clientsIdAfter } : {}),
             ...(ledgerCheck?.ok === true && ledgerCheck.journal_id !== undefined
               ? { registration_journal_id: ledgerCheck.journal_id }
-              : {}),
+              : accountJournalId !== undefined ? { registration_journal_id: accountJournalId } : {}),
           },
         }
         : {}),

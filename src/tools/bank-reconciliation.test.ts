@@ -5194,6 +5194,25 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
         expect(dry.ambiguous_refless).toContainEqual(expect.objectContaining({ transaction_ids: [5002] }));
       });
 
+      it("W2: shows a planned mirror deletion as a pending action with an approval card", async () => {
+        const { handler } = setupInterAccountTool({
+          transactions: [counterpart(), camtRow(5002)], journals: [journal()], bankAccounts: threeAccounts, companyName: "Näide OÜ",
+          toolName: "reconcile_bank_transactions",
+        });
+        const dry = parseToolPayload<ReconcileBankTransactionsPayload<ReconInterAccountPayload>>(
+          (await handler({ mode: "inter_account_dry_run", delete_proposed_mirrors: true })).content[0]!.text);
+        expect(dry.result.summary.mirror_deletions_planned).toBe(1);
+        expect(dry.workflow!.summary).toContain("This plan deletes 1 proposed mirror bank row(s)");
+        expect(dry.workflow!.recommended_next_action.kind).not.toBe("done");
+        expect(dry.workflow!.approval_previews).toHaveLength(1);
+        expect(JSON.stringify(dry.workflow!.approval_previews[0])).toContain("1 proposed mirror bank row deletion(s)");
+        expect(JSON.stringify(dry.workflow!.approval_previews[0])).toContain(dry.result.plan_handle!);
+        const reportOnly = parseToolPayload<ReconcileBankTransactionsPayload<ReconInterAccountPayload>>(
+          (await handler({ mode: "inter_account_dry_run" })).content[0]!.text);
+        expect(reportOnly.result.summary.mirror_deletions_planned).toBeUndefined();
+        expect(reportOnly.workflow!.approval_previews).toEqual([]);
+      });
+
       it("binds the proposed mirror into the plan and deletes exactly it at execute", async () => {
         const { handler, api } = setup([counterpart(), camtRow(5002)]);
         const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ delete_proposed_mirrors: true })).content[0]!.text);

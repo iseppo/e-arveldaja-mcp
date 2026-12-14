@@ -727,19 +727,22 @@ const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
   {
     tool: "reconcile_inter_account_transfers",
     title: "Approve inter-account transfer reconciliation",
-    defaultSummary: counts => `Inter-account dry run would reconcile ${counts.matchedPairs + counts.matchedOneSided} transfer(s).`,
+    defaultSummary: counts => `Inter-account dry run would reconcile ${counts.matchedPairs + counts.matchedOneSided} transfer(s)` +
+      (counts.mirrorDeletions > 0 ? ` and delete ${counts.mirrorDeletions} proposed mirror row(s).` : "."),
     executeArgs: withExecuteTrue,
     extractCounts: preview => ({
       matchedPairs: numberAt(preview, "matched_pairs") ?? 0,
       matchedOneSided: numberAt(preview, "matched_one_sided") ?? 0,
+      mirrorDeletions: numberAt(preview, "mirror_deletions_planned") ?? 0,
       skippedAlreadyHandled: numberAt(preview, "skipped_already_handled") ?? 0,
       skippedAmbiguous: numberAt(preview, "skipped_ambiguous") ?? 0,
       errorCount: numberAt(preview, "error_count") ?? 0,
     }),
-    canApprove: counts => (counts.matchedPairs + counts.matchedOneSided) > 0 && counts.skippedAmbiguous <= 0 && counts.errorCount <= 0,
+    canApprove: counts => (counts.matchedPairs + counts.matchedOneSided + counts.mirrorDeletions) > 0 && counts.skippedAmbiguous <= 0 && counts.errorCount <= 0,
     buildImpact: counts => [
       impactLine(counts.matchedPairs, "inter-account transfer pair"),
       impactLine(counts.matchedOneSided, "one-sided inter-account transfer"),
+      counts.mirrorDeletions > 0 ? `${counts.mirrorDeletions} proposed mirror bank row deletion(s) (verify each against the bank statements)` : undefined,
       impactLine(counts.skippedAlreadyHandled, "already handled transfer"),
       counts.skippedAmbiguous > 0 ? `${counts.skippedAmbiguous} ambiguous transfer(s) must be reviewed before approval` : undefined,
       counts.errorCount > 0 ? `${counts.errorCount} reconciliation error(s) must be reviewed before approval` : undefined,

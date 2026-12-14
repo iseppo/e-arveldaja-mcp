@@ -429,7 +429,9 @@ export function registerBankReconciliationTools(
       const workflowSummary = selectedMode === "dry_run_auto_confirm"
         ? `Exact-match dry run would confirm ${numberValue(resultSummary, "auto_confirmed")} bank transaction(s), skip ${numberValue(resultSummary, "skipped")}, and report ${numberValue(resultSummary, "error_count")} error(s).`
         : selectedMode === "inter_account_dry_run"
-          ? `Inter-account dry run would reconcile ${numberValue(resultSummary, "matched_pairs")} transfer pair(s), ${numberValue(resultSummary, "matched_one_sided")} one-sided transfer(s), skip ${numberValue(resultSummary, "skipped_ambiguous")} ambiguous transfer(s), and report ${numberValue(resultSummary, "error_count")} error(s).`
+          ? `Inter-account dry run would reconcile ${numberValue(resultSummary, "matched_pairs")} transfer pair(s), ${numberValue(resultSummary, "matched_one_sided")} one-sided transfer(s), skip ${numberValue(resultSummary, "skipped_ambiguous")} ambiguous transfer(s), and report ${numberValue(resultSummary, "error_count")} error(s).` +
+            (numberValue(resultSummary, "mirror_deletions_planned") > 0
+              ? ` This plan deletes ${numberValue(resultSummary, "mirror_deletions_planned")} proposed mirror bank row(s); verify each against the bank statements before approving.` : "")
           : undefined;
       const workflow = workflowSummary
         ? buildWorkflowEnvelope({
