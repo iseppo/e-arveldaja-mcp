@@ -260,6 +260,22 @@ describe("income from Lightyear MCP across a month boundary", () => {
     expect(again.payload.duplicates_skipped).toBe(1);
   });
 
+  it("MINOR-6: month form does not refuse early non-EUR income, nor early EUR income already booked from the CSV", async () => {
+    const usdIncome = { ...dividend("2026-01-31T22:30:00Z", 10, 1.5, "USD"), bookedTime: "2026-02-01T08:00:00Z" };
+    const usd = await distributions().run({ mcp_activity: activity([usdIncome, dividend("2026-02-10T08:00:00Z", 4, 0)], { month: "2026-02" }) });
+    expect(parseActivity(activity([usdIncome], { month: "2026-02" }))?.earlyIncome).toEqual([]);
+    expect((usd.payload as Payload).category, JSON.stringify(usd.payload)).not.toBe("lightyear_activity_review");
+    expect(usd.payload.new_entries).toBe(1);
+
+    const eurIncome = { ...dividend("2026-01-31T22:30:00Z", 10, 1.5), bookedTime: "2026-02-01T08:00:00Z" };
+    const csvIncome: Journal = { id: 91, document_number: "LY:IN-CSVFEB1", effective_date: "2026-02-01", title: "Lightyear Dividend", registered: true, is_deleted: false,
+      postings: [{ accounts_id: 1120, type: "D", amount: 8.5 }, { accounts_id: 8610, type: "D", amount: 1.5 }, { accounts_id: 8330, type: "C", amount: 10 }] };
+    const switched = await distributions([csvIncome]).run({ mcp_activity: activity([eurIncome, dividend("2026-02-10T08:00:00Z", 4, 0)], { month: "2026-02" }) });
+    expect((switched.payload as Payload).category, JSON.stringify(switched.payload)).not.toBe("lightyear_activity_review");
+    expect(switched.payload.new_entries).toBe(1);
+    expect(JSON.stringify(switched.payload.warnings)).toContain("journal(s) 91 of the other Lightyear source");
+  });
+
   it("MINOR-2: an income row held for a journal of the other source names it in candidate_journal_ids", async () => {
     const csvIncome: Journal = { id: 90, document_number: "LY:IN-CSV1", effective_date: "2026-03-09", title: "Lightyear Dividend", registered: true, is_deleted: false,
       postings: [{ accounts_id: 1120, type: "D", amount: 8.5 }, { accounts_id: 8610, type: "D", amount: 1.5 }, { accounts_id: 8330, type: "C", amount: 10 }] };

@@ -163,7 +163,7 @@ import { planLightyearTrades } from "../lightyear/trade-planner.js";
 import { buildMonthlyRegister, registerDigest, renderMonthlyRegister, type MonthlyRegister } from "../lightyear/monthly-register.js";
 import { monthlyMixedSchema, groupMonthlyMixed, type MixedMonth } from "../lightyear/monthly-mixed.js";
 import { costBasisSchema, CostBasisError } from "../lightyear/cost-basis.js";
-import { applyCrossSourceOutcome, contentBookedReferences, crossSourceTradeCheck, frequencyJournals, isMcpReference } from "../lightyear/cross-source.js";
+import { applyCrossSourceOutcome, contentBookedReferences, crossSourceDistributionHolds, crossSourceTradeCheck, frequencyJournals, isMcpReference } from "../lightyear/cross-source.js";
 import {
   describeAccountingRuleScope, effectiveLightyearBookingFrequency, getLightyearBookingFrequencyHistory, saveLightyearBookingFrequency,
   type LightyearBookingFrequency, type LightyearBookingFrequencyEntry, type SaveLightyearBookingFrequencyResult,
@@ -2593,9 +2593,22 @@ export function registerLightyearTools(
       // this month's rows. Unless it is already booked from MCP, refuse rather
       // than leave it out; a from/through window that includes its day keeps it
       // in scope with the usual duplicate and other-source checks.
+      // An item that a journal of the other source (the CSV) may book is left
+      // out with a warning naming that journal, like the trades' early orders.
+      const earlyIncomeNotes: string[] = [];
       if (activity?.earlyIncome.length) {
-        const numbers = new Set((await api.journals.listAll()).filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim()));
-        const open = activity.earlyIncome.filter(item => !numbers.has("LY:" + item.reference));
+        const journals = await api.journals.listAll();
+        const numbers = new Set(journals.filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim()));
+        const unbooked = activity.earlyIncome.filter(item => !numbers.has("LY:" + item.reference));
+        const otherSource = await crossSourceDistributionHolds({ api, journals,
+          target: { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) },
+          rows: unbooked.map((item, row_index) => ({ row_index, reference: item.reference, date: item.date, net_eur: item.cents / 100, bookable: true,
+            type: item.type === "DIVIDEND" ? "Dividend" : item.type === "REWARD" ? "Reward" : "Interest", ticker: item.ticker, isin: item.isin })) });
+        for (const [index, ids] of otherSource) {
+          const item = unbooked[index]!;
+          earlyIncomeNotes.push(`${item.reference} ${item.type} EUR ${(item.cents / 100).toFixed(2)} dated ${item.date} (UTC), before this month, is not in this month's rows; it is taken as booked by journal(s) ${ids.join(", ")} of the other Lightyear source. Check that journal books it.`);
+        }
+        const open = unbooked.filter((_, index) => !otherSource.has(index));
         if (open.length) {
           return planErrorResult("lightyear_activity_review", `${open.map(item => `${item.reference} ${item.type} ${item.ccy} ${(item.cents / 100).toFixed(2)} dated ${item.date} (UTC)`).join("; ")}: ` +
             `income dated before ${activity.period.from} that settled in this month, so it is not in this month's rows and no journal books it yet. Nothing is booked. ` +
@@ -2641,7 +2654,7 @@ export function registerLightyearTools(
           const warnings = extracted.warnings.filter(w => !(w.includes(": distribution review [") && heldRefs.some(ref => w.includes(ref))));
           return {
             snapshot: undefined, rows: activity.rows, fxOutcomes: extracted.fxOutcomes,
-            warnings: [...warnings, ...(held.length ? [`${held.length} non-EUR income row(s) from Lightyear MCP are held (lightyear_mcp_unsupported). Book them from the Account Statement CSV.`] : [])],
+            warnings: [...warnings, ...earlyIncomeNotes, ...(held.length ? [`${held.length} non-EUR income row(s) from Lightyear MCP are held (lightyear_mcp_unsupported). Book them from the Account Statement CSV.`] : [])],
             distributions: extracted.distributions.map(d => normalizedCurrency(d.currency) === "EUR" ? d
               : { ...d, gross_eur: null, net_eur: null, tax_eur: null, fee_eur: null, fx_provenance: null, fx_review_reason: fxReason("lightyear_mcp_unsupported") }),
           };
