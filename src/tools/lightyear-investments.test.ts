@@ -3190,7 +3190,7 @@ describe("H17 distribution currency and EUR provenance", () => {
         ],
       }],
     });
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
+    const payload = parseToolPayload<lightyearInvestments.LightyearDistributionsPayload>((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text);
     expect(payload).toMatchObject({ review_required: review, new_entries: 0, duplicates_skipped: 1 - review });
     if (review) expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "reference_journal_conflict" }, candidate_journal_ids: [30208914] });
   });

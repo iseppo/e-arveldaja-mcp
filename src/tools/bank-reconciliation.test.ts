@@ -5200,17 +5200,17 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
           toolName: "reconcile_bank_transactions",
         });
         const dry = parseToolPayload<ReconcileBankTransactionsPayload<ReconInterAccountPayload>>(
-          (await handler({ mode: "inter_account_dry_run", delete_proposed_mirrors: true })).content[0]!.text) as any;
+          (await handler({ mode: "inter_account_dry_run", delete_proposed_mirrors: true })).content[0]!.text);
         expect(dry.result.summary.mirror_deletions_planned).toBe(1);
-        expect(dry.workflow.summary).toContain("This plan deletes 1 proposed mirror bank row(s)");
-        expect(dry.workflow.recommended_next_action.kind).not.toBe("done");
-        expect(dry.workflow.approval_previews).toHaveLength(1);
-        expect(JSON.stringify(dry.workflow.approval_previews[0])).toContain("1 proposed mirror bank row deletion(s)");
-        expect(JSON.stringify(dry.workflow.approval_previews[0])).toContain(dry.result.plan_handle);
+        expect(dry.workflow!.summary).toContain("This plan deletes 1 proposed mirror bank row(s)");
+        expect(dry.workflow!.recommended_next_action.kind).not.toBe("done");
+        expect(dry.workflow!.approval_previews).toHaveLength(1);
+        expect(JSON.stringify(dry.workflow!.approval_previews[0])).toContain("1 proposed mirror bank row deletion(s)");
+        expect(JSON.stringify(dry.workflow!.approval_previews[0])).toContain(dry.result.plan_handle!);
         const reportOnly = parseToolPayload<ReconcileBankTransactionsPayload<ReconInterAccountPayload>>(
-          (await handler({ mode: "inter_account_dry_run" })).content[0]!.text) as any;
+          (await handler({ mode: "inter_account_dry_run" })).content[0]!.text);
         expect(reportOnly.result.summary.mirror_deletions_planned).toBeUndefined();
-        expect(reportOnly.workflow.approval_previews).toEqual([]);
+        expect(reportOnly.workflow!.approval_previews).toEqual([]);
       });
 
       it("binds the proposed mirror into the plan and deletes exactly it at execute", async () => {

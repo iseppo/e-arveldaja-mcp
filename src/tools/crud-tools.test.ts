@@ -1111,7 +1111,7 @@ describe("structured JSON-compatible inputs", () => {
     const result = await handler({ id: 1, distributions: [{ related_table: "accounts", related_id: 5120, amount: 25 }] }) as { content: Array<{ text: string }>; isError?: boolean };
     expect(result.isError).toBeUndefined();
     expect(listAll).toHaveBeenCalledWith({ start_date: "2026-12-10", end_date: "2026-12-10" });
-    expect((parseMcpResponse(result.content[0]!.text) as Record<string, unknown>).registration_journal_id).toBe(expected);
+    expect(parseToolPayload<Record<string, unknown>>(result.content[0]!.text).registration_journal_id).toBe(expected);
   });
 
   it("confirm_transaction returns the equity refusal and passes the owner's acknowledgement (A2)", async () => {
