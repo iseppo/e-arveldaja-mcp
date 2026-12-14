@@ -1,6 +1,6 @@
 {
   "by_code": {
-    "ANY": 1502,
+    "ANY": 1501,
     "UNTYPED_PAYLOAD": 178
   },
   "errors": {
@@ -36,7 +36,7 @@
       "ANY": 9
     },
     "src/api/purchase-invoices.api.test.ts": {
-      "ANY": 38
+      "ANY": 37
     },
     "src/api/transactions-reviewed.test.ts": {
       "ANY": 9
@@ -295,6 +295,6 @@
       "ANY": 9
     }
   },
-  "total": 1680,
+  "total": 1679,
   "version": 1
 }

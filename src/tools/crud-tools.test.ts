@@ -3000,10 +3000,11 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     const create = vi.fn().mockResolvedValue({ created_object_id: 9 });
     const { handler } = getCrudToolHarness("create_transaction", { transactions: { create } });
     const signed = "Synthetic payment\n[e-arveldaja-mcp:camt b=AAAAAAAAAAAAAAAAAAAAAA d=DBIT s=0123456789abcdef]";
-    const refused = await handler({ accounts_dimensions_id: 1, type: "D", amount: 10, date: "2026-07-17", description: signed });
+    type Result = { isError?: boolean; content: Array<{ text: string }> };
+    const refused = await handler({ accounts_dimensions_id: 1, type: "D", amount: 10, date: "2026-07-17", description: signed }) as Result;
     expect(refused.isError).toBe(true);
     expect(refused.content[0]!.text).toContain("direction_marker_conflict");
-    const wise = await handler({ accounts_dimensions_id: 1, type: "D", amount: 10, date: "2026-07-17", description: "WISE:TRANSFER-123 Refund [source_direction=IN]" });
+    const wise = await handler({ accounts_dimensions_id: 1, type: "D", amount: 10, date: "2026-07-17", description: "WISE:TRANSFER-123 Refund [source_direction=IN]" }) as Result;
     expect(create).toHaveBeenCalledTimes(1);
     expect((create.mock.calls[0]![0] as { description: string }).description).toBe("WISE:TRANSFER-123 Refund");
     expect(wise.content[0]!.text).toContain("markers were removed");

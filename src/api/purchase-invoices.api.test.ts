@@ -805,7 +805,7 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
     await api.createAndSetTotals({
       ...baseData, cl_currencies_id: "EUR",
       items: [{ custom_title: "Teenus", amount: 1.5, unit_net_price: 0.15, vat_rate_dropdown: "0" }],
-    } as any, undefined, undefined, true);
+    } as Parameters<PurchaseInvoicesApi["createAndSetTotals"]>[0], undefined, undefined, true);
     expect(del).not.toHaveBeenCalled();
   });
 
@@ -814,7 +814,7 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
     await expect(api.createAndSetTotals({
       ...baseData, cl_currencies_id: "EUR",
       items: [{ custom_title: "Teenus", amount: 1.5, unit_net_price: 0.15, vat_rate_dropdown: "0" }],
-    } as any, undefined, undefined, true)).rejects.toBeTruthy();
+    } as Parameters<PurchaseInvoicesApi["createAndSetTotals"]>[0], undefined, undefined, true)).rejects.toBeTruthy();
   });
 
   it("auto-derives a VAT invoice's base trio from the rate and keeps it reconciled", async () => {
@@ -840,7 +840,7 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
       ...baseData,
       cl_currencies_id: "EUR",
       items: [{ custom_title: "One", amount: 1, total_net_price: 100 }],
-    } as any, undefined, undefined, true)).rejects.toMatchObject({ cleanup: "not_attempted" });
+    } as Parameters<PurchaseInvoicesApi["createAndSetTotals"]>[0], undefined, undefined, true)).rejects.toMatchObject({ cleanup: "not_attempted" });
     expect(patch).not.toHaveBeenCalled();
     expect(del).not.toHaveBeenCalled();
   });
