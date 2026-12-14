@@ -364,6 +364,19 @@ describe("recurring invoices tool", () => {
     expect(api.saleInvoices.confirm).toHaveBeenCalledTimes(mismatch?0:1);
   });
 
+  it.each([[22, 0], [24, 1]] as const)("a source line at %s percent cloned into July 2025 (R1-T1)", async (rate, expected) => {
+    const source = buildSaleInvoice({ create_date: "2025-06-15", vat20_price: rate, gross_price: 100 + rate,
+      items: [{ ...buildSaleInvoice().items[0], vat_rate: rate, vat_amount: rate }] });
+    const { api, handler } = setupRecurringTool({ listAllInvoices: [source] });
+    api.saleInvoices.get.mockResolvedValue(source);
+    const preview = parseToolPayload<RecurringInvoicePayload>((await handler({ source_month: "2025-06", target_date: "2025-07-01", target_journal_date: "2025-07-01", dry_run: true })).content[0]!.text);
+    expect(preview.would_create).toBe(expected);
+    if (expected === 0) {
+      expect(preview.results).toEqual([expect.objectContaining({ status: "error", error: expect.stringContaining("VAT rate 22% is not in force on 2025-07-01") })]);
+    }
+    expect(api.saleInvoices.create).not.toHaveBeenCalled();
+  });
+
   it("leaves a clone with changed totals unconfirmed", async () => {
     const { handler, api } = setupRecurringTool();
     api.saleInvoices.get.mockImplementation(async (id: number) => buildSaleInvoice(id === 321 ? { id, status: "PROJECT", gross_price: 125 } : {}));

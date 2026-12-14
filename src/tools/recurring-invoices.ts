@@ -18,6 +18,7 @@ import { logAudit } from "../audit-log.js";
 import { isStrictDate, parseStrictDate, parseStrictMonth } from "../strict-date.js";
 import { getMonthLastDay } from "../date-utils.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
+import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord } from "../plan-store.js";
 import { toolError } from "../tool-error.js";
@@ -176,6 +177,23 @@ function buildRecurringClonePayload(
       projects_person_id: item.projects_person_id,
     })),
   };
+}
+
+/**
+ * A source line whose VAT rate (above 0) is not in force on the clone's
+ * invoice or journal date (a June 2025 22% line cloned into July 2025): the
+ * refusal, else undefined. Copying it would charge the wrong output VAT.
+ */
+function staleCloneVatRate(source: SaleInvoice, targetDate: string, targetJournalDate: string): string | undefined {
+  for (const date of new Set([targetDate, targetJournalDate])) {
+    const inForce = vatRatesInForceOn(date);
+    const stale = (source.items ?? []).find(item => typeof item.vat_rate === "number" && item.vat_rate > 0 && !inForce.includes(item.vat_rate));
+    if (stale) {
+      return `Source invoice line VAT rate ${stale.vat_rate}% is not in force on ${date} (rates in force: ${inForce.map(rate => `${rate}%`).join(", ") || "none"}). ` +
+        "Not cloned: create this month's invoice with the current rate.";
+    }
+  }
+  return undefined;
 }
 
 /** Canonical SHA-256 of a clone's create payload (key order / undefined-insensitive). */
@@ -425,6 +443,12 @@ async function runRecurringClone(
             status: "error",
             error: "Source invoice has no items to clone",
           });
+          continue;
+        }
+
+        const staleRate = staleCloneVatRate(full, target_date, target_journal_date);
+        if (staleRate !== undefined) {
+          results.push({ ...sourceFacts, status: "error", error: staleRate });
           continue;
         }
 
