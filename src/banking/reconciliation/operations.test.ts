@@ -1275,7 +1275,20 @@ describe("exchange-difference line on a EUR payment of a foreign invoice", () =>
     const row = outcome.value.matches[0]!;
     expect(row.distribution).toEqual({ related_table: "purchase_invoices", related_id: 7001, amount: 18.52 });
     expect(row.fx_difference_distribution).toEqual({ related_table: "accounts", related_id: 8500, amount: 0.12 });
-    expect(row.notes?.[0]).toContain("0.12 EUR exchange loss (exchange difference incl. Wise fee) goes to account 8500");
+    expect(row.fx_note).toContain("0.12 EUR exchange loss (exchange difference incl. Wise fee) goes to account 8500");
+    expect(row.fx_note).toContain("Confirm with both rows.");
+    expect(row.notes).toBeUndefined();
+  });
+
+  it("routes an exchange gain to the auto-confirm plan, never to confirm_transaction (Neon #6)", async () => {
+    const { operations } = setupFx(18.40);
+    const outcome = await operations.suggestMatches({ minConfidence: undefined, blockOnDuplicate: undefined });
+    if (!outcome.ok) throw new Error("suggest failed");
+    const row = outcome.value.matches[0]!;
+    expect(row.fx_difference_distribution).toEqual({ related_table: "accounts", related_id: 8500, amount: -0.12 });
+    expect(row.fx_note).not.toContain("Confirm with both rows");
+    expect(row.fx_note).toContain("confirm_transaction refuses");
+    expect(row.fx_note).toContain('"execute_auto_confirm" with transaction_ids: [4001]');
   });
 
   it("suggests no distribution and asks for review above the limit", async () => {

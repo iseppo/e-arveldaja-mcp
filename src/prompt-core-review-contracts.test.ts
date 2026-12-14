@@ -226,7 +226,7 @@ describe("astra prompt review 2026-11-04", () => {
     expect(render("reconcile-bank", "standard"))
       .toContain("The distribution `amount` is the transaction amount only for a EUR transaction (`cl_currencies_id` EUR).");
     const guided = render("reconcile-bank", "guided");
-    expect(guided).toContain("never report \"no match\" from its absence");
+    expect(guided).toContain("Report \"no match\" only when `summary.counts.matched` is 0; never infer it from a missing sample.");
     expect(guided).not.toContain("If no match exists for that transaction, report that and stop.");
   });
 

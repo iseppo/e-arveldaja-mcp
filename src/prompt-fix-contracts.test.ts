@@ -62,9 +62,22 @@ describe("P01/P03-P08 rendered business instructions", () => {
       }
     });
   }
+  it("foreign invoices stay at the ECB rate and an exchange gain goes through the Auto plan (Neon #5, #6)", () => {
+    for (const profile of ["standard", "guided"] as const) {
+      const book = render("book-invoice", profile);
+      expect(book, profile).not.toContain("actual EUR settlement total");
+      if (profile === "standard") expect(book, profile).toContain("Never the EUR the bank or Wise actually debited");
+      const reconcile = render("reconcile-bank", profile);
+      expect(reconcile, profile).not.toContain("negative for a gain (it paid less). Confirm with both rows.");
+      expect(reconcile, profile).toContain("book it only through the Auto-mode exact-match plan");
+    }
+  });
   it("guided single-ID reconciliation checks all Auto mutations", () => {
     const body = render("reconcile-bank", "guided");
-    expect(body).toContain("does NOT filter the Auto mode batch");
+    // Neon #9: the single-ID task filters suggest and the Auto plan by transaction_ids.
+    expect(body).toContain("`transaction_ids: [<transaction_id>]`");
+    expect(body).toContain("with the same `transaction_ids`");
+    expect(body).not.toContain("cannot be filtered or paged by transaction ID");
     expect(body).toContain("ALL mutation commands on ALL pages");
     expect(body).toContain("do not execute the batch or broaden approval");
   });

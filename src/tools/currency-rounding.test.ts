@@ -2150,4 +2150,21 @@ describe("reconcile_currency_rounding small residual: FX journal by default, in-
     expect(result.content[0]!.text).not.toContain("plan_handle");
     expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
   });
+
+  // Neon #7: a small residual the in-place fix cannot take is refused, not turned into a review row.
+  it.each([
+    ["already reconciled by an FX journal", () => setupVerifiedSettlement({ invoices: [invoice], transactionsById: { 981: tx }, existingJournals: [{
+      id: 777, document_number: "FX:980", registered: true, effective_date: "2026-05-01", cl_currencies_id: "EUR",
+      postings: [{ accounts_id: 2310, type: "D", amount: 0.03 }, { accounts_id: 8500, type: "C", amount: 0.03 }],
+    }] })],
+    ["with an unproven settlement", () => setupTool({ invoices: [invoice], transactionsById: { 981: tx } }, [])],
+  ])("refuses an opt-in for an invoice %s", async (_label, make) => {
+    const { api, rawHandler } = make();
+    const result = await rawHandler({ adjust_invoice_rate_invoice_ids: [980] });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("adjust_invoice_rate_not_eligible");
+    expect(result.content[0]!.text).not.toContain("plan_handle");
+    expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
+    expect(api.journals.create).not.toHaveBeenCalled();
+  });
 });

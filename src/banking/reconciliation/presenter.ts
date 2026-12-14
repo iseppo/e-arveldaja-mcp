@@ -603,6 +603,8 @@ export function buildInterAccountPayload(input: {
 /** Active connection label surfaced as scope.connection. */
 export interface ReconCompactContext {
   readonly connectionName?: string;
+  /** The suggest call's transaction_ids filter, forwarded into next_action. */
+  readonly transactionIds?: readonly number[];
 }
 
 function reconDateRange(dates: ReadonlyArray<string | null | undefined>): { from?: string; to?: string } {
@@ -672,6 +674,12 @@ export function renderSuggestCompact(
     code: PAYMENT_TEXT_NAMES_VOIDED_INVOICE,
     message: note,
   }))), moreSuggestions));
+  // Server text only (ids, amounts, account ids): the FX row proposed beside the invoice row.
+  warnings.push(...cappedWarnings("fx_difference_line", matches.flatMap(row => row.fx_note !== undefined ? [{
+    item_id: String(row.transaction_id ?? ""),
+    code: "fx_difference_line",
+    message: row.fx_note,
+  }] : []), moreSuggestions));
   // Server-authored text only: ids and amounts, no document strings.
   warnings.push(...cappedWarnings("document_reference_candidate", (data.documentReferenceCandidates ?? []).map(row => ({
     item_id: String(row.transaction_id ?? ""),
@@ -725,11 +733,18 @@ export function renderSuggestCompact(
     samples,
     // Suggest has no execution plan; the exact approval action is to run the
     // dry-run confirm and review its plan_handle.
-    next_action: { tool: "reconcile_bank_transactions", args: { mode: "dry_run_auto_confirm", block_on_duplicate: true }, approval_required: false },
+    next_action: {
+      tool: "reconcile_bank_transactions",
+      args: {
+        mode: "dry_run_auto_confirm", block_on_duplicate: true,
+        ...(ctx.transactionIds !== undefined ? { transaction_ids: [...ctx.transactionIds] } : {}),
+      },
+      approval_required: false,
+    },
   }, {
     budget: "batch",
     measureEnvelope: "summary",
-    warningHints: { manual_review_required: moreSuggestions, document_reference_candidate: moreSuggestions, [PAYMENT_TEXT_NAMES_VOIDED_INVOICE]: moreSuggestions },
+    warningHints: { manual_review_required: moreSuggestions, document_reference_candidate: moreSuggestions, [PAYMENT_TEXT_NAMES_VOIDED_INVOICE]: moreSuggestions, fx_difference_line: moreSuggestions },
   });
 
   return { summary };
@@ -1074,6 +1089,10 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       document_reference_review: moreHint,
       [PAYMENT_TEXT_NAMES_OTHER_INVOICE]: moreHint,
       [PAYMENT_TEXT_NAMES_VOIDED_INVOICE]: moreHint,
+      foreign_amount_exact: moreHint,
+      fx_difference_line: moreHint,
+      fx_difference_review: moreHint,
+      transaction_not_pending: moreHint,
       possible_duplicate: duplicateHint,
       blocked_duplicate_suspect: blockedHint,
       ...Object.fromEntries(projection.thirdPartyPayerReviews.map(review => [review.reason, thirdPartyPayerHint])),
