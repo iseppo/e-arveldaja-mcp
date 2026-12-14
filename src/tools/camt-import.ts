@@ -74,7 +74,7 @@ export const statementPeriodSchema = z.object({
 }).strict();
 
 const STATEMENT_PERIOD_DESCRIPTION = "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.";
-const FILE_PATH_DESCRIPTION = "Absolute path or base64 (CAMT XML or LHV MCP .json / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.";
+const FILE_PATH_DESCRIPTION = "Absolute path or base64 (CAMT XML or LHV MCP .json / json:<raw JSON> / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.";
 
 interface AdapterResult {
   payload: Record<string, unknown>;

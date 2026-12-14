@@ -120,7 +120,7 @@ export class CamtPreflightRejectedError extends Error {
   }
 }
 
-/** Extensions the CAMT import accepts: CAMT.053 XML and an LHV MCP statement (`base64:json:` or a `.json` file). */
+/** Extensions the CAMT import accepts: CAMT.053 XML and an LHV MCP statement (`json:`, `base64:json:` or a `.json` file). */
 export const CAMT_INPUT_EXTENSIONS: readonly string[] = [".xml", ".json"];
 
 export interface BankStatementInputOptions {

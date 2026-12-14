@@ -264,4 +264,31 @@ describe("LHV MCP statement through process_camt053", () => {
     expect(parseToolPayload<CamtImportCompactPayload>(executed.content[0]!.text).summary.counts?.created).toBe(2);
     expect(api.transactions.create).toHaveBeenCalledTimes(2);
   });
+
+  it.each(["process_camt053", "process_bank_input"] as const)("%s accepts the statement as raw inline JSON (json:) and never echoes it (R2-F6)", async tool => {
+    const { api, context, call } = setup();
+    const raw = `json:${JSON.stringify(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 0 }))}`;
+    let run: (args: Record<string, unknown>) => Promise<{ text: string; isError: boolean }> = call;
+    if (tool === "process_bank_input") {
+      const server = createMockToolServer();
+      registerProcessBankInputTool(server, api, context, {});
+      const handler = getRegisteredToolHandler(server, "process_bank_input");
+      run = async args => {
+        const response = await handler({ ...args, mode: args.mode === "dry_run" ? "prepare" : args.mode });
+        return { text: response.content[0]!.text, isError: response.isError === true };
+      };
+    }
+    const dry = await run({ mode: "dry_run", file_path: raw, accounts_dimensions_id: DIMENSION, statement_period: PERIOD });
+    expect(dry.isError).toBe(false);
+    const handle = tool === "process_bank_input"
+      ? parseToolPayload<CamtImportCompactPayload>(dry.text).summary.plan_handle
+      : parseToolPayload<Envelope>(dry.text).result.plan_handle;
+    const executed = await run({ mode: "execute", file_path: raw, accounts_dimensions_id: DIMENSION, statement_period: PERIOD, plan_handle: handle });
+    expect(executed.isError).toBe(false);
+    expect(api.transactions.create).toHaveBeenCalledTimes(2);
+    for (const response of [dry, executed]) {
+      expect(response.text).not.toContain("json:");
+      expect(response.text).not.toContain("hasMore");
+    }
+  });
 });

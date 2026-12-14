@@ -432,7 +432,7 @@ export function registerProcessBankInputTool(
       ...activityInputs,
       mode: z.enum(["prepare", "execute", "show_details"]).optional().describe("Workflow phase. Defaults to prepare (dry-run preview)."),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox bank_input file reference. Provide exactly one of file_ref or file_path."),
-      file_path: z.string().optional().describe("Absolute path or base64 (LHV MCP: base64:json:<data>). Provide exactly one of file_ref or file_path. Never echo inline statements."),
+      file_path: z.string().optional().describe("Absolute path or base64 (LHV MCP: a .json file, json:<raw JSON> or base64:json:<data>). Provide exactly one of file_ref or file_path. Never echo inline statements."),
       accounts_dimensions_id: coerceId.optional().describe("Optional bank account dimension ID. Omit to let a unique bank account resolve automatically."),
       date_from: z.string().regex(ISO_DATE_REGEX, "Expected YYYY-MM-DD").refine(isStrictDate, "Expected a real calendar date (canonical YYYY-MM-DD)").optional().describe("Only import entries from this date (YYYY-MM-DD)."),
       date_to: z.string().regex(ISO_DATE_REGEX, "Expected YYYY-MM-DD").refine(isStrictDate, "Expected a real calendar date (canonical YYYY-MM-DD)").optional().describe("Only import entries up to this date (YYYY-MM-DD)."),

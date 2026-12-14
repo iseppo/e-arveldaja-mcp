@@ -91,12 +91,15 @@ export interface FileInputSource {
 }
 
 /** The source's file_path when it may be echoed back to the caller: a path,
- * not an inline `base64:` payload. */
+ * not an inline `base64:` or `json:` payload. */
 export function echoableSourcePath(source: FileInputSource): string | undefined {
-  return source.file_path !== undefined && !source.file_path.toLowerCase().startsWith("base64:")
+  return source.file_path !== undefined && !isInlineInput(source.file_path)
     ? source.file_path
     : undefined;
 }
+
+/** Raw inline JSON (`json:<text>`, e.g. an LHV MCP statement): read as `base64:json:` of its UTF-8 bytes. */
+const RAW_JSON_PREFIX = "json:";
 
 export interface CaptureFileInputOptions {
   readonly runtimeSafetyContext: RuntimeSafetyContext;
@@ -133,7 +136,15 @@ export class FileInputSnapshot {
 }
 
 function isInlineInput(input: string): boolean {
-  return input.toLowerCase().startsWith("base64:");
+  const lower = input.toLowerCase();
+  return lower.startsWith("base64:") || lower.startsWith(RAW_JSON_PREFIX);
+}
+
+/** The resolver's form of an inline input: `json:<text>` becomes `base64:json:<base64>`. */
+function resolverInput(input: string): string {
+  return input.toLowerCase().startsWith(RAW_JSON_PREFIX)
+    ? `base64:json:${Buffer.from(input.slice(RAW_JSON_PREFIX.length), "utf8").toString("base64")}`
+    : input;
 }
 
 function digest(content: Uint8Array): string {
@@ -197,7 +208,7 @@ export async function captureFileInputSnapshot(
   const allowedExtensions = [...options.allowedExtensions];
   let resolved: Awaited<ReturnType<typeof resolveFileInput>>;
   try {
-    resolved = await resolveInput(input, allowedExtensions, options.maxSize);
+    resolved = await resolveInput(resolverInput(input), allowedExtensions, options.maxSize);
   } catch {
     throw new FileInputSnapshotError("file_input_unavailable");
   }
