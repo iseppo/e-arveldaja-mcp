@@ -48,6 +48,10 @@ const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 function requireEvidence(ok: unknown): asserts ok {
   if (!ok) throw new Error("Unverified Lightyear activity");
 }
+/** A failed check that can be named to the caller (code plus one-sentence reason). */
+class ActivityCheckError extends Error {
+  constructor(readonly code: string, message: string) { super(message); }
+}
 function utc(s: string) {
   requireEvidence(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(s) &&
     isStrictDate(s.slice(0,10)) && new Date(s).toISOString().slice(0,19) === s.slice(0,19));
@@ -63,7 +67,11 @@ function readActivity(input: unknown) {
   requireEvidence(parseStrictMonth(data.month) && isStrictDate(data.booked_through));
   const from = data.month + "-01", to = monthEnd(data.month);
   const todayUtc = new Date().toISOString().slice(0, 10);
-  requireEvidence(data.booked_through >= to && data.booked_through <= todayUtc);
+  requireEvidence(data.booked_through >= to);
+  if (data.booked_through > todayUtc) {
+    throw new ActivityCheckError("booked_through_after_today_utc",
+      `booked_through ${data.booked_through} is after today's UTC date ${todayUtc}; Lightyear dates are UTC.`);
+  }
   const currentCoverage = data.booked_through === todayUtc && to < todayUtc;
   const account_digest = digest(data.account_id);
   const rows: AccountStatementRow[] = [];
@@ -185,5 +193,12 @@ function readActivity(input: unknown) {
 
 export function parseActivity(input: unknown) {
   try { return readActivity(input); } catch { return undefined; }
+}
+/** The named failing check of an mcp_activity input, when one is known. */
+export function activityFailure(input: unknown): { code: string; reason: string } | undefined {
+  try { readActivity(input); } catch (error) {
+    if (error instanceof ActivityCheckError) return { code: error.code, reason: error.message };
+  }
+  return undefined;
 }
 export const activityHelp = "Use complete unfiltered listActivity pages from the selected account. Include all settlements through today UTC for a draft. Check page order, timestamps, instruments, cash and fees. For unsupported, incomplete or ambiguous activity use the original Account Statement CSV.";

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
-import { parseActivity } from "../lightyear/mcp-activity.js";
+import { activityFailure, parseActivity } from "../lightyear/mcp-activity.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -106,6 +106,22 @@ describe("host supplied Lightyear activity", () => {
     expect(exec.payload.cost_basis?.closing_lots[0]?.carrying_cents).toBe(ccy === "EUR" ? 10100 : 8080);
     expect((await tool.run({mcp_activity})).payload.plan_handle).toBeUndefined();
     expect(tool.created).toHaveLength(1);
+  });
+
+  it("names booked_through after today UTC as the failing check", async () => {
+    const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    const today = new Date().toISOString().slice(0, 10);
+    const late = { ...activity(), booked_through: tomorrow };
+    expect(parseActivity(late)).toBeUndefined();
+    expect(activityFailure(late)).toEqual({
+      code: "booked_through_after_today_utc",
+      reason: `booked_through ${tomorrow} is after today's UTC date ${today}; Lightyear dates are UTC.`,
+    });
+    expect(activityFailure(activity())).toBeUndefined();
+    const parser = setupPoolTool<Record<string, unknown>>("parse_lightyear_statement", { file_path: undefined });
+    const result = await parser.run({ mcp_activity: late });
+    expect(result.payload).toMatchObject({ code: "booked_through_after_today_utc" });
+    expect(String(result.payload.error)).toContain(`booked_through ${tomorrow} is after today's UTC date ${today}`);
   });
 
   it("uses execution time for review and requires CSV for a retained USD purchase",async () => {

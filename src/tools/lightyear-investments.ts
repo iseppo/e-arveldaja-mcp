@@ -163,7 +163,7 @@ import { planLightyearTrades } from "../lightyear/trade-planner.js";
 import { buildMonthlyRegister, registerDigest, renderMonthlyRegister, type MonthlyRegister } from "../lightyear/monthly-register.js";
 import { monthlyMixedSchema, groupMonthlyMixed, type MixedMonth } from "../lightyear/monthly-mixed.js";
 import { costBasisSchema, CostBasisError } from "../lightyear/cost-basis.js";
-import { activityHelp, activitySchema, parseActivity } from "../lightyear/mcp-activity.js";
+import { activityFailure, activityHelp, activitySchema, parseActivity } from "../lightyear/mcp-activity.js";
 import { verifyMixedHistory } from "../lightyear/verify-mixed-history.js";
 import { groupMonthlyBuys, monthlyBuysSchema, monthlySummary, type MonthlySummary } from "../lightyear/monthly-buys.js";
 import { inspectMonthlyDuplicate, monthlyTitlesMatch, readMonthlyJournal } from "../lightyear/monthly-inspection.js";
@@ -1547,7 +1547,8 @@ export function registerLightyearTools(
     async ({ file_path, file_ref, mcp_activity, date_from, date_to, include_rows }) => {
       const activity = mcp_activity === undefined ? undefined : parseActivity(mcp_activity);
       if (mcp_activity !== undefined && (!activity || [file_path,file_ref,date_from,date_to].some(x => x !== undefined))) {
-        return toolError({ error: activityHelp, hint: "Omit all files and date filters with mcp_activity." });
+        const failure = activity ? undefined : activityFailure(mcp_activity);
+        return toolError({ error: failure ? `${failure.reason} ${activityHelp}` : activityHelp, ...(failure ? { code: failure.code } : {}), hint: "Omit all files and date filters with mcp_activity." });
       }
       let rows = activity?.rows ?? parseAccountStatement(await readCsvFile(fileInputSource(file_path, file_ref), FILE_REFERENCE_OPERATIONS.lightyearStatement, runtimeSafetyContext));
 
@@ -1891,7 +1892,8 @@ export function registerLightyearTools(
       if (mcp_activity !== undefined && (!activity || !activity.reconciled || !activity.evidence.eligible_for_mixed_draft ||
           !monthly_mixed || !cost_basis || !lightyear_account || monthly_mixed.month !== activity.evidence.month ||
           [file_path,file_ref,capital_gains_file,capital_gains_file_ref].some(x => x !== undefined))) {
-        return planErrorResult("lightyear_activity_review", "For a fileless trade draft verify the full month, account, opening lots and FX matches. Omit files. For USD pool movements use the statement. " + activityHelp);
+        const failure = activity ? undefined : activityFailure(mcp_activity);
+        return planErrorResult("lightyear_activity_review", (failure ? `${failure.code}: ${failure.reason} ` : "") + "For a fileless trade draft verify the full month, account, opening lots and FX matches. Omit files. For USD pool movements use the statement. " + activityHelp);
       }
       const gainsSource = hasGainsFile ? fileInputSource(capital_gains_file, capital_gains_file_ref) : null;
       if (cost_basis !== undefined && (!reporting_method || hasGainsFile || skip_tickers !== undefined || !costBasisSchema.safeParse(cost_basis).success)) {
