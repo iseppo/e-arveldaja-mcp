@@ -482,6 +482,7 @@ describe("WiseOperations", () => {
       expect(!dry.ok && dry.error.message).toContain("transaction(s) 81 ");
       expect(!dry.ok && dry.error.message).toContain(HOLD);
       expect(!dry.ok && dry.error.message).toContain("verified.not_duplicate_of to [81]");
+      expect(!dry.ok && dry.error.message).toContain("a transaction without an ID can never be released");
       expect(api.transactions.create).not.toHaveBeenCalled();
     });
 
@@ -525,7 +526,40 @@ describe("WiseOperations", () => {
       expect(dry.value.commands).toHaveLength(1);
     });
 
-    it.each(["2026-02-28", "2026-03-01", "2026-03-02"])("holds a EUR payment with an exact untagged amount on %s", async date => {
+    it("the fee band reaches max(1 %, 0.10 EUR) above the EUR debited", async () => {
+      expect((await run([manual(81, 18.82)])).dry.ok).toBe(false);
+      expect((await run([manual(81, 18.84)])).dry.ok).toBe(true);
+    });
+
+    it("a non-EUR ledger row is compared by its base_amount", async () => {
+      const usd = (base: number) => ({ ...manual(81, 20.00), cl_currencies_id: "USD", base_amount: base });
+      const held = await run([usd(18.50)]);
+      expect(!held.dry.ok && held.dry.error.message).toContain("wise_possible_manual_duplicate");
+      expect((await run([{ ...usd(5.00), amount: 18.50 }])).dry.ok).toBe(true);
+    });
+
+    it("an exact-amount row tagged with another strict Wise ID stays excluded", async () => {
+      const { dry } = await run([manual(81, 18.64, "2026-03-01", "WISE:CARD_TRANSACTION-99 Vendor [source_direction=OUT]")]);
+      if (!dry.ok) throw new Error(dry.error.message);
+      expect(dry.value.commands).toHaveLength(1);
+    });
+
+    it.each([
+      ["this Wise ID only in the reference", { description: "Card payment", ref_number: `WISE:${ID}` }],
+      ["a non-strict tag of another ID", { description: "WISE:CARD_TRANSACTION-99 Vendor" }],
+    ])("a WISE:-marked exact-amount lookalike (%s) is never releasable", async (_, fields) => {
+      const { dry } = await run([{ ...manual(81, 18.64), ...fields }], fxInput([81]));
+      expect(!dry.ok && dry.error.message).toContain("conflicting or similar ledger transaction (candidate_transaction_ids: 81)");
+      expect(!dry.ok && dry.error.message).not.toContain("not_duplicate_of");
+    });
+
+    it("not_duplicate_of cannot release a same-ID tagged conflict", async () => {
+      const { dry, api } = await run([manual(81, 18.64, "2026-03-01", `WISE:${ID} Vendor AS [source_direction=IN]`)], fxInput([81]));
+      expect(!dry.ok && dry.error.message).toContain("a conflicting or similar ledger transaction");
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+
+    it.each(["2026-02-27", "2026-02-28", "2026-03-01", "2026-03-02", "2026-03-03"])("holds a EUR payment with an exact untagged amount on %s", async date => {
       const { dry } = await run([manual(81, 30, date)], reviewedInput());
       expect(!dry.ok && dry.error.message).toContain("wise_possible_manual_duplicate");
       expect(!dry.ok && dry.error.message).toContain("transaction(s) 81 ");

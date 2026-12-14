@@ -422,20 +422,25 @@ const activityTagKey = (tx: Transaction) => {
 };
 
 // A payment entered by hand has no WISE: tag and may differ from the EUR
-// debited. Candidates are rows on the Wise account within a day of the
-// booking date that no Wise ID claims (any direction: a stored row's type
-// does not read back reliably). Every row's exact amount counts, as before.
-// A foreign card payment also counts an untagged row in its fee band, the EUR
-// debited less max(3 %, 0.50 EUR): Wise's conversion fee plus a weekend or
-// fixed part stays inside it, and a principal-only entry (18.50 of 18.64)
-// falls in it. Two untagged rows on one day that sum exactly to the EUR
-// debited count as principal + fee. A EUR row also counts an untagged row
-// within 1 % that names the counterparty (a typo in the amount).
-function manualLookalikes(row: WiseRow, transactions: Transaction[], bank: AccountDimension): Transaction[] {
+// debited. Candidates are rows on the Wise account within two days of the
+// booking date (a hand entry may carry the card's transaction date or the
+// next working day) that no Wise ID claims, in any direction: a stored
+// row's type does not read back reliably. Every row's exact amount counts,
+// as before. A foreign card payment also counts an untagged row in its fee
+// band, from the EUR debited less max(3 %, 0.50 EUR) (Wise's conversion fee
+// plus a weekend or fixed part; a principal-only entry, 18.50 of 18.64)
+// up to the EUR debited plus max(1 %, 0.10 EUR) (a typo or rounding). Two
+// untagged rows on one day that sum exactly to the EUR debited count as
+// principal + fee. A EUR row also counts an untagged row within 1 % that
+// names the counterparty (a typo in the amount). A candidate with any WISE:
+// marker in its description or reference is `tagged`: the owner cannot
+// release it with not_duplicate_of.
+function manualLookalikes(row: WiseRow, transactions: Transaction[], bank: AccountDimension): { untagged: Transaction[]; tagged: Transaction[] } {
   const day = Date.parse(wiseRowDate(row));
   const debited = Math.round(row.sourceAmount * 100);
+  const marked = (tx: Transaction) => [tx.description, tx.ref_number].some(text => /WISE:/i.test(text ?? ""));
   const near = transactions.filter(tx => tx.accounts_dimensions_id === bank.id &&
-    Math.abs(Date.parse(tx.date) - day) <= 86_400_000 && activityTagKey(tx) !== row.id);
+    Math.abs(Date.parse(tx.date) - day) <= 2 * 86_400_000 && activityTagKey(tx) !== row.id);
   const found = new Set(near.filter(tx =>
     !/^WISE:(?:CARD_TRANSACTION|TRANSFER)-[1-9]\d{0,18} (?:.* )?\[source_direction=(?:IN|OUT)\]$/.test(tx.description ?? "") &&
     [tx.amount, tx.base_amount].some(n => n !== undefined && Math.round(n * 100) === debited)));
@@ -443,10 +448,11 @@ function manualLookalikes(row: WiseRow, transactions: Transaction[], bank: Accou
     const amount = (tx.cl_currencies_id ?? "EUR") === "EUR" ? tx.amount : tx.base_amount;
     return amount === undefined || !Number.isFinite(amount) ? undefined : Math.round(Math.abs(amount) * 100);
   };
-  const untagged = near.filter(tx => ![tx.description, tx.ref_number].some(text => /WISE:/i.test(text ?? "")) && eur(tx));
+  const untagged = near.filter(tx => !marked(tx) && eur(tx));
   if (row.reviewedFx) {
     const floor = debited - Math.max(Math.round(debited * 0.03), 50);
-    for (const tx of untagged) if (eur(tx)! >= floor && eur(tx)! <= debited) found.add(tx);
+    const ceiling = debited + Math.max(Math.round(debited * 0.01), 10);
+    for (const tx of untagged) if (eur(tx)! >= floor && eur(tx)! <= ceiling) found.add(tx);
     for (const [i, a] of untagged.entries()) {
       for (const b of untagged.slice(i + 1)) {
         if (a.date === b.date && eur(a)! + eur(b)! === debited) found.add(a).add(b);
@@ -457,16 +463,22 @@ function manualLookalikes(row: WiseRow, transactions: Transaction[], bank: Accou
       if (Math.abs(eur(tx)! - debited) * 100 <= debited && storedRowNamesWiseCounterparty(row, tx)) found.add(tx);
     }
   }
-  return [...found];
+  return { untagged: [...found].filter(tx => !marked(tx)), tagged: [...found].filter(marked) };
 }
 
+const describeIds = (txs: Transaction[]) => {
+  const ids = sortedUniqueIds(txs.flatMap(tx => tx.id === undefined ? [] : [tx.id]));
+  const unknown = txs.length - ids.length;
+  return { ids, text: [...ids, ...(unknown ? [`${unknown} without an ID`] : [])].join(", ") };
+};
+
 function manualDuplicateHold(row: WiseRow, lookalikes: Transaction[]) {
-  const ids = sortedUniqueIds(lookalikes.flatMap(tx => tx.id === undefined ? [] : [tx.id]));
-  const unknown = lookalikes.length - ids.length;
+  const { ids, text } = describeIds(lookalikes);
   return activityHold(row.rowIndex, `a possible manual duplicate (wise_possible_manual_duplicate) of ${row.id}: ` +
-    `untagged ledger transaction(s) ${[...ids, ...(unknown ? [`${unknown} without an ID`] : [])].join(", ")} on the Wise account ` +
-    `within one day of ${wiseRowDate(row)} look like this payment. If this payment was already entered by hand, do not import it; ` +
-    `otherwise confirm it is a different payment by setting verified.not_duplicate_of to [${ids.join(", ")}] on this row`);
+    `untagged ledger transaction(s) ${text} on the Wise account ` +
+    `within two days of ${wiseRowDate(row)} look like this payment. If this payment was already entered by hand, do not import it; ` +
+    `otherwise confirm it is a different payment by setting verified.not_duplicate_of to [${ids.join(", ")}] on this row ` +
+    `(a transaction without an ID can never be released this way)`);
 }
 
 // Activity is not a statement. Even a verified manual payment is draft-only.
@@ -608,7 +620,7 @@ async function runWiseImport(
           (r.reviewedFx !== undefined && (!r.id.startsWith("CARD_TRANSACTION-") || r.direction !== "OUT" ||
             !/^[A-Z]{3}$/.test(r.reviewedFx.currency) || r.reviewedFx.currency === "EUR" ||
             !/^(?:0|[1-9]\d{0,9})\.\d{2}$/.test(r.reviewedFx.amount) || r.reviewedFx.amount === "0.00")) ||
-          (r.reviewedNotDuplicateOf !== undefined && (!r.reviewedNotDuplicateOf.length ||
+          (r.reviewedNotDuplicateOf !== undefined && (!r.reviewedNotDuplicateOf.length || r.reviewedNotDuplicateOf.length > 20 ||
             r.reviewedNotDuplicateOf.some(id => !isPositiveSafeInteger(id)) ||
             new Set(r.reviewedNotDuplicateOf).size !== r.reviewedNotDuplicateOf.length)) ||
           (isWiseTransferCandidate(r) && !not_own_transfer_ids?.includes(r.id)))) {
@@ -813,9 +825,13 @@ async function runWiseImport(
         return activityHold(row.rowIndex, "a conflicting or similar ledger transaction");
       }
       // The owner's not_duplicate_of releases only the rows it names, every one of them.
+      // A row carrying any WISE: marker is never released by the owner.
       const lookalikes = manualLookalikes(row, existingTx, wiseBank);
-      if (lookalikes.some(tx => tx.id === undefined || !row.reviewedNotDuplicateOf?.includes(tx.id))) {
-        return manualDuplicateHold(row, lookalikes);
+      if (lookalikes.tagged.length) {
+        return activityHold(row.rowIndex, `a conflicting or similar ledger transaction (candidate_transaction_ids: ${describeIds(lookalikes.tagged).text})`);
+      }
+      if (lookalikes.untagged.some(tx => tx.id === undefined || !row.reviewedNotDuplicateOf?.includes(tx.id))) {
+        return manualDuplicateHold(row, lookalikes.untagged);
       }
     }
     // activityConflict proved the CSV principal + fee equal this EUR debit.
