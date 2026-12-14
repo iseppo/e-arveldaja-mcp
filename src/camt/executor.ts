@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { wrapUntrustedOcr } from "../mcp-json.js";
-import { withOwnedFileLock } from "../file-lock.js";
+import { LockBusyError, withOwnedFileLock } from "../file-lock.js";
 import { BookingGuard, companyLedgerLockScope } from "../booking-guard.js";
 import { logAudit } from "../audit-log.js";
 import { reportProgress } from "../progress.js";
@@ -897,6 +897,38 @@ type CamtExecuteResult =
   | { readonly ok: false; readonly code: string; readonly message: string; readonly reason?: SourceReReadFailureReason };
 
 /**
+ * The CAMT row lock of one company + bank dimension (in-process waiters share
+ * the file lock). `free` is idempotent.
+ */
+function camtRowLock(lockScope: string, accountsDimensionsId: number) {
+  const rowLockPath = resolvePath(
+    process.env.EARVELDAJA_LOCK_DIR ?? resolvePath(tmpdir(), "e-arveldaja-mcp-locks"),
+    `${createHash("sha256").update(`${lockScope}\0camt\0${accountsDimensionsId}`).digest("hex")}.lock`,
+  );
+  let releaseRowLock: (() => Promise<void>) | undefined;
+  return {
+    held: () => releaseRowLock !== undefined,
+    acquire: async () => {
+      releaseRowLock = await new Promise<() => Promise<void>>((acquired, failed) => {
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        const done = withOwnedFileLock(rowLockPath, async () => {
+          acquired(async () => { release(); await done.catch(() => undefined); });
+          await held;
+        }, { timeoutMs: 30_000, pollMs: 25 });
+        done.catch(failed);
+      });
+    },
+    free: async () => {
+      const release = releaseRowLock;
+      releaseRowLock = undefined;
+      await release?.();
+    },
+  };
+}
+type CamtRowLock = ReturnType<typeof camtRowLock>;
+
+/**
  * EXECUTE: consume the reviewed plan ONCE, re-read the source immutably, and
  * re-validate source digest / arguments / scope / ledger fingerprint before the
  * first write. Execute the frozen command set through the shared tracker
@@ -908,10 +940,7 @@ export async function executeCamtImport(
   runtimeSafetyContext: RuntimeSafetyContext,
   input: CamtExecuteInput,
 ): Promise<CamtExecuteResult> {
-  const { source, accountsDimensionsId, dateFrom, dateTo, planHandle } = input;
-  const preloadedSnapshot = input.snapshot;
-  const skipInterAccountLegs = input.skipInterAccountLegs ?? "none";
-  const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs, input.statementPeriod);
+  const { accountsDimensionsId, planHandle } = input;
 
   // A plan handle is NOT human approval; the stop gates below stay in force.
   if (typeof planHandle !== "string" || planHandle.length === 0) {
@@ -923,14 +952,42 @@ export async function executeCamtImport(
   }
   // Rows are serialized per company (not per credential) + bank dimension, so
   // two API keys of one company cannot both pass a row's duplicate recheck.
-  // Resolved before the plan is consumed: a failed identity lookup refuses the
-  // execute and the reviewed plan stays usable for the retry.
+  // The identity lookup and the lock come before the plan is consumed: when
+  // either fails, nothing was written and the reviewed plan stays usable.
   let lockScope: string;
   try {
     lockScope = await companyLedgerLockScope(api);
   } catch (error) {
     return { ok: false, code: "company_identity_unavailable", message: (error as Error).message };
   }
+  const rowLock = camtRowLock(lockScope, accountsDimensionsId);
+  try {
+    await rowLock.acquire();
+  } catch (error) {
+    if (error instanceof LockBusyError) {
+      return { ok: false, code: "execution_lock_busy", message: "Another import of this bank account is still running. Nothing was written and the plan was not used." };
+    }
+    throw error;
+  }
+  try {
+    return await executeLockedCamtImport(api, runtimeSafetyContext, input, planHandle, rowLock);
+  } finally {
+    await rowLock.free();
+  }
+}
+
+/** executeCamtImport after the row lock is taken; the lock is released when the commands end. */
+async function executeLockedCamtImport(
+  api: ApiContext,
+  runtimeSafetyContext: RuntimeSafetyContext,
+  input: CamtExecuteInput,
+  planHandle: string,
+  rowLock: CamtRowLock,
+): Promise<CamtExecuteResult> {
+  const { source, accountsDimensionsId, dateFrom, dateTo } = input;
+  const preloadedSnapshot = input.snapshot;
+  const skipInterAccountLegs = input.skipInterAccountLegs ?? "none";
+  const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs, input.statementPeriod);
   let storedPlan;
   try {
     storedPlan = runtimeSafetyContext.planStore.consume(planHandle, CAMT_PLAN_DOMAIN);
@@ -1007,31 +1064,10 @@ export async function executeCamtImport(
   const completedIndices = new Set<number>();
   const exactKeyOccurrences = findExactKeyOccurrences(projection.parsed.entries, accountsDimensionsId);
   // The duplicate rechecks and the creates run under one lock per company +
-  // bank dimension (in-process queue plus file lock), held from the first
-  // row's prepare to the end of the run. A concurrent execute of the same
-  // statement then reads the ledger only after this run's creates landed,
-  // instead of both passing on the same ledger.
-  const rowLockPath = resolvePath(
-    process.env.EARVELDAJA_LOCK_DIR ?? resolvePath(tmpdir(), "e-arveldaja-mcp-locks"),
-    `${createHash("sha256").update(`${lockScope}\0camt\0${accountsDimensionsId}`).digest("hex")}.lock`,
-  );
-  let releaseRowLock: (() => Promise<void>) | undefined;
-  const freeRowLock = async () => {
-    const release = releaseRowLock;
-    releaseRowLock = undefined;
-    await release?.();
-  };
-  const acquireRowLock = async () => {
-    releaseRowLock = await new Promise<() => Promise<void>>((acquired, failed) => {
-      let release!: () => void;
-      const held = new Promise<void>(resolve => { release = resolve; });
-      const done = withOwnedFileLock(rowLockPath, async () => {
-        acquired(async () => { release(); await done.catch(() => undefined); });
-        await held;
-      }, { timeoutMs: 30_000, pollMs: 25 });
-      done.catch(failed);
-    });
-  };
+  // bank dimension (in-process queue plus file lock), taken before the plan
+  // was consumed and held to the end of the run. A concurrent execute of the
+  // same statement then reads the ledger only after this run's creates
+  // landed, instead of both passing on the same ledger.
   // §3.6: an UNCACHED ledger and journal read under the lock before EVERY
   // write: a row or journal booked elsewhere (UI, another process, an earlier
   // import whose row became visible only now) since the plan review blocks its
@@ -1145,7 +1181,7 @@ export async function executeCamtImport(
   const executionReport = await executeCamtCommands({
     count: projection.descriptors.length,
     prepareIndex: async index => {
-      if (releaseRowLock === undefined) await acquireRowLock();
+      if (!rowLock.held()) await rowLock.acquire();
       const fresh = await loadFreshRunState();
       if ("error_code" in fresh) return { outcome: "drift", error_code: fresh.error_code };
       const { lookup, lossyKeys, partial, coverageContext, bankAccounts, changedSincePreview, crossSourceMode } = fresh;
@@ -1276,7 +1312,7 @@ export async function executeCamtImport(
       }
       return { outcome: "completed" };
     },
-  }).finally(freeRowLock);
+  }).finally(rowLock.free);
 
   const createdIndices = [...completedIndices].sort((left, right) => left - right);
   const results = createdIndices.map(index =>

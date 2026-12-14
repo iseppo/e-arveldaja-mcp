@@ -54,7 +54,7 @@ export type WiseFailurePayload = {
   code?: string;
   /** plan_drift from a source re-read: why (`describeSourceReReadFailure`). */
   reason?: string;
-  retry: "never";
+  retry: "never" | "safe";
   mutation_occurred: false;
   known_object_ids?: number[];
   affected_cache_names?: string[];
@@ -284,14 +284,19 @@ export function digestMismatch() {
   return toolError(SIMPLE_WISE_FAILURES.digest_mismatch);
 }
 
+/** Execute refusals raised before the plan handle is consumed: the same handle can be retried. */
+const PLAN_KEPT_CODES: readonly string[] = ["company_identity_unavailable", "execution_lock_busy"];
+
 /** A PlanStoreError (invalid/consumed/expired/domain/scope) surfaced as a
  * structured, non-mutating tool error carrying the exact store code. */
 function planStoreErrorResult(error: Pick<PlanStoreError, "code" | "message">) {
+  const kept = PLAN_KEPT_CODES.includes(error.code);
   return toolError({
     error: error.message,
     category: error.code,
     code: error.code,
-    retry: "never",
+    retry: kept ? "safe" : "never",
+    ...(kept ? { next_action: "Retry execute with the same plan_handle and approved_command_digest." } : {}),
     mutation_occurred: false,
     known_object_ids: [],
     affected_cache_names: [],

@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { baseInput, reviewedInput, setup } from "../__fixtures__/wise-operations.js";
 import { WiseOperationFailedError } from "./executor.js";
+import { renderWiseFailure } from "./presenter.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { makeJournal, makePosting } from "../__fixtures__/accounting.js";
 
 // The typed Wise operations are exercised through narrow api/plan ports — NOT a
@@ -12,6 +14,16 @@ const { mockedLogAudit } = vi.hoisted(() => ({ mockedLogAudit: vi.fn() }));
 vi.mock("../audit-log.js", () => ({ logAudit: mockedLogAudit }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../cache-control.js", () => ({ clearRuntimeCaches: vi.fn() }));
+const { lockState } = vi.hoisted(() => ({ lockState: { busy: false } }));
+vi.mock("../file-lock.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../file-lock.js")>();
+  return {
+    ...actual,
+    withOwnedFileLock: (...args: Parameters<typeof actual.withOwnedFileLock>) => lockState.busy
+      ? Promise.reject(new actual.LockBusyError(args[0], 30_000))
+      : actual.withOwnedFileLock(...args),
+  };
+});
 
 const CSV_HEADER = [
   "ID", "Status", "Direction", "Created on", "Finished on",
@@ -561,6 +573,64 @@ describe("WiseOperations", () => {
     api.readonly.getVatInfo.mockRejectedValueOnce(new Error("503"));
     await expect(operations.execute(input)).rejects.toMatchObject({ failure: { kind: "plan_store_error", code: "company_identity_unavailable" } });
     expect((await operations.execute(input)).ok).toBe(true);
+  });
+
+  it("a refusal before the plan is consumed renders retry safe with the same handle (R2-O4)", () => {
+    for (const code of ["company_identity_unavailable", "execution_lock_busy"]) {
+      const payload = parseToolPayload<Record<string, unknown>>(renderWiseFailure({ kind: "plan_store_error", code, message: "Synthetic." }).content[0]!.text);
+      expect(payload).toMatchObject({ code, retry: "safe", mutation_occurred: false, next_action: expect.stringContaining("same plan_handle") });
+    }
+    const consumed = parseToolPayload<Record<string, unknown>>(renderWiseFailure({ kind: "plan_store_error", code: "plan_consumed", message: "Synthetic." }).content[0]!.text);
+    expect(consumed.retry).toBe("never");
+  });
+
+  it("a busy company lock refuses the execute before the plan is consumed (R2-O5)", async () => {
+    const { api, operations } = setup();
+    const source = inline(oneRowCsv());
+    const dry = await operations.prepare(baseInput(source));
+    if (!dry.ok) throw new Error("dry run failed");
+    const input = { ...baseInput(source), approvedCommandDigest: dry.value.approvedCommandDigest, planHandle: dry.value.planHandle };
+    lockState.busy = true;
+    try {
+      await expect(operations.execute(input)).rejects.toMatchObject({ failure: { kind: "plan_store_error", code: "execution_lock_busy" } });
+    } finally {
+      lockState.busy = false;
+    }
+    expect(api.transactions.create).not.toHaveBeenCalled();
+    expect((await operations.execute(input)).ok).toBe(true);
+  });
+
+  it("serializes executes of two Wise accounts of the same company (R2-F4)", async () => {
+    const first = setup();
+    const second = setup();
+    second.api.readonly.getAccountDimensions.mockResolvedValue([
+      { id: 6, accounts_id: 1011, title_est: "Wise USD", is_deleted: false },
+      { id: 9, accounts_id: 8610, title_est: "Muud finantskulud", is_deleted: false },
+    ]);
+    second.api.readonly.getBankAccounts.mockResolvedValue([{ accounts_dimensions_id: 6, account_name_est: "Wise USD" }]);
+    for (const env of [first, second]) env.api.readonly.getVatInfo.mockResolvedValue({ tax_refnumber: "12345678" });
+    const source = inline(oneRowCsv());
+    const approved = async (env: ReturnType<typeof setup>, accountsDimensionsId: number) => {
+      const dry = await env.operations.prepare({ ...baseInput(source), accountsDimensionsId });
+      if (!dry.ok) throw new Error("dry run failed");
+      return { ...baseInput(source), accountsDimensionsId, approvedCommandDigest: dry.value.approvedCommandDigest, planHandle: dry.value.planHandle };
+    };
+    const [firstInput, secondInput] = [await approved(first, 5), await approved(second, 6)];
+    let releaseFirst!: () => void;
+    const firstCreateHeld = new Promise<void>(resolve => { releaseFirst = resolve; });
+    first.api.transactions.create.mockImplementationOnce(async () => {
+      await firstCreateHeld;
+      return { created_object_id: 9001 };
+    });
+    const firstRun = first.operations.execute(firstInput);
+    await vi.waitFor(() => expect(first.api.transactions.create).toHaveBeenCalled());
+    const secondRun = second.operations.execute(secondInput);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(second.api.transactions.create).not.toHaveBeenCalled();
+    releaseFirst();
+    await firstRun;
+    await secondRun;
+    expect(second.api.transactions.create).toHaveBeenCalled();
   });
 
   it("burns the plan handle on consume: a replayed execute is rejected by the store", async () => {

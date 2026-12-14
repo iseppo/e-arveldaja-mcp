@@ -202,9 +202,9 @@ class CamtOperationsImpl implements CamtOperations {
     });
     return result.ok
       ? ok(result.execution)
-      // A failed company identity lookup refuses before any mutation and keeps
-      // the reviewed plan, so the same call is safe to retry.
-      : fail(result.code, result.message, result.code === "company_identity_unavailable" ? "safe" : "never",
+      // A failed company identity lookup or a busy lock refuses before any
+      // mutation and keeps the reviewed plan, so the same call is safe to retry.
+      : fail(result.code, result.message, result.code === "company_identity_unavailable" || result.code === "execution_lock_busy" ? "safe" : "never",
         result.reason !== undefined ? { reason: result.reason } : undefined);
   }
 }

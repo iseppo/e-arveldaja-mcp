@@ -16,6 +16,16 @@ import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.j
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+const { lockState } = vi.hoisted(() => ({ lockState: { busy: false } }));
+vi.mock("../file-lock.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../file-lock.js")>();
+  return {
+    ...actual,
+    withOwnedFileLock: (...args: Parameters<typeof actual.withOwnedFileLock>) => lockState.busy
+      ? Promise.reject(new actual.LockBusyError(args[0], 30_000))
+      : actual.withOwnedFileLock(...args),
+  };
+});
 
 const inline = (xml: string): string => `base64:${Buffer.from(xml, "utf8").toString("base64")}`;
 
@@ -283,5 +293,24 @@ describe("CAMT source text with planted sandbox delimiters (F-IMPORT-SOURCE-MARK
       expect(rerun.ok).toBe(true);
       if (rerun.ok) expect(rerun.value.createdCount).toBe(0);
     }
+  });
+
+  it("executeImport refuses before the plan is consumed when another import holds the row lock (R2-O5)", async () => {
+    const { api, operations } = setup([], { allowWrites: true });
+    const source = { file_path: inline(fixtureCamtXml()) };
+    const args = { source, accountsDimensionsId: 7, dateFrom: undefined, dateTo: undefined };
+    const dry = await operations.prepareImport(args);
+    if (!dry.ok) throw new Error("dry run failed");
+    lockState.busy = true;
+    let refused;
+    try {
+      refused = await operations.executeImport({ ...args, planHandle: dry.value.planHandle });
+    } finally {
+      lockState.busy = false;
+    }
+    expect(refused).toMatchObject({ ok: false, error: { code: "execution_lock_busy", retry: "safe" } });
+    expect(api.transactions.create).not.toHaveBeenCalled();
+    const retried = await operations.executeImport({ ...args, planHandle: dry.value.planHandle });
+    expect(retried.ok).toBe(true);
   });
 });

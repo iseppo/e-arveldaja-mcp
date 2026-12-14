@@ -37,7 +37,7 @@ import { createBankTransaction } from "../bank-transaction-create.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
 import { isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
 import { BookingGuard, companyLedgerLockScope } from "../booking-guard.js";
-import { withOwnedFileLock } from "../file-lock.js";
+import { LockBusyError, withOwnedFileLock } from "../file-lock.js";
 import { tmpdir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -484,8 +484,8 @@ async function runWiseImport(
   executeRequested: boolean,
   storedWisePlan: StoredExecutionPlan | undefined,
   mintPlanHandle = true,
-  /** Execute: the company ledger lock scope (companyLedgerLockScope), resolved before the plan was consumed. */
-  lockScope?: string,
+  /** Execute: the caller holds the company's Wise execution lock (taken before the plan was consumed). */
+  executionLockHeld = false,
 ): Promise<WiseRunResult> {
   const {
     source,
@@ -1212,10 +1212,10 @@ async function runWiseImport(
   const interAccountResults: WiseInterAccountResult[] = [];
 
   if (executeRequested) {
-    // Per company (not per credential) and Wise dimension, across processes:
-    // the in-process queue plus a file lock, like the CAMT row lock.
-    const scope = lockScope ?? api.transactions.connectionFingerprint;
-    const releaseExecutionLock = await acquireWiseExecutionLock(`${scope}\0wise\0${accounts_dimensions_id}`);
+    // executeWiseImport holds the company's Wise lock for the whole run.
+    const releaseExecutionLock = executionLockHeld
+      ? async () => undefined
+      : await acquireWiseExecutionLock(`${api.transactions.connectionFingerprint}\0wise`);
     try {
       created.splice(0, created.length);
       const runtimeIds = new Map<string, number>();
@@ -1957,20 +1957,36 @@ export async function executeWiseImport(
   if (typeof planHandle !== "string" || planHandle.length === 0) {
     return { ok: false, failure: { kind: "plan_handle_required" } };
   }
-  // Resolved before the plan is consumed: a failed company lookup leaves the
-  // reviewed plan usable for the retry.
+  // The company lookup and the lock come before the plan is consumed: when
+  // either fails, nothing was written and the reviewed plan is still usable.
   let lockScope: string;
   try {
     lockScope = await companyLedgerLockScope(api);
   } catch (error) {
     return { ok: false, failure: { kind: "plan_store_error", code: "company_identity_unavailable", message: (error as Error).message } };
   }
-  let storedWisePlan: StoredExecutionPlan;
+  // Per company (not per credential or Wise dimension), across processes: the
+  // in-process queue plus a file lock, like the CAMT row lock.
+  let releaseExecutionLock: () => Promise<void>;
   try {
-    storedWisePlan = runtimeSafetyContext.planStore.consume(planHandle, WISE_PLAN_DOMAIN);
+    releaseExecutionLock = await acquireWiseExecutionLock(`${lockScope}\0wise`);
   } catch (error) {
-    if (error instanceof PlanStoreError) return { ok: false, failure: { kind: "plan_store_error", code: error.code, message: error.message } };
+    if (error instanceof LockBusyError) {
+      return { ok: false, failure: { kind: "plan_store_error", code: "execution_lock_busy",
+        message: "Another Wise import of this company is still running. Nothing was written and the plan was not used." } };
+    }
     throw error;
   }
-  return runWiseImport(api, runtimeSafetyContext, input, true, storedWisePlan, true, lockScope);
+  try {
+    let storedWisePlan: StoredExecutionPlan;
+    try {
+      storedWisePlan = runtimeSafetyContext.planStore.consume(planHandle, WISE_PLAN_DOMAIN);
+    } catch (error) {
+      if (error instanceof PlanStoreError) return { ok: false, failure: { kind: "plan_store_error", code: error.code, message: error.message } };
+      throw error;
+    }
+    return await runWiseImport(api, runtimeSafetyContext, input, true, storedWisePlan, true, true);
+  } finally {
+    await releaseExecutionLock();
+  }
 }
