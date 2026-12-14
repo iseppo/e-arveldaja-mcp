@@ -77,14 +77,62 @@ describe("Wise activity client approval", () => {
     expect(clients.listAll).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["exact", "substring"])("holds ambiguous %s clients before issuing a draft plan", async kind => {
+  it("holds ambiguous exact clients before issuing a draft plan", async () => {
     const { operations, input, context, clients, client } = setup();
     const issue = vi.spyOn(context.planStore, "issue");
-    clients.listAll.mockResolvedValue(kind === "exact" ? [client, { id: 9, name: "Store OÜ" }]
-      : [{ id: 8, name: "Store 1" }, { id: 9, name: "Store 2" }]);
+    clients.listAll.mockResolvedValue([client, { id: 9, name: "Store OÜ" }]);
     const preview = await operations.prepare(input);
     expect(!preview.ok && preview.error.code).toBe("wise_activity_review_required");
     expect(issue).not.toHaveBeenCalled();
+  });
+
+  it("flags substring-only client candidates as ambiguous without a client and without a hold", async () => {
+    const { operations, input, clients } = setup();
+    clients.listAll.mockResolvedValue([{ id: 8, name: "Store 1" }, { id: 9, name: "Store 2" }]);
+    const preview = await operations.prepare(input);
+    if (!preview.ok) throw new Error(preview.error.code);
+    expect(preview.value.commands).toHaveLength(1);
+    expect(preview.value.commands[0]).not.toHaveProperty("create_payload.clients_id", expect.anything());
+    expect(preview.value.created).toMatchObject([{ wise_id: "CARD_TRANSACTION-125", client_ambiguous: true }]);
+  });
+
+  // Live 2026-12-14 (X1): a one-letter counterparty is not a substring of every client containing that letter.
+  const LIVE_X = ["Lux Express", "Bigbox.ee", "Forus Taxi", "Foxtrot Uniform Capital", "FuseBox", "Next Interaction", "Sixty Four", "Voxpoll"];
+
+  it("a short name like X with only letter-substring clients resolves to no client and drafts", async () => {
+    const { operations, input, clients } = setup();
+    input.reviewedActivity.rows[0]!.targetName = "X";
+    clients.listAll.mockResolvedValue(LIVE_X.map((name, index) => ({ id: 20 + index, name })));
+    const preview = await operations.prepare(input);
+    if (!preview.ok) throw new Error(preview.error.code);
+    expect(preview.value.commands).toHaveLength(1);
+    expect(preview.value.commands[0]).not.toHaveProperty("create_payload.clients_id", expect.anything());
+    expect(preview.value.created[0]).not.toHaveProperty("client_ambiguous");
+  });
+
+  it("a short name still matches a client that has it as a whole word", async () => {
+    const { operations, input, clients } = setup();
+    input.reviewedActivity.rows[0]!.targetName = "X";
+    clients.listAll.mockResolvedValue([...LIVE_X, "X Alpha", "Beta X"].map((name, index) => ({ id: 20 + index, name })));
+    const preview = await operations.prepare(input);
+    if (!preview.ok) throw new Error(preview.error.code);
+    expect(preview.value.created).toMatchObject([{ client_ambiguous: true }]);
+  });
+
+  it("a client-ambiguous row does not pause the other rows of the selection", async () => {
+    const { operations, input, clients, client } = setup();
+    const first = input.reviewedActivity.rows[0]!;
+    input.reviewedActivity.rows.push({ ...first, rowIndex: 1, id: "CARD_TRANSACTION-126", targetName: "Shop", sourceAmount: 12, targetAmount: 12 });
+    clients.listAll.mockResolvedValue([client, { id: 9, name: "Shop One" }, { id: 10, name: "Shop Two" }]);
+    const preview = await operations.prepare(input);
+    if (!preview.ok) throw new Error(preview.error.code);
+    expect(preview.value.commands.map(command => command.wise_id)).toEqual(["CARD_TRANSACTION-125", "CARD_TRANSACTION-126"]);
+    expect(preview.value.commands[0]).toMatchObject({ create_payload: { clients_id: 8 } });
+    expect(preview.value.created.find(row => row.wise_id === "CARD_TRANSACTION-126")).toMatchObject({ client_ambiguous: true });
+    const executed = await operations.execute({ ...input, planHandle: preview.value.planHandle,
+      approvedCommandDigest: preview.value.approvedCommandDigest, approvedWiseIds: ["CARD_TRANSACTION-125", "CARD_TRANSACTION-126"] });
+    if (!executed.ok) throw new Error(executed.error.code);
+    expect(executed.value.created.map(row => row.wise_id)).toEqual(["CARD_TRANSACTION-125", "CARD_TRANSACTION-126"]);
   });
 
   it.each([false, true])("binds client registry code in approval and rechecks it before create (history=%s)", async history => {

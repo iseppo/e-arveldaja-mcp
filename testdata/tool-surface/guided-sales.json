@@ -2,12 +2,12 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 44032,
+    "toolsListBytes": 44170,
     "descriptionsBytes": 6124,
-    "inputSchemasBytes": 33038,
+    "inputSchemasBytes": 33176,
     "largestTool": {
       "name": "process_bank_input",
-      "bytes": 8419
+      "bytes": 8557
     },
     "serverInstructionsBytes": 1045,
     "promptMetadataBytes": 8559,
@@ -745,6 +745,16 @@
                         "foreign_currency": {
                           "maxLength": 3,
                           "type": "string"
+                        },
+                        "not_duplicate_of": {
+                          "items": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991,
+                            "type": "integer"
+                          },
+                          "maxItems": 20,
+                          "minItems": 1,
+                          "type": "array"
                         },
                         "wise_id": {
                           "maxLength": 512,

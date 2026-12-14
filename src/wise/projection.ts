@@ -730,6 +730,15 @@ function untaggedRowNamesWiseRow(row: WiseRow, tx: Transaction): boolean {
   if (ref !== "" && !refIsIdNumber &&
     ref.toUpperCase() !== normalizeReference(row.reference).toUpperCase()) return false;
   if (refIsIdNumber || (idNumber !== undefined && textTokens(tx.description).includes(idNumber))) return true;
+  return storedRowNamesWiseCounterparty(row, tx);
+}
+
+/**
+ * The Wise counterparty name (at least 3 characters beyond generic words)
+ * occurs as a whole-token run in the stored row's bank_account_name or
+ * description.
+ */
+export function storedRowNamesWiseCounterparty(row: WiseRow, tx: Transaction): boolean {
   const name = textTokens(counterpartyNameForWiseRow(row));
   if (name.filter(token => !GENERIC_NAME_TOKENS.has(token)).join("").length < 3) return false;
   return [tx.bank_account_name, tx.description].some(field => {

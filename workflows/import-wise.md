@@ -32,6 +32,10 @@ Use `process_bank_input` with `mode: "prepare"` for preview and `mode: "execute"
 
 For `wise_activity_review_required`, use the zero-based index when provided to identify the first conflicting activity. The entire selection is paused. If the message names a Wise payment and purchase invoice, check their amounts and currencies with the owner. The first pair shown may be one of several possible matches. Check the original movement and ledger with the owner. Prepare a new selection only after resolving the conflict.
 
+When the message says `wise_possible_manual_duplicate`, the named ledger transactions have no `WISE:` tag and lie on the Wise account within one day of the payment. Their amount is the same, or for a foreign card payment up to 3 % (at least 0.50 EUR) less, or two of them on one day add up to it, or for a EUR payment within 1 % with the counterparty's name. Show the owner each named transaction ID. If the payment was already entered by hand, do not import it: drop that activity from the selection. Only when the owner confirms it is a different payment, add `not_duplicate_of` with exactly the named IDs to that activity's `verified` and run a fresh preview. Never add it on your own. A new lookalike that is not in the list holds the row again.
+
+When a row's counterparty matches several clients only by part of their name, the draft is created without a client and marked `client_ambiguous`; the other rows continue. A name under four letters or digits matches a client only as a whole word.
+
 # Import Wise Transactions
 
 For `wise_activity_csv_conflict`, compare the named CSV row and Wise ID against the reviewed payment, including the date, party, currency, direction, amount and fees. The check covers the entire file even when using date filters. It holds every leg and alias of the conflicting ID. The preview can still plan unrelated eligible rows. If none remain, the import reports the conflict without a plan. Ask the owner to resolve any incorrect ledger entry through the appropriate approved correction workflow. Never remove the review marker or edit the export to bypass the hold. Preview the original CSV again.

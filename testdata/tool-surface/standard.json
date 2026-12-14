@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 188951,
+    "toolsListBytes": 189089,
     "descriptionsBytes": 29327,
-    "inputSchemasBytes": 128030,
+    "inputSchemasBytes": 128168,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 9929
@@ -6354,6 +6354,16 @@
                         "foreign_currency": {
                           "maxLength": 3,
                           "type": "string"
+                        },
+                        "not_duplicate_of": {
+                          "items": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991,
+                            "type": "integer"
+                          },
+                          "maxItems": 20,
+                          "minItems": 1,
+                          "type": "array"
                         },
                         "wise_id": {
                           "maxLength": 512,

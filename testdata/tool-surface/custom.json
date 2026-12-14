@@ -2,12 +2,12 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 112728,
+    "toolsListBytes": 112866,
     "descriptionsBytes": 15936,
-    "inputSchemasBytes": 76140,
+    "inputSchemasBytes": 76278,
     "largestTool": {
       "name": "import_wise_transactions",
-      "bytes": 8664
+      "bytes": 8802
     },
     "serverInstructionsBytes": 1077,
     "promptMetadataBytes": 8889,
@@ -3680,6 +3680,16 @@
                         "foreign_currency": {
                           "maxLength": 3,
                           "type": "string"
+                        },
+                        "not_duplicate_of": {
+                          "items": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991,
+                            "type": "integer"
+                          },
+                          "maxItems": 20,
+                          "minItems": 1,
+                          "type": "array"
                         },
                         "wise_id": {
                           "maxLength": 512,

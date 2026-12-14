@@ -163,6 +163,20 @@ describe("foreign-currency card payment settled on the EUR balance", () => {
     });
   });
 
+  it("carries the owner's not_duplicate_of, sorted, and binds it in the selection digest", () => {
+    const plain = reviewActivity(foreignCard());
+    const input = foreignCard();
+    input.activities[1]!.verified!.not_duplicate_of = [82, 81];
+    const marked = reviewActivity(input);
+    expect(marked.reviewed.rows[1]).toMatchObject({ reviewedNotDuplicateOf: [81, 82] });
+    expect(plain.reviewed.rows[1]!.reviewedNotDuplicateOf).toBeUndefined();
+    expect(marked.reviewed.digest).not.toBe(plain.reviewed.digest);
+    for (const ids of [[], [81, 81], [0], [1.5]]) {
+      input.activities[1]!.verified!.not_duplicate_of = ids;
+      expect(() => reviewActivity(input)).toThrow("Invalid Wise activity selection");
+    }
+  });
+
   it("accepts the EUR amount as primaryAmount too", () => {
     const input = foreignCard();
     Object.assign(input.activities[1]!, { primaryAmount: "18.64 EUR", secondaryAmount: "20 USD" });

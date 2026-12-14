@@ -29,6 +29,9 @@ export interface WiseRow {
   /** Fileless route only: the foreign side of an owner-verified card payment
    * booked at the EUR amount debited (fee not separated). Never from a CSV. */
   reviewedFx?: ReviewedFx;
+  /** Fileless route only: untagged ledger transaction IDs the owner confirmed
+   * are a different payment (releases wise_possible_manual_duplicate). Never from a CSV. */
+  reviewedNotDuplicateOf?: number[];
 }
 
 export type WiseTransferOwnershipBasis = "verified_endpoints" | "operator_approved";
@@ -176,6 +179,8 @@ export interface WiseClientResolution {
   matched_client_code?: string | null;
   /** Multiple normalized matches, or unresolved competing candidates for an activity. */
   ambiguous?: true;
+  /** Activity only: the ambiguity is between substring (not exact-name) candidates. Flagged, never a hold. */
+  weak?: true;
 }
 
 export interface WiseTransferDecision {

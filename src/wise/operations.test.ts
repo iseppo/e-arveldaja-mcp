@@ -455,6 +455,116 @@ describe("WiseOperations", () => {
     });
   });
 
+  describe("untagged manual lookalike (wise_possible_manual_duplicate)", () => {
+    const ID = "CARD_TRANSACTION-4742041692";
+    const fxInput = (notDuplicateOf?: number[]) => {
+      const input = reviewedInput(ID, 18.64);
+      const row = { ...input.reviewedActivity.rows[0]!, reviewedFx: { currency: "USD", amount: "20.00" },
+        ...(notDuplicateOf ? { reviewedNotDuplicateOf: notDuplicateOf } : {}) };
+      return { ...input, reviewedActivity: { ...input.reviewedActivity, rows: [row] } };
+    };
+    const manual = (id: number, amount: number, date = "2026-03-01", description = "Card payment", bankName = "Someone") => ({
+      id, status: "CONFIRMED", accounts_dimensions_id: 5, amount, date, cl_currencies_id: "EUR", type: "C",
+      bank_account_name: bankName, description,
+    });
+    const run = async (ledger: object[], input: ReturnType<typeof reviewedInput> = fxInput()) => {
+      const { api, operations } = setup();
+      api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+      api.transactions.listAll.mockResolvedValue(ledger);
+      return { api, operations, dry: await operations.prepare(input) };
+    };
+    const HOLD = "If this payment was already entered by hand, do not import it; otherwise confirm it is a different payment";
+
+    it("holds a principal-only manual entry in the fee band", async () => {
+      const { dry, api } = await run([manual(81, 18.50, "2026-03-02")]);
+      expect(!dry.ok && dry.error.code).toBe("wise_activity_review_required");
+      expect(!dry.ok && dry.error.message).toContain("wise_possible_manual_duplicate");
+      expect(!dry.ok && dry.error.message).toContain("transaction(s) 81 ");
+      expect(!dry.ok && dry.error.message).toContain(HOLD);
+      expect(!dry.ok && dry.error.message).toContain("verified.not_duplicate_of to [81]");
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+
+    it("holds two hand-entered rows on one day summing to the EUR debited", async () => {
+      const { dry } = await run([manual(81, 15.00), manual(82, 3.64, "2026-03-01", "Wise fee")]);
+      expect(!dry.ok && dry.error.message).toContain("transaction(s) 81, 82 ");
+    });
+
+    it("holds principal + fee entered by hand as two rows (18.50 + 0.14)", async () => {
+      const { dry } = await run([manual(81, 18.50), manual(82, 0.14, "2026-03-01", "Wise fee")]);
+      expect(!dry.ok && dry.error.message).toContain("verified.not_duplicate_of to [81, 82]");
+    });
+
+    it("the 0.50 EUR floor widens the band on a small payment", async () => {
+      const input = reviewedInput(ID, 2.14);
+      const row = { ...input.reviewedActivity.rows[0]!, reviewedFx: { currency: "USD", amount: "2.30" } };
+      const { dry } = await run([manual(81, 1.70)], { ...input, reviewedActivity: { ...input.reviewedActivity, rows: [row] } });
+      expect(!dry.ok && dry.error.message).toContain("wise_possible_manual_duplicate");
+    });
+
+    it.each([
+      ["a far-off amount on the same day", [manual(81, 5.00)]],
+      ["an amount below the fee band", [manual(81, 17.90)]],
+      ["a principal-only entry 3 days away", [manual(81, 18.50, "2026-03-04")]],
+      ["two rows on different days summing to the debit", [manual(81, 15.00), manual(82, 3.64, "2026-03-02")]],
+      ["an untagged row on another account", [{ ...manual(81, 18.50), accounts_dimensions_id: 9 }]],
+    ])("does not hold %s", async (_, ledger) => {
+      const { dry } = await run(ledger);
+      if (!dry.ok) throw new Error(dry.error.message);
+      expect(dry.value.commands).toHaveLength(1);
+    });
+
+    it.each([
+      ["a tagged row of another Wise ID", "WISE:CARD_TRANSACTION-99 Vendor [source_direction=OUT]", null],
+      ["a fee leg of another Wise ID", "WISE:FEE:CARD_TRANSACTION-99 Wise fee [source_direction=OUT]", null],
+      ["a row whose reference carries the tag", "Card payment", "WISE:CARD_TRANSACTION-99"],
+    ])("never counts %s as a candidate", async (_, description, ref) => {
+      const { dry } = await run([{ ...manual(81, 18.50, "2026-03-01", description), ref_number: ref },
+        { ...manual(82, 0.14, "2026-03-01", description), ref_number: ref }]);
+      if (!dry.ok) throw new Error(dry.error.message);
+      expect(dry.value.commands).toHaveLength(1);
+    });
+
+    it.each(["2026-02-28", "2026-03-01", "2026-03-02"])("holds a EUR payment with an exact untagged amount on %s", async date => {
+      const { dry } = await run([manual(81, 30, date)], reviewedInput());
+      expect(!dry.ok && dry.error.message).toContain("wise_possible_manual_duplicate");
+      expect(!dry.ok && dry.error.message).toContain("transaction(s) 81 ");
+    });
+
+    it("holds a EUR payment within 1 % only when the stored row names the counterparty", async () => {
+      expect((await run([manual(81, 29.80, "2026-03-01", "Card payment", "Vendor AS")], reviewedInput())).dry.ok).toBe(false);
+      const unnamed = await run([manual(81, 29.80)], reviewedInput());
+      expect(unnamed.dry.ok).toBe(true);
+      const tooFar = await run([manual(81, 29.60, "2026-03-01", "Card payment", "Vendor AS")], reviewedInput());
+      expect(tooFar.dry.ok).toBe(true);
+    });
+
+    it("the owner's not_duplicate_of releases exactly the named rows and is bound to the plan", async () => {
+      const ledger = [manual(81, 15.00), manual(82, 3.64)];
+      expect((await run(ledger, fxInput([81]))).dry.ok).toBe(false);
+      const { api, operations, dry } = await run(ledger, fxInput([81, 82]));
+      if (!dry.ok) throw new Error(dry.error.message);
+      expect(dry.value.commands).toHaveLength(1);
+      await expect(operations.execute({ ...fxInput([81, 82, 83]), approvedWiseIds: [ID],
+        planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest }))
+        .rejects.toMatchObject({ failure: { kind: "plan_drift" } });
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    });
+
+    it("the override executes when preview and execute match, and a new lookalike holds again", async () => {
+      const ledger = [manual(81, 18.50)];
+      const { api, operations, dry } = await run(ledger, fxInput([81]));
+      if (!dry.ok) throw new Error(dry.error.message);
+      const executed = await operations.execute({ ...fxInput([81]), approvedWiseIds: [ID],
+        planHandle: dry.value.planHandle, approvedCommandDigest: dry.value.approvedCommandDigest });
+      if (!executed.ok) throw new Error(executed.error.code);
+      expect(executed.value.created.map(row => row.wise_id)).toEqual([ID]);
+      api.transactions.listAll.mockResolvedValue([...ledger, manual(90, 18.64, "2026-03-02")]);
+      const again = await operations.prepare(fxInput([81]));
+      expect(!again.ok && again.error.message).toContain("verified.not_duplicate_of to [81, 90]");
+    });
+  });
+
   it.each([[], ["TRANSFER-11"], ["TRANSFER-101", "TRANSFER-101"]])("requires exact ordered approval for the planned IDs (%s)", async (...approvedWiseIds) => {
     const { api, operations } = setup();
     api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });

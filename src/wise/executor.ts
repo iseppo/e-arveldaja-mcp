@@ -99,6 +99,7 @@ import {
   projectWiseCommands,
   sortedUniqueIds,
   conflictsWithWiseLeg,
+  storedRowNamesWiseCounterparty,
   wiseTag,
   wisePlanCommandId,
   wisePlanReviewProjection,
@@ -415,21 +416,64 @@ function activityHold(index: number, reason: string) {
   } as const;
 }
 
+const activityTagKey = (tx: Transaction) => {
+  const tag = /^\s*WISE:\s*(?:FEE:\s*)?(\S+)/i.exec(tx.description ?? "")?.[1];
+  return tag && wiseActivityConflictKey(tag);
+};
+
+// A payment entered by hand has no WISE: tag and may differ from the EUR
+// debited. Candidates are rows on the Wise account within a day of the
+// booking date that no Wise ID claims (any direction: a stored row's type
+// does not read back reliably). Every row's exact amount counts, as before.
+// A foreign card payment also counts an untagged row in its fee band, the EUR
+// debited less max(3 %, 0.50 EUR): Wise's conversion fee plus a weekend or
+// fixed part stays inside it, and a principal-only entry (18.50 of 18.64)
+// falls in it. Two untagged rows on one day that sum exactly to the EUR
+// debited count as principal + fee. A EUR row also counts an untagged row
+// within 1 % that names the counterparty (a typo in the amount).
+function manualLookalikes(row: WiseRow, transactions: Transaction[], bank: AccountDimension): Transaction[] {
+  const day = Date.parse(wiseRowDate(row));
+  const debited = Math.round(row.sourceAmount * 100);
+  const near = transactions.filter(tx => tx.accounts_dimensions_id === bank.id &&
+    Math.abs(Date.parse(tx.date) - day) <= 86_400_000 && activityTagKey(tx) !== row.id);
+  const found = new Set(near.filter(tx =>
+    !/^WISE:(?:CARD_TRANSACTION|TRANSFER)-[1-9]\d{0,18} (?:.* )?\[source_direction=(?:IN|OUT)\]$/.test(tx.description ?? "") &&
+    [tx.amount, tx.base_amount].some(n => n !== undefined && Math.round(n * 100) === debited)));
+  const eur = (tx: Transaction) => {
+    const amount = (tx.cl_currencies_id ?? "EUR") === "EUR" ? tx.amount : tx.base_amount;
+    return amount === undefined || !Number.isFinite(amount) ? undefined : Math.round(Math.abs(amount) * 100);
+  };
+  const untagged = near.filter(tx => ![tx.description, tx.ref_number].some(text => /WISE:/i.test(text ?? "")) && eur(tx));
+  if (row.reviewedFx) {
+    const floor = debited - Math.max(Math.round(debited * 0.03), 50);
+    for (const tx of untagged) if (eur(tx)! >= floor && eur(tx)! <= debited) found.add(tx);
+    for (const [i, a] of untagged.entries()) {
+      for (const b of untagged.slice(i + 1)) {
+        if (a.date === b.date && eur(a)! + eur(b)! === debited) found.add(a).add(b);
+      }
+    }
+  } else {
+    for (const tx of untagged) {
+      if (Math.abs(eur(tx)! - debited) * 100 <= debited && storedRowNamesWiseCounterparty(row, tx)) found.add(tx);
+    }
+  }
+  return [...found];
+}
+
+function manualDuplicateHold(row: WiseRow, lookalikes: Transaction[]) {
+  const ids = sortedUniqueIds(lookalikes.flatMap(tx => tx.id === undefined ? [] : [tx.id]));
+  const unknown = lookalikes.length - ids.length;
+  return activityHold(row.rowIndex, `a possible manual duplicate (wise_possible_manual_duplicate) of ${row.id}: ` +
+    `untagged ledger transaction(s) ${[...ids, ...(unknown ? [`${unknown} without an ID`] : [])].join(", ")} on the Wise account ` +
+    `within one day of ${wiseRowDate(row)} look like this payment. If this payment was already entered by hand, do not import it; ` +
+    `otherwise confirm it is a different payment by setting verified.not_duplicate_of to [${ids.join(", ")}] on this row`);
+}
+
 // Activity is not a statement. Even a verified manual payment is draft-only.
 // The CSV path can tolerate a tag-only skip or an advisory lookalike. Here
-// require a unique, signed match and hold an unlabelled movement within a day.
+// require a unique, signed match; unlabelled lookalikes are manualLookalikes.
 function activityConflict(row: WiseRow, transactions: Transaction[], bank: AccountDimension, journals: Journal[]): boolean {
-  const date = wiseRowDate(row);
-  const tagged: Transaction[] = [];
-  for (const tx of transactions) {
-    const tag = /^\s*WISE:\s*(?:FEE:\s*)?(\S+)/i.exec(tx.description ?? "")?.[1];
-    if (tag && wiseActivityConflictKey(tag) === row.id) {
-      tagged.push(tx);
-    } else if (tx.accounts_dimensions_id === bank.id &&
-        !/^WISE:(?:CARD_TRANSACTION|TRANSFER)-[1-9]\d{0,18} (?:.* )?\[source_direction=(?:IN|OUT)\]$/.test(tx.description ?? "") &&
-        Math.abs(Date.parse(tx.date) - Date.parse(date)) <= 86_400_000 &&
-        [tx.amount, tx.base_amount].some(n => n !== undefined && Math.round(n * 100) === Math.round(row.sourceAmount * 100))) return true;
-  }
+  const tagged = transactions.filter(tx => activityTagKey(tx) === row.id);
   if (!tagged.length) return false;
   const first = (tx: Transaction) => tx.description?.split(" ", 1)[0];
   const main = tagged.filter(tx => first(tx) === `WISE:${row.id}`);
@@ -480,7 +524,16 @@ async function lookupPaymentClient(api: ApiContext, name: string, activityClient
       (identity !== "" && companyIdentityKey(c.name) === identity));
     if (exact.length > 1) return { ambiguous: true };
     selected = exact[0];
-    if (!selected) return live.filter(c => c.name.toLowerCase().includes(lower)).length > 1 ? { ambiguous: true } : {};
+    if (!selected) {
+      // Substring hits are weak evidence. A name under 4 letters or digits
+      // (e.g. "X") counts only as a whole word, else no client. Several weak
+      // hits flag the row ambiguous without a client but never hold it.
+      const words = (text: string) => text.normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+      const own = words(name);
+      const weak = live.filter(c => own.join("").length >= 4 ? c.name.toLowerCase().includes(lower)
+        : own.length > 0 && words(c.name).some((_word, start, all) => own.every((word, offset) => all[start + offset] === word)));
+      return weak.length > 1 ? { ambiguous: true, weak: true } : {};
+    }
     // Never strip a contradictory legal form to establish identity. Without
     // a stated form, keep the original substring requirement as well.
     if (identity ? companyIdentityKey(selected.name) !== identity : !selected.name.toLowerCase().includes(lower)) {
@@ -555,6 +608,9 @@ async function runWiseImport(
           (r.reviewedFx !== undefined && (!r.id.startsWith("CARD_TRANSACTION-") || r.direction !== "OUT" ||
             !/^[A-Z]{3}$/.test(r.reviewedFx.currency) || r.reviewedFx.currency === "EUR" ||
             !/^(?:0|[1-9]\d{0,9})\.\d{2}$/.test(r.reviewedFx.amount) || r.reviewedFx.amount === "0.00")) ||
+          (r.reviewedNotDuplicateOf !== undefined && (!r.reviewedNotDuplicateOf.length ||
+            r.reviewedNotDuplicateOf.some(id => !isPositiveSafeInteger(id)) ||
+            new Set(r.reviewedNotDuplicateOf).size !== r.reviewedNotDuplicateOf.length)) ||
           (isWiseTransferCandidate(r) && !not_own_transfer_ids?.includes(r.id)))) {
       return { ok: false, failure: { kind: "wise_activity_review_required" } };
     }
@@ -756,6 +812,11 @@ async function runWiseImport(
       if (activityConflict(row, existingTx, wiseBank, journalSnapshot)) {
         return activityHold(row.rowIndex, "a conflicting or similar ledger transaction");
       }
+      // The owner's not_duplicate_of releases only the rows it names, every one of them.
+      const lookalikes = manualLookalikes(row, existingTx, wiseBank);
+      if (lookalikes.some(tx => tx.id === undefined || !row.reviewedNotDuplicateOf?.includes(tx.id))) {
+        return manualDuplicateHold(row, lookalikes);
+      }
     }
     // activityConflict proved the CSV principal + fee equal this EUR debit.
     const csvFeePair = (row: WiseRow) => !!row.reviewedFx && existingTx.some(tx => tx.description?.split(" ", 1)[0] === `WISE:FEE:${row.id}`);
@@ -952,7 +1013,7 @@ async function runWiseImport(
       resolution = await lookupPaymentClient(api, name, activityClients);
       clientResolutionsByName.set(cacheKey, resolution);
     }
-    if (activity && resolution.ambiguous) {
+    if (activity && resolution.ambiguous && !resolution.weak) {
       return activityHold(row.rowIndex, "ambiguous client identity");
     }
     // No exact-name client (and no exact-name ambiguity): an outgoing card row

@@ -44,6 +44,10 @@ export const activitySchema = z.object({
       foreign_card_payment_settled_in_eur: z.boolean().optional(),
       foreign_amount: z.string().max(32).optional(),
       foreign_currency: z.string().max(3).optional(),
+      // Untagged ledger transaction IDs the owner confirmed are a different
+      // payment, releasing wise_possible_manual_duplicate for exactly those.
+      not_duplicate_of: z.array(z.number().int().positive().max(Number.MAX_SAFE_INTEGER)).min(1).max(20)
+        .refine(ids => new Set(ids).size === ids.length).optional(),
     }).strict().optional(),
   }).strict()).min(1).max(40),
 }).strict();
@@ -149,6 +153,7 @@ function classify(input: ActivityInput, activity: Activity, index: number, today
     sourceFeeAmount: 0, targetFeeAmount: 0, sourceFeeCurrency: "EUR", targetFeeCurrency: "EUR",
     exchangeRate: 1, reference: "", note: "", category: "",
     ...(foreign ? { reviewedFx: foreign.fx } : {}),
+    ...(verified.not_duplicate_of ? { reviewedNotDuplicateOf: [...verified.not_duplicate_of].sort((a, b) => a - b) } : {}),
   };
 }
 
