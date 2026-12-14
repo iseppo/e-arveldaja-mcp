@@ -1094,6 +1094,26 @@ describe("structured JSON-compatible inputs", () => {
     expect(api.transactions.confirm).toHaveBeenCalledWith(1, distributions, expect.objectContaining({ camtReviewDigest: params.camt_review_digest }));
   });
 
+  it.each([
+    ["one registration journal", [{ id: 30208904, operation_type: "TRANSACTION", operations_id: 1, registered: true }], 30208904],
+    ["none registered", [{ id: 30208904, operation_type: "TRANSACTION", operations_id: 1, registered: false }], undefined],
+    ["two candidates", [1, 2].map(id => ({ id, operation_type: "TRANSACTION", operations_id: 1, registered: true })), undefined],
+  ] as const)("I1: returns registration_journal_id for an account distribution — %s", async (_label, journals, expected) => {
+    const listAll = vi.fn().mockResolvedValue(journals);
+    const { handler } = getCrudToolHarness("confirm_transaction", {
+      transactions: {
+        get: vi.fn().mockResolvedValue({ id: 1, status: "CONFIRMED", date: "2026-12-10" }),
+        confirm: vi.fn().mockResolvedValue({ code: 0, messages: ["Outgoing payment has been confirmed."] }),
+      },
+      journals: { listAll },
+      readonly: { getAccounts: vi.fn().mockResolvedValue([{ id: 5120, is_valid: true }]) },
+    });
+    const result = await handler({ id: 1, distributions: [{ related_table: "accounts", related_id: 5120, amount: 25 }] }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBeUndefined();
+    expect(listAll).toHaveBeenCalledWith({ start_date: "2026-12-10", end_date: "2026-12-10" });
+    expect((parseMcpResponse(result.content[0]!.text) as Record<string, unknown>).registration_journal_id).toBe(expected);
+  });
+
   it("confirm_transaction returns the equity refusal and passes the owner's acknowledgement (A2)", async () => {
     const refusal = { error: "Dividend exceeds retained earnings", category: "dividend_exceeds_retained_earnings" };
     const confirm = vi.fn().mockRejectedValueOnce(new ProtectedEquityDistributionError(refusal))
