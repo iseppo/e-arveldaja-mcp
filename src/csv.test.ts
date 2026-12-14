@@ -61,6 +61,11 @@ describe("parseCSV strict syntax", () => {
     expect(() => parseCSV('a,b\n1,"2\n3,4\n')).toThrow(/line 2: unterminated quoted field/);
   });
 
+  it("accepts spaces or tabs before an opening quote (R1-A4)", () => {
+    expect(parseCSV('a,b\n1, "x,y"\n2,\t"z"')).toEqual([["a", "b"], ["1", "x,y"], ["2", "z"]]);
+    expect(() => parseCSV('a,b\n1, x"y"')).toThrow(/quote inside an unquoted field/);
+  });
+
   it("rejects a quote inside an unquoted field", () => {
     expect(() => parseCSV("a,b\n1,2\"3\"")).toThrow(/CSV syntax error at line 2: quote inside an unquoted field/);
   });
