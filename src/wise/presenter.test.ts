@@ -186,7 +186,7 @@ describe("renderWiseImportCompact", () => {
     data.foreignInvoiceNotes = [presentWiseForeignInvoiceNote({
       row_index: 0, wise_id: "WISE-0", invoice_id: 700, invoice_number: "USD-700", invoice_currency: "USD",
       invoice_gross: 20, source_amount_eur: 17.07, current_base_gross: 17.1,
-    })];
+    }, true)];
     const { summary } = renderWiseImportCompact({ data });
     const warning = summary.warnings?.find(w => w.code === "wise_foreign_invoice_fx_at_reconciliation");
     expect(warning?.item_id).toBe("WISE-0");

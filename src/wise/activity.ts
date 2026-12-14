@@ -74,7 +74,8 @@ function displayAmount(display: string, direction: "IN" | "OUT"): ReviewedFx | u
   const match = direction === "IN" ? /^<positive>\+ ([\d,.]+) ([A-Z]{3})<\/positive>$/.exec(display)
     : /^([\d,.]+) ([A-Z]{3})$/.exec(display);
   const amount = match && /^(0|[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)(?:\.(\d{1,2}))?$/.exec(match[1]!);
-  return amount ? { currency: match[2]!, amount: amount[1]!.replaceAll(",", "") + "." + (amount[2] ?? "").padEnd(2, "0") } : undefined;
+  // At most 10 integer digits, as for the verified EUR amount and reviewedFx.
+  return amount && amount[1]!.replaceAll(",", "").length <= 10 ? { currency: match[2]!, amount: amount[1]!.replaceAll(",", "") + "." + (amount[2] ?? "").padEnd(2, "0") } : undefined;
 }
 
 function matchesAmount(display: string, direction: "IN" | "OUT", verified: string): boolean {

@@ -168,6 +168,23 @@ export const CAMT_LEGACY_AMOUNT_MISMATCH = "camt_legacy_amount_mismatch";
 export const LHV_CURRENCY_MISMATCH = "lhv_currency_mismatch";
 /** An LHV MCP row whose bank reference names a stored LHV row of another amount, currency or date. */
 export const LHV_BOOKED_ROW_MISMATCH = "lhv_booked_row_mismatch";
+
+/**
+ * Stored LHV rows on the dimension whose marker carries this LHV entry's bank
+ * reference but another amount, currency or date (`lhv_booked_row_mismatch`).
+ * Shared by the projection and the executor's under-lock recheck.
+ */
+export function lhvBookedRowMismatches(
+  entry: Pick<ParsedCamtEntry, "source" | "bank_reference" | "amount" | "currency" | "date">,
+  rows: readonly Transaction[],
+  accountsDimensionsId: number,
+): Transaction[] {
+  if (entry.source !== "lhv" || entry.bank_reference === undefined) return [];
+  return rows.filter(row => row.id !== undefined && row.accounts_dimensions_id === accountsDimensionsId && !row.is_deleted &&
+    transactionStatementSource(row) === "lhv" &&
+    normalizeOptionalReference(extractCamtDescriptionMetadata(row.description).bank_ref_number ?? undefined) === entry.bank_reference &&
+    (centsKey(row.amount) !== centsKey(entry.amount) || (row.cl_currencies_id ?? "EUR") !== entry.currency || row.date !== entry.date));
+}
 /** Skip codes of rows held for review: neither created nor skipped as duplicates. */
 export const CAMT_HOLD_SKIP_CODES: readonly string[] = [
   CAMT_CLIENT_CODE_AMBIGUOUS,
@@ -582,12 +599,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // that row holds another amount, currency or date (edited, or created
     // from a statement that changed; an edit can also void its signature), is
     // neither skipped nor created: review.
-    const changedRows = entry.source === "lhv" && entry.bank_reference !== undefined
-      ? existingTransactions.filter(row => row.id !== undefined && row.accounts_dimensions_id === accountsDimensionsId && !row.is_deleted &&
-        transactionStatementSource(row) === "lhv" &&
-        normalizeOptionalReference(extractCamtDescriptionMetadata(row.description).bank_ref_number ?? undefined) === entry.bank_reference &&
-        (centsKey(row.amount) !== centsKey(entry.amount) || (row.cl_currencies_id ?? "EUR") !== entry.currency || row.date !== entry.date))
-      : [];
+    const changedRows = lhvBookedRowMismatches(entry, existingTransactions, accountsDimensionsId);
     if (changedRows.length > 0) {
       const ids = changedRows.map(row => row.id!).sort((left, right) => left - right);
       skipped.push({

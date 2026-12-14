@@ -244,6 +244,13 @@ export function collectExactMatchCandidates(
   threshold: number,
   consumedInvoiceKeys: Set<string>,
   unverifiedMarkerMatches?: string[],
+  /**
+   * Receives the invoices that reached the threshold only through an
+   * owner-reviewed foreign amount (`exact_foreign_amount`). They are never
+   * admitted by score: the guarded foreign_amount_exact rule (date window,
+   * rival payments, draft competitors, min_confidence opt-out) decides them.
+   */
+  foreignAmountMatches?: Array<{ type: MatchCandidate["type"]; id: number }>,
 ): MatchCandidate[] {
   const candidates: MatchCandidate[] = [];
   const { allowSaleInvoices, allowPurchaseInvoices } = getInvoiceMatchEligibility(tx);
@@ -257,6 +264,10 @@ export function collectExactMatchCandidates(
       const { confidence, reasons } = matchScore(tx, inv, tx.amount);
       const byRule = confidence < threshold && refRuleApplies &&
         isRefNumberExactMatch(tx, inv, "sale_invoice", reasons, saleIndex, purchaseIndex, unverifiedMarkerMatches);
+      if (reasons.includes(EXACT_FOREIGN_AMOUNT)) {
+        if (confidence >= threshold || byRule) foreignAmountMatches?.push({ type: "sale_invoice", id: inv.id! });
+        continue;
+      }
       if (confidence >= threshold || byRule) {
         candidates.push({
           type: "sale_invoice", id: inv.id!, number: saleInvoiceNumber(inv),
@@ -275,6 +286,10 @@ export function collectExactMatchCandidates(
       const { confidence, reasons } = matchScore(tx, inv, tx.amount);
       const byRule = confidence < threshold && refRuleApplies &&
         isRefNumberExactMatch(tx, inv, "purchase_invoice", reasons, saleIndex, purchaseIndex, unverifiedMarkerMatches);
+      if (reasons.includes(EXACT_FOREIGN_AMOUNT)) {
+        if (confidence >= threshold || byRule) foreignAmountMatches?.push({ type: "purchase_invoice", id: inv.id! });
+        continue;
+      }
       if (confidence >= threshold || byRule) {
         candidates.push({
           type: "purchase_invoice", id: inv.id!, number: inv.number ?? "",
@@ -355,7 +370,8 @@ export function computeExactMatchProjection(
       continue;
     }
     const unverifiedMarkerMatches: string[] = [];
-    let candidates = collectExactMatchCandidates(tx, saleIndex, purchaseIndex, threshold, consumedInvoiceKeys, unverifiedMarkerMatches);
+    const foreignAmountMatches: Array<{ type: MatchCandidate["type"]; id: number }> = [];
+    let candidates = collectExactMatchCandidates(tx, saleIndex, purchaseIndex, threshold, consumedInvoiceKeys, unverifiedMarkerMatches, foreignAmountMatches);
     if (candidates.length === 0 && unverifiedMarkerMatches.length > 0) {
       skipped.push({
         transaction_id: tx.id,
@@ -498,8 +514,13 @@ export function computeExactMatchProjection(
         }
       }
     }
-    if (candidates.length > 1) {
-      skipped.push({ transaction_id: tx.id, reason: ambiguousInvoiceCandidatesReason(candidates) });
+    // An invoice that qualified only by its foreign amount still competes with
+    // a candidate admitted otherwise: fail closed rather than pick one.
+    const foreignCompetitors = candidates.length > 0
+      ? foreignAmountMatches.filter(other => !candidates.some(c => c.type === other.type && c.id === other.id))
+      : [];
+    if (candidates.length > 1 || foreignCompetitors.length > 0) {
+      skipped.push({ transaction_id: tx.id, reason: ambiguousInvoiceCandidatesReason([...candidates, ...foreignCompetitors]) });
       continue;
     }
     if (candidates.length === 0 && namedNumbers.size > 1) {
@@ -595,7 +616,11 @@ export function computeExactMatchProjection(
     let fxDifference: ExactConfirmFxDifference | undefined;
     if (match.match_reasons.includes(EXACT_FOREIGN_AMOUNT)) {
       const plan = invoice !== undefined && match.type === "purchase_invoice" ? planFxSettlement(tx, invoice) : undefined;
-      const hold = plan === undefined ? "the payment's foreign amount cannot be proven to settle it in full"
+      // Only the guarded foreign_amount_exact rule above may settle a foreign
+      // invoice by its foreign amount; any other admission is held.
+      const hold = match.auto_confirm_rule !== "foreign_amount_exact"
+        ? "it was not selected by the foreign_amount_exact rule (date window, rival payments and competing invoices unchecked)"
+        : plan === undefined ? "the payment's foreign amount cannot be proven to settle it in full"
         : plan.kind === "hold" ? plan.reason
         : plan.kind === "line" && (fxAccount === undefined || fxAccount.problem !== undefined)
           ? `it needs a ${plan.difference.toFixed(2)} EUR exchange-${plan.direction} line (exchange difference incl. Wise fee) and ${fxAccount?.problem ?? "the FX account could not be read"}`

@@ -15,10 +15,13 @@ describe("ECB rate check of a foreign-currency purchase invoice", () => {
       code: "invoice_rate_differs_from_ecb", currency: "USD", invoice_date: "2026-11-04",
       current_rate: 1, ecb_rate: 1.16, ecb_rate_date: "2026-11-04",
       current_base_gross_price: 122, ecb_base_gross_price: 105.17, base_gross_effect_eur: -16.83,
-      current_base_vat_price: 22, ecb_base_vat_price: 18.97,
-      proposed_correction: { currency_rate: 1.16, base_net_price: 86.21, base_vat_price: 18.97, base_gross_price: 105.17 },
+      current_base_vat_price: 22, ecb_base_vat_price: 18.96,
+      proposed_correction: { currency_rate: 1.16, base_net_price: 86.21, base_vat_price: 18.96, base_gross_price: 105.17 },
       applied: false,
     });
+    // Net + VAT add up to the gross to the cent, so update_purchase_invoice accepts the correction (Neon #3).
+    const { base_net_price, base_vat_price, base_gross_price } = check.finding.proposed_correction;
+    expect(Math.round((base_net_price! + base_vat_price!) * 100)).toBe(Math.round(base_gross_price * 100));
     expect(check.finding.message).toMatch(/rate 1 USD per EUR differs from the ECB rate 1\.1600 .*not applied.*tax point is another date/s);
   });
 

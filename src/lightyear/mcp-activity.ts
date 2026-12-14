@@ -106,6 +106,8 @@ function readActivity(input: unknown) {
   let ignored = 0, later = 0, before = 0, last = Infinity;
   /** Month form: orders filled before the month but booked in it (not in this draft; see earlyOrders). */
   const earlyOrders: Array<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string; ccy: string; cents: number }> = [];
+  /** Month form: income dated before the month but booked in it (not in this month's income; see book_lightyear_distributions). */
+  const earlyIncome: Array<{ reference: string; date: string; type: string; ccy: string; cents: number; ticker: string; isin: string }> = [];
   for (const [index,p] of data.pages.entries()) {
     const page = pageSchema.parse(p.response);
     requireEvidence(index === p.page && page.hasMore === (index < data.pages.length - 1) &&
@@ -143,6 +145,13 @@ function readActivity(input: unknown) {
           earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(), date: effective,
             side: execution.side === "BUY" ? "Buy" : "Sell", quantity: execution.filledQuantity,
             ticker: security?.success ? security.data.symbol : "", ccy: i.amount.currency, cents: amount });
+        } else if (effective < from && i.amount?.currency === "EUR" && ["DIVIDEND", "INTEREST", "REWARD"].includes(i.type)) {
+          // EUR only: non-EUR MCP income is held per row and booked from the CSV.
+          const amount = cents(i.amount, "EUR");
+          const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
+          earlyIncome.push({ reference: (i.type === "REWARD" ? "RW" : "IN") + "-MCP-" + identity("EUR", amount).slice(0,32).toUpperCase(),
+            date: effective, type: i.type, ccy: "EUR", cents: amount,
+            ticker: security?.success ? security.data.symbol : "", isin: security?.success ? security.data.isin : "" });
         }
         continue;
       }
@@ -249,7 +258,7 @@ function readActivity(input: unknown) {
           ? "USD cash-fund movement. The USD pool is not booked from Lightyear MCP activity. Use the Account Statement CSV for it."
           : `Non-EUR trade without one exact conversion within ${FUNDING_WINDOW_SECONDS} seconds. It may be paid from or into USD held at Lightyear. Use the Account Statement CSV for it.`)
         : "Currency conversion without a matching trade (USD pool). Use the Account Statement CSV for it." }));
-  return { rows, perTradeRows, perTradeHeld, earlyOrders, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  return { rows, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored,

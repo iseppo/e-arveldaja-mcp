@@ -97,7 +97,10 @@ export async function checkInvoiceEcbRate(input: InvoiceRateCheckInput, deps: Ra
 
   const ecbGross = quotedEuroAmount(input.gross_price, ecb)!;
   const ecbNet = finite(input.net_price) ? quotedEuroAmount(input.net_price, ecb) : undefined;
-  const ecbVat = finite(input.vat_price) ? quotedEuroAmount(input.vat_price, ecb) : undefined;
+  // Like resolvePurchaseInvoiceTotals: with a net, the EUR VAT is gross − net so the trio adds up to the cent.
+  const ecbVat = !finite(input.vat_price) ? undefined
+    : ecbNet !== undefined ? roundMoney(ecbGross - ecbNet)
+    : quotedEuroAmount(input.vat_price, ecb);
   const currentGross = eurAt(input.gross_price, rate, input.base_gross_price);
   const currentVat = eurAt(input.vat_price, rate, input.base_vat_price);
   const grossEffect = currentGross !== undefined ? roundMoney(ecbGross - currentGross) : undefined;

@@ -204,7 +204,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
 Check `result.execution.held` for each row's `skip_code` or `review_note`.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
-- rows held by the cross-source checks, not created (`cross_source_balance_gate` with its difference, `cross_source_possible_duplicate` with the transaction it may duplicate, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`, `lhv_currency_mismatch`)
+- rows held by the cross-source checks, not created (`cross_source_balance_gate` with its difference, `cross_source_possible_duplicate` with the transaction it may duplicate, `cross_source_ambiguous`, `camt_split_entry_day`, `camt_booking_date_mismatch`, `provisional_day`, `write_outcome_pending`, `lhv_currency_mismatch`, `lhv_booked_row_mismatch` with the transaction that carries the row's bank reference)
 - unsplit entries and existing allocations that need review (`camt_unsplit_entry`, `camt_legacy_amount_mismatch`, `camt_allocation_unverified`). These rows create no new transaction. Compare the individual amounts and directions with the statement and any listed transactions before confirmation. Do not book a covered payment again.
 - the closing-balance check result when it warns (<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
@@ -226,7 +226,7 @@ If the user does not explicitly approve, stop. The plan handle is not approval â
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
-Call `process_bank_input` again with `mode: "execute"`, the same `file_ref` or `file_path`, the same `accounts_dimensions_id` as the reviewed preview (omit it again if the tool resolved it automatically), the same `date_from`, `date_to` and `skip_inter_account_legs`, and `plan_handle`: the `summary.plan_handle` from the reviewed preview (required; consumed once).
+Call `process_bank_input` again with `mode: "execute"`, the same `file_ref` or `file_path`, the same `accounts_dimensions_id` as the reviewed preview (omit it again if the tool resolved it automatically), the same `date_from`, `date_to` and `skip_inter_account_legs`, for an LHV MCP statement the same `statement_period` object (including any `provisional_row_ids`), and `plan_handle`: the `summary.plan_handle` from the reviewed preview (required; consumed once).
 
 If execute returns `plan_drift`, `plan_handle_required`, or another `plan_*` error, nothing was created: re-run `mode: "prepare"` to review a fresh plan and get a new handle. Compare all effects with the existing approval and obtain approval for any changed or newly exposed effects.
 
@@ -235,7 +235,7 @@ Report from the executed `summary`: `summary.counts` created / skipped / errors,
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
-Call `process_camt053` again with `mode: "execute"`, the same `file_ref` or `file_path`, the same `accounts_dimensions_id`, the same `date_from`, `date_to` and `skip_inter_account_legs`, and `plan_handle`: the `result.plan_handle` from the reviewed dry run (required; consumed once).
+Call `process_camt053` again with `mode: "execute"`, the same `file_ref` or `file_path`, the same `accounts_dimensions_id`, the same `date_from`, `date_to` and `skip_inter_account_legs`, for an LHV MCP statement the same `statement_period` object (including any `provisional_row_ids`), and `plan_handle`: the `result.plan_handle` from the reviewed dry run (required; consumed once).
 
 If execute returns `plan_drift`, `plan_handle_required`, or another `plan_*` error, nothing was created: re-run `mode: "dry_run"` to review a fresh plan and get a new handle. Compare all effects with the existing approval and obtain approval for any changed or newly exposed effects.
 

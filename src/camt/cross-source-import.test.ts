@@ -1813,6 +1813,27 @@ describe("statement_period.provisional_row_ids: an outgoing payment of today, cr
     expect(summary).toContain("LHVT501 was listed in provisional_row_ids and approved but was not written");
   });
 
+  it("a stored LHV row taking a listed row's bank reference with another amount during the run stops it (Neon #2)", async () => {
+    // The marker text an import of LHVT502 writes, from a separate ledger.
+    const other = setup();
+    expect((await other.importOnce(todayStatement([OTHER_OUT]), withIds(DAY, ["502"]))).created).toBe(1);
+    const markerOf502 = String(other.ledger[0]!.description);
+
+    const env = setup();
+    const statement = todayStatement([PAID, OTHER_OUT]);
+    const dry = await env.dryRun(statement, withIds(DAY, ["501", "502"]));
+    // Right after LHVT501 is written, another writer stores LHVT502 at 9.50 instead of 9.90.
+    env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+      const id = env.land(payload);
+      env.land({ accounts_dimensions_id: DIMENSION, date: TODAY, amount: 9.5, cl_currencies_id: "EUR", description: markerOf502 });
+      return { code: 200, created_object_id: id, messages: [] };
+    });
+    const executed = await env.execute(statement, withIds(DAY, ["501", "502"]), dry.payload.result.plan_handle!);
+    expect(env.api.transactions.create).toHaveBeenCalledTimes(1);
+    expect(env.ledger).toHaveLength(2);
+    expect(executed.text).toContain("lhv_booked_row_mismatch");
+  });
+
   it("without the opt-in the same row is held (unchanged)", async () => {
     const env = setup();
     const outcome = await env.importOnce(todayStatement([PAID]), DAY);
