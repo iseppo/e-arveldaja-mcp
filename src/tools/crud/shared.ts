@@ -114,6 +114,9 @@ export function requireNumericFields(items: Record<string, unknown>[], label: st
   });
 }
 
+/** ISO 4217 currencies whose minor unit has three decimals. */
+const THREE_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set(["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"]);
+
 export function parsePostings(input: unknown, journalCurrency?: string | null): Posting[] {
   const postings = parseJsonObjectArray(input, "postings");
   requireFields(postings, "postings", ["accounts_id", "type", "amount"]);
@@ -128,16 +131,16 @@ export function parsePostings(input: unknown, journalCurrency?: string | null): 
       throw new Error(`"postings" item ${index + 1} has invalid type "${String(posting.type)}" (expected "D" or "C")`);
     }
     // EUR ledger amounts are whole cents; a sub-cent amount is refused, never
-    // silently rounded, so the caller decides which cent the line gets. A
-    // foreign amount may carry the currency's third decimal (KWD, BHD, ...);
-    // its EUR side (base_amount) is still whole cents.
+    // silently rounded, so the caller decides which cent the line gets. An
+    // amount in a currency with a three-decimal minor unit (KWD, BHD, ...) may
+    // carry the third decimal; its EUR side (base_amount) is still whole cents.
     const currency = typeof posting.cl_currencies_id === "string" && posting.cl_currencies_id.trim()
       ? posting.cl_currencies_id : journalCurrency ?? "EUR";
-    const foreign = currency.trim().toUpperCase() !== "EUR";
+    const threeDecimals = THREE_DECIMAL_CURRENCIES.has(currency.trim().toUpperCase());
     for (const field of ["amount", "base_amount"] as const) {
       const value = posting[field];
       if (typeof value !== "number") continue;
-      const decimals = field === "amount" && foreign ? 3 : 2;
+      const decimals = field === "amount" && threeDecimals ? 3 : 2;
       const scale = 10 ** decimals;
       const scaled = Math.round(value * scale);
       if (!Number.isSafeInteger(scaled)) {
@@ -145,7 +148,7 @@ export function parsePostings(input: unknown, journalCurrency?: string | null): 
       }
       if (Math.abs(value * scale - scaled) > 1e-4) {
         throw new Error(decimals === 2
-          ? `"postings" item ${index + 1} field "${field}" has more than 2 decimals (${value}). ${field === "amount" ? "EUR postings" : "EUR amounts (base_amount)"} are booked in whole cents: round it and keep debits equal to credits.`
+          ? `"postings" item ${index + 1} field "${field}" has more than 2 decimals (${value}). ${field === "base_amount" ? "EUR amounts (base_amount)" : currency.trim().toUpperCase() === "EUR" ? "EUR postings" : `${currency.trim().toUpperCase()} postings`} are booked in whole cents: round it and keep debits equal to credits.`
           : `"postings" item ${index + 1} field "amount" has more than 3 decimals (${value}) for currency ${currency.trim().toUpperCase()}.`);
       }
       // Stored canonical: float noise such as 0.30000000000000004 is sent as 0.3.
@@ -157,21 +160,25 @@ export function parsePostings(input: unknown, journalCurrency?: string | null): 
 }
 
 /**
- * Debit total must equal credit total (to the cent) in EUR ledger amounts
- * (`base_amount ?? amount`, as the balance computations use), so a
- * mixed-currency journal balances on its EUR side. Returns an error string,
- * or undefined when balanced.
+ * Debit total must equal credit total in EUR ledger amounts (`base_amount ??
+ * amount`, as the balance computations use), so a mixed-currency journal
+ * balances on its EUR side. Compared exactly in thousandths: an amount
+ * without base_amount keeps its third decimal (a three-decimal currency),
+ * never rounded to cents. Returns an error string, or undefined when balanced.
  */
 export function validatePostingsBalanced(postings: Posting[]): string | undefined {
-  let debitCents = 0;
-  let creditCents = 0;
+  let debitMills = 0;
+  let creditMills = 0;
   for (const posting of postings) {
-    const cents = toCents(posting.base_amount ?? posting.amount);
-    if (posting.type === "D") debitCents += cents;
-    else creditCents += cents;
+    const mills = posting.base_amount !== undefined && posting.base_amount !== null
+      ? toCents(posting.base_amount) * 10
+      : Math.round(posting.amount * 1000);
+    if (posting.type === "D") debitMills += mills;
+    else creditMills += mills;
   }
-  if (debitCents === creditCents) return undefined;
-  return `Postings are unbalanced: debit ${(debitCents / 100).toFixed(2)} != credit ${(creditCents / 100).toFixed(2)}.`;
+  if (debitMills === creditMills) return undefined;
+  const digits = debitMills % 10 === 0 && creditMills % 10 === 0 ? 2 : 3;
+  return `Postings are unbalanced: debit ${(debitMills / 1000).toFixed(digits)} != credit ${(creditMills / 1000).toFixed(digits)}.`;
 }
 
 export function parseTransactionDistributions(input: unknown): TransactionDistribution[] {

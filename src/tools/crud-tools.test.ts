@@ -4701,9 +4701,26 @@ describe("create_journal remediation", () => {
     expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1e30 }])).toThrow(/field "amount" is out of range/);
     // A caller that bypasses parsePostings is still balanced on canonical cents.
     expect(validatePostingsBalanced([{ accounts_id: 4000, type: "D", amount: 1.005 } as never, { accounts_id: 1020, type: "C", amount: 1 } as never]))
-      .toMatch(/unbalanced: debit 1\.01 != credit 1\.00/);
+      .toMatch(/unbalanced: debit 1\.005 != credit 1\.000/);
     expect(validatePostingsBalanced([{ accounts_id: 4000, type: "D", amount: 0.1 + 0.2 } as never, { accounts_id: 1020, type: "C", amount: 0.3 } as never]))
       .toBeUndefined();
+  });
+
+  it("allows a third decimal only for three-decimal currencies and balances foreign amounts exactly (R2-O2)", async () => {
+    const { parsePostings, validatePostingsBalanced } = await import("./crud/shared.js");
+    expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1.004 }, { accounts_id: 1020, type: "C", amount: 1 }], "USD"))
+      .toThrow(/field "amount" has more than 2 decimals \(1\.004\)\. USD postings are booked in whole cents/);
+    expect(() => parsePostings([{ accounts_id: 4000, type: "D", amount: 1.004, cl_currencies_id: "USD" }])).toThrow(/more than 2 decimals/);
+    const kwd = (debit: number, credit: number) => validatePostingsBalanced(parsePostings([
+      { accounts_id: 4000, type: "D", amount: debit }, { accounts_id: 1020, type: "C", amount: credit },
+    ], "KWD"));
+    expect(kwd(1.005, 1.005)).toBeUndefined();
+    // Both round to 1.00 in cents, but are not equal.
+    expect(kwd(1.004, 1.001)).toMatch(/unbalanced: debit 1\.004 != credit 1\.001/);
+    // With EUR base amounts the EUR side decides.
+    expect(validatePostingsBalanced(parsePostings([
+      { accounts_id: 4000, type: "D", amount: 1.004, base_amount: 3.27 }, { accounts_id: 1020, type: "C", amount: 1.001, base_amount: 3.27 },
+    ], "KWD"))).toBeUndefined();
   });
 
   it("create_journal refuses a sub-cent posting before any write", async () => {
