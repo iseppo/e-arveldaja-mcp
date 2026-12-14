@@ -790,7 +790,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
 
       // Validate dimension requirements before hitting the API
       const { items, dimErrors, accounts } = await applyPurchaseVatDefaultsAndValidateDimensions(
-        api, purchaseArticles, rawItems, isVatReg, { allowNonDeductible: true },
+        api, purchaseArticles, rawItems, isVatReg, { allowNonDeductible: true, ...(params.gross_price !== undefined ? { grossPrice: params.gross_price } : {}) },
       );
       if (dimErrors.length > 0) {
         return toolError({ error: "Account validation failed", details: dimErrors } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);

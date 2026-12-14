@@ -173,7 +173,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       const purchaseArticles = await getPurchaseArticlesWithVat(api);
       // Validate dimension requirements before hitting the API
       const { items, dimErrors, accounts } = await applyPurchaseVatDefaultsAndValidateDimensions(
-        api, purchaseArticles, rawItems, isVatReg, { allowNonDeductible: true },
+        api, purchaseArticles, rawItems, isVatReg, { allowNonDeductible: true, grossPrice: params.gross_price },
       );
       if (dimErrors.length > 0) {
         return toolError({ error: "Account validation failed", details: dimErrors });
@@ -332,7 +332,9 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       const nonVatRefusal = refuseNonVatItemsWithVatFields(isVatReg, rawItems);
       if (nonVatRefusal) return nonVatRefusal;
       const purchaseArticles = await getPurchaseArticlesWithVat(api);
-      const { items, dimErrors } = await applyPurchaseVatDefaultsAndValidateDimensions(api, purchaseArticles, rawItems, isVatReg);
+      const draftGross = Object.hasOwn(parsed, "gross_price") ? parsed.gross_price : current.gross_price;
+      const { items, dimErrors } = await applyPurchaseVatDefaultsAndValidateDimensions(api, purchaseArticles, rawItems, isVatReg,
+        typeof draftGross === "number" ? { grossPrice: draftGross } : {});
       if (dimErrors.length > 0) {
         return toolError({ error: "Account validation failed", details: dimErrors });
       }

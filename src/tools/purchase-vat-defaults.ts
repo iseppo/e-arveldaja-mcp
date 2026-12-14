@@ -6,6 +6,7 @@ import { DEFAULT_VAT_ACCOUNT } from "../accounting-defaults.js";
 import { validateItemDimensions } from "../account-validation.js";
 import { toolError } from "../tool-error.js";
 import { parseVatRateDropdown, roundMoneyExact } from "../money.js";
+import { toCents } from "../money-cents.js";
 import { purchaseItemNet } from "../purchase-invoice-readback-numbers.js";
 import { classifyNonVatInvoiceForm, hasVatAccountFields, isNonDeductibleVatItem, normalizeVatRate } from "../purchase-invoice-policy.js";
 export {
@@ -190,7 +191,7 @@ export async function getPurchaseArticlesWithVat(api: ApiContext): Promise<Purch
  */
 function nonVatLineGross(
   rawItems: PurchaseInvoiceItem[],
-  options: { allowNonDeductible?: boolean },
+  options: { allowNonDeductible?: boolean; grossPrice?: number },
 ): { items: PurchaseInvoiceItem[]; error?: string } {
   if (rawItems.length < 2 || rawItems.some(item => item.project_no_vat_gross_price != null)) return { items: rawItems };
   if (options.allowNonDeductible === true && rawItems.some(isNonDeductibleVatItem)) return { items: rawItems };
@@ -208,6 +209,17 @@ function nonVatLineGross(
     const net = purchaseItemNet(item);
     if (net === undefined) return { items: rawItems, error: "A line of this non-VAT invoice has no net amount, so its gross cannot be set from its VAT rate. Give every line its gross in project_no_vat_gross_price." };
     items.push({ ...item, project_no_vat_gross_price: roundMoneyExact([net, 100 + rates[index]!], [100]) });
+  }
+  // The lines' gross, each rounded on its own, can miss the invoice gross by
+  // rounding: up to one cent per line goes on the last line; more is refused.
+  if (options.grossPrice !== undefined && Number.isFinite(options.grossPrice)) {
+    const lineCents = items.reduce((sum, item) => sum + toCents(item.project_no_vat_gross_price!), 0);
+    const residue = toCents(options.grossPrice) - lineCents;
+    if (Math.abs(residue) > items.length) {
+      return { items: rawItems, error: `The lines' gross from their own VAT rates (${(lineCents / 100).toFixed(2)}) differs from the invoice gross_price ${options.grossPrice} by more than one cent per line. Give every line its gross in project_no_vat_gross_price.` };
+    }
+    const last = items[items.length - 1]!;
+    items[items.length - 1] = { ...last, project_no_vat_gross_price: (toCents(last.project_no_vat_gross_price!) + residue) / 100 };
   }
   return { items };
 }
@@ -292,7 +304,8 @@ export async function applyPurchaseVatDefaultsAndValidateDimensions(
   purchaseArticles: PurchaseArticleWithVat[],
   rawItems: PurchaseInvoiceItem[],
   isVatRegistered: boolean,
-  options: { allowNonDeductible?: boolean } = {},
+  /** grossPrice: the invoice gross, which a non-VAT invoice's per-line gross must add up to. */
+  options: { allowNonDeductible?: boolean; grossPrice?: number } = {},
 ): Promise<{ items: PurchaseInvoiceItem[]; dimErrors: string[]; accounts: Account[] }> {
   const lineGross = isVatRegistered ? { items: rawItems } : nonVatLineGross(rawItems, options);
   const items = lineGross.items.map(item => applyPurchaseVatDefaults(purchaseArticles, item, isVatRegistered, options));

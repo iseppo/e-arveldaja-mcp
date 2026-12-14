@@ -122,6 +122,21 @@ describe("applyPurchaseVatDefaultsAndValidateDimensions", () => {
     expect(partial.dimErrors).toEqual([expect.stringContaining("project_no_vat_gross_price")]);
   });
 
+  it("non-VAT per-line gross: up to one cent per line of rounding goes on the last line; more is refused (R2-O3)", async () => {
+    const line = (net: number, rate: string) => ({ custom_title: "x", purchase_accounts_id: 5230, total_net_price: net, vat_rate_dropdown: rate }) as PurchaseInvoiceItem;
+    const lines = [line(10.03, "24"), line(10.05, "9")]; // 12.4372 → 12.44, 10.9545 → 10.95: 23.39
+    const run = (grossPrice: number) => applyPurchaseVatDefaultsAndValidateDimensions(api([{ id: 5230, is_valid: true }]), [], lines, false, { grossPrice });
+    expect((await run(23.39)).items.map(item => item.project_no_vat_gross_price)).toEqual([12.44, 10.95]);
+    // The document's gross 23.38 (rounded once on the total): the cent goes on the last line.
+    const adjusted = await run(23.38);
+    expect(adjusted.dimErrors).toEqual([]);
+    expect(adjusted.items.map(item => item.project_no_vat_gross_price)).toEqual([12.44, 10.94]);
+    expect((await run(23.37)).items.map(item => item.project_no_vat_gross_price)).toEqual([12.44, 10.93]);
+    // Three cents on two lines: refused with what to do.
+    const refused = await run(23.36);
+    expect(refused.dimErrors).toEqual([expect.stringMatching(/differs from the invoice gross_price 23\.36 by more than one cent per line\. Give every line its gross in project_no_vat_gross_price/)]);
+  });
+
   it("reports an unknown account by item position", async () => {
     const { dimErrors } = await applyPurchaseVatDefaultsAndValidateDimensions(
       api([]), [], [{ custom_title: "x", purchase_accounts_id: 99999, total_net_price: 5 } as PurchaseInvoiceItem], false,

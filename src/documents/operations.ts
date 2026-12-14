@@ -235,7 +235,7 @@ export async function computeEffectiveBooking(
     }
   }
   const { items, dimErrors, accounts } = await applyPurchaseVatDefaultsAndValidateDimensions(
-    api, purchaseArticles, rawItems, isVatReg, { allowNonDeductible: true },
+    api, purchaseArticles, rawItems, isVatReg, { allowNonDeductible: true, ...(booking.grossPrice !== undefined ? { grossPrice: booking.grossPrice } : {}) },
   );
   if (dimErrors.length > 0) {
     return fail("account_validation_failed", `Account validation failed: ${dimErrors.join("; ")}`, "never");
