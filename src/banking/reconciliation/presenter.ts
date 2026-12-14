@@ -102,6 +102,8 @@ export type RenderedFxDifference = {
   fx_distribution_amount: number;
   foreign_amount: number;
   foreign_currency: string;
+  /** The FX row includes the Wise card fee (not separated on the Wise draft). */
+  note: "exchange difference incl. Wise fee";
 };
 
 function renderFxDifference(fx: NonNullable<ExactMatchProjection["confirms"][number]["fxDifference"]>): RenderedFxDifference {
@@ -113,6 +115,7 @@ function renderFxDifference(fx: NonNullable<ExactMatchProjection["confirms"][num
     fx_distribution_amount: fx.distributionAmount,
     foreign_amount: fx.foreignAmount,
     foreign_currency: fx.foreignCurrency,
+    note: "exchange difference incl. Wise fee",
   };
 }
 
@@ -120,7 +123,7 @@ function fxDifferenceMessage(descriptor: ExactMatchProjection["confirms"][number
   const fx = descriptor.fxDifference!;
   return `Transaction ${descriptor.transactionId} (${descriptor.amount.toFixed(2)} ${descriptor.currency}, ${fx.foreignAmount.toFixed(2)} ${fx.foreignCurrency}) `
     + `${dryRun ? "would settle" : "settles"} ${descriptor.invoiceType} #${descriptor.invoiceId} in full: invoice row ${fx.invoiceAmount.toFixed(2)} EUR `
-    + `(the invoice's own EUR base; its rate is not changed) plus an exchange ${fx.direction} of ${fx.amount.toFixed(2)} EUR on account ${fx.accountsId}.`;
+    + `(the invoice's own EUR base; its rate is not changed) plus an exchange ${fx.direction} of ${fx.amount.toFixed(2)} EUR (exchange difference incl. Wise fee) on account ${fx.accountsId}.`;
 }
 
 /** A row partitioned out of the confirm set by block_on_duplicate. */

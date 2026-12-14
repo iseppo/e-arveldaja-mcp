@@ -141,33 +141,41 @@ describe("TransactionsApi.confirm", () => {
 
   // Exchange difference on a EUR payment of a 20 USD invoice booked at 18.52 EUR:
   // the invoice row is its base, the FX row the rest (negative = exchange gain).
-  it.each([
-    ["loss row", 18.64, "EUR", [18.52, 0.12], true],
-    ["gain row", 18.40, "EUR", [18.52, -0.12], true],
-    ["gain row not adding up", 18.40, "EUR", [18.52, -0.10], false],
-    ["two credit rows", 18.40, "EUR", [18.52, -0.06, -0.06], false],
-    ["gain row on a foreign bank row", 18.40, "GBP", [18.52, -0.12], false],
-  ] as const)("checks an FX %s with a foreign invoice allocation", async (_label, amount, currency, [invoiceRow, ...fxRows], allowed) => {
+  // A negative row is accepted only with the reconciliation executor's opt-in.
+  const usdInvoice = { id: 8, clients_id: 7, cl_currencies_id: "USD", currency_rate: 1.0799, gross_price: 20, base_gross_price: 18.52, payment_status: null };
+  const fxConfirm = (bank: Record<string, unknown>, invoice: Record<string, unknown>, rows: Array<{ related_table: string; related_id: number; amount: number }>, fxDifferenceAccountsId?: number) => {
     const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
-      ? { id: 1, amount, clients_id: 7, cl_currencies_id: currency }
-      : { id: 8, clients_id: 7, cl_currencies_id: "USD", currency_rate: 1.0799, gross_price: 20, base_gross_price: 18.52, payment_status: null } });
-    const call = new TransactionsApi(client).confirm(1, [
-      { related_table: "purchase_invoices", related_id: 8, amount: invoiceRow },
-      ...fxRows.map(fx => ({ related_table: "accounts", related_id: 8500, amount: fx })),
-    ]);
+      ? { id: 1, clients_id: 7, cl_currencies_id: "EUR", ...bank }
+      : { ...usdInvoice, id: Number(path.split("/").pop()), ...invoice } });
+    return { call: new TransactionsApi(client).confirm(1, rows, fxDifferenceAccountsId === undefined ? undefined : { fxDifferenceAccountsId }), patchCalls };
+  };
+  const inv = (amount: number, related_id = 8, related_table = "purchase_invoices") => ({ related_table, related_id, amount });
+  const fxRow = (amount: number, related_id = 8500) => ({ related_table: "accounts", related_id, amount });
+
+  it.each([
+    ["loss row (positive, no opt-in needed)", { amount: 18.64 }, {}, [inv(18.52), fxRow(0.12)], undefined, true],
+    ["gain row with the executor opt-in", { amount: 18.40 }, {}, [inv(18.52), fxRow(-0.12)], 8500, true],
+    ["gain row without the opt-in (confirm_transaction never sets it)", { amount: 18.40 }, {}, [inv(18.52), fxRow(-0.12)], undefined, false],
+    ["gain row not adding up", { amount: 18.40 }, {}, [inv(18.52), fxRow(-0.10)], 8500, false],
+    ["two credit rows", { amount: 18.40 }, {}, [inv(18.52), fxRow(-0.06), fxRow(-0.06)], 8500, false],
+    ["gain row on a foreign bank row", { amount: 18.40, cl_currencies_id: "GBP" }, {}, [inv(18.52), fxRow(-0.12)], 8500, false],
+    ["credit to a non-FX account", { amount: 18.40 }, {}, [inv(18.52), fxRow(-0.12, 4000)], 8500, false],
+    ["credit above the FX limit", { amount: 17.50 }, {}, [inv(18.52), fxRow(-1.02)], 8500, false],
+    ["invoice row below the base (not full settlement)", { amount: 18.30 }, {}, [inv(18.40), fxRow(-0.10)], 8500, false],
+    ["EUR invoice overpaid with a negative row", { amount: 100 }, { cl_currencies_id: "EUR", currency_rate: 1, gross_price: 130, base_gross_price: 130 }, [inv(130), fxRow(-30)], 8500, false],
+    ["EUR invoice overpaid within the limit", { amount: 99.5 }, { cl_currencies_id: "EUR", currency_rate: 1, gross_price: 100, base_gross_price: 100 }, [inv(100), fxRow(-0.5)], 8500, false],
+    ["negative row on a sale invoice", { amount: 18.40 }, {}, [inv(18.52, 8, "sale_invoices"), fxRow(-0.12)], 8500, false],
+    ["negative row with two invoices", { amount: 36.92 }, {}, [inv(18.52), inv(18.52, 9), fxRow(-0.12)], 8500, false],
+  ] as const)("checks an FX %s", async (_label, bank, invoice, rows, optIn, allowed) => {
+    const { call, patchCalls } = fxConfirm(bank, invoice, [...rows], optIn);
     if (allowed) await call;
     else await expect(call).rejects.toMatchObject({ category: "transaction_material_drift" });
     expect(patchCalls).toHaveLength(allowed ? 1 : 0);
   });
 
   it("refuses a negative invoice row even when the rows add up", async () => {
-    const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
-      ? { id: 1, amount: 18.40, clients_id: 7 }
-      : { id: 8, clients_id: 7, cl_currencies_id: "USD", currency_rate: 1.0799, gross_price: 20, base_gross_price: 18.52, payment_status: null } });
-    await expect(new TransactionsApi(client).confirm(1, [
-      { related_table: "accounts", related_id: 8500, amount: 18.52 },
-      { related_table: "purchase_invoices", related_id: 8, amount: -0.12 },
-    ])).rejects.toMatchObject({ category: "transaction_material_drift" });
+    const { call, patchCalls } = fxConfirm({ amount: 18.40 }, {}, [fxRow(18.52), inv(-0.12)], 8500);
+    await expect(call).rejects.toMatchObject({ category: "transaction_material_drift" });
     expect(patchCalls).toEqual([]);
   });
 

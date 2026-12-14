@@ -56,8 +56,9 @@ import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { countedNamedNumbers, describeInvoiceState, invoiceLabel, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, foreignSettlementOf, EXACT_FOREIGN_AMOUNT, type MatchCandidate } from "./match-score.js";
-import { fxAccountProblem, fxLineDistributionAmount, planFxSettlement } from "./fx-settlement.js";
+import { fxAccountProblem, fxInvoiceDateProblem, fxLineDistributionAmount, planFxSettlement, PURCHASE_PREPAYMENT_DAYS } from "./fx-settlement.js";
 import { resolveFxAccount } from "../../account-resolution.js";
+import { DEFAULT_FX_GAIN_ACCOUNT } from "../../accounting-defaults.js";
 import { resolveOneSidedTransferAmount, transactionCurrency } from "./amount-resolution.js";
 import {
   COUNTERPARTY_IBAN_NOT_REGISTERED,
@@ -208,9 +209,6 @@ const DOCUMENT_REFERENCE_CONFIDENCE_CAP = 85;
  * one) is capped here: below the 70 an exact amount plus a labelled number reaches, so the named invoice ranks first.
  */
 const CONTRADICTED_CONFIDENCE_CAP = 65;
-/** Live 2026-11-28 (NYT): the card is charged 1-4 days before the subscription invoice's date. Tie-break only. */
-const PURCHASE_PREPAYMENT_DAYS = 5;
-
 /** Days from an invoice date to the payment date (positive when the invoice is earlier); undefined if unreadable. */
 function signedDayGap(invoiceDate: string | undefined, paymentDate: string): number | undefined {
   const parse = (value: string | undefined) => (value && /^\d{4}-\d{2}-\d{2}/.test(value) ? Date.parse(`${value.slice(0, 10)}T00:00:00Z`) : NaN);
@@ -467,7 +465,9 @@ export async function runSuggestMatches(
       let fxHold: string | undefined;
       if (bestMatch.match_reasons.includes(EXACT_FOREIGN_AMOUNT)) {
         const invoice = bestMatch.type === "purchase_invoice" ? openPurchases.find(inv => inv.id === bestMatch.id) : undefined;
-        const plan = invoice === undefined ? undefined : planFxSettlement(tx, invoice);
+        const planned = invoice === undefined ? undefined : planFxSettlement(tx, invoice);
+        const dateProblem = planned !== undefined && planned.kind !== "hold" ? fxInvoiceDateProblem(invoice!.create_date, tx.date) : undefined;
+        const plan = dateProblem !== undefined ? { kind: "hold" as const, reason: dateProblem } : planned;
         if (plan?.kind === "exact") {
           invoiceAmount = plan.invoiceAmount;
         } else if (plan?.kind === "line" && fxAccount !== undefined && fxAccount.problem === undefined) {
@@ -475,12 +475,12 @@ export async function runSuggestMatches(
           fxDistribution = { related_table: "accounts", related_id: fxAccount.accountsId, amount: fxLineDistributionAmount(plan) };
           fxNote = `This payment of ${plan.foreignAmount.toFixed(2)} ${plan.foreignCurrency} settles ${bestMatch.type} #${bestMatch.id} in full: `
             + `the invoice row is its EUR base ${plan.invoiceAmount.toFixed(2)} (the invoice keeps its own rate) and the `
-            + `${plan.difference.toFixed(2)} EUR exchange ${plan.direction} goes to account ${fxAccount.accountsId} (fx_difference_distribution). `
+            + `${plan.difference.toFixed(2)} EUR exchange ${plan.direction} (exchange difference incl. Wise fee) goes to account ${fxAccount.accountsId} (fx_difference_distribution). `
             + "Confirm with both rows.";
         } else {
           fxHold = plan === undefined ? "the payment's foreign amount cannot be proven to settle it in full"
             : plan.kind === "hold" ? plan.reason
-            : `it needs a ${plan.difference.toFixed(2)} EUR exchange-${plan.direction} line and ${fxAccount?.problem ?? "the FX account could not be read"}`;
+            : `it needs a ${plan.difference.toFixed(2)} EUR exchange-${plan.direction} line (exchange difference incl. Wise fee) and ${fxAccount?.problem ?? "the FX account could not be read"}`;
         }
       }
       const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
@@ -832,6 +832,7 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
             descriptor.transactionId,
             distributions,
             { autoFixClientsId: false,
+              ...(fx ? { fxDifferenceAccountsId: fx.accountsId } : {}),
               expectedTransaction: descriptor.transactionMaterial && {...descriptor.transactionMaterial, clients_id: clientWritten ? descriptor.invoiceClientsId : descriptor.clientsId},
               expectedLinkedInvoices: descriptor.invoiceMaterial ? {[`${descriptor.invoiceTable}:${descriptor.invoiceId}`]: descriptor.invoiceMaterial} : {},
             },
@@ -1042,8 +1043,9 @@ async function loadExactMatchProjection(
  * The FX account for exchange-difference lines (the same name-resolved
  * "Kasum/kahjum valuutakursi muutustest", default 8500, that
  * reconcile_currency_rounding uses), read only when a pending row carries a
- * reviewed foreign amount. `undefined` when none does or the chart cannot be
- * read; a row needing an FX line is then held for review.
+ * reviewed foreign amount (`undefined` when none does). An unreadable chart
+ * or an unusable account is returned as `problem` (naming the error class),
+ * and a row needing an FX line is then held for review.
  */
 async function resolveFxLineAccount(
   api: ApiContext, pending: readonly Transaction[], fresh = false,
@@ -1054,8 +1056,9 @@ async function resolveFxLineAccount(
     const accountsId = resolveFxAccount(accounts);
     const problem = fxAccountProblem(accounts, accountsId);
     return { accountsId, ...(problem !== undefined ? { problem } : {}) };
-  } catch {
-    return undefined;
+  } catch (error) {
+    const kind = error instanceof Error ? error.name : typeof error;
+    return { accountsId: DEFAULT_FX_GAIN_ACCOUNT, problem: `the chart of accounts could not be read (${kind}), so the FX account cannot be checked` };
   }
 }
 

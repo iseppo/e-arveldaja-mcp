@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Account, PurchaseInvoice, Transaction } from "../../types/api.js";
-import { fxAccountProblem, fxLineDistributionAmount, fxLineLimitCents, planFxSettlement } from "./fx-settlement.js";
+import { readFileSync } from "node:fs";
+import { fxAccountProblem, fxInvoiceDateProblem, fxLineDistributionAmount, fxLineLimitCents, planFxSettlement } from "./fx-settlement.js";
 import { computeExactMatchProjection } from "./duplicate-policy.js";
 import { exactMatchFingerprint } from "./projection.js";
 import { EXACT_FOREIGN_AMOUNT, matchScore } from "./match-score.js";
@@ -18,7 +19,7 @@ const wiseRow = (overrides: Partial<Transaction> = {}): Transaction => ({
 } as Transaction);
 const usdInvoice = (overrides: Partial<PurchaseInvoice> = {}): PurchaseInvoice => ({
   id: 7001, number: "INV-7001", clients_id: 77, client_name: "Acme Cloud LLC", cl_currencies_id: "USD",
-  gross_price: 20, currency_rate: 1.0799, base_gross_price: 18.52, payment_status: "", status: "CONFIRMED",
+  gross_price: 20, currency_rate: 1.0799, base_gross_price: 18.52, payment_status: "", status: "CONFIRMED", create_date: "2026-12-01",
   ...overrides,
 } as unknown as PurchaseInvoice);
 const FX_OK = { accountsId: FX_ACCOUNT };
@@ -169,7 +170,7 @@ describe("computeExactMatchProjection foreign_amount_exact", () => {
 
   it("shows the FX line in the dry-run preview, plan commands and compact warnings", () => {
     const projection = computeExactMatchProjection([wiseRow()], [], [usdInvoice()], DEFAULT, undefined, undefined, FX_OK);
-    const fxView = { invoice_amount: 18.52, fx_accounts_id: FX_ACCOUNT, fx_amount: 0.12, kind: "exchange_loss", fx_distribution_amount: 0.12, foreign_amount: 20, foreign_currency: "USD" };
+    const fxView = { invoice_amount: 18.52, fx_accounts_id: FX_ACCOUNT, fx_amount: 0.12, kind: "exchange_loss", fx_distribution_amount: 0.12, foreign_amount: 20, foreign_currency: "USD", note: "exchange difference incl. Wise fee" };
     const payload = renderExactMatchPayload({ mode: "DRY_RUN", projection, planHandle: "plan-1" });
     expect(payload.results[0]).toMatchObject({ status: "would_confirm", fx_difference: fxView, match: { auto_confirm_rule: "foreign_amount_exact" } });
     expect(exactMatchReviewCommands(projection).at(-1)?.reviewProjection).toMatchObject({ fx_difference: fxView });
@@ -177,7 +178,50 @@ describe("computeExactMatchProjection foreign_amount_exact", () => {
     expect(summary.counts).toMatchObject({ foreign_amount_exact: 1, fx_difference_lines: 1 });
     expect(summary.warnings).toEqual(expect.arrayContaining([expect.objectContaining({
       code: "fx_difference_line",
-      message: expect.stringContaining("invoice row 18.52 EUR (the invoice's own EUR base; its rate is not changed) plus an exchange loss of 0.12 EUR on account 8500"),
+      message: expect.stringContaining("invoice row 18.52 EUR (the invoice's own EUR base; its rate is not changed) plus an exchange loss of 0.12 EUR (exchange difference incl. Wise fee) on account 8500"),
     })]));
+  });
+
+  it("counts a draft invoice of the payee with the same foreign amount as a competitor", () => {
+    const draft = usdInvoice({ id: 7002, number: "INV-7002", status: "PROJECT" });
+    const projection = computeExactMatchProjection([wiseRow()], [], [usdInvoice()], DEFAULT, [usdInvoice(), draft], [], FX_OK);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: 4001, reason: expect.stringContaining("ambiguous_invoice_candidates: purchase_invoice #7001, purchase_invoice #7002") }]);
+  });
+
+  it("does not let a PARTIALLY_PAID invoice of the same foreign amount block the rule", () => {
+    const residual = usdInvoice({ id: 6999, number: "INV-6999", payment_status: "PARTIALLY_PAID" });
+    const projection = computeExactMatchProjection([wiseRow()], [], [usdInvoice(), residual], DEFAULT, [residual, usdInvoice()], [], FX_OK);
+    expect(projection.confirms.map(c => [c.invoiceId, c.fxDifference?.amount])).toEqual([[7001, 0.12]]);
+  });
+
+  it.each([["first row first", false], ["second row first", true]])("holds both pending rows paying the same foreign amount to one invoice (%s)", (_label, reversed) => {
+    const rows = [wiseRow(), wiseRow({ id: 4002, amount: 18.60, description: "WISE:CARD_TRANSACTION-123457 [wise_reviewed] fx=USD:20.00 Wise fee not separated (included) Acme Cloud LLC [source_direction=OUT]" })];
+    const projection = computeExactMatchProjection(reversed ? rows.reverse() : rows, [], [usdInvoice()], DEFAULT, undefined, undefined, FX_OK);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped.map(row => row.transaction_id).sort()).toEqual([4001, 4002]);
+    for (const row of projection.skipped) expect(row.reason).toMatch(/^fx_difference_review: purchase_invoice #7001 .*transactions 4001, 4002 carry the same foreign amount/);
+  });
+
+  it.each([
+    ["a stale unpaid invoice outside the 62-day window", "2026-09-01", "93 days before the payment"],
+    ["an invoice dated after the prepayment window", "2026-12-09", "6 days after the payment"],
+    ["an invoice without a date", undefined, "date is missing"],
+  ])("holds %s for review", (_label, create_date, text) => {
+    const projection = computeExactMatchProjection([wiseRow()], [], [usdInvoice({ create_date } as Partial<PurchaseInvoice>)], DEFAULT, undefined, undefined, FX_OK);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: 4001, reason: expect.stringContaining(text) }]);
+    expect(projection.skipped[0]?.reason).toMatch(/^fx_difference_review:/);
+  });
+
+  it("accepts the window edges (62 days before, 5 days after)", () => {
+    expect(fxInvoiceDateProblem("2026-10-02", "2026-12-03")).toBeUndefined();
+    expect(fxInvoiceDateProblem("2026-10-01", "2026-12-03")).toContain("63 days before");
+    expect(fxInvoiceDateProblem("2026-12-08", "2026-12-03")).toBeUndefined();
+  });
+
+  it("never lets confirm_transaction opt in to a negative FX row", () => {
+    const source = readFileSync(new URL("../../tools/crud/transactions.ts", import.meta.url), "utf8");
+    expect(source).not.toContain("fxDifferenceAccountsId");
   });
 });

@@ -21,6 +21,29 @@ import { foreignSettlementOf, isUnpaidPaymentStatus } from "./match-score.js";
 export const FX_LINE_MIN_LIMIT_EUR = 1.00;
 export const FX_LINE_RELATIVE_LIMIT = 0.03;
 
+/** A purchase invoice may be dated up to this many days after its payment (prepayment). Live
+ * 2026-11-28 (NYT): the card is charged 1-4 days before the subscription invoice's date. */
+export const PURCHASE_PREPAYMENT_DAYS = 5;
+/** An FX line is added only for an invoice dated at most this many days before the payment. */
+export const FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT = 62;
+
+/**
+ * Why the invoice date does not fit a full settlement by this payment, or
+ * `undefined` when it lies within [payment − 62 days, payment + 5 days]. A
+ * stale unpaid invoice of the same foreign amount is more likely an older
+ * charge than the one this payment settles.
+ */
+export function fxInvoiceDateProblem(invoiceDate: string | null | undefined, paymentDate: string | null | undefined): string | undefined {
+  const parse = (value: string | null | undefined) => (value && /^\d{4}-\d{2}-\d{2}/.test(value) ? Date.parse(`${value.slice(0, 10)}T00:00:00Z`) : NaN);
+  const invoice = parse(invoiceDate);
+  const payment = parse(paymentDate);
+  if (Number.isNaN(invoice) || Number.isNaN(payment)) return "the invoice or payment date is missing, so the payment cannot be tied to this invoice";
+  const days = Math.round((payment - invoice) / 86_400_000);
+  if (days > FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT) return `the invoice is dated ${days} days before the payment (more than ${FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT}); check that this payment settles it`;
+  if (days < -PURCHASE_PREPAYMENT_DAYS) return `the invoice is dated ${-days} days after the payment (more than ${PURCHASE_PREPAYMENT_DAYS}); check that this payment settles it`;
+  return undefined;
+}
+
 export type FxSettlementPlan =
   /** The bank paid exactly the invoice's EUR base: no FX line is needed. */
   | { kind: "exact"; invoiceAmount: number }

@@ -4,6 +4,7 @@ import { canonicalPlanJson } from "../plan-canonicalization.js";
 import { exactCents } from "../money-cents.js";
 import { settlementRateAgrees } from "../money.js";
 import { isUnpaidPaymentStatus } from "../banking/reconciliation/match-score.js";
+import { fxLineLimitCents } from "../banking/reconciliation/fx-settlement.js";
 import type { HttpClient } from "../http-client.js";
 import { HttpError, type HttpMethod } from "../http-client.js";
 import type { Transaction, TransactionDistribution, PurchaseInvoice, SaleInvoice, ApiResponse } from "../types/api.js";
@@ -21,11 +22,11 @@ import type { AccountDistributionGuard, EquityBankApproval, EquityBankTransactio
 
 /** A foreign bank row can be allocated in its own currency or the verified
  * EUR base. Its distribution has no per-line unit and cannot mix the two.
- * A EUR row may carry one negative `accounts` row (an exchange gain credited
- * to the FX account) when all rows add up to the bank amount exactly; the
- * invoice rows may then use that much more than the bank amount. */
-function bankAllocationFits(bank: BankTransactionMaterialSnapshot, invoices: Iterable<LinkedInvoiceMaterialSnapshot>, rows: TransactionDistribution[]): boolean {
-  const units = new Set(Array.from(invoices, inv => inv.cl_currencies_id));
+ * Only the reconciliation executor's reviewed exchange-difference confirm
+ * (`fxDifferenceAccountsId`) may carry a negative row; see fxGainAllocationFits. */
+function bankAllocationFits(bank: BankTransactionMaterialSnapshot, invoiceSnapshots: Iterable<LinkedInvoiceMaterialSnapshot>, rows: TransactionDistribution[], fxDifferenceAccountsId?: number): boolean {
+  const invoices = Array.from(invoiceSnapshots);
+  const units = new Set(invoices.map(inv => inv.cl_currencies_id));
   if (!units.size) return true;
   if (bank.amount == null || !bank.cl_currencies_id) return false;
   try {
@@ -36,8 +37,7 @@ function bankAllocationFits(bank: BankTransactionMaterialSnapshot, invoices: Ite
       if (bank.currency_rate != null && bank.currency_rate !== 1) return false;
       if (bank.base_amount != null && remaining !== exactCents(bank.base_amount)) return false;
       if (credits.length > 0) {
-        if (credits.length !== 1 || credits[0]!.related_table !== "accounts" ||
-            rows.reduce((sum, row) => sum + exactCents(row.amount), 0) !== remaining) return false;
+        if (!fxGainAllocationFits(bank, invoices, rows, fxDifferenceAccountsId)) return false;
         remaining -= exactCents(credits[0]!.amount);
         rows = rows.filter(row => row !== credits[0]);
       }
@@ -58,6 +58,30 @@ function bankAllocationFits(bank: BankTransactionMaterialSnapshot, invoices: Ite
   } catch {
     return false;
   }
+}
+
+/**
+ * The exchange-gain shape, and only it: an explicit-EUR bank row paying exactly
+ * one foreign-currency purchase invoice its whole EUR base (agreeing with its
+ * rate), plus one negative row crediting the FX account the caller opted in
+ * with, no larger than the automatic FX-line limit, all rows adding up to the
+ * bank amount. Anything else with a negative row is refused, so a negative
+ * row can never overpay an invoice or credit an arbitrary account.
+ */
+function fxGainAllocationFits(
+  bank: BankTransactionMaterialSnapshot, invoices: readonly LinkedInvoiceMaterialSnapshot[], rows: TransactionDistribution[], fxDifferenceAccountsId: number | undefined,
+): boolean {
+  if (fxDifferenceAccountsId === undefined || bank.cl_currencies_id !== "EUR" || bank.amount == null || rows.length !== 2 || invoices.length !== 1) return false;
+  const invoice = invoices[0]!;
+  const credit = rows.find(row => exactCents(row.amount) < 0);
+  const invoiceRow = rows.find(row => row !== credit);
+  if (!credit || !invoiceRow || credit.related_table !== "accounts" || credit.related_id !== fxDifferenceAccountsId) return false;
+  if (invoiceRow.related_table !== "purchase_invoices" || invoice.table !== "purchase_invoices" || invoiceRow.related_id !== invoice.id) return false;
+  const base = invoice.base_gross_price;
+  if (!invoice.cl_currencies_id || invoice.cl_currencies_id === "EUR" || base == null || base <= 0 || invoice.gross_price == null ||
+      !settlementRateAgrees(invoice.gross_price, base, invoice.currency_rate)) return false;
+  if (exactCents(invoiceRow.amount) !== exactCents(base) || -exactCents(credit.amount) > fxLineLimitCents(base)) return false;
+  return exactCents(invoiceRow.amount) + exactCents(credit.amount) === exactCents(bank.amount);
 }
 
 /** Repeated allocations to one invoice consume the same balance. Compare
@@ -91,6 +115,12 @@ function allocationFits(invoice: LinkedInvoiceMaterialSnapshot, rows: Transactio
 export interface TransactionConfirmOptions {
   /** Manual confirmation only, after checking the original statement. */
   camtReviewDigest?: string;
+  /**
+   * Reviewed exchange-difference confirm only (reconciliation executor; never
+   * confirm_transaction): the FX account a single negative exchange-gain row
+   * may credit. Without it no negative row is accepted next to an invoice.
+   */
+  fxDifferenceAccountsId?: number;
   /** Bank row used for the manual inter-account duplicate scan under this lock. */
   camtScanSnapshot?: BankTransactionMaterialSnapshot;
   /** A removed bank link must not turn a reviewed transfer into an ordinary GL row. */
@@ -372,6 +402,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     id: number, body: TransactionDistribution[], bank: BankTransactionMaterialSnapshot,
     snapshots: Map<`${InvoiceTable}:${number}`, LinkedInvoiceMaterialSnapshot>,
     written?: { from: number | null; to: number },
+    fxDifferenceAccountsId?: number,
   ): Promise<LinkedInvoiceClient[]> {
     const resolved: LinkedInvoiceClient[] = [];
     for (const dist of body) {
@@ -385,7 +416,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       if (typeof clientsId !== "number") continue;
       resolved.push({ table: dist.related_table, id: dist.related_id, clientsId });
     }
-    if (!bankAllocationFits(bank, snapshots.values(), body)) {
+    if (!bankAllocationFits(bank, snapshots.values(), body, fxDifferenceAccountsId)) {
       throw new TransactionMaterialDriftError(id, ["open_balance_unproven"], null, written);
     }
     return resolved;
@@ -531,7 +562,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       }
       // Resolve the intended client before asking for an equity exception.
       // The guard must see both identities before even the first client PATCH.
-      const invoices = hasInvoiceDistribution ? await this.resolveLinkedInvoiceClients(id, body, current, snapshots, explicitWrite) : [];
+      const invoices = hasInvoiceDistribution ? await this.resolveLinkedInvoiceClients(id, body, current, snapshots, explicitWrite, options?.fxDifferenceAccountsId) : [];
       const invoiceClientsIds = [...new Set(invoices.map(r => r.clientsId))];
       if (invoiceClientsIds.length > 1) {
         throw new LinkedInvoiceClientsAmbiguousError({
@@ -715,7 +746,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
         if (typeof fresh.clients_id !== "number") return drift(["clients_id"], key);
         clients.add(fresh.clients_id);
       }
-      if (!bankAllocationFits(expected, invoices, body)) return drift(["open_balance_unproven"]);
+      if (!bankAllocationFits(expected, invoices, body, options.fxDifferenceAccountsId)) return drift(["open_balance_unproven"]);
       if (clients.size > 1) return drift(["invoice_clients_ambiguous"]);
       return [...clients];
     };

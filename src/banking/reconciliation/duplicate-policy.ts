@@ -14,7 +14,7 @@ import {
   type MatchCandidate,
 } from "./match-score.js";
 import { transactionCurrency } from "./amount-resolution.js";
-import { fxLineDistributionAmount, planFxSettlement } from "./fx-settlement.js";
+import { fxInvoiceDateProblem, fxLineDistributionAmount, planFxSettlement } from "./fx-settlement.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
@@ -222,6 +222,12 @@ function documentReferenceRuleGap(tx: Transaction, inv: PurchaseInvoice, consume
   if (!sameAmountToTheCent(tx.amount, inv.gross_price ?? Number.NaN)) return "the payment amount is not the invoice total to the cent";
   if (!hasProvenDirectionFor(tx, "purchase_invoice")) return "the payment has no checksum-verified outgoing CAMT direction";
   return undefined;
+}
+
+/** The row's payee is the invoice's supplier: the same client id, or the same full name once normalised. */
+function fxPayeeMatches(tx: Transaction, inv: PurchaseInvoice): boolean {
+  const payee = normalizeCompanyName(tx.bank_account_name ?? "");
+  return (tx.clients_id != null && tx.clients_id === inv.clients_id) || (payee !== "" && payee === normalizeCompanyName(inv.client_name ?? ""));
 }
 
 function ambiguousInvoiceCandidatesReason(candidates: ReadonlyArray<{ type: MatchCandidate["type"]; id: number }>): string {
@@ -451,33 +457,45 @@ export function computeExactMatchProjection(
       }
     }
     if (candidates.length === 0 && documentRuleApplies && eligibility.allowPurchaseInvoices && foreignSettlementOf(tx) !== undefined) {
-      // The row's owner-reviewed foreign amount and currency equal one open
-      // invoice of the payee (client id or the same full name) to the cent: the
-      // payment settles that invoice in full. Counted before consumed-key
-      // filtering, so the outcome does not depend on row order.
-      const payee = normalizeCompanyName(tx.bank_account_name ?? "");
-      const hits = openPurchases.filter(inv => inv.status === "CONFIRMED" && !isInvalidatedPurchaseInvoice(inv)
-        && ((tx.clients_id != null && tx.clients_id === inv.clients_id) || (payee !== "" && payee === normalizeCompanyName(inv.client_name ?? "")))
-        && planFxSettlement(tx, inv) !== undefined);
+      // The row's owner-reviewed foreign amount and currency equal one invoice
+      // of the payee (client id or the same full name) to the cent: the payment
+      // settles that invoice in full. Competitors are every not-paid,
+      // not-voided invoice of the payee with that foreign gross, drafts
+      // included; a PARTIALLY_PAID one cannot take a full foreign payment
+      // without being overpaid, so it does not compete.
+      const hits = referencePurchases.filter(inv => !isInvalidatedPurchaseInvoice(inv)
+        && inv.payment_status !== "PAID" && inv.payment_status !== "PARTIALLY_PAID"
+        && fxPayeeMatches(tx, inv) && planFxSettlement(tx, inv) !== undefined);
       if (hits.length > 1) {
         skipped.push({ transaction_id: tx.id, reason: ambiguousInvoiceCandidatesReason(hits.map(inv => ({ type: "purchase_invoice" as const, id: inv.id! }))) });
         continue;
       }
-      const inv = hits[0];
-      const plan = inv === undefined ? undefined : planFxSettlement(tx, inv);
-      if (inv !== undefined && plan?.kind === "hold") {
-        skipped.push({ transaction_id: tx.id, reason: `fx_difference_review: purchase_invoice #${inv.id} matches the payment's foreign amount, but ${plan.reason}` });
-        continue;
-      }
-      if (inv !== undefined && !consumedInvoiceKeys.has(`purchase:${inv.id!}`)) {
-        const { confidence, reasons } = matchScore(tx, inv, tx.amount);
-        candidates = [{
-          type: "purchase_invoice", id: inv.id!, number: inv.number ?? "",
-          client_name: inv.client_name ?? "", clients_id: inv.clients_id,
-          gross_price: inv.gross_price ?? 0, payment_status: inv.payment_status ?? "NOT_PAID",
-          partially_paid_warning: false, confidence, match_reasons: reasons,
-          auto_confirm_rule: "foreign_amount_exact",
-        }];
+      const hit = hits[0];
+      if (hit !== undefined) {
+        // Another pending row of the payee paying the same foreign amount to
+        // the same invoice: hold every such row. Counted over all pending rows
+        // before any is consumed, so each of them is held whatever their order.
+        const rivals = unconfirmed.filter(other => other !== tx && fxPayeeMatches(other, hit) && planFxSettlement(other, hit) !== undefined);
+        const inv = purchasesById.get(hit.id) ?? hit;
+        const plan = planFxSettlement(tx, inv);
+        const hold = rivals.length > 0
+          ? `transactions ${[tx, ...rivals].map(row => row.id).sort((a, b) => (a ?? 0) - (b ?? 0)).join(", ")} carry the same foreign amount for it; decide which payment settles it`
+          : plan?.kind === "hold" ? plan.reason
+          : fxInvoiceDateProblem(inv.create_date, tx.date);
+        if (hold !== undefined) {
+          skipped.push({ transaction_id: tx.id, reason: `fx_difference_review: purchase_invoice #${inv.id} matches the payment's foreign amount, but ${hold}` });
+          continue;
+        }
+        if (!consumedInvoiceKeys.has(`purchase:${inv.id!}`)) {
+          const { confidence, reasons } = matchScore(tx, inv, tx.amount);
+          candidates = [{
+            type: "purchase_invoice", id: inv.id!, number: inv.number ?? "",
+            client_name: inv.client_name ?? "", clients_id: inv.clients_id,
+            gross_price: inv.gross_price ?? 0, payment_status: inv.payment_status ?? "NOT_PAID",
+            partially_paid_warning: false, confidence, match_reasons: reasons,
+            auto_confirm_rule: "foreign_amount_exact",
+          }];
+        }
       }
     }
     if (candidates.length > 1) {
@@ -580,7 +598,7 @@ export function computeExactMatchProjection(
       const hold = plan === undefined ? "the payment's foreign amount cannot be proven to settle it in full"
         : plan.kind === "hold" ? plan.reason
         : plan.kind === "line" && (fxAccount === undefined || fxAccount.problem !== undefined)
-          ? `it needs a ${plan.difference.toFixed(2)} EUR exchange-${plan.direction} line and ${fxAccount?.problem ?? "the FX account could not be read"}`
+          ? `it needs a ${plan.difference.toFixed(2)} EUR exchange-${plan.direction} line (exchange difference incl. Wise fee) and ${fxAccount?.problem ?? "the FX account could not be read"}`
           : undefined;
       if (hold !== undefined) {
         skipped.push({ transaction_id: tx.id, reason: `fx_difference_review: ${match.type} #${match.id} matches the payment's foreign amount, but ${hold}` });

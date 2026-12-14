@@ -1138,7 +1138,7 @@ describe("exchange-difference line on a EUR payment of a foreign invoice", () =>
   });
   const usdInvoice = () => ({
     id: 7001, number: "INV-7001", clients_id: 77, client_name: "Acme Cloud LLC", cl_currencies_id: "USD",
-    gross_price: 20, currency_rate: 1.0799, base_gross_price: 18.52, payment_status: "", status: "CONFIRMED", liability_accounts_id: 2310,
+    gross_price: 20, currency_rate: 1.0799, base_gross_price: 18.52, payment_status: "", status: "CONFIRMED", liability_accounts_id: 2310, create_date: "2026-12-01",
   });
   const fxAccount = { id: 8500, name_est: "Kasum/kahjum valuutakursi muutustest", account_type_est: "Tulud", is_valid: true, allows_dimensions: false, transaction_out_bindable: true };
 
@@ -1178,6 +1178,7 @@ describe("exchange-difference line on a EUR payment of a foreign invoice", () =>
       { related_table: "purchase_invoices", related_id: 7001, amount: 18.52 },
       { related_table: "accounts", related_id: 8500, amount: fxRow },
     ]);
+    expect(api.transactions.confirm.mock.calls[0][2]).toMatchObject({ fxDifferenceAccountsId: 8500 });
     expect(api.readonly.getAccounts).toHaveBeenLastCalledWith({ fresh: true });
   });
 
@@ -1198,7 +1199,7 @@ describe("exchange-difference line on a EUR payment of a foreign invoice", () =>
     const row = outcome.value.matches[0]!;
     expect(row.distribution).toEqual({ related_table: "purchase_invoices", related_id: 7001, amount: 18.52 });
     expect(row.fx_difference_distribution).toEqual({ related_table: "accounts", related_id: 8500, amount: 0.12 });
-    expect(row.notes?.[0]).toContain("0.12 EUR exchange loss goes to account 8500");
+    expect(row.notes?.[0]).toContain("0.12 EUR exchange loss (exchange difference incl. Wise fee) goes to account 8500");
   });
 
   it("suggests no distribution and asks for review above the limit", async () => {
