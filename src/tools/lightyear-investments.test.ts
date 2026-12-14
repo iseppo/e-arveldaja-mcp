@@ -9,6 +9,7 @@ import { collectTradeReservedConversionRefs, statementDay } from "../lightyear/c
 import { LEGACY_DISTRIBUTION_FETCH_BUDGET } from "../lightyear/journal-matching.js";
 import { withinProceedsTolerance } from "../lightyear/trade-projection.js";
 import * as lightyearInvestments from "./lightyear-investments.js";
+import { parseAccountStatement, parseCapitalGains } from "../lightyear/csv.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { createExecutionPlanPageHandler } from "../plan-tools.js";
 import {
@@ -6451,5 +6452,37 @@ describe("Lightyear account overrides never book into equity (A6)", () => {
     expect(payload.details!.join("\n")).toContain("Income account 2960");
     expect(payload.plan_handle).toBeUndefined();
     expect(api.journals.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("Lightyear CSV syntax", () => {
+  it("refuses a malformed statement or capital-gains CSV with the line of the syntax error", () => {
+    expect(() => parseAccountStatement(`${STATEMENT_HEADER}\n01/02/2026 10:00:00,"REF-1,AAPL\n`))
+      .toThrow(/CSV syntax error at line 2: unterminated quoted field/);
+    expect(() => parseCapitalGains(`${CAPITAL_GAINS_LEGACY_HEADER}\n01/02/2026,AAPL,Apple "Inc",US0378331005,US,0,1,100,110,10\n`))
+      .toThrow(/CSV syntax error at line 2: quote inside an unquoted field/);
+  });
+});
+
+describe("Lightyear numeric cells", () => {
+  const statementWithQuantity = (quantity: string) => buildStatementCsv([
+    ["01/03/2026 10:00:00", "OR-NUM", "AAPL", "US0378331005", "Buy", quantity, "USD", "100.00", "1,234.50", "", "0", "1,234.50", ""],
+  ]);
+
+  it.each(["12junk", "1,2,3", "1,23", "12,3456", "1.2.3", "1,234.5x", "--1", "1 000", "0x10", ","])(
+    "refuses the malformed number %s instead of reading its prefix",
+    token => {
+      expect(() => parseAccountStatement(statementWithQuantity(token)))
+        .toThrow(/Unparseable numeric value\./);
+    },
+  );
+
+  it.each([
+    ["12", 12], ["-3", -3], ["+3", 3], ["1,234,567.89", 1234567.89], ["0.000123", 0.000123],
+    [".995", 0.995], ["5.", 5], [" 7.5 ", 7.5], ["1.5e-3", 0.0015], ["", 0],
+  ] as const)("reads %s as %d", (token, expected) => {
+    const [row] = parseAccountStatement(statementWithQuantity(token));
+    expect(row!.quantity).toBe(expected);
+    expect(row!.gross_amount).toBe(1234.5);
   });
 });

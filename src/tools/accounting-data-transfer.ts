@@ -15,6 +15,7 @@ import {
   getBundleRecordIdentity,
   isTransferableRuleFile,
   listTransferableRuleFiles,
+  inspectAutoBookingConcept,
   parseRuleFileContent,
   pendingLegacyRules,
   readBoundedBundleJson,
@@ -408,7 +409,9 @@ export interface ImportRuleFilePlan {
   path: string;
   status: "new" | "identical" | "differs" | "skipped";
   action: "write" | "none" | "replace" | "held";
-  hold?: "rule_file_differs";
+  hold?: "rule_file_differs" | "rule_file_invalid";
+  /** rule_file_invalid: why the rule reader would reject the file (text from the file is sandbox-wrapped). */
+  problem?: string;
   diff?: RuleFileDiff;
 }
 
@@ -436,7 +439,7 @@ interface ImportPlan {
   stateWrites: Array<{ name: StateStoreFile; records: Record<string, unknown>[]; archive?: { file: string; content: string } }>;
 }
 
-export type ImportHoldCode = "rule_file_differs" | NonNullable<ImportStateStorePlan["hold"]>;
+export type ImportHoldCode = "rule_file_differs" | "rule_file_invalid" | NonNullable<ImportStateStorePlan["hold"]>;
 
 export interface AccountingDataImportPreviewPayload {
   mode: "import";
@@ -689,6 +692,21 @@ function buildImportPlan(
         continue;
       }
       const localPath = resolve(dir, file.path);
+      // An auto-booking rule the reader would reject is never written: it
+      // would block rule lookups (or, before, silently stop applying).
+      if (file.path.startsWith("auto-booking/") && file.path !== "auto-booking/index.md") {
+        const inspected = inspectAutoBookingConcept(file.path, file.content);
+        if (inspected.kind === "invalid") {
+          plan.rules.push({
+            path: file.path,
+            status: legacy?.concepts.has(file.path) || existsSync(localPath) ? "differs" : "new",
+            action: "held",
+            hold: "rule_file_invalid",
+            problem: wrapUntrustedOcr(inspected.entry.problem) ?? inspected.entry.problem,
+          });
+          continue;
+        }
+      }
       const localContent = legacy?.concepts.get(file.path) ?? (existsSync(localPath) ? readFileSync(localPath, "utf8") : undefined);
       if (localContent === undefined) {
         plan.rules.push({ path: file.path, status: "new", action: "write" });
@@ -794,7 +812,7 @@ interface ImportArgs {
 
 function heldOf(plan: ImportPlan): AccountingDataImportPreviewPayload["held"] {
   return [
-    ...plan.rules.filter(r => r.hold).map(r => ({ path: r.path, code: "rule_file_differs" as const })),
+    ...plan.rules.filter(r => r.hold).map(r => ({ path: r.path, code: r.hold! })),
     ...plan.state.filter(s => s.hold).map(s => ({ path: s.name, code: s.hold! })),
   ];
 }
@@ -943,7 +961,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
         `Before importing, migrate the local legacy rules into the active bundle (${plan.legacyMigration.concept_count} concept files). ` +
         (plan.legacyMigration.archive_if_absent ? "The original will be renamed with a .migrated suffix if possible." : "A .migrated archive already exists, so the original will remain in place."),
       ] : [])],
-      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. For state_store_exists, replace_state_stores replaces this company's records except Lightyear trade history, which requires an empty destination. It cannot override a server mismatch, conflicting USD history in the export or a conflict with a pending journal attempt. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
+      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. A rule file the rule reader would reject (rule_file_invalid, see its problem) is never written. For state_store_exists, replace_state_stores replaces this company's records except Lightyear trade history, which requires an empty destination. It cannot override a server mismatch, conflicting USD history in the export or a conflict with a pending journal attempt. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
     };
     return respond(payload);
   }

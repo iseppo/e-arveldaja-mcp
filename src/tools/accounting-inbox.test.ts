@@ -5765,6 +5765,20 @@ describe("accounting_inbox: Lightyear CSV exports", () => {
     expect(JSON.stringify(outcome)).toContain("no longer matches the reviewed source bytes");
   });
 
+  it("a malformed Lightyear statement is still listed, never superseded, and does not fail the scan", async () => {
+    const workspace = await lightyearWorkspace();
+    const secondRow = "15/09/2026 10:00:00,OR-FIXTURE2,FIXT,IE0000000001,Sell,1,EUR,11.00,11.00,,0.00,11.00,\n";
+    await writeFile(join(workspace, "AccountStatement-LY-FIXTURE-FULL.csv"), `${LIGHTYEAR_STATEMENT_CSV}${secondRow}`);
+    // Its rows are all in FULL, but an unterminated quote makes it invalid CSV.
+    await writeFile(join(workspace, "AccountStatement-LY-FIXTURE-A.csv"), `${LIGHTYEAR_STATEMENT_CSV}"unterminated\n`);
+    const { prepared } = await scan(workspace);
+    const files = prepared.detected_inputs.lightyear_files as InboxLightyearFilePayload[];
+    const broken = files.find(file => desandboxText(file.display_name) === "AccountStatement-LY-FIXTURE-A.csv")!;
+    expect(broken).toBeDefined();
+    expect(broken.superseded_by).toBeUndefined();
+    expect(typeof broken.file_ref).toBe("string");
+  });
+
   it("#2 an account statement whose every row is in a larger one is superseded (no file_ref); equal rows keep one", async () => {
     const workspace = await lightyearWorkspace();
     const secondRow = "15/09/2026 10:00:00,OR-FIXTURE2,FIXT,IE0000000001,Sell,1,EUR,11.00,11.00,,0.00,11.00,\n";

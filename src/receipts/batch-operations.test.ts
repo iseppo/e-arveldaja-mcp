@@ -482,6 +482,25 @@ it.each(["history", "phrase", "local_rule"] as const)("R7: batch create uses reg
   } finally { rule.mockRestore(); }
 });
 
+it("an unreadable rule file that could apply fails the receipt with the rule error; nothing is created", async () => {
+  vi.mocked(suggestBookingInternal).mockResolvedValue({
+    source: "fallback",
+    item: { custom_title: "Service", amount: 1, cl_purchase_articles_id: 501, purchase_accounts_id: 5230, vat_rate_dropdown: "24" },
+  });
+  const rule = vi.spyOn(accountingRules, "findAutoBookingRule").mockImplementation(() => {
+    throw new accountingRules.AccountingRulesInvalidError([{ file: "auto-booking/supplier.md", problem: "duplicate key \"match\"" }]);
+  });
+  try {
+    const { api, spies } = makeApi();
+    const ops = makeOperations(api);
+    const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.results[0]).toMatchObject({ status: "failed" });
+    expect(dry.value.results[0]!.error).toContain("auto-booking/supplier.md");
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  } finally { rule.mockRestore(); }
+});
+
 it("carries the document's cart number into the created invoice's notes (okt 2026 finding 5)", async () => {
   const { api, spies } = makeApi();
   vi.mocked(extractReceiptFieldsFromText).mockReturnValue({

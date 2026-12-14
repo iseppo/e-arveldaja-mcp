@@ -94,7 +94,7 @@ export interface SaveAutoBookingRuleInput {
   reason?: string;
 }
 
-let cachedRules: AccountingRules | undefined;
+let cachedRules: LoadedAccountingRules | undefined;
 let cachedRulesKey: string | undefined;
 /**
  * The company a connection resolved to from a public register (registry
@@ -1104,33 +1104,70 @@ function parseMarkdownRules(markdown: string): AccountingRules {
   });
 }
 
-function safeParseLegacyFile(file: string): AccountingRules {
-  try {
-    return parseMarkdownRules(readFileSync(file, "utf-8"));
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`WARNING: Could not load accounting rules from ${file}: ${message}\n`);
-    return {};
+/** A rule file that could not be read as a rule; `match` when the file names one unambiguously. */
+export interface InvalidRuleFile {
+  file: string;
+  problem: string;
+  match?: string;
+}
+
+interface LoadedAccountingRules {
+  rules: AccountingRules;
+  /** Unreadable rule files: distinct from absence, so a lookup they could affect fails instead of falling back. */
+  invalid: readonly InvalidRuleFile[];
+}
+
+/**
+ * The saved booking rules cannot be trusted for this lookup: a rule file that
+ * could apply is malformed. Thrown instead of "no rule", so a broken specific
+ * rule never lets a generic rule or supplier history take its place.
+ */
+export class AccountingRulesInvalidError extends Error {
+  readonly code = "accounting_rules_invalid";
+  constructor(readonly files: readonly InvalidRuleFile[]) {
+    super(
+      `Saved booking rules are unreadable, so no rule can be chosen safely: ${files.map(entry => `${entry.file} (${entry.problem})`).join(", ")}. ` +
+      "Fix or delete the file (or save the rule again with save_auto_booking_rule), then retry.",
+    );
+    this.name = "AccountingRulesInvalidError";
   }
 }
 
-function safeLoadBundle(dir: string): AccountingRules {
+function safeParseLegacyFile(file: string): LoadedAccountingRules {
   try {
-    return loadBundleRules(dir);
+    return { rules: parseMarkdownRules(readFileSync(file, "utf-8")), invalid: [] };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`WARNING: Could not load accounting rules from ${file}: ${message}\n`);
+    return { rules: {}, invalid: [{ file, problem: message }] };
+  }
+}
+
+function safeLoadBundle(dir: string): LoadedAccountingRules {
+  try {
+    const loaded = loadBundleRules(dir);
+    if (loaded.invalid.length > 0) {
+      process.stderr.write(`WARNING: Unreadable accounting rule files in ${dir}: ${loaded.invalid.map(entry => entry.file).join(", ")}\n`);
+    }
+    return loaded;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`WARNING: Could not load accounting rules bundle from ${dir}: ${message}\n`);
-    return {};
+    return { rules: {}, invalid: [{ file: dir, problem: message }] };
   }
 }
 
 function loadAccountingRules(): AccountingRules {
+  return loadAccountingRulesState().rules;
+}
+
+function loadAccountingRulesState(): LoadedAccountingRules {
   const storage = resolveStorage();
   let key: string;
-  let produce: () => AccountingRules;
+  let produce: () => LoadedAccountingRules;
   if (storage.mode === "file") {
     key = `file:${getRulesSignature(storage.file)}`;
-    produce = () => (existsSync(storage.file) ? safeParseLegacyFile(storage.file) : {});
+    produce = () => (existsSync(storage.file) ? safeParseLegacyFile(storage.file) : { rules: {}, invalid: [] });
   } else if (bundleHasConcepts(storage.dir)) {
     key = `bundle:${getBundleSignature(storage.dir)}`;
     produce = () => safeLoadBundle(storage.dir);
@@ -1141,7 +1178,7 @@ function loadAccountingRules(): AccountingRules {
     produce = () => safeParseLegacyFile(storage.legacyFile);
   } else {
     key = `empty:${storage.dir}`;
-    produce = () => ({});
+    produce = () => ({ rules: {}, invalid: [] });
   }
 
   if (cachedRules && cachedRulesKey === key) {
@@ -1350,11 +1387,20 @@ function legacySaveAutoBookingRule(input: SaveAutoBookingRuleInput, path: string
   };
 }
 
+/**
+ * The saved rule for a counterparty: the most specific match, preferring the
+ * category's rule. Throws AccountingRulesInvalidError when a malformed rule
+ * file could apply (its match is in the counterparty, or it names no readable
+ * match), instead of returning a less specific rule or none.
+ */
 export function findAutoBookingRule(
   normalizedCounterparty: string,
   category?: z.infer<typeof transactionCategorySchema>,
 ): AccountingAutoBookingRule | undefined {
-  const rules = loadAccountingRules();
+  const { rules, invalid } = loadAccountingRulesState();
+  const blocking = invalid.filter(entry =>
+    entry.match === undefined || normalizedCounterparty.includes(normalizeAutoBookingRuleMatch(entry.match)));
+  if (blocking.length > 0) throw new AccountingRulesInvalidError(blocking);
   const matches = rules.auto_booking?.counterparties?.filter((rule) =>
     normalizedCounterparty.includes(
       normalizeAutoBookingRuleMatch(rule.match)
@@ -1666,49 +1712,97 @@ const ANNUAL_REPORT_LIABILITY_FILE = ["annual-report", "liability-classification
 const ANNUAL_REPORT_CASHFLOW_FILE = ["annual-report", "cash-flow-category.md"];
 
 interface ParsedConcept {
+  /** Top-level scalar entries (null prototype: a key never reaches Object.prototype). */
   frontmatter: Record<string, string>;
   body: string;
-}
-
-function stripFrontmatterQuotes(value: string): string {
-  if (value.length >= 2) {
-    const first = value[0];
-    const last = value[value.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return value.slice(1, -1).replace(/\\"/g, '"');
-    }
-  }
-  return value;
+  /** Keys whose value is a nested block or list, not a scalar. */
+  structuralKeys: ReadonlySet<string>;
+  /** Why the frontmatter is malformed (empty when it is well formed). */
+  problems: readonly string[];
+  /** Keys whose value cannot be trusted: duplicated, or a malformed quoted scalar. */
+  unreliableKeys: ReadonlySet<string>;
+  /** The closing fence was found. */
+  closed: boolean;
 }
 
 /**
- * Minimal, tolerant YAML-frontmatter reader for the flat scalar key/value pairs
- * we write. It deliberately ignores nested structures, list items and unknown
- * lines so hand-edited files never throw (OKF asks consumers to tolerate
- * unknown keys and shapes). Numeric coercion/validation happens downstream via
- * the existing zod schemas.
+ * The legacy scalar decoder, kept exactly so every file written before reads
+ * back the same; `undefined` when a quoted scalar is malformed.
+ */
+function stripFrontmatterQuotes(value: string): string | undefined {
+  const first = value[0];
+  if (first !== '"' && first !== "'") return value;
+  if (value.length < 2 || value[value.length - 1] !== first) return undefined;
+  const inner = value.slice(1, -1);
+  if (first === '"') {
+    // Only `\"` is an escape. Other backslashes stay literal so files written
+    // before the writer switched backslash values to single quotes (e.g.
+    // `"C:\new"`) keep reading exactly as they always did.
+    if (/(^|[^\\])"/.test(inner)) return undefined;
+    return inner.replace(/\\"/g, '"');
+  }
+  // Single-quoted (YAML): backslashes are literal, `''` is one quote.
+  if (inner.replace(/''/g, "").includes("'")) return undefined;
+  return inner.replace(/''/g, "'");
+}
+
+/**
+ * Strict reader for the flat scalar key/value frontmatter we write. Only
+ * unindented `key: value` lines are entries. An indented line or a list item
+ * belongs to the entry above it (a nested block): it is never promoted to an
+ * entry, and that entry is reported in `structuralKeys`. Unknown keys are kept
+ * (OKF consumers tolerate them). Malformed input (no closing fence, a
+ * duplicate key after lower-casing, a malformed quoted scalar) is reported in
+ * `problems`, never guessed. Numeric coercion/validation happens downstream.
  */
 function parseFrontmatter(content: string): ParsedConcept {
   const normalized = content.replace(/^\uFEFF/, "");
   const lines = normalized.split(/\r?\n/);
+  const frontmatter: Record<string, string> = Object.create(null) as Record<string, string>;
+  const structuralKeys = new Set<string>();
+  const problems: string[] = [];
+  const unreliableKeys = new Set<string>();
   if (lines[0]?.trim() !== "---") {
-    return { frontmatter: {}, body: normalized };
+    return { frontmatter, body: normalized, structuralKeys, problems, unreliableKeys, closed: true };
   }
-  const frontmatter: Record<string, string> = {};
   let index = 1;
+  let closed = false;
+  let openKey: string | undefined;
   for (; index < lines.length; index++) {
-    if (lines[index]!.trim() === "---") {
+    const line = lines[index]!;
+    if (line.trim() === "---") {
       index++;
+      closed = true;
       break;
     }
-    const line = lines[index]!;
+    if (line.trim() === "" || line.trimStart().startsWith("#")) continue;
+    if (/^\s/.test(line) || line.startsWith("-")) {
+      if (openKey !== undefined) structuralKeys.add(openKey);
+      continue;
+    }
+    openKey = undefined;
     const separator = line.indexOf(":");
     if (separator === -1) continue;
     const key = line.slice(0, separator).trim().toLowerCase();
-    if (!key || key.startsWith("#") || key.startsWith("-")) continue;
-    frontmatter[key] = stripFrontmatterQuotes(line.slice(separator + 1).trim());
+    if (!key) continue;
+    // A duplicate is reported; its value still replaces the earlier one, as
+    // before, for the readers that tolerate it (settings, overview).
+    if (Object.hasOwn(frontmatter, key)) {
+      problems.push(`duplicate key "${key}"`);
+      unreliableKeys.add(key);
+    }
+    const raw = line.slice(separator + 1).trim();
+    const value = stripFrontmatterQuotes(raw);
+    if (value === undefined) {
+      problems.push(`malformed quoted value for "${key}"`);
+      unreliableKeys.add(key);
+      continue;
+    }
+    frontmatter[key] = value;
+    if (raw === "") openKey = key;
   }
-  return { frontmatter, body: lines.slice(index).join("\n") };
+  if (!closed) problems.push("no closing --- line");
+  return { frontmatter, body: lines.slice(index).join("\n"), structuralKeys, problems, unreliableKeys, closed };
 }
 
 // Strings that a YAML parser would otherwise read as a non-string (so external
@@ -1731,6 +1825,9 @@ function serializeFrontmatterValue(value: string | number): string {
     || /^[>|&*!%@`"'[\]{}?-]/.test(text)
     || YAML_AMBIGUOUS_SCALAR.test(text)
   ) {
+    // A double-quoted YAML scalar treats `\` as an escape, so a value with a
+    // backslash is single-quoted (backslashes literal, `'` doubled).
+    if (text.includes("\\")) return `'${text.replace(/'/g, "''")}'`;
     return `"${text.replace(/"/g, '\\"')}"`;
   }
   return text;
@@ -1799,13 +1896,40 @@ function getBundleSignature(dir: string): string {
 
 // ---- Bundle reading -------------------------------------------------------
 
-function readAutoBookingConcepts(dir: string): AccountingAutoBookingRule[] {
-  const subdir = resolve(dir, AUTO_BOOKING_SUBDIR);
-  if (!existsSync(subdir)) return [];
-  const rules: AccountingAutoBookingRule[] = [];
-  for (const name of readdirSync(subdir).sort()) {
-    if (!name.endsWith(".md") || name === "index.md") continue;
-    const { frontmatter } = parseFrontmatter(readFileSync(resolve(subdir, name), "utf8"));
+const AUTO_BOOKING_INT_FIELDS = [
+  "purchase_article_id", "purchase_account_id", "purchase_account_dimensions_id", "liability_account_id", "reversed_vat_id",
+] as const;
+const AUTO_BOOKING_FIELDS = new Set<string>([
+  "match", "category", "vat_rate_dropdown", "reason", ...AUTO_BOOKING_INT_FIELDS,
+]);
+
+/**
+ * How the reader takes one auto-booking concept file: not a rule (a plain
+ * note without a fence that does not declare a SupplierBookingRule), a rule,
+ * or an invalid rule file (with its match when that is readable). Shared by
+ * the bundle reader and the company-data import.
+ */
+export function inspectAutoBookingConcept(
+  file: string,
+  content: string,
+): { kind: "ignored" } | { kind: "rule"; rule: AccountingAutoBookingRule } | { kind: "invalid"; entry: InvalidRuleFile } {
+  const fenced = content.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0]?.trim() === "---";
+  if (!fenced && !/^type:\s*["']?SupplierBookingRule["']?\s*$/im.test(content)) return { kind: "ignored" };
+  const { frontmatter, structuralKeys, problems: parseProblems, unreliableKeys, closed } = parseFrontmatter(content);
+  const problems = [...parseProblems];
+  for (const key of structuralKeys) {
+    if (AUTO_BOOKING_FIELDS.has(key)) problems.push(`"${key}" holds a nested block, not a value`);
+  }
+  for (const key of AUTO_BOOKING_INT_FIELDS) {
+    if (emptyToUndefined(frontmatter[key]) !== undefined && parseOptionalInt(frontmatter[key]) === undefined) {
+      problems.push(`"${key}" is not a whole number`);
+    }
+  }
+  // The match is known only when the file names it once, as a plain value.
+  const match = closed && !unreliableKeys.has("match") && !structuralKeys.has("match")
+    ? emptyToUndefined(frontmatter.match)
+    : undefined;
+  if (problems.length === 0) {
     const parsed = autoBookingRuleSchema.safeParse({
       match: emptyToUndefined(frontmatter.match),
       category: emptyToUndefined(frontmatter.category)?.toLowerCase(),
@@ -1817,8 +1941,26 @@ function readAutoBookingConcepts(dir: string): AccountingAutoBookingRule[] {
       reversed_vat_id: parseOptionalInt(frontmatter.reversed_vat_id),
       reason: emptyToUndefined(frontmatter.reason),
     });
-    if (parsed.success) {
-      rules.push(parsed.data);
+    if (parsed.success) return { kind: "rule", rule: parsed.data };
+    problems.push(...parsed.error.issues.map(issue => issue.message));
+  }
+  return { kind: "invalid", entry: { file, problem: problems.join("; "), ...(match !== undefined ? { match } : {}) } };
+}
+
+function readAutoBookingConcepts(dir: string, invalid: InvalidRuleFile[]): AccountingAutoBookingRule[] {
+  const subdir = resolve(dir, AUTO_BOOKING_SUBDIR);
+  if (!existsSync(subdir)) return [];
+  const rules: AccountingAutoBookingRule[] = [];
+  for (const name of readdirSync(subdir).sort()) {
+    if (!name.endsWith(".md") || name === "index.md") continue;
+    const file = `${AUTO_BOOKING_SUBDIR}/${name}`;
+    const inspected = inspectAutoBookingConcept(file, readFileSync(resolve(subdir, name), "utf8"));
+    if (inspected.kind === "ignored") {
+      process.stderr.write(`WARNING: Ignoring ${file} in the accounting rules bundle: it has no frontmatter and is not a rule.\n`);
+    } else if (inspected.kind === "rule") {
+      rules.push(inspected.rule);
+    } else {
+      invalid.push(inspected.entry);
     }
   }
   return rules;
@@ -1908,13 +2050,15 @@ function readAnnualReportConcepts(dir: string): AccountingRules["annual_report"]
   };
 }
 
-function loadBundleRules(dir: string): AccountingRules {
-  const counterparties = readAutoBookingConcepts(dir);
-  return accountingRulesSchema.parse({
+function loadBundleRules(dir: string): LoadedAccountingRules {
+  const invalid: InvalidRuleFile[] = [];
+  const counterparties = readAutoBookingConcepts(dir, invalid);
+  const rules = accountingRulesSchema.parse({
     auto_booking: counterparties.length > 0 ? { counterparties } : undefined,
     owner_expense_reimbursement: readOwnerExpenseConcept(dir),
     annual_report: readAnnualReportConcepts(dir),
   });
+  return { rules, invalid };
 }
 
 // ---- Bundle writing -------------------------------------------------------

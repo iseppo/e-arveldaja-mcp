@@ -5699,3 +5699,45 @@ describe("#5b supplier name from the registered association, not the manager foo
     expect(supplierOf(text, "e.pdf")).toBe("Näidis Teenused OÜ");
   });
 });
+
+describe("apostrophe thousands marks (2'000)", () => {
+  const item = (text: string, x: number, y: number, width: number, confidence?: number): LayoutTextItem => ({
+    text, x, y, width, height: 12, pageNum: 1, ...(confidence !== undefined ? { confidence } : {}),
+  });
+
+  it.each([
+    "Kokku: 2'000 EUR", "Kokku: 2’000 EUR", "Kokku: 2’000.50 EUR", "Kokku: 2ʼ000,50 EUR", "Kokku: 1'234'567.00", "Kokku: 2'00 EUR",
+    "Kokku: 2‘000 EUR", "Kokku: 2′000 EUR", "Kokku: 2`000 EUR", "Kokku: 2´000 EUR", "Kokku: 2 '000 EUR", "Kokku: 2' 000 EUR", "Kokku: 2 ’ 000 EUR",
+  ])(
+    "%s yields no amount instead of a fragment",
+    line => {
+      expect(extractAmountsFromLine(line)).toEqual([]);
+    },
+  );
+
+  it("keeps the other amounts on the line and plain apostrophes elsewhere", () => {
+    expect(extractAmountsFromLine("Summa 100.00   Kokku 2'000")).toEqual([100]);
+    expect(extractAmountsFromLine("Rock 'n' Roll OÜ 12.50")).toEqual([12.5]);
+    expect(extractAmountsFromLine("Kokku: 2 000,00 EUR")).toEqual([2000]);
+  });
+
+  it.each(["Kokku: 2'000 EUR", "Kokku: 2’000.50 EUR", "Kokku: 2‘000 EUR", "Kokku: 2′000 EUR", "Kokku: 2`000 EUR", "Kokku: 2´000 EUR", "Kokku: 2 '000 EUR", "Kokku: 2' 000 EUR"])("%s never becomes a labelled gross (text layer)", line => {
+    const result = extractReceiptFieldsFromText(`Näidis OÜ\n${line}`, "arve.pdf");
+    expect(result.total_gross).toBeUndefined();
+    const withOtherNumber = extractReceiptFieldsFromText(`Näidis OÜ\nArve nr 5\n${line}`, "arve.pdf");
+    expect([2, 0.5]).not.toContain(withOtherNumber.total_gross);
+    // Whatever the fallback picks is held as an unlabelled guess.
+    if (withOtherNumber.total_gross !== undefined) expect(withOtherNumber.gross_unlabelled).toBe(true);
+  });
+
+  it.each([undefined, 0.62])("never becomes the gross on the layout path (OCR confidence %s)", confidence => {
+    const items = [
+      item("Näidis OÜ", 52, 40, 60, confidence),
+      item("Kokku:", 52, 200, 40, confidence),
+      item("2'000", 300, 200, 40, confidence),
+      item("EUR", 360, 200, 20, confidence),
+    ];
+    const result = extractReceiptFieldsFromText("Näidis OÜ\nKokku: 2'000 EUR", "arve.pdf", { textItems: items });
+    expect(result.total_gross).toBeUndefined();
+  });
+});

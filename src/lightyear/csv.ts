@@ -45,7 +45,8 @@ function parseNumber(label: string, fields: string[], column: number, row: numbe
   // Validate grouping before removing separators. A decimal comma or a
   // partially readable amount cannot be interpreted as a different price.
   const parsed = Number(value.replace(/,/g, ""));
-  if (!/^[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) || !Number.isFinite(parsed)) {
+  // `.995`, `5.` and `1e308` read as parseFloat always did; `12junk` or `1,2,3` never.
+  if (!/^[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) || !Number.isFinite(parsed)) {
     throw new Error(`${label} CSV row ${row}, column ${column + 1} (${header}): Unparseable numeric value.`);
   }
   return parsed;

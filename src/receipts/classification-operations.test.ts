@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as draftVerification from "../documents/purchase-draft-verification.js";
+import * as accountingRules from "../accounting-rules.js";
 import { resetAccountingRulesCache } from "../accounting-rules.js";
 import { buildCamtDescriptionWithMetadata } from "../camt/duplicate-identity.js";
 import { buildCamtDescriptionWithMetadataV1 } from "../camt/marker-render-v1.js";
@@ -105,6 +106,66 @@ describe("classification operations — analyzeUnmatched", () => {
     expect(group.normalized_counterparty).not.toContain("UNTRUSTED_OCR_START");
     expect(group.display_counterparty).not.toContain("UNTRUSTED_OCR_START");
     expect(group.transactions[0]!.description).toBe("Bank monthly fee");
+  });
+});
+
+describe("classification operations — unreadable rule file", () => {
+  it("classify keeps the other groups and holds the affected group review-only with the file named", async () => {
+    const { operations } = makeOperations({
+      transactionRows: [BANK_FEE_TX, { ...BANK_FEE_TX, id: 2, bank_account_name: "Acme Widgets OÜ", description: "Invoice 7", amount: 40 }],
+      clientRows: [],
+      purchaseArticles: PURCHASE_ARTICLES,
+      accounts: ACCOUNTS,
+    });
+    const real = accountingRules.findAutoBookingRule;
+    const spy = vi.spyOn(accountingRules, "findAutoBookingRule").mockImplementation((counterparty, category) => {
+      if (counterparty.includes("acme widgets")) {
+        throw new accountingRules.AccountingRulesInvalidError([{ file: "auto-booking/acmewidgets.md", problem: "malformed quoted value for \"reason\"", match: "acmewidgets" }]);
+      }
+      return real(counterparty, category);
+    });
+    try {
+      const outcome = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) return;
+      const acme = outcome.value.groups.find(group => group.normalized_counterparty === "acme widgets")!;
+      const fee = outcome.value.groups.find(group => group.category === "bank_fees")!;
+      expect(acme).toMatchObject({ apply_mode: "review_only" });
+      expect(acme.rules_error).toContain("auto-booking/acmewidgets.md");
+      expect(acme.suggested_booking.purchase_account_id).toBeUndefined();
+      expect(fee.rules_error).toBeUndefined();
+      expect(fee.transactions[0]!.id).toBe(1);
+      const compact = renderClassificationAnalysisCompact({ result: outcome.value, accountsDimensionsId: 100 });
+      expect(JSON.stringify(compact)).toContain("auto-booking/acmewidgets.md");
+    } finally { spy.mockRestore(); }
+  });
+});
+
+describe("classification operations — unreadable rule file at apply", () => {
+  it("apply refuses before any change (dry run included)", async () => {
+    const { operations, api } = makeOperations({
+      transactionRows: [BANK_FEE_TX],
+      transactionDetails: { 1: BANK_FEE_TX },
+      clientRows: [],
+      purchaseArticles: PURCHASE_ARTICLES,
+      accounts: ACCOUNTS,
+      allowWrites: true,
+    });
+    const spy = vi.spyOn(accountingRules, "findAutoBookingRule").mockImplementation(() => {
+      throw new accountingRules.AccountingRulesInvalidError([{ file: "auto-booking/lhv.md", problem: "duplicate key \"match\"" }]);
+    });
+    try {
+      const group = {
+        category: "bank_fees", apply_mode: "purchase_invoice", normalized_counterparty: "lhv bank", display_counterparty: "LHV Bank",
+        recurring: false, similar_amounts: false, total_amount: 15,
+        suggested_booking: { purchase_article_id: 501, purchase_account_id: 5230, liability_account_id: 2310, reason: "Bank fees" },
+        reasons: ["fee"], transactions: [BANK_FEE_TX],
+      };
+      await expect(operations.applyClassifications({ classificationsJson: { groups: [group] } }))
+        .rejects.toThrow(accountingRules.AccountingRulesInvalidError);
+      expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); }
   });
 });
 

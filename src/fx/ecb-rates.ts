@@ -140,7 +140,13 @@ export function parseEcbCsv(
   startDate: string,
   endDate: string,
 ): EcbObservation[] | null {
-  const rows = parseCSV(body).filter(row => row.some(field => field.trim() !== ""));
+  let parsed: string[][];
+  try {
+    parsed = parseCSV(body);
+  } catch {
+    return null; // not valid CSV
+  }
+  const rows = parsed.filter(row => row.some(field => field.trim() !== ""));
   if (rows.length === 0) return [];
   const header = rows[0]!.map(field => field.trim());
   const keyIndex = header.indexOf("KEY");

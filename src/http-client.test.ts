@@ -237,6 +237,90 @@ describe("HttpClient", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  describe("Retry-After", () => {
+    const json = (status: number, headers: Record<string, string> = {}) =>
+      new Response(JSON.stringify({ messages: ["x"] }), { status, headers: { "content-type": "application/json", ...headers } });
+
+    async function retryDelays(method: "GET" | "POST", first: Response): Promise<number[]> {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-11T10:00:00.000Z"));
+      const fetchMock = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(json(200));
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+      vi.stubGlobal("fetch", fetchMock);
+      const client = new HttpClient(config);
+      const promise = method === "GET" ? client.get("/clients") : client.post("/transactions", { amount: 1 });
+      await vi.runAllTimersAsync();
+      await promise;
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      // Retry sleeps only: not the 60 s request timeout or the 100 ms spacing.
+      return setTimeoutSpy.mock.calls.map(([, delay]) => Number(delay)).filter(delay => delay !== 60_000 && delay > 100);
+    }
+
+    it("waits the server's Retry-After seconds on 429 instead of the 1 s backoff", async () => {
+      expect(await retryDelays("POST", json(429, { "retry-after": "3" }))).toEqual([3_000]);
+    });
+
+    it("honours an HTTP-date Retry-After on a GET 503", async () => {
+      expect(await retryDelays("GET", json(503, { "retry-after": "Fri, 11 Dec 2026 10:00:02 GMT" }))).toEqual([2_000]);
+    });
+
+    it("bounds Retry-After by the longest backoff wait (4 s), and never waits less than the backoff", async () => {
+      expect(await retryDelays("GET", json(429, { "retry-after": "120" }))).toEqual([4_000]);
+      vi.restoreAllMocks();
+      expect(await retryDelays("GET", json(429, { "retry-after": "0" }))).toEqual([1_000]);
+      vi.restoreAllMocks();
+      expect(await retryDelays("GET", json(429, { "retry-after": "soon" }))).toEqual([1_000]);
+    });
+
+    it("still never retries a POST 503, whatever Retry-After says", async () => {
+      const fetchMock = vi.fn().mockResolvedValueOnce(json(503, { "retry-after": "1" }));
+      vi.stubGlobal("fetch", fetchMock);
+      await expect(new HttpClient(config).post("/transactions", { amount: 1 })).rejects.toThrow("→ 503");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("signs each request after its rate-limit queue wait, not before", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-11T10:00:00.000Z"));
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), {
+      status: 200, headers: { "content-type": "application/json" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HttpClient(config);
+    // 25 queued requests are spaced 100 ms apart: the last one is sent ~2.4 s later.
+    const all = Promise.all(Array.from({ length: 25 }, () => client.get("/clients")));
+    await vi.runAllTimersAsync();
+    await all;
+    const times = apiCalls(fetchMock).map(([, init]) => (init as RequestInit & { headers: Record<string, string> }).headers["X-AUTH-QUERYTIME"]);
+    expect(times[0]).toBe("2026-12-11T10:00:00");
+    expect(times[24]).toBe("2026-12-11T10:00:02");
+  });
+
+  it("stops reading a binary body as soon as it exceeds the ceiling, without a content-length", async () => {
+    const chunk = new Uint8Array(1024 * 1024);
+    let pulled = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled++;
+        if (pulled > 80) controller.close();
+        else controller.enqueue(chunk);
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(body, {
+      status: 200, headers: { "content-type": "application/pdf" },
+    })));
+    await expect(new HttpClient(config).get("/purchase_invoices/1/document_user")).rejects.toThrow(/Binary response too large/);
+    expect(pulled).toBeLessThanOrEqual(53);
+  });
+
+  it("still returns a binary body under the ceiling", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(new Uint8Array([37, 80, 68, 70]), {
+      status: 200, headers: { "content-type": "application/pdf", "content-disposition": 'attachment; filename="a.pdf"' },
+    })));
+    await expect(new HttpClient(config).get("/purchase_invoices/1/document_user")).resolves.toEqual({ name: "a.pdf", contents: "JVBERg==" });
+  });
+
   it("keeps 401 troubleshooting local: no request besides the failing one", async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn()

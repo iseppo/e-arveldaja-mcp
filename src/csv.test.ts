@@ -54,3 +54,55 @@ describe("parseCSV", () => {
     ]);
   });
 });
+
+describe("parseCSV strict syntax", () => {
+  it("rejects an unterminated quoted field instead of accepting the rest of the file", () => {
+    expect(() => parseCSV('a,b\n1,"2')).toThrow(/CSV syntax error at line 2: unterminated quoted field/);
+    expect(() => parseCSV('a,b\n1,"2\n3,4\n')).toThrow(/line 2: unterminated quoted field/);
+  });
+
+  it("rejects a quote inside an unquoted field", () => {
+    expect(() => parseCSV("a,b\n1,2\"3\"")).toThrow(/CSV syntax error at line 2: quote inside an unquoted field/);
+  });
+
+  it("rejects text after a closing quote", () => {
+    expect(() => parseCSV('a,b\n1,"2"3')).toThrow(/CSV syntax error at line 2: unexpected text after a closing quote/);
+    expect(() => parseCSV('"a" x,b')).toThrow(/line 1: unexpected text after a closing quote/);
+  });
+
+  it("allows spaces or tabs between a closing quote and the delimiter or line end", () => {
+    expect(parseCSV('"a" ,"b"\t\n"c"  \r\n1,2')).toEqual([["a", "b"], ["c"], ["1", "2"]]);
+    expect(parseCSV('"a"  ')).toEqual([["a"]]);
+  });
+
+  it("rejects a NUL (or any byte) right after a closing quote instead of ending the file there", () => {
+    expect(() => parseCSV('a,b\n1,"2"\u0000x\n3,4')).toThrow(/line 2: unexpected text after a closing quote/);
+    expect(() => parseCSV('1,"2"\u0000')).toThrow(/line 1: unexpected text after a closing quote/);
+  });
+
+  it("reads mixed CRLF, LF and CR record endings, also after a quoted field", () => {
+    expect(parseCSV('a,b\r\n1,"2"\n3,4\r5,"6"\r\n7,8')).toEqual([
+      ["a", "b"], ["1", "2"], ["3", "4"], ["5", "6"], ["7", "8"],
+    ]);
+    expect(() => parseCSV('a\r\n"x\ry"\r1,"2')).toThrow(/line 4: unterminated quoted field/);
+  });
+
+  it("counts lines inside quoted multiline fields when reporting the error line", () => {
+    expect(() => parseCSV('a,b\n1,"x\ny"\n2,3"')).toThrow(/line 4: quote inside an unquoted field/);
+  });
+
+  it("keeps an explicitly empty quoted record", () => {
+    expect(parseCSV('""')).toEqual([[""]]);
+    expect(parseCSV('a\n""')).toEqual([["a"], [""]]);
+    expect(parseCSV('a\n""\n')).toEqual([["a"], [""]]);
+  });
+
+  it("still accepts every well-formed shape", () => {
+    expect(parseCSV('a,"b ""q"", c",""\r\n"x\ny",,z\n')).toEqual([
+      ["a", 'b "q", c', ""],
+      ["x\ny", "", "z"],
+    ]);
+    expect(parseCSV("a,b\n\n1,2")).toEqual([["a", "b"], [""], ["1", "2"]]);
+    expect(parseCSV("007,0012\n")).toEqual([["007", "0012"]]);
+  });
+});

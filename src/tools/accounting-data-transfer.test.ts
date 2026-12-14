@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -600,6 +600,28 @@ describe("accounting_data_transfer export → import", () => {
     // A second dry run finds everything identical.
     const again = parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, { file_path: out })).text);
     expect(again.will_write).toEqual({ rule_files: [], state_stores: [] });
+  });
+
+  it("holds an imported auto-booking rule file the reader would reject, even when the owner names it", async () => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const out = await exportFrom(ACME);
+    const doc = JSON.parse(readFileSync(out, "utf8")) as CompanyDataExportFile;
+    const rule = doc.files.find(f => f.path.startsWith("auto-booking/") && f.path !== "auto-booking/index.md")!;
+    rule.content = rule.content.replace(/^match: .*$/m, "match: zone media\nMatch: other");
+    writeFileSync(out, JSON.stringify(doc));
+
+    useMachine("b", "fp-b");
+    const args = { file_path: out, apply_rule_files: [rule.path] };
+    const { tool, text } = await dryRun(ACME, args);
+    const preview = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect(preview.held).toEqual(expect.arrayContaining([{ path: rule.path, code: "rule_file_invalid" }]));
+    expect(preview.will_write.rule_files).not.toContain(rule.path);
+    expect(JSON.stringify(preview.rule_files.find(f => f.path === rule.path))).toContain("duplicate key");
+    const done = await tool.call({ mode: "import", ...args, execute: true, plan_handle: preview.plan_handle });
+    expect(done.result.isError).toBeFalsy();
+    expect(existsSync(resolve(resolveActiveRulesBundle()!.dir, rule.path))).toBe(false);
+    expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Zone Media AS"))).toBeUndefined();
   });
 
   it("refuses an export of another company (company_mismatch) and writes nothing", async () => {

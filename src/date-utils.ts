@@ -9,7 +9,8 @@
  */
 export function toUtcDay(s: string): number {
   const [y, m, d] = s.slice(0, 10).split("-").map(Number);
-  return Date.UTC(y!, (m ?? 1) - 1, d ?? 1);
+  // setUTCFullYear, not Date.UTC: see getMonthLastDay (years 0-99).
+  return new Date(0).setUTCFullYear(y!, (m ?? 1) - 1, d ?? 1);
 }
 
 /** Number of days (28-31) in a `YYYY-MM` month. */
