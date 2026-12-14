@@ -74,7 +74,7 @@ function readActivity(input: unknown) {
     from = data.month + "-01"; to = monthEnd(data.month);
     if (data.booked_through < to) {
       throw new ActivityCheckError("month_not_closed",
-        `booked_through ${data.booked_through} is before the month end ${to}. A month can be read only once it has ended: the first allowed booked_through is ${to}, on or after that UTC date. For a part of a month use from/through instead of month.`);
+        `booked_through ${data.booked_through} is before the month end ${to}. A month can be read only once it has ended: readable from ${to}, bookable from ${new Date(Date.parse(to + "T00:00:00Z") + 86_400_000).toISOString().slice(0, 10)} UTC (booking needs the month end before today). For a part of a month use from/through instead of month.`);
     }
   } else {
     // A window replaces the closed-month rule with an equivalent guarantee:

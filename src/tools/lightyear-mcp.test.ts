@@ -124,17 +124,17 @@ describe("host supplied Lightyear activity", () => {
     expect(String(result.payload.error)).toContain(`booked_through ${tomorrow} is after today's UTC date ${today}`);
   });
 
-  it("names a booked_through before the month end as month_not_closed (F1)", async () => {
+  it("names a booked_through before the month end as month_not_closed, readable from the month end and bookable the day after (F1, F5)", async () => {
     const open = { ...activity(), booked_through: "2026-02-27" };
     expect(parseActivity(open)).toBeUndefined();
     expect(activityFailure(open)).toEqual({
       code: "month_not_closed",
-      reason: "booked_through 2026-02-27 is before the month end 2026-02-28. A month can be read only once it has ended: the first allowed booked_through is 2026-02-28, on or after that UTC date. For a part of a month use from/through instead of month.",
+      reason: "booked_through 2026-02-27 is before the month end 2026-02-28. A month can be read only once it has ended: readable from 2026-02-28, bookable from 2026-03-01 UTC (booking needs the month end before today). For a part of a month use from/through instead of month.",
     });
     const parser = setupPoolTool<Record<string, unknown>>("parse_lightyear_statement", { file_path: undefined });
     const result = await parser.run({ mcp_activity: open });
     expect(result.payload).toMatchObject({ code: "month_not_closed" });
-    expect(String(result.payload.error)).toContain("first allowed booked_through is 2026-02-28");
+    expect(String(result.payload.error)).toContain("readable from 2026-02-28, bookable from 2026-03-01");
   });
 
   it("uses execution time for review and requires CSV for a retained USD purchase",async () => {
