@@ -1496,7 +1496,7 @@ describe("one booked row near two same-amount movements on different days (revie
     expect(out.skipped[1]!.reason).toContain("a row of 2026-03-10 ");
     expect(env.ledger.map(row => String(row.description).split("\n")[0])).toEqual(["Synthetic late payment"]);
     const needsReview = (await env.dryRun(env.lhvOf(PERIOD_10_11, a, b), PERIOD_10_11)).payload.result.workflow.needs_review;
-    expect(needsReview.map((row: { date: string; skip_code: string; duplicate_transaction_ids: number[] }) => [row.date, row.skip_code, row.duplicate_transaction_ids]))
+    expect((needsReview as Array<Record<string, unknown>>).map(row => [row.date, row.skip_code, row.duplicate_transaction_ids]))
       .toEqual([["2026-03-10", "cross_source_possible_duplicate", [9001]], ["2026-03-11", "cross_source_possible_duplicate", [9001]]]);
   });
 });

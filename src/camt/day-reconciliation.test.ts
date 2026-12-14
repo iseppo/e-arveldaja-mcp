@@ -44,8 +44,8 @@ describe("findCrossSourceMatches: one booked row within the window of two entrie
   });
 
   it("a CAMT entry is held only against LHV-source rows", () => {
-    const camtB = { ...b, source: "camt" } as ParsedCamtEntry;
-    const camtA = { ...a, source: "camt" } as ParsedCamtEntry;
+    const camtB: ParsedCamtEntry = { ...b, source: undefined };
+    const camtA: ParsedCamtEntry = { ...a, source: undefined };
     const r = camtRow({ id: 11, date: "2026-11-02", amount: 100, direction: "DBIT", text: "rent part 1", bank_account_name: "Mari Maasikas" });
     expect(run([camtB, camtA], [r]).ambiguous.size).toBe(0);
   });
