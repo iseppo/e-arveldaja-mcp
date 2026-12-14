@@ -967,10 +967,18 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         api.journals.invalidateListCache();
         const matches = (await api.journals.listAllWithPostings()).filter(j =>
           j.registered && !j.is_deleted && j.operation_type === "TRANSACTION" && j.operations_id === id);
-        if (matches.length !== 1) return toolError({
-          category: "transaction_journal_unverified",
-          error: "Cannot identify one registered journal for this transaction. Check the linked entries before reversal. Nothing was changed.",
-        });
+        if (matches.length !== 1) {
+          api.transactions.invalidateItemCache(id);
+          const fresh = await api.transactions.get(id).catch(() => undefined);
+          if (fresh?.id === id && !fresh.is_deleted && fresh.status === "PROJECT") return toolError({
+            category: "transaction_not_confirmed",
+            error: `Transaction ${id} is not confirmed (status PROJECT), so there is nothing to invalidate. Nothing was changed. To remove it, use delete_transaction directly.`,
+          });
+          return toolError({
+            category: "transaction_journal_unverified",
+            error: "Cannot identify one registered journal for this transaction. Check the linked entries before reversal. Nothing was changed.",
+          });
+        }
         const equity = await evaluateJournalRemoval(api, matches[0]!, "invalidate_transaction", id, flags, runtime);
         if (!equity.ok) return toolError(equity.refusal);
         return lifecycleHandler("invalidate_transaction", "Invalidated", "transaction",
