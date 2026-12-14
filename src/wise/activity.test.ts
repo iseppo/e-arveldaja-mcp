@@ -238,6 +238,16 @@ describe("foreign-currency card payment settled on the EUR balance", () => {
     expect(reviewActivity(input).held).toEqual([{ index: 1, reason }]);
   });
 
+  it("holds a foreign amount above 10 integer digits per row (multiple_amounts)", () => {
+    const input = foreignCard();
+    input.activities[1]!.primaryAmount = "10,000,000,000 VND";
+    Object.assign(input.activities[1]!.verified!, { foreign_amount: "10000000000.00", foreign_currency: "VND" });
+    expect(reviewActivity(input).held).toEqual([{ index: 1, reason: "multiple_amounts" }]);
+    input.activities[1]!.primaryAmount = "1,000,000,000 VND";
+    Object.assign(input.activities[1]!.verified!, { foreign_amount: "1000000000.00" });
+    expect(reviewActivity(input).held).toEqual([]);
+  });
+
   it("refuses a foreign-card attestation on an EUR-only row", () => {
     const input = sample();
     Object.assign(input.activities[1]!.verified!, { foreign_card_payment_settled_in_eur: true });
