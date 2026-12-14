@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,8 @@ import { todayInTallinn } from "../local-date.js";
 import type { CamtImportCompactPayload, CamtParsePayload } from "../camt/presenter.js";
 import { registerProcessBankInputTool } from "../guided/process-bank-input.js";
 import { readStatementBalances, resetStatementBalanceCache } from "../statement-balance-store.js";
+import { camtNormalizedArgs } from "../camt/executor.js";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -126,6 +128,36 @@ describe("LHV MCP statement through process_camt053", () => {
     const narrowed = await call({ mode: "execute", file_path: closed, accounts_dimensions_id: DIMENSION, statement_period: PERIOD, plan_handle: dry3.payload.result.plan_handle });
     expect(narrowed.isError).toBe(true);
     expect(narrowed.payload.result.category).toBe("lhv_statement_unbalanced");
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it("the plan binds statement_period itself: the same arguments with only the period changed do not match (R2-F7)", () => {
+    // A closed range's balances already refuse another period in preflight;
+    // the plan's arguments bind the period independently of that check.
+    const reviewed = canonicalPlanJson(camtNormalizedArgs(DIMENSION, undefined, undefined, "none", PERIOD));
+    expect(canonicalPlanJson(camtNormalizedArgs(DIMENSION, undefined, undefined, "none", PERIOD))).toBe(reviewed);
+    expect(canonicalPlanJson(camtNormalizedArgs(DIMENSION, undefined, undefined, "none", { from: "2026-03-09", to: PERIOD.to }))).not.toBe(reviewed);
+    expect(canonicalPlanJson(camtNormalizedArgs(DIMENSION, undefined, undefined, "none", { from: PERIOD.from, to: "2026-03-11" }))).not.toBe(reviewed);
+    expect(canonicalPlanJson(camtNormalizedArgs(DIMENSION, undefined, undefined, "none"))).not.toBe(reviewed);
+  });
+
+  it("a .json file saved before the period's last day ended creates nothing (R2-F5)", async () => {
+    const { api, call } = setup();
+    const path = join(folder, "lhv-early.json");
+    writeFileSync(path, JSON.stringify(lhvStatement({ from: PERIOD.from, to: PERIOD.to, rows: ROWS, opening: 0 })));
+    // Saved 21:30 Tallinn time on the last day of the period.
+    const early = new Date(tallinnInstant(PERIOD.to, "21:30:00.000"));
+    utimesSync(path, early, early);
+    const dry = await call({ mode: "dry_run", file_path: path, accounts_dimensions_id: DIMENSION, statement_period: PERIOD, detail: "full" });
+    expect(dry.isError).toBe(false);
+    expect(dry.payload.result.created_count).toBe(0);
+    expect(dry.text).toContain("cross_source_balance_gate");
+    expect(dry.text).toContain("before 2026-03-10 ended");
+    // Saved after midnight: imported as usual.
+    const late = new Date(tallinnInstant("2026-03-11", "00:05:00.000"));
+    utimesSync(path, late, late);
+    const again = await call({ mode: "dry_run", file_path: path, accounts_dimensions_id: DIMENSION, statement_period: PERIOD });
+    expect(again.payload.result.created_count).toBe(2);
     expect(api.transactions.create).not.toHaveBeenCalled();
   });
 

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -66,6 +67,7 @@ import {
   LhvStatementRefusedError,
   preflightLhvStatementJson,
   probeLhvStatementJson,
+  tallinnLocalTime,
   type LhvStatementPeriod,
 } from "../lhv/statement-adapter.js";
 import { todayInTallinn } from "../local-date.js";
@@ -164,7 +166,45 @@ export async function loadCamt053SnapshotAndPreflight(
     allowedExtensions: CAMT_INPUT_EXTENSIONS,
     maxSize: CAMT_MAX_FILE_SIZE,
   });
-  return { snapshot, preflight: preflightBankStatementText(snapshot.text(), options) };
+  const preflight = preflightBankStatementText(snapshot.text(), options);
+  return { snapshot, preflight: await withLhvFileSavedEarly(preflight, snapshot.canonicalPath()) };
+}
+
+/**
+ * An LHV MCP statement carries no generation time. Read from a file, the
+ * file's modification time stands in for it: a file saved before the
+ * period's last Tallinn day ended may lack that day's later rows, so the day
+ * is marked incomplete (the balance gate then creates nothing, and the
+ * closing balance is not stored). Inline input has no such time (residual risk).
+ */
+async function withLhvFileSavedEarly(preflight: CamtPreflightResult, path: string | undefined): Promise<CamtPreflightResult> {
+  if (!preflight.ok || preflight.source !== "lhv_json" || path === undefined) return preflight;
+  const metadata = preflight.value.statement_metadata;
+  const lastDay = metadata.period.to?.slice(0, 10);
+  if (lastDay === undefined || metadata.provisional_day !== undefined || metadata.incomplete_day !== undefined) return preflight;
+  let savedMs: number;
+  try {
+    savedMs = (await stat(path)).mtimeMs;
+  } catch {
+    return preflight;
+  }
+  const saved = tallinnLocalTime(savedMs);
+  if (saved > `${lastDay} 23:59:59.999`) return preflight;
+  return {
+    ...preflight,
+    value: {
+      ...preflight.value,
+      statement_metadata: {
+        ...metadata,
+        incomplete_day: {
+          date: lastDay,
+          created_at: new Date(savedMs).toISOString(),
+          reason: "early_creation",
+          message: `The LHV statement file was saved at ${saved.slice(0, 19)} Tallinn time, before ${lastDay} ended: rows of that day may be missing. Fetch the statement again after the day has ended.`,
+        },
+      },
+    },
+  };
 }
 
 export async function ensureAccountDimensionExists(
