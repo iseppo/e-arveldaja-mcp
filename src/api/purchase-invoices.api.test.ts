@@ -719,11 +719,11 @@ describe("PurchaseInvoicesApi.discardCreatedInvoice", () => {
 describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", () => {
   beforeEach(() => cache.invalidate());
 
-  function makeCreateApi(apiItems: Array<Record<string, unknown>>) {
+  function makeCreateApi(apiItems: Array<Record<string, unknown>>, header: Record<string, unknown> = {}) {
     const post = vi.fn().mockResolvedValue({ code: 200, created_object_id: 21, messages: [] });
     const get = vi.fn(async () => {
       const body = post.mock.calls[0]![1] as Parameters<PurchaseInvoicesApi["create"]>[0];
-      return { ...body, ...patch.mock.calls[0]?.[1], id: 21, status: "PROJECT", items: apiItems?.map((row, i) => ({ ...body.items[i], ...row })) };
+      return { ...body, ...header, ...patch.mock.calls[0]?.[1], id: 21, status: "PROJECT", items: apiItems?.map((row, i) => ({ ...body.items[i], ...row })) };
     });
     const patch = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const del = vi.fn().mockResolvedValue({ code: 200, messages: [] });
@@ -798,6 +798,23 @@ describe("PurchaseInvoicesApi.createAndSetTotals totals/base/item regressions", 
       items: [{ custom_title: "SaaS", amount: 1, total_net_price: 2.01, vat_rate_dropdown: "0" }],
     }, 0, 2.01, true);
     expect(totalsPatch(patch).base_gross_price).toBe(1.68);
+  });
+
+  it.each([0.22, 0.23])("accepts a server-derived unit x quantity half-cent tie read back as %s (R1-A1), and nothing wider", async net => {
+    const { api, del } = makeCreateApi([{ id: 1, total_net_price: net, vat_amount: 0, base_total_net_price: net }], { net_price: net });
+    await api.createAndSetTotals({
+      ...baseData, cl_currencies_id: "EUR",
+      items: [{ custom_title: "Teenus", amount: 1.5, unit_net_price: 0.15, vat_rate_dropdown: "0" }],
+    } as any, undefined, undefined, true);
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  it("refuses a unit x quantity readback outside both roundings (R1-A1)", async () => {
+    const { api } = makeCreateApi([{ id: 1, total_net_price: 0.21, vat_amount: 0, base_total_net_price: 0.21 }], { net_price: 0.21 });
+    await expect(api.createAndSetTotals({
+      ...baseData, cl_currencies_id: "EUR",
+      items: [{ custom_title: "Teenus", amount: 1.5, unit_net_price: 0.15, vat_rate_dropdown: "0" }],
+    } as any, undefined, undefined, true)).rejects.toBeTruthy();
   });
 
   it("auto-derives a VAT invoice's base trio from the rate and keeps it reconciled", async () => {

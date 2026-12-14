@@ -272,6 +272,20 @@ function verifyCreatedDraft(
   const patchedAmounts = after && patch.items ? predictPurchaseItemAmounts(patch.items) : amounts;
   const net = roundMoney(amounts.reduce((sum, item) => sum + item.net, 0));
   const vat = roundMoney(amounts.reduce((sum, item) => sum + item.vat, 0));
+  // A server-derived line net (unit × quantity) or line VAT may read back at the
+  // binary-float rounding of a half-cent tie (0.15 × 1.5 → 0.22 instead of 0.23),
+  // as draftReadbackMismatches accepts; a foreign line's EUR base stays exact.
+  const floatAmounts = data.items.map((item, index) => {
+    const exact = patchedAmounts[index]!;
+    const floatNet = item.unit_net_price != null && Number.isFinite(item.unit_net_price)
+      ? roundMoney(item.unit_net_price * (item.amount ?? 1)) : exact.net;
+    const floatVat = item.project_no_vat_gross_price != null
+      ? roundMoney(item.project_no_vat_gross_price - floatNet)
+      : roundMoney(floatNet * parseVatRateDropdown(item.vat_rate_dropdown) / 100);
+    return { net: floatNet, vat: floatVat };
+  });
+  const floatNetTotal = roundMoney(floatAmounts.reduce((sum, item) => sum + item.net, 0));
+  const isEur = (data.cl_currencies_id ?? "EUR").toUpperCase() === "EUR";
   const matchesTotal = (value: unknown, expected: unknown, ...prePatch: unknown[]) =>
     sameCents(value, expected) || (!after && (value == null || value === 0 || prePatch.some(amount => sameCents(value, amount))));
   const same = (left: unknown, right: unknown) =>
@@ -283,10 +297,11 @@ function verifyCreatedDraft(
   }
   if ((draft.currency_rate ?? 1) !== (data.currency_rate ?? 1) || (draft.overdue_charge ?? 0) !== (data.overdue_charge ?? 0) ||
       draft.items?.length !== data.items.length ||
-      (draft.net_price != null && !sameCents(draft.net_price, net)) ||
+      (draft.net_price != null && !sameCents(draft.net_price, net) && !sameCents(draft.net_price, floatNetTotal)) ||
       !matchesTotal(draft.vat_price, patch.vat_price, vat) ||
       !matchesTotal(draft.gross_price, patch.gross_price, net + vat) ||
-      (draft.base_net_price != null && !matchesTotal(draft.base_net_price, patch.base_net_price ?? net, data.base_net_price)) ||
+      (draft.base_net_price != null && !matchesTotal(draft.base_net_price, patch.base_net_price ?? net, data.base_net_price) &&
+        !(isEur && data.base_net_price == null && sameCents(draft.base_net_price, floatNetTotal))) ||
       (draft.base_vat_price != null && !matchesTotal(draft.base_vat_price, patch.base_vat_price ?? patch.vat_price, data.base_vat_price, vat)) ||
       (draft.base_gross_price != null && !matchesTotal(draft.base_gross_price, patch.base_gross_price ?? patch.gross_price, data.base_gross_price, net + vat))) changed();
   data.items.forEach((item, index) => {
@@ -320,13 +335,15 @@ function verifyCreatedDraft(
       error.message += ` Check unit_net_price on row ${index + 1} against the original invoice before correcting this draft.`;
       throw error;
     }
-    if ((row.amount ?? 1) !== (item.amount ?? 1) || !sameCents(row.total_net_price, amount.net) ||
-        (row.base_total_net_price != null && !sameCents(row.base_total_net_price, item.base_total_net_price ?? purchaseEuroAmount(amount.net, data.currency_rate ?? 1))) ||
+    const float = floatAmounts[index]!;
+    if ((row.amount ?? 1) !== (item.amount ?? 1) || (!sameCents(row.total_net_price, amount.net) && !sameCents(row.total_net_price, float.net)) ||
+        (row.base_total_net_price != null && !sameCents(row.base_total_net_price, item.base_total_net_price ?? purchaseEuroAmount(amount.net, data.currency_rate ?? 1)) &&
+          !(isEur && item.base_total_net_price == null && sameCents(row.base_total_net_price, float.net))) ||
         (row.vat_rate != null && row.vat_rate !== (item.vat_rate ?? parseVatRateDropdown(item.vat_rate_dropdown))) ||
         normalizeVatRate(row.vat_rate_dropdown) !== normalizeVatRate(item.vat_rate_dropdown) ||
         (item.cl_fringe_benefits_id != null && item.cl_fringe_benefits_id !== row.cl_fringe_benefits_id) ||
         (row.project_no_vat_gross_price != null && !sameCents(row.project_no_vat_gross_price, amount.net + amount.vat)) ||
-        (!sameCents(row.vat_amount, amount.vat) && !unabsorbed &&
+        (!sameCents(row.vat_amount, amount.vat) && !sameCents(row.vat_amount, float.vat) && !unabsorbed &&
           !(item.vat_rate_dropdown === "-" && (row.vat_amount == null || row.vat_amount === 0)))) changed();
   });
   if (!verifiedPurchaseNets(draft.items!, draft.net_price, { allowDerivedUnit: true })) changed();
