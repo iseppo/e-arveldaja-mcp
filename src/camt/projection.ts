@@ -171,7 +171,10 @@ export const CAMT_HOLD_SKIP_CODES: readonly string[] = [
   ...CAMT_DAY_REVIEW_CODES,
   LHV_CURRENCY_MISMATCH,
 ];
-/** Holds of rows that would otherwise be created: each is listed in needs_review with its date, amount and counterparty. */
+/**
+ * Holds of rows that would otherwise be created: each is listed in needs_review with its date, amount and counterparty.
+ * A cross_source_ambiguous row that is not a quiet skip is listed the same way (presenter isHeldNewRow).
+ */
 export const CAMT_HELD_NEW_ROW_CODES: readonly string[] = [
   CROSS_SOURCE_BALANCE_GATE,
   CROSS_SOURCE_POSSIBLE_DUPLICATE,
@@ -535,7 +538,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         date: entry.date,
         amount: entry.amount,
         bank_reference: entry.bank_reference,
-        ...(ambiguity.kind === "possible_duplicate" ? heldRowParty(entry) : {}),
+        ...heldRowParty(entry),
         duplicate_transaction_ids: ambiguity.ids,
         reason: ambiguity.kind === "possible_duplicate"
           ? `The books already hold a row of ${entry.date} with this amount and direction (transaction ${list || "without an id yet"}) that no statement row was matched to. ` +

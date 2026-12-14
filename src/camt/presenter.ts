@@ -255,6 +255,7 @@ export function journalReviewClause(count: number): string {
 }
 
 function isHeldNewRow(row: CamtSkippedRow): boolean {
+  if (row.skip_code === CROSS_SOURCE_AMBIGUOUS) return row.quiet_cross_source !== true;
   return row.skip_code !== undefined && CAMT_HELD_NEW_ROW_CODES.includes(row.skip_code);
 }
 

@@ -1397,6 +1397,21 @@ describe("a row another review names is never dropped from its key (review R2-L1
       counterparty: expect.stringContaining("AS Synthetic Bob") })]);
   });
 
+  it("a cross_source_ambiguous row that is not a quiet skip is listed as a held row (R2-L4)", async () => {
+    const env = setup();
+    const SAVINGS = { name: "Synthetic Savings", iban: "EE771010220000000008" };
+    const wk2Camt: CrossSourceMovement = { id: 3202, dtime: "2026-12-01T00:30:00Z", amount: -200, text: "Weekly transfer W49", counterparty: SAVINGS };
+    await env.importOnce(env.camtFor([movementAsCamtEntry(wk2Camt)], "2026-12-01", "2026-12-01", [wk2Camt]));
+    const wk2Lhv: CrossSourceMovement = { ...wk2Camt, dtime: "2026-11-30T21:30:00Z", text: "SAVINGS W49 standing order" };
+    const period = { from: "2026-11-30", to: "2026-11-30" };
+    const dry = await env.dryRun(env.lhvOf(period, wk2Lhv), period);
+    const result = dry.payload.result;
+    expect(result.execution.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_ambiguous", direction: "DBIT" })]);
+    expect((result.workflow.needs_review as Array<Record<string, unknown>>).map(item => [item.code, item.skip_code, item.amount, item.direction]))
+      .toEqual([["camt_held_row", "cross_source_ambiguous", 200, "DBIT"]]);
+    expect(result.workflow.summary).toContain("cross_source_ambiguous: 1");
+  });
+
   describe("loose scenarios keep their outcomes", () => {
     const LANDLORD = { name: "Synthetic Landlord OÜ", iban: "EE881010220000000009" };
     const period = { from: "2026-11-24", to: "2026-11-24" };
