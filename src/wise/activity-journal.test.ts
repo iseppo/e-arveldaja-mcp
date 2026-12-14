@@ -47,6 +47,14 @@ describe("fileless Wise journal checks", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("names the conflicting journal ids in the hold message", async () => {
+    const { operations, input, listAllWithPostings } = setup(transfer);
+    listAllWithPostings.mockResolvedValue([journal("INV-123", 12, 712)]);
+    const result = await operations.prepare(input);
+    expect(!result.ok && result.error.code).toBe("wise_activity_review_required");
+    expect(!result.ok && result.error.message).toContain("candidate_journal_ids: 712");
+  });
+
   it("keeps an exact covered card payment as already journalized", async () => {
     const { operations, input, listAllWithPostings } = setup(card);
     listAllWithPostings.mockResolvedValue([journal(card, 12)]);

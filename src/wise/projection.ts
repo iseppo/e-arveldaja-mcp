@@ -586,23 +586,29 @@ export function activityJournalConflict(
   journals: readonly Journal[],
   index: WiseSideJournalIndex,
   dimension: number,
-): boolean {
+): { readonly journalIds: readonly number[] } | undefined {
   const covered = "existing_journal_id" in command
     ? journals.find(journal => !journal.is_deleted && journal.id === command.existing_journal_id)
     : undefined;
-  if ("existing_journal_id" in command && (!covered || covered.effective_date !== command.date ||
-      dimensionNetEurCents(covered, dimension) !== (command.source_direction === "IN" ? 1 : -1) * cents(command.booked_amount))) return true;
+  let conflict = "existing_journal_id" in command && (!covered || covered.effective_date !== command.date ||
+      dimensionNetEurCents(covered, dimension) !== (command.source_direction === "IN" ? 1 : -1) * cents(command.booked_amount));
+  const ids = new Set<number>();
+  if (conflict && covered?.id !== undefined) ids.add(covered.id);
   for (const journal of journals) {
     if (journal.is_deleted || journal === covered) continue;
-    if (journalClaimsActivityId(journal, command.wise_id)) return true;
+    if (journalClaimsActivityId(journal, command.wise_id)) {
+      conflict = true;
+      if (journal.id !== undefined) ids.add(journal.id);
+    }
     // The indexed evidence below omits journals without a record ID.
     if (journal.id === undefined && journal.registered && withinOneDay(journal.effective_date, command.date) &&
-        journal.postings?.some(p => !p.is_deleted && p.accounts_dimensions_id === dimension)) return true;
+        journal.postings?.some(p => !p.is_deleted && p.accounts_dimensions_id === dimension)) conflict = true;
   }
   const evidence = wiseLegEvidence(index, {
     date: command.date, direction: command.source_direction, currency: command.booked_currency, amounts: [command.booked_amount],
   }, journal => journal === covered);
-  return evidence.certain.length > 0 || evidence.uncertain.length > 0;
+  for (const id of [...evidence.certain, ...evidence.uncertain]) { conflict = true; ids.add(id); }
+  return conflict ? { journalIds: sortedUniqueIds(ids) } : undefined;
 }
 
 /** A pending Wise bank leg of a statement row: its main movement (gross, and

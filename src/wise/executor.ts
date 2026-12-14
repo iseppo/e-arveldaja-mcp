@@ -992,8 +992,10 @@ async function runWiseImport(
     const index = buildWiseSideJournalIndex(journalSnapshot, accounts_dimensions_id);
     for (const command of [...commands, ...alreadyJournalized]) {
       if ("action" in command && command.action !== "main_create") continue;
-      if (activityJournalConflict(command, journalSnapshot, index, accounts_dimensions_id)) {
-        return activityHold(command.row_index, "a conflicting ledger journal");
+      const journalConflict = activityJournalConflict(command, journalSnapshot, index, accounts_dimensions_id);
+      if (journalConflict) {
+        const { journalIds } = journalConflict;
+        return activityHold(command.row_index, `a conflicting ledger journal${journalIds.length ? ` (candidate_journal_ids: ${journalIds.join(", ")})` : ""}`);
       }
     }
   }
