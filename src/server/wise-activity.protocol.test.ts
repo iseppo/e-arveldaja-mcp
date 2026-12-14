@@ -76,6 +76,7 @@ describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed W
         getAccountDimensions: async () => [{ id: 5, accounts_id: 1010, title_est: "Wise", is_deleted: false }],
         getBankAccounts: async () => [{ accounts_dimensions_id: 5, account_name_est: "Wise EUR", cl_currencies_id: "EUR" }],
         getInvoiceInfo: async () => ({ invoice_company_name: "Example OÜ" }),
+        getVatInfo: async () => ({ tax_refnumber: "12345678", vat_number: null }),
       },
       journals: { listAllWithPostings: async () => [] },
       transactions: { connectionFingerprint: "synthetic", listAll: async () => [], create, confirm, update },
