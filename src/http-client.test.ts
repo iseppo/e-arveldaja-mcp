@@ -310,6 +310,22 @@ describe("HttpClient", () => {
       return expect.fail("should have thrown");
     }
 
+    it("says plainly that a GET of one entity by id answering 409 No such object is not available", async () => {
+      const e = await rejectWith("GET", "/journals/30208690", JSON.stringify({ code: 409, messages: ["No such object."] }));
+      expect(e.status).toBe(409);
+      expect(e.message).toBe("API request failed: GET /journals/30208690 → 409 (record not available: deleted, or not found for this company)");
+      expect(e.upstream_detail).toContain("No such object.");
+      expect(e.upstream_detail).toContain("UNTRUSTED_OCR_START");
+    });
+
+    it("keeps the raw message for write 409s and for GET lists answering the same text", async () => {
+      const body = JSON.stringify({ code: 409, messages: ["No such object."] });
+      expect((await rejectWith("DELETE", "/transactions/14090193", body)).message)
+        .toBe("API request failed: DELETE /transactions/14090193 → 409");
+      expect((await rejectWith("GET", "/transactions/14090193/document_user", body)).message)
+        .toBe("API request failed: GET /transactions/14090193/document_user → 409");
+    });
+
     it.each([
       ["DELETE", "/transactions/14090193"],
       ["PATCH", "/transactions/14090193/invalidate"],

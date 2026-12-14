@@ -558,7 +558,11 @@ export class HttpClient {
 
           // 401 troubleshooting text and 5xx outage advice are added by
           // request() from this failure alone.
-          throw new HttpError(errorMessage, response.status, method, path, {
+          // GET of one entity by id answered "No such object." (RIK uses 409 for it).
+          const recordUnavailable = upstreamNotFound && method === "GET" && /^\/[a-z_]+\/\d+$/.test(path);
+          throw new HttpError(recordUnavailable
+            ? `${errorMessage} (record not available: deleted, or not found for this company)`
+            : errorMessage, response.status, method, path, {
             upstream_detail: upstreamDetail,
             ...(upstreamNotFound ? { upstream_not_found: true } : {}),
             ...HttpClient.buildRecoveryAdvice(upstreamNotFound ? 404 : response.status, path),
