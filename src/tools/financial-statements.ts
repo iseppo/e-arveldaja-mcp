@@ -208,7 +208,8 @@ export async function computeBalanceSheetReport(
   const totalLiabilities = sumCategory(liabilities, "C");
   const totalEquity = sumCategory(equity, "C");
 
-  // Current-year P&L is included in equity total for in-year balance sheet checks.
+  // Open P&L (every period not yet closed into equity, not only the current
+  // year) is included in the equity total for the balance check.
   const totalRevenue = sumCategory(balances.filter(b => b.account_type_est === "Tulud"), "C");
   const totalExpenses = sumCategory(balances.filter(b => b.account_type_est === "Kulud"), "D");
   const currentYearPL = totalRevenue - totalExpenses;
@@ -217,7 +218,7 @@ export async function computeBalanceSheetReport(
   const warnings: string[] = [];
   if (Math.abs(currentYearPL) > 0.01) {
     warnings.push(
-      `Open P&L accounts show ${roundMoney(currentYearPL)} EUR net profit. ` +
+      `Open P&L accounts show ${roundMoney(currentYearPL)} EUR net profit, summed over every period not yet closed into equity (not only the current financial year). ` +
       `This amount is included in equity for the balance check and should normally be closed into equity at year-end.`
     );
   }
@@ -229,6 +230,8 @@ export async function computeBalanceSheetReport(
     liabilities: { items: items(liabilities), total: roundMoney(totalLiabilities) },
     equity: { items: items(equity), total: roundMoney(totalEquityWithCurrentYearPL) },
     current_year_pl: {
+      label: "Unclosed P&L (all periods up to this date, not only the current financial year)",
+      scope: "unclosed_all_periods",
       revenue: roundMoney(totalRevenue),
       expenses: roundMoney(totalExpenses),
       net_profit: roundMoney(currentYearPL),

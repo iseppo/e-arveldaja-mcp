@@ -679,6 +679,8 @@ describe("compute_balance_sheet", () => {
 
     expect(payload.check.balanced).toBe(true);
     expect(payload.current_year_pl.net_profit).toBe(7000); // 10000 revenue - 3000 expenses
+    // The figure is every unclosed period, not only the current year (review R1-T3).
+    expect(payload.current_year_pl).toMatchObject({ scope: "unclosed_all_periods", label: expect.stringContaining("all periods") });
   });
 
   it("contra-account (C-type) inside Varad subtracts from total assets", async () => {

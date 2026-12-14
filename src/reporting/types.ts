@@ -51,7 +51,8 @@ export interface BalanceSheetResult {
   readonly assets: { items: readonly BalanceSheetCategoryItem[]; total: number };
   readonly liabilities: { items: readonly BalanceSheetCategoryItem[]; total: number };
   readonly equity: { items: readonly BalanceSheetCategoryItem[]; total: number };
-  readonly current_year_pl: { revenue: number; expenses: number; net_profit: number };
+  /** Despite the field name: every revenue/expense posting up to `date` not yet closed into equity, all periods. */
+  readonly current_year_pl: { label: string; scope: "unclosed_all_periods"; revenue: number; expenses: number; net_profit: number };
   readonly check: { assets: number; liabilities_plus_equity: number; balanced: boolean };
   readonly warnings: readonly string[];
 }
