@@ -194,7 +194,7 @@ describe("runAccountingInboxDryRunPipeline", () => {
           skip_code: "cross_source_ambiguous", quiet_cross_source: true },
       ] },
       createdCount: 0, errorCount: 0, possibleDuplicates: [],
-      statementBalanceCheck: { check: { within_tolerance: withinTolerance, warnings: [] }, persisted: false, notes: [] },
+      statementBalanceCheck: { check: { within_tolerance: withinTolerance, difference: 0, warnings: [] }, persisted: false, notes: [] },
     }));
     const result = await runAccountingInboxDryRunPipeline({
       prepared: preparedInbox({
