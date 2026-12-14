@@ -424,6 +424,36 @@ export function classifyCamtJournalCoverage(
 }
 
 /**
+ * Across statement sources an own-transfer journal (Lane B) proves the entry
+ * booked only when it cannot stand for another movement: it is a journal-only
+ * booking on this dimension (not the registration journal of a bank row here,
+ * which is that row's movement), the statement-wide one-to-one assignment gave
+ * it to this entry as its only candidate, no other entry lists it as a
+ * candidate, and every day it could match lies inside the statement's complete
+ * days, so any other movement it could stand for would be in this statement.
+ */
+export function interAccountCoverageIsExclusive(
+  entry: ParsedCamtEntry,
+  journalId: number,
+  context: CamtJournalCoverageContext,
+  completeDays: { readonly from?: string; readonly to?: string },
+  referenceKey?: string,
+): boolean {
+  const journal = context.journalsById.get(journalId);
+  if (!journal || journal.registered !== true || !completeDays.from || !completeDays.to) return false;
+  if (context.entryAmountOccurrences.get(entryAmountKey(entry)) !== 1) return false;
+  if (journal.operation_type === "TRANSACTION" && journal.operations_id != null &&
+    context.sameDimensionTransactions.has(journal.operations_id)) return false;
+  const assignment = context.interAccountAssignments.get(assignmentKey(entry, referenceKey));
+  if (assignment?.journalId !== journalId || assignment.candidates.length !== 1) return false;
+  const claims = [...context.interAccountAssignments.values()].filter(other => other.candidates.includes(journalId));
+  if (claims.length !== 1) return false;
+  const day = toUtcDay(journal.effective_date);
+  return day - LANE_B_WINDOW_DAYS * 86_400_000 >= toUtcDay(completeDays.from) &&
+    day + LANE_B_WINDOW_DAYS * 86_400_000 <= toUtcDay(completeDays.to);
+}
+
+/**
  * A posting-scan review whose only candidate is the registration journal of a
  * row e-arveldaja's own bank import created (plain description, no bank
  * reference read back): the entry is already imported when every piece of

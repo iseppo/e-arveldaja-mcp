@@ -1123,6 +1123,16 @@ describe("runAccountingInboxDryRunPipeline", () => {
       expect(result.user_summary).toContain("1 review item(s)");
     });
 
+    it("merges a cross-source hold of one movement raised by two overlapping files (live 2026-12-14b L3)", async () => {
+      const held = () => ({
+        date: "2026-11-09", amount: 150, bank_reference: "REF-150", duplicate_transaction_ids: [], journal_ids: [29909440],
+        skip_code: "cross_source_ambiguous", reason: "compare it with the bank statement", movement_identity: "a".repeat(64),
+      });
+      const result = await run([camtPreview([held()]), camtPreview([held()])]);
+      expect(result.needs_accountant_review).toHaveLength(1);
+      expect(result.needs_accountant_review[0]!.seen_in_steps).toEqual([1, 2]);
+    });
+
     it("file A raising one leg and file B raising two legs of that reference keeps two items", async () => {
       const result = await run([
         camtPreview([journalRow()]),

@@ -1246,6 +1246,91 @@ describe("MCP-sourced rows", () => {
     expect(env.ledger).toHaveLength(1);
   });
 
+  describe("an own transfer booked only by the other account's journal (live 2026-12-14b L3)", () => {
+    const OWN = { name: "Synthetic own account", iban: BUYER.iban };
+    const PERIOD_10_12 = { from: "2026-03-10", to: "2026-03-12" };
+    const transfer = (id: number, day: string, amount = -150): CrossSourceMovement =>
+      ({ id, dtime: `${day}T09:00:00Z`, amount, text: `Synthetic own transfer ${id}`, counterparty: OWN });
+    /** A journal of the other own account's row: it moves the money on dimension 7 and 8 (live: Wise-side journal). */
+    const otherSideJournal = (id: number, day: string, amount = 150, direction: "out" | "in" = "out") => ({
+      id, effective_date: day, registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 70_000 + id, document_number: null,
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: direction === "out" ? "C" : "D", amount, base_amount: amount, cl_currencies_id: "EUR", is_deleted: false },
+        { accounts_id: 1020, accounts_dimensions_id: 8, type: direction === "out" ? "D" : "C", amount, base_amount: amount, cl_currencies_id: "EUR", is_deleted: false },
+      ],
+    });
+    /** Two own accounts, and an LHV MCP row on 03-10 that makes a CAMT import of 03-10..03-12 cross-source. */
+    const crossSourceSetup = async () => {
+      const env = setup();
+      env.api.readonly.getBankAccounts.mockResolvedValue([
+        fixtureBankAccount({ accounts_dimensions_id: DIMENSION, iban_code: LHV_FIXTURE_IBAN, account_no: LHV_FIXTURE_IBAN }),
+        fixtureBankAccount({ id: 8, accounts_dimensions_id: 8, iban_code: OWN.iban, account_no: OWN.iban }),
+      ]);
+      env.api.readonly.getAccountDimensions.mockResolvedValue([fixtureAccountDimension({ id: DIMENSION }), fixtureAccountDimension({ id: 8 })]);
+      expect((await env.importOnce(env.lhvOf(DAY_10, M2), DAY_10)).created).toBe(1);
+      return env;
+    };
+    const camt = (env: ReturnType<typeof setup>, ...movements: CrossSourceMovement[]) =>
+      env.camtFor([M2, ...movements].map(movementAsCamtEntry), PERIOD_10_12.from, PERIOD_10_12.to, movements);
+
+    it("is matched to that journal when it can stand for no other movement; nothing created or held", async () => {
+      const env = await crossSourceSetup();
+      const t = transfer(301, "2026-03-11");
+      env.api.journals.listAllWithPostings.mockResolvedValue([otherSideJournal(801, "2026-03-11")]);
+      const result = await env.importOnce(camt(env, t));
+      expect(result.created).toBe(0);
+      expect(result.skipped.filter(isReview)).toEqual([]);
+      expect(result.skipped).toContainEqual(expect.objectContaining({ amount: 150, journal_ids: [801] }));
+      expect(env.ledger).toHaveLength(1);
+    });
+
+    it("the same holds for an LHV MCP statement (no LHV row is created for a transfer the other side booked)", async () => {
+      const env = await crossSourceSetup();
+      const t = transfer(302, "2026-03-11");
+      env.api.journals.listAllWithPostings.mockResolvedValue([otherSideJournal(801, "2026-03-11")]);
+      const result = await env.importOnce(env.lhvOf(PERIOD_10_12, M2, t), PERIOD_10_12);
+      expect(result.created).toBe(0);
+      expect(result.skipped.filter(isReview)).toEqual([]);
+      expect(env.ledger).toHaveLength(1);
+    });
+
+    it("silent skip guard: two transfers of its amount on neighbouring days and one journal: neither is skipped as booked", async () => {
+      const env = await crossSourceSetup();
+      const booked = transfer(303, "2026-03-11");
+      const missing = transfer(304, "2026-03-12");
+      env.api.journals.listAllWithPostings.mockResolvedValue([otherSideJournal(801, "2026-03-11")]);
+      const result = await env.importOnce(camt(env, booked, missing));
+      // The journal may be either movement (the sources can date it a day apart): neither is counted as booked by it.
+      expect(result.created).toBe(0);
+      const transfers = result.skipped.filter(row => row.amount === 150);
+      expect(transfers).toHaveLength(2);
+      expect(transfers.every(isReview)).toBe(true);
+    });
+
+    it("silent skip guard: a journal whose window reaches outside the statement stays a review", async () => {
+      const env = await crossSourceSetup();
+      const t = transfer(305, "2026-03-12");
+      env.api.journals.listAllWithPostings.mockResolvedValue([otherSideJournal(801, "2026-03-12")]);
+      const result = await env.importOnce(camt(env, t));
+      expect(result.created).toBe(0);
+      const held = result.skipped.find(row => row.amount === 150);
+      expect(held).toMatchObject({ skip_code: "cross_source_ambiguous", journal_ids: [801] });
+      // Overlapping statements raise it with one identity, so the inbox lists it once.
+      expect(held!.movement_identity).toMatch(/^[0-9a-f]{64}$/);
+    });
+
+    it("duplicate-create guard: an LHV row of the transfer next to the journal holds the CAMT entry; nothing created", async () => {
+      const env = await crossSourceSetup();
+      const t = transfer(306, "2026-03-11");
+      // The LHV MCP import stored the transfer too (an unreconciled mirror of journal 801).
+      expect((await env.importOnce(env.lhvOf({ from: "2026-03-11", to: "2026-03-11" }, t), { from: "2026-03-11", to: "2026-03-11" })).created).toBe(1);
+      env.api.journals.listAllWithPostings.mockResolvedValue([otherSideJournal(801, "2026-03-11")]);
+      const result = await env.importOnce(env.camtFor([movementAsCamtEntry(M2), { ...movementAsCamtEntry(t), text: "Other text" }], PERIOD_10_12.from, PERIOD_10_12.to));
+      expect(result.created).toBe(0);
+      expect(env.ledger).toHaveLength(2);
+    });
+  });
+
   it("never carry a client", async () => {
     const env = setup();
     await env.importOnce(env.lhvOf(PERIOD_10_11, M1, M2, M3), PERIOD_10_11);

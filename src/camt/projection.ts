@@ -41,6 +41,7 @@ import {
   checkCamtDuplicateRegistration,
   classifyCamtJournalCoverage,
   findCamtNativeImportMatch,
+  interAccountCoverageIsExclusive,
   journalBooksEntryExactly,
   type CamtJournalCoverage,
   type CamtJournalCoverageContext,
@@ -403,6 +404,10 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     ledgerTransactions,
   });
   const existingTransactions = ledgerTransactions;
+  // The statement days known to be complete: none when a day is provisional or incomplete.
+  const metadata = loaded.statement_metadata;
+  const completeDays = loaded.partial_page || metadata.provisional_day !== undefined || metadata.incomplete_day !== undefined
+    ? {} : { from: metadata.period?.from?.slice(0, 10), to: metadata.period?.to?.slice(0, 10) };
   const filteredEntries = parsed.entries.filter(entry => {
     if (dateFrom && entry.date < dateFrom) return false;
     if (dateTo && entry.date > dateTo) return false;
@@ -533,6 +538,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: [confirmed.transaction_id],
         journal_ids: [confirmed.journal_id],
+        movement_identity: camtMovementIdentity(entry),
         reason: `Confirmed transaction ${confirmed.transaction_id} ${confirmed.marked ? "from the other statement source" : "(entered without a statement marker)"} has this date, amount, direction and ` +
           `counterparty or text, and its registration journal ${confirmed.journal_id} books it. ` +
           "Without a matching reference that is no exact proof: not created and not counted as booked. Compare it with the bank statement only if the closing balance differs.",
@@ -549,6 +555,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         bank_reference: entry.bank_reference,
         ...heldRowParty(entry),
         duplicate_transaction_ids: ambiguity.ids,
+        movement_identity: camtMovementIdentity(entry),
         reason: ambiguity.kind === "possible_duplicate"
           ? `The books already hold a row of ${heldRowDates(entry, ambiguity.ids, ledgerById)} with this amount and direction (transaction ${list || "without an id yet"}) that no statement row was matched to. ` +
             "It may be this movement imported from the other statement source, so this row was not created, whatever the closing balance. " +
@@ -648,8 +655,10 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // reference; its registration journal is then the only scan hit.
     const nativeMatch = findCamtNativeImportMatch(entry, coverage, journalCoverage);
     // Across sources a row found only by amount, direction and name (the
-    // native-import match, an own-transfer journal) is no proof: review.
-    if (crossSourceMode && (nativeMatch !== undefined || coverage.kind === "inter_account")) {
+    // native-import match, an own-transfer journal) is no proof: review. An
+    // own-transfer journal that can stand for no other movement is.
+    if (crossSourceMode && (nativeMatch !== undefined || (coverage.kind === "inter_account" &&
+      !interAccountCoverageIsExclusive(entry, coverage.journal_ids[0]!, journalCoverage, completeDays)))) {
       const ids = nativeMatch ? [nativeMatch.journal_id] : coverage.kind === "inter_account" ? coverage.journal_ids : [];
       skipped.push({
         date: entry.date,
@@ -657,6 +666,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: nativeMatch ? [nativeMatch.transaction_id] : [],
         journal_ids: ids,
+        movement_identity: camtMovementIdentity(entry),
         reason: `A booked row of ${entry.date} has this amount, direction and counterparty (journal ${ids.join(", ")}), but across statement sources ` +
           "that is no proof it is this movement. Not created and not skipped; compare it with the bank statement.",
         skip_code: CROSS_SOURCE_AMBIGUOUS,
@@ -789,6 +799,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       bank_reference: entry.bank_reference,
       ...heldRowParty(entry),
       duplicate_transaction_ids: [],
+      movement_identity: camtMovementIdentity(entry),
       reason: dayHoldReason(hold.code, entry.date),
       skip_code: hold.code,
       reconciliation: {
