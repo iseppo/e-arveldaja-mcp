@@ -657,6 +657,9 @@ export function registerCurrencyRoundingTools(
       let guard = await BookingGuard.load(api);
 
       const candidates: ReconcileCandidate[] = [];
+      // Invoices whose small residual the in-place rate fix may take (proven,
+      // not already reconciled, positive settlement).
+      const inPlaceEligibleIds = new Set<number>();
       // Invoice lines re-sent with a small_rounding PATCH: the API refuses an
       // invoice PATCH without items ("Products/services are missing").
       const patchItemsByInvoice = new Map<number, PurchaseInvoiceItem[]>();
@@ -833,6 +836,8 @@ export function registerCurrencyRoundingTools(
           }
         }
         if (category === "small_rounding" && smallRoundingBlocker !== undefined) category = "review";
+        // A blocked one stays eligible: its dry run shows why the fix is not available and the row goes to review.
+        if (inPlaceEligible) inPlaceEligibleIds.add(full.id!);
 
         // Effect of each treatment for a small residual, shown in the dry run.
         let smallResidualOptions: ReconcileCandidate["small_residual_options"];
@@ -939,14 +944,16 @@ export function registerCurrencyRoundingTools(
       }
 
       // An opt-in must name a scanned foreign invoice with a residual below
-      // 0.10 EUR; anything else is refused instead of silently ignored.
-      const notEligibleOptIns = [...adjustRateIds].filter(id => !candidates.some(c =>
+      // 0.10 EUR that the in-place fix may take (proven settlement, no FX
+      // journal yet); anything else is refused instead of being silently
+      // turned into a review row.
+      const notEligibleOptIns = [...adjustRateIds].filter(id => !inPlaceEligibleIds.has(id) || !candidates.some(c =>
         c.invoice_id === id && c.cl_currencies_id !== "EUR" && c.diff_eur !== null && c.diff_eur !== 0 &&
         Math.abs(c.diff_eur) < SMALL_ROUNDING_THRESHOLD));
       if (notEligibleOptIns.length > 0) {
         // On execute the reviewed scan had them eligible: the data changed.
         return refuse(dryRun ? "adjust_invoice_rate_not_eligible" : "plan_drift",
-          `adjust_invoice_rate_invoice_ids ${notEligibleOptIns.join(", ")}: not a scanned foreign-currency PARTIALLY_PAID invoice with a residual below ${SMALL_ROUNDING_THRESHOLD.toFixed(2)} EUR. Remove them and run the dry run again.`);
+          `adjust_invoice_rate_invoice_ids ${notEligibleOptIns.join(", ")}: not a scanned foreign-currency PARTIALLY_PAID invoice with a proven residual below ${SMALL_ROUNDING_THRESHOLD.toFixed(2)} EUR that its rate can absorb (none already reconciled by an FX journal). Remove them and run the dry run again.`);
       }
 
       // Validate an FX account only when a proposed FX journal posts to it (Astra rr1 A6): an
