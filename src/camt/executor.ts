@@ -1323,7 +1323,7 @@ async function executeLockedCamtImport(
       logAudit({
         tool: "import_camt053", action: "IMPORTED", entity_type: "transaction",
         entity_id: createdId,
-        summary: `Imported CAMT transaction ${descriptor.entry.amount} ${descriptor.entry.currency} on ${descriptor.entry.date}`,
+        summary: `Imported ${descriptor.entry.source === "lhv" ? "LHV MCP" : "CAMT"} transaction ${descriptor.entry.amount} ${descriptor.entry.currency} on ${descriptor.entry.date}`,
         details: { date: descriptor.entry.date, amount: descriptor.entry.amount, type: direction === "incoming" ? "D" : "C", source_direction: descriptor.entry.direction, description: descriptor.entry.description, counterparty: descriptor.entry.counterparty_name, bank_reference: descriptor.entry.bank_reference },
       });
       completedIndices.add(index);

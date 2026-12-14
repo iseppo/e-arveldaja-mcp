@@ -113,6 +113,18 @@ describe("LHV MCP statement adapter", () => {
     }
   });
 
+  it("accepts up to 9 fraction digits in settlementDtime and says so when there are more (R2-F8)", () => {
+    const at = (dtime: string) => {
+      const statement = lhvStatement({ from: "2026-03-10", to: "2026-03-10", rows: [{ id: 1, dtime: "2026-03-10T08:00:00Z", amount: -5 }] });
+      ((statement.statement as Record<string, unknown>).transactions as Array<Record<string, unknown>>)[0]!.settlementDtime = dtime;
+      return preflightLhvStatementJson(JSON.stringify(statement), { from: "2026-03-10", to: "2026-03-10" }, TODAY);
+    };
+    expect(at("2026-03-10T08:00:00.123456789Z").ok).toBe(true);
+    const tooLong = at("2026-03-10T08:00:00.1234567891Z");
+    expect(tooLong.ok).toBe(false);
+    if (!tooLong.ok) expect(tooLong.rejected_fields[0]!.reason).toContain("at most 9 fraction digits");
+  });
+
   it("rejects counterparty fields of the wrong type instead of dropping them (a closed, balanced range)", () => {
     const statement = lhvStatement({ from: "2026-03-10", to: "2026-03-10", opening: 100, rows: [
       { id: 1, dtime: "2026-03-10T08:00:00Z", amount: -10, counterparty: { name: "Synthetic Partner OÜ", accountNo: "EE111010220000000002" } },

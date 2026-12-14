@@ -19,6 +19,7 @@ import type { CamtImportCompactPayload, CamtParsePayload } from "../camt/present
 import { registerProcessBankInputTool } from "../guided/process-bank-input.js";
 import { readStatementBalances, resetStatementBalanceCache } from "../statement-balance-store.js";
 import { camtNormalizedArgs } from "../camt/executor.js";
+import { logAudit } from "../audit-log.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -102,6 +103,9 @@ describe("LHV MCP statement through process_camt053", () => {
     // MCP rows never carry a client.
     const created = api.transactions.create.mock.calls.map(([payload]) => payload as Record<string, unknown>);
     expect(created.every(payload => payload.clients_id === undefined)).toBe(true);
+    // The audit log names the source (R2-F8).
+    expect(vi.mocked(logAudit).mock.calls.map(([entry]) => entry.summary).filter(summary => summary.startsWith("Imported")))
+      .toEqual(["Imported LHV MCP transaction 24.5 EUR on 2026-03-10", "Imported LHV MCP transaction 6.82 EUR on 2026-03-10"]);
   });
 
   it("an inline CAMT base64: input is not echoed either", async () => {

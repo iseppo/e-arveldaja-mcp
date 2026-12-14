@@ -177,7 +177,7 @@ function mapTransaction(item: unknown, index: number, rejected: ImportRejectedFi
   if (!direction) capture(rejected, () => reject(rowId, "direction", shown(rawDirection), "direction must be DEBIT or CREDIT"));
   const settlement = typeof row.settlementDtime === "string" ? row.settlementDtime : undefined;
   const ms = instantMs(settlement);
-  if (ms === undefined) capture(rejected, () => reject(rowId, "settlementDtime", shown(row.settlementDtime), "Expected an ISO date-time with an offset and at most 3 fraction digits"));
+  if (ms === undefined) capture(rejected, () => reject(rowId, "settlementDtime", shown(row.settlementDtime), "Expected an ISO date-time with an offset and at most 9 fraction digits"));
   const cents = moneyCents(row.amount);
   if (cents === undefined || cents === 0) {
     capture(rejected, () => reject(rowId, "amount", shown(row.amount), "Expected a non-zero number with at most two decimals"));
