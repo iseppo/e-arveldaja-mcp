@@ -263,8 +263,7 @@ Call `create_purchase_invoice_from_pdf`:
 - `gross_price`: exact value from the invoice
 - `currency`: original invoice currency when not EUR
 - `currency_rate`: required when `currency` is not EUR
-- `base_gross_price`: actual EUR settlement total when known, especially for Wise card payments
-- `base_net_price` / `base_vat_price`: include when known
+- `base_gross_price` / `base_net_price` / `base_vat_price`: omit them (derived from the ECB `currency_rate`) or pass the EUR amounts at that ECB rate (net + VAT = gross to the cent). Never the EUR the bank or Wise actually debited: bank reconciliation books that difference as exchange difference (step 9)
 - `ref_number`: the printed payment reference (`extracted.ref_number`)
 - `bank_account_no`: the supplier IBAN (`extracted.supplier_iban`)
 - `notes`: leave empty by default; use it only for genuinely useful context such as assumptions made or manual adjustments. Do NOT put the source document filename here — the document is auto-uploaded and attached via `file_path` below.
