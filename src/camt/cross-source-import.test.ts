@@ -1296,6 +1296,19 @@ describe("cross-source closing evidence", () => {
     expect(result.skipped[0]?.skip_code).toBe("cross_source_balance_gate");
   });
 
+  it("a closed LHV range with a USD row creates the EUR rows and holds the USD row (R2-F1)", async () => {
+    const env = setup();
+    const statement = lhvStatement({ ...DAY_10, opening: 0, finalOverride: 100, rows: [
+      movementAsLhvRow(M2),
+      { id: 406, dtime: "2026-03-10T12:00:00Z", amount: -3, currency: "USD", description: "Synthetic USD fee" },
+    ] });
+    const balances = (statement.statement as Record<string, unknown>).balances as Array<Record<string, unknown>>;
+    balances.push({ ...balances[0]!, currency: "USD", amount: 10 }, { ...balances[1]!, currency: "USD", amount: 7 });
+    const out = await env.importOnce(lhvInline(statement), DAY_10);
+    expect(out.created).toBe(1);
+    expect(out.skipped).toEqual([expect.objectContaining({ skip_code: "lhv_currency_mismatch", amount: 3 })]);
+  });
+
   it("does not count foreign drafts without a base amount as euros", async () => {
     const env = setup();
     env.land({ accounts_dimensions_id: DIMENSION, date: DAY_10.from, amount: 10, cl_currencies_id: "USD",

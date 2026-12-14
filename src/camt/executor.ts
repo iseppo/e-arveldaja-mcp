@@ -75,6 +75,7 @@ import {
   computeCamtDayHolds,
   computeCamtImportProjection,
   heldRowParty,
+  LHV_CURRENCY_MISMATCH,
 } from "./projection.js";
 import { pendingCamtWriteDays, recordPendingCamtWrite } from "./pending-writes.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
@@ -478,7 +479,10 @@ export async function crossSourceBalanceGate(
       loaded.entries.some(entry => entry.date > end || (from !== undefined && entry.date < from))) {
     return { pass: false, reason: "A complete past range with one signed closing balance on its last Tallinn day is required. Not created." };
   }
-  if (closing.currency !== "EUR" || currency !== "EUR" || loaded.entries.some(entry => entry.currency !== "EUR")) {
+  // An LHV row in another currency is held (lhv_currency_mismatch) and outside
+  // the EUR balance, as in the adapter's own balance check.
+  if (closing.currency !== "EUR" || currency !== "EUR" ||
+      loaded.entries.some(entry => entry.currency !== "EUR" && entry.hold?.code !== LHV_CURRENCY_MISMATCH)) {
     return { pass: false, reason: "The statement account, entries and closing balance must all be in EUR. Not created." };
   }
   const pendingCents = descriptors.reduce((sum, descriptor) =>

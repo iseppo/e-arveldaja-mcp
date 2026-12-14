@@ -156,6 +156,25 @@ describe("LHV MCP statement adapter", () => {
     expect(result.value.statement_metadata.closing_balance).toBeUndefined();
   });
 
+  it("a closed multi-currency range: EUR balances only, a USD row held and outside the EUR sum (R2-F1)", () => {
+    const statement = lhvStatement({ from: "2026-03-10", to: "2026-03-10", opening: 1000, finalOverride: 975.5, rows: [
+      { id: 8, dtime: "2026-03-10T07:00:00Z", amount: -24.5 },
+      { id: 9, dtime: "2026-03-10T08:00:00Z", amount: -3, currency: "USD" },
+    ] });
+    const balances = (statement.statement as Record<string, unknown>).balances as Array<Record<string, unknown>>;
+    // The USD sub-account's own balances, listed next to the EUR ones.
+    balances.push({ ...balances[0]!, currency: "USD", amount: 50 }, { ...balances[1]!, currency: "USD", amount: 47 });
+    const result = preflightLhvStatementJson(JSON.stringify(statement), { from: "2026-03-10", to: "2026-03-10" }, TODAY);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.entries.map(entry => entry.hold?.code)).toEqual([undefined, "lhv_currency_mismatch"]);
+    expect(result.value.statement_metadata.closing_balance).toMatchObject({ amount: 975.5, currency: "EUR" });
+    // Without EUR balances the range is still refused.
+    for (const balance of balances) balance.currency = "USD";
+    expect(refusalCode(() => preflightLhvStatementJson(JSON.stringify(statement), { from: "2026-03-10", to: "2026-03-10" }, TODAY)))
+      .toBe("lhv_statement_unbalanced");
+  });
+
   it("holds a row in another currency for review", () => {
     const result = run({ from: "2026-12-11", to: TODAY, rows: [{ id: 9, dtime: "2026-12-11T07:00:00Z", amount: -3, currency: "USD" }] });
     expect(result.ok).toBe(true);

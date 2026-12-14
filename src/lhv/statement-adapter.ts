@@ -322,26 +322,28 @@ export function preflightLhvStatementJson(
 
   // Balance gate (closed range): the statement must carry its EUR opening and
   // closing balances at the expected reference times, and opening + the signed
-  // booked rows must equal the closing balance. This catches a row dropped in
-  // the model-mediated handover. A range ending today is provisional.
+  // booked EUR rows must equal the closing balance. This catches a row dropped
+  // in the model-mediated handover. A range ending today is provisional. A
+  // multi-currency account lists a balance per currency: only the EUR ones
+  // count, and a row in another currency is outside the EUR sum (it is held as
+  // lhv_currency_mismatch, never created).
   const provisional = validPeriod.to === today;
-  const starting = balances.filter(balance => balance.type === "STARTING_BALANCE");
-  const final = balances.filter(balance => balance.type === "FINAL_BALANCE");
+  const starting = balances.filter(balance => balance.type === "STARTING_BALANCE" && balance.currency === LHV_ACCOUNT_CURRENCY);
+  const final = balances.filter(balance => balance.type === "FINAL_BALANCE" && balance.currency === LHV_ACCOUNT_CURRENCY);
   if (!provisional) {
     const unbalanced = (detail: string) => new LhvStatementRefusedError(
       "lhv_statement_unbalanced",
       `The LHV statement for ${validPeriod.from}..${validPeriod.to} cannot be proven complete: ${detail} ` +
       "Fetch it again with includeBalances: true and pass the whole statement unchanged.",
     );
-    if (starting.length !== 1 || final.length !== 1) throw unbalanced("it must carry exactly one STARTING_BALANCE and one FINAL_BALANCE.");
+    if (starting.length !== 1 || final.length !== 1) throw unbalanced("it must carry exactly one EUR STARTING_BALANCE and one EUR FINAL_BALANCE.");
     const [open, close] = [starting[0]!, final[0]!];
-    if (open.currency !== LHV_ACCOUNT_CURRENCY || close.currency !== LHV_ACCOUNT_CURRENCY) throw unbalanced("its balances are not in EUR.");
     if (tallinnLocalTime(open.ms) !== `${validPeriod.from} 00:00:00.000`) throw unbalanced("the STARTING_BALANCE is not taken at the start of the first day.");
     if (tallinnLocalTime(close.ms) !== `${validPeriod.to} 23:59:59.999`) throw unbalanced("the FINAL_BALANCE is not taken at the end of the last day.");
-    if (entries.some(entry => entry.currency !== LHV_ACCOUNT_CURRENCY)) throw unbalanced("it has rows that are not in EUR.");
-    const movement = entries.reduce((sum, entry) => sum + (entry.direction === "CRDT" ? 1 : -1) * Math.round(entry.amount * 100), 0);
+    const movement = entries.filter(entry => entry.currency === LHV_ACCOUNT_CURRENCY)
+      .reduce((sum, entry) => sum + (entry.direction === "CRDT" ? 1 : -1) * Math.round(entry.amount * 100), 0);
     if (open.cents + movement !== close.cents) {
-      throw unbalanced(`opening balance + booked rows ≠ closing balance (difference ${((close.cents - open.cents - movement) / 100).toFixed(2)} EUR).`);
+      throw unbalanced(`opening balance + booked EUR rows ≠ closing balance (difference ${((close.cents - open.cents - movement) / 100).toFixed(2)} EUR).`);
     }
   }
 
