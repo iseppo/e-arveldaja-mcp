@@ -63,3 +63,20 @@ describe("findCrossSourceMatches: one booked row within the window of two entrie
     expect(run([b], [r]).ambiguous.has(b)).toBe(false);
   });
 });
+
+describe("findCrossSourceMatches: a cross-day claimant already held for opposite replays (review R4)", () => {
+  it("keeps the opposite-replay hold and its rows, adding the claimed row", () => {
+    const d1 = lhvEntry({ date: "2026-11-01", amount: 100, direction: "DBIT", counterparty_name: "Mari Maasikas", description: "rent part 1" });
+    const d2 = lhvEntry({ date: "2026-11-05", amount: 100, direction: "DBIT", counterparty_name: "Mari Maasikas", description: "rent part 2" });
+    const c = lhvEntry({ date: "2026-11-01", amount: 50, direction: "CRDT", counterparty_name: "Jaan Tamm", description: "refund" });
+    // R: a row the LHV MCP source stored, which both DBIT entries claim across days (the opposite-replay check skips
+    // same-source rows); Q: a CAMT-era row only d1 may replay.
+    const r = { ...camtRow({ id: 11, date: "2026-11-02", amount: 100, direction: "DBIT", text: "rent", bank_account_name: "Mari Maasikas" }),
+      description: "rent\n[e-arveldaja-mcp:camt src=lhv]" } as Transaction;
+    const q = camtRow({ id: 12, date: "2026-10-27", amount: 100, direction: "DBIT", text: "rent", bank_account_name: "Mari Maasikas" });
+    const s = camtRow({ id: 13, date: "2026-11-01", amount: 50, direction: "CRDT", text: "refund", bank_account_name: "Jaan Tamm" });
+    const result = findCrossSourceMatches({ entries: [d1, d2, c], ledger: [r, q, s], dimension: DIMENSION, consumed: new Set(), closingDate: "2026-11-30" });
+    expect(result.ambiguous.get(d1)).toEqual({ ids: [11, 12], kind: "opposite_replays" });
+    expect(result.ambiguous.get(d2)).toEqual({ ids: [11], kind: "possible_duplicate" });
+  });
+});

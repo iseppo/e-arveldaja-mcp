@@ -1501,6 +1501,38 @@ describe("one booked row near two same-amount movements on different days (revie
   });
 });
 
+describe("one booked row on the closing day whose twin lies after the close (review R4)", () => {
+  it("an MCP entry on the closing day is not quietly absorbed by a CAMT row whose MCP twin is dated after the close, and that twin is held, not created, next month", async () => {
+    const env = setup();
+    // X: BookgDt 2026-03-31; the LHV MCP dates it 2026-04-01 (Tallinn).
+    const x: CrossSourceMovement = { id: 961, dtime: "2026-03-31T22:30:00Z", amount: -15, text: "Synthetic late payment", counterparty: SUPPLIER };
+    const first = await env.importOnce(env.camtFor([{ ...movementAsCamtEntry(x), date: "2026-03-31", dtime: undefined }], "2026-03-31", "2026-04-01", [x]));
+    expect(first.created).toBe(1);
+    env.ledger[0]!.status = "CONFIRMED";
+    env.api.journals.listAllWithPostings.mockResolvedValue([
+      { id: 801, effective_date: "2026-03-31", registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 9001, document_number: null,
+        postings: [{ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount: 15, base_amount: 15, cl_currencies_id: "EUR", is_deleted: false }] },
+    ]);
+    // A: a separate 15.00 payment to the same supplier on 2026-03-31 that the books lack; the March statement closes on 03-31.
+    const a: CrossSourceMovement = { id: 962, dtime: "2026-03-31T09:00:00Z", amount: -15, text: "Synthetic second payment", counterparty: SUPPLIER };
+    const march = { from: "2026-03-30", to: "2026-03-31" };
+    const out = await env.importOnce(env.lhvOf(march, a), march);
+    expect(out.created).toBe(0);
+    expect(out.skipped.map(row => [row.date, row.skip_code, row.duplicate_transaction_ids, row.quiet_cross_source]))
+      .toEqual([["2026-03-31", "cross_source_possible_duplicate", [9001], undefined]]);
+    const needsReview = (await env.dryRun(env.lhvOf(march, a), march)).payload.result.workflow.needs_review;
+    expect((needsReview as Array<Record<string, unknown>>).map(row => [row.date, row.skip_code, row.duplicate_transaction_ids]))
+      .toEqual([["2026-03-31", "cross_source_possible_duplicate", [9001]]]);
+    // April: X itself, the only claimant of the row, which is dated before the statement's first day.
+    const april = { from: "2026-04-01", to: "2026-04-01" };
+    const next = await env.importOnce(env.lhvOf(april, x), april);
+    expect(next.created).toBe(0);
+    expect(next.skipped.map(row => [row.date, row.skip_code, row.duplicate_transaction_ids, row.quiet_cross_source]))
+      .toEqual([["2026-04-01", "cross_source_possible_duplicate", [9001], undefined]]);
+    expect(env.ledger.map(row => String(row.description).split("\n")[0])).toEqual(["Synthetic late payment"]);
+  });
+});
+
 describe("a quiet cross-source skip is released only by an exact closing balance (review R3-M1)", () => {
   const quiet = { date: "2026-03-10", amount: 15, skip_code: "cross_source_ambiguous", quiet_cross_source: true } as CamtSkippedRow;
   const balance = (difference: number, within_tolerance: boolean | null) =>

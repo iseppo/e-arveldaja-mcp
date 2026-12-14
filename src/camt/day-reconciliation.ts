@@ -218,6 +218,7 @@ function rowKeys(row: Transaction & { id: number }): string[] {
  */
 export function findCrossSourceMatches(input: {
   readonly closingDate?: string;
+  readonly openingDate?: string;
   readonly entries: readonly ParsedCamtEntry[];
   readonly ledger: readonly Transaction[];
   readonly dimension: number;
@@ -405,7 +406,10 @@ export function findCrossSourceMatches(input: {
   // may be any of them: when one of them would otherwise be created, every
   // one is held against it (fail closed), with the group stage's source rule
   // (a CAMT entry only against LHV-source rows). Entries each absorbed by a
-  // row of their own day create nothing and stay as they are.
+  // row of their own day create nothing and stay as they are. A lone claimant
+  // of a row dated before the statement's first day is held too: the row may
+  // be this entry's movement dated a day earlier by the other source, and a
+  // missing payment of that day would hide the replay from the balance.
   const claimants = new Map<number, ParsedCamtEntry[]>();
   const unheld = new Set(input.entries.filter(entry => !ambiguous.has(entry)));
   for (const entry of input.entries) {
@@ -420,19 +424,28 @@ export function findCrossSourceMatches(input: {
       claimants.set(row.id, [...claimants.get(row.id) ?? [], entry]);
     }
   }
+  const rowDates = new Map(input.ledger.map(row => [row.id, row.date]));
   for (const [id, entries] of claimants) {
+    const [lone] = entries;
+    const rowDate = rowDates.get(id);
+    if (input.openingDate && entries.length === 1 && lone !== undefined && !ambiguous.has(lone) && rowDate !== undefined &&
+      rowDate < input.openingDate && rowDate !== lone.date) {
+      ambiguous.set(lone, { ids: [id], kind: "possible_duplicate" });
+      continue;
+    }
     if (entries.length < 2 || new Set(entries.map(entry => entry.date)).size < 2 || !entries.some(entry => unheld.has(entry))) continue;
     for (const entry of entries) {
       const prior = ambiguous.get(entry);
       if (prior !== undefined && prior.kind !== "possible_duplicate" && prior.kind !== "opposite_replays") continue;
-      const held = prior?.kind === "possible_duplicate" ? [...prior.ids, id] : [id];
-      ambiguous.set(entry, { ids: [...new Set(held)].sort((left, right) => left - right), kind: "possible_duplicate" });
+      const held = prior === undefined ? [id] : [...prior.ids, id];
+      ambiguous.set(entry, { ids: [...new Set(held)].sort((left, right) => left - right), kind: prior?.kind ?? "possible_duplicate" });
     }
     for (let index = quiet.length - 1; index >= 0; index--) if (entries.includes(quiet[index]![0])) quiet.splice(index, 1);
   }
-  // A quiet skip only for a row no other entry's review names.
+  // A quiet skip only for a row no other entry's review names, and never on
+  // the closing day: the row's own twin may be dated after the close.
   for (const [entry, row] of quiet) {
-    if (row.id === undefined) continue;
+    if (row.id === undefined || entry.date === close) continue;
     const named = [...ambiguous].some(([other, ambiguity]) => other !== entry && ambiguity.ids.includes(row.id!));
     if (!named) ambiguous.set(entry, { ...ambiguous.get(entry)!, identity_agreed: true });
   }

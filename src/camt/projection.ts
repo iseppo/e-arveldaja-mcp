@@ -123,6 +123,7 @@ export function applyCrossSourceMatches(
   const result = findCrossSourceMatches({
     entries: parsed.entries, ledger: ledgerTransactions, dimension: selectedDimensionId, consumed,
     closingDate: parsed.statement_metadata.closing_balance?.date,
+    openingDate: parsed.statement_metadata.period.from?.slice(0, 10),
   });
   const entries = parsed.entries.map(entry => {
     const proof = result.matches.get(entry);
