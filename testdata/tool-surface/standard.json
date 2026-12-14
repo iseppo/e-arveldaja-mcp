@@ -1,13 +1,13 @@
 {
   "profile": "standard",
   "measurement": {
-    "toolCount": 130,
-    "toolsListBytes": 183811,
-    "descriptionsBytes": 28636,
-    "inputSchemasBytes": 123845,
+    "toolCount": 131,
+    "toolsListBytes": 188460,
+    "descriptionsBytes": 29327,
+    "inputSchemasBytes": 127539,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 9249
+      "bytes": 9669
     },
     "serverInstructionsBytes": 1077,
     "promptMetadataBytes": 12824,
@@ -5336,6 +5336,11 @@
             "description": "Include individual trade/distribution rows (default false — summary only)",
             "type": "boolean"
           },
+          "lightyear_account": {
+            "description": "Short Lightyear account code (e.g. CHZELUU). With mcp_activity, shows the company's booking frequency and what is bookable.",
+            "pattern": "^[A-Z0-9]{3,32}$",
+            "type": "string"
+          },
           "mcp_activity": {
             "additionalProperties": false,
             "description": "Alternative to files and date filters. Use original listActivity pages, never invented transactions.",
@@ -5346,10 +5351,16 @@
                 "type": "string"
               },
               "booked_through": {
-                "description": "Inclusive listActivity to day, UTC. Start on day 1, include later settlements.",
+                "description": "Inclusive listActivity to day, UTC. Start on the first window day, include later settlements.",
+                "type": "string"
+              },
+              "from": {
+                "description": "Per-trade or income window start (UTC day, inclusive). Use with through instead of month.",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
               },
               "month": {
+                "description": "Closed calendar month (YYYY-MM). Omit with from/through.",
                 "pattern": "^\\d{4}-\\d{2}$",
                 "type": "string"
               },
@@ -5379,11 +5390,15 @@
                 "const": true,
                 "description": "For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings.",
                 "type": "boolean"
+              },
+              "through": {
+                "description": "Window end (UTC day, inclusive), at most yesterday UTC. booked_through must then be today UTC.",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
               }
             },
             "required": [
               "account_id",
-              "month",
               "booked_through",
               "pages"
             ],
@@ -5394,6 +5409,59 @@
       },
       "name": "parse_lightyear_statement",
       "title": "Parse Lightyear Account Statement"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Record the owner's choice how Lightyear trades of one account are booked: per_trade (one journal per trade) or monthly (one journal per closed month, monthly_mixed). Starts on the first day of a full month (effective_from YYYY-MM-01) and is kept as history; earlier entries stay. Refused when a month from effective_from on already has journals of the other frequency for this broker account (finish that month first). Income stays separate journals either way. Read the current setting from parse_lightyear_statement (bookable.history) or the accounting knowledge resource. Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.",
+      "execution": {
+        "taskSupport": "forbidden"
+      },
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "properties": {
+          "broker_account": {
+            "description": "Broker cash account of this Lightyear account (e.g. 1120), used to find existing journals.",
+            "type": "number"
+          },
+          "broker_dimension_id": {
+            "description": "Broker account dimension when several Lightyear accounts share the account.",
+            "type": "number"
+          },
+          "effective_from": {
+            "description": "First day of the first full month with this frequency (YYYY-MM-01).",
+            "pattern": "^\\d{4}-(?:0[1-9]|1[0-2])-01$",
+            "type": "string"
+          },
+          "frequency": {
+            "description": "per_trade = one journal per trade; monthly = one journal per closed calendar month.",
+            "enum": [
+              "per_trade",
+              "monthly"
+            ],
+            "type": "string"
+          },
+          "lightyear_account": {
+            "description": "Short Lightyear account code (e.g. CHZELUU), the same as lightyear_account in the booking tools.",
+            "pattern": "^[A-Z0-9]{3,32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lightyear_account",
+          "frequency",
+          "effective_from",
+          "broker_account"
+        ],
+        "type": "object"
+      },
+      "name": "save_lightyear_booking_frequency",
+      "title": "Save Lightyear Booking Frequency"
     },
     {
       "annotations": {
@@ -5590,10 +5658,16 @@
                 "type": "string"
               },
               "booked_through": {
-                "description": "Inclusive listActivity to day, UTC. Start on day 1, include later settlements.",
+                "description": "Inclusive listActivity to day, UTC. Start on the first window day, include later settlements.",
+                "type": "string"
+              },
+              "from": {
+                "description": "Per-trade or income window start (UTC day, inclusive). Use with through instead of month.",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
               },
               "month": {
+                "description": "Closed calendar month (YYYY-MM). Omit with from/through.",
                 "pattern": "^\\d{4}-\\d{2}$",
                 "type": "string"
               },
@@ -5623,11 +5697,15 @@
                 "const": true,
                 "description": "For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings.",
                 "type": "boolean"
+              },
+              "through": {
+                "description": "Window end (UTC day, inclusive), at most yesterday UTC. booked_through must then be today UTC.",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
               }
             },
             "required": [
               "account_id",
-              "month",
               "booked_through",
               "pages"
             ],
@@ -5781,7 +5859,7 @@
             "type": "number"
           },
           "file_path": {
-            "description": "AccountStatement path/base64 input. Provide exactly one of file_path or file_ref.",
+            "description": "AccountStatement path/base64 input. Provide exactly one of file_path, file_ref or mcp_activity.",
             "type": "string"
           },
           "file_ref": {
@@ -5812,6 +5890,69 @@
             "description": "Lightyear account id (e.g. CHZELUU) for the USD pool when the statement's file name does not carry it.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
+          },
+          "mcp_activity": {
+            "additionalProperties": false,
+            "description": "Fileless income from reconciled listActivity pages read through today UTC (closed month or from/through window ending yesterday). Requires lightyear_account. EUR income only; non-EUR rows are held. No fx_source ecb.",
+            "properties": {
+              "account_id": {
+                "description": "Selected listAccounts id, distinct from the LY statement code.",
+                "pattern": "^[A-Za-z0-9_-]{3,96}$",
+                "type": "string"
+              },
+              "booked_through": {
+                "description": "Inclusive listActivity to day, UTC. Start on the first window day, include later settlements.",
+                "type": "string"
+              },
+              "from": {
+                "description": "Per-trade or income window start (UTC day, inclusive). Use with through instead of month.",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              "month": {
+                "description": "Closed calendar month (YYYY-MM). Omit with from/through.",
+                "pattern": "^\\d{4}-\\d{2}$",
+                "type": "string"
+              },
+              "pages": {
+                "description": "All unfiltered listActivity pages, size 50, zero-based. response is the original object with instruments, items, hasMore.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "page": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "response": {}
+                  },
+                  "required": [
+                    "page",
+                    "response"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
+              },
+              "reconciled": {
+                "const": true,
+                "description": "For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings.",
+                "type": "boolean"
+              },
+              "through": {
+                "description": "Window end (UTC day, inclusive), at most yesterday UTC. booked_through must then be today UTC.",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "account_id",
+              "booked_through",
+              "pages"
+            ],
+            "type": "object"
           },
           "plan_handle": {
             "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",

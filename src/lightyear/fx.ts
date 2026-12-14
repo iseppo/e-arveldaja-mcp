@@ -30,6 +30,8 @@ export type FxReviewCode =
   | "reference_conflict"
   | "reference_journal_conflict"
   | "possible_existing_journal"
+  | "lightyear_other_source_journal"
+  | "lightyear_mcp_unsupported"
   | "reference_journal_date_mismatch"
   | "legacy_check_incomplete"
   | "portfolio_arithmetic_overflow"
@@ -71,6 +73,8 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   invalid_date: "The statement date is not a valid calendar day.",
   reference_journal_conflict: "A journal claims this reference but its date or postings do not agree or could not be verified. Reconcile it before proceeding. No new journal was created for this row.",
   reference_conflict: "Several statement rows share this reference with differing content; none is booked automatically. Book each row by hand with create_journal on its statement date, with document_number LY: followed by the reference (e.g. LY:RW-ABC123). The rows count as booked once every row date has exactly one such journal per differing row and no journal for the reference sits on another date.",
+  lightyear_other_source_journal: "A Lightyear journal booked from the other source (Account Statement CSV or Lightyear MCP activity) already debits the broker account with the same net amount on or next to this date; it may be this row. Not booked automatically. Compare the journal with this row; if it is the same income, leave it and do not book this row. Use one source per period.",
+  lightyear_mcp_unsupported: "Lightyear MCP activity cannot show how this non-EUR income was converted or kept in USD. Not booked. Book it from the Account Statement CSV (with fx_source \"ecb\" if it stayed in USD).",
   possible_existing_journal: "A journal without this Lightyear reference already debits the broker account with the same net amount on or next to this date; it may be a legacy booking of this row. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
   reference_journal_date_mismatch: "A journal numbered with this row's bare Lightyear reference exists within a day of the row's date but not on it (e.g. on the settlement day); it may be this row's booking. Its amounts are not checked. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
   legacy_check_incomplete: "The legacy-booking check for this row could not verify all journal amounts or exceeded its request budget. An existing booking under another document number cannot be ruled out. Not booked automatically — check the broker account for this date and amount, or rerun with a shorter statement.",
