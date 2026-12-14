@@ -1017,6 +1017,10 @@ export async function executeCamtImport(
     readonly crossSourceMode: boolean;
   }
   const createdThisRun: Transaction[] = [];
+  /** The descriptors of createdThisRun, in the same order. */
+  const createdDescriptors: CamtCreateDescriptor[] = [];
+  /** createdThisRun rows the latest fresh read did not list (an unknown id counts as unlisted). */
+  let unlistedCreated: CamtCreateDescriptor[] = [];
   /** Tags this run's pending records: they do not hold its own later rows. */
   const runToken = {};
   const loadFreshRunState = async (): Promise<FreshRunState | { readonly error_code: string }> => {
@@ -1024,6 +1028,7 @@ export async function executeCamtImport(
     const listed = (await api.transactions.listAll()).filter(isNonVoidTransaction);
     const listedIds = new Set(listed.map(row => row.id));
     const ledger = [...listed, ...createdThisRun.filter(row => row.id === -1 || !listedIds.has(row.id))];
+    unlistedCreated = createdDescriptors.filter((_, i) => createdThisRun[i]!.id === -1 || !listedIds.has(createdThisRun[i]!.id));
     const lookup = buildDuplicateLookup(ledger, accountsDimensionsId);
     const entries = projection.parsed.entries;
     const lossyKeys = findLossyIdentityConflicts(entries, lookup, accountsDimensionsId);
@@ -1149,7 +1154,9 @@ export async function executeCamtImport(
       // (rows this run created included) plus the rows still to create must
       // equal the closing balance. A row of this plan not created stops it.
       if (crossSourceMode) {
-        const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, projection.descriptors.slice(index));
+        // Rows this run created that the API does not list yet are still pending
+        // in the books the gate reads.
+        const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, [...unlistedCreated, ...projection.descriptors.slice(index)]);
         if (!gate.pass) return { outcome: "drift", error_code: CROSS_SOURCE_BALANCE_GATE };
       }
       return { outcome: "ready" };
@@ -1202,6 +1209,7 @@ export async function executeCamtImport(
       // Merged into every later fresh read of this run, so a later row sees it
       // even before the API lists it.
       createdThisRun.push({ ...descriptor.payload, id: knownId, status: "PROJECT", accounts_dimensions_id: accountsDimensionsId } as Transaction);
+      createdDescriptors.push(descriptor);
       // §3.10 beyond this run: until a fresh list read shows the row (by id, or
       // by payload when no usable id came back), a later import in this process
       // treats its day as pending; the API list can lag the POST.

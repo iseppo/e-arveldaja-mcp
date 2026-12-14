@@ -1070,6 +1070,22 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(later.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [512] })]);
   });
 
+  it("a row this run created that the API does not list yet still counts in the balance gate of the next write (R1-B3)", async () => {
+    const env = setup();
+    const input = env.lhvOf(DAY_10, M1, M2);
+    const dry = await env.dryRun(input, DAY_10);
+    expect(dry.payload.result.created_count).toBe(2);
+    let hidden: Record<string, unknown> | undefined;
+    env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+      hidden = payload;
+      return { code: 200, created_object_id: 512, messages: [] };
+    });
+    const executed = await env.execute(input, DAY_10, dry.payload.result.plan_handle!);
+    expect(hidden).toBeDefined();
+    expect(executed.payload.result.created_count).toBe(2);
+    expect(executed.payload.result.execution.execution_report?.stop_reason ?? null).toBeNull();
+  });
+
   it("a pending day survives a switch to another credential of the same company", async () => {
     const credentialA = setup();
     const credentialB = setup();
