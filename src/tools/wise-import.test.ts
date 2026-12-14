@@ -7715,7 +7715,16 @@ describe("Wise per-row counterpart (own-account evidence on the other banks)", (
 
     const { dry, executed } = await runApprovedWiseImport(setup, args);
 
-    expect(dry.ownership_reviews).toBeUndefined();
+    // The Coop draft that evidenced T2 becomes a mirror once T2 is confirmed against Coop:
+    // preview and execute result both name it and the follow-up (live 2026-12-14b W1).
+    const mirror = expect.objectContaining({
+      wise_id: "TRANSFER-T2", code: "wise_transfer_counterpart_mirror", ledger_transaction_ids: [601],
+      reason: expect.stringContaining("delete_proposed_mirrors"),
+    });
+    expect(dry.ownership_reviews).toEqual([mirror]);
+    expect(dry.summary).toMatchObject({ blocking_review_count: 0, separate_follow_up_count: 1 });
+    expect(executed.ownership_reviews).toEqual([mirror]);
+    expect(executed.workflow.needs_review).toEqual([mirror]);
     expect(dry.transfer_counterpart_unresolved).toBeUndefined();
     expect(dry.execution.already_journalized_rows).toEqual([expect.objectContaining({ wise_id: "TRANSFER-T1", existing_journal_id: 700 })]);
     expect(dry.results).toEqual([expect.objectContaining({ wise_id: "TRANSFER-T2", counterpart_dimension_id: 30, counterpart_basis: "evidence" })]);
@@ -7889,7 +7898,8 @@ describe("Wise per-row counterpart (own-account evidence on the other banks)", (
       ...args, counterpart_overrides: [{ wise_id: "TRANSFER-T2", dimension_id: 20 }],
     });
 
-    expect(dry.ownership_reviews).toBeUndefined();
+    // The LHV draft that evidenced the picked bank is named as a mirror to delete afterwards.
+    expect(dry.ownership_reviews).toEqual([expect.objectContaining({ code: "wise_transfer_counterpart_mirror", ledger_transaction_ids: [lhvT2.id] })]);
     expect(dry.results).toEqual([expect.objectContaining({ wise_id: "TRANSFER-T2", counterpart_dimension_id: 20, counterpart_basis: "owner_selected" })]);
     expect(dry.execution.commands).toEqual([
       expect.objectContaining({ action: "main_create", wise_id: "TRANSFER-T2" }),

@@ -68,7 +68,9 @@ For `wise_activity_csv_conflict`, compare the named CSV row and Wise ID against 
 
 For `wise_movement_requires_review`, check both balances and any fees on the neutral or zero-principal movement within the selected dates. The importer excludes these legs. For `wise_imported_row_no_longer_completed`, check the listed transactions against the original payment, refund and fees before proposing any adjustment. For `wise_leg_unconfirmed`, inspect the existing draft and its registration history with the owner before confirming a fee or reconciling an own-account transfer. Never recreate the payment to retry a confirmation.
 
-These three reviews and `wise_activity_csv_conflict` stay visible as separate follow-ups. Approval covers only the listed commands. If a reviewed draft conflicts during execution, check which legs were already created before resuming. Unrelated IDs can still proceed.
+For `wise_transfer_counterpart_mirror`, the transfer is imported and confirmed against the other bank account, where the listed unconfirmed bank rows may be the same transfer. After the import, run `reconcile_bank_transactions` as an inter-account dry run with `delete_proposed_mirrors: true`, show the owner the proposed mirror and delete it only after approval. Until then that account's balance is off by the transfer amount. Leave a row that is a separate payment.
+
+These four reviews and `wise_activity_csv_conflict` stay visible as separate follow-ups. Approval covers only the listed commands. If a reviewed draft conflicts during execution, check which legs were already created before resuming. Unrelated IDs can still proceed.
 
 Preview Wise transaction import results, including fee rows and skipped duplicates, before creating anything.
 

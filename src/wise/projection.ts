@@ -1546,9 +1546,9 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // Unconfirmed rows on the counterpart bank that may be the other leg of a
     // second same-key transfer: same amount within one day, not moving the same
     // way as the Wise row, paid to or from the company itself (C5).
-    const unbookedCounterpartRows = (row: WiseRow, targetDimensionId: number, journalId: number): number[] => {
+    const unbookedCounterpartRows = (row: WiseRow, targetDimensionId: number, journalId?: number): number[] => {
       // A journal labelled with this row's Wise ID is identity evidence, never held.
-      const journal = journalSnapshot.find(candidate => candidate.id === journalId);
+      const journal = journalId === undefined ? undefined : journalSnapshot.find(candidate => candidate.id === journalId);
       if (journal !== undefined && journalLabelledWithWiseId(journal, row.id)) return [];
       const amounts = new Set(wiseRowAmounts(row).map(cents));
       const rowDirection = sourceDirectionForWiseDirection(row.direction) === "IN" ? "incoming" : "outgoing";
@@ -1562,6 +1562,13 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
           sameCompanyIdentity(tx.bank_account_name, companyLegalName);
       }).map(tx => tx.id!).sort((left, right) => left - right);
     };
+    const mirrorReason = (dimensionId: number, rowIds: number[], amount: number): string =>
+      `Confirming this transfer also books ${amount.toFixed(2)} on bank account ${dimensionId}, where unconfirmed bank row(s) ` +
+      `${rowIds.join(", ")} carry the same amount within one day: if ${rowIds.length === 1 ? "it is" : "they are"} this transfer, ` +
+      `${rowIds.length === 1 ? "it becomes a mirror" : "they become mirrors"} that books it twice, and that account's balance is off by ` +
+      `${amount.toFixed(2)} until ${rowIds.length === 1 ? "it is" : "they are"} deleted. After the import, run reconcile_bank_transactions ` +
+      "(inter_account_dry_run with delete_proposed_mirrors: true) and delete the proposed mirror after the owner approves; " +
+      "if a row is a separate payment, leave it.";
     const secondTransferReason = (journalId: number, rowIds: number[]): string =>
       `Journal ${journalId} books one same-amount transfer between these accounts, but unconfirmed bank row(s) ` +
       `${rowIds.join(", ")} on the other account carry the same amount within one day, so this may be a second transfer. ` +
@@ -1861,6 +1868,15 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
           amount: entry.amount,
         }],
       });
+      // Confirming this row books the transfer on the other bank too: an
+      // unconfirmed row there for the same transfer then books it twice.
+      const mirrors = unbookedCounterpartRows(row, targetDimensionId);
+      if (mirrors.length > 0) {
+        ownershipReviews.push(forRow(row, {
+          ...reviewFor("wise_transfer_counterpart_mirror", mirrorReason(targetDimensionId, mirrors, entry.amount)),
+          ledger_transaction_ids: mirrors,
+        }));
+      }
     }
   }
 

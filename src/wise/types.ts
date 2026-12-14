@@ -59,7 +59,8 @@ export interface WiseTransferReview {
     | "wise_fee_journal_existing_elsewhere"
     | "wise_exact_label_possible_double_booking"
     | "not_own_transfer_conflicts_evidence"
-    | "wise_fx_rate_unavailable";
+    | "wise_fx_rate_unavailable"
+    | "wise_transfer_counterpart_mirror";
   reason: string;
   source_verified: boolean;
   target_verified: boolean;
@@ -106,7 +107,8 @@ export interface WiseTransferReview {
  * authorises an additional command for the reviewed leg. */
 export function wiseSeparateFollowUp(code: string): boolean {
   return code === "wise_movement_requires_review" || code === "wise_activity_csv_conflict" ||
-    code === "wise_leg_unconfirmed" || code === "wise_imported_row_no_longer_completed";
+    code === "wise_leg_unconfirmed" || code === "wise_imported_row_no_longer_completed" ||
+    code === "wise_transfer_counterpart_mirror";
 }
 
 /** Unverified ownership is a plain draft. Unknown codes always block. */

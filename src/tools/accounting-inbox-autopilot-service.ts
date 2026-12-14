@@ -401,6 +401,8 @@ function wiseReviewRecommendation(review: WiseImportPreview["ownershipReviews"][
       return "All legs for this Wise ID are excluded. Compare the reviewed draft and original Wise payment with the owner before correcting either.";
     case "wise_imported_row_no_longer_completed":
       return "Compare the existing payment and fee transactions with the reversal or refund. Ask the owner before correcting the ledger.";
+    case "wise_transfer_counterpart_mirror":
+      return `Not a blocker: the transfer is imported and confirmed. Afterwards, bank row(s) ${(review.ledger_transaction_ids ?? []).join(", ")} on the other account may be a mirror of it: run reconcile_bank_transactions (inter_account_dry_run, delete_proposed_mirrors: true) and delete the proposed mirror after the owner approves, or that account's balance stays off by the transfer amount.`;
     case "wise_leg_unconfirmed":
       return "Check the existing draft and registration history. Reconcile the transfer or confirm the fee only after owner approval. Do not recreate the payment.";
     case "wise_transfer_ownership_unverified":
