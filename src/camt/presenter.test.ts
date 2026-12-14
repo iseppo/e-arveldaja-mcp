@@ -408,6 +408,24 @@ describe("renderCamtImportCompact — zero-create dry run", () => {
     expect(more).not.toContain("get_execution_plan_page");
   });
 
+  it("every hold code gets a written warning; held new rows name date, amount and counterparty", () => {
+    const skipped = CAMT_HOLD_SKIP_CODES.map((code, index) => ({
+      date: "2026-02-07", amount: 60 + index, duplicate_transaction_ids: [], reason: `held ${code}`, skip_code: code,
+      direction: "DBIT" as const, counterparty: "Synthetic Payee OÜ",
+    }));
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: zeroCreate(skipped) });
+    const warnings = summary.warnings ?? [];
+    for (const code of CAMT_HOLD_SKIP_CODES) {
+      const message = warnings.find(warning => warning.code === code)?.message ?? "";
+      expect(message, code).not.toContain("undefined");
+      // The registry-code hold is listed per row instead of counted.
+      if (code !== "camt_client_code_ambiguous") expect(message, code).toMatch(/^1 /);
+    }
+    const gate = warnings.find(warning => warning.code === "cross_source_balance_gate")!.message;
+    expect(gate).toContain("held cross_source_balance_gate");
+    expect(gate).toMatch(/Rows: 2026-02-07 -\d+\.\d{2} <<UNTRUSTED_OCR_START:[0-9a-f]{32}>>\nSynthetic Payee OÜ\n/);
+  });
+
   it("is needs_review with a partial-legacy row", () => {
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: zeroCreate([
       { date: "2026-02-04", amount: 95, duplicate_transaction_ids: [], reason: "r", review_note: "partial legacy" },

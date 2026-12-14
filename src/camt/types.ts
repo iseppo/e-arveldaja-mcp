@@ -229,6 +229,9 @@ export interface CamtSkippedRow {
   /** Booked currency for the own-account transfer exclusion note. */
   currency?: string;
   bank_reference?: string;
+  /** Held new rows only (balance gate, day holds, possible duplicate): the statement direction and raw counterparty name. */
+  direction?: "CRDT" | "DBIT";
+  counterparty?: string;
   duplicate_transaction_ids: number[];
   reason: string;
   /** Set when the row needs a human look instead of being created or skipped

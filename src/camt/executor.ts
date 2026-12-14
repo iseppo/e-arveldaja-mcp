@@ -74,6 +74,7 @@ import {
   CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT,
   computeCamtDayHolds,
   computeCamtImportProjection,
+  heldRowParty,
 } from "./projection.js";
 import { pendingCamtWriteDays, recordPendingCamtWrite } from "./pending-writes.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
@@ -493,10 +494,16 @@ export async function crossSourceBalanceGate(
     if (Math.round(check.difference * 100) === 0) {
       return { pass: false, reason: "The balance check is incomplete (a draft bank row of unknown direction, or an opening balance without a dimension), so new rows cannot be checked against the closing balance. Not created; compare the period with the bank statement." };
     }
+    // Two numbers, each labelled: the books alone against the closing balance
+    // (what statement_balance_check reports) and the books with the held rows.
+    const books = roundMoney(check.expected_balance - pendingCents / 100);
+    const signed = (value: number) => `${value > 0 ? "+" : ""}${value.toFixed(2)}`;
     return {
       pass: false,
-      reason: `The balance does not reconcile: the statement's closing balance ${check.statement_closing_balance.toFixed(2)} on ${check.balance_date} ` +
-        `differs from the books plus the new rows (${check.expected_balance.toFixed(2)}) by ${check.difference.toFixed(2)}. ` +
+      reason: `The balance does not reconcile. The books come to ${books.toFixed(2)} on ${check.balance_date} against the statement's closing balance ` +
+        `${check.statement_closing_balance.toFixed(2)}: books minus statement ${signed(roundMoney(books - check.statement_closing_balance))}. ` +
+        `With the ${descriptors.length} new row(s) held here (net ${signed(pendingCents / 100)}) the books would come to ${check.expected_balance.toFixed(2)}, ` +
+        `which would differ by ${signed(check.difference)}. ` +
         "Nothing new was created: a row the books already hold may be in the list, or one is missing. Compare the period with the bank statement.",
     };
   } catch (error) {
@@ -515,6 +522,7 @@ function applyCrossSourceBalanceGate(projection: CamtImportProjection, reason: s
         date: descriptor.entry.date,
         amount: descriptor.entry.amount,
         bank_reference: descriptor.entry.bank_reference,
+        ...heldRowParty(descriptor.entry),
         duplicate_transaction_ids: [],
         reason,
         skip_code: CROSS_SOURCE_BALANCE_GATE,

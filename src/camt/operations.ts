@@ -21,8 +21,26 @@ import {
   type CamtImportExecution,
   type CamtImportPreview,
 } from "./presenter.js";
-import type { CamtParseResult, CamtSkipInterAccountLegs } from "./types.js";
+import type { CamtParseResult, CamtSkipInterAccountLegs, CamtSkippedRow } from "./types.js";
+import { CROSS_SOURCE_BALANCE_GATE } from "./day-reconciliation.js";
+import { toCents } from "../money-cents.js";
+import { roundMoney } from "../money.js";
 import { LhvStatementRefusedError, type LhvStatementPeriod } from "../lhv/statement-adapter.js";
+
+/**
+ * Rows the balance gate held are not in the dry-run comparison: say what the
+ * reported difference measures (the books against the closing balance) and
+ * what it would be with those rows, so it agrees with the gate's reason.
+ */
+function balanceGateNote(skipped: readonly CamtSkippedRow[], difference: number | undefined): string | undefined {
+  const held = skipped.filter(row => row.skip_code === CROSS_SOURCE_BALANCE_GATE && row.direction !== undefined);
+  if (held.length === 0) return undefined;
+  const net = held.reduce((sum, row) => sum + (row.direction === "CRDT" ? 1 : -1) * toCents(row.amount), 0) / 100;
+  const signed = (value: number) => `${value > 0 ? "+" : ""}${value.toFixed(2)}`;
+  return `This comparison is the books against the statement's closing balance. The ${held.length} new row(s) held by the balance gate ` +
+    `(net ${signed(net)}) are not in it` +
+    (difference !== undefined ? `; with them the difference would be ${signed(roundMoney(difference + net))}.` : ".");
+}
 
 function periodOption(statementPeriod: LhvStatementPeriod | undefined): { statementPeriod?: LhvStatementPeriod } {
   return statementPeriod !== undefined ? { statementPeriod } : {};
@@ -133,8 +151,9 @@ class CamtOperationsImpl implements CamtOperations {
     const balanceCheck = await runStatementBalanceCheck(
       this.api, loaded.statement_metadata, accountsDimensionsId, false, false, pendingImportAmount,
     );
-    const skipNote = interAccountSkipNote(projection);
-    const statementBalanceCheck = balanceCheck && skipNote ? { ...balanceCheck, notes: [...balanceCheck.notes, skipNote] } : balanceCheck;
+    const notes = [interAccountSkipNote(projection), balanceGateNote(projection.skipped, balanceCheck?.check?.difference)]
+      .filter((note): note is string => note !== undefined);
+    const statementBalanceCheck = balanceCheck && notes.length > 0 ? { ...balanceCheck, notes: [...balanceCheck.notes, ...notes] } : balanceCheck;
     const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs, input.statementPeriod);
     // A dry run with nothing to create has nothing to approve: no plan (as Wise).
     const planHandle = input.mintPlanHandles === false || projection.descriptors.length === 0

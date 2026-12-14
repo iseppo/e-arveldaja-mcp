@@ -33,6 +33,7 @@ import type {
   StatementBalanceCheckResult,
 } from "./types.js";
 import {
+  CAMT_HELD_NEW_ROW_CODES,
   CAMT_HOLD_SKIP_CODES,
   CAMT_CLIENT_CODE_AMBIGUOUS,
   CAMT_LEGACY_AMOUNT_MISMATCH,
@@ -41,7 +42,17 @@ import {
   CAMT_MARKER_IDENTITY_UNFIT,
   CAMT_UNSPLIT_ENTRY,
   isCamtJournalReviewRow,
+  LHV_CURRENCY_MISMATCH,
 } from "./projection.js";
+import {
+  CAMT_BOOKING_DATE_MISMATCH,
+  CAMT_SPLIT_ENTRY_DAY,
+  CROSS_SOURCE_AMBIGUOUS,
+  CROSS_SOURCE_BALANCE_GATE,
+  CROSS_SOURCE_POSSIBLE_DUPLICATE,
+  PROVISIONAL_DAY,
+  WRITE_OUTCOME_PENDING,
+} from "./day-reconciliation.js";
 
 // --- Wire payload types ------------------------------------------------------
 //
@@ -107,7 +118,20 @@ export type CamtBatchReviewItem = {
   review_note: string;
 };
 
-export type CamtImportReviewItem = CamtPossibleDuplicatePayload | CamtJournalReviewItem | CamtBatchReviewItem;
+/** A row that would be new but is held (balance gate, day hold, possible duplicate): not created. */
+export type CamtHeldRowReviewItem = {
+  code: "camt_held_row";
+  skip_code: string;
+  date: string;
+  amount: number;
+  direction?: "CRDT" | "DBIT";
+  counterparty?: string;
+  bank_reference?: string;
+  duplicate_transaction_ids: number[];
+  review_note: string;
+};
+
+export type CamtImportReviewItem = CamtPossibleDuplicatePayload | CamtJournalReviewItem | CamtBatchReviewItem | CamtHeldRowReviewItem;
 
 export type CamtImportSummary = {
   total_statement_entries: number;
@@ -118,6 +142,8 @@ export type CamtImportSummary = {
   error_count: number;
   possible_duplicate_count: number;
   journal_review_count: number;
+  /** Rows that would be new but are held for review, not created (CAMT_HELD_NEW_ROW_CODES); present when above 0. */
+  held_new_row_count?: number;
   /** Rows quieted by an earlier acknowledgement (#10b); present when above 0. */
   acknowledged_review_count?: number;
   /** Rows whose counterparty is another own bank account (#11), created or left out; present when above 0. */
@@ -225,6 +251,20 @@ export function acknowledgedReviewCount(projection: CamtImportProjection): numbe
 
 export function journalReviewClause(count: number): string {
   return count > 0 ? ` (${count} of them left unimported for existing-journal review)` : "";
+}
+
+function isHeldNewRow(row: CamtSkippedRow): boolean {
+  return row.skip_code !== undefined && CAMT_HELD_NEW_ROW_CODES.includes(row.skip_code);
+}
+
+/** " and hold N new row(s) …": held rows are not booked, so the summary never reads as complete. */
+function heldNewRowClause(skipped: readonly CamtSkippedRow[], dryRun: boolean): string {
+  const counts = new Map<string, number>();
+  for (const row of skipped) if (isHeldNewRow(row)) counts.set(row.skip_code!, (counts.get(row.skip_code!) ?? 0) + 1);
+  const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
+  if (total === 0) return "";
+  const codes = [...counts].map(([code, count]) => `${code}: ${count}`).join(", ");
+  return ` and ${dryRun ? "hold" : "held"} ${total} new row(s) for review without creating them (${codes}; listed in needs_review)`;
 }
 
 export type ImportPreflightFailurePayload = {
@@ -351,6 +391,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     possible_duplicate_count: input.possibleDuplicates.length,
     // Skipped rows an existing journal may already book; they stay unimported.
     journal_review_count: projection.skipped.filter(isCamtJournalReviewRow).length,
+    ...(projection.skipped.some(isHeldNewRow) ? { held_new_row_count: projection.skipped.filter(isHeldNewRow).length } : {}),
     ...(acknowledgedReviewCount(projection) > 0 ? { acknowledged_review_count: acknowledgedReviewCount(projection) } : {}),
     ...(interAccountTransferCount(projection) > 0 ? { inter_account_transfer_count: interAccountTransferCount(projection) } : {}),
     // Rows whose stored text is shorter than the statement text, and rows
@@ -395,6 +436,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     ...row,
     registry_code: wrapUntrustedOcr(row.registry_code),
     bank_reference: wrapUntrustedOcr(row.bank_reference),
+    counterparty: wrapUntrustedOcr(row.counterparty),
   }));
   const sanitizedPossibleDuplicates = input.possibleDuplicates.map(duplicate => ({
     ...duplicate,
@@ -442,11 +484,23 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
       registry_code: row.registry_code, candidate_client_ids: row.candidate_client_ids,
     }];
   });
-  const needsReview = [...sanitizedPossibleDuplicates, ...journalReviews, ...batchReviews];
+  const heldReviews = sanitizedSkipped.flatMap<CamtHeldRowReviewItem>(row => !isHeldNewRow(row) ? [] : [{
+    code: "camt_held_row",
+    skip_code: row.skip_code!,
+    date: row.date,
+    amount: row.amount,
+    ...(row.direction !== undefined ? { direction: row.direction } : {}),
+    ...(row.counterparty !== undefined ? { counterparty: row.counterparty } : {}),
+    ...(row.bank_reference !== undefined ? { bank_reference: row.bank_reference } : {}),
+    duplicate_transaction_ids: row.duplicate_transaction_ids,
+    review_note: row.reason,
+  }]);
+  const needsReview = [...sanitizedPossibleDuplicates, ...journalReviews, ...batchReviews, ...heldReviews];
 
+  const heldClause = heldNewRowClause(projection.skipped, dryRun);
   const workflowSummary = dryRun
-    ? `CAMT dry run would create ${summary.created_count} bank transaction(s), skip ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flag ${summary.possible_duplicate_count} possible duplicate(s), and report ${summary.error_count} error(s).`
-    : `CAMT import created ${summary.created_count} bank transaction(s), skipped ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flagged ${summary.possible_duplicate_count} possible duplicate(s), and reported ${summary.error_count} error(s).`;
+    ? `CAMT dry run would create ${summary.created_count} bank transaction(s)${heldClause}, skip ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flag ${summary.possible_duplicate_count} possible duplicate(s), and report ${summary.error_count} error(s).`
+    : `CAMT import created ${summary.created_count} bank transaction(s)${heldClause}, skipped ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flagged ${summary.possible_duplicate_count} possible duplicate(s), and reported ${summary.error_count} error(s).`;
   const workflow = buildWorkflowEnvelope({
     summary: workflowSummary,
     needs_review: needsReview,
@@ -542,6 +596,8 @@ export type CamtSlimSkippedRow = {
   date: string;
   amount: number;
   bank_reference?: string;
+  direction?: "CRDT" | "DBIT";
+  counterparty?: string;
   reason: string;
   skip_code?: string;
   review_code?: string;
@@ -602,6 +658,8 @@ export function renderCamtImportSlim(input: CamtImportRenderInput): CamtImportSl
       i, date: row.date, amount: row.amount,
       ...(row.registry_code !== undefined ? { registry_code: wrapUntrustedOcr(row.registry_code), candidate_client_ids: row.candidate_client_ids } : {}),
       ...(bankReference !== undefined ? { bank_reference: bankReference } : {}),
+      ...(row.direction !== undefined ? { direction: row.direction } : {}),
+      ...(row.counterparty !== undefined ? { counterparty: wrapUntrustedOcr(row.counterparty) } : {}),
       reason: row.reason,
       ...(row.skip_code !== undefined ? { skip_code: row.skip_code } : {}),
       ...(row.review_code !== undefined ? { review_code: row.review_code } : {}),
@@ -794,6 +852,14 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     [CAMT_MARKER_IDENTITY_UNFIT]: "row(s) not created: the bank reference and counterparty account are too long for a verifiable import marker. Next: book them by hand from the bank statement.",
     [CAMT_MARKER_CONFLICT_REVIEW]: "row(s) not created: an existing transaction with a contradictory import marker may be the same payment. Next: check that transaction against the bank statement, correct or delete it, then re-run the preview.",
     [CAMT_LOSSY_IDENTITY_AMBIGUOUS]: "row(s) not created: a stored row with a shortened description, a left-out IBAN or a left-out counterparty name matches more than one statement entry. Next: compare the ledger with the bank statement and create only the missing rows manually.",
+    [CROSS_SOURCE_AMBIGUOUS]: "row(s) not created and not counted as booked: a booked row may be the same movement, but it could not be matched exactly. Next: compare them with the bank statement.",
+    [CROSS_SOURCE_POSSIBLE_DUPLICATE]: "new row(s) not created: the books already hold a row of the same day, amount and direction that may be the same movement from the other statement source. Next: compare it with the bank statement; create a row by hand only if it is a separate payment.",
+    [CROSS_SOURCE_BALANCE_GATE]: "new row(s) not created: the closing balance does not reconcile with the books plus these rows (or the statement has no closing balance).",
+    [CAMT_BOOKING_DATE_MISMATCH]: "new row(s) not created: a booking date on their day is not the settlement day, so the day cannot be reconciled. Next: compare the day with the bank statement.",
+    [PROVISIONAL_DAY]: "new row(s) of today not created: the bank may still add rows. Next: import this day again tomorrow.",
+    [CAMT_SPLIT_ENTRY_DAY]: "split statement entry(ies) not created or counted as booked. Next: compare them with the bank statement.",
+    [WRITE_OUTCOME_PENDING]: "new row(s) not created: an earlier write near their day has no confirmed outcome yet. Next: check the ledger, then preview again.",
+    [LHV_CURRENCY_MISMATCH]: "LHV row(s) in another currency not created. Next: book them by hand from the bank statement.",
   };
   for (const code of CAMT_HOLD_SKIP_CODES) {
     if (code === CAMT_CLIENT_CODE_AMBIGUOUS) {
@@ -803,8 +869,14 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
       })), moreHint));
       continue;
     }
-    const count = heldRows.filter(row => row.skip_code === code).length;
-    if (count > 0) warnings.push({ code, message: `${count} ${holdWarning[code]}` });
+    const rows = heldRows.filter(row => row.skip_code === code);
+    if (rows.length === 0) continue;
+    // The gate's reason carries the measured balance difference: show it once.
+    const detail = code === CROSS_SOURCE_BALANCE_GATE ? ` ${rows[0]!.reason}` : "";
+    const listed = CAMT_HELD_NEW_ROW_CODES.includes(code)
+      ? ` Rows: ${rows.slice(0, 3).map(row => `${row.date} ${row.direction === "DBIT" ? "-" : ""}${row.amount.toFixed(2)}${row.counterparty ? ` ${wrapUntrustedOcr(row.counterparty)}` : ""}`).join("; ")}${rows.length > 3 ? `; ${moreHint}` : "."}`
+      : "";
+    warnings.push({ code, message: `${rows.length} ${holdWarning[code]}${detail}${listed}` });
   }
   if (truncatedCount > 0) {
     warnings.push({

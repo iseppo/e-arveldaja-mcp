@@ -21,12 +21,16 @@ import { camtIbanOmissionEvidence, isCamtIbanOmissionEligible } from "./iban-omi
 import {
   CAMT_DAY_REVIEW_CODES,
   CAMT_SPLIT_ENTRY_DAY,
+  CAMT_BOOKING_DATE_MISMATCH,
   CROSS_SOURCE_AMBIGUOUS,
+  CROSS_SOURCE_BALANCE_GATE,
   CROSS_SOURCE_POSSIBLE_DUPLICATE,
   dayHoldReason,
   findCrossSourceMatches,
   findDayHolds,
   isCrossSourceSituation,
+  PROVISIONAL_DAY,
+  WRITE_OUTCOME_PENDING,
   type CamtCrossSourceAmbiguity,
   type CamtCrossSourceProof,
   type CamtDayHold,
@@ -164,6 +168,14 @@ export const CAMT_HOLD_SKIP_CODES: readonly string[] = [
   ...CAMT_DAY_REVIEW_CODES,
   LHV_CURRENCY_MISMATCH,
 ];
+/** Holds of rows that would otherwise be created: each is listed in needs_review with its date, amount and counterparty. */
+export const CAMT_HELD_NEW_ROW_CODES: readonly string[] = [
+  CROSS_SOURCE_BALANCE_GATE,
+  CROSS_SOURCE_POSSIBLE_DUPLICATE,
+  PROVISIONAL_DAY,
+  WRITE_OUTCOME_PENDING,
+  CAMT_BOOKING_DATE_MISMATCH,
+];
 
 function journalCoverageSkip(entry: ParsedCamtEntry, coverage: Exclude<CamtJournalCoverage, { kind: "none" }>): CamtSkippedRow {
   const ids = coverage.journal_ids.join(", ");
@@ -203,6 +215,11 @@ function journalCoverageSkip(entry: ParsedCamtEntry, coverage: Exclude<CamtJourn
       `journal${coverage.journal_ids.length === 1 ? "" : "s"} ${ids || "(unidentified own transfer)"} (${coverage.code}). ` +
       "It was not created; check the journal and create the transaction manually only if the movement is not booked yet.",
   };
+}
+
+/** The direction and counterparty a held new row shows in the review list. */
+export function heldRowParty(entry: ParsedCamtEntry): Pick<CamtSkippedRow, "direction" | "counterparty"> {
+  return { direction: entry.direction, ...(entry.counterparty_name ? { counterparty: entry.counterparty_name } : {}) };
 }
 
 /**
@@ -464,6 +481,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         date: entry.date,
         amount: entry.amount,
         bank_reference: entry.bank_reference,
+        ...(ambiguity.kind === "possible_duplicate" ? heldRowParty(entry) : {}),
         duplicate_transaction_ids: ambiguity.ids,
         reason: ambiguity.kind === "possible_duplicate"
           ? `The books already hold a row of ${entry.date} with this amount and direction (transaction ${list || "without an id yet"}) that no statement row was matched to. ` +
@@ -703,6 +721,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       date: entry.date,
       amount: entry.amount,
       bank_reference: entry.bank_reference,
+      ...heldRowParty(entry),
       duplicate_transaction_ids: [],
       reason: dayHoldReason(hold.code, entry.date),
       skip_code: hold.code,

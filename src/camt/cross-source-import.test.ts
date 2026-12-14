@@ -229,6 +229,10 @@ describe("every import order books each movement once", () => {
     expect(first.created).toBe(0);
     expect(first.skipped.map(row => row.skip_code).sort()).toEqual(["cross_source_balance_gate", "provisional_day"]);
     expect(first.skipped.find(row => row.amount === 4.2)!.reason).toMatch(/no closing balance/);
+    // Held, never "would create 0" as if booked: both rows are listed for review.
+    const dry = parseToolPayload<Envelope>(first.dryText).result;
+    expect(dry.workflow.summary).toContain("and hold 2 new row(s) for review without creating them");
+    expect((dry.workflow.needs_review as Array<Record<string, unknown>>).filter(item => item.code === "camt_held_row").map(item => item.amount).sort()).toEqual([1.1, 4.2]);
     expect(env.ledger).toHaveLength(0);
   });
 });
@@ -277,6 +281,29 @@ describe("replay of the live shape (synthetic)", () => {
     expect(gated[0]!.reason).toMatch(/does not reconcile.*by -7\.50/);
     // The matched rows are still reported as booked.
     expect(mcp.skipped.filter(row => row.skip_code === undefined).map(row => row.duplicate_transaction_ids)).toEqual([[9001], [9002], [9003], [9004], [9005]]);
+  });
+
+  it("the summary and needs_review list the rows the balance gate holds; both balance figures are labelled and agree", async () => {
+    const env = setup();
+    await env.importOnce(legacyCamt(env));
+    // The books never got a +7.50 refund before the period.
+    env.record([{ id: 1100, dtime: "2026-11-04T10:00:00Z", amount: 7.5, text: "Synthetic refund" }]);
+    const dry = await env.dryRun(env.lhvOf(PERIOD, ...history, ...fresh), PERIOD);
+    const result = dry.payload.result;
+    expect(result.workflow.summary).toContain(
+      "would create 0 bank transaction(s) and hold 3 new row(s) for review without creating them (cross_source_balance_gate: 3; listed in needs_review)");
+    expect(result.summary.held_new_row_count).toBe(3);
+    const held = (result.workflow.needs_review as Array<Record<string, unknown>>).filter(item => item.code === "camt_held_row");
+    expect(held.map(item => [item.amount, item.direction, item.skip_code])).toEqual([
+      [210, "CRDT", "cross_source_balance_gate"], [215, "DBIT", "cross_source_balance_gate"], [0.02, "DBIT", "cross_source_balance_gate"],
+    ]);
+    expect(String(held[0]!.counterparty)).toMatch(/^<<UNTRUSTED_OCR_START:[0-9a-f]{32}>>\nSynthetic Partner AS\n/);
+    // Books 456.51 against the bank's 458.99: -2.48; with the held rows (net -5.02): -7.50.
+    expect(held[0]!.review_note).toContain("The books come to 456.51 on 2026-12-11 against the statement's closing balance 458.99: books minus statement -2.48.");
+    expect(held[0]!.review_note).toContain("With the 3 new row(s) held here (net -5.02) the books would come to 451.49, which would differ by -7.50.");
+    const check = result.statement_balance_check!;
+    expect(check.difference).toBe(-2.48);
+    expect(check.notes).toContain("This comparison is the books against the statement's closing balance. The 3 new row(s) held by the balance gate (net -5.02) are not in it; with them the difference would be -7.50.");
   });
 
   it("a hand-made row of a new row's date and amount holds that row as a possible duplicate; its unknown direction blocks the rest through the balance", async () => {
