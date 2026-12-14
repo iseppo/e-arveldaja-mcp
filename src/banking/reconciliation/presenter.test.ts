@@ -285,7 +285,31 @@ describe("renderSuggestCompact", () => {
   });
 });
 
+describe("renderSuggestCompact FX suggestion (Neon #8)", () => {
+  const fxNote = "This payment of 20.00 USD settles purchase_invoice #7001 in full: the invoice row is its EUR base 18.52 and the 0.12 EUR exchange loss goes to account 8500 (fx_difference_distribution). Confirm with both rows.";
+
+  it("files the FX note under fx_difference_line, not payment_text_names_voided_invoice", () => {
+    const { summary } = renderSuggestCompact(makeSuggestions(0, [suggestRow(4001, { fx_note: fxNote })]));
+    expect(summary.warnings).toContainEqual({ item_id: "4001", code: "fx_difference_line", message: fxNote });
+    expect(summary.warnings?.some(w => w.code === "payment_text_names_voided_invoice")).toBe(false);
+  });
+
+  it("forwards the transaction_ids filter into next_action", () => {
+    const { summary } = renderSuggestCompact(makeSuggestions(1), { transactionIds: [4001] });
+    expect(summary.next_action?.args).toEqual({ mode: "dry_run_auto_confirm", block_on_duplicate: true, transaction_ids: [4001] });
+    expect(renderSuggestCompact(makeSuggestions(1)).summary.next_action?.args).not.toHaveProperty("transaction_ids");
+  });
+});
+
 describe("renderExactMatchCompact", () => {
+  it("routes budget-truncated FX and not-pending warnings to the plan pages (Neon #12)", () => {
+    const long = (id: number, code: string) => ({ transaction_id: id, reason: `${code}: ${"x".repeat(3000)}` });
+    const skipped = [4001, 4002, 4003].flatMap(id => [long(id, "fx_difference_review"), long(id + 10, "transaction_not_pending")]);
+    const { summary } = renderExactMatchCompact({ mode: "DRY_RUN", projection: makeExactProjection(0, { skipped }), planHandle: "PLAN-FX" });
+    const truncated = summary.warnings?.find(w => w.code === "warnings_truncated")?.message ?? "";
+    expect(truncated).toMatch(/\(fx_difference_review: \d+, transaction_not_pending: \d+\) page them with get_execution_plan_page \{ plan_handle: "PLAN-FX", section: "commands" or "exclusions"/);
+  });
+
   it("stays approximately constant from 100 to 1000 clean confirms", () => {
     const bytes100 = mcpPayloadBytes(renderExactMatchCompact({ mode: "DRY_RUN", projection: makeExactProjection(100), planHandle: "PLAN-A" }));
     const bytes1000 = mcpPayloadBytes(renderExactMatchCompact({ mode: "DRY_RUN", projection: makeExactProjection(1000), planHandle: "PLAN-A" }));

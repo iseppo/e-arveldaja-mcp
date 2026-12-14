@@ -183,6 +183,8 @@ export interface SuggestMatchRow {
   split_distribution?: Array<{ related_table: "sale_invoices" | "purchase_invoices"; related_id: number; amount: number }>;
   /** Informational notes that do not hold the row (a voided invoice also named in the text). */
   notes?: string[];
+  /** With `fx_difference_distribution` only: how the exchange difference is booked and which tool confirms it. */
+  fx_note?: string;
   possible_duplicate_postings?: DuplicatePostingSuspect[];
   duplicate_blocked?: true;
   manual_review_required?: string;

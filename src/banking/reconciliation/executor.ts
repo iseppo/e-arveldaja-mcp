@@ -484,7 +484,10 @@ export async function runSuggestMatches(
           fxNote = `This payment of ${plan.foreignAmount.toFixed(2)} ${plan.foreignCurrency} settles ${bestMatch.type} #${bestMatch.id} in full: `
             + `the invoice row is its EUR base ${plan.invoiceAmount.toFixed(2)} (the invoice keeps its own rate) and the `
             + `${plan.difference.toFixed(2)} EUR exchange ${plan.direction} (exchange difference incl. Wise fee) goes to account ${fxAccount.accountsId} (fx_difference_distribution). `
-            + "Confirm with both rows.";
+            + (plan.direction === "gain"
+              // confirm_transaction refuses a negative row next to an invoice; only the reviewed auto-confirm plan books a gain.
+              ? `An exchange gain is a negative row, which confirm_transaction refuses: confirm it with reconcile_bank_transactions mode "dry_run_auto_confirm" and then "execute_auto_confirm" with transaction_ids: [${tx.id}].`
+              : "Confirm with both rows.");
         } else {
           fxHold = plan === undefined ? "the payment's foreign amount cannot be proven to settle it in full"
             : plan.kind === "hold" ? plan.reason
@@ -615,7 +618,8 @@ export async function runSuggestMatches(
         ...(distribution ? { distribution } : {}),
         ...(distribution && fxDistribution ? { fx_difference_distribution: fxDistribution } : {}),
         ...(splitDistribution ? { split_distribution: splitDistribution } : {}),
-        ...(voidedNote || (distribution && fxNote) ? { notes: [voidedNote, distribution ? fxNote : undefined].filter((note): note is string => note !== undefined) } : {}),
+        ...(voidedNote ? { notes: [voidedNote] } : {}),
+        ...(distribution && fxDistribution && fxNote ? { fx_note: fxNote } : {}),
         ...(possibleDuplicatePostings
           ? { possible_duplicate_postings: possibleDuplicatePostings }
           : {}),

@@ -341,7 +341,7 @@ export function registerBankReconciliationTools(
               if (!outcome.ok) return reconPlanError(outcome.error.code, outcome.error.message);
               // §7: presentation-only LHV MCP pointer on the read-only suggest mode.
               const tips = await takeLhvMcpTip(api);
-              return compactResponse({ ...renderSuggestCompact(outcome.value, { connectionName }), ...(tips !== undefined ? { tips } : {}) });
+              return compactResponse({ ...renderSuggestCompact(outcome.value, { connectionName, transactionIds }), ...(tips !== undefined ? { tips } : {}) });
             }
           }
         } catch (error) {
