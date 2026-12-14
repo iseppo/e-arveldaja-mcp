@@ -1,4 +1,4 @@
-import { XMLParser } from "fast-xml-parser";
+import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { roundMoney } from "../money.js";
 import { exactCents } from "../money-cents.js";
 import { assertRealDate, capture, reject } from "./preflight.js";
@@ -76,6 +76,33 @@ const xmlParser = new XMLParser({
   // "Expected exactly one <Stmt>, found 0".
   removeNSPrefix: true,
 });
+
+/**
+ * Parse after a well-formedness check: `parse()` alone closes a truncated document, accepts
+ * mis-nested closing tags and keeps elements after the root, so a cut-off or corrupt export could
+ * read as a shorter, valid-looking statement. (The bundled validator is marked deprecated in favour
+ * of the separate fast-xml-validator package, which would add three dependencies for the same check.)
+ */
+function parseWellFormedXml(xml: string): unknown {
+  // Blank lines before the XML declaration are a common export slip the parser has always read.
+  const leading = /^\uFEFF?\s+/.exec(xml)?.[0] ?? "";
+  const validation = XMLValidator.validate(xml.slice(leading.length));
+  if (validation !== true) {
+    // The validator's message quotes tag names from the file (untrusted text); report only its fixed
+    // error code and the position, counted in the file as given.
+    const { code, line, col } = validation.err;
+    const fileLine = line + (leading.match(/\n/g)?.length ?? 0);
+    throw new Error(`CAMT.053 XML is not well-formed (${code}, line ${fileLine}, column ${col}). Export the statement from the bank again.`);
+  }
+  const parsed: unknown = xmlParser.parse(xml);
+  // One top-level element (the XML declaration and other processing instructions aside) and never a
+  // repeated <Document>. A single other root (a lone <Ntry>) is left to the "no <Stmt>" explanation.
+  const roots = parsed !== null && typeof parsed === "object" ? Object.keys(parsed).filter((key) => !key.startsWith("?")) : [];
+  if (roots.length > 1 || Array.isArray((parsed as Record<string, unknown> | null)?.Document)) {
+    throw new Error("CAMT.053 XML must have exactly one top-level <Document> element. Export the statement from the bank again.");
+  }
+  return parsed;
+}
 
 const CAMT_MONEY_REGEX = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 const CURRENCY_REGEX = /^[A-Z]{3}$/;
@@ -413,7 +440,7 @@ export function summarizeEntries(entries: ParsedCamtEntry[]): CamtParseResult["s
 export function countCamtStatements(xml: string): number | undefined {
   if (XML_DTD_PATTERN.test(xml)) return undefined;
   try {
-    return asArray(valueAt(xmlParser.parse(xml), ["Document", "BkToCstmrStmt", "Stmt"])).length;
+    return asArray(valueAt(parseWellFormedXml(xml), ["Document", "BkToCstmrStmt", "Stmt"])).length;
   } catch {
     return undefined;
   }
@@ -510,7 +537,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
   if (XML_DTD_PATTERN.test(xml)) {
     throw new Error("CAMT.053 files must not contain DOCTYPE or ENTITY declarations");
   }
-  const parsed = xmlParser.parse(xml);
+  const parsed = parseWellFormedXml(xml);
   const statements = asArray(valueAt(parsed, ["Document", "BkToCstmrStmt", "Stmt"]));
 
   if (statements.length === 0) {

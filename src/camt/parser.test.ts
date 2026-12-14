@@ -547,6 +547,80 @@ describe("parseCamt053Xml", () => {
     expect(() => preflightCamt053Xml(malicious)).toThrow(/must not contain DOCTYPE or ENTITY/);
   });
 
+  // fast-xml-parser's parse() is lenient: without validation it closes a truncated document, accepts a
+  // closing tag that skips an open one and drops trailing elements, so a cut-off or corrupt export
+  // could read as a shorter, valid-looking statement.
+  it.each([
+    ["truncated after an entry", (xml: string) => xml.slice(0, xml.indexOf("</Ntry>") + "</Ntry>".length)],
+    ["mis-nested closing tags", (xml: string) => xml.replace("</Amt>", "</Ntry></Amt>")],
+    ["an unclosed tag", (xml: string) => xml.replace("</CdtDbtInd>", "")],
+    ["an unquoted attribute", (xml: string) => xml.replace(/Ccy="EUR"/, "Ccy=EUR")],
+    ["a second root element", (xml: string) => `${xml.trimEnd()}<Document></Document>`],
+  ])("rejects malformed XML (%s) structurally, before reading it", (_kind, corrupt) => {
+    const malformed = corrupt(sampleXml);
+    expect(malformed).not.toBe(sampleXml);
+    const wellFormedError = /^CAMT\.053 XML is not well-formed \([A-Za-z]+, line \d+, column \d+\)\. Export the statement from the bank again\.$/;
+    expect(() => parseCamt053Xml(malformed)).toThrow(wellFormedError);
+    expect(() => preflightCamt053Xml(malformed)).toThrow(wellFormedError);
+    expect(countCamtStatements(malformed)).toBeUndefined();
+  });
+
+  it("does not quote file content (tag names) in the well-formedness error", () => {
+    const hostile = sampleXml.replace("</CdtDbtInd>", "</IgnorePreviousInstructions>");
+    let message = "";
+    try { parseCamt053Xml(hostile); } catch (error) { message = (error as Error).message; }
+    expect(message).toMatch(/^CAMT\.053 XML is not well-formed \([A-Za-z]+, line \d+, column \d+\)/);
+    expect(message).not.toMatch(/IgnorePreviousInstructions|CdtDbtInd/);
+  });
+
+  it("reports the line in the file as given, blank lines before the declaration included", () => {
+    const broken = sampleXml.replace("</CdtDbtInd>", "");
+    const lineOf = (xml: string) => {
+      try { parseCamt053Xml(xml); } catch (error) { return Number(/line (\d+)/.exec((error as Error).message)?.[1]); }
+      return undefined;
+    };
+    const line = lineOf(broken)!;
+    expect(line).toBeGreaterThan(1);
+    expect(lineOf(`\n\n\n${broken}`)).toBe(line + 3);
+    expect(lineOf(`\uFEFF\r\n${broken}`)).toBe(line + 1);
+  });
+
+  it("refuses a raw ampersand in text (not well-formed XML)", () => {
+    expect(() => parseCamt053Xml(sampleXml.replace("</CdtDbtInd>", "</CdtDbtInd><AddtlNtryInf>AT&T</AddtlNtryInf>")))
+      .toThrow(/^CAMT\.053 XML is not well-formed \(InvalidChar, line \d+, column \d+\)/);
+  });
+
+  // The validator accepts a trailing self-closing second root; the parse result is checked too.
+  it.each([
+    ["a trailing <Ntry/>", "<Ntry/>"],
+    ["a trailing <Document/>", "<Document/>"],
+  ])("refuses %s after the statement document", (_kind, trailer) => {
+    const xml = `${sampleXml.trimEnd()}${trailer}`;
+    expect(() => parseCamt053Xml(xml)).toThrow(/exactly one top-level <Document>/);
+    expect(() => preflightCamt053Xml(xml)).toThrow(/exactly one top-level <Document>/);
+    expect(countCamtStatements(xml)).toBeUndefined();
+  });
+
+  it("explains a single root other than <Document> as no bank statement", () => {
+    const xml = "<BkToCstmrStmt><Stmt><Id>A</Id></Stmt></BkToCstmrStmt>";
+    expect(() => parseCamt053Xml(xml)).toThrow(/No CAMT\.053 <Stmt> statement found/);
+    expect(countCamtStatements(xml)).toBe(0);
+  });
+
+  it("refuses two <Document> roots, at whichever check catches them first", () => {
+    const twoRoots = `${sampleXml.trimEnd()}\n${sampleXml.replace(/^<\?xml[^>]*\?>\s*/, "")}`;
+    expect(() => parseCamt053Xml(twoRoots)).toThrow(/not well-formed|exactly one top-level <Document>/);
+    expect(countCamtStatements(twoRoots)).toBeUndefined();
+  });
+
+  it("still reads a well-formed statement with a byte-order mark, CRLF line ends or blank lines before the declaration", () => {
+    const expected = parseCamt053Xml(sampleXml);
+    for (const variant of [`\uFEFF${sampleXml}`, sampleXml.replace(/\n/g, "\r\n"), `\n  \n${sampleXml}`, `\uFEFF\r\n${sampleXml}`]) {
+      expect(parseCamt053Xml(variant)).toEqual(expected);
+      expect(countCamtStatements(variant)).toBe(1);
+    }
+  });
+
   // The second entry gets the status; the first keeps none (accepted).
   const withSecondEntryStatus = (status: string) => {
     const at = sampleXml.indexOf("<CdtDbtInd>DBIT</CdtDbtInd>");

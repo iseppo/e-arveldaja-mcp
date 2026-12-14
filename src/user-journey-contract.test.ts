@@ -388,7 +388,7 @@ describe("user-journey accounting contract", () => {
         name: "accounting-document",
         callCount: 3,
         requestBytes: 734,
-        responseBytes: 5_595,
+        responseBytes: 5_560,
         technicalIdPrompts: 0,
         ambiguityQuestions: 0,
         mutationCalls: 1,

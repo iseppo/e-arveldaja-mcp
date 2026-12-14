@@ -6,7 +6,7 @@ import { promisify } from "node:util";
  * liteparse emits is accepted: 8-bit RGBA (colour type 6), non-interlaced.
  * Every other form, a corrupt file or a cap breach throws; the caller turns
  * any throw into a hold. No PNG dependency: node:zlib plus an own CRC32
- * (`zlib.crc32` needs Node 20.15+, this package supports Node 18).
+ * (kept from when the package supported Node 18; `zlib.crc32` needs Node 20.15+).
  */
 
 const inflate = promisify(inflateCallback);

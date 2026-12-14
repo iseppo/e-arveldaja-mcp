@@ -100,8 +100,8 @@ describe("validatePackedFileList stale dist outputs", () => {
 describe("buildPackedSmokePlan", () => {
   it("imports under the supplied Node executable and invokes the installed bin shim", () => {
     const packageRoot = "/tmp/install/node_modules/e-arveldaja-mcp";
-    const plan = buildPackedSmokePlan(packageRoot, validPackage, "/opt/node18/bin/node");
-    expect(plan.importCheck.command).toBe("/opt/node18/bin/node");
+    const plan = buildPackedSmokePlan(packageRoot, validPackage, "/opt/node22/bin/node");
+    expect(plan.importCheck.command).toBe("/opt/node22/bin/node");
     expect(plan.importCheck.args.at(-1)).toContain("dist/prompt-registry.js");
     const shimName = process.platform === "win32" ? "e-arveldaja-mcp.cmd" : "e-arveldaja-mcp";
     expect(plan.binCheck).toEqual(expect.objectContaining({

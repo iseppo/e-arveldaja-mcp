@@ -175,6 +175,18 @@ describe("canonicalBusinessText", () => {
 });
 
 describe("toMcpJson", () => {
+  it("emits the smaller of TOON and JSON, and both read back to the same object", () => {
+    const rows = { rows: Array.from({ length: 5 }, (_, i) => ({ id: i, amount: "1.00", name: `r${i}` })) };
+    const nested = { a: { b: { c: { d: { e: { f: [{ g: { h: 1 } }, { i: { j: [1, { k: 2 }] } }] } } } } } };
+    const rowsText = toMcpJson(rows);
+    const nestedText = toMcpJson(nested);
+    expect(rowsText).not.toBe(JSON.stringify(rows));
+    expect(rowsText.length).toBeLessThan(JSON.stringify(rows).length);
+    expect(nestedText).toBe(JSON.stringify(nested));
+    expect(parseMcpResponse(rowsText)).toEqual(rows);
+    expect(parseMcpResponse(nestedText)).toEqual(nested);
+  });
+
   it("preserves explicit null values because API nulls are meaningful", () => {
     const encoded = toMcpJson({
       clients_id: null,

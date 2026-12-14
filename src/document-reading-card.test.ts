@@ -234,6 +234,14 @@ describe("recheckFinalValues", () => {
     expect(codes({ supplier_iban: "EE00 1234" })).toContain("identifier_invalid");
     expect(codes({ invoice_number: null })).toContain("required_field_missing");
   });
+
+  it("an owner-typed VAT number must be a valid EE number or a foreign VAT shape", () => {
+    expect(codes({ supplier_vat: "EE100000024" })).toContain("identifier_invalid");
+    // No country prefix: no longer read as an unprefixed Brazilian number (jsvat did).
+    expect(codes({ supplier_vat: "12345678901234" })).toContain("identifier_invalid");
+    expect(codes({ supplier_vat: "DE 123 456 789" })).not.toContain("identifier_invalid");
+    expect(codes({ supplier_vat: "CHE-123.456.789 MWST" })).not.toContain("identifier_invalid");
+  });
 });
 
 describe("recheckReading (lost-value plan Step 0: the create-time re-run)", () => {

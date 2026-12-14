@@ -1,5 +1,4 @@
-import { checkVAT, countries as jsvatCountries } from "jsvat";
-import { electronicFormatIBAN, isValidIBAN } from "ibantools";
+import { electronicFormatIBAN, getCountrySpecifications, isValidIBAN } from "ibantools";
 
 // ---------------------------------------------------------------------------
 // Structural validators (Estonia-specific)
@@ -194,30 +193,64 @@ export const REG_CODE_LABEL_RE = /(?:Reg\.?\s*(?:nr|kood|code)|Registrikood|Regi
 const FOREIGN_VAT_SHAPE = String.raw`[A-Z]{2}(?=[0-9A-Z]*\d)[0-9A-Z]{6,}`;
 const FOREIGN_VAT_SHAPE_RE = new RegExp(`^${FOREIGN_VAT_SHAPE}$`);
 
-// Printed prefixes jsvat does not use for the same country: Greek VAT numbers
-// appear with the ISO code GR as often as with the official EL, and Northern
-// Ireland's XI numbers have the GB format (jsvat has no XI entry).
+// Per-country VAT number formats, structure only (no checksum), keyed by the printed two-letter
+// prefix and matched against the rest of the number once `-`, `.` and `/` are dropped
+// (`CHE-123.456.789 MWST`). Taken from jsvat 2.5.4 (MIT, Sergei Panfilov,
+// github.com/se-panfilov/jsvat), which is unmaintained; EE is left out because Estonian VAT numbers
+// have their own checksum validator. A new country is added here and to the prefix list test.
+const FOREIGN_VAT_FORMATS: Readonly<Record<string, RegExp>> = {
+  AD: /^[FEALCDGOPU]\d{6}[FEALCDGOPU]$/,
+  AT: /^U\d{8}$/,
+  BE: /^0?\d{9}$/,
+  BG: /^\d{9,10}$/,
+  BR: /^\d{14}$/,
+  CH: /^E\d{9}(?:MWST|TVA|IVA)?$/,
+  CY: /^[0-59]\d{7}[A-Z]$/,
+  CZ: /^\d{8,10}(?:\d{3})?$/,
+  DE: /^[1-9]\d{8}$/,
+  DK: /^\d{8}$/,
+  EL: /^\d{9}$/,
+  ES: /^(?:[A-Z]\d{8}|[A-HN-SW]\d{7}[A-J]|[0-9YZ]\d{7}[A-Z]|[KLMX]\d{7}[A-Z])$/,
+  EU: /^\d{9}$/,
+  FI: /^\d{8}$/,
+  FR: /^(?:\d{11}|[A-HJ-NP-Z]\d{10}|\d[A-HJ-NP-Z]\d{9}|[A-HJ-NP-Z]{2}\d{9})$/,
+  GB: /^(?:\d{9}|\d{12}|GD\d{3}|HA\d{3})$/,
+  HR: /^\d{11}$/,
+  HU: /^\d{8}$/,
+  IE: /^(?:\d{7}[A-W]|[7-9][A-Z*+)]\d{5}[A-W]|\d{7}[A-W][AH])$/,
+  IT: /^\d{11}$/,
+  LT: /^(?:\d{9}|\d{12})$/,
+  LU: /^\d{8}$/,
+  LV: /^\d{11}$/,
+  MT: /^[1-9]\d{7}$/,
+  NL: /^\d{9}B\d{2}$/,
+  NO: /^\d{9}(?:MVA)?$/,
+  PL: /^\d{10}$/,
+  PT: /^\d{9}$/,
+  RO: /^[1-9]\d{1,9}$/,
+  RS: /^\d{9}$/,
+  RU: /^(?:\d{10}|\d{12})$/,
+  SE: /^\d{10}01$/,
+  SI: /^[1-9]\d{7}$/,
+  SK: /^[1-9]\d[2346-9]\d{7}$/,
+};
+
+// Printed prefixes that use another country's format: Greek VAT numbers appear with the ISO code
+// GR as often as with the official EL, and Northern Ireland's XI numbers have the GB format.
 const FOREIGN_VAT_PREFIX_ALIASES: Readonly<Record<string, string>> = { GR: "EL", XI: "GB" };
 
-/**
- * The two-letter foreign VAT prefixes, from jsvat's per-country formats (each
- * format regex starts with its prefix: `^(EL)`, `^(CHE)`) plus the printed
- * aliases above. EE is excluded: Estonian VAT numbers have their own validator.
- */
-export const FOREIGN_VAT_PREFIXES: readonly string[] = [...new Set([
-  ...jsvatCountries.flatMap((country) => country.rules.regex
-    .map((re) => /^\^\(([A-Z]{2,3})\)/.exec(re.source)?.[1]?.slice(0, 2))
-    .filter((prefix): prefix is string => prefix !== undefined)),
+/** The two-letter foreign VAT prefixes: the format table plus the printed aliases, without EE. */
+export const FOREIGN_VAT_PREFIXES: readonly string[] = [
+  ...Object.keys(FOREIGN_VAT_FORMATS),
   ...Object.keys(FOREIGN_VAT_PREFIX_ALIASES),
-])].filter((prefix) => prefix !== "EE").sort();
+].sort();
 
-/** jsvat's format check (structure only) on a value with its printed prefix mapped to jsvat's. */
-function hasJsvatForeignFormat(normalized: string): boolean {
-  const alias = FOREIGN_VAT_PREFIX_ALIASES[normalized.slice(0, 2)];
-  const value = alias ? `${alias}${normalized.slice(2)}` : normalized;
-  if (value.startsWith("EE")) return false;
-  const result = checkVAT(value, jsvatCountries);
-  return result.isSupportedCountry && result.isValidFormat;
+/** A country's VAT format (structure only) on a normalized value, its separators dropped. */
+function hasKnownForeignFormat(normalized: string): boolean {
+  const value = normalized.toUpperCase().replace(/[-./]+/g, "");
+  const prefix = value.slice(0, 2);
+  const format = FOREIGN_VAT_FORMATS[FOREIGN_VAT_PREFIX_ALIASES[prefix] ?? prefix];
+  return format !== undefined && format.test(value.slice(2));
 }
 export const VAT_LABEL_RE = new RegExp(
   String.raw`(?:KMKR(?:\s*(?:nr|number|no\.?))?|VAT(?:\s*(?:nr|number|no\.?))?|KM(?:\s*(?:Reg\.?\s*)?(?:nr|number|no\.?))?|KM-number|Tax\s*ID)\.?[:\s]*((?:EE[ \t]*\d(?:[ \t]*\d){8}(?![0-9A-Z]))|(?:${FOREIGN_VAT_SHAPE}))`,
@@ -227,14 +260,16 @@ export const VAT_LABEL_RE = new RegExp(
 /**
  * A foreign VAT number on a normalized (whitespace-free, upper-case) value:
  * the permissive shape (two letters, then 6+ letters/digits with at least one
- * digit) or a country format jsvat knows (`CHE-123.456.789MWST`, `GR` read as
+ * digit) or a known country format (`CHE-123.456.789MWST`, `GR` read as
  * `EL`). The checksum is deliberately NOT required: a well-shaped number that
  * fails its country's checksum (a misprint, an OCR slip, a test number) is
  * still an identifier, so the identity / ambiguity checks hold on it — a false
  * hold is acceptable, silently ignoring a third party's VAT number is not.
  */
 export function isForeignVatShape(normalized: string): boolean {
-  return FOREIGN_VAT_SHAPE_RE.test(normalized) || hasJsvatForeignFormat(normalized);
+  // An EE number is Estonian, never foreign: only its own checksum validator may accept it.
+  if (normalized.toUpperCase().startsWith("EE")) return false;
+  return FOREIGN_VAT_SHAPE_RE.test(normalized) || hasKnownForeignFormat(normalized);
 }
 
 function normalizeVatCandidate(value: string): string {
@@ -274,21 +309,13 @@ export function extractVatNumber(text: string, options?: ExtractVatNumberOptions
 }
 
 /**
- * ISO 13616 IBAN lengths for every country in the SWIFT IBAN registry.
+ * IBAN length per country, from ibantools' own country data so extraction and `isValidIban` know
+ * the same countries (Åland and the French territories carry their own country codes).
  * A country code not listed here cannot start a valid IBAN.
  */
-const IBAN_LENGTHS: Record<string, number> = {
-  AD: 24, AE: 23, AL: 28, AT: 20, AZ: 28, BA: 20, BE: 16, BG: 22, BH: 22,
-  BI: 27, BR: 29, BY: 28, CH: 21, CR: 22, CY: 28, CZ: 24, DE: 22, DJ: 27,
-  DK: 18, DO: 28, EE: 20, EG: 29, ES: 24, FI: 18, FK: 18, FO: 18, FR: 27,
-  GB: 22, GE: 22, GI: 23, GL: 18, GR: 27, GT: 28, HN: 28, HR: 21, HU: 28,
-  IE: 22, IL: 23, IQ: 23, IS: 26, IT: 27, JO: 30, KW: 30, KZ: 20, LB: 28,
-  LC: 32, LI: 21, LT: 20, LU: 20, LV: 21, LY: 25, MC: 27, MD: 24, ME: 22,
-  MK: 19, MN: 20, MR: 27, MT: 31, MU: 30, NI: 28, NL: 18, NO: 15, OM: 23,
-  PK: 24, PL: 28, PS: 29, PT: 25, QA: 29, RO: 24, RS: 22, RU: 33, SA: 24,
-  SC: 31, SD: 18, SE: 24, SI: 19, SK: 24, SM: 27, SO: 23, ST: 25, SV: 28,
-  TL: 23, TN: 24, TR: 26, UA: 29, VA: 22, VG: 24, XK: 20, YE: 30,
-};
+const IBAN_LENGTHS: ReadonlyMap<string, number> = new Map(
+  Object.entries(getCountrySpecifications()).flatMap(([country, spec]) => spec.chars ? [[country, spec.chars] as const] : []),
+);
 
 // A direct-debit notice prints the BUYER's own account the amount is taken
 // from ("debited from your account EE..."); it is never the supplier's IBAN.
@@ -339,7 +366,7 @@ export function extractIban(text: string, options?: ExtractIbanOptions): string 
     // candidate: a cut inside a token would accept a truncated IBAN plus part
     // of the next token, or a welded token like "EE38...5685BIC".
     const raw = match[1]!;
-    const length = IBAN_LENGTHS[raw.slice(0, 2).toUpperCase()];
+    const length = IBAN_LENGTHS.get(raw.slice(0, 2).toUpperCase());
     let candidate: string | undefined;
     if (length !== undefined) {
       let seen = 0;

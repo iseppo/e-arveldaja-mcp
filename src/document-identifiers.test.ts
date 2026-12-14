@@ -1,4 +1,6 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { composeIBAN, getCountrySpecifications } from "ibantools";
 import {
   extractRegistryCode,
   extractVatNumber,
@@ -13,6 +15,7 @@ import {
   buildIdentifierMarkers,
   type LayoutTextItem,
 } from "./document-identifiers.js";
+import { FOREIGN_VAT_EXAMPLES, punctuateVat } from "./__fixtures__/foreign-vat-examples.js";
 
 describe("extractRegistryCode", () => {
   it("extracts a valid 8-digit Estonian registry code with 'Reg. nr' prefix", () => {
@@ -208,6 +211,32 @@ describe("extractIban", () => {
     expect(extractIban("FR76\u202F3000\u202F6000\u202F0112\u202F3456\u202F7890\u202F189")).toBe("FR7630006000011234567890189");
   });
 
+  it("extracts an IBAN of every country the IBAN validator knows, at that country's length", () => {
+    // Countries with national check digits reject this synthetic BBAN in the validator itself;
+    // they are covered by the real IBANs above. Every sample the validator accepts must be extracted.
+    const missed: string[] = [];
+    let checked = 0;
+    for (const [country, spec] of Object.entries(getCountrySpecifications())) {
+      if (!spec.chars || !spec.bban_regexp) continue;
+      // Smallest BBAN the country's format accepts: digits where it allows them, else letters.
+      const bban = spec.bban_regexp.replace(/^\^|\$$/g, "").replace(/\[([^\]]+)\]\{(\d+)\}/g, (_, cls: string, n: string) =>
+        (cls.includes("0-9") ? "1" : "A").repeat(Number(n)));
+      const iban = composeIBAN({ countryCode: country, bban });
+      if (iban === null || iban.length !== spec.chars) missed.push(`${country}: no sample`);
+      else if (isValidIban(iban)) {
+        checked += 1;
+        if (extractIban(`IBAN ${iban} BIC TESTEE22`) !== iban) missed.push(country);
+      }
+    }
+    expect(missed).toEqual([]);
+    expect(checked).toBeGreaterThan(100);
+  });
+
+  it("extracts an IBAN of a territory that uses its own country code (Åland, Réunion)", () => {
+    expect(extractIban("IBAN AX21 1234 5600 0007 85")).toBe("AX2112345600000785");
+    expect(extractIban("IBAN RE42 2004 1010 0505 0001 3M02 606")).toBe("RE4220041010050500013M02606");
+  });
+
   it("extracts a valid Estonian IBAN", () => {
     // EE382200221020145685 is a well-known test IBAN with correct checksum
     expect(extractIban("IBAN: EE382200221020145685")).toBe("EE382200221020145685");
@@ -342,10 +371,54 @@ describe("isValidIban (ibantools)", () => {
   });
 });
 
-describe("foreign VAT recognition (jsvat)", () => {
-  it("derives the prefixes from jsvat, with the printed GR / XI aliases and without EE", () => {
-    expect(FOREIGN_VAT_PREFIXES).toEqual(expect.arrayContaining(["DE", "EL", "GR", "CH", "GB", "XI", "EU", "NO"]));
-    expect(FOREIGN_VAT_PREFIXES).not.toContain("EE");
+describe("foreign VAT recognition", () => {
+  it("lists every foreign prefix, with the printed GR / XI aliases and without EE", () => {
+    expect(FOREIGN_VAT_PREFIXES).toEqual([
+      "AD", "AT", "BE", "BG", "BR", "CH", "CY", "CZ", "DE", "DK", "EL", "ES", "EU", "FI", "FR", "GB", "GR", "HR",
+      "HU", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "NO", "PL", "PT", "RO", "RS", "RU", "SE", "SI", "SK", "XI",
+    ]);
+  });
+
+  it("has a shape example for every supported prefix", () => {
+    expect(Object.keys(FOREIGN_VAT_EXAMPLES).sort()).toEqual([...FOREIGN_VAT_PREFIXES]);
+  });
+
+  // Punctuated forms are read only through the country table (the permissive shape needs letters
+  // and digits only), so each country's own format decides them.
+  it.each(Object.entries(FOREIGN_VAT_EXAMPLES))("reads the %s format, plain and punctuated", (_prefix, { valid, nearMiss }) => {
+    expect(isForeignVatShape(valid)).toBe(true);
+    expect(isForeignVatShape(punctuateVat(valid))).toBe(true);
+    expect(isForeignVatShape(punctuateVat(nearMiss))).toBe(false);
+  });
+
+  it("keeps the permissive shape for a short number and an unknown prefix", () => {
+    expect(isForeignVatShape("DE123456")).toBe(true);
+    expect(isForeignVatShape("ZZ123456")).toBe(true);
+    expect(isForeignVatShape("US12345678")).toBe(true);
+    expect(isForeignVatShape("ZZ12345")).toBe(false);
+    expect(isForeignVatShape("ZZ-123.456")).toBe(false);
+    expect(isForeignVatShape("EE100000024")).toBe(false);
+    expect(isForeignVatShape("EE100000023")).toBe(false);
+  });
+
+  // Recorded from the jsvat 2.5.4 implementation this table replaced (every country format, cut short,
+  // lengthened, and with `-` `.` `/` inserted). Three deliberate differences: a bare number with no
+  // country prefix (jsvat read it as an unprefixed Brazilian CNPJ) is no foreign VAT number; an EE
+  // value is never foreign (the permissive shape used to accept an EE number failing its checksum);
+  // and a punctuated value is read like the unpunctuated one (`EST-12345678` like `EST12345678`).
+  it("reads foreign VAT shapes as jsvat 2.5.4 did", () => {
+    const recorded = JSON.parse(
+      readFileSync(new URL("../testdata/foreign-vat-shape-jsvat-2.5.4.json", import.meta.url), "utf8"),
+    ) as Record<string, boolean>;
+    const changed = Object.entries(recorded).filter(([value, expected]) => isForeignVatShape(value) !== expected);
+    const unexplained = changed.filter(([value, expected]) =>
+      !(expected && /^[\d./-]+$/.test(value)) &&
+      !(!expected && value.replace(/[-./]/g, "") === "EST12345678") &&
+      !(expected && value.startsWith("EE")));
+    expect(unexplained).toEqual([]);
+    expect(changed).toHaveLength(70);
+    expect(isForeignVatShape("12345678901234")).toBe(false);
+    expect(isForeignVatShape("BR12345678901234")).toBe(true);
   });
 
   it("recognises a punctuated Swiss UID and a GR-prefixed Greek VAT", () => {
