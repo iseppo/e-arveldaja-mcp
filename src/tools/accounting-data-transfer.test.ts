@@ -624,6 +624,27 @@ describe("accounting_data_transfer export → import", () => {
     expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Zone Media AS"))).toBeUndefined();
   });
 
+  it("holds an imported Lightyear booking-frequency file the reader would reject", async () => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const out = await exportFrom(ACME);
+    const doc = JSON.parse(readFileSync(out, "utf8")) as CompanyDataExportFile;
+    const path = "lightyear/booking-frequency.md";
+    doc.files = doc.files.filter(f => f.path !== path);
+    doc.files.push({ path, kind: "rule", content: "---\ntype: LightyearBookingFrequency\n---\n\n| lightyear_account | frequency | effective_from |\n| --- | --- | --- |\n| CHZELUU | monthly | 2026-03-15 |\n" });
+    writeFileSync(out, JSON.stringify(doc));
+
+    useMachine("b", "fp-b");
+    const args = { file_path: out, apply_rule_files: [path] };
+    const { tool, text } = await dryRun(ACME, args);
+    const preview = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect(preview.held).toEqual(expect.arrayContaining([{ path, code: "rule_file_invalid" }]));
+    expect(preview.will_write.rule_files).not.toContain(path);
+    const done = await tool.call({ mode: "import", ...args, execute: true, plan_handle: preview.plan_handle });
+    expect(done.result.isError).toBeFalsy();
+    expect(existsSync(resolve(resolveActiveRulesBundle()!.dir, path))).toBe(false);
+  });
+
   it("refuses an export of another company (company_mismatch) and writes nothing", async () => {
     useMachine("a", "fp-a");
     seedSource();

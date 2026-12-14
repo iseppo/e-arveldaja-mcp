@@ -23,6 +23,7 @@ import {
   resolveActiveRulesBundle,
   withBundleLock,
   writeImportedRuleFiles,
+  lightyearFrequencyFileProblem,
 } from "../accounting-rules.js";
 import { writePrivateFile } from "../config.js";
 import { getAllowedRoots, isPathWithinRoot, validateFilePath } from "../file-validation.js";
@@ -703,6 +704,20 @@ function buildImportPlan(
             action: "held",
             hold: "rule_file_invalid",
             problem: wrapUntrustedOcr(inspected.entry.problem) ?? inspected.entry.problem,
+          });
+          continue;
+        }
+      }
+      // A booking-frequency file the reader would reject blocks every Lightyear booking.
+      if (file.path === "lightyear/booking-frequency.md") {
+        const problem = lightyearFrequencyFileProblem(file.content);
+        if (problem !== undefined) {
+          plan.rules.push({
+            path: file.path,
+            status: legacy?.concepts.has(file.path) || existsSync(localPath) ? "differs" : "new",
+            action: "held",
+            hold: "rule_file_invalid",
+            problem: wrapUntrustedOcr(problem) ?? problem,
           });
           continue;
         }
