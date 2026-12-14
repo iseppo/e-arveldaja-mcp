@@ -86,10 +86,6 @@ export function isNotFoundHttpError(error: unknown): boolean {
   return error instanceof HttpError && (error.status === 404 || error.upstream_not_found === true);
 }
 
-/**
- * Strict: a non-empty array whose every element is a string matching
- * "No such object." after trimming. Anything else stays a conflict.
- */
 /** RIK refuses a write dated in a closed financial year with 409 "period locked" (live 2026-12-14). */
 function isPeriodLockedMessages(messages: unknown): boolean {
   return Array.isArray(messages) && messages.some(message => typeof message === "string" && /\bperiod\s+(?:is\s+)?locked\b/i.test(message));
@@ -106,6 +102,10 @@ function writeBodyDate(body: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * Strict: a non-empty array whose every element is a string matching
+ * "No such object." after trimming. Anything else stays a conflict.
+ */
 function isNoSuchObjectMessages(messages: unknown): boolean {
   return Array.isArray(messages)
     && messages.length > 0
@@ -615,7 +615,11 @@ export class HttpClient {
           const recordUnavailable = upstreamNotFound && method === "GET" && /^\/[a-z_]+\/\d+$/.test(path);
           if (periodLocked) {
             const date = writeBodyDate(body);
-            const closed = `the financial year containing ${date ?? "this entry's date"} is closed in e-arveldaja; book the correction in the open period`;
+            // A PATCH may move an entry out of a closed year or into one: the
+            // stored date can be the locked one, not the date sent.
+            const closed = method === "PATCH"
+              ? `the entry touches a financial year that is closed in e-arveldaja (its stored date or the sent date${date !== undefined ? ` ${date}` : ""}); book the correction in the open period`
+              : `the financial year containing ${date ?? "this entry's date"} is closed in e-arveldaja; book the correction in the open period`;
             throw new HttpError(`${errorMessage} (${closed})`, response.status, method, path, {
               upstream_detail: upstreamDetail,
               recovery_hint: `RIK refused the write because ${closed} (for example on the first day of the open financial year, describing what it corrects). ` +

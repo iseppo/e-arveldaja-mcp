@@ -387,9 +387,13 @@ describe("HttpClient", () => {
       expect(e.recovery_hint).toContain("Do not retry with the same date");
     });
 
-    it("an undated write (register) still says the year is closed", async () => {
-      const e = await rejectLocked(client => client.patch("/transactions/5/register", [{ related_table: "accounts", related_id: 1, amount: 1 }]));
-      expect(e.message).toContain("the financial year containing this entry's date is closed in e-arveldaja");
+    it("a PATCH says the entry touches a closed year, naming the sent date only as sent (R2-O7)", async () => {
+      const dated = await rejectLocked(client => client.patch("/journals/5", { effective_date: "2026-01-05" }));
+      expect(dated.message).toContain("the entry touches a financial year that is closed in e-arveldaja (its stored date or the sent date 2026-01-05)");
+      expect(dated.message).not.toContain("the financial year containing 2026-01-05");
+      const undated = await rejectLocked(client => client.patch("/transactions/5/register", [{ related_table: "accounts", related_id: 1, amount: 1 }]));
+      expect(undated.message).toContain("the entry touches a financial year that is closed in e-arveldaja (its stored date or the sent date)");
+      expect(undated.recovery_hint).toContain("Do not retry with the same date");
     });
   });
 
