@@ -1382,6 +1382,21 @@ describe("a row another review names is never dropped from its key (review R2-L1
     ]);
   });
 
+  it("IBAN-only identity: the API reads bank_account_no back empty, the marker's IBAN still agrees (R2-L3)", async () => {
+    const env = setup();
+    const bobCamt: CrossSourceMovement = { id: 3101, dtime: "2026-11-21T10:00:00Z", amount: 500, text: "INV7", counterparty: { name: "BOB SYNTHETIC AS", iban: BOB.iban } };
+    expect((await env.importOnce(env.camtFor([movementAsCamtEntry(bobCamt)], "2026-11-21", "2026-11-21", [bobCamt]))).created).toBe(1);
+    // Another name form and text: only the IBAN agrees.
+    const bobLhv: CrossSourceMovement = { ...bobCamt, text: "Arve 7 tasumine", counterparty: { name: "AS Synthetic Bob", iban: BOB.iban } };
+    const alice: CrossSourceMovement = { id: 3103, dtime: "2026-11-21T12:00:00Z", amount: 500, text: "Alice gift", counterparty: ALICE };
+    const period = { from: "2026-11-21", to: "2026-11-21" };
+    const out = await env.importOnce(env.lhvOf(period, bobLhv, alice), period);
+    expect(out.created).toBe(1);
+    expect(String(env.ledger[1]!.description)).toContain("Alice gift");
+    expect(out.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_possible_duplicate", duplicate_transaction_ids: [9001],
+      counterparty: expect.stringContaining("AS Synthetic Bob") })]);
+  });
+
   describe("loose scenarios keep their outcomes", () => {
     const LANDLORD = { name: "Synthetic Landlord OÜ", iban: "EE881010220000000009" };
     const period = { from: "2026-11-24", to: "2026-11-24" };

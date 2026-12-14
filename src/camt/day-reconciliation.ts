@@ -173,7 +173,9 @@ function identityAgrees(entry: ParsedCamtEntry, row: Transaction): boolean {
   const name = plainText(entry.counterparty_name);
   if (name && name === plainText(row.bank_account_name)) return true;
   const iban = normalizeIban(entry.counterparty_iban);
-  if (iban && iban === normalizeIban(row.bank_account_no)) return true;
+  // The API reads bank_account_no back empty: the marker's iban= still holds it.
+  if (iban && (iban === normalizeIban(row.bank_account_no) ||
+    iban === normalizeIban(extractCamtDescriptionMetadata(row.description).bank_account_no))) return true;
   // One source may carry a shorter text than the other (a CAMT export cut a
   // card text the LHV MCP lists whole): a long enough prefix still agrees.
   const text = plainText(markerSafeDescription(entry.description));
