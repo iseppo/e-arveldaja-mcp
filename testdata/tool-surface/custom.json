@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 112479,
+    "toolsListBytes": 112497,
     "descriptionsBytes": 15936,
-    "inputSchemasBytes": 75891,
+    "inputSchemasBytes": 75909,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 8433
@@ -3809,7 +3809,7 @@
             "type": "string"
           },
           "file_path": {
-            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
+            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / json:<raw JSON> / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {

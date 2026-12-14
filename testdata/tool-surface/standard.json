@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 130,
-    "toolsListBytes": 183793,
+    "toolsListBytes": 183811,
     "descriptionsBytes": 28636,
-    "inputSchemasBytes": 123827,
+    "inputSchemasBytes": 123845,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 9249
@@ -6338,7 +6338,7 @@
             "type": "string"
           },
           "file_path": {
-            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
+            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / json:<raw JSON> / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {
