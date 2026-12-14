@@ -148,7 +148,8 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   const otherSource = await crossSourceDistributionHolds({
     api, journals: guard.journals, target: accounts,
     rows: input.distributions.filter(d => !existing.refs.has(d.reference))
-      .map(d => ({ row_index: d.row_index, reference: d.reference, date: d.date, net_eur: d.net_eur, bookable: isBookableDistribution(d) })),
+      .map(d => ({ row_index: d.row_index, reference: d.reference, date: d.date, net_eur: d.net_eur, bookable: isBookableDistribution(d),
+        type: d.type, ticker: d.ticker, isin: d.isin })),
   });
   const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference)).map(d => {
     const ids = otherSource.get(d.row_index);

@@ -103,7 +103,9 @@ function readActivity(input: unknown) {
   const rows: AccountStatementRow[] = [];
   const seen = new Set<string>();
   const instruments = new Map<string,string>();
-  let ignored = 0, later = 0, last = Infinity;
+  let ignored = 0, later = 0, before = 0, last = Infinity;
+  /** Month form: orders filled before the month but booked in it (not in this draft; see earlyOrders). */
+  const earlyOrders: Array<{ reference: string; date: string }> = [];
   for (const [index,p] of data.pages.entries()) {
     const page = pageSchema.parse(p.response);
     requireEvidence(index === p.page && page.hasMore === (index < data.pages.length - 1) &&
@@ -127,7 +129,21 @@ function readActivity(input: unknown) {
       const filled = execution?.fillTime ?? i.time;
       const effective = utc(filled);
       if (execution) requireEvidence(day <= effective && effective <= booked);
-      if (effective < from || effective > to) { later++; continue; }
+      // The identity hashes the fill instant in one canonical form, so the same
+      // execution keeps its reference however the timestamp is written.
+      const instant = new Date(filled).toISOString().replace(/\.000Z$/, "Z");
+      const identity = (ccy: string, amount: number) => digest(JSON.stringify([account_digest,i.type,instant,i.instrumentId,ccy,amount]));
+      if (effective > to || (effective < from && data.month !== undefined)) {
+        later++;
+        if (effective < from && execution && i.type === "ORDER" && i.amount) {
+          earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, cents(i.amount, i.amount.currency)).slice(0,32).toUpperCase(), date: effective });
+        }
+        continue;
+      }
+      // Window form: a fill before `from` that booked only after the previous
+      // window was read is in scope; the duplicate checks decide whether it
+      // is already booked.
+      if (effective < from) before++;
       requireEvidence(i.amount);
       const ccy = i.amount.currency, amount = cents(i.amount,ccy);
       const security = i.instrumentId ? instrument.parse(page.instruments[i.instrumentId]) : undefined;
@@ -136,8 +152,11 @@ function readActivity(input: unknown) {
         requireEvidence(!instruments.has(i.instrumentId) || instruments.get(i.instrumentId) === signature);
         instruments.set(i.instrumentId,signature);
       }
-      const id = digest(JSON.stringify([account_digest,i.type,filled,i.instrumentId,ccy,amount]));
-      requireEvidence(!seen.has(id));
+      const id = identity(ccy, amount);
+      if (seen.has(id)) {
+        throw new ActivityCheckError("activity_identical_items",
+          `Two ${i.type} items with the same instrument, currency and amount have the same time (${instant}). Without a broker reference they cannot be told apart, so this activity is not booked. Use the Account Statement CSV for this period.`);
+      }
       seen.add(id);
       const date = effective.split("-").reverse().join("/") + " " + filled.slice(11,19);
       const add = (prefix: string, type: AccountStatementRow["type"], gross: number, net: number, fee: number,
@@ -224,15 +243,16 @@ function readActivity(input: unknown) {
           ? "USD cash-fund movement. The USD pool is not booked from Lightyear MCP activity. Use the Account Statement CSV for it."
           : `Non-EUR trade without one exact conversion within ${FUNDING_WINDOW_SECONDS} seconds. It may be paid from or into USD held at Lightyear. Use the Account Statement CSV for it.`)
         : "Currency conversion without a matching trade (USD pool). Use the Account Statement CSV for it." }));
-  return { rows, perTradeRows, perTradeHeld, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  return { rows, perTradeRows, perTradeHeld, earlyOrders, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored,
-      [data.month !== undefined ? "outside_month" : "outside_window"]:later, trade_count:trades.length, eligible_for_mixed_draft:eligible,
+      [data.month !== undefined ? "outside_month" : "outside_window"]:later, ...(data.month === undefined ? { before_window: before } : {}), trade_count:trades.length, eligible_for_mixed_draft:eligible,
       per_trade_held: perTradeHeld.length,
       note: [
         "Local references. Check the account, cash, positions and late settlements.",
-        data.month === undefined ? "Window for per-trade entries or income. A monthly draft needs a closed month."
+        data.month === undefined ? "Window for per-trade entries or income. A monthly draft needs a closed month." +
+          (before ? ` ${before} item(s) filled before the window booked inside it; they are checked against existing entries like the others.` : "")
           : eligible ? "For the monthly trade draft verify opening holdings and each FX link. No trade CSV needed."
           : !currentCoverage ? "After month end refresh all activity through today UTC to include late settlements."
           : !trades.length ? "No securities trades for a monthly draft."

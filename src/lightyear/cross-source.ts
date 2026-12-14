@@ -20,6 +20,8 @@ const MCP_REF = /^(?:LY:)?[A-Z]{2}-MCP-/;
 const CSV_ORDER_REF = /^(?:LY:)?OR-(?!MCP-)/;
 const MCP_ORDER_REF = /^LY:OR-MCP-/;
 const TITLE = /^Lightyear (Buy|Sell|Cash-Equivalent Sell): (\d+\.\d{6}) (\S+)/;
+const SIDE_INSTRUMENT = /^Lightyear (Buy|Sell|Cash-Equivalent Sell): \S+ (\S+)/;
+const MONTH_REF = /^LY:MONTH:([A-Za-z0-9]+):(\d{4}-\d{2})$/;
 const FETCH_BUDGET = 200;
 
 export function isMcpReference(reference: string): boolean {
@@ -50,9 +52,23 @@ export interface CrossSourceOutcome {
   holds: Map<string, { message: string; ids: number[] }>;
 }
 
+/** Side and instrument from a title this tool writes; the ticker without an exchange suffix (SAP.DE = SAP). */
+function sideInstrument(title: string | undefined): string | undefined {
+  const match = SIDE_INSTRUMENT.exec(title ?? "");
+  if (!match) return undefined;
+  return (match[1] === "Buy" ? "Buy" : "Sell") + "|" + match[2]!.toUpperCase().split(/[.:]/)[0];
+}
+
+function shiftDay(date: string, days: number): string {
+  const d = new Date(`${date.slice(0, 10)}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
 /**
  * Content check of per-trade commands against the other source's journals and
- * against a monthly journal of the same account and month.
+ * against a monthly journal of the same account and month. `contentOnly`
+ * skips the monthly-journal holds (used before a monthly journal is drafted).
  */
 export async function crossSourceTradeCheck(params: {
   api: ApiContext;
@@ -60,34 +76,12 @@ export async function crossSourceTradeCheck(params: {
   commands: readonly TradeCommand[];
   target: { broker_account: number; broker_dimension_id?: number };
   lightyearAccount?: string;
+  contentOnly?: boolean;
+  /** Source of recorded monthly journals by reference (`MONTH:<account>:<month>`); missing = unknown. */
+  monthlySources?: ReadonlyMap<string, "mcp" | "csv">;
 }): Promise<CrossSourceOutcome> {
   const outcome: CrossSourceOutcome = { duplicates: new Map(), holds: new Map() };
   const live = params.journals.filter(j => !j.is_deleted && typeof j.id === "number");
-  const monthly = new Map<string, number[]>();
-  if (params.lightyearAccount) {
-    const prefix = `LY:MONTH:${params.lightyearAccount.toUpperCase()}:`;
-    for (const j of live) {
-      const number = String(j.document_number ?? "").trim();
-      if (number.startsWith(prefix)) monthly.set(number.slice(prefix.length), [...(monthly.get(number.slice(prefix.length)) ?? []), j.id!]);
-    }
-  }
-  const groups = new Map<string, { date: string; source: "mcp" | "csv"; key: string; commands: TradeCommand[] }>();
-  for (const command of params.commands) {
-    if (command.tradeType !== "Buy" && command.tradeType !== "Sell") continue;
-    const monthIds = monthly.get(command.date.slice(0, 7));
-    if (monthIds) {
-      outcome.holds.set(command.reference, { ids: monthIds, message:
-        `The month ${command.date.slice(0, 7)} already has a monthly Lightyear journal for this account (${monthIds.join(", ")}). Finish a month with one frequency; do not add individual entries to it.` });
-      continue;
-    }
-    const key = titleKey(command.title);
-    if (!key) continue;
-    const source = isMcpReference(command.reference) ? "mcp" as const : "csv" as const;
-    const id = `${command.date}|${source}|${key}`;
-    const group = groups.get(id) ?? { date: command.date, source, key, commands: [] };
-    group.commands.push(command);
-    groups.set(id, group);
-  }
   let budget = FETCH_BUDGET;
   const readDetail = async (journal: Journal): Promise<Journal | undefined> => {
     if (journal.postings?.length) return journal;
@@ -100,35 +94,93 @@ export async function crossSourceTradeCheck(params: {
       throw error;
     }
   };
+  const monthly = new Map<string, number[]>();
+  const monthlySource = new Map<number, "mcp" | "csv" | undefined>();
+  if (!params.contentOnly) {
+    const account = params.lightyearAccount?.toUpperCase();
+    for (const j of live) {
+      const match = MONTH_REF.exec(String(j.document_number ?? "").trim());
+      if (!match) continue;
+      if (account !== undefined) {
+        if (match[1]!.toUpperCase() !== account) continue;
+      } else {
+        // No account code: any monthly Lightyear journal on this broker
+        // account (or one that cannot be read) counts.
+        const detail = await readDetail(j);
+        if (detail && !detail.postings.some(p => p.is_deleted !== true && p.accounts_id === params.target.broker_account &&
+          (params.target.broker_dimension_id === undefined || p.accounts_dimensions_id === params.target.broker_dimension_id))) continue;
+      }
+      monthly.set(match[2]!, [...(monthly.get(match[2]!) ?? []), j.id!]);
+      monthlySource.set(j.id!, params.monthlySources?.get(String(j.document_number).trim().slice(3)));
+    }
+  }
+  const groups = new Map<string, { date: string; source: "mcp" | "csv"; key: string; commands: TradeCommand[] }>();
+  for (const command of params.commands) {
+    if (command.tradeType !== "Buy" && command.tradeType !== "Sell") continue;
+    const source = isMcpReference(command.reference) ? "mcp" as const : "csv" as const;
+    const month = command.date.slice(0, 7);
+    const monthIds = monthly.get(month);
+    if (monthIds) {
+      outcome.holds.set(command.reference, { ids: monthIds, message:
+        `The month ${month} already has a monthly Lightyear journal for this account (${monthIds.join(", ")}). Finish a month with one frequency; do not add individual entries to it.` });
+      continue;
+    }
+    // The CSV dates trades in Tallinn time, MCP activity in UTC: a trade near
+    // midnight at a month edge can sit in the neighbouring month's journal
+    // when that journal came from the other (or an unknown) source.
+    const neighbour = command.date.slice(8) === "01" ? shiftDay(command.date, -1).slice(0, 7)
+      : shiftDay(command.date, 1).slice(0, 7) !== month ? shiftDay(command.date, 1).slice(0, 7) : undefined;
+    const neighbourIds = neighbour === undefined ? undefined : monthly.get(neighbour)?.filter(id => monthlySource.get(id) !== source);
+    if (neighbourIds?.length) {
+      outcome.holds.set(command.reference, { ids: neighbourIds, message:
+        `${command.date} is next to ${neighbour}, which is booked as one monthly Lightyear journal (${neighbourIds.join(", ")}). The CSV dates trades in Tallinn time and Lightyear MCP in UTC, so this trade may already be in that journal. Check it before booking this row.` });
+      continue;
+    }
+    const key = titleKey(command.title);
+    if (!key) continue;
+    const id = `${command.date}|${source}|${key}`;
+    const group = groups.get(id) ?? { date: command.date, source, key, commands: [] };
+    group.commands.push(command);
+    groups.set(id, group);
+  }
+  const groupKeys = new Set([...groups.values()].map(g => `${g.date}|${g.source}|${g.key}`));
   for (const { date, source, key, commands } of groups.values()) {
     const other = source === "mcp" ? CSV_ORDER_REF : MCP_ORDER_REF;
     const dayOf = (value: string) => Date.parse(`${value.slice(0, 10)}T00:00:00Z`) / 86_400_000;
-    const otherSource = live.filter(j => !!j.effective_date && other.test(String(j.document_number ?? "").trim()) &&
+    // The two sources can date a trade near midnight differently: same and
+    // adjacent days are both candidates.
+    const near = live.filter(j => !!j.effective_date && other.test(String(j.document_number ?? "").trim()) &&
       Math.abs(dayOf(j.effective_date) - dayOf(date)) <= 1);
-    const sameDay = otherSource.filter(j => j.effective_date.slice(0, 10) === date);
-    // The two sources could date a trade near midnight differently: a match
-    // one day off is never proof, only a reason to hold.
-    const adjacent = otherSource.filter(j => j.effective_date.slice(0, 10) !== date && titleKey(j.title) === key).map(j => j.id!);
-    if (!sameDay.length && !adjacent.length) continue;
-    const titled = sameDay.filter(j => titleKey(j.title) === key);
-    const untitled = sameDay.filter(j => titleKey(j.title) === undefined);
+    if (!near.length) continue;
+    const titled = near.filter(j => j.effective_date.slice(0, 10) === date && titleKey(j.title) === key);
     const expected = commands.map(c => ({ ref: c.reference, cents: brokerCents(c.postings, {}, params.target) }));
+    const instrument = sideInstrument(commands[0]!.title);
     const holdGroup = (ids: number[], message: string) => { for (const c of commands) outcome.holds.set(c.reference, { ids, message }); };
     const otherName = source === "mcp" ? "the Account Statement CSV" : "Lightyear MCP activity";
-    // A renamed journal of the other source with the same broker cash is a suspect.
-    const renamed: number[] = [];
-    for (const j of untitled) {
+    // Any other near journal of the other source is a suspect when it names
+    // the same side and instrument (ticker form or quantity may differ), or
+    // moves the same broker cash, or cannot be read and names no trade.
+    // Same-day journals that exactly name another trade of this run belong to
+    // that trade's own check.
+    const suspects: number[] = [];
+    for (const j of near) {
+      if (titled.includes(j)) continue;
+      const jKey = titleKey(j.title);
+      const jDate = j.effective_date.slice(0, 10);
+      if (jDate === date && jKey !== undefined && groupKeys.has(`${jDate}|${source}|${jKey}`)) continue;
+      const jInstrument = sideInstrument(j.title);
+      if (jInstrument !== undefined && jInstrument === instrument) { suspects.push(j.id!); continue; }
       const detail = await readDetail(j);
-      if (!detail) { renamed.push(j.id!); continue; }
+      if (!detail) { if (jInstrument === undefined) suspects.push(j.id!); continue; }
       try {
         const cents = brokerCents(detail.postings, detail, params.target);
-        if (expected.some(e => e.cents === cents)) renamed.push(j.id!);
-      } catch { renamed.push(j.id!); }
+        if (expected.some(e => e.cents === cents)) suspects.push(j.id!);
+      } catch { suspects.push(j.id!); }
     }
-    if (!titled.length && !renamed.length && !adjacent.length) continue;
-    const ids = [...titled.map(j => j.id!), ...renamed, ...adjacent].sort((a, b) => a - b);
-    if (renamed.length || adjacent.length || titled.length !== commands.length) {
-      holdGroup(ids, `Possibly already booked from ${otherName}: journal(s) ${ids.join(", ")} on or next to ${date} show the same trade but not one-to-one. Compare them with this row; do not book it again.`);
+    if (!titled.length && !suspects.length) continue;
+    const ids = [...titled.map(j => j.id!), ...suspects].sort((a, b) => a - b);
+    if (suspects.length || titled.length !== commands.length) {
+      holdGroup(ids, `Possibly already booked from ${otherName}: journal(s) ${ids.join(", ")} on or next to ${date} show the same trade, security or broker cash but not one-to-one. Compare them with this row; do not book it again.`);
       continue;
     }
     const actual: Array<{ id: number; cents: number }> = [];
@@ -177,7 +229,7 @@ export function applyCrossSourceOutcome(projection: TradesProjection, outcome: C
     return { kind: "result" as const, row };
   });
   projection.commands = projection.commands.filter(c => !outcome.duplicates.has(c.reference) && !outcome.holds.has(c.reference));
-  projection.newEntries -= outcome.duplicates.size;
+  projection.newEntries -= outcome.duplicates.size + outcome.holds.size;
   if (outcome.holds.size) projection.warnings.push(`${outcome.holds.size} trade(s) held: possibly already booked (other Lightyear source or a monthly journal). See skip_reason and candidate_journal_ids.`);
 }
 
@@ -187,6 +239,9 @@ export function applyCrossSourceOutcome(projection: TradesProjection, outcome: C
  * conversion journals (`LY:OR-…`, `OR-…`, `LY:CN-…`) dated in the month that
  * post to the broker account (and dimension when given). A journal whose
  * postings cannot be read is reported as unverified, never assumed absent.
+ * `byNumber` counts every such numbered journal as per trade (also unreadable
+ * ones and ones without a broker posting) unless it posts to the broker
+ * account under another dimension, i.e. clearly another Lightyear account.
  */
 export async function frequencyJournals(params: {
   api: ApiContext;
@@ -196,6 +251,7 @@ export async function frequencyJournals(params: {
   /** Inclusive month range (YYYY-MM). */
   fromMonth: string;
   throughMonth: string;
+  byNumber?: boolean;
 }): Promise<{ monthly: Map<string, number[]>; per_trade: Map<string, number[]>; unverified: number[] }> {
   const monthly = new Map<string, number[]>();
   const perTrade = new Map<string, number[]>();
@@ -222,10 +278,14 @@ export async function frequencyJournals(params: {
         if (!(error instanceof HttpError)) throw error;
       }
     }
-    if (!detail) { unverified.push(journal.id); continue; }
-    const touches = detail.postings.some(posting => posting.is_deleted !== true && posting.accounts_id === params.target.broker_account &&
-      (params.target.broker_dimension_id === undefined || posting.accounts_dimensions_id === params.target.broker_dimension_id));
-    if (touches) add(perTrade, month, journal.id);
+    if (!detail) {
+      if (params.byNumber) add(perTrade, month, journal.id);
+      else unverified.push(journal.id);
+      continue;
+    }
+    const onBroker = detail.postings.filter(posting => posting.is_deleted !== true && posting.accounts_id === params.target.broker_account);
+    const touches = onBroker.some(posting => params.target.broker_dimension_id === undefined || posting.accounts_dimensions_id === params.target.broker_dimension_id);
+    if (touches || (params.byNumber && onBroker.length === 0)) add(perTrade, month, journal.id);
   }
   return { monthly, per_trade: perTrade, unverified };
 }
@@ -235,31 +295,45 @@ const NON_INCOME_REF = /^LY:(?:OR|CN|DT|WL|MONTH)[-:]/;
 /**
  * Income rows that the other Lightyear source may already have booked: a live
  * `LY:` income journal of the other source (CSV `LY:IN-…` vs MCP
- * `LY:IN-MCP-…`) within a day that debits the broker account with the row's
- * net EUR amount, or whose postings cannot be read. Always a hold, never an
+ * `LY:IN-MCP-…`) in the row's calendar month (one day either side for
+ * time-zone dating) that names the same instrument, moves the same net EUR
+ * cash on the broker account, or cannot be read. Always a hold, never an
  * automatic skip: income titles carry no quantity to prove the match.
  */
 export async function crossSourceDistributionHolds(params: {
   api: ApiContext;
   journals: readonly Journal[];
-  rows: ReadonlyArray<{ row_index: number; reference: string; date: string; net_eur: number | null; bookable: boolean }>;
+  rows: ReadonlyArray<{ row_index: number; reference: string; date: string; net_eur: number | null; bookable: boolean;
+    type?: string; ticker?: string; isin?: string }>;
   target: { broker_account: number; broker_dimension_id?: number };
 }): Promise<Map<number, number[]>> {
   const result = new Map<number, number[]>();
-  const day = (date: string) => Date.parse(`${date.slice(0, 10)}T00:00:00Z`) / 86_400_000;
   let budget = FETCH_BUDGET;
   const cache = new Map<number, Journal | null>();
+  const ticker = (value: string) => value.trim().toUpperCase().split(/[.:\s]/)[0];
   for (const row of params.rows) {
     if (!row.bookable || row.net_eur === null) continue;
     const mcp = isMcpReference(row.reference);
+    const month = row.date.slice(0, 7);
+    const from = shiftDay(`${month}-01`, -1);
+    const through = shiftDay(`${month}-01`, 32).slice(0, 7) + "-01"; // the day after the month end
+    const sameInstrument = (title: string): boolean => {
+      const named = /^Lightyear tulu: (.*)$/.exec(title.trim())?.[1];
+      if (named === undefined) return false;
+      if (row.isin && named.includes(`(${row.isin})`)) return true;
+      if (row.ticker) return ticker(named) === ticker(row.ticker);
+      return named === (row.type === "Reward" ? "boonus" : "intress");
+    };
     const near = params.journals.filter(j => {
       if (j.is_deleted || typeof j.id !== "number" || !j.effective_date) return false;
       const number = String(j.document_number ?? "").trim();
       if (!number.startsWith("LY:") || NON_INCOME_REF.test(number) || isMcpReference(number) === mcp) return false;
-      return Math.abs(day(j.effective_date) - day(row.date)) <= 1;
+      const day = j.effective_date.slice(0, 10);
+      return day >= from && day <= through;
     });
     const ids: number[] = [];
     for (const journal of near) {
+      if (sameInstrument(String(journal.title ?? ""))) { ids.push(journal.id!); continue; }
       let detail = cache.get(journal.id!);
       if (detail === undefined) {
         detail = journal.postings?.length ? journal : null;
