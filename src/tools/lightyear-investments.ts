@@ -2573,9 +2573,12 @@ export function registerLightyearTools(
           // held: MCP cannot show its conversion or the USD pool evidence.
           const extracted = await extractLightyearDistributions(activity.rows, "statement", deps.ecb, frozen);
           const held = extracted.distributions.filter(d => normalizedCurrency(d.currency) !== "EUR");
+          // A held row's CSV-style conversion review (e.g. invalid_conversion_pair) is noise: MCP has no conversion rows.
+          const heldRefs = held.map(d => `\n${d.reference}\n`);
+          const warnings = extracted.warnings.filter(w => !(w.includes(": distribution review [") && heldRefs.some(ref => w.includes(ref))));
           return {
             snapshot: undefined, rows: activity.rows, fxOutcomes: extracted.fxOutcomes,
-            warnings: [...extracted.warnings, ...(held.length ? [`${held.length} non-EUR income row(s) from Lightyear MCP are held (lightyear_mcp_unsupported). Book them from the Account Statement CSV.`] : [])],
+            warnings: [...warnings, ...(held.length ? [`${held.length} non-EUR income row(s) from Lightyear MCP are held (lightyear_mcp_unsupported). Book them from the Account Statement CSV.`] : [])],
             distributions: extracted.distributions.map(d => normalizedCurrency(d.currency) === "EUR" ? d
               : { ...d, gross_eur: null, net_eur: null, tax_eur: null, fee_eur: null, fx_provenance: null, fx_review_reason: fxReason("lightyear_mcp_unsupported") }),
           };

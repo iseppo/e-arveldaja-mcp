@@ -286,6 +286,8 @@ describe("income from Lightyear MCP activity", () => {
     const usd = await distributions().run({ mcp_activity: activity([dividend("2026-03-09T08:00:00Z", 10, 1.5, "USD")]) });
     expect(JSON.stringify(usd.payload)).toContain("lightyear_mcp_unsupported");
     expect(usd.payload.new_entries).toBe(0);
+    // F8: no CSV-style conversion review for a row already held as unsupported.
+    expect(JSON.stringify(usd.payload)).not.toContain("invalid_conversion_pair");
     expect(((await distributions().run({ mcp_activity, fx_source: "ecb" })).payload as Payload).category).toBe("lightyear_activity_review");
 
     const csvIncome: Journal = { id: 90, document_number: "LY:IN-CSV1", effective_date: "2026-03-09", title: "Lightyear Dividend", registered: true, is_deleted: false,
