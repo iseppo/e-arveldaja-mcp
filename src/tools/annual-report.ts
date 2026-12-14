@@ -555,6 +555,13 @@ export async function resolveFinancialYearContaining(api: ApiContext, date: stri
   return undefined;
 }
 
+/** Id of the registered YEAR_CLOSING journal e-arveldaja booked for the financial year ending `periodTo`, if any. */
+export async function nativeCloseJournalId(api: ApiContext, journals: Journal[], periodTo: string): Promise<number | undefined> {
+  const ids = resolveCloseAccounts(await api.readonly.getAccounts());
+  return nativeClosePeriods(journals.filter((journal) => journal.operation_type === "YEAR_CLOSING"), ids)
+    .find((entry) => entry.to === periodTo && entry.journal_id !== null)?.journal_id ?? undefined;
+}
+
 type ExistingCloseKind = "legacy_yecl" | "result_entry" | "retained_transfer";
 
 // The close analysis never claims a journal numbered for another year's close

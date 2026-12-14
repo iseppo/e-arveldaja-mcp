@@ -1682,6 +1682,18 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     }
   });
 
+  it("does not suggest prepare_year_end_close once e-arveldaja has booked the native close of the year", async () => {
+    const close = (id: number, date: string, period: string) => makeJournal(date, [makePosting(9000, "D", 100), makePosting(2970, "C", 100)],
+      { id, registered: true, operation_type: "YEAR_CLOSING", title: "Aruandeperioodi tulemuse kinnitamine (periood: " + period + ")" });
+    const previous = close(41, "2025-11-30", "01.12.2024-30.11.2025");
+    const open = (await run("2026-11", { journals: [previous] })).year_end_hint!;
+    expect(open).toContain("prepare_year_end_close with year 2026");
+    const closed = (await run("2026-11", { journals: [previous, close(30108074, "2026-11-30", "01.12.2025-30.11.2026")] })).year_end_hint!;
+    expect(closed).toContain("already closed by e-arveldaja");
+    expect(closed).toContain("30108074");
+    expect(closed).not.toContain("prepare_year_end_close");
+  });
+
   it("falls back to the calendar hint when the financial year cannot be resolved", async () => {
     // A 30 November close title, but the chart cannot be read: the calendar rule applies.
     const nativeClose = makeJournal("2025-11-30", [makePosting(9000, "D", 100), makePosting(2970, "C", 100)],

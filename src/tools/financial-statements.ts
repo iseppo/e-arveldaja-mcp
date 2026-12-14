@@ -525,7 +525,7 @@ export async function loadMonthEndScan(
   }
   // Year-end hint in the last two months of the resolved financial year;
   // when it cannot be resolved, November and December of the calendar year.
-  let yearEnd: { year: number; to: string; lastTwoMonths: string[]; unresolved?: true } | undefined;
+  let yearEnd: { year: number; to: string; lastTwoMonths: string[]; unresolved?: true; nativeCloseJournalId?: number } | undefined;
   if (hintMode !== "off") {
     const monthNumber = Number(month.slice(5, 7));
     const calendar = monthNumber >= 11
@@ -541,7 +541,9 @@ export async function loadMonthEndScan(
         const toYear = Number(resolved.period.to.slice(0, 4));
         const toMonthNumber = Number(resolved.period.to.slice(5, 7));
         const before = toMonthNumber === 1 ? `${toYear - 1}-12` : `${toYear}-${String(toMonthNumber - 1).padStart(2, "0")}`;
-        yearEnd = { year: resolved.year, to: resolved.period.to, lastTwoMonths: [before, resolved.period.to.slice(0, 7)] };
+        const nativeCloseJournalId = await (await import("./annual-report.js")).nativeCloseJournalId(api, allJournals, resolved.period.to);
+        yearEnd = { year: resolved.year, to: resolved.period.to, lastTwoMonths: [before, resolved.period.to.slice(0, 7)],
+          ...(nativeCloseJournalId !== undefined && { nativeCloseJournalId }) };
       } else {
         yearEnd = hasPeriod && calendar ? { ...calendar, unresolved: true } : calendar;
       }
@@ -562,7 +564,9 @@ export async function loadMonthEndScan(
     }),
     ...(emtaFindings.length > 0 && { emta_cit_double_expense: emtaFindings }),
     ...(yearEnd && yearEnd.lastTwoMonths.includes(month) && {
-      year_end_hint: (yearEnd.unresolved
+      year_end_hint: yearEnd.nativeCloseJournalId !== undefined
+        ? `The financial year ending ${yearEnd.to} is already closed by e-arveldaja (YEAR_CLOSING journal ${yearEnd.nativeCloseJournalId}); no year-end close is needed.`
+        : (yearEnd.unresolved
         ? `The financial year could not be resolved from the available books. Check whether it is a calendar year. Only if it is the calendar year, it ends on ${yearEnd.to}. ` +
           "A financial year e-arveldaja closed on another date ends elsewhere: re-run the checklist later to resolve it. "
         : `The financial year ends on ${yearEnd.to}. `) +
