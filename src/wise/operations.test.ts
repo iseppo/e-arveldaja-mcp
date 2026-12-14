@@ -577,10 +577,10 @@ describe("WiseOperations", () => {
 
   it("a refusal before the plan is consumed renders retry safe with the same handle (R2-O4)", () => {
     for (const code of ["company_identity_unavailable", "execution_lock_busy"]) {
-      const payload = parseToolPayload<Record<string, unknown>>(renderWiseFailure({ kind: "plan_store_error", code, message: "Synthetic." }).content[0]!.text);
+      const payload = parseToolPayload<Record<string, unknown>>((renderWiseFailure({ kind: "plan_store_error", code, message: "Synthetic." }).content[0] as { text: string }).text);
       expect(payload).toMatchObject({ code, retry: "safe", mutation_occurred: false, next_action: expect.stringContaining("same plan_handle") });
     }
-    const consumed = parseToolPayload<Record<string, unknown>>(renderWiseFailure({ kind: "plan_store_error", code: "plan_consumed", message: "Synthetic." }).content[0]!.text);
+    const consumed = parseToolPayload<Record<string, unknown>>((renderWiseFailure({ kind: "plan_store_error", code: "plan_consumed", message: "Synthetic." }).content[0] as { text: string }).text);
     expect(consumed.retry).toBe("never");
   });
 

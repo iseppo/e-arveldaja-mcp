@@ -1097,7 +1097,7 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(dry.payload.result.created_count).toBe(2);
     let hidden: number | undefined;
     let readsSince = 0;
-    const land = env.api.transactions.create.getMockImplementation()!;
+    const land = env.api.transactions.create.getMockImplementation() as unknown as (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
     env.api.transactions.create.mockImplementation(async (payload: Record<string, unknown>) => {
       const response = await land(payload);
       hidden = response.created_object_id as number;
@@ -1116,7 +1116,7 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     const env = setup();
     const input = env.lhvOf(DAY_10, M1, M2);
     const dry = await env.dryRun(input, DAY_10);
-    const land = env.api.transactions.create.getMockImplementation()!;
+    const land = env.api.transactions.create.getMockImplementation() as unknown as (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
     env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
       await land(payload);
       return { code: 200, messages: [] };
