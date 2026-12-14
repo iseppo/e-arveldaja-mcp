@@ -97,7 +97,7 @@ describe("buildSourceUpdates", () => {
     defaultUsdPoolStore.upsert([poolOpening(0, 0, "1.1", "2025-12-31", { ...POOL_KEY, broker_dimension_id: 106 })]);
     const updates = await buildSourceUpdates(api([fixtureBankAccount(), fixtureBankAccount({
       accounts_dimensions_id: 106, account_name_est: "Konto", account_no: "EE887700771003265540", iban_code: "EE887700771003265540" })]), null, NOW);
-    expect(updates![0]!.accounts.map(a => a.accounts_dimensions_id)).toEqual([101]);
+    expect(updates![0]!.accounts).toEqual([{ accounts_dimensions_id: 101, iban: LHV_IBAN }]);
   });
 
   it("says fee-free (tasudeta) in the Estonian Wise text", async () => {
