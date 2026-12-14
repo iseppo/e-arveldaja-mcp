@@ -807,6 +807,47 @@ describe("an unproved LHV row next to a booked row of its date, amount and direc
     expect(wrong.skipped.map(row => row.skip_code)).toEqual(["cross_source_possible_duplicate", "cross_source_balance_gate"]);
   });
 
+  it("a confirmed row whose registration journal books the movement is not raised for review; a journal-only booking still is", async () => {
+    const env = setup();
+    const r500: CrossSourceMovement = { ...receipt(1304, 500, "WL-SYNTH0500"), dtime: "2026-12-01T10:00:00Z" };
+    const lux: CrossSourceMovement = { id: 1305, dtime: "2026-12-01T12:00:00Z", amount: -14.4, text: "Synthetic bus ticket", counterparty: SUPPLIER };
+    await env.importOnce(camtWithEndToEndIds(env, [r500, r1300]));
+    env.record([lux]);
+    env.ledger[0]!.status = "CONFIRMED";
+    const bankPosting = (type: "D" | "C", amount: number) =>
+      ({ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type, amount, base_amount: amount, cl_currencies_id: "EUR", is_deleted: false });
+    env.api.journals.listAllWithPostings.mockResolvedValue([
+      // The registration journal of the confirmed 500.00 receipt (live: 30110919 for tx 14574503).
+      { id: 801, effective_date: "2026-12-01", registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 9001, document_number: null, postings: [bankPosting("D", 500)] },
+      // A bank movement booked only as a journal (live: 30110931 Lux Express 14.40).
+      { id: 802, effective_date: "2026-12-01", registered: true, is_deleted: false, operation_type: "ENTRY", operations_id: null, document_number: "BANK:SYNTH1305", postings: [bankPosting("C", 14.4)] },
+    ]);
+    const dry = await env.dryRun(env.lhvOf(PERIOD, r500, r1300, lux), PERIOD);
+    const result = dry.payload.result;
+    const [booked, draft, journalOnly] = result.execution.skipped;
+    expect(booked).toMatchObject({ amount: 500, skip_code: "cross_source_ambiguous", duplicate_transaction_ids: [9001], journal_ids: [801] });
+    expect(booked!.review_code).toBeUndefined();
+    expect(booked!.reason).toContain("journal 801");
+    // The draft (no registration journal) is still held as a possible duplicate.
+    expect(draft).toMatchObject({ amount: 1300, skip_code: "cross_source_possible_duplicate", duplicate_transaction_ids: [9002] });
+    expect(journalOnly).toMatchObject({ amount: 14.4, review_code: "camt_journal_posting_review", journal_ids: [802] });
+    const reviewed = (result.workflow.needs_review as Array<Record<string, unknown>>).map(item => [item.code, item.amount]);
+    expect(reviewed).toEqual([["camt_journal_review", 14.4], ["camt_held_row", 1300]]);
+  });
+
+  it("a confirmed row whose registration journal books the other direction stays a possible duplicate", async () => {
+    const env = setup();
+    const r500: CrossSourceMovement = { ...receipt(1304, 500, "WL-SYNTH0500"), dtime: "2026-12-01T10:00:00Z" };
+    await env.importOnce(camtWithEndToEndIds(env, [r500]));
+    env.ledger[0]!.status = "CONFIRMED";
+    env.api.journals.listAllWithPostings.mockResolvedValue([
+      { id: 801, effective_date: "2026-12-01", registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 9001, document_number: null,
+        postings: [{ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount: 500, base_amount: 500, cl_currencies_id: "EUR", is_deleted: false }] },
+    ]);
+    const mcp = await env.importOnce(env.lhvOf(PERIOD, r500), PERIOD);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_possible_duplicate", duplicate_transaction_ids: [9001] })]);
+  });
+
   it("a same-day row of the opposite direction or another amount does not hold the LHV row", async () => {
     const env = setup();
     // Signed direction tags (a Wise-style tag here): an unsigned row could be either direction.

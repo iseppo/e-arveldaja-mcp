@@ -42,6 +42,7 @@ import {
   findCamtNativeImportMatch,
   journalBooksEntryExactly,
   type CamtJournalCoverage,
+  type CamtJournalCoverageContext,
   type CamtJournalSnapshot,
 } from "./journal-coverage.js";
 import {
@@ -215,6 +216,25 @@ function journalCoverageSkip(entry: ParsedCamtEntry, coverage: Exclude<CamtJourn
       `journal${coverage.journal_ids.length === 1 ? "" : "s"} ${ids || "(unidentified own transfer)"} (${coverage.code}). ` +
       "It was not created; check the journal and create the transaction manually only if the movement is not booked yet.",
   };
+}
+
+/**
+ * A possible duplicate whose single same-key row is CONFIRMED with exactly one
+ * registration journal that moves the entry's signed EUR cents on this bank
+ * dimension: the transaction and journal, else undefined.
+ */
+function confirmedBookingOf(
+  entry: ParsedCamtEntry,
+  ids: readonly number[],
+  ledgerById: ReadonlyMap<number | undefined, Transaction>,
+  context: CamtJournalCoverageContext,
+): { transaction_id: number; journal_id: number } | undefined {
+  const [id] = ids;
+  if (id === undefined || ids.length !== 1 || ledgerById.get(id)?.status !== "CONFIRMED") return undefined;
+  const journals = context.registrationJournals.get(id) ?? [];
+  if (journals.length !== 1) return undefined;
+  if (checkCamtDuplicateRegistration({ ...entry, duplicate_transaction_ids: [id] }, context).kind !== "covered") return undefined;
+  return { transaction_id: id, journal_id: journals[0]!.id! };
 }
 
 /** The direction and counterparty a held new row shows in the review list. */
@@ -475,6 +495,25 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       continue;
     }
     const ambiguity = crossSource.ambiguous.get(entry);
+    // The only booked row of this date, amount and direction is CONFIRMED and
+    // its one registration journal books exactly this movement: the row is
+    // booked as far as the books can tell. Without a matching reference that
+    // is no exact proof, so it is neither created nor counted as booked, but
+    // it is not raised for review either (only a journal-only booking is).
+    const confirmed = ambiguity?.kind === "possible_duplicate" ? confirmedBookingOf(entry, ambiguity.ids, ledgerById, journalCoverage) : undefined;
+    if (confirmed) {
+      skipped.push({
+        date: entry.date,
+        amount: entry.amount,
+        bank_reference: entry.bank_reference,
+        duplicate_transaction_ids: [confirmed.transaction_id],
+        journal_ids: [confirmed.journal_id],
+        reason: `Confirmed transaction ${confirmed.transaction_id} from the other statement source has this date, amount and direction, and its registration journal ${confirmed.journal_id} books it. ` +
+          "Without a matching reference that is no exact proof: not created and not counted as booked. Compare it with the bank statement only if the closing balance differs.",
+        skip_code: CROSS_SOURCE_AMBIGUOUS,
+      });
+      continue;
+    }
     if (ambiguity) {
       const list = ambiguity.ids.join(", ");
       skipped.push({
