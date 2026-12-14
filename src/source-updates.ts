@@ -22,7 +22,10 @@ export interface LhvSourceAccount {
   iban: string;
   /** Closing date of the newest CAMT / LHV MCP statement this server imported for the account. */
   last_imported_statement_date?: string;
-  /** Day after `last_imported_statement_date` through yesterday in Tallinn (never today). */
+  /**
+   * From `last_imported_statement_date` itself (an earlier fetch may have ended mid-day; the overlap is
+   * de-duplicated) through yesterday in Tallinn (never today). Absent once imported through yesterday.
+   */
   suggested_fetch_window?: { from: string; to: string };
 }
 
@@ -55,12 +58,12 @@ export type SourceUpdate =
   | SourceUpdateBase & { provider: "lightyear"; accounts: LightyearSourceAccount[] };
 
 const LHV_TEXT = {
-  message: "Fresh LHV bank statement rows can be fetched through the LHV MCP (when connected), through yesterday in Tallinn time, and imported after the usual preview and approval.",
-  message_et: "Värsked LHV konto väljavõtte read saab tuua LHV MCP kaudu (kui see on ühendatud), kuni eilseni Tallinna aja järgi, ja importida pärast tavapärast eelvaadet ja kinnitust.",
+  message: "Fresh LHV bank statement rows can be fetched through the LHV MCP (when connected) for the LHV accounts your LHV MCP can read, through yesterday in Tallinn time, and imported after the usual preview and approval.",
+  message_et: "Värsked LHV konto väljavõtte read saab tuua LHV MCP kaudu (kui see on ühendatud) nende LHV kontode kohta, mida sinu LHV MCP lugeda saab, kuni eilseni Tallinna aja järgi, ja importida pärast tavapärast eelvaadet ja kinnitust.",
 };
 const WISE_TEXT = {
   message: "Recent Wise activity (last 90 days) can be read through the Wise MCP (when connected) for review, with verified fee-free EUR payments drafted as unconfirmed bank transactions on request. The full import with fees and transfers still uses the Wise CSV statement.",
-  message_et: "Wise viimase 90 päeva tegevust saab lugeda Wise MCP kaudu (kui see on ühendatud) ülevaatuseks ning soovi korral teha kontrollitud tasuta EUR maksetest kinnitamata pangatehingute mustandid. Täielik import tasude ja ülekannetega käib endiselt Wise CSV väljavõttega.",
+  message_et: "Wise viimase 90 päeva tegevust saab lugeda Wise MCP kaudu (kui see on ühendatud) ülevaatuseks ning soovi korral teha kontrollitud tasudeta EUR maksetest kinnitamata pangatehingute mustandid. Täielik import tasude ja ülekannetega käib endiselt Wise CSV väljavõttega.",
 };
 const LIGHTYEAR_TEXT = {
   message: "Lightyear activity can be read through the Lightyear MCP (when connected). Trades are booked per trade (through yesterday) or as one journal per closed month, as the company has chosen; EUR income too. Dollar trades without their exchange, money kept in USD and non-EUR income are held and still need the CSV.",
@@ -68,6 +71,9 @@ const LIGHTYEAR_TEXT = {
 };
 
 const IBAN = /^EE\d{18}$/;
+// Lightyear's client-money accounts carry LHV's bank code (EE..7777…) but the LHV MCP cannot read them.
+const LIGHTYEAR_IBAN = /^EE\d{2}7777/;
+const LIGHTYEAR_NAME = /lightyear/i;
 const LIGHTYEAR_ACCOUNT = /^[A-Z0-9]{3,32}$/;
 
 function addDays(date: string, days: number): string {
@@ -82,15 +88,35 @@ function addMonths(month: string, months: number): string {
   return d.toISOString().slice(0, 7);
 }
 
+/** Broker dimensions the Lightyear USD pool is keyed to (best-effort evidence). */
+function lightyearBrokerDimensions(): Set<number> {
+  const ids = new Set<number>();
+  try {
+    for (const record of defaultUsdPoolStore.read() ?? []) {
+      const id = record.pool_key?.broker_dimension_id;
+      if (typeof id === "number") ids.add(id);
+    }
+  } catch {
+    // optional evidence; the IBAN range and names still apply
+  }
+  return ids;
+}
+
 function lhvAccounts(
   bankAccounts: Awaited<ReturnType<ApiContext["readonly"]["getBankAccounts"]>>,
+  dimensions: Awaited<ReturnType<ApiContext["readonly"]["getAccountDimensions"]>>,
   today: string,
 ): LhvSourceAccount[] {
+  const brokers = lightyearBrokerDimensions();
   const byDimension = new Map<number, string>();
   for (const account of bankAccounts) {
     const id = account.accounts_dimensions_id;
     const iban = [account.iban_code, account.account_no].find(isLhvIban)?.replace(/\s+/g, "").toUpperCase();
-    if (id !== undefined && iban !== undefined && IBAN.test(iban) && !byDimension.has(id)) byDimension.set(id, iban);
+    if (id === undefined || iban === undefined || !IBAN.test(iban) || byDimension.has(id)) continue;
+    const dimension = dimensions.find(d => d.id === id);
+    if (LIGHTYEAR_IBAN.test(iban) || brokers.has(id) || [account.account_name_est, account.account_name_eng, account.bank_name,
+      dimension?.title_est, dimension?.title_eng].some(name => LIGHTYEAR_NAME.test(name ?? ""))) continue;
+    byDimension.set(id, iban);
   }
   if (byDimension.size === 0) return [];
   let lastDates = new Map<number, string>();
@@ -106,12 +132,11 @@ function lhvAccounts(
   const yesterday = addDays(today, -1);
   return [...byDimension].map(([accounts_dimensions_id, iban]) => {
     const last = lastDates.get(accounts_dimensions_id);
-    const from = last === undefined ? undefined : addDays(last, 1);
     return {
       accounts_dimensions_id,
       iban,
       ...(last !== undefined ? { last_imported_statement_date: last } : {}),
-      ...(from !== undefined && from <= yesterday ? { suggested_fetch_window: { from, to: yesterday } } : {}),
+      ...(last !== undefined && last < yesterday ? { suggested_fetch_window: { from: last, to: yesterday } } : {}),
     };
   });
 }
@@ -171,7 +196,7 @@ export async function buildSourceUpdates(
       api.readonly.getBankAccounts(),
       api.readonly.getAccountDimensions(),
     ]);
-    const lhv = lhvAccounts(bankAccounts, today);
+    const lhv = lhvAccounts(bankAccounts, accountDimensions, today);
     if (lhv.length > 0) {
       updates.push({
         provider: "lhv", mcp_tools: ["get_account_statement"], workflow: "import-camt", workflow_source: "lhv_mcp",

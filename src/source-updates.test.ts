@@ -6,6 +6,8 @@ import type { AccountDimension, BankAccount } from "./types/api.js";
 import { buildSourceUpdates } from "./source-updates.js";
 import { appendStatementBalance } from "./statement-balance-store.js";
 import { tradeHistory } from "./lightyear/trade-history.js";
+import { defaultUsdPoolStore } from "./lightyear/usd-pool.js";
+import { POOL_KEY, poolOpening } from "./__fixtures__/lightyear-pool-harness.js";
 import { registerAccountingInboxTools } from "./tools/accounting-inbox.js";
 import { createTestRuntimeSafetyContext } from "./__fixtures__/runtime-safety.js";
 import { parseToolPayload } from "./__fixtures__/mcp-response.js";
@@ -59,19 +61,49 @@ describe("buildSourceUpdates", () => {
     }]);
   });
 
-  it("suggests the day after the last imported statement through yesterday in Tallinn", async () => {
+  it("suggests a window from the last imported statement date (overlap is de-duplicated) through yesterday in Tallinn", async () => {
     appendStatementBalance({ dimensionId: 101, date: "2026-11-30", closingBalance: 1, currency: "EUR", source: "camt", recordedAt: "x" });
     appendStatementBalance({ dimensionId: 101, date: "2026-12-05", closingBalance: 2, currency: "EUR", source: "camt", recordedAt: "x" });
     appendStatementBalance({ dimensionId: 999, date: "2026-12-12", closingBalance: 2, currency: "EUR", source: "camt", recordedAt: "x" });
     const [lhv] = (await buildSourceUpdates(api([fixtureBankAccount()]), null, NOW))!;
     expect(lhv!.accounts).toEqual([{
       accounts_dimensions_id: 101, iban: LHV_IBAN, last_imported_statement_date: "2026-12-05",
-      suggested_fetch_window: { from: "2026-12-06", to: "2026-12-13" },
+      suggested_fetch_window: { from: "2026-12-05", to: "2026-12-13" },
     }]);
     // Already imported through yesterday: no window.
     appendStatementBalance({ dimensionId: 101, date: "2026-12-13", closingBalance: 3, currency: "EUR", source: "camt", recordedAt: "x" });
     const [again] = (await buildSourceUpdates(api([fixtureBankAccount()]), null, NOW))!;
     expect(again!.accounts).toEqual([{ accounts_dimensions_id: 101, iban: LHV_IBAN, last_imported_statement_date: "2026-12-13" }]);
+  });
+
+  it("leaves out Lightyear's client-money accounts that share LHV's bank code", async () => {
+    const lightyearIban = "EE317777000127254445";
+    const updates = await buildSourceUpdates(api([
+      fixtureBankAccount(),
+      fixtureBankAccount({ accounts_dimensions_id: 102, account_name_est: "Lightyear", account_no: lightyearIban, iban_code: lightyearIban }),
+      // The IBAN range alone is enough, whatever the name.
+      fixtureBankAccount({ accounts_dimensions_id: 103, account_name_est: "Broker", account_no: "EE767777000153598641", iban_code: "EE767777000153598641" }),
+      // A name on the bank account or its dimension is enough too.
+      fixtureBankAccount({ accounts_dimensions_id: 104, account_name_est: "LIGHTYEAR EUR", account_no: "EE307700771002928927", iban_code: "EE307700771002928927" }),
+      fixtureBankAccount({ accounts_dimensions_id: 105, account_name_est: "Konto", account_no: "EE887700771003265540", iban_code: "EE887700771003265540" }),
+    ], [fixtureAccountDimension({ id: 105, title_est: "Lightyear konto" })]), null, NOW);
+    expect(updates).toHaveLength(1);
+    expect(updates![0]!.accounts).toEqual([{ accounts_dimensions_id: 101, iban: LHV_IBAN }]);
+    expect(updates![0]!.message).toContain("for the LHV accounts your LHV MCP can read");
+    expect(updates![0]!.message_et).toContain("mida sinu LHV MCP lugeda saab");
+  });
+
+  it("leaves out the broker dimension the Lightyear USD pool is keyed to", async () => {
+    defaultUsdPoolStore.upsert([poolOpening(0, 0, "1.1", "2025-12-31", { ...POOL_KEY, broker_dimension_id: 106 })]);
+    const updates = await buildSourceUpdates(api([fixtureBankAccount(), fixtureBankAccount({
+      accounts_dimensions_id: 106, account_name_est: "Konto", account_no: "EE887700771003265540", iban_code: "EE887700771003265540" })]), null, NOW);
+    expect(updates![0]!.accounts.map(a => a.accounts_dimensions_id)).toEqual([101]);
+  });
+
+  it("says fee-free (tasudeta) in the Estonian Wise text", async () => {
+    const [wise] = (await buildSourceUpdates(api([wiseBank()]), null, NOW))!;
+    expect(wise!.message_et).toContain("tasudeta EUR maksetest");
+    expect(wise!.message_et).not.toContain("tasuta");
   });
 
   it("detects Wise the way the guided bank tool does: by name or BIC TRWI", async () => {
