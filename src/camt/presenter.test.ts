@@ -171,6 +171,18 @@ describe("CAMT incomplete EUR comparison", () => {
   });
 });
 
+describe("L2: a range ending today", () => {
+  it("says in the summaries that the closing-balance check was skipped and why", () => {
+    const data = makeData(1);
+    data.projection.statementMetadata = { ...data.projection.statementMetadata, provisional_day: "2026-12-14" };
+    const expected = "The closing-balance check was skipped: the range ends today (2026-12-14), and the bank gives no closing balance for a day that has not ended. Re-run after 2026-12-14 has ended to check the balance.";
+    expect(renderCamtImportPayload({ ...data, mode: "DRY_RUN" }).workflow.summary).toContain(expected);
+    expect(JSON.stringify(renderCamtImportCompact({ mode: "DRY_RUN", data }))).toContain(expected);
+    const closed = makeData(1);
+    expect(renderCamtImportPayload({ ...closed, mode: "DRY_RUN" }).workflow.summary).not.toContain("closing-balance check was skipped");
+  });
+});
+
 describe("CAMT unsplit-entry review note", () => {
   it("routes budget-pruned held batches to the plan exclusions", () => {
     const data = makeData(1);

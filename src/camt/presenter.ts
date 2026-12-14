@@ -269,6 +269,12 @@ function heldNewRowClause(skipped: readonly CamtSkippedRow[], dryRun: boolean): 
   return ` and ${dryRun ? "hold" : "held"} ${total} new row(s) for review without creating them (${codes}; listed in needs_review)`;
 }
 
+/** " The closing-balance check was skipped …" for an LHV range ending today (L2). */
+function provisionalDayClause(meta: { provisional_day?: string }): string {
+  return meta.provisional_day === undefined ? "" :
+    ` The closing-balance check was skipped: the range ends today (${meta.provisional_day}), and the bank gives no closing balance for a day that has not ended. Re-run after ${meta.provisional_day} has ended to check the balance.`;
+}
+
 export type ImportPreflightFailurePayload = {
   error: "Import preflight failed";
   category: "import_preflight_failed";
@@ -501,8 +507,8 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
 
   const heldClause = heldNewRowClause(projection.skipped, dryRun);
   const workflowSummary = dryRun
-    ? `CAMT dry run would create ${summary.created_count} bank transaction(s)${heldClause}, skip ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flag ${summary.possible_duplicate_count} possible duplicate(s), and report ${summary.error_count} error(s).`
-    : `CAMT import created ${summary.created_count} bank transaction(s)${heldClause}, skipped ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flagged ${summary.possible_duplicate_count} possible duplicate(s), and reported ${summary.error_count} error(s).`;
+    ? `CAMT dry run would create ${summary.created_count} bank transaction(s)${heldClause}, skip ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flag ${summary.possible_duplicate_count} possible duplicate(s), and report ${summary.error_count} error(s).${provisionalDayClause(projection.statementMetadata)}`
+    : `CAMT import created ${summary.created_count} bank transaction(s)${heldClause}, skipped ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flagged ${summary.possible_duplicate_count} possible duplicate(s), and reported ${summary.error_count} error(s).${provisionalDayClause(projection.statementMetadata)}`;
   const workflow = buildWorkflowEnvelope({
     summary: workflowSummary,
     needs_review: needsReview,
@@ -929,11 +935,12 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     ...(row.counterparty !== undefined ? { counterparty: wrapUntrustedOcr(row.counterparty) } : {}),
   }));
 
-  const message = zeroWrite
+  const message = (zeroWrite
     ? `Nothing to approve: the CAMT dry run found no rows to write (${data.projection.skipped.length} skipped); no plan handle was issued.`
     : dryRun
     ? `CAMT dry run would create ${data.createdCount} bank transaction(s), skip ${data.projection.skipped.length}, flag ${possibleDuplicateCount} possible duplicate(s), and report ${data.errorCount} error(s).`
-    : `CAMT import created ${data.createdCount} bank transaction(s), skipped ${data.projection.skipped.length}, flagged ${possibleDuplicateCount} possible duplicate(s), and reported ${data.errorCount} error(s).`;
+    : `CAMT import created ${data.createdCount} bank transaction(s), skipped ${data.projection.skipped.length}, flagged ${possibleDuplicateCount} possible duplicate(s), and reported ${data.errorCount} error(s).`) +
+    provisionalDayClause(meta);
 
   // Journal reviews are skipped rows: they do not block approving the rows a
   // preview creates.
