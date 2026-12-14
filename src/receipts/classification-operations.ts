@@ -1,3 +1,4 @@
+import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import { retainedEarningsAccounts, shareCapitalAccountsTouched } from "../equity-journal-guard.js";
 import { AccountingRulesInvalidError } from "../accounting-rules.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
@@ -576,6 +577,27 @@ function purchaseItemEquityRefusal(accountId: number | null | undefined, account
     : undefined;
 }
 
+/**
+ * A booking VAT rate (above 0, not reverse charge) from supplier history or a
+ * rule that is not in force on the transaction date (a 22% history row on a
+ * 2025-09 payment): the reason, else undefined. The receipt path checks the
+ * same through resolveReceiptVatRateDropdown.
+ */
+function vatRateNotInForceRefusal(
+  vatConfig: Pick<PurchaseInvoiceItem, "vat_rate_dropdown" | "reversed_vat_id">,
+  date: string | undefined,
+): string | undefined {
+  if (vatConfig.reversed_vat_id !== undefined && vatConfig.reversed_vat_id !== null) return undefined;
+  const dropdown = String(vatConfig.vat_rate_dropdown ?? "").trim();
+  const rate = Number(dropdown.replace(",", ".").replace("%", ""));
+  if (dropdown === "" || dropdown === "-" || !Number.isFinite(rate) || rate <= 0) return undefined;
+  const inForce = vatRatesInForceOn(date);
+  if (inForce.includes(rate)) return undefined;
+  return `The suggested VAT rate ${rate}% (copied from the supplier's earlier invoice or a saved rule) is not in force on ${date ?? "the transaction date"}` +
+    `${inForce.length > 0 ? ` (rates in force: ${inForce.map(value => `${value}%`).join(", ")})` : ""}; a purchase invoice is never created with it automatically. ` +
+    "Book the document with the rate it shows.";
+}
+
 /** Direct journal history does not prove that the chart allows bank-row binding. */
 function historyAccountBindingRefusal(accountId: number, transaction: Transaction, accounts: readonly Account[]): string | undefined {
   // Share capital and retained earnings/result are never booked automatically from history (equity guards).
@@ -841,6 +863,10 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           },
           context.isVatRegistered,
         );
+        if (context.isVatRegistered && vatRateNotInForceRefusal(vatConfig, transaction.date) !== undefined) {
+          txFingerprints.push({ ...(liveState as Record<string, PlanData>), booking: null, vat_rate_not_in_force: vatConfig.vat_rate_dropdown ?? null });
+          continue;
+        }
         if (purchaseItemEquityRefusal(purchaseItem.purchase_accounts_id, context.accounts as Account[]) !== undefined) {
           txFingerprints.push({ ...(liveState as Record<string, PlanData>), booking: null, equity_account_refused: purchaseItem.purchase_accounts_id ?? null });
           continue;
@@ -1603,6 +1629,11 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             },
             isVatRegistered,
           );
+          const vatRateRefusal = isVatRegistered ? vatRateNotInForceRefusal(vatConfig, transaction.date) : undefined;
+          if (vatRateRefusal !== undefined) {
+            notes.push(`Transaction ${transaction.id} requires manual review before booking. ${vatRateRefusal}`);
+            continue;
+          }
           const equityRefusal = purchaseItemEquityRefusal(purchaseItem.purchase_accounts_id, accounts);
           if (equityRefusal !== undefined) {
             notes.push(`Transaction ${transaction.id} requires manual review before booking. ${equityRefusal}`);

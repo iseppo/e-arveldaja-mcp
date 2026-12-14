@@ -1233,6 +1233,43 @@ describe("classification operations — a payment matching an open purchase invo
   });
 });
 
+describe("classification operations — a supplier-history VAT rate must be in force on the payment date (R1-P1)", () => {
+  const TX = withSignedCamtMarker({ id: 42, status: "PROJECT", is_deleted: false, type: "C", amount: 25, date: "2025-09-15", accounts_dimensions_id: 100, bank_account_name: "OpenAI", clients_id: 7, cl_currencies_id: "EUR", description: "OpenAI subscription" }, "DBIT");
+  const CLIENT = { id: 7, name: "OpenAI Ireland Limited", is_supplier: true, is_client: false, cl_code_country: "IE", is_member: false, send_invoice_to_email: false, send_invoice_to_accounting_email: false, is_deleted: false };
+  const ARTS = [{ id: 501, name_est: "Software", name_eng: "Software", accounts_id: 5230, vat_accounts_id: 1510, cl_vat_articles_id: 1, is_disabled: false, priority: 1 }];
+  const ACCS = [{ id: 5230, name_est: "Software expense", name_eng: "Software expense", account_type_est: "Kulud", account_type_eng: "Expenses" }];
+  const HIST = { id: 88, status: "CONFIRMED", payment_status: "PAID", clients_id: 7, client_name: "OpenAI Ireland Limited", create_date: "2025-06-15", gross_price: 25 };
+  const group = { category: "saas_subscriptions", apply_mode: "purchase_invoice", normalized_counterparty: "openai", display_counterparty: "OpenAI", recurring: true, similar_amounts: true, total_amount: 25, suggested_booking: { purchase_article_id: 501, purchase_account_id: 5230, liability_account_id: 2310, reason: "Recurring SaaS" }, reasons: ["keyword"], transactions: [TX] };
+
+  const run = async (rate: string) => {
+    const { api, operations } = makeOperations({
+      transactionRows: [TX], transactionDetails: { 42: TX }, clientRows: [CLIENT], purchaseArticles: ARTS, accounts: ACCS, purchaseInvoiceRows: [HIST],
+      purchaseInvoiceDetails: { 88: { id: 88, number: "OLD-88", liability_accounts_id: 2310,
+        items: [{ custom_title: "Subscription", cl_purchase_articles_id: 501, purchase_accounts_id: 5230, vat_rate_dropdown: rate, vat_accounts_id: 1510 }] } },
+    } as unknown as AccountingWorkflowApiOptions);
+    const dry = await operations.applyClassifications({ classificationsJson: { groups: [group] } });
+    if (!dry.ok) throw new Error("dry run failed");
+    const notes = dry.value.results.flatMap(result => result.notes).join("\n");
+    return { api, operations, dry, notes };
+  };
+
+  it("a 22% history rate on a 2025-09 payment goes to review", async () => {
+    const { api, operations, dry, notes } = await run("22");
+    expect(notes).toContain("VAT rate 22% (copied from the supplier's earlier invoice or a saved rule) is not in force on 2025-09-15");
+    expect(notes).not.toContain("would create purchase invoice");
+    if (dry.value.planHandle !== undefined) {
+      await operations.applyClassifications({ classificationsJson: { groups: [group] }, execute: true, planHandle: dry.value.planHandle });
+    }
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it("a 24% history rate on a 2025-09 payment is booked", async () => {
+    const { notes } = await run("24");
+    expect(notes).toContain("would create purchase invoice for transaction 42");
+    expect(notes).not.toContain("not in force");
+  });
+});
+
 // Reconcile lists an exact-amount payment whose description carries the open
 // purchase invoice's order/cart number as a document-reference candidate; the
 // classification partition must not book it as a second expense (prompt
