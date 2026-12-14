@@ -107,7 +107,7 @@ function readActivity(input: unknown) {
   /** Month form: orders filled before the month but booked in it (not in this draft; see earlyOrders). */
   const earlyOrders: Array<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string; ccy: string; cents: number }> = [];
   /** Month form: income dated before the month but booked in it (not in this month's income; see book_lightyear_distributions). */
-  const earlyIncome: Array<{ reference: string; date: string; type: string; ccy: string; cents: number }> = [];
+  const earlyIncome: Array<{ reference: string; date: string; type: string; ccy: string; cents: number; ticker: string; isin: string }> = [];
   for (const [index,p] of data.pages.entries()) {
     const page = pageSchema.parse(p.response);
     requireEvidence(index === p.page && page.hasMore === (index < data.pages.length - 1) &&
@@ -145,10 +145,13 @@ function readActivity(input: unknown) {
           earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(), date: effective,
             side: execution.side === "BUY" ? "Buy" : "Sell", quantity: execution.filledQuantity,
             ticker: security?.success ? security.data.symbol : "", ccy: i.amount.currency, cents: amount });
-        } else if (effective < from && i.amount && ["DIVIDEND", "INTEREST", "REWARD"].includes(i.type)) {
-          const amount = cents(i.amount, i.amount.currency);
-          earlyIncome.push({ reference: (i.type === "REWARD" ? "RW" : "IN") + "-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(),
-            date: effective, type: i.type, ccy: i.amount.currency, cents: amount });
+        } else if (effective < from && i.amount?.currency === "EUR" && ["DIVIDEND", "INTEREST", "REWARD"].includes(i.type)) {
+          // EUR only: non-EUR MCP income is held per row and booked from the CSV.
+          const amount = cents(i.amount, "EUR");
+          const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
+          earlyIncome.push({ reference: (i.type === "REWARD" ? "RW" : "IN") + "-MCP-" + identity("EUR", amount).slice(0,32).toUpperCase(),
+            date: effective, type: i.type, ccy: "EUR", cents: amount,
+            ticker: security?.success ? security.data.symbol : "", isin: security?.success ? security.data.isin : "" });
         }
         continue;
       }
