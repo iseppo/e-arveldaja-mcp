@@ -12,8 +12,10 @@ import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
 // authenticate a peer's output. Bind both passes to the same reviewed month.
 export const activitySchema = z.object({
   account_id: z.string().regex(/^[A-Za-z0-9_-]{3,96}$/).describe("Selected listAccounts id, distinct from the LY statement code."),
-  month: z.string().regex(/^\d{4}-\d{2}$/),
-  booked_through: z.string().describe("Inclusive listActivity to day, UTC. Start on day 1, include later settlements."),
+  month: z.string().regex(/^\d{4}-\d{2}$/).optional().describe("Closed calendar month (YYYY-MM). Omit with from/through."),
+  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Per-trade or income window start (UTC day, inclusive). Use with through instead of month."),
+  through: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Window end (UTC day, inclusive), at most yesterday UTC. booked_through must then be today UTC."),
+  booked_through: z.string().describe("Inclusive listActivity to day, UTC. Start on the first window day, include later settlements."),
   pages: z.array(z.object({ page: z.number().int().nonnegative(), response: z.unknown() }).strict()).min(1).max(64)
     .describe("All unfiltered listActivity pages, size 50, zero-based. response is the original object with instruments, items, hasMore."),
   reconciled: z.literal(true).optional().describe("For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings."),
@@ -64,12 +66,33 @@ function cents(m: z.infer<typeof money>, currency: string) {
 }
 function readActivity(input: unknown) {
   const data = activitySchema.parse(input);
-  requireEvidence(parseStrictMonth(data.month) && isStrictDate(data.booked_through));
-  const from = data.month + "-01", to = monthEnd(data.month);
   const todayUtc = new Date().toISOString().slice(0, 10);
-  if (data.booked_through < to) {
-    throw new ActivityCheckError("month_not_closed",
-      `booked_through ${data.booked_through} is before the month end ${to}. A month can be read only once it has ended: the first allowed booked_through is ${to}, on or after that UTC date.`);
+  requireEvidence(isStrictDate(data.booked_through));
+  let from: string, to: string;
+  if (data.month !== undefined) {
+    requireEvidence(data.from === undefined && data.through === undefined && parseStrictMonth(data.month));
+    from = data.month + "-01"; to = monthEnd(data.month);
+    if (data.booked_through < to) {
+      throw new ActivityCheckError("month_not_closed",
+        `booked_through ${data.booked_through} is before the month end ${to}. A month can be read only once it has ended: the first allowed booked_through is ${to}, on or after that UTC date. For a part of a month use from/through instead of month.`);
+    }
+  } else {
+    // A window replaces the closed-month rule with an equivalent guarantee:
+    // it ends before today UTC (fills can still arrive today) and the pages
+    // reach today UTC, so every execution filled in the window that has
+    // booked by now is present (bookedTime is never before the fill).
+    if (data.from === undefined || data.through === undefined || !isStrictDate(data.from) || !isStrictDate(data.through) || data.from > data.through) {
+      throw new ActivityCheckError("activity_window_invalid", "Pass either month or both from and through (YYYY-MM-DD, from on or before through).");
+    }
+    from = data.from; to = data.through;
+    if (to >= todayUtc) {
+      throw new ActivityCheckError("window_not_closed",
+        `through ${to} is not before today's UTC date ${todayUtc}. Lightyear dates are UTC and today's executions can still arrive: the latest allowed through is yesterday UTC.`);
+    }
+    if (data.booked_through !== todayUtc) {
+      throw new ActivityCheckError("window_settlements_incomplete",
+        `booked_through ${data.booked_through} must be today's UTC date ${todayUtc} for a window, so late settlements of the window are included.`);
+    }
   }
   if (data.booked_through > todayUtc) {
     throw new ActivityCheckError("booked_through_after_today_utc",
@@ -166,7 +189,7 @@ function readActivity(input: unknown) {
   const trades = extractTrades(rows,{fundingTickers:KNOWN_CASH_EQUIVALENT_TICKERS}).trades.filter(t=>!t.cash_equivalent);
   const linked = new Set(trades.map(t=>t.conversion_ref).filter(Boolean));
   const usdLegs = new Map(rows.filter(r => r.type === "Conversion" && r.ccy === "USD").map(r => [r.reference,r]));
-  const eligible = currentCoverage && trades.length > 0 && trades.every(t => {
+  const directTrade = (t: typeof trades[number]) => {
     if (t.fx_review_reason || t.pool) return false;
     if (t.ccy === "EUR") return true;
     const leg = t.conversion_ref && usdLegs.get(t.conversion_ref);
@@ -177,20 +200,45 @@ function readActivity(input: unknown) {
     const exchange = lightyearTimestampSeconds(leg.date);
     return fill !== null && exchange !== null && Math.abs(fill - exchange) <= FUNDING_WINDOW_SECONDS &&
       moneyToSafeCents(Math.abs(leg.gross_amount)) === moneyToSafeCents(tradeConversionAmountCcy(rows[t.row_index]!));
-  }) && rows.every(r => r.type === "Conversion" ? linked.has(r.reference) : r.ccy === "EUR" ||
+  };
+  const eligible = data.month !== undefined && currentCoverage && trades.length > 0 && trades.every(directTrade) &&
+    rows.every(r => r.type === "Conversion" ? linked.has(r.reference) : r.ccy === "EUR" ||
       (!KNOWN_CASH_EQUIVALENT_TICKERS.has(r.ticker) && (r.type === "Buy" || r.type === "Sell")));
-  return { rows, reconciled: data.reconciled === true, period:{from,to,account_digest},
-    evidence:{ source:"lightyear_mcp" as const, month:data.month, booked_through:data.booked_through, pages:data.pages.length,
+  // Per-trade booking keeps EUR rows and USD trades with their one exact
+  // conversion. Every other non-EUR movement (USD pool, sweeps, standalone
+  // conversions, a USD trade without its 1:1 exchange) is held: MCP cannot
+  // show the USD pool's statement evidence.
+  const directRefs = new Set<string>();
+  for (const t of trades) if (directTrade(t)) {
+    directRefs.add(t.reference);
+    if (t.ccy !== "EUR" && t.conversion_ref) directRefs.add(t.conversion_ref);
+  }
+  const held = rows.filter(r => !["Interest", "Dividend", "Distribution", "Reward"].includes(r.type) &&
+    !(r.ccy === "EUR" && r.type !== "Conversion") && !directRefs.has(r.reference));
+  const heldRefs = new Set(held.map(r => r.reference));
+  const perTradeRows = rows.filter(r => !heldRefs.has(r.reference)).map((r, row_index) => ({ ...r, row_index }));
+  const perTradeHeld = held.filter((r, i) => r.ccy !== "EUR" || !held.some((o, j) => j !== i && o.reference === r.reference))
+    .map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
+      reason: r.type === "Buy" || r.type === "Sell"
+        ? (KNOWN_CASH_EQUIVALENT_TICKERS.has(r.ticker)
+          ? "USD cash-fund movement. The USD pool is not booked from Lightyear MCP activity. Use the Account Statement CSV for it."
+          : `Non-EUR trade without one exact conversion within ${FUNDING_WINDOW_SECONDS} seconds. It may be paid from or into USD held at Lightyear. Use the Account Statement CSV for it.`)
+        : "Currency conversion without a matching trade (USD pool). Use the Account Statement CSV for it." }));
+  return { rows, perTradeRows, perTradeHeld, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+    evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
+      booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored,
-      outside_month:later, trade_count:trades.length, eligible_for_mixed_draft:eligible,
+      [data.month !== undefined ? "outside_month" : "outside_window"]:later, trade_count:trades.length, eligible_for_mixed_draft:eligible,
+      per_trade_held: perTradeHeld.length,
       note: [
         "Local references. Check the account, cash, positions and late settlements.",
-        eligible ? "For the monthly trade draft verify opening holdings and each FX link. No trade CSV needed."
+        data.month === undefined ? "Window for per-trade entries or income. A monthly draft needs a closed month."
+          : eligible ? "For the monthly trade draft verify opening holdings and each FX link. No trade CSV needed."
           : !currentCoverage ? "After month end refresh all activity through today UTC to include late settlements."
           : !trades.length ? "No securities trades for a monthly draft."
           : `Use the original Account Statement CSV for this month to verify USD balances and conversion links. MCP drafts require each USD trade to have one exact conversion within ${FUNDING_WINDOW_SECONDS} seconds and no other USD movements.`,
         ...(rows.some(r => ["Interest", "Dividend", "Distribution", "Reward"].includes(r.type))
-          ? ["To book income separately use the Account Statement CSV."] : []),
+          ? ["Book income separately with book_lightyear_distributions. Non-EUR income needs the Account Statement CSV."] : []),
       ].join(" ") } };
 }
 

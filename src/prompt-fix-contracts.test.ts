@@ -128,6 +128,15 @@ describe("P01/P03-P08 rendered business instructions", () => {
     }
   });
 
+  it("asks once for the Lightyear booking frequency and explains a switch", () => {
+    const body = render("lightyear-booking", "standard");
+    for (const phrase of ["save_lightyear_booking_frequency", "ask the owner once", "Earlier entries stay", "A partly booked month is finished with its old frequency",
+      "one-time opening-holdings reconciliation", "best started at the start of a financial year", "Never offer to rebook months in a closed or locked period",
+      "only if the owner explicitly asks", "Use one source per period", "mcp_held", "lightyear_mcp_unsupported"]) {
+      expect(body).toContain(phrase);
+    }
+  });
+
   it("Lightyear WAC is analytical, not FIFO control", () => {
     const body = render("lightyear-booking", "standard");
     expect(body).toContain("WAC EUR 20 but FIFO EUR 30");

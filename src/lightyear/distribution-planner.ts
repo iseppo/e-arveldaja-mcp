@@ -19,6 +19,7 @@ import {
   type DistributionsProjection,
 } from "./distribution-projection.js";
 import { BookingGuard } from "../booking-guard.js";
+import { crossSourceDistributionHolds } from "./cross-source.js";
 import {
   findDistributionOwnRefMismatches,
   checkExistingReferences,
@@ -144,7 +145,16 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
     return { reference: d.reference, date: d.date, cash: d.net_eur, postings: distributionPostings(d, accounts), filled_postings: filled };
   }), accounts);
   // Even conflicting earlier bookings reserve the reference and never route into the pool.
-  const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference));
+  const otherSource = await crossSourceDistributionHolds({
+    api, journals: guard.journals, target: accounts,
+    rows: input.distributions.filter(d => !existing.refs.has(d.reference))
+      .map(d => ({ row_index: d.row_index, reference: d.reference, date: d.date, net_eur: d.net_eur, bookable: isBookableDistribution(d) })),
+  });
+  const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference)).map(d => {
+    const ids = otherSource.get(d.row_index);
+    return ids ? { ...d, fx_review_reason: { code: "lightyear_other_source_journal" as const,
+      message: `${fxReason("lightyear_other_source_journal").message} Candidate journal id(s): ${ids.join(", ")}.` } } : d;
+  });
   const pool = await routeDistributionPool({ api, journals: guard.journals, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });
   const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(pool.distributions
     .filter(d => !pool.poolEvents.has(d.row_index) && isBookableDistribution(d))

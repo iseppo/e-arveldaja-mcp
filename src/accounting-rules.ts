@@ -776,7 +776,7 @@ function isRootInitializedBundle(dir: string): boolean {
     return true;
   }
   try {
-    const knownSubdirs = new Set(["auto-booking", "owner-expense", "annual-report"]);
+    const knownSubdirs = new Set(["auto-booking", "owner-expense", "annual-report", "lightyear"]);
     const entries = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.name === "index.md" || entry.name === "log.md") {
@@ -1670,6 +1670,123 @@ export function saveAnnualReportAccountRule(input: SaveAnnualReportAccountRuleIn
       resetAccountingRulesCache();
     }
     return outcome(file, edit);
+  });
+}
+
+// ---- Lightyear booking frequency ------------------------------------------
+
+/** How Lightyear trades of one account are journalled from a month on. */
+export type LightyearBookingFrequency = "per_trade" | "monthly";
+export const LIGHTYEAR_BOOKING_FREQUENCIES: readonly LightyearBookingFrequency[] = ["per_trade", "monthly"];
+export interface LightyearBookingFrequencyEntry {
+  lightyear_account: string;
+  frequency: LightyearBookingFrequency;
+  /** First day of a calendar month (YYYY-MM-01). */
+  effective_from: string;
+}
+const LIGHTYEAR_FREQUENCY_FILE = ["lightyear", "booking-frequency.md"];
+const LIGHTYEAR_ACCOUNT_CODE = /^[A-Z0-9]{3,32}$/;
+const MONTH_START = /^\d{4}-(?:0[1-9]|1[0-2])-01$/;
+
+function readLightyearFrequencyRows(file: string): LightyearBookingFrequencyEntry[] {
+  if (!existsSync(file)) return [];
+  const { body } = parseFrontmatter(readFileSync(file, "utf8"));
+  const rows: LightyearBookingFrequencyEntry[] = [];
+  for (const row of parseMarkdownTable(body.split(/\r?\n/))) {
+    const account = row.lightyear_account?.trim().toUpperCase() ?? "";
+    const frequency = row.frequency?.trim().toLowerCase() ?? "";
+    const from = row.effective_from?.trim() ?? "";
+    if (!LIGHTYEAR_ACCOUNT_CODE.test(account) || !MONTH_START.test(from) ||
+        !(LIGHTYEAR_BOOKING_FREQUENCIES as readonly string[]).includes(frequency)) {
+      throw new Error(`The Lightyear booking-frequency rules file ${file} has an invalid row. Fix it by hand or restore it from an export before booking Lightyear.`);
+    }
+    rows.push({ lightyear_account: account, frequency: frequency as LightyearBookingFrequency, effective_from: from });
+  }
+  return rows;
+}
+
+function sortFrequencyRows(rows: LightyearBookingFrequencyEntry[]): LightyearBookingFrequencyEntry[] {
+  return [...rows].sort((a, b) => a.lightyear_account.localeCompare(b.lightyear_account) || a.effective_from.localeCompare(b.effective_from));
+}
+
+/**
+ * The recorded booking-frequency history, oldest first, for one Lightyear
+ * account or all accounts. `[]` = no decision recorded (and in single-file
+ * rules mode, which cannot book Lightyear). An invalid row throws: a damaged
+ * setting is never read as "no decision".
+ */
+export function getLightyearBookingFrequencyHistory(lightyearAccount?: string): LightyearBookingFrequencyEntry[] {
+  const storage = resolveStorage();
+  if (storage.mode !== "bundle") return [];
+  const rows = sortFrequencyRows(readLightyearFrequencyRows(resolve(storage.dir, ...LIGHTYEAR_FREQUENCY_FILE)));
+  const account = lightyearAccount?.toUpperCase();
+  return account === undefined ? rows : rows.filter(row => row.lightyear_account === account);
+}
+
+/** The frequency in force for `month` (YYYY-MM): the newest entry starting on or before it, else undefined. */
+export function effectiveLightyearBookingFrequency(
+  history: readonly LightyearBookingFrequencyEntry[], month: string,
+): LightyearBookingFrequencyEntry | undefined {
+  let found: LightyearBookingFrequencyEntry | undefined;
+  for (const entry of history) if (entry.effective_from <= month + "-01" && (!found || entry.effective_from >= found.effective_from)) found = entry;
+  return found;
+}
+
+export interface SaveLightyearBookingFrequencyResult {
+  path: string;
+  action: "inserted" | "updated" | "unchanged";
+  previous?: LightyearBookingFrequencyEntry;
+  history: LightyearBookingFrequencyEntry[];
+}
+
+/**
+ * Append one `{frequency, effective_from}` entry to a Lightyear account's
+ * history in the rules bundle (`lightyear/booking-frequency.md`). Earlier
+ * entries are kept. Only the newest entry may be corrected (same
+ * effective_from); an entry before the newest one is refused. The caller
+ * checks the ledger (no journals of the other frequency from effective_from).
+ */
+export function saveLightyearBookingFrequency(input: LightyearBookingFrequencyEntry): SaveLightyearBookingFrequencyResult {
+  const account = input.lightyear_account.trim().toUpperCase();
+  if (!LIGHTYEAR_ACCOUNT_CODE.test(account)) throw new Error("lightyear_account must be the short Lightyear account code (e.g. CHZELUU).");
+  if (!MONTH_START.test(input.effective_from)) throw new Error("effective_from must be the first day of a month (YYYY-MM-01).");
+  if (!LIGHTYEAR_BOOKING_FREQUENCIES.includes(input.frequency)) throw new Error("frequency must be per_trade or monthly.");
+  const storage = resolveStorage();
+  if (storage.mode !== "bundle") {
+    throw new Error("Single-file rules mode (EARVELDAJA_RULES_FILE) cannot store Lightyear settings. Use the company's rules bundle.");
+  }
+  const rel = join(...LIGHTYEAR_FREQUENCY_FILE);
+  const file = resolve(storage.dir, rel);
+  return withBundleLock(storage.dir, () => {
+    ensureBundle(storage.dir, storage.legacyFile);
+    const all = readLightyearFrequencyRows(file);
+    const own = sortFrequencyRows(all.filter(row => row.lightyear_account === account));
+    const newest = own[own.length - 1];
+    const entry: LightyearBookingFrequencyEntry = { lightyear_account: account, frequency: input.frequency, effective_from: input.effective_from };
+    if (newest && entry.effective_from < newest.effective_from) {
+      throw new Error(`Lightyear account ${account} already has a setting from ${newest.effective_from}. A new frequency can only start on or after that date; earlier entries stay as recorded.`);
+    }
+    if (newest && newest.effective_from === entry.effective_from && newest.frequency === entry.frequency) {
+      return { path: file, action: "unchanged" as const, history: own };
+    }
+    const replacing = newest !== undefined && newest.effective_from === entry.effective_from;
+    const kept = all.filter(row => !(replacing && row.lightyear_account === account && row.effective_from === entry.effective_from));
+    const rows = sortFrequencyRows([...kept, entry]);
+    mkdirSync(dirname(file), { recursive: true, mode: PRIVATE_DIR_MODE });
+    writePrivateFile(file, buildConcept(
+      [["type", "LightyearBookingFrequency"], ["title", "Lightyear booking frequency"],
+        ["description", "How Lightyear trades are journalled per account: per_trade or monthly, from the first day of a month."], ["timestamp", isoNow()]],
+      `# Schema\n\nEach row starts a frequency on the first day of a full month. Earlier rows are history and stay.\n\n${buildMarkdownTable(
+        ["lightyear_account", "frequency", "effective_from"], rows.map(row => [row.lightyear_account, row.frequency, row.effective_from]))}`,
+    ));
+    appendBundleLog(storage.dir, [`${replacing ? `changed ${newest!.frequency} →` : "set"} Lightyear ${account} booking frequency ${entry.frequency} from ${entry.effective_from} in ${rel}`]);
+    regenerateBundleIndex(storage.dir);
+    resetAccountingRulesCache();
+    return {
+      path: file, action: replacing ? "updated" as const : "inserted" as const,
+      ...(replacing ? { previous: newest } : {}),
+      history: rows.filter(row => row.lightyear_account === account),
+    };
   });
 }
 
@@ -2618,7 +2735,7 @@ export function readAccountingKnowledgeConcept(rel: string): { rel: string; text
  * bundle dir (other connections' hashed subdirs, stray files) is never
  * exported and an import naming it is refused.
  */
-const TRANSFERABLE_RULE_FILE = /^(?:index\.md|log\.md|owner-expense\/policy\.md|annual-report\/(?:settings|liability-classification|cash-flow-category)\.md|auto-booking\/[a-z0-9][a-z0-9-]{0,160}\.md)$/;
+const TRANSFERABLE_RULE_FILE = /^(?:index\.md|log\.md|owner-expense\/policy\.md|annual-report\/(?:settings|liability-classification|cash-flow-category)\.md|lightyear\/booking-frequency\.md|auto-booking\/[a-z0-9][a-z0-9-]{0,160}\.md)$/;
 
 export function isTransferableRuleFile(rel: string): boolean {
   return TRANSFERABLE_RULE_FILE.test(rel);

@@ -312,7 +312,7 @@ export interface TradeCommand {
   poolEvent?: PendingPoolEvent;
 }
 
-type PlannedTradeRow =
+export type PlannedTradeRow =
   | { kind: "command"; command: TradeCommand }
   | { kind: "result"; row: TradeResultRow };
 
@@ -329,6 +329,10 @@ export interface TradesProjection {
   suppressedWarnings?: LightyearSuppressedWarnings;
   /** Rows waiting for the USD pool opening, aggregated into one owner decision. */
   usdPoolOpening?: UsdPoolOpeningDecision;
+  /** The recorded booking frequency of the touched months (tool payload only). */
+  bookingFrequency?: Record<string, unknown>;
+  /** Lightyear MCP rows held from per-trade booking (tool payload only). */
+  mcpHeld?: Array<{ reference: string; type: string; date: string; ticker: string; ccy: string; amount: number; reason: string }>;
 }
 
 interface TradesProjectionParams {

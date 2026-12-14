@@ -129,7 +129,7 @@ describe("host supplied Lightyear activity", () => {
     expect(parseActivity(open)).toBeUndefined();
     expect(activityFailure(open)).toEqual({
       code: "month_not_closed",
-      reason: "booked_through 2026-02-27 is before the month end 2026-02-28. A month can be read only once it has ended: the first allowed booked_through is 2026-02-28, on or after that UTC date.",
+      reason: "booked_through 2026-02-27 is before the month end 2026-02-28. A month can be read only once it has ended: the first allowed booked_through is 2026-02-28, on or after that UTC date. For a part of a month use from/through instead of month.",
     });
     const parser = setupPoolTool<Record<string, unknown>>("parse_lightyear_statement", { file_path: undefined });
     const result = await parser.run({ mcp_activity: open });

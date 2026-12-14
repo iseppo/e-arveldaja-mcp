@@ -57,8 +57,8 @@ const WISE_TEXT = {
   message_et: "Wise viimase 90 päeva tegevust saab lugeda ühendatud Wise MCP kaudu ülevaatuseks ja soovi korral kontrollitud EUR maksetest mustandid teha. Täielik import tasude ja ülekannetega käib endiselt Wise CSV väljavõttega.",
 };
 const LIGHTYEAR_TEXT = {
-  message: "Lightyear activity can be read through the connected Lightyear MCP. A closed calendar month is booked as one monthly journal; the current month can only be shown until it ends. Per-trade entries still use the CSV statement.",
-  message_et: "Lightyeari tegevust saab lugeda ühendatud Lightyear MCP kaudu. Lõppenud kalendrikuu kirjendatakse ühe kuukandena; jooksvat kuud saab enne kuu lõppu ainult vaadata. Tehingupõhised kanded käivad endiselt CSV väljavõttega.",
+  message: "Lightyear activity can be read through the connected Lightyear MCP. Trades are booked per trade (through yesterday) or as one journal per closed month, as the company has chosen; EUR income too.",
+  message_et: "Lightyeari tegevust saab lugeda ühendatud Lightyear MCP kaudu. Tehingud kirjendatakse ettevõtte valiku järgi kas tehinghaaval (kuni eilseni) või ühe kandena iga lõppenud kuu kohta; samuti EUR-tulud.",
 };
 
 const IBAN = /^EE\d{18}$/;
