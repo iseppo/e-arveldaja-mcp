@@ -8466,6 +8466,17 @@ describe("Wise transfer to a third party is imported as an ordinary payment (okt
       expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
     });
 
+    it("the payment note says to pass inter_account_dimension_id if it went to an own bank not yet imported", async () => {
+      mockedReadFile.mockResolvedValue(buildCsvRows([personOut()]));
+      const setup = setupWiseTool([], undefined, twoOtherBanks());
+      const dry = await runWithToolProfile("guided", async () =>
+        parseWiseResponse<WiseImportCompactPayload>(await setup.handler({ ...onlyOtherBankArgs, execute: false })));
+      expect(dry.summary.warnings).toEqual(expect.arrayContaining([expect.objectContaining({
+        item_id: "TRANSFER-900001", code: "wise_transfer_treated_as_payment",
+        message: expect.stringContaining("also pass that bank's inter_account_dimension_id"),
+      })]));
+    });
+
     it("a transfer to the company's own name is still held for its counterpart bank", async () => {
       mockedReadFile.mockResolvedValue(buildCsvRows([personOut({ targetName: COMPANY })]));
       const setup = setupWiseTool([], undefined, twoOtherBanks());

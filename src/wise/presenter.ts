@@ -889,7 +889,7 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
   warnings.push(...cappedWarnings("wise_transfer_treated_as_payment", (data.transfersTreatedAsPayments ?? []).map(entry => ({
     item_id: entry.wise_id,
     code: "wise_transfer_treated_as_payment",
-    message: `Imported as an ordinary unconfirmed payment, not an own transfer (${entry.basis === "owner" ? "not_own_transfer_ids" : "the other party is not an own account"}). If it is an own transfer after all, re-run the preview with this ID in confirm_own_transfer_ids.`,
+    message: `Imported as an ordinary unconfirmed payment, not an own transfer (${entry.basis === "owner" ? "not_own_transfer_ids" : "the other party is not an own account"}). If it is an own transfer after all, re-run the preview with this ID in confirm_own_transfer_ids${entry.basis === "automatic" ? "; if it went to an own account at a bank not yet imported, also pass that bank's inter_account_dimension_id" : ""}.`,
   })), "they are plain unconfirmed rows in the plan; re-run the preview with a narrower date_from/date_to to list them."));
   // A client taken from earlier card payments (not an exact name match) is
   // named with its provenance so the owner checks it before approving.

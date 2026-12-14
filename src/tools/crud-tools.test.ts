@@ -1114,6 +1114,22 @@ describe("structured JSON-compatible inputs", () => {
     expect(parseToolPayload<Record<string, unknown>>(result.content[0]!.text).registration_journal_id).toBe(expected);
   });
 
+  it("I1: a registration journal read-back that fails is a warning, not an error", async () => {
+    const { handler } = getCrudToolHarness("confirm_transaction", {
+      transactions: {
+        get: vi.fn().mockResolvedValue({ id: 1, status: "CONFIRMED", date: "2026-12-10" }),
+        confirm: vi.fn().mockResolvedValue({ code: 0, messages: ["Outgoing payment has been confirmed."] }),
+      },
+      journals: { listAll: vi.fn().mockRejectedValue(new Error("upstream down")) },
+      readonly: { getAccounts: vi.fn().mockResolvedValue([{ id: 5120, is_valid: true }]) },
+    });
+    const result = await handler({ id: 1, distributions: [{ related_table: "accounts", related_id: 5120, amount: 25 }] }) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(result.isError).toBeUndefined();
+    const payload = parseToolPayload<Record<string, unknown>>(result.content[0]!.text);
+    expect(payload.registration_journal_id).toBeUndefined();
+    expect(JSON.stringify(payload.warnings)).toContain("registration journal id could not be read back");
+  });
+
   it("confirm_transaction returns the equity refusal and passes the owner's acknowledgement (A2)", async () => {
     const refusal = { error: "Dividend exceeds retained earnings", category: "dividend_exceeds_retained_earnings" };
     const confirm = vi.fn().mockRejectedValueOnce(new ProtectedEquityDistributionError(refusal))
@@ -4171,7 +4187,7 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
           { id: 2, accounts_dimensions_id: 200 },
         ]),
       },
-      journals: { listAllWithPostings: vi.fn().mockResolvedValue(journals) },
+      journals: { listAllWithPostings: vi.fn().mockResolvedValue(journals), listAll: vi.fn().mockResolvedValue([]) },
     });
   }
 

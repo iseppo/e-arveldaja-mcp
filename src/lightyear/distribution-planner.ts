@@ -138,6 +138,8 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   existing.issues = await checkExistingReferences(api, guard.journals, existing, [...distinct.values()].map(d => {
     if (!isBookableDistribution(d)) return { reference: d.reference, date: d.date, cash: d.net_eur };
     const filled = distributionPostings(d, accounts);
+    // Called only for its sole-dimension fill of `filled`; its errors are deliberately
+    // ignored here: validateProjectedPostings reports them when the journal is booked.
     validatePostingDimensions(filled as Posting[], input.chart, dimensions);
     return { reference: d.reference, date: d.date, cash: d.net_eur, postings: distributionPostings(d, accounts), filled_postings: filled };
   }), accounts);

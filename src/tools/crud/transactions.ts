@@ -907,6 +907,8 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         if (matches.length === 1 && typeof matches[0]!.id === "number") accountJournalId = matches[0]!.id;
       } catch {
         // Informational only: the confirm already committed.
+        warnings.push(`Transaction ${id} IS confirmed, but its registration journal id could not be read back. ` +
+          "Find it with list_journals on the transaction's date if you need it.");
       }
     }
 
