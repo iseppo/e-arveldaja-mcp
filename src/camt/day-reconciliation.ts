@@ -462,6 +462,26 @@ export function findCrossSourceMatches(input: {
     }
     for (let index = quiet.length - 1; index >= 0; index--) if (entries.includes(quiet[index]![0])) quiet.splice(index, 1);
   }
+  // A row of today listed in provisional_row_ids has no balance gate behind
+  // it: any booked row no match accounted for, of its amount and currency, a
+  // compatible direction and within the settlement window on either side, may
+  // be the same movement (hand-made or from the other source), so it holds the
+  // row. Any source, status or date in the window counts.
+  for (const entry of input.entries) {
+    if (entry.provisional_opt_in !== true || entry.duplicate || entry.hold !== undefined || matches.has(entry)) continue;
+    const near = input.ledger.filter((row): row is Transaction & { id: number } => {
+      if (!isLiveRow(row, input.dimension) || accounted.has(row.id)) return false;
+      if (centsKey(row.amount) !== centsKey(entry.amount) || (row.cl_currencies_id ?? "EUR") !== entry.currency) return false;
+      if (!withinSettlementWindow(row.date, entry.date)) return false;
+      const signed = signedBankTransactionDirection(row);
+      return signed === undefined || (signed === "incoming" ? "CRDT" : "DBIT") === entry.direction;
+    });
+    if (near.length === 0) continue;
+    const prior = ambiguous.get(entry);
+    if (prior !== undefined && prior.kind !== "possible_duplicate") continue;
+    ambiguous.set(entry, { ids: [...new Set([...prior?.ids ?? [], ...ids(near)])].sort((left, right) => left - right), kind: "possible_duplicate" });
+    for (let index = quiet.length - 1; index >= 0; index--) if (quiet[index]![0] === entry) quiet.splice(index, 1);
+  }
   // A quiet skip only for a row no other entry's review names, and never on
   // the closing day: the row's own twin may be dated after the close.
   for (const [entry, row] of quiet) {

@@ -1,3 +1,4 @@
+import { centsKey } from "../money-cents.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { normalizeIban } from "../resolution/bank-account-resolution.js";
 import { summarizeEntries } from "./parser.js";
@@ -165,6 +166,8 @@ export const CAMT_UNSPLIT_ENTRY = "camt_unsplit_entry";
 export const CAMT_LEGACY_AMOUNT_MISMATCH = "camt_legacy_amount_mismatch";
 /** An LHV MCP row in a currency other than EUR (the adapter's hold). */
 export const LHV_CURRENCY_MISMATCH = "lhv_currency_mismatch";
+/** An LHV MCP row whose bank reference names a stored LHV row of another amount, currency or date. */
+export const LHV_BOOKED_ROW_MISMATCH = "lhv_booked_row_mismatch";
 /** Skip codes of rows held for review: neither created nor skipped as duplicates. */
 export const CAMT_HOLD_SKIP_CODES: readonly string[] = [
   CAMT_CLIENT_CODE_AMBIGUOUS,
@@ -175,6 +178,7 @@ export const CAMT_HOLD_SKIP_CODES: readonly string[] = [
   CAMT_LEGACY_AMOUNT_MISMATCH,
   ...CAMT_DAY_REVIEW_CODES,
   LHV_CURRENCY_MISMATCH,
+  LHV_BOOKED_ROW_MISMATCH,
 ];
 /**
  * Holds of rows that would otherwise be created: each is listed in needs_review with its date, amount and counterparty.
@@ -186,6 +190,7 @@ export const CAMT_HELD_NEW_ROW_CODES: readonly string[] = [
   PROVISIONAL_DAY,
   WRITE_OUTCOME_PENDING,
   CAMT_BOOKING_DATE_MISMATCH,
+  LHV_BOOKED_ROW_MISMATCH,
 ];
 
 function journalCoverageSkip(entry: ParsedCamtEntry, coverage: Exclude<CamtJournalCoverage, { kind: "none" }>): CamtSkippedRow {
@@ -570,6 +575,33 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         duplicate_transaction_ids: [],
         reason: entry.hold.note,
         skip_code: entry.hold.code,
+      });
+      continue;
+    }
+    // An LHV row whose bank reference a stored LHV row's marker carries, while
+    // that row holds another amount, currency or date (edited, or created
+    // from a statement that changed; an edit can also void its signature), is
+    // neither skipped nor created: review.
+    const changedRows = entry.source === "lhv" && entry.bank_reference !== undefined
+      ? existingTransactions.filter(row => row.id !== undefined && row.accounts_dimensions_id === accountsDimensionsId && !row.is_deleted &&
+        transactionStatementSource(row) === "lhv" &&
+        normalizeOptionalReference(extractCamtDescriptionMetadata(row.description).bank_ref_number ?? undefined) === entry.bank_reference &&
+        (centsKey(row.amount) !== centsKey(entry.amount) || (row.cl_currencies_id ?? "EUR") !== entry.currency || row.date !== entry.date))
+      : [];
+    if (changedRows.length > 0) {
+      const ids = changedRows.map(row => row.id!).sort((left, right) => left - right);
+      skipped.push({
+        date: entry.date,
+        amount: entry.amount,
+        bank_reference: entry.bank_reference,
+        ...heldRowParty(entry),
+        duplicate_transaction_ids: ids,
+        movement_identity: camtMovementIdentity(entry),
+        reason: `Transaction ${ids.join(", ")} carries this row's bank reference but stores ` +
+          changedRows.map(row => `${row.amount.toFixed(2)} ${row.cl_currencies_id ?? "EUR"} on ${row.date}`).join(" and ") +
+          `, while the statement shows ${entry.amount.toFixed(2)} ${entry.currency} on ${entry.date}. Not created and not counted as booked; ` +
+          "compare the transaction with the bank statement and correct it after the owner approves.",
+        skip_code: LHV_BOOKED_ROW_MISMATCH,
       });
       continue;
     }

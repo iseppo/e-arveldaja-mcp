@@ -42,9 +42,9 @@ export const LHV_PROVISIONAL_ROW_IDS_MAX = 10;
 /** One `provisional_row_ids` value: an accountsTransactionId, bare or as the bank reference `LHVT<id>`. */
 export const LHV_PROVISIONAL_ROW_ID_PATTERN = /^(?:LHVT)?[1-9]\d{0,17}$/;
 
-/** The bank references (`LHVT<id>`) of `provisional_row_ids`, in order, without repeats. */
+/** The bank references (`LHVT<id>`) of `provisional_row_ids`, sorted, without repeats. */
 export function lhvProvisionalRowReferences(ids: readonly string[] | undefined): string[] {
-  return [...new Set((ids ?? []).map(id => id.startsWith("LHVT") ? id : `LHVT${id}`))];
+  return [...new Set((ids ?? []).map(id => id.startsWith("LHVT") ? id : `LHVT${id}`))].sort();
 }
 
 export type LhvStatementRefusalCode =
@@ -143,11 +143,11 @@ export function validateLhvStatementPeriod(period: LhvStatementPeriod | undefine
         `statement_period.provisional_row_ids must list 1–${LHV_PROVISIONAL_ROW_IDS_MAX} LHV transaction ids (accountsTransactionId, bare or as LHVT<id>).`,
       );
     }
-    if (period.to !== today) {
+    if (period.from !== today || period.to !== today) {
       throw new LhvStatementRefusedError(
         "provisional_row_ids_not_applicable",
-        `statement_period.provisional_row_ids applies only to a statement whose range ends today (${today}); this range ends ${period.to}, ` +
-        "so its rows are imported by the ordinary closed-range rules. Leave provisional_row_ids out.",
+        `statement_period.provisional_row_ids applies only to a statement of today alone (dateFrom = dateTo = ${today}); this range is ${period.from}..${period.to}. ` +
+        "Import the days before today as a closed range without provisional_row_ids, then fetch today alone for the listed rows.",
       );
     }
   }
@@ -293,13 +293,22 @@ function mapTransaction(item: unknown, index: number, rejected: ImportRejectedFi
   return entry;
 }
 
+/** null, undefined, an empty string, array or object. */
+function isEmptyValue(value: unknown): boolean {
+  if (value === null || value === undefined || value === "") return true;
+  if (Array.isArray(value)) return value.length === 0;
+  const record = asRecord(value);
+  return record !== undefined && Object.keys(record).length === 0;
+}
+
 /** The values of a row's status fields that mean booked. The LHV MCP transactions carry no status field today. */
 const BOOKED_STATUSES: ReadonlySet<unknown> = new Set(["BOOKED", "BOOK"]);
 
 /**
  * `provisional_row_ids`: flags each listed row of today that is booked (a
  * `transactions` row; a status field, if the bank ever sends one, must say
- * booked), outgoing, in EUR and not a split leg. The bank reference is unique
+ * booked; no non-empty reservation or authorisation field), outgoing, in EUR
+ * and not a split leg. The bank reference is unique
  * in the statement (checked before). Every other listed id is returned as held
  * with its reason; the projection applies the ledger checks.
  */
@@ -320,10 +329,13 @@ function markProvisionalOptIn(
     }
     const raw = rawRows.get(entry) ?? {};
     const unbooked = Object.keys(raw).some(key => /status/i.test(key) && !BOOKED_STATUSES.has(raw[key]));
+    const reserved = Object.keys(raw).some(key => /reserv|authori[sz]/i.test(key) && !isEmptyValue(raw[key]));
     if (entry.date !== today) refuse(`is dated ${entry.date}, not today (${today}); only today's rows can be listed.`);
     else if (entry.direction !== "DBIT") refuse("is an incoming payment; only an outgoing payment of today can be created before the day ends.");
-    else if (entry.currency !== LHV_ACCOUNT_CURRENCY || entry.hold !== undefined) refuse(`is in ${entry.currency}, not ${LHV_ACCOUNT_CURRENCY}.`);
+    else if (entry.currency !== LHV_ACCOUNT_CURRENCY) refuse(`is in ${entry.currency}, not ${LHV_ACCOUNT_CURRENCY}.`);
+    else if (entry.hold !== undefined) refuse("is held for review.");
     else if (unbooked) refuse("carries a status other than booked (pending or unknown).");
+    else if (reserved) refuse("carries reservation or authorisation data (it may still be pending).");
     else if (entry.leg_count !== undefined) refuse("is part of a split entry.");
     else entries[index] = { ...entry, provisional_opt_in: true };
   }

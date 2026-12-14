@@ -1753,23 +1753,64 @@ describe("statement_period.provisional_row_ids: an outgoing payment of today, cr
   const ref = (row: CamtSkippedRow) => row.bank_reference?.match(/LHVT\d+/)?.[0];
   const heldCodes = (outcome: ImportOutcome) => outcome.skipped.map(row => [ref(row), row.skip_code]);
 
-  it("creates the listed outgoing row of today; every other row of the range stays held as before", async () => {
+  it("creates the listed outgoing row of today; every other row of today stays held as before", async () => {
     const env = setup();
-    const period = { from: "2026-03-19", to: TODAY };
-    const statement = todayStatement([YESTERDAY_ROW, PAID, OTHER_OUT, INCOMING], period);
-    const outcome = await env.importOnce(statement, withIds(period, ["501"]));
+    const outcome = await env.importOnce(todayStatement([PAID, OTHER_OUT, INCOMING]), withIds(DAY, ["501"]));
     expect(outcome.created).toBe(1);
     expect(env.ledger).toHaveLength(1);
     expect(env.ledger[0]).toMatchObject({ date: TODAY, amount: 120, type: "C" });
     expect(String(env.ledger[0]!.description)).toContain("src=lhv");
-    expect(heldCodes(outcome).sort()).toEqual([
-      ["LHVT500", "cross_source_balance_gate"], ["LHVT502", "provisional_day"], ["LHVT503", "provisional_day"],
-    ]);
+    expect(heldCodes(outcome).sort()).toEqual([["LHVT502", "provisional_day"], ["LHVT503", "provisional_day"]]);
     const dry = parseToolPayload<Envelope>(outcome.dryText).result;
     expect(dry.workflow.summary).toContain("Listed in provisional_row_ids, created on approval although today is not over: LHVT501.");
     expect(dry.workflow.summary).toContain(`The balance of ${TODAY} is checked on its import after the day has ended (tomorrow)`);
     // The approved list is part of the suggested execute arguments.
     expect(JSON.stringify(dry)).toContain('"provisional_row_ids":["501"]');
+    const executed = parseToolPayload<Envelope>(outcome.executeText!).result;
+    expect(executed.workflow.summary).toContain("Listed in provisional_row_ids, created although today is not over: LHVT501.");
+  });
+
+  it("a range longer than today alone refuses the opt-in", async () => {
+    const env = setup();
+    const period = { from: "2026-03-19", to: TODAY };
+    const dry = await env.call({ mode: "dry_run", file_path: todayStatement([YESTERDAY_ROW, PAID], period), accounts_dimensions_id: DIMENSION, statement_period: withIds(period, ["501"]) });
+    expect(dry.isError).toBe(true);
+    expect(dry.payload.result.category).toBe("provisional_row_ids_not_applicable");
+    expect(dry.payload.result.error).toContain("dateFrom = dateTo = 2026-03-20");
+    expect(env.ledger).toHaveLength(0);
+  });
+
+  it.each([["yesterday", "2026-03-19"], ["tomorrow", TOMORROW], ["a week earlier", "2026-03-13"]])(
+    "a hand-made row of the amount dated %s (settlement window) holds the listed row and names it", async (_label, date) => {
+      const env = setup();
+      env.land({ accounts_dimensions_id: DIMENSION, date, amount: 120, cl_currencies_id: "EUR", description: "Paid by hand" });
+      const outcome = await env.importOnce(todayStatement([PAID]), withIds(DAY, ["501"]));
+      expect(outcome.created).toBe(0);
+      expect(outcome.skipped.map(row => [ref(row), row.skip_code, row.duplicate_transaction_ids])).toEqual([["LHVT501", "cross_source_possible_duplicate", [9001]]]);
+      expect(parseToolPayload<Envelope>(outcome.dryText).result.workflow.summary)
+        .toContain("LHVT501 was listed in provisional_row_ids but was not created: The books already hold a row");
+      expect(env.ledger).toHaveLength(1);
+    });
+
+  it("a row of the amount outside the window, or of the other direction, does not hold it", async () => {
+    const env = setup();
+    env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-12", amount: 120, cl_currencies_id: "EUR", description: "Older payment" });
+    env.land({ accounts_dimensions_id: DIMENSION, date: TODAY, amount: 120, cl_currencies_id: "EUR", description: "WISE:TRANSFER-1 Synthetic refund [source_direction=IN]" });
+    expect((await env.importOnce(todayStatement([PAID]), withIds(DAY, ["501"]))).created).toBe(1);
+  });
+
+  it("the execute summary names as created only the listed rows actually written", async () => {
+    const env = setup();
+    const statement = todayStatement([PAID]);
+    const dry = await env.dryRun(statement, withIds(DAY, ["501"]));
+    env.api.transactions.create.mockImplementationOnce(async () => {
+      throw new HttpError("API request failed: POST /transactions → 400", 400, "POST", "/transactions");
+    });
+    const executed = await env.execute(statement, withIds(DAY, ["501"]), dry.payload.result.plan_handle!);
+    expect(env.ledger).toHaveLength(0);
+    const summary = executed.payload.result.workflow.summary;
+    expect(summary).not.toContain("created although today is not over");
+    expect(summary).toContain("LHVT501 was listed in provisional_row_ids and approved but was not written");
   });
 
   it("without the opt-in the same row is held (unchanged)", async () => {
@@ -1797,6 +1838,7 @@ describe("statement_period.provisional_row_ids: an outgoing payment of today, cr
     const env = setup();
     const pending = todayStatement([PAID, OTHER_OUT], DAY, statement => {
       (statement.transactions as Array<Record<string, unknown>>)[0]!.status = "PENDING";
+      (statement.transactions as Array<Record<string, unknown>>)[1]!.authorizationId = "A-1";
       statement.reservations = [{ accountsTransactionId: 599, amount: -5, currency: "EUR", direction: "DEBIT" }];
     });
     const outcome = await env.importOnce(pending, withIds(DAY, ["501", "599"]));
@@ -1804,6 +1846,10 @@ describe("statement_period.provisional_row_ids: an outgoing payment of today, cr
     const summary = parseToolPayload<Envelope>(outcome.dryText).result.workflow.summary;
     expect(summary).toContain('LHVT501 was listed in provisional_row_ids but carries a status other than booked (pending or unknown). Not created.');
     expect(summary).toContain("LHVT599 was listed in provisional_row_ids but is not a booked transaction of this statement");
+    const authorised = await env.importOnce(pending, withIds(DAY, ["502"]));
+    expect(authorised.created).toBe(0);
+    expect(parseToolPayload<Envelope>(authorised.dryText).result.workflow.summary)
+      .toContain("LHVT502 was listed in provisional_row_ids but carries reservation or authorisation data (it may still be pending). Not created.");
   });
 
   it("an id the statement does not carry is named in the hold reasons; the listed rows that qualify are still created", async () => {
@@ -1853,6 +1899,21 @@ describe("statement_period.provisional_row_ids: an outgoing payment of today, cr
     expect(dry.payload.result.category).toBe("provisional_row_ids_not_applicable");
     expect(env.ledger).toHaveLength(0);
   });
+
+  it.each([["amount", { amount: 119 }], ["date", { date: "2026-03-19" }]])(
+    "tomorrow: a stored LHV row of its bank reference with another %s is held for review, not skipped", async (_label, change) => {
+      const env = setup();
+      env.record([PAID]);
+      expect((await env.importOnce(todayStatement([PAID]), withIds(DAY, ["501"]))).created).toBe(1);
+      Object.assign(env.ledger[0]!, change);
+      vi.setSystemTime(new Date(tallinnInstant(TOMORROW, "09:00:00.000")));
+      const next = await env.importOnce(env.lhvOf(DAY, PAID), DAY);
+      expect(next.created).toBe(0);
+      expect(next.skipped.map(row => [ref(row), row.skip_code, row.duplicate_transaction_ids])).toEqual([["LHVT501", "lhv_booked_row_mismatch", [9001]]]);
+      expect(next.skipped[0]!.reason).toContain("Transaction 9001 carries this row's bank reference but stores");
+      const review = parseToolPayload<Envelope>(next.dryText).result.workflow.needs_review as Array<Record<string, unknown>>;
+      expect(review.map(item => [item.code, item.skip_code])).toEqual([["camt_held_row", "lhv_booked_row_mismatch"]]);
+    });
 
   it("tomorrow's closed import of the day recognises the row by bank reference and passes the balance gate with it", async () => {
     const env = setup();

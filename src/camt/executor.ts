@@ -1234,6 +1234,9 @@ async function executeLockedCamtImport(
     });
     const changedSincePreview = new Set<ParsedCamtEntry>();
     crossSource.parsed.entries.forEach((freshEntry, index) => {
+      // dayHoldFor: the provisional day does not hold a row listed in
+      // provisional_row_ids; a possible-duplicate change of such a row is
+      // caught by the possible_duplicate_changed check below.
       if (crossSource.proofs.has(freshEntry) || crossSource.ambiguous.has(freshEntry) || dayHoldFor(dayHolds.get(freshEntry.date), freshEntry) !== undefined) {
         changedSincePreview.add(entries[index]!);
       }
@@ -1396,10 +1399,32 @@ async function executeLockedCamtImport(
     dateTo,
   ), projection);
 
+  // provisional_row_ids: report as created only the listed rows this run wrote.
+  const optIn = projection.statementMetadata.provisional_row_opt_in;
+  const writtenOptIn = createdIndices.map(index => projection.descriptors[index]!)
+    .filter(descriptor => isProvisionalOptInCreate(descriptor, loaded)).map(descriptor => descriptor.entry.bank_reference!);
+  const reportedProjection = optIn === undefined ? projection : {
+    ...projection,
+    statementMetadata: {
+      ...projection.statementMetadata,
+      provisional_row_opt_in: {
+        ...optIn,
+        created: writtenOptIn,
+        held: [
+          ...optIn.held,
+          ...(optIn.created ?? []).filter(reference => !writtenOptIn.includes(reference)).map(reference => ({
+            bank_reference: reference,
+            reason: `${reference} was listed in provisional_row_ids and approved but was not written; see the execution report.`,
+          })),
+        ],
+      },
+    },
+  };
+
   return {
     ok: true,
     execution: {
-      projection,
+      projection: reportedProjection,
       results,
       possibleDuplicates,
       createdCount: completedIndices.size,

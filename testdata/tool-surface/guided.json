@@ -2,12 +2,12 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 40691,
+    "toolsListBytes": 40706,
     "descriptionsBytes": 5395,
-    "inputSchemasBytes": 30664,
+    "inputSchemasBytes": 30679,
     "largestTool": {
       "name": "process_bank_input",
-      "bytes": 8949
+      "bytes": 8964
     },
     "serverInstructionsBytes": 1045,
     "promptMetadataBytes": 8559,
@@ -629,7 +629,7 @@
           },
           "statement_period": {
             "additionalProperties": false,
-            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn (to today only for provisional_row_ids). Reuse the same object at execute.",
+            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn (today alone only for provisional_row_ids). Reuse the same object at execute.",
             "properties": {
               "from": {
                 "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
@@ -637,7 +637,7 @@
                 "type": "string"
               },
               "provisional_row_ids": {
-                "description": "Owner-approved, range ending today only: accountsTransactionId of today's booked outgoing payments to create now instead of tomorrow (e.g. one just paid, to match to its invoice). Every other row of today stays held. Reuse at execute.",
+                "description": "Owner-approved, only with dateFrom = dateTo = today: accountsTransactionId of today's booked outgoing payments to create now instead of tomorrow (e.g. one just paid, to match to its invoice). Every other row of today stays held. Reuse at execute.",
                 "items": {
                   "pattern": "^(?:LHVT)?[1-9]\\d{0,17}$",
                   "type": "string"

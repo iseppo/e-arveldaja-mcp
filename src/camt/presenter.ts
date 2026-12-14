@@ -44,6 +44,7 @@ import {
   isCamtJournalReviewRow,
   isQuietSkipNeedingReview,
   LHV_CURRENCY_MISMATCH,
+  LHV_BOOKED_ROW_MISMATCH,
 } from "./projection.js";
 import {
   CAMT_BOOKING_DATE_MISMATCH,
@@ -884,6 +885,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     [CAMT_SPLIT_ENTRY_DAY]: "split statement entry(ies) not created or counted as booked. Next: compare them with the bank statement.",
     [WRITE_OUTCOME_PENDING]: "new row(s) not created: an earlier write near their day has no confirmed outcome yet. Next: check the ledger, then preview again.",
     [LHV_CURRENCY_MISMATCH]: "LHV row(s) in another currency not created. Next: book them by hand from the bank statement.",
+    [LHV_BOOKED_ROW_MISMATCH]: "LHV row(s) whose bank reference is already stored on a row of another amount, currency or date: not created and not counted as booked. Next: compare that transaction with the bank statement and correct it after the owner approves.",
   };
   for (const code of CAMT_HOLD_SKIP_CODES) {
     if (code === CAMT_CLIENT_CODE_AMBIGUOUS) {
