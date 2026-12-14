@@ -90,6 +90,22 @@ export function isNotFoundHttpError(error: unknown): boolean {
  * Strict: a non-empty array whose every element is a string matching
  * "No such object." after trimming. Anything else stays a conflict.
  */
+/** RIK refuses a write dated in a closed financial year with 409 "period locked" (live 2026-12-14). */
+function isPeriodLockedMessages(messages: unknown): boolean {
+  return Array.isArray(messages) && messages.some(message => typeof message === "string" && /\bperiod\s+(?:is\s+)?locked\b/i.test(message));
+}
+
+/** The booking date a write body carries, for the period-locked message. */
+function writeBodyDate(body: unknown): string | undefined {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const record = body as Record<string, unknown>;
+  for (const key of ["effective_date", "journal_date", "create_date", "date"]) {
+    const value = record[key];
+    if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  }
+  return undefined;
+}
+
 function isNoSuchObjectMessages(messages: unknown): boolean {
   return Array.isArray(messages)
     && messages.length > 0
@@ -580,9 +596,11 @@ export class HttpClient {
           let errorMessage = `API request failed: ${method} ${path} → ${response.status}`;
           let upstreamDetail: string | undefined;
           let upstreamNotFound = false;
+          let periodLocked = false;
           try {
             const body = await response.json() as { code?: number; messages?: string[] };
             upstreamNotFound = response.status === 409 && isNoSuchObjectMessages(body.messages);
+            periodLocked = response.status === 409 && method !== "GET" && isPeriodLockedMessages(body.messages);
             if (body.messages && Array.isArray(body.messages)) {
               const msgs = body.messages.join("; ").substring(0, 500);
               upstreamDetail = wrapUntrustedOcr(msgs);
@@ -595,6 +613,15 @@ export class HttpClient {
           // request() from this failure alone.
           // GET of one entity by id answered "No such object." (RIK uses 409 for it).
           const recordUnavailable = upstreamNotFound && method === "GET" && /^\/[a-z_]+\/\d+$/.test(path);
+          if (periodLocked) {
+            const date = writeBodyDate(body);
+            const closed = `the financial year containing ${date ?? "this entry's date"} is closed in e-arveldaja; book the correction in the open period`;
+            throw new HttpError(`${errorMessage} (${closed})`, response.status, method, path, {
+              upstream_detail: upstreamDetail,
+              recovery_hint: `RIK refused the write because ${closed} (for example on the first day of the open financial year, describing what it corrects). ` +
+                "Do not retry with the same date, and do not reopen the closed year from here.",
+            });
+          }
           throw new HttpError(recordUnavailable
             ? `${errorMessage} (record not available: deleted, or not found for this company)`
             : errorMessage, response.status, method, path, {

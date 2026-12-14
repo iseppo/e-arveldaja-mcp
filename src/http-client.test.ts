@@ -370,6 +370,29 @@ describe("HttpClient", () => {
     }
   });
 
+  describe("409 \"period locked\" names the closed financial year (review R1-T2)", () => {
+    async function rejectLocked(call: (client: HttpClient) => Promise<unknown>): Promise<HttpError> {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ code: 409, messages: ["Period locked"] }), {
+        status: 409, headers: { "content-type": "application/json" },
+      })));
+      const error = await call(new HttpClient(config)).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(HttpError);
+      return error as HttpError;
+    }
+
+    it("a dated write names the date and the open-period fix", async () => {
+      const e = await rejectLocked(client => client.post("/journals", { effective_date: "2025-12-31", postings: [] }));
+      expect(e.status).toBe(409);
+      expect(e.message).toContain("the financial year containing 2025-12-31 is closed in e-arveldaja; book the correction in the open period");
+      expect(e.recovery_hint).toContain("Do not retry with the same date");
+    });
+
+    it("an undated write (register) still says the year is closed", async () => {
+      const e = await rejectLocked(client => client.patch("/transactions/5/register", [{ related_table: "accounts", related_id: 1, amount: 1 }]));
+      expect(e.message).toContain("the financial year containing this entry's date is closed in e-arveldaja");
+    });
+  });
+
   describe("409 \"No such object.\" is flagged as upstream not-found (F7)", () => {
     async function rejectWith(
       method: "DELETE" | "PATCH" | "GET",
