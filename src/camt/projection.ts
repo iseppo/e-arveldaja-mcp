@@ -247,10 +247,18 @@ function confirmedBookingOf(
 
 /**
  * A quiet cross-source skip that must still be reviewed: the closing balance
- * was not verified to reconcile (no comparison, or outside the tolerance).
+ * was not verified to reconcile to the cent (no comparison, or any
+ * difference, even one within the balance check's tolerance).
  */
 export function isQuietSkipNeedingReview(row: CamtSkippedRow, balance: StatementBalanceCheckResult | undefined): boolean {
-  return row.quiet_cross_source === true && balance?.check?.within_tolerance !== true;
+  const check = balance?.check;
+  return row.quiet_cross_source === true && !(check?.within_tolerance === true && Math.round(check.difference * 100) === 0);
+}
+
+/** The dates of the rows an entry is held against (the entry's own date when they share it or have no id yet). */
+function heldRowDates(entry: ParsedCamtEntry, ids: readonly number[], ledgerById: ReadonlyMap<number | undefined, Transaction>): string {
+  const dates = [...new Set(ids.map(id => ledgerById.get(id)?.date).filter((date): date is string => date !== undefined))].sort();
+  return dates.length === 0 || (dates.length === 1 && dates[0] === entry.date) ? entry.date : dates.join(" or ");
 }
 
 /** The direction and counterparty a held new row shows in the review list. */
@@ -541,7 +549,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         ...heldRowParty(entry),
         duplicate_transaction_ids: ambiguity.ids,
         reason: ambiguity.kind === "possible_duplicate"
-          ? `The books already hold a row of ${entry.date} with this amount and direction (transaction ${list || "without an id yet"}) that no statement row was matched to. ` +
+          ? `The books already hold a row of ${heldRowDates(entry, ambiguity.ids, ledgerById)} with this amount and direction (transaction ${list || "without an id yet"}) that no statement row was matched to. ` +
             "It may be this movement imported from the other statement source, so this row was not created, whatever the closing balance. " +
             "Compare it with the bank statement; if it is a separate payment, create it by hand."
           : ambiguity.kind === "after_close"

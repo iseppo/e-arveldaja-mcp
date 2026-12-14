@@ -399,6 +399,37 @@ export function findCrossSourceMatches(input: {
       if (entries.length === 1 && statementKeyCounts.get(movementKey(entry)) === 1 && rowSource(row) !== source) quiet.push([entry, row]);
     });
   }
+  // The two sources can date one movement on different days. A booked row
+  // no match accounted for, within the settlement window of two or more
+  // unproven entries of its amount, direction and currency on different days,
+  // may be any of them: when one of them would otherwise be created, every
+  // one is held against it (fail closed), with the group stage's source rule
+  // (a CAMT entry only against LHV-source rows). Entries each absorbed by a
+  // row of their own day create nothing and stay as they are.
+  const claimants = new Map<number, ParsedCamtEntry[]>();
+  const unheld = new Set(input.entries.filter(entry => !ambiguous.has(entry)));
+  for (const entry of input.entries) {
+    if (entry.duplicate || entry.hold !== undefined || matches.has(entry)) continue;
+    for (const row of input.ledger) {
+      if (!isLiveRow(row, input.dimension) || accounted.has(row.id)) continue;
+      if (centsKey(row.amount) !== centsKey(entry.amount) || (row.cl_currencies_id ?? "EUR") !== entry.currency) continue;
+      if (!withinSettlementWindow(row.date, entry.date)) continue;
+      if (entry.source !== "lhv" && rowSource(row) !== "lhv") continue;
+      const signed = signedBankTransactionDirection(row);
+      if (signed !== undefined && (signed === "incoming" ? "CRDT" : "DBIT") !== entry.direction) continue;
+      claimants.set(row.id, [...claimants.get(row.id) ?? [], entry]);
+    }
+  }
+  for (const [id, entries] of claimants) {
+    if (entries.length < 2 || new Set(entries.map(entry => entry.date)).size < 2 || !entries.some(entry => unheld.has(entry))) continue;
+    for (const entry of entries) {
+      const prior = ambiguous.get(entry);
+      if (prior !== undefined && prior.kind !== "possible_duplicate" && prior.kind !== "opposite_replays") continue;
+      const held = prior?.kind === "possible_duplicate" ? [...prior.ids, id] : [id];
+      ambiguous.set(entry, { ids: [...new Set(held)].sort((left, right) => left - right), kind: "possible_duplicate" });
+    }
+    for (let index = quiet.length - 1; index >= 0; index--) if (entries.includes(quiet[index]![0])) quiet.splice(index, 1);
+  }
   // A quiet skip only for a row no other entry's review names.
   for (const [entry, row] of quiet) {
     if (row.id === undefined) continue;

@@ -35,7 +35,9 @@ import { HttpError } from "../http-client.js";
 import { renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
 import { resetPendingCamtWritesForTests } from "./pending-writes.js";
+import { isQuietSkipNeedingReview } from "./projection.js";
 import type { CamtSkippedRow } from "./types.js";
+import type { StatementBalanceCheck } from "../statement-balance-check.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -1469,5 +1471,49 @@ describe("a row another review names is never dropped from its key (review R2-L1
       expect(out.skipped.map(row => [row.skip_code, row.duplicate_transaction_ids])).toEqual(skipped);
       expect(out.skipped.some(row => row.quiet_cross_source === true)).toBe(false);
     });
+  });
+});
+
+describe("one booked row near two same-amount movements on different days (review R3-L1)", () => {
+  it("a CAMT row dated a day before its MCP twin is not quietly absorbed by another, missing same-amount movement: both are held", async () => {
+    const env = setup();
+    // B: BookgDt 2026-03-10, no ValDt; the LHV MCP dates it 2026-03-11 (Tallinn), as in "dates differ between the sources".
+    const b: CrossSourceMovement = { id: 951, dtime: "2026-03-10T22:30:00Z", amount: -15, text: "Synthetic late payment", counterparty: SUPPLIER };
+    const first = await env.importOnce(env.camtFor([{ ...movementAsCamtEntry(b), date: "2026-03-10", dtime: undefined }], "2026-03-10", "2026-03-11", [b]));
+    expect(first.created).toBe(1);
+    env.ledger[0]!.status = "CONFIRMED";
+    env.api.journals.listAllWithPostings.mockResolvedValue([
+      { id: 801, effective_date: "2026-03-10", registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: 9001, document_number: null,
+        postings: [{ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount: 15, base_amount: 15, cl_currencies_id: "EUR", is_deleted: false }] },
+    ]);
+    // A: a separate 15.00 payment to the same supplier on 2026-03-10 that the books lack.
+    const a: CrossSourceMovement = { id: 952, dtime: "2026-03-10T09:00:00Z", amount: -15, text: "Synthetic second payment", counterparty: SUPPLIER };
+    const out = await env.importOnce(env.lhvOf(PERIOD_10_11, a, b), PERIOD_10_11);
+    expect(out.created).toBe(0);
+    expect(out.skipped.map(row => [row.date, row.skip_code, row.duplicate_transaction_ids, row.quiet_cross_source]))
+      .toEqual([["2026-03-10", "cross_source_possible_duplicate", [9001], undefined], ["2026-03-11", "cross_source_possible_duplicate", [9001], undefined]]);
+    // The reason names the held row's own date when it differs from the entry's.
+    expect(out.skipped[1]!.reason).toContain("a row of 2026-03-10 ");
+    expect(env.ledger.map(row => String(row.description).split("\n")[0])).toEqual(["Synthetic late payment"]);
+    const needsReview = (await env.dryRun(env.lhvOf(PERIOD_10_11, a, b), PERIOD_10_11)).payload.result.workflow.needs_review;
+    expect(needsReview.map((row: { date: string; skip_code: string; duplicate_transaction_ids: number[] }) => [row.date, row.skip_code, row.duplicate_transaction_ids]))
+      .toEqual([["2026-03-10", "cross_source_possible_duplicate", [9001]], ["2026-03-11", "cross_source_possible_duplicate", [9001]]]);
+  });
+});
+
+describe("a quiet cross-source skip is released only by an exact closing balance (review R3-M1)", () => {
+  const quiet = { date: "2026-03-10", amount: 15, skip_code: "cross_source_ambiguous", quiet_cross_source: true } as CamtSkippedRow;
+  const balance = (difference: number, within_tolerance: boolean | null) =>
+    ({ check: { difference, within_tolerance } as StatementBalanceCheck, persisted: false, notes: [] });
+
+  it("a difference within the balance check's tolerance still needs review", () => {
+    expect(isQuietSkipNeedingReview(quiet, balance(0.05, true))).toBe(true);
+    expect(isQuietSkipNeedingReview(quiet, balance(-0.01, true))).toBe(true);
+  });
+
+  it("an exact match releases it; a missing or failed comparison does not", () => {
+    expect(isQuietSkipNeedingReview(quiet, balance(0, true))).toBe(false);
+    expect(isQuietSkipNeedingReview(quiet, balance(0, null))).toBe(true);
+    expect(isQuietSkipNeedingReview(quiet, undefined)).toBe(true);
   });
 });

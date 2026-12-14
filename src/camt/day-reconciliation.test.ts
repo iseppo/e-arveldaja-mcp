@@ -26,3 +26,40 @@ describe("findCrossSourceMatches: rows another review names (review R2-L1)", () 
     expect(outcomes([alice, bob], [january, bobBooked])).toEqual(["after_close", "possible_duplicate"]);
   });
 });
+
+describe("findCrossSourceMatches: one booked row within the window of two entries on different days (review R3-L1)", () => {
+  const b = lhvEntry({ date: "2026-11-01", amount: 100, direction: "DBIT", counterparty_name: "Mari Maasikas", description: "rent part 1", settlement_time: "2026-11-01T23:10:00+02:00" });
+  const a = lhvEntry({ date: "2026-11-02", amount: 100, direction: "DBIT", counterparty_name: "Mari Maasikas", description: "rent part 2", settlement_time: "2026-11-02T15:00:00+02:00" });
+  const run = (entries: ParsedCamtEntry[], ledger: Transaction[]) =>
+    findCrossSourceMatches({ entries, ledger, dimension: DIMENSION, consumed: new Set(), closingDate: "2026-11-30" });
+
+  it("holds both entries against the row and absorbs neither quietly", () => {
+    // R, booked on 11-02 (the CAMT booking date), is movement B (LHV settlement 11-01); A of 11-02 is missing.
+    const r = camtRow({ id: 11, date: "2026-11-02", amount: 100, direction: "DBIT", text: "rent part 1", bank_account_name: "Mari Maasikas" });
+    const result = run([b, a], [r]);
+    for (const entry of [b, a]) {
+      expect(result.matches.has(entry)).toBe(false);
+      expect(result.ambiguous.get(entry)).toEqual({ ids: [11], kind: "possible_duplicate" });
+    }
+  });
+
+  it("a CAMT entry is held only against LHV-source rows", () => {
+    const camtB = { ...b, source: "camt" } as ParsedCamtEntry;
+    const camtA = { ...a, source: "camt" } as ParsedCamtEntry;
+    const r = camtRow({ id: 11, date: "2026-11-02", amount: 100, direction: "DBIT", text: "rent part 1", bank_account_name: "Mari Maasikas" });
+    expect(run([camtB, camtA], [r]).ambiguous.size).toBe(0);
+  });
+
+  it("entries each absorbed by a row of their own day are not held against each other's row", () => {
+    const r1 = camtRow({ id: 11, date: "2026-11-01", amount: 100, direction: "DBIT", text: "rent part 1", bank_account_name: "Mari Maasikas" });
+    const r2 = camtRow({ id: 12, date: "2026-11-02", amount: 100, direction: "DBIT", text: "rent part 2", bank_account_name: "Mari Maasikas" });
+    const result = run([b, a], [r1, r2]);
+    expect(result.ambiguous.get(b)).toEqual({ ids: [11], kind: "possible_duplicate", identity_agreed: true });
+    expect(result.ambiguous.get(a)).toEqual({ ids: [12], kind: "possible_duplicate", identity_agreed: true });
+  });
+
+  it("a lone entry on another day than the row is not held by this rule", () => {
+    const r = camtRow({ id: 11, date: "2026-11-02", amount: 100, direction: "DBIT", text: "rent part 1", bank_account_name: "Mari Maasikas" });
+    expect(run([b], [r]).ambiguous.has(b)).toBe(false);
+  });
+});
