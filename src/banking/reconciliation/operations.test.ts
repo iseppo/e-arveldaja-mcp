@@ -1305,6 +1305,18 @@ describe("exchange-difference line on a EUR payment of a foreign invoice", () =>
       expect(suggest.value.matches[0]!.manual_review_required).toMatch(/fx_difference_review.*differs from the ECB rate 1\.05/s);
     });
 
+    it("executes a plan whose dry run carried the ECB note on a held row (no plan_drift)", async () => {
+      vi.stubGlobal("fetch", wiseEcbFetch({ USD: "1.0500" }));
+      const { api, operations } = setupFx(19.60);
+      const args = { minConfidence: undefined, blockOnDuplicate: undefined };
+      const dry = await operations.prepareExactConfirm(args);
+      if (!dry.ok) throw new Error("prepare failed");
+      expect(dry.value.projection.skipped[0]?.reason).toContain("differs from the ECB rate");
+      const outcome = await operations.executeExactConfirm({ ...args, planHandle: dry.value.planHandle });
+      expect(outcome.ok).toBe(true);
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+    });
+
     it("notes a skipped check and still holds when the ECB is unreachable", async () => {
       const { api, operations } = setupFx(19.60);
       // Another date than above: the module ECB cache holds final rates.

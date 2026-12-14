@@ -102,6 +102,9 @@ it("never proposes a foreign-invoice fix and keeps the EUR ambiguity checks", ()
   const eur = { ...exact, cl_currencies_id: "EUR", gross_price: 8 };
   expect(matches(eur)).toEqual([]);
   expect(matches(eur, { ...eur, id: 2, gross_price: 8.05 })).toEqual([[1, "ambiguous_skipped"], [2, "ambiguous_skipped"]]);
+  // The same Wise row also pays the foreign invoice exactly (a note): the EUR fix is ambiguous.
+  expect(matches({ ...eur, id: 2, gross_price: 8.05 })).toEqual([[2, "advisory"]]);
+  expect(matches(exact, { ...eur, id: 2, gross_price: 8.05 })).toEqual([[2, "ambiguous_skipped"]]);
   expect(notes({ ...exact, gross_price: 10.01, base_gross_price: 9 })).toEqual([]);
   expect(matches({ ...exact, base_gross_price: 8.01 })).toEqual([]);
   expect(matches({ ...exact, currency_rate: 1.250001 })).toEqual([]);

@@ -199,7 +199,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         });
       }
 
-      return withPurchaseInvoiceLock(api, async () => {
+      const created = await withPurchaseInvoiceLock(api, async () => {
       const invoiceData: CreatePurchaseInvoiceData = {
         clients_id: params.clients_id,
         client_name,
@@ -225,7 +225,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         grossPrice: params.gross_price, invoiceDate: params.create_date, currency: currencyCode, zeroGrossIsValue: true,
       });
       const duplicateRefusal = purchaseIntakeDuplicateRefusal(duplicates, params.allow_duplicate_invoice_number);
-      if (duplicateRefusal) return toolError(duplicateRefusal satisfies PurchaseInvoiceDuplicateRefusalPayload);
+      if (duplicateRefusal) return { refusal: toolError(duplicateRefusal satisfies PurchaseInvoiceDuplicateRefusalPayload) };
       const overrideIds = duplicates.invoiceIds;
       const result = await createWithFollowUpAudit(api.purchaseInvoices, "create_purchase_invoice",
         invoiceData,
@@ -245,7 +245,12 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
           ...(overrideIds.length > 0 ? { duplicate_override_invoice_ids: overrideIds } : {}),
         },
       });
-      // Advisory only, after the create: a rate off the ECB rate is reported, never refused.
+      return { result, overrideIds };
+      });
+      if ("refusal" in created) return created.refusal;
+      const { result, overrideIds } = created;
+      // Advisory only, after the create and outside the intake lock (an ECB
+      // fetch must not hold up other intakes): a rate off ECB is reported, never refused.
       const ecbFields = ecbRateCheckFields(await checkInvoiceEcbRate(creationRateCheckInput({
         currency: currencyCode, currency_rate: params.currency_rate, date: params.create_date,
         gross_price: params.gross_price, vat_price: params.vat_price,
@@ -259,7 +264,6 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         message: `Created purchase invoice "${params.number}" from ${client_name}.`,
         raw: result,
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
-      });
       });
     });
 

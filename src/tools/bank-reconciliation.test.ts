@@ -4707,6 +4707,14 @@ describe("exact-match confirm duplicate-posting guard", () => {
     expect(excluded.result.errors).toEqual([expect.objectContaining({ transaction_id: matchingTx.id + 1000, reason: expect.stringMatching(/^transaction_not_pending:/) })]);
   });
 
+  it.each(["inter_account_dry_run", "execute_inter_account"])("merged tool refuses transaction_ids in mode %s", async mode => {
+    const { handler: merged, api } = setupGuardAutoConfirm({ journals: [], toolName: "reconcile_bank_transactions" });
+    const result = await merged({ mode, transaction_ids: [matchingTx.id], plan_handle: "x" });
+    expect((result as { isError?: boolean }).isError).toBe(true);
+    expect(result.content[0]!.text).toContain("invalid_arguments");
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
   // Another statement row of the same bank (transaction 2, LHV-REF-1) already
   // registered the same 100 € inflow; the matched row carries LHV-REF-2.
   const otherRowRegistration = { ...duplicateJournal, document_number: null, operation_type: "TRANSACTION", operations_id: 2 };

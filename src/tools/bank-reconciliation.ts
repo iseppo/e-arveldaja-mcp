@@ -3,6 +3,7 @@ import { takeLhvMcpTip, type LhvMcpTip } from "../lhv/lhv-tip.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson } from "../mcp-json.js";
+import { toolError } from "../tool-error.js";
 import { getToolExposureConfig, type ToolExposureConfig } from "../config.js";
 import { isGranularTool } from "../tool-catalog.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -290,6 +291,13 @@ export function registerBankReconciliationTools(
       const selectedMode = mode ?? "suggest";
       const transactionIds = transaction_ids;
       const idsArg = transaction_ids !== undefined ? { transaction_ids } : {};
+      if (transaction_ids !== undefined && (selectedMode === "inter_account_dry_run" || selectedMode === "execute_inter_account")) {
+        return toolError({
+          error_code: "invalid_arguments",
+          error: `transaction_ids applies only to mode='suggest', 'dry_run_auto_confirm' and 'execute_auto_confirm', not to mode='${selectedMode}'.`,
+          note: "Nothing was written.",
+        });
+      }
 
       // Guided surface: emit the token-lean compact operation summary and return
       // early. Rich domain failures still surface as the full non-mutating error

@@ -46,9 +46,11 @@ export function decideWiseInvoiceFixes(
     const counterpartyKey = normalizeWiseCompanyName(counterparty);
     if (!counterpartyKey) continue;
     const date = wiseRowDate(row);
-    const targetCurrency = normalizeWiseCurrency(row.targetCurrency);
+    // A fileless Wise activity row is booked in EUR; its owner-reviewed
+    // foreign amount (reviewedFx) is what the supplier invoice states.
+    const targetCurrency = row.reviewedFx ? row.reviewedFx.currency : normalizeWiseCurrency(row.targetCurrency);
     const sourceCurrency = normalizeWiseCurrency(row.sourceCurrency);
-    const targetAmount = row.targetAmount;
+    const targetAmount = row.reviewedFx ? Number(row.reviewedFx.amount) : row.targetAmount;
     const sourceAmount = row.sourceAmount; // EUR (after fees) for OUT rows
     const isForeignCardPayment = sourceCurrency === "EUR" && targetCurrency !== "EUR" && targetAmount > 0 && sourceAmount > 0;
 
@@ -130,8 +132,12 @@ export function decideWiseInvoiceFixes(
       byId.set(id, matches);
     }
   }
+  // A Wise row that also exactly pays a foreign invoice (noted, never
+  // corrected) is another candidate for that row: the EUR fix is ambiguous.
+  const notedWiseIds = new Set(foreignInvoiceNotes.map(note => note.wise_id));
   for (const fix of invoiceFixCandidates) {
-    const unique = byId.get(fix.wise_id)?.length === 1 && byId.get(fix.invoice_id)?.length === 1;
+    const unique = byId.get(fix.wise_id)?.length === 1 && byId.get(fix.invoice_id)?.length === 1 &&
+      !notedWiseIds.has(fix.wise_id);
     fix.result = unique ? "advisory" : "ambiguous_skipped";
   }
 

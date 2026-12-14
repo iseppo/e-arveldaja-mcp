@@ -18,6 +18,15 @@
 
 **Small currency residuals no longer change the invoice.** When a foreign-currency purchase invoice is left a few cents open after payment (less than 0.10 EUR), the currency rounding tool now books the difference as an exchange gain or loss, the same way it already did for 0.10-1.00 EUR. The invoice keeps its ECB rate and amounts. The old fix, which changed the invoice's rate so it matches the euros paid (and so moved its expense and VAT base by those cents), is still available, but only for invoices you name yourself after seeing both options in the preview.
 
+### Fixed (review of the ECB rate check and FX line follow-ups)
+
+- **No `plan_drift` from the ECB note.** The ECB sentence on an `fx_difference_review` hold is now added after the exact-match plan is issued, so the fingerprint (which reads skipped reasons) matches the fresh execute scan. Before, every dry run with a held foreign purchase row produced a plan that could not execute.
+- **`transaction_ids` refused in the inter-account modes.** `reconcile_bank_transactions` mode `inter_account_dry_run` / `execute_inter_account` with `transaction_ids` returns `invalid_arguments` instead of ignoring it.
+- **Wise EUR legacy fix ambiguity.** A Wise row that also pays a foreign invoice exactly (a `foreign_invoice_notes` entry) makes an `eur_legacy_autofix` candidate on the same row `ambiguous_skipped`.
+- **Fileless Wise card payments get the FX note.** `decideWiseInvoiceFixes` reads an activity row's owner-reviewed foreign amount (`reviewedFx`), so a reviewed EUR-funded card payment of a foreign invoice's exact amount now shows `wise_foreign_invoice_fx_at_reconciliation` like the CSV path.
+- **ECB latency.** `create_purchase_invoice` runs the advisory ECB check after releasing the purchase-intake lock; reconciliation suggest and dry run ask an unreachable ECB once per currency and date per call (`failedLookups`).
+- `negative_distribution_row` guidance names purchase and sale invoices; `workflows/import-wise.md` condensed without dropping rules: the generated command is now about 1.4 KB under the 64k prompt limit (was 84 characters).
+
 ### Changed (currency rounding residuals below 0.10 EUR, owner decision 2026-12-14)
 
 - **`reconcile_currency_rounding` default.** A foreign PARTIALLY_PAID residual below 0.10 EUR is now an `fx_difference` candidate (FX journal on the settlement date, D/C liability vs the FX account, `FX:{invoice_id}` duplicate guard), not an in-place `small_rounding` PATCH. `currency_rate` and the `base_*` amounts stay unchanged.

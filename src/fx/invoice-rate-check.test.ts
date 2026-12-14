@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { wiseEcbDeps, wiseEcbFetch } from "../__fixtures__/wise-ecb.js";
 import { checkInvoiceEcbRate, ecbRateCheckFields, ecbRateHoldNote, ECB_RATE_RELATIVE_TOLERANCE } from "./invoice-rate-check.js";
 
@@ -52,6 +52,18 @@ describe("ECB rate check of a foreign-currency purchase invoice", () => {
     expect(ecbRateCheckFields(check)).toEqual({ ecb_rate_note: expect.stringMatching(/ECB rate check skipped.*could not be fetched.*currency_rate 1 for a USD invoice/s) });
     const noFinal = await checkInvoiceEcbRate(usdInvoice(1.16, "2099-01-01"), wiseEcbDeps());
     expect(noFinal).toEqual({ status: "unavailable", note: expect.stringContaining("no final ECB rate exists yet for 2099-01-01") });
+  });
+
+  it("asks an unreachable ECB once per currency and date within one call (failedLookups)", async () => {
+    const fetch = vi.fn(wiseEcbFetch({ USD: null }));
+    const deps = { ...wiseEcbDeps(fetch), failedLookups: new Map() };
+    const first = await checkInvoiceEcbRate(usdInvoice(1.1), deps);
+    const calls = fetch.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+    const second = await checkInvoiceEcbRate({ ...usdInvoice(1.2), gross_price: 50 }, deps);
+    expect(fetch.mock.calls.length).toBe(calls);
+    expect(first?.status).toBe("unavailable");
+    expect(second?.status).toBe("unavailable");
   });
 
   it("does not apply to EUR invoices or invoices without a rate", async () => {

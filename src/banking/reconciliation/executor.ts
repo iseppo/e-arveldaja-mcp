@@ -101,6 +101,7 @@ import {
 import { exactMatchReviewCommands } from "./presenter.js";
 import type { PlanExecutionReport } from "../../plan-execution.js";
 import { ecbRateHoldNote, type InvoiceRateCheckInput } from "../../fx/invoice-rate-check.js";
+import type { FxOutcome } from "../../fx/ecb-rates.js";
 import type {
   BlockedDuplicateSuspect,
   ExactConfirmExecution,
@@ -277,6 +278,8 @@ export async function runSuggestMatches(
   let matchedDateFrom: string | undefined;
   let matchedDateTo: string | undefined;
 
+  // One ECB attempt per currency and date in this call when the ECB is unreachable.
+  const ecbDeps = { failedLookups: new Map<string, FxOutcome>() };
   for (const tx of evaluated) {
     const candidates: MatchCandidate[] = [];
     // Invoice date per candidate, for the tie-break below (not part of the payload).
@@ -487,7 +490,7 @@ export async function runSuggestMatches(
             : plan.kind === "hold" ? plan.reason
             : `it needs a ${plan.difference.toFixed(2)} EUR exchange-${plan.direction} line (exchange difference incl. Wise fee) and ${fxAccount?.problem ?? "the FX account could not be read"}`;
           // Advisory: does the invoice's own rate agree with ECB? Never changes the hold.
-          const ecbNote = invoice !== undefined ? await ecbRateHoldNote(invoiceRateCheckInput(invoice)) : undefined;
+          const ecbNote = invoice !== undefined ? await ecbRateHoldNote(invoiceRateCheckInput(invoice), ecbDeps) : undefined;
           if (ecbNote !== undefined) fxHold = `${fxHold} ${ecbNote}`;
         }
       }
@@ -1009,7 +1012,7 @@ async function loadExactMatchProjection(
   api: ApiContext,
   input: ExactConfirmInput,
   opts?: { fresh?: boolean },
-): Promise<{ projection: ExactMatchProjection; threshold: number }> {
+): Promise<{ projection: ExactMatchProjection; threshold: number; purchases: readonly PurchaseInvoice[] }> {
   const threshold = input.minConfidence ?? EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE;
   if (opts?.fresh) {
     // Execute: this projection gates confirms, so bypass the 120 s cache — an
@@ -1031,7 +1034,7 @@ async function loadExactMatchProjection(
   if (total === 0) {
     const projection = computeExactMatchProjection([], [], [], threshold);
     if (input.transactionIds !== undefined) limitProjectionToTransactions(projection, input.transactionIds, []);
-    return { projection, threshold };
+    return { projection, threshold, purchases: [] };
   }
 
   // Same fail-closed decode as the read-only suggest path above. A raw read is
@@ -1057,10 +1060,7 @@ async function loadExactMatchProjection(
   const projection = computeExactMatchProjection(unconfirmed, openSales, openPurchases, threshold, allPurchases, allSales, fxAccount);
   if (input.transactionIds !== undefined) limitProjectionToTransactions(projection, input.transactionIds, unconfirmed);
   await enrichExactMatchProjectionWithDuplicateGuard(api, projection, input.blockOnDuplicate === true, allTx, unconfirmed);
-  // Dry run only (execute never fetches): a held foreign invoice says whether
-  // its rate agrees with ECB. Exclusion text only; not in the plan fingerprint.
-  if (!opts?.fresh) await annotateFxReviewsWithEcb(projection, allPurchases);
-  return { projection, threshold };
+  return { projection, threshold, purchases: allPurchases };
 }
 
 /**
@@ -1097,10 +1097,11 @@ function invoiceRateCheckInput(invoice: PurchaseInvoice): InvoiceRateCheckInput 
 const FX_REVIEW_PURCHASE = /^fx_difference_review: purchase_invoice #(\d+) /;
 
 async function annotateFxReviewsWithEcb(projection: ExactMatchProjection, purchases: readonly PurchaseInvoice[]): Promise<void> {
+  const ecbDeps = { failedLookups: new Map<string, FxOutcome>() };
   for (const row of projection.skipped) {
     const id = FX_REVIEW_PURCHASE.exec(row.reason)?.[1];
     const invoice = id === undefined ? undefined : purchases.find(inv => inv.id === Number(id));
-    const note = invoice === undefined ? undefined : await ecbRateHoldNote(invoiceRateCheckInput(invoice));
+    const note = invoice === undefined ? undefined : await ecbRateHoldNote(invoiceRateCheckInput(invoice), ecbDeps);
     if (note !== undefined) row.reason = `${row.reason} ${note}`;
   }
 }
@@ -1133,8 +1134,12 @@ export async function prepareExactConfirm(
   runtimeSafetyContext: RuntimeSafetyContext,
   input: ExactConfirmInput,
 ): Promise<ExactConfirmPreview> {
-  const { projection, threshold } = await loadExactMatchProjection(api, input);
+  const { projection, threshold, purchases } = await loadExactMatchProjection(api, input);
   const planHandle = issueExactMatchPlan(runtimeSafetyContext, projection, threshold, input.blockOnDuplicate === true, input.transactionIds);
+  // Dry run only, after the plan is issued: the fingerprint reads skipped
+  // reasons, and execute (fresh, no ECB fetch) must reproduce them exactly.
+  // A held foreign invoice then says whether its rate agrees with ECB.
+  await annotateFxReviewsWithEcb(projection, purchases);
   return { projection, planHandle, threshold };
 }
 

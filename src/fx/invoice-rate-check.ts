@@ -1,5 +1,5 @@
 import { quotedEuroAmount, roundMoney } from "../money.js";
-import { resolveEcbRate, type EcbRateDeps } from "./ecb-rates.js";
+import { resolveEcbRate, type EcbRateDeps, type FxOutcome } from "./ecb-rates.js";
 
 /**
  * Advisory ECB check of a foreign-currency purchase invoice's currency_rate
@@ -53,6 +53,13 @@ export interface EcbRateDeviation {
   message: string;
 }
 
+/**
+ * ECB dependencies plus an optional per-call memo of failed lookups
+ * (currency:date): an unreachable ECB is asked once per call, not once per
+ * invoice. Successful rates are already cached by resolveEcbRate.
+ */
+export type RateCheckDeps = EcbRateDeps & { failedLookups?: Map<string, FxOutcome> };
+
 export type InvoiceEcbRateCheck =
   | { status: "matches"; ecb_rate: number; ecb_rate_date: string }
   | { status: "deviates"; finding: EcbRateDeviation }
@@ -70,12 +77,14 @@ function eurAt(amount: number | null | undefined, rate: number, stored?: number 
  * The check, or `undefined` when it does not apply (EUR invoice, no positive
  * rate, no strict date or no gross).
  */
-export async function checkInvoiceEcbRate(input: InvoiceRateCheckInput, deps: EcbRateDeps = {}): Promise<InvoiceEcbRateCheck | undefined> {
+export async function checkInvoiceEcbRate(input: InvoiceRateCheckInput, deps: RateCheckDeps = {}): Promise<InvoiceEcbRateCheck | undefined> {
   const currency = (input.currency ?? "EUR").trim().toUpperCase();
   const rate = input.currency_rate;
   const date = input.date?.slice(0, 10);
   if (currency === "EUR" || !finite(rate) || rate <= 0 || !date || !finite(input.gross_price)) return undefined;
-  const outcome = await resolveEcbRate(currency, date, deps);
+  const lookupKey = `${currency}:${date}`;
+  const outcome = deps.failedLookups?.get(lookupKey) ?? await resolveEcbRate(currency, date, deps);
+  if (!outcome.ok) deps.failedLookups?.set(lookupKey, outcome);
   if (!outcome.ok) {
     const why = outcome.code === "ecb_rate_not_final" ? `no final ECB rate exists yet for ${date}` : "the ECB rate could not be fetched";
     const one = rate === 1 ? ` Note: currency_rate 1 for a ${currency} invoice is almost certainly wrong.` : "";
@@ -129,7 +138,7 @@ export async function checkInvoiceEcbRate(input: InvoiceRateCheckInput, deps: Ec
 }
 
 /** One sentence for a reconciliation fx_difference_review hold: does the invoice's rate agree with ECB? */
-export async function ecbRateHoldNote(input: InvoiceRateCheckInput, deps: EcbRateDeps = {}): Promise<string | undefined> {
+export async function ecbRateHoldNote(input: InvoiceRateCheckInput, deps: RateCheckDeps = {}): Promise<string | undefined> {
   const check = await checkInvoiceEcbRate(input, deps);
   if (check === undefined) return undefined;
   if (check.status === "unavailable") return check.note;

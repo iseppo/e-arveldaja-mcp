@@ -146,6 +146,23 @@ describe("WiseOperations", () => {
     expect(api.transactions.create).not.toHaveBeenCalled();
   });
 
+  it("notes a foreign invoice paid exactly by a reviewed fileless card payment (FX at reconciliation)", async () => {
+    const { api, operations } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    const invoice = { id: 61, number: "USD-61", client_name: "Vendor AS", create_date: "2026-03-01", status: "CONFIRMED",
+      cl_currencies_id: "USD", gross_price: 20, base_gross_price: 18.52, currency_rate: 1.0799 };
+    Object.assign(api, { purchaseInvoices: { listAll: vi.fn().mockResolvedValue([invoice]) } });
+    const input = reviewedInput("CARD_TRANSACTION-201", 18.64);
+    Object.assign(input.reviewedActivity.rows[0]!, { reviewedFx: { currency: "USD", amount: "20.00" } });
+    const dry = await operations.prepare(input);
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.foreignInvoiceNotes).toEqual([expect.objectContaining({
+      wise_id: "CARD_TRANSACTION-201", invoice_id: 61,
+      message: expect.stringContaining("foreign_amount_exact"),
+    })]);
+    expect(dry.value.invoiceFixCandidates).toEqual([]);
+  });
+
   it("binds independently reviewed activity to a single-use EUR draft without confirming", async () => {
     const { api, operations } = setup();
     api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });

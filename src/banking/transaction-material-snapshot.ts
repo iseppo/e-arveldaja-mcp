@@ -227,7 +227,7 @@ export class TransactionMaterialDriftError extends Error {
     super(`Transaction ${transaction_id} material changed before registration; obtain a fresh review.`);
     this.name = "TransactionMaterialDriftError";
     if (changed_fields.includes("negative_distribution_row")) {
-      this.next_action = "A negative distribution row next to an invoice is allowed only for the reviewed exchange-difference settlement of a foreign-currency purchase invoice, "
+      this.next_action = "A negative distribution row next to a purchase or sale invoice is allowed only for the reviewed exchange-difference settlement of a foreign-currency purchase invoice, "
         + "which bank reconciliation books itself (reconcile_bank_transactions, mode dry_run_auto_confirm then execute_auto_confirm, rule foreign_amount_exact; "
         + "transaction_ids limits it to this payment). Otherwise confirm with positive rows only.";
     }
