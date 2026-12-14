@@ -944,15 +944,18 @@ describe("possible duplicates are absorbed by identity (review R1-L1, R1-L2)", (
     expect(out.skipped[0]!.reason).toContain("entered without a statement marker");
   });
 
-  it("a row another entry's key ambiguity names is not absorbed again: the genuinely missing row is created", async () => {
+  it("a row another entry's key ambiguity names holds every entry of its key (fail closed, R2-L1)", async () => {
     const env = await bookedBrokerReceipt();
     // The twin carries the reference the CAMT row stored (key ambiguity), and a second, genuinely missing 500 receipt.
     const twin = { ...r500, reference: "HX1304E2E" };
     const missing: CrossSourceMovement = { id: 1306, dtime: "2026-12-01T14:00:00Z", amount: 500, text: "Synthetic other receipt", counterparty: BUYER };
     const out = await env.importOnce(env.lhvOf(PERIOD, twin, missing), PERIOD);
-    expect(out.created).toBe(1);
-    expect(String(env.ledger[1]!.description)).toContain("Synthetic other receipt");
-    expect(out.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_ambiguous", duplicate_transaction_ids: [9001] })]);
+    expect(out.created).toBe(0);
+    expect(env.ledger).toHaveLength(1);
+    expect(out.skipped.map(row => [row.skip_code, row.duplicate_transaction_ids])).toEqual([
+      ["cross_source_ambiguous", [9001]],
+      ["cross_source_possible_duplicate", [9001]],
+    ]);
     expect(out.skipped[0]!.journal_ids).toBeUndefined();
   });
 });
@@ -1293,5 +1296,79 @@ describe("cross-source closing evidence", () => {
     const xml = camt08Xml({ ...DAY_10, closing: 75.5, entries: [movementAsCamtEntry(M1)] })
       .replace(/<FrToDt>.*?<\/FrToDt>/, "");
     expect((await env.importOnce(inline(xml))).created).toBe(1);
+  });
+});
+
+describe("a row another review names is never dropped from its key (review R2-L1)", () => {
+  const ALICE = { name: "Synthetic Alice", iban: "EE441010220000000005" };
+  const BOB = { name: "Synthetic Bob", iban: "EE551010220000000006" };
+  const CAROL = { name: "Synthetic Carol", iban: "EE661010220000000007" };
+
+  it("A: another entry's after-close candidate list names the booked twin; the twin is held, not created again", async () => {
+    const env = setup();
+    // CAMT booked Bob's 500 on 11-21 (its text differs from the LHV text) and Carol's 500 on 12-03.
+    const bobCamt: CrossSourceMovement = { id: 3001, dtime: "2026-11-21T10:00:00Z", amount: 500, text: "BOB INV7", counterparty: BOB };
+    const carol: CrossSourceMovement = { id: 3002, dtime: "2026-12-03T10:00:00Z", amount: 500, text: "Carol December", counterparty: CAROL };
+    expect((await env.importOnce(env.camtFor([bobCamt, carol].map(movementAsCamtEntry), "2026-11-21", "2026-12-03", [bobCamt, carol]))).created).toBe(2);
+    // LHV MCP for 11-21..11-30: Bob's movement with the LHV text, and Alice's 500 on 11-27, missing from the books.
+    const bobLhv: CrossSourceMovement = { ...bobCamt, text: "Bob Synthetic invoice 7 payment" };
+    const alice: CrossSourceMovement = { id: 3003, dtime: "2026-11-27T10:00:00Z", amount: 500, text: "Alice gift", counterparty: ALICE };
+    const period = { from: "2026-11-21", to: "2026-11-30" };
+    const out = await env.importOnce(env.lhvOf(period, bobLhv, alice), period);
+    expect(out.created).toBe(0);
+    expect(env.ledger.filter(row => row.bank_account_name === BOB.name)).toHaveLength(1);
+    expect(out.skipped.map(row => [row.date, row.skip_code, row.duplicate_transaction_ids])).toEqual([
+      ["2026-11-21", "cross_source_possible_duplicate", [9001]],
+      ["2026-11-27", "cross_source_ambiguous", [9001, 9002]],
+    ]);
+    // The missing row is not silent: the closing balance does not reconcile.
+    const dry = JSON.parse(out.dryText) as { result: { statement_balance_check?: { within_tolerance: boolean } } };
+    expect(dry.result.statement_balance_check?.within_tolerance).toBe(false);
+  });
+
+  it("A': the after-close row is the same movement booked a day later; the week-earlier twin is held, not created again", async () => {
+    const env = setup();
+    const SAVINGS = { name: "Synthetic Savings", iban: "EE771010220000000008" };
+    const wk1Camt: CrossSourceMovement = { id: 3201, dtime: "2026-11-23T10:00:00Z", amount: -200, text: "Weekly transfer W48", counterparty: SAVINGS };
+    const wk2Camt: CrossSourceMovement = { id: 3202, dtime: "2026-12-01T00:30:00Z", amount: -200, text: "Weekly transfer W49", counterparty: SAVINGS };
+    expect((await env.importOnce(env.camtFor([wk1Camt, wk2Camt].map(movementAsCamtEntry), "2026-11-23", "2026-12-01", [wk1Camt, wk2Camt]))).created).toBe(2);
+    // LHV MCP dates the second movement on 11-30 (settled before midnight) and uses its own texts.
+    const wk1Lhv: CrossSourceMovement = { ...wk1Camt, text: "SAVINGS W48 standing order" };
+    const wk2Lhv: CrossSourceMovement = { ...wk2Camt, dtime: "2026-11-30T21:30:00Z", text: "SAVINGS W49 standing order" };
+    const period = { from: "2026-11-23", to: "2026-11-30" };
+    const out = await env.importOnce(env.lhvOf(period, wk1Lhv, wk2Lhv), period);
+    expect(out.created).toBe(0);
+    expect(env.ledger).toHaveLength(2);
+    expect(out.skipped.map(row => [row.date, row.skip_code, row.duplicate_transaction_ids])).toEqual([
+      ["2026-11-23", "cross_source_possible_duplicate", [9001]],
+      ["2026-11-30", "cross_source_ambiguous", [9001, 9002]],
+    ]);
+  });
+
+  describe("loose scenarios keep their outcomes", () => {
+    const LANDLORD = { name: "Synthetic Landlord OÜ", iban: "EE881010220000000009" };
+    const period = { from: "2026-11-24", to: "2026-11-24" };
+    it.each([
+      ["rent split, one booked: the exact twin matches, the other part is created", { name: "SYNTHETIC LANDLORD OU", iban: LANDLORD.iban },
+        "Rent Nov part 2", "Rent Nov part 1", "Rent Nov part 2", 1, [[undefined, [9001]]]],
+      ["card x2 same merchant, CAMT text cut before the time: both held", undefined,
+        "(..0000) 2026-11-24 EUROPARK", "(..0000) 2026-11-24 EUROPARK 10:01 TALLINN", "(..0000) 2026-11-24 EUROPARK 15:44 TALLINN", 0,
+        [["cross_source_possible_duplicate", [9001]], ["cross_source_possible_duplicate", [9001]]]],
+      ["card x2 same merchant, CAMT text keeps the time: the agreeing one held, the other created", undefined,
+        "(..0000) 2026-11-24 EUROPARK 15:44", "(..0000) 2026-11-24 EUROPARK 10:01 TALLINN", "(..0000) 2026-11-24 EUROPARK 15:44 TALLINN", 1,
+        [["cross_source_possible_duplicate", [9001]]]],
+    ] as const)("%s", async (name, camtParty, camtText, text1, text2, created, skipped) => {
+      const env = setup();
+      const amount = name.startsWith("rent") ? -600 : -2;
+      const party = name.startsWith("rent") ? LANDLORD : undefined;
+      const bookedCamt: CrossSourceMovement = { id: 3302, dtime: "2026-11-24T13:44:00Z", amount, text: camtText, ...(camtParty ? { counterparty: camtParty } : {}) };
+      expect((await env.importOnce(env.camtFor([movementAsCamtEntry(bookedCamt)], "2026-11-24", "2026-11-24", [bookedCamt]))).created).toBe(1);
+      const p1: CrossSourceMovement = { id: 3301, dtime: "2026-11-24T08:01:00Z", amount, text: text1, ...(party ? { counterparty: party } : {}) };
+      const p2: CrossSourceMovement = { ...bookedCamt, text: text2, ...(party ? { counterparty: party } : {}) };
+      const out = await env.importOnce(env.lhvOf(period, p1, p2), period);
+      expect(out.created).toBe(created);
+      expect(out.skipped.map(row => [row.skip_code, row.duplicate_transaction_ids])).toEqual(skipped);
+      expect(out.skipped.some(row => row.quiet_cross_source === true)).toBe(false);
+    });
   });
 });

@@ -332,17 +332,19 @@ export function findCrossSourceMatches(input: {
   // books hold a row of its date, amount and direction that no statement
   // entry was matched to (any source or status, with or without an id): the
   // closing balance cannot rule out such a replay. A CAMT row is held only
-  // against rows the LHV MCP source stored. Rows another review already names
-  // (key, split and after-close ambiguities) count as accounted: they are not
-  // absorbed a second time. When a key's rows are at least as many as its
-  // entries, every entry is held; otherwise each booked row is absorbed by the
-  // one entry whose identity (stored counterparty name or IBAN, or text)
-  // agrees with it, and when a row agrees with no entry or with several, every
-  // entry of the key is held.
+  // against rows the LHV MCP source stored. Only rows proven by a match (P1
+  // or exact) are accounted. A row another entry's review names (key, split
+  // and after-close ambiguities) may be that entry's movement or this one's:
+  // every entry of its key is held (fail closed). When a key's rows are at
+  // least as many as its entries, every entry is held; otherwise each booked
+  // row is absorbed by the one entry whose identity (stored counterparty name
+  // or IBAN, or text) agrees with it, and when a row agrees with no entry or
+  // with several, every entry of the key is held.
   const accounted = new Set([...input.consumed, ...Array.from(matches.values(), proof => proof.transaction_id)]);
+  const namedByReview = new Set<number>();
   for (const ambiguity of ambiguous.values()) {
     if (ambiguity.kind === "opposite_replays" || ambiguity.kind === "possible_duplicate") continue;
-    for (const id of ambiguity.ids) accounted.add(id);
+    for (const id of ambiguity.ids) namedByReview.add(id);
   }
   const sameKeyRows = new Map<string, Transaction[]>();
   for (const row of input.ledger) {
@@ -380,7 +382,7 @@ export function findCrossSourceMatches(input: {
     const holdAll = () => {
       for (const entry of entries) ambiguous.set(entry, { ids: withId(rows), kind: "possible_duplicate" });
     };
-    if (entries.length <= rows.length && entries.length > 1) {
+    if ((entries.length <= rows.length && entries.length > 1) || rows.some(row => row.id !== undefined && namedByReview.has(row.id))) {
       holdAll();
       continue;
     }
