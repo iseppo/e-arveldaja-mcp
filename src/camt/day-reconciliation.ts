@@ -435,7 +435,7 @@ export function findDayHolds(input: {
 export function dayHoldReason(code: CamtDayHoldCode, day: string): string {
   switch (code) {
     case WRITE_OUTCOME_PENDING:
-      return `An earlier write on or within ${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} days of ${day} in this session ended without a confirmed outcome, or its row is not listed by the API; the day is held until that row is seen in the ledger. Not created.`;
+      return `An earlier write on or within ${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} days of ${day} in this session ended without a confirmed outcome, or its row is not listed by the API; the day is held until that row is seen in the ledger, or is read back deleted or VOID (a server restart also clears it). Not created.`;
     case PROVISIONAL_DAY:
       return `${day} is today: the bank may still add rows, so only rows matched by their bank reference are recognised. Not created; import this day again tomorrow.`;
     case CAMT_BOOKING_DATE_MISMATCH:

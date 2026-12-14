@@ -5,12 +5,13 @@ import type { Transaction } from "./types.js";
 // network error after the request was sent, or an answer that does not
 // decode), and days with a row created in this process. In process only (owner
 // decision): a restart takes longer than the commit delay it guards against.
-// A record is kept for the rest of the process: its day is pending whenever a
-// fresh list read does not show its row (the API list can lag a POST, and a
-// row seen once can be missing from a later read). A record without an id
-// (timeout, undecodable answer, no usable id) is pending for the rest of the
-// process: no row can be proven to be its row (an older look-alike the API
-// happened to omit before the POST could stand in for it).
+// A record with the created row's id holds its day whenever a fresh list read
+// does not show that row (the API list can lag a POST, and a row seen once can
+// be missing from a later read), until a live read of the id shows it deleted,
+// VOID or gone (the owner removed it). A record
+// without an id (timeout, undecodable answer, no usable id) is pending for the
+// rest of the process: no row can be proven to be its row (an older look-alike
+// the API happened to omit before the POST could stand in for it).
 
 interface PendingWrite {
   /** The company's bank account on its API server (see camtPendingKey), not the credential. */
@@ -23,6 +24,8 @@ interface PendingWrite {
   readonly transactionId?: number;
   /** The execute run that wrote it: that run does not hold its own day (see pendingCamtWriteDays). */
   readonly run?: object;
+  /** Its row was read back deleted, VOID or gone: it no longer holds a day. */
+  resolved?: true;
 }
 
 const pendingWrites: PendingWrite[] = [];
@@ -51,11 +54,18 @@ function listsRow(ledger: readonly Transaction[], id: number, dimension: number)
   return ledger.some((row) => row.id === id && row.accounts_dimensions_id === dimension && row.is_deleted !== true);
 }
 
+/** The records of this key and dimension holding a day on `ledger`, apart from the writes of `excludeRun`. */
+function unresolvedWrites(key: string, dimension: number, ledger: readonly Transaction[], excludeRun: object | undefined): PendingWrite[] {
+  return pendingWrites.filter((write) => write.key === key && write.dimension === dimension && write.resolved !== true &&
+    (excludeRun === undefined || write.run !== excludeRun) &&
+    (write.transactionId === undefined || !listsRow(ledger, write.transactionId, dimension)));
+}
+
 /**
  * The pending days of this key and dimension on `ledger` (a fresh API read,
- * never rows merged from memory): every record whose row the read does not
- * show. `excludeRun`: the writes of that run do not hold a day (the run
- * accounts for its own rows).
+ * never rows merged from memory): every unresolved record (see above).
+ * `excludeRun`: the writes of that run do not hold a day (the run accounts
+ * for its own rows).
  */
 export function pendingCamtWriteDays(
   key: string,
@@ -63,11 +73,25 @@ export function pendingCamtWriteDays(
   ledger: readonly Transaction[],
   options: { readonly excludeRun?: object } = {},
 ): Set<string> {
-  const mine = pendingWrites.filter((write) => write.key === key && write.dimension === dimension);
-  return new Set(mine
-    .filter((write) => (options.excludeRun === undefined || write.run !== options.excludeRun) &&
-      (write.transactionId === undefined || !listsRow(ledger, write.transactionId, dimension)))
-    .map((write) => write.date));
+  return new Set(unresolvedWrites(key, dimension, ledger, options.excludeRun).map((write) => write.date));
+}
+
+/** The created-row ids of records holding a day on `ledger`: a live read may show them deleted, VOID or gone. */
+export function unlistedPendingCamtWriteIds(
+  key: string,
+  dimension: number,
+  ledger: readonly Transaction[],
+  options: { readonly excludeRun?: object } = {},
+): number[] {
+  return unresolvedWrites(key, dimension, ledger, options.excludeRun)
+    .flatMap((write) => write.transactionId !== undefined ? [write.transactionId] : []);
+}
+
+/** The row of this id was read back deleted or VOID (or is gone): its record no longer holds a day. */
+export function resolvePendingCamtWrite(key: string, dimension: number, transactionId: number): void {
+  for (const write of pendingWrites) {
+    if (write.key === key && write.dimension === dimension && write.transactionId === transactionId) write.resolved = true;
+  }
 }
 
 /** Tests only. */

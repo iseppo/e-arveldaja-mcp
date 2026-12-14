@@ -14,7 +14,7 @@ import { decodeApiResponseCritical } from "../api/critical-codecs.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { checkStatementClosingBalance } from "../statement-balance-check.js";
 import { EurValuationError } from "../account-postings.js";
-import { HttpError } from "../http-client.js";
+import { HttpError, isNotFoundHttpError } from "../http-client.js";
 import { roundMoney } from "../money.js";
 import { CROSS_SOURCE_BALANCE_GATE, isCrossSourceSituation } from "./day-reconciliation.js";
 import { appendStatementBalance, getStatementBalanceIdentityWarning, readStatementBalances } from "../statement-balance-store.js";
@@ -77,7 +77,7 @@ import {
   heldRowParty,
   LHV_CURRENCY_MISMATCH,
 } from "./projection.js";
-import { pendingCamtWriteDays, recordPendingCamtWrite } from "./pending-writes.js";
+import { pendingCamtWriteDays, recordPendingCamtWrite, resolvePendingCamtWrite, unlistedPendingCamtWriteIds } from "./pending-writes.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import {
   camtPossibleDuplicateRow,
@@ -450,6 +450,29 @@ function camtPendingKey(api: ApiContext, statementIban: string | undefined): str
 }
 
 /**
+ * §3.10: a pending write whose created row the list does not show is resolved
+ * when a live read of its id shows it deleted or VOID, or not found (the owner
+ * removed it). Any other answer or error keeps it pending.
+ */
+async function resolveRemovedPendingWrites(
+  api: ApiContext,
+  key: string,
+  dimension: number,
+  ledger: readonly Transaction[],
+  options: { readonly excludeRun?: object } = {},
+): Promise<void> {
+  for (const id of unlistedPendingCamtWriteIds(key, dimension, ledger, options)) {
+    try {
+      api.transactions.invalidateItemCache(id);
+      const row = await api.transactions.get(id);
+      if (row.is_deleted === true || row.status === "VOID") resolvePendingCamtWrite(key, dimension, id);
+    } catch (error) {
+      if (isNotFoundHttpError(error)) resolvePendingCamtWrite(key, dimension, id);
+    }
+  }
+}
+
+/**
  * §3 balance gate (cross-source situations): the statement's would-be creates
  * are allowed only when the closing balance equals the expected ledger balance
  * at its date plus their signed sum, to the cent. No closing balance (the range
@@ -559,7 +582,9 @@ export async function buildImportProjection(
 ): Promise<CamtImportProjection> {
   const ledgerTransactions = (await api.transactions.listAll()).filter(isNonVoidTransaction);
   const journalCoverage = await loadCamtJournalSnapshot(api, accountsDimensionsId, freshBankAccounts);
-  const pendingDays = pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, ledgerTransactions);
+  const pendingKey = camtPendingKey(api, loaded.statement_metadata.iban);
+  await resolveRemovedPendingWrites(api, pendingKey, accountsDimensionsId, ledgerTransactions);
+  const pendingDays = pendingCamtWriteDays(pendingKey, accountsDimensionsId, ledgerTransactions);
   const projection = await computeCamtImportProjection({
     pendingDays,
     loaded,
@@ -1103,6 +1128,7 @@ export async function executeCamtImport(
     const crossSourceMode = projection.crossSourceMode ||
       isCrossSourceSituation(entries, external, accountsDimensionsId, projection.statementMetadata.period);
     const crossSource = applyCrossSourceMatches(freshParsed, external, accountsDimensionsId, crossSourceMode);
+    await resolveRemovedPendingWrites(api, camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, listed, { excludeRun: runToken });
     const dayHolds = computeCamtDayHolds({
       parsed: crossSource.parsed,
       entries: crossSource.parsed.entries.filter(entry => (!dateFrom || entry.date >= dateFrom) && (!dateTo || entry.date <= dateTo)),

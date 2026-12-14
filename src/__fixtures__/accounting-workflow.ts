@@ -49,6 +49,7 @@ export interface MockAccountingWorkflowApi {
   transactions: {
     listAll: ReturnType<typeof vi.fn>;
     invalidateListCache: ReturnType<typeof vi.fn>;
+    invalidateItemCache: ReturnType<typeof vi.fn>;
     get: ReturnType<typeof vi.fn>;
     create: ReturnType<typeof vi.fn>;
     update: ReturnType<typeof vi.fn>;
@@ -148,6 +149,7 @@ export function createAccountingWorkflowApi(options: AccountingWorkflowApiOption
     transactions: {
       listAll: vi.fn().mockResolvedValue(options.transactionRows ?? []),
       invalidateListCache: vi.fn(),
+      invalidateItemCache: vi.fn(),
       get: vi.fn().mockImplementation(async (id: number) => {
         const detail = options.transactionDetails?.[id];
         if (detail) return detail;

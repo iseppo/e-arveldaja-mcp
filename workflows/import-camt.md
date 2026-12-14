@@ -39,7 +39,7 @@ Skip same-source bank references (LHV transaction IDs). Across sources require o
 - `cross_source_ambiguous` includes competing matches, stored split legs, possible bookings after the close or possible duplicate debits and credits that cancel.
 - `camt_split_entry_day`: a CAMT entry split into legs, which never match MCP rows.
 - `camt_booking_date_mismatch`: a CAMT booking date that is not the settlement day.
-- `write_outcome_pending` means a prior write is unverified. Check the ledger and never retry it manually.
+- `write_outcome_pending` means a prior write is unverified. Check the ledger and never retry it manually. If you deleted or invalidated that row, the hold lifts on the next preview; a hold from a write with no known id lasts until the server restarts.
 - `changed_since_preview` at execute: the books changed after the preview; nothing was written for that row, so run a fresh dry run.
 Ask the owner about each review item. Compare with the ledger and preview again. All inline creation options in this workflow apply only to CAMT-only imports. Never bypass holds or delete a row to force an import.
 

@@ -31,6 +31,7 @@ import { preflightLhvStatementJson } from "../lhv/statement-adapter.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { preflightCamt053Xml } from "./parser.js";
 import { crossSourceBalanceGate } from "./executor.js";
+import { HttpError } from "../http-client.js";
 import { renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
 import { resetPendingCamtWritesForTests } from "./pending-writes.js";
@@ -1139,6 +1140,24 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     const mcp = await credentialB.importOnce(credentialB.lhvOf(DAY_10, M1), DAY_10);
     expect(mcp.created).toBe(0);
     expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "write_outcome_pending" })]);
+  });
+
+  it.each([
+    ["deleted", async () => ({ id: 512, status: "PROJECT", is_deleted: true })],
+    ["VOID", async () => ({ id: 512, status: "VOID", is_deleted: false })],
+    ["gone (404)", async () => { throw new HttpError("API request failed: GET /transactions/512 → 404", 404, "GET", "/transactions/512"); }],
+  ] as const)("a created row the API never listed releases its day once a live read shows it %s (R2-F2)", async (_, read) => {
+    const env = setup();
+    env.api.transactions.create.mockImplementationOnce(async () => ({ code: 200, created_object_id: 512, messages: [] }));
+    expect((await env.importOnce(env.camtFor([movementAsCamtEntry(M1)], DAY_10.from, DAY_10.to, [M1]))).created).toBe(1);
+    // Still listed nowhere and still live: held.
+    env.api.transactions.get.mockImplementation(async (id: number) => ({ id, status: "PROJECT", is_deleted: false }));
+    expect((await env.dryRun(env.lhvOf(DAY_10, M1), DAY_10)).payload.result.execution.skipped)
+      .toEqual([expect.objectContaining({ skip_code: "write_outcome_pending" })]);
+    // The owner removed it before it was listed.
+    env.api.transactions.get.mockImplementation(read);
+    const out = await env.importOnce(env.lhvOf(DAY_10, M1), DAY_10);
+    expect(out.created).toBe(1);
   });
 
   it("a created row seen once and then missing from a later read keeps its day pending", async () => {
