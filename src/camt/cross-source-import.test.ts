@@ -30,6 +30,7 @@ import { runWithToolProfile } from "../tool-profile.js";
 import { preflightLhvStatementJson } from "../lhv/statement-adapter.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { preflightCamt053Xml } from "./parser.js";
+import { crossSourceBalanceGate } from "./executor.js";
 import { renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
 import { resetPendingCamtWritesForTests } from "./pending-writes.js";
@@ -1257,6 +1258,17 @@ describe("cross-source closing evidence", () => {
     const result = await env.importOnce(lhvInline(statement), DAY_10);
     expect(result.created).toBe(0);
     expect(result.skipped[0]?.reason).toContain("no verified EUR amount");
+  });
+
+  it("does not pass a statement generated before its last day ended (R1-L3)", async () => {
+    const env = setup();
+    const loaded = preflightCamt053Xml(camt08Xml({ ...DAY_10, closing: 24.5, entries: [movementAsCamtEntry(M2)] }));
+    if (!loaded.ok) throw new Error("fixture");
+    const incomplete = { ...loaded.value, statement_metadata: { ...loaded.value.statement_metadata,
+      incomplete_day: { date: DAY_10.to, reason: "early_creation" as const, message: "Synthetic: generated before the day ended." } } };
+    const gate = await crossSourceBalanceGate(env.api, incomplete, DIMENSION, []);
+    expect(gate).toEqual({ pass: false, reason: expect.stringContaining("Synthetic: generated before the day ended.") });
+    expect(env.api.readonly.getAccountDimensions).not.toHaveBeenCalled();
   });
 
   it("allows a past signed CLBD without a separate period declaration", async () => {

@@ -460,6 +460,9 @@ export async function crossSourceBalanceGate(
   accountsDimensionsId: number,
   descriptors: readonly CamtCreateDescriptor[],
 ): Promise<{ readonly pass: true } | { readonly pass: false; readonly reason: string }> {
+  // A statement generated before its last day ended has a provisional close.
+  const incomplete = loaded.statement_metadata.incomplete_day;
+  if (incomplete) return { pass: false, reason: `${incomplete.message} New rows cannot be checked against a provisional closing balance. Not created.` };
   const closing = loaded.statement_metadata.closing_balance;
   if (!closing || !closing.date) {
     return { pass: false, reason: "The statement has no closing balance (its range ends today or the bank gave none), so new rows cannot be checked against it. Not created; import a closed period." };
