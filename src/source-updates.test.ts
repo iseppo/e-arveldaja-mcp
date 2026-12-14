@@ -77,14 +77,14 @@ describe("buildSourceUpdates", () => {
   it("detects Wise the way the guided bank tool does: by name or BIC TRWI", async () => {
     const byName = await buildSourceUpdates(api([wiseBank()]), null, NOW);
     expect(byName).toEqual([expect.objectContaining({
-      provider: "wise", mcp_tools: ["wise_list_profiles", "wise_list_activities"], workflow: "import-wise", workflow_source: "wise_mcp",
+      provider: "wise", mcp_tools: ["wise_list_profiles", "wise_list_multi_currency_accounts", "wise_list_activities"], workflow: "import-wise", workflow_source: "wise_mcp",
       accounts: [{ accounts_dimensions_id: 202 }],
     })]);
     const byBic = await buildSourceUpdates(api([wiseBank({ account_name_est: "Business", swift_code: "TRWIBEB1XXX" })]), null, NOW);
     expect(byBic?.map(update => update.provider)).toEqual(["wise"]);
   });
 
-  it("detects Lightyear from inbox exports and the trade history, with the next closed month", async () => {
+  it("detects Lightyear from inbox exports and the trade history, with the next window start or closed month", async () => {
     const fromFile = await buildSourceUpdates(api([]), { fileAccounts: ["ABC123"] }, NOW);
     expect(fromFile).toEqual([expect.objectContaining({
       provider: "lightyear", mcp_tools: ["listAccounts", "listActivity"], workflow: "lightyear-booking", workflow_source: "lightyear_mcp",
@@ -93,7 +93,14 @@ describe("buildSourceUpdates", () => {
     tradeHistory.upsert([buyRow("2026-09-10"), buyRow("2026-10-20")]);
     const [ly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     expect(ly!.accounts).toEqual([{
-      lightyear_account: "CHZELUU", booked_through: "2026-10-20", last_booking_style: "per_trade", next_closed_month: "2026-11",
+      lightyear_account: "CHZELUU", booked_through: "2026-10-20", last_booking_style: "per_trade", next_from: "2026-10-21",
+    }]);
+    // Monthly style: the next closed month, never a per-trade start day.
+    const read = vi.spyOn(tradeHistory, "read").mockReturnValue([buyRow("2026-10-20"), buyRow("2026-10-31", "Mixed")] as never);
+    const [monthly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
+    read.mockRestore();
+    expect(monthly!.accounts).toEqual([{
+      lightyear_account: "CHZELUU", booked_through: "2026-10-31", last_booking_style: "monthly", next_closed_month: "2026-11",
     }]);
   });
 

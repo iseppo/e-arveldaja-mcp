@@ -31,8 +31,10 @@ export interface LightyearSourceAccount {
   booked_through?: string;
   /** Whether that newest booking was a monthly journal or a per-trade entry. */
   last_booking_style?: "monthly" | "per_trade";
-  /** The first full calendar month after `booked_through`, when that month has already ended. */
+  /** Monthly style: the first full calendar month after `booked_through`, when that month has already ended. */
   next_closed_month?: string;
+  /** Per-trade style: the day after `booked_through` (the next window may overlap; the duplicate check handles it). */
+  next_from?: string;
 }
 
 interface SourceUpdateBase {
@@ -49,16 +51,16 @@ export type SourceUpdate =
   | SourceUpdateBase & { provider: "lightyear"; accounts: LightyearSourceAccount[] };
 
 const LHV_TEXT = {
-  message: "Fresh LHV bank statement rows can be fetched through the connected LHV MCP (through yesterday, Tallinn time) and imported after the usual preview and approval.",
-  message_et: "Värsked LHV konto väljavõtte read saab tuua ühendatud LHV MCP kaudu (kuni eilseni Tallinna aja järgi) ja importida pärast tavapärast eelvaadet ja kinnitust.",
+  message: "Fresh LHV bank statement rows can be fetched through the LHV MCP (when connected), through yesterday in Tallinn time, and imported after the usual preview and approval.",
+  message_et: "Värsked LHV konto väljavõtte read saab tuua LHV MCP kaudu (kui see on ühendatud), kuni eilseni Tallinna aja järgi, ja importida pärast tavapärast eelvaadet ja kinnitust.",
 };
 const WISE_TEXT = {
-  message: "Recent Wise activity (last 90 days) can be read through the connected Wise MCP for review, and verified EUR payments drafted on request. The full import with fees and transfers still uses the Wise CSV statement.",
-  message_et: "Wise viimase 90 päeva tegevust saab lugeda ühendatud Wise MCP kaudu ülevaatuseks ja soovi korral kontrollitud EUR maksetest mustandid teha. Täielik import tasude ja ülekannetega käib endiselt Wise CSV väljavõttega.",
+  message: "Recent Wise activity (last 90 days) can be read through the Wise MCP (when connected) for review, with verified fee-free EUR payments drafted as unconfirmed bank transactions on request. The full import with fees and transfers still uses the Wise CSV statement.",
+  message_et: "Wise viimase 90 päeva tegevust saab lugeda Wise MCP kaudu (kui see on ühendatud) ülevaatuseks ning soovi korral teha kontrollitud tasuta EUR maksetest kinnitamata pangatehingute mustandid. Täielik import tasude ja ülekannetega käib endiselt Wise CSV väljavõttega.",
 };
 const LIGHTYEAR_TEXT = {
-  message: "Lightyear activity can be read through the connected Lightyear MCP. Trades are booked per trade (through yesterday) or as one journal per closed month, as the company has chosen; EUR income too.",
-  message_et: "Lightyeari tegevust saab lugeda ühendatud Lightyear MCP kaudu. Tehingud kirjendatakse ettevõtte valiku järgi kas tehinghaaval (kuni eilseni) või ühe kandena iga lõppenud kuu kohta; samuti EUR-tulud.",
+  message: "Lightyear activity can be read through the Lightyear MCP (when connected). Trades are booked per trade (through yesterday) or as one journal per closed month, as the company has chosen; EUR income too. Dollar trades without their exchange, money kept in USD and non-EUR income are held and still need the CSV.",
+  message_et: "Lightyeari tegevust saab lugeda Lightyear MCP kaudu (kui see on ühendatud). Tehingud kirjendatakse ettevõtte valiku järgi kas tehinghaaval (kuni eilseni) või ühe kandena iga lõppenud kuu kohta; samuti EUR-tulud. Dollaritehingud ilma vastava valuutavahetuseta, USD-s hoitav raha ja mitte-EUR tulud jäävad kinni ja vajavad endiselt CSV-d.",
 };
 
 const IBAN = /^EE\d{18}$/;
@@ -142,7 +144,8 @@ function lightyearAccounts(fileAccounts: readonly string[], today: string): Ligh
     return {
       lightyear_account,
       ...(booked !== undefined ? { booked_through: booked.date, last_booking_style: booked.style } : {}),
-      ...(next !== undefined && next <= lastClosedMonth ? { next_closed_month: next } : {}),
+      ...(booked?.style === "monthly" && next !== undefined && next <= lastClosedMonth ? { next_closed_month: next } : {}),
+      ...(booked?.style === "per_trade" ? { next_from: addDays(booked.date, 1) } : {}),
     };
   });
 }
@@ -173,7 +176,7 @@ export async function buildSourceUpdates(
     const wise = [...wiseIdentifiedDimensionIds(bankAccounts, accountDimensions)].sort((a, b) => a - b);
     if (wise.length > 0) {
       updates.push({
-        provider: "wise", mcp_tools: ["wise_list_profiles", "wise_list_activities"], workflow: "import-wise", workflow_source: "wise_mcp",
+        provider: "wise", mcp_tools: ["wise_list_profiles", "wise_list_multi_currency_accounts", "wise_list_activities"], workflow: "import-wise", workflow_source: "wise_mcp",
         accounts: wise.map(accounts_dimensions_id => ({ accounts_dimensions_id })), ...WISE_TEXT,
       });
     }

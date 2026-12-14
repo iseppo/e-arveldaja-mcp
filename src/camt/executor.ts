@@ -806,6 +806,8 @@ export async function runStatementBalanceCheck(
   isExecute: boolean,
   /** Dry run: signed sum of the would-create entries, so the tripwire can fire before execute. */
   pendingImportAmount?: number,
+  /** The import's date_to. A statement cut short by it is not recorded as imported through its closing date. */
+  dateTo?: string,
 ): Promise<StatementBalanceCheckResult | undefined> {
   if (statement.incomplete_day) {
     return { persisted: false, comparisonUnavailable: true, notes: [statement.incomplete_day.message] };
@@ -883,7 +885,11 @@ export async function runStatementBalanceCheck(
 
   let persisted = false;
   const observation = check ?? observedClosing;
-  if (persist && observation) {
+  if (persist && observation && dateTo !== undefined && observation.balance_date > dateTo) {
+    // Rows after date_to were not imported: recording the closing date would
+    // make the next suggested fetch start after rows that are still missing.
+    notes.push(`The closing balance of ${observation.balance_date} was not stored: date_to ${dateTo} left later rows out of this import.`);
+  } else if (persist && observation) {
     try {
       const history = readStatementBalances();
       // Records written by another connection sharing this bundle are ignored;
@@ -1367,6 +1373,8 @@ async function executeLockedCamtImport(
     api, loaded.statement_metadata, accountsDimensionsId,
     executionReport.status === "completed" && completedIndices.size > 0,
     true,
+    undefined,
+    dateTo,
   ), projection);
 
   return {
