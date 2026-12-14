@@ -413,8 +413,8 @@ describe("registerPrompts", () => {
     expect(text).toContain("`invoice_number`: extracted invoice number");
     expect(text).toContain("`gross_price`: extracted gross total");
     expect(text).toContain("Extraction and validation use `cl_currencies_id`; booking uses `currency`");
-    expect(text).toContain("For non-EUR invoices, include `currency`, `currency_rate`, and, when known, `base_gross_price`");
-    expect(text).toContain("For Wise card payments, set `base_gross_price` from the actual EUR settlement");
+    expect(text).toContain("For non-EUR invoices, include `currency` and `currency_rate`; `base_gross_price` is the gross at that rate.");
+    expect(text).toContain("Never use the bank's or Wise's conversion rate and never set `base_gross_price` to the EUR actually paid");
     expect(text).toContain("candidate_invoice_number_matches");
     expect(text).toContain("ask for approval before creating anything");
     expect(text).toContain("If the user has not explicitly approved the preview, stop here and wait.");
@@ -918,7 +918,7 @@ describe("registerPrompts", () => {
     expect(text).toContain("If validation returns `valid=false` or any errors, stop and ask the user to review the extraction before creating anything.");
     expect(text).toContain("# Book Purchase Invoice from Document");
     expect(text).toContain("Extraction and validation use `cl_currencies_id`; booking uses `currency`");
-    expect(text).toContain("For non-EUR invoices, include `currency`, `currency_rate`, and, when known, `base_gross_price`");
+    expect(text).toContain("For non-EUR invoices, include `currency` and `currency_rate`; `base_gross_price` is the gross at that rate.");
     expect(text).toContain("candidate_invoice_number_matches");
     expect(text).toContain("If the upload is refused, the tool checks for a PROJECT draft before attempting deletion");
     expect(text).toContain("auto_create: false");

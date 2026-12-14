@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerPurchaseInvoiceTools, type CreatePurchaseInvoicePayload, type PurchaseInvoiceDuplicateRefusalPayload } from "./purchase-invoices.js";
 import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
 import { logAudit } from "../../audit-log.js";
@@ -7,6 +7,7 @@ import { InvoiceCreationError, PurchaseInvoicesApi } from "../../api/purchase-in
 import { createTestRuntimeSafetyContext } from "../../__fixtures__/runtime-safety.js";
 import { issuePurchaseInvoiceConfirmPlan } from "../../purchase-invoice-confirm-plan.js";
 import { withPurchaseInvoiceLock } from "../../documents/purchase-invoice-lock.js";
+import { wiseEcbFetch } from "../../__fixtures__/wise-ecb.js";
 
 vi.mock("../../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -142,6 +143,40 @@ describe("create_purchase_invoice duplicate guard (Astra D2)", () => {
     const w = harness([]);
     await w.create(createArgs());
     expect(w.order.slice(0, 2)).toEqual(["invalidate", "listAll"]);
+  });
+});
+
+describe("create_purchase_invoice ECB rate check (advisory)", () => {
+  const usd = (rate: number, date: string) => createArgs({ cl_currencies_id: "USD", currency_rate: rate, create_date: date, journal_date: date });
+  /** ECB answered by the fixture; every other host (the EMTA fake) by the test setup's fetch. */
+  const stubEcb = (rates: Record<string, string>) => {
+    const unit = globalThis.fetch;
+    const ecb = wiseEcbFetch(rates);
+    vi.stubGlobal("fetch", (url: string, init: { signal: AbortSignal }) => String(url).includes("data-api.ecb.europa.eu") ? ecb(url, init) : unit(url, init));
+  };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("creates the invoice and reports a rate 2 % off ECB with the proposed correction, never applying it", async () => {
+    stubEcb({ USD: "1.1600" });
+    const w = harness([]);
+    const payload = parseToolPayload<CreatePurchaseInvoicePayload>((await w.create(usd(1.1368, "2026-11-04"))).content[0]!.text);
+    expect(payload.id).toBe(777);
+    expect(payload.ecb_rate_check).toMatchObject({ current_rate: 1.1368, ecb_rate: 1.16, ecb_rate_date: "2026-11-04", applied: false,
+      proposed_correction: { currency_rate: 1.16, base_gross_price: 206.9 } });
+    expect(w.api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+    expect((w.api.purchaseInvoices.createAndSetTotals.mock.calls[0] as unknown[])[0]).toMatchObject({ currency_rate: 1.1368 });
+  });
+
+  it("reports nothing within tolerance and only a note when the ECB is unreachable", async () => {
+    stubEcb({ USD: "1.1600" });
+    const within = parseToolPayload<CreatePurchaseInvoicePayload>((await harness([]).create(usd(1.161, "2026-11-05"))).content[0]!.text);
+    expect(within).not.toHaveProperty("ecb_rate_check");
+    expect(within).not.toHaveProperty("ecb_rate_note");
+    vi.unstubAllGlobals();
+    const offline = parseToolPayload<CreatePurchaseInvoicePayload>((await harness([]).create(usd(1, "2026-11-03"))).content[0]!.text);
+    expect(offline.id).toBe(777);
+    expect(offline).not.toHaveProperty("ecb_rate_check");
+    expect(offline.ecb_rate_note).toMatch(/^ECB rate check skipped/);
   });
 });
 

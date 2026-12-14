@@ -244,11 +244,11 @@ describe("workflow response helpers", () => {
             skipped: 0,
             error_count: 0,
             invoice_currency_fixes: {
-              foreign_currency_lock: 1,
+              eur_legacy_autofix: 1,
               candidates: [{
                 invoice_id: 42,
                 invoice_number: "INV-42",
-                category: "foreign_currency_lock",
+                category: "eur_legacy_autofix",
                 result: "advisory",
               }],
             },
@@ -315,7 +315,7 @@ describe("workflow response helpers", () => {
           error_count: 0,
           invoice_currency_fixes: {
             total: 1,
-            candidates: [{ invoice_id: 42, category: "foreign_currency_lock", result: "ambiguous_skipped" }],
+            candidates: [{ invoice_id: 42, category: "eur_legacy_autofix", result: "ambiguous_skipped" }],
           },
         },
       }],

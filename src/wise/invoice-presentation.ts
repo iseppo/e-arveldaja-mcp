@@ -1,6 +1,6 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { isStrictDate } from "../strict-date.js";
-import type { WiseInvoiceFixCandidate } from "./types.js";
+import type { WiseForeignInvoiceNote, WiseInvoiceFixCandidate } from "./types.js";
 import type { WiseInvoiceDecision } from "./invoice-decisions.js";
 
 export function ambiguousInvoiceMessage(fix: WiseInvoiceFixCandidate | WiseInvoiceDecision): string {
@@ -17,8 +17,20 @@ export function presentWiseInvoiceDecision(fix: WiseInvoiceDecision): WiseInvoic
     return { ...candidate, invoice_number, proposed_action: ambiguousInvoiceMessage(fix) };
   }
   const number = fix.invoice_number ? `ID ${fix.invoice_id} ${wrapUntrustedOcr(fix.invoice_number)}` : `ID ${fix.invoice_id}`;
-  const proposed_action = fix.category === "foreign_currency_lock"
-    ? `Advisory, not applied: lock invoice ${number} to Wise rate: base_gross_price ${fix.current_base_gross?.toFixed(2) ?? "unavailable"} → ${fix.proposed_correction.base_gross_price.toFixed(2)} EUR, currency_rate → ${fix.wise_currency_rate}.`
-    : `Advisory, not applied: legacy EUR booking for invoice ${number}: gross_price ${fix.invoice_gross.toFixed(2)} → ${fix.source_amount_eur.toFixed(2)} EUR (Wise actual settlement, diff ${fix.difference.toFixed(2)}).`;
+  const proposed_action = `Advisory, not applied: legacy EUR booking for invoice ${number}: gross_price ${fix.invoice_gross.toFixed(2)} → ${fix.source_amount_eur.toFixed(2)} EUR (Wise actual settlement, diff ${fix.difference.toFixed(2)}).`;
   return { ...fix, invoice_number, proposed_action };
+}
+
+/** The invoice keeps its ECB rate; reconciliation books the exchange difference. */
+export function presentWiseForeignInvoiceNote(note: WiseForeignInvoiceNote): WiseForeignInvoiceNote {
+  const invoice_number = wrapUntrustedOcr(note.invoice_number) ?? note.invoice_number;
+  const number = note.invoice_number ? `ID ${note.invoice_id} ${invoice_number}` : `ID ${note.invoice_id}`;
+  const base = note.current_base_gross !== undefined ? ` and its EUR base ${note.current_base_gross.toFixed(2)}` : "";
+  return {
+    ...note,
+    invoice_number,
+    message: `Wise payment ${note.wise_id} of ${note.source_amount_eur.toFixed(2)} EUR matches the ${note.invoice_gross.toFixed(2)} ${note.invoice_currency} of purchase invoice ${number}. `
+      + `The invoice keeps its ECB rate${base}; nothing on it is changed. Once the row is imported, reconcile_bank_transactions books the difference `
+      + "to the EUR paid as exchange difference (rule foreign_amount_exact).",
+  };
 }

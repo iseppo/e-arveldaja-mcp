@@ -425,13 +425,29 @@ export interface WiseInvoiceFixCandidate {
   invoice_gross: number;
   current_base_gross?: number;
   current_currency_rate?: number;
-  category: "foreign_currency_lock" | "eur_legacy_autofix";
+  category: "eur_legacy_autofix";
   proposed_action: string;
   /** The correction the operator may apply by hand. Advisory only: the Wise
    * import never modifies a confirmed purchase invoice. */
-  proposed_correction?: { currency_rate: number; base_gross_price: number } | { gross_price: number };
+  proposed_correction?: { gross_price: number };
   result?: "advisory" | "ambiguous_skipped";
   current_object_state: PurchaseInvoice;
+}
+
+/** A EUR-funded Wise payment of a confirmed unpaid foreign-currency invoice's
+ * exact foreign amount. Info only: the invoice keeps its ECB rate and bank
+ * reconciliation books the exchange difference. */
+export interface WiseForeignInvoiceNote {
+  row_index: number;
+  wise_id: string;
+  invoice_id: number;
+  invoice_number: string;
+  invoice_currency: string;
+  invoice_gross: number;
+  source_amount_eur: number;
+  current_base_gross?: number;
+  /** Set by the presenter (invoice number sandbox-wrapped). */
+  message?: string;
 }
 
 export type { PurchaseInvoice };

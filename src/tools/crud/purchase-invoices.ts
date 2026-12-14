@@ -30,6 +30,7 @@ import {
 } from "../../api/purchase-invoices.api.js";
 import type { ApiContext } from "./shared.js";
 import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
+import { checkInvoiceEcbRate, creationRateCheckInput, ecbRateCheckFields, type EcbRateDeviation } from "../../fx/invoice-rate-check.js";
 import { PURCHASE_INVOICE_PDF_CONFIRM_DOMAIN } from "../../purchase-invoice-confirm-plan.js";
 import { draftFingerprint } from "../../purchase-invoice-draft-fingerprint.js";
 import { PlanStoreError } from "../../plan-store.js";
@@ -82,6 +83,10 @@ export type CreatePurchaseInvoicePayload = {
   message: string;
   /** Live invoices of the same supplier passed under allow_duplicate_invoice_number. */
   duplicate_override_invoice_ids?: number[];
+  /** Advisory: the invoice's currency_rate is off the ECB rate of the invoice date (never applied). */
+  ecb_rate_check?: EcbRateDeviation;
+  /** The ECB check was skipped (e.g. ECB unreachable); the invoice was created all the same. */
+  ecb_rate_note?: string;
   raw: unknown;
 };
 
@@ -123,7 +128,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
   });
 
   registerTool(server, "create_purchase_invoice",
-    "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate (foreign units per 1 EUR, e.g. USD 1.08); base_* may lock actual EUR settlement.",
+    "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate = the ECB rate of the invoice date (foreign units per 1 EUR, e.g. USD 1.08), never the bank's or Wise's rate; a rate off ECB is reported.",
     {
       clients_id: coerceId.describe("Supplier client ID"),
       client_name: z.string().describe("Supplier name"),
@@ -137,7 +142,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       currency_rate: z.number().positive().optional().describe("Exchange rate as foreign currency units per 1 EUR (ECB convention, e.g. USD 1.08; EUR = amount / rate). Required when cl_currencies_id != EUR."),
       base_net_price: z.number().optional().describe("EUR equivalent of net_price; auto-derived from currency_rate when omitted."),
       base_vat_price: z.number().optional().describe("EUR equivalent of vat_price; auto-derived from currency_rate when omitted."),
-      base_gross_price: z.number().optional().describe("Actual settled EUR gross total; auto-derived from currency_rate when omitted."),
+      base_gross_price: z.number().optional().describe("EUR equivalent of gross_price at currency_rate; auto-derived when omitted."),
       liability_accounts_id: z.number().optional().describe("Liability account (default 2310)"),
       items: jsonObjectArrayInput.describe(
         "Items [{custom_title, cl_purchase_articles_id, purchase_accounts_id, purchase_accounts_dimensions_id?, total_net_price, amount, vat_rate_dropdown?, vat_accounts_id?, vat_accounts_dimensions_id?, cl_vat_articles_id?, project_no_vat_gross_price?, cl_fringe_benefits_id?}]. purchase_accounts_dimensions_id is REQUIRED when the expense account has dimensions; same for vat_accounts_dimensions_id on dimensioned VAT accounts. Non-VAT EUR invoices may post VAT to the same cost account/dimension with article 11 and one document rate."
@@ -190,7 +195,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       const currencyCode = (params.cl_currencies_id ?? "EUR").toUpperCase();
       if (currencyCode !== "EUR" && (params.currency_rate === undefined || params.currency_rate === null)) {
         return toolError({
-          error: `currency_rate is required when cl_currencies_id="${currencyCode}". Pass ${currencyCode} per 1 EUR (Wise: Target amount / Source amount).`,
+          error: `currency_rate is required when cl_currencies_id="${currencyCode}". Pass the ECB rate of the invoice date as ${currencyCode} per 1 EUR (not the bank's or Wise's rate; bank reconciliation books the difference to the EUR paid).`,
         });
       }
 
@@ -240,13 +245,20 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
           ...(overrideIds.length > 0 ? { duplicate_override_invoice_ids: overrideIds } : {}),
         },
       });
+      // Advisory only, after the create: a rate off the ECB rate is reported, never refused.
+      const ecbFields = ecbRateCheckFields(await checkInvoiceEcbRate(creationRateCheckInput({
+        currency: currencyCode, currency_rate: params.currency_rate, date: params.create_date,
+        gross_price: params.gross_price, vat_price: params.vat_price,
+        base_net_price: params.base_net_price, base_vat_price: params.base_vat_price, base_gross_price: params.base_gross_price,
+      })));
+      const extra = { ...(overrideIds.length > 0 ? { duplicate_override_invoice_ids: overrideIds } : {}), ...ecbFields };
       return toolResponse({
         action: "created",
         entity: "purchase_invoice",
         id: result.id,
         message: `Created purchase invoice "${params.number}" from ${client_name}.`,
         raw: result,
-        ...(overrideIds.length > 0 ? { extra: { duplicate_override_invoice_ids: overrideIds } } : {}),
+        ...(Object.keys(extra).length > 0 ? { extra } : {}),
       });
       });
     });

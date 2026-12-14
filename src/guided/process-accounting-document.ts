@@ -439,7 +439,7 @@ export function registerProcessAccountingDocumentTool(
       currency_rate: z.number().positive().optional().describe("Booking-binding prepare + mode='create': foreign units per 1 EUR (e.g. USD 1.08); required when currency != EUR."),
       base_net_price: z.number().optional().describe("Booking-binding prepare + mode='create': EUR equivalent of net_price."),
       base_vat_price: z.number().optional().describe("Booking-binding prepare + mode='create': EUR equivalent of vat_price."),
-      base_gross_price: z.number().optional().describe("Booking-binding prepare + mode='create': actual settled EUR gross total."),
+      base_gross_price: z.number().optional().describe("Booking-binding prepare + mode='create': EUR equivalent of gross_price at currency_rate (the ECB rate of the invoice date)."),
       block_on_duplicate: z.boolean().optional().describe("Booking-binding prepare + mode='create': refuse creation when the cash outflow looks like an already-booked duplicate (default false: warn only)."),
       allow_duplicate_invoice_number: z.boolean().optional().describe("Booking-binding prepare + mode='create': explicit acknowledgement that the supplier reuses this invoice number (e.g. across years) — an existing live invoice with the same supplier and number becomes a warning instead of a blocker (default false). Bound into the plan; pass the SAME value at create."),
       ...readingShape,

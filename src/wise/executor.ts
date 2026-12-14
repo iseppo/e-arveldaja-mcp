@@ -79,7 +79,7 @@ import {
   wiseRowAmounts,
   wiseRowDate,
 } from "./preflight.js";
-import { presentWiseInvoiceDecision } from "./invoice-presentation.js";
+import { presentWiseForeignInvoiceNote, presentWiseInvoiceDecision } from "./invoice-presentation.js";
 import {
   activityJournalConflict,
   approvalDigest,
@@ -2045,6 +2045,7 @@ async function runWiseImport(
     interAccountResults,
     ownershipReviews,
     invoiceFixCandidates,
+    ...(projected.foreignInvoiceNotes.length > 0 ? { foreignInvoiceNotes: projected.foreignInvoiceNotes.map(presentWiseForeignInvoiceNote) } : {}),
     ...(projected.acknowledgedHolds.length > 0 ? { acknowledgedHolds: projected.acknowledgedHolds } : {}),
     ...(projected.transfersTreatedAsPayments.length > 0 ? { transfersTreatedAsPayments: projected.transfersTreatedAsPayments } : {}),
     ...(counterpartHoldReviews.length > 0

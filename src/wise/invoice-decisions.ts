@@ -1,26 +1,33 @@
 import type { PurchaseInvoice } from "../types/api.js";
-import { roundMoney, roundTo } from "../money.js";
-import type { WiseInvoiceFixCandidate, WiseRow } from "./types.js";
+import { roundMoney } from "../money.js";
+import type { WiseForeignInvoiceNote, WiseInvoiceFixCandidate, WiseRow } from "./types.js";
 import {
   bookedAmountForWiseRow, counterpartyNameForWiseRow, normalizeWiseCompanyName,
   normalizeWiseCurrency, sourceDirectionForWiseDirection, wiseRowDate,
 } from "./preflight.js";
 
 // Raw invoice numbers stay inside the decision layer until the display adapter wraps them.
-export type WiseInvoiceDecision = Omit<WiseInvoiceFixCandidate, "category" | "proposed_action" | "proposed_correction"> & (
-  | { category: "foreign_currency_lock"; proposed_correction: { currency_rate: number; base_gross_price: number } }
-  | { category: "eur_legacy_autofix"; proposed_correction: { gross_price: number }; difference: number }
-);
+export type WiseInvoiceDecision = Omit<WiseInvoiceFixCandidate, "category" | "proposed_action" | "proposed_correction"> &
+  { category: "eur_legacy_autofix"; proposed_correction: { gross_price: number }; difference: number };
+
+export interface WiseInvoiceDecisions {
+  fixes: WiseInvoiceDecision[];
+  /** EUR-funded payments of a foreign invoice's exact amount: never a fix (the
+   * invoice keeps its ECB rate), only a note that bank reconciliation books the
+   * exchange difference. Raw invoice numbers; the presenter wraps them. */
+  foreignInvoiceNotes: WiseForeignInvoiceNote[];
+}
 
 export function decideWiseInvoiceFixes(
   eligible: readonly WiseRow[],
   allPurchaseInvoices: readonly PurchaseInvoice[],
-): WiseInvoiceDecision[] {
-  // --- Post-import: scan eligible payment rows for unpaid purchase invoices
-  // that could be repriced to Wise's actual EUR conversion. ADVISORY ONLY: the
-  // invoices are CONFIRMED, so the import never modifies them — it reports the
-  // proposed correction for the operator to apply deliberately.
+): WiseInvoiceDecisions {
+  // --- Post-import: scan eligible payment rows for unpaid purchase invoices.
+  // ADVISORY ONLY: the invoices are CONFIRMED, so the import never modifies
+  // them. A foreign-currency invoice is never repriced to Wise's rate (owner
+  // decision 2026-12-14: it keeps the ECB rate of its tax point).
   const invoiceFixCandidates: WiseInvoiceDecision[] = [];
+  const foreignInvoiceNotes: WiseForeignInvoiceNote[] = [];
   // An invoice needing no change can still be the one this payment belongs to.
   const relevant = new Set<WiseInvoiceDecision>();
 
@@ -64,39 +71,19 @@ export function decideWiseInvoiceFixes(
       const roundingError = Number.EPSILON * Math.max(Math.abs(invGross), targetAmount, 1);
       if (isForeignCardPayment && invCurrency === targetCurrency &&
           Math.abs(invGross - targetAmount) + roundingError < 0.01) {
-        // e-arveldaja currency_rate is FOREIGN units per 1 EUR (ECB
-        // convention): the EUR-funded card payment's rate is target / source.
-        const wiseRate = roundTo(targetAmount / sourceAmount, 6);
-        const proposedBaseGross = roundMoney(sourceAmount);
-        // Compare at the precision of the proposed values.
-        const currentBaseGross = inv.base_gross_price ?? undefined;
-        const currentRate = inv.currency_rate ?? undefined;
-        const baseGrossMatches = currentBaseGross !== undefined && roundMoney(currentBaseGross) === proposedBaseGross;
-        const rateMatches = currentRate !== undefined && roundTo(currentRate, 6) === wiseRate;
-        const candidate: WiseInvoiceDecision = {
+        foreignInvoiceNotes.push({
           row_index: row.rowIndex,
           wise_id: row.id,
-          date,
-          supplier_name: counterparty,
-          target_amount: targetAmount,
-          target_currency: targetCurrency,
-          source_amount_eur: sourceAmount,
-          wise_currency_rate: wiseRate,
           invoice_id: inv.id!,
           invoice_number: inv.number,
           invoice_currency: invCurrency,
           invoice_gross: invGross,
-          current_base_gross: currentBaseGross,
-          current_currency_rate: currentRate,
-          category: "foreign_currency_lock",
-          proposed_correction: { currency_rate: wiseRate, base_gross_price: proposedBaseGross },
-          current_object_state: inv,
-        };
-        invoiceFixCandidates.push(candidate);
-        if (!baseGrossMatches || !rateMatches) relevant.add(candidate);
+          source_amount_eur: sourceAmount,
+          ...(inv.base_gross_price != null ? { current_base_gross: inv.base_gross_price } : {}),
+        });
       } else {
         // sourceAmount is only a EUR figure when the row was FUNDED in EUR — the
-        // sibling foreign_currency_lock branch establishes that via
+        // sibling foreign-invoice branch establishes that via
         // isForeignCardPayment, this one asserted it. Without the guard a
         // USD-funded row is compared against a EUR invoice gross as if the two
         // were the same unit; whenever the pair rate sits within ~0.1% of 1.0
@@ -135,7 +122,7 @@ export function decideWiseInvoiceFixes(
   // Wise IDs are strings, invoice IDs are numbers. Count both sides before
   // dropping anything so even an aligned alternative prevents advice.
   const byId = new Map<string | number, WiseInvoiceDecision[]>();
-  if (!relevant.size) return [];
+  if (!relevant.size) return { fixes: [], foreignInvoiceNotes };
   for (const fix of invoiceFixCandidates) {
     for (const id of [fix.wise_id, fix.invoice_id]) {
       const matches = byId.get(id) ?? [];
@@ -156,5 +143,5 @@ export function decideWiseInvoiceFixes(
       byId.delete(id);
     }
   }
-  return invoiceFixCandidates.filter(fix => relevant.has(fix));
+  return { fixes: invoiceFixCandidates.filter(fix => relevant.has(fix)), foreignInvoiceNotes };
 }

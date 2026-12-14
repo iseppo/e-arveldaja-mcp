@@ -73,17 +73,19 @@ it("keeps invoice decisions ordered across both boundaries and groups by Wise ID
   const out = project(rows, [], { allPurchaseInvoices });
   expect(out.commands).toEqual(project(rows, []).commands);
   expect(out.invoiceFixCandidates.map(fix => [fix.invoice_id, fix.result, fix.proposed_correction])).toEqual([
-    [1, "ambiguous_skipped", { currency_rate: 1.143545, base_gross_price: 33.23 }],
     [4, "ambiguous_skipped", { gross_price: 33.23 }],
     [7, "ambiguous_skipped", { gross_price: 33.23 }],
     [8, "ambiguous_skipped", { gross_price: 33.23 }],
-    [11, "ambiguous_skipped", { currency_rate: 1.143545, base_gross_price: 33.23 }],
   ]);
   for (const fix of out.invoiceFixCandidates) expect(fix.current_object_state).toBe(allPurchaseInvoices[fix.invoice_id - 1]);
-  expect(project(rows, [], { allPurchaseInvoices: allPurchaseInvoices.slice(0, 1) }).invoiceFixCandidates[0]?.result).toBe("advisory");
+  // Foreign invoices paid in full by the EUR leg are notes, never a Wise-rate fix.
+  expect(out.foreignInvoiceNotes.map(note => [note.invoice_id, note.source_amount_eur, note.current_base_gross])).toEqual([[1, 33.23, undefined], [11, 33.23, 33.23]]);
+  const single = project(rows, [], { allPurchaseInvoices: allPurchaseInvoices.slice(0, 1) });
+  expect(single.invoiceFixCandidates).toEqual([]);
+  expect(single.foreignInvoiceNotes.map(note => note.invoice_id)).toEqual([1]);
 });
 
-it("includes already settled amounts in ambiguity checks and compares cents and six-place rates exactly", () => {
+it("never proposes a foreign-invoice fix and keeps the EUR ambiguity checks", () => {
   const row = { ...rowsOf(splitCard)[1]!, sourceAmount: 8, targetAmount: 10 };
   const exact = {
     id: 1, number: "A", client_name: "Hoster", create_date: "2026-07-05", status: "CONFIRMED",
@@ -91,15 +93,18 @@ it("includes already settled amounts in ambiguity checks and compares cents and 
   } as PurchaseInvoice;
   const matches = (...allPurchaseInvoices: PurchaseInvoice[]) =>
     project([row], [], { allPurchaseInvoices }).invoiceFixCandidates.map(f => [f.invoice_id, f.result]);
+  const notes = (...allPurchaseInvoices: PurchaseInvoice[]) =>
+    project([row], [], { allPurchaseInvoices }).foreignInvoiceNotes.map(note => note.invoice_id);
   expect(matches(exact)).toEqual([]);
-  expect(matches(exact, { ...exact, id: 2 })).toEqual([]);
-  expect(matches(exact, { ...exact, id: 2, base_gross_price: 9 })).toEqual([[1, "ambiguous_skipped"], [2, "ambiguous_skipped"]]);
+  expect(notes(exact)).toEqual([1]);
+  expect(matches(exact, { ...exact, id: 2, base_gross_price: 9 })).toEqual([]);
+  expect(notes(exact, { ...exact, id: 2, base_gross_price: 9 })).toEqual([1, 2]);
   const eur = { ...exact, cl_currencies_id: "EUR", gross_price: 8 };
   expect(matches(eur)).toEqual([]);
   expect(matches(eur, { ...eur, id: 2, gross_price: 8.05 })).toEqual([[1, "ambiguous_skipped"], [2, "ambiguous_skipped"]]);
-  expect(matches({ ...exact, gross_price: 10.01, base_gross_price: 9 })).toEqual([]);
-  expect(matches({ ...exact, base_gross_price: 8.01 })).toEqual([[1, "advisory"]]);
-  expect(matches({ ...exact, currency_rate: 1.250001 })).toEqual([[1, "advisory"]]);
+  expect(notes({ ...exact, gross_price: 10.01, base_gross_price: 9 })).toEqual([]);
+  expect(matches({ ...exact, base_gross_price: 8.01 })).toEqual([]);
+  expect(matches({ ...exact, currency_rate: 1.250001 })).toEqual([]);
 });
 
 it("drops only fully aligned invoice groups and keeps indirect alternatives in mixed groups", () => {

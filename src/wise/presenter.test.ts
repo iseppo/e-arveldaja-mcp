@@ -5,6 +5,7 @@ import { roundMoney } from "../money.js";
 import type { WiseAlreadyJournalizedAssertion, WiseCreatedEntry, WiseImportCommand, WiseRow, WiseSkippedEntry } from "./types.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import { presentWiseForeignInvoiceNote } from "./invoice-presentation.js";
 
 // B2: the guided compact Wise response must stay approximately CONSTANT in size
 // as the clean-row count grows, and always fit under the batch response budget.
@@ -140,52 +141,72 @@ describe("renderWiseImportCompact", () => {
     expect(sample.reference).toMatch(/UNTRUSTED_OCR_START/);
   });
 
-  it("surfaces advisory invoice FX corrections as warnings (never applied, never dropped)", () => {
+  it("surfaces advisory invoice corrections as warnings (never applied, never dropped)", () => {
     const data = makeData(1);
     const advisory = {
       row_index: 0, wise_id: "WISE-0", date: "2026-02-01", supplier_name: "Vendor 0 OÜ",
-      target_amount: 20, target_currency: "USD", source_amount_eur: 17.07, wise_currency_rate: 1.171646,
-      invoice_id: 700, invoice_number: "USD-700", invoice_currency: "USD", invoice_gross: 20,
-      category: "foreign_currency_lock" as const,
-      proposed_action: "Advisory, not applied: lock invoice USD-700 to Wise rate: base_gross_price 17.10 → 17.07 EUR, currency_rate → 1.171646.",
-      proposed_correction: { currency_rate: 1.171646, base_gross_price: 17.07 },
+      target_amount: 20, target_currency: "EUR", source_amount_eur: 20.05, wise_currency_rate: 1,
+      invoice_id: 700, invoice_number: "EUR-700", invoice_currency: "EUR", invoice_gross: 20,
+      category: "eur_legacy_autofix" as const,
+      proposed_action: "Advisory, not applied: legacy EUR booking for invoice EUR-700: gross_price 20.00 → 20.05 EUR (Wise actual settlement, diff -0.05).",
+      proposed_correction: { gross_price: 20.05 },
       current_object_state: {} as never,
     };
     data.invoiceFixCandidates = [
       { ...advisory, result: "advisory" },
-      { ...advisory, invoice_id: 701, invoice_number: wrapUntrustedOcr("USD-701")!, result: "ambiguous_skipped",
-        current_object_state: { number: "USD-701", create_date: "2026-01-31" } as never },
+      { ...advisory, invoice_id: 701, invoice_number: wrapUntrustedOcr("EUR-701")!, result: "ambiguous_skipped",
+        current_object_state: { number: "EUR-701", create_date: "2026-01-31" } as never },
     ];
     const { summary } = renderWiseImportCompact({ data });
     expect(summary.counts?.invoice_currency_fixes).toBe(2);
     expect(summary.warnings).toEqual([
       { item_id: "WISE-0", code: "wise_invoice_currency_advisory", message: advisory.proposed_action },
-      { item_id: "WISE-0", code: "wise_invoice_currency_ambiguous", message: expect.stringMatching(/701.*UNTRUSTED_OCR_START.*USD-701.*UNTRUSTED_OCR_END.*20\.00 USD.*2026-01-31.*2026-02-01.*manually/s) },
+      { item_id: "WISE-0", code: "wise_invoice_currency_ambiguous", message: expect.stringMatching(/701.*UNTRUSTED_OCR_START.*EUR-701.*UNTRUSTED_OCR_END.*20\.00 EUR.*2026-01-31.*2026-02-01.*manually/s) },
     ]);
     data.commands = [];
     Object.assign(data.invoiceFixCandidates[0], { internal_note: "internal only" });
     Object.assign(advisory.proposed_correction, { internal_note: "internal only" });
     const full = parseToolPayload<WiseImportFullPayload>(renderWiseImportFull(data).content[0]!.text);
+    expect(full.invoice_currency_fixes).not.toHaveProperty("foreign_currency_lock");
     const [first, second] = full.invoice_currency_fixes!.candidates;
     expect(Object.keys(first)).toEqual([
       "wise_id", "date", "supplier_name", "target_amount", "target_currency", "source_amount_eur",
       "wise_currency_rate", "invoice_id", "invoice_number", "invoice_currency", "invoice_gross",
       "category", "proposed_action", "proposed_correction", "result",
     ]);
-    expect(first.proposed_correction).toEqual({ currency_rate: 1.171646, base_gross_price: 17.07 });
+    expect(first.proposed_correction).toEqual({ gross_price: 20.05 });
     expect(second.proposed_action).toContain("manually");
     expect(second.proposed_action).not.toContain("one of multiple possible invoices");
     expect(second).not.toHaveProperty("proposed_correction");
     expect(second.proposed_action).not.toContain(second.supplier_name);
   });
 
+  it("shows a foreign invoice paid by a EUR-funded row as a reconciliation note, never a rate correction", () => {
+    const data = makeData(1);
+    data.foreignInvoiceNotes = [presentWiseForeignInvoiceNote({
+      row_index: 0, wise_id: "WISE-0", invoice_id: 700, invoice_number: "USD-700", invoice_currency: "USD",
+      invoice_gross: 20, source_amount_eur: 17.07, current_base_gross: 17.1,
+    })];
+    const { summary } = renderWiseImportCompact({ data });
+    const warning = summary.warnings?.find(w => w.code === "wise_foreign_invoice_fx_at_reconciliation");
+    expect(warning?.item_id).toBe("WISE-0");
+    expect(warning?.message).toMatch(/keeps its ECB rate and its EUR base 17\.10.*reconcile_bank_transactions.*foreign_amount_exact/s);
+    expect(warning?.message).toMatch(/UNTRUSTED_OCR_START.*USD-700/s);
+    expect(summary.counts?.invoice_currency_fixes).toBe(0);
+    data.commands = [];
+    const full = parseToolPayload<WiseImportFullPayload>(renderWiseImportFull(data).content[0]!.text);
+    expect(full.invoice_currency_fixes).toBeUndefined();
+    expect(full.foreign_invoice_notes).toEqual([{ wise_id: "WISE-0", invoice_id: 700, message: warning?.message }]);
+    expect(JSON.stringify(full)).not.toContain("currency_rate");
+  });
+
   it("routes truncated invoice warnings to the full CSV preview for both codes", () => {
     const data = makeData(1);
     data.invoiceFixCandidates = Array.from({ length: 300 }, (_, i) => ({
       row_index: i, wise_id: "WISE-" + i, date: "2026-02-01", supplier_name: "Vendor",
-      target_amount: 20, target_currency: "USD", source_amount_eur: 17.07, wise_currency_rate: 1.171646,
-      invoice_id: i, invoice_number: "USD-" + i, invoice_currency: "USD", invoice_gross: 20,
-      category: "foreign_currency_lock", result: i % 2 ? "advisory" : "ambiguous_skipped",
+      target_amount: 20, target_currency: "EUR", source_amount_eur: 20.05, wise_currency_rate: 1,
+      invoice_id: i, invoice_number: "EUR-" + i, invoice_currency: "EUR", invoice_gross: 20,
+      category: "eur_legacy_autofix", result: i % 2 ? "advisory" : "ambiguous_skipped",
       proposed_action: "Advisory, not applied: review this invoice.", current_object_state: {} as never,
     }));
     const { summary } = renderWiseImportCompact({ data });

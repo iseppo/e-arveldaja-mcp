@@ -203,9 +203,9 @@ If there is no suitable basis either way, call `list_purchase_articles` or ask t
 - `term_days`: the calendar-day difference between `invoice_date` and `due_date`
 - If `due_date` is missing, use `term_days: 0` and mention that assumption in the final summary
 - Extraction and validation use `cl_currencies_id`; booking uses `currency`.
-- For non-EUR invoices, include `currency`, `currency_rate`, and, when known, `base_gross_price`.
-- `currency_rate` is required for non-EUR booking. Use foreign currency units per 1 EUR (ECB convention, e.g. USD 1.08 means 1 EUR = 1.08 USD; EUR = amount / rate).
-- For Wise card payments, set `base_gross_price` from the actual EUR settlement in the Wise CSV, not from a guessed rate.
+- For non-EUR invoices, include `currency` and `currency_rate`; `base_gross_price` is the gross at that rate.
+- `currency_rate` is required for non-EUR booking: the ECB reference rate of the invoice date (the tax point), in foreign currency units per 1 EUR (ECB convention, e.g. USD 1.08 means 1 EUR = 1.08 USD; EUR = amount / rate). Never use the bank's or Wise's conversion rate and never set `base_gross_price` to the EUR actually paid: bank reconciliation books that difference as exchange difference.
+- A rate more than 0.5 % off the ECB rate of the invoice date (or a rate of 1) is reported (`invoice_rate_differs_from_ecb`: current and ECB rate, rate date, EUR effect and a proposed correction). It is advisory and never applied: show it to the owner. If the tax point is another date (e.g. the invoice was prepaid before its date), that date's ECB rate may be the right one. When the ECB cannot be reached the check is skipped with a note (`ecb_rate_check_skipped`); booking is not blocked.
 
 ## Step 10: Preview the booking and ask for approval before creating anything
 

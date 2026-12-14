@@ -67,6 +67,7 @@ import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-veri
 import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";
+import { checkInvoiceEcbRate, creationRateCheckInput } from "../fx/invoice-rate-check.js";
 import type {
   AccountingDocumentBookingFields,
   AccountingDocumentConfirmation,
@@ -446,7 +447,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       const detectedCurrency = rawCurrency && /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : undefined;
       if (detectedCurrency && detectedCurrency !== "EUR") {
         extractionWarnings.push(
-          `Invoice in ${detectedCurrency}. Booking uses currency="${detectedCurrency}" plus currency_rate (${detectedCurrency} per 1 EUR); pass base_gross_price when known to lock the EUR settlement.`,
+          `Invoice in ${detectedCurrency}. Booking uses currency="${detectedCurrency}" plus currency_rate = the ECB rate of the invoice date (${detectedCurrency} per 1 EUR), not the bank's or Wise's rate; bank reconciliation books the difference to the EUR paid.`,
         );
       }
 
@@ -744,6 +745,16 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         if (approvable) {
           planHandle = this.runtimeSafetyContext.planStore.issue(ACCOUNTING_DOCUMENT_PLAN_DOMAIN, planInput);
         }
+        // Advisory, after the plan is issued (never part of it, never a blocker):
+        // the rate is compared with the ECB rate of the invoice date.
+        const ecbCheck = await checkInvoiceEcbRate(creationRateCheckInput({
+          currency: effective.value.currencyCode, currency_rate: effective.value.invoiceData.currency_rate,
+          date: effective.value.invoiceData.create_date, gross_price: input.booking.grossPrice ?? effective.value.comparisonGross,
+          vat_price: input.booking.vatPrice, base_net_price: effective.value.invoiceData.base_net_price,
+          base_vat_price: effective.value.invoiceData.base_vat_price, base_gross_price: effective.value.invoiceData.base_gross_price,
+        }));
+        if (ecbCheck?.status === "deviates") warnings.push({ code: ecbCheck.finding.code, message: ecbCheck.finding.message });
+        else if (ecbCheck?.status === "unavailable") warnings.push({ code: "ecb_rate_check_skipped", message: ecbCheck.note });
       }
 
       const preview: AccountingDocumentPreview = {

@@ -56,6 +56,7 @@ import {
   type WiseTransferReview,
   type WiseTransferTreatedAsPayment,
   type WiseClientResolution,
+  type WiseForeignInvoiceNote,
 } from "./types.js";
 
 // Pure command building, digest assembly and paged review. No display wrappers.
@@ -271,6 +272,8 @@ export interface WiseProjectionOutput {
   mainCommandKeysByRow: Map<number, string>;
   ownershipReviews: WiseTransferReview[];
   invoiceFixCandidates: WiseInvoiceDecision[];
+  /** Info only: foreign invoices a EUR-funded row pays in full (reconciliation books the FX difference). */
+  foreignInvoiceNotes: WiseForeignInvoiceNote[];
   /** Approved own transfers an existing journal already books: no command, no
    * write. Bound into the plan digest and re-checked once after the writes. */
   alreadyJournalized: WiseAlreadyJournalizedAssertion[];
@@ -2413,7 +2416,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     });
   }
 
-  const invoiceFixCandidates = decideWiseInvoiceFixes(eligible, allPurchaseInvoices);
+  const { fixes: invoiceFixCandidates, foreignInvoiceNotes } = decideWiseInvoiceFixes(eligible, allPurchaseInvoices);
 
   return {
     claimedLegs,
@@ -2423,6 +2426,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     mainCommandKeysByRow,
     ownershipReviews: [...ownershipReviews, ...unconfirmed],
     invoiceFixCandidates,
+    foreignInvoiceNotes,
     alreadyJournalized,
     // Provisional fee commands left after every pass: the caller resolves the
     // fee dimension and the Wise client and projects again.

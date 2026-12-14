@@ -100,6 +100,7 @@ import {
 } from "./projection.js";
 import { exactMatchReviewCommands } from "./presenter.js";
 import type { PlanExecutionReport } from "../../plan-execution.js";
+import { ecbRateHoldNote, type InvoiceRateCheckInput } from "../../fx/invoice-rate-check.js";
 import type {
   BlockedDuplicateSuspect,
   ExactConfirmExecution,
@@ -481,6 +482,9 @@ export async function runSuggestMatches(
           fxHold = plan === undefined ? "the payment's foreign amount cannot be proven to settle it in full"
             : plan.kind === "hold" ? plan.reason
             : `it needs a ${plan.difference.toFixed(2)} EUR exchange-${plan.direction} line (exchange difference incl. Wise fee) and ${fxAccount?.problem ?? "the FX account could not be read"}`;
+          // Advisory: does the invoice's own rate agree with ECB? Never changes the hold.
+          const ecbNote = invoice !== undefined ? await ecbRateHoldNote(invoiceRateCheckInput(invoice)) : undefined;
+          if (ecbNote !== undefined) fxHold = `${fxHold} ${ecbNote}`;
         }
       }
       const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
@@ -1036,7 +1040,30 @@ async function loadExactMatchProjection(
   const fxAccount = await resolveFxLineAccount(api, unconfirmed, opts?.fresh === true);
   const projection = computeExactMatchProjection(unconfirmed, openSales, openPurchases, threshold, allPurchases, allSales, fxAccount);
   await enrichExactMatchProjectionWithDuplicateGuard(api, projection, input.blockOnDuplicate === true, allTx, unconfirmed);
+  // Dry run only (execute never fetches): a held foreign invoice says whether
+  // its rate agrees with ECB. Exclusion text only; not in the plan fingerprint.
+  if (!opts?.fresh) await annotateFxReviewsWithEcb(projection, allPurchases);
   return { projection, threshold };
+}
+
+/** The rate-check input for a stored purchase invoice. */
+function invoiceRateCheckInput(invoice: PurchaseInvoice): InvoiceRateCheckInput {
+  return {
+    currency: invoice.cl_currencies_id, currency_rate: invoice.currency_rate, date: invoice.create_date,
+    gross_price: invoice.gross_price, net_price: invoice.net_price, vat_price: invoice.vat_price,
+    base_gross_price: invoice.base_gross_price, base_net_price: invoice.base_net_price, base_vat_price: invoice.base_vat_price,
+  };
+}
+
+const FX_REVIEW_PURCHASE = /^fx_difference_review: purchase_invoice #(\d+) /;
+
+async function annotateFxReviewsWithEcb(projection: ExactMatchProjection, purchases: readonly PurchaseInvoice[]): Promise<void> {
+  for (const row of projection.skipped) {
+    const id = FX_REVIEW_PURCHASE.exec(row.reason)?.[1];
+    const invoice = id === undefined ? undefined : purchases.find(inv => inv.id === Number(id));
+    const note = invoice === undefined ? undefined : await ecbRateHoldNote(invoiceRateCheckInput(invoice));
+    if (note !== undefined) row.reason = `${row.reason} ${note}`;
+  }
 }
 
 /**

@@ -450,7 +450,7 @@ describe("pdf workflow tools", () => {
     // attacker-controlled bytes through the unwrapped channel.
     expect(payload.extracted.warnings![0]).toMatch(/cl_currencies_id="USD"/);
     expect(payload.extracted.warnings![0]).toMatch(/currency="USD"/);
-    expect(payload.extracted.warnings![0]).toContain("base_gross_price");
+    expect(payload.extracted.warnings![0]).toContain("ECB rate of the invoice date, not the bank's or Wise's rate");
     expect(payload.extracted.warnings![0]).not.toMatch(/[<>{}]/);
   });
 

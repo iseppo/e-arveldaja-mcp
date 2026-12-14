@@ -48,6 +48,7 @@ import { validateInvoiceData } from "../documents/invoice-validation.js";
 import { parsedBuyerMismatch, textItemsWithPageNums } from "../documents/buyer-evidence.js";
 import { computeBookingSuggestion, limitedVatTaxNote, type BookingSuggestionCore, type BookingSuggestionPastInvoice, type BookingSuggestionPastInvoiceItem } from "../documents/booking-suggestion.js";
 import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrDelete } from "../documents/source-document-operations.js";
+import { checkInvoiceEcbRate, creationRateCheckInput, ecbRateCheckFields, type EcbRateDeviation } from "../fx/invoice-rate-check.js";
 
 export interface PdfHints {
   supplier_reg_code?: string;
@@ -314,7 +315,7 @@ export function registerPdfWorkflowTools(server: McpServer, api: ApiContext, run
         if (detectedCurrency && detectedCurrency !== "EUR") {
           warnings.push(
             `Invoice in ${detectedCurrency}. Extraction and validation use cl_currencies_id="${detectedCurrency}"; booking with create_purchase_invoice_from_pdf uses currency="${detectedCurrency}" plus currency_rate (${detectedCurrency} per 1 EUR). ` +
-            `For Wise card payments take the rate from the Wise CSV "Target amount (after fees)" / "Source amount (after fees)" and pass base_gross_price when known — that locks the EUR base_* values to the actual conversion and avoids a PARTIALLY_PAID residual balance (jääk).`
+            `Use the ECB rate of the invoice date, not the bank's or Wise's rate; bank reconciliation books the difference to the EUR paid as exchange difference.`
           );
         }
 
@@ -658,6 +659,10 @@ export type CreatePurchaseInvoiceFromPdfPayload = Partial<CreatePurchaseInvoiceF
   order_reference_note?: string;
   /** KMS § 21 advisory for a foreign supplier when the company is not fully VAT-registered (never blocks). */
   limited_vat_note?: EstonianTaxNote;
+  /** Advisory: the invoice's currency_rate is off the ECB rate of the invoice date (never applied). */
+  ecb_rate_check?: EcbRateDeviation;
+  /** The ECB check was skipped (e.g. ECB unreachable); booking is unaffected. */
+  ecb_rate_note?: string;
 };
 
 /** A create_purchase_invoice_from_pdf refusal (toolError payload) raised by this handler. */
@@ -682,7 +687,7 @@ export type CreatePurchaseInvoiceFromPdfFailurePayload = {
 
 export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api: ApiContext, runtimeSafetyContext?: RuntimeSafetyContext): void {
   registerTool(server, "create_purchase_invoice_from_pdf",
-    "Create a draft purchase invoice from extracted document data and attach the source file. Direct-call contract: pass exact invoice vat_price/gross_price when known, never recalculate; non-EUR requires currency_rate (foreign units per 1 EUR, e.g. USD 1.08); base_* may lock actual EUR settlement.",
+    "Create a draft purchase invoice from extracted document data and attach the source file. Direct-call contract: pass exact invoice vat_price/gross_price when known, never recalculate; non-EUR requires currency_rate = the ECB rate of the invoice date (foreign units per 1 EUR, e.g. USD 1.08), never the bank's or Wise's rate; a rate off ECB is reported.",
     {
       supplier_client_id: coerceId.describe("Supplier client ID (from resolve_supplier)"),
       require_confirm_plan: z.boolean().optional().describe("Read back the actual uploaded draft and issue a single-use confirmation plan; default false for legacy direct calls."),
@@ -703,7 +708,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       currency_rate: z.number().positive().optional().describe("Exchange rate as foreign currency units per 1 EUR (ECB convention, e.g. USD 1.08; EUR = amount / rate). Required when currency != EUR."),
       base_net_price: z.number().optional().describe("EUR equivalent of net_price; auto-derived from currency_rate when omitted."),
       base_vat_price: z.number().optional().describe("EUR equivalent of vat_price; auto-derived from currency_rate when omitted."),
-      base_gross_price: z.number().optional().describe("Actual settled EUR gross total; auto-derived from currency_rate when omitted."),
+      base_gross_price: z.number().optional().describe("EUR equivalent of gross_price at currency_rate; auto-derived when omitted."),
       file_path: z.string().describe("Absolute path to the source invoice document (PDF/JPG/PNG); uploaded during creation."),
       source_sha256: z.string().regex(/^[0-9a-f]{64}$/).describe("SHA-256 of the document returned by extract_pdf_invoice; binds this booking to the exact reviewed bytes."),
       file_name: z.string().optional().describe("Name for the uploaded document (e.g. the original filename for base64 input); defaults to the source file's name. The file's extension is kept."),
@@ -799,7 +804,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       const currencyCode = (params.currency ?? "EUR").toUpperCase();
       if (currencyCode !== "EUR" && (params.currency_rate === undefined || params.currency_rate === null)) {
         return toolError({
-          error: `currency_rate is required when currency="${currencyCode}". Pass ${currencyCode} per 1 EUR (Wise: Target amount / Source amount).`,
+          error: `currency_rate is required when currency="${currencyCode}". Pass the ECB rate of the invoice date as ${currencyCode} per 1 EUR (not the bank's or Wise's rate; bank reconciliation books the difference to the EUR paid).`,
         } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
 
@@ -978,6 +983,11 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       const warnings = [...readbackWarnings, ...duplicateWarnings, ...formatJournalReferenceWarnings(journalReferenceScan)];
       const referencingJournalIds = journalReferenceScan.hits.map(hit => hit.journal_id);
       const limitedVatNote = await limitedVatTaxNote(api, supplier);
+      const ecbFields = ecbRateCheckFields(await checkInvoiceEcbRate(creationRateCheckInput({
+        currency: currencyCode, currency_rate: params.currency_rate, date: params.invoice_date,
+        gross_price: params.gross_price ?? totalsPreview.gross, vat_price: params.vat_price,
+        base_net_price: params.base_net_price, base_vat_price: params.base_vat_price, base_gross_price: params.base_gross_price,
+      })));
 
       return {
         content: [{
@@ -1006,6 +1016,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
             ...(referencingJournalIds.length > 0 ? { referencing_journal_ids: referencingJournalIds } : {}),
             ...(orderReferenceNote !== undefined ? { order_reference_note: wrapUntrustedOcr(orderReferenceNote) } : {}),
             ...(limitedVatNote ? { limited_vat_note: limitedVatNote } : {}),
+            ...ecbFields,
           } satisfies CreatePurchaseInvoiceFromPdfPayload),
         }],
       };

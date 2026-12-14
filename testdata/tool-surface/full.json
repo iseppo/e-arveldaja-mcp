@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 233166,
-    "descriptionsBytes": 36284,
-    "inputSchemasBytes": 160374,
+    "toolsListBytes": 233325,
+    "descriptionsBytes": 36398,
+    "inputSchemasBytes": 160419,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 9929
@@ -2456,7 +2456,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate (foreign units per 1 EUR, e.g. USD 1.08); base_* may lock actual EUR settlement.",
+      "description": "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate = the ECB rate of the invoice date (foreign units per 1 EUR, e.g. USD 1.08), never the bank's or Wise's rate; a rate off ECB is reported.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -2477,7 +2477,7 @@
             "type": "string"
           },
           "base_gross_price": {
-            "description": "Actual settled EUR gross total; auto-derived from currency_rate when omitted.",
+            "description": "EUR equivalent of gross_price at currency_rate; auto-derived when omitted.",
             "type": "number"
           },
           "base_net_price": {
@@ -3805,7 +3805,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Create a draft purchase invoice from extracted document data and attach the source file. Direct-call contract: pass exact invoice vat_price/gross_price when known, never recalculate; non-EUR requires currency_rate (foreign units per 1 EUR, e.g. USD 1.08); base_* may lock actual EUR settlement.",
+      "description": "Create a draft purchase invoice from extracted document data and attach the source file. Direct-call contract: pass exact invoice vat_price/gross_price when known, never recalculate; non-EUR requires currency_rate = the ECB rate of the invoice date (foreign units per 1 EUR, e.g. USD 1.08), never the bank's or Wise's rate; a rate off ECB is reported.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -3822,7 +3822,7 @@
             "type": "string"
           },
           "base_gross_price": {
-            "description": "Actual settled EUR gross total; auto-derived from currency_rate when omitted.",
+            "description": "EUR equivalent of gross_price at currency_rate; auto-derived when omitted.",
             "type": "number"
           },
           "base_net_price": {
@@ -7643,7 +7643,7 @@
             "type": "string"
           },
           "base_gross_price": {
-            "description": "Booking-binding prepare + mode='create': actual settled EUR gross total.",
+            "description": "Booking-binding prepare + mode='create': EUR equivalent of gross_price at currency_rate (the ECB rate of the invoice date).",
             "type": "number"
           },
           "base_net_price": {

@@ -1,0 +1,71 @@
+import { describe, expect, it } from "vitest";
+import { wiseEcbDeps, wiseEcbFetch } from "../__fixtures__/wise-ecb.js";
+import { checkInvoiceEcbRate, ecbRateCheckFields, ecbRateHoldNote, ECB_RATE_RELATIVE_TOLERANCE } from "./invoice-rate-check.js";
+
+const usdInvoice = (rate: number, date = "2026-11-04") => ({
+  currency: "USD", currency_rate: rate, date, gross_price: 122, net_price: 100, vat_price: 22,
+});
+
+describe("ECB rate check of a foreign-currency purchase invoice", () => {
+  it("reports currency_rate 1 on a USD invoice with the EUR effect and a correction that is not applied", async () => {
+    const check = await checkInvoiceEcbRate(usdInvoice(1), wiseEcbDeps(wiseEcbFetch({ USD: "1.1600" })));
+    expect(check?.status).toBe("deviates");
+    if (check?.status !== "deviates") return;
+    expect(check.finding).toMatchObject({
+      code: "invoice_rate_differs_from_ecb", currency: "USD", invoice_date: "2026-11-04",
+      current_rate: 1, ecb_rate: 1.16, ecb_rate_date: "2026-11-04",
+      current_base_gross_price: 122, ecb_base_gross_price: 105.17, base_gross_effect_eur: -16.83,
+      current_base_vat_price: 22, ecb_base_vat_price: 18.97,
+      proposed_correction: { currency_rate: 1.16, base_net_price: 86.21, base_vat_price: 18.97, base_gross_price: 105.17 },
+      applied: false,
+    });
+    expect(check.finding.message).toMatch(/rate 1 USD per EUR differs from the ECB rate 1\.1600 .*not applied.*tax point is another date/s);
+  });
+
+  it("reports a Wise-like rate 2 % off ECB, using the stored EUR base as the current value", async () => {
+    const check = await checkInvoiceEcbRate({ ...usdInvoice(1.1368), base_gross_price: 107.32 }, wiseEcbDeps(wiseEcbFetch({ USD: "1.1600" })));
+    expect(check?.status).toBe("deviates");
+    if (check?.status !== "deviates") return;
+    expect(check.finding.relative_difference).toBe(0.02);
+    expect(check.finding.current_base_gross_price).toBe(107.32);
+    expect(check.finding.base_gross_effect_eur).toBe(-2.15);
+    expect(ecbRateCheckFields(check)).toEqual({ ecb_rate_check: check.finding });
+  });
+
+  it("accepts a rate within the 0.5 % tolerance", async () => {
+    expect(ECB_RATE_RELATIVE_TOLERANCE).toBe(0.005);
+    const check = await checkInvoiceEcbRate(usdInvoice(1.1650), wiseEcbDeps(wiseEcbFetch({ USD: "1.1600" })));
+    expect(check).toEqual({ status: "matches", ecb_rate: 1.16, ecb_rate_date: "2026-11-04" });
+    expect(ecbRateCheckFields(check)).toEqual({});
+  });
+
+  it("uses the last rate published before a weekend invoice date", async () => {
+    // 2026-11-07 is a Saturday: the Friday 2026-11-06 rate applies.
+    const check = await checkInvoiceEcbRate(usdInvoice(1, "2026-11-07"), wiseEcbDeps(wiseEcbFetch({ USD: "1.1600" }, "1.25", { skipWeekends: true })));
+    expect(check?.status === "deviates" && check.finding.ecb_rate_date).toBe("2026-11-06");
+    if (check?.status === "deviates") expect(check.finding.message).toContain("2026-11-06, the last rate published on or before 2026-11-07");
+  });
+
+  it("skips with a note (no finding) when the ECB is unavailable", async () => {
+    const check = await checkInvoiceEcbRate(usdInvoice(1), wiseEcbDeps(wiseEcbFetch({ USD: null })));
+    expect(check?.status).toBe("unavailable");
+    expect(ecbRateCheckFields(check)).toEqual({ ecb_rate_note: expect.stringMatching(/ECB rate check skipped.*could not be fetched.*currency_rate 1 for a USD invoice/s) });
+    const noFinal = await checkInvoiceEcbRate(usdInvoice(1.16, "2099-01-01"), wiseEcbDeps());
+    expect(noFinal).toEqual({ status: "unavailable", note: expect.stringContaining("no final ECB rate exists yet for 2099-01-01") });
+  });
+
+  it("does not apply to EUR invoices or invoices without a rate", async () => {
+    const fetch = wiseEcbFetch();
+    expect(await checkInvoiceEcbRate({ ...usdInvoice(1), currency: "EUR" }, wiseEcbDeps(fetch))).toBeUndefined();
+    expect(await checkInvoiceEcbRate({ ...usdInvoice(1), currency_rate: null }, wiseEcbDeps(fetch))).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("phrases the reconciliation hold note for each outcome", async () => {
+    expect(await ecbRateHoldNote(usdInvoice(1.1368), wiseEcbDeps(wiseEcbFetch({ USD: "1.1600" }))))
+      .toMatch(/rate 1\.1368 differs from the ECB rate 1\.16 of 2026-11-04 by 2\.00 %.*105\.17 EUR.*check the invoice's rate first/);
+    expect(await ecbRateHoldNote(usdInvoice(1.16), wiseEcbDeps(wiseEcbFetch({ USD: "1.1600" }))))
+      .toMatch(/agrees with the ECB rate 1\.16 .*wrong match/);
+    expect(await ecbRateHoldNote(usdInvoice(1.16), wiseEcbDeps(wiseEcbFetch({ USD: null })))).toMatch(/^ECB rate check skipped/);
+  });
+});

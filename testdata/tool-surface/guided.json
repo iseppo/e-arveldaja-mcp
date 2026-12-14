@@ -2,9 +2,9 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 40706,
+    "toolsListBytes": 40757,
     "descriptionsBytes": 5395,
-    "inputSchemasBytes": 30679,
+    "inputSchemasBytes": 30730,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 8964
@@ -885,7 +885,7 @@
             "type": "string"
           },
           "base_gross_price": {
-            "description": "Booking-binding prepare + mode='create': actual settled EUR gross total.",
+            "description": "Booking-binding prepare + mode='create': EUR equivalent of gross_price at currency_rate (the ECB rate of the invoice date).",
             "type": "number"
           },
           "base_net_price": {

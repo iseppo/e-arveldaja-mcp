@@ -32,6 +32,7 @@ import type {
   WiseImportCommand,
   WiseInterAccountResult,
   WiseInvoiceFixCandidate,
+  WiseForeignInvoiceNote,
   WiseSkippedEntry,
   WiseSkippedJarRow,
   WiseAcknowledgedJournalHold,
@@ -123,16 +124,13 @@ function publicInvoiceFix(c: WiseInvoiceFixCandidate): WisePublicInvoiceFix {
     current_currency_rate: c.current_currency_rate,
     category: c.category,
     proposed_action: action,
-    proposed_correction: !correction ? undefined : "currency_rate" in correction
-      ? { currency_rate: correction.currency_rate, base_gross_price: correction.base_gross_price }
-      : { gross_price: correction.gross_price },
+    proposed_correction: correction ? { gross_price: correction.gross_price } : undefined,
     result: c.result,
   };
 }
 
 export type WiseInvoiceCurrencyFixes = {
   total: number;
-  foreign_currency_lock: number;
   eur_legacy_autofix: number;
   advisory_only: true;
   candidates: WisePublicInvoiceFix[];
@@ -193,6 +191,8 @@ export type WiseImportFullPayload = {
   transfers_treated_as_payments?: WiseTransferTreatedAsPayment[];
   ownership_reviews?: WiseTransferReview[];
   invoice_currency_fixes?: WiseInvoiceCurrencyFixes;
+  /** Info only: foreign invoices paid in full by a EUR-funded row; nothing is changed on them. */
+  foreign_invoice_notes?: Array<{ wise_id: string; invoice_id: number; message: string }>;
   results: WiseImportResultRow[];
   skipped_details: WiseSkippedGroup[];
   execution: WiseImportExecutionContract;
@@ -405,6 +405,8 @@ export interface WiseImportRenderData {
   interAccountResults: WiseInterAccountResult[];
   ownershipReviews: WiseTransferReview[];
   invoiceFixCandidates: WiseInvoiceFixCandidate[];
+  /** Presented (message set) foreign-invoice notes; info only, never a fix. */
+  foreignInvoiceNotes?: WiseForeignInvoiceNote[];
   /** Rows released by acknowledged_journal_holds (info only, not a review). */
   acknowledgedHolds?: WiseAcknowledgedJournalHold[];
   /** Transfer rows imported as ordinary unconfirmed payments (info only, not
@@ -499,7 +501,6 @@ export function renderWiseImportFull(data: WiseImportRenderData): { content: Arr
   const invoiceCurrencyFixes: WiseInvoiceCurrencyFixes | undefined = invoiceFixCandidates.length > 0
     ? {
         total: invoiceFixCandidates.length,
-        foreign_currency_lock: invoiceFixCandidates.filter(f => f.category === "foreign_currency_lock").length,
         eur_legacy_autofix: invoiceFixCandidates.filter(f => f.category === "eur_legacy_autofix").length,
         // Only unambiguous candidates carry a proposed correction.
         advisory_only: true,
@@ -641,6 +642,9 @@ export function renderWiseImportFull(data: WiseImportRenderData): { content: Arr
         ...(data.transfersTreatedAsPayments !== undefined ? { transfers_treated_as_payments: data.transfersTreatedAsPayments } : {}),
         ...(ownershipReviews.length > 0 ? { ownership_reviews: ownershipReviews } : {}),
         ...(invoiceCurrencyFixes ? { invoice_currency_fixes: invoiceCurrencyFixes } : {}),
+        ...(data.foreignInvoiceNotes !== undefined ? {
+          foreign_invoice_notes: data.foreignInvoiceNotes.map(note => ({ wise_id: note.wise_id, invoice_id: note.invoice_id, message: note.message ?? "" })),
+        } : {}),
         results: outputResults,
         skipped_details: sanitizedSkippedDetails,
         execution: {
@@ -922,6 +926,9 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     } else if (fix.result === "advisory") {
       warnings.push({ item_id: fix.wise_id, code: "wise_invoice_currency_advisory", message: fix.proposed_action });
     }
+  }
+  for (const note of data.foreignInvoiceNotes ?? []) {
+    warnings.push({ item_id: note.wise_id, code: "wise_foreign_invoice_fx_at_reconciliation", message: note.message ?? "" });
   }
   // Automatic matches name the stored row / journal and how to undo them;
   // there is no flag to switch them off.

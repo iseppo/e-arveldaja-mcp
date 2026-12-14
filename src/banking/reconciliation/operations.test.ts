@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createBankReconciliationOperations } from "./operations.js";
 import { ReconciliationOperationFailedError } from "./executor.js";
 import { renderExactMatchPayload } from "./presenter.js";
 import { MutationIndeterminateError } from "../../mutation-outcome.js";
 import { createTestRuntimeSafetyContext } from "../../__fixtures__/runtime-safety.js";
+import { wiseEcbFetch } from "../../__fixtures__/wise-ecb.js";
 import { withSignedCamtMarker } from "../../__fixtures__/camt-marker.js";
 import { buildCamtDescriptionWithMetadata } from "../../camt/duplicate-identity.js";
 
@@ -1210,5 +1211,32 @@ describe("exchange-difference line on a EUR payment of a foreign invoice", () =>
     expect(row.distribution).toBeUndefined();
     expect(row.fx_difference_distribution).toBeUndefined();
     expect(row.manual_review_required).toContain("fx_difference_review");
+  });
+
+  describe("ECB check of a held invoice's rate", () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("says in the dry-run hold and the suggestion that the invoice's rate deviates from ECB", async () => {
+      // The invoice carries 1.0799; ECB published 1.0500 for 2026-12-01 (2.85 % off).
+      vi.stubGlobal("fetch", wiseEcbFetch({ USD: "1.0500" }));
+      const { operations } = setupFx(19.60);
+      const dry = await operations.prepareExactConfirm({ minConfidence: undefined, blockOnDuplicate: undefined });
+      if (!dry.ok) throw new Error("prepare failed");
+      expect(dry.value.projection.confirms).toEqual([]);
+      expect(dry.value.projection.skipped).toEqual([{ transaction_id: 4001, reason: expect.stringMatching(
+        /^fx_difference_review: purchase_invoice #7001 .*more than the 1\.00 EUR limit.* The invoice's rate 1\.0799 differs from the ECB rate 1\.05 of 2026-12-01 by 2\.85 %: at the ECB rate its EUR base would be 19\.05 EUR/s) }]);
+      const suggest = await operations.suggestMatches({ minConfidence: undefined, blockOnDuplicate: undefined });
+      if (!suggest.ok) throw new Error("suggest failed");
+      expect(suggest.value.matches[0]!.manual_review_required).toMatch(/fx_difference_review.*differs from the ECB rate 1\.05/s);
+    });
+
+    it("notes a skipped check and still holds when the ECB is unreachable", async () => {
+      const { api, operations } = setupFx(19.60);
+      // Another date than above: the module ECB cache holds final rates.
+      api.purchaseInvoices.listAll.mockResolvedValue([{ ...usdInvoice(), create_date: "2026-11-30" }]);
+      const dry = await operations.prepareExactConfirm({ minConfidence: undefined, blockOnDuplicate: undefined });
+      if (!dry.ok) throw new Error("prepare failed");
+      expect(dry.value.projection.skipped[0]?.reason).toMatch(/^fx_difference_review: .*ECB rate check skipped: the ECB rate could not be fetched/s);
+    });
   });
 });

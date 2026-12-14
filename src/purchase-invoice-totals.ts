@@ -125,7 +125,7 @@ export function resolvePurchaseInvoiceTotals(input: {
       ok: false,
       code: "currency_rate_required",
       message: `currency_rate is required when cl_currencies_id="${currency}". ` +
-        `Pass the ${currency}-per-1-EUR rate (for Wise card payments use Target amount / Source amount from the Wise CSV).`,
+        `Pass the ECB rate of the invoice date as ${currency} per 1 EUR (not the bank's or Wise's rate).`,
     };
   }
 
