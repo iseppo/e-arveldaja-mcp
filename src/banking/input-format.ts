@@ -3,6 +3,7 @@ import { preflightCamt053Xml } from "../camt/parser.js";
 import { preflightWiseCsv } from "../wise/preflight.js";
 import type { CamtPreflightResult, ImportRejectedField } from "../camt/types.js";
 import type { WisePreflightResult } from "../wise/types.js";
+import { probeLhvStatementJson } from "../lhv/statement-adapter.js";
 
 // Content-signature bank-input format detector. Runs BOTH parser preflights on
 // the SAME immutable captured bytes (never a second file read) and decides the
@@ -16,6 +17,9 @@ type WiseOk = Extract<WisePreflightResult, { ok: true }>;
 
 export type BankInputFormat =
   | { readonly format: "camt"; readonly preflight: CamtOk }
+  /** An LHV MCP statement: only the shape is probed here; the CAMT pipeline
+   * parses it (with its statement_period) on the same snapshot. */
+  | { readonly format: "lhv_json"; readonly iban: string }
   | { readonly format: "wise"; readonly preflight: WiseOk }
   | {
       readonly format: "ambiguous" | "unsupported";
@@ -61,6 +65,9 @@ function rejectedCount(probe: PreflightProbe): number {
 
 export function detectBankInputFormat(snapshot: FileInputSnapshot): BankInputFormat {
   const text = snapshot.text();
+  // A strict JSON shape probe; CAMT XML and Wise CSV never start with "{".
+  const lhv = probeLhvStatementJson(text);
+  if (lhv !== undefined) return { format: "lhv_json", iban: lhv.iban };
   const camt = probeCamt(text);
   const wise = probeWise(text);
 

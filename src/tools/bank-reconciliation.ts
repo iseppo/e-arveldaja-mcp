@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { takeLhvMcpTip, type LhvMcpTip } from "../lhv/lhv-tip.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson } from "../mcp-json.js";
@@ -59,6 +60,8 @@ export type ReconcileBankTransactionsPayload<R extends ReconcileBankTransactions
   delegated_args: Record<string, unknown>;
   workflow?: RemappedWorkflowEnvelope;
   result: R;
+  /** Presentation-only LHV MCP pointer (suggest mode only). */
+  tips?: LhvMcpTip[];
 };
 
 // Thin adapter. It registers the reconciliation tools, gates the granular
@@ -315,7 +318,9 @@ export function registerBankReconciliationTools(
             default: {
               const outcome = await operations.suggestMatches({ minConfidence: min_confidence, blockOnDuplicate: block_on_duplicate });
               if (!outcome.ok) return reconPlanError(outcome.error.code, outcome.error.message);
-              return compactResponse(renderSuggestCompact(outcome.value, { connectionName }));
+              // §7: presentation-only LHV MCP pointer on the read-only suggest mode.
+              const tips = await takeLhvMcpTip(api);
+              return compactResponse({ ...renderSuggestCompact(outcome.value, { connectionName }), ...(tips !== undefined ? { tips } : {}) });
             }
           }
         } catch (error) {
@@ -444,6 +449,7 @@ export function registerBankReconciliationTools(
             }],
           })
         : undefined;
+      const tips = selectedMode === "suggest" && (result as Record<string, unknown>).error === undefined ? await takeLhvMcpTip(api) : undefined;
       return {
         content: [{
           type: "text",
@@ -454,6 +460,7 @@ export function registerBankReconciliationTools(
             delegated_args: delegatedArgs,
             ...(workflow ? { workflow: remapHiddenGranularWorkflowEnvelope(workflow) } : {}),
             result,
+            ...(tips !== undefined ? { tips } : {}),
           } satisfies ReconcileBankTransactionsPayload),
         }],
       };

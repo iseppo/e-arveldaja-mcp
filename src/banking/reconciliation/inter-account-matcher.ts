@@ -101,6 +101,16 @@ export function camtInstructionIdOf(tx: Transaction): string | undefined {
 }
 
 /**
+ * True for a row imported from an LHV MCP statement (checksum-verified
+ * `src=lhv` marker). Such a row has no payment instruction id, so it cannot
+ * veto the best-scoring transfer counterpart (plan §5).
+ */
+export function isLhvMcpStatementRow(tx: Transaction): boolean {
+  const metadata = extractCamtDescriptionMetadata(tx.description);
+  return metadata.source === "lhv" && isTrustedCamtDescriptionMetadata(tx, metadata);
+}
+
+/**
  * The trailing "/<digits>" id of an incoming Wise main row's full reference
  * (an own-account top-up from LHV reads "<COMPANY>/<InstrId>"). The full
  * reference is `ref_number` when under the cap; a capped one counts only when

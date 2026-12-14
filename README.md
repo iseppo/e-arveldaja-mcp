@@ -281,6 +281,12 @@ Download your bank statement as a CAMT.053 XML file (supported by LHV, Swedbank,
 
 The assistant will parse the ISO 20022 XML, create bank transactions with correct amounts and counterparties, detect duplicates by bank reference, and handle batched entries and mixed currencies. Dry run by default.
 
+**LHV without a file.** With the LHV MCP connected (see https://lhv.ai, or say "Set up lhv.ai/skill.md" to the assistant and approve statement reading, `statements:read`), ask:
+
+> "Import my LHV transactions for November into e-arveldaja"
+
+The assistant fetches the requested dates through yesterday in Tallinn and shows a dry run for approval. CAMT files and LHV MCP statements can overlap. The importer skips unique exact matches across sources and flags ambiguous rows for review. New rows must bring the books to the statement's closing balance to the cent. A range ending today creates nothing. Ask again tomorrow for today's rows.
+
 ### Review Wise activity without a file
 
 Connect [Wise MCP](https://docs.wise.com/mcp/wise-mcp) in the same assistant as e-arveldaja. Ask, for example,

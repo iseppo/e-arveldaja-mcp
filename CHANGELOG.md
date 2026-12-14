@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **CAMT-only imports work as before, with two extra safety holds.** If you only import CAMT files, a statement day is still imported as before, also when the books hold a hand-made row that day. Two new holds keep a payment from being booked twice: a CAMT entry whose booking date is not its settlement day in Tallinn is held, and when a create ends without a known answer (a timeout), the days around it are held for the rest of the server session until the row shows up in the books. Details: `camt_booking_date_mismatch` (BookgDt is not the Tallinn date of `ValDt/DtTm`, or not a date-only `ValDt/Dt`, or a `BookgDt/DtTm` with an offset falls on another Tallinn day than its written date); `write_outcome_pending` (an earlier create within 7 days in this server process ended without a known outcome, or created a row the API does not list; held whenever a fresh read does not show that row, and for the rest of the process when the create returned no id). Execute re-reads the ledger and journals under the write lock before every create (was: once per run). CAMT split legs now carry `l=<index>/<count>` in the marker, and a CAMT .08 `ValDt/DtTm` is stored as `t=`.
+
+### Added
+
+- **Import LHV statements directly with the [LHV MCP](https://lhv.ai).** Fetch through yesterday in Tallinn with balances and `statements:read`. Preview the unchanged JSON with `process_camt053` or `process_bank_input` using `base64:json:<data>` or a JSON file and the exact `statement_period: { from, to }`. Review holds with the owner before approval. A range ending today creates nothing. Incomplete or unbalanced closed LHV statements are refused.
+  - CAMT and MCP imports can overlap. Same-source bank references still identify existing transactions. Across sources, a unique match requires the same Tallinn date, amount, currency, direction, payment reference and text. Empty references agree. EndToEndId does not count. Settlement seconds must agree when both are available. The optional signed `r=p` records a complete payment reference. Older references without proof, split entries and ambiguous matches go to review.
+  - The import holds possible replays after the closing date and possible duplicate debits and credits that could cancel (`cross_source_ambiguous`). New rows require a complete closed EUR range whose closing balance equals booked and draft balances plus the signed creates to the cent. Otherwise `cross_source_balance_gate` reports the reason and any measured difference. Execute repeats both checks before each write. An equal offset from missing or held movements can still mask a duplicate.
+  - LHV rows get no client from the name alone. Reconciliation holds competing transfer pairs before choosing any mirror (`instruction_id_unavailable`). Accounting Inbox and journal acknowledgements exclude MCP statements.
+
 ## [0.50.0] - 2026-12-14
 
 ### Added

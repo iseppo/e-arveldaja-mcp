@@ -105,6 +105,20 @@ describe("CAMT journal-review acknowledgements in the projection (#10b)", () => 
     }]);
   });
 
+  it("§3.8: a stored acknowledgement never skips an LHV MCP entry of the same movement", async () => {
+    const camt = entry();
+    const lhv = entry({ source: "lhv", bank_reference: "LHVT501", settlement_time: `${DATE}T08:00:00Z` });
+    // Even an acknowledgement keyed exactly on the LHV entry's own movement.
+    const projection = await project([manual(901)], [lhv], [ackOf(camt, [901]), ackOf(lhv, [901])]);
+    expect(projection.descriptors).toHaveLength(0);
+    expect(projection.skipped).toHaveLength(1);
+    expect(projection.skipped[0]!.skip_code).not.toBe("camt_review_acknowledged");
+    expect(projection.skipped[0]).toMatchObject({
+      review_code: "camt_journal_posting_review",
+      acknowledgement: { refused: "camt_ack_needs_inbox_scan" },
+    });
+  });
+
   it("the acknowledgement reaches the plan fingerprint", async () => {
     const e = entry();
     const args = camtNormalizedArgs(DIM, undefined, undefined);

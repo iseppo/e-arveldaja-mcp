@@ -22,6 +22,11 @@ import {
   type CamtImportPreview,
 } from "./presenter.js";
 import type { CamtParseResult, CamtSkipInterAccountLegs } from "./types.js";
+import { LhvStatementRefusedError, type LhvStatementPeriod } from "../lhv/statement-adapter.js";
+
+function periodOption(statementPeriod: LhvStatementPeriod | undefined): { statementPeriod?: LhvStatementPeriod } {
+  return statementPeriod !== undefined ? { statementPeriod } : {};
+}
 
 // Typed CAMT operations. The interface references NO MCP types — inputs and
 // results are plain typed data. Domain failures that need a special MCP
@@ -31,6 +36,8 @@ import type { CamtParseResult, CamtSkipInterAccountLegs } from "./types.js";
 
 export interface ParseCamtInput {
   readonly source: FileInputSource;
+  /** LHV MCP statement only: the fetched range (required for that input). */
+  readonly statementPeriod?: LhvStatementPeriod;
 }
 
 export interface CamtImportInput {
@@ -40,6 +47,8 @@ export interface CamtImportInput {
   readonly dateTo: string | undefined;
   /** #11: leave out own-account transfer legs of this direction (default "none"); bound into the plan. */
   readonly skipInterAccountLegs?: CamtSkipInterAccountLegs;
+  /** LHV MCP statement only: the fetched range (required for that input); bound into the plan. */
+  readonly statementPeriod?: LhvStatementPeriod;
   /** ADDITIVE (bank façade): an immutable snapshot captured ONCE upstream under
    * the unified bank_input operation. When present it is threaded by identity so
    * the op does not read the source a second time. Absent for the granular
@@ -73,7 +82,13 @@ class CamtOperationsImpl implements CamtOperations {
   async parse(input: ParseCamtInput): Promise<OperationOutcome<CamtParseResult>> {
     // Resolve, read, preflight — and nothing else. No ledger or configuration
     // read happens until the file is known to be well-formed.
-    const { preflight } = await loadCamt053SnapshotAndPreflight(input.source, this.runtimeSafetyContext);
+    let preflight;
+    try {
+      ({ preflight } = await loadCamt053SnapshotAndPreflight(input.source, this.runtimeSafetyContext, undefined, undefined, periodOption(input.statementPeriod)));
+    } catch (error) {
+      if (error instanceof LhvStatementRefusedError) return fail(error.code, error.message, "never");
+      throw error;
+    }
     if (!preflight.ok) throw new CamtPreflightRejectedError(preflight.source, preflight.rejected_fields);
     return ok(preflight.value);
   }
@@ -83,7 +98,15 @@ class CamtOperationsImpl implements CamtOperations {
     const skipInterAccountLegs = input.skipInterAccountLegs ?? "none";
     // DRY RUN: preflight, preserve the existing stop gates, project the import,
     // and issue an immutable execution plan the operator reviews.
-    const { snapshot, preflight } = await loadCamt053SnapshotAndPreflight(source, this.runtimeSafetyContext, input.snapshot);
+    let snapshot, preflight;
+    try {
+      ({ snapshot, preflight } = await loadCamt053SnapshotAndPreflight(
+        source, this.runtimeSafetyContext, input.snapshot, undefined, periodOption(input.statementPeriod),
+      ));
+    } catch (error) {
+      if (error instanceof LhvStatementRefusedError) return fail(error.code, error.message, "never");
+      throw error;
+    }
     if (!preflight.ok) throw new CamtPreflightRejectedError(preflight.source, preflight.rejected_fields);
     const loaded = preflight.value;
 
@@ -112,7 +135,7 @@ class CamtOperationsImpl implements CamtOperations {
     );
     const skipNote = interAccountSkipNote(projection);
     const statementBalanceCheck = balanceCheck && skipNote ? { ...balanceCheck, notes: [...balanceCheck.notes, skipNote] } : balanceCheck;
-    const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs);
+    const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs, input.statementPeriod);
     // A dry run with nothing to create has nothing to approve: no plan (as Wise).
     const planHandle = input.mintPlanHandles === false || projection.descriptors.length === 0
       ? undefined
@@ -130,6 +153,7 @@ class CamtOperationsImpl implements CamtOperations {
       ...(dateFrom ? { date_from: dateFrom } : {}),
       ...(dateTo ? { date_to: dateTo } : {}),
       ...(skipInterAccountLegs !== "none" ? { skip_inter_account_legs: skipInterAccountLegs } : {}),
+      ...(input.statementPeriod !== undefined ? { statement_period: { from: input.statementPeriod.from, to: input.statementPeriod.to } } : {}),
       execute: false,
       ...(planHandle !== undefined ? { plan_handle: planHandle } : {}),
     };
@@ -154,6 +178,7 @@ class CamtOperationsImpl implements CamtOperations {
       dateTo: input.dateTo,
       planHandle: input.planHandle,
       ...(input.skipInterAccountLegs !== undefined ? { skipInterAccountLegs: input.skipInterAccountLegs } : {}),
+      ...(input.statementPeriod !== undefined ? { statementPeriod: input.statementPeriod } : {}),
       ...(input.snapshot !== undefined ? { snapshot: input.snapshot } : {}),
     });
     return result.ok

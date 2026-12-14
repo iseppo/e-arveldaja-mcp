@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { roundMoney } from "../money.js";
 import { canonicalRefNumber } from "../ref-number.js";
+import { isMarkerTime } from "../settlement-time.js";
 import type { CamtRenderEntry, ParsedCamtEntry } from "./types.js";
 
 // Shared marker format and signatures. Keep both renderers downstream of this module.
@@ -25,6 +26,33 @@ export function bankReferenceHash(value: string): string {
 export function bankReferenceLookupKey(value: string | undefined): string | undefined {
   const normalized = normalizeOptionalReference(value);
   return normalized ? bankReferenceHash(normalized) : undefined;
+}
+
+/**
+ * Source scope of a bank-reference key (§3.2 P1): an LHV MCP `LHVT<id>` never
+ * matches a CAMT reference and vice versa. CAMT keys are unchanged, so every
+ * stored CAMT identity keeps its key byte for byte.
+ */
+export function sourceScopedReferenceKey(key: string | undefined, source: "lhv" | undefined): string | undefined {
+  return key !== undefined && source === "lhv" ? `lhv\0${key}` : key;
+}
+
+/** The source-scoped bank-reference key of a statement entry. */
+export function entryBankReferenceKey(entry: Pick<ParsedCamtEntry, "bank_reference" | "source">): string | undefined {
+  return sourceScopedReferenceKey(bankReferenceLookupKey(entry.bank_reference), entry.source);
+}
+
+/**
+ * The marker fields beyond the CAMT identity (§3.9, §4): `src=lhv` (an LHV MCP
+ * row), `t=` (settlement second) and `l=<index>/<count>` (a leg of a split
+ * CAMT entry). Each one is covered by `sig` and written only when present, so
+ * every marker without them keeps its signature byte for byte.
+ */
+export interface CamtMarkerExtension {
+  readonly source?: "lhv";
+  readonly paymentReference?: true;
+  readonly time?: string;
+  readonly leg?: string;
 }
 
 function decodeCamtMetadataValue(value: string): string | undefined {
@@ -88,6 +116,10 @@ export function buildCamtEntrySignature(parts: {
   instructionId?: string;
   /** `x=i`: the counterparty IBAN was left out of the marker (bankAccountNo is then absent). */
   ibanOmitted?: boolean;
+  /** `r=`, `t=` and `l=` (the source is covered by the scoped bankReferenceKey). */
+  paymentReference?: true;
+  time?: string;
+  leg?: string;
 }): string | undefined {
   if (!parts.bankReferenceKey || !parts.date || !parts.type || !Number.isFinite(parts.amount)) {
     return undefined;
@@ -110,6 +142,9 @@ export function buildCamtEntrySignature(parts: {
   // Likewise for `x=i`: removing the flag, or adding it to a row that had no
   // IBAN, breaks the sig.
   if (parts.ibanOmitted) signatureParts.push("omit:iban");
+  if (parts.time) signatureParts.push(`t:${parts.time}`);
+  if (parts.leg) signatureParts.push(`l:${parts.leg}`);
+  if (parts.paymentReference) signatureParts.push("r:p");
   return shortStableHash(JSON.stringify(signatureParts));
 }
 
@@ -123,6 +158,14 @@ export interface CamtDescriptionMetadata {
   instruction_id?: string;
   /** `x=i`: the counterparty IBAN was left out on purpose (signed). */
   iban_omitted?: true;
+  /** `src=lhv`: written by an LHV MCP statement import (absent = CAMT). */
+  source?: "lhv";
+  /** `r=p`: the stored reference is a complete payment reference. */
+  paymentReference?: true;
+  /** `t=`: the settlement second (encodeMarkerTime). */
+  time?: string;
+  /** `l=<index>/<count>`: a leg of a split CAMT entry. */
+  leg?: string;
   /**
    * Contradictory or malformed identity fields (two references or hashes that
    * differ, a hash that is not the reference's, a bad `b=`, an unknown `x=`,
@@ -136,7 +179,13 @@ export interface CamtDescriptionMetadata {
 
 // A field starts at the start of the marker body or after whitespace, so a
 // value containing `i=` (or `x=i`) is never read as a field of its own.
-const CAMT_MARKER_FIELD = /(?<=^|\s)(bank_ref_number|bank_ref_hash|bank_account_no|entry_sig|source_direction|instr|br|brh|iban|sig|dir|b|h|i|s|d|x)=([^\s\]]*)/g;
+const CAMT_MARKER_FIELD = /(?<=^|\s)(bank_ref_number|bank_ref_hash|bank_account_no|entry_sig|source_direction|instr|src|br|brh|iban|sig|dir|b|h|i|s|d|x|t|l|r)=([^\s\]]*)/g;
+
+/** `l=<index>/<count>`: 0 ≤ index < count, 2 ≤ count ≤ 999, no leading zeros. */
+function isLegMark(value: string): boolean {
+  const match = /^(0|[1-9]\d{0,2})\/([1-9]\d{0,2})$/.exec(value);
+  return match !== null && Number(match[2]) >= 2 && Number(match[1]) < Number(match[2]);
+}
 
 /** The UPPERCASE hex reference of a canonical `b=` value, else undefined. */
 function decodeCompactHexReference(value: string): string | undefined {
@@ -157,7 +206,20 @@ export function extractCamtDescriptionMetadata(description: string | null | unde
   const hashes = new Set<string>();
   let ibanPresent = false;
   let poisoned = false;
+  const extensionSeen = new Set<string>();
   for (const [, key, value] of match[1]!.matchAll(CAMT_MARKER_FIELD)) {
+    // `src=`, `r=`, `t=` and `l=`: exactly one well-formed value each, else the
+    // marker is contradictory (poisoned), never a timestamp or leg proof.
+    if (key === "src" || key === "t" || key === "l" || key === "r") {
+      if (extensionSeen.has(key)) poisoned = true;
+      extensionSeen.add(key);
+      if (key === "src" && value === "lhv") metadata.source = "lhv";
+      else if (key === "r" && value === "p") metadata.paymentReference = true;
+      else if (key === "t" && isMarkerTime(value!)) metadata.time = value;
+      else if (key === "l" && isLegMark(value!)) metadata.leg = value;
+      else poisoned = true;
+      continue;
+    }
     // Presence is significant even when the value is empty: an `x=i` row
     // cannot also claim an IBAN under any spelling.
     if (key === "bank_account_no" || key === "iban" || key === "i") ibanPresent = true;
@@ -231,8 +293,9 @@ export function buildCamtEntrySignatureForParsedEntry(
   legacy = false,
   instructionId?: string,
   ibanOmitted = false,
+  extension: CamtMarkerExtension = {},
 ): string | undefined {
-  const bankReferenceKey = bankReferenceLookupKey(entry.bank_reference);
+  const bankReferenceKey = entryBankReferenceKey(entry);
   return buildCamtEntrySignature({
     bankReferenceKey,
     date: entry.date,
@@ -246,6 +309,7 @@ export function buildCamtEntrySignatureForParsedEntry(
     sourceDirection: legacy ? undefined : entry.direction,
     instructionId: legacy ? undefined : instructionId,
     ibanOmitted: !legacy && ibanOmitted,
+    ...(legacy ? {} : { time: extension.time, leg: extension.leg, paymentReference: extension.paymentReference }),
   });
 }
 

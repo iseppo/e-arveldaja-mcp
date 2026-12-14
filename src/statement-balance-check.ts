@@ -58,7 +58,14 @@ export async function checkStatementClosingBalance(
     /** Signed (incoming +) amount of rows not yet created, e.g. a dry-run import. */
     pendingImportAmount?: number;
   },
-  opts?: { tolerance?: number },
+  /**
+   * `strict` (the cross-source balance gate): an incomplete comparison
+   * (non-EUR closing, an opening balance without a dimension, a PROJECT row of
+   * unknown direction) must not pass. Every caller already gets
+   * `within_tolerance: null` for it, and an amount without a verified EUR
+   * value throws, so the flag documents intent and changes nothing further.
+   */
+  opts?: { tolerance?: number; strict?: boolean },
 ): Promise<StatementBalanceCheck> {
   const tolerance = opts?.tolerance ?? STATEMENT_BALANCE_TOLERANCE_EUR;
   const balanceDate = input.closing.date ?? input.fallbackDate;

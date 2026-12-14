@@ -46,6 +46,9 @@ import type { ConnectionDefaultsStore } from "../connection-defaults-store.js";
 import { createOperationResultPageHandler } from "../operation-result-page.js";
 import { getActiveNoticesForFlow, type ReleaseFlow } from "../server/release-notices.js";
 import { failureResponsePayload } from "../operation-outcome.js";
+import { statementPeriodSchema } from "../tools/camt-import.js";
+import type { LhvStatementPeriod } from "../lhv/statement-adapter.js";
+import { recordLhvMcpStatementUse, takeLhvMcpTip } from "../lhv/lhv-tip.js";
 
 // GUIDED FAÇADE. `process_bank_input` unifies CAMT.053 and Wise import behind one
 // guided-visible tool. It captures the immutable source ONCE under the unified
@@ -334,6 +337,7 @@ export function registerProcessBankInputTool(
     approved_command_digest?: string;
     skip_jar_transfers?: boolean;
     skip_inter_account_legs?: "none" | "outgoing" | "incoming";
+    statement_period?: LhvStatementPeriod;
     operation_handle?: string;
     cursor?: string;
     page_size?: number;
@@ -351,13 +355,19 @@ export function registerProcessBankInputTool(
           source, accountsDimensionsId, dateFrom: args.date_from, dateTo: args.date_to, snapshot,
           sourceOperation: FILE_REFERENCE_OPERATIONS.bank,
           ...(args.skip_inter_account_legs !== undefined ? { skipInterAccountLegs: args.skip_inter_account_legs } : {}),
+          ...(args.statement_period !== undefined ? { statementPeriod: args.statement_period } : {}),
         });
         if (!outcome.ok) return emit(failureResponsePayload(outcome.error), true);
-        return emit(renderCamtImportCompact({ mode: "DRY_RUN", data: outcome.value }));
+        const statement = outcome.value.projection.parsed.statement_metadata;
+        if (statement.source === "lhv_mcp") recordLhvMcpStatementUse(api);
+        // §7: presentation only, after the plan is issued; never on execute.
+        const tips = await takeLhvMcpTip(api, { ibans: [statement.iban], bic: statement.bank_bic });
+        return emit({ ...renderCamtImportCompact({ mode: "DRY_RUN", data: outcome.value }), ...(tips !== undefined ? { tips } : {}) });
       }
       const outcome = await camtOperations.executeImport({
         source, accountsDimensionsId, dateFrom: args.date_from, dateTo: args.date_to, planHandle: args.plan_handle, snapshot,
         ...(args.skip_inter_account_legs !== undefined ? { skipInterAccountLegs: args.skip_inter_account_legs } : {}),
+        ...(args.statement_period !== undefined ? { statementPeriod: args.statement_period } : {}),
       });
       if (!outcome.ok) return emit(failureResponsePayload(outcome.error), true);
       const operationHandle = issueCamtResultHandle(runtimeSafetyContext.operationResultStore, outcome.value, args.plan_handle);
@@ -417,12 +427,12 @@ export function registerProcessBankInputTool(
 
   registerTool(server,
     "process_bank_input",
-    "Unified bank-statement entry point. Auto-detects CAMT.053 XML vs Wise transaction-history CSV from the file content and imports it. Use mode='prepare' (default) to preview a dry run and get a plan handle, mode='execute' to create the reviewed transactions, or mode='show_details' to page the full per-row result. If the bank account dimension is unique it is resolved automatically; for a Wise CSV only when that account is identified as Wise.",
+    "Auto-detect CAMT.053 XML, LHV MCP JSON or Wise transaction-history CSV. Use mode='prepare' (default) for a dry run. Ask the owner about holds before approval. Use mode='execute' only after approval and mode='show_details' for per-row results. Resolves a unique bank dimension automatically (Wise CSV requires a Wise account).",
     {
       ...activityInputs,
       mode: z.enum(["prepare", "execute", "show_details"]).optional().describe("Workflow phase. Defaults to prepare (dry-run preview)."),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox bank_input file reference. Provide exactly one of file_ref or file_path."),
-      file_path: z.string().optional().describe("Advanced: absolute path / base64 input. Provide exactly one of file_ref or file_path."),
+      file_path: z.string().optional().describe("Absolute path or base64 (LHV MCP: base64:json:<data>). Provide exactly one of file_ref or file_path. Never echo inline statements."),
       accounts_dimensions_id: coerceId.optional().describe("Optional bank account dimension ID. Omit to let a unique bank account resolve automatically."),
       date_from: z.string().regex(ISO_DATE_REGEX, "Expected YYYY-MM-DD").refine(isStrictDate, "Expected a real calendar date (canonical YYYY-MM-DD)").optional().describe("Only import entries from this date (YYYY-MM-DD)."),
       date_to: z.string().regex(ISO_DATE_REGEX, "Expected YYYY-MM-DD").refine(isStrictDate, "Expected a real calendar date (canonical YYYY-MM-DD)").optional().describe("Only import entries up to this date (YYYY-MM-DD)."),
@@ -436,7 +446,8 @@ export function registerProcessBankInputTool(
       counterpart_overrides: z.array(z.object({ wise_id: z.string().min(1), dimension_id: coerceId })).optional().describe("Wise only, owner-confirmed only: { wise_id, dimension_id } picking the own bank account of a transfer whose evidence points to several; must be one of the evidenced accounts."),
       approved_command_digest: z.string().regex(SHA256_HEX).optional().describe("Wise only: exact lowercase SHA-256 command digest from the reviewed dry run. Required for Wise mode='execute'."),
       skip_jar_transfers: z.boolean().optional().describe("Wise only: skip Jar (savings pot) transfers (default true)."),
-      skip_inter_account_legs: z.enum(["none", "outgoing", "incoming"]).optional().describe("CAMT only: leave out own-account transfer legs of this direction (counterparty IBAN = another own bank account) because the other account's statement books them. Default none; bound into the plan."),
+      skip_inter_account_legs: z.enum(["none", "outgoing", "incoming"]).optional().describe("CAMT or LHV MCP: leave out own-account transfer legs of this direction (counterparty IBAN = another own bank account) because the other account's statement books them. Default none; bound into the plan."),
+      statement_period: statementPeriodSchema.optional().describe("Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute."),
       operation_handle: z.string().regex(HANDLE_PATTERN).optional().describe("mode='show_details' only: operation-result handle from a prior execute."),
       cursor: z.string().max(128).optional().describe("mode='show_details' only: opaque cursor returned by the preceding page."),
       page_size: z.number().int().min(1).max(50).optional().describe("mode='show_details' only: maximum items to return (default 20, max 50)."),
@@ -478,7 +489,7 @@ export function registerProcessBankInputTool(
         snapshot = await capturePlanBoundFileInputSnapshot(source, binding, {
           runtimeSafetyContext,
           operation: FILE_REFERENCE_OPERATIONS.bank,
-          allowedExtensions: [".xml", ".csv"],
+          allowedExtensions: [".xml", ".csv", ".json"],
           maxSize: BANK_INPUT_MAX_FILE_SIZE,
         });
       } catch (error) {
@@ -509,6 +520,17 @@ export function registerProcessBankInputTool(
         }, true);
       }
 
+      if (detected.format === "wise" && args.statement_period !== undefined) {
+        return textResult({
+          error: "statement_period applies to an LHV MCP statement only; this file is a Wise CSV.",
+          category: "invalid_argument_for_input",
+          retry: "never",
+          mutation_occurred: false,
+        }, true);
+      }
+      if (detected.format === "lhv_json") {
+        return handleCamt(mode, args, source, snapshot, detected.iban, "EUR");
+      }
       if (detected.format === "wise" && args.skip_inter_account_legs !== undefined) {
         return textResult({
           error: "skip_inter_account_legs applies to CAMT.053 statements only; this file is a Wise CSV.",

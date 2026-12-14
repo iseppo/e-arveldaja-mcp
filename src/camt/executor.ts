@@ -16,6 +16,7 @@ import { checkStatementClosingBalance } from "../statement-balance-check.js";
 import { EurValuationError } from "../account-postings.js";
 import { HttpError } from "../http-client.js";
 import { roundMoney } from "../money.js";
+import { CROSS_SOURCE_BALANCE_GATE, isCrossSourceSituation } from "./day-reconciliation.js";
 import { appendStatementBalance, getStatementBalanceIdentityWarning, readStatementBalances } from "../statement-balance-store.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
 import {
@@ -43,7 +44,6 @@ import {
   type CamtPlanReviewCommand,
 } from "../tools/camt-plan.js";
 import {
-  addToDuplicateLookup,
   buildBatchDuplicateKey,
   buildDuplicateLookup,
   buildPossibleDuplicateLookup,
@@ -60,9 +60,23 @@ import {
   classifyCamtJournalCoverage,
   type CamtJournalSnapshot,
 } from "./journal-coverage.js";
-import { camtDateDay, preflightCamt053Xml } from "./parser.js";
+import { camtDateDay, camtTallinnDay, closeExclusiveMidnight, preflightCamt053Xml } from "./parser.js";
 import { toCents } from "../money-cents.js";
-import { CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT, computeCamtImportProjection } from "./projection.js";
+import {
+  LhvStatementRefusedError,
+  preflightLhvStatementJson,
+  probeLhvStatementJson,
+  type LhvStatementPeriod,
+} from "../lhv/statement-adapter.js";
+import { todayInTallinn } from "../local-date.js";
+import {
+  applyCrossSourceMatches,
+  CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT,
+  computeCamtDayHolds,
+  computeCamtImportProjection,
+} from "./projection.js";
+import { pendingCamtWriteDays, recordPendingCamtWrite } from "./pending-writes.js";
+import { classifyMutationFailure } from "../mutation-outcome.js";
 import {
   camtPossibleDuplicateRow,
   camtResultRow,
@@ -73,6 +87,7 @@ import { hasRetainedCamtStatement, retainedCamtMovementOccurrences } from "./sta
 import type {
   CamtStatementMetadata,
   CamtImportProjection,
+  CamtCreateDescriptor,
   CamtParseResult,
   CamtPreflightResult,
   CamtSkipInterAccountLegs,
@@ -95,10 +110,38 @@ const CANONICAL_ACCOUNT_IDENTITY_REGEX = /^[A-Z0-9]{1,34}$/;
  * interface still returns OperationOutcome<T>.
  */
 export class CamtPreflightRejectedError extends Error {
-  constructor(readonly source: "camt" | "wise", readonly rejected: ImportRejectedField[]) {
+  constructor(readonly source: "camt" | "wise" | "lhv_json", readonly rejected: ImportRejectedField[]) {
     super("Import preflight failed");
     this.name = "CamtPreflightRejectedError";
   }
+}
+
+/** Extensions the CAMT import accepts: CAMT.053 XML and an LHV MCP statement (`base64:json:` or a `.json` file). */
+export const CAMT_INPUT_EXTENSIONS: readonly string[] = [".xml", ".json"];
+
+export interface BankStatementInputOptions {
+  /** Required for an LHV MCP statement (`lhv_json`); refused for a CAMT.053 file. */
+  readonly statementPeriod?: LhvStatementPeriod;
+  /** Europe/Tallinn today; injectable for tests. */
+  readonly today?: string;
+}
+
+/**
+ * Format detection and parse on ONE captured snapshot: an LHV MCP statement
+ * (strict JSON probe) goes through the LHV adapter, anything else through the
+ * CAMT.053 parser.
+ */
+export function preflightBankStatementText(text: string, options: BankStatementInputOptions = {}): CamtPreflightResult {
+  if (probeLhvStatementJson(text) !== undefined) {
+    return preflightLhvStatementJson(text, options.statementPeriod, options.today ?? todayInTallinn());
+  }
+  if (options.statementPeriod !== undefined) {
+    throw new LhvStatementRefusedError(
+      "statement_period_not_applicable",
+      "statement_period applies to an LHV MCP statement only; this input is a CAMT.053 file (its period is in the file).",
+    );
+  }
+  return preflightCamt053Xml(text);
 }
 
 export async function loadCamt053SnapshotAndPreflight(
@@ -106,6 +149,7 @@ export async function loadCamt053SnapshotAndPreflight(
   runtimeSafetyContext: RuntimeSafetyContext,
   preloadedSnapshot?: FileInputSnapshot,
   planBinding?: unknown,
+  options: BankStatementInputOptions = {},
 ): Promise<{ snapshot: FileInputSnapshot; preflight: CamtPreflightResult }> {
   // ADDITIVE snapshot threading (bank façade): when the caller has already
   // captured the immutable bytes ONCE (under the unified bank_input operation),
@@ -115,10 +159,10 @@ export async function loadCamt053SnapshotAndPreflight(
   const snapshot = preloadedSnapshot ?? await capturePlanBoundFileInputSnapshot(source, planBinding, {
     runtimeSafetyContext,
     operation: FILE_REFERENCE_OPERATIONS.camt,
-    allowedExtensions: [".xml"],
+    allowedExtensions: CAMT_INPUT_EXTENSIONS,
     maxSize: CAMT_MAX_FILE_SIZE,
   });
-  return { snapshot, preflight: preflightCamt053Xml(snapshot.text()) };
+  return { snapshot, preflight: preflightBankStatementText(snapshot.text(), options) };
 }
 
 export async function ensureAccountDimensionExists(
@@ -391,6 +435,95 @@ async function loadCamtJournalSnapshot(api: ApiContext, accountsDimensionsId: nu
 }
 
 /**
+ * The in-process key of §3.10 pending writes: the company's bank account (the
+ * statement IBAN) on this API server, not the API credential, so a switch to
+ * another credential of the same company still sees the pending days. Without
+ * an IBAN it falls back to the credential.
+ */
+function camtPendingKey(api: ApiContext, statementIban: string | undefined): string {
+  const iban = statementIban?.replace(/\s+/g, "").toUpperCase();
+  return iban
+    ? `iban\0${String(api.journals.apiBaseUrl ?? "")}\0${iban}`
+    : `connection\0${String(api.journals.connectionFingerprint ?? "")}`;
+}
+
+/**
+ * §3 balance gate (cross-source situations): the statement's would-be creates
+ * are allowed only when the closing balance equals the expected ledger balance
+ * at its date plus their signed sum, to the cent. No closing balance (the range
+ * ends today), a non-EUR one or an unreadable ledger is no pass.
+ */
+export async function crossSourceBalanceGate(
+  api: ApiContext,
+  loaded: CamtParseResult,
+  accountsDimensionsId: number,
+  descriptors: readonly CamtCreateDescriptor[],
+): Promise<{ readonly pass: true } | { readonly pass: false; readonly reason: string }> {
+  const closing = loaded.statement_metadata.closing_balance;
+  if (!closing || !closing.date) {
+    return { pass: false, reason: "The statement has no closing balance (its range ends today or the bank gave none), so new rows cannot be checked against it. Not created; import a closed period." };
+  }
+  const { period, currency } = loaded.statement_metadata;
+  const from = camtTallinnDay(period.from);
+  const end = closing.date;
+  if (loaded.partial_page || loaded.ambiguous_close || closing.amount < 0 ||
+      (closing.direction !== "DBIT" && closing.direction !== "CRDT") ||
+      end >= todayInTallinn() || (period.to !== undefined && camtTallinnDay(closeExclusiveMidnight(period.to, end)) !== end) ||
+      loaded.entries.some(entry => entry.date > end || (from !== undefined && entry.date < from))) {
+    return { pass: false, reason: "A complete past range with one signed closing balance on its last Tallinn day is required. Not created." };
+  }
+  if (closing.currency !== "EUR" || currency !== "EUR" || loaded.entries.some(entry => entry.currency !== "EUR")) {
+    return { pass: false, reason: "The statement account, entries and closing balance must all be in EUR. Not created." };
+  }
+  const pendingCents = descriptors.reduce((sum, descriptor) =>
+    sum + (descriptor.entry.direction === "CRDT" ? 1 : -1) * Math.round(descriptor.entry.amount * 100), 0);
+  try {
+    const dimension = (await api.readonly.getAccountDimensions()).find(entry => entry.id === accountsDimensionsId && !entry.is_deleted);
+    if (!dimension) return { pass: false, reason: "The bank dimension could not be read, so the balance check cannot run. Not created." };
+    const check = await checkStatementClosingBalance(api, {
+      dimensionId: accountsDimensionsId,
+      accountId: dimension.accounts_id,
+      closing: { amount: closing.amount, direction: closing.direction, date: closing.date, currency: "EUR" },
+      fallbackDate: closing.date,
+      pendingImportAmount: pendingCents / 100,
+    }, { tolerance: 0, strict: true });
+    // Strict: a PROJECT row of unknown direction or an opening balance
+    // without a dimension leaves the expected balance incomplete: no pass.
+    if (check.within_tolerance) return { pass: true };
+    if (Math.round(check.difference * 100) === 0) {
+      return { pass: false, reason: "The balance check is incomplete (a draft bank row of unknown direction, or an opening balance without a dimension), so new rows cannot be checked against the closing balance. Not created; compare the period with the bank statement." };
+    }
+    return {
+      pass: false,
+      reason: `The balance does not reconcile: the statement's closing balance ${check.statement_closing_balance.toFixed(2)} on ${check.balance_date} ` +
+        `differs from the books plus the new rows (${check.expected_balance.toFixed(2)}) by ${check.difference.toFixed(2)}. ` +
+        "Nothing new was created: a row the books already hold may be in the list, or one is missing. Compare the period with the bank statement.",
+    };
+  } catch (error) {
+    return { pass: false, reason: `The balance check could not run (${(error as Error).message}). Not created.` };
+  }
+}
+
+/** Moves every create of a projection that failed the balance gate to review. */
+function applyCrossSourceBalanceGate(projection: CamtImportProjection, reason: string): CamtImportProjection {
+  return {
+    ...projection,
+    descriptors: [],
+    skipped: [
+      ...projection.skipped,
+      ...projection.descriptors.map(descriptor => ({
+        date: descriptor.entry.date,
+        amount: descriptor.entry.amount,
+        bank_reference: descriptor.entry.bank_reference,
+        duplicate_transaction_ids: [],
+        reason,
+        skip_code: CROSS_SOURCE_BALANCE_GATE,
+      })),
+    ],
+  };
+}
+
+/**
  * Fetch the ledger and drive the pure projection, injecting the api-backed
  * client resolver and progress reporter. The api I/O lives here (adapter
  * layer); the shape-building stays pure in projection.ts.
@@ -408,7 +541,9 @@ export async function buildImportProjection(
 ): Promise<CamtImportProjection> {
   const ledgerTransactions = (await api.transactions.listAll()).filter(isNonVoidTransaction);
   const journalCoverage = await loadCamtJournalSnapshot(api, accountsDimensionsId, freshBankAccounts);
-  return computeCamtImportProjection({
+  const pendingDays = pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, ledgerTransactions);
+  const projection = await computeCamtImportProjection({
+    pendingDays,
     loaded,
     accountsDimensionsId,
     dateFrom,
@@ -424,6 +559,9 @@ export async function buildImportProjection(
       ? { otherStatementOccurrences: (identity: string) => retainedCamtMovementOccurrences(identity, statementDigest) }
       : {}),
   });
+  if (!projection.crossSourceMode || projection.descriptors.length === 0) return projection;
+  const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, projection.descriptors);
+  return gate.pass ? projection : applyCrossSourceBalanceGate(projection, gate.reason);
 }
 
 // --- Plan input (planner) ----------------------------------------------------
@@ -433,6 +571,7 @@ export function camtNormalizedArgs(
   dateFrom: string | undefined,
   dateTo: string | undefined,
   skipInterAccountLegs: CamtSkipInterAccountLegs = "none",
+  statementPeriod?: LhvStatementPeriod,
 ): PlanRecord {
   return stripUndefinedDeep({
     accounts_dimensions_id: accountsDimensionsId,
@@ -440,6 +579,7 @@ export function camtNormalizedArgs(
     date_to: dateTo,
     // Bound only when set, so a default plan's arguments are unchanged.
     skip_inter_account_legs: skipInterAccountLegs === "none" ? undefined : skipInterAccountLegs,
+    statement_period: statementPeriod === undefined ? undefined : { from: statementPeriod.from, to: statementPeriod.to },
   }) as PlanRecord;
 }
 
@@ -701,6 +841,8 @@ export interface CamtExecuteInput {
   readonly dateTo: string | undefined;
   readonly planHandle: string | undefined;
   readonly skipInterAccountLegs?: CamtSkipInterAccountLegs;
+  /** LHV MCP statement only: the fetched range; bound into the plan. */
+  readonly statementPeriod?: LhvStatementPeriod;
   /** ADDITIVE: pre-captured immutable snapshot (bank façade). When present the
    * execute path uses it as its single immutable re-read instead of capturing
    * under camt_input, so a bank_input file_ref never re-resolves. */
@@ -726,7 +868,7 @@ export async function executeCamtImport(
   const { source, accountsDimensionsId, dateFrom, dateTo, planHandle } = input;
   const preloadedSnapshot = input.snapshot;
   const skipInterAccountLegs = input.skipInterAccountLegs ?? "none";
-  const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs);
+  const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs, input.statementPeriod);
 
   // A plan handle is NOT human approval; the stop gates below stay in force.
   if (typeof planHandle !== "string" || planHandle.length === 0) {
@@ -761,8 +903,10 @@ export async function executeCamtImport(
   try {
     ({ snapshot, preflight } = await loadCamt053SnapshotAndPreflight(
       source, runtimeSafetyContext, preloadedSnapshot, storedSourceBindings(storedPlan.privatePayload)[0],
+      input.statementPeriod !== undefined ? { statementPeriod: input.statementPeriod } : {},
     ));
   } catch (error) {
+    if (error instanceof LhvStatementRefusedError) return { ok: false, code: error.code, message: error.message };
     if (error instanceof FileInputSnapshotError) {
       const { reason, message } = describeSourceReReadFailure(error.code);
       return { ok: false, code: "plan_drift", reason, message: `The CAMT source could not be re-read to match the reviewed plan: ${message}.` };
@@ -774,7 +918,7 @@ export async function executeCamtImport(
 
   try {
     assertFileInputSnapshotIdentity(snapshot, storedPlan.sourceIdentities[0], {
-      allowedExtensions: [".xml"],
+      allowedExtensions: CAMT_INPUT_EXTENSIONS,
       maxSize: CAMT_MAX_FILE_SIZE,
     });
   } catch (error) {
@@ -845,11 +989,11 @@ export async function executeCamtImport(
       done.catch(failed);
     });
   };
-  // One UNCACHED ledger and journal read per run, under the lock and before
-  // the first write: a row or journal booked elsewhere (UI, another process)
-  // since the plan review blocks its row. The statement-wide holds (lossy
-  // identities, partial legacy groups) are computed once on it; the per-row
-  // checks then use the in-memory lookup, which every create updates.
+  // §3.6: an UNCACHED ledger and journal read under the lock before EVERY
+  // write: a row or journal booked elsewhere (UI, another process, an earlier
+  // import whose row became visible only now) since the plan review blocks its
+  // row. The rows this run created are merged in, so a row the API does not
+  // list yet still counts.
   interface FreshRunState {
     readonly possible: ReturnType<typeof buildPossibleDuplicateLookup>;
     readonly lookup: ReturnType<typeof buildDuplicateLookup>;
@@ -857,11 +1001,18 @@ export async function executeCamtImport(
     readonly partial: ReadonlySet<ParsedCamtEntry>;
     readonly coverageContext: ReturnType<typeof buildCamtJournalCoverageContext>;
     readonly bankAccounts: CamtJournalSnapshot["bankAccounts"];
+    /** §3.6: entries whose day or cross-source decision differs on the fresh ledger. */
+    readonly changedSincePreview: ReadonlySet<ParsedCamtEntry>;
+    readonly crossSourceMode: boolean;
   }
-  let fresh: FreshRunState | { readonly error_code: string } | undefined;
+  const createdThisRun: Transaction[] = [];
+  /** Tags this run's pending records: they do not hold its own later rows. */
+  const runToken = {};
   const loadFreshRunState = async (): Promise<FreshRunState | { readonly error_code: string }> => {
     api.transactions.invalidateListCache();
-    const ledger = (await api.transactions.listAll()).filter(isNonVoidTransaction);
+    const listed = (await api.transactions.listAll()).filter(isNonVoidTransaction);
+    const listedIds = new Set(listed.map(row => row.id));
+    const ledger = [...listed, ...createdThisRun.filter(row => row.id === -1 || !listedIds.has(row.id))];
     const lookup = buildDuplicateLookup(ledger, accountsDimensionsId);
     const entries = projection.parsed.entries;
     const lossyKeys = findLossyIdentityConflicts(entries, lookup, accountsDimensionsId);
@@ -872,7 +1023,12 @@ export async function executeCamtImport(
       );
       return { ...entry, duplicate: ids.length > 0, duplicate_transaction_ids: ids };
     });
-    const possible = buildPossibleDuplicateLookup(ledger, accountsDimensionsId);
+    // The rows this run created belong to their own entries: possible
+    // duplicates are compared against the ledger as the preview saw it,
+    // apart from them (a run's identical second leg is not its own duplicate).
+    const ownIds = new Set(createdThisRun.map(row => row.id));
+    const external = ledger.filter(row => !ownIds.has(row.id));
+    const possible = buildPossibleDuplicateLookup(external, accountsDimensionsId);
     const partialFresh = findPartialLegacyEntries(freshEntries, lookup, accountsDimensionsId, possible);
     const partial = new Set(entries.filter((_, index) => partialFresh.has(freshEntries[index]!)));
     api.journals.invalidateListCache();
@@ -891,17 +1047,44 @@ export async function executeCamtImport(
       entries,
       ledgerTransactions: ledger,
     });
-    return { lookup, possible, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts };
+    // §3.6: the cross-source matching and the day rule again, on the fresh
+    // ledger, before every create. A descriptor of the preview whose entry is
+    // now matched, ambiguous or on a held day is not written. The rows this
+    // run created belong to their own entries, so they are left out here: the
+    // preview's decision is redone on the ledger as it now is apart from them.
+    const externalLookup = buildDuplicateLookup(external, accountsDimensionsId);
+    const externalEntries = entries.map(entry => {
+      const ids = findDuplicateTransactionIds(
+        entry, externalLookup, projection.repeatedBankReferences, accountsDimensionsId,
+        exactKeyOccurrences.get(buildBatchDuplicateKey(entry)),
+      );
+      return { ...entry, duplicate: ids.length > 0, duplicate_transaction_ids: ids };
+    });
+    const freshParsed = { ...projection.parsed, entries: externalEntries };
+    // LHV MCP rows that appeared in range since the preview make it cross-source too.
+    const crossSourceMode = projection.crossSourceMode ||
+      isCrossSourceSituation(entries, external, accountsDimensionsId, projection.statementMetadata.period);
+    const crossSource = applyCrossSourceMatches(freshParsed, external, accountsDimensionsId, crossSourceMode);
+    const dayHolds = computeCamtDayHolds({
+      parsed: crossSource.parsed,
+      entries: crossSource.parsed.entries.filter(entry => (!dateFrom || entry.date >= dateFrom) && (!dateTo || entry.date <= dateTo)),
+      pendingDays: pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, listed, { excludeRun: runToken }),
+    });
+    const changedSincePreview = new Set<ParsedCamtEntry>();
+    crossSource.parsed.entries.forEach((freshEntry, index) => {
+      if (crossSource.proofs.has(freshEntry) || crossSource.ambiguous.has(freshEntry) || dayHolds.has(freshEntry.date)) {
+        changedSincePreview.add(entries[index]!);
+      }
+    });
+    return { lookup, possible, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts, changedSincePreview, crossSourceMode };
   };
   const executionReport = await executeCamtCommands({
     count: projection.descriptors.length,
     prepareIndex: async index => {
-      if (fresh === undefined) {
-        await acquireRowLock();
-        fresh = await loadFreshRunState();
-      }
+      if (releaseRowLock === undefined) await acquireRowLock();
+      const fresh = await loadFreshRunState();
       if ("error_code" in fresh) return { outcome: "drift", error_code: fresh.error_code };
-      const { lookup, lossyKeys, partial, coverageContext, bankAccounts } = fresh;
+      const { lookup, lossyKeys, partial, coverageContext, bankAccounts, changedSincePreview, crossSourceMode } = fresh;
       const descriptor = projection.descriptors[index]!;
       // The projection's holds, on the fresh ledger: a lossy key now shared
       // by competing entries, and a stored row with a poisoned marker.
@@ -921,6 +1104,11 @@ export async function executeCamtImport(
       if (partial.has(descriptor.entry)) {
         return { outcome: "drift", error_code: "partial_legacy_appeared" };
       }
+      // §3.6: the day holds and the cross-source matching on the fresh ledger
+      // (after the specific identity checks above, which keep their own codes;
+      // before the possible-duplicate comparison, which a row of the other
+      // source would also change).
+      if (changedSincePreview.has(descriptor.entry)) return { outcome: "drift", error_code: "changed_since_preview" };
       // Reference-less charges have no exact key. Compare the same candidates
       // reviewed in the preview, using only rows present before this run.
       const matches = findPossibleDuplicateMatches(descriptor.entry, fresh.possible);
@@ -945,15 +1133,51 @@ export async function executeCamtImport(
       // A journal booked elsewhere since the review (manual entry, the other
       // side of an own transfer).
       const coverage = classifyCamtJournalCoverage(descriptor.entry, coverageContext);
-      return coverage.kind !== "none"
-        ? { outcome: "drift", error_code: "journal_coverage_appeared" }
-        : { outcome: "ready" };
+      if (coverage.kind !== "none") return { outcome: "drift", error_code: "journal_coverage_appeared" };
+      // §3 balance gate, under the lock before every write: the fresh books
+      // (rows this run created included) plus the rows still to create must
+      // equal the closing balance. A row of this plan not created stops it.
+      if (crossSourceMode) {
+        const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, projection.descriptors.slice(index));
+        if (!gate.pass) return { outcome: "drift", error_code: CROSS_SOURCE_BALANCE_GATE };
+      }
+      return { outcome: "ready" };
     },
     mutateIndex: async index => {
       const descriptor = projection.descriptors[index]!;
       const direction = descriptor.entry.direction === "CRDT" ? "incoming" : "outgoing";
-      const response = await createBankTransaction(api, descriptor.payload, direction);
-      const createdId = decodeApiResponseCritical(response).created_object_id;
+      let response: Awaited<ReturnType<typeof createBankTransaction>>;
+      try {
+        response = await createBankTransaction(api, descriptor.payload, direction);
+      } catch (error) {
+        // §3.10: the row may still land; hold its day in this process until a
+        // fresh read shows it. Recorded before the row lock is released.
+        if (classifyMutationFailure(error) === "indeterminate") {
+          recordPendingCamtWrite({
+            key: camtPendingKey(api, loaded.statement_metadata.iban),
+            dimension: accountsDimensionsId,
+            date: descriptor.entry.date,
+            amount: descriptor.entry.amount,
+            description: descriptor.payload.description,
+          });
+        }
+        throw error;
+      }
+      let createdId: ReturnType<typeof decodeApiResponseCritical>["created_object_id"];
+      try {
+        createdId = decodeApiResponseCritical(response).created_object_id;
+      } catch (error) {
+        // The POST succeeded but its answer does not decode: the row may
+        // exist, so its day is pending exactly like an indeterminate write.
+        recordPendingCamtWrite({
+          key: camtPendingKey(api, loaded.statement_metadata.iban),
+          dimension: accountsDimensionsId,
+          date: descriptor.entry.date,
+          amount: descriptor.entry.amount,
+          description: descriptor.payload.description,
+        });
+        throw error;
+      }
       logAudit({
         tool: "import_camt053", action: "IMPORTED", entity_type: "transaction",
         entity_id: createdId,
@@ -964,10 +1188,21 @@ export async function executeCamtImport(
       // The row exists now whether or not a usable id came back; -1 stands in
       // for an unknown id (the lookup only needs a truthy id to hold a key).
       const knownId = typeof createdId === "number" && Number.isSafeInteger(createdId) && createdId > 0 ? createdId : -1;
-      // Indexed into the run's lookup so a later row of this run sees it.
-      if (fresh !== undefined && !("error_code" in fresh)) {
-        addToDuplicateLookup(fresh.lookup, { ...descriptor.payload, id: knownId, status: "PROJECT" } as Transaction, accountsDimensionsId);
-      }
+      // Merged into every later fresh read of this run, so a later row sees it
+      // even before the API lists it.
+      createdThisRun.push({ ...descriptor.payload, id: knownId, status: "PROJECT", accounts_dimensions_id: accountsDimensionsId } as Transaction);
+      // §3.10 beyond this run: until a fresh list read shows the row (by id, or
+      // by payload when no usable id came back), a later import in this process
+      // treats its day as pending; the API list can lag the POST.
+      recordPendingCamtWrite({
+        key: camtPendingKey(api, loaded.statement_metadata.iban),
+        dimension: accountsDimensionsId,
+        date: descriptor.entry.date,
+        amount: descriptor.entry.amount,
+        description: descriptor.payload.description,
+        ...(knownId > 0 ? { transactionId: knownId } : {}),
+        run: runToken,
+      });
       if (typeof createdId === "number" && Number.isSafeInteger(createdId) && createdId > 0) {
         createdApiIdByIndex.set(index, createdId);
         return { outcome: "completed", known_objects: [{ entity_type: "transaction", entity_id: createdId, outcome: "created" }] };

@@ -4,6 +4,8 @@ import { exactCents } from "../money-cents.js";
 import { assertRealDate, capture, reject } from "./preflight.js";
 import { normalizeOptionalReference } from "./duplicate-identity.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
+import { instantMs, tallinnDateOf } from "../settlement-time.js";
+import { isStrictDate } from "../strict-date.js";
 import type {
   CamtLegacyIdentity,
   CamtParseResult,
@@ -18,6 +20,44 @@ import type {
 // audit, or environment module.
 
 const XML_DTD_PATTERN = /<!(?:DOCTYPE|ENTITY)/i;
+
+/**
+ * A date-only value date (ValDt/Dt, no DtTm): another day than BookgDt is a
+ * booking-date mismatch (the movement may belong to that day in the other
+ * source); one that is not a date is held like an unreadable DtTm.
+ */
+function valueDateCheck(
+  rawValueDate: string | undefined,
+  entryDate: string | undefined,
+): { booking_date_mismatch?: true; hold?: { code: string; note: string } } {
+  if (rawValueDate === undefined || rawValueDate.trim() === "" || entryDate === undefined) return {};
+  if (!isStrictDate(rawValueDate.trim())) {
+    return { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's value date (ValDt/Dt) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } };
+  }
+  return rawValueDate.trim() !== entryDate ? { booking_date_mismatch: true } : {};
+}
+
+/**
+ * BookgDt/DtTm (no BookgDt/Dt): with an offset, a Tallinn day other than the
+ * date as written is a booking-date mismatch, and an offset-bearing value that
+ * is not an instant is held. A local DtTm (no offset) is its written date.
+ */
+function bookingDateTimeCheck(
+  rawBookingDateTime: string | undefined,
+  entryDate: string | undefined,
+): { booking_date_mismatch?: true; hold?: { code: string; note: string } } {
+  const value = rawBookingDateTime?.trim();
+  if (value === undefined || value === "" || entryDate === undefined) return {};
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) return {};
+  const ms = instantMs(value);
+  if (ms === undefined) {
+    return { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's booking time (BookgDt/DtTm) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } };
+  }
+  return tallinnDateOf(ms) !== entryDate ? { booking_date_mismatch: true } : {};
+}
+
+/** Hold code: a ValDt/DtTm is present but cannot be read as an instant. */
+export const CAMT_SETTLEMENT_TIME_UNREADABLE = "camt_settlement_time_unreadable";
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -86,6 +126,12 @@ export function camtDateDay(value: string | undefined): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Validated CAMT dates without an offset already name a local calendar day. */
+export function camtTallinnDay(value: string | undefined): string | undefined {
+  const ms = instantMs(value);
+  return ms === undefined ? value?.slice(0, 10) : tallinnDateOf(ms);
 }
 
 function parseCurrency(value: unknown, row: string, field: string): string {
@@ -388,7 +434,7 @@ function tallinnOffset(local: string): string {
 // Only when the statement proves nothing of that day is covered: a booked
 // entry or the period start on that day (or no such evidence at all) means
 // the midnight may be a plain date, and it is kept as written.
-function closeExclusiveMidnight(value: string | undefined, coveredThrough: string | undefined): string | undefined {
+export function closeExclusiveMidnight(value: string | undefined, coveredThrough: string | undefined): string | undefined {
   const match = value?.match(/^(\d{4}-\d{2}-\d{2})T00:00:00(?:\.0+)?(Z|[+-]\d\d:\d\d)?$/);
   if (!match || !coveredThrough || coveredThrough >= match[1]) return value;
   const previous = new Date(Date.parse(match[1] + "T00:00:00Z") - 86_400_000).toISOString().slice(0, 10);
@@ -481,6 +527,13 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
   }
 
   const statement = statements[0];
+  // The declared period may cover all pages. Only a first and final page
+  // proves complete coverage when either level declares pagination.
+  const partialPage = [
+    valueAt(parsed, ["Document", "BkToCstmrStmt", "GrpHdr", "MsgPgntn"]),
+    valueAt(statement, ["StmtPgntn"]),
+  ].some(page => page !== undefined &&
+    (valueAt(page, ["PgNb"]) !== "1" || valueAt(page, ["LastPgInd"]) !== "true"));
   const accountIban = textAt(statement, ["Acct", "Id", "IBAN"]);
   if (!accountIban) {
     throw new Error("CAMT.053 file is missing statement account IBAN");
@@ -537,7 +590,8 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
   });
 
   const openingBalance = balances.find(balance => balance.code === "OPBD")?.balance;
-  const close = balances.find(balance => balance.code === "CLBD");
+  const closes = balances.filter(balance => balance.code === "CLBD");
+  const close = closes[0];
 
   const entries: ParsedCamtEntry[] = [];
   for (const [entryIndex, entryNode] of asArray(valueAt(statement, ["Ntry"])).entries()) {
@@ -570,6 +624,33 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
       if (!(amount.amount > 0)) return reject(entryRowId, "amount", amount.text, "CAMT entry amount must be positive");
       return amount;
     });
+
+    // camt.053.001.08 carries the settlement instant in ValDt/DtTm (with an
+    // offset); .02 has none. Only a well-formed instant is kept: it is the `t=`
+    // evidence of cross-source matching, and its Europe/Tallinn day must be the
+    // booking day, else the whole day goes to review (camt_booking_date_mismatch).
+    const rawSettlement = textAt(entryNode, ["ValDt", "DtTm"]);
+    const settlementMs = instantMs(rawSettlement);
+    // A DtTm that is present but unreadable is never dropped: without it the
+    // booking-date check cannot run, so the row is held (fail-safe).
+    const settlement = settlementMs !== undefined && entryDate !== undefined
+      ? {
+          settlement_time: rawSettlement!,
+          ...(tallinnDateOf(settlementMs) !== entryDate ? { booking_date_mismatch: true as const } : {}),
+        }
+      : rawSettlement !== undefined && rawSettlement.trim() !== ""
+        ? { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's settlement time (ValDt/DtTm) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } }
+        : valueDateCheck(textAt(entryNode, ["ValDt", "Dt"]), entryDate);
+    // A BookgDt given as a DtTm with an offset is booked on its date as
+    // written; its Europe/Tallinn day must be that day, else the row is held
+    // like a ValDt mismatch (an LHV MCP row dates the movement in Tallinn).
+    const bookingCheck = bookingDateTimeCheck(
+      textAt(entryNode, ["BookgDt", "Dt"]) === undefined ? textAt(entryNode, ["BookgDt", "DtTm"]) : undefined, entryDate);
+    const dayChecks = {
+      ...bookingCheck,
+      ...settlement,
+      ...(bookingCheck.booking_date_mismatch === true ? { booking_date_mismatch: true as const } : {}),
+    };
 
     const detailNodes = collectTransactionDetails(entryNode);
     const originalAmounts = detailNodes.map((txDetails, detailIndex) => capture(rejected, () =>
@@ -625,6 +706,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
           (detailNodes.length === 1 ? sourceTextAt(entryNode, ["AddtlNtryInf"]) : undefined),
         reference_number: normalizeOptionalReference(structuredRef) ??
           normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "EndToEndId"])),
+        ...(normalizeOptionalReference(structuredRef) ? { structured_reference: true as const } : {}),
         end_to_end_id: normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "EndToEndId"])),
         instruction_id: normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "InstrId"])),
         bank_reference: normalizeOptionalReference(sourceTextAt(txDetails, ["Refs", "AcctSvcrRef"]) ?? sourceTextAt(entryNode, ["AcctSvcrRef"])),
@@ -673,6 +755,8 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         // entry was already imported.
         legacy_identities: legs.map(legacyIdentity),
         ...(missingOnly ? { legacy_coverage: allowsOldSplit ? "aggregate_or_split" as const : "aggregate" as const } : {}),
+        ...dayChecks,
+        leg_count: legs.length,
         review_note: `${entryRowId} has missing or conflicting leg values, directions or totals. The entire entry is held. Compare the individual payments with the bank statement and ledger before booking any missing rows.`,
         duplicate: false,
         duplicate_transaction_ids: [],
@@ -699,10 +783,13 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
         counterparty_reg_code: leg.counterparty_reg_code,
         description: leg.description,
         reference_number: leg.reference_number,
+        ...(leg.structured_reference ? { structured_reference: true as const } : {}),
         end_to_end_id: leg.end_to_end_id,
         instruction_id: leg.instruction_id,
         bank_reference: leg.bank_reference,
         ...(aliases.length ? { legacy_identities: aliases } : {}),
+        ...dayChecks,
+        ...(legs.length > 1 ? { leg_count: legs.length } : {}),
         duplicate: false,
         duplicate_transaction_ids: [],
       });
@@ -725,6 +812,10 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
   const closingBalance = close?.balance && closingAt !== close.rawDate
     ? { ...close.balance, date: closingAt!.slice(0, 10) } : close?.balance;
   return {
+    ...(partialPage ? { partial_page: true as const } : {}),
+    // The selected close's Tallinn day, after the exclusive-midnight shift, must
+    // be its stated date; a second CLBD or a close on another day is ambiguous.
+    ...(closes.length > 1 || camtTallinnDay(closingAt) !== closingBalance?.date ? { ambiguous_close: true as const } : {}),
     statement_metadata: {
       ...(incompleteDay ? { incomplete_day: incompleteDay } : {}),
       statement_id: sourceTextAt(statement, ["Id"]),

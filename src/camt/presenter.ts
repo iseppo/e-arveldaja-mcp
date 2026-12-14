@@ -1,4 +1,5 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import type { LhvMcpTip } from "../lhv/lhv-tip.js";
 import { buildBatchExecutionContract, type BatchExecutionContract } from "../batch-execution.js";
 import { buildWorkflowEnvelope, type WorkflowEnvelope } from "../workflow-response.js";
 import { canonicalRefNumber } from "../ref-number.js";
@@ -190,6 +191,8 @@ export type CamtImportCompactPayload = {
     scope?: OperationSummaryV1["scope"] & { statement_id?: string };
     samples?: CamtCompactSample[];
   };
+  /** Presentation-only LHV MCP pointer, added by the guided façade on prepare. */
+  tips?: LhvMcpTip[];
 };
 
 /** A parse_camt053 entry: free-form text sandbox-wrapped, internal aliases dropped, flags only when set. */
@@ -199,7 +202,7 @@ export type CamtParsedEntryPayload = Omit<ParsedCamtEntry, "legacy_identities" |
 };
 
 /** The parse_camt053 envelope. */
-export type CamtParsePayload = Omit<CamtParseResult, "entries"> & { entries: CamtParsedEntryPayload[] };
+export type CamtParsePayload = Pick<CamtParseResult, "summary" | "statement_metadata"> & { entries: CamtParsedEntryPayload[] };
 
 // OUTPUT layer. This is the only CAMT module that shapes MCP envelopes and
 // applies the OCR/untrusted-text sandbox (wrapUntrustedOcr). The pure
@@ -227,7 +230,7 @@ export function journalReviewClause(count: number): string {
 export type ImportPreflightFailurePayload = {
   error: "Import preflight failed";
   category: "import_preflight_failed";
-  source: "camt" | "wise";
+  source: "camt" | "wise" | "lhv_json";
   rejected_field_count: number;
   rejected_fields_truncated: boolean;
   /** `value` is sandbox-wrapped (absent only for an unreachable undefined). */
@@ -244,7 +247,7 @@ export type ImportPreflightFailurePayload = {
  */
 
 export function importPreflightFailurePayload(
-  source: "camt" | "wise",
+  source: "camt" | "wise" | "lhv_json",
   rejected: ImportRejectedField[],
 ): ImportPreflightFailurePayload {
   return {
@@ -911,7 +914,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
  */
 export function renderCamtParsePayload(parsed: CamtParseResult): CamtParsePayload {
   return {
-    ...parsed,
+    summary: parsed.summary,
     // statement_id and bank_name originate from the uploaded XML and
     // are attacker-controllable at the same layer as the entries.
     statement_metadata: {

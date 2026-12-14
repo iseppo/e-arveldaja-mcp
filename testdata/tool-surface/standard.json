@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 130,
-    "toolsListBytes": 183164,
-    "descriptionsBytes": 28647,
-    "inputSchemasBytes": 123187,
+    "toolsListBytes": 183793,
+    "descriptionsBytes": 28636,
+    "inputSchemasBytes": 123827,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 9249
@@ -6305,7 +6305,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Merged CAMT.053 entry point. Use mode='parse' to inspect a bank statement, mode='dry_run' to preview transaction import, or mode='execute' to create transactions after approval.",
+      "description": "Process CAMT.053 XML or LHV MCP JSON. Use mode='parse' to inspect. Run mode='dry_run' first, ask the owner about held rows and use mode='execute' only after approval.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6338,7 +6338,7 @@
             "type": "string"
           },
           "file_path": {
-            "description": "Absolute path/base64 input. Provide exactly one of file_path or file_ref.",
+            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {
@@ -6366,6 +6366,27 @@
               "incoming"
             ],
             "type": "string"
+          },
+          "statement_period": {
+            "additionalProperties": false,
+            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.",
+            "properties": {
+              "from": {
+                "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              "to": {
+                "description": "dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": "object"
           }
         },
         "type": "object"

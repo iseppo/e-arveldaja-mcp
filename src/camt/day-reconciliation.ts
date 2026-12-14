@@ -1,0 +1,333 @@
+import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
+import { centsKey } from "../money-cents.js";
+import { canonicalRefNumber, REF_NUMBER_MAX_LENGTH } from "../ref-number.js";
+import { encodeMarkerTime } from "../settlement-time.js";
+import {
+  extractCamtDescriptionMetadata,
+  isTrustedCamtDescriptionMetadata,
+  markerSafeDescription,
+  stripCamtDescriptionMetadata,
+} from "./duplicate-identity.js";
+import type { ParsedCamtEntry, Transaction } from "./types.js";
+
+// Cross-source reconciliation of a statement against the ledger (plan §3). PURE.
+//
+// After P1 (same-source bank reference, the existing duplicate lookup), an
+// entry counts as already booked only on an exact, unique match against one
+// unmatched ledger row of the other source (or an unmarked row): same date,
+// amount, direction, payment reference and byte-identical text (settlement
+// second too when both sides have one), with no other statement entry or
+// ledger row sharing that key. Anything else that would be created passes the
+// closing-balance gate (executor) or goes to review. An equal offset from
+// missing movements can still mask a duplicate.
+
+export const CROSS_SOURCE_AMBIGUOUS = "cross_source_ambiguous";
+export const CROSS_SOURCE_BALANCE_GATE = "cross_source_balance_gate";
+export const CAMT_BOOKING_DATE_MISMATCH = "camt_booking_date_mismatch";
+export const PROVISIONAL_DAY = "provisional_day";
+export const CAMT_SPLIT_ENTRY_DAY = "camt_split_entry_day";
+export const WRITE_OUTCOME_PENDING = "write_outcome_pending";
+
+export type CamtDayHoldCode =
+  | typeof CAMT_BOOKING_DATE_MISMATCH
+  | typeof PROVISIONAL_DAY
+  | typeof WRITE_OUTCOME_PENDING;
+
+/** Every review code the cross-source rules produce. */
+export const CAMT_DAY_REVIEW_CODES: readonly string[] = [
+  CROSS_SOURCE_AMBIGUOUS,
+  CROSS_SOURCE_BALANCE_GATE,
+  CAMT_BOOKING_DATE_MISMATCH,
+  PROVISIONAL_DAY,
+  CAMT_SPLIT_ENTRY_DAY,
+  WRITE_OUTCOME_PENDING,
+];
+
+export interface CamtCrossSourceProof {
+  readonly transaction_id: number;
+  readonly proof: "exact";
+}
+
+export interface CamtCrossSourceAmbiguity {
+  readonly ids: number[];
+  /** Reason the row cannot safely be counted as booked or created. */
+  readonly kind: "key" | "split_entry" | "split_legs" | "after_close" | "opposite_replays";
+}
+
+export interface CamtCrossSourceResult {
+  /** Entries exactly and uniquely matched to a ledger row of the other source. */
+  readonly matches: ReadonlyMap<ParsedCamtEntry, CamtCrossSourceProof>;
+  /** Entries a ledger row could be but not uniquely (or split entries): review, never created or skipped. */
+  readonly ambiguous: ReadonlyMap<ParsedCamtEntry, CamtCrossSourceAmbiguity>;
+}
+
+export interface CamtDayHold {
+  readonly code: CamtDayHoldCode;
+  readonly unmatched_ledger_transaction_ids: number[];
+}
+
+/**
+ * The assumed maximum gap, in calendar days, between a movement's booking
+ * date in one source and its settlement day in the other; a pending write of
+ * this process holds every day within it.
+ */
+export const CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS = 7;
+
+function dayNumber(date: string): number {
+  return Math.round(Date.parse(`${date}T00:00:00Z`) / 86_400_000);
+}
+
+export function withinSettlementWindow(left: string, right: string): boolean {
+  return Math.abs(dayNumber(left) - dayNumber(right)) <= CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS;
+}
+
+function isLiveRow(row: Transaction, dimension: number): row is Transaction & { id: number } {
+  return row.id !== undefined && row.accounts_dimensions_id === dimension && !row.is_deleted && Number.isFinite(row.amount);
+}
+
+/** The statement source a ledger row's marker claims ("lhv", "camt"), or undefined when unmarked. */
+function rowSource(row: Transaction): "lhv" | "camt" | undefined {
+  const metadata = extractCamtDescriptionMetadata(row.description);
+  if (metadata.source === "lhv") return "lhv";
+  return metadata.source_direction !== undefined || metadata.bank_ref_number !== undefined || metadata.bank_ref_hash !== undefined
+    ? "camt" : undefined;
+}
+
+/**
+ * Cross-source situation: the statement is an LHV MCP statement, or the books
+ * hold a row claiming the LHV MCP source on this dimension within the
+ * statement's dates and period, widened by the settlement window (a booking
+ * date may differ from the settlement day). Only then do the exact match and
+ * the balance gate apply.
+ */
+export function isCrossSourceSituation(
+  entries: readonly ParsedCamtEntry[],
+  ledger: readonly Transaction[],
+  dimension: number,
+  period: { readonly from?: string; readonly to?: string } = {},
+): boolean {
+  if (entries.some((entry) => entry.source === "lhv")) return true;
+  const dates = [...entries.map((entry) => entry.date), period.from?.slice(0, 10), period.to?.slice(0, 10)]
+    .filter((date): date is string => date !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(date))
+    .map(dayNumber);
+  if (dates.length === 0) return false;
+  const from = Math.min(...dates) - CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS;
+  const to = Math.max(...dates) + CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS;
+  return ledger.some((row) => isLiveRow(row, dimension) && rowSource(row) === "lhv" &&
+    dayNumber(row.date) >= from && dayNumber(row.date) <= to);
+}
+
+const STORED_MARKER_BODY = /(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/;
+
+/**
+ * The stored text may be a shortened statement text: every renderer that
+ * cuts fills the description to its cap (less the whitespace trimmed at the
+ * cut, which the statement-prefix check in findCrossSourceMatches catches).
+ * A row whose marker carries `t=` always holds its full text.
+ */
+function storedTextMayBeCut(description: string | null | undefined): boolean {
+  if (!description || extractCamtDescriptionMetadata(description).time !== undefined) return false;
+  return description.length >= TRANSACTION_DESCRIPTION_MAX_LENGTH - 1;
+}
+
+/**
+ * A ledger row that may stand for an entry of the other source: an unmarked
+ * row, or a row with a trusted marker that is not a split leg (§3.9), whose
+ * text is not possibly cut.
+ */
+function mayProveOtherSource(row: Transaction & { id: number }, entrySource: "lhv" | "camt"): boolean {
+  if (storedTextMayBeCut(row.description)) return false;
+  const metadata = extractCamtDescriptionMetadata(row.description);
+  // Confirmed rows also undergo the registration-journal check. PROJECT
+  // rows have no journal, and the API's type cannot prove direction.
+  if (row.status === "PROJECT" && !metadata.source_direction) return false;
+  // Older CAMT markers never distinguished a payment reference from an
+  // EndToEndId. Even LHV rows may have been shortened at the storage cap.
+  if (row.ref_number && !metadata.paymentReference &&
+      (metadata.source !== "lhv" || row.ref_number.length >= REF_NUMBER_MAX_LENGTH)) return false;
+  if (!STORED_MARKER_BODY.test(row.description ?? "") && !metadata.entry_sig && !metadata.source_direction && !metadata.poisoned) return true;
+  if (metadata.poisoned || metadata.leg !== undefined || !isTrustedCamtDescriptionMetadata(row, metadata)) return false;
+  return rowSource(row) !== entrySource;
+}
+
+function normalizeReference(value: string | null | undefined): string {
+  return (canonicalRefNumber(value ?? undefined).value ?? "").replace(/\s+/g, "").toUpperCase();
+}
+
+/** The payment reference: never a CAMT EndToEndId fallback (treated as no reference). */
+function entryReference(entry: ParsedCamtEntry): string {
+  if (entry.source !== "lhv" && !entry.structured_reference && entry.reference_number === entry.end_to_end_id) return "";
+  return normalizeReference(entry.reference_number);
+}
+
+function entryKey(entry: ParsedCamtEntry): string {
+  return [entry.date, centsKey(entry.amount), entry.direction, entryReference(entry), markerSafeDescription(entry.description) ?? ""].join("\0");
+}
+
+/** A row's keys: one per possible direction (an unmarked row may be either). */
+function rowKeys(row: Transaction & { id: number }): string[] {
+  const metadata = extractCamtDescriptionMetadata(row.description);
+  const directions = metadata.source_direction !== undefined ? [metadata.source_direction] : ["CRDT", "DBIT"];
+  const text = stripCamtDescriptionMetadata(row.description ?? undefined) ?? "";
+  return directions.map((direction) =>
+    [row.date, centsKey(row.amount), direction, normalizeReference(row.ref_number), text].join("\0"));
+}
+
+/**
+ * Rule 1: an entry is already booked when exactly one unmatched ledger row of
+ * the other source (or an unmarked row) has its key, the settlement seconds
+ * agree when both sides have one, and no other statement entry or ledger row
+ * shares the key. A key shared but not uniquely is a review; a split entry
+ * never matches (review).
+ */
+export function findCrossSourceMatches(input: {
+  readonly closingDate?: string;
+  readonly entries: readonly ParsedCamtEntry[];
+  readonly ledger: readonly Transaction[];
+  readonly dimension: number;
+  /** Ledger rows already matched to an entry by P1. */
+  readonly consumed: ReadonlySet<number>;
+}): CamtCrossSourceResult {
+  const entryKeyCounts = new Map<string, number>();
+  for (const entry of input.entries) {
+    const key = entryKey(entry);
+    entryKeyCounts.set(key, (entryKeyCounts.get(key) ?? 0) + 1);
+  }
+  const rowsByKey = new Map<string, Array<Transaction & { id: number }>>();
+  for (const row of input.ledger) {
+    if (!isLiveRow(row, input.dimension)) continue;
+    for (const key of rowKeys(row)) {
+      const list = rowsByKey.get(key) ?? [];
+      list.push(row);
+      rowsByKey.set(key, list);
+    }
+  }
+  const matches = new Map<ParsedCamtEntry, CamtCrossSourceProof>();
+  const ambiguous = new Map<ParsedCamtEntry, CamtCrossSourceAmbiguity>();
+  const ids = (rows: ReadonlyArray<{ id: number }>) => rows.map((row) => row.id).sort((left, right) => left - right);
+  // Stored split legs (`l=`, §3.9): a movement of the other source on their
+  // day may be their aggregate, which never matches a leg.
+  const legRows = input.ledger.filter((row): row is Transaction & { id: number } =>
+    isLiveRow(row, input.dimension) && !input.consumed.has(row.id!) && extractCamtDescriptionMetadata(row.description).leg !== undefined);
+  for (const entry of input.entries) {
+    if (entry.duplicate || entry.hold !== undefined) continue;
+    const key = entryKey(entry);
+    const keyRows = rowsByKey.get(key) ?? [];
+    if (entry.leg_count !== undefined) {
+      ambiguous.set(entry, { ids: ids(keyRows), kind: "split_entry" });
+      continue;
+    }
+    const entrySourceOfLegs = entry.source === "lhv" ? "lhv" : "camt";
+    const sameDayLegs = legRows.filter((row) => row.date === entry.date && rowSource(row) !== entrySourceOfLegs &&
+      extractCamtDescriptionMetadata(row.description).source_direction === entry.direction);
+    if (sameDayLegs.length > 0) {
+      ambiguous.set(entry, { ids: ids(sameDayLegs), kind: "split_legs" });
+      continue;
+    }
+    if (keyRows.length === 0) continue;
+    const entrySource = entry.source === "lhv" ? "lhv" : "camt";
+    const entryTime = encodeMarkerTime(entry.settlement_time);
+    const candidates = keyRows.filter((row) => {
+      if (input.consumed.has(row.id) || !mayProveOtherSource(row, entrySource)) return false;
+      if (row.cl_currencies_id !== entry.currency) return false;
+      if (entryReference(entry) && canonicalRefNumber(entry.reference_number).truncated) return false;
+      // A stored text another statement entry of the movement extends may be
+      // that entry's text cut short: no proof for either.
+      const storedText = stripCamtDescriptionMetadata(row.description ?? undefined) ?? "";
+      if (input.entries.some((other) => other.date === row.date && centsKey(other.amount) === centsKey(row.amount) &&
+        (markerSafeDescription(other.description) ?? "").length > storedText.length &&
+        (markerSafeDescription(other.description) ?? "").startsWith(storedText))) return false;
+      const rowTime = extractCamtDescriptionMetadata(row.description).time;
+      return entryTime === undefined || rowTime === undefined || entryTime === rowTime;
+    });
+    const [only] = candidates;
+    if (only !== undefined && candidates.length === 1 && keyRows.length === 1 && entryKeyCounts.get(key) === 1) {
+      matches.set(entry, { transaction_id: only.id, proof: "exact" });
+    } else {
+      ambiguous.set(entry, { ids: ids(keyRows), kind: "key" });
+    }
+  }
+  // Two cases where a correct closing balance cannot rule out a replay:
+  // a later-dated posting is outside the balance, and duplicate debits and
+  // credits can cancel. Amount alone never proves a match.
+  const close = input.closingDate;
+  if (close) {
+    const accounted = new Set([...input.consumed, ...Array.from(matches.values(), proof => proof.transaction_id)]);
+    const byDay = new Map<number, Array<Transaction & { id: number }>>();
+    for (const row of input.ledger) {
+      if (!isLiveRow(row, input.dimension) || accounted.has(row.id)) continue;
+      const key = dayNumber(row.date);
+      const rows = byDay.get(key) ?? [];
+      rows.push(row);
+      byDay.set(key, rows);
+    }
+    const overlaps = new Map<ParsedCamtEntry, number[]>();
+    for (const entry of input.entries) {
+      if (entry.duplicate || entry.hold || matches.has(entry) || ambiguous.has(entry)) continue;
+      const possible: Array<Transaction & { id: number }> = [];
+      const day = dayNumber(entry.date);
+      const cents = Math.round(entry.amount * 100);
+      for (let offset = -CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS; offset <= CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS; offset++) {
+        const smaller: typeof possible = [];
+        let total = 0;
+        for (const row of byDay.get(day + offset) ?? []) {
+          const amount = Math.round(row.amount * 100);
+          if (amount > cents || rowSource(row) === (entry.source ?? "camt")) continue;
+          const { source_direction, time, leg } = extractCamtDescriptionMetadata(row.description);
+          if (source_direction && source_direction !== entry.direction) continue;
+          if (amount === cents) possible.push(row);
+          // Legacy and reference-less CAMT splits can lack a leg marker.
+          else if (entry.source === "lhv" && (leg || !time)) {
+            smaller.push(row);
+            total += amount;
+          }
+        }
+        if (total >= cents) possible.push(...smaller);
+      }
+      if (possible.some(row => row.date > close)) {
+        ambiguous.set(entry, { ids: ids(possible), kind: "after_close" });
+      } else if (possible.length) {
+        overlaps.set(entry, ids(possible));
+      }
+    }
+    if (new Set(Array.from(overlaps.keys(), entry => entry.direction)).size > 1) {
+      for (const [entry, rows] of overlaps) ambiguous.set(entry, { ids: rows, kind: "opposite_replays" });
+    }
+  }
+  return { matches, ambiguous };
+}
+
+/**
+ * The days of `entries` on which nothing may be created: a pending write of
+ * this process within the settlement window, the provisional day, a
+ * booking-date mismatch.
+ */
+export function findDayHolds(input: {
+  readonly entries: readonly ParsedCamtEntry[];
+  readonly provisionalDay?: string;
+  readonly pendingDays?: ReadonlySet<string>;
+}): Map<string, CamtDayHold> {
+  const mismatchDays = new Set(input.entries.filter((entry) => entry.booking_date_mismatch === true).map((entry) => entry.date));
+  const pendingNear = (day: string) => [...input.pendingDays ?? []].some((pending) => withinSettlementWindow(pending, day));
+  const holds = new Map<string, CamtDayHold>();
+  for (const day of new Set(input.entries.map((entry) => entry.date))) {
+    const code: CamtDayHoldCode | undefined =
+      pendingNear(day) ? WRITE_OUTCOME_PENDING
+        : day === input.provisionalDay ? PROVISIONAL_DAY
+          : mismatchDays.has(day) ? CAMT_BOOKING_DATE_MISMATCH
+            : undefined;
+    if (code !== undefined) holds.set(day, { code, unmatched_ledger_transaction_ids: [] });
+  }
+  return holds;
+}
+
+export function dayHoldReason(code: CamtDayHoldCode, day: string): string {
+  switch (code) {
+    case WRITE_OUTCOME_PENDING:
+      return `An earlier write on or within ${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} days of ${day} in this session ended without a confirmed outcome, or its row is not listed by the API; the day is held until that row is seen in the ledger. Not created.`;
+    case PROVISIONAL_DAY:
+      return `${day} is today: the bank may still add rows, so only rows matched by their bank reference are recognised. Not created; import this day again tomorrow.`;
+    case CAMT_BOOKING_DATE_MISMATCH:
+      return `A statement entry on ${day} has a booking date that is not the date of its settlement time; the day cannot be reconciled. Not created.`;
+  }
+}

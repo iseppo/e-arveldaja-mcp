@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 150,
-    "toolsListBytes": 222882,
-    "descriptionsBytes": 35250,
-    "inputSchemasBytes": 151388,
+    "toolsListBytes": 225260,
+    "descriptionsBytes": 35093,
+    "inputSchemasBytes": 153923,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 9249
@@ -6765,7 +6765,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Parse a CAMT.053 bank statement XML file and preview statement metadata, entries, and summary without querying existing transactions.",
+      "description": "Preview CAMT.053 XML or LHV MCP JSON metadata and entries without checking the ledger.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6774,12 +6774,33 @@
         "additionalProperties": false,
         "properties": {
           "file_path": {
-            "description": "Absolute path/base64 input. Provide exactly one of file_path or file_ref.",
+            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {
             "description": "Opaque Accounting Inbox CAMT file reference. Provide exactly one of file_path or file_ref.",
             "type": "string"
+          },
+          "statement_period": {
+            "additionalProperties": false,
+            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.",
+            "properties": {
+              "from": {
+                "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              "to": {
+                "description": "dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": "object"
           }
         },
         "type": "object"
@@ -6794,7 +6815,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Import CAMT.053 bank-statement XML. DRY RUN by default; execute=true creates non-duplicate transactions.",
+      "description": "Import CAMT.053 XML or LHV MCP JSON. DRY RUN by default. Ask the owner about holds and obtain approval before execute=true.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6831,7 +6852,7 @@
             "type": "boolean"
           },
           "file_path": {
-            "description": "Absolute path/base64 input. Provide exactly one of file_path or file_ref.",
+            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {
@@ -6850,6 +6871,27 @@
               "incoming"
             ],
             "type": "string"
+          },
+          "statement_period": {
+            "additionalProperties": false,
+            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.",
+            "properties": {
+              "from": {
+                "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              "to": {
+                "description": "dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -6867,7 +6909,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Merged CAMT.053 entry point. Use mode='parse' to inspect a bank statement, mode='dry_run' to preview transaction import, or mode='execute' to create transactions after approval.",
+      "description": "Process CAMT.053 XML or LHV MCP JSON. Use mode='parse' to inspect. Run mode='dry_run' first, ask the owner about held rows and use mode='execute' only after approval.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6900,7 +6942,7 @@
             "type": "string"
           },
           "file_path": {
-            "description": "Absolute path/base64 input. Provide exactly one of file_path or file_ref.",
+            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {
@@ -6928,6 +6970,27 @@
               "incoming"
             ],
             "type": "string"
+          },
+          "statement_period": {
+            "additionalProperties": false,
+            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.",
+            "properties": {
+              "from": {
+                "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              "to": {
+                "description": "dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": "object"
           }
         },
         "type": "object"
@@ -6942,7 +7005,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Unified bank-statement entry point. Auto-detects CAMT.053 XML vs Wise transaction-history CSV from the file content and imports it. Use mode='prepare' (default) to preview a dry run and get a plan handle, mode='execute' to create the reviewed transactions, or mode='show_details' to page the full per-row result. If the bank account dimension is unique it is resolved automatically; for a Wise CSV only when that account is identified as Wise.",
+      "description": "Auto-detect CAMT.053 XML, LHV MCP JSON or Wise transaction-history CSV. Use mode='prepare' (default) for a dry run. Ask the owner about holds before approval. Use mode='execute' only after approval and mode='show_details' for per-row results. Resolves a unique bank dimension automatically (Wise CSV requires a Wise account).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7047,7 +7110,7 @@
             "type": "number"
           },
           "file_path": {
-            "description": "Advanced: absolute path / base64 input. Provide exactly one of file_ref or file_path.",
+            "description": "Absolute path or base64 (LHV MCP: base64:json:<data>). Provide exactly one of file_ref or file_path. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {
@@ -7115,7 +7178,7 @@
             "type": "string"
           },
           "skip_inter_account_legs": {
-            "description": "CAMT only: leave out own-account transfer legs of this direction (counterparty IBAN = another own bank account) because the other account's statement books them. Default none; bound into the plan.",
+            "description": "CAMT or LHV MCP: leave out own-account transfer legs of this direction (counterparty IBAN = another own bank account) because the other account's statement books them. Default none; bound into the plan.",
             "enum": [
               "none",
               "outgoing",
@@ -7126,6 +7189,27 @@
           "skip_jar_transfers": {
             "description": "Wise only: skip Jar (savings pot) transfers (default true).",
             "type": "boolean"
+          },
+          "statement_period": {
+            "additionalProperties": false,
+            "description": "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn at the latest. Reuse { from: dateFrom, to: dateTo } at execute.",
+            "properties": {
+              "from": {
+                "description": "dateFrom passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              "to": {
+                "description": "dateTo passed to the LHV MCP get_account_statement (YYYY-MM-DD)",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": "object"
           },
           "wise_activity": {
             "additionalProperties": false,
