@@ -5461,6 +5461,22 @@ describe("equity guards on draft updates and registration (A1, A4)", () => {
       expect(id === 88 ? invalidate : tool === "delete_journal" ? l.journals.delete : l.journals.invalidate).toHaveBeenCalledOnce();
     });
 
+    it.each([
+      ["PROJECT", "transaction_not_confirmed"],
+      ["CONFIRMED", "transaction_journal_unverified"],
+    ])("refuses invalidate_transaction with no registered journal for a %s row as %s", async (status, category) => {
+      const l = ledger([]);
+      const invalidate = vi.fn().mockResolvedValue({ code: 0 });
+      const get = vi.fn().mockResolvedValue({ id: 77, status });
+      const { handler } = getCrudToolHarness("invalidate_transaction", { transactions: { invalidate, get }, journals: l.journals, readonly: l.readonly }, createTestRuntimeSafetyContext());
+      const result = await handler({ id: 77 });
+      expect(isError(result)).toBe(true);
+      const body = payload(result) as { category?: string; error?: string };
+      expect(body.category).toBe(category);
+      if (status === "PROJECT") expect(body.error).toContain("delete_transaction");
+      expect(invalidate).not.toHaveBeenCalled();
+    });
+
     it.each(["initial balance", "later amount", "later date"])("requires fresh approval after a changed %s", async change => {
       const l = ledger([{ ...draft(11, dividendPostings(200), "2026-07-12"), registered: true }]);
       const { create } = tools(l, createTestRuntimeSafetyContext());
