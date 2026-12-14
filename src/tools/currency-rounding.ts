@@ -31,7 +31,7 @@ import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 
 export const CURRENCY_ROUNDING_PLAN_DOMAIN = "currency_rounding";
 
-const SMALL_ROUNDING_THRESHOLD = 0.10; // up to 10 cents → in-place fix
+const SMALL_ROUNDING_THRESHOLD = 0.10; // below 10 cents → FX journal by default; in-place rate fix only on owner opt-in
 const FX_DIFFERENCE_LIMIT = 1.00;      // up to 1 EUR → FX journal posting
 
 export interface ReconcileCandidate {
@@ -68,6 +68,15 @@ export interface ReconcileCandidate {
   already_reconciled?: boolean;
   /** Existing draft or conflicting journal retained for review and duplicate protection. */
   existing_fx_journal_id?: number;
+  /**
+   * Foreign residual below 0.10 EUR: both treatments, for the owner to choose.
+   * The FX journal is the default; the in-place rate fix runs only for IDs in
+   * adjust_invoice_rate_invoice_ids.
+   */
+  small_residual_options?: {
+    fx_journal: string;
+    adjust_invoice_rate: string;
+  };
 }
 
 export interface ReconcileCurrencyRoundingPayload {
@@ -513,6 +522,10 @@ function categorizeDiff(diff: number): "small_rounding" | "fx_difference" | "rev
   return "review";
 }
 
+function signedMoney(value: number): string {
+  return `${value > 0 ? "+" : ""}${value.toFixed(2)}`;
+}
+
 function refuse(errorCode: string, message: string): CallToolResult {
   return toolError({ error: message, error_code: errorCode, note: "Nothing was written." });
 }
@@ -551,6 +564,7 @@ function candidateSetFingerprint(
       liability_account_dimension_id: c.liability_account_dimension_id,
       settlement_date: c.settlement_date,
       invoice_date: c.invoice_date,
+      small_residual_options: c.small_residual_options,
       items: c.category === "small_rounding" ? patchItemsByInvoice.get(c.invoice_id) ?? null : undefined,
     })),
   });
@@ -562,7 +576,7 @@ export function registerCurrencyRoundingTools(
   runtimeSafetyContext: RuntimeSafetyContext,
 ): void {
   registerTool(server, "reconcile_currency_rounding",
-    "Reconcile small PARTIALLY_PAID purchase-invoice currency residuals. DRY RUN by default and returns a plan_handle. execute=true + that plan_handle applies in-place fixes for <0.10 EUR or FX journals for 0.10-1.00 EUR only when a fresh scan still matches the reviewed candidates. If the data changes, the batch stops. Check applied for earlier writes. Existing FX drafts or journals that do not match the expected registered booking stay in review with their journal ID. No duplicate is created.",
+    "Reconcile small PARTIALLY_PAID purchase-invoice currency residuals. DRY RUN by default and returns a plan_handle. execute=true + that plan_handle books FX journals for residuals up to 1.00 EUR (the invoice rate and amounts stay unchanged) only when a fresh scan still matches the reviewed candidates. For a residual below 0.10 EUR the dry run also shows the old in-place rate fix; it runs only for invoices the owner lists in adjust_invoice_rate_invoice_ids. If the data changes, the batch stops. Check applied for earlier writes. Existing FX drafts or journals that do not match the expected registered booking stay in review with their journal ID. No duplicate is created.",
     {
       execute: z.boolean().optional().describe("Apply the proposed fixes (default false = dry run)"),
       plan_handle: z.string().optional().describe("execute=true: the plan_handle from the reviewed dry run (required)"),
@@ -571,6 +585,7 @@ export function registerCurrencyRoundingTools(
       liability_accounts_id: z.number().int().positive().optional().describe("Deprecated compatibility assertion. When supplied, it must match the invoice liability account; it never overrides or supplies that account."),
       fx_gain_account_id: z.number().int().positive().optional().describe(`Account for FX gains (diff > 0, paid less than booked) — default: auto-detect combined "Kasum/kahjum valuutakursi muutustest" (standard ${DEFAULT_FX_GAIN_ACCOUNT})`),
       fx_loss_account_id: z.number().int().positive().optional().describe(`Account for FX losses (diff < 0, paid more than booked) — default: same combined FX account as gains (standard ${DEFAULT_FX_LOSS_ACCOUNT})`),
+      adjust_invoice_rate_invoice_ids: z.array(z.number().int().positive()).max(100).optional().describe("Owner opt-in only: foreign invoices with a residual below 0.10 EUR whose currency_rate and EUR base amounts are changed in place to the EUR paid, instead of an FX journal. This moves the expense/VAT base by the residual. Use only IDs the owner approved after the dry run. Repeat the same IDs on execute."),
     },
     { ...mutate, openWorldHint: true, title: "Reconcile Currency Rounding" },
     async ({
@@ -581,11 +596,14 @@ export function registerCurrencyRoundingTools(
       liability_accounts_id,
       fx_gain_account_id,
       fx_loss_account_id,
+      adjust_invoice_rate_invoice_ids,
     }) => {
       const dryRun = execute !== true;
       const verifiedSettlements = new Set(verified_settlement_invoice_ids);
+      const adjustRateIds = new Set(adjust_invoice_rate_invoice_ids);
       const normalizedArgs: PlanRecord = {
         verified_settlement_invoice_ids: [...verifiedSettlements].sort((a, b) => a - b),
+        adjust_invoice_rate_invoice_ids: [...adjustRateIds].sort((a, b) => a - b),
         max_candidates: max_candidates ?? null,
         liability_accounts_id: liability_accounts_id ?? null,
         fx_gain_account_id: fx_gain_account_id ?? null,
@@ -600,7 +618,7 @@ export function registerCurrencyRoundingTools(
           return refuse((error as { code?: string }).code ?? "plan_handle_invalid", "The reviewed currency-rounding plan could not be consumed. Run the dry run again.");
         }
         if (canonicalPlanJson(boundPlan.normalizedArgs) !== canonicalPlanJson(normalizedArgs)) {
-          return refuse("plan_drift", "Settlement confirmations, candidate limits or account arguments differ from the reviewed dry run.");
+          return refuse("plan_drift", "Settlement confirmations, in-place rate opt-ins, candidate limits or account arguments differ from the reviewed dry run.");
         }
       }
       // Resolve the FX account by name against the company's actual chart. Both
@@ -745,7 +763,12 @@ export function registerCurrencyRoundingTools(
         if (diff === 0 && !unproven && !existing) continue;
 
         const isForeignCurrency = currency !== "EUR";
-        let category = categorizeDiff(diff);
+        const smallResidual = categorizeDiff(diff) === "small_rounding";
+        // Owner decision 2026-12-14: a residual below 0.10 EUR is booked as an
+        // FX journal like a larger one; the invoice keeps its rate. The old
+        // in-place rate fix runs only for invoices the owner opted in.
+        const inPlaceOptIn = smallResidual && adjustRateIds.has(full.id!);
+        let category = smallResidual && !inPlaceOptIn ? "fx_difference" : categorizeDiff(diff);
         // An EUR invoice paid in EUR has no exchange-rate difference: any
         // residual is a partial payment, an overpayment or a real rounding
         // difference the owner must decide. Never rewrite its gross (that would
@@ -766,15 +789,17 @@ export function registerCurrencyRoundingTools(
         if (isForeignCurrency && !(paidEur > 0)) category = "review";
         const foreignGross = full.gross_price ?? 0;
         // The in-place fix needs a positive foreign gross for the rate and the
-        // invoice lines for the PATCH; without them, review.
-        let smallRoundingBlocker = category !== "small_rounding"
+        // invoice lines for the PATCH; without them, review. It is evaluated
+        // for every eligible small residual so the dry run can show it.
+        const inPlaceEligible = smallResidual && isForeignCurrency && !unproven && !existing && paidEur > 0;
+        let smallRoundingBlocker = !inPlaceEligible
           ? undefined
           : !(foreignGross > 0)
             ? "the invoice has no positive foreign-currency gross, so no settlement rate can be derived"
             : invoiceItems.length === 0
               ? "the invoice read back no invoice lines, and the API refuses an invoice update without them"
               : undefined;
-        const settlementRate = category === "small_rounding" && !smallRoundingBlocker
+        const settlementRate = inPlaceEligible && !smallRoundingBlocker
           ? roundTo(foreignGross / paidEur, 6) : undefined;
         const component = full.net_price ?? full.vat_price;
         if (settlementRate != null) {
@@ -807,13 +832,28 @@ export function registerCurrencyRoundingTools(
             }
           }
         }
-        if (smallRoundingBlocker !== undefined) category = "review";
+        if (category === "small_rounding" && smallRoundingBlocker !== undefined) category = "review";
+
+        // Effect of each treatment for a small residual, shown in the dry run.
+        let smallResidualOptions: ReconcileCandidate["small_residual_options"];
+        if (inPlaceEligible) {
+          const inPlace = smallRoundingBlocker !== undefined
+            ? `Not available: ${smallRoundingBlocker}.`
+            : `Change currency_rate ${full.currency_rate ?? "(unset)"} → ${settlementRate} and base_gross_price ${bookedEur.toFixed(2)} → ${paidEur.toFixed(2)} EUR` +
+              `${full.base_net_price != null && proposedBaseNetPrice !== undefined ? `, base_net_price ${signedMoney(roundMoney(proposedBaseNetPrice - full.base_net_price))}` : ""}` +
+              `${full.base_vat_price != null && proposedBaseVatPrice !== undefined ? `, base_vat_price ${signedMoney(roundMoney(proposedBaseVatPrice - full.base_vat_price))}` : ""}` +
+              `. This moves the invoice's EUR expense/VAT base by ${signedMoney(-diff)} EUR and leaves the ECB rate; no FX journal. Only with owner opt-in (adjust_invoice_rate_invoice_ids).`;
+          smallResidualOptions = {
+            fx_journal: `Book ${Math.abs(diff).toFixed(2)} EUR as exchange ${diff > 0 ? "gain" : "loss"} (FX journal on the settlement date). The invoice's rate, amounts, expense and VAT base stay unchanged.${inPlaceOptIn ? "" : " Default."}`,
+            adjust_invoice_rate: inPlace,
+          };
+        }
 
         if (category === "small_rounding") {
           patchItemsByInvoice.set(full.id!, invoiceItems);
           proposedBaseGrossPrice = paidEur;
           proposedCurrencyRate = settlementRate;
-          proposedAction = `Update base_gross_price ${bookedEur.toFixed(2)} → ${paidEur.toFixed(2)} EUR and currency_rate to ${proposedCurrencyRate} (locks Wise actual conversion).`;
+          proposedAction = `Owner opt-in: update base_gross_price ${bookedEur.toFixed(2)} → ${paidEur.toFixed(2)} EUR and currency_rate to ${proposedCurrencyRate}; the expense/VAT base moves by ${signedMoney(-diff)} EUR and no FX journal is booked.`;
         } else if (category === "fx_difference") {
           // diff = bookedEur - paidEur. diff > 0 means we booked the supplier
           // liability higher than what actually settled in EUR → liability is
@@ -885,8 +925,9 @@ export function registerCurrencyRoundingTools(
           proposed_action: proposedAction,
           proposed_currency_rate: proposedCurrencyRate,
           proposed_base_gross_price: proposedBaseGrossPrice,
-          proposed_base_net_price: proposedBaseNetPrice,
-          proposed_base_vat_price: proposedBaseVatPrice,
+          proposed_base_net_price: category === "small_rounding" ? proposedBaseNetPrice : undefined,
+          proposed_base_vat_price: category === "small_rounding" ? proposedBaseVatPrice : undefined,
+          ...(smallResidualOptions === undefined ? {} : { small_residual_options: smallResidualOptions }),
           linked_transaction_ids: txIds,
           contributing_transaction_ids: provenance.contributingTransactionIds,
           ...(unproven ? { provenance_error: provenanceError("nominal_settlement_unproven") } : {}),
@@ -895,6 +936,17 @@ export function registerCurrencyRoundingTools(
           already_reconciled: alreadyReconciled,
           ...(existingFxJournalId === undefined ? {} : { existing_fx_journal_id: existingFxJournalId }),
         });
+      }
+
+      // An opt-in must name a scanned foreign invoice with a residual below
+      // 0.10 EUR; anything else is refused instead of silently ignored.
+      const notEligibleOptIns = [...adjustRateIds].filter(id => !candidates.some(c =>
+        c.invoice_id === id && c.cl_currencies_id !== "EUR" && c.diff_eur !== null && c.diff_eur !== 0 &&
+        Math.abs(c.diff_eur) < SMALL_ROUNDING_THRESHOLD));
+      if (notEligibleOptIns.length > 0) {
+        // On execute the reviewed scan had them eligible: the data changed.
+        return refuse(dryRun ? "adjust_invoice_rate_not_eligible" : "plan_drift",
+          `adjust_invoice_rate_invoice_ids ${notEligibleOptIns.join(", ")}: not a scanned foreign-currency PARTIALLY_PAID invoice with a residual below ${SMALL_ROUNDING_THRESHOLD.toFixed(2)} EUR. Remove them and run the dry run again.`);
       }
 
       // Validate an FX account only when a proposed FX journal posts to it (Astra rr1 A6): an
@@ -1098,7 +1150,7 @@ export function registerCurrencyRoundingTools(
             ...(dryRun ? {} : { applied }),
             ...(planHandle !== undefined ? { plan_handle: planHandle } : {}),
             note: dryRun
-              ? "Dry run. After the owner approves, re-run with execute=true and this plan_handle (same arguments) to apply small_rounding patches and fx_difference journals. Drift before the batch prevents all writes. Later drift stops further writes and reports earlier results in applied. Review items are never auto-applied."
+              ? "Dry run. After the owner approves, re-run with execute=true and this plan_handle (same arguments) to book the fx_difference journals (and, only for invoices in adjust_invoice_rate_invoice_ids, the in-place small_rounding rate fix). For a residual below 0.10 EUR, small_residual_options shows both treatments. Drift before the batch prevents all writes. Later drift stops further writes and reports earlier results in applied. Review items are never auto-applied."
               : "Applied.",
           }),
         }],

@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 190301,
-    "descriptionsBytes": 29671,
-    "inputSchemasBytes": 129036,
+    "toolsListBytes": 190943,
+    "descriptionsBytes": 29852,
+    "inputSchemasBytes": 129497,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 9929
@@ -3956,7 +3956,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Reconcile small PARTIALLY_PAID purchase-invoice currency residuals. DRY RUN by default and returns a plan_handle. execute=true + that plan_handle applies in-place fixes for <0.10 EUR or FX journals for 0.10-1.00 EUR only when a fresh scan still matches the reviewed candidates. If the data changes, the batch stops. Check applied for earlier writes. Existing FX drafts or journals that do not match the expected registered booking stay in review with their journal ID. No duplicate is created.",
+      "description": "Reconcile small PARTIALLY_PAID purchase-invoice currency residuals. DRY RUN by default and returns a plan_handle. execute=true + that plan_handle books FX journals for residuals up to 1.00 EUR (the invoice rate and amounts stay unchanged) only when a fresh scan still matches the reviewed candidates. For a residual below 0.10 EUR the dry run also shows the old in-place rate fix; it runs only for invoices the owner lists in adjust_invoice_rate_invoice_ids. If the data changes, the batch stops. Check applied for earlier writes. Existing FX drafts or journals that do not match the expected registered booking stay in review with their journal ID. No duplicate is created.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -3964,6 +3964,16 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "adjust_invoice_rate_invoice_ids": {
+            "description": "Owner opt-in only: foreign invoices with a residual below 0.10 EUR whose currency_rate and EUR base amounts are changed in place to the EUR paid, instead of an FX journal. This moves the expense/VAT base by the residual. Use only IDs the owner approved after the dry run. Repeat the same IDs on execute.",
+            "items": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
           "execute": {
             "description": "Apply the proposed fixes (default false = dry run)",
             "type": "boolean"
