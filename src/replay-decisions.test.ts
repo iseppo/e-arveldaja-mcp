@@ -17,7 +17,7 @@ import { summarizeWiseSkippedEntries } from "./wise/preflight.js";
 import { buildInterAccountPayload, renderExactMatchPayload } from "./banking/reconciliation/presenter.js";
 import type { ExactMatchProjection, InterAccountMatchResult, SkippedAlreadyHandledRow } from "./banking/reconciliation/types.js";
 import { distributionManualResult } from "./lightyear/distribution-projection.js";
-import type { LightyearDistribution } from "./lightyear/types.js";
+import type { LightyearDistribution } from "./lightyear/distribution-extraction.js";
 import { desandboxAllStrings } from "./external-text-renderer.js";
 import { parseMcpResponse, toMcpJson } from "./mcp-json.js";
 
