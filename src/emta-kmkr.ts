@@ -294,11 +294,15 @@ function charsetOf(contentType: string | null): string {
 
 /**
  * The body as text, read as a stream so an oversized answer is cut off at
- * the cap (declared or not); null = too large or undecodable.
+ * `maxBytes` (declared or not); null = too large or undecodable. Shared by
+ * the public-register lookups (EMTA KMKR, business register).
  */
-async function readBody(response: EmtaFetchResponse): Promise<string | null> {
+export async function readCappedBody(
+  response: Pick<EmtaFetchResponse, "headers" | "body">,
+  maxBytes: number,
+): Promise<string | null> {
   const declared = Number(response.headers.get("content-length") ?? "0");
-  if (!Number.isFinite(declared) || declared > EMTA_MAX_BODY_BYTES) {
+  if (!Number.isFinite(declared) || declared > maxBytes) {
     await response.body?.cancel().catch(() => undefined);
     return null;
   }
@@ -310,7 +314,7 @@ async function readBody(response: EmtaFetchResponse): Promise<string | null> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > EMTA_MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         await reader.cancel().catch(() => undefined);
         return null;
       }
@@ -384,7 +388,7 @@ export async function lookupEmtaKmkr(vatNumber: string, deps: EmtaKmkrDeps = {})
   try {
     const form = await withTimeout(timeoutMs, async signal => {
       const response = await fetchImpl(EMTA_KMKR_FORM_URL, { method: "GET", headers: { Accept: "text/html" }, signal });
-      return { response, body: response.ok ? await readBody(response) : null };
+      return { response, body: response.ok ? await readCappedBody(response, EMTA_MAX_BODY_BYTES) : null };
     });
     if (!form.response.ok) return { ok: false, code: "emta_lookup_unavailable", detail: `EMTA form answered HTTP ${form.response.status}`, ...(throttledStatus(form.response.status) ? { throttled: true } : {}) };
     if (form.body === null) return { ok: false, code: "emta_response_invalid", detail: "EMTA form page is too large or undecodable" };
@@ -399,7 +403,7 @@ export async function lookupEmtaKmkr(vatNumber: string, deps: EmtaKmkrDeps = {})
         body,
         signal,
       });
-      return { response, html: response.ok ? await readBody(response) : null };
+      return { response, html: response.ok ? await readCappedBody(response, EMTA_MAX_BODY_BYTES) : null };
     });
     if (!answer.response.ok) return { ok: false, code: "emta_lookup_unavailable", detail: `EMTA query answered HTTP ${answer.response.status}`, ...(throttledStatus(answer.response.status) ? { throttled: true } : {}) };
     if (answer.html === null) return { ok: false, code: "emta_response_invalid", detail: "EMTA answer is too large or undecodable" };

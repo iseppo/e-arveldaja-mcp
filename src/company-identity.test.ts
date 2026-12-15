@@ -140,6 +140,41 @@ describe("company identity resolution", () => {
     expect(unresolvedCompanyReason(a)).toBe(reason);
   });
 
+  it("caps the business-register answer at 256 KiB in bytes while streaming", async () => {
+    const a = fp("a");
+    // 200 000 "ä" = 200 000 UTF-16 units (under the cap) but 400 000 UTF-8 bytes (over it).
+    const body = new TextEncoder().encode(JSON.stringify({ status: "OK", data: [{ name: "Acme OÜ", status: "R", reg_code: 10234957, note: "ä".repeat(200_000) }] }));
+    const chunk = 16 * 1024;
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled * chunk >= body.length) { controller.close(); return; }
+        controller.enqueue(body.subarray(pulled * chunk, (pulled + 1) * chunk));
+        pulled++;
+      },
+    });
+    const fetchImpl = (async () => new Response(stream, { headers: { "content-type": "application/json" } })) as typeof fetch;
+    await ensureCompanyIdentity(a, SERVER, api(undefined, "Acme OÜ"), { fetch: fetchImpl });
+    expect(readCompanyIdentityMapping()).toEqual({});
+    expect(unresolvedCompanyReason(a)).toBe("ariregister_unavailable");
+    expect(pulled * chunk).toBeLessThan(body.length);
+  });
+
+  it("refuses redirects from the business register", async () => {
+    const a = fp("a");
+    const inits: Array<RequestInit | undefined> = [];
+    const fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+      inits.push(init);
+      // What fetch does with redirect: "error" when the server redirects.
+      if (init?.redirect === "error") throw new TypeError("fetch failed: unexpected redirect");
+      return new Response(JSON.stringify({ status: "OK", data: [{ name: "Acme OÜ", status: "R", reg_code: 10234957 }] }));
+    }) as typeof fetch;
+    await ensureCompanyIdentity(a, SERVER, api(undefined, "Acme OÜ"), { fetch: fetchImpl });
+    expect(inits).toEqual([expect.objectContaining({ redirect: "error" })]);
+    expect(readCompanyIdentityMapping()).toEqual({});
+    expect(unresolvedCompanyReason(a)).toBe("ariregister_unavailable");
+  });
+
   it("asks nothing of the business register without a company name", async () => {
     const a = fp("a");
     const calls: string[] = [];

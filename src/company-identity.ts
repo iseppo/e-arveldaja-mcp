@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "fs";
 import { resolve } from "path";
 import { getGlobalConfigDir, writePrivateFile } from "./config.js";
-import { isValidEstonianRegistryCode, lookupEmtaKmkrCached, normalizeEstonianVatNumber, type EmtaKmkrDeps } from "./emta-kmkr.js";
+import { isValidEstonianRegistryCode, lookupEmtaKmkrCached, normalizeEstonianVatNumber, readCappedBody, type EmtaKmkrDeps } from "./emta-kmkr.js";
 import { withBundleLock, type AccountingRulesCompany } from "./accounting-rules.js";
 import type { ApiContext } from "./tools/crud-tools.js";
 import { deriveOwnCompanyRegistryCode } from "./company-registry-code.js";
@@ -241,10 +241,16 @@ async function ariregisterByName(name: string, fetchImpl: typeof fetch): Promise
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), ARIREGISTER_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(`${ARIREGISTER_AUTOCOMPLETE_URL}?q=${encodeURIComponent(name)}`, { signal: controller.signal });
-    if (!response.ok) return null;
-    const text = await response.text();
-    if (text.length > ARIREGISTER_MAX_BYTES) return null;
+    const response = await fetchImpl(`${ARIREGISTER_AUTOCOMPLETE_URL}?q=${encodeURIComponent(name)}`, {
+      signal: controller.signal,
+      redirect: "error",
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const text = await readCappedBody(response, ARIREGISTER_MAX_BYTES);
+    if (text === null) return null;
     const payload = JSON.parse(text) as { data?: unknown };
     return Array.isArray(payload?.data) ? payload.data : null;
   } catch {

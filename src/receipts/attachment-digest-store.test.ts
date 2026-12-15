@@ -52,6 +52,18 @@ describe("connection-scoped bundle store", () => {
     expect(store.read()).toEqual([{ key: "a", value: 1 }]);
   });
 
+  it("applies maxEntries per connection: one connection's writes never evict another's records", () => {
+    const store = makeStore(3);
+    initAccountingRulesConnection(() => ({ name: "b", stableIdentity: "b", connectionCount: 2 }));
+    store.upsert([{ key: "b1", value: 1 }, { key: "b2", value: 2 }]);
+    initAccountingRulesConnection(() => ({ name: "a", stableIdentity: "a", connectionCount: 2 }));
+    store.upsert([{ key: "a1", value: 1 }, { key: "a2", value: 2 }, { key: "a3", value: 3 }]);
+    store.upsert([{ key: "a4", value: 4 }]);
+    expect(store.read()!.map(row => row.key)).toEqual(["a2", "a3", "a4"]);
+    initAccountingRulesConnection(() => ({ name: "b", stableIdentity: "b", connectionCount: 2 }));
+    expect(store.read()!.map(row => row.key)).toEqual(["b1", "b2"]);
+  });
+
   it("is off in single-file rules mode: read() is null and writes refuse", () => {
     delete process.env.EARVELDAJA_RULES_DIR;
     process.env.EARVELDAJA_RULES_FILE = join(dir, "accounting-rules.md");

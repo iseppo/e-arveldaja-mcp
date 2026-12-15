@@ -111,7 +111,11 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     const incoming = new Map(records.map(record => [options.keyOf(record), record]));
     const kept = existing.filter(record => !(ownRecord(record) && incoming.has(options.keyOf(record))));
     const merged = [...kept, ...[...incoming.values()].map(record => ({ ...record, connectionIdentity: identity }))];
-    return merged.slice(Math.max(0, merged.length - options.maxEntries));
+    // The cap counts only this connection's records: another connection's
+    // records in a shared bundle are never evicted (the file-size cap bounds the total).
+    const own = merged.filter(ownRecord);
+    const dropped = new Set(own.slice(0, Math.max(0, own.length - options.maxEntries)));
+    return merged.filter(record => !dropped.has(record));
   }
 
   function strip(existing: Array<Persisted<T>>): T[] {
