@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parse } from "@babel/parser";
 import { literal, memberName, moduleFiles, walk } from "./architecture-ast.js";
 import { rikWriteViolations } from "./check-rik-writes.js";
+import { ratchetSnapshot, ratchetViolations, readSource, registeredHoldCodes } from "./check-literal-ratchets.js";
 
 type Graph = Map<string, Set<string>>;
 type Snapshot = {
@@ -156,6 +157,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const baseline = JSON.parse(readFileSync(new URL("./architecture-baseline.json", import.meta.url), "utf8"));
   const errors = violations(result, baseline);
   for (const file of files) errors.push(...rikWriteViolations(file, readFileSync(join("src", file), "utf8")));
+  errors.push(...ratchetViolations(ratchetSnapshot(files, readSource, await registeredHoldCodes()), baseline.ratchets));
   if (errors.length) {
     console.error(errors.join("\n"));
     process.exitCode = 1;

@@ -1,0 +1,149 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parse } from "@babel/parser";
+import type { Node } from "@babel/types";
+import { memberName, walk } from "./architecture-ast.js";
+
+// Literal ratchets R1–R8 (refactor plan .omc/research/root-cause-2026-12-15/PLAN.md §4).
+// Each rule finds its sites in one production source file. The baseline
+// (`ratchets` in architecture-baseline.json) may only go down: a new site, or a
+// file that is not in the baseline, fails; so does a file whose count fell
+// below its baseline (lower the baseline in the same commit). R1 is pinned by
+// the exact trimmed line text, the other rules by a count per file.
+// Out of scope here, because tests cover them: R2's literal windows
+// (src/ledger-evidence/windows.test.ts) and the hold registries' own contract
+// (src/hold-spec.contract.test.ts).
+
+export type CountRule = "R2" | "R3" | "R4" | "R5" | "R6" | "R7" | "R8";
+export interface RatchetSnapshot {
+  /** file → trimmed source line of every marker literal (one entry per literal). */
+  R1: Record<string, string[]>;
+  counts: Record<CountRule, Record<string, number>>;
+}
+export const COUNT_RULES: readonly CountRule[] = ["R2", "R3", "R4", "R5", "R6", "R7", "R8"];
+
+/** R1: marker literals belong in the description codec and the CAMT marker modules. */
+const R1_OWNERS = (file: string) => file.startsWith("ledger-markers/") || /^camt\/marker-[^/]+\.ts$/.test(file);
+const R1_TEXT = /source_direction=|wise_reviewed|e-arveldaja-mcp:camt/i;
+const R1_REGEX_WISE_START = /^\^?(?:\\s\*)?(?:\(\?:)?WISE:/;
+/** R2: window constants live in the window table (fx/ecb-rates.ts: input validity, not identity). */
+const R2_NAME = /^[A-Z0-9_]*(?:_WINDOW_DAYS|_GAP_DAYS|_DATE_GAP\w*|_PREPAYMENT_DAYS)$/;
+const R2_OWNERS = new Set(["ledger-evidence/windows.ts", "fx/ecb-rates.ts"]);
+/** R3: free hold-code literals in the bank and document domains. */
+const R3_DIRS = /^(?:camt|wise|banking|receipts|documents|lightyear)\//;
+const R3_KEYS = new Set(["code", "review_code", "hold_code", "reason_code"]);
+const R3_CODE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
+/** R4: plan-store issue/consume calls. */
+const R4_OWNERS = new Set(["plan-projection.ts", "plan-store.ts", "equity-exception-plan.ts", "purchase-invoice-confirm-plan.ts"]);
+/** R5: purchase-invoice creation primitives. */
+const R5_CREATE_OWNERS = new Set(["api/purchase-invoices.api.ts", "documents/purchase-creation-audit.ts"]);
+/** R6: statute citations belong in the tax-rules module. */
+const R6_OWNERS = (file: string) => /^estonian-tax-rules[\w-]*\.ts$/.test(file);
+const R6_CITATION = /§\s*\d/;
+/** R8: network calls through the global fetch. */
+const R8_OWNERS = new Set(["http-client.ts", "emta-kmkr.ts", "fx/ecb-rates.ts", "tools/supplier-resolution.ts"]);
+
+function literalTexts(node: Node): string[] {
+  if (node.type === "StringLiteral") return [node.value];
+  if (node.type === "TemplateLiteral") return [node.quasis.map(quasi => quasi.value.cooked ?? quasi.value.raw).join("${}")];
+  return [];
+}
+
+function isGlobalFetch(callee: Node): boolean {
+  if (callee.type === "Identifier") return callee.name === "fetch";
+  return (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") &&
+    callee.object.type === "Identifier" && callee.object.name === "globalThis" && memberName(callee) === "fetch";
+}
+
+/** Every ratchet site of one production file (`file` relative to src/). */
+export function ratchetSites(file: string, source: string, holdCodes: ReadonlySet<string>): { R1: string[]; counts: Record<CountRule, number> } {
+  const { program } = parse(source, { sourceType: "module", sourceFilename: file, plugins: ["typescript"], createImportExpressions: true });
+  const lines = source.split("\n");
+  const R1: string[] = [];
+  const counts: Record<CountRule, number> = { R2: 0, R3: 0, R4: 0, R5: 0, R6: 0, R7: 0, R8: 0 };
+  const moduleSources = new Set<Node>();
+  walk(program, node => {
+    if ((node.type === "ImportDeclaration" || node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source) {
+      moduleSources.add(node.source);
+    }
+  });
+  walk(program, node => {
+    if (moduleSources.has(node)) return;
+    const texts = literalTexts(node);
+    if (!R1_OWNERS(file)) {
+      const r1 = node.type === "RegExpLiteral"
+        ? R1_TEXT.test(node.pattern) || R1_REGEX_WISE_START.test(node.pattern)
+        : texts.some(text => R1_TEXT.test(text) || text.startsWith("WISE:"));
+      if (r1) R1.push(lines[node.loc!.start.line - 1]!.trim());
+    }
+    if (!R6_OWNERS(file) && texts.some(text => R6_CITATION.test(text))) counts.R6++;
+    if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && R2_NAME.test(node.id.name) && !R2_OWNERS.has(file)) counts.R2++;
+    if (node.type === "ObjectProperty" && R3_DIRS.test(file) && !node.computed &&
+        (node.key.type === "Identifier" ? R3_KEYS.has(node.key.name) : node.key.type === "StringLiteral" && R3_KEYS.has(node.key.value)) &&
+        node.value.type === "StringLiteral" && R3_CODE.test(node.value.value) && !holdCodes.has(node.value.value)) counts.R3++;
+    if (node.type === "NewExpression" && node.callee.type === "Identifier" && node.callee.name === "Date" && node.arguments.length === 0) counts.R7++;
+    if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return;
+    const callee = node.callee;
+    const name = callee.type === "Identifier" ? callee.name : memberName(callee);
+    if ((name === "issue" || name === "consume") && callee.type !== "Identifier" && !R4_OWNERS.has(file)) counts.R4++;
+    if (name === "createAndSetTotals" && !R5_CREATE_OWNERS.has(file)) counts.R5++;
+    if (name === "createWithFollowUpAudit") counts.R5++;
+    if (name === "now" && (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") &&
+        callee.object.type === "Identifier" && callee.object.name === "Date" && node.arguments.length === 0) counts.R7++;
+    if ((name === "slice" || name === "split") && (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") &&
+        (callee.object.type === "CallExpression" || callee.object.type === "OptionalCallExpression") &&
+        memberName(callee.object.callee) === "toISOString") counts.R7++;
+    if (isGlobalFetch(callee) && !R8_OWNERS.has(file)) counts.R8++;
+  });
+  return { R1, counts };
+}
+
+export function ratchetSnapshot(files: readonly string[], read: (file: string) => string, holdCodes: ReadonlySet<string>): RatchetSnapshot {
+  const snapshot: RatchetSnapshot = { R1: {}, counts: { R2: {}, R3: {}, R4: {}, R5: {}, R6: {}, R7: {}, R8: {} } };
+  for (const file of files) {
+    const sites = ratchetSites(file, read(file), holdCodes);
+    if (sites.R1.length) snapshot.R1[file] = sites.R1;
+    for (const rule of COUNT_RULES) if (sites.counts[rule]) snapshot.counts[rule][file] = sites.counts[rule];
+  }
+  return snapshot;
+}
+
+/** Differences from the baseline; empty when every count and pinned line is unchanged. */
+export function ratchetViolations(actual: RatchetSnapshot, baseline: RatchetSnapshot): string[] {
+  const errors: string[] = [];
+  for (const file of new Set([...Object.keys(actual.R1), ...Object.keys(baseline.R1)])) {
+    const remaining = [...(baseline.R1[file] ?? [])];
+    for (const line of actual.R1[file] ?? []) {
+      const index = remaining.indexOf(line);
+      if (index >= 0) remaining.splice(index, 1);
+      else errors.push(`R1 markers: new marker literal outside src/ledger-markers in ${file}: ${line}`);
+    }
+    for (const line of remaining) errors.push(`R1 markers: ${file} no longer has "${line}"; remove it from the baseline`);
+  }
+  for (const rule of COUNT_RULES) {
+    const now = actual.counts[rule];
+    const base = baseline.counts[rule] ?? {};
+    for (const file of new Set([...Object.keys(now), ...Object.keys(base)])) {
+      const count = now[file] ?? 0;
+      const allowed = base[file] ?? 0;
+      if (count > allowed) errors.push(`${rule}: ${file} has ${count} sites, baseline ${allowed}`);
+      else if (count < allowed) errors.push(`${rule}: ${file} fell to ${count} (baseline ${allowed}); lower the baseline`);
+    }
+  }
+  return errors;
+}
+
+/** Codes of every C1 hold registry (R3 counts only codes outside them). */
+export async function registeredHoldCodes(): Promise<Set<string>> {
+  const camt = await import("../src/camt/hold-registry.js");
+  const inter = await import("../src/banking/reconciliation/hold-registry.js");
+  const wise = await import("../src/wise/hold-registry.js");
+  return new Set([
+    camt.CAMT_SKIP_SPECS, camt.CAMT_JOURNAL_REVIEW_SPECS, camt.CAMT_REVIEW_FLAG_SPECS, camt.CAMT_ACK_REFUSAL_SPECS,
+    inter.INTER_ACCOUNT_REVIEW_SPECS, wise.WISE_HOLD_SPECS,
+  ].flatMap(registry => Object.keys(registry)));
+}
+
+export function readSource(file: string): string {
+  return readFileSync(join("src", file), "utf8");
+}
