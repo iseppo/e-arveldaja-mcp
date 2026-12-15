@@ -379,7 +379,8 @@ function groupUnbookedTradesByReference(
 ): { byRef: Map<string, InvestmentTrade[]>; conflictedRefs: Set<string> } {
   const byRef = new Map<string, InvestmentTrade[]>();
   for (const t of trades) {
-    if (existingRefs.has(t.reference)) continue;
+    // Empty references are reviewed row by row (`reference_missing`), never grouped.
+    if (existingRefs.has(t.reference) || t.reference.trim() === "") continue;
     const group = byRef.get(t.reference) ?? [];
     group.push(t);
     byRef.set(t.reference, group);
@@ -568,7 +569,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
   const newTrades: InvestmentTrade[] = [];
   const duplicates: Array<{ reference: string; ticker: string; date: string }> = [];
   for (const t of trades) {
-    if (keptTrades.has(t) || conflictedRefs.has(t.reference)) {
+    if (keptTrades.has(t) || conflictedRefs.has(t.reference) || t.reference.trim() === "") {
       newTrades.push(t);
     } else {
       duplicates.push({ reference: t.reference, ticker: t.ticker, date: t.date });
