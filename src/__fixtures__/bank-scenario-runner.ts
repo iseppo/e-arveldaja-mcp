@@ -13,6 +13,7 @@ import {
 } from "./bank-scenario-world.js";
 import type { CamtPlanErrorPayload, CamtProcessedImportPayload, ProcessCamt053Payload } from "../tools/camt-import.js";
 import type { CamtSkippedRow } from "../camt/types.js";
+import { CAMT_REVIEW_ACKNOWLEDGED } from "../camt/review-acknowledgement.js";
 import type { WiseImportFullPayload } from "../wise/presenter.js";
 import type { ReconInterAccountPayload as InterAccountPayload } from "../banking/reconciliation/presenter.js";
 
@@ -109,9 +110,14 @@ export class ScenarioRun {
     for (const row of skipped) {
       const named = row.duplicate_transaction_ids.length > 0 || (row.journal_ids?.length ?? 0) > 0 || row.skip_code !== undefined || row.review_code !== undefined;
       if (!named) this.fail("I3", `${phase} CAMT ${source.bank.key}: skipped row ${row.date} ${row.amount} has no named counterpart or code (${row.reason.slice(0, 120)})`);
-      const held = row.review_code !== undefined || (row.skip_code !== undefined && row.duplicate_transaction_ids.length === 0 && (row.journal_ids?.length ?? 0) === 0);
+      // A coded skip that names only journals (cross_source_ambiguous, a journal conflict) is a hold, not
+      // proof the row is booked; only an owner-acknowledged review counts the named journal as the booking.
+      const held = row.review_code !== undefined || (row.skip_code !== undefined && row.duplicate_transaction_ids.length === 0 &&
+        ((row.journal_ids?.length ?? 0) === 0 || row.skip_code !== CAMT_REVIEW_ACKNOWLEDGED));
       if (!held) continue;
-      const leg = source.legs.find(candidate => row.bank_reference?.includes(camtRef(candidate)));
+      // CAMT rows carry the AcctSvcrRef; LHV MCP rows the bank reference `LHVT<id>`.
+      const leg = source.legs.find(candidate => row.bank_reference?.includes(camtRef(candidate)) ||
+        new RegExp(`\\bLHVT${candidate.id}\\b`).test(row.bank_reference ?? ""));
       if (leg) this.importHeld.set(legKey(leg), leg);
     }
   }

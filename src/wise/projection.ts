@@ -1442,6 +1442,12 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // that row, never another statement row (cf. reconcile: a journal
     // registering a row of the leg's own account is not its other leg), so it
     // is no Lane B candidate for the rows planned here.
+    // The plan filters once for all rows (`every`) because every row shares
+    // one guard, whose consumption of a ref-less journal must carry across
+    // rows; the executor builds a fresh guard per row and filters per row.
+    // `every` is the stricter rule: a journal stays a candidate for all rows
+    // when any planned row's ID or reference names its stored row, so the
+    // plan never sees fewer candidates (fewer holds) than the executor.
     const plannedRows = created.flatMap(entry => entry.source_row === undefined ? [] : [entry.source_row]);
     const laneBJournals = journalSnapshot.filter(journal => !(plannedRows.length > 0 &&
       plannedRows.every(row => otherWiseRegistration(journal, row, accounts_dimensions_id, existingTx, journalSnapshot))));

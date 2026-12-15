@@ -217,4 +217,31 @@ describe("a new same-amount transfer next to an already booked one", () => {
     await run.finish();
     expect(run.violations).toEqual([]);
   });
+
+  it("CAMT: a reconciled Friday → Monday pair, the same statement re-imported twice, then a new Tuesday row", async () => {
+    const run = newRun("camt fri-mon pair reimported twice then tue", [LHV_B, LHV_A]);
+    const [friOut, monIn] = transfer(LHV_B, LHV_A, "2026-01-23", "2026-01-26", 500);
+    const [, tueIn] = transfer(LHV_B, LHV_A, "2026-01-27", "2026-01-27", 500);
+    await run.importStatement(LHV_B, [friOut], period([friOut]), "lhv_mcp");
+    const camt = await run.importStatement(LHV_A, [monIn], period([monIn]));
+    await run.reconcile(); // pairs Fri → Mon, deletes the CAMT Monday mirror
+    await run.reimport(camt); // the deleted mirror is held (journal-only proof), never created again
+    await run.reimport(camt);
+    await run.importStatement(LHV_A, [monIn, tueIn], period([monIn, tueIn])); // Tuesday is new: held or created
+    await run.finish();
+    expect(run.violations).toEqual([]);
+  });
+
+  it("LHV MCP: a reconciled Monday A → B pair, a new Tuesday A → B, then a B statement with Monday and Tuesday", async () => {
+    const run = newRun("lhv_mcp mon pair then tue", [LHV_A, LHV_B]);
+    const [monOut, monIn] = transfer(LHV_A, LHV_B, "2026-01-26", "2026-01-26", 500);
+    const [tueOut, tueIn] = transfer(LHV_A, LHV_B, "2026-01-27", "2026-01-27", 500);
+    await run.importStatement(LHV_A, [monOut], period([monOut]));
+    await run.importStatement(LHV_B, [monIn], period([monIn]), "lhv_mcp");
+    await run.reconcile(); // pairs Monday, deletes one mirror
+    await run.importStatement(LHV_A, [tueOut], period([tueOut]));
+    await run.importStatement(LHV_B, [monIn, tueIn], period([monIn, tueIn]), "lhv_mcp");
+    await run.finish();
+    expect(run.violations).toEqual([]);
+  });
 });
