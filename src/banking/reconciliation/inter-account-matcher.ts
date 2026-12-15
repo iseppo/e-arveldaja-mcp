@@ -553,6 +553,36 @@ export function getTransferPairCompatibility(
   };
 }
 
+/** Legs this many business days apart, or fewer, can pair beyond `max_date_gap` (a transfer sent before a weekend). */
+export const WIDE_PAIR_MAX_BUSINESS_DAYS = 2;
+
+/**
+ * Business days (Monday to Friday) after the earlier date up to and including
+ * the later one: Friday → Monday is 1, Friday → Wednesday 3. Weekends only;
+ * public holidays are not counted as closed days (no holiday calendar exists here).
+ */
+export function businessDaysApart(a: string, b: string): number {
+  const DAY_MS = 86_400_000;
+  const [from, to] = [toUtcDay(a), toUtcDay(b)].sort((x, y) => x - y) as [number, number];
+  let count = 0;
+  for (let ms = from + DAY_MS; ms <= to; ms += DAY_MS) {
+    const weekday = new Date(ms).getUTCDay();
+    if (weekday !== 0 && weekday !== 6) count++;
+  }
+  return count;
+}
+
+/**
+ * The date gap allowed for pairing `a` with `b`: `maxGap`, or their calendar
+ * gap when it exceeds `maxGap` but stays within `windowDays` and at most
+ * {@link WIDE_PAIR_MAX_BUSINESS_DAYS} business days.
+ */
+export function transferPairDateAllowance(a: Transaction, b: Transaction, maxGap: number, windowDays: number): number {
+  const days = Math.abs(toUtcDay(a.date) - toUtcDay(b.date)) / 86_400_000;
+  if (days <= maxGap || days > windowDays || businessDaysApart(a.date, b.date) > WIDE_PAIR_MAX_BUSINESS_DAYS) return maxGap;
+  return days;
+}
+
 /** Outcome of {@link evaluateTransferPair}. */
 export type TransferPairEvaluation =
   | { kind: "rejected" }

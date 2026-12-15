@@ -903,7 +903,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     item_id: String(descriptor.transactionId),
     code: "payment_text_invoice_number",
     message: `Transaction ${descriptor.transactionId} is in the ${dryRun ? "proposed" : "executed"} confirm set against ${descriptor.invoiceType} #${descriptor.invoiceId} `
-      + `(nr ${descriptor.invoiceNumber}) by the payment_text_invoice_number rule (confidence ${descriptor.confidence}): its payment text names this invoice's number, `
+      + `(nr ${wrapUntrustedOcr(descriptor.invoiceNumber)}) by the payment_text_invoice_number rule (confidence ${descriptor.confidence}): its payment text names this invoice's number, `
       + "it is the payee's only open EUR invoice of that number, the amount is exact and the direction is verified; the bank reference identifies no other unpaid invoice. "
       + "Approve this batch only if every proposed match is acceptable.",
   })), moreHint));

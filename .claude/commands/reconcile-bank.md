@@ -332,6 +332,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
  If the other account is set up in e-arveldaja, the owner confirms it, and no statement will follow, confirm the row inline against that account after approval (`confirm_transaction` with `block_on_duplicate: true`). An own account not set up in e-arveldaja has nothing to confirm against; the owner adds it first.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
+  - `transfer_leg_outside_date_gap` (also in ambiguous pairs): the other leg of this own transfer may be a row or journal dated beyond `max_date_gap` but within 7 days (several candidates, more than 2 business days away, or no pair evidence). Neither leg is booked. Check both statements with the owner: one transfer → re-run the dry run with a larger `max_date_gap` or confirm it once inline; separate transfers → confirm each inline.
   - `camt_marker_unverified` means the marker does not prove direction or counterparty. Check the original bank statement, amount, date, parties and possible duplicates with the owner. Never guess from the stored type.<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
