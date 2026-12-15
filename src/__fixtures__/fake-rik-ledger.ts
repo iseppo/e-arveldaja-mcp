@@ -157,6 +157,23 @@ export class FakeRikLedger {
     return id;
   }
 
+  /**
+   * A bank row the owner entered by hand (no WISE:/CAMT marker) and confirmed
+   * against another own bank dimension: a CONFIRMED row plus its TRANSACTION
+   * registration journal, as the UI would leave them. Not recorded as a mutation.
+   */
+  seedManualBankRow(input: { dimensionId: number; date: string; amount: number; counterDimensionId: number; description?: string }): number {
+    const created = this.createTransaction({
+      accounts_dimensions_id: input.dimensionId, type: input.amount > 0 ? "D" : "C", amount: Math.abs(input.amount),
+      cl_currencies_id: "EUR", date: input.date, description: input.description ?? "Oma kontode vaheline ülekanne", clients_id: this.companyClientId,
+    }) as { created_object_id: number };
+    const id = created.created_object_id;
+    this.register(id, [{
+      related_table: "accounts", related_id: this.accountOf(input.counterDimensionId), related_sub_id: input.counterDimensionId, amount: Math.abs(input.amount),
+    }], `/transactions/${id}/register`);
+    return id;
+  }
+
   /** Live (non-deleted) transactions, as stored (with the true stored type). */
   liveTransactions(): StoredTransaction[] {
     return [...this.transactions.values()].filter(row => row.is_deleted !== true);

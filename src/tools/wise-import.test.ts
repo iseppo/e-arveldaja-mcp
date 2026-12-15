@@ -7150,6 +7150,21 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
       expect(executed.inter_account_reconciliation!.details).toEqual([expect.objectContaining({ orphan_project_transaction_id: 9001 })]);
     });
 
+    it("G1: a journal on the Wise account 2..7 days away appearing before the inter-account confirm stops the confirm", async () => {
+      mockedReadFile.mockResolvedValue(buildCsvRows([transferIn("TRANSFER-RACE-G1", "2026-02-02")]));
+      const setup = setupWiseTool([], undefined, transferOptions());
+      // Five days away: outside the Wise-side hold pass (±1 day), inside the bank-posting scan (±7).
+      setup.api.journals.listAllWithPostings.mockImplementation(async () =>
+        setup.api.transactions.create.mock.calls.length > 0 ? [loanJournal(994, "2026-02-07", 500)] : []);
+      const { executed } = await runApprovedWiseImport(setup, transferArgs);
+      expect(setup.api.transactions.create).toHaveBeenCalledTimes(1);
+      expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+      expect(executed.execution.errors).toEqual([expect.objectContaining({
+        wise_id: "TRANSFER-RACE-G1",
+        reason: expect.stringMatching(wrapped("Inter-account confirmation failed: Stale inter-account precondition: journal 994 on the Wise account may already book this transfer")),
+      })]);
+    });
+
     it("a journal labelled with the transfer's Wise ID appearing before the create stops it, even off the Wise account", async () => {
       mockedReadFile.mockResolvedValue(buildCsvRows([transferIn("TRANSFER-RACE-LABEL", "2026-02-02")]));
       const setup = setupWiseTool([], undefined, transferOptions());

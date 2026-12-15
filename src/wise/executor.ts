@@ -37,6 +37,7 @@ import { createBankTransaction } from "../bank-transaction-create.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
 import { isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
 import { BookingGuard, companyLedgerLockScope } from "../booking-guard.js";
+import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import { LockBusyError, withOwnedFileLock } from "../file-lock.js";
 import { tmpdir } from "node:os";
 import { resolve as resolvePath } from "node:path";
@@ -107,6 +108,7 @@ import {
   wiseFxKeys,
   wiseRowNeedsClientResolution,
   wiseLegEvidence,
+  wiseTransferPostedNearby,
   WISE_APPROVAL_DOMAIN,
   WISE_COMMAND_VERSION,
   WISE_PLAN_COMMAND_CATEGORY,
@@ -1136,6 +1138,7 @@ async function runWiseImport(
     journalSnapshot,
     createInterAccountGuard: (ownDimensionIds: Set<number>, journals: Journal[]) =>
       BookingGuard.fromSnapshot(api, journals, ownDimensionIds),
+    findDuplicatePostings: findDuplicatePostingsInJournals,
     approvedTransferIds: new Set(approvedTransferIds),
     journalizedTransferIds: journalized_transfer_ids,
     acknowledgedJournalHolds: canonicalAcknowledgements,
@@ -1914,6 +1917,19 @@ async function runWiseImport(
             // The full Wise-side guard on the main leg, beyond the pair.
             const wiseSide = wiseSideBlock(command, "main", freshJournals, freshTransactions);
             if (wiseSide !== undefined) throw new Error(`Stale Wise-side precondition: ${wiseSide}`);
+            // As in the plan (G1): a journal on the Wise account moving this
+            // amount in this direction within the bank-posting scan's 7 days.
+            const postedNearby = wiseTransferPostedNearby(findDuplicatePostingsInJournals, pairJournals, {
+              accountId: accountDimensionsSnapshot.find(dimension =>
+                dimension.id === command.wise_dimension_id && dimension.is_deleted !== true)?.accounts_id,
+              dimensionId: command.wise_dimension_id,
+              amounts: sourceRow === undefined ? [command.booked_amount] : wiseRowAmounts(sourceRow),
+              date: command.date,
+              direction: command.source_direction,
+            }, (journal: Journal) => sourceRow !== undefined && labelledWithOtherWiseId(journal, sourceRow, wiseLabels));
+            if (postedNearby.length > 0) {
+              throw new Error(`Stale inter-account precondition: journal ${postedNearby.join(", ")} on the Wise account may already book this transfer`);
+            }
             // Checked again at the confirm (first before the main create).
             const drift = sourceRow === undefined ? undefined : counterpartDrift(sourceRow, command, freshTransactions, freshJournals);
             if (drift !== undefined) throw new Error(drift);

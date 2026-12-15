@@ -4,6 +4,7 @@ import { projectWiseCommand } from "./command-presentation.js";
 import { preflightWiseCsv } from "./preflight.js";
 import { approvalDigest, eurAmountAtRate, exactStateMatches, labelledWithOtherWiseId, projectWiseCommands, wiseFxKeys, wisePlanReviewProjection } from "./projection.js";
 import { BookingGuard } from "../booking-guard.js";
+import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import type { AccountDimension, BankAccount, Journal, PurchaseInvoice, Transaction } from "../types/api.js";
 import type { WiseRow, WiseTransferDecision } from "./types.js";
 import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
@@ -37,6 +38,7 @@ function project(eligible: WiseRow[], existingTx: Transaction[], extra: Partial<
     eligible, allRows: eligible, accountsDimensionsId: WISE, accountDimensions, feeAccountDimensionsId: FEE_DIM, wiseClientId: 7,
     existingTx, transferDecisions: new Map(), postingDimensionsSnapshot: new Map(), bankDimensionIds: new Set(), journalSnapshot: [],
     createInterAccountGuard: () => { throw new Error("no guard expected"); },
+    findDuplicatePostings: findDuplicatePostingsInJournals,
     approvedTransferIds: new Set(), ownCompanyClientId: undefined, allPurchaseInvoices: [],
     ...extra,
   });
@@ -470,6 +472,7 @@ describe("Wise inter-account row matched to a journal that already books its fee
       postingDimensionsSnapshot: new Map(dims.map(dim => [dim.id!, dim])),
       journalSnapshot: journals,
       createInterAccountGuard: own => BookingGuard.fromSnapshot({} as never, journals, own),
+      findDuplicatePostings: findDuplicatePostingsInJournals,
     });
   };
   const journal = (id: number, postings: Array<[number, "D" | "C", number, number?]>) => ({
@@ -556,6 +559,7 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
       postingDimensionsSnapshot: new Map(dims.map(dim => [dim.id!, dim])),
       journalSnapshot: journals,
       createInterAccountGuard: own => BookingGuard.fromSnapshot({} as never, journals, own),
+      findDuplicatePostings: findDuplicatePostingsInJournals,
       ...extra,
     });
   };
@@ -1312,6 +1316,7 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
       bankDimensionIds: new Set([WISE, LHV, LIGHTYEAR]),
       journalSnapshot: journals,
       createInterAccountGuard: own => BookingGuard.fromSnapshot({} as never, journals, own),
+      findDuplicatePostings: findDuplicatePostingsInJournals,
       ...options.extra,
     });
   };
@@ -1467,12 +1472,61 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
     it.each([
       ["the opposite direction", journal(746, [[WISE, "C", 100], [LOAN, "D", 100]])],
       ["another Wise ID's label", journal(746, [[WISE, "D", 100], [LOAN, "C", 100]], { document_number: "WISE:TRANSFER-OTHER" })],
-      ["two days away", journal(746, [[WISE, "D", 100], [LOAN, "C", 100]], { effective_date: "2026-04-12" })],
+      ["eight days away (beyond the G1 scan's 7)", journal(746, [[WISE, "D", 100], [LOAN, "C", 100]], { effective_date: "2026-04-18" })],
       ["an unregistered journal", journal(746, [[WISE, "D", 100], [LOAN, "C", 100]], { registered: false })],
       ["a different amount", journal(746, [[WISE, "D", 100.01], [LOAN, "C", 100.01]])],
     ])("%s is no evidence: the row is confirmed as before", (_case, other) => {
       const output = run([line("TRANSFER-S", "IN", "100.00")], [other]);
       expect(actions(output)).toEqual(["main_create:TRANSFER-S", "inter_account:TRANSFER-S"]);
+    });
+
+    describe("G1: an own transfer already booked on the Wise account 2..7 days away", () => {
+      const HELD_AMBIGUOUS = "Held for review (wise_transfer_journal_ambiguous): not imported";
+      // A hand journal on the other leg's date (G1a), outside the Lane B windows: Mon 2026-04-06 → Fri 04-10 is 4 business days.
+      const handJournal = journal(760, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-06" });
+      // A hand-entered, untagged, confirmed Wise row with its registration journal (G1b).
+      const manualRow = {
+        id: 61, status: "CONFIRMED", accounts_dimensions_id: WISE, type: "D", amount: 100, cl_currencies_id: "EUR", date: "2026-04-06",
+        description: "Oma kontode vaheline ülekanne", bank_account_name: "Firma OÜ",
+      } as Transaction;
+      const manualRegistration = journal(761, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-06", operation_type: "TRANSACTION", operations_id: 61 });
+
+      it.each([
+        ["a hand journal four business days earlier (G1a)", [handJournal], [] as Transaction[], 760],
+        ["a hand-entered Wise row four business days earlier (G1b)", [manualRegistration], [manualRow], 761],
+        ["an owner-loan journal two days away", [journal(762, [[WISE, "D", 100], [LOAN, "C", 100]], { effective_date: "2026-04-12" })], [] as Transaction[], 762],
+        ["a journal seven days later", [journal(763, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-17" })], [] as Transaction[], 763],
+      ])("%s holds the row for review", (_case, journals, existingTx, journalId) => {
+        const output = run([line("TRANSFER-G1", "IN", "100.00")], journals, { existingTx });
+        expect(actions(output)).toEqual([`held:TRANSFER-G1:${HELD_AMBIGUOUS}`]);
+        expect(onlyReview(output)).toMatchObject({ code: "wise_transfer_journal_ambiguous", candidate_journal_ids: [journalId], required_acknowledgement_ids: [journalId] });
+        expect(onlyReview(output).reason).toContain("within 7 days");
+      });
+
+      it("the owner's acknowledgement releases it: created and confirmed against its counterpart", () => {
+        const output = run([line("TRANSFER-G1", "IN", "100.00")], [handJournal], {
+          extra: { acknowledgedJournalHolds: [{ wise_id: "TRANSFER-G1", journal_ids: [760] }] },
+        });
+        expect(actions(output)).toEqual(["main_create:TRANSFER-G1", "inter_account:TRANSFER-G1"]);
+      });
+
+      it.each([
+        ["the opposite direction", journal(764, [[WISE, "C", 100], [LHV, "D", 100]], { effective_date: "2026-04-06" })],
+        ["another Wise ID's label", journal(764, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-06", document_number: "WISE:TRANSFER-OTHER" })],
+        ["an unregistered journal", journal(764, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-06", registered: false })],
+      ])("%s is no evidence: the row is confirmed", (_case, other) => {
+        expect(actions(run([line("TRANSFER-G1", "IN", "100.00")], [other]))).toEqual(["main_create:TRANSFER-G1", "inter_account:TRANSFER-G1"]);
+      });
+
+      it("a new same-amount transfer next to another Wise-importer row (tagged, registered) is not held", () => {
+        const stored = {
+          id: 62, status: "CONFIRMED", accounts_dimensions_id: WISE, type: "D", amount: 100, cl_currencies_id: "EUR", date: "2026-04-06",
+          description: "WISE:TRANSFER-12345 Firma OÜ [source_direction=IN]",
+        } as Transaction;
+        const registration = journal(765, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-06", operation_type: "TRANSACTION", operations_id: 62 });
+        expect(actions(run([line("TRANSFER-G1", "IN", "100.00")], [registration], { existingTx: [stored] })))
+          .toEqual(["main_create:TRANSFER-G1", "inter_account:TRANSFER-G1"]);
+      });
     });
 
     it("the first held response lists every journal to acknowledge: ambiguous candidates and fee-leg evidence", () => {
@@ -1933,6 +1987,7 @@ describe("C5 a key-only journal match next to an unconfirmed same-key row on the
       postingDimensionsSnapshot: new Map(dims.map(dim => [dim.id!, dim])),
       journalSnapshot: journals,
       createInterAccountGuard: own => BookingGuard.fromSnapshot({} as never, journals, own),
+      findDuplicatePostings: findDuplicatePostingsInJournals,
       companyLegalName: COMPANY,
       ...extra,
     });
