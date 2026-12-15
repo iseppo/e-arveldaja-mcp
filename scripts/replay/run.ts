@@ -18,7 +18,7 @@
  *      re-normalised) and from the recorded evidence, which is either rows (a
  *      saved payload) or counts only (an inbox summary);
  *  (b) holds by code with the labels.json verdict counts, and the known open
- *      false_hold labels with their owner note;
+ *      false_hold labels with their row count (the owner note only with --rows);
  *  (c) the number of stored transaction descriptions (for the marker codec
  *      tests), and every one of them with --descriptions.
  * By default it prints codes and counts only and writes nothing to the corpus.
@@ -28,10 +28,12 @@
  *
  * Exit code 1 when, for any case: a case is not an explicit dry run (CAMT
  * cases also need detail "full"); a payload fails its shape check; the replay,
- * the capture or the recorded evidence is a tool error (an error is failed
+ * the capture or the recorded evidence is a tool error or answers another
+ * route than the case's tool, mode and delegated tool (an error is failed
  * evidence, never a match; expected-error behaviour belongs in unit tests, not
  * in replay cases); the replay differs from the capture or from the recorded
- * evidence; captured/ or a declared recorded file is missing; a GET missed the
+ * evidence; a case's `recorded` declares both or neither of file and counts;
+ * captured/ or a declared recorded file is missing; a GET missed the
  * snapshot; the capture saw a response change; a non-GET other than the
  * server's own EMTA identity lookup was refused during capture (meta.json) or
  * replay; or a replay hold carries a false_hold label without an owner note.
@@ -39,7 +41,7 @@
  *
  * False-hold policy (owner decision 2026-12-15, docs/review-threat-model.md):
  * a false_hold label WITH an owner note is an accepted, known open item. It is
- * listed with its note, not failed: the row is held fail-closed, nothing is
+ * listed (its note with --rows), not failed: the row is held fail-closed, nothing is
  * booked twice. The 8 Seppo AI cross_source_ambiguous rows are such items.
  *
  * --acceptance also requires every case to declare recorded evidence, a
@@ -48,6 +50,7 @@
  * and without --acceptance it prints "corpus not present, skipped".
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -110,15 +113,21 @@ function labelFor(labels: Label[], caseId: string, code: string, row: string): L
 const modeOf = (replayCase: ReplayCase) => typeof replayCase.args.mode === "string" ? replayCase.args.mode : undefined;
 
 /** Normalised decisions of a saved tool answer, or the reason it cannot be used. */
-async function savedDecisions(replayCase: ReplayCase, path: string): Promise<Decisions | string> {
+export async function savedDecisions(replayCase: ReplayCase, path: string): Promise<Decisions | string> {
   if (!existsSync(path)) return "missing";
   const { desandboxAllStrings } = await import("../../src/external-text-renderer.js");
   const saved = desandboxAllStrings(readJson<{ isError?: boolean; result?: unknown; payload?: unknown }>(path));
   const payload = "payload" in saved ? saved.payload : saved.result;
   if (saved.isError === true) return "is a tool error result (failed evidence)";
-  const problems = payloadProblems(replayCase.tool, payload);
+  const problems = payloadProblems(replayCase.tool, modeOf(replayCase), payload);
   if (problems.length) return `shape: ${problems.join("; ")}`;
   return normalizeDecisions(replayCase.tool, modeOf(replayCase), false, payload);
+}
+
+/** The evidence sources a case declares (`recorded.file`, `recorded.counts`). */
+export function evidenceSources(evidence: ReplayCase["recorded"]): Array<"file" | "counts"> {
+  if (evidence === undefined) return [];
+  return [...(evidence.file !== undefined ? ["file" as const] : []), ...(evidence.counts !== undefined ? ["counts" as const] : [])];
 }
 
 interface CaseOutcome {
@@ -177,7 +186,7 @@ export async function runEntry(entry: string, options: Options): Promise<number>
       const mode = modeOf(replayCase);
       if (result.isError) failures.push(`${replayCase.id}: replay answered with a tool error (failed evidence)`);
       else {
-        const problems = payloadProblems(replayCase.tool, result.payload);
+        const problems = payloadProblems(replayCase.tool, mode, result.payload);
         if (problems.length) failures.push(`${replayCase.id}: replay payload shape: ${problems.join("; ")}`);
       }
       const replay = normalizeDecisions(replayCase.tool, mode, result.isError, result.payload);
@@ -193,19 +202,30 @@ export async function runEntry(entry: string, options: Options): Promise<number>
       let recorded: Decisions | null = null;
       let vsRecorded: string[] | null = null;
       let kind: CaseOutcome["kind"] = "none";
-      if (evidence?.counts) {
-        kind = "counts";
-        recorded = { counts: evidence.counts, creates: [], skips: [], holds: [] };
-        vsRecorded = diffCounts(recorded, replay);
-      } else if (evidence?.file) {
+      // Exactly one evidence source; a case that declares both fails, and both are still checked.
+      const declared = evidenceSources(evidence);
+      if (evidence !== undefined && declared.length !== 1) {
+        failures.push(`${replayCase.id}: recorded evidence declares ${declared.length ? "both file and counts" : "neither file nor counts"} (exactly one is required)`);
+      }
+      if (evidence?.file !== undefined) {
         kind = "rows";
         const saved = await savedDecisions(replayCase, evidence.file);
         if (typeof saved === "string") failures.push(`${replayCase.id}: recorded evidence ${saved}`);
         else { recorded = saved; vsRecorded = diffDecisions(saved, replay); }
-      } else if (options.acceptance) {
-        failures.push(`${replayCase.id}: no recorded evidence (acceptance requires it)`);
+        if (vsRecorded?.length) failures.push(`${replayCase.id}: replay differs from recorded rows (${vsRecorded.length})`);
       }
-      if (vsRecorded?.length) failures.push(`${replayCase.id}: replay differs from recorded ${kind} (${vsRecorded.length})`);
+      if (evidence?.counts !== undefined) {
+        const counts = evidence.counts;
+        if (!(["create", "skip", "hold"] as const).every(field => Number.isSafeInteger(counts[field]) && counts[field] >= 0)) {
+          failures.push(`${replayCase.id}: recorded counts are not three non-negative integers`);
+        } else {
+          const fromCounts: Decisions = { counts, creates: [], skips: [], holds: [] };
+          const vsCounts = diffCounts(fromCounts, replay);
+          if (vsCounts.length) failures.push(`${replayCase.id}: replay differs from recorded counts (${vsCounts.length})`);
+          if (kind === "none") { kind = "counts"; recorded = fromCounts; vsRecorded = vsCounts; }
+        }
+      }
+      if (evidence === undefined && options.acceptance) failures.push(`${replayCase.id}: no recorded evidence (acceptance requires it)`);
       outcomes.push({ kind, equal: vsRecorded === null ? null : vsRecorded.length === 0 });
 
       table.push(`| ${replayCase.id} | ${replayCase.tool}${mode ? ` ${mode}` : ""} | ${fmt(recorded, options.rows)} | ${fmt(capture, options.rows)} | ${fmt(replay, options.rows)} | ` +
@@ -255,7 +275,10 @@ export async function runEntry(entry: string, options: Options): Promise<number>
   console.log(`\n### Holds by code\n\n${holdHeader}\n${holdRows.join("\n") || "| – | – | – |"}`);
   if (knownOpen.size) {
     console.log("\n### Known open labels (false_hold with an owner note, from labels.json; listed, not failed)\n");
-    for (const { label, count } of knownOpen.values()) console.log(`- ${label.case} ${label.code}: ${count} row(s). Owner note: ${label.note}`);
+    // The note is free text (it can name a counterparty): only with --rows; by default a short hash tells notes apart.
+    for (const { label, count } of knownOpen.values()) {
+      console.log(`- ${label.case} ${label.code}: ${count} row(s). Owner note: ${options.rows ? label.note : `present (sha256 ${createHash("sha256").update(label.note).digest("hex").slice(0, 12)}; text with --rows)`}`);
+    }
   }
   const missPaths = [...new Set(client.misses.map(url => new URL(url).pathname))];
   const refusedHosts = [...new Set(client.refused.map(line => new URL(line.slice(line.indexOf(" ") + 1)).host))];

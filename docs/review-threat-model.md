@@ -72,12 +72,18 @@ Every case must be an explicit dry run (`process_camt053` needs
 envelope drops the journal ids of skipped rows. The run compares each case
 row by row (source row, matched transaction and journal ids, the cash side,
 client and stored text of a CAMT create, the dimensions and allocations of a
-Wise confirmation, the intended action and kept leg) with the capture
+Wise confirmation, the presented amount and date of an exact-match
+confirmation, the evidence, acknowledgement and fee journals of a Wise hold,
+the intended action and kept leg) with the capture
 (`captured/`, re-normalised) and with the recorded evidence. It reports
 counts-only evidence (inbox summaries) separately from row evidence. The hold
 count is the length of the tool's review list, which must agree with each
-summary counter. It exits non-zero on any difference, a payload that fails
-its shape check, a tool error in the replay, capture or recorded evidence
+summary counter. Every payload (replay, capture and recorded) must answer the
+case's own route: the tool, the mode and the delegated tool of a merged entry
+point, with the inner shape of that delegate. A case's `recorded` names
+exactly one of `file` and `counts`. It exits non-zero on any difference, a
+payload that fails its shape or route check, a case declaring both or neither
+evidence source, a tool error in the replay, capture or recorded evidence
 (expected-error behaviour belongs in unit tests, not replay cases), a missing
 capture or recorded file, a GET miss, a response that changed during capture,
 a refused write at capture (`meta.json`) or replay (any non-GET except the
@@ -86,7 +92,8 @@ server's EMTA identity lookup), a corpus date with `cases.json` but no
 
 False-hold policy (owner decision, 2026-12-15): a `false_hold` label with an
 owner note in `labels.json` is an accepted, known open item. The run lists it
-with the note and does not fail. A false hold keeps the row out of the
+with its row count and does not fail; the note text (free text) is printed only
+with `--rows`, otherwise a short hash. A false hold keeps the row out of the
 ledger (fail-closed), so nothing is booked twice. The 8 Seppo AI
 `camt_held_row:cross_source_ambiguous` rows in `camt-1101-1210` are accepted
 on this basis. This supersedes the round-one plan's rule that a false hold

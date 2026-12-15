@@ -115,7 +115,7 @@ describe("normalizeDecisions", () => {
         summary: { created_count: 1, skipped_count: 1, held_new_row_count: 1, journal_review_count: 0, possible_duplicate_count: 0 },
         execution: {
           results: [{ date: "2026-11-02", amount: 5, bank_reference: "SYN2" }],
-          skipped: [{ date: "2026-11-01", amount: 20, bank_reference: "\nSYN1\n", reason: "Existing transaction matched by bank reference" }],
+          skipped: [{ date: "2026-11-01", amount: 20, bank_reference: "SYN1", reason: "Existing transaction matched by bank reference" }],
           needs_review: [{ code: "camt_held_row", skip_code: "cross_source_ambiguous", date: "2026-11-03", amount: 7, bank_reference: "SYN3" }],
         },
         plan_handle: "per-process",

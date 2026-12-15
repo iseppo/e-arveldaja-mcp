@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SnapshotHttpClient, type Snapshot } from "../scripts/replay/snapshot-client.js";
 import { prepareEnvironment, removeWorkDir, startSession, type ReplaySession } from "../scripts/replay/session.js";
 import { runEntry } from "../scripts/replay/run.js";
+import { buildInterAccountPayload } from "./banking/reconciliation/presenter.js";
+import type { InterAccountMatchResult } from "./banking/reconciliation/types.js";
 
 // Synthetic only: no real company data.
 const CONFIG = { apiKeyId: "replay-key", apiPublicValue: "replay-public", apiPassword: "replay-secret", baseUrl: "https://rmp-api.rik.ee/v1" };
@@ -76,5 +78,85 @@ describe("replay session end to end", () => {
     }
     expect(existsSync(join(entry, "replay-out", "exact-dry.json"))).toBe(true);
     expect(existsSync(join(entry, "replay-out", "descriptions.json"))).toBe(true);
+  });
+
+  it("fails the run on a recording of another route and on a declared but missing recorded file (Astra round 3, M4)", async () => {
+    const corpus = mkdtempSync(join(tmpdir(), "replay-e2e-route-"));
+    inputsDir = corpus;
+    const entry = join(corpus, "acme", "2026-12-15");
+    mkdirSync(join(entry, "captured"), { recursive: true });
+    const write = (name: string, value: unknown) => writeFileSync(join(entry, name), JSON.stringify(value));
+    const snapshot: Snapshot = {
+      ...SNAPSHOT,
+      responses: {
+        ...SNAPSHOT.responses,
+        "GET https://ariregister.rik.ee/est/api/autocomplete?q=Synthetic%20O%C3%9C": json([]),
+        "GET https://rmp-api.rik.ee/v1/transactions?page=1": json({ current_page: 1, total_pages: 1, items: [] }),
+      },
+    };
+    write("snapshot.json", snapshot);
+    write("meta.json", {
+      captured_at: SNAPSHOT.captured_at, finished_at: SNAPSHOT.captured_at, request_count: 0, snapshot_entries: 4,
+      refused_before_sending: [], changed_during_capture: [], case_clocks: {},
+    });
+    // The real answer of the empty dry_run_auto_confirm case, as a capture would save it.
+    const ownWorkDir = prepareEnvironment([corpus]);
+    const client = new SnapshotHttpClient(snapshot);
+    globalThis.fetch = client.fetch;
+    const own = await startSession(CONFIG);
+    const answer = await own.call("reconcile_bank_transactions", { mode: "dry_run_auto_confirm" });
+    await own.close();
+    removeWorkDir(ownWorkDir);
+    expect(client.misses).toEqual([]);
+    expect(answer.isError).toBe(false);
+    write("captured/exact-dry.json", { isError: false, payload: answer.payload });
+    const recordedFile = join(corpus, "recorded-exact.json");
+    // An inter_account_dry_run wrapper: one 500 EUR pair, transactions 1 and 2, the incoming leg a planned deletion.
+    const match = {
+      totalUnconfirmed: 2, invoiceInfo: { invoice_company_name: "Synthetic OÜ" },
+      dimensionToIban: new Map([[7, "EE001"], [8, "EE002"]]), dimensionToTitle: new Map([[7, "LHV"], [8, "Wise"]]), dimensionToAccountsId: new Map([[7, 1020], [8, 1020]]),
+      matchedPairs: [{
+        outgoing_transaction_id: 1, incoming_transaction_id: 2, amount: 500, date_out: "2026-12-01", date_in: "2026-12-01", from_account: "LHV", to_account: "Wise",
+        from_dimension_id: 7, to_dimension_id: 8, confidence: 100, match_reasons: [], status: "would_confirm", incoming_action: "would_delete_duplicate",
+      }],
+      matchedOneSided: [], ambiguousPairs: [], skippedAlreadyHandled: [], ambiguousRefless: [], crossCurrencyPairs: [], errors: [],
+      confirmActions: [], companyClientsId: null, normalizedArgs: {}, fingerprint: "fp",
+    } as unknown as InterAccountMatchResult;
+    const interAccountWrapper = {
+      recommended_entry_point: "reconcile_bank_transactions", mode: "inter_account_dry_run", delegated_tool: "reconcile_inter_account_transfers",
+      delegated_args: { execute: false }, result: buildInterAccountPayload({ mode: "DRY_RUN", match, planHandle: "P" }),
+    };
+    const exactCase = (recorded: unknown) => write("cases.json", {
+      company: "acme", cases: [{ id: "exact-dry", tool: "reconcile_bank_transactions", args: { mode: "dry_run_auto_confirm" }, recorded }],
+    });
+    const run = () => runEntry(entry, { rows: false, write: false, descriptions: false, acceptance: true });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      // The case's own recording passes.
+      writeFileSync(recordedFile, JSON.stringify({ isError: false, result: answer.payload }));
+      exactCase({ file: recordedFile, source: "synthetic" });
+      await expect(run()).resolves.toBe(0);
+      // The other route's recording as the recorded file fails.
+      writeFileSync(recordedFile, JSON.stringify({ isError: false, result: interAccountWrapper }));
+      await expect(run()).resolves.toBe(1);
+      expect(log.mock.calls.flat().join("\n")).toMatch(/exact-dry: recorded evidence shape: .*delegated_tool is "reconcile_inter_account_transfers"/);
+      // ... and as the capture.
+      writeFileSync(recordedFile, JSON.stringify({ isError: false, result: answer.payload }));
+      write("captured/exact-dry.json", { isError: false, payload: interAccountWrapper });
+      await expect(run()).resolves.toBe(1);
+      write("captured/exact-dry.json", { isError: false, payload: answer.payload });
+      // Matching counts and a declared file that is missing.
+      exactCase({ counts: { create: 0, skip: 0, hold: 0 }, file: join(corpus, "absent.json"), source: "synthetic" });
+      log.mockClear();
+      await expect(run()).resolves.toBe(1);
+      const output = log.mock.calls.flat().join("\n");
+      expect(output).toMatch(/exact-dry: recorded evidence declares both file and counts/);
+      expect(output).toMatch(/exact-dry: recorded evidence missing/);
+      // Counts only, matching: passes again.
+      exactCase({ counts: { create: 0, skip: 0, hold: 0 }, source: "synthetic" });
+      await expect(run()).resolves.toBe(0);
+    } finally {
+      log.mockRestore();
+    }
   });
 });
