@@ -23,6 +23,20 @@ import { EVIDENCE_POLICIES, type EvidencePolicyName } from "../ledger-evidence/w
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
+// The window table, with every named window export readable through an
+// override (empty except inside the reach check below), so a test can move one
+// policy's window and see whether any probe's decision changes. The exports
+// are getters: the production sites read them at each call.
+const windowOverrides = vi.hoisted(() => new Map<string, number>());
+vi.mock("../ledger-evidence/windows.js", async importOriginal => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  const mocked: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(actual)) {
+    Object.defineProperty(mocked, name, { enumerable: true, get: () => windowOverrides.has(name) ? windowOverrides.get(name) : value });
+  }
+  return mocked;
+});
+
 let previousAllowed: string | undefined;
 beforeEach(() => { previousAllowed = process.env.EARVELDAJA_ALLOWED_PATHS; });
 afterEach(() => {
@@ -57,6 +71,7 @@ const NOT_SWEPT: Partial<Record<EvidencePolicyName, string>> = {
   confirm_transaction_lane_b_gap: "advisory (a warning or the opt-in block_on_duplicate of confirm_transaction): cannot break I1–I4 on its own",
   unconfirmed_duplicate: "advisory (a read-only suggestion): cannot break I1–I4 on its own",
   reconcile_max_date_gap_cap: "an input bound on max_date_gap, not a window",
+  transfer_leg_calendar_bound: "a cap behind the business-day rule (booking-guard.ts): no date 7 calendar days away is within 2 business days, so the cap's value decides nothing; the reach check (narrowed to 6) changed no decision in the 224 transfer probes",
   wise_side_journal: "the world has no Wise fee legs and no probe moves a side journal on its own; the indexed side-journal check runs inside the A, B and D cells",
   bank_posting_amount_tolerance: "an amount window; the sweep moves dates",
   wise_invoice_payment: "invoice identity, not a cash movement (PLAN §1.1); the bank world has no invoices",
@@ -95,14 +110,14 @@ interface Probe {
   run(): Promise<{ readonly violations: readonly string[]; readonly decisions: readonly string[] }>;
 }
 
-const LEG_PAIRING: EvidencePolicyName[] = ["transfer_leg_business_days", "transfer_leg_calendar_bound", "reconcile_default_max_date_gap", "bank_posting_duplicate_scan", "camt_lane_b"];
+const LEG_PAIRING: EvidencePolicyName[] = ["transfer_leg_business_days", "reconcile_default_max_date_gap", "bank_posting_duplicate_scan", "camt_lane_b"];
 
 // A. One own transfer, legs `gap` days apart, imported out leg first; then
 //    reconcile, re-import every source twice, reconcile again (runner.finish).
 const pairProbes: Probe[] = ROUTES.flatMap(([from, to]) => [MONDAY, THURSDAY, FRIDAY].flatMap(start => GAPS.map(gap => ({
   id: `pair ${from.key}->${to.key} ${DAY_NAME[start]}+${gap}`,
   gap,
-  policies: [...LEG_PAIRING, "reconcile_wide_leg_exact_date", ...(hasWise(from, to) ? ["wise_lane_b_gap", "wise_same_movement"] as const : [])],
+  policies: [...LEG_PAIRING, ...(hasWise(from, to) ? ["wise_lane_b_gap", "wise_same_movement"] as const : [])],
   async run() {
     const run = newRun(this.id, [from, to]);
     const out = leg(from, start, -500, to);
@@ -115,11 +130,12 @@ const pairProbes: Probe[] = ROUTES.flatMap(([from, to]) => [MONDAY, THURSDAY, FR
 }))));
 
 // B. The same transfer booked by hand first (a GENERAL journal dated on one
-//    leg); the other leg lies `gap` days from the journal.
+//    leg); the other leg lies `gap` days from the journal. A wide pair looks
+//    for that journal on the other leg's exact date (reconcile_wide_leg_exact_date).
 const journalProbes: Probe[] = ROUTES.flatMap(([from, to]) => [MONDAY, FRIDAY].flatMap(start => (["out", "in"] as const).flatMap(journalOn => GAPS.map(gap => ({
   id: `journal ${from.key}->${to.key} ${DAY_NAME[start]}+${gap} on ${journalOn}`,
   gap,
-  policies: [...LEG_PAIRING, "camt_posting_scan", ...(hasWise(from, to) ? ["wise_lane_b_gap"] as const : [])],
+  policies: [...LEG_PAIRING, "camt_posting_scan", "reconcile_wide_leg_exact_date", ...(hasWise(from, to) ? ["wise_lane_b_gap"] as const : [])],
   async run() {
     const run = newRun(this.id, [from, to]);
     const out = leg(from, start, -400, to);
@@ -209,7 +225,43 @@ const wiseActivityProbes: Probe[] = (["before", "after"] as const).flatMap(side 
   },
 })));
 
-const PROBES = [...pairProbes, ...journalProbes, ...crossSourceProbes, ...manualWiseRowProbes, ...wiseActivityProbes];
+// F. An independent outgoing CAMT payment (not an own transfer) and a manual
+//    bank-to-expense GENERAL journal of the same amount on the same bank
+//    dimension, `gap` days before or after it: only the CAMT posting scan
+//    (±CAMT_POSTING_SCAN_WINDOW_DAYS) can hold the row (Astra round 3, D1).
+//    Reconcile never names a non-transfer row, so the runner's "PROJECT row
+//    left unbooked but not named by reconcile" check (an own-transfer rule)
+//    does not apply to it; every other invariant does.
+const RECONCILE_UNNAMED = /\bI3: PROJECT row \d+ \(.*\) is left unbooked but the reconcile dry run does not name it$/;
+const postingScanProbes: Probe[] = (["before", "after"] as const).flatMap(side => GAPS.map(gap => ({
+  id: `posting-scan payment lhvA expense journal ${side} ${gap}`,
+  gap,
+  policies: ["camt_posting_scan"],
+  async run() {
+    const run = newRun(this.id, [LHV_A, LHV_B]);
+    const payment: Leg = { id: nextLegId++, bank: LHV_A, date: MONDAY, amount: -400, counterparty: { name: "Tarnija OÜ", iban: "EE382200221020145685" }, text: "Arve 123 tasumine" };
+    run.world.ledger.seedManualJournal({
+      date: addDays(MONDAY, side === "before" ? -gap : gap),
+      title: "Kontorikulu",
+      postings: [
+        { accounts_id: 5000, accounts_dimensions_id: null, type: "D", amount: 400 },
+        { accounts_id: 1020, accounts_dimensions_id: LHV_A.dimensionId, type: "C", amount: 400 },
+      ],
+    });
+    await run.importStatement(LHV_A, [payment], single(payment));
+    await run.finish();
+    return { violations: run.violations.filter(violation => !RECONCILE_UNNAMED.test(violation)), decisions: run.decisions };
+  },
+})));
+
+const PROBES = [...pairProbes, ...journalProbes, ...crossSourceProbes, ...manualWiseRowProbes, ...wiseActivityProbes, ...postingScanProbes];
+
+/** Policy → the named window exports that carry its value (windows.ts `export const X = EVIDENCE_POLICIES.<policy>.value`). */
+const WINDOW_EXPORTS = new Map<string, string[]>();
+for (const match of readFileSync(new URL("../ledger-evidence/windows.ts", import.meta.url), "utf8")
+  .matchAll(/^export const ([A-Z][A-Z0-9_]*) = EVIDENCE_POLICIES\.([a-z_]+)\.value;$/gm)) {
+  WINDOW_EXPORTS.set(match[2]!, [...(WINDOW_EXPORTS.get(match[2]!) ?? []), match[1]!]);
+}
 /** Cell id → its decisions (window-gap-sweep.expected.json; regenerate only for a reviewed behaviour change). */
 const EXPECTED = JSON.parse(readFileSync(new URL("./window-gap-sweep.expected.json", import.meta.url), "utf8")) as Record<string, string[]>;
 
@@ -245,6 +297,32 @@ describe("window gap sweep (gaps 0..7 per policy)", () => {
   it("the expected decisions name exactly the probes", () => {
     expect(Object.keys(EXPECTED).sort()).toEqual(PROBES.map(probe => probe.id).sort());
   });
+
+  // A policy tagged on a probe is covered only if some probe's candidate
+  // reaches its check: moving the window one unit at its boundary (narrowed by
+  // one, or widened from 0) must change some tagged probe's decisions. Probes
+  // at the boundary gap run first; the first change ends the search.
+  const SWEPT = [...new Set(PROBES.flatMap(probe => probe.policies))].sort();
+  it.each(SWEPT)("policy %s: moving its window at the boundary changes a probe's decisions", async policy => {
+    const { value } = EVIDENCE_POLICIES[policy];
+    const exports = WINDOW_EXPORTS.get(policy) ?? [];
+    expect(exports.length, `${policy} has no named window export to move`).toBeGreaterThan(0);
+    const moved = value > 0 ? value - 1 : value + 1;
+    const tagged = PROBES.filter(probe => probe.policies.includes(policy))
+      .sort((left, right) => Math.abs(left.gap - value) - Math.abs(right.gap - value));
+    let changed: string | undefined;
+    for (const name of exports) windowOverrides.set(name, moved);
+    try {
+      for (const probe of tagged) {
+        expect(Object.hasOwn(EXPECTED, probe.id), `${probe.id} has no expected decisions`).toBe(true);
+        const decisions = await probe.run().then(run => run.decisions, (error: unknown) => [`threw ${String(error)}`]);
+        if (JSON.stringify(decisions) !== JSON.stringify(EXPECTED[probe.id])) { changed = probe.id; break; }
+      }
+    } finally {
+      windowOverrides.clear();
+    }
+    expect(changed, `${policy} ${value} → ${moved} changed no decision in ${tagged.length} probe(s): no candidate reaches its check`).toBeDefined();
+  }, 120_000);
 
   it.each(PROBES.map(probe => [probe.id, probe] as const))("%s", async (id, probe) => {
     const run = await probe.run();
