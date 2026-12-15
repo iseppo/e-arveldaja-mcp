@@ -1289,6 +1289,23 @@ describe("extractSupplierName", () => {
     expect(result).toContain("Tech Solutions");
   });
 
+  it("strips English 'From:' / 'Vendor:' / 'Issuer:' / 'Sold by' labels from the supplier name", () => {
+    const invoice = (line: string) => [line, "Invoice number INV-1001", "Bill to: My Company OÜ", "Total 12,00 EUR"].join("\n");
+    expect(extractSupplierName(invoice("From: Acme Software Ireland Ltd"), "doc.pdf")).toBe("Acme Software Ireland Ltd");
+    expect(extractSupplierName(invoice("Vendor: Acme Software Ireland Ltd"), "doc.pdf")).toBe("Acme Software Ireland Ltd");
+    expect(extractSupplierName(invoice("Issuer: Acme Software Ireland Ltd"), "doc.pdf")).toBe("Acme Software Ireland Ltd");
+    expect(extractSupplierName(invoice("Sold by Acme Software Ireland Ltd"), "doc.pdf")).toBe("Acme Software Ireland Ltd");
+  });
+
+  it("does not cut a leading 'From' / 'Vendor' / 'Issuer' word off a real company name", () => {
+    const invoice = (line: string) => [line, "Invoice number INV-1001", "Bill to: My Company OÜ", "Total 12,00 EUR"].join("\n");
+    expect(extractSupplierName(invoice("Vendor Systems Ltd"), "doc.pdf")).toBe("Vendor Systems Ltd");
+    expect(extractSupplierName(invoice("Issuer Direct Ltd"), "doc.pdf")).toBe("Issuer Direct Ltd");
+    expect(extractSupplierName(invoice("From Scratch OÜ"), "doc.pdf")).toBe("From Scratch OÜ");
+    // "from" mid-line is prose, not a label.
+    expect(extractSupplierName(invoice("Acme Software Ireland Ltd from: Dublin"), "doc.pdf")).not.toMatch(/^Dublin/);
+  });
+
   it("does not return buyer section as supplier", () => {
     // "Müüja:" label is stripped, leaving the company name after it
     const text = [
