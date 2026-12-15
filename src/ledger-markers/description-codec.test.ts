@@ -6,14 +6,30 @@ import {
   ADVERSARIAL_DESCRIPTIONS,
   codecDifferences,
   fuzzDescriptions,
+  parsePartDivergences,
   syntheticMarkerDescriptions,
+  viewChecks,
 } from "../__fixtures__/marker-descriptions.js";
 import { ORACLES } from "../__fixtures__/marker-reader-oracles.js";
 import {
   camtMarkerLine,
+  exactWiseTag,
+  firstSpaceToken,
+  hasCamtMarkerLine,
+  leadingWiseTag,
+  lenientWiseTag,
   parseDescription,
   renderDescription,
+  reviewedFx,
+  reviewedWiseTagId,
   signedDirectionMarker,
+  startsWithMainWiseTag,
+  startsWithReviewedTag,
+  stripImporterMarkerParts,
+  trailingImporterMarker,
+  wiseDirectionMarker,
+  wiseTagIdentity,
+  withoutDirectionMarker,
   type ParsedDescription,
 } from "./description-codec.js";
 
@@ -127,17 +143,24 @@ describe("description codec: parts", () => {
   });
 });
 
-// Places where today's readers disagree with each other. Recorded, not
-// fixed: the codec views reproduce each side exactly (see the differential
-// test above); converging them is a behaviour change for a later step.
+// Places where today's readers disagree with each other or with the parsed
+// parts. Recorded, not fixed: the codec views reproduce each reader exactly
+// (see the differential test above); converging them is a behaviour change
+// for a later step. Each test pins the readers (oracles), the parse and the
+// codec view the reader moves onto.
 describe("description codec: reader disagreements (findings)", () => {
+  const findingsOf = (description: string) => parsePartDivergences(description).findings.map(item => item.finding);
+
   it("F1 case: an upper-case CAMT marker gives a direction to bankTransactionDirection but is unreadable to marker-identity", () => {
     const description = `x\n[E-ARVELDAJA-MCP:CAMT br=AB dir=DBIT sig=${SIG}]`;
     expect(ORACLES.signedDirection(description)).toBe("DBIT");
     expect(ORACLES.camtBodyMarkerIdentity(description)).toBeUndefined();
     expect(ORACLES.camtBodyDayReconciliation(description)).toBeUndefined();
     expect(ORACLES.camtPresentSnapshot(description)).toBe(true);
+    expect(parseDescription(description).camt?.prefix).toBe("[E-ARVELDAJA-MCP:CAMT");
     expect(signedDirectionMarker(description)).toBe("DBIT");
+    expect(camtMarkerLine(description, { caseInsensitive: false, decodeLineBreaks: true })).toBeUndefined();
+    expect(findingsOf(description)).toEqual(["F1", "F1"]);
   });
 
   it("F2 encoded line break: marker-identity reads `&#10;[…camt …]`, bankTransactionDirection and the crud strip do not", () => {
@@ -146,17 +169,30 @@ describe("description codec: reader disagreements (findings)", () => {
     expect(ORACLES.camtBodyInterAccount(description)).toBe(`br=AB dir=DBIT sig=${SIG}`);
     expect(ORACLES.signedDirection(description)).toBeUndefined();
     expect(ORACLES.camtMarkerCrud(description)).toBeUndefined();
+    expect(parseDescription(description)).toEqual({ narrative: description });
+    expect(signedDirectionMarker(description)).toBeUndefined();
     expect(camtMarkerLine(description, { caseInsensitive: false, decodeLineBreaks: true })?.body).toBe(`br=AB dir=DBIT sig=${SIG}`);
     expect(camtMarkerLine(description, { caseInsensitive: true, decodeLineBreaks: false })).toBeUndefined();
+    expect(findingsOf(description)).toEqual(["F2", "F2", "F2"]);
   });
 
   it("F3 presence: the material snapshot sees a CAMT line anywhere, the end-anchored readers only at the end", () => {
     const description = `Arve\n${CAMT} br=AB dir=DBIT sig=${SIG}] lõpp`;
     expect(ORACLES.camtPresentSnapshot(description)).toBe(true);
     expect(ORACLES.camtBodyMarkerIdentity(description)).toBeUndefined();
+    expect(parseDescription(description).camt).toBeUndefined();
+    expect(hasCamtMarkerLine(description)).toBe(true);
+    expect(findingsOf(description)).toEqual(["F3"]);
     const wiseAfterCamtLine = `WISE:TRANSFER-1 a\n${CAMT} br=AB]\nb [source_direction=IN]`;
+    expect(ADVERSARIAL_DESCRIPTIONS).toContain(wiseAfterCamtLine);
     expect(ORACLES.signedDirection(wiseAfterCamtLine)).toBe("IN");
     expect(ORACLES.camtPresentSnapshot(wiseAfterCamtLine)).toBe(true); // snapshot then skips the Wise reading
+    expect(parseDescription(wiseAfterCamtLine)).toMatchObject({
+      wise: { tag: "WISE:TRANSFER-1" }, narrative: `a\n${CAMT} br=AB]\nb`, direction: { value: "IN" },
+    });
+    expect(signedDirectionMarker(wiseAfterCamtLine)).toBe("IN");
+    expect(hasCamtMarkerLine(wiseAfterCamtLine)).toBe(true);
+    expect(findingsOf(wiseAfterCamtLine)).toEqual(["F3"]);
   });
 
   it("F4 Wise direction case: projection.ts:459 is case-sensitive, :910 and bankTransactionDirection are not", () => {
@@ -164,19 +200,34 @@ describe("description codec: reader disagreements (findings)", () => {
     expect(ORACLES.wiseDirectionCs(description)).toBeUndefined();
     expect(ORACLES.wiseDirectionCi(description)).toBe("in");
     expect(ORACLES.signedDirection(description)).toBe("IN");
+    expect(parseDescription(description).direction).toEqual({ lead: " ", key: "SOURCE_DIRECTION", value: "in", trail: "", direction: "IN" });
+    expect(wiseDirectionMarker(description, { caseSensitive: true })).toBeUndefined();
+    expect(wiseDirectionMarker(description)).toBe("in");
+    expect(signedDirectionMarker(description)).toBe("IN");
   });
 
   it("F5 trailing whitespace: executor.ts:517 needs the fee marker at the very end, every other reader allows whitespace", () => {
     const description = "WISE:FEE:TRANSFER-1 Wise teenustasu [source_direction=OUT] ";
+    expect(ADVERSARIAL_DESCRIPTIONS).toContain(description);
     expect(ORACLES.wiseFeeOutExact(description)).toBe(false);
     expect(ORACLES.wiseDirectionCs(description)).toBe("OUT");
+    expect(parseDescription(description).direction).toMatchObject({ value: "OUT", trail: " " });
+    expect(wiseDirectionMarker(description, { caseSensitive: true, allowTrailingWhitespace: false })).toBeUndefined();
+    expect(wiseDirectionMarker(description, { caseSensitive: true })).toBe("OUT");
   });
 
   it("F6 Wise tag: the lenient reader (projection parseWiseTag, executor activityTagKey) accepts leading whitespace, the others do not", () => {
     const description = " WISE:TRANSFER-1 x [source_direction=IN]";
     expect(ORACLES.lenientWiseTag(description)?.id).toBe("TRANSFER-1");
+    expect(ORACLES.wiseTag(description)).toBeUndefined();
+    expect(ORACLES.wiseTagIdentity(description)).toEqual({ leg: "main", id: "TRANSFER-1" });
     expect(ORACLES.wisePrefixPresent(description)).toBe(false);
     expect(ORACLES.signedDirection(description)).toBeUndefined();
+    expect(parseDescription(description).wise).toBeUndefined();
+    expect(lenientWiseTag(description)?.id).toBe("TRANSFER-1");
+    expect(wiseTagIdentity(description)).toEqual({ leg: "main", id: "TRANSFER-1" });
+    expect(signedDirectionMarker(description)).toBeUndefined();
+    expect(findingsOf(description)).toEqual(["F6"]);
   });
 
   it("F7 glued marker: direction readers read `WISE:X[source_direction=IN]`, the crud strip removes it as part of the tag", () => {
@@ -184,6 +235,9 @@ describe("description codec: reader disagreements (findings)", () => {
     expect(ORACLES.signedDirection(description)).toBe("IN");
     expect(ORACLES.stripImporterMarkers(description, { wisePrefix: true })).toEqual({ text: "", markerDirections: [] });
     expect(ORACLES.lenientWiseTag(description)?.id).toBe("TRANSFER-1[source_direction=IN]");
+    expect(parseDescription(description)).toMatchObject({ wise: { id: "TRANSFER-1" }, narrative: "", direction: { value: "IN" } });
+    expect(signedDirectionMarker(description)).toBe("IN");
+    expect(stripImporterMarkerParts(description, { wisePrefix: true })).toEqual({ text: "", markerDirections: [] });
   });
 
   it("F8 loose CAMT marker: the reference weave treats a marker without a line anchor as trailing, the readers do not", () => {
@@ -191,6 +245,8 @@ describe("description codec: reader disagreements (findings)", () => {
     expect(ORACLES.trailingImporterMarker(description)?.index).toBe(1);
     expect(ORACLES.camtBodyDirectionReader(description)).toBeUndefined();
     expect(ORACLES.camtPresentSnapshot(description)).toBe(false);
+    expect(parseDescription(description)).toEqual({ narrative: description });
+    expect(trailingImporterMarker(description)?.index).toBe(1);
   });
 
   it("F9 nested marker: a CAMT line whose body ends in `[source_direction=…` is both a CAMT marker and a Wise direction", () => {
@@ -198,16 +254,121 @@ describe("description codec: reader disagreements (findings)", () => {
     expect(ORACLES.camtBodyMarkerIdentity(description)).toBe("br=AB [source_direction=OUT");
     expect(ORACLES.wiseDirectionCs(description)).toBe("OUT");
     expect(ORACLES.signedDirection(description)).toBe("OUT");
+    const parts = parseDescription(description);
+    expect(parts.direction).toBeUndefined();
+    expect(parts.camt?.tokens.map(token => token.text)).toEqual(["br=AB", "[source_direction=OUT"]);
+    expect(wiseDirectionMarker(description, { caseSensitive: true })).toBe("OUT");
+    expect(signedDirectionMarker(description)).toBe("OUT");
+    expect(findingsOf(description)).toEqual(["F12", "F12", "F12"]);
   });
 
   it("F10 reviewed marker case: executor.ts:323 reads `[WISE_REVIEWED]`, activity-identity reviewedFxOf does not", () => {
     const description = "WISE:CARD_TRANSACTION-1 [WISE_REVIEWED] fx=USD:12.34 x [source_direction=OUT]";
     expect(ORACLES.reviewedWiseTagId(description)).toBe("CARD_TRANSACTION-1");
     expect(ORACLES.reviewedFx(description)).toBeUndefined();
+    expect(parseDescription(description)).toMatchObject({ reviewed: { raw: "[WISE_REVIEWED]" }, reviewedFx: { currency: "USD", amount: "12.34" } });
+    expect(reviewedWiseTagId(description)).toBe("CARD_TRANSACTION-1");
+    expect(reviewedFx(description)).toBeUndefined();
+    expect(findingsOf(description)).toEqual([]);
+  });
+
+  it("F11 glued marker versus the tag readers: `\\S+` runs into the marker, the parse reads it as the trailer", () => {
+    const description = "WISE:TRANSFER-1[source_direction=IN]";
+    expect(/^WISE:(?:FEE:)?\S+/i.exec(description)?.[0]).toBe(description);
+    expect(ORACLES.wiseTag(description)).toBe(description);
+    // bank-posting-duplicate-guard: the marker becomes part of the Wise ID.
+    expect(ORACLES.wiseTagIdentity(description)).toEqual({ leg: "main", id: "TRANSFER-1[source_direction=IN]" });
+    expect(ORACLES.firstSpaceToken(description)).toBe(description);
+    expect(parseDescription(description).wise?.tag).toBe("WISE:TRANSFER-1");
+    expect(leadingWiseTag(description)).toBe(description);
+    expect(exactWiseTag(description)).toBe(description);
+    expect(wiseTagIdentity(description)).toEqual({ leg: "main", id: "TRANSFER-1[source_direction=IN]" });
+    expect(firstSpaceToken(description)).toBe(description);
+    expect(findingsOf(description)).toEqual(["F11", "F11", "F11", "F11"]);
+  });
+
+  it("F12 nested direction: the direction readers read a direction where the parse reads a CAMT marker", () => {
+    const description = `x\n${CAMT} br=AB [source_direction=IN]`;
+    expect(ORACLES.wiseDirectionCi(description)).toBe("IN");
+    expect(ORACLES.camtBodyDirectionReader(description)).toBe("br=AB [source_direction=IN");
+    const parts = parseDescription(description);
+    expect(parts.direction).toBeUndefined();
+    expect(parts.camt).toBeDefined();
+    expect(wiseDirectionMarker(description)).toBe("IN");
+    expect(withoutDirectionMarker(description)).toBe(`x\n${CAMT} br=AB`);
+    // executor.ts:517 reads OUT only, so the IN form differs from two readers.
+    expect(findingsOf(description)).toEqual(["F12", "F12"]);
+  });
+
+  it("F13 `WISE:FEE:` with no ID: the parse reads a main tag with ID `FEE:`, the fee-aware readers do not", () => {
+    const description = "WISE:FEE: TRANSFER-1 [source_direction=OUT]";
+    expect(ORACLES.wiseTag(description)).toBeUndefined();
+    expect(ORACLES.lenientWiseTag(description)).toEqual({ match: "WISE:FEE: TRANSFER-1", fee: true, id: "TRANSFER-1" });
+    expect(ORACLES.mainWiseTagStart(description)).toBe(false);
+    expect(parseDescription(description).wise).toMatchObject({ fee: "", id: "FEE:", leg: "main" });
+    expect(exactWiseTag(description)).toBeUndefined();
+    expect(startsWithMainWiseTag(description)).toBe(false);
+    expect(findingsOf(description)).toEqual(["F13", "F13"]);
+  });
+
+  it("F14 tab after the tag: `split(\" \", 1)[0]` (executor.ts:501, :505, :886) keeps it in the token, `\\S+` readers end there", () => {
+    const description = "WISE:TRANSFER-1\tx [source_direction=IN]";
+    expect(ORACLES.firstSpaceToken(description)).toBe("WISE:TRANSFER-1\tx");
+    expect(ORACLES.wiseTag(description)).toBe("WISE:TRANSFER-1");
+    expect(ORACLES.wiseTagIdentity(description)).toEqual({ leg: "main", id: "TRANSFER-1" });
+    expect(parseDescription(description).wise).toMatchObject({ tag: "WISE:TRANSFER-1", separator: "\t" });
+    expect(firstSpaceToken(description)).toBe("WISE:TRANSFER-1\tx");
+    expect(findingsOf(description)).toEqual(["F14"]);
+  });
+
+  it("F15 text glued after `[wise_reviewed]`: executor.ts:357 still sees the reviewed draft, executor.ts:323 and the parse do not", () => {
+    const description = "WISE:CARD_TRANSACTION-1 [wise_reviewed]x [source_direction=OUT]";
+    expect(ORACLES.reviewedDraftPrefix(description, "CARD_TRANSACTION-1")).toBe(true);
+    expect(ORACLES.reviewedWiseTagId(description)).toBeUndefined();
+    expect(parseDescription(description)).toMatchObject({ narrative: "[wise_reviewed]x" });
+    expect(parseDescription(description).reviewed).toBeUndefined();
+    expect(startsWithReviewedTag(description, "CARD_TRANSACTION-1")).toBe(true);
+    expect(findingsOf(description)).toEqual(["F15"]);
+  });
+
+  it("F16 bare `WISE:`: `split(\" \")[0]` gives `WISE:`, the parse no tag", () => {
+    const description = "WISE: TRANSFER-1 x [source_direction=IN]";
+    expect(ORACLES.firstSpaceToken(description)).toBe("WISE:");
+    expect(parseDescription(description).wise).toBeUndefined();
+    expect(findingsOf(description)).toEqual(["F16"]);
   });
 
   it("the adversarial set is part of the differential corpus", () => {
     expect(ADVERSARIAL_DESCRIPTIONS.length).toBeGreaterThan(100);
     expect(failuresOver(ADVERSARIAL_DESCRIPTIONS)).toEqual([]);
+  });
+});
+
+describe("description codec: parse parts against the readers", () => {
+  const corpus = () => [...syntheticMarkerDescriptions(), ...fuzzDescriptions(3000, 0xc0dec)];
+
+  it("every parse part agrees with its readers except the recorded findings", () => {
+    const unexpected = corpus().flatMap(description =>
+      parsePartDivergences(description).unexpected.map(diff => `${JSON.stringify(description)} ${diff}`));
+    expect(unexpected).toEqual([]);
+  });
+
+  it("every recorded finding occurs in the corpus, so none of the allow-list entries is dead", () => {
+    const seen = new Set(corpus().flatMap(description => parsePartDivergences(description).findings.map(item => item.finding)));
+    expect([...seen].sort()).toEqual(["F1", "F11", "F12", "F13", "F14", "F15", "F16", "F2", "F3", "F6"]);
+  });
+
+  it("parse views carry the proof: each oracle check of a parse view agrees", () => {
+    const kinds = viewChecks("WISE:TRANSFER-1 x [source_direction=IN]").map(([name, kind]) => `${kind}:${name}`);
+    expect(kinds.filter(kind => kind.startsWith("shim:")).sort()).toEqual([
+      "shim:camtPresentSnapshot", "shim:firstSpaceToken", "shim:lenientWiseTag", "shim:mainWiseTagStart",
+      "shim:mentionsCamt", "shim:mentionsWise", "shim:reviewedDraftPrefix", "shim:reviewedWiseTagId",
+      "shim:startsWithWiseCi", "shim:startsWithWiseCs", "shim:trailingImporterMarker", "shim:wiseOppositeSide",
+      "shim:wisePrefixPresent", "shim:wiseTag", "shim:wiseTagIdentity", "shim:withoutWisePrefix",
+    ]);
+    const failing = corpus().flatMap(description => viewChecks(description)
+      .filter(([, kind, oracle, codec]) => kind === "parse" && JSON.stringify(oracle ?? null) !== JSON.stringify(codec ?? null))
+      .map(([name]) => `${JSON.stringify(description)} ${name}`));
+    expect(failing).toEqual([]);
   });
 });

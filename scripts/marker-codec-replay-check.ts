@@ -1,6 +1,7 @@
 // Local-only proof for the description codec (refactor step B1, PLAN §6
 // criterion 3): every stored transaction description in the replay snapshots
-// round-trips byte for byte and every reader view equals today's reader regex.
+// round-trips byte for byte, every reader view equals today's reader regex,
+// and every parse part agrees with its readers except the recorded findings.
 //
 //   npx tsx scripts/marker-codec-replay-check.ts [snapshot-dir]
 //
@@ -9,7 +10,7 @@
 // failing check names are printed, never a description.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { codecDifferences } from "../src/__fixtures__/marker-descriptions.js";
+import { codecDifferences, parsePartDivergences } from "../src/__fixtures__/marker-descriptions.js";
 
 const root = resolve(process.argv[2] ?? ".omc/research/replay-snapshots");
 
@@ -63,8 +64,9 @@ for (const file of jsonFiles(root)) {
   byCompany.set(company, descriptions);
   try {
     transactionDescriptions(JSON.parse(readFileSync(file, "utf8")), descriptions);
-  } catch (error) {
-    console.log(`${relative(root, file)}: unreadable JSON (${(error as Error).message})`);
+  } catch {
+    // The parser's message can quote file content: print the path only.
+    console.log(`${relative(root, file)}: unreadable JSON`);
     unreadable++;
   }
 }
@@ -72,10 +74,15 @@ for (const file of jsonFiles(root)) {
 let total = 0;
 let failed = 0;
 const failedChecks = new Map<string, number>();
+const findings = new Map<string, number>();
 for (const [company, descriptions] of byCompany) {
   let companyFailed = 0;
   for (const description of descriptions.values()) {
-    const differences = codecDifferences(description);
+    const parts = parsePartDivergences(description);
+    for (const { finding } of new Map(parts.findings.map(item => [item.finding, item])).values()) {
+      findings.set(finding, (findings.get(finding) ?? 0) + 1);
+    }
+    const differences = [...codecDifferences(description), ...parts.unexpected];
     if (differences.length === 0) continue;
     companyFailed++;
     for (const difference of differences) {
@@ -89,4 +96,5 @@ for (const [company, descriptions] of byCompany) {
 }
 console.log(`Total: ${total} stored transaction descriptions, ${failed} failing, ${unreadable} unreadable files.`);
 for (const [name, count] of failedChecks) console.log(`  ${name}: ${count}`);
+for (const [finding, count] of findings) console.log(`  recorded divergence ${finding}: ${count} descriptions`);
 process.exit(failed === 0 && unreadable === 0 ? 0 : 1);

@@ -3,6 +3,8 @@ import { buildCamtDescriptionWithMetadata, renderCamtDescriptionLegacyCut } from
 import type { CamtRenderEntry } from "../camt/types.js";
 import {
   camtMarkerLine,
+  exactWiseTag,
+  firstSpaceToken,
   hasCamtMarkerLine,
   isStrictImporterWiseDescription,
   leadingWiseTag,
@@ -10,20 +12,27 @@ import {
   mentionsCamtMarker,
   mentionsWiseTag,
   parseDescription,
+  renderCamtMarker,
   renderDescription,
   reviewedFx,
   reviewedWiseTagId,
   registrationWiseTag,
   signedDirectionMarker,
+  startsWithMainWiseTag,
+  startsWithReviewedTag,
+  startsWithWiseCardTransaction,
   startsWithWiseTag,
   stripImporterMarkerParts,
   trailingImporterMarker,
   wiseDirectionMarker,
   wiseOppositeSide,
   wiseSignedDirection,
+  wiseTagIdentity,
   withoutCamtMarkerLine,
+  withoutCamtMarkerLineStrict,
   withoutDirectionMarker,
   withoutLeadingWiseTag,
+  type ParsedDescription,
 } from "../ledger-markers/description-codec.js";
 import { reviewedFxNarrative } from "../wise/activity-identity.js";
 import { withWiseSourceDirection } from "../wise/preflight.js";
@@ -147,6 +156,10 @@ export const ADVERSARIAL_DESCRIPTIONS: readonly string[] = [
   // Strict importer tags.
   `WISE:TRANSFER-1234567890123456789 x [source_direction=IN]`, `WISE:TRANSFER-12345678901234567890 x [source_direction=IN]`,
   `WISE:TRANSFER-1:usd x [source_direction=IN]`, `WISE:TRANSFER-1:USD-x x [source_direction=IN]`, `WISE:TRANSFER-1 [source_direction=IN] `,
+  `WISE:TRANSFER-1 a\n${CAMT} br=AB]\nb [source_direction=IN]`, `WISE:FEE:TRANSFER-1 Wise teenustasu [source_direction=OUT] `,
+  `WISE:TRANSFER-1\tx [source_direction=IN]`, `WISE:TRANSFER-1\nx [source_direction=IN]`, `WISE:FEE: TRANSFER-1 [source_direction=OUT]`,
+  `WISE:CARD_TRANSACTION-1 [wise_reviewed]x [source_direction=OUT]`, `WISE:CARD_TRANSACTION-1 [wise_reviewed][source_direction=OUT]`,
+  ` WISE:TRANSFER-1 [wise_reviewed] x`, ` WISE:FEE:TRANSFER-1 x [source_direction=OUT]`, `WISE:CARD_TRANSACTION-[source_direction=OUT]`,
   `WISE:TRANSFER-0 x [source_direction=IN]`, `WISE:TRANSFER-1:EUR-2 x [source_direction=IN]`, `WISE:TRANSFER-1:EUR x`, `WISE:TRANSFER-1:EURO x`,
 ];
 
@@ -181,46 +194,146 @@ export function syntheticMarkerDescriptions(): string[] {
 const same = (left: unknown, right: unknown) => JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
 
 /**
- * Round trip and every reader view against its oracle for one description:
- * the names of the checks that differ, with both values. Empty = agreement.
+ * How each view is built: "parse" views are computed from the parts, so their
+ * oracle check proves the parse; "shim" views keep the reader's own grammar,
+ * so their check only pins the move.
  */
-export function codecDifferences(description: string): string[] {
+export type ViewKind = "parse" | "shim";
+
+/** Every reader view against its oracle for one description: [check, kind, oracle, codec]. */
+export function viewChecks(description: string): Array<[string, ViewKind, unknown, unknown]> {
   const d = description;
   const ci = { caseInsensitive: true, decodeLineBreaks: false };
-  const checks: Array<[string, unknown, unknown]> = [
-    ["round_trip", d, renderDescription(parseDescription(d))],
-    ["signedDirection", ORACLES.signedDirection(d), signedDirectionMarker(d)],
-    ["camtBodyDirectionReader", ORACLES.camtBodyDirectionReader(d), camtMarkerLine(d, ci)?.body],
-    ["camtMarkerCrud", ORACLES.camtMarkerCrud(d), camtMarkerLine(d, ci)?.marker],
-    ["camtBodyDayReconciliation", ORACLES.camtBodyDayReconciliation(d), camtMarkerLine(d, { caseInsensitive: false, decodeLineBreaks: false })?.body],
-    ["camtBodyInterAccount", ORACLES.camtBodyInterAccount(d), camtMarkerLine(d, { caseInsensitive: true, decodeLineBreaks: true })?.body],
-    ["camtBodyMarkerIdentity", ORACLES.camtBodyMarkerIdentity(d), camtMarkerLine(d, { caseInsensitive: false, decodeLineBreaks: true })?.body],
-    ["camtMarkerDuplicateIdentity", ORACLES.camtMarkerDuplicateIdentity(d), camtMarkerLine(d, { caseInsensitive: false, decodeLineBreaks: true })?.marker],
-    ["camtPresentSnapshot", ORACLES.camtPresentSnapshot(d), hasCamtMarkerLine(d)],
-    ["wiseDirectionSnapshot", ORACLES.wiseDirectionSnapshot(d), wiseSignedDirection(d)],
-    ["wiseDirectionCi", ORACLES.wiseDirectionCi(d), wiseDirectionMarker(d)],
-    ["wiseDirectionCs", ORACLES.wiseDirectionCs(d), wiseDirectionMarker(d, { caseSensitive: true })],
-    ["wiseFeeOutExact", ORACLES.wiseFeeOutExact(d), wiseDirectionMarker(d, { caseSensitive: true, allowTrailingWhitespace: false }) === "OUT"],
-    ["withoutDirection", ORACLES.withoutDirection(d), withoutDirectionMarker(d)],
-    ["withoutDirectionIn", ORACLES.withoutDirectionIn(d), withoutDirectionMarker(d, "IN")],
-    ["withoutCamtCrud", ORACLES.withoutCamtCrud(d), withoutCamtMarkerLine(d)],
-    ["wisePrefixPresent", ORACLES.wisePrefixPresent(d), leadingWiseTag(d) !== undefined],
-    ["withoutWisePrefix", ORACLES.withoutWisePrefix(d), withoutLeadingWiseTag(d)],
-    ["stripWisePrefix", ORACLES.stripWisePrefix(d), withoutDirectionMarker(withoutLeadingWiseTag(d)).trim()],
-    ["lenientWiseTag", ORACLES.lenientWiseTag(d), lenientWiseTag(d)],
-    ["reviewedWiseTagId", ORACLES.reviewedWiseTagId(d), reviewedWiseTagId(d)],
-    ["registrationWiseTag", ORACLES.registrationWiseTag(d), registrationWiseTag(d)],
-    ["strictOtherWiseTag", ORACLES.strictOtherWiseTag(d), isStrictImporterWiseDescription(d)],
-    ["reviewedFx", ORACLES.reviewedFx(d), reviewedFx(d)],
-    ["wiseOppositeSide", ORACLES.wiseOppositeSide(d), wiseOppositeSide(d)],
-    ["trailingImporterMarker", ORACLES.trailingImporterMarker(d), trailingImporterMarker(d)],
-    ["mentionsCamt", ORACLES.mentionsCamt(d), mentionsCamtMarker(d)],
-    ["startsWithWiseCi", ORACLES.startsWithWiseCi(d), startsWithWiseTag(d, false)],
-    ["startsWithWiseCs", ORACLES.startsWithWiseCs(d), startsWithWiseTag(d, true)],
-    ["mentionsWise", ORACLES.mentionsWise(d), mentionsWiseTag(d)],
-    ["stripImporterMarkers", ORACLES.stripImporterMarkers(d), stripImporterMarkerParts(d)],
-    ["stripImporterMarkersWisePrefix", ORACLES.stripImporterMarkers(d, { wisePrefix: true }), stripImporterMarkerParts(d, { wisePrefix: true })],
+  const reviewKey = lenientWiseTag(d)?.id ?? "CARD_TRANSACTION-1";
+  return [
+    ["round_trip", "parse", d, renderDescription(parseDescription(d))],
+    ["signedDirection", "parse", ORACLES.signedDirection(d), signedDirectionMarker(d)],
+    ["camtBodyDirectionReader", "parse", ORACLES.camtBodyDirectionReader(d), camtMarkerLine(d, ci)?.body],
+    ["camtMarkerCrud", "parse", ORACLES.camtMarkerCrud(d), camtMarkerLine(d, ci)?.marker],
+    ["camtBodyDayReconciliation", "parse", ORACLES.camtBodyDayReconciliation(d), camtMarkerLine(d, { caseInsensitive: false, decodeLineBreaks: false })?.body],
+    ["camtBodyInterAccount", "parse", ORACLES.camtBodyInterAccount(d), camtMarkerLine(d, { caseInsensitive: true, decodeLineBreaks: true })?.body],
+    ["camtBodyMarkerIdentity", "parse", ORACLES.camtBodyMarkerIdentity(d), camtMarkerLine(d, { caseInsensitive: false, decodeLineBreaks: true })?.body],
+    ["camtMarkerDuplicateIdentity", "parse", ORACLES.camtMarkerDuplicateIdentity(d), camtMarkerLine(d, { caseInsensitive: false, decodeLineBreaks: true })?.marker],
+    ["stripCamtDescriptionMetadata", "parse", ORACLES.stripCamtDescriptionMetadata(d), withoutCamtMarkerLineStrict(d)],
+    ["camtPresentSnapshot", "shim", ORACLES.camtPresentSnapshot(d), hasCamtMarkerLine(d)],
+    ["wiseDirectionSnapshot", "parse", ORACLES.wiseDirectionSnapshot(d), wiseSignedDirection(d)],
+    ["wiseDirectionCi", "parse", ORACLES.wiseDirectionCi(d), wiseDirectionMarker(d)],
+    ["wiseDirectionCs", "parse", ORACLES.wiseDirectionCs(d), wiseDirectionMarker(d, { caseSensitive: true })],
+    ["wiseFeeOutExact", "parse", ORACLES.wiseFeeOutExact(d), wiseDirectionMarker(d, { caseSensitive: true, allowTrailingWhitespace: false }) === "OUT"],
+    ["withoutDirection", "parse", ORACLES.withoutDirection(d), withoutDirectionMarker(d)],
+    ["withoutDirectionIn", "parse", ORACLES.withoutDirectionIn(d), withoutDirectionMarker(d, "IN")],
+    ["withoutCamtCrud", "parse", ORACLES.withoutCamtCrud(d), withoutCamtMarkerLine(d)],
+    ["wisePrefixPresent", "shim", ORACLES.wisePrefixPresent(d), leadingWiseTag(d) !== undefined],
+    ["withoutWisePrefix", "shim", ORACLES.withoutWisePrefix(d), withoutLeadingWiseTag(d)],
+    ["stripWisePrefix", "parse", ORACLES.stripWisePrefix(d), withoutDirectionMarker(withoutLeadingWiseTag(d)).trim()],
+    ["lenientWiseTag", "shim", ORACLES.lenientWiseTag(d), lenientWiseTag(d)],
+    ["wiseTag", "shim", ORACLES.wiseTag(d), exactWiseTag(d)],
+    ["wiseTagIdentity", "shim", ORACLES.wiseTagIdentity(d), wiseTagIdentity(d)],
+    ["firstSpaceToken", "shim", ORACLES.firstSpaceToken(d), firstSpaceToken(d)],
+    ["reviewedWiseTagId", "shim", ORACLES.reviewedWiseTagId(d), reviewedWiseTagId(d)],
+    ["reviewedDraftPrefix", "shim", ORACLES.reviewedDraftPrefix(d, reviewKey), startsWithReviewedTag(d, reviewKey)],
+    ["mainWiseTagStart", "shim", ORACLES.mainWiseTagStart(d), startsWithMainWiseTag(d)],
+    ["cardTransactionTag", "parse", ORACLES.cardTransactionTag(d), startsWithWiseCardTransaction(d)],
+    ["registrationWiseTag", "parse", ORACLES.registrationWiseTag(d), registrationWiseTag(d)],
+    ["strictOtherWiseTag", "parse", ORACLES.strictOtherWiseTag(d), isStrictImporterWiseDescription(d)],
+    ["reviewedFx", "parse", ORACLES.reviewedFx(d), reviewedFx(d)],
+    ["wiseOppositeSide", "shim", ORACLES.wiseOppositeSide(d), wiseOppositeSide(d)],
+    ["trailingImporterMarker", "shim", ORACLES.trailingImporterMarker(d), trailingImporterMarker(d)],
+    ["mentionsCamt", "shim", ORACLES.mentionsCamt(d), mentionsCamtMarker(d)],
+    ["startsWithWiseCi", "shim", ORACLES.startsWithWiseCi(d), startsWithWiseTag(d, false)],
+    ["startsWithWiseCs", "shim", ORACLES.startsWithWiseCs(d), startsWithWiseTag(d, true)],
+    ["mentionsWise", "shim", ORACLES.mentionsWise(d), mentionsWiseTag(d)],
+    ["stripImporterMarkers", "parse", ORACLES.stripImporterMarkers(d), stripImporterMarkerParts(d)],
+    ["stripImporterMarkersWisePrefix", "parse", ORACLES.stripImporterMarkers(d, { wisePrefix: true }), stripImporterMarkerParts(d, { wisePrefix: true })],
   ];
-  return checks.filter(([, oracle, codec]) => !same(oracle, codec))
-    .map(([name, oracle, codec]) => `${name}: oracle ${JSON.stringify(oracle ?? null)} codec ${JSON.stringify(codec ?? null)}`);
+}
+
+/** Round trip and every reader view against its oracle: the checks that differ, with both values. Empty = agreement. */
+export function codecDifferences(description: string): string[] {
+  return viewChecks(description).filter(([, , oracle, codec]) => !same(oracle, codec))
+    .map(([name, , oracle, codec]) => `${name}: oracle ${JSON.stringify(oracle ?? null)} codec ${JSON.stringify(codec ?? null)}`);
+}
+
+/**
+ * Where the parsed parts read a description differently from a reader, by
+ * finding. Each is recorded, not fixed (the views reproduce the reader):
+ * - F1 an upper-case CAMT prefix; F2 an encoded line break; F3 a CAMT line
+ *   in mid-text (see the codec tests);
+ * - F6 leading whitespace, or whitespace after `WISE:`, before the tag;
+ * - F11 a marker glued to the tag: the tag readers' `\S+` runs into it, the
+ *   parse reads the marker as the trailer;
+ * - F12 `[source_direction=…]` ending a CAMT marker body: the parse reads a
+ *   CAMT part, the direction readers a direction;
+ * - F13 `WISE:FEE:` with no ID on the tag (whitespace or the end follows): the
+ *   parse reads a main-leg tag with ID `FEE:`; `wiseTag` (when an ID follows
+ *   the whitespace) and `^WISE:(?!FEE:)` read a fee tag or none;
+ * - F14 a non-space whitespace (tab, line break) after the tag: `split(" ")`
+ *   keeps it in the token, the parse ends the tag there;
+ * - F15 text glued after `[wise_reviewed]`: executor.ts:357 still sees the
+ *   reviewed draft, the parse (and executor.ts:323) do not;
+ * - F16 a bare `WISE:` with no ID: `split(" ")[0]` gives `WISE:`, the parse
+ *   no tag (it never equals a `WISE:{id}` the callers compare with).
+ */
+export type PartFinding = "F1" | "F2" | "F3" | "F6" | "F11" | "F12" | "F13" | "F14" | "F15" | "F16";
+
+function trailerLength(parts: ParsedDescription): number {
+  if (parts.direction) {
+    const { lead, key, value, trail } = parts.direction;
+    return lead.length + key.length + value.length + 3 + trail.length;
+  }
+  return parts.camt ? parts.camt.lead.length + renderCamtMarker(parts.camt).length + parts.camt.trail.length : 0;
+}
+
+/** Each parse part against the readers of that part: `unexpected` differences fail, `findings` are the recorded ones. */
+export function parsePartDivergences(description: string): { unexpected: string[]; findings: Array<{ finding: PartFinding; check: string }> } {
+  const d = description;
+  const parts = parseDescription(d);
+  const { wise, direction, reviewed, camt } = parts;
+  const headLength = d.length - trailerLength(parts);
+  const crosses = (token: string | undefined) => token !== undefined && d.startsWith(token) && token.length > headLength;
+  const entity = /&#(?:10|x0*a);/i.test(d);
+  const upperCase = camt !== undefined && camt.prefix !== "[e-arveldaja-mcp:camt";
+  const exactTag = wise && wise.prefix === "WISE:" && (wise.fee === "" || wise.fee === "FEE:") ? wise.tag : undefined;
+  const directionExact = direction && direction.key === "source_direction" && (direction.value === "IN" || direction.value === "OUT")
+    ? direction.value : undefined;
+  const leadingSpace = /^\s/.test(d);
+  const firstToken = firstSpaceToken(d);
+  const wiseFirstToken = firstToken?.startsWith("WISE:") ? firstToken : undefined;
+  const draftKey = wise && wise.fee === "" ? wise.id : lenientWiseTag(d)?.id;
+  const feeAsId = wise !== undefined && wise.fee === "" && wise.id.toUpperCase() === "FEE:";
+
+  const checks: Array<[string, unknown, unknown, PartFinding | undefined]> = [
+    ["wise.tag vs WISE_IDENTITY_PREFIX", /^WISE:(?:FEE:)?\S+/i.exec(d)?.[0], wise?.tag,
+      crosses(/^WISE:(?:FEE:)?\S+/i.exec(d)?.[0]) ? "F11" : undefined],
+    ["wise.tag vs wiseTag", ORACLES.wiseTag(d), exactTag,
+      crosses(ORACLES.wiseTag(d)) ? "F11" : feeAsId ? "F13" : undefined],
+    ["wise.tag vs wiseTagIdentity", ORACLES.wiseTagIdentity(d), wise ? wiseTagIdentity(wise.tag) : undefined,
+      leadingSpace ? "F6" : crosses(d.trim().split(/\s+/)[0]) ? "F11" : undefined],
+    ["wise.tag vs split(\" \")[0]", wiseFirstToken, wise?.prefix === "WISE:" ? wise.tag : undefined,
+      crosses(wiseFirstToken) ? "F11" : wiseFirstToken !== undefined && /[^\S ]/.test(wiseFirstToken) ? "F14"
+        : wiseFirstToken === "WISE:" ? "F16" : undefined],
+    ["wise.leg vs WISE:(?!FEE:)", ORACLES.mainWiseTagStart(d), wise?.leg === "main",
+      crosses(/^WISE:\S+/i.exec(d)?.[0]) ? "F11" : feeAsId ? "F13" : undefined],
+    ["direction vs /i readers", ORACLES.wiseDirectionCi(d), direction?.value, camt ? "F12" : undefined],
+    ["direction vs case-sensitive reader", ORACLES.wiseDirectionCs(d), directionExact, camt ? "F12" : undefined],
+    ["direction vs executor.ts:517", ORACLES.wiseFeeOutExact(d), directionExact === "OUT" && direction!.trail === "", camt ? "F12" : undefined],
+    ["reviewed vs reviewedTag", ORACLES.reviewedWiseTagId(d), reviewed && wise ? wise.fee + wise.id : undefined,
+      leadingSpace || /^WISE:\s/i.test(d) ? "F6" : undefined],
+    ["reviewed vs executor.ts:357", draftKey === undefined ? false : ORACLES.reviewedDraftPrefix(d, draftKey),
+      !!reviewed && wise?.prefix === "WISE:" && wise.fee === "" && wise.id === draftKey && wise.separator === " " && reviewed.raw === "[wise_reviewed]",
+      draftKey !== undefined && /^\S/.test(d.slice(`WISE:${draftKey} [wise_reviewed]`.length)) ? "F15" : undefined],
+    ["camt vs /i raw readers", ORACLES.camtBodyDirectionReader(d) !== undefined, camt !== undefined, undefined],
+    ["camt vs day-reconciliation", ORACLES.camtBodyDayReconciliation(d) !== undefined, camt !== undefined, upperCase ? "F1" : undefined],
+    ["camt vs marker-identity", ORACLES.camtBodyMarkerIdentity(d) !== undefined, camt !== undefined, upperCase ? "F1" : entity ? "F2" : undefined],
+    ["camt vs inter-account-matcher", ORACLES.camtBodyInterAccount(d) !== undefined, camt !== undefined, entity ? "F2" : undefined],
+    ["camt vs snapshot presence", ORACLES.camtPresentSnapshot(d), camt !== undefined, entity ? "F2" : camt === undefined ? "F3" : undefined],
+  ];
+  const unexpected: string[] = [];
+  const findings: Array<{ finding: PartFinding; check: string }> = [];
+  for (const [check, reader, part, allowed] of checks) {
+    if (same(reader, part)) continue;
+    if (allowed) findings.push({ finding: allowed, check });
+    else unexpected.push(`${check}: reader ${JSON.stringify(reader ?? null)} parse ${JSON.stringify(part ?? null)}`);
+  }
+  return { unexpected, findings };
 }

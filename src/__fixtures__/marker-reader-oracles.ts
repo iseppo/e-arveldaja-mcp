@@ -84,8 +84,48 @@ export const ORACLES = {
   mentionsCamt: (d: string) => /\[e-arveldaja-mcp:camt/i.test(d),
   /** banking/account-binding-refusal.ts:55. */
   startsWithWiseCi: (d: string) => /^WISE:/i.test(d),
-  /** wise/executor.ts:357, :811, wise/projection.ts:1595, :2061, :2066, :2150 (`startsWith("WISE:")`). */
+  /** wise/executor.ts:811, wise/projection.ts:1595, :2061, :2066, :2150 (`startsWith("WISE:")`). */
   startsWithWiseCs: (d: string) => d.startsWith("WISE:"),
+  /** wise/executor.ts:357 (`key` = the row's conflict key). */
+  reviewedDraftPrefix: (d: string, key: string) => d.startsWith("WISE:" + key + " [wise_reviewed]"),
+  /** banking/reconciliation/inter-account-matcher.ts:122. */
+  mainWiseTagStart: (d: string) => /^WISE:(?!FEE:)\S/i.test(d),
+  /** wise/preflight.ts:772. */
+  cardTransactionTag: (d: string) => /^WISE:CARD_TRANSACTION-/.test(d),
+  /** wise/executor.ts:501, :505, :886 (`first(tx)`). */
+  firstSpaceToken: (d: string) => d.split(" ", 1)[0],
+  /** wise/projection.ts:414-422 parseWiseTag + :433-436 wiseTag (callers :470, :1595, :2569, counterpart.ts:170, executor.ts:1450). */
+  wiseTag(description?: string | null) {
+    const token = /^\s*WISE:\s*(FEE:\s*)?(\S+)/i.exec(description ?? "");
+    if (!token) return undefined;
+    const id = token[2]!;
+    const kind = token[1] ? "fee" : "main";
+    const tag = "WISE:" + (kind === "fee" ? "FEE:" : "") + id;
+    return token[0] === tag ? tag : undefined;
+  },
+  /** bank-posting-duplicate-guard.ts:273-281 wiseTagIdentity, with wise/projection.ts:439-443 matchWiseLegTag. */
+  wiseTagIdentity(tag: string | null | undefined) {
+    const matchWiseLegTag = (tagValue: string, prefix: string): { suffixCurrency: string | undefined } | undefined => {
+      if (tagValue === prefix) return { suffixCurrency: undefined };
+      const match = tagValue.startsWith(`${prefix}:`) ? tagValue.slice(prefix.length + 1).match(/^([A-Z]{3})(?:-\d+)?$/) : null;
+      return match ? { suffixCurrency: match[1] } : undefined;
+    };
+    const value = tag?.trim().split(/\s+/)[0] ?? "";
+    const leg = value.startsWith("WISE:FEE:") ? "fee" : value.startsWith("WISE:") ? "main" : undefined;
+    if (leg === undefined) return undefined;
+    const prefix = leg === "fee" ? "WISE:FEE:" : "WISE:";
+    const id = value.slice(prefix.length).split(":")[0] ?? "";
+    if (id === "" || matchWiseLegTag(value, `${prefix}${id}`) === undefined) return undefined;
+    return { leg, id };
+  },
+  /** camt/marker-identity.ts:79-85 stripCamtDescriptionMetadata. */
+  stripCamtDescriptionMetadata(description: string | undefined): string | undefined {
+    if (!description) return undefined;
+    const stripped = description.replace(/&#(?:10|x0*a);/gi, "\n")
+      .replace(/(?:^|\n)\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\]\s*$/g, "")
+      .trim();
+    return stripped || undefined;
+  },
   /** wise/executor.ts:444 markedWise. */
   mentionsWise: (d: string) => /WISE:/i.test(d),
   /** tools/crud/transactions.ts:80-104 stripImporterMarkers (directions before the incoming/outgoing mapping). */
