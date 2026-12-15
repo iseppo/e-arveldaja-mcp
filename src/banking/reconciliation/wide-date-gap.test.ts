@@ -202,15 +202,78 @@ describe("inter-account legs beyond max_date_gap", () => {
     expect(match.matchedOneSided.map(row => row.transaction_id)).toEqual([rows[2]!.id]);
   });
 
-  it("does not book the mirror again when leg 1 was confirmed on an earlier run with a ref-less journal 3 days earlier", async () => {
+  it("holds the possible mirror for review when leg 1 was confirmed on an earlier run with a ref-less journal 3 days earlier", async () => {
     const leg1 = lhvOut("2026-01-23", { status: "CONFIRMED" });
     const mirror = wiseIn("2026-01-26");
     const match = await dryRun([leg1, mirror], [registrationJournal(900, leg1, "2026-01-23")]);
     expect(match.confirmActions).toEqual([]);
     expect(match.matchedOneSided).toEqual([]);
-    expect(match.skippedAlreadyHandled).toEqual([expect.objectContaining({ transaction_id: mirror.id, existing_journal_id: 900 })]);
-    // Found beyond max_date_gap: reported, never proposed for deletion.
-    expect(match.skippedAlreadyHandled[0]!.mirror_proposal).toBeUndefined();
+    // Found only beyond max_date_gap, a registration journal cannot be told
+    // apart from a separate transfer whose other leg is not imported: review.
+    expect(match.skippedAlreadyHandled).toEqual([]);
+    expect(match.ambiguousRefless).toEqual([expect.objectContaining({
+      transaction_ids: [mirror.id], code: "transfer_leg_outside_date_gap",
+      reason: expect.stringContaining("Journal #900"),
+    })]);
+  });
+
+  it("control: a registration journal within max_date_gap is still a quiet already-journalized skip", async () => {
+    const leg1 = lhvOut("2026-01-23", { status: "CONFIRMED" });
+    const mirror = wiseIn("2026-01-24");
+    const match = await dryRun([leg1, mirror], [registrationJournal(905, leg1, "2026-01-23")]);
+    expect(match.confirmActions).toEqual([]);
+    expect(match.ambiguousRefless).toEqual([]);
+    expect(match.skippedAlreadyHandled).toEqual([expect.objectContaining({ transaction_id: mirror.id, existing_journal_id: 905 })]);
+  });
+
+  it("pairs a Friday → Monday transfer despite an older journal registering a confirmed LHV row of the same amount", async () => {
+    const earlier = lhvOut("2026-01-20", { status: "CONFIRMED" });
+    const out = lhvOut("2026-01-23");
+    const inc = wiseIn("2026-01-26");
+    const match = await dryRun([earlier, out, inc], [registrationJournal(9001, earlier, "2026-01-20")]);
+    expect(match.skippedAlreadyHandled).toEqual([]);
+    expect(match.confirmActions).toHaveLength(1);
+    expect(match.confirmActions[0]).toMatchObject({ confirmedTxId: out.id, deleteTxId: inc.id, targetDimensionId: WISE });
+  });
+
+  it("ignores a journal between the wide legs that registers a confirmed row of one leg's own account", async () => {
+    const other = lhvOut("2026-01-24", { status: "CONFIRMED" });
+    const out = lhvOut("2026-01-23");
+    const inc = wiseIn("2026-01-26");
+    const match = await dryRun([other, out, inc], [registrationJournal(9002, other, "2026-01-24")]);
+    expect(match.skippedAlreadyHandled).toEqual([]);
+    expect(match.confirmActions).toHaveLength(1);
+    expect(match.confirmActions[0]).toMatchObject({ confirmedTxId: out.id, deleteTxId: inc.id });
+  });
+
+  it("control: an in-window pair still skips on an older journal within max_date_gap", async () => {
+    const earlier = lhvOut("2026-01-22", { status: "CONFIRMED" });
+    const out = lhvOut("2026-01-23");
+    const inc = wiseIn("2026-01-23");
+    const match = await dryRun([earlier, out, inc], [registrationJournal(9003, earlier, "2026-01-22")]);
+    expect(match.confirmActions).toEqual([]);
+    expect(match.skippedAlreadyHandled.map(row => row.existing_journal_id)).toEqual([9003, 9003]);
+  });
+
+  it("holds fee-deducted Friday → Monday legs for review instead of booking each one-sided", async () => {
+    const out = lhvOut("2026-01-23");
+    const inc = wiseIn("2026-01-26", { amount: 499 });
+    const match = await dryRun([out, inc]);
+    expect(match.confirmActions).toEqual([]);
+    expect(match.matchedOneSided).toEqual([]);
+    expect(match.ambiguousPairs).toEqual([expect.objectContaining({
+      code: "transfer_leg_outside_date_gap", reason: expect.stringContaining("possible fee"),
+    })]);
+    const held = match.ambiguousPairs[0]!;
+    expect([held.outgoing_transaction_id, ...held.candidate_incoming_transaction_ids].sort()).toEqual([out.id, inc.id].sort());
+  });
+
+  it("control: a wide leg differing by more than the fee tolerance is not held as the same transfer", async () => {
+    const out = lhvOut("2026-01-23");
+    const inc = wiseIn("2026-01-26", { amount: 450 });
+    const match = await dryRun([out, inc]);
+    expect(match.ambiguousPairs).toEqual([]);
+    expect(match.matchedOneSided.map(row => row.transaction_id).sort()).toEqual([out.id, inc.id].sort());
   });
 
   it("holds the mirror for review when the earlier journal is more than two business days away", async () => {

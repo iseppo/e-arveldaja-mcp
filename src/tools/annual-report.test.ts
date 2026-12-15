@@ -1688,6 +1688,12 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
     expect(rerun.blocked_entries).toEqual([]);
   });
 
+  it("does not recognise a share-premium transfer (D 2970 / K 2920) as the retained-earnings transfer", async () => {
+    const toPremium = handTransfer({ postings: [makePosting(2970, "D", 50), makePosting(2920, "C", 50)] });
+    const payload = await prepare([...profitYear(), handResult(), toPremium]);
+    expect(payload.close_status.retained_transfer_entry).not.toBe("exists");
+    expect(docNumbers(payload)).toContain("YEC-RETAINED-2025");
+  });
   it("recognises a hand-booked all-to-reserve transfer (D 2970 / K 2940, other number) on 1 January or later — never a second transfer", async () => {
     const onJan1 = handTransfer({ postings: [makePosting(2970, "D", 50), makePosting(2940, "C", 50)] });
     const jan1 = await prepare([...profitYear(), handResult(), onJan1]);

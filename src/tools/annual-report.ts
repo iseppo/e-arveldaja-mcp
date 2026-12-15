@@ -503,7 +503,7 @@ function resolveCloseAccounts(accounts: Account[], reserveOverride?: number): Cl
     currentYearProfit: resolveCurrentYearProfitAccount(accounts, getCurrentYearProfitAccountRule()),
     retainedEarnings: resolveRetainedEarningsAccount(accounts),
     reserve,
-    reserves: [...new Set([reserve, ...resolveRestrictedReserveAccounts(accounts)])],
+    reserves: [...new Set([reserve, ...resolveRestrictedReserveAccounts(accounts, false)])],
     profitAndLoss: closingProfitAndLossAccountIds(accounts, calculatedResult),
   };
 }

@@ -1315,6 +1315,46 @@ export async function runInterAccountMatching(
     ), consume);
   }
 
+  const DAY_MS = 86_400_000;
+  const wideLegQuery = (tx: Transaction, targetDim: number, amount: number, date: string, consume: boolean) =>
+    resolveWithReferences(transferReferencesOf(tx, guard.journals), (reference, consumeNow) => resolveTransfer(
+      guard, { sourceDim: tx.accounts_dimensions_id, targetDim, amount, date, maxGapDays: 0, reference }, tx, consumeNow,
+    ), consume);
+
+  /** True when `journalId` registers a listed bank row of one of `dims`: that
+   * row's own booking (a separate transfer from that account), never a pending
+   * row's other leg. */
+  function registersRowOn(journalId: number, dims: readonly number[]): boolean {
+    const journal = guard.journals.find(j => j.id === journalId);
+    if (journal?.operation_type !== "TRANSACTION" || journal.operations_id == null) return false;
+    const row = listedTx.find(candidate => candidate.id === journal.operations_id);
+    return row !== undefined && dims.includes(row.accounts_dimensions_id);
+  }
+
+  /** Existing-journal check for a pair whose legs are further apart than
+   * max_date_gap: only journals dated from max_date_gap before the earlier leg
+   * to max_date_gap after the later one count (nearest the outgoing leg first),
+   * and a journal registering a row of either leg's own account is skipped. */
+  function resolveWidePairJournal(txOut: Transaction, txIn: Transaction, amount: number): TransferResolution {
+    const outDay = toUtcDay(txOut.date);
+    const inDay = toUtcDay(txIn.date);
+    const days: number[] = [];
+    for (let day = Math.min(outDay, inDay) - maxGap * DAY_MS; day <= Math.max(outDay, inDay) + maxGap * DAY_MS; day += DAY_MS) {
+      days.push(day);
+    }
+    days.sort((a, b) => Math.abs(a - outDay) - Math.abs(b - outDay) || a - b);
+    const legDims = [txOut.accounts_dimensions_id, txIn.accounts_dimensions_id];
+    for (const day of days) {
+      const date = new Date(day).toISOString().slice(0, 10);
+      const probe = wideLegQuery(txOut, txIn.accounts_dimensions_id, amount, date, false);
+      if (probe.status === "none") continue;
+      if ((probe.status === "uncovered" || (probe.status === "matched" && probe.pool === "snapshot")) &&
+        registersRowOn(probe.journal_id, legDims)) continue;
+      return probe.status === "matched" ? wideLegQuery(txOut, txIn.accounts_dimensions_id, amount, date, true) : probe;
+    }
+    return { status: "none" };
+  }
+
   /** Review reason for a row whose matched journal does not move its transfer. */
   function uncoveredReason(journalId: number, amount: number, sourceTitle: string, targetTitle: string): string {
     return `Journal #${journalId} matches this transfer's reference or key, but it does not move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this row's direction, so it is not this row's booking. Check the bank statement and the journal, then confirm the row inline or correct the journal.`;
@@ -1606,7 +1646,9 @@ export async function runInterAccountMatching(
     const toTitle = dimensionToTitle.get(txIn.accounts_dimensions_id) ?? `dim:${txIn.accounts_dimensions_id}`;
 
     const pairGap = bestCandidate.dateGap ?? maxGap;
-    const resolution = resolveExistingJournal(txOut, txIn.accounts_dimensions_id, bestCandidate.comparableAmount, pairGap, true);
+    const resolution = bestCandidate.dateGap !== undefined
+      ? resolveWidePairJournal(txOut, txIn, bestCandidate.comparableAmount)
+      : resolveExistingJournal(txOut, txIn.accounts_dimensions_id, bestCandidate.comparableAmount, maxGap, true);
     if (resolution.status === "matched") {
       consumedTxIds.add(txOut.id);
       consumedTxIds.add(txIn.id!);
@@ -2029,20 +2071,16 @@ export async function runInterAccountMatching(
   const unpairedPending = pairable.filter(tx => tx.id && !consumedTxIds.has(tx.id));
 
   type WideLegCandidate =
-    | { kind: "row"; tx: Transaction; businessDays: number }
+    | { kind: "row"; tx: Transaction; businessDays: number; feeDeducted?: true }
     | { kind: "journal"; journalId: number; date: string; businessDays: number };
-  const DAY_MS = 86_400_000;
-  const wideLegQuery = (tx: Transaction, targetDim: number, amount: number, date: string, consume: boolean) =>
-    resolveWithReferences(transferReferencesOf(tx, guard.journals), (reference, consumeNow) => resolveTransfer(
-      guard, { sourceDim: tx.accounts_dimensions_id, targetDim, amount, date, maxGapDays: 0, reference }, tx, consumeNow,
-    ), consume);
-
   // The other leg of a transfer can be dated further away than max_date_gap
   // (a non-instant transfer over a weekend). Before a row is booked one-sided,
   // look for it within ±DUPLICATE_SCAN_WINDOW_DAYS: a pending row on the target
   // account claiming this account with the same EUR amount and no conflicting
   // signed direction, or an existing journal (Lane B) booking this transfer from
-  // the other account's side.
+  // the other account's side. A pending row whose amount differs only by a
+  // plausible fee (the in-window possibleFeePair limits) is a candidate too:
+  // review only, never paired.
   function wideReciprocalLegs(tx: Transaction, targetDim: number, amountEur: number): WideLegCandidate[] {
     const day = toUtcDay(tx.date);
     const direction = signedBankTransactionDirection(tx);
@@ -2056,8 +2094,12 @@ export async function runInterAccountMatching(
       const claim = inferOneSidedTransfer(other, lookups, oneSidedInferenceCache);
       if (claim.targetDimension !== tx.accounts_dimensions_id && !claim.ambiguousTargetDimensions?.includes(tx.accounts_dimensions_id)) continue;
       const resolved = resolveOneSidedTransferAmount(other);
-      if (!resolved.ok || !sameAmountToTheCent(resolved.amountEur, amountEur)) continue;
-      found.push({ kind: "row", tx: other, businessDays: businessDaysApart(tx.date, other.date) });
+      if (!resolved.ok) continue;
+      if (sameAmountToTheCent(resolved.amountEur, amountEur)) {
+        found.push({ kind: "row", tx: other, businessDays: businessDaysApart(tx.date, other.date) });
+      } else if (possibleFeePair(tx, other, DUPLICATE_SCAN_WINDOW_DAYS)) {
+        found.push({ kind: "row", tx: other, businessDays: businessDaysApart(tx.date, other.date), feeDeducted: true });
+      }
     }
     for (let offset = maxGap + 1; offset <= DUPLICATE_SCAN_WINDOW_DAYS; offset++) {
       for (const sign of [-1, 1]) {
@@ -2067,9 +2109,7 @@ export async function runInterAccountMatching(
         if (probe.status !== "matched" || probe.pool !== "snapshot") continue;
         // A journal registering a row of this same account is a separate
         // transfer from this account, not this row's other leg.
-        const journal = guard.journals.find(j => j.id === probe.journal_id);
-        if (journal?.operation_type === "TRANSACTION" && journal.operations_id != null &&
-          listedTx.find(row => row.id === journal.operations_id)?.accounts_dimensions_id === tx.accounts_dimensions_id) continue;
+        if (registersRowOn(probe.journal_id, [tx.accounts_dimensions_id])) continue;
         found.push({ kind: "journal", journalId: probe.journal_id, date, businessDays: businessDaysApart(tx.date, date) });
       }
     }
@@ -2242,7 +2282,9 @@ export async function runInterAccountMatching(
         const journalIds = wideLegs.flatMap(leg => leg.kind === "journal" ? [leg.journalId] : []);
         for (const row of rows) blockedOneSidedTxIds.add(row.id!);
         const journalNote = journalIds.length > 0 ? ` Existing journal(s) #${journalIds.join(", #")} may already book its other leg.` : "";
-        const reason = `Transaction ${tx.id} (${amountEur} EUR, ${sourceTitle} -> ${targetTitle}) may be the same transfer as ${rows.length > 0 ? `transaction(s) ${rows.map(row => row.id).join(", ")}` : "an existing booking"} dated within ±${DUPLICATE_SCAN_WINDOW_DAYS} days but beyond max_date_gap ${maxGap}, and it cannot be paired automatically (several candidates, a leg more than ${WIDE_PAIR_MAX_BUSINESS_DAYS} business days away, or missing pair evidence).${journalNote} Check the bank statements: if they are one transfer, raise max_date_gap or confirm it once inline; if they are separate transfers, confirm each inline.`;
+        const feeRows = wideLegs.flatMap(leg => leg.kind === "row" && leg.feeDeducted ? [leg.tx.id] : []);
+        const feeNote = feeRows.length > 0 ? ` Transaction(s) ${feeRows.join(", ")} differ by a possible fee: if one transfer, book it once with the fee split.` : "";
+        const reason = `Transaction ${tx.id} (${amountEur} EUR, ${sourceTitle} -> ${targetTitle}) may be the same transfer as ${rows.length > 0 ? `transaction(s) ${rows.map(row => row.id).join(", ")}` : "an existing booking"} dated within ±${DUPLICATE_SCAN_WINDOW_DAYS} days but beyond max_date_gap ${maxGap}, and it cannot be paired automatically (several candidates, a leg more than ${WIDE_PAIR_MAX_BUSINESS_DAYS} business days away, or missing pair evidence).${journalNote}${feeNote} Check the bank statements: if they are one transfer, raise max_date_gap or confirm it once inline; if they are separate transfers, confirm each inline.`;
         if (rows.length > 0) {
           ambiguousPairs.push({
             outgoing_transaction_id: tx.id, amount: tx.amount, date_out: tx.date,
@@ -2271,6 +2313,19 @@ export async function runInterAccountMatching(
         source_account: sourceTitle, target_account: targetTitle,
         code: "mirror_direction_unproven",
         reason: `Journal #${resolution.journal_id} books a ${amountEur} EUR transfer between ${sourceTitle} and ${targetTitle}, and transaction ${tx.id} may be its mirror row. The row has no signed statement direction, so it could also be a separate transfer the other way. Check the bank statement. If it is the mirror, delete it after the owner approves. If it is a real transfer, confirm it inline.`,
+      });
+      continue;
+    }
+    if (resolution.status === "matched" && wideJournalMatch && resolution.matched_on !== "reference" &&
+      guard.journals.find(j => j.id === resolution.journal_id)?.operation_type === "TRANSACTION") {
+      // A ref-less registration journal found only beyond max_date_gap books a
+      // bank row of the other account; it cannot be told apart from a separate
+      // transfer whose other leg is not imported yet.
+      consumedTxIds.add(tx.id);
+      ambiguousRefless.push({
+        transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
+        source_account: sourceTitle, target_account: targetTitle, code: "transfer_leg_outside_date_gap",
+        reason: `Journal #${resolution.journal_id} (dated beyond max_date_gap ${maxGap}) registers a ${amountEur} EUR bank row between ${sourceTitle} and ${targetTitle}. Transaction ${tx.id} may be that transfer's other leg, or a separate transfer whose other leg is not imported yet. Check the bank statements: if it is the other leg, delete it after the owner approves; if it is a separate transfer, confirm it inline.`,
       });
       continue;
     }

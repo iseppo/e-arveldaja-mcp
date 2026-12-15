@@ -1160,7 +1160,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           calculatedResult,
           currentYearProfit: resolveCurrentYearProfitAccount(accounts, getCurrentYearProfitAccountRule()),
           retainedEarnings: resolveRetainedEarningsAccount(accounts),
-          reserves: [...new Set([reserve, ...resolveRestrictedReserveAccounts(accounts)])],
+          reserves: [...new Set([reserve, ...resolveRestrictedReserveAccounts(accounts, false)])],
           profitAndLoss: closingProfitAndLossAccountIds(accounts, calculatedResult),
         };
         const describePeriods = (periods: ReturnType<typeof nativeClosePeriods>) =>
