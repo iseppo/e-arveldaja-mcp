@@ -44,6 +44,14 @@ import { withWiseSourceDirection } from "../../wise/preflight.js";
 import { CAMT_DESCRIPTION_METADATA_PREFIX } from "../../camt/duplicate-identity.js";
 import { normalizeCamtDescriptionLineBreaks } from "../../camt/marker-identity.js";
 import {
+  camtMarkerLine,
+  leadingWiseTag,
+  wiseDirectionMarker,
+  withoutCamtMarkerLine,
+  withoutDirectionMarker,
+  withoutLeadingWiseTag,
+} from "../../ledger-markers/description-codec.js";
+import {
   annotateDistinctSourceReferences,
   findDuplicateBankPostings,
   resolveBankDimensionsSafe,
@@ -74,10 +82,10 @@ import {
 // Machine markers the importers write into a transaction description. They are
 // the row's dedup identity (WISE:{id} prefix, camt sig/bank ref) and the signed
 // statement direction the read-side classifiers use — the same shapes
-// `signedBankTransactionDirection` / `stripWisePrefix` match.
-const WISE_IDENTITY_PREFIX = /^WISE:(?:FEE:)?\S+/i;
-const WISE_DIRECTION_MARKER = /\[source_direction=(IN|OUT)\]\s*$/i;
-const CAMT_METADATA_MARKER = /(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])\s*$/i;
+// `signedBankTransactionDirection` / `stripWisePrefix` match. They are read
+// through the description codec views (case-insensitive, no `&#10;` decoding
+// of their own: the callers decode first where they did before).
+const CAMT_LINE_CI = { caseInsensitive: true, decodeLineBreaks: false } as const;
 const CAMT_IDENTITY_FIELDS = ["description", "ref_number", "bank_account_no", "bank_account_name"] as const;
 
 const REF_NUMBER_MARKER_REFUSAL = {
@@ -115,18 +123,18 @@ export function stripImporterMarkers(
   let stripped = text;
   const markerDirections: BankTransactionDirection[] = [];
   for (;;) {
-    if (options.wisePrefix && WISE_IDENTITY_PREFIX.test(stripped)) {
-      stripped = stripped.replace(/^WISE:(?:FEE:)?\S+\s*/i, "").trim();
+    if (options.wisePrefix && leadingWiseTag(stripped) !== undefined) {
+      stripped = withoutLeadingWiseTag(stripped).trim();
       continue;
     }
     const decoded = normalizeCamtDescriptionLineBreaks(stripped);
-    const camt = CAMT_METADATA_MARKER.test(decoded);
-    if (!camt && !WISE_DIRECTION_MARKER.test(decoded)) break;
+    const camt = camtMarkerLine(decoded, CAMT_LINE_CI) !== undefined;
+    if (!camt && wiseDirectionMarker(decoded) === undefined) break;
     stripped = decoded;
     markerDirections.push(bankTransactionDirection({ description: stripped }));
     stripped = (camt
-      ? stripped.replace(CAMT_METADATA_MARKER, "")
-      : stripped.replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "")).trim();
+      ? withoutCamtMarkerLine(stripped)
+      : withoutDirectionMarker(stripped)).trim();
   }
   return { text: stripped, markerDirections };
 }
@@ -168,9 +176,9 @@ export function buildTransactionMetadataUpdate(
   // CAMT-signed text.
   if ("description" in payload && payload.description !== storedDescription) {
     const decodedStored = normalizeCamtDescriptionLineBreaks(storedDescription);
-    const wisePrefix = storedDescription.match(WISE_IDENTITY_PREFIX)?.[0];
-    const wiseDirection = decodedStored.match(WISE_DIRECTION_MARKER)?.[1]?.toUpperCase() as "IN" | "OUT" | undefined;
-    const camtMarker = decodedStored.match(CAMT_METADATA_MARKER)?.[1];
+    const wisePrefix = leadingWiseTag(storedDescription);
+    const wiseDirection = wiseDirectionMarker(decodedStored)?.toUpperCase() as "IN" | "OUT" | undefined;
+    const camtMarker = camtMarkerLine(decodedStored, CAMT_LINE_CI)?.marker;
     const requested = payload.description;
     // The CAMT marker is machine-owned: caller text that still names it once
     // trailing markers are removed (a non-trailing or nested copy, also after
@@ -186,8 +194,8 @@ export function buildTransactionMetadataUpdate(
     }
     const decodedRequested = requested == null ? undefined : normalizeCamtDescriptionLineBreaks(requested);
     const hasCallerMarker = decodedRequested !== undefined && (
-      WISE_IDENTITY_PREFIX.test(decodedRequested) || WISE_DIRECTION_MARKER.test(decodedRequested) ||
-      CAMT_METADATA_MARKER.test(decodedRequested)
+      leadingWiseTag(decodedRequested) !== undefined || wiseDirectionMarker(decodedRequested) !== undefined ||
+      camtMarkerLine(decodedRequested, CAMT_LINE_CI) !== undefined
     );
     if (wisePrefix || wiseDirection || camtMarker || hasCallerMarker) {
       let text = stripImporterMarkers(requested ?? "", { wisePrefix: true }).text;
@@ -218,7 +226,7 @@ export function buildTransactionMetadataUpdate(
   const newDescription = payload.description;
   if (typeof newDescription === "string" && newDescription !== storedDescription && (
     signedBankTransactionDirection({ description: newDescription }) !== signedBankTransactionDirection({ description: storedDescription }) ||
-    newDescription.match(WISE_IDENTITY_PREFIX)?.[0] !== storedDescription.match(WISE_IDENTITY_PREFIX)?.[0] ||
+    leadingWiseTag(newDescription) !== leadingWiseTag(storedDescription) ||
     containsCamtMarkerPrefix(stripImporterMarkers(newDescription, { wisePrefix: true }).text)
   )) {
     return {
