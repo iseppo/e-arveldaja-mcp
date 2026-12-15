@@ -485,7 +485,8 @@ export type DuplicatePostingFinder = typeof findDuplicatePostingsInJournals;
  * than the Lane B windows. The bank-posting duplicate scan
  * (`bank_posting_duplicate_scan`: ±DUPLICATE_SCAN_WINDOW_DAYS, registered
  * journals, same direction, the row's gross or net-of-fee EUR amount to the
- * cent like the ±1 day band, or an unvalued posting) on the Wise account, beyond ±1 day (the Wise-side hold
+ * cent like the ±1 day band, or an unvalued posting) on the Wise account,
+ * beyond ±WISE_SIDE_JOURNAL_WINDOW_DAYS (the Wise-side hold
  * pass, wiseLegEvidence, decides that band); journals `skip` names (labelled
  * with another Wise ID, another stored Wise row's registration) book another
  * movement. The plan and the execute recheck both call it, so the dry run
@@ -504,7 +505,7 @@ export function wiseTransferPostedNearby(
   return sortedUniqueIds(query.amounts.flatMap(amount => findDuplicatePostings(journals, {
     accountId, dimensionId: query.dimensionId, amount, date: query.date,
     direction: query.direction === "IN" ? "D" : "C",
-  }, { amountTolerance: 0 }).filter(suspect => suspect.day_distance > 1).map(suspect => suspect.journal_id).filter(id => {
+  }, { amountTolerance: 0 }).filter(suspect => suspect.day_distance > WISE_SIDE_JOURNAL_WINDOW_DAYS).map(suspect => suspect.journal_id).filter(id => {
     const journal = byId.get(id);
     return journal !== undefined && !skip(journal);
   })));
