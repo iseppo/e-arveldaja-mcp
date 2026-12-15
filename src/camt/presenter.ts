@@ -20,7 +20,10 @@ import {
   determinePossibleDuplicateAction,
 } from "./duplicate-identity.js";
 import type { StatementBalanceCheck } from "../statement-balance-check.js";
-import type { CamtReviewAcknowledgementCandidate } from "./review-acknowledgement.js";
+import { CAMT_REVIEW_ACKNOWLEDGED, type CamtReviewAcknowledgementCandidate } from "./review-acknowledgement.js";
+import { CAMT_SETTLEMENT_TIME_UNREADABLE } from "./parser.js";
+import { isCamtSkipCode, type CamtSkipCode } from "./hold-registry.js";
+import { unroutedHoldCode } from "../hold-spec.js";
 import type {
   CamtCreateDescriptor,
   CamtImportProjection,
@@ -41,6 +44,7 @@ import {
   CAMT_MARKER_CONFLICT_REVIEW,
   CAMT_MARKER_IDENTITY_UNFIT,
   CAMT_UNSPLIT_ENTRY,
+  CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT,
   CAMT_TRANSFER_LEG_ACKNOWLEDGED,
   isCamtJournalReviewRow,
   isQuietSkipNeedingReview,
@@ -244,6 +248,54 @@ export type CamtParsePayload = Pick<CamtParseResult, "summary" | "statement_meta
 
 const MAX_EXPOSED_ISSUES = 100;
 const MAX_EXPOSED_VALUE_CHARS = 256;
+
+/**
+ * The compact warning text for rows held with this skip code; undefined when
+ * the code gets no such warning (CAMT_CLIENT_CODE_AMBIGUOUS has a per-row
+ * message; the others are not counted as held there). Exhaustive over the
+ * hold registry (C1): a new skip code fails tsc until it is routed here.
+ */
+export function camtHoldWarningText(code: CamtSkipCode): string | undefined {
+  switch (code) {
+    case CAMT_LEGACY_AMOUNT_MISMATCH:
+      return "existing transaction(s) have incorrect batch amounts. Check the allocation against the statement before confirming drafts. Correct only with owner approval.";
+    case CAMT_UNSPLIT_ENTRY:
+      return "batch(es) held because leg values, directions or totals could not be verified. Compare the payments with the statement and ledger before booking missing rows.";
+    case CAMT_MARKER_IDENTITY_UNFIT:
+      return "row(s) not created: the bank reference and counterparty account are too long for a verifiable import marker. Next: book them by hand from the bank statement.";
+    case CAMT_MARKER_CONFLICT_REVIEW:
+      return "row(s) not created: an existing transaction with a contradictory import marker may be the same payment. Next: check that transaction against the bank statement, correct or delete it, then re-run the preview.";
+    case CAMT_LOSSY_IDENTITY_AMBIGUOUS:
+      return "row(s) not created: a stored row with a shortened description, a left-out IBAN or a left-out counterparty name matches more than one statement entry. Next: compare the ledger with the bank statement and create only the missing rows manually.";
+    case CROSS_SOURCE_AMBIGUOUS:
+      return "row(s) not created and not counted as booked: a booked row may be the same movement, but it could not be matched exactly. Next: compare them with the bank statement.";
+    case CROSS_SOURCE_POSSIBLE_DUPLICATE:
+      return "new row(s) not created: the books already hold a row of the same day, amount and direction that may be the same movement from the other statement source. Next: compare it with the bank statement; create a row by hand only if it is a separate payment.";
+    case CROSS_SOURCE_BALANCE_GATE:
+      return "new row(s) not created: the closing balance does not reconcile with the books plus these rows (or the statement has no closing balance).";
+    case CAMT_BOOKING_DATE_MISMATCH:
+      return "new row(s) not created: a booking date on their day is not the settlement day, so the day cannot be reconciled. Next: compare the day with the bank statement.";
+    case PROVISIONAL_DAY:
+      return "new row(s) of today not created: the bank may still add rows. Next: import this day again tomorrow.";
+    case CAMT_SPLIT_ENTRY_DAY:
+      return "split statement entry(ies) not created or counted as booked. Next: compare them with the bank statement.";
+    case WRITE_OUTCOME_PENDING:
+      return "new row(s) not created: an earlier write near their day has no confirmed outcome yet. Next: check the ledger, then preview again.";
+    case LHV_CURRENCY_MISMATCH:
+      return "LHV row(s) in another currency not created. Next: book them by hand from the bank statement.";
+    case LHV_BOOKED_ROW_MISMATCH:
+      return "LHV row(s) whose bank reference is already stored on a row of another amount, currency or date: not created and not counted as booked. Next: compare that transaction with the bank statement and correct it after the owner approves.";
+    case CAMT_CLIENT_CODE_AMBIGUOUS:
+    case CAMT_SETTLEMENT_TIME_UNREADABLE:
+    case "camt_native_import_match":
+    case CAMT_TRANSFER_LEG_ACKNOWLEDGED:
+    case CAMT_REVIEW_ACKNOWLEDGED:
+    case CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT:
+      return undefined;
+    default:
+      return unroutedHoldCode(code);
+  }
+}
 
 /** Rows whose counterparty is another own bank account (#11): to create, or left out. */
 export function interAccountTransferCount(projection: CamtImportProjection): number {
@@ -892,23 +944,8 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     code: "camt_transfer_leg_acknowledgement_unused",
     message: `acknowledged_transfer_legs entry for journal ${ack.journal_id} (movement_identity ${ack.movement_identity}) was not applied: no entry of this statement is held for that movement and journal.`,
   })), moreHint));
-  const holdWarning: Record<string, string> = {
-    [CAMT_LEGACY_AMOUNT_MISMATCH]: "existing transaction(s) have incorrect batch amounts. Check the allocation against the statement before confirming drafts. Correct only with owner approval.",
-    [CAMT_UNSPLIT_ENTRY]: "batch(es) held because leg values, directions or totals could not be verified. Compare the payments with the statement and ledger before booking missing rows.",
-    [CAMT_MARKER_IDENTITY_UNFIT]: "row(s) not created: the bank reference and counterparty account are too long for a verifiable import marker. Next: book them by hand from the bank statement.",
-    [CAMT_MARKER_CONFLICT_REVIEW]: "row(s) not created: an existing transaction with a contradictory import marker may be the same payment. Next: check that transaction against the bank statement, correct or delete it, then re-run the preview.",
-    [CAMT_LOSSY_IDENTITY_AMBIGUOUS]: "row(s) not created: a stored row with a shortened description, a left-out IBAN or a left-out counterparty name matches more than one statement entry. Next: compare the ledger with the bank statement and create only the missing rows manually.",
-    [CROSS_SOURCE_AMBIGUOUS]: "row(s) not created and not counted as booked: a booked row may be the same movement, but it could not be matched exactly. Next: compare them with the bank statement.",
-    [CROSS_SOURCE_POSSIBLE_DUPLICATE]: "new row(s) not created: the books already hold a row of the same day, amount and direction that may be the same movement from the other statement source. Next: compare it with the bank statement; create a row by hand only if it is a separate payment.",
-    [CROSS_SOURCE_BALANCE_GATE]: "new row(s) not created: the closing balance does not reconcile with the books plus these rows (or the statement has no closing balance).",
-    [CAMT_BOOKING_DATE_MISMATCH]: "new row(s) not created: a booking date on their day is not the settlement day, so the day cannot be reconciled. Next: compare the day with the bank statement.",
-    [PROVISIONAL_DAY]: "new row(s) of today not created: the bank may still add rows. Next: import this day again tomorrow.",
-    [CAMT_SPLIT_ENTRY_DAY]: "split statement entry(ies) not created or counted as booked. Next: compare them with the bank statement.",
-    [WRITE_OUTCOME_PENDING]: "new row(s) not created: an earlier write near their day has no confirmed outcome yet. Next: check the ledger, then preview again.",
-    [LHV_CURRENCY_MISMATCH]: "LHV row(s) in another currency not created. Next: book them by hand from the bank statement.",
-    [LHV_BOOKED_ROW_MISMATCH]: "LHV row(s) whose bank reference is already stored on a row of another amount, currency or date: not created and not counted as booked. Next: compare that transaction with the bank statement and correct it after the owner approves.",
-  };
   for (const code of CAMT_HOLD_SKIP_CODES) {
+    if (!isCamtSkipCode(code)) continue;
     if (code === CAMT_CLIENT_CODE_AMBIGUOUS) {
       warnings.push(...cappedWarnings(code, heldRows.filter(row => row.skip_code === code).map(row => ({
         code,
@@ -923,7 +960,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     const listed = CAMT_HELD_NEW_ROW_CODES.includes(code)
       ? ` Rows: ${rows.slice(0, 3).map(row => `${row.date} ${row.direction === "DBIT" ? "-" : ""}${row.amount.toFixed(2)}${row.counterparty ? ` ${wrapUntrustedOcr(row.counterparty)}` : ""}`).join("; ")}${rows.length > 3 ? `; ${moreHint}` : "."}`
       : "";
-    warnings.push({ code, message: `${rows.length} ${holdWarning[code]}${detail}${listed}` });
+    warnings.push({ code, message: `${rows.length} ${camtHoldWarningText(code)}${detail}${listed}` });
   }
   if (truncatedCount > 0) {
     warnings.push({

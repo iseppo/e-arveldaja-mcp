@@ -14,8 +14,34 @@ import type { OperationOutcome } from "../operation-outcome.js";
 import type { AccountingOperations } from "../accounting-operations.js";
 import type { CamtParseResult } from "../camt/types.js";
 import { journalReviewClause, type CamtImportPreview } from "../camt/presenter.js";
-import { CAMT_HOLD_SKIP_CODES, CAMT_LEGACY_AMOUNT_MISMATCH, CAMT_UNSPLIT_ENTRY, isCamtJournalReviewRow, isQuietSkipNeedingReview } from "../camt/projection.js";
-import { CAMT_DAY_REVIEW_CODES } from "../camt/day-reconciliation.js";
+import {
+  CAMT_CLIENT_CODE_AMBIGUOUS,
+  CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT,
+  CAMT_LEGACY_AMOUNT_MISMATCH,
+  CAMT_LOSSY_IDENTITY_AMBIGUOUS,
+  CAMT_MARKER_CONFLICT_REVIEW,
+  CAMT_MARKER_IDENTITY_UNFIT,
+  CAMT_TRANSFER_LEG_ACKNOWLEDGED,
+  CAMT_UNSPLIT_ENTRY,
+  LHV_BOOKED_ROW_MISMATCH,
+  LHV_CURRENCY_MISMATCH,
+  isCamtJournalReviewRow,
+  isQuietSkipNeedingReview,
+} from "../camt/projection.js";
+import {
+  CAMT_BOOKING_DATE_MISMATCH,
+  CAMT_SPLIT_ENTRY_DAY,
+  CROSS_SOURCE_AMBIGUOUS,
+  CROSS_SOURCE_BALANCE_GATE,
+  CROSS_SOURCE_POSSIBLE_DUPLICATE,
+  PROVISIONAL_DAY,
+  WRITE_OUTCOME_PENDING,
+} from "../camt/day-reconciliation.js";
+import { CAMT_SETTLEMENT_TIME_UNREADABLE } from "../camt/parser.js";
+import { CAMT_REVIEW_ACKNOWLEDGED } from "../camt/review-acknowledgement.js";
+import { isCamtSkipCode, type CamtSkipCode } from "../camt/hold-registry.js";
+import type { InterAccountAmbiguousPairCode, InterAccountReflessCode } from "../banking/reconciliation/hold-registry.js";
+import { unroutedHoldCode } from "../hold-spec.js";
 import type { WiseImportPreview } from "../wise/presenter.js";
 import { wiseReviewBlocksApproval, wiseSeparateFollowUp } from "../wise/types.js";
 
@@ -391,6 +417,80 @@ function invokeAutopilotOperation(
   }
 }
 
+/**
+ * Which inbox follow-up a held CAMT row gets: its day's reconciliation
+ * (day_review), a per-row review (row_review), or none from its skip code.
+ * Exhaustive over the hold registry (C1): a new skip code fails tsc until it
+ * is routed here.
+ */
+export function camtInboxRoute(code: CamtSkipCode): "day_review" | "row_review" | "not_held" {
+  switch (code) {
+    case CROSS_SOURCE_AMBIGUOUS:
+    case CROSS_SOURCE_BALANCE_GATE:
+    case CROSS_SOURCE_POSSIBLE_DUPLICATE:
+    case CAMT_BOOKING_DATE_MISMATCH:
+    case PROVISIONAL_DAY:
+    case CAMT_SPLIT_ENTRY_DAY:
+    case WRITE_OUTCOME_PENDING:
+      return "day_review";
+    case CAMT_CLIENT_CODE_AMBIGUOUS:
+    case CAMT_MARKER_IDENTITY_UNFIT:
+    case CAMT_MARKER_CONFLICT_REVIEW:
+    case CAMT_LOSSY_IDENTITY_AMBIGUOUS:
+    case CAMT_UNSPLIT_ENTRY:
+    case CAMT_LEGACY_AMOUNT_MISMATCH:
+    case LHV_CURRENCY_MISMATCH:
+    case LHV_BOOKED_ROW_MISMATCH:
+      return "row_review";
+    case CAMT_SETTLEMENT_TIME_UNREADABLE:
+    case "camt_native_import_match":
+    case CAMT_TRANSFER_LEG_ACKNOWLEDGED:
+    case CAMT_REVIEW_ACKNOWLEDGED:
+    case CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT:
+      return "not_held";
+    default:
+      return unroutedHoldCode(code);
+  }
+}
+
+function camtInboxRouteOf(code: string | undefined): ReturnType<typeof camtInboxRoute> {
+  return isCamtSkipCode(code) ? camtInboxRoute(code) : "not_held";
+}
+
+/** Recommendation for an inter-account ambiguous pair. Exhaustive over the hold registry (C1). */
+export function interAccountPairRecommendation(code: InterAccountAmbiguousPairCode): string {
+  switch (code) {
+    case "ambiguous_pair":
+    case "direction_unresolved":
+    case "transfer_leg_outside_date_gap":
+    case "possible_fee_deducted_transfer":
+    case "counterpart_lacks_own_origin":
+    case "conflicting_transfer_amounts":
+    case "instruction_id_conflict":
+    case "instruction_id_unavailable":
+      return "Check the bank statements and resolve this pair with the owner before confirming anything; it is not in the plan.";
+    default:
+      return unroutedHoldCode(code);
+  }
+}
+
+/** Recommendation for an inter-account row held out of the plan. Exhaustive over the hold registry (C1). */
+export function interAccountReflessRecommendation(code: InterAccountReflessCode): string {
+  switch (code) {
+    case "ambiguous_refless":
+    case "camt_marker_unverified":
+    case "own_account_not_bookable":
+    case "unregistered_iban_needs_mirror":
+    case "mirror_direction_unproven":
+    case "source_iban_conflict":
+    case "mirror_iban_conflict":
+    case "transfer_leg_outside_date_gap":
+      return "Held out of the plan. Check the bank statements and resolve these rows with the owner; delete or confirm a row only after explicit approval.";
+    default:
+      return unroutedHoldCode(code);
+  }
+}
+
 /** Per-code follow-up for a Wise transfer review row. */
 function wiseReviewRecommendation(review: WiseImportPreview["ownershipReviews"][number]): string {
   const resumedTreatment = "An acknowledgement restores the reviewed treatment: ordinary third-party payments stay PROJECT for later reconciliation; only eligible own-account transfers receive inter-account confirmation.";
@@ -492,7 +592,7 @@ function summarizeAutopilotToolResult(
       // Skipped rows an existing journal may already book stay unimported;
       // the approval summary must name them (see DRY_RUN_TOOL_REGISTRY).
       const journalReviewCount = preview.projection.skipped.filter(isCamtJournalReviewRow).length;
-      const held = preview.projection.skipped.filter(row => row.allocation_unverified || (row.skip_code && CAMT_HOLD_SKIP_CODES.includes(row.skip_code) &&
+      const held = preview.projection.skipped.filter(row => row.allocation_unverified || (camtInboxRouteOf(row.skip_code) !== "not_held" &&
         (row.quiet_cross_source !== true || isQuietSkipNeedingReview(row, preview.statementBalanceCheck))));
       const heldClause = held.length ? ` (${held.length} held for review)` : "";
       return {
@@ -551,9 +651,9 @@ function summarizeAutopilotToolResult(
         // Rows not created because an existing journal may already book them,
         // the bank's split is unverified, or prior imports may cover them.
         // Day-review rows get their own follow-up below, never a second one here.
-        ...preview.projection.skipped.filter(row => !(row.skip_code && CAMT_DAY_REVIEW_CODES.includes(row.skip_code)) &&
+        ...preview.projection.skipped.filter(row => camtInboxRouteOf(row.skip_code) !== "day_review" &&
           (row.allocation_unverified || isCamtJournalReviewRow(row) || row.review_note !== undefined ||
-          (row.skip_code && CAMT_HOLD_SKIP_CODES.includes(row.skip_code)))).map((row) => {
+          camtInboxRouteOf(row.skip_code) === "row_review")).map((row) => {
           const journalReview = isCamtJournalReviewRow(row);
           const unsplit = row.skip_code === CAMT_UNSPLIT_ENTRY;
           const category = row.allocation_unverified ? "camt_allocation_unverified" : journalReview ? "camt_journal_review" : row.skip_code ?? "camt_partial_legacy";
@@ -618,7 +718,7 @@ function summarizeAutopilotToolResult(
         ...preview.projection.skipped
           // A quiet cross-source skip is booked as far as the books can tell:
           // a follow-up only when the closing balance was not verified.
-          .filter((row) => row.skip_code !== undefined && CAMT_DAY_REVIEW_CODES.includes(row.skip_code) &&
+          .filter((row) => camtInboxRouteOf(row.skip_code) === "day_review" &&
             (row.quiet_cross_source !== true || isQuietSkipNeedingReview(row, preview.statementBalanceCheck)))
           .map((row) => {
             const ledgerIds = row.reconciliation?.unmatched_ledger_transaction_ids ?? row.duplicate_transaction_ids;
@@ -906,13 +1006,13 @@ function summarizeAutopilotToolResult(
           "inter_account_ambiguous_pair",
           [pair.outgoing_transaction_id, ...pair.candidate_incoming_transaction_ids],
           `Inter-account transaction ${pair.outgoing_transaction_id} is ambiguous (${pair.code ?? "ambiguous_pair"}): ${pair.reason}`,
-          "Check the bank statements and resolve this pair with the owner before confirming anything; it is not in the plan.",
+          interAccountPairRecommendation(pair.code ?? "ambiguous_pair"),
         )),
         ...ambiguousRefless.map(row => transferFollowUp(
           row.code ?? "ambiguous_refless",
           row.transaction_ids,
           `Inter-account transaction(s) ${row.transaction_ids.join(", ")} need review (${row.code ?? "ambiguous_refless"}): ${row.reason}`,
-          "Held out of the plan. Check the bank statements and resolve these rows with the owner; delete or confirm a row only after explicit approval.",
+          interAccountReflessRecommendation(row.code ?? "ambiguous_refless"),
         )),
         ...crossCurrency.map(row => transferFollowUp(
           "cross_currency",
