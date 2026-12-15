@@ -1,6 +1,7 @@
 import type { Journal, Transaction } from "../../types/api.js";
 import type { BookingGuard, InterAccountQuery, InterAccountResolution } from "../../booking-guard.js";
 import { bankTransactionDirection, signedBankTransactionDirection } from "../../bank-transaction-direction.js";
+import { camtMarkerLine, startsWithMainWiseTag, withoutDirectionMarker } from "../../ledger-markers/description-codec.js";
 import { normalizeCompanyName, sameCompanyIdentity } from "../../company-name.js";
 import { businessDaysApart, toUtcDay, WIDE_PAIR_MAX_BUSINESS_DAYS } from "../../date-utils.js";
 import { toCents } from "../../money-cents.js";
@@ -52,8 +53,7 @@ export { isCamtCounterpartyIbanOmitted };
 export function hasUnverifiableCamtMarker(tx: Transaction): boolean {
   // Same line-break normalisation as the CAMT metadata parser: an encoded
   // newline (&#10; / &#xA;) before the marker must not hide it.
-  const description = (tx.description ?? "").replace(/&#(?:10|x0*a);/gi, "\n");
-  const marker = description.match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/i)?.[1];
+  const marker = camtMarkerLine(tx.description, { caseInsensitive: true, decodeLineBreaks: true })?.body;
   if (marker === undefined || !/(?:^|\s)(?:entry_sig|sig|s)=/i.test(marker)) return false;
   return !isTrustedCamtDescriptionMetadata(tx);
 }
@@ -119,12 +119,12 @@ export function isLhvMcpStatementRow(tx: Transaction): boolean {
  */
 export function wiseReferenceInstructionIdOf(tx: Transaction): string | undefined {
   const description = tx.description ?? "";
-  if (!/^WISE:(?!FEE:)\S/i.test(description) || bankTransactionDirection(tx) !== "incoming") return undefined;
+  if (!startsWithMainWiseTag(description) || bankTransactionDirection(tx) !== "incoming") return undefined;
   const ref = tx.ref_number?.trim() ?? "";
   if (ref === "") return undefined;
   let full = ref;
   if (ref.length >= REF_NUMBER_MAX_LENGTH) {
-    const head = description.replace(/\s*\[source_direction=IN\]\s*$/i, "");
+    const head = withoutDirectionMarker(description, "IN");
     const start = head.lastIndexOf(` ${ref}`);
     if (start < 0) return undefined;
     full = head.slice(start + 1);
