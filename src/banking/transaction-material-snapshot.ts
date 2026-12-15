@@ -1,6 +1,7 @@
 import type { PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
+import { hasCamtMarkerLine } from "../ledger-markers/description-codec.js";
 import { orderReferencesFromNotes } from "../order-reference-note.js";
 import { invoiceDeletionClear } from "../purchase-invoice-status.js";
 
@@ -112,7 +113,7 @@ export function snapshotBankTransaction(tx: Transaction): BankTransactionMateria
   const description = n.text(tx.description, "description");
   const cleanTx = { ...tx, description };
   const marker = extractCamtDescriptionMetadata(description);
-  const camtPresent = /(?:^|\n)\[e-arveldaja-mcp:camt\s/i.test((description ?? "").replace(/&#(?:10|x0*a);/gi, "\n"));
+  const camtPresent = hasCamtMarkerLine(description);
   const verified = camtPresent && isTrustedCamtDescriptionMetadata(cleanTx, marker);
   if (camtPresent && !verified) n.bad("direction_proof", description, "unverified_camt_marker");
   for (const field of ["amount", "base_amount", "currency_rate"] as const) {

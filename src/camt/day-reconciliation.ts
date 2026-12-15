@@ -11,7 +11,7 @@ import {
   markerSafeDescription,
   stripCamtDescriptionMetadata,
 } from "./duplicate-identity.js";
-import { normalizeCamtDescriptionLineBreaks } from "./marker-identity.js";
+import { camtMarkerLine } from "../ledger-markers/description-codec.js";
 import type { ParsedCamtEntry, Transaction } from "./types.js";
 
 // Cross-source reconciliation of a statement against the ledger (plan §3). PURE.
@@ -129,7 +129,8 @@ export function isCrossSourceSituation(
     dayNumber(row.date) >= from && dayNumber(row.date) <= to);
 }
 
-const STORED_MARKER_BODY = /(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/i;
+/** The stored CAMT marker line, read case-insensitively after `&#10;` decoding. */
+const STORED_MARKER_LINE = { caseInsensitive: true, decodeLineBreaks: true } as const;
 
 /**
  * The stored text may be a shortened statement text: every renderer that
@@ -178,7 +179,7 @@ function mayProveOtherSource(row: Transaction & { id: number }, entry: ParsedCam
   if (row.ref_number && !metadata.paymentReference && (metadata.source === "lhv"
     ? row.ref_number.length >= REF_NUMBER_MAX_LENGTH
     : !legacyReferenceAgrees(row, entry))) return false;
-  if (!STORED_MARKER_BODY.test(normalizeCamtDescriptionLineBreaks(row.description ?? "")) && !metadata.entry_sig && !metadata.source_direction && !metadata.poisoned) return true;
+  if (camtMarkerLine(row.description, STORED_MARKER_LINE) === undefined && !metadata.entry_sig && !metadata.source_direction && !metadata.poisoned) return true;
   if (metadata.poisoned || metadata.leg !== undefined || !isTrustedCamtDescriptionMetadata(row, metadata)) return false;
   return rowSource(row) !== entrySource;
 }

@@ -30,11 +30,11 @@ import {
   markerInstructionId,
   markerSafeDescription,
   normalizeBatchDuplicateKeyPart,
-  normalizeCamtDescriptionLineBreaks,
   normalizeOptionalReference,
   sourceScopedReferenceKey,
   stripCamtDescriptionMetadata,
 } from "./marker-identity.js";
+import { camtMarkerLine } from "../ledger-markers/description-codec.js";
 
 // Keep the existing identity imports stable. Both renderers use the same marker format.
 export {
@@ -52,6 +52,9 @@ export {
   normalizeOptionalReference,
   stripCamtDescriptionMetadata,
 } from "./marker-identity.js";
+
+/** The trailing CAMT marker line as the identity readers see it: case-exact, after `&#10;` decoding. */
+const CAMT_LINE_EXACT_DECODED = { caseInsensitive: false, decodeLineBreaks: true } as const;
 
 function camtMarkerExtension(entry: CamtRenderEntry): CamtMarkerExtension {
   const time = encodeMarkerTime(entry.settlement_time);
@@ -486,8 +489,7 @@ export function legacyTruncatedCamtMarkerHint(
 ): string | undefined {
   const metadata = extractCamtDescriptionMetadata(transaction.description);
   if (!metadata.entry_sig || isTrustedCamtDescriptionMetadata(transaction, metadata)) return undefined;
-  const marker = normalizeCamtDescriptionLineBreaks(transaction.description ?? "").trimEnd()
-    .match(/(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])$/)?.[1];
+  const marker = camtMarkerLine(transaction.description, CAMT_LINE_EXACT_DECODED)?.marker;
   const text = stripCamtDescriptionMetadata(transaction.description ?? undefined);
   if (!marker || !text) return undefined;
   const budget = TRANSACTION_DESCRIPTION_MAX_LENGTH - marker.length - 1;
@@ -662,8 +664,7 @@ function markerBankReferenceLookupKey(metadata: ReturnType<typeof extractCamtDes
  */
 function storedTextIsRenderedDescription(stored: string | null | undefined, cleanDescription: string | undefined): boolean {
   if (!stored) return false;
-  const marker = normalizeCamtDescriptionLineBreaks(stored).trimEnd()
-    .match(/(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])$/)?.[1];
+  const marker = camtMarkerLine(stored, CAMT_LINE_EXACT_DECODED)?.marker;
   if (!marker) return false;
   const text = stripCamtDescriptionMetadata(stored);
   if (!cleanDescription) return text === undefined;
