@@ -1306,6 +1306,12 @@ describe("extractSupplierName", () => {
     expect(extractSupplierName(invoice("Acme Software Ireland Ltd from: Dublin"), "doc.pdf")).not.toMatch(/^Dublin/);
   });
 
+  it("does not take an e-mail 'From:' header as the supplier", () => {
+    const forwarded = (header: string) => [header, "Subject: Your invoice", "Acme Software Ireland Ltd", "Invoice number INV-1001", "Bill to: My Company OÜ", "Total 12,00 EUR"].join("\n");
+    expect(extractSupplierName(forwarded("From: Jane Doe <jane@example.com>"), "doc.pdf")).toBe("Acme Software Ireland Ltd");
+    expect(extractSupplierName(forwarded("From: noreply@example.com"), "doc.pdf")).toBe("Acme Software Ireland Ltd");
+  });
+
   it("does not return buyer section as supplier", () => {
     // "Müüja:" label is stripped, leaving the company name after it
     const text = [
