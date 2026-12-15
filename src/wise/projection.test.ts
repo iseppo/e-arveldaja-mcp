@@ -816,7 +816,8 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
   it.each([
     ["the journal moves the money the other way", [labelledJournal({}, "C")]],
     ["the journal amount differs", [labelledJournal({}, "D", 100.01)]],
-    ["the journal is more than one day away", [labelledJournal({ effective_date: "2026-03-25" })]],
+    // Mon 03-23 → Thu 03-26: 3 business days, beyond the transfer-leg window.
+    ["the journal is more than two business days away", [labelledJournal({ effective_date: "2026-03-26" })]],
     ["the journal is not registered", [labelledJournal({ registered: false })]],
     ["the journal is deleted", [labelledJournal({ is_deleted: true })]],
     ["the journal is not in the ledger", []],

@@ -126,6 +126,25 @@ describe("classifyCamtJournalCoverage", () => {
       .toEqual({ kind: "inter_account", journal_ids: [701] });
   });
 
+  it("7a: Lane B within 2 business days (journal Fri, entry Mon / Tue) → skip; 3 business days → none", () => {
+    const friday = wiseTransfer({ effective_date: "2026-01-23" });
+    expect(classify([friday], wiseEntry({ date: "2026-01-26" }))).toEqual({ kind: "inter_account", journal_ids: [701] });
+    expect(classify([friday], wiseEntry({ date: "2026-01-27" }))).toEqual({ kind: "inter_account", journal_ids: [701] });
+    expect(classify([friday], wiseEntry({ date: "2026-01-28" }))).toEqual({ kind: "none" });
+  });
+
+  it("7b: Lane B within 2 business days still needs the amount and both dimensions", () => {
+    const friday = wiseTransfer({ effective_date: "2026-01-23" });
+    expect(classify([friday], wiseEntry({ date: "2026-01-26", amount: 16 }))).toEqual({ kind: "none" });
+    expect(classify([friday], wiseEntry({ date: "2026-01-26", counterparty_iban: undefined }))).toEqual({ kind: "none" });
+  });
+
+  it("7c: two journals 1 and 2 business days away → review, never a pick", () => {
+    const journals = [wiseTransfer({ effective_date: "2026-01-23" }), wiseTransfer({ id: 702, operations_id: 9801, effective_date: "2026-01-22" })];
+    expect(classify(journals, wiseEntry({ date: "2026-01-26" })))
+      .toEqual({ kind: "review", code: "camt_journal_conflict", journal_ids: [701, 702] });
+  });
+
   it("7: Lane B with the entry dated one day later → skip", () => {
     expect(classify([wiseTransfer()], wiseEntry({ date: "2026-09-25" }))).toEqual({ kind: "inter_account", journal_ids: [701] });
   });

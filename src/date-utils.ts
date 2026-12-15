@@ -13,6 +13,30 @@ export function toUtcDay(s: string): number {
   return new Date(0).setUTCFullYear(y!, (m ?? 1) - 1, d ?? 1);
 }
 
+/**
+ * Legs of one own transfer this many business days apart, or fewer, are one
+ * transfer even beyond a pairing `max_date_gap` (a transfer sent before a
+ * weekend). The one transfer-leg window shared by reconcile, the CAMT/LHV
+ * import's journal coverage and the Wise import (Lane B `transferLegWindow`).
+ */
+export const WIDE_PAIR_MAX_BUSINESS_DAYS = 2;
+
+/**
+ * Business days (Monday to Friday) after the earlier date up to and including
+ * the later one: Friday → Monday is 1, Friday → Wednesday 3. Weekends only;
+ * public holidays are not counted as closed days (no holiday calendar exists here).
+ */
+export function businessDaysApart(a: string, b: string): number {
+  const DAY_MS = 86_400_000;
+  const [from, to] = [toUtcDay(a), toUtcDay(b)].sort((x, y) => x - y) as [number, number];
+  let count = 0;
+  for (let ms = from + DAY_MS; ms <= to; ms += DAY_MS) {
+    const weekday = new Date(ms).getUTCDay();
+    if (weekday !== 0 && weekday !== 6) count++;
+  }
+  return count;
+}
+
 /** Number of days (28-31) in a `YYYY-MM` month. */
 export function getMonthLastDay(month: string): number {
   const [year, monthNumber] = month.split("-").map(Number);

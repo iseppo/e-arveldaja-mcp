@@ -214,11 +214,15 @@ function assignInterAccountJournals(
     return [{ key, candidates, assigned: false }];
   });
   const used = new Set<number>();
-  for (let gap = 0; gap <= LANE_B_WINDOW_DAYS; gap++) {
+  const maxGap = Math.max(LANE_B_WINDOW_DAYS, ...rows.flatMap(row => row.candidates.map(candidate => candidate.gap)));
+  for (let gap = 0; gap <= maxGap; gap++) {
     const choices = rows.filter(row => !row.assigned).map(row => {
       const remaining = row.candidates.filter(candidate => !used.has(candidate.id));
       const nearest = Math.min(...remaining.map(candidate => candidate.gap));
-      return { row, candidates: nearest === gap ? remaining.filter(candidate => candidate.gap === gap) : [] };
+      // Beyond ±LANE_B_WINDOW_DAYS (the transfer-leg window) only a lone
+      // remaining candidate is taken: several stay unassigned (review).
+      const takes = nearest === gap && (gap <= LANE_B_WINDOW_DAYS || remaining.length === 1);
+      return { row, candidates: takes ? remaining.filter(candidate => candidate.gap === gap) : [] };
     });
     const claims = new Map<number, number>();
     for (const choice of choices) for (const candidate of choice.candidates) {
@@ -240,7 +244,7 @@ function interAccountQuery(entry: ParsedCamtEntry, context: CamtJournalCoverageC
     .filter(dimension => dimension !== context.dimensionId);
   return otherDimensions.length === 1 ? {
     sourceDim: context.dimensionId, targetDim: otherDimensions[0]!, amount: entry.amount,
-    date: entry.date, maxGapDays: LANE_B_WINDOW_DAYS, reference: entry.bank_reference ?? null,
+    date: entry.date, maxGapDays: LANE_B_WINDOW_DAYS, transferLegWindow: true, reference: entry.bank_reference ?? null,
   } : undefined;
 }
 

@@ -5,7 +5,7 @@ import type { PlanData } from "../plan-store.js";
 import { decideWiseInvoiceFixes, type WiseInvoiceDecision } from "./invoice-decisions.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import { roundMoney } from "../money.js";
-import type { BookingGuard } from "../booking-guard.js";
+import { interAccountLaneBDates, type BookingGuard } from "../booking-guard.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH, weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 import { isNonVoidTransaction, isProjectTransaction } from "../transaction-status.js";
@@ -1414,7 +1414,8 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const ownBankAccountIds = new Set(accountDimensions
       .filter(dimension => dimension.id !== undefined && ownBankDimensionIds.has(dimension.id))
       .map(dimension => dimension.accounts_id));
-    // Lane B, like reconcile_inter_account_transfers: ±1 day, labelled journals
+    // Lane B, like reconcile_inter_account_transfers: ±1 day plus the
+    // transfer-leg window (≤ 2 business days, one candidate date), labelled journals
     // identity-only, a matched ref-less journal consumed. Planned rows are NOT
     // recorded back: every row here is a Wise-side leg with a unique Wise ID,
     // so two of them are never the two legs of one transfer.
@@ -1422,13 +1423,15 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // The same Lane B index, read-only, to name the journals a review is about.
     const laneBIndex = buildInterAccountJournalIndex(journalSnapshot, ownDimensionIds);
     const laneBCandidateIds = (targetDim: number, amounts: number[], date: string): number[] => {
-      const day = toUtcDay(date);
-      const dates = Number.isFinite(day)
-        ? [-1, 0, 1].map(offset => new Date(day + offset * 86400000).toISOString().slice(0, 10))
-        : [date];
-      const ids = new Set(amounts.flatMap(amount => dates.flatMap(candidateDate =>
-        (laneBIndex.get(`${accounts_dimensions_id}|${targetDim}|${roundMoney(amount)}|${candidateDate}`) ?? [])
-          .map(entry => entry.journal_id))));
+      // The same dates the guard's Lane B query looks at, per amount.
+      const ids = new Set(amounts.flatMap(amount => {
+        const { inner, wide } = interAccountLaneBDates(laneBIndex, {
+          sourceDim: accounts_dimensions_id, targetDim, amount, date, maxGapDays: 1, transferLegWindow: true,
+        });
+        return [...inner, ...wide].flatMap(candidateDate =>
+          (laneBIndex.get(`${accounts_dimensions_id}|${targetDim}|${roundMoney(amount)}|${candidateDate}`) ?? [])
+            .map(entry => entry.journal_id));
+      }));
       ids.delete(UNKNOWN_JOURNAL_ID);
       return sortedUniqueIds(ids);
     };
@@ -1633,6 +1636,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         amount: entry.amount,
         date: entry.date,
         maxGapDays: 1,
+        transferLegWindow: true,
         reference: row.id,
       };
       const feeKey = `row:${row.rowIndex}:fee`;

@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
-import { businessDaysApart } from "../banking/reconciliation/inter-account-matcher.js";
 import { addDays, COMPANY, createWorld, LHV_A, LHV_B, WISE, type Leg, type LhvFormat, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -42,18 +41,8 @@ const START_DATES = ["2026-01-19", "2026-01-22", "2026-01-23"];
 const GAPS = [0, 1, 2, 3, 4, 5, 6, 7];
 const ROUTES: Array<[WorldBank, WorldBank]> = [[LHV_A, WISE], [WISE, LHV_A], [LHV_A, LHV_B], [LHV_B, LHV_A]];
 
-// Open findings (2026-12-15, see .omc/research/root-cause-2026-12-15/scenario-findings/
-// FINDINGS.md): these combinations break an invariant today. They are left out
-// of the committed matrix, not skipped; re-include them with the fix.
-// F1: an LHV MCP → CAMT transfer 2+ calendar days but ≤ 2 business days apart
-// is paired and its CAMT mirror deleted; re-importing the same CAMT file
-// creates the row again (I2).
-const isOpenFindingF1 = (from: WorldBank, to: WorldBank, start: string, gap: number) =>
-  from.key === LHV_B.key && to.key === LHV_A.key && gap >= 2 && businessDaysApart(start, addDays(start, gap)) <= 2;
-
 const pairCases = ROUTES.flatMap(([from, to]) => START_DATES.flatMap(start => GAPS.flatMap(gap =>
-  (["out_first", "in_first"] as const).map(order => ({ from, to, start, gap, order })))))
-  .filter(({ from, to, start, gap }) => !isOpenFindingF1(from, to, start, gap));
+  (["out_first", "in_first"] as const).map(order => ({ from, to, start, gap, order })))));
 
 describe("own-account transfer, one pair, leg gap 0..7 days", () => {
   it.each(pairCases)("$from.key → $to.key, out $start, gap $gap, $order", async ({ from, to, start, gap, order }) => {
@@ -97,10 +86,7 @@ describe("two same-amount transfers inside the window", () => {
   });
 });
 
-// F2 (open finding): a manual journal dated on the Friday LHV leg does not stop
-// the Wise import from confirming the Monday Wise leg a second time (I1).
-const prebookedCases = [LHV_B, WISE].flatMap(to => [0, 1, 3].flatMap(gap => (["out", "in"] as const).map(journalOn => ({ to, gap, journalOn }))))
-  .filter(({ to, gap, journalOn }) => !(to.key === WISE.key && gap === 3 && journalOn === "out"));
+const prebookedCases = [LHV_B, WISE].flatMap(to => [0, 1, 3].flatMap(gap => (["out", "in"] as const).map(journalOn => ({ to, gap, journalOn }))));
 
 describe("one transfer already booked by a manual journal", () => {
   it.each(prebookedCases)("LHV → $to.key, gap $gap, manual journal dated on the $journalOn leg", async ({ to, gap, journalOn }) => {

@@ -1867,7 +1867,7 @@ async function runWiseImport(
                 !createdTransactionMatchesApprovedPayload(currentTransaction, apiId, approved)) {
               throw new Error(`Stale created transaction precondition: inter-account transaction ${apiId} is missing or changed before confirmation`);
             }
-            // Same Lane B resolution as the plan (±1 day, labelled journals
+            // Same Lane B resolution as the plan (±1 day + transfer-leg window, labelled journals
             // identity-only), minus the registration journals this run's own
             // confirmations created (operations_id = a transaction created here).
             const createdHere = new Set(runtimeIds.values());
@@ -1891,6 +1891,7 @@ async function runWiseImport(
               amount: command.booked_amount,
               date: command.date,
               maxGapDays: 1,
+              transferLegWindow: true,
               reference: command.wise_id,
             };
             const sourceRow = rowsByIndex.get(command.row_index);
