@@ -874,7 +874,7 @@ async function analyzeYearEndClose(
   if (reserveAmount > 0) {
     const reserve = accounts.find((account) => account.id === ids.reserve);
     // The caller's override selects a target; it never establishes its role.
-    if (reserve?.account_type_est !== "Omakapital" || !resolveRestrictedReserveAccounts(accounts).includes(ids.reserve) ||
+    if (reserve?.account_type_est !== "Omakapital" || !resolveRestrictedReserveAccounts(accounts, false).includes(ids.reserve) ||
       [ids.calculatedResult, ids.currentYearProfit, ids.retainedEarnings].includes(ids.reserve)) {
       accountErrors.push(`Reserve capital account ${ids.reserve} must be an independently identified Omakapital reserve, distinct from the other closing accounts. Nothing was written.`);
     }

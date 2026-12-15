@@ -1105,13 +1105,13 @@ describe("prepare_dividend_package", () => {
   });
 
   // -------------------------------------------------------------------------
-  // § 157(2) restricted-reserve floor (reservkapital)
+  // § 157 lg 3 restricted-reserve floor (reservkapital)
   // -------------------------------------------------------------------------
 
   // Fixture: share 5000, reservkapital 3000, retained 20000, current-year loss
   // 18000 ⇒ net assets = 10000. A 2000 EUR net dividend (gross 2564.10) leaves
   // net assets at 7435.90 — above bare share capital (5000) but below the
-  // § 157(2) floor of share + reserves (8000).
+  // § 157 lg 3 floor of share + reserves (8000).
   function reserveFloorJournals(): Journal[] {
     return [
       makeJournal("2023-01-01", [makePosting(1000, "D", 5000), makePosting(2900, "C", 5000)]),
@@ -1129,7 +1129,7 @@ describe("prepare_dividend_package", () => {
     ];
   }
 
-  it("blocks on the §157(2) reservkapital floor even when net assets clear share capital alone", async () => {
+  it("blocks on the § 157 lg 3 reservkapital floor even when net assets clear share capital alone", async () => {
     api = makeApi(reserveFloorJournals(), accountsWithReserveCapital());
     const mock = makeMockServer();
     registerEstonianTaxTools(mock.server, api);
@@ -1207,7 +1207,7 @@ describe("prepare_dividend_package", () => {
     expect(warnings.some(w => w.includes("restricted-reserve floor applied"))).toBe(true);
   });
 
-  it("aggregates a funded-but-renamed 2940 into the §157(2) floor even when an empty legacy account owns the exact name", async () => {
+  it("aggregates a funded-but-renamed 2940 into the § 157 lg 3 floor even when an empty legacy account owns the exact name", async () => {
     // Composed fallback hole (regression guard): an inactive legacy 2930 still
     // carries the exact statutory name "Kohustuslik reservkapital" with a ZERO
     // balance, while the funded reserve lives on 2940 that was RENAMED to a
@@ -1250,7 +1250,7 @@ describe("prepare_dividend_package", () => {
     expect(netCheck.shortfall).toBe(564.1);
   });
 
-  it("aggregates TWO funded auto-detected reserve accounts into the §157(2) floor (no override)", async () => {
+  it("aggregates TWO funded auto-detected reserve accounts into the § 157 lg 3 floor (no override)", async () => {
     // Both 2940 and 2941 carry the exact statutory name and a positive balance,
     // with NO explicit restricted_reserve_accounts override. The floor must sum
     // both auto-detected balances (2000 + 1000 = 3000), not just one.
@@ -1311,7 +1311,7 @@ describe("prepare_dividend_package", () => {
 
   it("errors when an explicit restricted_reserve_accounts entry does not exist in the chart", async () => {
     // A mistyped/absent reserve override must fail loudly — silently reading a
-    // 0 balance would LOWER the §157(2) floor and could pass an unlawful dividend.
+    // 0 balance would LOWER the § 157 lg 3 floor and could pass an unlawful dividend.
     const cb = previewTools.get("prepare_dividend_package")!;
     const result = await cb({
       net_dividend: 100,
@@ -1794,7 +1794,7 @@ describe("prepare_dividend_package", () => {
       );
     });
 
-    it("lowering net assets via a captured opening balance flips a § 157 lg2 PASS to BLOCK", async () => {
+    it("lowering net assets via a captured opening balance flips a § 157 lg 3 PASS to BLOCK", async () => {
       const accounts = [
         ...makeStandardAccounts(),
         makeAccount(2500, "C", "Kohustused", "Muu kohustus", "Other liability"),

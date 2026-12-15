@@ -453,6 +453,15 @@ describe("limited_vat mode month", () => {
     expect(dry.proposed_journal!.postings[0]!.amount).toBe(12);
   });
 
+  it("keeps the KMD decision open when the only invoice of the month is a review item", async () => {
+    const state = baseState({ invoices: [invoice(3, 11, "2026-03-06", 20)] });
+    const { call } = setup(state);
+    await setLimited(call);
+    const dry = parseToolPayload<LimitedVatMonthPayload>((await call({ mode: "month", month: "2026-03" })).text);
+    expect(dry.review_items.map(review => review.code)).toEqual(["limited_vat_supplier_unclassified"]);
+    expect(dry.kmd.kmd_steps.map(step => step.action)).toEqual(["decision_open", "reminder"]);
+  });
+
   it("stops a reviewed month if a supplier VAT amount becomes unreadable before execution", async () => {
     const row = invoice(1, 10, "2026-03-05", 100);
     const state = baseState({ invoices: [row] });

@@ -14,6 +14,7 @@ import {
   CIT_PAYABLE_ACCOUNT,
   SHARE_CAPITAL_ACCOUNT,
   RESERVE_CAPITAL_ACCOUNT,
+  SHARE_PREMIUM_ACCOUNT,
   CURRENT_YEAR_PROFIT_ACCOUNT,
   CALCULATED_RESULT_ACCOUNT,
   DEFAULT_OTHER_FINANCIAL_INCOME_ACCOUNT,
@@ -103,9 +104,11 @@ export const resolveShareCapitalAccount = (accounts: Account[], override?: numbe
   resolveAccountByName(accounts, SHARE_CAPITAL_NAME, SHARE_CAPITAL_ACCOUNT, override);
 
 /**
- * Statutory non-distributable reserves for the ÄS §157(2) floor — EVERY account
+ * Statutory non-distributable reserves for the ÄS §157(3) floor — EVERY account
  * named exactly "Kohustuslik reservkapital" PLUS the standard-chart reserve
- * number (2940), always unioned in and de-duplicated.
+ * number (2940), always unioned in and de-duplicated, PLUS share-premium
+ * accounts (see below; `includeSharePremium=false` returns the statutory
+ * reserve-capital accounts only, e.g. for a year-end reserve-transfer target).
  *
  * Anchored on "kohustuslik" so a distributable "Vabatahtlik reservkapital" is
  * excluded. Returns ALL name matches (a company may hold both an old,
@@ -125,11 +128,24 @@ export const resolveShareCapitalAccount = (accounts: Account[], override?: numbe
  * distributable reserve must pass restricted_reserve_accounts explicitly to
  * override this statutory default.
  */
-export function resolveRestrictedReserveAccounts(accounts: Account[]): number[] {
+export function resolveRestrictedReserveAccounts(accounts: Account[], includeSharePremium = true): number[] {
   const matches = accounts
     .filter(a => /^kohustuslik reservkapital$/i.test(a.name_est ?? ""))
     .map(a => a.id);
-  return [...new Set([...matches, RESERVE_CAPITAL_ACCOUNT])];
+  // Share premium may by law only cover losses or fund a bonus issue
+  // (ÄS § 155 lg 2 OÜ, § 225 lg 2 AS), so it is non-distributable too: every
+  // Omakapital account named "Ülekurss" / "Share premium" plus the standard
+  // 2920 when the chart has it as an Omakapital account (mirrors 2940: the
+  // booked balance decides, an unfunded account adds nothing).
+  const premium = !includeSharePremium ? [] : accounts
+    .filter(a =>
+      a.account_type_est === "Omakapital" &&
+      (/^ülekurss$/i.test(a.name_est ?? "") || /^share premium$/i.test(a.name_eng ?? "") || /^share premium$/i.test(a.name_est ?? "")))
+    .map(a => a.id);
+  const standardPremium = includeSharePremium && accounts.some(a => a.id === SHARE_PREMIUM_ACCOUNT && a.account_type_est === "Omakapital")
+    ? [SHARE_PREMIUM_ACCOUNT]
+    : [];
+  return [...new Set([...matches, RESERVE_CAPITAL_ACCOUNT, ...premium, ...standardPremium])];
 }
 
 /** Other financial income — "Muud finantstulud" (8600). Lightyear broker rewards. */

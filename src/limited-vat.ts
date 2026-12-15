@@ -617,13 +617,14 @@ export function resolveLimitedVatMonthState(
  * One step of the row-by-row KMD fill-in in e-arveldaja (RIK's instruction for
  * a limited taxpayer, 06.11.2026), in the order the owner does them.
  * `delete_row`: remove a prefilled row; `enter_amount`: type `amount` (EUR) in
- * `row`; `no_return`: nothing to declare this month; `reminder`: deadline and
+ * `row`; `no_return`: nothing to declare this month; `decision_open`: no invoice is included but review
+ * items are unresolved, so whether a KMD is due is still open; `reminder`: deadline and
  * the fact that this server never files the KMD.
  */
 export interface LimitedVatKmdStep {
   step: number;
-  action: "delete_row" | "enter_amount" | "no_return" | "reminder";
-  /** KMD row ("1", "4", "5", "6", "7", "12", or the row title); null for no_return / reminder. */
+  action: "delete_row" | "enter_amount" | "no_return" | "decision_open" | "reminder";
+  /** KMD row ("1", "4", "5", "6", "7", "12", or the row title); null for no_return / decision_open / reminder. */
   row: string | null;
   /** EUR, 2 decimals; only on enter_amount. */
   amount?: number;
@@ -644,12 +645,15 @@ export interface LimitedVatKmdFigures {
 const REVERSE_CHARGE_TURNOVER_ROW = "sh pöördmaksustamisega seotud käive";
 
 /** Row-by-row KMD fill-in for e-arveldaja; never an e-MTA KMD file. */
-export function kmdSteps(month: string, figures: Omit<LimitedVatKmdFigures, "note" | "kmd_steps">, invoiceCount: number): LimitedVatKmdStep[] {
+export function kmdSteps(month: string, figures: Omit<LimitedVatKmdFigures, "note" | "kmd_steps">, invoiceCount: number, reviewCount = 0): LimitedVatKmdStep[] {
   const eur = (amount: number) => amount.toFixed(2);
   const deadline = paymentDeadline(month);
   const reminder = (text: string) => ({ action: "reminder" as const, row: null, text });
   const steps: Array<Omit<LimitedVatKmdStep, "step">> = [];
-  if (invoiceCount === 0) {
+  if (invoiceCount === 0 && reviewCount > 0) {
+    steps.push({ action: "decision_open", row: null, text: `${month}: ühtegi arvet pole veel kaasatud, kuid ${reviewCount} läbivaatamist vajavat kirjet on lahendamata. KMD esitamise vajadus jääb lahtiseks, kuni need on lahendatud — otsusta enne ${paymentDeadline(month)} (see on ka makse tähtaeg).` });
+    steps.push(reminder("See server KMD-d ei esita."));
+  } else if (invoiceCount === 0) {
     steps.push({ action: "no_return", row: null, text: `${month}: piiratud maksukohustuslase käibemaksuga teenuseid ei ole, seega selle kuu kohta KMD-d ei esitata (KMS § 27 lg 2 p 2).` });
     steps.push(reminder("See server KMD-d ei esita."));
   } else {
@@ -669,7 +673,7 @@ export function kmdSteps(month: string, figures: Omit<LimitedVatKmdFigures, "not
   return steps.map((step, index) => ({ step: index + 1, ...step }));
 }
 
-export function kmdFigures(month: string, invoices: readonly LimitedVatIncludedInvoice[]): LimitedVatKmdFigures {
+export function kmdFigures(month: string, invoices: readonly LimitedVatIncludedInvoice[], reviewCount = 0): LimitedVatKmdFigures {
   const sum = (list: readonly LimitedVatIncludedInvoice[], pick: (invoice: LimitedVatIncludedInvoice) => number) =>
     roundMoney(list.reduce((total, invoice) => total + pick(invoice), 0));
   const figures = {
@@ -681,7 +685,7 @@ export function kmdFigures(month: string, invoices: readonly LimitedVatIncludedI
   return {
     ...figures,
     note: "Rida 6 = ELi tarnija, rida 7 = ELi-väline tarnija. e-arveldaja KMD-s: kustuta rida \"sh pöördmaksustamisega seotud käive\" ja rida 5 (sisendkäibemaksu maha ei arvata); kui küsitakse, täida rida 12 käsitsi. Täpsed sammud ja summad: kmd_steps. See server KMD-d ei esita.",
-    kmd_steps: kmdSteps(month, figures, invoices.length),
+    kmd_steps: kmdSteps(month, figures, invoices.length, reviewCount),
   };
 }
 

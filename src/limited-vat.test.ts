@@ -373,6 +373,14 @@ describe("limited VAT month computation", () => {
         { step: 2, action: "reminder", row: null, text: "See server KMD-d ei esita." },
       ]);
     });
+
+    it("keeps the KMD decision open (not no_return) when a month has review items but no included invoice", () => {
+      const steps = kmdFigures("2026-03", [], 1).kmd_steps;
+      expect(steps.map(step => step.action)).toEqual(["decision_open", "reminder"]);
+      expect(steps[0]!.text).toContain("jääb lahtiseks");
+      expect(steps[0]!.text).toContain("2026-04-20");
+      expect(steps.some(step => step.action === "no_return")).toBe(false);
+    });
   });
 });
 
