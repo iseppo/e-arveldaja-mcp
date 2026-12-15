@@ -85,6 +85,19 @@ describe("Lightyear MCP account id binding (L-M1)", () => {
     expect(tool.create).not.toHaveBeenCalled();
   });
 
+  it("binds the resolved broker dimension, so omitting an auto-filled dimension does not bypass the check", async () => {
+    const tool = setupPoolTool<Trades>("book_lightyear_trades", tradeArgs);
+    const accounts = (await tool.api.readonly.getAccounts()) as Array<{ id: number }>;
+    tool.api.readonly.getAccounts.mockResolvedValue(accounts.map(a => a.id === 1120 ? { ...a, allows_dimensions: true } : a));
+    tool.api.readonly.getAccountDimensions.mockResolvedValue([{ id: 77, accounts_id: 1120, title_est: "Lightyear", is_deleted: false }]);
+    const first = await tool.book({ mcp_activity: window(buy, "acct-example"), broker_dimension_id: 77 });
+    expect(first.exec.payload.new_entries, JSON.stringify(first.exec.payload)).toBe(1);
+    expect(mcpAccountBindings.read()).toEqual([expect.objectContaining({ broker_account: 1120, broker_dimension_id: 77 })]);
+    const omitted = await tool.run({ mcp_activity: window(buy, "ACCT-EXAMPLE") });
+    expect(omitted.payload.category).toBe("mcp_account_id_mismatch");
+    expect(tool.created).toHaveLength(1);
+  });
+
   it("trims the account id and refuses rebind without MCP activity", async () => {
     const tool = setupPoolTool<Trades>("book_lightyear_trades", tradeArgs);
     await tool.book({ mcp_activity: window(buy, "acct-example") });

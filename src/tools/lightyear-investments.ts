@@ -597,6 +597,18 @@ function unknownTypesWarning(rows: readonly AccountStatementRow[]): string | und
     "Types are case-sensitive (Buy, Sell, Conversion, Deposit, Withdrawal, Distribution, Dividend, Interest, Reward). Check these rows in the original export; book any that move money by hand.";
 }
 
+/**
+ * The broker dimension the journals actually post to: the passed id, or the
+ * account's only dimension that posting validation auto-fills. Keys the MCP
+ * account binding, so a run that omits the dimension is the same target.
+ */
+async function resolvedBrokerDimension(api: ApiContext, brokerAccount: number, brokerDimensionId: number | undefined): Promise<number | null> {
+  const posting: LyPosting = { accounts_id: brokerAccount, ...(brokerDimensionId !== undefined ? { accounts_dimensions_id: brokerDimensionId } : {}), type: "D", amount: 0 };
+  const [accounts, dimensions] = await Promise.all([api.readonly.getAccounts(), api.readonly.getAccountDimensions()]);
+  validatePostingDimensions([posting], accounts, dimensions);
+  return posting.accounts_dimensions_id ?? null;
+}
+
 function planErrorResult(category: string, message: string) {
   return toolError({ error: message, category, retry: "never", mutation_occurred: false });
 }
@@ -2090,9 +2102,9 @@ export function registerLightyearTools(
         return planErrorResult("lightyear_activity_review", "rebind_mcp_account_id applies only with mcp_activity.");
       }
       /** MCP references derive from account_id: bind it to the Lightyear account and broker target (persist on execute). */
-      const accountBindingIssue = (persist: boolean) => {
+      const accountBindingIssue = async (persist: boolean) => {
         if (!activity) return undefined;
-        const issue = checkMcpAccountBinding({ lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id: broker_dimension_id ?? null },
+        const issue = checkMcpAccountBinding({ lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id: await resolvedBrokerDimension(api, broker_account, broker_dimension_id) },
           activity.evidence.account_digest, rebind_mcp_account_id === true, persist);
         return issue ? planErrorResult(issue.code, issue.message) : undefined;
       };
@@ -2457,7 +2469,7 @@ export function registerLightyearTools(
           : [];
 
       if (isDryRun) {
-        const bindingIssue = accountBindingIssue(false);
+        const bindingIssue = await accountBindingIssue(false);
         if (bindingIssue) return bindingIssue;
         const built = await buildTradesProjection().catch(error => error instanceof CostBasisError
           ? { error: planErrorResult("lightyear_cost_basis_review", error.message) } : previewLockFailure(error));
@@ -2556,7 +2568,7 @@ export function registerLightyearTools(
       if (typeof storedFingerprint !== "string" || storedFingerprint !== fingerprint(projection, register)) {
         return planErrorResult("plan_drift", "The reviewed Lightyear trade plan no longer matches the current ledger, source and USD pool.");
       }
-      const bindingIssue = accountBindingIssue(true);
+      const bindingIssue = await accountBindingIssue(true);
       if (bindingIssue) return bindingIssue;
 
       const guard = await BookingGuard.load(api);
@@ -2665,14 +2677,14 @@ export function registerLightyearTools(
         return planErrorResult("lightyear_activity_review", "rebind_mcp_account_id applies only with mcp_activity.");
       }
       /** MCP references derive from account_id: bind it to the Lightyear account and broker target (persist on execute). */
-      const accountBindingIssue = (persist: boolean) => {
+      const accountBindingIssue = async (persist: boolean) => {
         if (!activity) return undefined;
-        const issue = checkMcpAccountBinding({ lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id: broker_dimension_id ?? null },
+        const issue = checkMcpAccountBinding({ lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id: await resolvedBrokerDimension(api, broker_account, broker_dimension_id) },
           activity.evidence.account_digest, rebind_mcp_account_id === true, persist);
         return issue ? planErrorResult(issue.code, issue.message) : undefined;
       };
       {
-        const bindingIssue = accountBindingIssue(false);
+        const bindingIssue = await accountBindingIssue(false);
         if (bindingIssue) return bindingIssue;
       }
 
@@ -2946,7 +2958,7 @@ export function registerLightyearTools(
         if (storedPoolKey !== null && (planned.poolKey === null || poolKeyId(planned.poolKey) !== poolKeyId(storedPoolKey))) {
           return planErrorResult("plan_drift", "The USD pool this plan logs into changed since it was reviewed.");
         }
-        const bindingIssue = accountBindingIssue(true);
+        const bindingIssue = await accountBindingIssue(true);
         if (bindingIssue) return bindingIssue;
         const poolNotes: string[] = [];
         const execution = await executeLightyearJournalCommands<DistributionCommand>({
