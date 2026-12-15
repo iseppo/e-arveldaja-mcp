@@ -109,7 +109,10 @@ export function draftReadbackMismatches(
   const expectedGross = preview.ok ? preview.gross : totals.grossPrice;
   const base = preview.ok ? preview.base : undefined;
   // One net rounding for the whole draft: a tie may read back at either rounding, but the header and every line must
-  // agree on it. The approved gross and VAT pick the rounding, never the values GET returns.
+  // agree on it. The approved gross and VAT pick the rounding, never the values GET returns. In the real flows this is
+  // always exact: createAndSetTotals sends exact line nets and a passing preview forces gross − VAT = exact net, so
+  // the float branch only covers callers that skipped the preview. createWithTotalsPatch's create-time check is looser
+  // (per field); this stricter check runs after it.
   const useFloatNet = floatNet !== exactNet && expectedGross !== undefined && expectedVat !== undefined
     && roundMoney(expectedGross - expectedVat) === floatNet;
   const amounts = useFloatNet ? floatAmounts : exactAmounts;
