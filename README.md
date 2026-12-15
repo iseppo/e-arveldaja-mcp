@@ -4,6 +4,8 @@
 
 MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 131 tools on the standard profile, 16 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
 
+> **Safer own transfers and hand-made bank rows (0.52.1).** A Wise transfer you already booked by hand a few days away is held instead of booked twice, and a hand-made bank row can no longer hide a bank-import marker. See the [changelog](CHANGELOG.md).
+>
 > **Lightyear your way, Wise foreign-currency card payments, exchange difference with the payment, safer own transfers (0.52.0).** For Lightyear you choose per account between per-trade and monthly booking, both also through the Lightyear MCP. Foreign-currency card payments from the Wise euro balance can be drafted without the CSV. A foreign-currency invoice stays at the ECB rate and the small difference is booked as an exchange difference with the payment. An own transfer that takes a few days is no longer booked twice; when in doubt it is held and you can confirm it. See the [changelog](CHANGELOG.md).
 >
 > **LHV statements through the LHV MCP, Node.js 22.12+ (0.51.0).** With the [LHV MCP](https://lhv.ai) connected, the assistant imports LHV statements without a CAMT download, and CAMT and LHV MCP imports can overlap safely: an already-booked payment is not booked again, and anything the import cannot prove is held for review. Own transfers, Lightyear distributions and Wise transfers raise fewer needless review items, and amounts are computed exactly in cents. **Node.js 22.12 or newer is now required**: check `node --version` and update Node before updating the server. See the [changelog](CHANGELOG.md).

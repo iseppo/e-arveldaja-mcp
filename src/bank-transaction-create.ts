@@ -2,6 +2,7 @@ import type { ApiResponse } from "./types/api.js";
 import type { CreateBankTransactionPayload, CreateBankTransactionRequest } from "./types/mutations.js";
 import { bankTransactionDirection, type BankTransactionDirection } from "./bank-transaction-direction.js";
 import { canonicalRefNumber } from "./ref-number.js";
+import { normalizeCamtDescriptionLineBreaks } from "./camt/marker-identity.js";
 
 // A trailing signed-direction marker that `bankTransactionDirection` matches with
 // END-ANCHORED regexes: the Wise `[source_direction=IN|OUT]` tag or the
@@ -19,6 +20,17 @@ const TRAILING_DIRECTION_MARKER =
 export const TRANSACTION_DESCRIPTION_MAX_LENGTH = 150;
 
 /**
+ * Whether a source reference carries text no bank reference has: a line break
+ * (also entity-encoded, `&#10;` / `&#xA;`, as the marker readers decode it), a
+ * CAMT importer marker or a Wise `[source_direction=…]` marker. Woven into a
+ * description, such a reference could pose as the row's own importer marker.
+ */
+export function refNumberCarriesImporterMarker(ref: string | null | undefined): boolean {
+  const decoded = normalizeCamtDescriptionLineBreaks(ref ?? "");
+  return /[\r\n]/.test(decoded) || /\[e-arveldaja-mcp:camt|\[source_direction=/i.test(decoded);
+}
+
+/**
  * Weave the full (pre-truncation) reference into `description` so it survives a
  * `ref_number` cap — but ONLY when it is not already present, and inserted
  * BEFORE any trailing direction marker so the end-anchored regexes in
@@ -28,7 +40,9 @@ export const TRANSACTION_DESCRIPTION_MAX_LENGTH = 150;
  * the woven result would exceed the budget it is NOT woven — the original
  * `description` is returned unchanged. Losing the extra ref chars (the ref is
  * still recoverable, capped, in `ref_number`) is an acceptable fail-safe; a
- * backend rejection or a broken/evicted marker is not.
+ * backend rejection or a broken/evicted marker is not. A reference that carries
+ * importer-marker text (`refNumberCarriesImporterMarker`, e.g. from a hostile
+ * statement) is never woven, for the same reason.
  */
 export function weaveFullRefIntoDescription(
   description: string | null | undefined,
@@ -36,7 +50,7 @@ export function weaveFullRefIntoDescription(
   maxLength: number = TRANSACTION_DESCRIPTION_MAX_LENGTH,
 ): string {
   const current = description ?? "";
-  if (current.includes(fullRef)) return current;
+  if (current.includes(fullRef) || refNumberCarriesImporterMarker(fullRef)) return current;
   const woven = weaveRefBeforeTrailingMarker(current, fullRef);
   return woven.length <= maxLength ? woven : current;
 }

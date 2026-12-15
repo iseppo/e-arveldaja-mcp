@@ -1,3 +1,5 @@
+import { normalizeCamtDescriptionLineBreaks } from "./camt/marker-identity.js";
+
 export type BankTransactionDirection = "incoming" | "outgoing" | "unknown";
 
 /**
@@ -9,7 +11,9 @@ export type BankTransactionDirection = "incoming" | "outgoing" | "unknown";
 export function signedBankTransactionDirection(transaction: {
   description?: string | null;
 }): "incoming" | "outgoing" | undefined {
-  const description = transaction.description ?? "";
+  // An entity-encoded line break (&#10; / &#xA;, stored verbatim by the API)
+  // counts as a real one, as in every CAMT marker reader.
+  const description = normalizeCamtDescriptionLineBreaks(transaction.description ?? "");
   const wiseSourceDirection = description.match(/^WISE:(?:FEE:)?\S+[\s\S]*\[source_direction=(IN|OUT)\]\s*$/i)?.[1];
   const camtMarker = description.match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/i)?.[1];
   const camtIsSigned = camtMarker !== undefined && /(?:^|\s)(?:sig|s)=[a-f0-9]{16,64}(?=\s|$)/i.test(camtMarker);
