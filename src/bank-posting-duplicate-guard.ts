@@ -5,7 +5,8 @@ import { roundMoney } from "./money.js";
 import { wrapUntrustedOcr } from "./mcp-json.js";
 import { toUtcDay } from "./date-utils.js";
 import { storedBankReferenceLookupKey } from "./camt/duplicate-identity.js";
-import { matchWiseLegTag } from "./wise/projection.js";
+// The Wise leg and ID a `WISE:{id}` / `WISE:FEE:{id}` tag names (a split-leg `:CUR` suffix is the same ID).
+import { wiseTagIdentity } from "./ledger-markers/description-codec.js";
 
 /**
  * Cross-mechanism bank-posting duplicate guard — core matching logic.
@@ -269,16 +270,6 @@ export interface SourceReferenceIdentity {
   readonly camt?: string;
 }
 
-/** The Wise leg and ID a `WISE:{id}` / `WISE:FEE:{id}` tag names (a split-leg `:CUR` suffix is the same ID). */
-function wiseTagIdentity(tag: string | null | undefined): SourceReferenceIdentity["wise"] {
-  const value = tag?.trim().split(/\s+/)[0] ?? "";
-  const leg = value.startsWith("WISE:FEE:") ? "fee" : value.startsWith("WISE:") ? "main" : undefined;
-  if (leg === undefined) return undefined;
-  const prefix = leg === "fee" ? "WISE:FEE:" : "WISE:";
-  const id = value.slice(prefix.length).split(":")[0] ?? "";
-  if (id === "" || matchWiseLegTag(value, `${prefix}${id}`) === undefined) return undefined;
-  return { leg, id };
-}
 
 /** A stored or about-to-be-created bank transaction's identity: its WISE: tag and/or verified CAMT key. */
 export function transactionSourceReferenceIdentity(
