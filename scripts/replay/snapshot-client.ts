@@ -127,12 +127,13 @@ export class GetOnlyRecordingFetch {
       ...(init?.signal ? { signal: init.signal } : {}),
       redirect: "manual",
     });
-    const body = await response.text();
-    const entry: SnapshotResponse = { status: response.status, contentType: response.headers.get("content-type"), body };
+    // Latch a 401 before the body is read: a failing body read must not leave further GETs open.
     if (response.status === 401) {
       this.stopped = true;
       throw new UnauthorizedStopError(url);
     }
+    const body = await response.text();
+    const entry: SnapshotResponse = { status: response.status, contentType: response.headers.get("content-type"), body };
     const key = snapshotKey(url);
     const previous = this.responses[key];
     if (previous === undefined) this.responses[key] = entry;

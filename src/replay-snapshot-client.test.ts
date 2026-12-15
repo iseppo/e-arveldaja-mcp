@@ -80,6 +80,17 @@ describe("GetOnlyRecordingFetch", () => {
     expect(real).toHaveBeenCalledTimes(2);
     expect(real.mock.calls.every(([, init]) => init?.method === "GET")).toBe(true);
   });
+
+  it("latches a 401 even when reading its body fails, and refuses the next GET", async () => {
+    const unauthorized = new Response("", { status: 401 });
+    Object.defineProperty(unauthorized, "text", { value: () => Promise.reject(new Error("body read failed")) });
+    const real = vi.fn<FetchLike>().mockResolvedValueOnce(unauthorized);
+    const recorder = new GetOnlyRecordingFetch(real);
+    await expect(recorder.fetch(`${BASE}/accounts`)).rejects.toBeInstanceOf(UnauthorizedStopError);
+    expect(recorder.stopped).toBe(true);
+    await expect(recorder.fetch(`${BASE}/clients`)).rejects.toBeInstanceOf(UnauthorizedStopError);
+    expect(real).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("installFixedClock", () => {
@@ -114,7 +125,7 @@ describe("normalizeDecisions", () => {
     expect(before).toMatchObject({
       counts: { create: 1, skip: 1, hold: 1 },
       creates: ["2026-11-02 5 SYN2"],
-      skips: ["2026-11-01 20 SYN1 :: Existing transaction matched by bank reference"],
+      skips: ["2026-11-01 20 SYN1 :: duplicate dup=[] :: Existing transaction matched by bank reference"],
       holds: [{ row: "2026-11-03 7 SYN3", code: "camt_held_row:cross_source_ambiguous" }],
     });
     const after = normalizeDecisions("process_camt053", "dry_run", false, {
