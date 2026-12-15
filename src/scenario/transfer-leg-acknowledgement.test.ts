@@ -152,6 +152,26 @@ describe("acknowledged_transfer_legs", () => {
     expect(run.violations).toEqual([]);
   });
 
+  it("a date filter that leaves out a second entry naming the same journal refuses the acknowledgement", async () => {
+    const { world, mon } = await reconciledWeekendPair("ack date filter", "lhv_mcp", "camt");
+    const tue = leg(3, LHV_A, LHV_B, "2026-01-27", 500);
+    const file = renderStatement(world, LHV_A, [mon, tue], { from: mon.date, to: tue.date }).file;
+    const result = async (extra: Record<string, unknown>) => parseToolPayload<ProcessCamt053Payload<CamtImportFullPayload>>((await world.camt({
+      mode: "dry_run", file_path: file, accounts_dimensions_id: LHV_A.dimensionId, detail: "full", ...extra,
+    })).content[0]!.text).result;
+    const monOnly = { date_from: "2026-01-26", date_to: "2026-01-26" };
+    const hold = rowOn(await result(monOnly), "2026-01-26")!;
+    expect(hold.review_code).toBe("camt_journal_transfer_leg_review");
+    expect(hold.transfer_leg_acknowledgement?.refused).toBe("transfer_leg_ack_date_filter_neighbour");
+    expect(hold.review_note).toContain("cannot be acknowledged");
+    const acked = await result({ ...monOnly, acknowledged_transfer_legs: [{ movement_identity: hold.movement_identity!, journal_id: hold.journal_ids![0]! }] });
+    expect(rowOn(acked, "2026-01-26")!.review_code).toBe("camt_journal_transfer_leg_review");
+    expect(acked.execution.skipped.some(row => row.skip_code === "camt_transfer_leg_acknowledged")).toBe(false);
+    // The Tuesday entry alone still names the same journal: neither side may be quietly dropped.
+    const tueOnly = await result({ date_from: "2026-01-27", date_to: "2026-01-27" });
+    expect(rowOn(tueOnly, "2026-01-27")!.journal_ids).toEqual(hold.journal_ids);
+  });
+
   it("an acknowledgement for the Monday mirror does not touch a new Tuesday-only statement", async () => {
     const { run, world, inSource } = await reconciledWeekendPair("ack mon then new tue", "lhv_mcp", "camt");
     const hold = rowOn(await dryRunSkipped(run, inSource), "2026-01-26")!;

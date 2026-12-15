@@ -252,7 +252,10 @@ export type CamtTransferLegAckRefusal =
   | "transfer_leg_ack_journal_mismatch"
   | "transfer_leg_ack_nonunique_movement"
   | "transfer_leg_ack_journal_already_claimed"
+  | "transfer_leg_ack_multiple_journals"
+  | "transfer_leg_ack_date_filter_neighbour"
   | "transfer_leg_ack_listed_twice"
+  | "transfer_leg_ack_journal_acknowledged_twice"
   | "transfer_leg_ack_not_held";
 
 export interface CamtInterAccountTransferTag {

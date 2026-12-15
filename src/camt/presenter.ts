@@ -888,10 +888,10 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     code: CAMT_TRANSFER_LEG_ACKNOWLEDGED,
     message: `The ${row.amount} row on ${row.date} was not created: the owner acknowledged that journal ${row.journal_ids?.[0]} already books this transfer (acknowledged_transfer_legs).`,
   })), moreHint));
-  for (const ack of data.projection.unusedTransferLegAcknowledgements ?? []) {
-    warnings.push({ code: "camt_transfer_leg_acknowledgement_unused", message:
-      `acknowledged_transfer_legs entry for journal ${ack.journal_id} (movement_identity ${ack.movement_identity}) was not applied: no entry of this statement is held for that movement and journal.` });
-  }
+  warnings.push(...cappedWarnings("camt_transfer_leg_acknowledgement_unused", (data.projection.unusedTransferLegAcknowledgements ?? []).map(ack => ({
+    code: "camt_transfer_leg_acknowledgement_unused",
+    message: `acknowledged_transfer_legs entry for journal ${ack.journal_id} (movement_identity ${ack.movement_identity}) was not applied: no entry of this statement is held for that movement and journal.`,
+  })), moreHint));
   const holdWarning: Record<string, string> = {
     [CAMT_LEGACY_AMOUNT_MISMATCH]: "existing transaction(s) have incorrect batch amounts. Check the allocation against the statement before confirming drafts. Correct only with owner approval.",
     [CAMT_UNSPLIT_ENTRY]: "batch(es) held because leg values, directions or totals could not be verified. Compare the payments with the statement and ledger before booking missing rows.",
