@@ -80,7 +80,7 @@ describe("replay session end to end", () => {
     expect(existsSync(join(entry, "replay-out", "descriptions.json"))).toBe(true);
   });
 
-  it("fails the run on a recording of another route and on a declared but missing recorded file (Astra round 3, M4)", async () => {
+  it("fails the run on another route's answer as the recording, the capture or the replay, and on a declared but missing recorded file (Astra round 3, M4)", async () => {
     const corpus = mkdtempSync(join(tmpdir(), "replay-e2e-route-"));
     inputsDir = corpus;
     const entry = join(corpus, "acme", "2026-12-15");
@@ -139,12 +139,19 @@ describe("replay session end to end", () => {
       // The other route's recording as the recorded file fails.
       writeFileSync(recordedFile, JSON.stringify({ isError: false, result: interAccountWrapper }));
       await expect(run()).resolves.toBe(1);
-      expect(log.mock.calls.flat().join("\n")).toMatch(/exact-dry: recorded evidence shape: .*delegated_tool is "reconcile_inter_account_transfers"/);
+      expect(log.mock.calls.flat().join("\n")).toMatch(/exact-dry: recorded evidence shape: .*delegated_tool: Invalid input: expected "auto_confirm_exact_matches"/);
       // ... and as the capture.
       writeFileSync(recordedFile, JSON.stringify({ isError: false, result: answer.payload }));
       write("captured/exact-dry.json", { isError: false, payload: interAccountWrapper });
+      log.mockClear();
       await expect(run()).resolves.toBe(1);
+      expect(log.mock.calls.flat().join("\n")).toMatch(/exact-dry: capture shape: .*delegated_tool: Invalid input: expected "auto_confirm_exact_matches"/);
       write("captured/exact-dry.json", { isError: false, payload: answer.payload });
+      // ... and as the replay's own answer (a session that answers with the other route).
+      const wrongSession = async (): Promise<ReplaySession> => ({ call: async () => ({ isError: false, payload: interAccountWrapper }), close: async () => undefined });
+      log.mockClear();
+      await expect(runEntry(entry, { rows: false, write: false, descriptions: false, acceptance: true }, { startSession: wrongSession })).resolves.toBe(1);
+      expect(log.mock.calls.flat().join("\n")).toMatch(/exact-dry: replay payload shape: .*delegated_tool: Invalid input: expected "auto_confirm_exact_matches"/);
       // Matching counts and a declared file that is missing.
       exactCase({ counts: { create: 0, skip: 0, hold: 0 }, file: join(corpus, "absent.json"), source: "synthetic" });
       log.mockClear();

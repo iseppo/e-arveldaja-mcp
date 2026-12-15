@@ -11,6 +11,7 @@ import {
   type Snapshot,
 } from "../scripts/replay/snapshot-client.js";
 import { diffDecisions, normalizeDecisions } from "../scripts/replay/decisions.js";
+import { ROUTES } from "../scripts/replay/routes.js";
 import { snapshotDescriptions } from "../scripts/replay/corpus.js";
 
 // The bank replay corpus (scripts/replay) runs real dry runs against recorded
@@ -121,14 +122,14 @@ describe("normalizeDecisions", () => {
         plan_handle: "per-process",
       },
     };
-    const before = normalizeDecisions("process_camt053", "dry_run", false, payload);
+    const before = normalizeDecisions(ROUTES["process_camt053/dry_run"], false, payload);
     expect(before).toMatchObject({
       counts: { create: 1, skip: 1, hold: 1 },
       creates: ["2026-11-02 5 SYN2 stored=\"\""],
       skips: ["2026-11-01 20 SYN1 :: duplicate dup=[] :: Existing transaction matched by bank reference"],
       holds: [{ row: "2026-11-03 7 SYN3", code: "camt_held_row:cross_source_ambiguous" }],
     });
-    const after = normalizeDecisions("process_camt053", "dry_run", false, {
+    const after = normalizeDecisions(ROUTES["process_camt053/dry_run"], false, {
       ...payload,
       result: { ...payload.result, plan_handle: "another", execution: { ...payload.result.execution, needs_review: [] } },
     });

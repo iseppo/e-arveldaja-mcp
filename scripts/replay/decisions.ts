@@ -12,8 +12,7 @@
  * kept or deleted. A changed duplicate, a changed counterpart or a changed
  * action is a row difference, not only a count difference.
  */
-import { CROSS_SOURCE_AMBIGUOUS } from "../../src/camt/day-reconciliation.js";
-import { CAMT_HELD_NEW_ROW_CODES } from "../../src/camt/projection.js";
+import { innerOf, routeFor, type ReplayRoute } from "./routes.js";
 
 export interface Hold {
   /** Source-row identity; labels.json matches on `row` and `code`. */
@@ -53,71 +52,11 @@ function fields(row: Obj, names: string[]): string {
   }).join(" ");
 }
 
-/** The merged entry points wrap the delegated tool's payload in `result`. */
-export function unwrapPayload(payload: unknown): Obj {
+/** The merged entry points wrap the delegated tool's payload in `result` (error answers only; a dry run is unwrapped by its route). */
+function unwrapError(payload: unknown): Obj {
   if (!isObj(payload)) return {};
   if (typeof payload.delegated_tool === "string" && isObj(payload.result)) return payload.result;
   return payload;
-}
-
-/** The decision payload a route answers with: the normaliser that reads it. */
-type InnerShape = "camt" | "wise" | "inter_account" | "exact_match" | "lightyear_trades" | "lightyear_distributions";
-
-/**
- * What a case's tool and mode must answer with: the merged entry point's
- * wrapper (entry point, mode and delegated tool, as src/tools/camt-import.ts
- * and src/tools/bank-reconciliation.ts emit them), or none for a granular
- * tool, and the inner payload shape. Validation and normalisation both follow
- * the requested route, never the payload's own fields, so a recording of
- * another workflow cannot pass as this one.
- */
-interface Route {
-  wrapper?: { entry: string; mode: string; delegate: string };
-  inner: InnerShape;
-}
-
-export function routeOf(tool: string, mode: string | undefined): Route | null {
-  switch (tool) {
-    case "process_camt053":
-      return mode === "dry_run" ? { wrapper: { entry: tool, mode, delegate: "import_camt053" }, inner: "camt" } : null;
-    case "reconcile_bank_transactions":
-      if (mode === "dry_run_auto_confirm") return { wrapper: { entry: tool, mode, delegate: "auto_confirm_exact_matches" }, inner: "exact_match" };
-      if (mode === "inter_account_dry_run") return { wrapper: { entry: tool, mode, delegate: "reconcile_inter_account_transfers" }, inner: "inter_account" };
-      return null;
-    case "import_camt053": return { inner: "camt" };
-    case "import_wise_transactions": return { inner: "wise" };
-    case "reconcile_inter_account_transfers": return { inner: "inter_account" };
-    case "auto_confirm_exact_matches": return { inner: "exact_match" };
-    case "book_lightyear_trades": return { inner: "lightyear_trades" };
-    case "book_lightyear_distributions": return { inner: "lightyear_distributions" };
-    default: return null;
-  }
-}
-
-/** The route's inner payload: the wrapper's `result`, or the payload itself for a granular tool. */
-function innerPayload(route: Route, payload: unknown): Obj {
-  if (!isObj(payload)) return {};
-  if (!route.wrapper) return payload;
-  return isObj(payload.result) ? payload.result : {};
-}
-
-/** Wrapper problems of a payload against its route (empty = the requested tool, mode and delegate). */
-function routeProblems(route: Route, payload: unknown): string[] {
-  if (!isObj(payload)) return ["payload is not an object"];
-  const wrapper = route.wrapper;
-  if (!wrapper) {
-    return "delegated_tool" in payload || "recommended_entry_point" in payload
-      ? [`a merged entry point's wrapper (${JSON.stringify(payload.recommended_entry_point ?? null)} → ${JSON.stringify(payload.delegated_tool ?? null)}) answered a granular case`]
-      : [];
-  }
-  const problems: string[] = [];
-  if (payload.recommended_entry_point !== wrapper.entry) {
-    problems.push(`recommended_entry_point is ${JSON.stringify(payload.recommended_entry_point ?? null)}, not ${wrapper.entry}`);
-  }
-  if (payload.mode !== wrapper.mode) problems.push(`wrapper mode is ${JSON.stringify(payload.mode ?? null)}, not ${wrapper.mode}`);
-  if (payload.delegated_tool !== wrapper.delegate) problems.push(`delegated_tool is ${JSON.stringify(payload.delegated_tool ?? null)}, not ${wrapper.delegate}`);
-  if (!isObj(payload.result)) problems.push("wrapper result missing");
-  return problems;
 }
 
 function holdCode(row: Obj, fallback: string): string {
@@ -129,17 +68,12 @@ function holdCode(row: Obj, fallback: string): string {
 //
 // Only the full envelope (detail="full") is read: every row not created is in
 // execution.skipped with its duplicate and journal ids. The slim envelope drops
-// the journal ids of a proven-duplicate skip, so a case must ask for
-// detail="full" (dryRunProblem) and a slim payload fails the shape check.
-// execution.needs_review is the authoritative hold list: the hold count is its
-// length, reconciled per category against the summary counters
-// (payloadProblems). A held row is "not created" (skip, as the tool's
-// skipped_count counts it) AND held: two decisions.
-
-/** src/camt/presenter.ts isHeldNewRow: a nonquiet held new row (counted in held_new_row_count). */
-const isHeldNewRow = (row: Obj): boolean => row.skip_code === CROSS_SOURCE_AMBIGUOUS
-  ? row.quiet_cross_source !== true
-  : typeof row.skip_code === "string" && CAMT_HELD_NEW_ROW_CODES.includes(row.skip_code);
+// the journal ids of a proven-duplicate skip, so a CAMT case must ask for
+// detail="full" (routes.ts: compact is no route) and a slim payload fails its
+// route schema. execution.needs_review is the authoritative hold list: the hold
+// count is its length, reconciled per category against the summary counters
+// (the route's count refinements). A held row is "not created" (skip, as the
+// tool's skipped_count counts it) AND held: two decisions.
 
 const camtKey = (row: Obj) => `${str(row.date)} ${str(row.amount)} ${str(row.bank_reference)}`;
 
@@ -414,112 +348,28 @@ function camtDetailProblem(args: Record<string, unknown>): string | null {
     : `detail must be "full" (got ${JSON.stringify(args.detail ?? null)}): the compact envelope omits the journal ids of skipped rows`;
 }
 
-/** Throws unless every case is an explicit dry run of a normalised tool. */
+/** Throws unless every case is an explicit dry run of a normalised tool with a replay route. */
 export function assertDryRunCases(cases: ReadonlyArray<{ id: string; tool: string; args: Record<string, unknown> }>): void {
   const problems = cases.flatMap(item => {
-    const problem = dryRunProblem(item.tool, item.args);
+    const problem = dryRunProblem(item.tool, item.args) ?? (routeFor(item.tool, item.args) ? null : "no replay route for this tool and mode");
     return problem ? [`${item.id} (${item.tool}): ${problem}`] : [];
   });
   if (problems.length) throw new Error(`Cases that are not explicit dry runs: ${problems.join("; ")}`);
 }
 
-const isNum = (value: unknown) => typeof value === "number" && Number.isFinite(value);
-
 /**
- * Shape problems of a successful dry-run payload (empty = accepted): the dry-run
- * mode, the lists the normaliser reads, and the headline counts against them.
- * An unrelated or truncated answer would otherwise normalise to three zeros.
+ * Normalised decisions (the c/s/h report columns and labels.json matching; the
+ * verdict comes from comparing the validated payloads). `payload` must have
+ * passed validateRoute for `route`. An error answer keeps its code in `error`
+ * (callers treat it as failed evidence).
  */
-export function payloadProblems(tool: string, mode: string | undefined, payload: unknown): string[] {
-  const route = routeOf(tool, mode);
-  if (!route) return [`no decision normaliser for ${tool}${mode !== undefined ? ` mode ${mode}` : ""}`];
-  const problems = routeProblems(route, payload);
-  const result = innerPayload(route, payload);
-  const need = (ok: boolean, message: string) => { if (!ok) problems.push(message); };
-  need(result.mode === "DRY_RUN", `mode is ${JSON.stringify(result.mode ?? null)}, not DRY_RUN`);
-  const summary = isObj(result.summary) ? result.summary : undefined;
-  const execution = isObj(result.execution) ? result.execution : undefined;
-  if (route.inner === "camt") {
-    need(summary !== undefined && ["created_count", "skipped_count"].every(name => isNum(summary[name])), "summary counts missing");
-    need(execution !== undefined && Array.isArray(execution.results) && Array.isArray(execution.needs_review), "execution lists missing");
-    need(execution === undefined || Array.isArray(execution.skipped),
-      "execution.skipped missing: the compact envelope omits the journal ids of skipped rows; record the case with detail=\"full\"");
-    if (summary && execution && Array.isArray(execution.skipped)) {
-      need(execution.skipped.length === summary.skipped_count, `skipped_count ${str(summary.skipped_count)} ≠ ${execution.skipped.length} listed rows`);
-      need(!Array.isArray(execution.results) || execution.results.length === summary.created_count, "created_count ≠ listed results");
-    }
-    if (summary && execution && Array.isArray(execution.needs_review)) {
-      // The review list is authoritative; every category the summary counts must match its rows.
-      const reviews = arr(execution.needs_review);
-      const possible = reviews.filter(row => Array.isArray(row.existing_transactions)).length;
-      const journal = reviews.filter(row => row.code === "camt_journal_review").length;
-      const held = reviews.filter(row => row.code === "camt_held_row").length;
-      need(reviews.length === execution.needs_review.length, "a needs_review entry is not an object");
-      need(possible === num(summary.possible_duplicate_count), `possible_duplicate_count ${str(summary.possible_duplicate_count)} ≠ ${possible} listed reviews`);
-      need(journal === num(summary.journal_review_count), `journal_review_count ${str(summary.journal_review_count)} ≠ ${journal} listed reviews`);
-      if (Array.isArray(execution.skipped)) {
-        // held_new_row_count is exactly the nonquiet held subset of the skipped rows
-        // (src/camt/presenter.ts isHeldNewRow; the key is absent at zero). The
-        // camt_held_row reviews add the quiet cross-source skips that still need
-        // review after the balance check, so they lie between the two.
-        const skipped = arr(execution.skipped);
-        const nonquiet = skipped.filter(isHeldNewRow).length;
-        const quiet = skipped.filter(row => row.quiet_cross_source === true).length;
-        need(nonquiet === 0 ? summary.held_new_row_count === undefined : summary.held_new_row_count === nonquiet,
-          `held_new_row_count ${str(summary.held_new_row_count ?? "absent")} ≠ ${nonquiet} nonquiet held rows in execution.skipped`);
-        need(held >= nonquiet && held <= nonquiet + quiet,
-          `${held} listed camt_held_row reviews outside ${nonquiet}..${nonquiet + quiet} (nonquiet held rows .. plus quiet cross-source skips)`);
-      }
-    }
-  } else if (route.inner === "wise") {
-    need(summary !== undefined && ["created", "skipped", "needs_review"].every(name => isNum(summary[name])), "summary counts missing");
-    need(execution !== undefined && Array.isArray(execution.commands) && Array.isArray(execution.needs_review), "execution lists missing");
-    need(Array.isArray(result.skipped_details), "skipped_details missing");
-    if (summary && execution && Array.isArray(execution.needs_review)) need(execution.needs_review.length === summary.needs_review, "needs_review count ≠ listed rows");
-    if (summary && Array.isArray(result.skipped_details)) {
-      const grouped = arr(result.skipped_details).reduce((sum, group) => sum + num(group.count), 0);
-      need(grouped === summary.skipped, `skipped ${str(summary.skipped)} ≠ ${grouped} grouped rows`);
-    }
-  } else if (route.inner === "inter_account") {
-    const lists: Array<[string, string]> = [["pairs", "matched_pairs"], ["one_sided", "matched_one_sided"], ["ambiguous_pairs", "skipped_ambiguous"],
-      ["already_handled", "skipped_already_handled"], ["ambiguous_refless", "needs_review_ambiguous_refless"], ["cross_currency_review", "needs_review_cross_currency"], ["errors", "error_count"]];
-    for (const [list, count] of lists) {
-      need(Array.isArray(result[list]), `${list} missing`);
-      need(summary !== undefined && isNum(summary[count]), `summary.${count} missing`);
-      if (summary && Array.isArray(result[list])) need((result[list] as unknown[]).length === summary[count], `${count} ≠ listed ${list}`);
-    }
-  } else if (route.inner === "exact_match") {
-    need(summary !== undefined && ["auto_confirmed", "skipped", "third_party_payer_reviews"].every(name => isNum(summary[name])), "summary counts missing");
-    for (const list of ["results", "errors", "third_party_payer_reviews"]) need(Array.isArray(result[list]), `${list} missing`);
-    if (summary && Array.isArray(result.results)) {
-      need(arr(result.results).filter(row => row.status === "would_confirm").length === summary.auto_confirmed, "auto_confirmed ≠ would_confirm rows");
-    }
-    if (summary && Array.isArray(result.errors)) need(result.errors.length === summary.skipped, "skipped ≠ listed errors");
-    if (summary && Array.isArray(result.third_party_payer_reviews)) need(result.third_party_payer_reviews.length === summary.third_party_payer_reviews, "third_party_payer_reviews count ≠ listed rows");
-  } else if (route.inner === "lightyear_trades") {
-    for (const name of ["created", "skipped", "duplicates_skipped"]) need(isNum(result[name]), `${name} missing`);
-    need(Array.isArray(result.results) && Array.isArray(result.duplicate_refs), "results or duplicate_refs missing");
-    if (Array.isArray(result.duplicate_refs)) need(result.duplicate_refs.length === result.duplicates_skipped, "duplicates_skipped ≠ duplicate_refs");
-  } else {
-    for (const name of ["new_entries", "review_required", "duplicates_skipped"]) need(isNum(result[name]), `${name} missing`);
-    need(Array.isArray(result.results), "results missing");
-    if (Array.isArray(result.results)) {
-      need(arr(result.results).filter(row => row.status === "manual_review").length === result.review_required, "review_required ≠ manual_review rows");
-    }
-  }
-  return problems;
-}
-
-/** Normalised decisions; an error answer keeps its code in `error` (callers treat it as failed evidence). */
-export function normalizeDecisions(tool: string, mode: string | undefined, isError: boolean, payload: unknown): Decisions {
+export function normalizeDecisions(route: ReplayRoute, isError: boolean, payload: unknown): Decisions {
   if (isError) {
-    const result = unwrapPayload(payload);
+    const result = unwrapError(payload);
     const code = str(result.error_code) || str(result.code) || str(result.category) || str(result.error) || "error";
     return { counts: { create: 0, skip: 0, hold: 0 }, creates: [], skips: [], holds: [], error: code };
   }
-  const route = routeOf(tool, mode);
-  if (!route) throw new Error(`No decision normaliser for ${tool}${mode !== undefined ? ` mode ${mode}` : ""}`);
-  const result = innerPayload(route, payload);
+  const result = innerOf(route, payload);
   switch (route.inner) {
     case "camt": return camt(result);
     case "wise": return wise(result);

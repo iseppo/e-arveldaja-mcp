@@ -26,10 +26,12 @@
  * keep that output local). --write saves replay-out/<case>.json and
  * replay-out/descriptions.json into the entry.
  *
- * Exit code 1 when, for any case: a case is not an explicit dry run (CAMT
- * cases also need detail "full"); a payload fails its shape check; the replay,
- * the capture or the recorded evidence is a tool error or answers another
- * route than the case's tool, mode and delegated tool (an error is failed
+ * Exit code 1 when, for any case: a case is not an explicit dry run with a
+ * route (routes.ts; CAMT cases also need detail "full"); the replay, the
+ * capture or the recorded evidence fails the strict schema of the route the
+ * case requests (validated before anything is read; another route's answer,
+ * an unknown key or a count that disagrees with its rows fails), or is a tool
+ * error (an error is failed
  * evidence, never a match; expected-error behaviour belongs in unit tests, not
  * in replay cases); the replay differs from the capture or from the recorded
  * evidence; a case's `recorded` declares both or neither of file and counts;
@@ -54,7 +56,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertDryRunCases, assertNormalisedTools, diffCounts, diffDecisions, holdsByCode, normalizeDecisions, payloadProblems, type Decisions } from "./decisions.js";
+import { assertDryRunCases, assertNormalisedTools, diffCounts, diffDecisions, holdsByCode, normalizeDecisions, type Decisions } from "./decisions.js";
+import { routeFor, validateRoute, type ReplayRoute } from "./routes.js";
 import {
   assertCaseIds, assertWritableOutputs, corpusEntries, corpusRoot, entriesWithoutSnapshot, entryRoot, readJson, requiredCompanies, resolveArgs,
   snapshotDescriptions, writePrivateJson,
@@ -112,16 +115,34 @@ function labelFor(labels: Label[], caseId: string, code: string, row: string): L
 
 const modeOf = (replayCase: ReplayCase) => typeof replayCase.args.mode === "string" ? replayCase.args.mode : undefined;
 
-/** Normalised decisions of a saved tool answer, or the reason it cannot be used. */
-export async function savedDecisions(replayCase: ReplayCase, path: string): Promise<Decisions | string> {
+/** The route a case requests; assertDryRunCases has refused every case without one. */
+function caseRoute(replayCase: ReplayCase): ReplayRoute {
+  const route = routeFor(replayCase.tool, replayCase.args);
+  if (!route) throw new Error(`${replayCase.id}: no replay route for ${replayCase.tool}`);
+  return route;
+}
+
+/** A saved tool answer validated against the case's route, with its normalised decisions. */
+export interface SavedAnswer {
+  payload: unknown;
+  decisions: Decisions;
+}
+
+/**
+ * A saved tool answer (a capture or a recording) validated against the route
+ * the case requests, before anything is read from it, or the reason it
+ * cannot be used.
+ */
+export async function savedAnswer(replayCase: ReplayCase, path: string): Promise<SavedAnswer | string> {
   if (!existsSync(path)) return "missing";
   const { desandboxAllStrings } = await import("../../src/external-text-renderer.js");
   const saved = desandboxAllStrings(readJson<{ isError?: boolean; result?: unknown; payload?: unknown }>(path));
   const payload = "payload" in saved ? saved.payload : saved.result;
   if (saved.isError === true) return "is a tool error result (failed evidence)";
-  const problems = payloadProblems(replayCase.tool, modeOf(replayCase), payload);
-  if (problems.length) return `shape: ${problems.join("; ")}`;
-  return normalizeDecisions(replayCase.tool, modeOf(replayCase), false, payload);
+  const route = caseRoute(replayCase);
+  const valid = validateRoute(route, payload);
+  if (!valid.ok) return `shape: ${valid.problems.join("; ")}`;
+  return { payload: valid.payload, decisions: normalizeDecisions(route, false, valid.payload) };
 }
 
 /** The evidence sources a case declares (`recorded.file`, `recorded.counts`). */
@@ -135,7 +156,12 @@ interface CaseOutcome {
   equal: boolean | null;
 }
 
-export async function runEntry(entry: string, options: Options): Promise<number> {
+/** Test seam: the session a run replays the cases through (default: the production server in-process). */
+export interface RunDependencies {
+  startSession: (config: typeof SYNTHETIC_CONFIG) => Promise<ReplaySession>;
+}
+
+export async function runEntry(entry: string, options: Options, deps: RunDependencies = { startSession }): Promise<number> {
   const cases = readJson<CasesFile>(join(entry, "cases.json"));
   assertNormalisedTools(cases.cases);
   assertDryRunCases(cases.cases);
@@ -178,22 +204,24 @@ export async function runEntry(entry: string, options: Options): Promise<number>
   const details: string[] = [];
   try {
     restoreClock = installFixedClock(meta.captured_at);
-    session = await startSession(SYNTHETIC_CONFIG);
+    session = await deps.startSession(SYNTHETIC_CONFIG);
     for (const replayCase of cases.cases) {
       restoreClock();
       restoreClock = installFixedClock(meta.case_clocks[replayCase.id] ?? meta.captured_at);
       const result = await session.call(replayCase.tool, resolveArgs(replayCase.args, inputsDir));
       const mode = modeOf(replayCase);
+      const route = caseRoute(replayCase);
+      // Validated against the requested route before anything is read from it.
+      const valid = result.isError ? null : validateRoute(route, result.payload);
       if (result.isError) failures.push(`${replayCase.id}: replay answered with a tool error (failed evidence)`);
-      else {
-        const problems = payloadProblems(replayCase.tool, mode, result.payload);
-        if (problems.length) failures.push(`${replayCase.id}: replay payload shape: ${problems.join("; ")}`);
-      }
-      const replay = normalizeDecisions(replayCase.tool, mode, result.isError, result.payload);
+      else if (valid && !valid.ok) failures.push(`${replayCase.id}: replay payload shape: ${valid.problems.join("; ")}`);
+      const replay: Decisions = valid && !valid.ok
+        ? { counts: { create: 0, skip: 0, hold: 0 }, creates: [], skips: [], holds: [], error: "replay_payload_invalid" }
+        : normalizeDecisions(route, result.isError, valid ? valid.payload : result.payload);
       if (options.write) writePrivateJson(join(outDir, `${replayCase.id}.json`), replay);
 
-      const captured = await savedDecisions(replayCase, join(entry, "captured", `${replayCase.id}.json`));
-      const capture = typeof captured === "string" ? null : captured;
+      const captured = await savedAnswer(replayCase, join(entry, "captured", `${replayCase.id}.json`));
+      const capture = typeof captured === "string" ? null : captured.decisions;
       if (typeof captured === "string") failures.push(`${replayCase.id}: capture ${captured}`);
       const vsCapture = capture ? diffDecisions(capture, replay) : null;
       if (vsCapture?.length) failures.push(`${replayCase.id}: replay differs from capture (${vsCapture.length})`);
@@ -209,9 +237,9 @@ export async function runEntry(entry: string, options: Options): Promise<number>
       }
       if (evidence?.file !== undefined) {
         kind = "rows";
-        const saved = await savedDecisions(replayCase, evidence.file);
+        const saved = await savedAnswer(replayCase, evidence.file);
         if (typeof saved === "string") failures.push(`${replayCase.id}: recorded evidence ${saved}`);
-        else { recorded = saved; vsRecorded = diffDecisions(saved, replay); }
+        else { recorded = saved.decisions; vsRecorded = diffDecisions(saved.decisions, replay); }
         if (vsRecorded?.length) failures.push(`${replayCase.id}: replay differs from recorded rows (${vsRecorded.length})`);
       }
       if (evidence?.counts !== undefined) {

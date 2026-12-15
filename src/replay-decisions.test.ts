@@ -9,11 +9,12 @@ import {
   diffCounts,
   diffDecisions,
   dryRunProblem,
-  normalizeDecisions,
-  payloadProblems,
+  normalizeDecisions as normalizeRoute,
 } from "../scripts/replay/decisions.js";
+import { routeFor, validateRoute } from "../scripts/replay/routes.js";
 import { assertCaseIds, assertGitPrivate, assertNoSymlinks, assertWritableOutputs, resolveArgs } from "../scripts/replay/corpus.js";
-import { refusedWrites, savedDecisions } from "../scripts/replay/run.js";
+import { refusedWrites, savedAnswer } from "../scripts/replay/run.js";
+import { remapHiddenGranularWorkflowResult } from "./workflow-response.js";
 import { camtResultRow, renderCamtImportPayload, renderCamtImportSlim, type CamtImportRenderData } from "./camt/presenter.js";
 import type { CamtCreateDescriptor, CamtImportProjection, CamtSkippedRow } from "./camt/types.js";
 import { projectWiseCommand } from "./wise/command-presentation.js";
@@ -30,12 +31,26 @@ import { parseMcpResponse, toMcpJson } from "./mcp-json.js";
 // Replay decision normalisation (scripts/replay) against the real presenters'
 // output: SYNTHETIC data only. Each changed decision must produce a diff.
 
+/** The route a case with this tool and mode requests (CAMT cases ask for detail "full"). */
+const routeOf = (tool: string, mode: string | undefined) => {
+  const route = routeFor(tool, { ...(mode !== undefined ? { mode } : {}), detail: "full" });
+  if (!route) throw new Error(`no route for ${tool} ${mode ?? ""}`);
+  return route;
+};
+/** Route-schema problems of a payload (empty = accepted). */
+const payloadProblems = (tool: string, mode: string | undefined, payload: unknown): string[] => {
+  const valid = validateRoute(routeOf(tool, mode), payload);
+  return valid.ok ? [] : valid.problems;
+};
+const normalizeDecisions = (tool: string, mode: string | undefined, isError: boolean, payload: unknown) => normalizeRoute(routeOf(tool, mode), isError, payload);
+
 /** The payload as the replay session sees it: JSON text, parsed and desandboxed. */
 const wire = (payload: unknown): unknown => desandboxAllStrings(parseMcpResponse(toMcpJson(payload)));
 
 /** process_camt053 mode dry_run around the delegated import_camt053 payload (src/tools/camt-import.ts). */
 const camtWrapper = (result: unknown) => ({
-  recommended_entry_point: "process_camt053", mode: "dry_run", delegated_tool: "import_camt053", delegated_args: { execute: false, detail: "full" }, result,
+  recommended_entry_point: "process_camt053", mode: "dry_run", delegated_tool: "import_camt053", delegated_args: { execute: false, detail: "full" },
+  result: remapHiddenGranularWorkflowResult(result as Record<string, unknown>),
 });
 /** reconcile_bank_transactions around its delegate's payload (src/tools/bank-reconciliation.ts). */
 const reconWrapper = (mode: "dry_run_auto_confirm" | "inter_account_dry_run", result: unknown) => ({
@@ -71,7 +86,6 @@ const duplicateOf = (id: number): CamtSkippedRow => ({
 /** The full CAMT envelope as the replay session sees it, shape-checked, and its decisions. */
 function camtFull(data: CamtImportRenderData) {
   const payload = wire(camtWrapper(renderCamtImportPayload({ ...data, mode: "DRY_RUN" })));
-  expect(payloadProblems("process_camt053", "dry_run", payload)).toEqual([]);
   return normalizeDecisions("process_camt053", "dry_run", false, payload);
 }
 
@@ -90,7 +104,11 @@ describe("CAMT decisions keep the duplicate and journal ids (M2)", () => {
   it("the compact envelope, which drops a proven journal match, fails the shape check and its case is refused", () => {
     const matched = { ...duplicateOf(7), journal_ids: [7] };
     const slim = wire(camtWrapper(renderCamtImportSlim({ ...camtData([matched]), mode: "DRY_RUN" })));
-    expect(payloadProblems("process_camt053", "dry_run", slim)).toEqual([expect.stringMatching(/execution\.skipped missing.*detail="full"/)]);
+    expect(payloadProblems("process_camt053", "dry_run", slim)).toEqual(expect.arrayContaining([
+      "process_camt053/dry_run: result.execution.skipped: Invalid input: expected array, received undefined",
+    ]));
+    expect(routeFor("process_camt053", { mode: "dry_run" })).toBeNull();
+    expect(routeFor("import_camt053", { detail: "compact" })).toBeNull();
     expect(dryRunProblem("process_camt053", { mode: "dry_run" })).toMatch(/detail must be "full"/);
     expect(dryRunProblem("import_camt053", { detail: "compact" })).toMatch(/detail must be "full"/);
     // Full detail keeps the journal id: journal 7 → 8 is a difference.
@@ -152,7 +170,6 @@ describe("Wise confirmations compare allocations and the counterparty dimension 
     const summary = { created: 1, skipped: 0, needs_review: 0, error_count: 0 };
     const payload = wire({ mode: "DRY_RUN", summary, skipped_details: [], results: [],
       execution: { mode: "DRY_RUN", summary, results: [], skipped: [], errors: [], needs_review: [], commands: [projectWiseCommand(command)] } });
-    expect(payloadProblems("import_wise_transactions", undefined, payload)).toEqual([]);
     return normalizeDecisions("import_wise_transactions", undefined, false, payload);
   }
 
@@ -177,7 +194,6 @@ describe("Wise decisions keep grouped skip records (M2)", () => {
   it("TRANSFER-2 matched to transaction 7 instead of 8 is a row difference", () => {
     const seven = normalizeDecisions("import_wise_transactions", undefined, false, wisePayload(7));
     const eight = normalizeDecisions("import_wise_transactions", undefined, false, wisePayload(8));
-    expect(payloadProblems("import_wise_transactions", undefined, wisePayload(7))).toEqual([]);
     expect(seven.skips).toEqual(["TRANSFER-2 :: Already imported as transaction (see records) → 7"]);
     expect(diffDecisions(seven, eight)).toEqual([
       "- skip TRANSFER-2 :: Already imported as transaction (see records) → 7",
@@ -243,7 +259,6 @@ function exactProjection(extra: Partial<ExactMatchProjection>): ExactMatchProjec
 describe("exact-match and Lightyear decisions classify by status (M3)", () => {
   const exact = (projection: ExactMatchProjection) => {
     const payload = wire(reconWrapper("dry_run_auto_confirm", renderExactMatchPayload({ mode: "DRY_RUN", projection, planHandle: "P" })));
-    expect(payloadProblems("reconcile_bank_transactions", "dry_run_auto_confirm", payload)).toEqual([]);
     return normalizeDecisions("reconcile_bank_transactions", "dry_run_auto_confirm", false, payload);
   };
 
@@ -302,7 +317,7 @@ describe("cases must be explicit dry runs and payloads must have the dry-run sha
   it("an unrelated or executed answer fails the shape check instead of normalising to zeros", () => {
     expect(payloadProblems("process_camt053", "dry_run", { mode: "parse", entries: [] }).length).toBeGreaterThan(0);
     const executed = wire(camtWrapper(renderCamtImportPayload({ ...camtData([duplicateOf(7)]), mode: "EXECUTED" })));
-    expect(payloadProblems("process_camt053", "dry_run", executed)).toContain("mode is \"EXECUTED\", not DRY_RUN");
+    expect(payloadProblems("process_camt053", "dry_run", executed)).toContain("process_camt053/dry_run: result.mode: Invalid input: expected \"DRY_RUN\"");
     const dry = wire(camtWrapper(renderCamtImportPayload({ ...camtData([duplicateOf(7)]), mode: "DRY_RUN" })));
     expect(payloadProblems("process_camt053", "dry_run", dry)).toEqual([]);
   });
@@ -326,7 +341,7 @@ describe("cases must be explicit dry runs and payloads must have the dry-run sha
       result: { summary: Record<string, number> };
     };
     payload.result.summary.journal_review_count = 1;
-    expect(payloadProblems("process_camt053", "dry_run", payload)).toEqual([expect.stringMatching(/journal_review_count 1 ≠ 0 listed reviews/)]);
+    expect(payloadProblems("process_camt053", "dry_run", payload)).toEqual([expect.stringMatching(/summary\.journal_review_count 1 ≠ 0 listed/)]);
   });
 
   it("a refused non-GET is an attempted write unless it is the EMTA identity lookup", () => {
@@ -349,27 +364,27 @@ describe("Astra round 3: replay route, evidence and held-row checks (M4)", () =>
     const wrong = wire(reconWrapper("inter_account_dry_run", buildInterAccountPayload({ mode: "DRY_RUN", match: pairOf500, planHandle: "P" })));
     const problems = payloadProblems("reconcile_bank_transactions", "dry_run_auto_confirm", wrong);
     expect(problems).toEqual(expect.arrayContaining([
-      "wrapper mode is \"inter_account_dry_run\", not dry_run_auto_confirm",
-      "delegated_tool is \"reconcile_inter_account_transfers\", not auto_confirm_exact_matches",
-      "summary counts missing",
+      "reconcile_bank_transactions/dry_run_auto_confirm: mode: Invalid input: expected \"dry_run_auto_confirm\"",
+      "reconcile_bank_transactions/dry_run_auto_confirm: delegated_tool: Invalid input: expected \"auto_confirm_exact_matches\"",
+      expect.stringMatching(/^reconcile_bank_transactions\/dry_run_auto_confirm: result\.summary: /),
     ]));
     // The right wrapper around the wrong delegate's payload, and a granular payload in a merged case, fail too.
     const mislabelled = wire(reconWrapper("dry_run_auto_confirm", buildInterAccountPayload({ mode: "DRY_RUN", match: pairOf500, planHandle: "P" })));
-    expect(payloadProblems("reconcile_bank_transactions", "dry_run_auto_confirm", mislabelled)).toContain("summary counts missing");
+    expect(payloadProblems("reconcile_bank_transactions", "dry_run_auto_confirm", mislabelled)).toEqual(expect.arrayContaining([expect.stringMatching(/: result\.summary: /)]));
     expect(payloadProblems("reconcile_bank_transactions", "dry_run_auto_confirm", wire(exactPayload())).length).toBeGreaterThan(0);
     expect(payloadProblems("auto_confirm_exact_matches", undefined, wire(reconWrapper("dry_run_auto_confirm", exactPayload()))))
-      .toEqual(expect.arrayContaining([expect.stringMatching(/wrapper .* answered a granular case/)]));
+      .toEqual(expect.arrayContaining([expect.stringMatching(/^auto_confirm_exact_matches: \(root\): Unrecognized keys: "recommended_entry_point"/)]));
     expect(payloadProblems("reconcile_bank_transactions", "dry_run_auto_confirm", wire(reconWrapper("dry_run_auto_confirm", exactPayload())))).toEqual([]);
   });
 
-  it("a recorded file of another route fails the run's recorded evidence (savedDecisions)", async () => {
+  it("a recorded file of another route fails the run's recorded evidence (savedAnswer)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "replay-route-"));
     try {
       const file = join(dir, "recorded.json");
       writeFileSync(file, JSON.stringify({ isError: false, result: reconWrapper("inter_account_dry_run",
         buildInterAccountPayload({ mode: "DRY_RUN", match: pairOf500, planHandle: "P" })) }));
-      const saved = await savedDecisions({ id: "exact", tool: "reconcile_bank_transactions", args: { mode: "dry_run_auto_confirm" } }, file);
-      expect(saved).toEqual(expect.stringMatching(/^shape: .*delegated_tool is "reconcile_inter_account_transfers", not auto_confirm_exact_matches/));
+      const saved = await savedAnswer({ id: "exact", tool: "reconcile_bank_transactions", args: { mode: "dry_run_auto_confirm" } }, file);
+      expect(saved).toEqual(expect.stringMatching(/^shape: .*delegated_tool: Invalid input: expected "auto_confirm_exact_matches"/));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -381,14 +396,14 @@ describe("Astra round 3: replay route, evidence and held-row checks (M4)", () =>
     expect(payload.result.summary.held_new_row_count).toBe(1);
     expect(payloadProblems("process_camt053", "dry_run", payload)).toEqual([]);
     payload.result.summary.held_new_row_count = 0;
-    expect(payloadProblems("process_camt053", "dry_run", payload)).toEqual([expect.stringMatching(/held_new_row_count 0 ≠ 1 nonquiet held rows/)]);
+    expect(payloadProblems("process_camt053", "dry_run", payload)).toEqual([expect.stringMatching(/summary\.held_new_row_count 0 ≠ 1 nonquiet held rows/)]);
     // The same file as recorded evidence fails the run.
     const dir = mkdtempSync(join(tmpdir(), "replay-held-"));
     try {
       const file = join(dir, "recorded.json");
       writeFileSync(file, JSON.stringify({ isError: false, result: payload }));
-      const saved = await savedDecisions({ id: "camt", tool: "process_camt053", args: { mode: "dry_run", detail: "full" } }, file);
-      expect(saved).toEqual(expect.stringMatching(/^shape: held_new_row_count 0 ≠ 1/));
+      const saved = await savedAnswer({ id: "camt", tool: "process_camt053", args: { mode: "dry_run", detail: "full" } }, file);
+      expect(saved).toEqual(expect.stringMatching(/^shape: process_camt053\/dry_run: result\.summary\.held_new_row_count: summary\.held_new_row_count 0 ≠ 1/));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -397,7 +412,7 @@ describe("Astra round 3: replay route, evidence and held-row checks (M4)", () =>
     const quietPayload = wire(camtWrapper(renderCamtImportPayload({ ...camtData([quiet]), mode: "DRY_RUN" }))) as { result: { summary: Record<string, unknown> } };
     expect(payloadProblems("process_camt053", "dry_run", quietPayload)).toEqual([]);
     quietPayload.result.summary.held_new_row_count = 1;
-    expect(payloadProblems("process_camt053", "dry_run", quietPayload)).toEqual([expect.stringMatching(/held_new_row_count 1 ≠ 0/)]);
+    expect(payloadProblems("process_camt053", "dry_run", quietPayload)).toEqual([expect.stringMatching(/summary\.held_new_row_count 1 ≠ 0/)]);
   });
 });
 
@@ -408,7 +423,6 @@ describe("Astra round 3: replay compares confirmation amounts, Wise hold evidenc
       invoiceId: 77, invoiceNumber: "A1", invoiceClientsId: 5, confidence: 100, clientResolution: "unchanged", needsClientUpdate: false,
     } as unknown as ExactMatchProjection["confirms"][number];
     const payload = wire(reconWrapper("dry_run_auto_confirm", renderExactMatchPayload({ mode: "DRY_RUN", projection: exactProjection({ confirms: [descriptor] }), planHandle: "P" })));
-    expect(payloadProblems("reconcile_bank_transactions", "dry_run_auto_confirm", payload)).toEqual([]);
     return normalizeDecisions("reconcile_bank_transactions", "dry_run_auto_confirm", false, payload);
   };
 
@@ -425,7 +439,6 @@ describe("Astra round 3: replay compares confirmation amounts, Wise hold evidenc
     const summary = { created: 0, skipped: 0, needs_review: 1, error_count: 0 };
     const payload = wire({ mode: "DRY_RUN", summary, skipped_details: [], results: [],
       execution: { mode: "DRY_RUN", summary, results: [], skipped: [], errors: [], needs_review: [review], commands: [] } });
-    expect(payloadProblems("import_wise_transactions", undefined, payload)).toEqual([]);
     return normalizeDecisions("import_wise_transactions", undefined, false, payload);
   }
 
