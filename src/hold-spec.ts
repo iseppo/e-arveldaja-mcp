@@ -50,7 +50,7 @@ export interface ExitlessDecision {
 }
 
 const M1_OWNER_DELIVERABLE: ExitlessDecision = {
-  decision: "root-cause-2026-12-15/PLAN.md §6 criterion 4: listed for the owner at the end of milestone 1, who decides which get an exit",
+  decision: "root-cause-2026-12-15/PLAN.md section 6, criterion 4: listed for the owner at the end of milestone 1, who decides which get an exit",
 };
 
 /**
