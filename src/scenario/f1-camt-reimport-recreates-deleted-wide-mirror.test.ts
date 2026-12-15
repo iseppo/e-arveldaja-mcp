@@ -20,7 +20,7 @@ it("re-importing a CAMT file after reconcile paired a Fri → Mon transfer creat
   run.declare(
     [out, [booked(LHV_A.dimensionId)], ["would_create"]],
     // Re-import: the deleted Monday mirror is held (its journal is the Friday leg's registration), not created again.
-    [inc, [deletedMirror("own")], name => ["camt_journal_review", "camt_journal_transfer_leg_review", `journal_ids J:reg(tx:${name(out)})`, "skipped"]],
+    [inc, [deletedMirror("own")], name => ["camt_journal_review", "hold:camt_journal_transfer_leg_review", `journal_ids J:reg(tx:${name(out)})`, "skipped"]],
   );
   await run.importStatement(LHV_B, [out], { from: out.date, to: out.date }, "lhv_mcp"); // LHV MCP JSON
   const camt = await run.importStatement(LHV_A, [inc], { from: inc.date, to: inc.date }, "camt");

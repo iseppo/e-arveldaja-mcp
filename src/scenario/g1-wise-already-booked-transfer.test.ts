@@ -121,7 +121,7 @@ describe("G1 recording route: journalized_transfer_ids records the held transfer
     const { out, inc } = seed(run, "journal", LHV_A, WISE, MONDAY, 5);
     // Nothing is created on either side: the Wise row is recorded as booked by the journal, the LHV row stays held.
     run.declare(
-      [out, [], ["camt_journal_conflict", "camt_journal_review", "journal_ids J:seed1", "skipped"]],
+      [out, [], ["hold:camt_journal_conflict", "camt_journal_review", "journal_ids J:seed1", "skipped"]],
       [inc, [], ["existing_journal_id J:seed1", "record_id J:seed1", "skipped"]],
     );
     const journalId = [...run.world.ledger.journals.keys()][0]!;

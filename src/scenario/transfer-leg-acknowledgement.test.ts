@@ -51,8 +51,8 @@ const friBooked = (fri: Leg, reimported = true): [Leg, RowDeclaration[], Declare
   [fri, [booked(LHV_A.dimensionId)], reimported ? name => [`duplicate_transaction_ids tx:${name(fri)}`, "skipped"] : ["would_create"]];
 /** Held against the Friday leg's registration journal with `codes`. */
 const heldOn = (fri: Leg, ...codes: string[]): DeclaredDecision => name => [...codes, `journal_ids J:reg(tx:${name(fri)})`, "skipped"];
-const TRANSFER_LEG_HOLD = ["camt_journal_review", "camt_journal_transfer_leg_review"];
-const JOURNAL_CONFLICT = ["camt_journal_conflict", "camt_journal_review"];
+const TRANSFER_LEG_HOLD = ["camt_journal_review", "hold:camt_journal_transfer_leg_review"];
+const JOURNAL_CONFLICT = ["hold:camt_journal_conflict", "camt_journal_review"];
 
 /**
  * Fri → Mon own transfer, out on B, in on A; reconcile keeps one leg and deletes the other statement's mirror.
@@ -118,7 +118,7 @@ describe("acknowledged_transfer_legs", () => {
   it("with a new row to create, execute skips the acknowledged entry too, and the plan binds the acknowledgement", async () => {
     const rent: Leg = { id: 4, bank: LHV_A, date: "2026-01-27", amount: -120, counterparty: { name: "Landlord OÜ", iban: "EE382200221020145685" }, text: "Rent" };
     const { run, world, mon } = await reconciledWeekendPair("ack execute", "lhv_mcp", "camt", (fri, monday) => [
-      friBooked(fri, false), [monday, [deletedMirror("own")], heldOn(fri, "camt_transfer_leg_acknowledged")], [rent, [draft()], ["would_create"]],
+      friBooked(fri, false), [monday, [deletedMirror("own")], heldOn(fri, "skip:camt_transfer_leg_acknowledged")], [rent, [draft()], ["would_create"]],
     ]);
     const file = renderStatement(world, LHV_A, [mon, rent], { from: mon.date, to: rent.date }).file;
     const call = (extra: Record<string, unknown>) => world.camt({ file_path: file, accounts_dimensions_id: LHV_A.dimensionId, detail: "full", ...extra });

@@ -242,7 +242,7 @@ describe("a new same-amount transfer next to an already booked one", () => {
       [friIn, [], ["existing_journal_id J:seed1", "record_id J:seed1", "skipped"]],
       [monIn, [], ["candidate_journal_ids J:seed1", "required_acknowledgement_ids J:seed1", "skipped", "wise_transfer_journal_ambiguous"]],
       [friOut, [], ["journal_ids J:seed1", "skipped"]],
-      [monOut, [], ["camt_journal_conflict", "camt_journal_review", "journal_ids J:seed1", "skipped"]],
+      [monOut, [], ["hold:camt_journal_conflict", "camt_journal_review", "journal_ids J:seed1", "skipped"]],
     );
     run.world.ledger.seedManualJournal({ date: "2026-01-23", postings: [
       { accounts_id: 1020, accounts_dimensions_id: WISE.dimensionId, type: "D", amount: 400 },
@@ -262,8 +262,8 @@ describe("a new same-amount transfer next to an already booked one", () => {
     // Friday confirmed against LHV A, the Monday CAMT mirror deleted; the new Tuesday row is held.
     run.declare(
       [friOut, [booked(LHV_A.dimensionId)], duplicateOf(friOut)],
-      [monIn, [deletedMirror("own")], coveredByRegistrationOf(friOut, "camt_journal_review", "camt_journal_transfer_leg_review")],
-      [tueIn, [], coveredByRegistrationOf(friOut, "camt_journal_review", "camt_journal_transfer_leg_review")],
+      [monIn, [deletedMirror("own")], coveredByRegistrationOf(friOut, "camt_journal_review", "hold:camt_journal_transfer_leg_review")],
+      [tueIn, [], coveredByRegistrationOf(friOut, "camt_journal_review", "hold:camt_journal_transfer_leg_review")],
     );
     await run.importStatement(LHV_B, [friOut], period([friOut]), "lhv_mcp");
     await run.importStatement(LHV_A, [monIn], period([monIn]));
@@ -279,8 +279,8 @@ describe("a new same-amount transfer next to an already booked one", () => {
     const [, tueIn] = transfer(LHV_B, LHV_A, "2026-01-27", "2026-01-27", 500);
     run.declare(
       [friOut, [booked(LHV_A.dimensionId)], duplicateOf(friOut)],
-      [monIn, [deletedMirror("own")], coveredByRegistrationOf(friOut, "camt_journal_review", "camt_journal_transfer_leg_review")],
-      [tueIn, [], coveredByRegistrationOf(friOut, "camt_journal_conflict", "camt_journal_review")],
+      [monIn, [deletedMirror("own")], coveredByRegistrationOf(friOut, "camt_journal_review", "hold:camt_journal_transfer_leg_review")],
+      [tueIn, [], coveredByRegistrationOf(friOut, "hold:camt_journal_conflict", "camt_journal_review")],
     );
     await run.importStatement(LHV_B, [friOut], period([friOut]), "lhv_mcp");
     const camt = await run.importStatement(LHV_A, [monIn], period([monIn]));
@@ -299,9 +299,9 @@ describe("a new same-amount transfer next to an already booked one", () => {
     // Monday confirmed against LHV B, its LHV MCP mirror deleted; Tuesday held on both sides.
     run.declare(
       [monOut, [booked(LHV_B.dimensionId)], duplicateOf(monOut)],
-      [monIn, [deletedMirror()], coveredByRegistrationOf(monOut, "camt_held_row", "cross_source_ambiguous")],
-      [tueOut, [], coveredByRegistrationOf(monOut, "camt_journal_conflict", "camt_journal_review")],
-      [tueIn, [], coveredByRegistrationOf(monOut, "camt_journal_conflict", "camt_journal_review")],
+      [monIn, [deletedMirror()], coveredByRegistrationOf(monOut, "camt_held_row", "skip:cross_source_ambiguous")],
+      [tueOut, [], coveredByRegistrationOf(monOut, "hold:camt_journal_conflict", "camt_journal_review")],
+      [tueIn, [], coveredByRegistrationOf(monOut, "hold:camt_journal_conflict", "camt_journal_review")],
     );
     await run.importStatement(LHV_A, [monOut], period([monOut]));
     await run.importStatement(LHV_B, [monIn], period([monIn]), "lhv_mcp");

@@ -374,7 +374,8 @@ export interface MovementSummary {
   rows: RowSummary[];
   /**
    * What the last dry run of the leg's own import (CAMT/LHV or Wise) said
-   * about it: every review/skip code, status and action of the rows naming it,
+   * about it: every code, status and action of the rows naming it (a
+   * review_code as `hold:<code>`, a skip_code as `skip:<code>`),
    * `skipped` when one sits in a skipped list,
    * and `<key> <tx|J>` for each transaction or journal they name
    * (duplicate_transaction_ids, journal_ids, record_id, …). [] when none named it.
@@ -467,7 +468,9 @@ function collectDecisions(value: unknown, names: Names, into: Map<string, Set<st
   if (value === null || typeof value !== "object") return;
   const object = value as Record<string, unknown>;
   const legs = legsNamedBy(object, names);
-  const decisions = DECISION_KEYS.map(key => object[key]).filter((code): code is string => typeof code === "string");
+  // A hold and a skip with the same code are different decisions: review_code reads `hold:<code>`, skip_code `skip:<code>`.
+  const decisions = DECISION_KEYS.filter(key => typeof object[key] === "string")
+    .map(key => key === "review_code" ? `hold:${String(object[key])}` : key === "skip_code" ? `skip:${String(object[key])}` : String(object[key]));
   if (underSkipped) decisions.push("skipped");
   // Every transaction or journal the row names (duplicate_transaction_ids, journal_ids, record_id, …).
   for (const [key, field] of Object.entries(object)) {
@@ -725,6 +728,23 @@ function factMutants(rec: ScenarioRecording): CheckerMutant[] {
         return { ...rec, calls: rec.calls.map((other, index) => index === callIndex ? { ...other, response } : other) };
       },
     });
+    // Every report of one leg dropped from this answer (its hold or skip lost entirely).
+    for (const leg of names.legNames) {
+      const listed = sites.filter(path => typeof path[path.length - 1] === "number" &&
+        legsNamedBy(lookup(call.response, path) as Record<string, unknown>, names).includes(leg));
+      if (listed.length < 2) continue;
+      out.push(mutant("drop-hold", `${call.label}: every report of ${leg} dropped`, response => {
+        const removed: Array<{ list: unknown[]; at: number; item: unknown }> = [];
+        // Deepest and last first, so earlier indices stay valid; nested sites inside a removed one are skipped.
+        for (const path of [...listed].reverse()) {
+          const list = lookup(response, path.slice(0, -1)) as unknown[] | undefined;
+          const at = path[path.length - 1] as number;
+          if (!Array.isArray(list) || at >= list.length) continue;
+          removed.push({ list, at, item: list.splice(at, 1)[0] });
+        }
+        return () => { for (const { list, at, item } of removed.reverse()) list.splice(at, 0, item); };
+      }));
+    }
     for (const path of sites) {
       const site = lookup(call.response, path) as Record<string, unknown>;
       const where = `${call.label} ${path.join(".")}`;
