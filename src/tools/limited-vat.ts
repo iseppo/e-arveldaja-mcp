@@ -647,7 +647,7 @@ function monthFingerprint(build: MonthBuild): string {
     included: computation.included as unknown as PlanData,
     suppliers,
     payments,
-    kmd: kmdFigures(build.month, computation.included) as unknown as PlanData,
+    kmd: kmdFigures(build.month, computation.included, computation.reviews.length) as unknown as PlanData,
     review_details: computation.reviews.map(review => `${review.code}:${review.invoice_id}:${review.clients_id}:${review.service_date}`),
     month: build.month,
     effective_from: build.effectiveFrom,
@@ -698,7 +698,7 @@ function monthPayload(build: MonthBuild, status: LimitedVatMonthPayload["status"
       ? { proposed_journal: { document_number: documentNumber, title: journalTitle(month, documentNumber), effective_date: to, postings: build.postings } }
       : {}),
     supplier_classifications_to_save: build.proposed,
-    kmd: kmdFigures(month, build.computation.included),
+    kmd: kmdFigures(month, build.computation.included, build.computation.reviews.length),
     payment_deadline: paymentDeadline(month),
     notes: [
       ...build.notes,

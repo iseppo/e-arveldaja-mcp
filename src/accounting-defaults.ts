@@ -58,16 +58,18 @@ export const EMTA_PREPAYMENT_ACCOUNT = 1516;
  * Share capital (Osakapital või aktsiakapital nimiväärtuses), e-arveldaja
  * standard chart 2900. Name-resolved first. (NOT 3000 "Põhivara müügi
  * vahekonto" — the old default pointed at the fixed-asset-sale clearing account,
- * which would make the ÄS § 157(2) net-assets legality check read the wrong
+ * which would make the ÄS § 157 lg 3 net-assets legality check read the wrong
  * balance.)
  */
 export const SHARE_CAPITAL_ACCOUNT = 2900;
 
 /**
  * Statutory reserve capital (Kohustuslik reservkapital), standard chart 2940 —
- * an ÄS § 157(2) restricted reserve. Name-resolved first.
+ * an ÄS § 157 lg 3 restricted reserve. Name-resolved first.
  */
 export const RESERVE_CAPITAL_ACCOUNT = 2940;
+/** Standard-chart share premium (Ülekurss); non-distributable (ÄS § 155 lg 2 / § 225 lg 2). */
+export const SHARE_PREMIUM_ACCOUNT = 2920;
 
 /** Current year profit/loss (Aruandeaasta kasum/kahjum) */
 export const CURRENT_YEAR_PROFIT_ACCOUNT = 2970;

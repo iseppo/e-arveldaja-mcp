@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 235343,
+    "toolsListBytes": 235562,
     "descriptionsBytes": 36611,
-    "inputSchemasBytes": 162224,
+    "inputSchemasBytes": 162443,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10060
@@ -4659,7 +4659,7 @@
             "type": "string"
           },
           "force": {
-            "description": "Book even if the ÄS § 157 lg 1 or lg 2 amount check fails (only alongside e.g. a capital reduction). Never overrides a hold (approved-report mismatch, unverified amounts, history or draft holds, invalid targets) or a ledger-imbalance block. Default false.",
+            "description": "Book even if the ÄS § 157 lg 1 or lg 3 amount check fails (only alongside e.g. a capital reduction). Never overrides a hold (approved-report mismatch, unverified amounts, history or draft holds, invalid targets) or a ledger-imbalance block. Default false.",
             "type": "boolean"
           },
           "income_tax_expense_account": {
@@ -4679,7 +4679,7 @@
             "type": "string"
           },
           "restricted_reserve_accounts": {
-            "description": "Accounts whose balances ÄS §157(2) makes non-distributable (net assets must stay above share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed; only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK).",
+            "description": "Accounts whose balances ÄS § 157 lg 3 makes non-distributable (net assets must stay above share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed, PLUS share-premium accounts ('Ülekurss' / 'Share premium', equity) and the standard 2920 when it is an equity account (share premium may only cover losses or fund a bonus issue, ÄS § 155 lg 2 / § 225 lg 2); only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK).",
             "items": {
               "maximum": 9007199254740991,
               "minimum": -9007199254740991,
@@ -4701,7 +4701,7 @@
             "type": "array"
           },
           "share_capital_account": {
-            "description": "Share capital account for ÄS §157 net-assets check (default: auto-detect 'Osakapital', standard 2900). Must carry the share-capital name or be 2900",
+            "description": "Share capital account for ÄS §157 lg 3 net-assets check (default: auto-detect 'Osakapital', standard 2900). Must carry the share-capital name or be 2900",
             "type": "number"
           },
           "shareholder_client_id": {

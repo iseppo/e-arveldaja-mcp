@@ -292,7 +292,7 @@ describe("buildTaxRulesReference", () => {
 
     const distributionCodes = ref.profit_distribution_rules.map(r => r.code);
     expect(distributionCodes).toEqual(
-      expect.arrayContaining(["ÄS § 157 lg 1", "ÄS § 157 lg 2", "TuMS § 50"]),
+      expect.arrayContaining(["ÄS § 157 lg 1", "ÄS § 157 lg 3", "TuMS § 50"]),
     );
     // The core answer the agent must be able to give: the whole retained-
     // earnings balance is distributable as NET dividend; the tax comes on top.

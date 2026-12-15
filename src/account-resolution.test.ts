@@ -65,7 +65,7 @@ describe("findAccountByName / resolveAccountByName", () => {
 
 });
 
-describe("resolveRestrictedReserveAccounts (§157(2) statutory reserve floor)", () => {
+describe("resolveRestrictedReserveAccounts (§ 157 lg 3 statutory reserve floor)", () => {
   it("returns the single standard reserve account", () => {
     expect(resolveRestrictedReserveAccounts(STANDARD_CHART)).toEqual([2940]);
   });
@@ -89,7 +89,7 @@ describe("resolveRestrictedReserveAccounts (§157(2) statutory reserve floor)", 
   it("always unions in 2940 so a funded-but-renamed 2940 is not missed behind an empty legacy exact-name account", () => {
     // Composed fallback hole: an empty legacy 2930 keeps the exact statutory name,
     // while the funded reserve on 2940 was renamed to a synonym. Matching by name
-    // alone would return only [2930] and understate the §157(2) floor — permitting
+    // alone would return only [2930] and understate the § 157 lg 3 floor — permitting
     // an unlawful dividend. 2940 must always be read so its balance counts.
     const chart = [
       acct(2930, "Kohustuslik reservkapital", false), // empty legacy, still exact-named
@@ -101,6 +101,24 @@ describe("resolveRestrictedReserveAccounts (§157(2) statutory reserve floor)", 
   it("falls back to the standard 2940 number when none match by name (renamed)", () => {
     expect(resolveRestrictedReserveAccounts([acct(2940, "Seadusjärgne reserv")])).toEqual([2940]);
     expect(resolveRestrictedReserveAccounts([])).toEqual([2940]);
+  });
+});
+
+describe("resolveRestrictedReserveAccounts: share premium (ÄS § 155 lg 2 / § 225 lg 2)", () => {
+  const equity = (id: number, name: string) => ({ ...acct(id, name), account_type_est: "Omakapital" }) as Account;
+
+  it("includes an Omakapital account named 'Ülekurss' (or 'Share premium') by name", () => {
+    expect(resolveRestrictedReserveAccounts([equity(2999, "Ülekurss"), acct(2940, "Kohustuslik reservkapital")]).sort()).toEqual([2940, 2999]);
+    expect(resolveRestrictedReserveAccounts([equity(2998, "Share premium")]).sort()).toEqual([2940, 2998]);
+  });
+
+  it("includes the standard 2920 when the chart has it as Omakapital, whatever its name", () => {
+    expect(resolveRestrictedReserveAccounts([equity(2920, "Emissioonikasum")]).sort()).toEqual([2920, 2940]);
+  });
+
+  it("ignores 2920 when absent or not Omakapital, and non-equity accounts named Ülekurss", () => {
+    expect(resolveRestrictedReserveAccounts([acct(2920, "Ülekurss")])).toEqual([2940]);
+    expect(resolveRestrictedReserveAccounts(STANDARD_CHART)).toEqual([2940]);
   });
 });
 

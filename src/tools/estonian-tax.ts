@@ -826,10 +826,10 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       dividend_payable_account: z.number().optional().describe("Dividend payable account (default: auto-detect 'Dividendivõlad', standard 2650)"),
       tax_payable_account: z.number().optional().describe("Dividend income-tax payable (liability) account (default: auto-detect 'Dividenditulumaksu võlg', standard 2656)"),
       income_tax_expense_account: z.number().optional().describe("Income-tax expense account debited with the CIT — the P&L 'Tulumaks' line, Kulud 8900–8999 (default: lowest active such account, else 8900)"),
-      share_capital_account: z.number().optional().describe("Share capital account for ÄS §157 net-assets check (default: auto-detect 'Osakapital', standard 2900). Must carry the share-capital name or be 2900"),
-      restricted_reserve_accounts: z.array(z.number().int()).optional().describe("Accounts whose balances ÄS §157(2) makes non-distributable (net assets must stay above share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed; only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK)."),
+      share_capital_account: z.number().optional().describe("Share capital account for ÄS §157 lg 3 net-assets check (default: auto-detect 'Osakapital', standard 2900). Must carry the share-capital name or be 2900"),
+      restricted_reserve_accounts: z.array(z.number().int()).optional().describe("Accounts whose balances ÄS § 157 lg 3 makes non-distributable (net assets must stay above share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed, PLUS share-premium accounts ('Ülekurss' / 'Share premium', equity) and the standard 2920 when it is an equity account (share premium may only cover losses or fund a bonus issue, ÄS § 155 lg 2 / § 225 lg 2); only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK)."),
       separate_from_journal_ids: z.array(z.number().int()).optional().describe("Only after the owner confirmed this is a separate distribution: the journal ids listed by possible_existing_dividend_journal, exactly."),
-      force: z.boolean().optional().describe("Book even if the ÄS § 157 lg 1 or lg 2 amount check fails (only alongside e.g. a capital reduction). Never overrides a hold (approved-report mismatch, unverified amounts, history or draft holds, invalid targets) or a ledger-imbalance block. Default false."),
+      force: z.boolean().optional().describe("Book even if the ÄS § 157 lg 1 or lg 3 amount check fails (only alongside e.g. a capital reduction). Never overrides a hold (approved-report mismatch, unverified amounts, history or draft holds, invalid targets) or a ledger-imbalance block. Default false."),
       dry_run: z.boolean().optional().describe("Preview calculation, legality checks, and postings without creating a journal (default true). Set false only after the user explicitly approves the previewed journal."),
       plan_handle: z.string().optional().describe("Required with dry_run=false: single-use handle from the approved preview, with the same inputs"),
     },
@@ -905,7 +905,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // caller's company actually uses (auto-detects the 8900-series "Tulumaks"
       // account) rather than assuming a fixed number.
       const incomeTaxExpenseAccount = resolveIncomeTaxExpenseAccount(accounts, income_tax_expense_account);
-      // Restricted reserves for the §157(2) floor. An explicit override is
+      // Restricted reserves for the § 157 lg 3 floor. An explicit override is
       // deduped and validated up front, so a mistyped or absent reserve account
       // errors rather than silently reading a 0 balance and LOWERING the floor —
       // which could let an unlawful dividend through. The default path
@@ -950,7 +950,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       }
       const accountErrors: string[] = [];
       // Explicit reserve overrides are only READ (their balance raises the
-      // § 157 lg 2 floor), never posted to — so validate existence only. A
+      // § 157 lg 3 floor), never posted to — so validate existence only. A
       // funded-but-deactivated statutory reserve must still be accepted, exactly
       // as the auto-detect path includes inactive "Kohustuslik reservkapital".
       if (restricted_reserve_accounts) {
@@ -1036,7 +1036,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // reduction of retained earnings, so it debits the income-tax-expense
       // account. Credits go to dividend payable and the tax liability. Net
       // assets still fall by the full gross (both a dividend payable and a tax
-      // liability arise), which is why the § 157 lg 2 net-assets check below is
+      // liability arise), which is why the § 157 lg 3 net-assets check below is
       // gross-based — while the § 157 lg 1 ceiling is net-based, since the tax
       // is not part of the distribution.
       const postings = [
@@ -1149,7 +1149,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         // checks. Load API journals including INITIAL exactly once here;
         // both checks compute account-level equity with no
         // client filter, so the opening balance correctly feeds the lg1 ceiling
-        // and the lg2 net-assets floor.
+        // and the lg 3 net-assets floor.
         const { opening, journals: allJournals } = await loadJournalsWithOpeningBalance(api);
 
         // e-arveldaja's own close titles name the financial year. They are read
@@ -1465,7 +1465,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           ...(maxNetDividendValue === 0 && { no_positive_capacity: true }),
           note:
             "Largest lawful NET dividend in whole cents: net ≤ lg 1 distributable profit (approved report − distributions since) and " +
-            `net + CIT (${citRate.formatted}, rounded as booked) ≤ net assets − § 157 lg 2 floor − commitments.`,
+            `net + CIT (${citRate.formatted}, rounded as booked) ≤ net assets − § 157 lg 3 floor − commitments.`,
         };
         const retainedEarningsCheck = {
           account: retainedAccount,
@@ -1488,7 +1488,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
 
         if (lg2.commitments !== 0) {
           warnings.push(
-            `Unconfirmed or later-dated journals reserve ${lg2.commitments} EUR of the § 157 lg 2 headroom: ` +
+            `Unconfirmed or later-dated journals reserve ${lg2.commitments} EUR of the § 157 lg 3 headroom: ` +
             `${lg2.commitment_journals.map(c => `journal ${c.journal_id}${c.document_number ? ` (${c.document_number})` : ""} ${c.reserved} EUR`).join(", ")}.`
           );
         }
@@ -1503,7 +1503,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         // share capital. The floor is keyed on the BOOKED BALANCE.
         if (restricted_reserve_accounts === undefined && restrictedReserveFloor > 0) {
           warnings.push(
-            `ÄS § 157(2) restricted-reserve floor applied: reservkapital ` +
+            `ÄS § 157 lg 3 restricted-reserve floor applied: reservkapital ` +
             `${lg2.restricted_reserve_accounts.map(r => `${r.account} (${r.balance} EUR)`).join(", ")} ` +
             `raises the minimum net-assets floor to ${legalCapitalFloor} EUR ` +
             `(share capital ${shareCapitalFloor} + reserves ${restrictedReserveFloor}). ` +
@@ -1546,7 +1546,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
                   ? `Both retained-earnings and § 157 net-assets clauses fail (max lawful net dividend: ${maxNetDividendValue} EUR). Reduce the dividend, register a capital reduction first, or set force=true to override (unlawful absent additional action).`
                   : retainedShortfall
                     ? `Net dividend exceeds distributable profit (ÄS § 157 lg 1). Max lawful net dividend: ${maxNetDividendValue} EUR. Set force=true to create the journal anyway.`
-                    : `Distribution would push net assets below the ÄS § 157 lg 2 floor (share capital + restricted reserves; the check is gross-based because the CIT liability also reduces net assets). Max lawful net dividend: ${maxNetDividendValue} EUR. Reduce the dividend, register a capital reduction first, or set force=true to override (unlawful absent additional action).`,
+                    : `Distribution would push net assets below the ÄS § 157 lg 3 (OÜ) / § 278 (AS) floor (share capital + restricted reserves; the check is gross-based because the CIT liability also reduces net assets). Max lawful net dividend: ${maxNetDividendValue} EUR. Reduce the dividend, register a capital reduction first, or set force=true to override (unlawful absent additional action).`,
           });
         }
 

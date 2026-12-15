@@ -443,11 +443,11 @@ export const PROFIT_DISTRIBUTION_RULES: readonly TaxRuleReference[] = [
     basis: "ÄS § 157 lg 1",
   },
   {
-    code: "ÄS § 157 lg 2",
+    code: "ÄS § 157 lg 3",
     title: "Netovara piir — osakapital + mittejaotatavad reservid",
     summary:
       "Väljamakset ei tohi teha, kui netovara on või jääks väiksemaks osakapitali ja seaduse/põhikirja järgi mittejaotatavate reservide (nt reservkapital) kogusummast. Kontroll on brutopõhine: väljamaksega tekib ka tulumaksukohustus, seega netovara väheneb neto + maksu võrra.",
-    basis: "ÄS § 157 lg 2",
+    basis: "ÄS § 157 lg 3; ÄS § 278 (AS)",
   },
   {
     code: "TuMS § 50",
