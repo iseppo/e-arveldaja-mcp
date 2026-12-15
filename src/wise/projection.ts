@@ -735,8 +735,10 @@ function untaggedRowNamesWiseRow(row: WiseRow, tx: Transaction): boolean {
   const idNumber = row.id.match(/-(\d{6,})$/)?.[1];
   const ref = normalizeReference(tx.ref_number);
   const refIsIdNumber = idNumber !== undefined && textTokens(ref).includes(idNumber);
+  // The row's reference as read, or as stored (owner-reviewed marker removed).
   if (ref !== "" && !refIsIdNumber &&
-    ref.toUpperCase() !== normalizeReference(row.reference).toUpperCase()) return false;
+    ![row.reference, withoutReviewedMarker(row.reference ?? "")].some(reference =>
+      ref.toUpperCase() === normalizeReference(reference).toUpperCase())) return false;
   if (refIsIdNumber || (idNumber !== undefined && textTokens(tx.description).includes(idNumber))) return true;
   return storedRowNamesWiseCounterparty(row, tx);
 }
@@ -1198,15 +1200,22 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       }
     } else {
       const clientResolution = clientResolutions?.get(row);
+      // The CSV Reference is statement free text: it loses any owner-reviewed
+      // marker like the name and category do. An over-cap reference is woven
+      // into the description here, as the write boundary would, so the preview
+      // shows the description that is stored.
+      const refNumber = withoutReviewedMarker(row.reference ?? "") || undefined;
+      const canonicalRef = canonicalRefNumber(refNumber);
+      const storedDesc = canonicalRef.truncated && canonicalRef.full ? weaveFullRefIntoDescription(desc, canonicalRef.full) : desc;
       const createPayload: TransactionCreatePayload = {
         accounts_dimensions_id,
         type,
         amount,
         cl_currencies_id: transactionCurrency,
         date,
-        description: desc,
+        description: storedDesc,
         bank_account_name: bankAccountName,
-        ref_number: row.reference || undefined,
+        ref_number: refNumber,
         ...(clientResolution?.clients_id !== undefined ? { clients_id: clientResolution.clients_id } : {}),
       };
       commands.push({
@@ -1239,7 +1248,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         type,
         source_direction: sourceDirection,
         amount,
-        description: desc,
+        description: storedDesc,
         status: "would_create",
         source_row: row,
         ...(counterpartDecision?.counterpartBasis !== undefined && counterpartDecision.targetDimensionId !== undefined

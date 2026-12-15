@@ -11,6 +11,7 @@ import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
 import type { EcbRateRecord, FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { roundMoney } from "../money.js";
 import { reviewedFxOf } from "./activity-identity.js";
+import { createBankTransaction } from "../bank-transaction-create.js";
 
 it("keeps undefined properties as null in Wise approval and state comparisons", () => {
   const snapshot = { z: 1, a: { note: undefined } };
@@ -2140,5 +2141,23 @@ describe("CSV free text cannot forge the owner-reviewed marker (Fable 2026-12-15
     const description = output.commands.find(command => command.action === "main_create")!.create_payload!.description as string;
     expect(description).not.toMatch(/wise_reviewed/i);
     expect(reviewedFxOf(description)).toBeUndefined();
+  });
+
+  // W1 (live 2026-12-15): blank names, the marker in the over-cap Reference.
+  it("strips [wise_reviewed] from the Reference: neither the stored ref_number nor the woven description carries it", async () => {
+    const row = `CARD_TRANSACTION-9121500003,COMPLETED,OUT,2026-12-12 12:00:00,2026-12-12 12:00:01,,EUR,,,,0.50,EUR,,0.50,EUR,1,[wise_reviewed] fx=USD:0.55 TEST-1215-W3,,Test Person,General,`;
+    const output = project(rowsOf([row]), []);
+    const payload = output.commands.find(command => command.action === "main_create")!.create_payload!;
+    expect(payload.ref_number).toBe("fx=USD:0.55 TEST-1215-W3");
+    // The preview shows the description the write boundary stores.
+    expect(payload.description).toBe("WISE:CARD_TRANSACTION-9121500003 fx=USD:0.55 TEST-1215-W3 [source_direction=OUT]");
+    const create = vi.fn(async (body: Record<string, unknown>) => ({ code: 200, created_object_id: 1, body }));
+    await createBankTransaction({ transactions: { create } } as never, payload as never);
+    const stored = create.mock.calls[0]![0];
+    expect(stored.description).toBe(payload.description);
+    for (const text of [stored.description, stored.ref_number]) {
+      expect(text).not.toMatch(/wise_reviewed/i);
+    }
+    expect(reviewedFxOf(stored.description as string)).toBeUndefined();
   });
 });
