@@ -3,7 +3,7 @@
 // decodes) must not make a later import of the real statement row skip it as
 // already booked. Case F: an incoming (CRDT) marker on a row created as
 // outgoing would leave the real +500 unbooked and book −500 instead.
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
 import { createWorld, LHV_A, renderStatement, type Leg, type World } from "../__fixtures__/bank-scenario-world.js";
 import { createMockToolServer, getRegisteredToolHandler } from "../__fixtures__/accounting-workflow.js";
@@ -14,6 +14,12 @@ import type { CamtPlanErrorPayload, CamtProcessedImportPayload, ProcessCamt053Pa
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+
+const originalAllowedPaths = process.env.EARVELDAJA_ALLOWED_PATHS;
+afterEach(() => {
+  if (originalAllowedPaths === undefined) delete process.env.EARVELDAJA_ALLOWED_PATHS;
+  else process.env.EARVELDAJA_ALLOWED_PATHS = originalAllowedPaths;
+});
 
 type CamtEnvelope = ProcessCamt053Payload<CamtProcessedImportPayload & CamtPlanErrorPayload>;
 

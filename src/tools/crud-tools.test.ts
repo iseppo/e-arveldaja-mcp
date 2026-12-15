@@ -14,7 +14,7 @@ import {
   validateUpdateFields,
 } from "./crud-tools.js";
 import { registerPurchaseInvoiceTools } from "./crud/purchase-invoices.js";
-import { stripImporterMarkers } from "./crud/transactions.js";
+import { buildTransactionMetadataUpdate, stripImporterMarkers } from "./crud/transactions.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import type { UpdateClientPayload } from "./crud/clients.js";
 import type { BatchConfirmJournalsPayload } from "./crud/journals.js";
@@ -3091,6 +3091,34 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
       expect((create.mock.calls[0]![0] as { description: string }).description).toBe("X");
     });
 
+    it.each([
+      ["camt after \\n", `Arve 17 padding padding x\n${signedCrdt}`],
+      ["camt after &#10;", `Arve 17 padding padding x&#10;${signedCrdt}`],
+      ["Wise direction", `${"x".repeat(21)} [source_direction=IN]`],
+      ["Wise direction, mixed case", `${"x".repeat(21)} [SOURCE_DIRECTION=in]`],
+      ["bare line break", "Arve 17 padding padding\nmore"],
+      ["entity line break", "Arve 17 padding padding&#10;more"],
+    ])("refuses a ref_number carrying importer-marker text (%s)", async (_label, ref) => {
+      const create = vi.fn().mockResolvedValue({ created_object_id: 9 });
+      const { handler } = getCrudToolHarness("create_transaction", { transactions: { create } });
+      const refused = await handler({ accounts_dimensions_id: 1, type: "C", amount: 500, date: "2026-03-02", ref_number: ref }) as Result;
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0]!.text).toContain("invalid_ref_number");
+      expect(create).not.toHaveBeenCalled();
+    });
+
+    it("decodes before the Wise marker too, and reads a marker hidden behind another on its own", async () => {
+      const create = vi.fn().mockResolvedValue({ created_object_id: 9 });
+      const { handler } = getCrudToolHarness("create_transaction", { transactions: { create } });
+      await handler({ accounts_dimensions_id: 1, type: "D", amount: 5, date: "2026-03-02", description: "WISE:TRANSFER-1 foo [source_direction=IN]&#10;" });
+      expect((create.mock.calls[0]![0] as { description: string }).description).toBe("WISE:TRANSFER-1 foo");
+      const hidden = await handler({ accounts_dimensions_id: 1, type: "C", amount: 5, date: "2026-03-02",
+        description: "WISE:TRANSFER-1 x [source_direction=IN]\n[e-arveldaja-mcp:camt br=ABC dir=DBIT sig=0123456789abcdef]" }) as Result;
+      expect(hidden.isError).toBe(true);
+      expect(hidden.content[0]!.text).toContain("direction_marker_conflict");
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
     it("refuses a CAMT marker that is not trailing, also after an entity break", async () => {
       const create = vi.fn().mockResolvedValue({ created_object_id: 9 });
       const { handler } = getCrudToolHarness("create_transaction", { transactions: { create } });
@@ -4564,6 +4592,52 @@ describe("M1 update_transaction preserves importer markers", () => {
     const sent = update.mock.calls[0]![1].description as string;
     expect(sent).toBe("X");
     expect(bankTransactionDirection({ description: sent })).toBe("unknown");
+  });
+
+  it.each([
+    ["camt after \\n", "Arve 17 padding padding x\n[e-arveldaja-mcp:camt br=ABC dir=CRDT sig=0123456789abcdef]"],
+    ["camt after &#10;", "Arve 17 padding padding x&#10;[e-arveldaja-mcp:camt br=ABC dir=CRDT sig=0123456789abcdef]"],
+    ["Wise direction", `${"x".repeat(21)} [source_direction=IN]`],
+  ])("refuses a ref_number carrying importer-marker text on an unmarked row (%s)", async (_label, ref) => {
+    for (const data of [{ description: null, ref_number: ref }, { ref_number: ref }]) {
+      const { handler, update } = harness({ description: "Manual row" });
+      const refused = await handler({ id: 9, data }) as { isError?: boolean; content: Array<{ text: string }> };
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0]!.text).toContain("invalid_ref_number");
+      expect(update).not.toHaveBeenCalled();
+    }
+  });
+
+  it("checks the description as stored after an over-cap ref_number is woven in", () => {
+    // The weave never carries marker text (refused above); this pins the final
+    // check on the woven description: an ordinary over-cap ref is woven and accepted.
+    const result = buildTransactionMetadataUpdate({ description: "Manual row" } as never, { ref_number: "RF1234567890123456789012" });
+    expect(result).toMatchObject({ ok: true, payload: { ref_number: "RF123456789012345678", description: "Manual row RF1234567890123456789012" } });
+  });
+
+  it("reads a stored marker after an entity break: kept on edit, byte-identical when sent back unchanged", async () => {
+    const camt = "[e-arveldaja-mcp:camt br=ABC dir=CRDT sig=0123456789abcdef]";
+    for (const stored of [`Arve 17&#10;${camt}`, "WISE:TRANSFER-1 Arve 17 [source_direction=IN]&#10;"]) {
+      const same = harness({ description: stored, bank_ref_number: "ABC" });
+      const unchanged = await same.handler({ id: 9, data: { description: stored } }) as { isError?: boolean };
+      expect(unchanged.isError).toBeFalsy();
+      expect(same.update.mock.calls[0]![1].description).toBe(stored);
+    }
+    // An edit of a CAMT row whose stored marker follows an entity break is still seen as a CAMT row.
+    const camtEdit = harness({ description: `Arve 17&#10;${camt}`, bank_ref_number: "ABC" });
+    const refused = await camtEdit.handler({ id: 9, data: { description: "Changed" } }) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]!.text).toContain("camt_identity_would_break");
+    // A stored Wise direction after an entity break is kept on an edit; the caller's opposite one is dropped.
+    const wise = harness({ description: "WISE:TRANSFER-1 Old [source_direction=OUT]&#10;" });
+    await wise.handler({ id: 9, data: { description: "new [source_direction=IN]&#10;" } });
+    const sent = wise.update.mock.calls[0]![1].description as string;
+    expect(sent).toBe("WISE:TRANSFER-1 new [source_direction=OUT]");
+    expect(bankTransactionDirection({ description: sent })).toBe("outgoing");
+    // A Wise-marked description edit with an entity-break caller marker on an unmarked row is stripped.
+    const plain = harness({ description: "Manual row" });
+    await plain.handler({ id: 9, data: { description: "new [source_direction=IN]&#10;" } });
+    expect(plain.update.mock.calls[0]![1].description).toBe("new");
   });
 
   it("refuses a non-trailing caller CAMT marker; a genuine CAMT row sent back unchanged keeps its marker", async () => {
