@@ -101,13 +101,19 @@ export function draftReadbackMismatches(
   const preview = previewPurchaseInvoiceTotals(model, totals.vatPrice, totals.grossPrice, isVatRegistered, accounts);
   const nonDeductible = !isVatRegistered && classifyNonVatInvoiceForm(model.items, accounts) === "non_deductible";
   const normalized = normalizeItemsForNonVat(model.items, isVatRegistered, totals.grossPrice, nonDeductible);
-  const { items: expectedItems, amounts } = expectedPurchaseItems(normalized, preview);
-  const expectedNet = roundMoney(amounts.reduce((sum, entry) => sum + entry.net, 0));
+  const { items: expectedItems, amounts: exactAmounts } = expectedPurchaseItems(normalized, preview);
+  const exactNet = roundMoney(exactAmounts.reduce((sum, entry) => sum + entry.net, 0));
   const floatAmounts = floatItemAmounts(expectedItems);
   const floatNet = roundMoney(floatAmounts.reduce((sum, entry) => sum + entry.net, 0));
   const expectedVat = preview.ok ? preview.vat : totals.vatPrice;
   const expectedGross = preview.ok ? preview.gross : totals.grossPrice;
   const base = preview.ok ? preview.base : undefined;
+  // One net rounding for the whole draft: a tie may read back at either rounding, but the header and every line must
+  // agree on it. The approved gross and VAT pick the rounding, never the values GET returns.
+  const useFloatNet = floatNet !== exactNet && expectedGross !== undefined && expectedVat !== undefined
+    && roundMoney(expectedGross - expectedVat) === floatNet;
+  const amounts = useFloatNet ? floatAmounts : exactAmounts;
+  const expectedNet = useFloatNet ? floatNet : exactNet;
 
   const { items: draftItems, ...draftHeader } = draft;
   const { items: _modelItems, ...modelHeader } = model;
@@ -122,8 +128,10 @@ export function draftReadbackMismatches(
     payment_type: (modelHeader as Record<string, unknown>).payment_type ?? draft.payment_type,
   };
   const fields = recordMismatches(expectedHeader, draftHeader as Record<string, unknown>, READBACK_HEADER_ALLOWED_TO_DIFFER,
-    (key) => READBACK_HEADER_DEFAULTS[key] ?? [],
-    (key) => (key === "net_price" || (key === "base_net_price" && model.base_net_price == null && base === undefined) ? [floatNet] : []));
+    (key) => READBACK_HEADER_DEFAULTS[key] ?? []);
+  // The approved gross and VAT must reconcile with the selected net.
+  if (isVatRegistered && expectedGross !== undefined && expectedVat !== undefined
+    && roundMoney(expectedGross - expectedVat) !== expectedNet && !fields.includes("net_price")) fields.push("net_price");
 
   const items = draftItems ?? [];
   if (items.length !== expectedItems.length) return [...fields, "items"];
@@ -177,14 +185,10 @@ export function draftReadbackMismatches(
     // Not sent: the API leaves it empty or echoes the predicted value (live 2026-10-18: unit_net_price reads back null).
     const defaults = (field: string) => (field === "project_no_vat_gross_price" ? [roundMoney(net + vat)]
       : field === "unit_net_price" ? [roundMoneyExact([net], [item.amount ?? 1]), roundMoney(net / (item.amount ?? 1))] : []);
-    // A server-derived amount may read back at the float rounding of a tie (floatItemAmounts).
+    // The line net follows the draft-wide rounding chosen above. Only the VAT of the same net may read back at the
+    // float rounding of a tie. A foreign line's EUR base must be the exact conversion of that net.
     const float = floatAmounts[index]!;
-    const alternatives = (field: string) => (field === "total_net_price" ? [float.net]
-      : field === "vat_amount" && !residueIgnored && !foldedNulls ? [float.vat]
-      // An EUR line's base is its net (either rounding, as above); a foreign line's EUR base must be the exact
-      // conversion: a float-rounded tie gets no confirm plan.
-      : field === "base_total_net_price" && item.base_total_net_price == null && (model.cl_currencies_id ?? "EUR").toUpperCase() === "EUR" ? [float.net]
-      : []);
+    const alternatives = (field: string) => (field === "vat_amount" && float.net === net && !residueIgnored && !foldedNulls ? [float.vat] : []);
     for (const key of recordMismatches(expected, actual, READBACK_ITEM_ALLOWED_TO_DIFFER, defaults, alternatives)) fields.push(`items[${index}].${key}`);
   });
   if (!fields.length) {

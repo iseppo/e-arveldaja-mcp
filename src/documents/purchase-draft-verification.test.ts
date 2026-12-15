@@ -57,6 +57,15 @@ describe("shared purchase draft evidence", () => {
       items: [{ ...unitModel.items[0], cl_fringe_benefits_id: 1, total_net_price: net, vat_amount: 0, vat_rate: 0, base_total_net_price: net }] });
     expect(draftReadbackMismatches(unitDraft(0.23), unitModel, { vatPrice: 0, grossPrice: 0.23 }, true)).toEqual([]);
     expect(draftReadbackMismatches(unitDraft(0.22), unitModel, { vatPrice: 0, grossPrice: 0.22 }, true)).toEqual([]);
+    const approved = { vatPrice: 0, grossPrice: 0.23 };
+    for (const inconsistent of [
+      { ...unitDraft(0.23), net_price: 0.22 },
+      { ...unitDraft(0.23), base_net_price: 0.22 },
+      { ...unitDraft(0.23), items: unitDraft(0.22).items },
+      { ...unitDraft(0.23), items: [{ ...unitDraft(0.23).items[0], base_total_net_price: 0.22 }] },
+    ]) expect(draftReadbackMismatches(inconsistent, unitModel, approved, true)).not.toEqual([]);
+    expect(draftReadbackMismatches({ ...unitDraft(0.23), gross_price: 0.21, base_gross_price: 0.21 },
+      unitModel, { vatPrice: 0, grossPrice: 0.21 }, true)).toContain("net_price");
     expect(draftReadbackMismatches(unitDraft(0.21), unitModel, { vatPrice: 0, grossPrice: 0.21 }, true)).toEqual(expect.arrayContaining(["net_price", "items[0].total_net_price"]));
     // An unsent unit price read back as net / quantity 2.01 / 1.2 = 1.675.
     const qtyModel = { ...model, items: [{ ...model.items[0], total_net_price: 2.01, amount: 1.2, vat_rate_dropdown: "0" }] };

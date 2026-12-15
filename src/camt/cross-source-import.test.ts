@@ -610,6 +610,30 @@ describe("legacy CAMT rows without t=", () => {
     expect(mcp.skipped.find(row => row.skip_code === undefined && row.duplicate_transaction_ids.length > 0)).toBeUndefined();
     expect(mcp.skipped.map(row => row.skip_code)).toContain("cross_source_ambiguous");
   });
+
+  // WIP triage 2026-12-15: legs of one payment stored without l= (legacy CAMT, or rows made by hand) must not let the
+  // LHV total be booked a second time.
+  it("legacy CAMT legs 60 + 40 without l= or t=: the €100 LHV total is never created", async () => {
+    const env = setup();
+    const total: CrossSourceMovement = { id: 731, dtime: "2026-03-10T09:00:00Z", amount: -100, text: "Split payment", counterparty: RENT };
+    const legs = [{ ...total, id: 7311, amount: -60, text: "Leg one" }, { ...total, id: 7312, amount: -40, text: "Leg two" }];
+    expect((await env.importOnce(env.camtFor(legacyEntries(...legs), DAY_10.from, DAY_10.to, [total]))).created).toBe(2);
+    expect(env.ledger.map(row => String(row.description))).toEqual([expect.not.stringMatching(/ (t|l)=/), expect.not.stringMatching(/ (t|l)=/)]);
+    const mcp = await env.importOnce(env.lhvOf(DAY_10, total), DAY_10);
+    expect(mcp.created).toBe(0);
+    expect(env.ledger).toHaveLength(2);
+    expect(mcp.skipped).toEqual([expect.objectContaining({ amount: 100 })]);
+  });
+
+  it("hand-made legs 60 + 40: the €100 LHV total is never created", async () => {
+    const env = setup();
+    const total: CrossSourceMovement = { id: 741, dtime: "2026-03-10T09:00:00Z", amount: -100, text: "Split payment", counterparty: RENT };
+    env.record([total]);
+    for (const amount of [60, 40]) env.land({ accounts_dimensions_id: DIMENSION, date: DAY_10.from, amount, cl_currencies_id: "EUR", description: "Hand leg" });
+    const mcp = await env.importOnce(env.lhvOf(DAY_10, total), DAY_10);
+    expect(mcp.created).toBe(0);
+    expect(env.ledger).toHaveLength(2);
+  });
 });
 
 describe("split CAMT entries (§3.9)", () => {
