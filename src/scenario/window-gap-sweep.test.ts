@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
+import { diffOutcome, MovementGolden, type MovementOutcome } from "../__fixtures__/scenario-movements.js";
 import { addDays, COMPANY, createWorld, LHV_A, LHV_B, WISE, type Leg, type LhvFormat, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import { EVIDENCE_POLICIES, type EvidencePolicyName } from "../ledger-evidence/windows.js";
 
@@ -22,6 +23,11 @@ import { EVIDENCE_POLICIES, type EvidencePolicyName } from "../ledger-evidence/w
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+
+// Each cell's per-movement outcome (window-gap-sweep.movements.json), stated
+// before the run; the cell test compares it and runs the checker mutants.
+const golden = new MovementGolden(new URL("./window-gap-sweep.movements.json", import.meta.url));
+afterAll(() => golden.flush());
 
 // The window table, with every named window export readable through an
 // override (empty except inside the reach check below), so a test can move one
@@ -96,10 +102,20 @@ function leg(bank: WorldBank, date: string, amount: number, other: WorldBank): L
 const lhvFormatOf = (bank: WorldBank): LhvFormat => bank.key === LHV_B.key ? "lhv_mcp" : "camt";
 const single = (one: Leg) => ({ from: one.date, to: one.date });
 
+/** The golden of the cell being run (unset in the reach check, whose runs move a window). */
+let cellGolden: MovementGolden | undefined;
+
 function newRun(label: string, banks: WorldBank[]): ScenarioRun {
   const world = createWorld(banks);
   process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
-  return new ScenarioRun(world, label);
+  return new ScenarioRun(world, label, cellGolden ? { golden: cellGolden } : {});
+}
+
+interface ProbeResult {
+  readonly violations: readonly string[];
+  readonly decisions: readonly string[];
+  /** The per-movement outcome (the S6 decision of every leg). */
+  readonly outcome: MovementOutcome;
 }
 
 interface Probe {
@@ -107,8 +123,10 @@ interface Probe {
   /** The calendar-day gap this cell sets. */
   gap: number;
   policies: EvidencePolicyName[];
-  run(): Promise<{ readonly violations: readonly string[]; readonly decisions: readonly string[] }>;
+  run(): Promise<ProbeResult>;
 }
+
+const resultOf = (run: ScenarioRun): ProbeResult => ({ violations: run.violations, decisions: run.decisions, outcome: run.movements() });
 
 const LEG_PAIRING: EvidencePolicyName[] = ["transfer_leg_business_days", "reconcile_default_max_date_gap", "bank_posting_duplicate_scan", "camt_lane_b"];
 
@@ -125,7 +143,7 @@ const pairProbes: Probe[] = ROUTES.flatMap(([from, to]) => [MONDAY, THURSDAY, FR
     await run.importStatement(from, [out], single(out), lhvFormatOf(from));
     await run.importStatement(to, [inc], single(inc), lhvFormatOf(to));
     await run.finish();
-    return run;
+    return resultOf(run);
   },
 }))));
 
@@ -150,7 +168,7 @@ const journalProbes: Probe[] = ROUTES.flatMap(([from, to]) => [MONDAY, FRIDAY].f
     await run.importStatement(from, [out], single(out), lhvFormatOf(from));
     await run.importStatement(to, [inc], single(inc), lhvFormatOf(to));
     await run.finish();
-    return run;
+    return resultOf(run);
   },
 })))));
 
@@ -169,7 +187,7 @@ const crossSourceProbes: Probe[] = (["lhv_mcp_first", "camt_first"] as const).fl
     for (const [report, format] of reports) await run.importStatement(LHV_B, [report], single(report), format);
     await run.importStatement(LHV_A, [inc], single(inc));
     await run.finish();
-    return run;
+    return resultOf(run);
   },
 })));
 
@@ -190,7 +208,7 @@ const manualWiseRowProbes: Probe[] = ([[LHV_A, WISE], [WISE, LHV_A]] as Array<[W
     await run.importStatement(WISE, [wiseLeg], single(wiseLeg));
     await run.importStatement(LHV_A, [lhvLeg], single(lhvLeg));
     await run.finish();
-    return run;
+    return resultOf(run);
   },
 }))));
 
@@ -204,8 +222,11 @@ const wiseActivityProbes: Probe[] = (["before", "after"] as const).flatMap(side 
   gap,
   policies: ["wise_manual_lookalike"],
   async run() {
-    const world = createWorld([WISE_EUR, LHV_A]);
-    process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
+    const run = newRun(this.id, [WISE_EUR, LHV_A]);
+    const world = run.world;
+    // The card payment is the movement; its Wise ID names it in the import's answer.
+    const card: Leg = { id: 125, wisePrefix: "CARD_TRANSACTION", bank: WISE_EUR, date: ACTIVITY_DATE, amount: -45, counterparty: { name: "Shop" }, text: "Card payment" };
+    world.truth.set(card.id, card);
     const rowDate = addDays(ACTIVITY_DATE, side === "before" ? -gap : gap);
     world.ledger.seedManualBankRow({ dimensionId: WISE_EUR.dimensionId, date: rowDate, amount: -45, counterDimensionId: LHV_A.dimensionId, description: "Card payment" });
     const response = await world.wise({ accounts_dimensions_id: WISE_EUR.dimensionId, wise_activity: {
@@ -221,7 +242,9 @@ const wiseActivityProbes: Probe[] = (["before", "after"] as const).flatMap(side 
     const decision = response.isError
       ? `error ${/^code: (\S+)$/m.exec(text)?.[1] ?? "uncoded"}: ${/\((wise_[a-z_]+)\) of CARD_TRANSACTION-125/.exec(text)?.[1] ?? "no hold code"}`
       : `drafts ${/^drafts\[(\d+)\]/m.exec(text)?.[1] ?? "0"}, plan ${/^plan_handle: /m.test(text) ? "issued" : "none"}`;
-    return { violations: [], decisions: [`wise activity, row ${rowDate}: ${decision}`] };
+    run.decisions.push(`wise activity, row ${rowDate}: ${decision}`);
+    run.checkMovements();
+    return resultOf(run);
   },
 })));
 
@@ -250,7 +273,7 @@ const postingScanProbes: Probe[] = (["before", "after"] as const).flatMap(side =
     });
     await run.importStatement(LHV_A, [payment], single(payment));
     await run.finish();
-    return { violations: run.violations.filter(violation => !RECONCILE_UNNAMED.test(violation)), decisions: run.decisions };
+    return { ...resultOf(run), violations: run.violations.filter(violation => !RECONCILE_UNNAMED.test(violation)) };
   },
 })));
 
@@ -315,8 +338,11 @@ describe("window gap sweep (gaps 0..7 per policy)", () => {
     try {
       for (const probe of tagged) {
         expect(Object.hasOwn(EXPECTED, probe.id), `${probe.id} has no expected decisions`).toBe(true);
-        const decisions = await probe.run().then(run => run.decisions, (error: unknown) => [`threw ${String(error)}`]);
-        if (JSON.stringify(decisions) !== JSON.stringify(EXPECTED[probe.id])) { changed = probe.id; break; }
+        const result = await probe.run().catch((error: unknown) => ({ decisions: [`threw ${String(error)}`], outcome: undefined }));
+        const stated = golden.expectedOutcome(probe.id);
+        expect(stated, `${probe.id} has no stated per-movement outcome`).toBeDefined();
+        const outcomeChanged = result.outcome === undefined || diffOutcome(stated!, result.outcome).length > 0;
+        if (JSON.stringify(result.decisions) !== JSON.stringify(EXPECTED[probe.id]) || outcomeChanged) { changed = probe.id; break; }
       }
     } finally {
       windowOverrides.clear();
@@ -325,7 +351,8 @@ describe("window gap sweep (gaps 0..7 per policy)", () => {
   }, 120_000);
 
   it.each(PROBES.map(probe => [probe.id, probe] as const))("%s", async (id, probe) => {
-    const run = await probe.run();
+    cellGolden = golden;
+    const run = await probe.run().finally(() => { cellGolden = undefined; });
     const known = KNOWN_GAPS[id];
     if (known === undefined) expect(run.violations.join("\n")).toBe("");
     else expect(run.violations, `known gap ${known} (${FINDINGS}) no longer breaks an invariant: move it out of KNOWN_GAPS`).not.toEqual([]);

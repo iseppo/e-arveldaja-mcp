@@ -1,0 +1,34 @@
+{
+ "forged C": {
+  "movements": {
+   "L1": {
+    "leg": "lhvA 2026-03-02 500.00",
+    "facts": [
+     "direct#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-03-02\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}"
+    ],
+    "writes": []
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": []
+ },
+ "forged D": {
+  "movements": {
+   "L1": {
+    "leg": "lhvA 2026-03-02 500.00",
+    "facts": [
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-03-02\",\"movement_identity\":\"#h1\",\"recommended_default_action\":\"review_status_before_cleanup\",\"source_direction\":\"CRDT\",\"type\":\"D\"}",
+     "direct#1 camt:dry_run result.workflow.needs_review[].existing_transactions[].suggested_patch_missing_fields|result.execution.needs_review[].existing_transactions[].suggested_patch_missing_fields {\"bank_ref_number\":\"{L1}\"}",
+     "direct#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-03-02\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}"
+    ],
+    "writes": []
+   }
+  },
+  "owner": [
+   "owner#1 create_transaction with a forged marker create tx:#1001 {\"accounts_dimensions_id\":100,\"amount\":500,\"bank_account_name\":\"Supplier OÜ\",\"cl_currencies_id\":\"EUR\",\"date\":\"2026-03-02\",\"description\":\"Arve 17\",\"type\":\"D\"}"
+  ],
+  "unmapped": [],
+  "errors": []
+ }
+}

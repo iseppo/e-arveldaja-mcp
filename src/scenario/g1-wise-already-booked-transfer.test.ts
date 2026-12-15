@@ -7,11 +7,12 @@
 //      dated on the LHV leg (probe D).
 // Each probe steps the gap 0..7 from a Monday and a Friday, runs both imports,
 // reconcile, two re-imports and reconcile again, and checks invariants I1–I4.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
 import { addDays, COMPANY, createWorld, LHV_A, WISE, wiseId, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { WiseImportFullPayload } from "../wise/presenter.js";
+import { booked, MovementGolden } from "../__fixtures__/scenario-movements.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -22,6 +23,9 @@ afterEach(() => {
   if (previousAllowed === undefined) delete process.env.EARVELDAJA_ALLOWED_PATHS;
   else process.env.EARVELDAJA_ALLOWED_PATHS = previousAllowed;
 });
+
+const golden = new MovementGolden(new URL("./g1-wise-already-booked-transfer.movements.json", import.meta.url));
+afterAll(() => golden.flush());
 
 const GAPS = [0, 1, 2, 3, 4, 5, 6, 7];
 const MONDAY = "2026-01-19";
@@ -39,7 +43,7 @@ const single = (one: Leg) => ({ from: one.date, to: one.date });
 function newRun(label: string): ScenarioRun {
   const world = createWorld([LHV_A, WISE]);
   process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
-  return new ScenarioRun(world, label);
+  return new ScenarioRun(world, label, { golden });
 }
 
 /** The probe's legs, with the existing hand booking seeded on the LHV leg's date. */
@@ -85,6 +89,9 @@ describe("G1 owner exit: acknowledged_journal_holds books the held transfer once
   it.each([["journal" as const], ["manual-wise-row" as const]])("%s, LHV → Wise Mon+5", async kind => {
     const run = newRun(`exit ${kind}`);
     const { inc } = seed(run, kind, LHV_A, WISE, MONDAY, 5);
+    // Released by the acknowledgement: created once and confirmed against LHV, the acknowledged journal named.
+    const acknowledged = kind === "journal" ? "J:seed1" : "J:reg(tx:seed1)";
+    run.declare([inc, [booked(LHV_A.dimensionId)], ["inter_account", `journal_ids ${acknowledged}`, "main_create", "would_create"]]);
     const source = await run.importStatement(WISE, [inc], single(inc));
     const { payload: held } = await wiseDryRun(run, source.file);
     const review = (held.ownership_reviews ?? []).find(candidate => candidate.code === "wise_transfer_journal_ambiguous");
@@ -103,6 +110,8 @@ describe("G1 owner exit: acknowledged_journal_holds books the held transfer once
     const registers = run.world.ledger.mutations.filter(m => m.method === "PATCH" && m.path.endsWith("/register")).length - registersBefore;
     expect(run.world.ledger.liveTransactions().length - rowsBefore).toBe(1);
     expect(registers).toBe(1);
+    run.checkMovements();
+    expect(run.violations).toEqual([]);
   });
 });
 
@@ -110,6 +119,11 @@ describe("G1 recording route: journalized_transfer_ids records the held transfer
   it("held → journal labelled with the Wise ID and mapped → skipped, and re-imports without the mapping skip it too", async () => {
     const run = newRun("record");
     const { out, inc } = seed(run, "journal", LHV_A, WISE, MONDAY, 5);
+    // Nothing is created on either side: the Wise row is recorded as booked by the journal, the LHV row stays held.
+    run.declare(
+      [out, [], ["camt_journal_conflict", "camt_journal_review", "journal_ids J:seed1", "skipped"]],
+      [inc, [], ["existing_journal_id J:seed1", "record_id J:seed1", "skipped"]],
+    );
     const journalId = [...run.world.ledger.journals.keys()][0]!;
     await run.importStatement(LHV_A, [out], single(out));
     const source = await run.importStatement(WISE, [inc], single(inc));
