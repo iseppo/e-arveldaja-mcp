@@ -160,6 +160,10 @@ export const EVIDENCE_POLICIES = {
     value: 1, unit: "calendar_days",
     question: "How far apart may the CSV and MCP sources date the same trade (near midnight)?",
   },
+  lightyear_cross_source_income_month: {
+    value: 1, unit: "calendar_days",
+    question: "How many days either side of an income row's calendar month may the other Lightyear source's income journal be dated (time-zone dating)?",
+  },
 } satisfies Record<string, EvidencePolicy>;
 
 export type EvidencePolicyName = keyof typeof EVIDENCE_POLICIES;
@@ -194,3 +198,4 @@ export const RECEIPT_SAME_GROSS_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_same_gro
 export const RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_attachment_priority.value;
 export const LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_legacy_distribution.value;
 export const LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_cross_source_trade.value;
+export const LIGHTYEAR_INCOME_MONTH_PAD_DAYS = EVIDENCE_POLICIES.lightyear_cross_source_income_month.value;

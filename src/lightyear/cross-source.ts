@@ -1,4 +1,4 @@
-import { LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import { LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS, LIGHTYEAR_INCOME_MONTH_PAD_DAYS } from "../ledger-evidence/windows.js";
 import type { Journal } from "../types/api.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { HttpError } from "../http-client.js";
@@ -136,8 +136,10 @@ export async function crossSourceTradeCheck(params: {
     // is ahead: a CSV row on day 01 can be in the previous month's MCP
     // journal, an MCP row on the last day in the next month's CSV journal,
     // when that journal came from the other (or an unknown) source.
-    const neighbour = source === "csv" ? (command.date.slice(8) === "01" ? shiftDay(command.date, -1).slice(0, 7) : undefined)
-      : shiftDay(command.date, 1).slice(0, 7) !== month ? shiftDay(command.date, 1).slice(0, 7) : undefined;
+    const neighbour = source === "csv"
+      ? (command.date.slice(8) === "01" ? shiftDay(command.date, -LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS).slice(0, 7) : undefined)
+      : shiftDay(command.date, LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS).slice(0, 7) !== month
+        ? shiftDay(command.date, LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS).slice(0, 7) : undefined;
     const neighbourIds = neighbour === undefined ? undefined : monthly.get(neighbour)?.filter(id => monthlySource.get(id) !== source);
     if (neighbourIds?.length) {
       outcome.holds.set(command.reference, { ids: neighbourIds, message:
@@ -346,8 +348,9 @@ export async function crossSourceDistributionHolds(params: {
     if (!row.bookable || row.net_eur === null) continue;
     const mcp = isMcpReference(row.reference);
     const month = row.date.slice(0, 7);
-    const from = shiftDay(`${month}-01`, -1);
-    const through = shiftDay(`${month}-01`, 32).slice(0, 7) + "-01"; // the day after the month end
+    const from = shiftDay(`${month}-01`, -LIGHTYEAR_INCOME_MONTH_PAD_DAYS);
+    const nextMonth = shiftDay(`${month}-01`, 32).slice(0, 7) + "-01"; // 32: past any month end, not a window
+    const through = shiftDay(nextMonth, LIGHTYEAR_INCOME_MONTH_PAD_DAYS - 1); // the month end plus the pad
     const sameInstrument = (title: string): boolean => {
       const named = /^Lightyear tulu: (.*)$/.exec(title.trim())?.[1];
       if (named === undefined) return false;

@@ -45,6 +45,7 @@ describe("evidence window table", () => {
       receipt_attachment_priority: "7 calendar_days",
       lightyear_legacy_distribution: "1 calendar_days",
       lightyear_cross_source_trade: "1 calendar_days",
+      lightyear_cross_source_income_month: "1 calendar_days",
     });
   });
 
@@ -86,6 +87,7 @@ describe("evidence window table", () => {
       RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS: "receipt_attachment_priority",
       LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS: "lightyear_legacy_distribution",
       LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS: "lightyear_cross_source_trade",
+      LIGHTYEAR_INCOME_MONTH_PAD_DAYS: "lightyear_cross_source_income_month",
     };
     const exported = Object.keys(windows).filter(name => name !== "EVIDENCE_POLICIES").sort();
     expect(exported).toEqual(Object.keys(bindings).sort());
@@ -131,6 +133,8 @@ const WINDOW_LITERAL_PATTERNS: RegExp[] = [
   /\bfor\s*\(\s*let\s+\w+\s*=\s*-\s*\d+\s*;\s*\w+\s*<=?\s*[1-9]\d*\s*;/,
   // withinDateWindow(a, b, 7) — a literal window passed to a window helper
   /\b(?:withinDateWindow|withinDays|possibleFeePair|candidateDates|shiftDate|interAccountDateWindows)\([^;]*,\s*-?[1-9]\d*\s*[,)]/,
+  // shiftDay(date, -1) — a literal day shift (its own arguments only: `.slice(0, 7)` after it is not a shift)
+  /\bshiftDay\([^;(),]*,\s*-?[1-9]\d*\s*\)/,
   // days <= 7, dayDiff > 5, gap > 2
   /\b\w*(?:[dD]ays?|[gG]ap|dayDiff)\w*\)?\s*[<>]=?\s*[1-9]\d*\b/,
   // Math.abs(day(a) - b) <= 1
@@ -138,6 +142,8 @@ const WINDOW_LITERAL_PATTERNS: RegExp[] = [
 ];
 /** file → the exact (trimmed) matching lines allowed there, each with its reason. */
 const ALLOWED: Record<string, string[]> = {
+  // Month arithmetic: 32 days from the 1st always lands in the next month; the pad is LIGHTYEAR_INCOME_MONTH_PAD_DAYS.
+  "lightyear/cross-source.ts": ["const nextMonth = shiftDay(`${month}-01`, 32).slice(0, 7) + \"-01\"; // 32: past any month end, not a window"],
   // Wise activity visibility vs booking date (±1 day): an input-consistency check, not a duplicate window.
   "wise/activity.ts": ["Math.abs(Date.parse(day) - Date.parse(visible.slice(0, 10))) <= 86_400_000;"],
   // ±1 integer-euro amount buckets of the invoice index (close_amount lookup), not days.
@@ -153,7 +159,7 @@ function sourceFiles(): string[] {
     return statSync(path).isDirectory() ? walk(path) : [path];
   });
   return [...SCANNED_DIRS.flatMap(dir => walk(join(SRC, dir))), ...SCANNED_FILES.map(file => join(SRC, file))]
-    .filter(path => path.endsWith(".ts") && !path.endsWith(".test.ts") && !path.endsWith("windows.ts"));
+    .filter(path => path.endsWith(".ts") && !path.endsWith(".test.ts") && relative(SRC, path).split("\\").join("/") !== "ledger-evidence/windows.ts");
 }
 
 function windowLiteralLines(source: string): string[] {
@@ -190,5 +196,8 @@ describe("window literal ratchet", () => {
     expect(windowLiteralLines("for (let offset = -CAMT_LANE_B_WINDOW_DAYS; offset <= CAMT_LANE_B_WINDOW_DAYS; offset++) {")).toEqual([]);
     expect(windowLiteralLines("withinDateWindow(date, candidateDate, PURCHASE_INVOICE_SAME_AMOUNT_WINDOW_DAYS)")).toEqual([]);
     expect(windowLiteralLines("const gap = Math.abs(a - b); // <= 7 days")).toEqual([]);
+    expect(windowLiteralLines("const from = shiftDay(`${month}-01`, -1);")).toHaveLength(1);
+    expect(windowLiteralLines("const n = shiftDay(d, 1).slice(0, 7);")).toHaveLength(1);
+    expect(windowLiteralLines("const n = shiftDay(d, LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS).slice(0, 7);")).toEqual([]);
   });
 });
