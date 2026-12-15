@@ -1,3 +1,5 @@
+import { reviewedFx } from "../ledger-markers/description-codec.js";
+
 // Conflict detection only. Never rewrite a CSV ID, approve a skip on the
 // folded value, or change the identifier bound into a plan or payload.
 export function wiseActivityConflictKey(value: string): string | undefined {
@@ -29,6 +31,5 @@ export function withoutReviewedMarker(text: string): string {
 }
 
 export function reviewedFxOf(description?: string | null): ReviewedFx | undefined {
-  const match = /^WISE:CARD_TRANSACTION-[1-9]\d* \[wise_reviewed\] fx=([A-Z]{3}):((?:0|[1-9]\d*)\.\d{2}) /.exec(description ?? "");
-  return match && match[1] !== "EUR" ? { currency: match[1]!, amount: match[2]! } : undefined;
+  return reviewedFx(description);
 }

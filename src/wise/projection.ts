@@ -1,4 +1,12 @@
 import { WISE_LANE_B_GAP_DAYS, WISE_SAME_MOVEMENT_WINDOW_DAYS, WISE_SIDE_JOURNAL_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import {
+  exactWiseTag,
+  lenientWiseTag,
+  registrationWiseTag,
+  startsWithWiseTag,
+  wiseDirectionMarker,
+  wiseLegTagMatch,
+} from "../ledger-markers/description-codec.js";
 import { createHash } from "node:crypto";
 import type { AccountDimension, Journal, PurchaseInvoice, Transaction } from "../types/api.js";
 import type { ApiContext } from "../tools/crud/shared.js";
@@ -428,12 +436,12 @@ export function withinOneDay(left: string | undefined, right: string | undefined
 /** Keep the exact token for positive matches. Fold aliases only to stop a
  * write, never to claim an existing transaction as a successful import. */
 function parseWiseTag(description?: string | null) {
-  const token = /^\s*WISE:\s*(FEE:\s*)?(\S+)/i.exec(description ?? "");
+  const token = lenientWiseTag(description);
   if (!token) return undefined;
-  const id = token[2]!;
-  const kind = token[1] ? "fee" : "main";
+  const id = token.id;
+  const kind = token.fee ? "fee" : "main";
   const tag = "WISE:" + (kind === "fee" ? "FEE:" : "") + id;
-  return { id, kind, tag, exact: token[0] === tag };
+  return { id, kind, tag, exact: token.match === tag };
 }
 
 /** The row's Reference as read and as stored (owner-reviewed marker removed, as `ref_number` is). */
@@ -444,18 +452,13 @@ function rowReferences(row: WiseRow): string[] {
 }
 
 export function wiseTag(description?: string | null): string | undefined {
-  const token = parseWiseTag(description);
-  return token?.exact ? token.tag : undefined;
+  return exactWiseTag(description);
 }
 
 /** Whether a stored description tag is `prefix` (e.g. `WISE:{id}`) itself or
  * `prefix` with a generated split-leg suffix (`:CUR` or `:CUR-n`); a suffixed
  * tag also gives its currency. Any other continuation is a distinct ID. */
-export function matchWiseLegTag(tag: string, prefix: string): { suffixCurrency: string | undefined } | undefined {
-  if (tag === prefix) return { suffixCurrency: undefined };
-  const match = tag.startsWith(`${prefix}:`) ? tag.slice(prefix.length + 1).match(/^([A-Z]{3})(?:-\d+)?$/) : null;
-  return match ? { suffixCurrency: match[1] } : undefined;
-}
+export const matchWiseLegTag = wiseLegTagMatch;
 
 /** Unlabelled registration of a distinct, confirmed Wise payment. Do not
  * discard uncertain tags, ambiguous registrations or contradictory amounts. */
@@ -467,12 +470,12 @@ export function otherWiseRegistration(journal: Journal, row: WiseRow, dimension:
   const tx = sources[0];
   if (sources.length !== 1 || !tx || tx.status !== "CONFIRMED" || tx.accounts_dimensions_id !== dimension ||
       tx.date !== journal.effective_date || (tx.cl_currencies_id ?? "EUR") !== "EUR" || !(tx.amount > 0)) return false;
-  const tag = /^WISE:(FEE:)?((?:TRANSFER|CARD_TRANSACTION|BANK_DETAILS_PAYMENT_RETURN)-[1-9]\d*)(?::EUR(?:-\d+)?)?(?: |$)/.exec(tx.description ?? "");
-  const id = tag?.[2];
+  const tag = registrationWiseTag(tx.description);
+  const id = tag?.id;
   if (!id || id === row.id.trim().toUpperCase() || wiseActivityConflictKey(row.id) === id ||
       rowReferences(row).some(reference => normalizeReference(reference) === normalizeReference(id))) return false;
-  const direction = /\[source_direction=(IN|OUT)\]\s*$/.exec(tx.description ?? "")?.[1];
-  if (!direction || (tag?.[1] && direction !== "OUT")) return false;
+  const direction = wiseDirectionMarker(tx.description, { caseSensitive: true });
+  if (!direction || (tag?.fee && direction !== "OUT")) return false;
   return journals.filter(j => j.operation_type === "TRANSACTION" && j.operations_id === tx.id && !j.is_deleted).length === 1 &&
     dimensionNetEurCents(journal, dimension) === (direction === "IN" ? 1 : -1) * Math.round(tx.amount * 100);
 }
@@ -957,7 +960,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
   // The explicit direction marker a stored row carries, "?" when it has none.
   // Only the marker counts: the read-back `type` is unreliable (0.22.0 forced "C").
   const markedWiseDirection = (description?: string | null): "IN" | "OUT" | "?" => {
-    const marked = description?.match(/\[source_direction=(IN|OUT)\]\s*$/i)?.[1];
+    const marked = wiseDirectionMarker(description);
     return marked === undefined ? "?" : (marked.toUpperCase() as "IN" | "OUT");
   };
   // Also check by Wise ID in description
@@ -2164,12 +2167,12 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const mainLegCents = mainLeg.amounts.map(cents);
     const ownRegistrationTxId = journal.operation_type === "TRANSACTION" ? journal.operations_id : undefined;
     const taggedRegistration = (other: Journal) => other.operation_type === "TRANSACTION" && existingTx.some(tx =>
-      tx.id === other.operations_id && tx.accounts_dimensions_id === accounts_dimensions_id && tx.description?.startsWith("WISE:"));
+      tx.id === other.operations_id && tx.accounts_dimensions_id === accounts_dimensions_id && startsWithWiseTag(tx.description, true));
     const otherEvidence = wiseLegEvidence(wiseSideIndex, mainLeg, other =>
       other.id === journalId || labelledWithOtherWiseId(other, row, knownWiseLabels) || taggedRegistration(other));
     const otherJournalIds = sortedUniqueIds(otherEvidence.certain, otherEvidence.uncertain);
     const otherRows = existingTx.filter(tx => isNonVoidTransaction(tx) && tx.id !== undefined && tx.id !== ownRegistrationTxId &&
-      !tx.description?.startsWith("WISE:") && tx.accounts_dimensions_id === accounts_dimensions_id &&
+      !startsWithWiseTag(tx.description, true) && tx.accounts_dimensions_id === accounts_dimensions_id &&
       typeof tx.amount === "number" && mainLegCents.includes(cents(tx.amount)) && withinOneDay(tx.date, mainLeg.date) &&
       [mainLeg.direction, "?"].includes(markedWiseDirection(tx.description)) && !registrationJournalIds(tx).includes(journalId));
     const unacknowledgeableRows = otherRows.filter(tx => !registrationJournalIds(tx).some(id => otherJournalIds.includes(id)));
@@ -2253,7 +2256,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     untaggedLookalikes.set(entry, existingTx.filter(tx =>
       isNonVoidTransaction(tx) &&
       tx.id !== undefined &&
-      !tx.description?.startsWith("WISE:") &&
+      !startsWithWiseTag(tx.description, true) &&
       tx.accounts_dimensions_id === accounts_dimensions_id &&
       tx.date === entry.date &&
       typeof tx.amount === "number" && Math.abs(tx.amount - entry.amount) < 0.005 &&

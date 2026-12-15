@@ -7,6 +7,7 @@ import { DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT } from "../accounting-defaults.
 import { assertRealDate, capture, reject } from "../camt/preflight.js";
 import { isStrictDate } from "../strict-date.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
+import { startsWithWiseCardTransaction, withoutDirectionMarker, withoutLeadingWiseTag } from "../ledger-markers/description-codec.js";
 import type {
   ImportRejectedField,
   ValidatedWiseFields,
@@ -769,7 +770,7 @@ export function wiseCardClientEvidence(
     tx.is_deleted !== true &&
     tx.accounts_dimensions_id === accountsDimensionsId &&
     typeof tx.date === "string" && isStrictDate(tx.date) && tx.date < date &&
-    /^WISE:CARD_TRANSACTION-/.test(tx.description ?? "") &&
+    startsWithWiseCardTransaction(tx.description) &&
     bankTransactionDirection(tx) === "outgoing" &&
     normalizeCompanyName(tx.bank_account_name) === merchant);
   const clients = new Set(matching.map(tx => tx.clients_id));
@@ -785,10 +786,7 @@ export function wiseCardClientEvidence(
 }
 
 export function stripWisePrefix(description?: string | null): string {
-  return (description ?? "")
-    .replace(/^WISE:(?:FEE:)?\S+\s*/i, "")
-    .replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "")
-    .trim();
+  return withoutDirectionMarker(withoutLeadingWiseTag(description)).trim();
 }
 
 export function withWiseSourceDirection(description: string, sourceDirection: "IN" | "OUT"): string {

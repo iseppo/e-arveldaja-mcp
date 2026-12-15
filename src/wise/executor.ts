@@ -1,4 +1,14 @@
 import { WISE_LANE_B_GAP_DAYS, WISE_MANUAL_LOOKALIKE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import {
+  firstSpaceToken,
+  isStrictImporterWiseDescription,
+  lenientWiseTag,
+  mentionsWiseTag,
+  reviewedWiseTagId,
+  startsWithReviewedTag,
+  startsWithWiseTag,
+  wiseDirectionMarker,
+} from "../ledger-markers/description-codec.js";
 import { createHash } from "node:crypto";
 import type { AccountDimension, BankAccount, Client, Journal, Transaction } from "../types/api.js";
 import type { ApiContext } from "../tools/crud/shared.js";
@@ -323,9 +333,8 @@ function reviewedMovementConflicts(row: WiseRow, tx: Transaction, bank: AccountD
   return fields;
 }
 
-const reviewedTag = /^\s*WISE:\s*(\S+)\s+\[wise_reviewed\](?:\s|$)/i;
 function reviewedKey(tx: Transaction): string | undefined {
-  const tag = reviewedTag.exec(tx.description ?? "")?.[1];
+  const tag = reviewedWiseTagId(tx.description);
   return tag && wiseActivityConflictKey(tag);
 }
 
@@ -357,7 +366,7 @@ function reviewedDraftConflicts(rows: WiseRow[], transactions: Transaction[], ba
     const tx = drafts.get(key);
     if (!tx) continue;
     const fields: string[] = [];
-    if (row.id !== key || !tx.description?.startsWith("WISE:" + key + " [wise_reviewed]")) fields.push("Wise ID");
+    if (row.id !== key || !startsWithReviewedTag(tx.description, key)) fields.push("Wise ID");
     // The reviewed draft books this Wise ID alone: any other leg of it
     // (a stray WISE:FEE:<id> or a second WISE:<id> row) would double-book.
     if (transactions.some(other => other !== tx && reviewedKey(other) !== key && activityTagKey(other) === key)) fields.push("additional Wise leg");
@@ -424,7 +433,7 @@ function activityHold(index: number, reason: string) {
 }
 
 const activityTagKey = (tx: Transaction) => {
-  const tag = /^\s*WISE:\s*(?:FEE:\s*)?(\S+)/i.exec(tx.description ?? "")?.[1];
+  const tag = lenientWiseTag(tx.description)?.id;
   return tag && wiseActivityConflictKey(tag);
 };
 
@@ -444,15 +453,14 @@ const activityTagKey = (tx: Transaction) => {
 // return leg) is no candidate. A candidate with any other WISE: marker in
 // its description or reference is `tagged`: the owner cannot release it
 // with not_duplicate_of. A row with an unreadable date counts as near.
-const markedWise = (tx: Transaction) => [tx.description, tx.ref_number].some(text => /WISE:/i.test(text ?? ""));
-const strictOtherWiseTag = /^WISE:(?:FEE:)?(?:CARD_TRANSACTION|TRANSFER|BANK_DETAILS_PAYMENT_RETURN)-[1-9]\d{0,18}(?::[A-Z]{3}(?:-\d+)?)? (?:.* )?\[source_direction=(?:IN|OUT)\]$/;
+const markedWise = (tx: Transaction) => [tx.description, tx.ref_number].some(text => mentionsWiseTag(text));
 function manualLookalikes(row: WiseRow, transactions: Transaction[], bank: AccountDimension): { untagged: Transaction[]; tagged: Transaction[] } {
   const day = Date.parse(wiseRowDate(row));
   const debited = Math.round(row.sourceAmount * 100);
   const near = transactions.filter(tx => {
     const gap = Date.parse(tx.date) - day;
     return tx.accounts_dimensions_id === bank.id && (!Number.isFinite(gap) || Math.abs(gap) <= WISE_MANUAL_LOOKALIKE_WINDOW_DAYS * 86_400_000) &&
-      activityTagKey(tx) !== row.id && !strictOtherWiseTag.test(tx.description ?? "");
+      activityTagKey(tx) !== row.id && !isStrictImporterWiseDescription(tx.description);
   });
   const eur = (tx: Transaction) => {
     const amount = (tx.cl_currencies_id ?? "EUR") === "EUR" ? tx.amount : tx.base_amount;
@@ -501,7 +509,7 @@ function manualDuplicateHold(row: WiseRow, lookalikes: Transaction[]) {
 function activityConflict(row: WiseRow, transactions: Transaction[], bank: AccountDimension, journals: Journal[]): boolean {
   const tagged = transactions.filter(tx => activityTagKey(tx) === row.id);
   if (!tagged.length) return false;
-  const first = (tx: Transaction) => tx.description?.split(" ", 1)[0];
+  const first = (tx: Transaction) => firstSpaceToken(tx.description);
   const main = tagged.filter(tx => first(tx) === `WISE:${row.id}`);
   // A foreign card payment the CSV booked as principal + Wise fee is this
   // EUR debit only when both legs together equal it exactly.
@@ -517,7 +525,7 @@ function activityConflict(row: WiseRow, transactions: Transaction[], bank: Accou
       journalBankDirection(fee, feeRegistration, bank.accounts_id) !== "outgoing" ||
       dimensionNetEurCents(feeRegistration[0]!, fee.accounts_dimensions_id) !== -Math.round(fee.amount * 100)) return true;
   return fee.accounts_dimensions_id !== bank.id || (fee.cl_currencies_id ?? "EUR") !== "EUR" || fee.date !== main[0]!.date ||
-    !(fee.amount > 0) || !/\[source_direction=OUT\]$/.test(fee.description ?? "") ||
+    !(fee.amount > 0) || wiseDirectionMarker(fee.description, { caseSensitive: true, allowTrailingWhitespace: false }) !== "OUT" ||
     Math.round(main[0]!.amount * 100) + Math.round(fee.amount * 100) !== Math.round(row.sourceAmount * 100) ||
     reviewedMovementConflicts({ ...row, sourceAmount: main[0]!.amount }, main[0]!, bank, journals, feeRegistration[0]).length > 0;
 }
@@ -811,7 +819,7 @@ async function runWiseImport(
   const eligibleDates = new Set(eligible.map(wiseRowDate));
   const untaggedLookalikePossible = existingTx.some(tx =>
     tx.status === "CONFIRMED" && tx.accounts_dimensions_id === accounts_dimensions_id &&
-    !tx.description?.startsWith("WISE:") && eligibleDates.has(tx.date));
+    !startsWithWiseTag(tx.description, true) && eligibleDates.has(tx.date));
   // Aliases still conflict. Read the actual registration before reporting which fields differ.
   const csvIds = new Set(rows.map(row => wiseActivityConflictKey(row.id) ?? row.id));
   const reviewedCsvMatch = (tx: Transaction) => csvIds.has(reviewedKey(tx) ?? "");
@@ -886,7 +894,7 @@ async function runWiseImport(
       }
     }
     // activityConflict proved the CSV principal + fee equal this EUR debit.
-    const csvFeePair = (row: WiseRow) => !!row.reviewedFx && existingTx.some(tx => tx.description?.split(" ", 1)[0] === `WISE:FEE:${row.id}`);
+    const csvFeePair = (row: WiseRow) => !!row.reviewedFx && existingTx.some(tx => firstSpaceToken(tx.description) === `WISE:FEE:${row.id}`);
     for (const row of eligible.filter(csvFeePair)) {
       preSkippedEligible++;
       fxSkipped.push({ wise_id: row.id, kind: "already_imported",
