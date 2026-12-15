@@ -828,8 +828,8 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
   it.each([
     ["the journal moves the money the other way", [labelledJournal({}, "C")]],
     ["the journal amount differs", [labelledJournal({}, "D", 100.01)]],
-    // Mon 03-23 → Thu 03-26: 3 business days, beyond the transfer-leg window.
-    ["the journal is more than two business days away", [labelledJournal({ effective_date: "2026-03-26" })]],
+    // Mon 03-23 → Tue 03-31: beyond the G1 scan's 7 days (3 business days away is accepted, below).
+    ["the journal is more than 7 days away", [labelledJournal({ effective_date: "2026-03-31" })]],
     ["the journal is not registered", [labelledJournal({ registered: false })]],
     ["the journal is deleted", [labelledJournal({ is_deleted: true })]],
     ["the journal is not in the ledger", []],
@@ -845,6 +845,15 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
     const output = run([transferIn("TRANSFER-1001")], journals, mapped(["TRANSFER-1001", 701]));
     expect(actions(output)).toEqual(actions(unmapped));
     expect(reviewCodes(output).sort()).toEqual([...reviewCodes(unmapped), "TRANSFER-1001:wise_transfer_mapping_rejected:701"].sort());
+  });
+
+  it("G1: a mapping to the one journal the 7-day scan holds the row on (3 business days away) is accepted", () => {
+    // Mon 03-23 → Thu 03-26: beyond the transfer-leg window, inside the G1 scan.
+    const journals = [labelledJournal({ effective_date: "2026-03-26" })];
+    expect(reviewCodes(run([transferIn("TRANSFER-1001")], journals))).toEqual(["TRANSFER-1001:wise_transfer_journal_ambiguous"]);
+    const output = run([transferIn("TRANSFER-1001")], journals, mapped(["TRANSFER-1001", 701]));
+    expect(reviewCodes(output)).toEqual([]);
+    expect(actions(output)).toEqual(["already_journalized:TRANSFER-1001:701"]);
   });
 
   it("two Wise IDs mapped to one journal: both mappings are rejected and both rows held", () => {
@@ -1500,7 +1509,8 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
         const output = run([line("TRANSFER-G1", "IN", "100.00")], journals, { existingTx });
         expect(actions(output)).toEqual([`held:TRANSFER-G1:${HELD_AMBIGUOUS}`]);
         expect(onlyReview(output)).toMatchObject({ code: "wise_transfer_journal_ambiguous", candidate_journal_ids: [journalId], required_acknowledgement_ids: [journalId] });
-        expect(onlyReview(output).reason).toContain("within 7 days");
+        expect(onlyReview(output).reason).toContain("more than one day away (up to 7 days)");
+        expect(onlyReview(output).reason).toContain("journalized_transfer_ids");
       });
 
       it("the owner's acknowledgement releases it: created and confirmed against its counterpart", () => {
@@ -1516,6 +1526,56 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
         ["an unregistered journal", journal(764, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-06", registered: false })],
       ])("%s is no evidence: the row is confirmed", (_case, other) => {
         expect(actions(run([line("TRANSFER-G1", "IN", "100.00")], [other]))).toEqual(["main_create:TRANSFER-G1", "inter_account:TRANSFER-G1"]);
+      });
+
+      it("amounts compare to the cent: a 100.01 journal four days away does not hold a 100.00 row", () => {
+        const near = journal(766, [[WISE, "D", 100.01], [LHV, "C", 100.01]], { effective_date: "2026-04-06" });
+        expect(actions(run([line("TRANSFER-G1", "IN", "100.00")], [near]))).toEqual(["main_create:TRANSFER-G1", "inter_account:TRANSFER-G1"]);
+      });
+
+      it("a journal Lane B gives another statement row is never this row's G1 evidence", () => {
+        // J 770 books TRANSFER-A (same day); TRANSFER-B, a new same-amount transfer 4 business days later, is booked.
+        const booked = journal(770, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-06" });
+        const output = run([line("TRANSFER-A", "IN", "100.00", { date: "2026-04-06" }), line("TRANSFER-B", "IN", "100.00")], [booked]);
+        expect(actions(output)).toEqual(["main_create:TRANSFER-B", "inter_account:TRANSFER-B", "already_journalized:TRANSFER-A:770"]);
+        expect(output.holdCheckRows.find(check => check.wise_id === "TRANSFER-B")?.claimed_by_other_rows).toEqual([770]);
+      });
+
+      it("a journal journalized_transfer_ids maps to another Wise ID is never this row's G1 evidence", () => {
+        const labelled = journal(771, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-06", document_number: "LHV/2026/9" });
+        const output = run([line("TRANSFER-A", "IN", "100.00", { date: "2026-04-06" }), line("TRANSFER-B", "IN", "100.00")], [labelled], {
+          extra: { journalizedTransferIds: [{ wise_id: "TRANSFER-A", journal_id: 771 }] },
+        });
+        expect(actions(output)).toEqual(["main_create:TRANSFER-B", "inter_account:TRANSFER-B", "already_journalized:TRANSFER-A:771"]);
+      });
+
+      it("a G1 journal mapped to another Wise ID is never this row's G1 evidence", () => {
+        // 772 (Mon 03-30) is TRANSFER-A's (Fri 04-03) one G1 journal, mapped to it; it is 7 days from TRANSFER-B (Mon 04-06), outside B's Lane B window.
+        const labelled = journal(772, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-03-30", document_number: "LHV/2026/8" });
+        const lines = [line("TRANSFER-A", "IN", "100.00", { date: "2026-04-03" }), line("TRANSFER-B", "IN", "100.00", { date: "2026-04-06" })];
+        expect(actions(run(lines, [labelled]))).toEqual([`held:TRANSFER-A:${HELD_AMBIGUOUS}`, `held:TRANSFER-B:${HELD_AMBIGUOUS}`]);
+        const output = run(lines, [labelled], { extra: { journalizedTransferIds: [{ wise_id: "TRANSFER-A", journal_id: 772 }] } });
+        expect(actions(output)).toEqual(["main_create:TRANSFER-B", "inter_account:TRANSFER-B", "already_journalized:TRANSFER-A:772"]);
+      });
+
+      describe("a Lane B hold and a G1 journal on the same row list and release together", () => {
+        // 700: same day, labelled with another Wise ID (Lane B holds; the Wise-side pass and G1 skip it). 760: G1, four business days earlier.
+        const laneB = journal(700, [[WISE, "D", 100], [LHV, "C", 100]], { document_number: "WISE:TRANSFER-77" });
+        const both = [laneB, handJournal];
+        const ack = (ids: number[]) => ({ extra: { acknowledgedJournalHolds: [{ wise_id: "TRANSFER-G1", journal_ids: ids }] } });
+
+        it.each([["no acknowledgement", undefined], ["only the Lane B journal", [700]], ["only the G1 journal", [760]]] as Array<[string, number[] | undefined]>)(
+          "%s: held, asking for both", (_case, ids) => {
+            const output = run([line("TRANSFER-G1", "IN", "100.00")], both, ids === undefined ? {} : ack(ids));
+            expect(actions(output)).toEqual([`held:TRANSFER-G1:${HELD_AMBIGUOUS}`]);
+            expect(onlyReview(output)).toMatchObject({ candidate_journal_ids: [700, 760], required_acknowledgement_ids: [700, 760] });
+          });
+
+        it("both acknowledged: released, and execute exempts both", () => {
+          const output = run([line("TRANSFER-G1", "IN", "100.00")], both, ack([700, 760]));
+          expect(actions(output)).toEqual(["main_create:TRANSFER-G1", "inter_account:TRANSFER-G1"]);
+          expect(output.holdCheckRows.find(check => check.wise_id === "TRANSFER-G1")?.acknowledged_ids).toEqual([700, 760]);
+        });
       });
 
       it("a new same-amount transfer next to another Wise-importer row (tagged, registered) is not held", () => {

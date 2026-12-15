@@ -6025,6 +6025,22 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
   });
   const transferArgs = { file_path: "/tmp/wise.csv", accounts_dimensions_id: 5, inter_account_dimension_id: 20 };
 
+  it("G1: a journal another row of the statement owns does not stop a same-amount transfer four days later, at plan or execute", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([transferIn("TRANSFER-CLAIM-A", "2026-02-02"), transferIn("TRANSFER-CLAIM-B", "2026-02-06")]));
+    // Postings carry their accounts, so the 7-day posting scan sees the journal.
+    const booked = lhvWiseJournal(501, "2026-02-02", 500, { postings: [
+      { is_deleted: false, accounts_id: 1010, accounts_dimensions_id: 5, type: "D", amount: 500, base_amount: 500 },
+      { is_deleted: false, accounts_id: 1020, accounts_dimensions_id: 20, type: "C", amount: 500, base_amount: 500 },
+    ] });
+    const setup = setupWiseTool([], undefined, transferOptions([booked]));
+    const { dry, executed } = await runApprovedWiseImport(setup, transferArgs);
+    expect(dry.execution.commands.map(command => `${command.action}:${command.wise_id}`)).toEqual(["main_create:TRANSFER-CLAIM-B", "inter_account:TRANSFER-CLAIM-B"]);
+    expect(dry.execution.already_journalized_rows).toEqual([expect.objectContaining({ wise_id: "TRANSFER-CLAIM-A", existing_journal_id: 501 })]);
+    expect(executed.execution.errors).toEqual([]);
+    expect(setup.api.transactions.create).toHaveBeenCalledTimes(1);
+    expect(setup.api.transactions.confirm).toHaveBeenCalledTimes(1);
+  });
+
   it("M1: a counterpart journal one day earlier already books the transfer — no Wise row, no second journal", async () => {
     mockedReadFile.mockResolvedValue(buildCsvRows([transferIn("TRANSFER-M1-GAP", "2026-02-02"), cardPaymentValues("2026-02-05")]));
     const setup = setupWiseTool([], undefined, transferOptions([lhvWiseJournal(501, "2026-02-01", 500)]));
@@ -6958,6 +6974,22 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
         expect.objectContaining({ wise_id: "TRANSFER-RACE-MAIN", reason: expect.stringMatching(wrapped(`${STALE_WISE_SIDE} main leg${SINCE_PLAN}`)) }),
       ]));
       expect(JSON.stringify(executed.execution.skipped)).toContain("Skipped because main transaction was not created");
+    });
+
+    it("G1: a journal on the Wise account four days away appearing before the create stops the transfer and its fee before any write", async () => {
+      mockedReadFile.mockResolvedValue(buildCsvRows([transferOutWithFee("TRANSFER-RACE-G1-FEE")]));
+      const setup = setupWiseTool([], undefined, feeOptions());
+      let reads = 0;
+      // After the dry run and the execute re-plan: outside the ±1 day Wise-side pass, inside the 7-day scan.
+      setup.api.journals.listAllWithPostings.mockImplementation(async () => ++reads > 2 ? [loanJournal(995, "2026-02-06", 100, "C")] : []);
+      const { dry, executed } = await runApprovedWiseImport(setup, feeArgs);
+      expect(dry.execution.commands.map(command => command.action)).toEqual(["main_create", "fee_create_and_confirm", "inter_account"]);
+      expect(setup.api.transactions.create).not.toHaveBeenCalled();
+      expect(setup.api.transactions.confirm).not.toHaveBeenCalled();
+      expect(executed.execution.errors).toEqual(expect.arrayContaining([expect.objectContaining({
+        wise_id: "TRANSFER-RACE-G1-FEE",
+        reason: expect.stringMatching(wrapped("Stale Wise-side precondition: journal 995 on the Wise account may already book this transfer (appeared or changed since the reviewed plan)")),
+      })]));
     });
 
     it("mid-loop: a journal for the second transfer appearing after the first transfer's create stops only the second", async () => {

@@ -9,7 +9,7 @@
 // reconcile, two re-imports and reconcile again, and checks invariants I1–I4.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
-import { addDays, COMPANY, createWorld, LHV_A, WISE, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
+import { addDays, COMPANY, createWorld, LHV_A, WISE, wiseId, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { WiseImportFullPayload } from "../wise/presenter.js";
 
@@ -103,5 +103,39 @@ describe("G1 owner exit: acknowledged_journal_holds books the held transfer once
     const registers = run.world.ledger.mutations.filter(m => m.method === "PATCH" && m.path.endsWith("/register")).length - registersBefore;
     expect(run.world.ledger.liveTransactions().length - rowsBefore).toBe(1);
     expect(registers).toBe(1);
+  });
+});
+
+describe("G1 recording route: journalized_transfer_ids records the held transfer, later imports skip it", () => {
+  it("held → journal labelled with the Wise ID and mapped → skipped, and re-imports without the mapping skip it too", async () => {
+    const run = newRun("record");
+    const { out, inc } = seed(run, "journal", LHV_A, WISE, MONDAY, 5);
+    const journalId = [...run.world.ledger.journals.keys()][0]!;
+    await run.importStatement(LHV_A, [out], single(out));
+    const source = await run.importStatement(WISE, [inc], single(inc));
+    const { payload: held } = await wiseDryRun(run, source.file);
+    expect(held.ownership_reviews?.map(review => review.code)).toEqual(["wise_transfer_journal_ambiguous"]);
+    expect(held.ownership_reviews?.[0]?.reason).toContain("journalized_transfer_ids");
+
+    // The owner confirms it is this transfer: gives the journal the Wise ID as document number and records it.
+    run.world.ledger.journals.get(journalId)!.document_number = wiseId(inc);
+    const rowsBefore = run.world.ledger.liveTransactions().length;
+    const writesBefore = run.world.ledger.writeCount();
+    const { payload: mapped } = await wiseDryRun(run, source.file, { journalized_transfer_ids: [{ wise_id: wiseId(inc), journal_id: journalId }] });
+    expect(mapped.ownership_reviews ?? []).toEqual([]);
+    expect(mapped.execution.already_journalized_rows?.map(row => [row.wise_id, row.existing_journal_id])).toEqual([[wiseId(inc), journalId]]);
+    // Nothing to write: the plan has no command, so there is nothing to execute.
+    expect(mapped.execution.commands).toEqual([]);
+    expect(mapped.plan_handle).toBeUndefined();
+    expect(run.world.ledger.liveTransactions().length).toBe(rowsBefore);
+    expect(run.world.ledger.writeCount()).toBe(writesBefore);
+
+    // Later imports, without the mapping: skipped as already booked, nothing held or created.
+    const { payload: later } = await wiseDryRun(run, source.file);
+    expect(later.ownership_reviews ?? []).toEqual([]);
+    expect(later.execution.already_journalized_rows?.map(row => [row.wise_id, row.existing_journal_id])).toEqual([[wiseId(inc), journalId]]);
+    await run.finish();
+    expect(run.violations.join("\n")).toBe("");
+    expect(run.world.ledger.liveTransactions().length).toBe(rowsBefore);
   });
 });
