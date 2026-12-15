@@ -91,7 +91,7 @@ lookup/cache) — the "Isikukood/registrikood" cell of the one active row, accep
 only with a valid 8-digit check digit (`isValidEstonianRegistryCode`, weights
 1..7 then 3..9, mod 11), source `emta_kmkr`; (b) no VAT number: the business
 register autocomplete (`GET https://ariregister.rik.ee/est/api/autocomplete?q=<name>`,
-10 s, 256 KiB) by `/invoice_info.invoice_company_name` — accepted automatically
+10 s, 256 KiB enforced while streaming, redirects refused) by `/invoice_info.invoice_company_name` — accepted automatically
 (official register, owner decision) only when exactly one ACTIVE company (status
 R/L/N; K = deleted excluded; historical names do not count) has a name exactly
 equal after `exactCompanyName` (NFC, whitespace collapsed, trimmed, lowercased),
