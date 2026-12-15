@@ -25,7 +25,8 @@ export const COUNT_RULES: readonly CountRule[] = ["R2", "R3", "R4", "R5", "R6", 
 /** R1: marker literals belong in the description codec and the CAMT marker modules. */
 const R1_OWNERS = (file: string) => file.startsWith("ledger-markers/") || /^camt\/marker-[^/]+\.ts$/.test(file);
 const R1_TEXT = /source_direction=|wise_reviewed|e-arveldaja-mcp:camt/i;
-const R1_REGEX_WISE_START = /^\^?(?:\\s\*)?(?:\(\?:)?WISE:/;
+/** A regex naming the Wise tag, any case, with a group, anchor or class before it (`/^(WISE):/`, `/^ *WISE:/`, `/\\bWISE:/`). */
+const R1_REGEX_WISE = /WISE\)?:/i;
 /** R2: window constants live in the window table (fx/ecb-rates.ts: input validity, not identity). */
 const R2_NAME = /^[A-Z0-9_]*(?:_WINDOW_DAYS|_GAP_DAYS|_DATE_GAP\w*|_PREPAYMENT_DAYS)$/;
 const R2_OWNERS = new Set(["ledger-evidence/windows.ts", "fx/ecb-rates.ts"]);
@@ -42,6 +43,9 @@ const R6_OWNERS = (file: string) => /^estonian-tax-rules[\w-]*\.ts$/.test(file);
 const R6_CITATION = /§\s*\d/;
 /** R8: network calls through the global fetch. */
 const R8_OWNERS = new Set(["http-client.ts", "emta-kmkr.ts", "fx/ecb-rates.ts", "tools/supplier-resolution.ts"]);
+const R8_GLOBALS = new Set(["globalThis", "window", "global", "self"]);
+const R8_MODULES = new Set(["node:https", "node:http", "https", "http", "undici"]);
+const R7_ISO_CUTS = new Set(["slice", "split", "substring", "substr"]);
 
 function literalTexts(node: Node): string[] {
   if (node.type === "StringLiteral") return [node.value];
@@ -52,7 +56,7 @@ function literalTexts(node: Node): string[] {
 function isGlobalFetch(callee: Node): boolean {
   if (callee.type === "Identifier") return callee.name === "fetch";
   return (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") &&
-    callee.object.type === "Identifier" && callee.object.name === "globalThis" && memberName(callee) === "fetch";
+    callee.object.type === "Identifier" && R8_GLOBALS.has(callee.object.name) && memberName(callee) === "fetch";
 }
 
 /** Every ratchet site of one production file (`file` relative to src/). */
@@ -65,14 +69,16 @@ export function ratchetSites(file: string, source: string, holdCodes: ReadonlySe
   walk(program, node => {
     if ((node.type === "ImportDeclaration" || node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source) {
       moduleSources.add(node.source);
+      if (node.source.type === "StringLiteral" && R8_MODULES.has(node.source.value) && !R8_OWNERS.has(file)) counts.R8++;
     }
+    if (node.type === "ImportExpression" && node.source.type === "StringLiteral" && R8_MODULES.has(node.source.value) && !R8_OWNERS.has(file)) counts.R8++;
   });
   walk(program, node => {
     if (moduleSources.has(node)) return;
     const texts = literalTexts(node);
     if (!R1_OWNERS(file)) {
       const r1 = node.type === "RegExpLiteral"
-        ? R1_TEXT.test(node.pattern) || R1_REGEX_WISE_START.test(node.pattern)
+        ? R1_TEXT.test(node.pattern) || R1_REGEX_WISE.test(node.pattern)
         : texts.some(text => R1_TEXT.test(text) || text.startsWith("WISE:"));
       if (r1) R1.push(lines[node.loc!.start.line - 1]!.trim());
     }
@@ -88,9 +94,11 @@ export function ratchetSites(file: string, source: string, holdCodes: ReadonlySe
     if ((name === "issue" || name === "consume") && callee.type !== "Identifier" && !R4_OWNERS.has(file)) counts.R4++;
     if (name === "createAndSetTotals" && !R5_CREATE_OWNERS.has(file)) counts.R5++;
     if (name === "createWithFollowUpAudit") counts.R5++;
-    if (name === "now" && (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") &&
-        callee.object.type === "Identifier" && callee.object.name === "Date" && node.arguments.length === 0) counts.R7++;
-    if ((name === "slice" || name === "split") && (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") &&
+    if (name === "now" && (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") && node.arguments.length === 0 &&
+        ((callee.object.type === "Identifier" && callee.object.name === "Date") ||
+          ((callee.object.type === "MemberExpression" || callee.object.type === "OptionalMemberExpression") &&
+            callee.object.object.type === "Identifier" && callee.object.object.name === "globalThis" && memberName(callee.object) === "Date"))) counts.R7++;
+    if (name !== undefined && R7_ISO_CUTS.has(name) && (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") &&
         (callee.object.type === "CallExpression" || callee.object.type === "OptionalCallExpression") &&
         memberName(callee.object.callee) === "toISOString") counts.R7++;
     if (isGlobalFetch(callee) && !R8_OWNERS.has(file)) counts.R8++;

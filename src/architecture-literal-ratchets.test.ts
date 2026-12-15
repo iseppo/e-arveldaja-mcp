@@ -42,6 +42,10 @@ describe("literal ratchets (R1–R8)", () => {
     ["const re = /^\\s*WISE:(\\S+)/i;"],
     ["const m = \"x [wise_reviewed]\";"],
     ["const m = '[e-arveldaja-mcp:camt br=1]';"],
+    ["const re = /^wise:(\\S+)/;"],
+    ["const re = /^(WISE):(\\S+)/;"],
+    ["const re = /^ *WISE:/;"],
+    ["const re = /\\bWISE:/i;"],
   ])("R1 catches a marker literal outside the codec: %s", (source) => {
     expect(ratchetSites("wise/new-reader.ts", source, NO_CODES).R1).toEqual([source]);
     expect(ratchetSites("ledger-markers/description-codec.ts", source, NO_CODES).R1).toEqual([]);
@@ -57,9 +61,19 @@ describe("literal ratchets (R1–R8)", () => {
     ["R3", "camt/x.ts", "const hold = { code: \"camt_new_free_code\" };", "tools/x.ts"],
     ["R4", "tools/x.ts", "store.issue(plan); store.consume(handle);", "plan-store.ts"],
     ["R5", "tools/x.ts", "api.createAndSetTotals(data);", "api/purchase-invoices.api.ts"],
+    ["R5", "tools/x.ts", "await createWithFollowUpAudit(api, data);", undefined],
     ["R6", "tools/x.ts", "const note = \"KMS § 30\";", "estonian-tax-rules.ts"],
     ["R7", "tools/x.ts", "const t = new Date(); const n = Date.now(); const d = new Date(x).toISOString().slice(0, 10);", undefined],
     ["R8", "tools/x.ts", "await fetch(url); await globalThis.fetch(url);", "http-client.ts"],
+    ["R8", "tools/x.ts", "await window.fetch(url);", "http-client.ts"],
+    ["R8", "tools/x.ts", "await global.fetch(url);", "http-client.ts"],
+    ["R8", "tools/x.ts", "await self.fetch(url);", "http-client.ts"],
+    ["R8", "tools/x.ts", "import { request } from \"node:https\";", "http-client.ts"],
+    ["R8", "tools/x.ts", "import http from \"node:http\";", "http-client.ts"],
+    ["R8", "tools/x.ts", "import https from \"https\";", "http-client.ts"],
+    ["R8", "tools/x.ts", "import * as http from \"http\";", "http-client.ts"],
+    ["R8", "tools/x.ts", "import { fetch as f } from \"undici\";", "http-client.ts"],
+    ["R8", "tools/x.ts", "const m = await import(\"undici\");", "http-client.ts"],
   ] as const)("%s catches a seeded site and exempts its owner", (rule, file, source, owner) => {
     expect(countOf(file, source, rule)).toBeGreaterThan(0);
     if (owner) expect(countOf(owner, source, rule)).toBe(0);
@@ -71,6 +85,8 @@ describe("literal ratchets (R1–R8)", () => {
 
   it("R7 counts exactly the ambient-time forms", () => {
     expect(countOf("tools/x.ts", "const t = new Date(); const n = Date.now(); const d = new Date(x).toISOString().slice(0, 10);", "R7")).toBe(3);
+    expect(countOf("tools/x.ts", "a.toISOString().substring(0, 10); b.toISOString().substr(0, 10); a.toISOString().split(\"T\");", "R7")).toBe(3);
+    expect(countOf("tools/x.ts", "const n = globalThis.Date.now();", "R7")).toBe(1);
     expect(countOf("tools/x.ts", "const t = new Date(x); const n = clock.now();", "R7")).toBe(0);
   });
 
