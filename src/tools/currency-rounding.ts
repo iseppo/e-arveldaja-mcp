@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
-import { toMcpJson } from "../mcp-json.js";
+import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import type { ApiContext } from "./crud-tools.js";
 import { mutate } from "../annotations.js";
 import { logAudit } from "../audit-log.js";
@@ -1153,7 +1153,13 @@ export function registerCurrencyRoundingTools(
           text: toMcpJson({
             mode: dryRun ? "DRY_RUN" : "EXECUTED",
             summary,
-            candidates,
+            // Invoice number and supplier name can come from receipt OCR:
+            // sandboxed at output only (journal titles and audit keep the raw values).
+            candidates: candidates.map(c => ({
+              ...c,
+              invoice_number: wrapUntrustedOcr(c.invoice_number) ?? "",
+              supplier_name: wrapUntrustedOcr(c.supplier_name) ?? "",
+            })),
             ...(dryRun ? {} : { applied }),
             ...(planHandle !== undefined ? { plan_handle: planHandle } : {}),
             note: dryRun

@@ -278,9 +278,12 @@ export interface AmbiguousPairResult {
    * transfer, a mirror leg without own-origin evidence (so it cannot be
    * deleted), legs whose base amounts conflict, or a payment instruction id
    * naming a different candidate than the best-scoring one, or an LHV MCP
-   * statement row (no instruction id) with several plausible counterparts. */
+   * statement row (no instruction id) with several plausible counterparts, or
+   * a reciprocal leg dated beyond max_date_gap that cannot be paired uniquely
+   * (transfer_leg_outside_date_gap). */
   code?:
     | "direction_unresolved"
+    | "transfer_leg_outside_date_gap"
     | "possible_fee_deducted_transfer"
     | "counterpart_lacks_own_origin"
     | "conflicting_transfer_amounts"
@@ -336,8 +339,9 @@ export interface AmbiguousReflessRow {
    * marker sig does not verify, or the counterparty IBAN is an own account that
    * cannot be booked (no dimension, or not registered in e-arveldaja), or it
    * looks like the mirror of a transfer booked one-sided but has no signed
-   * incoming direction (mirror_direction_unproven). */
-  code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "mirror_direction_unproven" | "source_iban_conflict" | "mirror_iban_conflict";
+   * incoming direction (mirror_direction_unproven), or an existing journal
+   * beyond max_date_gap may already book its other leg (transfer_leg_outside_date_gap). */
+  code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "mirror_direction_unproven" | "source_iban_conflict" | "mirror_iban_conflict" | "transfer_leg_outside_date_gap";
 }
 
 export interface CrossCurrencyRow {
