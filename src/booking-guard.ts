@@ -18,7 +18,7 @@ import {
   UNKNOWN_JOURNAL_ID,
   type InterAccountJournalEntry,
 } from "./tools/inter-account-utils.js";
-import { toUtcDay } from "./date-utils.js";
+import { businessDaysApart, toUtcDay, WIDE_PAIR_MAX_BUSINESS_DAYS } from "./date-utils.js";
 
 /**
  * BookingGuard — an idempotency layer for journal creation.
@@ -115,7 +115,15 @@ function passesLiveness(a: ExistingArtifact, liveness: Liveness): boolean {
  * - `none`      — no journal covers this transfer; safe to book.
  */
 export type InterAccountResolution =
-  | { status: "matched"; journal_id: number; matched_on: "reference" | "refless"; pool: "snapshot" | "in_run" }
+  | {
+    status: "matched"; journal_id: number; matched_on: "reference" | "refless"; pool: "snapshot" | "in_run";
+    /**
+     * Found only through the transfer-leg window (beyond `maxGapDays`). Never
+     * proof that the row is booked: callers hold it for review, neither
+     * creating nor skipping it.
+     */
+    transfer_leg_window?: true;
+  }
   | { status: "ambiguous_refless" }
   | { status: "none" };
 
@@ -128,6 +136,77 @@ export interface InterAccountQuery {
   maxGapDays?: number;
   /** Reference number for disambiguating same-amount/date/dims transfers. */
   reference?: string | null;
+  /**
+   * Also look beyond `maxGapDays` at dates at most
+   * {@link WIDE_PAIR_MAX_BUSINESS_DAYS} business days (and ≤ 7 calendar days)
+   * away: the transfer-leg window reconcile pairs legs with (Fri → Mon).
+   * Consulted only when no candidate lies within `maxGapDays`; a match found
+   * there carries `transfer_leg_window: true` (hold for review, never a quiet
+   * skip), and candidates on two or more such dates are `ambiguous_refless`.
+   */
+  transferLegWindow?: boolean;
+}
+
+/** Calendar bound of the transfer-leg window (the business-day rule binds first). */
+const TRANSFER_LEG_WINDOW_CALENDAR_DAYS = 7;
+
+/** A live in-run entry (a journal booked or a ref-less journal consumed this run). */
+function hasLiveInRunEntry(candidates: readonly InterAccountJournalEntry[] | undefined): boolean {
+  return (candidates ?? []).some(c => !c.consumed && (c.origin ?? "snapshot") === "in_run");
+}
+
+/**
+ * Whether `candidates` hold an entry the Lane B resolution of `reference`
+ * would stop at: a match (a labelled journal answers only its own reference)
+ * or a live in-run entry.
+ */
+function laneBHit(candidates: readonly InterAccountJournalEntry[] | undefined, reference: string | null | undefined): boolean {
+  return findMatchingJournalEntry(candidates as InterAccountJournalEntry[] | undefined, reference, { reflessSkipsLabelled: true }) !== undefined ||
+    hasLiveInRunEntry(candidates);
+}
+
+/**
+ * The dates Lane B looks at for `q` in `index`, nearest-first: `q.date`, then
+ * ±1 … ±`maxGapDays`; with `transferLegWindow`, also the further dates of the
+ * transfer-leg window (`wide`), but only when no date within `maxGapDays`
+ * closes it. `closeOn: "hit"` (the resolution): an entry the resolution would
+ * stop at — a labelled journal of another reference does not close it.
+ * `closeOn: "live"` (naming candidates, other-label checks): any live entry.
+ * Shared by {@link BookingGuard} and callers that name a review's candidate
+ * journals from their own index.
+ */
+export function interAccountLaneBDates(
+  index: ReadonlyMap<string, readonly InterAccountJournalEntry[]>,
+  q: Pick<InterAccountQuery, "sourceDim" | "targetDim" | "amount" | "date" | "maxGapDays" | "transferLegWindow" | "reference">,
+  closeOn: "hit" | "live" = "live",
+): { inner: string[]; wide: string[] } {
+  const { inner, wide } = interAccountDateWindows(q);
+  const closes = (date: string) => {
+    const candidates = index.get(interAccountKey(q.sourceDim, q.targetDim, q.amount, date));
+    return closeOn === "hit" ? laneBHit(candidates, q.reference) : (candidates ?? []).some(c => !c.consumed);
+  };
+  return { inner, wide: wide.length > 0 && !inner.some(closes) ? wide : [] };
+}
+
+function interAccountDateWindows(q: Pick<InterAccountQuery, "date" | "maxGapDays" | "transferLegWindow">): { inner: string[]; wide: string[] } {
+  const gap = Math.max(0, Math.floor(q.maxGapDays ?? 0));
+  const baseMs = toUtcDay(q.date); // UTC-midnight epoch millis
+  if (!Number.isFinite(baseMs)) return { inner: [q.date], wide: [] };
+  const DAY_MS = 86400000;
+  const inner = [q.date];
+  for (let d = 1; d <= gap; d++) {
+    inner.push(msToIso(baseMs - d * DAY_MS));
+    inner.push(msToIso(baseMs + d * DAY_MS));
+  }
+  const wide: string[] = [];
+  if (q.transferLegWindow) {
+    for (let d = gap + 1; d <= TRANSFER_LEG_WINDOW_CALENDAR_DAYS; d++) {
+      for (const date of [msToIso(baseMs - d * DAY_MS), msToIso(baseMs + d * DAY_MS)]) {
+        if (businessDaysApart(q.date, date) <= WIDE_PAIR_MAX_BUSINESS_DAYS) wide.push(date);
+      }
+    }
+  }
+  return { inner, wide };
 }
 
 export interface CreateOnceOptions {
@@ -520,8 +599,9 @@ export class BookingGuard {
    * first, then outward day-by-day within the window.
    */
   findInterAccount(q: InterAccountQuery): number | undefined {
-    const gap = Math.max(0, Math.floor(q.maxGapDays ?? 0));
-    for (const date of this.candidateDates(q.date, gap)) {
+    // A transfer-leg-window match is never an answer here (it proves nothing).
+    const { inner } = interAccountDateWindows(q);
+    for (const date of inner) {
       const key = interAccountKey(q.sourceDim, q.targetDim, q.amount, date);
       const match = findMatchingJournal(this.interAccountIndex.get(key), q.reference);
       if (match !== undefined) return match;
@@ -567,8 +647,14 @@ export class BookingGuard {
     opts?: { consume?: boolean },
   ): InterAccountResolution {
     const consume = opts?.consume !== false;
-    const gap = Math.max(0, Math.floor(q.maxGapDays ?? 0));
-    for (const date of this.candidateDates(q.date, gap)) {
+    const { inner, wide } = interAccountLaneBDates(this.interAccountIndex, q, "hit");
+    // Beyond maxGapDays (the transfer-leg window, consulted only when no
+    // candidate lies inside it) a match is flagged `transfer_leg_window` and
+    // only when it is the one date holding any: two dates → ambiguous_refless.
+    const wideHits = wide.filter(date => laneBHit(this.interAccountIndex.get(interAccountKey(q.sourceDim, q.targetDim, q.amount, date)), q.reference));
+    if (wideHits.length > 1) return { status: "ambiguous_refless" };
+    for (const date of [...inner, ...wideHits]) {
+      const wideMark = inner.includes(date) ? {} : { transfer_leg_window: true as const };
       const key = interAccountKey(q.sourceDim, q.targetDim, q.amount, date);
       const candidates = this.interAccountIndex.get(key);
       const match = findMatchingJournalEntry(candidates, q.reference, { reflessSkipsLabelled: true });
@@ -578,12 +664,12 @@ export class BookingGuard {
         // input is an indistinguishable mirror-vs-distinct case → review.
         // A differing-ref *snapshot* journal is a distinct prior-run identity,
         // so it does not block: keep scanning the remaining candidate dates.
-        if (this.hasLiveInRunEntry(candidates)) return { status: "ambiguous_refless" };
+        if (hasLiveInRunEntry(candidates)) return { status: "ambiguous_refless" };
         continue;
       }
       const pool = match.entry.origin ?? "snapshot";
       if (match.matchedOn === "reference") {
-        return { status: "matched", journal_id: match.entry.journal_id, matched_on: "reference", pool };
+        return { status: "matched", journal_id: match.entry.journal_id, matched_on: "reference", pool, ...wideMark };
       }
       // ref-less catch-all match
       if (pool === "in_run") {
@@ -611,14 +697,15 @@ export class BookingGuard {
           date,
         );
       }
-      return { status: "matched", journal_id: match.entry.journal_id, matched_on: "refless", pool };
+      return { status: "matched", journal_id: match.entry.journal_id, matched_on: "refless", pool, ...wideMark };
     }
     return { status: "none" };
   }
 
   /**
    * True when a live LABELLED journal whose reference differs from
-   * `q.reference` sits on this transfer's key within the ±`maxGapDays` window.
+   * `q.reference` sits on this transfer's key within the ±`maxGapDays` window
+   * (or, when that is empty, the transfer-leg window).
    * {@link resolveInterAccount} treats such a journal as a distinct identity
    * and answers `none`; a caller that cannot prove the difference (the journal
    * may be this very transfer booked from the other side under its own label)
@@ -626,18 +713,14 @@ export class BookingGuard {
    */
   hasOtherLabelledInterAccount(q: InterAccountQuery): boolean {
     const ref = normalizeReference(q.reference);
-    const gap = Math.max(0, Math.floor(q.maxGapDays ?? 0));
-    return this.candidateDates(q.date, gap).some(date =>
+    const { inner, wide } = interAccountLaneBDates(this.interAccountIndex, q);
+    return [...inner, ...wide].some(date =>
       (this.interAccountIndex.get(interAccountKey(q.sourceDim, q.targetDim, q.amount, date)) ?? []).some(c =>
         !c.consumed && !isReflessEntry(c) && normalizeReference(c.document_number) !== ref
       )
     );
   }
 
-  /** True when `candidates` holds a live (un-consumed) in-run journal entry. */
-  private hasLiveInRunEntry(candidates: InterAccountJournalEntry[] | undefined): boolean {
-    return (candidates ?? []).some(c => !c.consumed && (c.origin ?? "snapshot") === "in_run");
-  }
 
   /**
    * Drop a ref-less in-run "tripwire" marker under both directional keys (each leg at its own amount) for
@@ -677,24 +760,6 @@ export class BookingGuard {
       if (existing) existing.push(entry);
       else this.interAccountIndex.set(key, [entry]);
     }
-  }
-
-  /**
-   * Candidate ISO dates around `date`, ordered nearest-first: the exact date,
-   * then -1/+1, -2/+2, … out to `gap` days. Uses UTC day arithmetic so the
-   * offsets never drift across DST or timezones.
-   */
-  private candidateDates(date: string, gap: number): string[] {
-    if (gap === 0) return [date];
-    const baseMs = toUtcDay(date); // UTC-midnight epoch millis
-    if (!Number.isFinite(baseMs)) return [date];
-    const DAY_MS = 86400000;
-    const dates = [date];
-    for (let d = 1; d <= gap; d++) {
-      dates.push(msToIso(baseMs - d * DAY_MS));
-      dates.push(msToIso(baseMs + d * DAY_MS));
-    }
-    return dates;
   }
 }
 

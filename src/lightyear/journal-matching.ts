@@ -232,7 +232,9 @@ export function findOwnRefDateMismatches<T extends { reference: string; date: st
 ): Map<K, number[]> {
   const result = new Map<K, number[]>();
   for (const row of rows) {
-    if (!check(row)) continue;
+    // A blank reference names no journal (it is `reference_missing`): never
+    // compare it with the blank document number of an unrelated journal.
+    if (row.reference.trim() === "" || !check(row)) continue;
     const ids = journalsNear(index, row.date)
       .filter(journal => journal.effective_date !== row.date &&
         !claimedJournalIds.has(journal.id!) &&

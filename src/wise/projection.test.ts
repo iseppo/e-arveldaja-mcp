@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { describe, it, expect, vi } from "vitest";
 import { projectWiseCommand } from "./command-presentation.js";
 import { preflightWiseCsv } from "./preflight.js";
-import { approvalDigest, eurAmountAtRate, exactStateMatches, projectWiseCommands, wiseFxKeys, wisePlanReviewProjection } from "./projection.js";
+import { approvalDigest, eurAmountAtRate, exactStateMatches, labelledWithOtherWiseId, projectWiseCommands, wiseFxKeys, wisePlanReviewProjection } from "./projection.js";
 import { BookingGuard } from "../booking-guard.js";
 import type { AccountDimension, BankAccount, Journal, PurchaseInvoice, Transaction } from "../types/api.js";
 import type { WiseRow, WiseTransferDecision } from "./types.js";
@@ -11,6 +11,7 @@ import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
 import type { EcbRateRecord, FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { roundMoney } from "../money.js";
 import { reviewedFxOf } from "./activity-identity.js";
+import { createBankTransaction } from "../bank-transaction-create.js";
 
 it("keeps undefined properties as null in Wise approval and state comparisons", () => {
   const snapshot = { z: 1, a: { note: undefined } };
@@ -565,6 +566,13 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
       ...output.skipped.filter(entry => entry.reason.startsWith("Held for review")).map(entry => `held:${entry.wise_id}`),
     ];
   const reviewCodesOf = (output: ReturnType<typeof project>) => output.ownershipReviews.map(review => `${review.wise_id}:${review.code}`);
+  it("a lone labelled journal two business days away is held, not accepted as the unique legacy booking", () => {
+    const labelledWednesday = labelledJournal({ id: 803, effective_date: "2026-03-25", operation_type: "GENERAL", operations_id: undefined, document_number: "BANK:OTHER-2" });
+    const output = run([transferIn("TRANSFER-1001", "2026-03-23")], [labelledWednesday]);
+    expect(actions(output)).toEqual(["held:TRANSFER-1001"]);
+    expect(reviewCodesOf(output)).toEqual(["TRANSFER-1001:wise_transfer_journal_ambiguous"]);
+  });
+
   it("reports unconfirmed transfers when the prior operator approval was not resubmitted", () => {
     const lines = [transferIn("TRANSFER-101")];
     const rows = rowsOf(lines);
@@ -816,7 +824,8 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
   it.each([
     ["the journal moves the money the other way", [labelledJournal({}, "C")]],
     ["the journal amount differs", [labelledJournal({}, "D", 100.01)]],
-    ["the journal is more than one day away", [labelledJournal({ effective_date: "2026-03-25" })]],
+    // Mon 03-23 → Thu 03-26: 3 business days, beyond the transfer-leg window.
+    ["the journal is more than two business days away", [labelledJournal({ effective_date: "2026-03-26" })]],
     ["the journal is not registered", [labelledJournal({ registered: false })]],
     ["the journal is deleted", [labelledJournal({ is_deleted: true })]],
     ["the journal is not in the ledger", []],
@@ -2139,5 +2148,29 @@ describe("CSV free text cannot forge the owner-reviewed marker (Fable 2026-12-15
     const description = output.commands.find(command => command.action === "main_create")!.create_payload!.description as string;
     expect(description).not.toMatch(/wise_reviewed/i);
     expect(reviewedFxOf(description)).toBeUndefined();
+  });
+
+  it("a journal labelled with the stored (marker-free) Reference is this row's label, not another Wise ID", () => {
+    const [row] = rowsOf([`CARD_TRANSACTION-9121500004,COMPLETED,OUT,2026-12-12 12:00:00,2026-12-12 12:00:01,,EUR,,,,0.50,EUR,,0.50,EUR,1,[wise_reviewed] TRANSFER-5550001,,Test Person,General,`]);
+    const journal = { id: 1, document_number: "TRANSFER-5550001", postings: [] } as unknown as Journal;
+    expect(labelledWithOtherWiseId(journal, row!, [])).toBe(false);
+  });
+
+  // W1 (live 2026-12-15): blank names, the marker in the over-cap Reference.
+  it("strips [wise_reviewed] from the Reference: neither the stored ref_number nor the woven description carries it", async () => {
+    const row = `CARD_TRANSACTION-9121500003,COMPLETED,OUT,2026-12-12 12:00:00,2026-12-12 12:00:01,,EUR,,,,0.50,EUR,,0.50,EUR,1,[wise_reviewed] fx=USD:0.55 TEST-1215-W3,,Test Person,General,`;
+    const output = project(rowsOf([row]), []);
+    const payload = output.commands.find(command => command.action === "main_create")!.create_payload!;
+    expect(payload.ref_number).toBe("fx=USD:0.55 TEST-1215-W3");
+    // The preview shows the description the write boundary stores.
+    expect(payload.description).toBe("WISE:CARD_TRANSACTION-9121500003 fx=USD:0.55 TEST-1215-W3 [source_direction=OUT]");
+    const create = vi.fn(async (body: Record<string, unknown>) => ({ code: 200, created_object_id: 1, body }));
+    await createBankTransaction({ transactions: { create } } as never, payload as never);
+    const stored = create.mock.calls[0]![0];
+    expect(stored.description).toBe(payload.description);
+    for (const text of [stored.description, stored.ref_number]) {
+      expect(text).not.toMatch(/wise_reviewed/i);
+    }
+    expect(reviewedFxOf(stored.description as string)).toBeUndefined();
   });
 });

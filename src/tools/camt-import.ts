@@ -16,7 +16,7 @@ import { readOnly, batch } from "../annotations.js";
 import { remapHiddenGranularWorkflowResult, type RemappedWorkflowEnvelope } from "../workflow-response.js";
 import { createCamtOperations } from "../camt/operations.js";
 import { CamtPreflightRejectedError } from "../camt/executor.js";
-import type { CamtSkipInterAccountLegs, CamtStatementMetadata } from "../camt/types.js";
+import type { CamtSkipInterAccountLegs, CamtStatementMetadata, CamtTransferLegAcknowledgement } from "../camt/types.js";
 import { currentToolProfile, isGuidedProfile } from "../tool-profile.js";
 import {
   importPreflightFailurePayload,
@@ -74,6 +74,13 @@ export const statementPeriodSchema = z.object({
   provisional_row_ids: z.array(z.string().regex(LHV_PROVISIONAL_ROW_ID_PATTERN)).min(1).max(LHV_PROVISIONAL_ROW_IDS_MAX).optional()
     .describe("Owner-approved, only with dateFrom = dateTo = today: accountsTransactionId of today's booked outgoing payments to create now instead of tomorrow (e.g. one just paid, to match to its invoice). Every other row of today stays held. Reuse at execute."),
 }).strict();
+
+/** acknowledged_transfer_legs: owner-confirmed transfer-leg holds to skip in this run. */
+export const transferLegAcknowledgementsSchema = z.array(z.object({
+  movement_identity: z.string().regex(/^[0-9a-f]{64}$/, "Expected the 64-hex movement_identity of the held entry"),
+  journal_id: coerceId,
+}).strict()).min(1).max(100);
+export const TRANSFER_LEG_ACKNOWLEDGEMENTS_DESCRIPTION = "Owner-confirmed only: { movement_identity, journal_id } from a camt_journal_transfer_leg_review hold's transfer_leg_acknowledgement; skips that entry (not created) only when it names the hold's one journal. Same list at dry run and execute; bound into the plan.";
 
 const STATEMENT_PERIOD_DESCRIPTION = "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn (today alone only for provisional_row_ids). Reuse the same object at execute.";
 const FILE_PATH_DESCRIPTION = "Absolute path or base64 (CAMT XML or LHV MCP .json / json:<raw JSON> / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.";
@@ -157,11 +164,13 @@ export function registerCamtImportTools(
     detail?: "compact" | "full";
     skip_inter_account_legs?: CamtSkipInterAccountLegs;
     statement_period?: LhvStatementPeriod;
+    acknowledged_transfer_legs?: CamtTransferLegAcknowledgement[];
   }): Promise<AdapterResult> {
-    const { file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period } = args;
+    const { file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period, acknowledged_transfer_legs } = args;
     const skipLegs = {
       ...(skip_inter_account_legs !== undefined ? { skipInterAccountLegs: skip_inter_account_legs } : {}),
       ...(statement_period !== undefined ? { statementPeriod: statement_period } : {}),
+      ...(acknowledged_transfer_legs !== undefined ? { transferLegAcknowledgements: acknowledged_transfer_legs } : {}),
     };
     if (date_from && date_to && date_from > date_to) {
       throw new Error(`date_from ${date_from} must be on or before date_to ${date_to}`);
@@ -248,10 +257,11 @@ export function registerCamtImportTools(
       skip_inter_account_legs: z.enum(["none", "outgoing", "incoming"]).optional().describe("Own-account transfers (counterparty IBAN = another own bank account): leave out this side's outgoing or incoming legs because the other account's statement books them. Default none. Bound into the plan."),
       detail: z.enum(["compact", "full"]).optional().describe("Output detail on standard/full. Default compact: no sample rows, duplicates listed briefly, every held row kept. full = the complete envelope. Presentation only; not part of the reviewed plan."),
       statement_period: statementPeriodSchema.optional().describe(STATEMENT_PERIOD_DESCRIPTION),
+      acknowledged_transfer_legs: transferLegAcknowledgementsSchema.optional().describe(TRANSFER_LEG_ACKNOWLEDGEMENTS_DESCRIPTION),
     },
     { ...batch, openWorldHint: true, title: "Import CAMT.053" },
-    async ({ file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period }) =>
-      toToolResponse(await runImport({ file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period })),
+    async ({ file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period, acknowledged_transfer_legs }) =>
+      toToolResponse(await runImport({ file_path, file_ref, accounts_dimensions_id, execute, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period, acknowledged_transfer_legs })),
   );
 
   registerTool(server,
@@ -268,9 +278,10 @@ export function registerCamtImportTools(
       skip_inter_account_legs: z.enum(["none", "outgoing", "incoming"]).optional().describe("Own-account transfers (counterparty IBAN = another own bank account): leave out this side's outgoing or incoming legs because the other account's statement books them. Default none. Bound into the plan."),
       detail: z.enum(["compact", "full"]).optional().describe("Output detail on standard/full. Default compact: no sample rows, duplicates listed briefly, every held row kept. full = the complete envelope. Presentation only; not part of the reviewed plan."),
       statement_period: statementPeriodSchema.optional().describe(STATEMENT_PERIOD_DESCRIPTION),
+      acknowledged_transfer_legs: transferLegAcknowledgementsSchema.optional().describe(TRANSFER_LEG_ACKNOWLEDGEMENTS_DESCRIPTION),
     },
     { ...batch, openWorldHint: true, title: "Process CAMT.053" },
-    async ({ mode, file_path, file_ref, accounts_dimensions_id, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period }) => {
+    async ({ mode, file_path, file_ref, accounts_dimensions_id, date_from, date_to, plan_handle, detail, skip_inter_account_legs, statement_period, acknowledged_transfer_legs }) => {
       const selectedMode = mode ?? "parse";
       let delegatedTool: ProcessCamt053Payload<unknown>["delegated_tool"];
       let delegatedArgs: Record<string, unknown>;
@@ -305,6 +316,7 @@ export function registerCamtImportTools(
           ...(detail !== undefined ? { detail } : {}),
           ...(skip_inter_account_legs !== undefined ? { skip_inter_account_legs } : {}),
           ...(statement_period !== undefined ? { statement_period } : {}),
+          ...(acknowledged_transfer_legs !== undefined ? { acknowledged_transfer_legs } : {}),
         };
         inner = await runImport({
           ...(file_path !== undefined ? { file_path } : {}),
@@ -317,6 +329,7 @@ export function registerCamtImportTools(
           ...(detail !== undefined ? { detail } : {}),
           ...(skip_inter_account_legs !== undefined ? { skip_inter_account_legs } : {}),
           ...(statement_period !== undefined ? { statement_period } : {}),
+          ...(acknowledged_transfer_legs !== undefined ? { acknowledged_transfer_legs } : {}),
         });
       }
 

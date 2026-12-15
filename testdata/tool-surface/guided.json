@@ -2,12 +2,12 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 41202,
+    "toolsListBytes": 41832,
     "descriptionsBytes": 5395,
-    "inputSchemasBytes": 31175,
+    "inputSchemasBytes": 31805,
     "largestTool": {
       "name": "process_bank_input",
-      "bytes": 8964
+      "bytes": 9594
     },
     "serverInstructionsBytes": 1045,
     "promptMetadataBytes": 8559,
@@ -491,6 +491,31 @@
               ],
               "type": "object"
             },
+            "type": "array"
+          },
+          "acknowledged_transfer_legs": {
+            "description": "CAMT or LHV MCP: Owner-confirmed only: { movement_identity, journal_id } from a camt_journal_transfer_leg_review hold's transfer_leg_acknowledgement; skips that entry (not created) only when it names the hold's one journal. Same list at dry run and execute; bound into the plan.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "journal_id": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "movement_identity": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "movement_identity",
+                "journal_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
             "type": "array"
           },
           "approved_command_digest": {

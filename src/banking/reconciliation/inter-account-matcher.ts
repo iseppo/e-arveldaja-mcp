@@ -2,7 +2,7 @@ import type { Journal, Transaction } from "../../types/api.js";
 import type { BookingGuard, InterAccountQuery, InterAccountResolution } from "../../booking-guard.js";
 import { bankTransactionDirection, signedBankTransactionDirection } from "../../bank-transaction-direction.js";
 import { normalizeCompanyName, sameCompanyIdentity } from "../../company-name.js";
-import { toUtcDay } from "../../date-utils.js";
+import { businessDaysApart, toUtcDay, WIDE_PAIR_MAX_BUSINESS_DAYS } from "../../date-utils.js";
 import { toCents } from "../../money-cents.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
 import { REF_NUMBER_MAX_LENGTH } from "../../ref-number.js";
@@ -553,24 +553,7 @@ export function getTransferPairCompatibility(
   };
 }
 
-/** Legs this many business days apart, or fewer, can pair beyond `max_date_gap` (a transfer sent before a weekend). */
-export const WIDE_PAIR_MAX_BUSINESS_DAYS = 2;
-
-/**
- * Business days (Monday to Friday) after the earlier date up to and including
- * the later one: Friday → Monday is 1, Friday → Wednesday 3. Weekends only;
- * public holidays are not counted as closed days (no holiday calendar exists here).
- */
-export function businessDaysApart(a: string, b: string): number {
-  const DAY_MS = 86_400_000;
-  const [from, to] = [toUtcDay(a), toUtcDay(b)].sort((x, y) => x - y) as [number, number];
-  let count = 0;
-  for (let ms = from + DAY_MS; ms <= to; ms += DAY_MS) {
-    const weekday = new Date(ms).getUTCDay();
-    if (weekday !== 0 && weekday !== 6) count++;
-  }
-  return count;
-}
+export { businessDaysApart, WIDE_PAIR_MAX_BUSINESS_DAYS };
 
 /**
  * The date gap allowed for pairing `a` with `b`: `maxGap`, or their calendar

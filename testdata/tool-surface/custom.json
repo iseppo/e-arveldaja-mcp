@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 114720,
+    "toolsListBytes": 115333,
     "descriptionsBytes": 16461,
-    "inputSchemasBytes": 77607,
+    "inputSchemasBytes": 78220,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 8802
@@ -3830,6 +3830,31 @@
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "acknowledged_transfer_legs": {
+            "description": "Owner-confirmed only: { movement_identity, journal_id } from a camt_journal_transfer_leg_review hold's transfer_leg_acknowledgement; skips that entry (not created) only when it names the hold's one journal. Same list at dry run and execute; bound into the plan.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "journal_id": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "movement_identity": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "movement_identity",
+                "journal_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
           },
           "date_from": {
             "description": "Only import entries from this date (YYYY-MM-DD)",

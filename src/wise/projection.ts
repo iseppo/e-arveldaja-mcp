@@ -5,7 +5,7 @@ import type { PlanData } from "../plan-store.js";
 import { decideWiseInvoiceFixes, type WiseInvoiceDecision } from "./invoice-decisions.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import { roundMoney } from "../money.js";
-import type { BookingGuard } from "../booking-guard.js";
+import { interAccountLaneBDates, type BookingGuard } from "../booking-guard.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH, weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 import { isNonVoidTransaction, isProjectTransaction } from "../transaction-status.js";
@@ -224,7 +224,7 @@ export interface WiseProjectionInput {
   readonly journalSnapshot: Journal[];
   /** Lane B guard over `journalSnapshot`, built fresh per projection pass
    * (resolution consumes matched ref-less journals). */
-  readonly createInterAccountGuard: (ownDimensionIds: Set<number>) => BookingGuard;
+  readonly createInterAccountGuard: (ownDimensionIds: Set<number>, journals: Journal[]) => BookingGuard;
   /** Exact Wise IDs the operator passed in confirm_own_transfer_ids. */
   readonly approvedTransferIds: ReadonlySet<string>;
   /** Operator-reviewed journalized_transfer_ids: Wise ID → the labelled
@@ -314,6 +314,8 @@ const WISE_JOURNAL_HOLD_RELEASE =
   "Use acknowledged_journal_holds [{ wise_id, journal_ids: <required_acknowledgement_ids> }] only when the owner confirms every one of those journals is a different movement: the row is then created as a new transaction under its reviewed treatment (an own-account transfer is confirmed against its counterpart account; a third-party payment in not_own_transfer_ids stays PROJECT for later reconciliation).";
 const WISE_TRANSFER_JOURNAL_AMBIGUOUS_REASON =
   `A same-amount journal on the Wise account within one day of this Wise transfer cannot be told apart from this transfer (ambiguous or differently labelled). The row and its fee are not imported. First check whether a candidate journal IS this transfer (likely when date and amount agree): then re-run with journalized_transfer_ids [{ wise_id, journal_id }] to record it as already journalized (validated; the journal needs a document number). ${WISE_JOURNAL_HOLD_RELEASE}`;
+const WISE_TRANSFER_LEG_WINDOW_REASON =
+  `A same-amount journal between these two accounts is dated more than one day but at most two business days from this Wise transfer (e.g. booked on the Friday of a Friday → Monday transfer). It may be this transfer booked on the other leg's day, or a different transfer, so the row and its fee are not imported. If the journal IS this transfer, nothing needs booking (give it a document number and re-run with journalized_transfer_ids [{ wise_id, journal_id }] to record it). ${WISE_JOURNAL_HOLD_RELEASE}`;
 const WISE_TRANSFER_JOURNAL_INCONSISTENT_REASON =
   "A journal labelled with this Wise transfer's ID already exists, but it is not the journal that books this row's amount (gross, or net of a fee the journal also books) in this row's direction. The transfer may already be booked, so the row and its fee are not imported. Correct or remove the labelled journal, then re-run the preview.";
 const WISE_LEGACY_LEG_AMBIGUOUS_REASON =
@@ -419,6 +421,13 @@ function parseWiseTag(description?: string | null) {
   return { id, kind, tag, exact: token[0] === tag };
 }
 
+/** The row's Reference as read and as stored (owner-reviewed marker removed, as `ref_number` is). */
+function rowReferences(row: WiseRow): string[] {
+  const raw = row.reference ?? "";
+  const stored = withoutReviewedMarker(raw);
+  return stored === raw ? [raw] : [raw, stored];
+}
+
 export function wiseTag(description?: string | null): string | undefined {
   const token = parseWiseTag(description);
   return token?.exact ? token.tag : undefined;
@@ -446,7 +455,7 @@ export function otherWiseRegistration(journal: Journal, row: WiseRow, dimension:
   const tag = /^WISE:(FEE:)?((?:TRANSFER|CARD_TRANSACTION|BANK_DETAILS_PAYMENT_RETURN)-[1-9]\d*)(?::EUR(?:-\d+)?)?(?: |$)/.exec(tx.description ?? "");
   const id = tag?.[2];
   if (!id || id === row.id.trim().toUpperCase() || wiseActivityConflictKey(row.id) === id ||
-      normalizeReference(row.reference) === normalizeReference(id)) return false;
+      rowReferences(row).some(reference => normalizeReference(reference) === normalizeReference(id))) return false;
   const direction = /\[source_direction=(IN|OUT)\]\s*$/.exec(tx.description ?? "")?.[1];
   if (!direction || (tag?.[1] && direction !== "OUT")) return false;
   return journals.filter(j => j.operation_type === "TRANSACTION" && j.operations_id === tx.id && !j.is_deleted).length === 1 &&
@@ -457,7 +466,7 @@ export function otherWiseRegistration(journal: Journal, row: WiseRow, dimension:
  * and the WISE: tags already stored. */
 export function knownWiseLabelsFor(allRows: readonly WiseRow[], existingTx: readonly Transaction[]): string[] {
   return [...new Set([
-    ...allRows.flatMap(row => [row.id, row.reference]),
+    ...allRows.flatMap(row => [row.id, ...rowReferences(row)]),
     ...existingTx.flatMap(tx => wiseTag(tx.description)?.replace(/^WISE:(?:FEE:)?/, "") ?? []),
   ].filter(label => normalizeReference(label) !== ""))];
 }
@@ -509,10 +518,11 @@ export function conflictsWithWiseLeg(tx: Transaction, row: WiseRow, kind: "main"
  * (Astra verify M2). */
 export function labelledWithOtherWiseId(journal: Journal, row: WiseRow, knownWiseLabels: readonly string[]): boolean {
   const label = normalizeReference(journal.document_number);
-  if (label === "" || journalLabelledWithWiseId(journal, row.id) || label === normalizeReference(row.reference)) return false;
+  const references = rowReferences(row);
+  if (label === "" || journalLabelledWithWiseId(journal, row.id) || references.some(reference => label === normalizeReference(reference))) return false;
   if (labelledAsSameTransferFee(journal, row)) return false;
   return /^WISE:/i.test(label) || WISE_ID_SHAPED_LABEL.test(label) ||
-    knownWiseLabels.some(other => other !== row.id && other !== row.reference && journalLabelledWithWiseId(journal, other));
+    knownWiseLabels.some(other => other !== row.id && !references.includes(other) && journalLabelledWithWiseId(journal, other));
 }
 
 /** One live posting on the Wise account dimension. */
@@ -735,8 +745,10 @@ function untaggedRowNamesWiseRow(row: WiseRow, tx: Transaction): boolean {
   const idNumber = row.id.match(/-(\d{6,})$/)?.[1];
   const ref = normalizeReference(tx.ref_number);
   const refIsIdNumber = idNumber !== undefined && textTokens(ref).includes(idNumber);
+  // The row's reference as read, or as stored (owner-reviewed marker removed).
   if (ref !== "" && !refIsIdNumber &&
-    ref.toUpperCase() !== normalizeReference(row.reference).toUpperCase()) return false;
+    !rowReferences(row).some(reference =>
+      ref.toUpperCase() === normalizeReference(reference).toUpperCase())) return false;
   if (refIsIdNumber || (idNumber !== undefined && textTokens(tx.description).includes(idNumber))) return true;
   return storedRowNamesWiseCounterparty(row, tx);
 }
@@ -1198,15 +1210,22 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       }
     } else {
       const clientResolution = clientResolutions?.get(row);
+      // The CSV Reference is statement free text: it loses any owner-reviewed
+      // marker like the name and category do. An over-cap reference is woven
+      // into the description here, as the write boundary would, so the preview
+      // shows the description that is stored.
+      const refNumber = withoutReviewedMarker(row.reference ?? "") || undefined;
+      const canonicalRef = canonicalRefNumber(refNumber);
+      const storedDesc = canonicalRef.truncated && canonicalRef.full ? weaveFullRefIntoDescription(desc, canonicalRef.full) : desc;
       const createPayload: TransactionCreatePayload = {
         accounts_dimensions_id,
         type,
         amount,
         cl_currencies_id: transactionCurrency,
         date,
-        description: desc,
+        description: storedDesc,
         bank_account_name: bankAccountName,
-        ref_number: row.reference || undefined,
+        ref_number: refNumber,
         ...(clientResolution?.clients_id !== undefined ? { clients_id: clientResolution.clients_id } : {}),
       };
       commands.push({
@@ -1239,7 +1258,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         type,
         source_direction: sourceDirection,
         amount,
-        description: desc,
+        description: storedDesc,
         status: "would_create",
         source_row: row,
         ...(counterpartDecision?.counterpartBasis !== undefined && counterpartDecision.targetDimensionId !== undefined
@@ -1414,21 +1433,37 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const ownBankAccountIds = new Set(accountDimensions
       .filter(dimension => dimension.id !== undefined && ownBankDimensionIds.has(dimension.id))
       .map(dimension => dimension.accounts_id));
-    // Lane B, like reconcile_inter_account_transfers: ±1 day, labelled journals
+    // Lane B, like reconcile_inter_account_transfers: ±1 day plus the
+    // transfer-leg window (≤ 2 business days, one candidate date), labelled journals
     // identity-only, a matched ref-less journal consumed. Planned rows are NOT
     // recorded back: every row here is a Wise-side leg with a unique Wise ID,
     // so two of them are never the two legs of one transfer.
-    const guard = createInterAccountGuard(ownDimensionIds);
+    // The registration journal of a stored Wise row with its own WISE: ID books
+    // that row, never another statement row (cf. reconcile: a journal
+    // registering a row of the leg's own account is not its other leg), so it
+    // is no Lane B candidate for the rows planned here.
+    // The plan filters once for all rows (`every`) because every row shares
+    // one guard, whose consumption of a ref-less journal must carry across
+    // rows; the executor builds a fresh guard per row and filters per row.
+    // `every` is the stricter rule: a journal stays a candidate for all rows
+    // when any planned row's ID or reference names its stored row, so the
+    // plan never sees fewer candidates (fewer holds) than the executor.
+    const plannedRows = created.flatMap(entry => entry.source_row === undefined ? [] : [entry.source_row]);
+    const laneBJournals = journalSnapshot.filter(journal => !(plannedRows.length > 0 &&
+      plannedRows.every(row => otherWiseRegistration(journal, row, accounts_dimensions_id, existingTx, journalSnapshot))));
+    const guard = createInterAccountGuard(ownDimensionIds, laneBJournals);
     // The same Lane B index, read-only, to name the journals a review is about.
-    const laneBIndex = buildInterAccountJournalIndex(journalSnapshot, ownDimensionIds);
+    const laneBIndex = buildInterAccountJournalIndex(laneBJournals, ownDimensionIds);
     const laneBCandidateIds = (targetDim: number, amounts: number[], date: string): number[] => {
-      const day = toUtcDay(date);
-      const dates = Number.isFinite(day)
-        ? [-1, 0, 1].map(offset => new Date(day + offset * 86400000).toISOString().slice(0, 10))
-        : [date];
-      const ids = new Set(amounts.flatMap(amount => dates.flatMap(candidateDate =>
-        (laneBIndex.get(`${accounts_dimensions_id}|${targetDim}|${roundMoney(amount)}|${candidateDate}`) ?? [])
-          .map(entry => entry.journal_id))));
+      // The same dates the guard's Lane B query looks at, per amount.
+      const ids = new Set(amounts.flatMap(amount => {
+        const { inner, wide } = interAccountLaneBDates(laneBIndex, {
+          sourceDim: accounts_dimensions_id, targetDim, amount, date, maxGapDays: 1, transferLegWindow: true,
+        });
+        return [...inner, ...wide].flatMap(candidateDate =>
+          (laneBIndex.get(`${accounts_dimensions_id}|${targetDim}|${roundMoney(amount)}|${candidateDate}`) ?? [])
+            .map(entry => entry.journal_id));
+      }));
       ids.delete(UNKNOWN_JOURNAL_ID);
       return sortedUniqueIds(ids);
     };
@@ -1633,6 +1668,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         amount: entry.amount,
         date: entry.date,
         maxGapDays: 1,
+        transferLegWindow: true,
         reference: row.id,
       };
       const feeKey = `row:${row.rowIndex}:fee`;
@@ -1667,6 +1703,8 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         const journalId = candidateIds[0]!;
         const journal = journalSnapshot.find(candidate => candidate.id === journalId);
         if (!journal || journal.registered !== true || journal.is_deleted || hasForeignPostingWithoutBase(journal)) return undefined;
+        // Only within one day: a transfer-leg-window journal is always a hold.
+        if (!withinOneDay(journal.effective_date, entry.date)) return undefined;
         if (!(journalBooksGross(journal) || journalBooksNetOfFee(journal))) return undefined;
         if (labelledWithOtherWiseId(journal, row, knownWiseLabels)) return undefined;
         if (statementKeys.some(key => key.row.rowIndex !== row.rowIndex &&
@@ -1735,6 +1773,13 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
             resolution = netIdentity;
             otherLabelled = false;
           }
+        }
+        // Found only beyond ±1 day (the transfer-leg window): never proof that
+        // the row is booked, so hold it (create only after an acknowledgement).
+        if (resolution.status === "matched" && resolution.transfer_leg_window) {
+          if (!pushJournalReview("wise_transfer_journal_ambiguous", WISE_TRANSFER_LEG_WINDOW_REASON, [resolution.journal_id])) continue;
+          resolution = { status: "none" };
+          otherLabelled = false;
         }
         // Lane B keys are direction-blind: a matched journal (exact reference,
         // gross or net of the fee, or ref-less) stands in for the row only when

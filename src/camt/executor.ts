@@ -98,6 +98,7 @@ import type {
   CamtParseResult,
   CamtPreflightResult,
   CamtSkipInterAccountLegs,
+  CamtTransferLegAcknowledgement,
   ClientResolution,
   ClientResolutionCache,
   Client,
@@ -622,6 +623,8 @@ export async function buildImportProjection(
   skipInterAccountLegs: CamtSkipInterAccountLegs = "none",
   /** The statement's own digest (B3b): it must be retained by an inbox scan, and is left out of the counts. */
   statementDigest?: string,
+  /** acknowledged_transfer_legs (owner, this run only). */
+  transferLegAcknowledgements: readonly CamtTransferLegAcknowledgement[] = [],
 ): Promise<CamtImportProjection> {
   const ledgerTransactions = (await api.transactions.listAll()).filter(isNonVoidTransaction);
   const journalCoverage = await loadCamtJournalSnapshot(api, accountsDimensionsId, freshBankAccounts);
@@ -640,6 +643,7 @@ export async function buildImportProjection(
     reportProgress: (index, total) => reportProgress(index, total),
     reviewAcknowledgements: readCamtReviewAcknowledgements(),
     skipInterAccountLegs,
+    transferLegAcknowledgements,
     ...(statementDigest !== undefined ? { statementDigest } : {}),
     ...(hasRetainedCamtStatement(statementDigest)
       ? { otherStatementOccurrences: (identity: string) => retainedCamtMovementOccurrences(identity, statementDigest) }
@@ -668,6 +672,7 @@ export function camtNormalizedArgs(
   dateTo: string | undefined,
   skipInterAccountLegs: CamtSkipInterAccountLegs = "none",
   statementPeriod?: LhvStatementPeriod,
+  transferLegAcknowledgements: readonly CamtTransferLegAcknowledgement[] = [],
 ): PlanRecord {
   return stripUndefinedDeep({
     accounts_dimensions_id: accountsDimensionsId,
@@ -681,7 +686,18 @@ export function camtNormalizedArgs(
       // Bound only when set (a plan without the opt-in keeps its arguments).
       provisional_row_ids: statementPeriod.provisional_row_ids === undefined ? undefined : lhvProvisionalRowReferences(statementPeriod.provisional_row_ids),
     },
+    // Bound only when set, in a canonical order.
+    acknowledged_transfer_legs: transferLegAcknowledgements.length === 0 ? undefined : canonicalTransferLegAcknowledgements(transferLegAcknowledgements),
   }) as PlanRecord;
+}
+
+/** acknowledged_transfer_legs sorted by movement identity, then journal: the plan-bound form. */
+export function canonicalTransferLegAcknowledgements(
+  acknowledgements: readonly CamtTransferLegAcknowledgement[],
+): CamtTransferLegAcknowledgement[] {
+  return acknowledgements
+    .map(ack => ({ movement_identity: ack.movement_identity, journal_id: ack.journal_id }))
+    .sort((left, right) => left.movement_identity.localeCompare(right.movement_identity) || left.journal_id - right.journal_id);
 }
 
 /** #11: the advisory closing-balance note for own-transfer legs this import leaves out. */
@@ -950,6 +966,8 @@ export interface CamtExecuteInput {
   readonly skipInterAccountLegs?: CamtSkipInterAccountLegs;
   /** LHV MCP statement only: the fetched range; bound into the plan. */
   readonly statementPeriod?: LhvStatementPeriod;
+  /** acknowledged_transfer_legs (owner, this run only); bound into the plan. */
+  readonly transferLegAcknowledgements?: readonly CamtTransferLegAcknowledgement[];
   /** ADDITIVE: pre-captured immutable snapshot (bank façade). When present the
    * execute path uses it as its single immutable re-read instead of capturing
    * under camt_input, so a bank_input file_ref never re-resolves. */
@@ -1051,7 +1069,8 @@ async function executeLockedCamtImport(
   const { source, accountsDimensionsId, dateFrom, dateTo } = input;
   const preloadedSnapshot = input.snapshot;
   const skipInterAccountLegs = input.skipInterAccountLegs ?? "none";
-  const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs, input.statementPeriod);
+  const transferLegAcknowledgements = input.transferLegAcknowledgements ?? [];
+  const normalizedArgs = camtNormalizedArgs(accountsDimensionsId, dateFrom, dateTo, skipInterAccountLegs, input.statementPeriod, transferLegAcknowledgements);
   let storedPlan;
   try {
     storedPlan = runtimeSafetyContext.planStore.consume(planHandle, CAMT_PLAN_DOMAIN);
@@ -1111,7 +1130,7 @@ async function executeLockedCamtImport(
     api.clients.invalidateListCache();
     // Uncached bank accounts: a changed `x=i` decision changes a stored
     // description, which the fingerprint compare below reports as plan_drift.
-    projection = await buildImportProjection(api, loaded, accountsDimensionsId, dateFrom, dateTo, true, skipInterAccountLegs, snapshot.identity.digest_sha256);
+    projection = await buildImportProjection(api, loaded, accountsDimensionsId, dateFrom, dateTo, true, skipInterAccountLegs, snapshot.identity.digest_sha256, transferLegAcknowledgements);
   } catch (error) {
     if (error instanceof CamtJournalSnapshotError) return { ok: false, code: error.code, message: error.message };
     throw error;
