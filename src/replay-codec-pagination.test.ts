@@ -82,4 +82,28 @@ describe("codec check: unfiltered transactions list coverage (M5)", () => {
     });
     expect(result.problems).toEqual(["no unfiltered list page 1"]);
   });
+
+  it("pins the first defined total_items across pages, as production does (Astra round 3)", () => {
+    // Three one-row pages, total_items absent / 4 / absent: page 2 pins 4, the last page has 3.
+    const late = unfilteredTransactionRows({
+      [`${BASE}?page=1`]: page({ current_page: 1, total_pages: 3, items: rows(1, 1) }),
+      [`${BASE}?page=2`]: page({ current_page: 2, total_pages: 3, total_items: 4, items: rows(2, 1) }),
+      [`${BASE}?page=3`]: page({ current_page: 3, total_pages: 3, items: rows(3, 1) }),
+    });
+    expect(late.problems).toEqual([expect.stringMatching(/total_items changed or disagrees with returned rows/)]);
+    const agreeing = unfilteredTransactionRows({
+      [`${BASE}?page=1`]: page({ current_page: 1, total_pages: 3, items: rows(1, 1) }),
+      [`${BASE}?page=2`]: page({ current_page: 2, total_pages: 3, total_items: 3, items: rows(2, 1) }),
+      [`${BASE}?page=3`]: page({ current_page: 3, total_pages: 3, items: rows(3, 1) }),
+    });
+    expect(agreeing.problems).toEqual([]);
+  });
+
+  it("rejects the same page recorded under two spellings", () => {
+    const result = unfilteredTransactionRows({
+      [`${BASE}?page=1`]: page({ current_page: 1, total_pages: 1, items: rows(1, 1) }),
+      [`${BASE}?page=01`]: page({ current_page: 1, total_pages: 1, items: rows(2, 1) }),
+    });
+    expect(result.problems).toEqual(["list page 1 recorded twice"]);
+  });
 });

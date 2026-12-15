@@ -51,6 +51,11 @@ export function unfilteredTransactionRows(responses: Responses): { rows: Row[]; 
       listProblems.push(`list page ${match[1]} is not a 200 body`);
       continue;
     }
+    // "?page=1" and "?page=01" are one page: two texts for it cannot both be the list.
+    if (bodies.has(Number(match[1]))) {
+      listProblems.push(`list page ${Number(match[1])} recorded twice`);
+      continue;
+    }
     try {
       bodies.set(Number(match[1]), JSON.parse(response.body));
     } catch {
@@ -64,17 +69,20 @@ export function unfilteredTransactionRows(responses: Responses): { rows: Row[]; 
     const lastPage = first.total_pages;
     const seenIds = new Set<string>();
     const lengths: number[] = [];
+    // The first defined total_items across pages, as src/api/base-resource.ts pins it.
+    let pinnedTotalItems = first.total_items;
     for (let page = 1; page <= lastPage; page++) {
       if (!bodies.has(page)) throw new PaginationMetadataError(page, `missing (total_pages ${lastPage})`);
       const response = page === 1 ? first : validatePage<Row>(bodies.get(page), page, lastPage);
       if (response.items.some(item => typeof item?.id !== "number" && typeof item?.id !== "string")) {
         throw new PaginationMetadataError(page, "a row has no id, so repeated rows cannot be detected");
       }
-      appendPage(response, lastPage, seenIds, out, first.total_items);
+      pinnedTotalItems ??= response.total_items;
+      appendPage(response, lastPage, seenIds, out, pinnedTotalItems);
       lengths.push(response.items.length);
     }
     for (const page of bodies.keys()) if (page > lastPage) listProblems.push(`list page ${page} beyond total_pages ${lastPage}`);
-    if (first.total_items === undefined) {
+    if (pinnedTotalItems === undefined) {
       // No total_items (RIK): reconcile the rows read against the page size page 1 shows.
       const size = lengths[0]!;
       if (lengths.slice(0, -1).some(length => length !== size) || lengths[lengths.length - 1]! > size) {
