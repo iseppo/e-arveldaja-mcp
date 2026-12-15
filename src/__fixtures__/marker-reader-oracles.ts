@@ -1,0 +1,109 @@
+// The marker reader regexes as they stood at 17d77f0f (v0.52.0), copied
+// verbatim as the oracle for the description codec (refactor step B1). Each
+// entry names its production site. Test-only: once B2 moves a reader onto the
+// codec, this copy is what proves the move changed nothing.
+
+const decode = (text: string) => text.replace(/&#(?:10|x0*a);/gi, "\n");
+
+export const ORACLES = {
+  /** bank-transaction-direction.ts:12-22 signedBankTransactionDirection (value before the incoming/outgoing mapping). */
+  signedDirection(description: string): string | undefined {
+    const wiseSourceDirection = description.match(/^WISE:(?:FEE:)?\S+[\s\S]*\[source_direction=(IN|OUT)\]\s*$/i)?.[1];
+    const camtMarker = description.match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/i)?.[1];
+    const camtIsSigned = camtMarker !== undefined && /(?:^|\s)(?:sig|s)=[a-f0-9]{16,64}(?=\s|$)/i.test(camtMarker);
+    const camtSourceDirection = camtIsSigned
+      ? camtMarker.match(/(?:^|\s)(?:source_direction|dir|d)=(CRDT|DBIT)(?=\s|$)/i)?.[1]
+      : undefined;
+    return (wiseSourceDirection ?? camtSourceDirection)?.toUpperCase();
+  },
+  /** bank-transaction-direction.ts:14 (camt body, `/i`, raw). */
+  camtBodyDirectionReader: (d: string) => d.match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/i)?.[1],
+  /** tools/crud/transactions.ts:77 CAMT_METADATA_MARKER (whole marker, `/i`, raw). */
+  camtMarkerCrud: (d: string) => d.match(/(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])\s*$/i)?.[1],
+  /** camt/day-reconciliation.ts:135 STORED_MARKER_BODY (case-sensitive, raw). */
+  camtBodyDayReconciliation: (d: string) => d.match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/)?.[1],
+  /** banking/reconciliation/inter-account-matcher.ts:55-56 (`/i`, decoded). */
+  camtBodyInterAccount: (d: string) => decode(d).match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/i)?.[1],
+  /** camt/marker-identity.ts:200-201 extractCamtDescriptionMetadata (case-sensitive, decoded, trimEnd). */
+  camtBodyMarkerIdentity: (d: string) => decode(d).trimEnd().match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]$/)?.[1],
+  /** camt/duplicate-identity.ts:489-490 and :665-666 (whole marker, case-sensitive, decoded, trimEnd). */
+  camtMarkerDuplicateIdentity: (d: string) => decode(d).trimEnd().match(/(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])$/)?.[1],
+  /** banking/transaction-material-snapshot.ts:115 camtPresent. */
+  camtPresentSnapshot: (d: string) => /(?:^|\n)\[e-arveldaja-mcp:camt\s/i.test(d.replace(/&#(?:10|x0*a);/gi, "\n")),
+  /** banking/transaction-material-snapshot.ts:121 (direction group). */
+  wiseDirectionSnapshot: (d: string) => d.match(/^WISE:((?:FEE:)?\S+)[\s\S]*\[source_direction=(IN|OUT)\]\s*$/i)?.[2],
+  /** tools/crud/transactions.ts:76 WISE_DIRECTION_MARKER; wise/projection.ts:910. */
+  wiseDirectionCi: (d: string) => d.match(/\[source_direction=(IN|OUT)\]\s*$/i)?.[1],
+  /** wise/projection.ts:459 (case-sensitive). */
+  wiseDirectionCs: (d: string) => /\[source_direction=(IN|OUT)\]\s*$/.exec(d)?.[1],
+  /** wise/executor.ts:517 (case-sensitive, nothing after). */
+  wiseFeeOutExact: (d: string) => /\[source_direction=OUT\]$/.test(d),
+  /** wise/preflight.ts:790, tools/crud/transactions.ts:101 (second replace). */
+  withoutDirection: (d: string) => d.replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, ""),
+  /** banking/reconciliation/inter-account-matcher.ts:127. */
+  withoutDirectionIn: (d: string) => d.replace(/\s*\[source_direction=IN\]\s*$/i, ""),
+  /** tools/crud/transactions.ts:101 (first replace). */
+  withoutCamtCrud: (d: string) => d.replace(/(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])\s*$/i, ""),
+  /** tools/crud/transactions.ts:75 WISE_IDENTITY_PREFIX. */
+  wisePrefixPresent: (d: string) => /^WISE:(?:FEE:)?\S+/i.test(d),
+  /** wise/preflight.ts:789, tools/crud/transactions.ts:96 (before trim). */
+  withoutWisePrefix: (d: string) => d.replace(/^WISE:(?:FEE:)?\S+\s*/i, ""),
+  /** wise/preflight.ts:787-792 stripWisePrefix. */
+  stripWisePrefix: (d: string) => d.replace(/^WISE:(?:FEE:)?\S+\s*/i, "").replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "").trim(),
+  /** wise/projection.ts:416 parseWiseTag, wise/executor.ts:424 activityTagKey. */
+  lenientWiseTag(d: string) {
+    const token = /^\s*WISE:\s*(FEE:\s*)?(\S+)/i.exec(d);
+    return token ? { match: token[0], fee: token[1] !== undefined, id: token[2]! } : undefined;
+  },
+  /** wise/executor.ts:323 reviewedTag. */
+  reviewedWiseTagId: (d: string) => /^\s*WISE:\s*(\S+)\s+\[wise_reviewed\](?:\s|$)/i.exec(d)?.[1],
+  /** wise/projection.ts:455 otherWiseRegistration. */
+  registrationWiseTag(d: string) {
+    const tag = /^WISE:(FEE:)?((?:TRANSFER|CARD_TRANSACTION|BANK_DETAILS_PAYMENT_RETURN)-[1-9]\d*)(?::EUR(?:-\d+)?)?(?: |$)/.exec(d);
+    return tag ? { fee: tag[1] !== undefined, id: tag[2]! } : undefined;
+  },
+  /** wise/executor.ts:445 strictOtherWiseTag. */
+  strictOtherWiseTag: (d: string) =>
+    /^WISE:(?:FEE:)?(?:CARD_TRANSACTION|TRANSFER|BANK_DETAILS_PAYMENT_RETURN)-[1-9]\d{0,18}(?::[A-Z]{3}(?:-\d+)?)? (?:.* )?\[source_direction=(?:IN|OUT)\]$/.test(d),
+  /** wise/activity-identity.ts:31-34 reviewedFxOf. */
+  reviewedFx(d: string) {
+    const match = /^WISE:CARD_TRANSACTION-[1-9]\d* \[wise_reviewed\] fx=([A-Z]{3}):((?:0|[1-9]\d*)\.\d{2}) /.exec(d);
+    return match && match[1] !== "EUR" ? { currency: match[1]!, amount: match[2]! } : undefined;
+  },
+  /** currency-equivalent-check.ts:93 WISE_OPPOSITE_SIDE_RE. */
+  wiseOppositeSide(d: string) {
+    const match = d.match(/^WISE:\S+[^\n]*?\[(\d+(?:\.\d+)?) ([A-Z]{3}) @ [^\]\n]{1,40}\]/);
+    return match ? { amount: match[1]!, currency: match[2]! } : undefined;
+  },
+  /** bank-transaction-create.ts:11-12 TRAILING_DIRECTION_MARKER. */
+  trailingImporterMarker(d: string) {
+    const match = d.match(/\s*(?:\[source_direction=(?:IN|OUT)\]|\[e-arveldaja-mcp:camt[^\]\r\n]*\])\s*$/i);
+    return match ? { index: match.index!, text: match[0] } : undefined;
+  },
+  /** bank-transaction-create.ts:57. */
+  mentionsCamt: (d: string) => /\[e-arveldaja-mcp:camt/i.test(d),
+  /** banking/account-binding-refusal.ts:55. */
+  startsWithWiseCi: (d: string) => /^WISE:/i.test(d),
+  /** wise/executor.ts:357, :811, wise/projection.ts:1595, :2061, :2066, :2150 (`startsWith("WISE:")`). */
+  startsWithWiseCs: (d: string) => d.startsWith("WISE:"),
+  /** wise/executor.ts:444 markedWise. */
+  mentionsWise: (d: string) => /WISE:/i.test(d),
+  /** tools/crud/transactions.ts:80-104 stripImporterMarkers (directions before the incoming/outgoing mapping). */
+  stripImporterMarkers(text: string, options: { wisePrefix?: boolean } = {}) {
+    const WISE_IDENTITY_PREFIX = /^WISE:(?:FEE:)?\S+/i;
+    const WISE_DIRECTION_MARKER = /\[source_direction=(IN|OUT)\]\s*$/i;
+    const CAMT_METADATA_MARKER = /(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])\s*$/i;
+    let stripped = text;
+    const markerDirections: Array<string | undefined> = [];
+    for (;;) {
+      if (options.wisePrefix && WISE_IDENTITY_PREFIX.test(stripped)) {
+        stripped = stripped.replace(/^WISE:(?:FEE:)?\S+\s*/i, "").trim();
+        continue;
+      }
+      if (!WISE_DIRECTION_MARKER.test(stripped) && !CAMT_METADATA_MARKER.test(stripped)) break;
+      markerDirections.push(ORACLES.signedDirection(stripped));
+      stripped = stripped.replace(CAMT_METADATA_MARKER, "").replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "").trim();
+    }
+    return { text: stripped, markerDirections };
+  },
+};
