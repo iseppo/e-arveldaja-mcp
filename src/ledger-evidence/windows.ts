@@ -10,6 +10,20 @@
 // gap sweep (src/scenario/window-gap-sweep.test.ts) and the bank replay first.
 //
 // This module imports nothing (date-utils imports it).
+//
+// Scope rule: a row belongs here when it is a tolerance that decides whether
+// two records are the same cash movement, the same document or the other leg
+// of one transfer — a date distance, or an amount tolerance wider than
+// equality to the cent, expressed as one number. Deliberately not here:
+// - equality to the cent (`< 0.005`, e.g. Lightyear `amountTolerance: 0.005`,
+//   receipt gross checks): an equality test, not a window;
+// - `FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT` (62 days): decides whether an FX line
+//   may be added to a settlement, not whether something is already booked;
+// - the fee-pair amount tolerance max(1 EUR, 2 %) in `possibleFeePair`: a
+//   two-part relative tolerance, kept at its one site (its date bound is
+//   passed in from this table);
+// - ECB rate lookback/lookahead and the Wise activity visibility-vs-booking
+//   date check: input validity, not identity.
 
 export type EvidenceWindowUnit = "calendar_days" | "business_days" | "eur";
 
@@ -92,11 +106,11 @@ export const EVIDENCE_POLICIES = {
   // --- Wise import ---
   wise_same_movement: {
     value: 1, unit: "calendar_days",
-    question: "How far apart may a Wise row and a stored row or journal be dated and still be the same movement (counterpart, untagged lookalike, journal)?",
+    question: "How far apart may a Wise row and a stored bank row or journal be dated and still be one movement (withinOneDay: counterpart classification and its competing rows, unbooked counterpart rows, untagged lookalikes and their contest, other rows of a split main leg, the unique legacy journal)?",
   },
   wise_side_journal: {
     value: 1, unit: "calendar_days",
-    question: "Around a Wise leg's date, which side journals may already book its fee or counterpart leg?",
+    question: "Around a Wise leg's date, which journals on the Wise dimension (indexed by day, or without a record id) may already book that leg or its fee?",
   },
   wise_manual_lookalike: {
     value: 2, unit: "calendar_days",

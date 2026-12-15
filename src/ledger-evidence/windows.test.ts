@@ -55,11 +55,44 @@ describe("evidence window table", () => {
     }
   });
 
-  it("each named export is exactly one table value, and every table row is exported", () => {
-    const values = new Set(Object.values(EVIDENCE_POLICIES).map(policy => policy.value));
-    const exported = Object.entries(windows).filter(([name]) => name !== "EVIDENCE_POLICIES" && /^[A-Z][A-Z0-9_]+$/.test(name));
-    for (const [name, value] of exported) expect(values.has(value as number), name).toBe(true);
-    expect(exported).toHaveLength(Object.keys(EVIDENCE_POLICIES).length);
+  it("binds each named export to its own table row", () => {
+    const bindings: Record<string, keyof typeof EVIDENCE_POLICIES> = {
+      WIDE_PAIR_MAX_BUSINESS_DAYS: "transfer_leg_business_days",
+      TRANSFER_LEG_WINDOW_CALENDAR_DAYS: "transfer_leg_calendar_bound",
+      RECONCILE_DEFAULT_MAX_DATE_GAP_DAYS: "reconcile_default_max_date_gap",
+      MAX_INTER_ACCOUNT_DATE_GAP_DAYS: "reconcile_max_date_gap_cap",
+      RECONCILE_WIDE_LEG_EXACT_DATE_GAP_DAYS: "reconcile_wide_leg_exact_date",
+      CONFIRM_TRANSACTION_LANE_B_GAP_DAYS: "confirm_transaction_lane_b_gap",
+      WISE_LANE_B_GAP_DAYS: "wise_lane_b_gap",
+      CAMT_LANE_B_WINDOW_DAYS: "camt_lane_b",
+      CAMT_SETTLEMENT_WINDOW_DAYS: "camt_own_transfer_settlement",
+      TRANSFER_LEG_ACK_FILTER_WINDOW_DAYS: "transfer_leg_ack_filter_neighbour",
+      DUPLICATE_SCAN_WINDOW_DAYS: "bank_posting_duplicate_scan",
+      DUPLICATE_AMOUNT_TOLERANCE: "bank_posting_amount_tolerance",
+      CAMT_IDENTITY_WINDOW_DAYS: "camt_identity_marker",
+      CAMT_POSTING_SCAN_WINDOW_DAYS: "camt_posting_scan",
+      CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS: "cross_source_settlement",
+      UNCONFIRMED_DUPLICATE_WINDOW_DAYS: "unconfirmed_duplicate",
+      WISE_SAME_MOVEMENT_WINDOW_DAYS: "wise_same_movement",
+      WISE_SIDE_JOURNAL_WINDOW_DAYS: "wise_side_journal",
+      WISE_MANUAL_LOOKALIKE_WINDOW_DAYS: "wise_manual_lookalike",
+      WISE_INVOICE_PAYMENT_WINDOW_DAYS: "wise_invoice_payment",
+      PURCHASE_PREPAYMENT_DAYS: "purchase_prepayment",
+      PURCHASE_INVOICE_SAME_AMOUNT_WINDOW_DAYS: "purchase_invoice_same_amount",
+      PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE: "purchase_invoice_same_amount_gross",
+      READING_MARKER_WINDOW_DAYS: "reading_indeterminate_marker",
+      READING_MARKER_GROSS_TOLERANCE: "reading_indeterminate_marker_gross",
+      RECEIPT_SAME_GROSS_WINDOW_DAYS: "receipt_same_gross",
+      RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS: "receipt_attachment_priority",
+      LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS: "lightyear_legacy_distribution",
+      LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS: "lightyear_cross_source_trade",
+    };
+    const exported = Object.keys(windows).filter(name => name !== "EVIDENCE_POLICIES").sort();
+    expect(exported).toEqual(Object.keys(bindings).sort());
+    expect(new Set(Object.values(bindings)).size).toBe(Object.keys(EVIDENCE_POLICIES).length);
+    for (const [name, key] of Object.entries(bindings)) {
+      expect((windows as unknown as Record<string, number>)[name], name).toBe(EVIDENCE_POLICIES[key].value);
+    }
   });
 
   it("the old exporting modules re-export the table values", () => {
@@ -92,17 +125,26 @@ const WINDOW_LITERAL_PATTERNS: RegExp[] = [
   /\b\d+(?:\.\d+)?\s*\*\s*(?:86_?400_?000|MS_PER_DAY|DAY_MS)\b|\b(?:86_?400_?000|MS_PER_DAY|DAY_MS)\s*\*\s*\d/,
   // gap <= 86400000 (one day in ms)
   /[<>]=?\s*86_?400_?000\b/,
-  // [-1, 0, 1] day offsets
-  /\[\s*-1\s*,\s*0\s*,\s*1\s*\]/,
+  // [-1, 0, 1] / [-1, 0, +1] day offsets
+  /\[\s*-1\s*,\s*0\s*,\s*\+?1\s*\]/,
+  // for (let offset = -1; offset <= 1; ...) — a symmetric offset loop with a literal bound
+  /\bfor\s*\(\s*let\s+\w+\s*=\s*-\s*\d+\s*;\s*\w+\s*<=?\s*[1-9]\d*\s*;/,
+  // withinDateWindow(a, b, 7) — a literal window passed to a window helper
+  /\b(?:withinDateWindow|withinDays|possibleFeePair|candidateDates|shiftDate|interAccountDateWindows)\([^;]*,\s*-?[1-9]\d*\s*[,)]/,
   // days <= 7, dayDiff > 5, gap > 2
   /\b\w*(?:[dD]ays?|[gG]ap|dayDiff)\w*\)?\s*[<>]=?\s*[1-9]\d*\b/,
   // Math.abs(day(a) - b) <= 1
   /Math\.abs\([^;]*(?:day|Day|date|Date)[^;]*\)\s*[<>]=?\s*[1-9]\d*\b/,
 ];
-/** file → number of allowed matching lines (and why). */
-const ALLOWED: Record<string, number> = {
+/** file → the exact (trimmed) matching lines allowed there, each with its reason. */
+const ALLOWED: Record<string, string[]> = {
   // Wise activity visibility vs booking date (±1 day): an input-consistency check, not a duplicate window.
-  "wise/activity.ts": 1,
+  "wise/activity.ts": ["Math.abs(Date.parse(day) - Date.parse(visible.slice(0, 10))) <= 86_400_000;"],
+  // ±1 integer-euro amount buckets of the invoice index (close_amount lookup), not days.
+  "banking/reconciliation/invoice-index.ts": [
+    "for (let offset = -1; offset <= 1; offset++) {",
+    "for (let offset = -1; offset <= 1; offset++) {",
+  ],
 };
 
 function sourceFiles(): string[] {
@@ -120,12 +162,12 @@ function windowLiteralLines(source: string): string[] {
 
 describe("window literal ratchet", () => {
   it("finds no bare day-window literal outside windows.ts beyond the allowed lines", () => {
-    const counts: Record<string, number> = {};
+    const found: Record<string, string[]> = {};
     for (const path of sourceFiles()) {
-      const hits = windowLiteralLines(readFileSync(path, "utf8"));
-      if (hits.length > 0) counts[relative(SRC, path).split("\\").join("/")] = hits.length;
+      const hits = windowLiteralLines(readFileSync(path, "utf8")).map(line => line.trim());
+      if (hits.length > 0) found[relative(SRC, path).split("\\").join("/")] = hits;
     }
-    expect(counts).toEqual(ALLOWED);
+    expect(found).toEqual(ALLOWED);
   });
 
   it("catches the literal shapes the table replaced", () => {
@@ -140,7 +182,13 @@ describe("window literal ratchet", () => {
       "if (!Number.isFinite(dayDiff) || dayDiff > 5) continue;",
       "return days === undefined || Math.abs(days) <= 7;",
       "Math.abs(dayOf(j.effective_date) - dayOf(date)) <= 1);",
+      "...[-1, 0, +1].map(offset => x)",
+      "for (let offset = -1; offset <= 1; offset++) {",
+      "if (withinDateWindow(date, candidateDate, 7)) return true;",
+      "const pair = possibleFeePair(tx, other, 2, reciprocalIbans);",
     ]) expect(windowLiteralLines(line), line).toHaveLength(1);
+    expect(windowLiteralLines("for (let offset = -CAMT_LANE_B_WINDOW_DAYS; offset <= CAMT_LANE_B_WINDOW_DAYS; offset++) {")).toEqual([]);
+    expect(windowLiteralLines("withinDateWindow(date, candidateDate, PURCHASE_INVOICE_SAME_AMOUNT_WINDOW_DAYS)")).toEqual([]);
     expect(windowLiteralLines("const gap = Math.abs(a - b); // <= 7 days")).toEqual([]);
   });
 });

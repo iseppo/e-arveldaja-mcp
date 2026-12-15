@@ -403,12 +403,17 @@ export function dimensionNetEurCents(journal: Journal, dimensionId: number): num
   return net;
 }
 
-/** Whether two ISO dates are at most one day apart; an unreadable date is near
+/** Whether two ISO dates are at most `days` apart; an unreadable date is near
  * anything (fails closed for a uniqueness check). */
-export function withinOneDay(left: string | undefined, right: string | undefined): boolean {
+function withinDays(left: string | undefined, right: string | undefined, days: number): boolean {
   const day = (value: string | undefined) => /^\d{4}-\d{2}-\d{2}/.test(value ?? "") ? toUtcDay(value!) : NaN;
   const gap = Math.abs(day(left) - day(right));
-  return !Number.isFinite(gap) || gap <= WISE_SAME_MOVEMENT_WINDOW_DAYS * 86400000;
+  return !Number.isFinite(gap) || gap <= days * 86400000;
+}
+
+/** Whether two ISO dates are within the Wise same-movement window (one day). */
+export function withinOneDay(left: string | undefined, right: string | undefined): boolean {
+  return withinDays(left, right, WISE_SAME_MOVEMENT_WINDOW_DAYS);
 }
 
 /** Keep the exact token for positive matches. Fold aliases only to stop a
@@ -620,7 +625,7 @@ export function activityJournalConflict(
     }
     if (released.has(journal)) continue;
     // The indexed evidence below omits journals without a record ID.
-    if (journal.id === undefined && journal.registered && withinOneDay(journal.effective_date, command.date) &&
+    if (journal.id === undefined && journal.registered && withinDays(journal.effective_date, command.date, WISE_SIDE_JOURNAL_WINDOW_DAYS) &&
         journal.postings?.some(p => !p.is_deleted && p.accounts_dimensions_id === dimension)) conflict = true;
   }
   const evidence = wiseLegEvidence(index, {

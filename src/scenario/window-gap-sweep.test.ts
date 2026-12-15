@@ -26,42 +26,47 @@ afterEach(() => {
 const FINDINGS = ".omc/research/root-cause-2026-12-15/gap-sweep-2026-12-15.md";
 
 /** Cell id → the finding it is (see FINDINGS). */
-// G1: the Wise import confirms an own transfer whose other leg is already booked
-// (hand journal or hand-entered bank row dated on the LHV leg) when the Wise leg
-// is more than 2 business days but at most 7 days from it: double booking (I1).
+// G1a (journal probe): the Wise import confirms an own transfer that a hand-made
+// reciprocal GENERAL journal dated on the LHV leg already books, when the Wise leg
+// is more than 2 business days away; reconcile's ±7-day reciprocal-journal hold
+// would catch it, the Wise confirm has no such check. Double booking (I1).
+// G1b (manual-wise-row probe): the booking is the registration journal of a
+// confirmed, untagged row on the Wise dimension itself (which reconcile's hold
+// deliberately skips); the Wise import's same-dimension check is ±1 day only
+// (withinOneDay) and it never runs the ±7-day bank-posting duplicate scan.
 const KNOWN_GAPS: Record<string, string> = {
-  "journal lhvA->wise Mon+3 on out": "G1",
-  "journal lhvA->wise Mon+4 on out": "G1",
-  "journal lhvA->wise Mon+5 on out": "G1",
-  "journal lhvA->wise Mon+6 on out": "G1",
-  "journal lhvA->wise Mon+7 on out": "G1",
-  "journal lhvA->wise Fri+5 on out": "G1",
-  "journal lhvA->wise Fri+6 on out": "G1",
-  "journal lhvA->wise Fri+7 on out": "G1",
-  "journal wise->lhvA Mon+3 on in": "G1",
-  "journal wise->lhvA Mon+4 on in": "G1",
-  "journal wise->lhvA Mon+5 on in": "G1",
-  "journal wise->lhvA Mon+6 on in": "G1",
-  "journal wise->lhvA Mon+7 on in": "G1",
-  "journal wise->lhvA Fri+5 on in": "G1",
-  "journal wise->lhvA Fri+6 on in": "G1",
-  "journal wise->lhvA Fri+7 on in": "G1",
-  "manual-wise-row lhvA->wise Mon+3": "G1",
-  "manual-wise-row lhvA->wise Mon+4": "G1",
-  "manual-wise-row lhvA->wise Mon+5": "G1",
-  "manual-wise-row lhvA->wise Mon+6": "G1",
-  "manual-wise-row lhvA->wise Mon+7": "G1",
-  "manual-wise-row lhvA->wise Fri+5": "G1",
-  "manual-wise-row lhvA->wise Fri+6": "G1",
-  "manual-wise-row lhvA->wise Fri+7": "G1",
-  "manual-wise-row wise->lhvA Mon+3": "G1",
-  "manual-wise-row wise->lhvA Mon+4": "G1",
-  "manual-wise-row wise->lhvA Mon+5": "G1",
-  "manual-wise-row wise->lhvA Mon+6": "G1",
-  "manual-wise-row wise->lhvA Mon+7": "G1",
-  "manual-wise-row wise->lhvA Fri+5": "G1",
-  "manual-wise-row wise->lhvA Fri+6": "G1",
-  "manual-wise-row wise->lhvA Fri+7": "G1",
+  "journal lhvA->wise Mon+3 on out": "G1a",
+  "journal lhvA->wise Mon+4 on out": "G1a",
+  "journal lhvA->wise Mon+5 on out": "G1a",
+  "journal lhvA->wise Mon+6 on out": "G1a",
+  "journal lhvA->wise Mon+7 on out": "G1a",
+  "journal lhvA->wise Fri+5 on out": "G1a",
+  "journal lhvA->wise Fri+6 on out": "G1a",
+  "journal lhvA->wise Fri+7 on out": "G1a",
+  "journal wise->lhvA Mon+3 on in": "G1a",
+  "journal wise->lhvA Mon+4 on in": "G1a",
+  "journal wise->lhvA Mon+5 on in": "G1a",
+  "journal wise->lhvA Mon+6 on in": "G1a",
+  "journal wise->lhvA Mon+7 on in": "G1a",
+  "journal wise->lhvA Fri+5 on in": "G1a",
+  "journal wise->lhvA Fri+6 on in": "G1a",
+  "journal wise->lhvA Fri+7 on in": "G1a",
+  "manual-wise-row lhvA->wise Mon+3": "G1b",
+  "manual-wise-row lhvA->wise Mon+4": "G1b",
+  "manual-wise-row lhvA->wise Mon+5": "G1b",
+  "manual-wise-row lhvA->wise Mon+6": "G1b",
+  "manual-wise-row lhvA->wise Mon+7": "G1b",
+  "manual-wise-row lhvA->wise Fri+5": "G1b",
+  "manual-wise-row lhvA->wise Fri+6": "G1b",
+  "manual-wise-row lhvA->wise Fri+7": "G1b",
+  "manual-wise-row wise->lhvA Mon+3": "G1b",
+  "manual-wise-row wise->lhvA Mon+4": "G1b",
+  "manual-wise-row wise->lhvA Mon+5": "G1b",
+  "manual-wise-row wise->lhvA Mon+6": "G1b",
+  "manual-wise-row wise->lhvA Mon+7": "G1b",
+  "manual-wise-row wise->lhvA Fri+5": "G1b",
+  "manual-wise-row wise->lhvA Fri+6": "G1b",
+  "manual-wise-row wise->lhvA Fri+7": "G1b",
 };
 
 const GAPS = [0, 1, 2, 3, 4, 5, 6, 7];
