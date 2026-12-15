@@ -151,7 +151,7 @@ describe("ECB reference rates", () => {
       });
       const pending = fetchEcbObservations("USD", "2026-09-25", "2026-10-02", { fetch });
       await vi.advanceTimersByTimeAsync(10_001);
-      expect(await pending).toEqual({ ok: false, code: "ecb_rate_unavailable" });
+      expect(await pending).toEqual({ ok: false, code: "ecb_rate_unavailable", unreachable: true });
     } finally {
       vi.useRealTimers();
     }
@@ -206,5 +206,27 @@ describe("ECB reference rates", () => {
       const damaged = readFrozenFxOutcomes({ fx_outcomes: { "USD:2026-10-01": { ok: true, rate: { source: "ecb", rate, rate_date: "2026-10-01", requested_date: "2026-10-01" } } } });
       expect(replayFrozenFx(damaged, "USD", "2026-10-01")).toEqual({ ok: false, code: "fx_rate_unbound" });
     }
+  });
+  it("stops asking an unreachable ECB after the first failure per currency (Fable 2026-12-15 wise-fx m3)", async () => {
+    // GBP times out on its first date; its other dates are unavailable without a fetch.
+    // USD (another currency) is still fetched; a date that only lacks an observation does not stop USD.
+    // (An HTTP error is an answer, not unreachable: Lightyear tests pin that a 503 stops nothing else.)
+    const fetch = fakeFetch(
+      new Error("timeout"),
+      response("", { status: 404 }),
+      response(csv([["2026-10-01", "1.1298"], ["2026-10-02", "1.1225"]])),
+    );
+    const frozen = await resolveFrozenFxOutcomes(
+      ["GBP:2026-10-01", "GBP:2026-10-02", "GBP:2026-10-05", "GBP:2026-10-31", "USD:2026-08-01", "USD:2026-10-01"],
+      deps(fetch),
+    );
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch.mock.calls.map(([url]) => String(url).includes("/D.GBP.") ? "GBP" : "USD")).toEqual(["GBP", "USD", "USD"]);
+    for (const date of ["2026-10-01", "2026-10-02", "2026-10-05"]) {
+      expect(frozen[`GBP:${date}`]).toEqual({ ok: false, code: "ecb_rate_unavailable" });
+    }
+    expect(frozen["GBP:2026-10-31"]).toEqual({ ok: false, code: "ecb_rate_not_final" });
+    expect(frozen["USD:2026-08-01"]).toEqual({ ok: false, code: "ecb_rate_unavailable" });
+    expect(frozen["USD:2026-10-01"]).toMatchObject({ ok: true, rate: { rate: "1.1298" } });
   });
 });

@@ -17,6 +17,17 @@ export function reviewedFxNarrative(fx: ReviewedFx): string {
   return `fx=${fx.currency}:${fx.amount} Wise fee not separated (included)`;
 }
 
+// The "[wise_reviewed]" marker is written only by the owner-reviewed draft
+// path. Statement free text (counterparty name, category) loses any copy of it,
+// removed until none remains, so a CSV row can never pose as owner-reviewed.
+export function withoutReviewedMarker(text: string): string {
+  const marker = /\[wise_reviewed\]/i;
+  if (!marker.test(text)) return text;
+  let cleaned = text;
+  while (marker.test(cleaned)) cleaned = cleaned.replace(/\[wise_reviewed\]/gi, "");
+  return cleaned.replace(/\s+/g, " ").trim();
+}
+
 export function reviewedFxOf(description?: string | null): ReviewedFx | undefined {
   const match = /^WISE:CARD_TRANSACTION-[1-9]\d* \[wise_reviewed\] fx=([A-Z]{3}):((?:0|[1-9]\d*)\.\d{2}) /.exec(description ?? "");
   return match && match[1] !== "EUR" ? { currency: match[1]!, amount: match[2]! } : undefined;

@@ -131,7 +131,8 @@ export interface EcbObservation {
 
 export type EcbObservationsResult =
   | { ok: true; observations: EcbObservation[]; url: string }
-  | { ok: false; code: "ecb_rate_unavailable" | "ecb_response_invalid" };
+  // `unreachable`: no answer at all (network error or timeout), not an HTTP error.
+  | { ok: false; code: "ecb_rate_unavailable" | "ecb_response_invalid"; unreachable?: true };
 
 /** Parse an ECB `format=csvdata` body by header names; anything unexpected is invalid. */
 export function parseEcbCsv(
@@ -199,7 +200,7 @@ export async function fetchEcbObservations(
     const observations = parseEcbCsv(body, currency, startDate, endDate);
     return observations === null ? { ok: false, code: "ecb_response_invalid" } : { ok: true, observations, url };
   } catch {
-    return { ok: false, code: "ecb_rate_unavailable" };
+    return { ok: false, code: "ecb_rate_unavailable", unreachable: true };
   } finally {
     clearTimeout(timeout);
   }
@@ -222,25 +223,42 @@ function rememberFinal(cache: Map<string, CachedResolution>, key: string, record
  * provisional rate is refetched on the next resolve.
  */
 export async function resolveEcbRate(currency: string, date: string, deps: EcbRateDeps = {}): Promise<FxOutcome> {
+  return (await resolveEcbRateTracked(currency, date, deps, false)).outcome;
+}
+
+/**
+ * `resolveEcbRate` that also reports whether the ECB could not be reached
+ * (network error or timeout — not an HTTP error or "no observation for that date").
+ * With `unreachable` already known, a key that would need a fetch is
+ * `ecb_rate_unavailable` at once; cached and not-final keys are unaffected.
+ */
+async function resolveEcbRateTracked(
+  currency: string,
+  date: string,
+  deps: EcbRateDeps,
+  unreachable: boolean,
+): Promise<{ outcome: FxOutcome; unreachable: boolean }> {
+  const outcome = (value: FxOutcome, failedFetch = false) => ({ outcome: value, unreachable: failedFetch });
   const normalized = currency.trim().toUpperCase();
   if (!CURRENCY_RE.test(normalized) || normalized === "EUR" || !isStrictDate(date)) {
-    return { ok: false, code: "ecb_response_invalid" };
+    return outcome({ ok: false, code: "ecb_response_invalid" });
   }
   const today = (deps.today ?? (() => todayInTallinn()))();
-  if (date >= today) return { ok: false, code: "ecb_rate_not_final" };
+  if (date >= today) return outcome({ ok: false, code: "ecb_rate_not_final" });
   const cache = deps.cache ?? moduleCache;
   const key = fxOutcomeKey(normalized, date);
   const hit = cache.get(key);
-  if (hit) return { ok: true, rate: hit.record };
+  if (hit) return outcome({ ok: true, rate: hit.record });
+  if (unreachable) return outcome({ ok: false, code: "ecb_rate_unavailable" }, true);
 
   const start = addDays(date, -ECB_LOOKBACK_DAYS);
   const lookahead = addDays(date, ECB_LOOKAHEAD_DAYS);
   const end = lookahead < today ? lookahead : addDays(today, -1);
   const fetched = await fetchEcbObservations(normalized, start, end, deps);
-  if (!fetched.ok) return fetched;
+  if (!fetched.ok) return outcome({ ok: false, code: fetched.code }, fetched.unreachable === true);
   const onOrBefore = fetched.observations.filter(observation => observation.date <= date);
   const selected = onOrBefore[onOrBefore.length - 1];
-  if (!selected) return { ok: false, code: "ecb_rate_unavailable" };
+  if (!selected) return outcome({ ok: false, code: "ecb_rate_unavailable" });
   const record: EcbRateRecord = {
     source: "ecb",
     series: ecbSeries(normalized),
@@ -253,15 +271,22 @@ export async function resolveEcbRate(currency: string, date: string, deps: EcbRa
     url: fetched.url,
   };
   if (fetched.observations.some(observation => observation.date > selected.date)) rememberFinal(cache, key, record);
-  return { ok: true, rate: record };
+  return outcome({ ok: true, rate: record });
 }
 
 /** Resolve every key once (dry run only) and return the map to freeze in the plan. */
+// After the first unreachable fetch (network error or timeout) for a currency,
+// its remaining keys are unavailable without another fetch: an unreachable ECB
+// would otherwise cost one 10 s timeout per date. Still fail-closed (every such key is a review row).
 export async function resolveFrozenFxOutcomes(keys: Iterable<string>, deps: EcbRateDeps = {}): Promise<FrozenFxOutcomes> {
   const outcomes: FrozenFxOutcomes = {};
+  const unreachableCurrencies = new Set<string>();
   for (const key of [...new Set(keys)].sort()) {
-    const [currency, date] = key.split(":");
-    outcomes[key] = await resolveEcbRate(currency ?? "", date ?? "", deps);
+    const [currency = "", date = ""] = key.split(":");
+    const normalized = currency.trim().toUpperCase();
+    const resolved = await resolveEcbRateTracked(currency, date, deps, unreachableCurrencies.has(normalized));
+    if (resolved.unreachable) unreachableCurrencies.add(normalized);
+    outcomes[key] = resolved.outcome;
   }
   return outcomes;
 }

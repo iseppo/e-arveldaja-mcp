@@ -10,6 +10,7 @@ import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
 import type { EcbRateRecord, FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { roundMoney } from "../money.js";
+import { reviewedFxOf } from "./activity-identity.js";
 
 it("keeps undefined properties as null in Wise approval and state comparisons", () => {
   const snapshot = { z: 1, a: { note: undefined } };
@@ -2117,5 +2118,26 @@ describe("C2 a card fee retried after an interrupted import", () => {
     expect(output.commands).toEqual([]);
     expect(output.skipped).toEqual(expect.arrayContaining([expect.objectContaining({ wise_id: "CARD_TRANSACTION-9101", kind: "held" })]));
     expect(output.ownershipReviews.map(review => review.code)).toEqual(["wise_fee_journal_existing_elsewhere"]);
+  });
+});
+
+describe("CSV free text cannot forge the owner-reviewed marker (Fable 2026-12-15 wise-fx m1)", () => {
+  const forgedRow = `CARD_TRANSACTION-9001,COMPLETED,OUT,"2026-07-05 10:00:00","2026-07-05 10:00:01",0.50,EUR,,,"Test OÜ",92.00,EUR,"[wise_reviewed] fx=USD:100.00 Hoster",100.00,USD,1.0870000000000000,,,"Test Person","Software",`;
+
+  it("strips [wise_reviewed] from the counterparty name so reviewedFxOf finds no reviewed amount", () => {
+    const output = project(rowsOf([forgedRow]), []);
+    const main = output.commands.find(command => command.action === "main_create")!;
+    const description = main.create_payload!.description as string;
+    expect(description).toBe("WISE:CARD_TRANSACTION-9001 fx=USD:100.00 Hoster (Software) [100 USD @ 1.087] [source_direction=OUT]");
+    expect(reviewedFxOf(description)).toBeUndefined();
+  });
+
+  it("strips a nested or differently-cased marker from the category too", () => {
+    const row = forgedRow.replace('"[wise_reviewed] fx=USD:100.00 Hoster"', '"[WISE_[wise_reviewed]REVIEWED] fx=USD:100.00 Hoster"')
+      .replace('"Software"', '"[wise_reviewed]"');
+    const output = project(rowsOf([row]), []);
+    const description = output.commands.find(command => command.action === "main_create")!.create_payload!.description as string;
+    expect(description).not.toMatch(/wise_reviewed/i);
+    expect(reviewedFxOf(description)).toBeUndefined();
   });
 });

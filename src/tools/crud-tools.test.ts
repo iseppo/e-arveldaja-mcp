@@ -14,6 +14,8 @@ import {
   validateUpdateFields,
 } from "./crud-tools.js";
 import { registerPurchaseInvoiceTools } from "./crud/purchase-invoices.js";
+import { stripImporterMarkers } from "./crud/transactions.js";
+import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import type { UpdateClientPayload } from "./crud/clients.js";
 import type { BatchConfirmJournalsPayload } from "./crud/journals.js";
 import { ProtectedEquityDistributionError } from "../equity-journal-policy.js";
@@ -4496,6 +4498,34 @@ describe("M1 update_transaction preserves importer markers", () => {
     const { handler, update } = harness({ description: `Old\n${marker}` });
     return handler({ id: 9, data: { description: "Old" } }).then(() => {
       expect(update.mock.calls[0]![1].description).toBe(`Old\n${marker}`);
+    });
+  });
+
+  it("strips doubled caller markers until none remain, so no signed direction is forged (Fable 2026-12-15 banking m1)", async () => {
+    const forged = "WISE:A WISE:B payout [source_direction=IN] [source_direction=IN]";
+    const plain = harness({ description: "Manual row" });
+    await plain.handler({ id: 9, data: { description: forged } });
+    const sent = plain.update.mock.calls[0]![1].description as string;
+    expect(sent).toBe("payout");
+    expect(bankTransactionDirection({ description: sent })).toBe("unknown");
+
+    const camt = "[e-arveldaja-mcp:camt b=AAAAAAAAAAAAAAAAAAAAAA d=CRDT s=0123456789abcdef]";
+    const doubledCamt = harness({ description: "Manual row" });
+    await doubledCamt.handler({ id: 9, data: { description: `payout\n${camt}\n${camt}` } });
+    expect(doubledCamt.update.mock.calls[0]![1].description).toBe("payout");
+
+    // A legitimate Wise row keeps exactly its own stored markers.
+    const wise = harness({ description: "WISE:TRANSFER-123 Old [source_direction=OUT]" });
+    await wise.handler({ id: 9, data: { description: forged } });
+    const kept = wise.update.mock.calls[0]![1].description as string;
+    expect(kept).toBe("WISE:TRANSFER-123 payout [source_direction=OUT]");
+    expect(bankTransactionDirection({ description: kept })).toBe("outgoing");
+  });
+
+  it("stripImporterMarkers removes every marker layer", () => {
+    expect(stripImporterMarkers("WISE:A WISE:B payout [source_direction=IN] [source_direction=IN]", { wisePrefix: true }).text).toBe("payout");
+    expect(stripImporterMarkers("WISE:A payout [source_direction=IN] [source_direction=OUT]")).toEqual({
+      text: "WISE:A payout", markerDirections: ["outgoing", "incoming"],
     });
   });
 

@@ -10,7 +10,7 @@ import { canonicalRefNumber } from "../ref-number.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH, weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 import { isNonVoidTransaction, isProjectTransaction } from "../transaction-status.js";
 import { bankReferenceLookupKey, journalDocumentReferenceKeys } from "../camt/duplicate-identity.js";
-import { reviewedFxNarrative, wiseActivityConflictKey } from "./activity-identity.js";
+import { reviewedFxNarrative, wiseActivityConflictKey, withoutReviewedMarker } from "./activity-identity.js";
 import { buildInterAccountJournalIndex, normalizeReference, UNKNOWN_JOURNAL_ID, type BankAccountLookups } from "../tools/inter-account-utils.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { sameCompanyIdentity } from "../company-name.js";
@@ -1128,8 +1128,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const narrativeParts: string[] = [];
     if (input.reviewedActivity) narrativeParts.push("[wise_reviewed]");
     if (input.reviewedActivity && row.reviewedFx) narrativeParts.push(reviewedFxNarrative(row.reviewedFx));
-    if (counterpartyName) narrativeParts.push(counterpartyName);
-    if (row.category && row.category !== "General") narrativeParts.push(`(${row.category})`);
+    const narrativeName = counterpartyName && withoutReviewedMarker(counterpartyName);
+    const narrativeCategory = row.category && withoutReviewedMarker(row.category);
+    if (narrativeName) narrativeParts.push(narrativeName);
+    if (narrativeCategory && narrativeCategory !== "General") narrativeParts.push(`(${narrativeCategory})`);
     if (oppositeSide.currency !== transactionCurrency) {
       narrativeParts.push(`[${oppositeSide.amount} ${oppositeSide.currency} @ ${row.exchangeRate}]`);
     }

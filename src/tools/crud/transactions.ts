@@ -24,7 +24,7 @@ import { BookingGuard } from "../../booking-guard.js";
 import { snapshotBankTransaction, TransactionMaterialDriftError } from "../../banking/transaction-material-snapshot.js";
 import { isStrictDate } from "../../strict-date.js";
 import { bankConfirmationPartial } from "../../banking/confirmation-outcome.js";
-import { bankTransactionDirection } from "../../bank-transaction-direction.js";
+import { bankTransactionDirection, signedBankTransactionDirection, type BankTransactionDirection } from "../../bank-transaction-direction.js";
 import {
   findRegistrationJournal,
   verifyInvoiceReceiptLedger,
@@ -38,7 +38,7 @@ import {
   weaveFullRefIntoDescription,
 } from "../../bank-transaction-create.js";
 import { canonicalRefNumber } from "../../ref-number.js";
-import { stripWisePrefix, withWiseSourceDirection } from "../../wise/preflight.js";
+import { withWiseSourceDirection } from "../../wise/preflight.js";
 import { CAMT_DESCRIPTION_METADATA_PREFIX } from "../../camt/duplicate-identity.js";
 import {
   annotateDistinctSourceReferences,
@@ -77,6 +77,32 @@ const WISE_DIRECTION_MARKER = /\[source_direction=(IN|OUT)\]\s*$/i;
 const CAMT_METADATA_MARKER = /(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])\s*$/i;
 const CAMT_IDENTITY_FIELDS = ["description", "ref_number", "bank_account_no", "bank_account_name"] as const;
 
+/**
+ * Remove importer markers from caller text until none remains: trailing
+ * `[source_direction=…]` / CAMT metadata markers one at a time (a description
+ * can carry several), and with `wisePrefix` every leading `WISE:{id}` prefix.
+ * A single pass would leave the inner copy of a doubled marker in place, where
+ * it would claim a statement-proven direction. `markerDirections` lists the
+ * direction each removed trailing marker carried, as read in place.
+ */
+export function stripImporterMarkers(
+  text: string,
+  options: { wisePrefix?: boolean } = {},
+): { text: string; markerDirections: BankTransactionDirection[] } {
+  let stripped = text;
+  const markerDirections: BankTransactionDirection[] = [];
+  for (;;) {
+    if (options.wisePrefix && WISE_IDENTITY_PREFIX.test(stripped)) {
+      stripped = stripped.replace(/^WISE:(?:FEE:)?\S+\s*/i, "").trim();
+      continue;
+    }
+    if (!WISE_DIRECTION_MARKER.test(stripped) && !CAMT_METADATA_MARKER.test(stripped)) break;
+    markerDirections.push(bankTransactionDirection({ description: stripped }));
+    stripped = stripped.replace(CAMT_METADATA_MARKER, "").replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "").trim();
+  }
+  return { text: stripped, markerDirections };
+}
+
 export type TransactionMetadataUpdateResult =
   | { ok: true; payload: Record<string, string | null>; notes: string[] }
   | { ok: false; error: string; category: string; next_action: string };
@@ -112,7 +138,7 @@ export function buildTransactionMetadataUpdate(
       WISE_IDENTITY_PREFIX.test(requested) || WISE_DIRECTION_MARKER.test(requested) || CAMT_METADATA_MARKER.test(requested)
     );
     if (wisePrefix || wiseDirection || camtMarker || hasCallerMarker) {
-      let text = stripWisePrefix((requested ?? "").replace(CAMT_METADATA_MARKER, ""));
+      let text = stripImporterMarkers(requested ?? "", { wisePrefix: true }).text;
       if (wisePrefix) text = text ? `${wisePrefix} ${text}` : wisePrefix;
       if (wiseDirection) text = withWiseSourceDirection(text, wiseDirection).trimStart();
       if (camtMarker) text = text ? `${text}\n${camtMarker}` : camtMarker;
@@ -121,6 +147,22 @@ export function buildTransactionMetadataUpdate(
         notes.push("Stored importer identity/direction markers were preserved in the new description.");
       }
     }
+  }
+
+  // Markers are written only by the importers: the new description must carry
+  // exactly the stored row's WISE:{id} prefix and signed direction, never one
+  // the caller's text introduced.
+  const newDescription = payload.description;
+  if (typeof newDescription === "string" && newDescription !== storedDescription && (
+    signedBankTransactionDirection({ description: newDescription }) !== signedBankTransactionDirection({ description: storedDescription }) ||
+    newDescription.match(WISE_IDENTITY_PREFIX)?.[0] !== storedDescription.match(WISE_IDENTITY_PREFIX)?.[0]
+  )) {
+    return {
+      ok: false,
+      category: "direction_marker_conflict",
+      error: "The new description would carry an importer identity or direction marker the stored row does not have",
+      next_action: "Leave importer markers (WISE:{id}, [source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; the stored row's own markers are kept automatically.",
+    };
   }
 
   if ("ref_number" in payload) {
@@ -320,10 +362,12 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     // several); each must agree with type. What remains must prove no direction.
     const description = unmarked.description;
     let stripped = description;
-    while (stripped !== undefined && (WISE_DIRECTION_MARKER.test(stripped) || CAMT_METADATA_MARKER.test(stripped))) {
-      const markerDirection = bankTransactionDirection({ description: stripped });
-      if (markerDirection !== "unknown" && markerDirection !== typeDirection) return conflict(markerDirection);
-      stripped = stripped.replace(CAMT_METADATA_MARKER, "").replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "").trim();
+    if (description !== undefined) {
+      const removed = stripImporterMarkers(description);
+      const conflicting = removed.markerDirections.find(markerDirection =>
+        markerDirection !== "unknown" && markerDirection !== typeDirection);
+      if (conflicting) return conflict(conflicting);
+      if (removed.markerDirections.length > 0) stripped = removed.text;
     }
     const residual = bankTransactionDirection({ description: stripped });
     if (residual !== "unknown") {
