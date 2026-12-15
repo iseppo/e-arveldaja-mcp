@@ -28,7 +28,9 @@ import {
   stripImporterMarkerParts,
   trailingImporterMarker,
   wiseDirectionMarker,
+  wiseLegTagMatch,
   wiseTagIdentity,
+  withoutCamtMarkerLineStrict,
   withoutDirectionMarker,
   type ParsedDescription,
 } from "./description-codec.js";
@@ -148,6 +150,41 @@ describe("description codec: parts", () => {
 // (see the differential test above); converging them is a behaviour change
 // for a later step. Each test pins the readers (oracles), the parse and the
 // codec view the reader moves onto.
+describe("description codec: Astra review pins", () => {
+  // B1: an upper-case marker-shaped line before the real marker. `\s+` can
+  // cross the line break, so a case-exact reader must search case-exactly.
+  it.each([
+    ["LF", "\n"],
+    ["&#10;", "&#10;"],
+  ])("B1 a case-exact reader finds the lower-case marker after an upper-case line (%s)", (_name, join) => {
+    const description = `[E-ARVELDAJA-MCP:CAMT${join}${CAMT} br=AB]`;
+    expect(ORACLES.camtMarkerDuplicateIdentity(description)).toBe(`${CAMT} br=AB]`);
+    expect(camtMarkerLine(description, { caseInsensitive: false, decodeLineBreaks: true })?.marker).toBe(`${CAMT} br=AB]`);
+    expect(camtMarkerLine(description, { caseInsensitive: false, decodeLineBreaks: true })?.body).toBe("br=AB");
+    expect(withoutCamtMarkerLineStrict(description)).toBe("[E-ARVELDAJA-MCP:CAMT");
+    expect(extractCamtDescriptionMetadata(description).bank_ref_number).toBe("AB");
+  });
+
+  it("B1 the /i readers keep taking both lines as one marker (master behaviour)", () => {
+    const description = `[E-ARVELDAJA-MCP:CAMT\n${CAMT} br=AB]`;
+    expect(camtMarkerLine(description, { caseInsensitive: true, decodeLineBreaks: false })?.marker).toBe(ORACLES.camtMarkerCrud(description));
+  });
+
+  it("suffixCurrency of a split Wise tag is read as master read it", () => {
+    expect(wiseLegTagMatch("WISE:TRANSFER-1:USD-2", "WISE:TRANSFER-1")).toEqual({ suffixCurrency: "USD" });
+    expect(wiseLegTagMatch("WISE:TRANSFER-1:USD", "WISE:TRANSFER-1")).toEqual({ suffixCurrency: "USD" });
+    expect(wiseLegTagMatch("WISE:TRANSFER-1", "WISE:TRANSFER-1")).toEqual({ suffixCurrency: undefined });
+    expect(wiseLegTagMatch("WISE:TRANSFER-1:usd-2", "WISE:TRANSFER-1")).toBeUndefined();
+    expect(ORACLES.wiseLegTagMatch("WISE:TRANSFER-1:USD-2", "WISE:TRANSFER-1")).toEqual({ suffixCurrency: "USD" });
+  });
+
+  it("the crud marker check compares the same prefix string as master", () => {
+    for (const d of ["WISE:TRANSFER-1:USD-2 x", "wise:fee:TRANSFER-1 y", "WISE:FEE:", " WISE:X"]) {
+      expect(leadingWiseTag(d)).toBe(ORACLES.wisePrefixCrud(d));
+    }
+  });
+});
+
 describe("description codec: reader disagreements (findings)", () => {
   const findingsOf = (description: string) => parsePartDivergences(description).findings.map(item => item.finding);
 
@@ -162,7 +199,10 @@ describe("description codec: reader disagreements (findings)", () => {
     expect(findingsOf(description)).toEqual(["F1"]);
   });
 
-  it("F2 encoded line break: marker-identity reads `&#10;[…camt …]`, bankTransactionDirection and the crud strip do not", () => {
+  // These are the raw-text readers. Production callers decode `&#10;` first
+  // since 0.52.1 (bank-transaction-direction.ts, the crud strip), so live they
+  // agree with marker-identity; the divergence is only between raw views.
+  it("F2 encoded line break: on the raw text marker-identity reads `&#10;[…camt …]`, the raw direction and crud-marker regexes do not", () => {
     const description = `x&#10;${CAMT} br=AB dir=DBIT sig=${SIG}]`;
     expect(ORACLES.camtBodyMarkerIdentity(description)).toBe(`br=AB dir=DBIT sig=${SIG}`);
     expect(ORACLES.camtBodyInterAccount(description)).toBe(`br=AB dir=DBIT sig=${SIG}`);
@@ -362,8 +402,8 @@ describe("description codec: parse parts against the readers", () => {
     expect(kinds.filter(kind => kind.startsWith("shim:")).sort()).toEqual([
       "shim:camtPresentSnapshot", "shim:firstSpaceToken", "shim:lenientWiseTag", "shim:mainWiseTagStart",
       "shim:mentionsCamt", "shim:mentionsWise", "shim:reviewedDraftPrefix", "shim:reviewedWiseTagId",
-      "shim:startsWithWiseCi", "shim:startsWithWiseCs", "shim:trailingImporterMarker", "shim:wiseOppositeSide",
-      "shim:wisePrefixPresent", "shim:wiseTag", "shim:wiseTagIdentity", "shim:withoutWisePrefix",
+      "shim:startsWithWiseCi", "shim:startsWithWiseCs", "shim:trailingImporterMarker", "shim:wiseLegTagMatch",
+      "shim:wiseOppositeSide", "shim:wisePrefixCrud", "shim:wisePrefixCrudDecoded", "shim:wisePrefixPresent", "shim:wiseTag", "shim:wiseTagIdentity", "shim:withoutWisePrefix",
     ]);
     const failing = corpus().flatMap(description => viewChecks(description)
       .filter(([, kind, oracle, codec]) => kind === "parse" && JSON.stringify(oracle ?? null) !== JSON.stringify(codec ?? null))

@@ -1,6 +1,7 @@
 import { weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 import { buildCamtDescriptionWithMetadata, renderCamtDescriptionLegacyCut } from "../camt/duplicate-identity.js";
 import type { CamtRenderEntry } from "../camt/types.js";
+import { normalizeCamtDescriptionLineBreaks } from "../camt/marker-identity.js";
 import {
   camtMarkerLine,
   exactWiseTag,
@@ -8,6 +9,7 @@ import {
   hasCamtMarkerLine,
   isStrictImporterWiseDescription,
   leadingWiseTag,
+  wiseLegTagMatch,
   lenientWiseTag,
   mentionsCamtMarker,
   mentionsWiseTag,
@@ -166,7 +168,8 @@ export const ADVERSARIAL_DESCRIPTIONS: readonly string[] = [
 /** Deterministic random concatenations of marker fragments (mulberry32). */
 export function fuzzDescriptions(count: number, seed = 0x5eed): string[] {
   const fragments = [
-    "WISE:", "WISE:FEE:", "wise:", "FEE:", "TRANSFER-1", "CARD_TRANSACTION-2", ":USD", ":EUR-2", " ", "  ", "\t", "\n", "\r", "&#10;", "&#xA;",
+    "WISE:", "WISE:FEE:", "wise:", "FEE:", "fee:", "Wise:", "WISE:fee:", "[Source_Direction=OUT]", "[source_direction=in]", "[WISE_REVIEWED]",
+    "[E-arveldaja-mcp:camt", "[e-arveldaja-mcp:CAMT", "\n[e-arveldaja-mcp:camt br=AB]", "\n[E-ARVELDAJA-MCP:CAMT br=AB]", " [", "TRANSFER-1", "CARD_TRANSACTION-2", ":USD", ":EUR-2", " ", "  ", "\t", "\n", "\r", "&#10;", "&#xA;",
     "[source_direction=IN]", "[source_direction=OUT]", "[SOURCE_DIRECTION=in]", "[wise_reviewed]", "fx=USD:12.34", "fx=EUR:1.00",
     CAMT, "[E-ARVELDAJA-MCP:CAMT", " br=AB", " b=AAAAAAAAAAAAAAAAAAAAAA", " iban=EE47", " dir=DBIT", " d=CRDT", ` sig=${SIG}`, ` s=${SIG}`,
     " src=lhv", " t=00abcd", " l=1/2", " r=p", " x=i", " m=Zz", "]", "[", "=", "x", "Arve 7", "Näide OÜ", "😀", "[100 EUR @ 0.909]", "LY:", "FX:",
@@ -185,10 +188,34 @@ export function fuzzDescriptions(count: number, seed = 0x5eed): string[] {
   });
 }
 
+/**
+ * Overlapping and nested marker lines (Astra B1): an earlier marker-shaped line
+ * whose `\s+` crosses the line break into a later one, in every case order,
+ * joined by a real or entity-encoded line break, with direction markers and
+ * Wise tags around them. Exhaustive over the small part lists.
+ */
+export function overlappingMarkerDescriptions(): string[] {
+  const prefixes = [CAMT, "[E-ARVELDAJA-MCP:CAMT", "[e-arveldaja-mcp:CAMT", "[E-arveldaja-mcp:camt"];
+  const bodies = ["", " br=AB", ` br=AB d=DBIT s=${SIG}`, " br=AB [source_direction=IN", " and more text", " ["];
+  const closers = ["]", "", "] ", "]\n"];
+  const joins = ["\n", "&#10;", "&#xA;", " ", "\n\n", "\r\n"];
+  const heads = ["", "x", "WISE:TRANSFER-1 ", "A".repeat(20)];
+  const tails = ["", " [source_direction=OUT]", "\n[source_direction=IN]"];
+  const lines = prefixes.flatMap(prefix => bodies.flatMap(body => closers.map(closer => prefix + body + closer)));
+  const out: string[] = [];
+  for (const head of heads) for (const first of lines) for (const join of joins) {
+    for (const second of [`${CAMT} br=AB]`, `${CAMT} br=AB d=DBIT s=${SIG}]`, `[E-ARVELDAJA-MCP:CAMT br=AB]`, `${CAMT}\n${CAMT} br=CD]`]) {
+      for (const tail of tails) out.push(head + (head ? "\n" : "") + first + join + second + tail);
+    }
+  }
+  return out;
+}
+
 /** Every synthetic description, deduplicated. */
 export function syntheticMarkerDescriptions(): string[] {
   const camt = camtDescriptions();
-  return [...new Set([...camt, ...wovenCamtDescriptions(camt), ...wiseDescriptions(), ...ADVERSARIAL_DESCRIPTIONS, ...fuzzDescriptions(4000)])];
+  return [...new Set([...camt, ...wovenCamtDescriptions(camt), ...wiseDescriptions(), ...ADVERSARIAL_DESCRIPTIONS,
+    ...overlappingMarkerDescriptions(), ...fuzzDescriptions(4000)])];
 }
 
 const same = (left: unknown, right: unknown) => JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
@@ -205,6 +232,11 @@ export function viewChecks(description: string): Array<[string, ViewKind, unknow
   const d = description;
   const ci = { caseInsensitive: true, decodeLineBreaks: false };
   const reviewKey = lenientWiseTag(d)?.id ?? "CARD_TRANSACTION-1";
+  // matchesWiseLegIdentity (wise/projection.ts:546): the upper-cased first token against the row's own prefix.
+  const legTag = (d.trim().split(/\s+/)[0] ?? "").toUpperCase();
+  const identity = ORACLES.wiseTagIdentity(d);
+  const legPrefix = identity ? `WISE:${identity.leg === "fee" ? "FEE:" : ""}${identity.id.toUpperCase()}` : "WISE:TRANSFER-1";
+  const decoded = normalizeCamtDescriptionLineBreaks(d);
   return [
     ["round_trip", "parse", d, renderDescription(parseDescription(d))],
     ["signedDirection", "parse", ORACLES.signedDirection(d), signedDirectionMarker(d)],
@@ -228,6 +260,9 @@ export function viewChecks(description: string): Array<[string, ViewKind, unknow
     ["lenientWiseTag", "shim", ORACLES.lenientWiseTag(d), lenientWiseTag(d)],
     ["wiseTag", "shim", ORACLES.wiseTag(d), exactWiseTag(d)],
     ["wiseTagIdentity", "shim", ORACLES.wiseTagIdentity(d), wiseTagIdentity(d)],
+    ["wiseLegTagMatch", "shim", ORACLES.wiseLegTagMatch(legTag, legPrefix), wiseLegTagMatch(legTag, legPrefix)],
+    ["wisePrefixCrud", "shim", ORACLES.wisePrefixCrud(d), leadingWiseTag(d)],
+    ["wisePrefixCrudDecoded", "shim", ORACLES.wisePrefixCrud(decoded), leadingWiseTag(decoded)],
     ["firstSpaceToken", "shim", ORACLES.firstSpaceToken(d), firstSpaceToken(d)],
     ["reviewedWiseTagId", "shim", ORACLES.reviewedWiseTagId(d), reviewedWiseTagId(d)],
     ["reviewedDraftPrefix", "shim", ORACLES.reviewedDraftPrefix(d, reviewKey), startsWithReviewedTag(d, reviewKey)],

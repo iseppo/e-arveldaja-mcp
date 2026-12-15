@@ -44,6 +44,14 @@ export const ORACLES = {
   withoutCamtCrud: (d: string) => d.replace(/(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])\s*$/i, ""),
   /** tools/crud/transactions.ts:75 WISE_IDENTITY_PREFIX. */
   wisePrefixPresent: (d: string) => /^WISE:(?:FEE:)?\S+/i.test(d),
+  /** tools/crud/transactions.ts:171,221 (master): the prefix string the marker-preservation check compares. */
+  wisePrefixCrud: (d: string) => d.match(/^WISE:(?:FEE:)?\S+/i)?.[0],
+  /** wise/projection.ts:439-443 matchWiseLegTag (master), as matchesWiseLegIdentity (projection.ts:546) calls it. */
+  wiseLegTagMatch(tag: string, prefix: string): { suffixCurrency: string | undefined } | undefined {
+    if (tag === prefix) return { suffixCurrency: undefined };
+    const match = tag.startsWith(`${prefix}:`) ? tag.slice(prefix.length + 1).match(/^([A-Z]{3})(?:-\d+)?$/) : null;
+    return match ? { suffixCurrency: match[1] } : undefined;
+  },
   /** wise/preflight.ts:789, tools/crud/transactions.ts:96 (before trim). */
   withoutWisePrefix: (d: string) => d.replace(/^WISE:(?:FEE:)?\S+\s*/i, ""),
   /** wise/preflight.ts:787-792 stripWisePrefix. */

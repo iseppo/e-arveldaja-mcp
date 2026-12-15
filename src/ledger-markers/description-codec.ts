@@ -33,6 +33,12 @@ import {
 
 /** The CAMT marker line at the end of the description (line-anchored). */
 const CAMT_TRAILER = /(^|\n)(\[e-arveldaja-mcp:camt)(\s+[^\]\r\n]+)\](\s*)$/i;
+/**
+ * The same line, lower-case prefix only. A case-exact reader must search with
+ * it: `\s+` can cross a line break and the body can hold `[`, so the `/i` match
+ * can start on an earlier upper-case line and swallow the real marker (Astra B1).
+ */
+const CAMT_TRAILER_EXACT = /(^|\n)\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\]\s*$/;
 /** The Wise signed-direction marker at the end of the description. */
 const DIRECTION_TRAILER = /(\s*)\[(source_direction)=(IN|OUT)\](\s*)$/i;
 /** The leading Wise identity tag. */
@@ -276,8 +282,12 @@ export function camtMarkerLine(
   dialect: CamtLineDialect,
 ): { readonly part: CamtMarkerPart; readonly marker: string; readonly body: string } | undefined {
   const source = dialect.decodeLineBreaks ? normalizeCamtDescriptionLineBreaks(text ?? "") : text ?? "";
-  const camt = parseDescription(source).camt;
-  if (!camt || (!dialect.caseInsensitive && camt.prefix !== "[e-arveldaja-mcp:camt")) return undefined;
+  // Case sensitivity is chosen before the search; the parse then starts at the
+  // case-exact match, where the `/i` grammar finds the same captures.
+  const exact = dialect.caseInsensitive ? undefined : CAMT_TRAILER_EXACT.exec(source);
+  if (!dialect.caseInsensitive && !exact) return undefined;
+  const camt = parseDescription(exact ? source.slice(exact.index) : source).camt;
+  if (!camt) return undefined;
   const content = camt.tokens.map(token => token.separator + token.text).join("") + camt.tail;
   // `\s+` is greedy but leaves the body at least one character.
   const leading = Math.min(/^\s+/.exec(content)![0].length, content.length - 1);
@@ -297,8 +307,9 @@ export function withoutCamtMarkerLine(text: string): string {
 export function withoutCamtMarkerLineStrict(text: string | undefined): string | undefined {
   if (!text) return undefined;
   const source = normalizeCamtDescriptionLineBreaks(text);
-  const parts = parseDescription(source);
-  const kept = parts.camt?.prefix === "[e-arveldaja-mcp:camt" ? renderDescription({ ...parts, camt: undefined }) : source;
+  // Case-exact search first (Astra B1); the parse of the rest would cut at the same place.
+  const exact = CAMT_TRAILER_EXACT.exec(source);
+  const kept = exact ? source.slice(0, exact.index) : source;
   return kept.trim() || undefined;
 }
 

@@ -416,6 +416,43 @@ describe("CAMT re-import against API-read-back rows whose marker sig fails (F3)"
     expect(skippedAsDuplicate(rerun).map(r => r.duplicate_transaction_ids)).toEqual([[9016]]);
   });
 
+  // Astra B1: a stored text ending in an upper-case marker-shaped line before
+  // the real marker. A case-exact reader must still find the second line, so
+  // the re-import keeps the stored row (no second draft, no new review).
+  const overlapText = (as: number) => "A".repeat(as) + "\n[E-ARVELDAJA-MCP:CAMT and more text";
+  const overlapXml = (inner: string) => wrap(ntry("12", "AB", inner));
+
+  it("B1: skips a current-renderer row whose text ends in an upper-case marker line, with the payer name dropped", async () => {
+    const xml = overlapXml(leg("12", "EUR", "", "Shop", overlapText(73)));
+    const [entry] = parse(xml);
+    const row = currentRow(1001, entry!, { status: "PROJECT", bank_account_name: null, clients_id: null });
+    expect(row.description).toContain("[E-ARVELDAJA-MCP:CAMT\n[e-arveldaja-mcp:camt br=AB");
+    const rerun = await project(xml, [row]);
+    expect(rerun.descriptors).toHaveLength(0);
+    expect(skippedAsDuplicate(rerun).map(r => r.duplicate_transaction_ids)).toEqual([[1001]]);
+  });
+
+  const legacyOverlapRow = (entry: ParsedCamtEntry, over: Partial<Transaction>) => apiRow(44, entry,
+    `${entry.description!.slice(0, 91)}\n[e-arveldaja-mcp:camt br=AB dir=DBIT sig=${sig(entry, "C", true)}]`, over);
+
+  it("B1: skips a legacy full-text-signature draft whose text ends in an upper-case marker line", async () => {
+    const xml = overlapXml(`<TxDtls><RmtInf><Ustrd>${overlapText(69)}</Ustrd></RmtInf></TxDtls>`);
+    const [entry] = parse(xml);
+    const row = legacyOverlapRow(entry!, { status: "PROJECT", clients_id: null });
+    expect(row.description).toContain("[E-ARVELDAJA-MCP:CAMT\n[e-arveldaja-mcp:camt br=AB");
+    const rerun = await project(xml, [row]);
+    expect(rerun.descriptors).toHaveLength(0);
+    expect(skippedAsDuplicate(rerun).map(r => r.duplicate_transaction_ids)).toEqual([[44]]);
+  });
+
+  it("B1: skips the same legacy row once confirmed with its registration journal (no posting review)", async () => {
+    const xml = overlapXml(`<TxDtls><RmtInf><Ustrd>${overlapText(69)}</Ustrd></RmtInf></TxDtls>`);
+    const [entry] = parse(xml);
+    const rerun = await projectBooked(xml, [legacyOverlapRow(entry!, {})]);
+    expect(rerun.descriptors).toHaveLength(0);
+    expect(skippedAsDuplicate(rerun).map(r => r.duplicate_transaction_ids)).toEqual([[44]]);
+  });
+
   // Reconcile has no statement entry, so the legacy full-text sig cannot be
   // recomputed (the cut tail is gone). The row stays unproven; the review only
   // explains why.
