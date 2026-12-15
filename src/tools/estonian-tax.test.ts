@@ -2772,6 +2772,33 @@ describe("prepare_dividend_package approved-report anchor", () => {
     });
   });
 
+  describe("later financial year already closed natively (Fable reporting m1)", () => {
+    // Approved 2025 report; 2026 closed by e-arveldaja with a 9 000 loss.
+    const loss2026 = () => pair(20, "2026-06-01", 5000, 1000, 9000);
+    const nativeLossClose = () => [
+      pair(21, "2026-12-31", 2970, 9000, 9000,
+        { operation_type: "YEAR_CLOSING", title: "Aruandeperioodi tulemuse kinnitamine (periood: 01.01.2026-31.12.2026)" }),
+      pair(22, "2027-01-01", 2960, 2970, 9000,
+        { operation_type: "YEAR_CLOSING", title: "Tulemuse sulgemiskanne (periood: 01.01.2026-31.12.2026)" }),
+    ];
+    const ask = { effective_date: "2027-03-01", force: true };
+    const laterClosed = (data: DividendPackagePayload) =>
+      ((data.warnings ?? []) as string[]).filter(w => w.startsWith("later_financial_year_closed"));
+
+    it("warns that a later year is closed and asks which report is the last approved one", async () => {
+      const { data } = await setup([...books(), loss2026(), ...nativeLossClose()]).call(ask);
+      expect(data.holds).toBeUndefined();
+      expect(laterClosed(data)).toEqual([expect.stringContaining("2026-01-01..2026-12-31")]);
+      expect(laterClosed(data)[0]).toContain("2025-12-31");
+    });
+
+    it("does not warn without a later close", async () => {
+      const { data } = await setup([...books(), loss2026()]).call(ask);
+      expect(data.holds).toBeUndefined();
+      expect(laterClosed(data)).toEqual([]);
+    });
+  });
+
   describe("non-calendar financial year (B1)", () => {
     const nativeClose = () => makeJournal("2026-11-30", [makePosting(9000, "D", 100), makePosting(2970, "C", 100)],
       { id: 40, title: "Majandusaasta lõpetamine (periood: 01.12.2025-30.11.2026)" });

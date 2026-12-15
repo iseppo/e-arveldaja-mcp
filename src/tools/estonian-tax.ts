@@ -1328,6 +1328,21 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           dateFrom: `${Number(effective_date.slice(0, 4)) - 1}-01-01`,
           dateTo: effective_date,
         }).map(emtaCitDoubleExpenseWarning));
+        // e-arveldaja already closed a later financial year (its annual report
+        // books the close), so the approved report named here may not be the
+        // last one. Warning only (owner decision): the figures are not changed.
+        const laterClosedYears = [...new Map(nativeClosePeriods(allJournals, periodAccounts)
+          .filter(period => period.to > approved.reportEnd && period.to < effective_date)
+          .map(period => [`${period.from}..${period.to}`, period])).values()]
+          .sort((a, b) => a.to.localeCompare(b.to));
+        if (laterClosedYears.length > 0) {
+          const named = laterClosedYears.map(p => `${p.from}..${p.to} (journal ${p.journal_id ?? "?"})`).join(", ");
+          warnings.push(
+            `later_financial_year_closed: e-arveldaja has already closed a later financial year (${named}) than the approved report ` +
+            `ending ${approved.reportEnd}. Confirm with the owner which annual report is the last approved one; if the later year's ` +
+            "report is approved, re-run with its year and balance-sheet figures (a loss of that year lowers the distributable profit).",
+          );
+        }
 
         // Holds: the figures cannot be trusted, so no maximum and no verdict —
         // only a diagnostic. force never overrides a hold.
