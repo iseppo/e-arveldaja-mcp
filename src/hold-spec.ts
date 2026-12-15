@@ -43,6 +43,38 @@ export interface HoldSpec<C extends string = string> {
 
 export type HoldRegistry<C extends string> = { readonly [K in C]: HoldSpec<K> };
 
+/** Where an accepted exit-less hold was decided. */
+export interface ExitlessDecision {
+  /** The decision record (owner or plan reference). */
+  readonly decision: string;
+}
+
+const M1_OWNER_DELIVERABLE: ExitlessDecision = {
+  decision: "root-cause-2026-12-15/PLAN.md §6 criterion 4: listed for the owner at the end of milestone 1, who decides which get an exit",
+};
+
+/**
+ * Every hold accepted with exit "none" (C1 exit contract), with its decision.
+ * The list can only shrink: the contract test fails on an exit-less code not
+ * listed here, on a listed code that has an exit, and on a code added here
+ * that was not in the milestone-1 list.
+ */
+export const ACCEPTED_EXITLESS_HOLDS: Readonly<Record<string, ExitlessDecision>> = {
+  cross_source_ambiguous: M1_OWNER_DELIVERABLE,
+  cross_source_possible_duplicate: M1_OWNER_DELIVERABLE,
+  camt_booking_date_mismatch: M1_OWNER_DELIVERABLE,
+  camt_split_entry_day: M1_OWNER_DELIVERABLE,
+  camt_settlement_time_unreadable: M1_OWNER_DELIVERABLE,
+  camt_journal_conflict: M1_OWNER_DELIVERABLE,
+  camt_partial_legacy_import: M1_OWNER_DELIVERABLE,
+  transfer_leg_ack_nonunique_movement: M1_OWNER_DELIVERABLE,
+  transfer_leg_ack_journal_already_claimed: M1_OWNER_DELIVERABLE,
+  transfer_leg_ack_multiple_journals: M1_OWNER_DELIVERABLE,
+  camt_ack_nonunique_movement: M1_OWNER_DELIVERABLE,
+  camt_ack_multiple_candidates: M1_OWNER_DELIVERABLE,
+  camt_ack_journal_already_claimed: M1_OWNER_DELIVERABLE,
+};
+
 /** `never` default of an exhaustive switch over a registry's code union. */
 export function unroutedHoldCode(code: never): never {
   throw new Error(`Hold code without routing: ${String(code)}`);

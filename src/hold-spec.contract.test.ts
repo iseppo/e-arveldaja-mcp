@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import type { HoldProfile, HoldSpec } from "./hold-spec.js";
+import { ACCEPTED_EXITLESS_HOLDS, type HoldProfile, type HoldSpec } from "./hold-spec.js";
 import {
   CAMT_ACK_REFUSAL_SPECS,
   CAMT_JOURNAL_REVIEW_SPECS,
@@ -65,6 +65,10 @@ const ACK_EVIDENCE: Record<string, { file: string; mentions: readonly string[] }
   camt_journal_posting_review: {
     file: "camt/review-acknowledgement.test.ts",
     mentions: ["prepare_action", "execute_review_action", "camt_review_acknowledged"],
+  },
+  camt_journal_identity_stale: {
+    file: "camt/review-acknowledgement.test.ts",
+    mentions: ["camt_journal_identity_stale: acknowledging the stale identity journal clears the review", "buildCamtReviewAcknowledgementExecuteResponse", "camt_review_acknowledged"],
   },
   wise_transfer_journal_ambiguous: {
     file: "wise/projection.test.ts",
@@ -213,6 +217,17 @@ describe("hold registries (C1)", () => {
       const absent = emittingProfiles(spec).filter(profile => !exitProfiles(spec).includes(profile));
       return absent.length ? [`${spec.domain} ${spec.code}: ${spec.exit.kind} via ${exitTools(spec).join("/")} missing on ${absent.join(", ")}`] : [];
     });
+    // The accepted exceptions are an explicit list that can only shrink.
+    const MILESTONE_1_EXITLESS = [
+      "cross_source_ambiguous", "cross_source_possible_duplicate", "camt_booking_date_mismatch", "camt_split_entry_day",
+      "camt_settlement_time_unreadable", "camt_journal_conflict", "camt_partial_legacy_import",
+      "transfer_leg_ack_nonunique_movement", "transfer_leg_ack_journal_already_claimed", "transfer_leg_ack_multiple_journals",
+      "camt_ack_nonunique_movement", "camt_ack_multiple_candidates", "camt_ack_journal_already_claimed",
+    ];
+    const accepted = Object.keys(ACCEPTED_EXITLESS_HOLDS);
+    expect(sorted(ALL_SPECS.filter(spec => spec.exit.kind === "none").map(spec => spec.code))).toEqual(sorted(accepted));
+    expect(accepted.filter(code => !MILESTONE_1_EXITLESS.includes(code))).toEqual([]);
+    for (const code of accepted) expect(ACCEPTED_EXITLESS_HOLDS[code]!.decision.length, code).toBeGreaterThan(0);
     console.log(`Hold codes with exit "none" (${exitless.length}):\n${exitless.join("\n")}\n\n` +
       `Hold codes whose exit tool is missing on a profile that shows them (${missing.length}):\n${missing.join("\n")}`);
     // An exit-less advisory is a contradiction: advisories need no exit (not_a_hold).

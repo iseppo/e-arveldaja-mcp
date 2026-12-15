@@ -378,6 +378,40 @@ describe("acknowledging a CAMT journal review via prepare_action / execute_revie
     expect(payloadOf(await buildCamtReviewAcknowledgementExecuteResponse(item(), handle, api, context))).toMatchObject({ status: "error" });
   });
 
+  it("camt_journal_identity_stale: acknowledging the stale identity journal clears the review on the next import", async () => {
+    const context = createTestRuntimeSafetyContext();
+    // The journal names the entry's bank reference but is dated outside the ±3-day identity window.
+    const stale = manual(902, 50, { document_number: "BANK:STMT-50-A", effective_date: "2026-09-20" });
+    const before = await project([stale], [e]);
+    expect(before.descriptors).toHaveLength(0);
+    expect(before.skipped).toHaveLength(1);
+    expect(before.skipped[0]).toMatchObject({ review_code: "camt_journal_identity_stale", journal_ids: [902] });
+    const offered = before.skipped[0]!.acknowledgement!;
+    expect(offered).toMatchObject({ review_code: "camt_journal_identity_stale", journal_ids: [902] });
+    expect(offered.refused).toBeUndefined();
+
+    const staleItem = {
+      review_type: "camt_journal_review",
+      item: { code: "camt_journal_review", review_code: "camt_journal_identity_stale", date: DATE, amount: 50, journal_ids: [902],
+        acknowledgement: { ...offered, statement_digest: STATEMENT } },
+    };
+    const api = apiWith(() => stale);
+    const prepared = payloadOf(await buildCamtReviewAcknowledgementPrepareResponse(staleItem, api, context));
+    expect(prepared).toMatchObject({ status: "ready_for_approval", proposed_action: { type: "acknowledge_camt_journal_review" } });
+    const handle = (prepared as Extract<CamtReviewAcknowledgementPayload, { status: "ready_for_approval" }>).plan_handle;
+    const executed = payloadOf(await buildCamtReviewAcknowledgementExecuteResponse(staleItem, handle, api, context));
+    expect(executed).toMatchObject({ status: "acknowledged", acknowledgement: { review_code: "camt_journal_identity_stale", journal_ids: [902] } });
+
+    const after = await project([stale], [e], camtReviewAcknowledgementStore.read()!);
+    expect(after.descriptors).toHaveLength(0);
+    expect(after.skipped).toHaveLength(1);
+    expect(after.skipped[0]).toMatchObject({
+      skip_code: "camt_review_acknowledged",
+      acknowledged_review: { review_code: "camt_journal_identity_stale", journal_ids: [902] },
+    });
+    expect(after.skipped[0]!.review_code).toBeUndefined();
+  });
+
   it("a journal deleted after prepare → refused at execute, nothing written", async () => {
     const context = createTestRuntimeSafetyContext();
     let current = manual(901);
