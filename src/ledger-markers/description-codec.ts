@@ -20,7 +20,8 @@
  * reader regex decides today, including where readers are more lenient than
  * the writers (case, encoded line breaks, glued tokens). They are the
  * migration target of step B2; differential tests pin each one against the
- * regex it replaces. This module has no callers yet.
+ * regex it replaces. Step B2 moved the reader sites onto these views
+ * (.omc/research/root-cause-2026-12-15/b2-report.md).
  */
 import {
   extractCamtDescriptionMetadata,

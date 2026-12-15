@@ -1,6 +1,7 @@
 import { HttpError } from "../http-client.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
+import { startsWithWiseTag } from "../ledger-markers/description-codec.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, normalizeOptionalReference } from "../camt/duplicate-identity.js";
 
 /**
@@ -52,7 +53,7 @@ export interface RecipeSource {
 function bankRowJournalRecipe(tx: RecipeSource, accountNumber: string): BankRowJournalRecipe | undefined {
   // A Wise row has its own source references (WISE:…); a row without date or bank dimension cannot be rebuilt.
   if (typeof tx.id !== "number" || typeof tx.date !== "string" || typeof tx.accounts_dimensions_id !== "number"
-    || /^WISE:/i.test(tx.description ?? "")) return undefined;
+    || startsWithWiseTag(tx.description, false)) return undefined;
   const metadata = extractCamtDescriptionMetadata(tx.description);
   // The live API reads every row back as type "C"; a snapshot carries no type.
   const markerRow = {

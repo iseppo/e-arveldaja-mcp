@@ -6,6 +6,7 @@ import {
   type CurrencyEquivalentAmbiguity,
 } from "./tools/receipt-extraction.js";
 import { signedBankTransactionDirection } from "./bank-transaction-direction.js";
+import { wiseOppositeSide as wiseOppositeSideText } from "./ledger-markers/description-codec.js";
 
 // F-CURRENCY-EQUIVALENT: advisory out-of-band cross-check for a document whose
 // text names EUR and one supported foreign currency. "Currency USD … Summa
@@ -90,13 +91,12 @@ export function supplierCurrencySignal(
 // "WISE:{id} Merchant [100 EUR @ 0.909] [source_direction=OUT]". On an outgoing
 // row the booked amount is the funding (source) side and the bracket is the
 // target — what the merchant was paid.
-const WISE_OPPOSITE_SIDE_RE = /^WISE:\S+[^\n]*?\[(\d+(?:\.\d+)?) ([A-Z]{3}) @ [^\]\n]{1,40}\]/;
 
 function wiseOppositeSide(transaction: Transaction): { amount: number; currency: string } | undefined {
-  const match = (transaction.description ?? "").match(WISE_OPPOSITE_SIDE_RE);
-  if (!match) return undefined;
-  const amount = Number(match[1]);
-  return Number.isFinite(amount) ? { amount, currency: match[2]! } : undefined;
+  const side = wiseOppositeSideText(transaction.description);
+  if (!side) return undefined;
+  const amount = Number(side.amount);
+  return Number.isFinite(amount) ? { amount, currency: side.currency } : undefined;
 }
 
 function compactKey(value: string | null | undefined): string {
