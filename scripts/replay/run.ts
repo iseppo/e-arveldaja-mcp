@@ -2,36 +2,49 @@
 /**
  * Bank replay runner (root-cause PLAN §3.2). Local gate, never CI.
  *
- *     EARVELDAJA_REPLAY_CORPUS=<abs path> npx tsx scripts/replay/run.ts [--company oy] [--all-dates] [--rows] [--write] [--descriptions]
+ *     EARVELDAJA_REPLAY_CORPUS=<abs path> npx tsx scripts/replay/run.ts [--company oy] [--all-dates] [--rows] [--write] [--descriptions] [--acceptance]
  *
  * Corpus in use (2026-12-15): <main checkout>/.omc/research/replay-snapshots/
  * with one entry per company and capture date, <company>/<YYYY-MM-DD>/ (layout
  * in corpus.ts). PLAN §3.2 suggested .omc/corpus/bank-replay/; any path works
- * through EARVELDAJA_REPLAY_CORPUS.
+ * through EARVELDAJA_REPLAY_CORPUS, if it is outside git or git-ignored.
  *
  * For each corpus entry (newest date per company) it starts the production
  * server in-process with synthetic credentials, serves every GET from the
  * snapshot (`SnapshotHttpClient`, which throws on any other method), fixes the
  * clock at each case's capture time and runs each case's dry run. It prints:
  *  (a) per case the decision counts recorded in the live test, at capture and
- *      now, and whether the replay differs from expected/ (capture time) and
- *      from the recorded evidence;
- *  (b) holds by code with the labels.json verdict counts;
+ *      now, and whether the replay differs from the capture (captured/,
+ *      re-normalised) and from the recorded evidence, which is either rows (a
+ *      saved payload) or counts only (an inbox summary);
+ *  (b) holds by code with the labels.json verdict counts, and the known open
+ *      false_hold labels with their owner note;
  *  (c) the number of stored transaction descriptions (for the marker codec
  *      tests), and every one of them with --descriptions.
  * By default it prints codes and counts only and writes nothing to the corpus.
  * --rows adds row keys, label notes, miss paths and error text (real data:
- * keep that output local). --write saves <case>.replay.json and
- * descriptions.json into the entry.
- * Exit code 1 when a replay differs from expected/ or a non-GET to the RIK API
- * was attempted. Without a corpus it prints "corpus not present, skipped".
+ * keep that output local). --write saves replay-out/<case>.json and
+ * replay-out/descriptions.json into the entry.
+ *
+ * Exit code 1 when, for any case: a case is not an explicit dry run; a payload
+ * fails its shape check; the replay differs from the capture or from the
+ * recorded evidence; captured/ or a declared recorded file is missing; a GET
+ * missed the snapshot; the capture saw a response change; a non-GET to the RIK
+ * API was attempted; or a replay hold carries a false_hold label without an
+ * owner note. A false_hold label WITH an owner note is a known open item: it is
+ * listed, not failed. --acceptance also requires every case to declare
+ * recorded evidence and fails when the corpus is absent. Without a corpus and
+ * without --acceptance it prints "corpus not present, skipped".
  */
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertNormalisedTools, diffDecisions, holdsByCode, normalizeDecisions, type Decisions } from "./decisions.js";
-import { corpusEntries, corpusRoot, readJson, resolveArgs, snapshotDescriptions, writePrivateJson, type CaptureMeta, type CasesFile, type Label, type ReplayCase } from "./corpus.js";
+import { assertDryRunCases, assertNormalisedTools, diffCounts, diffDecisions, holdsByCode, normalizeDecisions, payloadProblems, type Decisions } from "./decisions.js";
+import {
+  assertCaseIds, assertWritableOutputs, corpusEntries, corpusRoot, entryRoot, readJson, resolveArgs, snapshotDescriptions, writePrivateJson,
+  type CaptureMeta, type CasesFile, type Label, type ReplayCase,
+} from "./corpus.js";
 import { installFixedClock, SnapshotHttpClient, type Snapshot } from "./snapshot-client.js";
 import { prepareEnvironment, removeWorkDir, seedRulesFiles, startSession, type LocalStateSeed, type ReplaySession } from "./session.js";
 
@@ -42,6 +55,7 @@ interface Options {
   rows: boolean;
   write: boolean;
   descriptions: boolean;
+  acceptance: boolean;
 }
 
 /** Error code when it is a plain code; prose (which can quote real data) only with --rows. */
@@ -73,25 +87,41 @@ function labelFor(labels: Label[], caseId: string, code: string, row: string): L
   return labels.find(label => label.case === caseId && label.code === code && (label.row === undefined || label.row === row));
 }
 
-async function recordedDecisions(replayCase: ReplayCase): Promise<Decisions | null> {
-  const recorded = replayCase.recorded;
-  if (!recorded) return null;
-  if (recorded.counts) return { counts: recorded.counts, creates: [], skips: [], holds: [] };
-  if (!recorded.file || !existsSync(recorded.file)) return null;
+const modeOf = (replayCase: ReplayCase) => typeof replayCase.args.mode === "string" ? replayCase.args.mode : undefined;
+
+/** Normalised decisions of a saved tool answer, or the reason it cannot be used. */
+async function savedDecisions(replayCase: ReplayCase, path: string): Promise<Decisions | string> {
+  if (!existsSync(path)) return "missing";
   const { desandboxAllStrings } = await import("../../src/external-text-renderer.js");
-  const saved = desandboxAllStrings(readJson<{ isError?: boolean; result: unknown }>(recorded.file));
-  const mode = typeof replayCase.args.mode === "string" ? replayCase.args.mode : undefined;
-  return normalizeDecisions(replayCase.tool, mode, saved.isError === true, saved.result);
+  const saved = desandboxAllStrings(readJson<{ isError?: boolean; result?: unknown; payload?: unknown }>(path));
+  const isError = saved.isError === true;
+  const payload = "payload" in saved ? saved.payload : saved.result;
+  if (!isError) {
+    const problems = payloadProblems(replayCase.tool, payload);
+    if (problems.length) return `shape: ${problems.join("; ")}`;
+  }
+  return normalizeDecisions(replayCase.tool, modeOf(replayCase), isError, payload);
+}
+
+interface CaseOutcome {
+  kind: "rows" | "counts" | "none";
+  equal: boolean | null;
 }
 
 async function runEntry(entry: string, options: Options): Promise<number> {
   const cases = readJson<CasesFile>(join(entry, "cases.json"));
   assertNormalisedTools(cases.cases);
+  assertDryRunCases(cases.cases);
+  assertCaseIds(cases.cases);
   const meta = readJson<CaptureMeta>(join(entry, "meta.json"));
   const snapshot = readJson<Snapshot>(join(entry, "snapshot.json"));
   const labels = existsSync(join(entry, "labels.json")) ? readJson<Label[]>(join(entry, "labels.json")) : [];
   const inputsDir = join(entry, "inputs");
+  const outDir = join(entry, "replay-out");
   const name = `${basename(dirname(entry))}/${basename(entry)}`;
+  if (options.write) {
+    assertWritableOutputs(entryRoot(entry), [...cases.cases.map(item => join(outDir, `${item.id}.json`)), join(outDir, "descriptions.json")]);
+  }
 
   // Local state captured with --state: the same files, and the synthetic credential mapped to the same company.
   let seed: LocalStateSeed | undefined;
@@ -110,8 +140,10 @@ async function runEntry(entry: string, options: Options): Promise<number> {
   globalThis.fetch = client.fetch;
   let restoreClock: (() => void) | null = null;
   let session: ReplaySession | null = null;
-  let failures = 0;
+  const failures: string[] = [];
+  const outcomes: CaseOutcome[] = [];
   const holdRows: string[] = [];
+  const knownOpen = new Map<string, { label: Label; count: number }>();
   const table = ["| case | tool | recorded c/s/h | capture c/s/h | replay c/s/h | replay vs capture | replay vs recorded | hold codes (replay) |", "|---|---|---|---|---|---|---|---|"];
   const details: string[] = [];
   try {
@@ -121,26 +153,59 @@ async function runEntry(entry: string, options: Options): Promise<number> {
       restoreClock();
       restoreClock = installFixedClock(meta.case_clocks[replayCase.id] ?? meta.captured_at);
       const result = await session.call(replayCase.tool, resolveArgs(replayCase.args, inputsDir));
-      const mode = typeof replayCase.args.mode === "string" ? replayCase.args.mode : undefined;
+      const mode = modeOf(replayCase);
+      if (!result.isError) {
+        const problems = payloadProblems(replayCase.tool, result.payload);
+        if (problems.length) failures.push(`${replayCase.id}: replay payload shape: ${problems.join("; ")}`);
+      }
       const replay = normalizeDecisions(replayCase.tool, mode, result.isError, result.payload);
-      if (options.write) writePrivateJson(join(entry, "expected", `${replayCase.id}.replay.json`), replay);
-      const expectedPath = join(entry, "expected", `${replayCase.id}.json`);
-      const expected = existsSync(expectedPath) ? readJson<Decisions>(expectedPath) : null;
-      const recorded = await recordedDecisions(replayCase);
-      const vsExpected = expected ? diffDecisions(expected, replay) : ["no expected/"];
-      // Counts-only evidence (inbox summaries) is compared on the counts alone.
-      const vsRecorded = recorded === null ? null
-        : replayCase.recorded?.counts ? diffDecisions(recorded, { ...replay, creates: [], skips: [], holds: [] }) : diffDecisions(recorded, replay);
-      const recordedKind = replayCase.recorded?.counts ? " (counts)" : recorded ? " (rows)" : "";
-      if (vsExpected.length) failures++;
-      table.push(`| ${replayCase.id} | ${replayCase.tool}${mode ? ` ${mode}` : ""} | ${fmt(recorded, options.rows)} | ${fmt(expected, options.rows)} | ${fmt(replay, options.rows)} | ` +
-        `${vsExpected.length ? `**${vsExpected.length} diff**` : "identical"} | ${vsRecorded === null ? "–" : vsRecorded.length ? `**${vsRecorded.length} diff**` : "identical"}${recordedKind} | ${codes(replay)} |`);
-      if (options.rows && vsExpected.length) details.push(`${replayCase.id} vs capture:\n  ${vsExpected.join("\n  ")}`);
-      if (options.rows && vsRecorded?.length) details.push(`${replayCase.id} vs recorded (${replayCase.recorded?.source ?? ""}):\n  ${vsRecorded.join("\n  ")}`);
+      if (options.write) writePrivateJson(join(outDir, `${replayCase.id}.json`), replay);
+
+      const captured = await savedDecisions(replayCase, join(entry, "captured", `${replayCase.id}.json`));
+      const capture = typeof captured === "string" ? null : captured;
+      if (typeof captured === "string") failures.push(`${replayCase.id}: capture ${captured}`);
+      const vsCapture = capture ? diffDecisions(capture, replay) : null;
+      if (vsCapture?.length) failures.push(`${replayCase.id}: replay differs from capture (${vsCapture.length})`);
+
+      const evidence = replayCase.recorded;
+      let recorded: Decisions | null = null;
+      let vsRecorded: string[] | null = null;
+      let kind: CaseOutcome["kind"] = "none";
+      if (evidence?.counts) {
+        kind = "counts";
+        recorded = { counts: evidence.counts, creates: [], skips: [], holds: [] };
+        vsRecorded = diffCounts(recorded, replay);
+      } else if (evidence?.file) {
+        kind = "rows";
+        const saved = await savedDecisions(replayCase, evidence.file);
+        if (typeof saved === "string") failures.push(`${replayCase.id}: recorded evidence ${saved}`);
+        else { recorded = saved; vsRecorded = diffDecisions(saved, replay); }
+      } else if (options.acceptance) {
+        failures.push(`${replayCase.id}: no recorded evidence (acceptance requires it)`);
+      }
+      if (vsRecorded?.length) failures.push(`${replayCase.id}: replay differs from recorded ${kind} (${vsRecorded.length})`);
+      outcomes.push({ kind, equal: vsRecorded === null ? null : vsRecorded.length === 0 });
+
+      table.push(`| ${replayCase.id} | ${replayCase.tool}${mode ? ` ${mode}` : ""} | ${fmt(recorded, options.rows)} | ${fmt(capture, options.rows)} | ${fmt(replay, options.rows)} | ` +
+        `${vsCapture === null ? "**no capture**" : vsCapture.length ? `**${vsCapture.length} diff**` : "identical"} | ` +
+        `${vsRecorded === null ? (kind === "none" ? "–" : "**missing**") : vsRecorded.length ? `**${vsRecorded.length} diff**` : "identical"}${kind === "none" ? "" : ` (${kind})`} | ${codes(replay)} |`);
+      if (options.rows && vsCapture?.length) details.push(`${replayCase.id} vs capture:\n  ${vsCapture.join("\n  ")}`);
+      if (options.rows && vsRecorded?.length) details.push(`${replayCase.id} vs recorded (${evidence?.source ?? ""}):\n  ${vsRecorded.join("\n  ")}`);
+
       const verdicts = new Map<string, Map<string, number>>();
       for (const hold of replay.holds) {
         const label = labelFor(labels, replayCase.id, hold.code, hold.row);
         const verdict = label?.verdict ?? "unknown";
+        if (label?.verdict === "false_hold") {
+          if (label.note.trim()) {
+            const key = `${replayCase.id}\u0000${hold.code}\u0000${label.note}`;
+            const open = knownOpen.get(key) ?? { label, count: 0 };
+            open.count++;
+            knownOpen.set(key, open);
+          } else {
+            failures.push(`${replayCase.id}: false_hold ${hold.code} without an owner note (unresolved)`);
+          }
+        }
         const byVerdict = verdicts.get(hold.code) ?? new Map<string, number>();
         byVerdict.set(verdict, (byVerdict.get(verdict) ?? 0) + 1);
         verdicts.set(hold.code, byVerdict);
@@ -158,54 +223,74 @@ async function runEntry(entry: string, options: Options): Promise<number> {
     removeWorkDir(workDir);
   }
 
-  const counts = cases.cases.reduce((sum, item) => sum + (item.recorded?.counts ? 1 : 0), 0);
+  const countsOnly = outcomes.filter(item => item.kind === "counts");
+  const rowEvidence = outcomes.filter(item => item.kind === "rows");
   console.log(`\n## ${name} (captured ${meta.captured_at}; local state: ${seed ? `${seed.rulesFiles.length} seeded file(s)` : "empty"}; ` +
-    `${cases.cases.length} cases, ${counts} recorded as counts only)\n`);
+    `${cases.cases.length} cases: ${rowEvidence.length} recorded as rows, ${countsOnly.length} as counts only, ${outcomes.length - rowEvidence.length - countsOnly.length} without recorded evidence)\n`);
   console.log(table.join("\n"));
   if (details.length) console.log(`\n### Differences\n\n${details.join("\n")}`);
   const holdHeader = options.rows ? "| case | code | row | verdict | note |\n|---|---|---|---|---|" : "| case | code | verdicts |\n|---|---|---|";
   console.log(`\n### Holds by code\n\n${holdHeader}\n${holdRows.join("\n") || "| – | – | – |"}`);
+  if (knownOpen.size) {
+    console.log("\n### Known open labels (false_hold with an owner note, from labels.json; listed, not failed)\n");
+    for (const { label, count } of knownOpen.values()) console.log(`- ${label.case} ${label.code}: ${count} row(s). Owner note: ${label.note}`);
+  }
   const missPaths = [...new Set(client.misses.map(url => new URL(url).pathname))];
   const refusedHosts = [...new Set(client.refused.map(line => new URL(line.slice(line.indexOf(" ") + 1)).host))];
   console.log(`\nSnapshot: ${client.served.size}/${Object.keys(snapshot.responses).length} entries served; ${client.misses.length} GET miss(es)` +
     `${options.rows && missPaths.length ? ` (${missPaths.join(", ")})` : ""}; ` +
     `non-GET attempts refused: ${client.refused.length}${refusedHosts.length ? ` (hosts: ${refusedHosts.join(", ")})` : ""}.`);
   const descriptions = snapshotDescriptions(snapshot);
-  if (options.write) writePrivateJson(join(entry, "descriptions.json"), descriptions);
-  console.log(`Stored transaction descriptions: ${descriptions.length}${options.write ? " (written to descriptions.json)" : ""}.`);
+  if (options.write) {
+    mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    writePrivateJson(join(outDir, "descriptions.json"), descriptions);
+  }
+  console.log(`Stored transaction descriptions: ${descriptions.length}${options.write ? " (written to replay-out/descriptions.json)" : ""}.`);
   if (options.descriptions) for (const row of descriptions) console.log(JSON.stringify(row));
+
+  if (client.misses.length) failures.push(`${client.misses.length} GET miss(es)`);
+  if (meta.changed_during_capture.length) failures.push(`${meta.changed_during_capture.length} response(s) changed during capture`);
   // A refused non-GET to the RIK API means a dry run tried to write: always a failure.
   // The server's own company-identity lookup (EMTA POST) is refused too; it is not a booking write.
   const writes = client.refused.filter(line => new URL(line.slice(line.indexOf(" ") + 1)).host === RIK_HOST);
-  return failures > 0 || writes.length > 0 ? 1 : 0;
+  if (writes.length) failures.push(`${writes.length} non-GET request(s) to the RIK API`);
+  const equalOf = (list: CaseOutcome[]) => `${list.filter(item => item.equal === true).length}/${list.length}`;
+  console.log(`\nSummary ${name}: row-equal vs recorded ${equalOf(rowEvidence)}; counts-only equal ${equalOf(countsOnly)}; ` +
+    `known open labels ${[...knownOpen.values()].reduce((sum, item) => sum + item.count, 0)} row(s); result ${failures.length ? "FAIL" : "PASS"}`);
+  for (const failure of failures) console.log(`  FAIL ${failure}`);
+  return failures.length ? 1 : 0;
 }
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const options: Options = { rows: argv.includes("--rows"), write: argv.includes("--write"), descriptions: argv.includes("--descriptions") };
+  const options: Options = {
+    rows: argv.includes("--rows"), write: argv.includes("--write"), descriptions: argv.includes("--descriptions"), acceptance: argv.includes("--acceptance"),
+  };
   const one = argv.indexOf("--one");
   if (one >= 0) {
     process.exitCode = await runEntry(argv[one + 1]!, options);
     return;
   }
   const root = corpusRoot(argv);
-  if (!root) {
-    console.log("corpus not present, skipped");
-    return;
-  }
   const companyFlag = argv.indexOf("--company");
-  const entries = corpusEntries(root, companyFlag >= 0 ? argv[companyFlag + 1] : undefined, argv.includes("--all-dates"));
+  const entries = root ? corpusEntries(root, companyFlag >= 0 ? argv[companyFlag + 1] : undefined, argv.includes("--all-dates")) : [];
   if (entries.length === 0) {
-    console.log("corpus not present, skipped");
+    if (options.acceptance) {
+      console.log("corpus not present: --acceptance requires it");
+      process.exitCode = 1;
+    } else {
+      console.log("corpus not present, skipped");
+    }
     return;
   }
   let status = 0;
-  const flags = (["rows", "write", "descriptions"] as const).filter(flag => options[flag]).map(flag => `--${flag}`);
+  const flags = (["rows", "write", "descriptions", "acceptance"] as const).filter(flag => options[flag]).map(flag => `--${flag}`);
   // One process per entry: API caches are process-wide and keyed by connection index.
   for (const entry of entries) {
     const child = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "--one", entry, ...flags], { stdio: "inherit" });
     if (child.status !== 0) status = 1;
   }
+  console.log(`\nReplay ${status ? "FAILED" : "passed"} (${entries.length} entr${entries.length === 1 ? "y" : "ies"}${options.acceptance ? ", acceptance" : ""}).`);
   process.exitCode = status;
 }
 

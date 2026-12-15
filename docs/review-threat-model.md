@@ -58,8 +58,24 @@ The corpus is real data and stays out of git. It lives in the main checkout at
 `inputs/`, `snapshot.json`, `meta.json`, `expected/`, `labels.json`, optional
 `state/`; layout in `scripts/replay/corpus.ts`). Point
 `EARVELDAJA_REPLAY_CORPUS` at `replay-snapshots/`. The runner is read-only on
-the corpus unless given `--write`, and prints codes and counts unless given
-`--rows`.
+the corpus unless given `--write` (which writes only to `replay-out/`), and
+prints codes and counts unless given `--rows`. Capture and `--write` refuse a
+corpus root inside a git working tree unless git ignores it, symlinked
+destinations, case ids with path components and colliding output names, all
+before the first file is written.
+
+Every case must be an explicit dry run (`process_camt053` needs
+`mode: "dry_run"`). The run compares each case row by row (source row,
+matched transaction and journal ids, the intended action and kept leg) with
+the capture (`captured/`, re-normalised) and with the recorded evidence, and
+reports counts-only evidence (inbox summaries) separately from row evidence.
+It exits non-zero on any difference, a payload that fails its shape check, a
+missing capture or recorded file, a GET miss, a response that changed during
+capture, a write attempt, or a `false_hold` label without an owner note. A
+`false_hold` label with an owner note in `labels.json` is a known open item:
+the run lists it with the note and does not fail. Use `--acceptance` for a
+merge gate: it also needs recorded evidence for every case and fails when the
+corpus is absent instead of printing "corpus not present, skipped".
 
 Follow-on: the capture's GET-only client (`GetOnlyRecordingFetch`) duplicates
 `GetOnlyHttpClient` in `src/lightyear/rebuild.ts`; merge them later.

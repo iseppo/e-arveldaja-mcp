@@ -8,7 +8,10 @@
  * the source files into inputs/, runs every case's dry run in-process against
  * the live API and records each GET answer into snapshot.json. Every non-GET
  * request (to RIK or anywhere else) is refused before it is sent; the first
- * 401 stops the capture. Each case's normalised decisions go to expected/.
+ * 401 stops the capture. Each case's raw answer goes to captured/ and its
+ * normalised decisions to expected/. Cases must be explicit dry runs, and the
+ * corpus root and every output path are validated (corpus.ts) before the
+ * first file is copied.
  * Credentials are read from --cred only and never written or printed.
  *
  * Optional `--state <company store dir>`: the local state the live test ran
@@ -22,8 +25,8 @@ import { copyFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSy
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Config } from "../../src/config.js";
-import { assertNormalisedTools, normalizeDecisions } from "./decisions.js";
-import { readJson, resolveArgs, writePrivateJson, type CaptureMeta, type CasesFile } from "./corpus.js";
+import { assertDryRunCases, assertNormalisedTools, normalizeDecisions } from "./decisions.js";
+import { assertCaseIds, assertPlainName, assertWritableOutputs, entryRoot, readJson, resolveArgs, writePrivateJson, type CaptureMeta, type CasesFile } from "./corpus.js";
 import { GetOnlyRecordingFetch, type Snapshot } from "./snapshot-client.js";
 import { prepareEnvironment, removeWorkDir, seedRulesFiles, startSession, type LocalStateSeed, type ReplaySession } from "./session.js";
 
@@ -80,11 +83,9 @@ function loadCredential(credDir: string): Config {
   return { apiKeyId: field("ApiKey ID"), apiPublicValue: field("ApiKey public value"), apiPassword: field("Password"), baseUrl: LIVE_BASE_URL };
 }
 
-function copyInputs(entry: string, inputsDir: string): void {
-  const sources = readJson<Record<string, string>>(join(entry, "sources.json"));
+function copyInputs(sources: Record<string, string>, inputsDir: string): void {
   mkdirSync(inputsDir, { recursive: true, mode: 0o700 });
   for (const [name, source] of Object.entries(sources)) {
-    if (name.includes("/") || name.startsWith(".")) throw new Error(`Bad input name ${name}`);
     const target = join(inputsDir, name);
     copyFileSync(source, target);
     chmodSync(target, 0o600);
@@ -93,12 +94,15 @@ function copyInputs(entry: string, inputsDir: string): void {
   }
 }
 
+function stateFileNames(storeDir: string): string[] {
+  return readdirSync(storeDir).filter(name => name.endsWith(".json") && name !== "migration.json");
+}
+
 /** Copies the state files and the company's identity entry into <entry>/state. */
 async function captureState(entry: string, config: Config, storeDir: string, identityFile: string): Promise<LocalStateSeed> {
   const rulesDir = join(entry, "state", "rules");
   mkdirSync(rulesDir, { recursive: true, mode: 0o700 });
-  for (const name of readdirSync(storeDir)) {
-    if (!name.endsWith(".json") || name === "migration.json") continue;
+  for (const name of stateFileNames(storeDir)) {
     copyFileSync(join(storeDir, name), join(rulesDir, name));
     chmodSync(join(rulesDir, name), 0o600);
   }
@@ -120,12 +124,27 @@ async function main(): Promise<void> {
   const config = loadCredential(argValue(argv, "--cred"));
   const cases = readJson<CasesFile>(join(entry, "cases.json"));
   assertNormalisedTools(cases.cases);
+  assertDryRunCases(cases.cases);
+  assertCaseIds(cases.cases);
   const inputsDir = join(entry, "inputs");
-  copyInputs(entry, inputsDir);
+  const sources = readJson<Record<string, string>>(join(entry, "sources.json"));
+  for (const name of Object.keys(sources)) assertPlainName("input name", name);
+  const storeDir = optionalArg(argv, "--state");
+  const stateNames = storeDir ? stateFileNames(storeDir) : [];
+  for (const name of stateNames) assertPlainName("state file name", name);
+  // Every output is checked before the first copy or API call.
+  assertWritableOutputs(entryRoot(entry), [
+    ...Object.keys(sources).map(name => join(inputsDir, name)),
+    ...cases.cases.flatMap(item => [join(entry, "expected", `${item.id}.json`), join(entry, "captured", `${item.id}.json`)]),
+    ...stateNames.map(name => join(entry, "state", "rules", name)),
+    ...(storeDir ? [join(entry, "state", "identity.json")] : []),
+    join(entry, "snapshot.json"),
+    join(entry, "meta.json"),
+  ]);
+  copyInputs(sources, inputsDir);
   mkdirSync(join(entry, "expected"), { recursive: true, mode: 0o700 });
   mkdirSync(join(entry, "captured"), { recursive: true, mode: 0o700 });
 
-  const storeDir = optionalArg(argv, "--state");
   const identityFile = optionalArg(argv, "--identity") ?? join(homedir(), ".config", "e-arveldaja-mcp", "company-identity.json");
   const seed = storeDir ? await captureState(entry, config, storeDir, identityFile) : undefined;
   const workDir = prepareEnvironment([inputsDir], seed);

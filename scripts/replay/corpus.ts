@@ -9,15 +9,24 @@
  *     inputs/         the statement files the cases read (copied at capture)
  *     snapshot.json   raw GET answers keyed by URL (see snapshot-client.ts)
  *     meta.json       capture time, request counts, refused attempts
- *     expected/<id>.json  normalised decisions of the capture-time live dry run
+ *     captured/<id>.json  raw tool answer of the capture-time live dry run
+ *     expected/<id>.json  its normalised decisions at capture time (for reading;
+ *                     run.ts re-normalises captured/ so both sides use one normaliser)
+ *     replay-out/     replay output, only with run.ts --write
  *     labels.json     [{ case, code, row?, verdict, note }] verdict per held row
+ *
+ * Every path written (capture or --write) is checked first: the corpus root
+ * is outside any git working tree or git-ignored there, no path component is
+ * a symlink, case ids and input names are plain file names, and no two
+ * outputs share a name (case-insensitively).
  *
  * `recorded` points at the decisions of an earlier live test: a saved tool
  * payload (`file`) or, for dry runs only visible through the inbox, the counts
  * from its summary (`counts`).
  */
-import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Snapshot } from "./snapshot-client.js";
 
 export interface RecordedEvidence {
@@ -73,8 +82,100 @@ export function writePrivateJson(path: string, value: unknown): void {
 
 /** Replaces `input:<name>` string arguments with absolute paths inside `inputsDir`. */
 export function resolveArgs(args: Record<string, unknown>, inputsDir: string): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(args).map(([key, value]) => [key,
-    typeof value === "string" && value.startsWith(INPUT_PREFIX) ? join(inputsDir, value.slice(INPUT_PREFIX.length)) : value]));
+  return Object.fromEntries(Object.entries(args).map(([key, value]) => {
+    if (typeof value !== "string" || !value.startsWith(INPUT_PREFIX)) return [key, value];
+    const name = value.slice(INPUT_PREFIX.length);
+    assertPlainName("input name", name);
+    return [key, join(inputsDir, name)];
+  }));
+}
+
+/** A case id: ASCII letters, digits, '.', '_' and '-'. */
+const CASE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** An input or state file name: one file-name component (any script), no separators, no leading dot, no '..'. */
+export function assertPlainName(kind: string, name: string): void {
+  if (!name || /[/\\\0]/.test(name) || name.startsWith(".") || name.includes("..")) {
+    throw new Error(`Bad ${kind} ${JSON.stringify(name)}: one file name, no path components, leading dot or '..'.`);
+  }
+}
+
+/** Throws on a bad or repeated case id (compared case-insensitively). */
+export function assertCaseIds(cases: ReadonlyArray<{ id: string }>): void {
+  const seen = new Set<string>();
+  for (const { id } of cases) {
+    if (!CASE_ID.test(id) || id.includes("..")) throw new Error(`Bad case id ${JSON.stringify(id)}: use letters, digits, '.', '_' and '-' only, no path components or '..'.`);
+    const key = id.toLowerCase();
+    if (seen.has(key)) throw new Error(`Duplicate case id ${JSON.stringify(id)}.`);
+    seen.add(key);
+  }
+}
+
+/** The nearest existing ancestor of `path` (itself when it exists). */
+function existingAncestor(path: string): string {
+  let current = path;
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return current;
+}
+
+/**
+ * Throws unless `path` is private to this machine: outside every git working
+ * tree, or inside one at a path git reports as ignored (`git check-ignore`; a
+ * tracked file is never reported ignored).
+ */
+export function assertGitPrivate(path: string): void {
+  // Resolve links in the existing part, so the path is checked in the tree that really holds it.
+  const anchor = existingAncestor(resolve(path));
+  const real = join(realpathSync(anchor), relative(anchor, resolve(path)));
+  const top = spawnSync("git", ["-C", realpathSync(anchor), "rev-parse", "--show-toplevel"], { encoding: "utf8" });
+  if (top.status !== 0) return;
+  const ignored = spawnSync("git", ["-C", top.stdout.trim(), "check-ignore", "-q", "--", real], { encoding: "utf8" });
+  if (ignored.status !== 0) {
+    throw new Error(`${path} is inside the git working tree ${top.stdout.trim()} and not git-ignored: the replay corpus holds real data and must stay out of git.`);
+  }
+}
+
+/** Throws when `root` or any existing component between `root` and `path` is a symlink. */
+export function assertNoSymlinks(root: string, path: string): void {
+  const rel = relative(root, path);
+  if (rel.startsWith("..") || resolve(root, rel) !== resolve(path)) throw new Error(`${path} is outside the corpus root.`);
+  let current = root;
+  for (const part of ["", ...rel.split(sep).filter(Boolean)]) {
+    current = part ? join(current, part) : current;
+    if (existsSync(current) || isDanglingLink(current)) {
+      if (lstatSync(current).isSymbolicLink()) throw new Error(`${current} is a symlink: replay outputs are never written through links.`);
+    }
+  }
+}
+
+function isDanglingLink(path: string): boolean {
+  try { return lstatSync(path).isSymbolicLink(); } catch { return false; }
+}
+
+/**
+ * Validates a corpus entry and every file a run will write into it, before
+ * anything is written: the root is git-private, no output goes through a
+ * symlink, and no two outputs collide (case-insensitively).
+ */
+export function assertWritableOutputs(root: string, outputs: readonly string[]): void {
+  assertGitPrivate(root);
+  const seen = new Set<string>();
+  for (const output of outputs) {
+    const key = resolve(output).toLowerCase();
+    if (seen.has(key)) throw new Error(`Two replay outputs share the name ${output}.`);
+    seen.add(key);
+    assertNoSymlinks(root, resolve(output));
+    assertGitPrivate(output);
+  }
+}
+
+/** The corpus root of an entry `<root>/<company>/<date>`. */
+export function entryRoot(entry: string): string {
+  return dirname(dirname(resolve(entry)));
 }
 
 /** Corpus root from `--corpus` or EARVELDAJA_REPLAY_CORPUS; null when absent. */
@@ -83,7 +184,10 @@ export function corpusRoot(argv: string[]): string | null {
   const value = flag >= 0 ? argv[flag + 1] : process.env.EARVELDAJA_REPLAY_CORPUS;
   if (!value) return null;
   const root = resolve(value);
-  return existsSync(root) ? root : null;
+  if (!existsSync(root)) return null;
+  if (lstatSync(root).isSymbolicLink() || realpathSync(root) !== root) throw new Error(`Corpus root ${root} is or passes through a symlink; give the real path.`);
+  assertGitPrivate(root);
+  return root;
 }
 
 /** Every `<company>/<date>` entry that has a snapshot, newest date per company unless `all`. */
