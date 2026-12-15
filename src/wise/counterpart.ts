@@ -6,6 +6,7 @@ import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { sameAmountToTheCent } from "../banking/reconciliation/match-score.js";
 import { journalBankDirection, provenBankDirection } from "../bank-transaction-journal-direction.js";
 import { findRegistrationJournal } from "../banking/receipt-ledger-check.js";
+import { startsWithWiseTag } from "../ledger-markers/description-codec.js";
 import {
   bookedCurrencyForWiseRow,
   isPositiveSafeInteger,
@@ -168,7 +169,7 @@ export function resolveWiseRowCounterparts(input: WiseCounterpartInput): Map<Wis
     // tag, or a registration journal labelled with another Wise ID) is that
     // transfer's evidence, never this row's.
     const tag = wiseTag(tx.description) ?? "";
-    if (tag.startsWith("WISE:") && !ownLeg(row, tag)) return undefined;
+    if (startsWithWiseTag(tag, true) && !ownLeg(row, tag)) return undefined;
     const registration = findRegistrationJournal(journals, tx.id);
     if (registration.some(journal => labelledWithOtherWiseId(journal, row, wiseLabels))) return undefined;
     // A transfer to (or from) another own account is not this Wise movement.

@@ -8,9 +8,16 @@ import { memberName, walk } from "./architecture-ast.js";
 // Each rule finds its sites in one production source file. The baseline
 // (`ratchets` in architecture-baseline.json) may only go down: a new site, or a
 // file that is not in the baseline, fails; so does a file whose count fell
-// below its baseline (lower the baseline in the same commit). R1 and R5 are
-// pinned by the exact trimmed line text of each site, the other rules by a
-// count per file.
+// below its baseline (lower the baseline in the same commit). R1 is pinned by
+// the exact trimmed line text of each site, R5 by its enclosing function and
+// whole call expression, the other rules by a count per file.
+//
+// R1 target (PLAN §6 criterion 3, "0 marker literals outside the codec"): no
+// description READER is left outside src/ledger-markers and camt/marker-*.ts.
+// Every literal the baseline still pins is classified under one of the
+// R1_CATEGORIES below, none of which reads a description; a baseline entry
+// under any other category fails, and a new literal fails until it is moved
+// into the codec or, if it is not a reader, classified in the baseline.
 // Out of scope here, because tests cover them: R2's literal windows
 // (src/ledger-evidence/windows.test.ts) and the hold registries' own contract
 // (src/hold-spec.contract.test.ts).
@@ -20,9 +27,26 @@ export type PinnedRule = "R1" | "R5";
 export interface RatchetSnapshot {
   /** file → trimmed source line of every marker literal (one entry per literal). */
   R1: Record<string, string[]>;
-  /** file → trimmed source line of every purchase-invoice creation call (one entry per call). */
+  /** file → `<enclosing function>: <whole call, whitespace collapsed>` of every purchase-invoice creation call (one entry per call). */
   R5: Record<string, string[]>;
   counts: Record<CountRule, Record<string, number>>;
+}
+/**
+ * The only kinds of marker literal allowed outside the codec. None of them
+ * reads a description: a reader has no category and must move into
+ * src/ledger-markers (the camt/marker-identity.ts readers that cannot move,
+ * because the codec imports that module, are inside the R1 owners).
+ */
+export const R1_CATEGORIES = {
+  writer: "builds a marker or tag that is stored (description, document number); moves to codec render helpers in B3",
+  "equality-key": "builds a WISE:[FEE:]<id> key only compared with a tag a codec view read",
+  message: "user-facing text that names the markers",
+  "source-row-label": "a `wise:` source-row ID in preflight output, not a marker",
+} as const;
+export type R1Category = keyof typeof R1_CATEGORIES;
+/** The baseline: as the snapshot, but R1 lines are filed by category (file → category → lines). */
+export interface RatchetBaseline extends Omit<RatchetSnapshot, "R1"> {
+  R1: Record<string, Record<string, string[]>>;
 }
 export const COUNT_RULES: readonly CountRule[] = ["R2", "R3", "R4", "R6", "R7", "R8"];
 const PINNED_RULES: ReadonlyArray<{ rule: PinnedRule; label: string; what: string }> = [
@@ -79,6 +103,34 @@ function isGlobalFetch(callee: Node): boolean {
     callee.object.type === "Identifier" && R8_GLOBALS.has(callee.object.name) && memberName(callee) === "fetch";
 }
 
+const FUNCTION_NODES = new Set(["ArrowFunctionExpression", "FunctionExpression"]);
+
+/** The name a node gives the code inside it (function, method, class, or a variable/property holding a function). */
+function scopeName(node: Node): string | undefined {
+  switch (node.type) {
+    case "FunctionDeclaration": case "ClassDeclaration": return node.id?.name;
+    case "ClassMethod": case "ObjectMethod": case "ClassPrivateMethod": case "TSDeclareMethod":
+      return node.key.type === "Identifier" ? node.key.name : node.key.type === "PrivateName" ? `#${node.key.id.name}` : literalTexts(node.key)[0];
+    case "VariableDeclarator": return node.id.type === "Identifier" && node.init && FUNCTION_NODES.has(node.init.type) ? node.id.name : undefined;
+    case "ObjectProperty": case "ClassProperty":
+      return node.key.type === "Identifier" && FUNCTION_NODES.has(node.value?.type ?? "") ? node.key.name : undefined;
+    default: return undefined;
+  }
+}
+
+/** `walk`, also passing the dotted names of the scopes around each node (`Class.method.inner`). */
+function walkScoped(value: unknown, scope: string, visit: (node: Node, scope: string) => void): void {
+  if (Array.isArray(value)) {
+    for (const child of value) walkScoped(child, scope, visit);
+  } else if (value && typeof value === "object" && "type" in value && typeof value.type === "string") {
+    const node = value as Node;
+    visit(node, scope);
+    const name = scopeName(node);
+    const inner = name === undefined ? scope : scope === "" ? name : `${scope}.${name}`;
+    for (const child of Object.values(value)) walkScoped(child, inner, visit);
+  }
+}
+
 /** Every ratchet site of one production file (`file` relative to src/). */
 export function ratchetSites(file: string, source: string, holdCodes: ReadonlySet<string>): { R1: string[]; R5: string[]; counts: Record<CountRule, number> } {
   const { program } = parse(source, { sourceType: "module", sourceFilename: file, plugins: ["typescript"], createImportExpressions: true });
@@ -114,7 +166,6 @@ export function ratchetSites(file: string, source: string, holdCodes: ReadonlySe
     const callee = node.callee;
     const name = callee.type === "Identifier" ? callee.name : memberName(callee);
     if ((name === "issue" || name === "consume") && callee.type !== "Identifier" && !R4_OWNERS.has(file)) counts.R4++;
-    if ((name === "createAndSetTotals" && !R5_CREATE_OWNERS.has(file)) || name === "createWithFollowUpAudit") R5.push(lines[node.loc!.start.line - 1]!.trim());
     if (name === "now" && (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") && node.arguments.length === 0 &&
         ((callee.object.type === "Identifier" && callee.object.name === "Date") ||
           ((callee.object.type === "MemberExpression" || callee.object.type === "OptionalMemberExpression") &&
@@ -123,6 +174,13 @@ export function ratchetSites(file: string, source: string, holdCodes: ReadonlySe
         (callee.object.type === "CallExpression" || callee.object.type === "OptionalCallExpression") &&
         memberName(callee.object.callee) === "toISOString") counts.R7++;
     if (isGlobalFetch(callee) && !R8_OWNERS.has(file)) counts.R8++;
+  });
+  walkScoped(program, "", (node, scope) => {
+    if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return;
+    const name = node.callee.type === "Identifier" ? node.callee.name : memberName(node.callee);
+    if ((name === "createAndSetTotals" && !R5_CREATE_OWNERS.has(file)) || name === "createWithFollowUpAudit") {
+      R5.push(`${scope || "(module)"}: ${source.slice(node.start!, node.end!).replace(/\s+/g, " ")}`);
+    }
   });
   return { R1, R5, counts };
 }
@@ -138,11 +196,28 @@ export function ratchetSnapshot(files: readonly string[], read: (file: string) =
   return snapshot;
 }
 
-/** Differences from the baseline; empty when every count and pinned line is unchanged. */
-export function ratchetViolations(actual: RatchetSnapshot, baseline: RatchetSnapshot): string[] {
+/** The pinned R1 lines of a classified baseline, and an error for every line filed under no R1 category. */
+export function classifiedR1Lines(r1: RatchetBaseline["R1"]): { lines: Record<string, string[]>; errors: string[] } {
+  const lines: Record<string, string[]> = {};
   const errors: string[] = [];
+  for (const [file, byCategory] of Object.entries(r1)) {
+    for (const [category, entries] of Object.entries(byCategory)) {
+      if (!Object.hasOwn(R1_CATEGORIES, category)) {
+        for (const line of entries) errors.push(`R1 markers: ${file} files "${line}" under "${category}", which is not an R1 category; move the reader into src/ledger-markers`);
+      }
+      (lines[file] ??= []).push(...entries);
+    }
+  }
+  return { lines, errors };
+}
+
+/** Differences from the baseline; empty when every count and pinned line is unchanged. */
+export function ratchetViolations(actual: RatchetSnapshot, baseline: RatchetBaseline): string[] {
+  const r1 = classifiedR1Lines(baseline.R1 ?? {});
+  const errors: string[] = [...r1.errors];
+  const pinned: Pick<RatchetSnapshot, PinnedRule> = { R1: r1.lines, R5: baseline.R5 };
   for (const { rule, label, what } of PINNED_RULES) {
-    const base = baseline[rule] ?? {};
+    const base = pinned[rule] ?? {};
     for (const file of new Set([...Object.keys(actual[rule]), ...Object.keys(base)])) {
       const remaining = [...(base[file] ?? [])];
       for (const line of actual[rule][file] ?? []) {

@@ -541,6 +541,61 @@ export function wiseOppositeSide(text: string | null | undefined): { amount: str
 }
 
 /**
+ * SHIM: the snapshot's Wise reading (banking/transaction-material-snapshot.ts),
+ * `^WISE:((?:FEE:)?\S+)[\s\S]*\[source_direction=(IN|OUT)\]\s*$` (`/i`):
+ * `sourceId` is group 1, a backtracking `\S+` (it can end inside a glued
+ * marker), `direction` is group 2 as written.
+ */
+export function wiseSnapshotMarker(text: string | null | undefined): { sourceId: string; direction: string } | undefined {
+  const match = (text ?? "").match(/^WISE:((?:FEE:)?\S+)[\s\S]*\[source_direction=(IN|OUT)\]\s*$/i);
+  return match ? { sourceId: match[1]!, direction: match[2]! } : undefined;
+}
+
+/** SHIM: `[e-arveldaja-mcp:camt` or `[source_direction=` anywhere, any case (bank-transaction-create.ts refNumberCarriesImporterMarker). */
+export function mentionsImporterMarker(text: string | null | undefined): boolean {
+  return /\[e-arveldaja-mcp:camt|\[source_direction=/i.test(text ?? "");
+}
+
+/** SHIM: starts with `WISE:FEE:` (case-sensitive, wise/projection.ts storedWiseKeys). */
+export function startsWithWiseFeeTag(text: string | null | undefined): boolean {
+  return (text ?? "").startsWith("WISE:FEE:");
+}
+
+/** SHIM: a tag without its leading `WISE:` or `WISE:FEE:` (case-sensitive, wise/projection.ts knownWiseLabelsFor). */
+export function wiseTagIdPart(tag: string): string {
+  return tag.replace(/^WISE:(?:FEE:)?/, "");
+}
+
+/** SHIM: the fee tag of a main tag: a leading `WISE:` becomes `WISE:FEE:` (case-sensitive, wise/projection.ts storedWiseKeys). */
+export function wiseFeeTagOf(tag: string): string {
+  return tag.replace(/^WISE:/, "WISE:FEE:");
+}
+
+/**
+ * SHIM (wise/activity-identity.ts). The folded Wise activity key of a CSV ID
+ * or tag, for conflict detection only. Never rewrite a CSV ID, approve a skip
+ * on the folded value, or change the identifier bound into a plan or payload.
+ */
+export function wiseActivityConflictKey(value: string): string | undefined {
+  const match = /^(?:WISE:\s*)?(?:FEE:\s*)?(CARD_TRANSACTION|TRANSFER)-0*([1-9]\d*)(?::\S*)?$/.exec(value.trim().toUpperCase());
+  return match && match[2]!.length <= 19 ? match[1] + "-" + match[2] : undefined;
+}
+
+/**
+ * SHIM (wise/activity-identity.ts). The "[wise_reviewed]" marker is written
+ * only by the owner-reviewed draft path. Statement free text (counterparty
+ * name, category) loses any copy of it, removed until none remains, so a CSV
+ * row can never pose as owner-reviewed.
+ */
+export function withoutReviewedMarker(text: string): string {
+  const marker = /\[wise_reviewed\]/i;
+  if (!marker.test(text)) return text;
+  let cleaned = text;
+  while (marker.test(cleaned)) cleaned = cleaned.replace(/\[wise_reviewed\]/gi, "");
+  return cleaned.replace(/\s+/g, " ").trim();
+}
+
+/**
  * SHIM: the trailing direction or CAMT marker the reference weave keeps last,
  * with the whitespace around it (`/i`; the CAMT form here needs no line anchor
  * and no body, F8).

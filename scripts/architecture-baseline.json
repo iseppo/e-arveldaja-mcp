@@ -13,85 +13,80 @@
   },
   "ratchets": {
     "R1": {
-      "bank-transaction-create.ts": [
-        "/\\s*(?:\\[source_direction=(?:IN|OUT)\\]|\\[e-arveldaja-mcp:camt[^\\]\\r\\n]*\\])\\s*$/i;",
-        "return /[\\r\\n]/.test(decoded) || /\\[e-arveldaja-mcp:camt|\\[source_direction=/i.test(decoded);",
-        "const isCamtMarker = /\\[e-arveldaja-mcp:camt/i.test(tail);"
-      ],
-      "banking/transaction-material-snapshot.ts": [
-        "const wise = !camtPresent ? (description ?? \"\").match(/^WISE:((?:FEE:)?\\S+)[\\s\\S]*\\[source_direction=(IN|OUT)\\]\\s*$/i) : null;"
-      ],
-      "tools/crud/transactions.ts": [
-        "next_action: \"Pass the bank reference only (no line breaks, [e-arveldaja-mcp:camt …] or [source_direction=…]); set the direction with type.\",",
-        "next_action: \"Leave importer markers (WISE:{id}, [source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; the stored row's own markers are kept automatically.\",",
-        "next_action: \"Leave importer markers (WISE:{id}, [source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; the stored row's own markers are kept automatically.\",",
-        "next_action: \"Leave importer markers ([source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; set the direction with type.\","
-      ],
-      "wise/activity-identity.ts": [
-        "const match = /^(?:WISE:\\s*)?(?:FEE:\\s*)?(CARD_TRANSACTION|TRANSFER)-0*([1-9]\\d*)(?::\\S*)?$/.exec(value.trim().toUpperCase());",
-        "const marker = /\\[wise_reviewed\\]/i;",
-        "while (marker.test(cleaned)) cleaned = cleaned.replace(/\\[wise_reviewed\\]/gi, \"\");"
-      ],
-      "wise/counterpart.ts": [
-        "[`WISE:${row.id}`, `WISE:FEE:${row.id}`].some(own => matchWiseLegTag(tag, own) !== undefined);",
-        "[`WISE:${row.id}`, `WISE:FEE:${row.id}`].some(own => matchWiseLegTag(tag, own) !== undefined);",
-        "if (tag.startsWith(\"WISE:\") && !ownLeg(row, tag)) return undefined;"
-      ],
-      "wise/executor.ts": [
-        "return tag && (matchWiseLegTag(tag, \"WISE:\" + row.id) || matchWiseLegTag(tag, \"WISE:FEE:\" + row.id) ||",
-        "return tag && (matchWiseLegTag(tag, \"WISE:\" + row.id) || matchWiseLegTag(tag, \"WISE:FEE:\" + row.id) ||",
-        "const main = tagged.filter(tx => first(tx) === `WISE:${row.id}`);",
-        "const fees = row.reviewedFx ? tagged.filter(tx => first(tx) === `WISE:FEE:${row.id}`) : [];",
-        "const csvFeePair = (row: WiseRow) => !!row.reviewedFx && existingTx.some(tx => firstSpaceToken(tx.description) === `WISE:FEE:${row.id}`);",
-        "if (created && wiseTag(tx.description) === `WISE:${created.wise_id}`) return rowsByIndex.get(created.row_index);",
-        "const expected = `WISE:${command.wise_id}`;"
-      ],
-      "wise/preflight.ts": [
-        "source_row_id: \"wise:header\",",
-        "source_row_id: \"wise:header\",",
-        "const rowId = `wise:row:${i}`;",
-        "return `${description} [source_direction=${sourceDirection}]`;"
-      ],
-      "wise/projection.ts": [
-        "return [wiseId, `WISE:${wiseId}`].some(reference => {",
-        "const tag = \"WISE:\" + (kind === \"fee\" ? \"FEE:\" : \"\") + id;",
-        "...existingTx.flatMap(tx => wiseTag(tx.description)?.replace(/^WISE:(?:FEE:)?/, \"\") ?? []),",
-        "return `WISE:FEE:${legId}`;",
-        "const match = matchWiseLegTag(tag.toUpperCase(), `WISE:${kind === \"fee\" ? \"FEE:\" : \"\"}${row.id.toUpperCase()}`);",
-        "return /^WISE:/i.test(label) || WISE_ID_SHAPED_LABEL.test(label) ||",
-        "const prefix = kind === \"main\" ? `WISE:${id}` : `WISE:FEE:${id}`;",
-        "const prefix = kind === \"main\" ? `WISE:${id}` : `WISE:FEE:${id}`;",
-        "const storedMain = storedTagged(`WISE:${id}`);",
-        "const storedFee = storedTagged(`WISE:FEE:${id}`);",
-        "const wiseIdTag = `WISE:${legId}`;",
-        "if (input.reviewedActivity) narrativeParts.push(\"[wise_reviewed]\");",
-        "const tag = tx.description?.startsWith(\"WISE:FEE:\") ? undefined : wiseTag(tx.description);",
-        "wiseTag(fee.description) === tag.replace(/^WISE:/, \"WISE:FEE:\")).map(fee => fee.amount);",
-        "wiseTag(fee.description) === tag.replace(/^WISE:/, \"WISE:FEE:\")).map(fee => fee.amount);",
-        "...storedTagged(`WISE:${legId}`).flatMap(registrationJournalIds),",
-        "...storedTagged(`WISE:FEE:${legId}`).flatMap(registrationJournalIds),",
-        "const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])",
-        "...existingTx.filter(tx => wiseTag(tx.description) === `WISE:${legId}`).flatMap(registrationJournalIds),"
-      ]
+      "tools/crud/transactions.ts": {
+        "message": [
+          "next_action: \"Pass the bank reference only (no line breaks, [e-arveldaja-mcp:camt …] or [source_direction=…]); set the direction with type.\",",
+          "next_action: \"Leave importer markers (WISE:{id}, [source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; the stored row's own markers are kept automatically.\",",
+          "next_action: \"Leave importer markers (WISE:{id}, [source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; the stored row's own markers are kept automatically.\",",
+          "next_action: \"Leave importer markers ([source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; set the direction with type.\","
+        ]
+      },
+      "wise/counterpart.ts": {
+        "equality-key": [
+          "[`WISE:${row.id}`, `WISE:FEE:${row.id}`].some(own => matchWiseLegTag(tag, own) !== undefined);",
+          "[`WISE:${row.id}`, `WISE:FEE:${row.id}`].some(own => matchWiseLegTag(tag, own) !== undefined);"
+        ]
+      },
+      "wise/executor.ts": {
+        "equality-key": [
+          "return tag && (matchWiseLegTag(tag, \"WISE:\" + row.id) || matchWiseLegTag(tag, \"WISE:FEE:\" + row.id) ||",
+          "return tag && (matchWiseLegTag(tag, \"WISE:\" + row.id) || matchWiseLegTag(tag, \"WISE:FEE:\" + row.id) ||",
+          "const main = tagged.filter(tx => first(tx) === `WISE:${row.id}`);",
+          "const fees = row.reviewedFx ? tagged.filter(tx => first(tx) === `WISE:FEE:${row.id}`) : [];",
+          "const csvFeePair = (row: WiseRow) => !!row.reviewedFx && existingTx.some(tx => firstSpaceToken(tx.description) === `WISE:FEE:${row.id}`);",
+          "if (created && wiseTag(tx.description) === `WISE:${created.wise_id}`) return rowsByIndex.get(created.row_index);",
+          "const expected = `WISE:${command.wise_id}`;"
+        ]
+      },
+      "wise/preflight.ts": {
+        "source-row-label": [
+          "source_row_id: \"wise:header\",",
+          "source_row_id: \"wise:header\",",
+          "const rowId = `wise:row:${i}`;"
+        ],
+        "writer": [
+          "return `${description} [source_direction=${sourceDirection}]`;"
+        ]
+      },
+      "wise/projection.ts": {
+        "equality-key": [
+          "return [wiseId, `WISE:${wiseId}`].some(reference => {",
+          "const tag = \"WISE:\" + (kind === \"fee\" ? \"FEE:\" : \"\") + id;",
+          "const match = matchWiseLegTag(tag.toUpperCase(), `WISE:${kind === \"fee\" ? \"FEE:\" : \"\"}${row.id.toUpperCase()}`);",
+          "const prefix = kind === \"main\" ? `WISE:${id}` : `WISE:FEE:${id}`;",
+          "const prefix = kind === \"main\" ? `WISE:${id}` : `WISE:FEE:${id}`;",
+          "const storedMain = storedTagged(`WISE:${id}`);",
+          "const storedFee = storedTagged(`WISE:FEE:${id}`);",
+          "...storedTagged(`WISE:${legId}`).flatMap(registrationJournalIds),",
+          "...storedTagged(`WISE:FEE:${legId}`).flatMap(registrationJournalIds),",
+          "const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])",
+          "...existingTx.filter(tx => wiseTag(tx.description) === `WISE:${legId}`).flatMap(registrationJournalIds),"
+        ],
+        "writer": [
+          "return `WISE:FEE:${legId}`;",
+          "const wiseIdTag = `WISE:${legId}`;",
+          "if (input.reviewedActivity) narrativeParts.push(\"[wise_reviewed]\");"
+        ]
+      }
     },
     "R5": {
       "documents/operations.ts": [
-        "result = await createWithFollowUpAudit(this.api.purchaseInvoices, \"process_accounting_document\","
+        "AccountingDocumentOperationsImpl.create: createWithFollowUpAudit(this.api.purchaseInvoices, \"process_accounting_document\", invoiceData, input.vatPrice, input.grossPrice, isVatReg, accounts)"
       ],
       "documents/reading-operations.ts": [
-        "created = await createWithFollowUpAudit(this.api.purchaseInvoices, \"process_accounting_document\","
+        "ReadingDocumentOperations.create: createWithFollowUpAudit(this.api.purchaseInvoices, \"process_accounting_document\", invoiceData, booking.vatPrice, booking.grossPrice, isVatReg, booking.effective.accounts)"
       ],
       "receipts/classification-operations.ts": [
-        "return createWithFollowUpAudit(api.purchaseInvoices, \"apply_transaction_classifications\","
+        "ClassificationOperationsImpl.applyClassifications: createWithFollowUpAudit(api.purchaseInvoices, \"apply_transaction_classifications\", invoiceModel, deriveAutoBookedVatPrice(grossAmount, vatConfig), grossAmount, isVatRegistered, )"
       ],
       "tools/crud/purchase-invoices.ts": [
-        "const result = await createWithFollowUpAudit(api.purchaseInvoices, \"create_purchase_invoice\","
+        "registerPurchaseInvoiceTools: createWithFollowUpAudit(api.purchaseInvoices, \"create_purchase_invoice\", invoiceData, params.vat_price, params.gross_price, isVatReg, accounts, )"
       ],
       "tools/pdf-workflow.ts": [
-        "result = await createWithFollowUpAudit(api.purchaseInvoices, \"create_purchase_invoice_from_pdf\","
+        "registerCreatePurchaseInvoiceFromPdfTool: createWithFollowUpAudit(api.purchaseInvoices, \"create_purchase_invoice_from_pdf\", invoiceData, params.vat_price, params.gross_price, isVatReg, accounts, )"
       ],
       "tools/receipt-inbox-booking.ts": [
-        "createdInvoice = await api.purchaseInvoices.createAndSetTotals(invoiceModel, extracted.total_vat, extracted.total_gross, context.isVatRegistered);"
+        "createAndMaybeMatchPurchaseInvoice: api.purchaseInvoices.createAndSetTotals(invoiceModel, extracted.total_vat, extracted.total_gross, context.isVatRegistered)"
       ]
     },
     "counts": {

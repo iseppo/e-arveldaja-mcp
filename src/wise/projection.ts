@@ -3,9 +3,12 @@ import {
   exactWiseTag,
   lenientWiseTag,
   registrationWiseTag,
+  startsWithWiseFeeTag,
   startsWithWiseTag,
   wiseDirectionMarker,
+  wiseFeeTagOf,
   wiseLegTagMatch,
+  wiseTagIdPart,
 } from "../ledger-markers/description-codec.js";
 import { createHash } from "node:crypto";
 import type { AccountDimension, Journal, PurchaseInvoice, Transaction } from "../types/api.js";
@@ -519,7 +522,7 @@ export function wiseTransferPostedNearby(
 export function knownWiseLabelsFor(allRows: readonly WiseRow[], existingTx: readonly Transaction[]): string[] {
   return [...new Set([
     ...allRows.flatMap(row => [row.id, ...rowReferences(row)]),
-    ...existingTx.flatMap(tx => wiseTag(tx.description)?.replace(/^WISE:(?:FEE:)?/, "") ?? []),
+    ...existingTx.flatMap(tx => { const tag = wiseTag(tx.description); return tag === undefined ? [] : wiseTagIdPart(tag); }),
   ].filter(label => normalizeReference(label) !== ""))];
 }
 
@@ -573,7 +576,7 @@ export function labelledWithOtherWiseId(journal: Journal, row: WiseRow, knownWis
   const references = rowReferences(row);
   if (label === "" || journalLabelledWithWiseId(journal, row.id) || references.some(reference => label === normalizeReference(reference))) return false;
   if (labelledAsSameTransferFee(journal, row)) return false;
-  return /^WISE:/i.test(label) || WISE_ID_SHAPED_LABEL.test(label) ||
+  return startsWithWiseTag(label, false) || WISE_ID_SHAPED_LABEL.test(label) ||
     knownWiseLabels.some(other => other !== row.id && !references.includes(other) && journalLabelledWithWiseId(journal, other));
 }
 
@@ -1671,10 +1674,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // no stored row on either bank account.
     const storedWiseKeys = existingTx.flatMap(tx => {
       if (!isNonVoidTransaction(tx) || tx.accounts_dimensions_id !== accounts_dimensions_id || typeof tx.amount !== "number") return [];
-      const tag = tx.description?.startsWith("WISE:FEE:") ? undefined : wiseTag(tx.description);
+      const tag = startsWithWiseFeeTag(tx.description) ? undefined : wiseTag(tx.description);
       const fees = tag === undefined ? [] : existingTx.filter(fee => isNonVoidTransaction(fee) &&
         fee.accounts_dimensions_id === accounts_dimensions_id && typeof fee.amount === "number" &&
-        wiseTag(fee.description) === tag.replace(/^WISE:/, "WISE:FEE:")).map(fee => fee.amount);
+        wiseTag(fee.description) === wiseFeeTagOf(tag)).map(fee => fee.amount);
       return [{ amounts: [tx.amount, ...fees.flatMap(fee => [tx.amount - fee, tx.amount + fee])], date: tx.date ?? "" }];
     });
     // Unconfirmed rows on the counterpart bank that may be the other leg of a

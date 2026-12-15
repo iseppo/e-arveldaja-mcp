@@ -404,7 +404,10 @@ describe("description codec: parse parts against the readers", () => {
       "shim:mentionsCamt", "shim:mentionsWise", "shim:reviewedDraftPrefix", "shim:reviewedWiseTagId",
       "shim:startsWithWiseCi", "shim:startsWithWiseCs", "shim:trailingImporterMarker", "shim:wiseLegTagMatch",
       "shim:wiseOppositeSide", "shim:wisePrefixCrud", "shim:wisePrefixCrudDecoded", "shim:wisePrefixPresent", "shim:wiseTag", "shim:wiseTagIdentity", "shim:withoutWisePrefix",
-    ]);
+      // R1 = 0 (Astra round 2): the last description readers outside the codec.
+      "shim:mentionsImporterMarker", "shim:startsWithWiseFeeCs", "shim:wiseActivityConflictKey", "shim:wiseActivityConflictKeyToken",
+      "shim:wiseFeeTagOf", "shim:wiseSnapshot", "shim:wiseSnapshotDecoded", "shim:wiseTagIdPart", "shim:withoutReviewedMarker",
+    ].sort());
     const failing = corpus().flatMap(description => viewChecks(description)
       .filter(([, kind, oracle, codec]) => kind === "parse" && JSON.stringify(oracle ?? null) !== JSON.stringify(codec ?? null))
       .map(([name]) => `${JSON.stringify(description)} ${name}`));

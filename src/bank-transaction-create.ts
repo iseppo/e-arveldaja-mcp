@@ -3,14 +3,7 @@ import type { CreateBankTransactionPayload, CreateBankTransactionRequest } from 
 import { bankTransactionDirection, type BankTransactionDirection } from "./bank-transaction-direction.js";
 import { canonicalRefNumber } from "./ref-number.js";
 import { normalizeCamtDescriptionLineBreaks } from "./camt/marker-identity.js";
-
-// A trailing signed-direction marker that `bankTransactionDirection` matches with
-// END-ANCHORED regexes: the Wise `[source_direction=IN|OUT]` tag or the
-// `[e-arveldaja-mcp:camt …]` marker. Any preceding whitespace/newline is captured
-// so that reweaving text keeps the marker's own anchor intact (the camt regex
-// requires a newline or start-of-string immediately before it).
-const TRAILING_DIRECTION_MARKER =
-  /\s*(?:\[source_direction=(?:IN|OUT)\]|\[e-arveldaja-mcp:camt[^\]\r\n]*\])\s*$/i;
+import { mentionsCamtMarker, mentionsImporterMarker, trailingImporterMarker } from "./ledger-markers/description-codec.js";
 
 // The e-arveldaja backend caps a stored transaction `description`. Weaving an
 // over-cap reference into a near-max description must never push the result past
@@ -27,7 +20,7 @@ export const TRANSACTION_DESCRIPTION_MAX_LENGTH = 150;
  */
 export function refNumberCarriesImporterMarker(ref: string | null | undefined): boolean {
   const decoded = normalizeCamtDescriptionLineBreaks(ref ?? "");
-  return /[\r\n]/.test(decoded) || /\[e-arveldaja-mcp:camt|\[source_direction=/i.test(decoded);
+  return /[\r\n]/.test(decoded) || mentionsImporterMarker(decoded);
 }
 
 /**
@@ -56,10 +49,15 @@ export function weaveFullRefIntoDescription(
 }
 
 function weaveRefBeforeTrailingMarker(current: string, fullRef: string): string {
-  const markerMatch = current.match(TRAILING_DIRECTION_MARKER);
+  // A trailing signed-direction marker that `bankTransactionDirection` matches with
+  // END-ANCHORED regexes: the Wise `[source_direction=IN|OUT]` tag or the
+  // `[e-arveldaja-mcp:camt …]` marker. Any preceding whitespace/newline is captured
+  // so that reweaving text keeps the marker's own anchor intact (the camt regex
+  // requires a newline or start-of-string immediately before it).
+  const markerMatch = trailingImporterMarker(current);
   if (markerMatch) {
     const head = current.slice(0, markerMatch.index).trimEnd();
-    const tail = markerMatch[0];
+    const tail = markerMatch.text;
     if (head === "") {
       // A marker-only (empty-narrative) description. The camt read-side regexes
       // anchor the marker to `(?:^|\n)`, so once the ref takes the start-of-string
@@ -68,7 +66,7 @@ function weaveRefBeforeTrailingMarker(current: string, fullRef: string): string 
       // double booking). A leading `\n` restores the anchor. The Wise marker has
       // no such preceding-char requirement (it needs a `WISE:` prefix a
       // marker-only string never carries), so a plain concat stays correct there.
-      const isCamtMarker = /\[e-arveldaja-mcp:camt/i.test(tail);
+      const isCamtMarker = mentionsCamtMarker(tail);
       if (isCamtMarker && !tail.includes("\n")) {
         return `${fullRef}\n${tail.replace(/^\s+/, "")}`;
       }

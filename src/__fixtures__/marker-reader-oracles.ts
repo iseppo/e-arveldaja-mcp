@@ -28,6 +28,32 @@ export const ORACLES = {
   camtMarkerDuplicateIdentity: (d: string) => decode(d).trimEnd().match(/(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])$/)?.[1],
   /** banking/transaction-material-snapshot.ts:115 camtPresent. */
   camtPresentSnapshot: (d: string) => /(?:^|\n)\[e-arveldaja-mcp:camt\s/i.test(d.replace(/&#(?:10|x0*a);/gi, "\n")),
+  /** banking/transaction-material-snapshot.ts:122 at 64f8656b (both groups: wise_source_id and direction). */
+  wiseSnapshot(d: string) {
+    const match = d.match(/^WISE:((?:FEE:)?\S+)[\s\S]*\[source_direction=(IN|OUT)\]\s*$/i);
+    return match ? { sourceId: match[1]!, direction: match[2]! } : undefined;
+  },
+  /** bank-transaction-create.ts:30 refNumberCarriesImporterMarker at 64f8656b (the marker half, after its decoding). */
+  mentionsImporterMarker: (d: string) => /\[e-arveldaja-mcp:camt|\[source_direction=/i.test(d),
+  /** wise/projection.ts:1674 at 64f8656b (storedWiseKeys). */
+  startsWithWiseFeeCs: (d: string) => d.startsWith("WISE:FEE:"),
+  /** wise/projection.ts:522 at 64f8656b (knownWiseLabelsFor, applied to a wiseTag result). */
+  wiseTagIdPart: (tag: string) => tag.replace(/^WISE:(?:FEE:)?/, ""),
+  /** wise/projection.ts:1677 at 64f8656b (storedWiseKeys). */
+  wiseFeeTagOf: (tag: string) => tag.replace(/^WISE:/, "WISE:FEE:"),
+  /** wise/activity-identity.ts:5-8 wiseActivityConflictKey at 64f8656b. */
+  wiseActivityConflictKey(value: string): string | undefined {
+    const match = /^(?:WISE:\s*)?(?:FEE:\s*)?(CARD_TRANSACTION|TRANSFER)-0*([1-9]\d*)(?::\S*)?$/.exec(value.trim().toUpperCase());
+    return match && match[2]!.length <= 19 ? match[1] + "-" + match[2] : undefined;
+  },
+  /** wise/activity-identity.ts:25-31 withoutReviewedMarker at 64f8656b. */
+  withoutReviewedMarker(text: string): string {
+    const marker = /\[wise_reviewed\]/i;
+    if (!marker.test(text)) return text;
+    let cleaned = text;
+    while (marker.test(cleaned)) cleaned = cleaned.replace(/\[wise_reviewed\]/gi, "");
+    return cleaned.replace(/\s+/g, " ").trim();
+  },
   /** banking/transaction-material-snapshot.ts:121 (direction group). */
   wiseDirectionSnapshot: (d: string) => d.match(/^WISE:((?:FEE:)?\S+)[\s\S]*\[source_direction=(IN|OUT)\]\s*$/i)?.[2],
   /** tools/crud/transactions.ts:76 WISE_DIRECTION_MARKER; wise/projection.ts:910. */

@@ -12,6 +12,7 @@ import {
   wiseLegTagMatch,
   lenientWiseTag,
   mentionsCamtMarker,
+  mentionsImporterMarker,
   mentionsWiseTag,
   parseDescription,
   renderCamtMarker,
@@ -23,13 +24,19 @@ import {
   startsWithMainWiseTag,
   startsWithReviewedTag,
   startsWithWiseCardTransaction,
+  startsWithWiseFeeTag,
   startsWithWiseTag,
   stripImporterMarkerParts,
   trailingImporterMarker,
   wiseDirectionMarker,
+  wiseActivityConflictKey,
+  wiseFeeTagOf,
   wiseOppositeSide,
   wiseSignedDirection,
+  wiseSnapshotMarker,
   wiseTagIdentity,
+  wiseTagIdPart,
+  withoutReviewedMarker,
   withoutCamtMarkerLine,
   withoutCamtMarkerLineStrict,
   withoutDirectionMarker,
@@ -237,6 +244,9 @@ export function viewChecks(description: string): Array<[string, ViewKind, unknow
   const identity = ORACLES.wiseTagIdentity(d);
   const legPrefix = identity ? `WISE:${identity.leg === "fee" ? "FEE:" : ""}${identity.id.toUpperCase()}` : "WISE:TRANSFER-1";
   const decoded = normalizeCamtDescriptionLineBreaks(d);
+  // wise/projection.ts applies wiseTagIdPart and wiseFeeTagOf to a wiseTag result; the raw text widens the input.
+  const wiseTagOrText = ORACLES.wiseTag(d) ?? d;
+  const firstToken = d.trim().split(/\s+/)[0] ?? "";
   return [
     ["round_trip", "parse", d, renderDescription(parseDescription(d))],
     ["signedDirection", "parse", ORACLES.signedDirection(d), signedDirectionMarker(d)],
@@ -248,6 +258,8 @@ export function viewChecks(description: string): Array<[string, ViewKind, unknow
     ["stripCamtDescriptionMetadata", "parse", ORACLES.stripCamtDescriptionMetadata(d), withoutCamtMarkerLineStrict(d)],
     ["camtPresentSnapshot", "shim", ORACLES.camtPresentSnapshot(d), hasCamtMarkerLine(d)],
     ["wiseDirectionSnapshot", "parse", ORACLES.wiseDirectionSnapshot(d), wiseSignedDirection(d)],
+    ["wiseSnapshot", "shim", ORACLES.wiseSnapshot(d), wiseSnapshotMarker(d)],
+    ["wiseSnapshotDecoded", "shim", ORACLES.wiseSnapshot(decoded), wiseSnapshotMarker(decoded)],
     ["wiseDirectionCi", "parse", ORACLES.wiseDirectionCi(d), wiseDirectionMarker(d)],
     ["wiseDirectionCs", "parse", ORACLES.wiseDirectionCs(d), wiseDirectionMarker(d, { caseSensitive: true })],
     ["wiseFeeOutExact", "parse", ORACLES.wiseFeeOutExact(d), wiseDirectionMarker(d, { caseSensitive: true, allowTrailingWhitespace: false }) === "OUT"],
@@ -274,6 +286,13 @@ export function viewChecks(description: string): Array<[string, ViewKind, unknow
     ["wiseOppositeSide", "shim", ORACLES.wiseOppositeSide(d), wiseOppositeSide(d)],
     ["trailingImporterMarker", "shim", ORACLES.trailingImporterMarker(d), trailingImporterMarker(d)],
     ["mentionsCamt", "shim", ORACLES.mentionsCamt(d), mentionsCamtMarker(d)],
+    ["mentionsImporterMarker", "shim", ORACLES.mentionsImporterMarker(decoded), mentionsImporterMarker(decoded)],
+    ["startsWithWiseFeeCs", "shim", ORACLES.startsWithWiseFeeCs(d), startsWithWiseFeeTag(d)],
+    ["wiseTagIdPart", "shim", ORACLES.wiseTagIdPart(wiseTagOrText), wiseTagIdPart(wiseTagOrText)],
+    ["wiseFeeTagOf", "shim", ORACLES.wiseFeeTagOf(wiseTagOrText), wiseFeeTagOf(wiseTagOrText)],
+    ["wiseActivityConflictKey", "shim", ORACLES.wiseActivityConflictKey(d), wiseActivityConflictKey(d)],
+    ["wiseActivityConflictKeyToken", "shim", ORACLES.wiseActivityConflictKey(firstToken), wiseActivityConflictKey(firstToken)],
+    ["withoutReviewedMarker", "shim", ORACLES.withoutReviewedMarker(d), withoutReviewedMarker(d)],
     ["startsWithWiseCi", "shim", ORACLES.startsWithWiseCi(d), startsWithWiseTag(d, false)],
     ["startsWithWiseCs", "shim", ORACLES.startsWithWiseCs(d), startsWithWiseTag(d, true)],
     ["mentionsWise", "shim", ORACLES.mentionsWise(d), mentionsWiseTag(d)],

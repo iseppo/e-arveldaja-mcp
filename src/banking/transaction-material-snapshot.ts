@@ -1,7 +1,7 @@
 import type { PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
-import { hasCamtMarkerLine } from "../ledger-markers/description-codec.js";
+import { hasCamtMarkerLine, wiseSnapshotMarker } from "../ledger-markers/description-codec.js";
 import { orderReferencesFromNotes } from "../order-reference-note.js";
 import { invoiceDeletionClear } from "../purchase-invoice-status.js";
 
@@ -119,10 +119,10 @@ export function snapshotBankTransaction(tx: Transaction): BankTransactionMateria
   for (const field of ["amount", "base_amount", "currency_rate"] as const) {
     if (tx[field] != null && (typeof tx[field] !== "number" || !Number.isFinite(tx[field]) || tx[field] <= 0)) n.bad(field, tx[field], "nonpositive_or_invalid");
   }
-  const wise = !camtPresent ? (description ?? "").match(/^WISE:((?:FEE:)?\S+)[\s\S]*\[source_direction=(IN|OUT)\]\s*$/i) : null;
+  const wise = !camtPresent ? wiseSnapshotMarker(description) : undefined;
   const direction = verified && marker.source_direction
     ? marker.source_direction === "CRDT" ? "incoming" : "outgoing"
-    : wise ? wise[2]!.toUpperCase() === "IN" ? "incoming" : "outgoing" : "unknown";
+    : wise ? wise.direction.toUpperCase() === "IN" ? "incoming" : "outgoing" : "unknown";
   const items: MaterialItem[] = [];
   if (tx.items != null && !Array.isArray(tx.items)) n.bad("items", tx.items, "wrong_type");
   for (const [index, row] of (Array.isArray(tx.items) ? tx.items : []).entries()) {
@@ -151,10 +151,10 @@ export function snapshotBankTransaction(tx: Transaction): BankTransactionMateria
     items, trusted_direction: direction,
     direction_proof: { source: camtPresent ? "camt_checksum" : wise ? "wise_importer_marker" : "none",
       marker_present: camtPresent || !!wise, verified, poisoned: marker.poisoned === true,
-      source_direction: marker.source_direction ?? (wise?.[2]?.toUpperCase() as "IN" | "OUT" | undefined) ?? null,
+      source_direction: marker.source_direction ?? (wise?.direction.toUpperCase() as "IN" | "OUT" | undefined) ?? null,
       bank_reference: marker.bank_ref_number ?? null, bank_reference_hash: marker.bank_ref_hash ?? null,
       counterparty_iban: marker.bank_account_no ?? null, instruction_id: marker.instruction_id ?? null,
-      signature: marker.entry_sig ?? null, iban_omitted: marker.iban_omitted === true, wise_source_id: wise?.[1] ?? null },
+      signature: marker.entry_sig ?? null, iban_omitted: marker.iban_omitted === true, wise_source_id: wise?.sourceId ?? null },
     invalid,
   };
 }

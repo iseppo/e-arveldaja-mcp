@@ -3,12 +3,14 @@ import { describe, expect, it } from "vitest";
 import { moduleFiles } from "../scripts/architecture-ast.js";
 import {
   COUNT_RULES,
+  R1_CATEGORIES,
   ratchetSites,
   ratchetSnapshot,
   ratchetViolations,
   readSource,
   registeredHoldCodes,
   type CountRule,
+  type RatchetBaseline,
   type RatchetSnapshot,
 } from "../scripts/check-literal-ratchets.js";
 
@@ -16,7 +18,7 @@ import {
 // comparison; this test also proves every rule catches a seeded violation.
 
 const baseline = (JSON.parse(readFileSync(new URL("../scripts/architecture-baseline.json", import.meta.url), "utf8")) as {
-  ratchets: RatchetSnapshot;
+  ratchets: RatchetBaseline;
 }).ratchets;
 const NO_CODES = new Set(["camt_registered_code"]);
 
@@ -51,6 +53,23 @@ describe("literal ratchets (R1–R8)", () => {
     expect(ratchetSites("wise/new-reader.ts", source, NO_CODES).R1).toEqual([source]);
     expect(ratchetSites("ledger-markers/description-codec.ts", source, NO_CODES).R1).toEqual([]);
     expect(ratchetSites("camt/marker-identity.ts", source, NO_CODES).R1).toEqual([]);
+  });
+
+  it("R1 = 0 description readers: every pinned literal is filed under a non-reader category", () => {
+    const categories = Object.values(baseline.R1).flatMap(byCategory => Object.keys(byCategory));
+    expect(new Set(categories)).toEqual(new Set(Object.keys(R1_CATEGORIES)));
+    expect(Object.keys(R1_CATEGORIES)).not.toContain("reader");
+    const filed = (category: string) => Object.values(baseline.R1).flatMap(byCategory => byCategory[category] ?? []).length;
+    expect(Object.fromEntries(Object.keys(R1_CATEGORIES).map(category => [category, filed(category)])))
+      .toEqual({ writer: 4, "equality-key": 20, message: 4, "source-row-label": 3 });
+  });
+
+  it("R1 refuses a baseline line filed under a reader or unknown category", () => {
+    const base: RatchetBaseline = { R1: { "wise/a.ts": { reader: ["x"], writer: ["y"] } }, R5: {}, counts: Object.fromEntries(COUNT_RULES.map(rule => [rule, {}])) as RatchetBaseline["counts"] };
+    const actual: RatchetSnapshot = { R1: { "wise/a.ts": ["x", "y"] }, R5: {}, counts: base.counts };
+    expect(ratchetViolations(actual, base)).toEqual([
+      "R1 markers: wise/a.ts files \"x\" under \"reader\", which is not an R1 category; move the reader into src/ledger-markers",
+    ]);
   });
 
   it("R1 ignores prose with WISE: past the start and import paths", () => {
@@ -91,10 +110,21 @@ describe("literal ratchets (R1–R8)", () => {
     expect(countOf("wise/x.ts", "const a = { code: <const>\"new_review_code\" };", "R3")).toBe(1);
   });
 
-  it("R5 pins each purchase-invoice creation call by its line and exempts the owners", () => {
-    const source = "api.createAndSetTotals(data);\nawait createWithFollowUpAudit(api, data);";
-    expect(ratchetSites("tools/x.ts", source, NO_CODES).R5).toEqual(["api.createAndSetTotals(data);", "await createWithFollowUpAudit(api, data);"]);
-    expect(ratchetSites("api/purchase-invoices.api.ts", source, NO_CODES).R5).toEqual(["await createWithFollowUpAudit(api, data);"]);
+  it("R5 pins each purchase-invoice creation call by its enclosing function and whole call, and exempts the owners", () => {
+    const source = "api.createAndSetTotals(data);\nasync function book() { await createWithFollowUpAudit(api, data); }";
+    expect(ratchetSites("tools/x.ts", source, NO_CODES).R5).toEqual(["(module): api.createAndSetTotals(data)", "book: createWithFollowUpAudit(api, data)"]);
+    expect(ratchetSites("api/purchase-invoices.api.ts", source, NO_CODES).R5).toEqual(["book: createWithFollowUpAudit(api, data)"]);
+  });
+
+  it("R5 catches a call moved to another function and a changed later argument with the same first line", () => {
+    const pinned = ratchetSites("tools/x.ts", "class Ops {\n  async create() {\n    return createWithFollowUpAudit(api,\n      \"tool\", data, vat);\n  }\n}", NO_CODES).R5;
+    expect(pinned).toEqual(["Ops.create: createWithFollowUpAudit(api, \"tool\", data, vat)"]);
+    const moved = ratchetSites("tools/x.ts", "class Ops {\n  async other() {\n    return createWithFollowUpAudit(api,\n      \"tool\", data, vat);\n  }\n}", NO_CODES).R5;
+    const changed = ratchetSites("tools/x.ts", "class Ops {\n  async create() {\n    return createWithFollowUpAudit(api,\n      \"tool\", data, gross);\n  }\n}", NO_CODES).R5;
+    const arrow = ratchetSites("tools/x.ts", "const make = () => createWithFollowUpAudit(api, data);", NO_CODES).R5;
+    expect(moved).toEqual(["Ops.other: createWithFollowUpAudit(api, \"tool\", data, vat)"]);
+    expect(changed).toEqual(["Ops.create: createWithFollowUpAudit(api, \"tool\", data, gross)"]);
+    expect(arrow).toEqual(["make: createWithFollowUpAudit(api, data)"]);
   });
 
   it("R7 counts exactly the ambient-time forms", () => {
@@ -106,8 +136,9 @@ describe("literal ratchets (R1–R8)", () => {
 
   it("the comparison refuses a new site, a new file and a stale baseline, in both directions", () => {
     const empty = (): RatchetSnapshot => ({ R1: {}, R5: {}, counts: Object.fromEntries(COUNT_RULES.map(rule => [rule, {}])) as RatchetSnapshot["counts"] });
-    const base = empty();
-    base.R1["wise/a.ts"] = ["x"];
+    const baseSnapshot = empty();
+    baseSnapshot.R1["wise/a.ts"] = ["x"];
+    const base: RatchetBaseline = { ...baseSnapshot, R1: { "wise/a.ts": { writer: ["x"] } } };
     base.counts.R7["tools/a.ts"] = 2;
     const more = empty();
     more.R1["wise/a.ts"] = ["x", "y"];
@@ -126,6 +157,6 @@ describe("literal ratchets (R1–R8)", () => {
       "R1 markers: wise/a.ts no longer has \"x\"; remove it from the baseline",
       "R7: tools/a.ts fell to 1 (baseline 2); lower the baseline",
     ]);
-    expect(ratchetViolations(base, base)).toEqual([]);
+    expect(ratchetViolations(baseSnapshot, base)).toEqual([]);
   });
 });
