@@ -248,7 +248,7 @@ export async function registeredHoldCodes(): Promise<Set<string>> {
   const wise = await import("../src/wise/hold-registry.js");
   return new Set([
     camt.CAMT_SKIP_SPECS, camt.CAMT_JOURNAL_REVIEW_SPECS, camt.CAMT_REVIEW_FLAG_SPECS, camt.CAMT_ACK_REFUSAL_SPECS,
-    inter.INTER_ACCOUNT_REVIEW_SPECS, inter.EXACT_MATCH_REVIEW_SPECS, inter.EXACT_MATCH_SKIP_SPECS, wise.WISE_HOLD_SPECS,
+    inter.INTER_ACCOUNT_REVIEW_SPECS, inter.EXACT_MATCH_REVIEW_SPECS, inter.EXACT_MATCH_SKIP_SPECS, inter.EXACT_MATCH_RESULT_SPECS, wise.WISE_HOLD_SPECS,
   ].flatMap(registry => Object.keys(registry)));
 }
 

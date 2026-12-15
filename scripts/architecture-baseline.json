@@ -95,7 +95,7 @@
         "banking/account-binding-refusal.ts": 1,
         "banking/receipt-ledger-check.ts": 5,
         "banking/reconciliation/executor.ts": 1,
-        "banking/reconciliation/presenter.ts": 19,
+        "banking/reconciliation/presenter.ts": 17,
         "camt/executor.ts": 7,
         "camt/presenter.ts": 10,
         "camt/review-acknowledgement-store.ts": 1,

@@ -82,8 +82,8 @@ export const INTER_ACCOUNT_REVIEW_SPECS = {
 
 const EXACT_MATCH_TOOLS = ["reconcile_bank_transactions", "auto_confirm_exact_matches"] as const;
 
-function exactMatch<C extends string>(code: C, exit: HoldSpec["exit"]): HoldSpec<C> {
-  return { code, domain: "reconciliation", effect: "review", exit, emitted_by: EXACT_MATCH_TOOLS };
+function exactMatch<C extends string>(code: C, exit: HoldSpec["exit"], effect: HoldSpec["effect"] = "review"): HoldSpec<C> {
+  return { code, domain: "reconciliation", effect, exit, emitted_by: EXACT_MATCH_TOOLS };
 }
 
 /** Confirm the transaction by hand against the right invoice (confirm_transaction with distributions). */
@@ -114,7 +114,8 @@ export type ExactMatchSkipCode =
   | "document_reference_review"
   | "payment_text_names_other_invoice"
   | "fx_difference_review"
-  | "currency_unproven";
+  | "currency_unproven"
+  | "transaction_not_pending";
 
 /** `skipped` rows of the exact-match pass, by the code that starts their reason. */
 export const EXACT_MATCH_SKIP_SPECS = {
@@ -132,4 +133,21 @@ export const EXACT_MATCH_SKIP_SPECS = {
     confirmByHand("The foreign-amount settlement cannot be proven: resolve the reason given, then confirm the transaction by hand.")),
   currency_unproven: exactMatch("currency_unproven",
     confirmByHand("The currency evidence is missing or conflicting: confirm the transaction by hand.")),
+  // executor.ts limitProjectionToTransactions: a requested transaction_ids entry that is not pending.
+  transaction_not_pending: exactMatch("transaction_not_pending", {
+    kind: "not_a_hold",
+    reason: "A requested transaction id is not a pending (unconfirmed) bank transaction: there is nothing to confirm; reported for transparency.",
+  }, "advisory"),
 } as const satisfies HoldRegistry<ExactMatchSkipCode>;
+
+/** Result-row statuses of the exact-match pass other than a confirmation (presenter.ts ReconExactMatchBlockedRow). */
+export type ExactMatchResultHoldCode = "blocked_duplicate_suspect";
+
+/** `results` rows that hold a match instead of confirming it. */
+export const EXACT_MATCH_RESULT_SPECS = {
+  // block_on_duplicate with a same-key bank posting (executor.ts enrichExactMatchProjectionWithDuplicateGuard;
+  // CLAUDE.md "Cross-mechanism bank-posting duplicate guard": a suspect, never a certainty).
+  blocked_duplicate_suspect: exactMatch("blocked_duplicate_suspect",
+    confirmByHand("Verify each conflicting_journal_ids journal against the bank statement. If one books this payment, it is already booked: do not confirm it. " +
+      "If none does, confirm the transaction with confirm_transaction without block_on_duplicate.")),
+} as const satisfies HoldRegistry<ExactMatchResultHoldCode>;

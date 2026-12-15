@@ -8,7 +8,7 @@ import {
   CAMT_SKIP_SPECS,
   type CamtSkipCode,
 } from "./camt/hold-registry.js";
-import { EXACT_MATCH_REVIEW_SPECS, EXACT_MATCH_SKIP_SPECS, INTER_ACCOUNT_REVIEW_SPECS } from "./banking/reconciliation/hold-registry.js";
+import { EXACT_MATCH_RESULT_SPECS, EXACT_MATCH_REVIEW_SPECS, EXACT_MATCH_SKIP_SPECS, INTER_ACCOUNT_REVIEW_SPECS } from "./banking/reconciliation/hold-registry.js";
 import { INVOICE_CLIENT_MISSING_NEXT_ACTION, THIRD_PARTY_PAYER_NEXT_ACTION } from "./banking/reconciliation/duplicate-policy.js";
 import { WISE_HOLD_SPECS } from "./wise/hold-registry.js";
 import { CAMT_DAY_REVIEW_CODES } from "./camt/day-reconciliation.js";
@@ -28,6 +28,7 @@ const REGISTRIES: Record<string, Record<string, HoldSpec>> = {
   inter_account: INTER_ACCOUNT_REVIEW_SPECS,
   exact_match_review: EXACT_MATCH_REVIEW_SPECS,
   exact_match_skip: EXACT_MATCH_SKIP_SPECS,
+  exact_match_result: EXACT_MATCH_RESULT_SPECS,
   wise: WISE_HOLD_SPECS,
 };
 const ALL_SPECS = Object.values(REGISTRIES).flatMap(registry => Object.values(registry));
@@ -112,9 +113,13 @@ function emittedCamtCodes(): Set<string> {
   return codes;
 }
 
-/** Review codes the exact-match pass can give a row, read from its source: `<code>: …` skip-reason prefixes and review reasons duplicate-policy.ts returns. */
-function emittedExactMatchCodes(): { skips: Set<string>; reviews: Set<string> } {
-  const files = ["banking/reconciliation/duplicate-policy.ts", "banking/reconciliation/document-reference.ts"].map(readSrc);
+/**
+ * Review codes the exact-match pass can give a row, read from its source: `<code>: …` skip-reason prefixes
+ * (the policy modules and the executor's own skips), review reasons duplicate-policy.ts returns, and the
+ * result-row statuses the presenter emits other than a confirmation.
+ */
+function emittedExactMatchCodes(): { skips: Set<string>; reviews: Set<string>; resultStatuses: Set<string> } {
+  const files = ["banking/reconciliation/duplicate-policy.ts", "banking/reconciliation/document-reference.ts", "banking/reconciliation/executor.ts"].map(readSrc);
   const constants = new Map<string, string>();
   for (const text of files) {
     for (const match of text.matchAll(/\bconst ([A-Z][A-Z0-9_]*) = "([a-z_]+)"/g)) constants.set(match[1]!, match[2]!);
@@ -130,7 +135,14 @@ function emittedExactMatchCodes(): { skips: Set<string>; reviews: Set<string> } 
   }
   // thirdPartyPayerReviewReason's returns (document-reference.ts returns payment states, not review codes).
   for (const match of files[0]!.matchAll(/\breturn "([a-z]+(?:_[a-z]+)+)";/g)) reviews.add(match[1]!);
-  return { skips, reviews };
+  // Every `status: "…"` literal or union in the presenter, less the confirmation statuses and the
+  // operation summary's own status (createOperationSummary), is a row the pass holds instead of confirming.
+  const notHeld = new Set(["would_confirm", "confirmed", "not_confirmed", "needs_review"]);
+  const resultStatuses = new Set<string>();
+  for (const match of readSrc("banking/reconciliation/presenter.ts").matchAll(/\bstatus\??:\s*("[a-z_]+"(?:\s*\|\s*"[a-z_]+")*)/g)) {
+    for (const literal of match[1]!.matchAll(/"([a-z_]+)"/g)) if (!notHeld.has(literal[1]!)) resultStatuses.add(literal[1]!);
+  }
+  return { skips, reviews, resultStatuses };
 }
 
 describe("hold registries (C1)", () => {
@@ -173,12 +185,24 @@ describe("hold registries (C1)", () => {
     expect([...emitted].filter(code => !registered.has(code))).toEqual([]);
   });
 
-  it("registers every exact-match review and skip code the reconciliation source emits", () => {
-    const { skips, reviews } = emittedExactMatchCodes();
+  it("registers every exact-match review, skip and blocked result status the reconciliation source emits", () => {
+    const { skips, reviews, resultStatuses } = emittedExactMatchCodes();
     expect(sorted(reviews)).toEqual(sorted(Object.keys(EXACT_MATCH_REVIEW_SPECS)));
-    expect(skips.size).toBeGreaterThanOrEqual(7);
+    expect(skips.size).toBeGreaterThanOrEqual(8);
+    expect(skips.has("transaction_not_pending")).toBe(true);
     expect([...skips].filter(code => !Object.hasOwn(EXACT_MATCH_SKIP_SPECS, code))).toEqual([]);
     expect(sorted(Object.keys(EXACT_MATCH_SKIP_SPECS).filter(code => !skips.has(code)))).toEqual([]);
+    expect(sorted(resultStatuses)).toEqual(sorted(Object.keys(EXACT_MATCH_RESULT_SPECS)));
+  });
+
+  it("gives the blocked duplicate an explicit journal-verification exit and keeps the nonpending skip informational", () => {
+    const blocked = EXACT_MATCH_RESULT_SPECS.blocked_duplicate_suspect;
+    expect(blocked.effect).toBe("review");
+    expect(blocked.exit).toMatchObject({ kind: "ledger_correction", tools: ["confirm_transaction"] });
+    expect(blocked.exit.kind === "ledger_correction" && blocked.exit.what).toMatch(/conflicting_journal_ids.*without block_on_duplicate/s);
+    // confirm_transaction is where the opt-in block_on_duplicate lives: the exit leaves it off.
+    expect(SURFACE.get("standard")!.get("confirm_transaction")).toContain("block_on_duplicate");
+    expect(EXACT_MATCH_SKIP_SPECS.transaction_not_pending).toMatchObject({ effect: "advisory", exit: { kind: "not_a_hold" } });
   });
 
   it("routes the exact-match reviews to their exits: the shown next action names every exit tool and argument", () => {
