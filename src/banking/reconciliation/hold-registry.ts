@@ -1,5 +1,5 @@
 import type { HoldProfile, HoldRegistry, HoldSpec } from "../../hold-spec.js";
-import type { AmbiguousPairResult, AmbiguousReflessRow } from "./types.js";
+import type { AmbiguousPairResult, AmbiguousReflessRow, ThirdPartyPayerReviewReason } from "./types.js";
 
 // Inter-account reconciliation review codes (refactor C1). A pair or row
 // without its own code is reported under the fallback code.
@@ -76,3 +76,60 @@ export const INTER_ACCOUNT_REVIEW_SPECS = {
     profiles: ["guided", "guided-sales", "standard", "full"],
   }, "advisory"),
 } as const satisfies HoldRegistry<InterAccountReviewCode>;
+
+// Exact-match auto-confirm reviews (duplicate-policy.ts). Registry metadata
+// only: the reviews and skips are presented exactly as before.
+
+const EXACT_MATCH_TOOLS = ["reconcile_bank_transactions", "auto_confirm_exact_matches"] as const;
+
+function exactMatch<C extends string>(code: C, exit: HoldSpec["exit"]): HoldSpec<C> {
+  return { code, domain: "reconciliation", effect: "review", exit, emitted_by: EXACT_MATCH_TOOLS };
+}
+
+/** Confirm the transaction by hand against the right invoice (confirm_transaction with distributions). */
+const confirmByHand = (what: string) => ({ kind: "ledger_correction", what, tools: ["confirm_transaction"], profiles: STANDARD_FULL } as const);
+
+/** `needs_review` rows of a unique exact match (thirdPartyPayerReviewReason). */
+export const EXACT_MATCH_REVIEW_SPECS = {
+  // CLAUDE.md: a third-party payer is confirmed with reassign_client_to_invoice, which files the receipt under the invoice's client.
+  third_party_payer: exactMatch("third_party_payer", {
+    kind: "owner_acknowledgement",
+    tools: ["confirm_transaction"],
+    argument: "reassign_client_to_invoice",
+    profiles: STANDARD_FULL,
+  }),
+  invoice_client_missing: exactMatch("invoice_client_missing", {
+    kind: "ledger_correction",
+    what: "Set the client on the invoice, then confirm the transaction with the invoice distribution.",
+    tools: ["update_sale_invoice", "update_purchase_invoice", "confirm_transaction"],
+    profiles: STANDARD_FULL,
+  }),
+} as const satisfies HoldRegistry<ThirdPartyPayerReviewReason>;
+
+/** The code prefix (`<code>: …`) of an exact-match skip reason. */
+export type ExactMatchSkipCode =
+  | "ambiguous_invoice_candidates"
+  | "ambiguous_foreign_invoice_base"
+  | "direction_unproven"
+  | "document_reference_review"
+  | "payment_text_names_other_invoice"
+  | "fx_difference_review"
+  | "currency_unproven";
+
+/** `skipped` rows of the exact-match pass, by the code that starts their reason. */
+export const EXACT_MATCH_SKIP_SPECS = {
+  ambiguous_invoice_candidates: exactMatch("ambiguous_invoice_candidates",
+    confirmByHand("Several invoices match: review the references, then confirm the transaction against the right one.")),
+  ambiguous_foreign_invoice_base: exactMatch("ambiguous_foreign_invoice_base",
+    confirmByHand("Several invoices compete on a foreign-currency base amount: match the transaction by hand.")),
+  direction_unproven: exactMatch("direction_unproven",
+    confirmByHand("No checksum-verified CAMT direction or invoice client: confirm the transaction by hand after checking the statement.")),
+  document_reference_review: exactMatch("document_reference_review",
+    confirmByHand("The invoice named in the payment text needs review before it is confirmed.")),
+  payment_text_names_other_invoice: exactMatch("payment_text_names_other_invoice",
+    confirmByHand("The payment text names another invoice: ask which invoice the payment settles (enter it first if missing), then confirm it.")),
+  fx_difference_review: exactMatch("fx_difference_review",
+    confirmByHand("The foreign-amount settlement cannot be proven: resolve the reason given, then confirm the transaction by hand.")),
+  currency_unproven: exactMatch("currency_unproven",
+    confirmByHand("The currency evidence is missing or conflicting: confirm the transaction by hand.")),
+} as const satisfies HoldRegistry<ExactMatchSkipCode>;

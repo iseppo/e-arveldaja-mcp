@@ -8,7 +8,8 @@ import {
   CAMT_SKIP_SPECS,
   type CamtSkipCode,
 } from "./camt/hold-registry.js";
-import { INTER_ACCOUNT_REVIEW_SPECS } from "./banking/reconciliation/hold-registry.js";
+import { EXACT_MATCH_REVIEW_SPECS, EXACT_MATCH_SKIP_SPECS, INTER_ACCOUNT_REVIEW_SPECS } from "./banking/reconciliation/hold-registry.js";
+import { INVOICE_CLIENT_MISSING_NEXT_ACTION, THIRD_PARTY_PAYER_NEXT_ACTION } from "./banking/reconciliation/duplicate-policy.js";
 import { WISE_HOLD_SPECS } from "./wise/hold-registry.js";
 import { CAMT_DAY_REVIEW_CODES } from "./camt/day-reconciliation.js";
 import { CAMT_HELD_NEW_ROW_CODES, CAMT_HOLD_SKIP_CODES } from "./camt/projection.js";
@@ -25,6 +26,8 @@ const REGISTRIES: Record<string, Record<string, HoldSpec>> = {
   camt_review_flag: CAMT_REVIEW_FLAG_SPECS,
   camt_ack_refusal: CAMT_ACK_REFUSAL_SPECS,
   inter_account: INTER_ACCOUNT_REVIEW_SPECS,
+  exact_match_review: EXACT_MATCH_REVIEW_SPECS,
+  exact_match_skip: EXACT_MATCH_SKIP_SPECS,
   wise: WISE_HOLD_SPECS,
 };
 const ALL_SPECS = Object.values(REGISTRIES).flatMap(registry => Object.values(registry));
@@ -105,6 +108,27 @@ function emittedCamtCodes(): Set<string> {
   return codes;
 }
 
+/** Review codes the exact-match pass can give a row, read from its source: `<code>: …` skip-reason prefixes and review reasons duplicate-policy.ts returns. */
+function emittedExactMatchCodes(): { skips: Set<string>; reviews: Set<string> } {
+  const files = ["banking/reconciliation/duplicate-policy.ts", "banking/reconciliation/document-reference.ts"].map(readSrc);
+  const constants = new Map<string, string>();
+  for (const text of files) {
+    for (const match of text.matchAll(/\bconst ([A-Z][A-Z0-9_]*) = "([a-z_]+)"/g)) constants.set(match[1]!, match[2]!);
+  }
+  const skips = new Set<string>();
+  const reviews = new Set<string>();
+  for (const text of files) {
+    for (const match of text.matchAll(/`(?:([a-z]+(?:_[a-z]+)+)|\$\{([A-Z][A-Z0-9_]*)\}): /g)) {
+      const code = match[1] ?? constants.get(match[2]!);
+      if (code === undefined) throw new Error(`Unresolved code constant ${match[2]} in ${match[0]}`);
+      skips.add(code);
+    }
+  }
+  // thirdPartyPayerReviewReason's returns (document-reference.ts returns payment states, not review codes).
+  for (const match of files[0]!.matchAll(/\breturn "([a-z]+(?:_[a-z]+)+)";/g)) reviews.add(match[1]!);
+  return { skips, reviews };
+}
+
 describe("hold registries (C1)", () => {
   it("keys each spec by its own code, once across all registries", () => {
     for (const registry of Object.values(REGISTRIES)) {
@@ -143,6 +167,30 @@ describe("hold registries (C1)", () => {
     const registered = new Set(ALL_SPECS.filter(spec => spec.domain === "camt").map(spec => spec.code));
     expect(emitted.size).toBeGreaterThanOrEqual(25);
     expect([...emitted].filter(code => !registered.has(code))).toEqual([]);
+  });
+
+  it("registers every exact-match review and skip code the reconciliation source emits", () => {
+    const { skips, reviews } = emittedExactMatchCodes();
+    expect(sorted(reviews)).toEqual(sorted(Object.keys(EXACT_MATCH_REVIEW_SPECS)));
+    expect(skips.size).toBeGreaterThanOrEqual(7);
+    expect([...skips].filter(code => !Object.hasOwn(EXACT_MATCH_SKIP_SPECS, code))).toEqual([]);
+    expect(sorted(Object.keys(EXACT_MATCH_SKIP_SPECS).filter(code => !skips.has(code)))).toEqual([]);
+  });
+
+  it("routes the exact-match reviews to their exits: the shown next action names every exit tool and argument", () => {
+    const shown: Record<keyof typeof EXACT_MATCH_REVIEW_SPECS, string> = {
+      third_party_payer: THIRD_PARTY_PAYER_NEXT_ACTION,
+      invoice_client_missing: INVOICE_CLIENT_MISSING_NEXT_ACTION,
+    };
+    for (const [code, text] of Object.entries(shown) as Array<[keyof typeof shown, string]>) {
+      const spec: HoldSpec = EXACT_MATCH_REVIEW_SPECS[code];
+      for (const tool of exitTools(spec)) expect(text, `${code}: ${tool}`).toContain(tool);
+      const argument = exitArgument(spec);
+      if (argument !== undefined) expect(text, `${code}: ${argument}`).toContain(argument);
+    }
+    expect(EXACT_MATCH_REVIEW_SPECS.third_party_payer.exit).toEqual({
+      kind: "owner_acknowledgement", tools: ["confirm_transaction"], argument: "reassign_client_to_invoice", profiles: ["standard", "full"],
+    });
   });
 
   it("backs owner_acknowledgement exits with a test that shows the argument clearing the code", () => {
