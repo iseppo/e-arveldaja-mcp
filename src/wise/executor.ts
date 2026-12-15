@@ -37,6 +37,7 @@ import { createBankTransaction } from "../bank-transaction-create.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
 import { isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
 import { BookingGuard, companyLedgerLockScope } from "../booking-guard.js";
+import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import { LockBusyError, withOwnedFileLock } from "../file-lock.js";
 import { tmpdir } from "node:os";
 import { resolve as resolvePath } from "node:path";
@@ -107,6 +108,7 @@ import {
   wiseFxKeys,
   wiseRowNeedsClientResolution,
   wiseLegEvidence,
+  wiseTransferPostedNearby,
   WISE_APPROVAL_DOMAIN,
   WISE_COMMAND_VERSION,
   WISE_PLAN_COMMAND_CATEGORY,
@@ -1136,6 +1138,7 @@ async function runWiseImport(
     journalSnapshot,
     createInterAccountGuard: (ownDimensionIds: Set<number>, journals: Journal[]) =>
       BookingGuard.fromSnapshot(api, journals, ownDimensionIds),
+    findDuplicatePostings: findDuplicatePostingsInJournals,
     approvedTransferIds: new Set(approvedTransferIds),
     journalizedTransferIds: journalized_transfer_ids,
     acknowledgedJournalHolds: canonicalAcknowledgements,
@@ -1540,6 +1543,31 @@ async function runWiseImport(
           ? undefined
           : `Stale counterpart precondition: the transfer's counterpart bank account is no longer ${command.counterpart_dimension_id} (${resolution !== undefined && "hold" in resolution ? resolution.hold.code : "changed"})`;
       };
+      // G1, as in the plan: journals on the Wise account that may already book
+      // this own transfer more than one day away. Exempt: this run's own
+      // registrations, journals the plan found other rows own, acknowledged
+      // journals unchanged since the reviewed snapshot, another Wise ID's
+      // label and another stored Wise row's registration.
+      const transferPostedNearby = (transfer: InterAccountCommand, freshJournals: Journal[], freshTransactions: Transaction[]): number[] => {
+        const row = rowsByIndex.get(transfer.row_index);
+        const check = holdCheckByRow.get(transfer.row_index);
+        const acknowledged = new Set(check?.acknowledged_ids ?? []);
+        const claimed = new Set(check?.claimed_by_other_rows ?? []);
+        const createdHere = new Set(runtimeIds.values());
+        const journals = freshJournals.filter(journal =>
+          !(journal.operation_type === "TRANSACTION" && journal.operations_id !== undefined && createdHere.has(journal.operations_id)));
+        return wiseTransferPostedNearby(findDuplicatePostingsInJournals, journals, {
+          accountId: accountDimensionsSnapshot.find(dimension =>
+            dimension.id === transfer.wise_dimension_id && dimension.is_deleted !== true)?.accounts_id,
+          dimensionId: transfer.wise_dimension_id,
+          amounts: row === undefined ? [transfer.booked_amount] : wiseRowAmounts(row),
+          date: transfer.date,
+          direction: transfer.source_direction,
+        }, (journal: Journal) => journal.id !== undefined && (claimed.has(journal.id) ||
+          (acknowledged.has(journal.id) && exactStateMatches(journal, snapshotJournals.get(journal.id))) ||
+          (row !== undefined && (labelledWithOtherWiseId(journal, row, wiseLabels) ||
+            otherWiseRegistration(journal, row, transfer.wise_dimension_id, freshTransactions, freshJournals)))));
+      };
       // Reads the journals and runs the guard for one leg; a failed read skips
       // the row. Before the main create of a row the plan confirms against
       // another bank, the counterpart is re-resolved too (on the same fresh
@@ -1575,6 +1603,14 @@ async function runWiseImport(
         if (block !== undefined) {
           blockedRows.add(command.row_index);
           throw new Error(`Stale Wise-side precondition: ${block}`);
+        }
+        // G1 before either leg of an own transfer is written (main, then fee).
+        const transfer = commands.find((candidate): candidate is InterAccountCommand =>
+          candidate.action === "inter_account" && candidate.row_index === command.row_index);
+        const nearby = transfer === undefined ? [] : transferPostedNearby(transfer, freshJournals, freshTransactions);
+        if (nearby.length > 0) {
+          blockedRows.add(command.row_index);
+          throw new Error(`Stale Wise-side precondition: journal ${nearby.join(", ")} on the Wise account may already book this transfer (appeared or changed since the reviewed plan)`);
         }
         const row = rowsByIndex.get(command.row_index);
         const drift = interAccount === undefined || row === undefined
@@ -1914,6 +1950,11 @@ async function runWiseImport(
             // The full Wise-side guard on the main leg, beyond the pair.
             const wiseSide = wiseSideBlock(command, "main", freshJournals, freshTransactions);
             if (wiseSide !== undefined) throw new Error(`Stale Wise-side precondition: ${wiseSide}`);
+            // As in the plan (G1), again right before the confirm.
+            const postedNearby = transferPostedNearby(command, freshJournals, freshTransactions);
+            if (postedNearby.length > 0) {
+              throw new Error(`Stale inter-account precondition: journal ${postedNearby.join(", ")} on the Wise account may already book this transfer`);
+            }
             // Checked again at the confirm (first before the main create).
             const drift = sourceRow === undefined ? undefined : counterpartDrift(sourceRow, command, freshTransactions, freshJournals);
             if (drift !== undefined) throw new Error(drift);

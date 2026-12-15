@@ -6,6 +6,7 @@ import { decideWiseInvoiceFixes, type WiseInvoiceDecision } from "./invoice-deci
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import { roundMoney } from "../money.js";
 import { interAccountLaneBDates, type BookingGuard } from "../booking-guard.js";
+import type { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH, weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 import { isNonVoidTransaction, isProjectTransaction } from "../transaction-status.js";
@@ -225,6 +226,8 @@ export interface WiseProjectionInput {
   /** Lane B guard over `journalSnapshot`, built fresh per projection pass
    * (resolution consumes matched ref-less journals). */
   readonly createInterAccountGuard: (ownDimensionIds: Set<number>, journals: Journal[]) => BookingGuard;
+  /** The bank-posting duplicate scan (G1: an own transfer already booked within 7 days). */
+  readonly findDuplicatePostings: DuplicatePostingFinder;
   /** Exact Wise IDs the operator passed in confirm_own_transfer_ids. */
   readonly approvedTransferIds: ReadonlySet<string>;
   /** Operator-reviewed journalized_transfer_ids: Wise ID → the labelled
@@ -302,6 +305,10 @@ export interface WiseHoldCheckRow {
   readonly wise_id: string;
   readonly legs: { readonly main?: WiseHoldCheckLeg; readonly fee?: WiseHoldCheckLeg };
   readonly acknowledged_ids?: number[];
+  /** G1: journals another row of the statement owns (mapped to another Wise ID,
+   * or that row's Lane B candidate moving its amount its way); never this
+   * transfer's booking. Execute skips them as the plan did. */
+  readonly claimed_by_other_rows?: number[];
 }
 
 // Inter-account route for Wise review rows: merged tool (registered on every
@@ -316,6 +323,8 @@ const WISE_TRANSFER_JOURNAL_AMBIGUOUS_REASON =
   `A same-amount journal on the Wise account within one day of this Wise transfer cannot be told apart from this transfer (ambiguous or differently labelled). The row and its fee are not imported. First check whether a candidate journal IS this transfer (likely when date and amount agree): then re-run with journalized_transfer_ids [{ wise_id, journal_id }] to record it as already journalized (validated; the journal needs a document number). ${WISE_JOURNAL_HOLD_RELEASE}`;
 const WISE_TRANSFER_LEG_WINDOW_REASON =
   `A same-amount journal between these two accounts is dated more than one day but at most two business days from this Wise transfer (e.g. booked on the Friday of a Friday → Monday transfer). It may be this transfer booked on the other leg's day, or a different transfer, so the row and its fee are not imported. If the journal IS this transfer, nothing needs booking (give it a document number and re-run with journalized_transfer_ids [{ wise_id, journal_id }] to record it). ${WISE_JOURNAL_HOLD_RELEASE}`;
+const WISE_TRANSFER_POSTED_NEARBY_REASON =
+  `A journal on the Wise account already moves this amount in this direction more than one day away (up to 7 days) from this Wise transfer, outside the one-day and two-business-day windows (e.g. the transfer booked by hand on the day the money left the other bank before a long weekend or public holiday, or the Wise side entered by hand). It may be this transfer, so the row and its fee are not imported and nothing is booked again. If the journal IS this transfer, give it this Wise transfer's ID as its document number (e.g. ${"`"}TRANSFER-123${"`"}) and re-run with journalized_transfer_ids [{ wise_id, journal_id }] to record it: later imports then skip the row as already booked. A bank row's registration journal cannot take a document number, so a Wise row entered by hand stays held on later imports. ${WISE_JOURNAL_HOLD_RELEASE}`;
 const WISE_TRANSFER_JOURNAL_INCONSISTENT_REASON =
   "A journal labelled with this Wise transfer's ID already exists, but it is not the journal that books this row's amount (gross, or net of a fee the journal also books) in this row's direction. The transfer may already be booked, so the row and its fee are not imported. Correct or remove the labelled journal, then re-run the preview.";
 const WISE_LEGACY_LEG_AMBIGUOUS_REASON =
@@ -460,6 +469,39 @@ export function otherWiseRegistration(journal: Journal, row: WiseRow, dimension:
   if (!direction || (tag?.[1] && direction !== "OUT")) return false;
   return journals.filter(j => j.operation_type === "TRANSACTION" && j.operations_id === tx.id && !j.is_deleted).length === 1 &&
     dimensionNetEurCents(journal, dimension) === (direction === "IN" ? 1 : -1) * Math.round(tx.amount * 100);
+}
+
+/** The bank-posting duplicate scan (injected: the guard module imports this one). */
+export type DuplicatePostingFinder = typeof findDuplicatePostingsInJournals;
+
+/**
+ * G1: journals that may already book an own transfer's Wise leg further away
+ * than the Lane B windows. The bank-posting duplicate scan
+ * (`bank_posting_duplicate_scan`: ±DUPLICATE_SCAN_WINDOW_DAYS, registered
+ * journals, same direction, the row's gross or net-of-fee EUR amount to the
+ * cent like the ±1 day band, or an unvalued posting) on the Wise account, beyond ±1 day (the Wise-side hold
+ * pass, wiseLegEvidence, decides that band); journals `skip` names (labelled
+ * with another Wise ID, another stored Wise row's registration) book another
+ * movement. The plan and the execute recheck both call it, so the dry run
+ * holds exactly what execute would refuse.
+ */
+export function wiseTransferPostedNearby(
+  findDuplicatePostings: DuplicatePostingFinder,
+  journals: Journal[],
+  query: { accountId: number | undefined; dimensionId: number; amounts: readonly number[]; date: string; direction: "IN" | "OUT" },
+  skip: (journal: Journal) => boolean,
+): number[] {
+  const accountId = query.accountId;
+  // Fail closed: without the account the scan cannot rule anything out.
+  if (accountId === undefined) throw new Error(`The Wise account of dimension ${query.dimensionId} was not found; the duplicate posting scan cannot run.`);
+  const byId = new Map(journals.map(journal => [journal.id, journal]));
+  return sortedUniqueIds(query.amounts.flatMap(amount => findDuplicatePostings(journals, {
+    accountId, dimensionId: query.dimensionId, amount, date: query.date,
+    direction: query.direction === "IN" ? "D" : "C",
+  }, { amountTolerance: 0 }).filter(suspect => suspect.day_distance > 1).map(suspect => suspect.journal_id).filter(id => {
+    const journal = byId.get(id);
+    return journal !== undefined && !skip(journal);
+  })));
 }
 
 /** Wise IDs and references a journal label could name: the statement's rows
@@ -878,6 +920,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     bankDimensionIds,
     journalSnapshot,
     createInterAccountGuard,
+    findDuplicatePostings,
     approvedTransferIds,
     journalizedTransferIds = [],
     acknowledgedJournalHolds = [],
@@ -1376,6 +1419,8 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     journal_id: journalId,
   });
   const mappingReviews: WiseTransferReview[] = [];
+  // G1: per transfer row, the journals other rows own (see WiseHoldCheckRow).
+  const claimedByOtherRowsOf = new Map<number, number[]>();
   const pendingMappings = new Map<WiseRow, number>();
   const acceptedMappings = new Map<WiseRow, number>();
   // A rejected mapping is reported and otherwise ignored: the row resolves as
@@ -1452,6 +1497,9 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const laneBJournals = journalSnapshot.filter(journal => !(plannedRows.length > 0 &&
       plannedRows.every(row => otherWiseRegistration(journal, row, accounts_dimensions_id, existingTx, journalSnapshot))));
     const guard = createInterAccountGuard(ownDimensionIds, laneBJournals);
+    // The Wise account itself (the G1 posting scan is per account and dimension).
+    const wiseAccountId = accountDimensions.find(dimension =>
+      dimension.id === accounts_dimensions_id && dimension.is_deleted !== true)?.accounts_id;
     // The same Lane B index, read-only, to name the journals a review is about.
     const laneBIndex = buildInterAccountJournalIndex(laneBJournals, ownDimensionIds);
     const laneBCandidateIds = (targetDim: number, amounts: number[], date: string): number[] => {
@@ -1518,6 +1566,26 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         counterpartCents === -direction * cents(bookedAmount) &&
         nonBank.length === 1 && nonBank[0]!.type === "D" && baseCents(nonBank[0]!) === cents(bookedFeeAmountForWiseRow(row));
     };
+    const statementKeys = allRows.map(row => ({ row, amounts: wiseRowAmounts(row), date: wiseRowDate(row) }));
+    // G1: journals other rows own: mapped to another Wise ID, or another
+    // statement row's Lane B candidate that moves that row's amount its way.
+    const claimedByOtherRows = (row: WiseRow, targetDimensionId: number): number[] => sortedUniqueIds(
+      journalizedTransferIds.filter(mapping => mapping.wise_id !== row.id).map(mapping => mapping.journal_id),
+      statementKeys.filter(key => key.row.rowIndex !== row.rowIndex).flatMap(key =>
+        laneBCandidateIds(targetDimensionId, key.amounts, key.date).filter(id =>
+          wiseLegMoves(journalSnapshot.find(journal => journal.id === id), key.row, bookedAmountForWiseRow(key.row)))),
+    );
+    // G1: the journals on the Wise account that may already book this own
+    // transfer more than one day away (wiseTransferPostedNearby).
+    const postedNearbyFor = (row: WiseRow, targetDimensionId: number): number[] => {
+      const claimed = claimedByOtherRows(row, targetDimensionId);
+      claimedByOtherRowsOf.set(row.rowIndex, claimed);
+      return wiseTransferPostedNearby(findDuplicatePostings, journalSnapshot, {
+        accountId: wiseAccountId, dimensionId: accounts_dimensions_id, amounts: wiseRowAmounts(row), date: wiseRowDate(row),
+        direction: sourceDirectionForWiseDirection(row.direction)!,
+      }, journal => claimed.includes(journal.id!) || labelledWithOtherWiseId(journal, row, knownWiseLabels) ||
+        otherWiseRegistration(journal, row, accounts_dimensions_id, existingTx, journalSnapshot));
+    };
     const mappingRejection = (row: WiseRow, journalId: number): string | undefined => {
       const decision = transferDecisions.get(row);
       const targetDimensionId = decision?.targetDimensionId;
@@ -1543,8 +1611,10 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       const amount = bookedAmountForWiseRow(row);
       // Gross or net of the fee, as the dry run's own candidate search.
       const candidateIds = laneBCandidateIds(targetDimensionId, wiseRowAmounts(row), wiseRowDate(row));
-      if (!candidateIds.includes(journalId)) {
-        return "the journal is not a same-amount transfer between this Wise account and the counterpart account within one day";
+      // Or the one journal the G1 scan holds this row on (more than one day away).
+      const nearby = candidateIds.includes(journalId) ? [] : postedNearbyFor(row, targetDimensionId);
+      if (!candidateIds.includes(journalId) && !(nearby.length === 1 && nearby[0] === journalId)) {
+        return "the journal is not a same-amount transfer between this Wise account and the counterpart account within one day, nor the only journal on the Wise account moving this amount this way within 7 days";
       }
       if (!wiseLegMoves(journal, row, amount) && !journalBooksRowNetOfFee(journal, row, amount, targetDimensionId)) {
         return "the journal's Wise-account posting does not move this amount in this row's direction";
@@ -1589,7 +1659,6 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // transfer on the counterpart bank is protected too (unbookedCounterpartRows):
     // a key-only match is then held. The residual gap is a second transfer with
     // no stored row on either bank account.
-    const statementKeys = allRows.map(row => ({ row, amounts: wiseRowAmounts(row), date: wiseRowDate(row) }));
     const storedWiseKeys = existingTx.flatMap(tx => {
       if (!isNonVoidTransaction(tx) || tx.accounts_dimensions_id !== accounts_dimensions_id || typeof tx.amount !== "number") return [];
       const tag = tx.description?.startsWith("WISE:FEE:") ? undefined : wiseTag(tx.description);
@@ -1639,7 +1708,19 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         ? undefined
         : postingDimensionsSnapshot.get(targetDimensionId);
       if (!decision || !ownershipBasis || targetDimensionId === undefined || !targetDim?.id) continue;
-      const mappedJournalId = acceptedMappings.get(row);
+      // G1 recorded: with no mapping, the one journal more than one day away
+      // that the owner labelled with this Wise ID and that passes every
+      // mapping check stands in for the row, as a mapping to it would.
+      const selfLabelledNearby = (): number | undefined => {
+        if (journalizedTransferIds.some(mapping => mapping.wise_id === row.id)) return undefined;
+        const nearby = postedNearbyFor(row, targetDimensionId);
+        const journalId = nearby.length === 1 ? nearby[0]! : undefined;
+        const journal = journalSnapshot.find(candidate => candidate.id === journalId);
+        if (journalId === undefined || journal === undefined || !journalLabelledWithWiseId(journal, row.id)) return undefined;
+        if (laneBCandidateIds(targetDimensionId, wiseRowAmounts(row), wiseRowDate(row)).includes(journalId)) return undefined;
+        return mappingRejection(row, journalId) === undefined ? journalId : undefined;
+      };
+      const mappedJournalId = acceptedMappings.get(row) ?? selfLabelledNearby();
 
       const reviewFor = (code: WiseTransferReview["code"], reason: string): WiseTransferReview => ({
         wise_id: row.id,
@@ -1725,6 +1806,17 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       // the fee twice if that journal is this transfer.
       const pushJournalReview = (code: "wise_transfer_journal_ambiguous" | "wise_transfer_journal_inconsistent",
         reason: string, candidateIds: number[], ledgerTransactionIds: number[] = []): boolean => {
+        // The G1 journals join every ambiguous hold of the row from its first
+        // response, so the acknowledgement it asks for never changes between runs.
+        if (code === "wise_transfer_journal_ambiguous") candidateIds = sortedUniqueIds(candidateIds, postedNearbyFor(row, targetDimensionId));
+        // A second ambiguous review of the row (a released Lane B hold, then
+        // G1) covers the union: listed together, acknowledged together.
+        const prior = code === "wise_transfer_journal_ambiguous" ? pendingReleaseReviews.get(row) : undefined;
+        if (prior !== undefined) {
+          candidateIds = sortedUniqueIds(candidateIds, prior.candidate_journal_ids ?? []);
+          ledgerTransactionIds = sortedUniqueIds(ledgerTransactionIds, prior.ledger_transaction_ids ?? []);
+          pendingReleaseReviews.delete(row);
+        }
         const ledgerEvidence = ledgerTransactionIds.length > 0 ? { ledger_transaction_ids: ledgerTransactionIds } : {};
         const acknowledged = acknowledgedIds.get(row.id);
         if (code === "wise_transfer_journal_ambiguous" && acknowledged !== undefined && candidateIds.every(id => acknowledged.has(id))) {
@@ -1896,6 +1988,13 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         });
         continue;
       }
+      // G1: Lane B looks only ±1 day plus the transfer-leg window. A journal
+      // on the Wise account moving this amount in this direction within the
+      // bank-posting scan's 7 days (a hand journal on the other leg's date, a
+      // hand-entered Wise row) may already book it: hold, never book again.
+      const postedNearby = postedNearbyFor(row, targetDimensionId);
+      if (postedNearby.length > 0 &&
+        !pushJournalReview("wise_transfer_journal_ambiguous", WISE_TRANSFER_POSTED_NEARBY_REASON, postedNearby)) continue;
       const interAccountType = direction === "IN" ? "D" : "C";
       commands.push({
         version: WISE_COMMAND_VERSION,
@@ -2343,6 +2442,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
           ...(feeLeg ? { fee: { leg: feeLeg, coverage: sortedUniqueIds(feeCoverage) } } : {}),
         },
         ...(evidenceIds.length > 0 ? { acknowledged_ids: evidenceIds } : {}),
+        ...((claimedByOtherRowsOf.get(row.rowIndex)?.length ?? 0) > 0 ? { claimed_by_other_rows: claimedByOtherRowsOf.get(row.rowIndex)! } : {}),
       });
       continue;
     }
