@@ -1,3 +1,4 @@
+import { WISE_INVOICE_PAYMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { PurchaseInvoice } from "../types/api.js";
 import { roundMoney } from "../money.js";
 import type { WiseForeignInvoiceNote, WiseInvoiceFixCandidate, WiseRow } from "./types.js";
@@ -62,7 +63,7 @@ export function decideWiseInvoiceFixes(
       const invDate = inv.create_date;
       if (!invDate) continue;
       const dayDiff = Math.abs((Date.parse(invDate) - Date.parse(date)) / 86400000);
-      if (!Number.isFinite(dayDiff) || dayDiff > 5) continue;
+      if (!Number.isFinite(dayDiff) || dayDiff > WISE_INVOICE_PAYMENT_WINDOW_DAYS) continue;
 
       const invCurrency = (inv.cl_currencies_id ?? "EUR").toUpperCase();
       const invGross = inv.gross_price;

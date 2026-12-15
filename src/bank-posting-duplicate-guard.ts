@@ -1,3 +1,4 @@
+import { DUPLICATE_AMOUNT_TOLERANCE, DUPLICATE_SCAN_WINDOW_DAYS } from "./ledger-evidence/windows.js";
 import type { AccountDimension, BankAccount, Journal, Transaction } from "./types/api.js";
 import { listPostingsForDuplicateReview } from "./account-postings.js";
 import { roundMoney } from "./money.js";
@@ -22,8 +23,7 @@ import { matchWiseLegTag } from "./wise/projection.js";
  * `wrapTitle` into `formatDuplicatePostingWarnings`.
  */
 
-export const DUPLICATE_SCAN_WINDOW_DAYS = 7;
-export const DUPLICATE_AMOUNT_TOLERANCE = 0.01;
+export { DUPLICATE_AMOUNT_TOLERANCE, DUPLICATE_SCAN_WINDOW_DAYS };
 
 export interface BankDimensionInfo {
   dimensionId: number;

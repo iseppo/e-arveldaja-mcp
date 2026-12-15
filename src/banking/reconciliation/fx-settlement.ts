@@ -1,3 +1,4 @@
+import { PURCHASE_PREPAYMENT_DAYS } from "../../ledger-evidence/windows.js";
 import type { Account, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
 import { settlementRateAgrees } from "../../money.js";
 import { toCents } from "../../money-cents.js";
@@ -21,9 +22,8 @@ import { foreignSettlementOf, isUnpaidPaymentStatus } from "./match-score.js";
 export const FX_LINE_MIN_LIMIT_EUR = 1.00;
 export const FX_LINE_RELATIVE_LIMIT = 0.03;
 
-/** A purchase invoice may be dated up to this many days after its payment (prepayment). Live
- * 2026-11-28 (NYT): the card is charged 1-4 days before the subscription invoice's date. */
-export const PURCHASE_PREPAYMENT_DAYS = 5;
+/** Live 2026-11-28 (NYT): the card is charged 1-4 days before the subscription invoice's date. */
+export { PURCHASE_PREPAYMENT_DAYS };
 /** An FX line is added only for an invoice dated at most this many days before the payment. */
 export const FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT = 62;
 

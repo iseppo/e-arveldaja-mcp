@@ -1,3 +1,4 @@
+import { WISE_LANE_B_GAP_DAYS, WISE_SAME_MOVEMENT_WINDOW_DAYS, WISE_SIDE_JOURNAL_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { createHash } from "node:crypto";
 import type { AccountDimension, Journal, PurchaseInvoice, Transaction } from "../types/api.js";
 import type { ApiContext } from "../tools/crud/shared.js";
@@ -402,12 +403,17 @@ export function dimensionNetEurCents(journal: Journal, dimensionId: number): num
   return net;
 }
 
-/** Whether two ISO dates are at most one day apart; an unreadable date is near
+/** Whether two ISO dates are at most `days` apart; an unreadable date is near
  * anything (fails closed for a uniqueness check). */
-export function withinOneDay(left: string | undefined, right: string | undefined): boolean {
+function withinDays(left: string | undefined, right: string | undefined, days: number): boolean {
   const day = (value: string | undefined) => /^\d{4}-\d{2}-\d{2}/.test(value ?? "") ? toUtcDay(value!) : NaN;
   const gap = Math.abs(day(left) - day(right));
-  return !Number.isFinite(gap) || gap <= 86400000;
+  return !Number.isFinite(gap) || gap <= days * 86400000;
+}
+
+/** Whether two ISO dates are within the Wise same-movement window (one day). */
+export function withinOneDay(left: string | undefined, right: string | undefined): boolean {
+  return withinDays(left, right, WISE_SAME_MOVEMENT_WINDOW_DAYS);
 }
 
 /** Keep the exact token for positive matches. Fold aliases only to stop a
@@ -619,7 +625,7 @@ export function activityJournalConflict(
     }
     if (released.has(journal)) continue;
     // The indexed evidence below omits journals without a record ID.
-    if (journal.id === undefined && journal.registered && withinOneDay(journal.effective_date, command.date) &&
+    if (journal.id === undefined && journal.registered && withinDays(journal.effective_date, command.date, WISE_SIDE_JOURNAL_WINDOW_DAYS) &&
         journal.postings?.some(p => !p.is_deleted && p.accounts_dimensions_id === dimension)) conflict = true;
   }
   const evidence = wiseLegEvidence(index, {
@@ -683,7 +689,7 @@ export function wiseLegEvidence(
   if (ISO_DAY.test(leg.date)) {
     const day = toUtcDay(leg.date);
     nearby = [
-      ...[-1, 0, 1].flatMap(offset => index.byDay.get(new Date(day + offset * 86400000).toISOString().slice(0, 10)) ?? []),
+      ...Array.from({ length: 2 * WISE_SIDE_JOURNAL_WINDOW_DAYS + 1 }, (_, i) => i - WISE_SIDE_JOURNAL_WINDOW_DAYS).flatMap(offset => index.byDay.get(new Date(day + offset * 86400000).toISOString().slice(0, 10)) ?? []),
       ...index.undated,
     ];
   } else {
@@ -1458,7 +1464,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       // The same dates the guard's Lane B query looks at, per amount.
       const ids = new Set(amounts.flatMap(amount => {
         const { inner, wide } = interAccountLaneBDates(laneBIndex, {
-          sourceDim: accounts_dimensions_id, targetDim, amount, date, maxGapDays: 1, transferLegWindow: true,
+          sourceDim: accounts_dimensions_id, targetDim, amount, date, maxGapDays: WISE_LANE_B_GAP_DAYS, transferLegWindow: true,
         });
         return [...inner, ...wide].flatMap(candidateDate =>
           (laneBIndex.get(`${accounts_dimensions_id}|${targetDim}|${roundMoney(amount)}|${candidateDate}`) ?? [])
@@ -1667,7 +1673,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
         targetDim: targetDimensionId,
         amount: entry.amount,
         date: entry.date,
-        maxGapDays: 1,
+        maxGapDays: WISE_LANE_B_GAP_DAYS,
         transferLegWindow: true,
         reference: row.id,
       };

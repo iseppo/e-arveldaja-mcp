@@ -19,7 +19,7 @@ export function toUtcDay(s: string): number {
  * weekend). The one transfer-leg window shared by reconcile, the CAMT/LHV
  * import's journal coverage and the Wise import (Lane B `transferLegWindow`).
  */
-export const WIDE_PAIR_MAX_BUSINESS_DAYS = 2;
+export { WIDE_PAIR_MAX_BUSINESS_DAYS } from "./ledger-evidence/windows.js";
 
 /**
  * Business days (Monday to Friday) after the earlier date up to and including

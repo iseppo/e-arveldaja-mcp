@@ -1,3 +1,4 @@
+import { TRANSFER_LEG_WINDOW_CALENDAR_DAYS } from "./ledger-evidence/windows.js";
 import type { ApiContext } from "./tools/crud-tools.js";
 import type { Journal, ApiResponse } from "./types/api.js";
 import { createHash } from "node:crypto";
@@ -146,9 +147,6 @@ export interface InterAccountQuery {
    */
   transferLegWindow?: boolean;
 }
-
-/** Calendar bound of the transfer-leg window (the business-day rule binds first). */
-const TRANSFER_LEG_WINDOW_CALENDAR_DAYS = 7;
 
 /** A live in-run entry (a journal booked or a ref-less journal consumed this run). */
 function hasLiveInRunEntry(candidates: readonly InterAccountJournalEntry[] | undefined): boolean {

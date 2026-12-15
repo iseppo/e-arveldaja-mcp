@@ -1,3 +1,4 @@
+import { TRANSFER_LEG_ACK_FILTER_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { centsKey } from "../money-cents.js";
 import { toUtcDay } from "../date-utils.js";
 import { canonicalRefNumber } from "../ref-number.js";
@@ -363,11 +364,6 @@ export const CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT = "inter_account_other_side_kept
 export const CAMT_JOURNAL_TRANSFER_LEG_REVIEW = "camt_journal_transfer_leg_review";
 /** A transfer-leg hold the owner acknowledged in this run (acknowledged_transfer_legs). */
 export const CAMT_TRANSFER_LEG_ACKNOWLEDGED = "camt_transfer_leg_acknowledged";
-/**
- * Two entries that may name one transfer-leg journal lie at most 2 × 7
- * calendar days apart (each within the ≤ 7-day transfer-leg window of it).
- */
-const TRANSFER_LEG_ACK_FILTER_WINDOW_DAYS = 14;
 
 const TRANSFER_LEG_ACK_REFUSAL_TEXT: Record<CamtTransferLegAckRefusal, string> = {
   transfer_leg_ack_journal_mismatch: "it names another journal than the one this hold names",

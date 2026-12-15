@@ -1,3 +1,4 @@
+import { CAMT_IDENTITY_WINDOW_DAYS, CAMT_LANE_B_WINDOW_DAYS, CAMT_POSTING_SCAN_WINDOW_DAYS, CAMT_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { scanDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import type { InterAccountQuery, InterAccountResolution } from "../booking-guard.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
@@ -23,11 +24,6 @@ import type { ParsedCamtEntry, Transaction } from "./types.js";
 // dimensions are injected as data; Lane B runs on a resolver the caller builds
 // over the snapshot (BookingGuard.fromSnapshot).
 
-const IDENTITY_WINDOW_DAYS = 3;
-const LANE_B_WINDOW_DAYS = 1;
-const POSTING_SCAN_WINDOW_DAYS = 1;
-/** Days a bank movement can lie from its own-transfer journal (weekend settlement). */
-const SETTLEMENT_WINDOW_DAYS = 3;
 
 export type CamtJournalReviewCode =
   | "camt_journal_conflict"
@@ -217,14 +213,14 @@ function assignInterAccountJournals(
     return [{ key, candidates, assigned: false }];
   });
   const used = new Set<number>();
-  const maxGap = Math.max(LANE_B_WINDOW_DAYS, ...rows.flatMap(row => row.candidates.map(candidate => candidate.gap)));
+  const maxGap = Math.max(CAMT_LANE_B_WINDOW_DAYS, ...rows.flatMap(row => row.candidates.map(candidate => candidate.gap)));
   for (let gap = 0; gap <= maxGap; gap++) {
     const choices = rows.filter(row => !row.assigned).map(row => {
       const remaining = row.candidates.filter(candidate => !used.has(candidate.id));
       const nearest = Math.min(...remaining.map(candidate => candidate.gap));
-      // Beyond ±LANE_B_WINDOW_DAYS (the transfer-leg window) only a lone
+      // Beyond ±CAMT_LANE_B_WINDOW_DAYS (the transfer-leg window) only a lone
       // remaining candidate is taken: several stay unassigned (review).
-      const takes = nearest === gap && (gap <= LANE_B_WINDOW_DAYS || remaining.length === 1);
+      const takes = nearest === gap && (gap <= CAMT_LANE_B_WINDOW_DAYS || remaining.length === 1);
       return { row, candidates: takes ? remaining.filter(candidate => candidate.gap === gap) : [] };
     });
     const claims = new Map<number, number>();
@@ -247,7 +243,7 @@ function interAccountQuery(entry: ParsedCamtEntry, context: CamtJournalCoverageC
     .filter(dimension => dimension !== context.dimensionId);
   return otherDimensions.length === 1 ? {
     sourceDim: context.dimensionId, targetDim: otherDimensions[0]!, amount: entry.amount,
-    date: entry.date, maxGapDays: LANE_B_WINDOW_DAYS, transferLegWindow: true, reference: entry.bank_reference ?? null,
+    date: entry.date, maxGapDays: CAMT_LANE_B_WINDOW_DAYS, transferLegWindow: true, reference: entry.bank_reference ?? null,
   } : undefined;
 }
 
@@ -357,7 +353,7 @@ export function classifyCamtJournalCoverage(
         journal.registered !== true
       ) review("camt_journal_conflict", id);
       else if (bankNetCents(journal, context) === undefined) review("camt_journal_inconsistent_amounts", id);
-      else if (Math.abs(toUtcDay(journal.effective_date) - toUtcDay(entry.date)) > IDENTITY_WINDOW_DAYS * 86_400_000) {
+      else if (Math.abs(toUtcDay(journal.effective_date) - toUtcDay(entry.date)) > CAMT_IDENTITY_WINDOW_DAYS * 86_400_000) {
         review("camt_journal_identity_stale", id);
       } else if (!covers(journal)) review("camt_journal_conflict", id);
       else covering.set(id, "identity");
@@ -377,9 +373,9 @@ export function classifyCamtJournalCoverage(
       const journal = context.journalsById.get(resolution.journal_id);
       if (journal && bankNetCents(journal, context) === undefined) review("camt_journal_inconsistent_amounts", resolution.journal_id);
       else if (journal && covers(journal)) {
-        // A journal dated beyond ±LANE_B_WINDOW_DAYS (the transfer-leg window)
+        // A journal dated beyond ±CAMT_LANE_B_WINDOW_DAYS (the transfer-leg window)
         // never proves the row is booked: hold it, neither create nor skip.
-        if (Math.abs(toUtcDay(journal.effective_date) - toUtcDay(entry.date)) > LANE_B_WINDOW_DAYS * 86_400_000) {
+        if (Math.abs(toUtcDay(journal.effective_date) - toUtcDay(entry.date)) > CAMT_LANE_B_WINDOW_DAYS * 86_400_000) {
           review("camt_journal_transfer_leg_review", resolution.journal_id);
         } else covering.set(resolution.journal_id, covering.get(resolution.journal_id) ?? "inter_account");
       } else review("camt_journal_conflict", resolution.journal_id);
@@ -398,7 +394,7 @@ export function classifyCamtJournalCoverage(
     direction: entry.direction === "CRDT" ? "D" : "C",
     date: entry.date,
     excludeJournalIds: new Set([...known, ...(assignment?.journalId !== undefined ? assignment.candidates : [])]),
-  }, { windowDays: POSTING_SCAN_WINDOW_DAYS });
+  }, { windowDays: CAMT_POSTING_SCAN_WINDOW_DAYS });
   for (const id of scan.unverified_journal_ids) review("camt_journal_inconsistent_amounts", id);
   const scanIds = [...new Set(scan.suspects.map((suspect) => suspect.journal_id))].filter(id => {
     // A bare different reference can be a manual edit. Exclude only the
@@ -471,9 +467,9 @@ export function interAccountCoverageIsExclusive(
   const day = toUtcDay(journal.effective_date);
   if (context.statementEntries.some(other => other !== entry && other.direction === entry.direction &&
     (other.currency || "EUR") === (entry.currency || "EUR") && cents(other.amount) === cents(entry.amount) &&
-    Math.abs(toUtcDay(other.date) - day) <= SETTLEMENT_WINDOW_DAYS * 86_400_000)) return false;
-  return day - LANE_B_WINDOW_DAYS * 86_400_000 >= toUtcDay(completeDays.from) &&
-    day + LANE_B_WINDOW_DAYS * 86_400_000 <= toUtcDay(completeDays.to);
+    Math.abs(toUtcDay(other.date) - day) <= CAMT_SETTLEMENT_WINDOW_DAYS * 86_400_000)) return false;
+  return day - CAMT_LANE_B_WINDOW_DAYS * 86_400_000 >= toUtcDay(completeDays.from) &&
+    day + CAMT_LANE_B_WINDOW_DAYS * 86_400_000 <= toUtcDay(completeDays.to);
 }
 
 /**
