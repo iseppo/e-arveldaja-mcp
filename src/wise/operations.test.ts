@@ -99,6 +99,21 @@ describe("WiseOperations", () => {
     expect(result.value.commands).toEqual([]);
     expect(result.value.ownershipReviews).toMatchObject([{ wise_id: "WISE-1", code: "wise_movement_requires_review", reason: expect.stringContaining("0.43 EUR") }]);
   });
+  it.each([
+    ["OUT with blank source amount", ",OUT,", "MyCo,100,EUR", "MyCo,,EUR"],
+    ["IN with blank target amount", ",IN,", "Acme,100,EUR", "Acme,,EUR"],
+  ])("holds a row whose own-side amount is blank instead of creating it (%s)", async (_label, direction, from, to) => {
+    const { operations, api } = setup();
+    const csv = oneRowCsv().replace(",OUT,", direction).replace(from, to);
+    const input = baseInput(inline(csv));
+    const result = await operations.prepare(input);
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.commands).toEqual([]);
+    expect(result.value.ownershipReviews).toMatchObject([{ wise_id: "WISE-1", code: "wise_movement_requires_review" }]);
+    const executed = await operations.execute({ ...input, planHandle: result.value.planHandle, approvedCommandDigest: result.value.approvedCommandDigest });
+    if (executed.ok) expect(executed.value.created).toEqual([]);
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
   it("reports an imported transfer that now appears refunded, including stored fee legs", async () => {
     const { operations, api } = setup();
     api.transactions.listAll.mockResolvedValue(["WISE-1", "FEE:WISE-1:EUR", "WISE-11"].map((id, i) => ({
