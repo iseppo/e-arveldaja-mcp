@@ -26,15 +26,26 @@
  * keep that output local). --write saves replay-out/<case>.json and
  * replay-out/descriptions.json into the entry.
  *
- * Exit code 1 when, for any case: a case is not an explicit dry run; a payload
- * fails its shape check; the replay differs from the capture or from the
- * recorded evidence; captured/ or a declared recorded file is missing; a GET
- * missed the snapshot; the capture saw a response change; a non-GET to the RIK
- * API was attempted; or a replay hold carries a false_hold label without an
- * owner note. A false_hold label WITH an owner note is a known open item: it is
- * listed, not failed. --acceptance also requires every case to declare
- * recorded evidence and fails when the corpus is absent. Without a corpus and
- * without --acceptance it prints "corpus not present, skipped".
+ * Exit code 1 when, for any case: a case is not an explicit dry run (CAMT
+ * cases also need detail "full"); a payload fails its shape check; the replay,
+ * the capture or the recorded evidence is a tool error (an error is failed
+ * evidence, never a match; expected-error behaviour belongs in unit tests, not
+ * in replay cases); the replay differs from the capture or from the recorded
+ * evidence; captured/ or a declared recorded file is missing; a GET missed the
+ * snapshot; the capture saw a response change; a non-GET other than the
+ * server's own EMTA identity lookup was refused during capture (meta.json) or
+ * replay; or a replay hold carries a false_hold label without an owner note.
+ * A corpus date with cases.json but no snapshot.json also fails.
+ *
+ * False-hold policy (owner decision 2026-12-15, docs/review-threat-model.md):
+ * a false_hold label WITH an owner note is an accepted, known open item. It is
+ * listed with its note, not failed: the row is held fail-closed, nothing is
+ * booked twice. The 8 Seppo AI cross_source_ambiguous rows are such items.
+ *
+ * --acceptance also requires every case to declare recorded evidence, a
+ * non-empty case set for every company in scripts/replay/acceptance.json (or
+ * the --company given), and fails when the corpus is absent. Without a corpus
+ * and without --acceptance it prints "corpus not present, skipped".
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
@@ -42,16 +53,25 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertDryRunCases, assertNormalisedTools, diffCounts, diffDecisions, holdsByCode, normalizeDecisions, payloadProblems, type Decisions } from "./decisions.js";
 import {
-  assertCaseIds, assertWritableOutputs, corpusEntries, corpusRoot, entryRoot, readJson, resolveArgs, snapshotDescriptions, writePrivateJson,
+  assertCaseIds, assertWritableOutputs, corpusEntries, corpusRoot, entriesWithoutSnapshot, entryRoot, readJson, requiredCompanies, resolveArgs,
+  snapshotDescriptions, writePrivateJson,
   type CaptureMeta, type CasesFile, type Label, type ReplayCase,
 } from "./corpus.js";
 import { installFixedClock, SnapshotHttpClient, type Snapshot } from "./snapshot-client.js";
 import { prepareEnvironment, removeWorkDir, seedRulesFiles, startSession, type LocalStateSeed, type ReplaySession } from "./session.js";
 
 const SYNTHETIC_CONFIG = { apiKeyId: "replay-key", apiPublicValue: "replay-public", apiPassword: "replay-secret", baseUrl: "https://rmp-api.rik.ee/v1" };
-const RIK_HOST = new URL(SYNTHETIC_CONFIG.baseUrl).host;
+/** The server's own company-identity lookup (EMTA POST): refused, and not a booking write. */
+const IDENTITY_LOOKUP_HOST = "apps.emta.ee";
 
-interface Options {
+/** Refused non-GET attempts ("METHOD URL") other than the identity lookup: attempted writes. */
+export function refusedWrites(refused: readonly string[]): string[] {
+  return refused.filter(line => {
+    try { return new URL(line.slice(line.indexOf(" ") + 1)).host !== IDENTITY_LOOKUP_HOST; } catch { return true; }
+  });
+}
+
+export interface Options {
   rows: boolean;
   write: boolean;
   descriptions: boolean;
@@ -94,13 +114,11 @@ async function savedDecisions(replayCase: ReplayCase, path: string): Promise<Dec
   if (!existsSync(path)) return "missing";
   const { desandboxAllStrings } = await import("../../src/external-text-renderer.js");
   const saved = desandboxAllStrings(readJson<{ isError?: boolean; result?: unknown; payload?: unknown }>(path));
-  const isError = saved.isError === true;
   const payload = "payload" in saved ? saved.payload : saved.result;
-  if (!isError) {
-    const problems = payloadProblems(replayCase.tool, payload);
-    if (problems.length) return `shape: ${problems.join("; ")}`;
-  }
-  return normalizeDecisions(replayCase.tool, modeOf(replayCase), isError, payload);
+  if (saved.isError === true) return "is a tool error result (failed evidence)";
+  const problems = payloadProblems(replayCase.tool, payload);
+  if (problems.length) return `shape: ${problems.join("; ")}`;
+  return normalizeDecisions(replayCase.tool, modeOf(replayCase), false, payload);
 }
 
 interface CaseOutcome {
@@ -108,7 +126,7 @@ interface CaseOutcome {
   equal: boolean | null;
 }
 
-async function runEntry(entry: string, options: Options): Promise<number> {
+export async function runEntry(entry: string, options: Options): Promise<number> {
   const cases = readJson<CasesFile>(join(entry, "cases.json"));
   assertNormalisedTools(cases.cases);
   assertDryRunCases(cases.cases);
@@ -121,6 +139,7 @@ async function runEntry(entry: string, options: Options): Promise<number> {
   const name = `${basename(dirname(entry))}/${basename(entry)}`;
   if (options.write) {
     assertWritableOutputs(entryRoot(entry), [...cases.cases.map(item => join(outDir, `${item.id}.json`)), join(outDir, "descriptions.json")]);
+    mkdirSync(outDir, { recursive: true, mode: 0o700 });
   }
 
   // Local state captured with --state: the same files, and the synthetic credential mapped to the same company.
@@ -141,6 +160,8 @@ async function runEntry(entry: string, options: Options): Promise<number> {
   let restoreClock: (() => void) | null = null;
   let session: ReplaySession | null = null;
   const failures: string[] = [];
+  if (options.acceptance && cases.cases.length === 0) failures.push("no cases (acceptance requires a non-empty case set)");
+  if (cases.company !== basename(dirname(entry))) failures.push(`cases.json names company ${JSON.stringify(cases.company)}, not its directory`);
   const outcomes: CaseOutcome[] = [];
   const holdRows: string[] = [];
   const knownOpen = new Map<string, { label: Label; count: number }>();
@@ -154,7 +175,8 @@ async function runEntry(entry: string, options: Options): Promise<number> {
       restoreClock = installFixedClock(meta.case_clocks[replayCase.id] ?? meta.captured_at);
       const result = await session.call(replayCase.tool, resolveArgs(replayCase.args, inputsDir));
       const mode = modeOf(replayCase);
-      if (!result.isError) {
+      if (result.isError) failures.push(`${replayCase.id}: replay answered with a tool error (failed evidence)`);
+      else {
         const problems = payloadProblems(replayCase.tool, result.payload);
         if (problems.length) failures.push(`${replayCase.id}: replay payload shape: ${problems.join("; ")}`);
       }
@@ -241,19 +263,17 @@ async function runEntry(entry: string, options: Options): Promise<number> {
     `${options.rows && missPaths.length ? ` (${missPaths.join(", ")})` : ""}; ` +
     `non-GET attempts refused: ${client.refused.length}${refusedHosts.length ? ` (hosts: ${refusedHosts.join(", ")})` : ""}.`);
   const descriptions = snapshotDescriptions(snapshot);
-  if (options.write) {
-    mkdirSync(outDir, { recursive: true, mode: 0o700 });
-    writePrivateJson(join(outDir, "descriptions.json"), descriptions);
-  }
+  if (options.write) writePrivateJson(join(outDir, "descriptions.json"), descriptions);
   console.log(`Stored transaction descriptions: ${descriptions.length}${options.write ? " (written to replay-out/descriptions.json)" : ""}.`);
   if (options.descriptions) for (const row of descriptions) console.log(JSON.stringify(row));
 
   if (client.misses.length) failures.push(`${client.misses.length} GET miss(es)`);
   if (meta.changed_during_capture.length) failures.push(`${meta.changed_during_capture.length} response(s) changed during capture`);
-  // A refused non-GET to the RIK API means a dry run tried to write: always a failure.
-  // The server's own company-identity lookup (EMTA POST) is refused too; it is not a booking write.
-  const writes = client.refused.filter(line => new URL(line.slice(line.indexOf(" ") + 1)).host === RIK_HOST);
-  if (writes.length) failures.push(`${writes.length} non-GET request(s) to the RIK API`);
+  // A refused non-GET means a dry run tried to write: always a failure, at capture and at replay.
+  const replayWrites = refusedWrites(client.refused);
+  if (replayWrites.length) failures.push(`${replayWrites.length} non-GET request(s) refused during replay`);
+  const captureWrites = refusedWrites(meta.refused_before_sending ?? []);
+  if (captureWrites.length) failures.push(`${captureWrites.length} non-GET request(s) refused during capture (meta.json)`);
   const equalOf = (list: CaseOutcome[]) => `${list.filter(item => item.equal === true).length}/${list.length}`;
   console.log(`\nSummary ${name}: row-equal vs recorded ${equalOf(rowEvidence)}; counts-only equal ${equalOf(countsOnly)}; ` +
     `known open labels ${[...knownOpen.values()].reduce((sum, item) => sum + item.count, 0)} row(s); result ${failures.length ? "FAIL" : "PASS"}`);
@@ -273,8 +293,16 @@ async function main(): Promise<void> {
   }
   const root = corpusRoot(argv);
   const companyFlag = argv.indexOf("--company");
-  const entries = root ? corpusEntries(root, companyFlag >= 0 ? argv[companyFlag + 1] : undefined, argv.includes("--all-dates")) : [];
-  if (entries.length === 0) {
+  const company = companyFlag >= 0 ? argv[companyFlag + 1] : undefined;
+  const entries = root ? corpusEntries(root, company, argv.includes("--all-dates")) : [];
+  const problems: string[] = [];
+  if (root) for (const date of entriesWithoutSnapshot(root, company)) problems.push(`${date}: cases.json without snapshot.json`);
+  if (root && options.acceptance) {
+    for (const required of company ? [company] : requiredCompanies()) {
+      if (!entries.some(entry => basename(dirname(entry)) === required)) problems.push(`required company ${required}: no corpus entry`);
+    }
+  }
+  if (entries.length === 0 && problems.length === 0) {
     if (options.acceptance) {
       console.log("corpus not present: --acceptance requires it");
       process.exitCode = 1;
@@ -283,7 +311,8 @@ async function main(): Promise<void> {
     }
     return;
   }
-  let status = 0;
+  let status = problems.length ? 1 : 0;
+  for (const problem of problems) console.log(`FAIL ${problem}`);
   const flags = (["rows", "write", "descriptions", "acceptance"] as const).filter(flag => options[flag]).map(flag => `--${flag}`);
   // One process per entry: API caches are process-wide and keyed by connection index.
   for (const entry of entries) {

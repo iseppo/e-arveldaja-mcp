@@ -62,20 +62,41 @@ the corpus unless given `--write` (which writes only to `replay-out/`), and
 prints codes and counts unless given `--rows`. Capture and `--write` refuse a
 corpus root inside a git working tree unless git ignores it, symlinked
 destinations, case ids with path components and colliding output names, all
-before the first file is written.
+before the first file is written. Each output path is checked on its own, with
+git run from its nearest existing directory. Only "not a git repository" with
+no `.git` above, or "git-ignored", is accepted. A missing git binary or any
+other git answer refuses.
 
 Every case must be an explicit dry run (`process_camt053` needs
-`mode: "dry_run"`). The run compares each case row by row (source row,
-matched transaction and journal ids, the intended action and kept leg) with
-the capture (`captured/`, re-normalised) and with the recorded evidence, and
-reports counts-only evidence (inbox summaries) separately from row evidence.
-It exits non-zero on any difference, a payload that fails its shape check, a
-missing capture or recorded file, a GET miss, a response that changed during
-capture, a write attempt, or a `false_hold` label without an owner note. A
-`false_hold` label with an owner note in `labels.json` is a known open item:
-the run lists it with the note and does not fail. Use `--acceptance` for a
-merge gate: it also needs recorded evidence for every case and fails when the
-corpus is absent instead of printing "corpus not present, skipped".
+`mode: "dry_run"`). CAMT cases also need `detail: "full"`, because the compact
+envelope drops the journal ids of skipped rows. The run compares each case
+row by row (source row, matched transaction and journal ids, the cash side,
+client and stored text of a CAMT create, the dimensions and allocations of a
+Wise confirmation, the intended action and kept leg) with the capture
+(`captured/`, re-normalised) and with the recorded evidence. It reports
+counts-only evidence (inbox summaries) separately from row evidence. The hold
+count is the length of the tool's review list, which must agree with each
+summary counter. It exits non-zero on any difference, a payload that fails
+its shape check, a tool error in the replay, capture or recorded evidence
+(expected-error behaviour belongs in unit tests, not replay cases), a missing
+capture or recorded file, a GET miss, a response that changed during capture,
+a refused write at capture (`meta.json`) or replay (any non-GET except the
+server's EMTA identity lookup), a corpus date with `cases.json` but no
+`snapshot.json`, or a `false_hold` label without an owner note.
+
+False-hold policy (owner decision, 2026-12-15): a `false_hold` label with an
+owner note in `labels.json` is an accepted, known open item. The run lists it
+with the note and does not fail. A false hold keeps the row out of the
+ledger (fail-closed), so nothing is booked twice. The 8 Seppo AI
+`camt_held_row:cross_source_ambiguous` rows in `camt-1101-1210` are accepted
+on this basis. This supersedes the round-one plan's rule that a false hold
+fails until fixed. A `false_hold` label without a note still fails.
+
+Use `--acceptance` for a merge gate. It also needs recorded evidence for every
+case and a non-empty case set for every company in
+`scripts/replay/acceptance.json` (`ai`, `oy`), or for the `--company` given.
+It fails when the corpus is absent instead of printing "corpus not present,
+skipped".
 
 Follow-on: the capture's GET-only client (`GetOnlyRecordingFetch`) duplicates
 `GetOnlyHttpClient` in `src/lightyear/rebuild.ts`; merge them later.

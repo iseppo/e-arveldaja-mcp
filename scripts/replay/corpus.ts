@@ -25,8 +25,9 @@
  * from its summary (`counts`).
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Snapshot } from "./snapshot-client.js";
 
 export interface RecordedEvidence {
@@ -111,10 +112,10 @@ export function assertCaseIds(cases: ReadonlyArray<{ id: string }>): void {
   }
 }
 
-/** The nearest existing ancestor of `path` (itself when it exists). */
-function existingAncestor(path: string): string {
+/** The nearest existing directory at or above `path` (git cannot run from a file). */
+function existingDirectory(path: string): string {
   let current = path;
-  while (!existsSync(current)) {
+  while (!existsSync(current) || !statSync(current).isDirectory()) {
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
@@ -122,21 +123,43 @@ function existingAncestor(path: string): string {
   return current;
 }
 
+/** True when `dir` or an ancestor has a `.git` entry (directory, worktree file or link). */
+function hasGitAncestor(dir: string): boolean {
+  for (let current = dir; ; current = dirname(current)) {
+    if (existsSync(join(current, ".git")) || isDanglingLink(join(current, ".git"))) return true;
+    if (dirname(current) === current) return false;
+  }
+}
+
 /**
  * Throws unless `path` is private to this machine: outside every git working
  * tree, or inside one at a path git reports as ignored (`git check-ignore`; a
- * tracked file is never reported ignored).
+ * tracked file is never reported ignored). Git runs from the nearest existing
+ * directory. Only two answers accept: git says "not a git repository" and no
+ * ancestor has a .git entry, or git check-ignore says ignored. Anything
+ * inconclusive (git missing, another exit status, a spawn error) refuses.
  */
 export function assertGitPrivate(path: string): void {
   // Resolve links in the existing part, so the path is checked in the tree that really holds it.
-  const anchor = existingAncestor(resolve(path));
-  const real = join(realpathSync(anchor), relative(anchor, resolve(path)));
-  const top = spawnSync("git", ["-C", realpathSync(anchor), "rev-parse", "--show-toplevel"], { encoding: "utf8" });
-  if (top.status !== 0) return;
-  const ignored = spawnSync("git", ["-C", top.stdout.trim(), "check-ignore", "-q", "--", real], { encoding: "utf8" });
-  if (ignored.status !== 0) {
-    throw new Error(`${path} is inside the git working tree ${top.stdout.trim()} and not git-ignored: the replay corpus holds real data and must stay out of git.`);
+  const target = resolve(path);
+  const anchor = realpathSync(existingDirectory(target));
+  const real = join(anchor, relative(existingDirectory(target), target));
+  // No GIT_DIR / GIT_WORK_TREE from the caller's environment; C locale for the message match.
+  const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, GIT_INDEX_FILE: _index, ...env } = process.env;
+  const git = (args: string[]) => spawnSync("git", args, { encoding: "utf8", env: { ...env, LC_ALL: "C", LANGUAGE: "C" } });
+  const refuse = (why: string) => new Error(`${path}: ${why}; the replay corpus holds real data and must provably stay out of git.`);
+  const top = git(["-C", anchor, "rev-parse", "--show-toplevel"]);
+  if (top.error || top.status === null) throw refuse("git could not be run, so git privacy is unknown");
+  if (top.status !== 0) {
+    if (top.status === 128 && /not a git repository/.test(top.stderr) && !hasGitAncestor(anchor)) return;
+    throw refuse(`git rev-parse exited ${top.status}, so git privacy is unknown`);
   }
+  const root = top.stdout.trim();
+  if (!root) throw refuse("git reported no working tree root");
+  const ignored = git(["-C", root, "check-ignore", "-q", "--", real]);
+  if (ignored.status === 0) return;
+  if (ignored.status === 1) throw refuse(`inside the git working tree ${root} and not git-ignored`);
+  throw refuse(`git check-ignore exited ${String(ignored.status)}, so git privacy is unknown`);
 }
 
 /** Throws when `root` or any existing component between `root` and `path` is a symlink. */
@@ -205,6 +228,30 @@ export function corpusEntries(root: string, company?: string, all = false): stri
     for (const date of all ? dates : dates.slice(-1)) entries.push(join(companyDir, date));
   }
   return entries;
+}
+
+/** `<company>/<date>` directories with a cases.json but no snapshot.json (a capture that never finished). */
+export function entriesWithoutSnapshot(root: string, company?: string): string[] {
+  const missing: string[] = [];
+  for (const name of readdirSync(root).sort()) {
+    if (company && name !== company) continue;
+    const companyDir = join(root, name);
+    if (!statSync(companyDir).isDirectory()) continue;
+    for (const date of readdirSync(companyDir).sort()) {
+      if (existsSync(join(companyDir, date, "cases.json")) && !existsSync(join(companyDir, date, "snapshot.json"))) missing.push(`${name}/${date}`);
+    }
+  }
+  return missing;
+}
+
+/** Companies whose newest entry an --acceptance run requires (scripts/replay/acceptance.json). */
+export function requiredCompanies(): string[] {
+  const inventory = readJson<{ required_companies?: unknown }>(fileURLToPath(new URL("./acceptance.json", import.meta.url)));
+  const companies = inventory.required_companies;
+  if (!Array.isArray(companies) || companies.length === 0 || !companies.every(name => typeof name === "string" && name)) {
+    throw new Error("scripts/replay/acceptance.json: required_companies must be a non-empty list of company directory names.");
+  }
+  return companies as string[];
 }
 
 /** Transaction descriptions in the snapshot, one per transaction id. */

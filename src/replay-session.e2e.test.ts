@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SnapshotHttpClient, type Snapshot } from "../scripts/replay/snapshot-client.js";
 import { prepareEnvironment, removeWorkDir, startSession, type ReplaySession } from "../scripts/replay/session.js";
+import { runEntry } from "../scripts/replay/run.js";
 
 // Synthetic only: no real company data.
 const CONFIG = { apiKeyId: "replay-key", apiPublicValue: "replay-public", apiPassword: "replay-secret", baseUrl: "https://rmp-api.rik.ee/v1" };
@@ -52,5 +53,28 @@ describe("replay session end to end", () => {
     expect(result.isError).toBe(true);
     expect(client.refused).toEqual(["PATCH https://rmp-api.rik.ee/v1/invoice_info"]);
     expect(realFetch).not.toHaveBeenCalled();
+  });
+
+  it("--write creates replay-out before the first case output (no ENOENT)", async () => {
+    const corpus = mkdtempSync(join(tmpdir(), "replay-e2e-corpus-"));
+    inputsDir = corpus;
+    const entry = join(corpus, "acme", "2026-12-15");
+    mkdirSync(entry, { recursive: true });
+    const write = (name: string, value: unknown) => writeFileSync(join(entry, name), JSON.stringify(value));
+    write("cases.json", { company: "acme", cases: [{ id: "exact-dry", tool: "reconcile_bank_transactions", args: { mode: "dry_run_auto_confirm" } }] });
+    write("snapshot.json", SNAPSHOT);
+    write("meta.json", {
+      captured_at: SNAPSHOT.captured_at, finished_at: SNAPSHOT.captured_at, request_count: 0, snapshot_entries: 2,
+      refused_before_sending: [], changed_during_capture: [], case_clocks: {},
+    });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      // The synthetic entry has no capture, so the run fails; it must still get as far as writing.
+      await expect(runEntry(entry, { rows: false, write: true, descriptions: false, acceptance: false })).resolves.toBe(1);
+    } finally {
+      log.mockRestore();
+    }
+    expect(existsSync(join(entry, "replay-out", "exact-dry.json"))).toBe(true);
+    expect(existsSync(join(entry, "replay-out", "descriptions.json"))).toBe(true);
   });
 });

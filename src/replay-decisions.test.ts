@@ -1,18 +1,23 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   assertDryRunCases,
+  diffCounts,
   diffDecisions,
   dryRunProblem,
   normalizeDecisions,
   payloadProblems,
 } from "../scripts/replay/decisions.js";
 import { assertCaseIds, assertGitPrivate, assertNoSymlinks, assertWritableOutputs, resolveArgs } from "../scripts/replay/corpus.js";
-import { renderCamtImportPayload, renderCamtImportSlim, type CamtImportRenderData } from "./camt/presenter.js";
-import type { CamtImportProjection, CamtSkippedRow } from "./camt/types.js";
+import { refusedWrites } from "../scripts/replay/run.js";
+import { camtResultRow, renderCamtImportPayload, renderCamtImportSlim, type CamtImportRenderData } from "./camt/presenter.js";
+import type { CamtCreateDescriptor, CamtImportProjection, CamtSkippedRow } from "./camt/types.js";
+import { projectWiseCommand } from "./wise/command-presentation.js";
+import type { WiseImportCommand } from "./wise/types.js";
 import { summarizeWiseSkippedEntries } from "./wise/preflight.js";
 import { buildInterAccountPayload, renderExactMatchPayload } from "./banking/reconciliation/presenter.js";
 import type { ExactMatchProjection, InterAccountMatchResult, SkippedAlreadyHandledRow } from "./banking/reconciliation/types.js";
@@ -51,24 +56,35 @@ const duplicateOf = (id: number): CamtSkippedRow => ({
   date: "2026-01-02", amount: 12, bank_reference: "AB", duplicate_transaction_ids: [id], reason: "Existing transaction matched by bank reference",
 });
 
-function camtBoth(skipped: CamtSkippedRow[]) {
-  const data = camtData(skipped);
-  return {
-    full: normalizeDecisions("process_camt053", "dry_run", false, wire({ delegated_tool: "import_camt053", result: renderCamtImportPayload({ ...data, mode: "DRY_RUN" }) })),
-    slim: normalizeDecisions("process_camt053", "dry_run", false, wire({ delegated_tool: "import_camt053", result: renderCamtImportSlim({ ...data, mode: "DRY_RUN" }) })),
-  };
+/** The full CAMT envelope as the replay session sees it, shape-checked, and its decisions. */
+function camtFull(data: CamtImportRenderData) {
+  const payload = wire({ delegated_tool: "import_camt053", result: renderCamtImportPayload({ ...data, mode: "DRY_RUN" }) });
+  expect(payloadProblems("process_camt053", payload)).toEqual([]);
+  return normalizeDecisions("process_camt053", "dry_run", false, payload);
 }
 
+const camtFullOf = (skipped: CamtSkippedRow[]) => camtFull(camtData(skipped));
+
 describe("CAMT decisions keep the duplicate and journal ids (M2)", () => {
-  it("a skip matched to transaction 7 instead of 8 is a row difference, in the full and the slim envelope", () => {
-    const seven = camtBoth([duplicateOf(7)]);
-    const eight = camtBoth([duplicateOf(8)]);
-    for (const envelope of ["full", "slim"] as const) {
-      expect(seven[envelope].counts).toEqual({ create: 0, skip: 1, hold: 0 });
-      expect(seven[envelope].skips).toHaveLength(1);
-      expect(seven[envelope].skips[0]).toContain("2026-01-02 12 AB :: duplicate dup=[7]");
-      expect(diffDecisions(seven[envelope], eight[envelope])).toEqual(expect.arrayContaining([expect.stringMatching(/^- skip .*dup=\[7\]/), expect.stringMatching(/^\+ skip .*dup=\[8\]/)]));
-    }
+  it("a skip matched to transaction 7 instead of 8 is a row difference", () => {
+    const seven = camtFullOf([duplicateOf(7)]);
+    const eight = camtFullOf([duplicateOf(8)]);
+    expect(seven.counts).toEqual({ create: 0, skip: 1, hold: 0 });
+    expect(seven.skips).toHaveLength(1);
+    expect(seven.skips[0]).toContain("2026-01-02 12 AB :: duplicate dup=[7]");
+    expect(diffDecisions(seven, eight)).toEqual(expect.arrayContaining([expect.stringMatching(/^- skip .*dup=\[7\]/), expect.stringMatching(/^\+ skip .*dup=\[8\]/)]));
+  });
+
+  it("the compact envelope, which drops a proven journal match, fails the shape check and its case is refused", () => {
+    const matched = { ...duplicateOf(7), journal_ids: [7] };
+    const slim = wire({ delegated_tool: "import_camt053", result: renderCamtImportSlim({ ...camtData([matched]), mode: "DRY_RUN" }) });
+    expect(payloadProblems("process_camt053", slim)).toEqual([expect.stringMatching(/execution\.skipped missing.*detail="full"/)]);
+    expect(dryRunProblem("process_camt053", { mode: "dry_run" })).toMatch(/detail must be "full"/);
+    expect(dryRunProblem("import_camt053", { detail: "compact" })).toMatch(/detail must be "full"/);
+    // Full detail keeps the journal id: journal 7 → 8 is a difference.
+    const before = camtFullOf([matched]);
+    const after = camtFullOf([{ ...matched, journal_ids: [8] }]);
+    expect(diffDecisions(before, after)).toEqual(expect.arrayContaining([expect.stringMatching(/^- skip .*journals=\[7\]/)]));
   });
 
   it("a journal review against journal 70 instead of 71 differs in the skip and the hold", () => {
@@ -76,14 +92,63 @@ describe("CAMT decisions keep the duplicate and journal ids (M2)", () => {
       date: "2026-01-02", amount: 12, bank_reference: "AB", duplicate_transaction_ids: [], reason: "Existing journal may book this",
       review_code: "camt_journal_posting_review", review_note: "Check the journal", journal_ids: [journal],
     });
-    const before = camtBoth([review(70)]);
-    const after = camtBoth([review(71)]);
-    for (const envelope of ["full", "slim"] as const) {
-      expect(before[envelope].holds).toEqual([{ row: "2026-01-02 12 AB", code: "camt_journal_review:camt_journal_posting_review", detail: "journals=[70]" }]);
-      const diff = diffDecisions(before[envelope], after[envelope]);
-      expect(diff).toContain("- hold 2026-01-02 12 AB [camt_journal_review:camt_journal_posting_review] journals=[70]");
-      expect(diff.some(line => line.startsWith("+ skip") && line.includes("journals=[71]"))).toBe(true);
-    }
+    const before = camtFullOf([review(70)]);
+    const after = camtFullOf([review(71)]);
+    expect(before.holds).toEqual([{ row: "2026-01-02 12 AB", code: "camt_journal_review:camt_journal_posting_review", detail: "journals=[70]" }]);
+    const diff = diffDecisions(before, after);
+    expect(diff).toContain("- hold 2026-01-02 12 AB [camt_journal_review:camt_journal_posting_review] journals=[70]");
+    expect(diff.some(line => line.startsWith("+ skip") && line.includes("journals=[71]"))).toBe(true);
+  });
+});
+
+describe("CAMT creates compare what the executor writes (M2, Astra round 2)", () => {
+  type Change = { direction?: "CRDT" | "DBIT"; clients_id?: number; stored?: string };
+  function create({ direction = "DBIT", clients_id = 1, stored }: Change) {
+    const descriptor = {
+      entry: { date: "2026-01-02", amount: 12, currency: "EUR", direction, description: "Payment for goods", counterparty_name: "Supplier OÜ", bank_reference: "AB", reference_number: undefined },
+      clientResolution: { clients_id, match_type: "exact" },
+      storedDescription: stored ?? "Payment for goods",
+    } as unknown as CamtCreateDescriptor;
+    const data = camtData([]);
+    return camtFull({ ...data, results: [camtResultRow(descriptor, "would_create")], createdCount: 1 });
+  }
+
+  it("a DBIT payment turned into a CRDT receipt differs", () => {
+    const debit = create({ direction: "DBIT" });
+    expect(debit.creates).toHaveLength(1);
+    expect(debit.creates[0]).toContain("type=C source_direction=DBIT");
+    expect(diffDecisions(debit, create({ direction: "CRDT" })).length).toBe(2);
+  });
+
+  it("client 1 → 2 and a changed stored description differ", () => {
+    const base = create({});
+    expect(diffDecisions(base, create({ clients_id: 2 })).length).toBe(2);
+    expect(diffDecisions(base, create({ stored: "Payment for goods (changed)" })).length).toBe(2);
+  });
+});
+
+describe("Wise confirmations compare allocations and the counterparty dimension (M2, Astra round 2)", () => {
+  function interAccount(dimension: number) {
+    const command = {
+      version: 4, action: "inter_account", row_index: 0, row_key: "row:0:inter_account", identity_hash: "h", wise_id: "TRANSFER-1",
+      date: "2026-01-02", transaction_type: "C", source_direction: "OUT", booked_amount: 50, booked_currency: "EUR",
+      source_amount: 50, source_currency: "EUR", target_amount: 50, target_currency: "EUR", exchange_rate: 1, exchange_rate_orientation: "source_to_target",
+      wise_dimension_id: 5, depends_on: [], counterpart_dimension_id: dimension, flow_source_dimension_id: 5, flow_target_dimension_id: dimension,
+      posting_account_id: 1020, posting_dimension_id: dimension, ownership_basis: "own_iban", client_update: null,
+      confirmation_distribution: [{ related_table: "accounts", related_id: 1020, related_sub_id: dimension, amount: 50 }],
+    } as unknown as WiseImportCommand;
+    const summary = { created: 1, skipped: 0, needs_review: 0, error_count: 0 };
+    const payload = wire({ mode: "DRY_RUN", summary, skipped_details: [], results: [],
+      execution: { mode: "DRY_RUN", summary, results: [], skipped: [], errors: [], needs_review: [], commands: [projectWiseCommand(command)] } });
+    expect(payloadProblems("import_wise_transactions", payload)).toEqual([]);
+    return normalizeDecisions("import_wise_transactions", undefined, false, payload);
+  }
+
+  it("dimension 8 → 9 (counterparty, flow target, posting dimension, allocation sub id) differs", () => {
+    const eight = interAccount(8);
+    expect(eight.creates[0]).toContain("allocate=related_table=accounts related_id=1020 related_sub_id=8 amount=50");
+    expect(eight.creates[0]).toContain("counterpart_dimension_id=8 flow_source_dimension_id=5 flow_target_dimension_id=8");
+    expect(diffDecisions(eight, interAccount(9)).length).toBe(2);
   });
 });
 
@@ -214,7 +279,7 @@ describe("cases must be explicit dry runs and payloads must have the dry-run sha
   it("refuses a process_camt053 case without mode, and any execute", () => {
     expect(dryRunProblem("process_camt053", {})).toMatch(/dry_run/);
     expect(dryRunProblem("process_camt053", { mode: "execute" })).toMatch(/dry_run/);
-    expect(dryRunProblem("process_camt053", { mode: "dry_run" })).toBeNull();
+    expect(dryRunProblem("process_camt053", { mode: "dry_run", detail: "full" })).toBeNull();
     expect(dryRunProblem("reconcile_bank_transactions", {})).toMatch(/must be/);
     expect(dryRunProblem("reconcile_bank_transactions", { mode: "execute_auto_confirm" })).toMatch(/must be/);
     expect(dryRunProblem("import_wise_transactions", { execute: true })).toMatch(/execute/);
@@ -228,6 +293,33 @@ describe("cases must be explicit dry runs and payloads must have the dry-run sha
     expect(payloadProblems("process_camt053", executed)).toContain("mode is \"EXECUTED\", not DRY_RUN");
     const dry = wire({ delegated_tool: "import_camt053", result: renderCamtImportPayload({ ...camtData([duplicateOf(7)]), mode: "DRY_RUN" }) });
     expect(payloadProblems("process_camt053", dry)).toEqual([]);
+  });
+
+  it("an error answer is never equal to recorded counts", () => {
+    const error = normalizeDecisions("process_camt053", "dry_run", true, { error_code: "file_input_unavailable" });
+    const zeros = { counts: { create: 0, skip: 0, hold: 0 }, creates: [], skips: [], holds: [] };
+    expect(diffCounts(zeros, error)).toEqual(["error: none → file_input_unavailable"]);
+    expect(diffDecisions(zeros, error)).toEqual(["error: none → file_input_unavailable"]);
+  });
+
+  it("a CAMT allocation_unverified review counts as a hold, so recorded zero holds differ", () => {
+    const unverified = camtFullOf([{ ...duplicateOf(7), allocation_unverified: true }]);
+    expect(unverified.counts).toEqual({ create: 0, skip: 1, hold: 1 });
+    expect(unverified.holds).toEqual([expect.objectContaining({ code: "camt_allocation_unverified" })]);
+    expect(diffCounts({ counts: { create: 0, skip: 1, hold: 0 }, creates: [], skips: [], holds: [] }, unverified)).toEqual(["count hold: 0 → 1"]);
+  });
+
+  it("a review list that disagrees with its summary category fails the shape check", () => {
+    const payload = wire({ delegated_tool: "import_camt053", result: renderCamtImportPayload({ ...camtData([duplicateOf(7)]), mode: "DRY_RUN" }) }) as {
+      result: { summary: Record<string, number> };
+    };
+    payload.result.summary.journal_review_count = 1;
+    expect(payloadProblems("process_camt053", payload)).toEqual([expect.stringMatching(/journal_review_count 1 ≠ 0 listed reviews/)]);
+  });
+
+  it("a refused non-GET is an attempted write unless it is the EMTA identity lookup", () => {
+    expect(refusedWrites(["POST https://apps.emta.ee/saqu/public/kmkrnr/query"])).toEqual([]);
+    expect(refusedWrites(["PATCH https://rmp-api.rik.ee/v1/transactions/1", "POST https://example.test/x", "garbage"])).toHaveLength(3);
   });
 });
 
@@ -250,6 +342,34 @@ describe("corpus output paths (M1)", () => {
     expect(() => assertGitPrivate(join(repo, "testdata", "replay", "acme", "2026-12-15"))).toThrow(/not git-ignored/);
     expect(() => assertGitPrivate(join(repo, "node_modules", "replay-probe"))).not.toThrow();
     expect(() => assertGitPrivate(join(scratch, "corpus"))).not.toThrow();
+  });
+
+  it("rejects an existing tracked file (git runs from its directory, not the file)", () => {
+    expect(() => assertGitPrivate(join(repo, "package.json"))).toThrow(/not git-ignored/);
+  });
+
+  it("refuses when git cannot be run: privacy unknown is a refusal", () => {
+    const path = process.env.PATH;
+    process.env.PATH = join(scratch, "no-git-here");
+    try {
+      expect(() => assertGitPrivate(join(repo, "testdata", "replay", "acme"))).toThrow(/git could not be run/);
+      expect(() => assertGitPrivate(join(scratch, "corpus"))).toThrow(/git could not be run/);
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
+  it("checks each output in a corpus root that contains a company checkout", () => {
+    const root = join(scratch, "checkout-corpus");
+    const company = join(root, "acme");
+    mkdirSync(join(company, "2026-12-15"), { recursive: true });
+    expect(spawnSync("git", ["init", "-q", company]).status).toBe(0);
+    writeFileSync(join(company, "2026-12-15", "snapshot.json"), "{}");
+    writeFileSync(join(company, ".gitignore"), "/2026-12-15/expected/\n");
+    // Existing visible file, new visible file: refused. An ignored path inside the checkout: accepted.
+    expect(() => assertWritableOutputs(root, [join(company, "2026-12-15", "snapshot.json")])).toThrow(/not git-ignored/);
+    expect(() => assertWritableOutputs(root, [join(company, "2026-12-15", "meta.json")])).toThrow(/not git-ignored/);
+    expect(() => assertWritableOutputs(root, [join(company, "2026-12-15", "expected", "a.json")])).not.toThrow();
   });
 
   it("rejects symlinked destinations and colliding outputs", () => {

@@ -45,7 +45,8 @@ function fields(row: Obj, names: string[]): string {
   return names.flatMap(name => {
     const value = row[name];
     if (value === undefined || value === null || value === "") return [];
-    return [`${name}=${Array.isArray(value) ? ids(value) : isObj(value) ? JSON.stringify(value) : str(value)}`];
+    const list = Array.isArray(value) && !value.some(item => typeof item === "object" && item !== null);
+    return [`${name}=${list ? ids(value) : typeof value === "object" ? JSON.stringify(value) : str(value)}`];
   }).join(" ");
 }
 
@@ -63,11 +64,14 @@ function holdCode(row: Obj, fallback: string): string {
 
 // --- CAMT (process_camt053 / import_camt053) ---------------------------------
 //
-// Full envelope (detail="full"): every row not created is in execution.skipped.
-// Slim envelope (default): the same rows split into execution.duplicates.rows
-// (bank references in one JSON array, index-aligned) and execution.held.
-// execution.needs_review is the hold list in both. A held row is "not created"
-// (skip, as the tool's skipped_count counts it) AND held: two decisions.
+// Only the full envelope (detail="full") is read: every row not created is in
+// execution.skipped with its duplicate and journal ids. The slim envelope drops
+// the journal ids of a proven-duplicate skip, so a case must ask for
+// detail="full" (dryRunProblem) and a slim payload fails the shape check.
+// execution.needs_review is the authoritative hold list: the hold count is its
+// length, reconciled per category against the summary counters
+// (payloadProblems). A held row is "not created" (skip, as the tool's
+// skipped_count counts it) AND held: two decisions.
 
 const camtKey = (row: Obj) => `${str(row.date)} ${str(row.amount)} ${str(row.bank_reference)}`;
 
@@ -93,20 +97,7 @@ function camtSkip(row: Obj, existing: unknown): string {
 function camt(result: Obj): Decisions {
   const execution = isObj(result.execution) ? result.execution : {};
   const summary = isObj(result.summary) ? result.summary : {};
-  const skips: string[] = [];
-  if (Array.isArray(execution.skipped)) {
-    for (const row of arr(execution.skipped)) skips.push(camtSkip(row, row.duplicate_transaction_ids));
-  } else {
-    const duplicates = isObj(execution.duplicates) ? execution.duplicates : {};
-    let references: unknown[] = [];
-    if (typeof duplicates.bank_references === "string") {
-      try { references = JSON.parse(duplicates.bank_references) as unknown[]; } catch { references = []; }
-    }
-    arr(duplicates.rows).forEach((row, index) => {
-      skips.push(camtSkip({ ...row, bank_reference: references[index] ?? undefined }, row.existing_transaction_ids));
-    });
-    for (const row of arr(execution.held)) skips.push(camtSkip(row, row.duplicate_transaction_ids));
-  }
+  const skips = arr(execution.skipped).map(row => camtSkip(row, row.duplicate_transaction_ids));
   const holds = arr(execution.needs_review).map(row => ({
     row: camtKey(row),
     code: holdCode(row, "needs_review"),
@@ -115,16 +106,18 @@ function camt(result: Obj): Decisions {
       row.journal_ids !== undefined ? `journals=${ids(row.journal_ids)}` : "",
       row.existing_transactions !== undefined ? `existing=${ids(arr(row.existing_transactions).map(match => match.id))}` : "",
       row.candidate_client_ids !== undefined ? `clients=${ids(row.candidate_client_ids)}` : "",
-      fields(row, ["direction"]),
+      fields(row, ["direction", "type", "source_direction", "movement_identity", "recommended_default_action"]),
     ].filter(Boolean).join(" "),
   }));
   return {
-    counts: {
-      create: num(summary.created_count),
-      skip: num(summary.skipped_count),
-      hold: num(summary.held_new_row_count) + num(summary.journal_review_count) + num(summary.possible_duplicate_count),
-    },
-    creates: arr(execution.results).map(row => `${camtKey(row)} ${fields(row, ["status", "direction", "currency"])}`.trim()),
+    counts: { create: num(summary.created_count), skip: num(summary.skipped_count), hold: holds.length },
+    // What the executor writes: cash side (type / source_direction), client, source identity and the stored text.
+    creates: arr(execution.results).map(row => [
+      camtKey(row),
+      fields(row, ["status", "type", "source_direction", "currency", "ref_number", "counterparty", "clients_id", "client_match"]),
+      `stored=${JSON.stringify(str(row.stored_description) || str(row.description))}`,
+      isObj(row.inter_account_transfer) ? `transfer_to=${str(row.inter_account_transfer.counterparty_dimension_id)}` : "",
+    ].filter(Boolean).join(" ")),
     skips,
     holds,
   };
@@ -160,9 +153,16 @@ function wise(result: Obj): Decisions {
   const skips = [...[...byId].map(([id, parts]) => `${id} :: ${[...new Set(parts)].sort().join(" | ")}`), ...groupLeftovers];
   return {
     counts: { create: num(summary.created), skip: num(summary.skipped), hold: num(summary.needs_review) },
-    creates: arr(execution.commands).map(command => `${str(command.action)} ${str(command.wise_id)} ${fields(command,
-      ["row_key", "date", "source_direction", "booked_amount", "booked_currency", "wise_dimension_id", "depends_on"])}${
-      isObj(command.create_payload) ? ` ${fields(command.create_payload, ["accounts_dimensions_id", "clients_id", "type", "amount"])}` : ""}`.trim()),
+    // Every field the executor writes or confirms with: direction, the counterparty dimension and
+    // flow target, the posting account and the confirmation allocations.
+    creates: arr(execution.commands).map(command => `${str(command.action)} ${str(command.wise_id)} ${fields(command, [
+      "row_key", "date", "transaction_type", "source_direction", "booked_amount", "booked_currency", "wise_dimension_id", "depends_on",
+      "counterpart_dimension_id", "flow_source_dimension_id", "flow_target_dimension_id", "posting_account_id", "posting_dimension_id",
+      "wise_client_id", "ownership_basis", "client_update", "fx",
+    ])}${arr(command.confirmation_distribution).map(item => ` allocate=${fields(item, ["related_table", "related_id", "related_sub_id", "amount"])}`).join("")}${
+      isObj(command.create_payload) ? ` create=${fields(command.create_payload, [
+        "accounts_dimensions_id", "clients_id", "type", "amount", "cl_currencies_id", "currency_rate", "date", "ref_number", "bank_account_name", "description",
+      ])}` : ""}`.trim()),
     skips,
     holds: arr(execution.needs_review).map(row => ({
       row: str(row.wise_id),
@@ -314,11 +314,13 @@ export function assertNormalisedTools(cases: ReadonlyArray<{ id: string; tool: s
 export function dryRunProblem(tool: string, args: Record<string, unknown>): string | null {
   switch (tool) {
     case "process_camt053":
-      return args.mode === "dry_run" ? null : `mode must be "dry_run" (got ${JSON.stringify(args.mode ?? null)})`;
+      if (args.mode !== "dry_run") return `mode must be "dry_run" (got ${JSON.stringify(args.mode ?? null)})`;
+      return camtDetailProblem(args);
     case "reconcile_bank_transactions":
       return args.mode === "dry_run_auto_confirm" || args.mode === "inter_account_dry_run" ? null
         : `mode must be "dry_run_auto_confirm" or "inter_account_dry_run" (got ${JSON.stringify(args.mode ?? null)})`;
     case "import_camt053":
+      return args.execute === undefined || args.execute === false ? camtDetailProblem(args) : `execute must be false or absent (got ${JSON.stringify(args.execute)})`;
     case "import_wise_transactions":
     case "reconcile_inter_account_transfers":
     case "auto_confirm_exact_matches":
@@ -329,6 +331,12 @@ export function dryRunProblem(tool: string, args: Record<string, unknown>): stri
     default:
       return `no decision normaliser for ${tool}`;
   }
+}
+
+/** The slim CAMT envelope omits the journal ids of skipped rows: a case asks for the full one. */
+function camtDetailProblem(args: Record<string, unknown>): string | null {
+  return args.detail === "full" ? null
+    : `detail must be "full" (got ${JSON.stringify(args.detail ?? null)}): the compact envelope omits the journal ids of skipped rows`;
 }
 
 /** Throws unless every case is an explicit dry run of a normalised tool. */
@@ -357,13 +365,22 @@ export function payloadProblems(tool: string, payload: unknown): string[] {
   if (tool === "process_camt053" || tool === "import_camt053") {
     need(summary !== undefined && ["created_count", "skipped_count"].every(name => isNum(summary[name])), "summary counts missing");
     need(execution !== undefined && Array.isArray(execution.results) && Array.isArray(execution.needs_review), "execution lists missing");
-    if (summary && execution) {
-      const skipped = Array.isArray(execution.skipped) ? execution.skipped.length
-        : isObj(execution.duplicates) && Array.isArray(execution.duplicates.rows) && Array.isArray(execution.held)
-          ? execution.duplicates.rows.length + execution.held.length : -1;
-      need(skipped >= 0, "neither execution.skipped nor execution.duplicates/held");
-      need(skipped < 0 || skipped === summary.skipped_count, `skipped_count ${str(summary.skipped_count)} ≠ ${skipped} listed rows`);
+    need(execution === undefined || Array.isArray(execution.skipped),
+      "execution.skipped missing: the compact envelope omits the journal ids of skipped rows; record the case with detail=\"full\"");
+    if (summary && execution && Array.isArray(execution.skipped)) {
+      need(execution.skipped.length === summary.skipped_count, `skipped_count ${str(summary.skipped_count)} ≠ ${execution.skipped.length} listed rows`);
       need(!Array.isArray(execution.results) || execution.results.length === summary.created_count, "created_count ≠ listed results");
+    }
+    if (summary && execution && Array.isArray(execution.needs_review)) {
+      // The review list is authoritative; every category the summary counts must match its rows.
+      const reviews = arr(execution.needs_review);
+      const possible = reviews.filter(row => Array.isArray(row.existing_transactions)).length;
+      const journal = reviews.filter(row => row.code === "camt_journal_review").length;
+      const held = reviews.filter(row => row.code === "camt_held_row").length;
+      need(reviews.length === execution.needs_review.length, "a needs_review entry is not an object");
+      need(possible === num(summary.possible_duplicate_count), `possible_duplicate_count ${str(summary.possible_duplicate_count)} ≠ ${possible} listed reviews`);
+      need(journal === num(summary.journal_review_count), `journal_review_count ${str(summary.journal_review_count)} ≠ ${journal} listed reviews`);
+      need(held >= num(summary.held_new_row_count), `held_new_row_count ${str(summary.held_new_row_count)} > ${held} listed camt_held_row reviews`);
     }
   } else if (tool === "import_wise_transactions") {
     need(summary !== undefined && ["created", "skipped", "needs_review"].every(name => isNum(summary[name])), "summary counts missing");
@@ -406,6 +423,7 @@ export function payloadProblems(tool: string, payload: unknown): string[] {
   return problems;
 }
 
+/** Normalised decisions; an error answer keeps its code in `error` (callers treat it as failed evidence). */
 export function normalizeDecisions(tool: string, mode: string | undefined, isError: boolean, payload: unknown): Decisions {
   const result = unwrapPayload(payload);
   if (isError) {
@@ -427,7 +445,6 @@ const holdText = (hold: Hold) => `${hold.row} [${hold.code}]${hold.detail ? ` ${
 /** Row-level differences between two decision sets (empty = identical). */
 export function diffDecisions(expected: Decisions, actual: Decisions): string[] {
   const out: string[] = [];
-  if (expected.error !== actual.error) out.push(`error: ${expected.error ?? "none"} → ${actual.error ?? "none"}`);
   out.push(...diffCounts(expected, actual));
   const lists: Array<[string, string[], string[]]> = [
     ["create", expected.creates, actual.creates],
@@ -447,11 +464,15 @@ export function diffDecisions(expected: Decisions, actual: Decisions): string[] 
   return out;
 }
 
-/** Headline-count differences only (counts-only evidence such as an inbox summary). */
+/**
+ * Headline-count differences (counts-only evidence such as an inbox summary),
+ * plus the error status: an error answer is never equal to recorded counts.
+ */
 export function diffCounts(expected: Decisions, actual: Decisions): string[] {
-  return (["create", "skip", "hold"] as const)
+  const out = expected.error !== actual.error ? [`error: ${expected.error ?? "none"} → ${actual.error ?? "none"}`] : [];
+  return [...out, ...(["create", "skip", "hold"] as const)
     .filter(field => expected.counts[field] !== actual.counts[field])
-    .map(field => `count ${field}: ${expected.counts[field]} → ${actual.counts[field]}`);
+    .map(field => `count ${field}: ${expected.counts[field]} → ${actual.counts[field]}`)];
 }
 
 export function holdsByCode(decisions: Decisions): Map<string, number> {

@@ -124,7 +124,7 @@ describe("normalizeDecisions", () => {
     const before = normalizeDecisions("process_camt053", "dry_run", false, payload);
     expect(before).toMatchObject({
       counts: { create: 1, skip: 1, hold: 1 },
-      creates: ["2026-11-02 5 SYN2"],
+      creates: ["2026-11-02 5 SYN2 stored=\"\""],
       skips: ["2026-11-01 20 SYN1 :: duplicate dup=[] :: Existing transaction matched by bank reference"],
       holds: [{ row: "2026-11-03 7 SYN3", code: "camt_held_row:cross_source_ambiguous" }],
     });
