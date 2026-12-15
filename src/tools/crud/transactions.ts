@@ -34,12 +34,14 @@ import { applyListView, viewParam } from "../../list-views.js";
 import { validateTransactionDistributionDimensions } from "../../account-validation.js";
 import {
   createBankTransaction,
+  refNumberCarriesImporterMarker,
   TRANSACTION_DESCRIPTION_MAX_LENGTH,
   weaveFullRefIntoDescription,
 } from "../../bank-transaction-create.js";
 import { canonicalRefNumber } from "../../ref-number.js";
 import { withWiseSourceDirection } from "../../wise/preflight.js";
 import { CAMT_DESCRIPTION_METADATA_PREFIX } from "../../camt/duplicate-identity.js";
+import { normalizeCamtDescriptionLineBreaks } from "../../camt/marker-identity.js";
 import {
   annotateDistinctSourceReferences,
   findDuplicateBankPostings,
@@ -77,13 +79,33 @@ const WISE_DIRECTION_MARKER = /\[source_direction=(IN|OUT)\]\s*$/i;
 const CAMT_METADATA_MARKER = /(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])\s*$/i;
 const CAMT_IDENTITY_FIELDS = ["description", "ref_number", "bank_account_no", "bank_account_name"] as const;
 
+const REF_NUMBER_MARKER_REFUSAL = {
+  error: "The reference number contains a line break or importer marker text, which no bank reference has",
+  category: "invalid_ref_number",
+  next_action: "Pass the bank reference only (no line breaks, [e-arveldaja-mcp:camt …] or [source_direction=…]); set the direction with type.",
+} as const;
+
+/**
+ * Whether caller text still names the CAMT importer marker after markers were
+ * stripped, with entity-encoded line breaks decoded as the readers do. Such
+ * text is refused: only the importers write that marker.
+ */
+function containsCamtMarkerPrefix(text: string): boolean {
+  return normalizeCamtDescriptionLineBreaks(text).toLowerCase().includes(CAMT_DESCRIPTION_METADATA_PREFIX);
+}
+
 /**
  * Remove importer markers from caller text until none remains: trailing
  * `[source_direction=…]` / CAMT metadata markers one at a time (a description
  * can carry several), and with `wisePrefix` every leading `WISE:{id}` prefix.
  * A single pass would leave the inner copy of a doubled marker in place, where
  * it would claim a statement-proven direction. `markerDirections` lists the
- * direction each removed trailing marker carried, as read in place.
+ * direction each removed trailing marker carried, as read in place; one marker
+ * is removed per pass, so a marker hidden behind another is read on its own.
+ * Markers are matched on the text with entity-encoded line breaks (`&#10;` /
+ * `&#xA;`, which the API stores verbatim and every marker reader decodes)
+ * decoded, so such a marker is removed like one after a real `\n`; the text is
+ * then returned with those breaks decoded.
  */
 export function stripImporterMarkers(
   text: string,
@@ -96,9 +118,14 @@ export function stripImporterMarkers(
       stripped = stripped.replace(/^WISE:(?:FEE:)?\S+\s*/i, "").trim();
       continue;
     }
-    if (!WISE_DIRECTION_MARKER.test(stripped) && !CAMT_METADATA_MARKER.test(stripped)) break;
+    const decoded = normalizeCamtDescriptionLineBreaks(stripped);
+    const camt = CAMT_METADATA_MARKER.test(decoded);
+    if (!camt && !WISE_DIRECTION_MARKER.test(decoded)) break;
+    stripped = decoded;
     markerDirections.push(bankTransactionDirection({ description: stripped }));
-    stripped = stripped.replace(CAMT_METADATA_MARKER, "").replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "").trim();
+    stripped = (camt
+      ? stripped.replace(CAMT_METADATA_MARKER, "")
+      : stripped.replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "")).trim();
   }
   return { text: stripped, markerDirections };
 }
@@ -129,13 +156,37 @@ export function buildTransactionMetadataUpdate(
   const notes: string[] = [];
   const storedDescription = stored.description ?? "";
 
-  if ("description" in payload) {
+  // An over-cap reference is woven into the description: it must not carry
+  // text that could read as an importer marker there.
+  if ("ref_number" in payload && refNumberCarriesImporterMarker(payload.ref_number)) {
+    return { ok: false, ...REF_NUMBER_MARKER_REFUSAL };
+  }
+
+  // A description sent back unchanged is kept byte-identical: it adds no
+  // marker, and rewriting it (e.g. decoding a stored `&#10;`) would change the
+  // CAMT-signed text.
+  if ("description" in payload && payload.description !== storedDescription) {
+    const decodedStored = normalizeCamtDescriptionLineBreaks(storedDescription);
     const wisePrefix = storedDescription.match(WISE_IDENTITY_PREFIX)?.[0];
-    const wiseDirection = storedDescription.match(WISE_DIRECTION_MARKER)?.[1]?.toUpperCase() as "IN" | "OUT" | undefined;
-    const camtMarker = storedDescription.match(CAMT_METADATA_MARKER)?.[1];
+    const wiseDirection = decodedStored.match(WISE_DIRECTION_MARKER)?.[1]?.toUpperCase() as "IN" | "OUT" | undefined;
+    const camtMarker = decodedStored.match(CAMT_METADATA_MARKER)?.[1];
     const requested = payload.description;
-    const hasCallerMarker = requested != null && (
-      WISE_IDENTITY_PREFIX.test(requested) || WISE_DIRECTION_MARKER.test(requested) || CAMT_METADATA_MARKER.test(requested)
+    // The CAMT marker is machine-owned: caller text that still names it once
+    // trailing markers are removed (a non-trailing or nested copy, also after
+    // an entity-encoded line break) is refused.
+    if (requested != null &&
+      containsCamtMarkerPrefix(stripImporterMarkers(requested, { wisePrefix: true }).text)) {
+      return {
+        ok: false,
+        category: "direction_marker_conflict",
+        error: "The new description contains an importer marker that cannot be removed",
+        next_action: "Leave importer markers (WISE:{id}, [source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; the stored row's own markers are kept automatically.",
+      };
+    }
+    const decodedRequested = requested == null ? undefined : normalizeCamtDescriptionLineBreaks(requested);
+    const hasCallerMarker = decodedRequested !== undefined && (
+      WISE_IDENTITY_PREFIX.test(decodedRequested) || WISE_DIRECTION_MARKER.test(decodedRequested) ||
+      CAMT_METADATA_MARKER.test(decodedRequested)
     );
     if (wisePrefix || wiseDirection || camtMarker || hasCallerMarker) {
       let text = stripImporterMarkers(requested ?? "", { wisePrefix: true }).text;
@@ -149,22 +200,6 @@ export function buildTransactionMetadataUpdate(
     }
   }
 
-  // Markers are written only by the importers: the new description must carry
-  // exactly the stored row's WISE:{id} prefix and signed direction, never one
-  // the caller's text introduced.
-  const newDescription = payload.description;
-  if (typeof newDescription === "string" && newDescription !== storedDescription && (
-    signedBankTransactionDirection({ description: newDescription }) !== signedBankTransactionDirection({ description: storedDescription }) ||
-    newDescription.match(WISE_IDENTITY_PREFIX)?.[0] !== storedDescription.match(WISE_IDENTITY_PREFIX)?.[0]
-  )) {
-    return {
-      ok: false,
-      category: "direction_marker_conflict",
-      error: "The new description would carry an importer identity or direction marker the stored row does not have",
-      next_action: "Leave importer markers (WISE:{id}, [source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; the stored row's own markers are kept automatically.",
-    };
-  }
-
   if ("ref_number" in payload) {
     const canonical = canonicalRefNumber(payload.ref_number);
     payload.ref_number = canonical.value ?? null;
@@ -173,6 +208,24 @@ export function buildTransactionMetadataUpdate(
       const woven = weaveFullRefIntoDescription(base, canonical.full, TRANSACTION_DESCRIPTION_MAX_LENGTH);
       if (woven !== base) payload.description = woven;
     }
+  }
+
+  // Markers are written only by the importers: the new description, as it
+  // will be stored (after any reference weave), must carry exactly the stored
+  // row's WISE:{id} prefix and signed direction, never one the caller's text
+  // or reference introduced, and no other CAMT marker text.
+  const newDescription = payload.description;
+  if (typeof newDescription === "string" && newDescription !== storedDescription && (
+    signedBankTransactionDirection({ description: newDescription }) !== signedBankTransactionDirection({ description: storedDescription }) ||
+    newDescription.match(WISE_IDENTITY_PREFIX)?.[0] !== storedDescription.match(WISE_IDENTITY_PREFIX)?.[0] ||
+    containsCamtMarkerPrefix(stripImporterMarkers(newDescription, { wisePrefix: true }).text)
+  )) {
+    return {
+      ok: false,
+      category: "direction_marker_conflict",
+      error: "The new description would carry an importer identity or direction marker the stored row does not have",
+      next_action: "Leave importer markers (WISE:{id}, [source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; the stored row's own markers are kept automatically.",
+    };
   }
 
   const finalDescription = payload.description;
@@ -346,6 +399,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     block_on_duplicate: z.boolean().optional().describe("Refuse creation when a possible duplicate bank posting is found (default false: warn only)."),
   }, { ...create, title: "Create Transaction" }, async (rawParams) => {
     const unmarked = desandboxAllStrings(rawParams);
+    if (refNumberCarriesImporterMarker(unmarked.ref_number)) {
+      return toolError({ ...REF_NUMBER_MARKER_REFUSAL });
+    }
     // Direction markers ([source_direction=…], the CAMT metadata line) are
     // written only by the importers: a caller-supplied one would claim a
     // statement-proven direction and import identity. One against `type` is
@@ -369,8 +425,14 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       if (conflicting) return conflict(conflicting);
       if (removed.markerDirections.length > 0) stripped = removed.text;
     }
-    const residual = bankTransactionDirection({ description: stripped });
-    if (residual !== "unknown") {
+    // Checked on the description as it will be stored: createBankTransaction
+    // weaves an over-cap reference into it.
+    const canonicalRef = canonicalRefNumber(unmarked.ref_number);
+    const stored = canonicalRef.truncated && canonicalRef.full
+      ? weaveFullRefIntoDescription(stripped, canonicalRef.full, TRANSACTION_DESCRIPTION_MAX_LENGTH)
+      : stripped;
+    const residual = bankTransactionDirection({ description: stored });
+    if (residual !== "unknown" || (stored !== undefined && containsCamtMarkerPrefix(stored))) {
       return toolError({
         error: "The description carries an importer direction marker that cannot be removed",
         category: "direction_marker_conflict",

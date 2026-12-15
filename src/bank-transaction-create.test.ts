@@ -347,4 +347,20 @@ describe("bank transaction create — weave length budget (FIX B)", () => {
     const payload = create.mock.calls[0]![0] as { description?: string };
     expect(payload.description!.length).toBeLessThanOrEqual(150);
   });
+
+  it.each([
+    ["camt after \\n", "Arve 17 padding padding x\n[e-arveldaja-mcp:camt br=ABC dir=CRDT sig=0123456789abcdef]"],
+    ["camt after &#xA;", "Arve 17 padding padding x&#xA;[E-ARVELDAJA-MCP:CAMT br=ABC dir=CRDT sig=0123456789abcdef]"],
+    ["Wise direction", `${"x".repeat(21)} [source_direction=IN]`],
+  ])("never weaves a statement reference carrying importer-marker text (%s)", async (_label, ref) => {
+    // Importers pass statement references, which a hostile file controls.
+    expect(weaveFullRefIntoDescription("", ref)).toBe("");
+    const create = vi.fn().mockResolvedValue({ code: 200, created_object_id: 1 });
+    await createBankTransaction({ transactions: { create } }, {
+      accounts_dimensions_id: 1, amount: 500, date: "2026-03-02", cl_currencies_id: "EUR", description: "Arve 17", ref_number: ref,
+    } as never, "outgoing");
+    const payload = create.mock.calls[0]![0] as { description: string; type: string };
+    expect(payload).toMatchObject({ description: "Arve 17", type: "C" });
+    expect(bankTransactionDirection(payload)).toBe("unknown");
+  });
 });
