@@ -540,26 +540,32 @@ export function trailingImporterMarker(text: string): { index: number; text: str
 }
 
 /**
- * `stripImporterMarkers` (tools/crud/transactions.ts): remove trailing
- * direction/CAMT markers one at a time until none is left, and with
- * `wisePrefix` every leading Wise tag. `markerDirections` is
- * `signedDirectionMarker` of the text before each removal. Built from the
- * views above (the Wise-prefix step is a shim).
+ * `stripImporterMarkers` (tools/crud/transactions.ts, 0.52.1 loop): with
+ * `wisePrefix`, drop every leading Wise tag; then, on the `&#10;`-decoded
+ * text, remove one trailing CAMT marker line (or else one direction marker)
+ * per pass until none is left. `markerDirections` is `bankTransactionDirection`
+ * of the text before each removal: `signedDirectionMarker` of it decoded once
+ * more, mapped to incoming/outgoing/unknown. The returned text is decoded.
  */
 export function stripImporterMarkerParts(
   text: string,
   options: { readonly wisePrefix?: boolean } = {},
-): { text: string; markerDirections: Array<ReturnType<typeof signedDirectionMarker>> } {
+): { text: string; markerDirections: Array<"incoming" | "outgoing" | "unknown"> } {
+  const lineDialect = { caseInsensitive: true, decodeLineBreaks: false } as const;
   let stripped = text;
-  const markerDirections: Array<ReturnType<typeof signedDirectionMarker>> = [];
+  const markerDirections: Array<"incoming" | "outgoing" | "unknown"> = [];
   for (;;) {
     if (options.wisePrefix && leadingWiseTag(stripped) !== undefined) {
       stripped = withoutLeadingWiseTag(stripped).trim();
       continue;
     }
-    if (wiseDirectionMarker(stripped) === undefined && parseDescription(stripped).camt === undefined) break;
-    markerDirections.push(signedDirectionMarker(stripped));
-    stripped = withoutDirectionMarker(withoutCamtMarkerLine(stripped)).trim();
+    const decoded = normalizeCamtDescriptionLineBreaks(stripped);
+    const camt = camtMarkerLine(decoded, lineDialect) !== undefined;
+    if (!camt && wiseDirectionMarker(decoded) === undefined) break;
+    stripped = decoded;
+    const direction = signedDirectionMarker(normalizeCamtDescriptionLineBreaks(stripped));
+    markerDirections.push(direction === "CRDT" || direction === "IN" ? "incoming" : direction === "DBIT" || direction === "OUT" ? "outgoing" : "unknown");
+    stripped = (camt ? withoutCamtMarkerLine(stripped) : withoutDirectionMarker(stripped)).trim();
   }
   return { text: stripped, markerDirections };
 }

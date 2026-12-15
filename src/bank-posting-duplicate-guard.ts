@@ -5,7 +5,6 @@ import { roundMoney } from "./money.js";
 import { wrapUntrustedOcr } from "./mcp-json.js";
 import { toUtcDay } from "./date-utils.js";
 import { storedBankReferenceLookupKey } from "./camt/duplicate-identity.js";
-// The Wise leg and ID a `WISE:{id}` / `WISE:FEE:{id}` tag names (a split-leg `:CUR` suffix is the same ID).
 import { wiseTagIdentity } from "./ledger-markers/description-codec.js";
 
 /**
@@ -269,7 +268,6 @@ export interface SourceReferenceIdentity {
   /** `camt:<key>` — the stored bank-reference lookup key (full and hash forms agree). */
   readonly camt?: string;
 }
-
 
 /** A stored or about-to-be-created bank transaction's identity: its WISE: tag and/or verified CAMT key. */
 export function transactionSourceReferenceIdentity(

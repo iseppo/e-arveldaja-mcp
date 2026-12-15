@@ -46,10 +46,8 @@ import { normalizeCamtDescriptionLineBreaks } from "../../camt/marker-identity.j
 import {
   camtMarkerLine,
   leadingWiseTag,
+  stripImporterMarkerParts,
   wiseDirectionMarker,
-  withoutCamtMarkerLine,
-  withoutDirectionMarker,
-  withoutLeadingWiseTag,
 } from "../../ledger-markers/description-codec.js";
 import {
   annotateDistinctSourceReferences,
@@ -120,23 +118,7 @@ export function stripImporterMarkers(
   text: string,
   options: { wisePrefix?: boolean } = {},
 ): { text: string; markerDirections: BankTransactionDirection[] } {
-  let stripped = text;
-  const markerDirections: BankTransactionDirection[] = [];
-  for (;;) {
-    if (options.wisePrefix && leadingWiseTag(stripped) !== undefined) {
-      stripped = withoutLeadingWiseTag(stripped).trim();
-      continue;
-    }
-    const decoded = normalizeCamtDescriptionLineBreaks(stripped);
-    const camt = camtMarkerLine(decoded, CAMT_LINE_CI) !== undefined;
-    if (!camt && wiseDirectionMarker(decoded) === undefined) break;
-    stripped = decoded;
-    markerDirections.push(bankTransactionDirection({ description: stripped }));
-    stripped = (camt
-      ? withoutCamtMarkerLine(stripped)
-      : withoutDirectionMarker(stripped)).trim();
-  }
-  return { text: stripped, markerDirections };
+  return stripImporterMarkerParts(text, options);
 }
 
 export type TransactionMetadataUpdateResult =

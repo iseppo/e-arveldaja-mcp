@@ -155,12 +155,11 @@ describe("description codec: reader disagreements (findings)", () => {
     const description = `x\n[E-ARVELDAJA-MCP:CAMT br=AB dir=DBIT sig=${SIG}]`;
     expect(ORACLES.signedDirection(description)).toBe("DBIT");
     expect(ORACLES.camtBodyMarkerIdentity(description)).toBeUndefined();
-    expect(ORACLES.camtBodyDayReconciliation(description)).toBeUndefined();
     expect(ORACLES.camtPresentSnapshot(description)).toBe(true);
     expect(parseDescription(description).camt?.prefix).toBe("[E-ARVELDAJA-MCP:CAMT");
     expect(signedDirectionMarker(description)).toBe("DBIT");
     expect(camtMarkerLine(description, { caseInsensitive: false, decodeLineBreaks: true })).toBeUndefined();
-    expect(findingsOf(description)).toEqual(["F1", "F1"]);
+    expect(findingsOf(description)).toEqual(["F1"]);
   });
 
   it("F2 encoded line break: marker-identity reads `&#10;[…camt …]`, bankTransactionDirection and the crud strip do not", () => {

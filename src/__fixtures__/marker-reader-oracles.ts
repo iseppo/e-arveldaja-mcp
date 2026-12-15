@@ -6,7 +6,7 @@
 const decode = (text: string) => text.replace(/&#(?:10|x0*a);/gi, "\n");
 
 export const ORACLES = {
-  /** bank-transaction-direction.ts:12-22 signedBankTransactionDirection (value before the incoming/outgoing mapping). */
+  /** bank-transaction-direction.ts:12-22 signedBankTransactionDirection (value before the incoming/outgoing mapping); applied after normalizeCamtDescriptionLineBreaks (0.52.1). */
   signedDirection(description: string): string | undefined {
     const wiseSourceDirection = description.match(/^WISE:(?:FEE:)?\S+[\s\S]*\[source_direction=(IN|OUT)\]\s*$/i)?.[1];
     const camtMarker = description.match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/i)?.[1];
@@ -20,9 +20,7 @@ export const ORACLES = {
   camtBodyDirectionReader: (d: string) => d.match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/i)?.[1],
   /** tools/crud/transactions.ts:77 CAMT_METADATA_MARKER (whole marker, `/i`, raw). */
   camtMarkerCrud: (d: string) => d.match(/(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])\s*$/i)?.[1],
-  /** camt/day-reconciliation.ts:135 STORED_MARKER_BODY (case-sensitive, raw). */
-  camtBodyDayReconciliation: (d: string) => d.match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/)?.[1],
-  /** banking/reconciliation/inter-account-matcher.ts:55-56 (`/i`, decoded). */
+  /** banking/reconciliation/inter-account-matcher.ts:55-56 and camt/day-reconciliation.ts STORED_MARKER_LINE (since 0.52.1) (`/i`, decoded). */
   camtBodyInterAccount: (d: string) => decode(d).match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]\s*$/i)?.[1],
   /** camt/marker-identity.ts:200-201 extractCamtDescriptionMetadata (case-sensitive, decoded, trimEnd). */
   camtBodyMarkerIdentity: (d: string) => decode(d).trimEnd().match(/(?:^|\n)\[e-arveldaja-mcp:camt\s+([^\]\r\n]+)\]$/)?.[1],
@@ -128,21 +126,35 @@ export const ORACLES = {
   },
   /** wise/executor.ts:444 markedWise. */
   mentionsWise: (d: string) => /WISE:/i.test(d),
-  /** tools/crud/transactions.ts:80-104 stripImporterMarkers (directions before the incoming/outgoing mapping). */
+  /**
+   * tools/crud/transactions.ts stripImporterMarkers as of 0.52.1 (refreshed in
+   * B2 cleanup): decode `&#10;` first, remove one trailing CAMT line or
+   * direction marker per pass, directions via bankTransactionDirection
+   * (= signedDirection of the decoded text, mapped).
+   */
   stripImporterMarkers(text: string, options: { wisePrefix?: boolean } = {}) {
     const WISE_IDENTITY_PREFIX = /^WISE:(?:FEE:)?\S+/i;
     const WISE_DIRECTION_MARKER = /\[source_direction=(IN|OUT)\]\s*$/i;
     const CAMT_METADATA_MARKER = /(?:^|\n)(\[e-arveldaja-mcp:camt\s+[^\]\r\n]+\])\s*$/i;
+    const direction = (description: string): "incoming" | "outgoing" | "unknown" => {
+      const source = ORACLES.signedDirection(decode(description));
+      return source === "CRDT" || source === "IN" ? "incoming" : source === "DBIT" || source === "OUT" ? "outgoing" : "unknown";
+    };
     let stripped = text;
-    const markerDirections: Array<string | undefined> = [];
+    const markerDirections: Array<"incoming" | "outgoing" | "unknown"> = [];
     for (;;) {
       if (options.wisePrefix && WISE_IDENTITY_PREFIX.test(stripped)) {
         stripped = stripped.replace(/^WISE:(?:FEE:)?\S+\s*/i, "").trim();
         continue;
       }
-      if (!WISE_DIRECTION_MARKER.test(stripped) && !CAMT_METADATA_MARKER.test(stripped)) break;
-      markerDirections.push(ORACLES.signedDirection(stripped));
-      stripped = stripped.replace(CAMT_METADATA_MARKER, "").replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "").trim();
+      const decoded = decode(stripped);
+      const camt = CAMT_METADATA_MARKER.test(decoded);
+      if (!camt && !WISE_DIRECTION_MARKER.test(decoded)) break;
+      stripped = decoded;
+      markerDirections.push(direction(stripped));
+      stripped = (camt
+        ? stripped.replace(CAMT_METADATA_MARKER, "")
+        : stripped.replace(/\s*\[source_direction=(?:IN|OUT)\]\s*$/i, "")).trim();
     }
     return { text: stripped, markerDirections };
   },

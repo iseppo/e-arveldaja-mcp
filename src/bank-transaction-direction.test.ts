@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bankPostingSideForInvoiceMatch, bankTransactionDirection } from "./bank-transaction-direction.js";
+import { bankPostingSideForInvoiceMatch, bankTransactionDirection, signedBankTransactionDirection } from "./bank-transaction-direction.js";
 
 describe("bankTransactionDirection", () => {
   it("prefers persisted CAMT and Wise source direction over API type C", () => {
@@ -37,6 +37,15 @@ describe("entity-encoded line breaks", () => {
     expect(bankTransactionDirection({ description: "x&#10;[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]" })).toBe("incoming");
     expect(bankTransactionDirection({ description: "x&#XA;[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" })).toBe("outgoing");
     expect(bankTransactionDirection({ description: "x&#13;[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" })).toBe("unknown");
+  });
+
+  it("signedBankTransactionDirection reads encoded CAMT and Wise rows after decoding (0.52.1)", () => {
+    expect(signedBankTransactionDirection({ description: "x&#10;[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]" })).toBe("incoming");
+    expect(signedBankTransactionDirection({ description: "x&#xa;[E-ARVELDAJA-MCP:CAMT d=DBIT s=abc123abc123abcd]" })).toBe("outgoing");
+    expect(signedBankTransactionDirection({ description: "x&#10;[e-arveldaja-mcp:camt dir=CRDT]" })).toBeUndefined();
+    expect(signedBankTransactionDirection({ description: "WISE:TRANSFER-1 a&#10;b [source_direction=IN]" })).toBe("incoming");
+    expect(signedBankTransactionDirection({ description: "WISE:FEE:TRANSFER-1&#10;fee [source_direction=OUT]" })).toBe("outgoing");
+    expect(signedBankTransactionDirection({ description: "x&#10;WISE:TRANSFER-1 [source_direction=IN]" })).toBeUndefined();
   });
 });
 
