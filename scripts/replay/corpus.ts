@@ -246,12 +246,67 @@ export function entriesWithoutSnapshot(root: string, company?: string): string[]
 
 /** Companies whose newest entry an --acceptance run requires (scripts/replay/acceptance.json). */
 export function requiredCompanies(): string[] {
-  const inventory = readJson<{ required_companies?: unknown }>(fileURLToPath(new URL("./acceptance.json", import.meta.url)));
-  const companies = inventory.required_companies;
+  return acceptancePins().required_companies;
+}
+
+/**
+ * The evidence a pinned case must carry: `payload` (a saved tool answer,
+ * compared field by field) or `counts` (headline counts only, with the reason
+ * no payload exists).
+ */
+export type PinnedEvidence = { evidence: "payload" } | { evidence: "counts"; reason: string };
+
+/** scripts/replay/acceptance.json: the required companies and, per company, every required case and its evidence level. */
+export interface AcceptancePins {
+  required_companies: string[];
+  cases: Record<string, Record<string, PinnedEvidence>>;
+}
+
+/** Reads and checks scripts/replay/acceptance.json. */
+export function acceptancePins(path = fileURLToPath(new URL("./acceptance.json", import.meta.url))): AcceptancePins {
+  const file = readJson<{ required_companies?: unknown; cases?: unknown }>(path);
+  const fail = (why: string) => new Error(`scripts/replay/acceptance.json: ${why}`);
+  const companies = file.required_companies;
   if (!Array.isArray(companies) || companies.length === 0 || !companies.every(name => typeof name === "string" && name)) {
-    throw new Error("scripts/replay/acceptance.json: required_companies must be a non-empty list of company directory names.");
+    throw fail("required_companies must be a non-empty list of company directory names.");
   }
-  return companies as string[];
+  const cases = file.cases;
+  if (typeof cases !== "object" || cases === null || Array.isArray(cases)) throw fail("cases must map each company to its pinned cases.");
+  for (const company of companies as string[]) {
+    const pinned = (cases as Record<string, unknown>)[company];
+    if (typeof pinned !== "object" || pinned === null || Object.keys(pinned).length === 0) throw fail(`no pinned cases for required company ${company}.`);
+    for (const [id, pin] of Object.entries(pinned as Record<string, Record<string, unknown>>)) {
+      const keys = Object.keys(pin).sort().join(",");
+      const ok = (pin.evidence === "payload" && keys === "evidence")
+        || (pin.evidence === "counts" && keys === "evidence,reason" && typeof pin.reason === "string" && pin.reason.trim().length > 0);
+      if (!ok) throw fail(`${company}/${id}: evidence must be "payload", or "counts" with a reason.`);
+    }
+  }
+  return file as AcceptancePins;
+}
+
+/**
+ * Why an entry's cases fall short of its pins (empty = accepted): a pinned
+ * case missing, a case not pinned, a case declaring a source other than its
+ * one pinned source, or evidence below the pinned level (counts where a
+ * payload is pinned).
+ */
+export function acceptanceProblems(company: string, cases: readonly ReplayCase[], pins: AcceptancePins): string[] {
+  const pinned = pins.cases[company];
+  if (!pinned) return [`company ${company} has no pinned cases in acceptance.json`];
+  const problems: string[] = [];
+  const present = new Set(cases.map(item => item.id));
+  for (const id of Object.keys(pinned)) if (!present.has(id)) problems.push(`${id}: pinned case missing from cases.json`);
+  for (const item of cases) {
+    const pin = pinned[item.id];
+    if (!pin) { problems.push(`${item.id}: case not pinned in acceptance.json`); continue; }
+    const sources = [...(item.recorded?.file !== undefined ? ["file"] : []), ...(item.recorded?.counts !== undefined ? ["counts"] : [])];
+    const wanted = pin.evidence === "payload" ? "file" : "counts";
+    if (sources.length !== 1 || sources[0] !== wanted) {
+      problems.push(`${item.id}: evidence ${sources.join("+") || "none"}, pinned ${pin.evidence}${pin.evidence === "payload" ? " (a saved tool answer)" : ""}`);
+    }
+  }
+  return problems;
 }
 
 /** Transaction descriptions in the snapshot, one per transaction id. */

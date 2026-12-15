@@ -49,7 +49,10 @@
  * listed (its note with --rows), not failed: the row is held fail-closed, nothing is
  * booked twice. The 8 Seppo AI cross_source_ambiguous rows are such items.
  *
- * --acceptance also requires every case to declare recorded evidence, a
+ * --acceptance also requires every case to declare recorded evidence, the
+ * pinned case set of scripts/replay/acceptance.json (every pinned case
+ * present, no unpinned case, each with exactly its pinned source: a saved
+ * payload, or counts only where the pin gives the reason), a
  * non-empty case set for every company in scripts/replay/acceptance.json (or
  * the --company given), and fails when the corpus is absent. Without a corpus
  * and without --acceptance it prints "corpus not present, skipped".
@@ -63,7 +66,8 @@ import { assertDryRunCases, assertNormalisedTools, diffCounts, holdsByCode, norm
 import { comparePayloads } from "./compare.js";
 import { routeFor, validateRoute, type ReplayRoute } from "./routes.js";
 import {
-  assertCaseIds, assertWritableOutputs, corpusEntries, corpusRoot, entriesWithoutSnapshot, entryRoot, readJson, requiredCompanies, resolveArgs,
+  acceptancePins, acceptanceProblems, assertCaseIds, assertWritableOutputs, corpusEntries, corpusRoot, entriesWithoutSnapshot, entryRoot, readJson,
+  requiredCompanies, resolveArgs, type AcceptancePins,
   snapshotDescriptions, writePrivateJson,
   type CaptureMeta, type CasesFile, type Label, type ReplayCase,
 } from "./corpus.js";
@@ -173,6 +177,8 @@ interface CaseOutcome {
 /** Test seam: the session a run replays the cases through (default: the production server in-process). */
 export interface RunDependencies {
   startSession: (config: typeof SYNTHETIC_CONFIG) => Promise<ReplaySession>;
+  /** The --acceptance pins (default scripts/replay/acceptance.json). */
+  pins?: AcceptancePins;
 }
 
 export async function runEntry(entry: string, options: Options, deps: RunDependencies = { startSession }): Promise<number> {
@@ -210,6 +216,9 @@ export async function runEntry(entry: string, options: Options, deps: RunDepende
   let session: ReplaySession | null = null;
   const failures: string[] = [];
   if (options.acceptance && cases.cases.length === 0) failures.push("no cases (acceptance requires a non-empty case set)");
+  if (options.acceptance) {
+    for (const problem of acceptanceProblems(basename(dirname(entry)), cases.cases, deps.pins ?? acceptancePins())) failures.push(`acceptance: ${problem}`);
+  }
   if (cases.company !== basename(dirname(entry))) failures.push(`cases.json names company ${JSON.stringify(cases.company)}, not its directory`);
   const outcomes: CaseOutcome[] = [];
   const holdRows: string[] = [];

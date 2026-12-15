@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SnapshotHttpClient, type Snapshot } from "../scripts/replay/snapshot-client.js";
 import { prepareEnvironment, removeWorkDir, startSession, type ReplaySession } from "../scripts/replay/session.js";
 import { runEntry } from "../scripts/replay/run.js";
+import { acceptancePins, acceptanceProblems, type AcceptancePins } from "../scripts/replay/corpus.js";
 import { buildInterAccountPayload } from "./banking/reconciliation/presenter.js";
 import type { InterAccountMatchResult } from "./banking/reconciliation/types.js";
 
@@ -129,7 +130,9 @@ describe("replay session end to end", () => {
     const exactCase = (recorded: unknown) => write("cases.json", {
       company: "acme", cases: [{ id: "exact-dry", tool: "reconcile_bank_transactions", args: { mode: "dry_run_auto_confirm" }, recorded }],
     });
-    const run = () => runEntry(entry, { rows: false, write: false, descriptions: false, acceptance: true });
+    const payloadPin: AcceptancePins = { required_companies: ["acme"], cases: { acme: { "exact-dry": { evidence: "payload" } } } };
+    const countsPin: AcceptancePins = { required_companies: ["acme"], cases: { acme: { "exact-dry": { evidence: "counts", reason: "synthetic: an inbox summary" } } } };
+    const run = (pins: AcceptancePins = payloadPin) => runEntry(entry, { rows: false, write: false, descriptions: false, acceptance: true }, { startSession, pins });
     const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
     try {
       // The case's own recording passes.
@@ -150,7 +153,7 @@ describe("replay session end to end", () => {
       // ... and as the replay's own answer (a session that answers with the other route).
       const wrongSession = async (): Promise<ReplaySession> => ({ call: async () => ({ isError: false, payload: interAccountWrapper }), close: async () => undefined });
       log.mockClear();
-      await expect(runEntry(entry, { rows: false, write: false, descriptions: false, acceptance: true }, { startSession: wrongSession })).resolves.toBe(1);
+      await expect(runEntry(entry, { rows: false, write: false, descriptions: false, acceptance: true }, { startSession: wrongSession, pins: payloadPin })).resolves.toBe(1);
       expect(log.mock.calls.flat().join("\n")).toMatch(/exact-dry: replay payload shape: .*delegated_tool: Invalid input: expected "auto_confirm_exact_matches"/);
       // Matching counts and a declared file that is missing.
       exactCase({ counts: { create: 0, skip: 0, hold: 0 }, file: join(corpus, "absent.json"), source: "synthetic" });
@@ -159,11 +162,49 @@ describe("replay session end to end", () => {
       const output = log.mock.calls.flat().join("\n");
       expect(output).toMatch(/exact-dry: recorded evidence declares both file and counts/);
       expect(output).toMatch(/exact-dry: recorded evidence missing/);
-      // Counts only, matching: passes again.
+      // Counts only, matching: passes where counts are pinned ...
       exactCase({ counts: { create: 0, skip: 0, hold: 0 }, source: "synthetic" });
+      await expect(run(countsPin)).resolves.toBe(0);
+      // ... and fails where a payload is pinned (evidence below the pinned level).
+      log.mockClear();
+      await expect(run(payloadPin)).resolves.toBe(1);
+      expect(log.mock.calls.flat().join("\n")).toMatch(/acceptance: exact-dry: evidence counts, pinned payload/);
+      // A pinned case missing from cases.json, and an unpinned case, fail.
+      exactCase({ file: recordedFile, source: "synthetic" });
       await expect(run()).resolves.toBe(0);
+      log.mockClear();
+      await expect(run({ required_companies: ["acme"], cases: { acme: { "exact-dry": { evidence: "payload" }, "inter-dry": { evidence: "payload" } } } })).resolves.toBe(1);
+      expect(log.mock.calls.flat().join("\n")).toMatch(/acceptance: inter-dry: pinned case missing from cases.json/);
+      log.mockClear();
+      await expect(run({ required_companies: ["acme"], cases: { acme: { "other-case": { evidence: "payload" } } } })).resolves.toBe(1);
+      expect(log.mock.calls.flat().join("\n")).toMatch(/acceptance: exact-dry: case not pinned/);
     } finally {
       log.mockRestore();
     }
+  });
+});
+
+describe("acceptance pins (scripts/replay/acceptance.json)", () => {
+  it("pins both companies with every case at payload or counts-with-reason", () => {
+    const pins = acceptancePins();
+    expect(pins.required_companies).toEqual(["ai", "oy"]);
+    for (const company of pins.required_companies) {
+      const cases = Object.entries(pins.cases[company]!);
+      expect(cases.length).toBeGreaterThan(0);
+      for (const [, pin] of cases) if (pin.evidence === "counts") expect(pin.reason.length).toBeGreaterThan(20);
+    }
+  });
+
+  it("removing a pinned case, an unpinned case, both sources or counts under a payload pin each fail", () => {
+    const pins: AcceptancePins = { required_companies: ["acme"], cases: { acme: { a: { evidence: "payload" }, b: { evidence: "counts", reason: "synthetic inbox summary" } } } };
+    const file = { file: "/x/a.json" };
+    const counts = { counts: { create: 0, skip: 0, hold: 0 } };
+    const at = (id: string, recorded: object) => ({ id, tool: "auto_confirm_exact_matches", args: {}, recorded });
+    expect(acceptanceProblems("acme", [at("a", file), at("b", counts)], pins)).toEqual([]);
+    expect(acceptanceProblems("acme", [at("a", file)], pins)).toEqual(["b: pinned case missing from cases.json"]);
+    expect(acceptanceProblems("acme", [at("a", counts), at("b", counts)], pins)).toEqual(["a: evidence counts, pinned payload (a saved tool answer)"]);
+    expect(acceptanceProblems("acme", [at("a", { ...file, ...counts }), at("b", counts)], pins)).toEqual(["a: evidence file+counts, pinned payload (a saved tool answer)"]);
+    expect(acceptanceProblems("acme", [at("a", file), at("b", counts), at("c", file)], pins)).toEqual(["c: case not pinned in acceptance.json"]);
+    expect(acceptanceProblems("other", [], pins)).toEqual(["company other has no pinned cases in acceptance.json"]);
   });
 });
