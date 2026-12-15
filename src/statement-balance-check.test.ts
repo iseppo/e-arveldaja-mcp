@@ -124,6 +124,22 @@ describe("checkStatementClosingBalance", () => {
     expect(STATEMENT_BALANCE_TOLERANCE_EUR).toBe(0.10);
   });
 
+  // Evidence-checks plan S8: the locked literal at its boundary (it is not a
+  // window of the table, so it is pinned input-side, both ways round).
+  it.each([
+    [170.10, true], [169.90, true], [170.11, false], [169.89, false],
+  ])("S8: a statement closing %s against 170.00 booked is within the 0.10 EUR tolerance: %s", async (closing, within) => {
+    const api = createAccountingWorkflowApi({
+      journals: { listAllWithPostings: vi.fn().mockResolvedValue([confirmedJournal("D", 170.00)]) },
+    });
+    const result = await checkStatementClosingBalance(api, {
+      dimensionId: DIMENSION_ID, accountId: ACCOUNT_ID,
+      closing: { amount: closing, direction: "CRDT", date: BALANCE_DATE, currency: "EUR" }, fallbackDate: BALANCE_DATE,
+    });
+    expect(result.within_tolerance).toBe(within);
+    expect(result.warnings).toHaveLength(within ? 0 : 1);
+  });
+
   it("reports within-tolerance (0.03 EUR drift) with no warning flag", async () => {
     const api = createAccountingWorkflowApi({
       journals: { listAllWithPostings: vi.fn().mockResolvedValue([confirmedJournal("D", 170.00)]) },

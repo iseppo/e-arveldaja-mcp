@@ -11,6 +11,8 @@ import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.j
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { bookingDrift, createReadingDocumentOperations, deferredBookingDrift, draftReadbackMismatches, historyTitleNotPrinted, itemTitleHasDate, READING_CONFIRM_DOMAIN, READING_PLAN_DOMAIN, resolveItemsSource, titleWordsMatch } from "./reading-operations.js";
 import { WRONG_COMPANY_SIGNALS } from "./operations.js";
+import { assertBoundaryReached, type BoundaryProbe } from "../__fixtures__/boundary-mutation.js";
+import { EVIDENCE_POLICIES } from "../ledger-evidence/windows.js";
 import type { BlankLeaderProof } from "./lost-value-ocr.js";
 import {
   BASE_LINES, FIXTURE_NOW, HISTORY_DETAIL, HISTORY_INVOICE, packetFor, readingApi, readingFor, readingParse, SUPPLIER_ID, type ReadingCaseInput,
@@ -19,6 +21,10 @@ import {
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 vi.mock("../document-parser.js", () => ({ parseDocument: vi.fn() }));
+// The window table with every export a getter (S8 boundary probes below move one policy at a time).
+const windows = vi.hoisted(() => ({ overrides: new Map<string, number>(), reads: new Set<string>() }));
+vi.mock("../ledger-evidence/windows.js", async importOriginal =>
+  (await import("../__fixtures__/boundary-mutation.js")).trackedWindows(await importOriginal(), windows));
 const mockedParse = vi.mocked(parseDocument);
 
 const LINES_A18 = BASE_LINES.map((line) => line.replace("A-17", "A-18"));
@@ -1331,5 +1337,55 @@ describe("bookingDrift", () => {
     expect(bookingDrift(reviewed, { ...reviewed, invoice_number: "A-18" }, [])).toBe(true);
     expect(bookingDrift(reviewed, { ...reviewed, invoice_date: "2026-03-14", journal_date: "2026-03-14", term_days: 1 }, ["invoice_date"])).toBe(false);
     expect(bookingDrift(reviewed, { ...reviewed, gross_price: 62 }, ["gross"])).toBe(true);
+  });
+});
+
+// Evidence-checks plan S8: the indeterminate marker of a timed-out create of
+// A-17 (gross 124.00, dated 15.03.2026) holds another document of the same
+// supplier (another file and number) when its gross is within EUR 0.02 and its
+// date within ±7 days. Each policy is moved one unit wider and narrower.
+describe("S8 boundary: the reading indeterminate marker", () => {
+  /** Verify, after A-17's create timed out, a document A-18 of the supplier with `date` and `net`/`gross`. */
+  const probe = (direction: "widen" | "narrow", id: string, date: string, net: string, gross: string): BoundaryProbe => ({
+    id, direction,
+    async run() {
+      const w = world();
+      const fileA = writePdf("%PDF timeout A-17");
+      const timeout = async () => { throw new MutationIndeterminateError({ operation: "create", entity: "purchase_invoice", businessKey: "A-17", affectedCaches: [], cause: new Error("timeout"), nextAction: "re-read" }); };
+      w.createAndSetTotals.mockImplementationOnce(timeout);
+      await create(w, fileA, (await verified(w, fileA)).planHandle!);
+      const [day, month, year] = date.split(".");
+      const lines = LINES_A18.map((line) => line.replace("15.03.2026", date).replace("100,00", net).replace("124,00", gross));
+      const fileC = writePdf(`%PDF probe ${date} ${gross}`);
+      mockedParse.mockImplementation(async (path: string) => readingParse(path === fileC.path ? lines : BASE_LINES));
+      const number = (text: string) => Number(text.replace(",", "."));
+      const other = await verified(w, fileC, {
+        values: { invoice_number: "A-18", invoice_date: `${year}-${month}-${day}`, net: number(net), gross: number(gross) },
+        evidence: {
+          invoice_number: { line: "p1:001", quote: "Arve nr A-18" }, invoice_date: { line: "p1:004", quote: `Kuupäev ${date}` },
+          net: { line: "p1:005", quote: `Summa ilma KM-ta ${net}` },
+          currency: { line: "p1:007", quote: `Kokku EUR ${gross}` }, gross: { line: "p1:007", quote: `Kokku EUR ${gross}` },
+        },
+      }, lines);
+      return other.holds.map((hold) => hold.code).sort();
+    },
+  });
+
+  it("reading_indeterminate_marker: a same-supplier document within ±7 days is held", async () => {
+    const at7 = probe("narrow", "dated +7", "22.03.2026", "100,00", "124,00");
+    const at8 = probe("widen", "dated +8", "23.03.2026", "100,00", "124,00");
+    expect(await at7.run()).toContain("reading_create_indeterminate");
+    expect(await at8.run()).not.toContain("reading_create_indeterminate");
+    const reach = await assertBoundaryReached(EVIDENCE_POLICIES, windows, "reading_indeterminate_marker", [at8, at7]);
+    expect(reach.narrowed).not.toBe("floor");
+  });
+
+  it("reading_indeterminate_marker_gross: a same-supplier document within EUR 0.02 of the gross is held", async () => {
+    const at2 = probe("narrow", "gross +0.02", "15.03.2026", "100,02", "124,02");
+    const at3 = probe("widen", "gross +0.03", "15.03.2026", "100,03", "124,03");
+    expect(await at2.run()).toContain("reading_create_indeterminate");
+    expect(await at3.run()).not.toContain("reading_create_indeterminate");
+    const reach = await assertBoundaryReached(EVIDENCE_POLICIES, windows, "reading_indeterminate_marker_gross", [at3, at2]);
+    expect(reach.narrowed).not.toBe("floor");
   });
 });

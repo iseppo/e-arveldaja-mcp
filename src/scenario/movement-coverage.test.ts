@@ -12,6 +12,9 @@ const EXEMPT: Record<string, string> = {
   "untrusted-text-canary.test.ts":
     "asserts that every external text field stays inside an UNTRUSTED_OCR sandbox in every tool output; it makes no booking claim (its import paths are the ones the other scenario files state per movement)",
   "movement-coverage.test.ts": "the check itself, a static scan",
+  "window-boundary-probes.test.ts":
+    "S8 module-level boundary probes: each probe returns one function's decision (a code, ids, a boolean) with a window moved; its ScenarioRun only imports a statement to make a draft and never books",
+  "window-boundary-registry.test.ts": "S8 static checks of the boundary registry and of module-level window copies; runs no tool",
 };
 
 const dir = new URL("./", import.meta.url);
