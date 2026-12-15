@@ -419,6 +419,8 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     ...projection.statementMetadata,
     statement_id: wrapUntrustedOcr(projection.statementMetadata.statement_id),
     bank_name: wrapUntrustedOcr(projection.statementMetadata.bank_name),
+    iban: wrapUnlessShape(projection.statementMetadata.iban, IBAN_SHAPE, true),
+    bank_bic: wrapUnlessShape(projection.statementMetadata.bank_bic, BIC_SHAPE, false),
   };
   // bank_reference / ref_number are statement text the remitter writes, exactly
   // like description and counterparty, so they are wrapped on this surface too.
@@ -961,14 +963,14 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     failed: data.errorCount > 0,
   });
 
-  // Statement identity: IBAN identifies the account (validated at the
-  // statement-binding gate, safe raw); statement_id identifies the statement and
+  // Statement identity: IBAN identifies the account (validated shape stays
+  // raw; anything else is wrapped); statement_id identifies the statement and
   // is attacker-controllable XML text, so it is OCR-sandbox-wrapped. bank_name
   // is a display label, not identity, and is deliberately kept off the lean
   // compact surface (the full envelope still carries it wrapped).
   const wrappedStatementId = wrapUntrustedOcr(meta.statement_id);
   const scope = {
-    account: meta.iban,
+    account: wrapUnlessShape(meta.iban, IBAN_SHAPE, true),
     ...(wrappedStatementId !== undefined ? { statement_id: wrappedStatementId } : {}),
     ...(meta.period.from !== undefined || meta.period.to !== undefined
       ? { period: { ...(meta.period.from !== undefined ? { from: meta.period.from } : {}), ...(meta.period.to !== undefined ? { to: meta.period.to } : {}) } }
@@ -1007,6 +1009,18 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   return { summary } as CamtImportCompactPayload;
 }
 
+const IBAN_SHAPE = /^[A-Z]{2}\d{2}[A-Z0-9]{1,30}$/;
+const BIC_SHAPE = /^[A-Z0-9]{8}([A-Z0-9]{3})?$/;
+
+// iban and bank_bic are free text from the file. A value of the validated
+// shape cannot carry prose, so it stays plain; anything else is wrapped.
+function wrapUnlessShape(value: string, shape: RegExp, stripWhitespace: boolean): string;
+function wrapUnlessShape(value: string | undefined, shape: RegExp, stripWhitespace: boolean): string | undefined;
+function wrapUnlessShape(value: string | undefined, shape: RegExp, stripWhitespace: boolean): string | undefined {
+  if (value === undefined) return undefined;
+  return shape.test(stripWhitespace ? value.replace(/\s+/g, "") : value) ? value : wrapUntrustedOcr(value);
+}
+
 /**
  * The parse_camt053 output projection: statement metadata + entries with the
  * attacker-controllable free-form fields OCR-sandbox-wrapped at MCP output.
@@ -1020,6 +1034,8 @@ export function renderCamtParsePayload(parsed: CamtParseResult): CamtParsePayloa
       ...parsed.statement_metadata,
       statement_id: wrapUntrustedOcr(parsed.statement_metadata.statement_id),
       bank_name: wrapUntrustedOcr(parsed.statement_metadata.bank_name),
+      iban: wrapUnlessShape(parsed.statement_metadata.iban, IBAN_SHAPE, true),
+      bank_bic: wrapUnlessShape(parsed.statement_metadata.bank_bic, BIC_SHAPE, false),
     },
     entries: parsed.entries.map(entry => ({
       ...entry,

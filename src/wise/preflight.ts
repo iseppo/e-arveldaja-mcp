@@ -629,6 +629,11 @@ function ownAccountSideForWiseRow(row: WiseRow): "source" | "target" | undefined
   return undefined;
 }
 
+/** The raw CSV amount on the company's own side of the movement (before any fee gross-up). */
+export function ownSideAmountForWiseRow(row: WiseRow): number {
+  return ownAccountSideForWiseRow(row) === "target" ? row.targetAmount : row.sourceAmount;
+}
+
 export function bookedAmountForWiseRow(row: WiseRow): number {
   if (ownAccountSideForWiseRow(row) !== "target") return row.sourceAmount;
   // "Target amount (after fees)" is what was actually credited. The target fee

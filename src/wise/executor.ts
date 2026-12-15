@@ -59,6 +59,7 @@ import { resolveWiseRowCounterparts, wiseCounterpartHoldReview } from "./counter
 import {
   bankIdentitiesByDimension,
   bookedAmountForWiseRow,
+  ownSideAmountForWiseRow,
   classifyWiseOwnTransfer,
   counterpartyNameForWiseRow,
   isJarTransfer,
@@ -399,7 +400,7 @@ function filteredMovementReviews(rows: WiseRow[], transactions: Transaction[]): 
       if (matches.length) reviews.push({ ...base, code: "wise_imported_row_no_longer_completed",
         reason: "A previously imported Wise ID is no longer completed. Check the original payment, any reversal and fees with the owner.",
         ledger_transaction_ids: sortedUniqueIds(matches.flatMap(tx => tx.id === undefined ? [] : [tx.id])) });
-    } else if (normalizeWiseDirection(row.direction) === "NEUTRAL" || (!row.sourceAmount && !row.targetAmount)) {
+    } else if (normalizeWiseDirection(row.direction) === "NEUTRAL" || !(ownSideAmountForWiseRow(row) > 0)) {
       const fees = [row.sourceFeeAmount && row.sourceFeeAmount + " " + row.sourceFeeCurrency,
         row.targetFeeAmount && row.targetFeeAmount + " " + row.targetFeeCurrency].filter(Boolean);
       reviews.push({ ...base, code: "wise_movement_requires_review",
@@ -721,7 +722,8 @@ async function runWiseImport(
   let eligible = rows.filter(r => {
     if (r.status !== "COMPLETED") return false;
     if (normalizeWiseDirection(r.direction) === "NEUTRAL") return false;
-    if (r.sourceAmount === 0 && r.targetAmount === 0) return false;
+    // A blank or zero own-side amount is never booked; filteredMovementReviews holds the row.
+    if (!(ownSideAmountForWiseRow(r) > 0)) return false;
     if (skipJars && isJarTransfer(r)) {
       skippedJarCount++;
       skippedJarRows.push({
@@ -1663,6 +1665,9 @@ async function runWiseImport(
         }
         if (history) guardHistoryClient(command, freshTransactions, freshClients);
         guardTransactionIdentity(command, freshTransactions);
+        if (!(command.create_payload.amount > 0)) {
+          throw new Error(`Wise ${command.wise_id}: refusing to create a bank transaction with amount ${command.create_payload.amount}.`);
+        }
         const result = await createBankTransaction(api, command.create_payload, command.source_direction === "IN" ? "incoming" : "outgoing");
         const apiId = result?.created_object_id;
         if (!isPositiveSafeInteger(apiId)) {
