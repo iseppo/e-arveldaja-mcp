@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { HoldProfile, HoldSpec } from "./hold-spec.js";
 import {
@@ -50,6 +50,61 @@ function exitProfiles(spec: HoldSpec): HoldProfile[] {
 const emittingProfiles = (spec: HoldSpec) => PROFILES.filter(profile => spec.emitted_by.some(tool => visible(profile, tool)));
 const sorted = (values: Iterable<string>) => [...values].sort();
 
+/**
+ * An existing test showing the exit's argument clearing the code: the file must
+ * name the code, the argument (or the action it drives) and the cleared outcome.
+ */
+const ACK_EVIDENCE: Record<string, { file: string; mentions: readonly string[] }> = {
+  camt_journal_transfer_leg_review: {
+    file: "scenario/transfer-leg-acknowledgement.test.ts",
+    mentions: ["acknowledged_transfer_legs", "camt_transfer_leg_acknowledged"],
+  },
+  camt_journal_posting_review: {
+    file: "camt/review-acknowledgement.test.ts",
+    mentions: ["prepare_action", "execute_review_action", "camt_review_acknowledged"],
+  },
+  wise_transfer_journal_ambiguous: {
+    file: "wise/projection.test.ts",
+    mentions: ["acknowledged_journal_holds", "acknowledgedHolds"],
+  },
+  mirror_proposal: {
+    file: "tools/bank-reconciliation.test.ts",
+    mentions: ["delete_proposed_mirrors", "mirror_deleted"],
+  },
+};
+const readSrc = (path: string) => readFileSync(new URL(`./${path}`, import.meta.url), "utf8");
+
+/** CAMT / LHV codes a projection row can carry, read from the source (presenter warnings and execute refusals excluded). */
+function emittedCamtCodes(): Set<string> {
+  const files = ["camt", "lhv"].flatMap(dir => readdirSync(new URL(`./${dir}/`, import.meta.url))
+    .filter(name => name.endsWith(".ts") && !name.endsWith(".test.ts") && name !== "presenter.ts")
+    .map(name => readSrc(`${dir}/${name}`)));
+  const constants = new Map<string, string>();
+  for (const text of files) {
+    for (const match of text.matchAll(/\bconst ([A-Z][A-Z0-9_]*) = "([a-z_]+)"/g)) constants.set(match[1]!, match[2]!);
+  }
+  const value = "(?:\"([a-z_]+)\"|([A-Z][A-Z0-9_]*)\\b)";
+  const patterns = [
+    new RegExp(`\\bskip_code:\\s*${value}`, "g"),
+    new RegExp(`\\breview_code:\\s*${value}`, "g"),
+    new RegExp(`\\bhold:\\s*\\{\\s*code:\\s*${value}`, "g"),
+    new RegExp(`kind:\\s*"review",\\s*code:\\s*${value}`, "g"),
+    new RegExp(`\\breview\\(${value}`, "g"),
+    new RegExp(`\\brefused\\s*[:=]\\s*${value}`, "g"),
+  ];
+  const codes = new Set<string>();
+  for (const text of files) {
+    for (const pattern of patterns) {
+      for (const match of text.matchAll(pattern)) {
+        const code = match[1] ?? constants.get(match[2]!);
+        if (code === undefined) throw new Error(`Unresolved code constant ${match[2]} in ${match[0]}`);
+        codes.add(code);
+      }
+    }
+  }
+  return codes;
+}
+
 describe("hold registries (C1)", () => {
   it("keys each spec by its own code, once across all registries", () => {
     for (const registry of Object.values(REGISTRIES)) {
@@ -81,6 +136,25 @@ describe("hold registries (C1)", () => {
     }
     expect(CAMT_JOURNAL_REVIEW_SPECS.camt_journal_transfer_leg_review.exit).toMatchObject({ argument: "acknowledged_transfer_legs" });
     expect(WISE_HOLD_SPECS.wise_transfer_journal_ambiguous.exit).toMatchObject({ argument: "acknowledged_journal_holds" });
+  });
+
+  it("registers every code the CAMT and LHV sources emit on a row, so none routes to not_held unseen", () => {
+    const emitted = emittedCamtCodes();
+    const registered = new Set(ALL_SPECS.filter(spec => spec.domain === "camt").map(spec => spec.code));
+    expect(emitted.size).toBeGreaterThanOrEqual(25);
+    expect([...emitted].filter(code => !registered.has(code))).toEqual([]);
+  });
+
+  it("backs owner_acknowledgement exits with a test that shows the argument clearing the code", () => {
+    const ackSpecs = ALL_SPECS.filter(spec => spec.exit.kind === "owner_acknowledgement");
+    for (const code of Object.keys(ACK_EVIDENCE)) expect(ackSpecs.some(spec => spec.code === code), code).toBe(true);
+    for (const [code, evidence] of Object.entries(ACK_EVIDENCE)) {
+      const text = readSrc(evidence.file);
+      for (const mention of [code, ...evidence.mentions]) expect(text.includes(mention), `${evidence.file}: ${mention}`).toBe(true);
+    }
+    const unproven = ackSpecs.filter(spec => !Object.hasOwn(ACK_EVIDENCE, spec.code))
+      .map(spec => `${spec.domain} ${spec.code}: ${exitTools(spec).join("/")} ${exitArgument(spec)}`);
+    console.log(`owner_acknowledgement exits without a test showing the argument clears the code (${unproven.length}):\n${unproven.join("\n")}`);
   });
 
   it("lists the holds without an exit, or whose exit tool a profile that shows them lacks (owner deliverable)", () => {

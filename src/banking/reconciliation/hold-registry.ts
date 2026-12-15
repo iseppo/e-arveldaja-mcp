@@ -27,12 +27,10 @@ function reconciliation<C extends string>(code: C, exit: HoldSpec["exit"], effec
 export const INTER_ACCOUNT_REVIEW_SPECS = {
   ambiguous_pair: reconciliation("ambiguous_pair",
     confirmOrDeleteInline("Several candidate legs: confirm the right pair inline after checking both statements.")),
-  direction_unresolved: reconciliation("direction_unresolved", {
-    kind: "owner_acknowledgement",
-    tools: ["reconcile_inter_account_transfers", "reconcile_bank_transactions"],
-    argument: "keep_side",
-    profiles: ["guided", "guided-sales", "standard", "full"],
-  }),
+  // Emitted when no leg has a signed outgoing marker (keep_side cannot help) and
+  // when keep_side "incoming" lacks a verified incoming marker.
+  direction_unresolved: reconciliation("direction_unresolved",
+    confirmOrDeleteInline("Which account the money left is unproven: after the owner confirms it from the statements, confirm that leg inline and delete the mirror after approval (when the hold came from keep_side \"incoming\", re-running with keep_side \"outgoing\" also works).")),
   transfer_leg_outside_date_gap: reconciliation("transfer_leg_outside_date_gap",
     confirmOrDeleteInline("A leg or journal beyond max_date_gap may be the other side: confirm the pair inline, or delete the duplicate leg after the owner approves.")),
   possible_fee_deducted_transfer: reconciliation("possible_fee_deducted_transfer",
