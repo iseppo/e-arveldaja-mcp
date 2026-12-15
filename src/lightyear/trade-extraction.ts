@@ -403,6 +403,11 @@ export function extractTrades(rows: AccountStatementRow[], options: TradeExtract
     const isPoolTrade = normalizedCurrency(row.ccy) === "USD" && !fundingTickers.has(row.ticker);
     if (isPoolTrade) poolTradeState.set(row.row_index, "unmatched");
 
+    // Without a reference there is no LY: document number: no duplicate key, no create.
+    if (row.reference.trim() === "") {
+      trade.fx_review_reason = fxReason("reference_missing");
+      continue;
+    }
     const tradeAmountFailure = validateTradeAmounts(row);
     if (tradeAmountFailure) {
       trade.fx_review_reason = tradeAmountFailure;

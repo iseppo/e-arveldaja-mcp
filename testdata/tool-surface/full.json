@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 235343,
+    "toolsListBytes": 235893,
     "descriptionsBytes": 36611,
-    "inputSchemasBytes": 162224,
+    "inputSchemasBytes": 162774,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 10060
+      "bytes": 10335
     },
     "serverInstructionsBytes": 1045,
     "promptMetadataBytes": 12824,
@@ -6308,6 +6308,11 @@
             "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
             "type": "string"
           },
+          "rebind_mcp_account_id": {
+            "const": true,
+            "description": "MCP only, owner-approved. Lightyear changed the listAccounts id: replace the id bound to lightyear_account and broker account (else mcp_account_id_mismatch). Start the period after the last MCP booking.",
+            "type": "boolean"
+          },
           "reporting_method": {
             "description": "Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees. For monthly_eur_buys use its nested method only.",
             "enum": [
@@ -6464,6 +6469,11 @@
           "plan_handle": {
             "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
             "type": "string"
+          },
+          "rebind_mcp_account_id": {
+            "const": true,
+            "description": "MCP only, owner-approved. Lightyear changed the listAccounts id: replace the id bound to lightyear_account and broker account (else mcp_account_id_mismatch). Start the period after the last MCP booking.",
+            "type": "boolean"
           },
           "reward_account": {
             "description": "Account for platform rewards/bonuses (default: auto-detect 'Muud finantstulud', standard 8600). Rewards are broker fee/campaign income, not securities income.",

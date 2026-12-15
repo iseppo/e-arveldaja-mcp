@@ -28,6 +28,7 @@ export type FxReviewCode =
   | "distribution_amount_conflict"
   | "invalid_date"
   | "reference_conflict"
+  | "reference_missing"
   | "reference_journal_conflict"
   | "possible_existing_journal"
   | "lightyear_other_source_journal"
@@ -71,6 +72,7 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   distribution_currency_missing: "The distribution has no explicit source currency.",
   distribution_amount_conflict: "The distribution gross, net, tax, fee, or converted EUR amounts are inconsistent.",
   invalid_date: "The statement date is not a valid calendar day.",
+  reference_missing: "This statement row has an empty Reference, so it has no LY: document number for duplicate detection; it is not booked automatically. Check the row against the original export (a re-export may carry the reference). Book it by hand with create_journal on its statement date only after confirming it is not already booked.",
   reference_journal_conflict: "A journal claims this reference but its date or postings do not agree or could not be verified. Reconcile it before proceeding. No new journal was created for this row.",
   reference_conflict: "Several statement rows share this reference with differing content; none is booked automatically. Book each row by hand with create_journal on its statement date, with document_number LY: followed by the reference (e.g. LY:RW-ABC123). The rows count as booked once every row date has exactly one such journal per differing row and no journal for the reference sits on another date.",
   lightyear_other_source_journal: "A Lightyear income journal booked from the other source (Account Statement CSV or Lightyear MCP activity) in the same month names the same instrument or debits the broker account with the same net amount; it may be this row. Not booked automatically. Compare the journal with this row; if it is the same income, leave it and do not book this row. Use one source per period.",

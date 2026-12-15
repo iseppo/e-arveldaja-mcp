@@ -64,6 +64,12 @@ function validateLightyearType(value: string): AccountStatementRow["type"] {
   return value as AccountStatementRow["type"];
 }
 
+/** Rows whose type no Lightyear booking tool handles (unknown or mis-cased, e.g. `Fee`, `BUY`). */
+export function unknownLightyearTypes(rows: readonly AccountStatementRow[]): { count: number; types: string[] } {
+  const unknown = rows.filter(row => !KNOWN_LIGHTYEAR_TYPES.has(row.type));
+  return { count: unknown.length, types: [...new Set(unknown.map(row => String(row.type)))].sort() };
+}
+
 export function parseLightyearDate(d: string): string {
   // DD/MM/YYYY HH:MM:SS -> YYYY-MM-DD
   const parts = d.split(" ")[0]!.split("/");

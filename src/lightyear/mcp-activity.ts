@@ -11,7 +11,7 @@ import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
 // The host has access to the user's Lightyear connection. This server cannot
 // authenticate a peer's output. Bind both passes to the same reviewed month.
 export const activitySchema = z.object({
-  account_id: z.string().regex(/^[A-Za-z0-9_-]{3,96}$/).describe("Selected listAccounts id, distinct from the LY statement code."),
+  account_id: z.string().trim().regex(/^[A-Za-z0-9_-]{3,96}$/).describe("Selected listAccounts id, distinct from the LY statement code."),
   month: z.string().regex(/^\d{4}-\d{2}$/).optional().describe("Closed calendar month (YYYY-MM). Omit with from/through."),
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Per-trade or income window start (UTC day, inclusive). Use with through instead of month."),
   through: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Window end (UTC day, inclusive), at most yesterday UTC. booked_through must then be today UTC."),
