@@ -408,7 +408,9 @@ describe("field-level OCR confidence gate (#65 part 3 B)", () => {
     const sureRead = readWithWeakWord({}, { dateWords: [[printed, 0.95]] });
     expect(sureRead.fields.invoice_date).toBe("2026-05-12");
     expect(sureRead.signals.low_field_ocr_confidence).toBeUndefined();
-    expect(shouldGateCreation(sureRead.summary, "create").gate).toBe(false);
+    // E-M3: 12/05 could also be month-first, so the slash date holds on its own.
+    expect(sureRead.signals.invoice_date_ambiguous).toBe(printed.includes("/") ? true : undefined);
+    expect(shouldGateCreation(sureRead.summary, "create").gate).toBe(printed.includes("/"));
   });
 
   it.each([

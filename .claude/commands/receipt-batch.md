@@ -162,10 +162,12 @@ Capability condition for `limited-vat`: inspect the connected MCP server's adver
 - Any of these confidence signals: nothing is created for the receipt, in dry run or execute. Explain the signal; for another company's document ask whether it belongs in this company's books at all; otherwise book each verified document on its own through the **Book Invoice** workflow.
   - `multiple_documents_in_file`: the file holds several documents (distinct ticket numbers).
   - `buyer_not_active_company`, `buyer_ambiguous`, `buyer_ownership_unverified`: the buyer block names another company, or another company besides this one, or names a company while this company's own name, registry code and VAT number are unknown.
-  - `invoice_number_ambiguous`: the invoice-number labels give two or more different numbers, or the number looks cut short (e.g. "AB1.234" read as "AB1").
+  - `invoice_number_ambiguous`: the invoice-number labels give two or more different numbers, the number looks cut short (e.g. "AB1.234" read as "AB1"), or no invoice-number label was found and the number came from a customer, contract, order or PO number line.
   - `gross_unlabelled`, `labelled_amount_over_max`, `zero_total_stated`: the gross is only the largest unlabelled amount, a labelled amount exceeds the receipt maximum, or a total label states 0,00 (prepaid / credit document).
   - `supplier_identifier_ambiguous`, `supplier_from_footer_block`: the page labels two or more different supplier registry codes or VAT numbers (one may be the buyer's), or the supplier identity came only from a footer column block, so the supplier is not certain.
   - `invoice_date_unlabelled`: no invoice-date label was found (the date is just the first date on the page).
+  - `invoice_date_ambiguous`: the invoice date is written with slashes and both parts are 12 or less (03/11/2026 can be 3 November or 11 March); it was read day-first. Ask the owner which date the document means.
+  - `non_invoice_heading`: the document is headed as a prepayment invoice (ettemaksuarve), proforma, order confirmation or payment reminder. Ask whether it is the final invoice; usually only the final invoice is booked.
   - `foreign_currency_marker`: a non-EUR currency code or symbol appears next to an amount on a document read as EUR.
   - `text_layer_value_lost`: a printed value (e.g. the invoice number or date after a dot leader) was lost from the text layer.
   - `credit_word_present`, `signed_amount_present`: a credit/refund word, or a negative or parenthesised amount, suggests a credit note.

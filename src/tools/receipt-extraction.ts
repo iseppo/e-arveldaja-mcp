@@ -311,6 +311,10 @@ export interface ExtractedReceiptFields {
   supplier_identifier_ambiguous?: boolean;
   /** No invoice-date or due-date label matched: the dates are the first dates on the page. */
   invoice_date_unlabelled?: boolean;
+  /** E-M3: the invoice date is a slash date that could be month-first (both parts ≤ 12, differ, order not proven). */
+  invoice_date_ambiguous?: boolean;
+  /** E-M2: an early heading names a prepayment invoice, proforma, order confirmation or reminder. */
+  non_invoice_heading?: boolean;
   /** The gross is the largest unlabelled amount, not corroborated by a labelled net + labelled VAT. */
   gross_unlabelled?: boolean;
   /** A labelled net / VAT / gross amount exceeds MAX_RECEIPT_FALLBACK_AMOUNT (kept or dropped). */
@@ -980,11 +984,11 @@ function isCardPurchase(transaction: Pick<Transaction, "bank_subtype" | "descrip
     /(card|kaart|pos|terminal|visa|mastercard)/i.test(transaction.description ?? "");
 }
 
-function extractDateByLabels(text: string, labels: RegExp[]): string | undefined {
+function extractDateByLabels(text: string, labels: RegExp[]): { value: string; raw: string } | undefined {
   for (const label of labels) {
     const match = text.match(label);
     const normalized = match?.[1] ? normalizeDate(match[1]) : undefined;
-    if (normalized) return normalized;
+    if (normalized) return { value: normalized, raw: match![1]! };
   }
   return undefined;
 }
@@ -3322,6 +3326,14 @@ function acceptInvoiceNumberCandidate(raw: string | undefined): string | undefin
   return candidate;
 }
 
+// E-M1: a generic-fallback number whose label (its column cell's text before
+// "nr" / "number" / "no") names a customer, contract, order, PO or registration
+// number may not be the invoice number. Held as invoice_number_ambiguous; the
+// number is never changed.
+const OTHER_PARTY_NUMBER_LABEL_RE =
+  /(?<![\p{L}\d])(?:customer|client|klien(?:t|di)\p{L}*|leping\p{L}*|contract|order|tellimus\p{L}*|registered|registreeritud)(?![\p{L}\d])/iu;
+const PO_NUMBER_LABEL_RE = /(?<![\p{L}\d])P\.?O\.?(?![\p{L}\d])/u;
+
 // A label span citing another document ("Previous invoice: #12345", "Viide
 // arvele: 4411", "Corrected invoice:"): its number may not be this document's.
 const OTHER_DOCUMENT_CITATION_RE =
@@ -3452,7 +3464,7 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
     ],
   ];
 
-  type Candidate = { value: string; cited: boolean; truncated: boolean };
+  type Candidate = { value: string; cited: boolean; truncated: boolean; otherPartyLabel?: boolean };
   // Every tier and the generic fallback are collected up front, so a
   // cut-short capture anywhere ("Arve nr AB1" + "Arve nr AB1.234": both read
   // AB1) still marks the chosen number. The chosen number is unchanged.
@@ -3504,7 +3516,14 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
       if (!candidate) continue;
       const truncated = continuesPastCapture(line.slice((entry.index ?? 0) + entry[0].length));
       if (entry === selected) {
-        fallbackCandidates.push({ value: candidate, cited: false, truncated });
+        // The label is the text of the match's own column cell before it.
+        const labelSpan = line.slice(0, entry.index).split(/\t|[;|]/).pop() ?? "";
+        fallbackCandidates.push({
+          value: candidate,
+          cited: false,
+          truncated,
+          otherPartyLabel: OTHER_PARTY_NUMBER_LABEL_RE.test(labelSpan) || PO_NUMBER_LABEL_RE.test(labelSpan),
+        });
       } else if (truncated) {
         fallbackEvidenceTruncated = true;
       }
@@ -3528,13 +3547,54 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
   }
 
   const fallback = fallbackCandidates[0];
-  if (fallback) return { invoiceNumber: fallback.value, ambiguous: anyTruncated };
+  if (fallback) return { invoiceNumber: fallback.value, ambiguous: anyTruncated || fallback.otherPartyLabel === true };
 
   const todayToken = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   return { invoiceNumber: `AUTO-${todayToken}-${normalizeFilenameToken(fileName) || "RECEIPT"}`, ambiguous: false };
 }
 
-export function extractDates(text: string): { invoice_date?: string; due_date?: string; invoice_date_unlabelled?: true } {
+const SLASH_DATE_RE = /(?<!\d)(\d{1,2})\/(\d{1,2})\/(?:\d{4}|\d{2})(?!\d)/g;
+
+/**
+ * E-M3: a slash date is always read day-first. When the invoice date's two
+ * parts are both 12 or less and differ, it could be a US month-first date. It
+ * is cleared only when every other slash date of the document with a part
+ * above 12 proves day-first order (and at least one does); a month-first proof
+ * or none at all holds it. The extracted date is never changed.
+ */
+function slashInvoiceDateAmbiguous(text: string, rawInvoiceDate: string): boolean {
+  const own = /^(?:\D*?)(\d{1,2})\/(\d{1,2})\/(?:\d{4}|\d{2})$/.exec(rawInvoiceDate.trim());
+  if (!own) return false;
+  const [first, second] = [Number(own[1]), Number(own[2])];
+  if (first > 12 || second > 12 || first === second) return false;
+  let dayFirstProof = false;
+  for (const match of text.matchAll(SLASH_DATE_RE)) {
+    const [a, b] = [Number(match[1]), Number(match[2])];
+    if (a > 12 && a <= 31 && b >= 1 && b <= 12) dayFirstProof = true;
+    else if (b > 12 && b <= 31 && a >= 1 && a <= 12) return true;
+  }
+  return !dayFirstProof;
+}
+
+const NON_INVOICE_HEADING_RE =
+  /^(?:ettemaksuarve|ettemaksu\s+arve|pro\s?-?forma[\s-]+(?:arve|invoice)|tellimuse\s+kinnitus|order\s+confirmation|(?:prepayment|advance)\s+invoice|meeldetuletus|(?:payment\s+)?reminder)(?:\s*(?:nr|no|number)?\.?\s*[:#]?\s*(?=[A-Z/_.-]*\d)[A-Z0-9][A-Z0-9/_.-]*)?\s*:?$/iu;
+
+/**
+ * E-M2: one of the first eight non-empty lines opens with a prepayment,
+ * proforma, order-confirmation or reminder heading (its first column cell is
+ * the heading, optionally with its number). The document may not be a
+ * purchase invoice; it is held, never reclassified.
+ */
+export function hasNonInvoiceHeading(text: string): boolean {
+  return text
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+    .slice(0, 8)
+    .some(line => NON_INVOICE_HEADING_RE.test(line.split(/\t|[ \u00a0]{2,}/)[0]!.trim()));
+}
+
+export function extractDates(text: string): { invoice_date?: string; due_date?: string; invoice_date_unlabelled?: true; invoice_date_ambiguous?: true } {
   const dateValue = `(${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})`;
   // Ranked: explicit invoice-date labels first, then receipt/purchase/paid
   // dates, then a generic "date"/"kuupäev" that is NOT the tail of a due /
@@ -3551,12 +3611,16 @@ export function extractDates(text: string): { invoice_date?: string; due_date?: 
   ]);
 
   if (invoiceDate || dueDate) {
-    return { invoice_date: invoiceDate, due_date: dueDate };
+    return {
+      invoice_date: invoiceDate?.value,
+      due_date: dueDate?.value,
+      ...(invoiceDate && slashInvoiceDateAmbiguous(text, invoiceDate.raw) ? { invoice_date_ambiguous: true as const } : {}),
+    };
   }
 
   const rawDates = [...text.matchAll(new RegExp(`\\b(${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})\\b`, "giu"))]
-    .map(match => normalizeDate(match[1] ?? ""))
-    .filter((value): value is string => value !== undefined);
+    .map(match => ({ raw: match[1] ?? "", value: normalizeDate(match[1] ?? "") }))
+    .filter((date): date is { raw: string; value: string } => date.value !== undefined);
 
   // The first date elsewhere on the page cannot replace an invoice-date
   // value lost under a leader. Reuse the checker's lost-cell definition;
@@ -3574,9 +3638,12 @@ export function extractDates(text: string): { invoice_date?: string; due_date?: 
   // No label bound these dates: an unlabelled value is not proof, so the
   // receipt is held (the dates themselves are kept).
   return {
-    invoice_date: lostInvoiceDate ? undefined : rawDates[0],
-    due_date: rawDates[1],
+    invoice_date: lostInvoiceDate ? undefined : rawDates[0]?.value,
+    due_date: rawDates[1]?.value,
     ...(!lostInvoiceDate && rawDates[0] !== undefined ? { invoice_date_unlabelled: true as const } : {}),
+    ...(!lostInvoiceDate && rawDates[0] !== undefined && slashInvoiceDateAmbiguous(text, rawDates[0].raw)
+      ? { invoice_date_ambiguous: true as const }
+      : {}),
   };
 }
 
@@ -4458,7 +4525,7 @@ export function extractReceiptFieldsFromText(
     }
     : sourceOptions;
   const pdfIdentifiers = extractPdfIdentifiers(text, options);
-  const { invoice_date, due_date, invoice_date_unlabelled } = extractDates(text);
+  const { invoice_date, due_date, invoice_date_unlabelled, invoice_date_ambiguous } = extractDates(text);
   const extractedSupplier = extractSupplierNameWithNotes(
     text, fileName, options?.textItems, options?.ownCompanyName, pdfIdentifiers.supplier_reg_code,
   );
@@ -4641,6 +4708,8 @@ export function extractReceiptFieldsFromText(
     // filled into a name a supplier label or the letterhead already gave are not.
     ...(useIdentityBlock && !sameAsExtractedName ? { supplier_from_footer_block: true } : {}),
     ...(invoice_date_unlabelled ? { invoice_date_unlabelled: true } : {}),
+    ...(invoice_date_ambiguous ? { invoice_date_ambiguous: true } : {}),
+    ...(hasNonInvoiceHeading(text) ? { non_invoice_heading: true } : {}),
     ...(lowConfidenceFields.length > 0
       ? { low_field_ocr_confidence: true, low_field_ocr_confidence_fields: [...new Set(lowConfidenceFields)] }
       : {}),

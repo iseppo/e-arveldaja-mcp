@@ -45,7 +45,7 @@ export const DISPOSITION = {
   identifier_invalid: B, buyer_not_own: B, supplier_is_own: B, unaccounted_identifier: B,
   invoice_number_is_identifier: B, supplier_id_contradiction: B, supplier_id_missing: B, own_identity_unavailable: B,
   buyer_not_active_company: B, buyer_ambiguous: B, buyer_ownership_unverified: B, supplier_from_footer_block: B,
-  supplier_identifier_ambiguous: B, supplier_identifier_echo_unconfirmed: B, self_vat_detected: B,
+  supplier_identifier_ambiguous: B, supplier_identifier_echo_unconfirmed: B, self_vat_detected: B, non_invoice_heading: B,
   self_reg_code_detected: B,
   // document kind and currency
   doc_type_not_bookable: B, credit_word_present: B, non_eur_currency: B, foreign_currency_marker: B,

@@ -53,6 +53,14 @@ export interface ExtractionConfidenceSignals {
    */
   foreign_reverse_charge_default_unverified?: boolean;
   /**
+   * E-M4: reverse charge was set from a phrase in the document, but the
+   * matched supplier record is Estonian (country EST or an EE VAT number). A
+   * domestic § 41¹ purchase belongs on KMD row 7, not the EU-acquisition
+   * option the phrase applies. Medium signal, gated from automatic creation
+   * in every mode like the foreign default.
+   */
+  domestic_reverse_charge_phrase_unverified?: boolean;
+  /**
    * EST-supplier invoice (country inferred) but no supplier VAT recovered —
    * KMS § 37 compliance risk. Medium signal: routes to review, but a
    * non-VAT-registered Estonian supplier legitimately has no KMKR.
@@ -165,6 +173,19 @@ export interface ExtractionConfidenceSignals {
    */
   invoice_date_unlabelled?: boolean;
   /**
+   * E-M3: the invoice date is a slash date whose day and month are both 12 or
+   * less and differ (it could be a US month-first date), and no other slash
+   * date of the document proves day-first order. The date is never changed.
+   * Gated from automatic creation in every mode.
+   */
+  invoice_date_ambiguous?: boolean;
+  /**
+   * E-M2: one of the first lines is a prepayment-invoice, proforma,
+   * order-confirmation or reminder heading: the document may not be a
+   * purchase invoice. Gated from automatic creation in every mode.
+   */
+  non_invoice_heading?: boolean;
+  /**
    * Text hazards (documentTextHazards, shared with the reading checker; P2 E0),
    * computed on the caller's own parse by textHazardSignals.
    * A credit or refund word appears as whole tokens.
@@ -226,6 +247,8 @@ export const CREATION_GATING_EXTRACTION_SIGNALS = [
   "supplier_from_footer_block",
   "supplier_identifier_ambiguous",
   "invoice_date_unlabelled",
+  "invoice_date_ambiguous",
+  "non_invoice_heading",
   "foreign_currency_marker",
   "text_layer_value_lost",
   "credit_word_present",
@@ -249,13 +272,15 @@ export const CREATION_GATING_SIGNAL_WARNINGS: Record<typeof CREATION_GATING_EXTR
   buyer_not_active_company: "The buyer block names another legal entity, not the active company; verify the document belongs to this company.",
   buyer_ambiguous: "The buyer block names the active company and another legal entity; verify the buyer before booking.",
   buyer_ownership_unverified: "Buyer ownership could not be verified. Obtain a readable document with complete OCR and verify the active company's identifiers before booking.",
-  invoice_number_ambiguous: "The document labels two or more different invoice numbers, the number looks cut short, or it equals a registry code or VAT number; verify which is this invoice's number before booking.",
+  invoice_number_ambiguous: "The document labels two or more different invoice numbers, the number looks cut short, it equals a registry code or VAT number, or it was read from a customer, contract, order or PO number line; verify which is this invoice's number before booking.",
   gross_unlabelled: "The gross is the largest unlabelled amount; verify the payable amount before booking.",
   labelled_amount_over_max: "A labelled amount exceeds the receipt amount maximum; verify the totals before booking.",
   zero_total_stated: "The document states a zero total (credit note, prepaid or zero invoice); verify before booking.",
   supplier_from_footer_block: "The supplier was read only from a footer identity block (name, registry code, VAT); it is a suggestion — verify the supplier before booking.",
   supplier_identifier_ambiguous: "The document labels two or more different supplier registry codes or VAT numbers (one may be the buyer's); verify the supplier before booking.",
   invoice_date_unlabelled: "No invoice-date label was found; the date is the first date on the page. Verify the invoice date before booking.",
+  invoice_date_ambiguous: "The invoice date is written with slashes and could be read day-first or month-first (for example 03/11 as 3 November or 11 March); it was read day-first. Check the date on the document before booking.",
+  non_invoice_heading: "The document is headed as a prepayment invoice, proforma, order confirmation or payment reminder, not a purchase invoice; book the final invoice instead, or verify this document is the invoice before booking.",
   foreign_currency_marker: "The document is read as EUR but prints another currency's code or symbol next to an amount; verify the currency before booking.",
   text_layer_value_lost: "The PDF text layer shows only a dotted line where a value (for example the invoice date or number) is printed; the value was not read. Type it from the document before booking.",
   credit_word_present: "The document contains a credit-note or refund word; verify it is a purchase invoice, not a credit note or refund, before booking.",
@@ -395,6 +420,7 @@ export function summarizeInvoiceExtraction(
   if (signals?.improbable_fixed_asset) mediumSignals.push("improbable_fixed_asset");
   if (signals?.booking_history_conflict) mediumSignals.push("booking_history_conflict");
   if (signals?.foreign_reverse_charge_default_unverified) mediumSignals.push("foreign_reverse_charge_default_unverified");
+  if (signals?.domestic_reverse_charge_phrase_unverified) mediumSignals.push("domestic_reverse_charge_phrase_unverified");
   if (signals?.missing_supplier_vat_on_est_invoice) mediumSignals.push("missing_supplier_vat_on_est_invoice");
   if (signals?.partial_ocr_failure) mediumSignals.push("partial_ocr_failure");
   if (signals?.low_ocr_confidence) mediumSignals.push("low_ocr_confidence");

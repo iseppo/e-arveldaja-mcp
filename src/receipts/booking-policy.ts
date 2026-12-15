@@ -17,6 +17,12 @@ export function shouldGateCreation(
   const foreignDefaultUnverified = summary.confidence_signals.includes(
     "foreign_reverse_charge_default_unverified",
   );
+  // E-M4: a reverse-charge phrase on an Estonian supplier's invoice is a
+  // domestic § 41¹ purchase (KMD row 7), not the EU acquisition the phrase
+  // applies: gate in every mode, like the foreign default.
+  const domesticPhraseUnverified = summary.confidence_signals.includes(
+    "domestic_reverse_charge_phrase_unverified",
+  );
   // #4: an echo-only supplier identifier may be a buyer code misread from a
   // supplier-column reference line — booking a purchase invoice against it would
   // book to the wrong (or the active) company. Gate creation in every mode (like
@@ -45,6 +51,7 @@ export function shouldGateCreation(
     executionMode === "create_and_confirm" && summary.confidence !== "high";
   const gate = summary.confidence === "low" ||
     foreignDefaultUnverified ||
+    domesticPhraseUnverified ||
     supplierIdentifierEchoUnconfirmed ||
     totalGrossConflict ||
     currencyEquivalentAmbiguity ||
@@ -55,6 +62,21 @@ export function shouldGateCreation(
     gate,
     reason: summary.confidence_signals.join(", ") || "low confidence",
   };
+}
+
+/**
+ * E-M4: the reverse charge came from a phrase in the document while the
+ * matched supplier record (not the document's VAT number, which is often the
+ * buyer's) is Estonian: country EST or an EE VAT number.
+ */
+export function reverseChargePhraseOnEstonianSupplier(
+  bookingSuggestion: Pick<BookingSuggestion, "reverse_charge_reason">,
+  supplierResolution: SupplierResolution,
+): boolean {
+  const client = supplierResolution.client;
+  if (bookingSuggestion.reverse_charge_reason !== "phrase_match" || !client) return false;
+  return client.cl_code_country?.trim().toUpperCase() === "EST" ||
+    /^EE/i.test(client.invoice_vat_no?.replace(/\s+/g, "") ?? "");
 }
 
 /**
@@ -115,6 +137,11 @@ export function applyReverseChargeAutoDetection(
     notes.push(
       `Reverse-charge VAT auto-applied from explicit phrase in invoice text (#18). ${regionNote} Verify the booking before confirming.`,
     );
+    if (reverseChargePhraseOnEstonianSupplier(bookingSuggestion, supplierResolution)) {
+      notes.push(
+        "Held: the supplier is Estonian, so a reverse-charge phrase means a domestic purchase (KMS § 41¹, KMD row 7), not an EU acquisition (KMD row 6). Choose the reverse-charge option on the invoice by hand before booking.",
+      );
+    }
     return;
   }
 
