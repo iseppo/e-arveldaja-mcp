@@ -86,6 +86,18 @@ function registrationJournal(id: number, source: Transaction, date: string): Jou
   } as unknown as Journal;
 }
 
+/** A hand-made (GENERAL) journal moving 500 EUR from LHV to Wise; it registers no bank row. */
+function manualTransferJournal(id: number, date: string): Journal {
+  return {
+    id, registered: true, is_deleted: false, effective_date: date, document_number: null,
+    operation_type: "GENERAL", operations_id: null, cl_currencies_id: "EUR",
+    postings: [
+      { accounts_id: 1020, accounts_dimensions_id: LHV, type: "C", amount: 500, base_amount: 500, is_deleted: false },
+      { accounts_id: 1021, accounts_dimensions_id: WISE, type: "D", amount: 500, base_amount: 500, is_deleted: false },
+    ],
+  } as unknown as Journal;
+}
+
 describe("businessDaysApart", () => {
   it("counts weekdays only, in either order", () => {
     expect(businessDaysApart("2026-01-23", "2026-01-26")).toBe(1); // Fri → Mon
@@ -226,11 +238,62 @@ describe("inter-account legs beyond max_date_gap", () => {
     expect(match.skippedAlreadyHandled).toEqual([expect.objectContaining({ transaction_id: mirror.id, existing_journal_id: 905 })]);
   });
 
+  // Friday 01-23 → Monday 01-26 with max_date_gap 1: the already-booked
+  // window is [01-22, 01-27].
+  it("skips both legs of a Friday → Monday pair already booked by a manual journal inside the window", async () => {
+    const out = lhvOut("2026-01-23");
+    const inc = wiseIn("2026-01-26");
+    const match = await dryRun([out, inc], [manualTransferJournal(9010, "2026-01-24")]);
+    expect(match.confirmActions).toEqual([]);
+    expect(match.matchedOneSided).toEqual([]);
+    expect(match.ambiguousPairs).toEqual([]);
+    expect(match.skippedAlreadyHandled.map(row => [row.transaction_id, row.existing_journal_id]).sort())
+      .toEqual([[out.id, 9010], [inc.id, 9010]].sort());
+  });
+
+  it.each([
+    ["2026-01-22", "the earlier leg − max_date_gap"],
+    ["2026-01-27", "the later leg + max_date_gap"],
+  ])("treats a manual journal exactly on the window bound (%s, %s) as booking the pair", async (date) => {
+    const out = lhvOut("2026-01-23");
+    const inc = wiseIn("2026-01-26");
+    const match = await dryRun([out, inc], [manualTransferJournal(9011, date)]);
+    expect(match.confirmActions).toEqual([]);
+    expect(match.skippedAlreadyHandled.map(row => row.existing_journal_id)).toEqual([9011, 9011]);
+  });
+
+  it.each(["2026-01-21", "2026-01-28"])(
+    "window bound alone: a manual journal one day outside the window (%s) does not book the pair",
+    async (date) => {
+      const out = lhvOut("2026-01-23");
+      const inc = wiseIn("2026-01-26");
+      // A GENERAL journal registers no bank row, so only the window excludes it.
+      const match = await dryRun([out, inc], [manualTransferJournal(9012, date)]);
+      expect(match.skippedAlreadyHandled).toEqual([]);
+      expect(match.confirmActions).toHaveLength(1);
+      expect(match.confirmActions[0]).toMatchObject({ confirmedTxId: out.id, deleteTxId: inc.id, targetDimensionId: WISE });
+    },
+  );
+
   it("pairs a Friday → Monday transfer despite an older journal registering a confirmed LHV row of the same amount", async () => {
+    // Outside the window AND registering a row of a leg's own account: both
+    // exclusions apply. The two cases below take each on its own.
     const earlier = lhvOut("2026-01-20", { status: "CONFIRMED" });
     const out = lhvOut("2026-01-23");
     const inc = wiseIn("2026-01-26");
     const match = await dryRun([earlier, out, inc], [registrationJournal(9001, earlier, "2026-01-20")]);
+    expect(match.skippedAlreadyHandled).toEqual([]);
+    expect(match.confirmActions).toHaveLength(1);
+    expect(match.confirmActions[0]).toMatchObject({ confirmedTxId: out.id, deleteTxId: inc.id, targetDimensionId: WISE });
+  });
+
+  it("same-account exclusion alone: a journal on the window bound registering a confirmed LHV row does not book the pair", async () => {
+    // Same date as the bound case above that IS treated as booked; only the
+    // registered-row exclusion differs.
+    const earlier = lhvOut("2026-01-22", { status: "CONFIRMED" });
+    const out = lhvOut("2026-01-23");
+    const inc = wiseIn("2026-01-26");
+    const match = await dryRun([earlier, out, inc], [registrationJournal(9004, earlier, "2026-01-22")]);
     expect(match.skippedAlreadyHandled).toEqual([]);
     expect(match.confirmActions).toHaveLength(1);
     expect(match.confirmActions[0]).toMatchObject({ confirmedTxId: out.id, deleteTxId: inc.id, targetDimensionId: WISE });

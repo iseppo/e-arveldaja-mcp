@@ -82,8 +82,11 @@ const BALANCE_LABEL_RE = /\b(?:jäänud\s+tasuda|jääb\s+tasuda|tasumisele\s+ku
 // A monetary value with two decimals ("0,00", "1 234.56", "-11,94"). Not a
 // percentage, and not a slice of a date, an IBAN or a longer digit run.
 const MONEY_TOKEN_RE = /(?<![\p{L}\d.,])-?\d{1,3}(?:[  .]?\d{3})*[.,]\d{2}(?![\d%]|[.,]\d|\s*%)/gu;
+// "from" / "vendor" / "issuer" count only with a colon ("From: Acme Ltd"): the
+// label is also stripped from every supplier candidate, so a bare word would
+// cut the head off a real name ("Vendor Systems Ltd").
 const SUPPLIER_LABEL_RE =
-  /^(?:saatja nimi|müüja|seller|supplier|teenuse\s*pakkuja|arve esitaja|makse saaja|vedaja\/teenuse pakkuja)\b[:\s-]*/i;
+  /^(?:saatja nimi|müüja|seller|supplier|teenuse\s*pakkuja|arve esitaja|makse saaja|vedaja\/teenuse pakkuja|sold\s+by|(?:from|vendor|issuer)(?=\s*:))\b[:\s-]*/i;
 const BUYER_SECTION_RE = /\b(bill to|invoice to|arve saaja|saaja|vastuvõtja|receiver|klient|client)\b/i;
 const BUYER_OR_RECIPIENT_SECTION_RE = /\b(recipient|buyer|ostja|bill to|invoice to|arve saaja|saaja|vastuvõtja|receiver|klient|client)\b/i;
 const PURE_BUYER_LABEL_RE = /^(?:recipient|buyer|ostja|bill to|invoice to|arve saaja|saaja|vastuvõtja|receiver|klient|client)[:\s]*$/i;
