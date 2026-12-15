@@ -41,6 +41,7 @@ import {
   CAMT_MARKER_CONFLICT_REVIEW,
   CAMT_MARKER_IDENTITY_UNFIT,
   CAMT_UNSPLIT_ENTRY,
+  CAMT_TRANSFER_LEG_ACKNOWLEDGED,
   isCamtJournalReviewRow,
   isQuietSkipNeedingReview,
   LHV_CURRENCY_MISMATCH,
@@ -107,6 +108,8 @@ export type CamtJournalReviewItem = {
   review_note?: string;
   /** Acknowledgeable review (#10b): pass this item to continue_accounting_workflow prepare_action. */
   acknowledgement?: CamtReviewAcknowledgementCandidate;
+  /** A camt_journal_transfer_leg_review hold: the acknowledged_transfer_legs entry that skips it (owner-confirmed only). */
+  transfer_leg_acknowledgement?: CamtSkippedRow["transfer_leg_acknowledgement"];
 };
 
 export type CamtBatchReviewItem = {
@@ -195,6 +198,8 @@ export type CamtImportFullPayload = {
   };
   plan_handle?: string;
   statement_balance_check?: CamtStatementBalanceCheckPayload;
+  /** acknowledged_transfer_legs entries that named no held entry of this statement (not applied). */
+  unused_transfer_leg_acknowledgements?: CamtImportProjection["unusedTransferLegAcknowledgements"];
 };
 
 /** A compact sample row (guided profiles); bank_reference and counterparty are sandbox-wrapped. */
@@ -486,6 +491,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
       journal_ids: row.journal_ids ?? [],
       review_note: row.review_note,
       ...(row.acknowledgement !== undefined ? { acknowledgement: row.acknowledgement } : {}),
+      ...(row.transfer_leg_acknowledgement !== undefined ? { transfer_leg_acknowledgement: row.transfer_leg_acknowledgement } : {}),
     }));
   const batchReviews = sanitizedSkipped.flatMap<CamtBatchReviewItem>(row => {
     if (row.allocation_unverified) return [{
@@ -570,6 +576,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
       },
     }),
     ...(input.planHandle !== undefined ? { plan_handle: input.planHandle } : {}),
+    ...(projection.unusedTransferLegAcknowledgements !== undefined ? { unused_transfer_leg_acknowledgements: projection.unusedTransferLegAcknowledgements } : {}),
     ...(input.statementBalanceCheck !== undefined ? {
       statement_balance_check: (() => {
         const sbc = input.statementBalanceCheck;
@@ -622,6 +629,7 @@ export type CamtSlimSkippedRow = {
   duplicate_transaction_ids: number[];
   journal_ids?: number[];
   acknowledged_review?: { review_code: string; journal_ids: number[] };
+  transfer_leg_acknowledgement?: CamtSkippedRow["transfer_leg_acknowledgement"];
   inter_account_transfer?: { counterparty_dimension_id: number };
 };
 
@@ -684,6 +692,7 @@ export function renderCamtImportSlim(input: CamtImportRenderInput): CamtImportSl
       duplicate_transaction_ids: row.duplicate_transaction_ids,
       ...(row.journal_ids !== undefined ? { journal_ids: row.journal_ids } : {}),
       ...(row.acknowledged_review !== undefined ? { acknowledged_review: row.acknowledged_review } : {}),
+      ...(row.transfer_leg_acknowledgement !== undefined ? { transfer_leg_acknowledgement: row.transfer_leg_acknowledgement } : {}),
       ...(row.inter_account_transfer !== undefined ? { inter_account_transfer: row.inter_account_transfer } : {}),
     });
   });
@@ -782,6 +791,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   const journalReviews = data.projection.skipped.filter(isCamtJournalReviewRow);
   const partialLegacy = data.projection.skipped.filter(row => row.skip_code === undefined && row.review_code === undefined && row.review_note !== undefined);
   const nativeMatches = data.projection.skipped.filter(row => row.skip_code === "camt_native_import_match");
+  const acknowledgedTransferLegs = data.projection.skipped.filter(row => row.skip_code === CAMT_TRANSFER_LEG_ACKNOWLEDGED);
   // Neither created nor skipped as duplicates: each needs a human look.
   const heldRows = data.projection.skipped.filter(row => row.skip_code !== undefined && CAMT_HOLD_SKIP_CODES.includes(row.skip_code));
   const allocationReviews = data.projection.skipped.filter(row => row.allocation_unverified);
@@ -799,6 +809,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     held_for_review: heldRows.length + allocationReviews.length,
     errors: data.errorCount,
     ...(acknowledgedReviewCount(data.projection) > 0 ? { acknowledged_reviews: acknowledgedReviewCount(data.projection) } : {}),
+    ...(acknowledgedTransferLegs.length > 0 ? { acknowledged_transfer_legs: acknowledgedTransferLegs.length } : {}),
     ...(interAccountTransferCount(data.projection) > 0 ? { inter_account_transfers: interAccountTransferCount(data.projection) } : {}),
   };
   const totals = {
@@ -873,6 +884,14 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     };
   }), moreHint));
 
+  warnings.push(...cappedWarnings(CAMT_TRANSFER_LEG_ACKNOWLEDGED, acknowledgedTransferLegs.map(row => ({
+    code: CAMT_TRANSFER_LEG_ACKNOWLEDGED,
+    message: `The ${row.amount} row on ${row.date} was not created: the owner acknowledged that journal ${row.journal_ids?.[0]} already books this transfer (acknowledged_transfer_legs).`,
+  })), moreHint));
+  for (const ack of data.projection.unusedTransferLegAcknowledgements ?? []) {
+    warnings.push({ code: "camt_transfer_leg_acknowledgement_unused", message:
+      `acknowledged_transfer_legs entry for journal ${ack.journal_id} (movement_identity ${ack.movement_identity}) was not applied: no entry of this statement is held for that movement and journal.` });
+  }
   const holdWarning: Record<string, string> = {
     [CAMT_LEGACY_AMOUNT_MISMATCH]: "existing transaction(s) have incorrect batch amounts. Check the allocation against the statement before confirming drafts. Correct only with owner approval.",
     [CAMT_UNSPLIT_ENTRY]: "batch(es) held because leg values, directions or totals could not be verified. Compare the payments with the statement and ledger before booking missing rows.",

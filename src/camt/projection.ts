@@ -66,6 +66,8 @@ import type {
   CamtProvisionalRowOptIn,
   CamtSkipInterAccountLegs,
   CamtSkippedRow,
+  CamtTransferLegAckRefusal,
+  CamtTransferLegAcknowledgement,
   ClientResolution,
   ClientResolutionCache,
   CreateTransactionPayload,
@@ -352,9 +354,92 @@ interface CamtProjectionInput {
   readonly statementDigest?: string;
   /** §3.10: days of this connection and dimension with a write of unknown outcome. */
   readonly pendingDays?: ReadonlySet<string>;
+  /** Owner acknowledgements for this run (acknowledged_transfer_legs); bound into the plan. */
+  readonly transferLegAcknowledgements?: readonly CamtTransferLegAcknowledgement[];
 }
 
 export const CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT = "inter_account_other_side_kept";
+export const CAMT_JOURNAL_TRANSFER_LEG_REVIEW = "camt_journal_transfer_leg_review";
+/** A transfer-leg hold the owner acknowledged in this run (acknowledged_transfer_legs). */
+export const CAMT_TRANSFER_LEG_ACKNOWLEDGED = "camt_transfer_leg_acknowledged";
+
+const TRANSFER_LEG_ACK_REFUSAL_TEXT: Record<CamtTransferLegAckRefusal, string> = {
+  transfer_leg_ack_journal_mismatch: "it names another journal than the one this hold names",
+  transfer_leg_ack_nonunique_movement: "this statement holds more than one entry with this movement identity",
+  transfer_leg_ack_journal_already_claimed: "another entry of this statement, or another acknowledgement, names the same journal (one journal books one movement)",
+  transfer_leg_ack_listed_twice: "acknowledged_transfer_legs lists this movement identity more than once",
+  transfer_leg_ack_not_held: "no entry of this statement is held for that movement identity and journal",
+};
+
+/**
+ * acknowledged_transfer_legs: skip a `camt_journal_transfer_leg_review` hold
+ * the owner confirmed is the transfer its one named journal already books.
+ * Applies only when the acknowledgement names exactly that journal for exactly
+ * that entry, the movement occurs once in the statement, and no other entry
+ * or acknowledgement names the journal; otherwise the entry stays held and
+ * says why. Every transfer-leg hold says what to pass. Returns the
+ * acknowledgements that matched no hold.
+ */
+export function applyTransferLegAcknowledgements(
+  skipped: CamtSkippedRow[],
+  entries: readonly ParsedCamtEntry[],
+  acknowledgements: readonly CamtTransferLegAcknowledgement[],
+): Array<CamtTransferLegAcknowledgement & { refused: CamtTransferLegAckRefusal }> {
+  const occurrences = new Map<string, number>();
+  for (const entry of entries) {
+    const identity = camtMovementIdentity(entry);
+    occurrences.set(identity, (occurrences.get(identity) ?? 0) + 1);
+  }
+  const journalRows = new Map<number, number>();
+  for (const row of skipped) {
+    for (const id of new Set(row.journal_ids ?? [])) journalRows.set(id, (journalRows.get(id) ?? 0) + 1);
+  }
+  const ackJournals = new Map<number, number>();
+  for (const ack of acknowledgements) {
+    ackJournals.set(ack.journal_id, (ackJournals.get(ack.journal_id) ?? 0) + 1);
+  }
+  const used = new Set<CamtTransferLegAcknowledgement>();
+  skipped.forEach((row, index) => {
+    if (row.review_code !== CAMT_JOURNAL_TRANSFER_LEG_REVIEW || row.movement_identity === undefined) return;
+    const journalIds = row.journal_ids ?? [];
+    if (journalIds.length !== 1) return;
+    const journalId = journalIds[0]!;
+    const candidate = { movement_identity: row.movement_identity, journal_id: journalId };
+    const acks = acknowledgements.filter(ack => ack.movement_identity === row.movement_identity);
+    for (const ack of acks) used.add(ack);
+    // Structural refusals hold whatever was passed: one journal books one movement.
+    let refused: CamtTransferLegAckRefusal | undefined;
+    if (occurrences.get(row.movement_identity) !== 1) refused = "transfer_leg_ack_nonunique_movement";
+    else if ((journalRows.get(journalId) ?? 0) > 1 || (ackJournals.get(journalId) ?? 0) > 1) refused = "transfer_leg_ack_journal_already_claimed";
+    else if (acks.length > 1) refused = "transfer_leg_ack_listed_twice";
+    else if (acks.length === 1 && acks[0]!.journal_id !== journalId) refused = "transfer_leg_ack_journal_mismatch";
+    if (acks.length === 1 && refused === undefined) {
+      skipped[index] = {
+        date: row.date,
+        amount: row.amount,
+        bank_reference: row.bank_reference,
+        duplicate_transaction_ids: [],
+        journal_ids: [journalId],
+        reason: `Acknowledged by the owner: journal ${journalId} already books this transfer (acknowledged_transfer_legs); not created`,
+        skip_code: CAMT_TRANSFER_LEG_ACKNOWLEDGED,
+        movement_identity: row.movement_identity,
+      };
+      return;
+    }
+    row.transfer_leg_acknowledgement = { ...candidate, ...(refused !== undefined ? { refused } : {}) };
+    const structural = refused === "transfer_leg_ack_nonunique_movement" || refused === "transfer_leg_ack_journal_already_claimed";
+    const exit = structural
+      ? ` It cannot be acknowledged as it stands (${refused}): ${TRANSFER_LEG_ACK_REFUSAL_TEXT[refused!]}. Compare the entries with the bank statement and the journal.`
+      : ` If the owner confirms journal ${journalId} is this transfer (its other leg already booked it, e.g. paired by reconcile), ` +
+        `run the dry run again with acknowledged_transfer_legs: [{ "movement_identity": "${row.movement_identity}", "journal_id": ${journalId} }]; ` +
+        "the entry is then skipped, not created." +
+        (refused !== undefined ? ` The acknowledgement given was not applied (${refused}): ${TRANSFER_LEG_ACK_REFUSAL_TEXT[refused]}.` : "");
+    row.review_note = `${row.review_note ?? row.reason}${exit}`;
+  });
+  return acknowledgements
+    .filter(ack => !used.has(ack))
+    .map(ack => ({ movement_identity: ack.movement_identity, journal_id: ack.journal_id, refused: "transfer_leg_ack_not_held" as const }));
+}
 
 /** The one other own bank dimension the counterparty IBAN belongs to, if exactly one. */
 function interAccountTransferTag(
@@ -872,6 +957,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
   }
 
   applyReviewAcknowledgements(skipped, acknowledgeable, parsed.entries, accountsDimensionsId, input.reviewAcknowledgements ?? [], input.otherStatementOccurrences, input.statementDigest);
+  const unusedTransferLegAcknowledgements = applyTransferLegAcknowledgements(skipped, parsed.entries, input.transferLegAcknowledgements ?? []);
 
   // §3.3/§3.10: a pending write, the provisional day or a booking-date mismatch creates nothing that day.
   const dayHolds = computeCamtDayHolds({
@@ -921,5 +1007,6 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     totalStatementEntries: parsed.entries.length,
     eligibleEntries: filteredEntries.length,
     filteredOut: parsed.entries.length - filteredEntries.length,
+    ...(unusedTransferLegAcknowledgements.length > 0 ? { unusedTransferLegAcknowledgements } : {}),
   };
 }

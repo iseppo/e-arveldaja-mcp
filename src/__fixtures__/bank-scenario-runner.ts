@@ -14,6 +14,7 @@ import {
 import type { CamtPlanErrorPayload, CamtProcessedImportPayload, ProcessCamt053Payload } from "../tools/camt-import.js";
 import type { CamtSkippedRow } from "../camt/types.js";
 import { CAMT_REVIEW_ACKNOWLEDGED } from "../camt/review-acknowledgement.js";
+import { CAMT_TRANSFER_LEG_ACKNOWLEDGED } from "../camt/projection.js";
 import type { WiseImportFullPayload } from "../wise/presenter.js";
 import type { ReconInterAccountPayload as InterAccountPayload } from "../banking/reconciliation/presenter.js";
 
@@ -60,21 +61,22 @@ export class ScenarioRun {
   }
 
   /** Imports an already rendered source again (I2: nothing new). */
-  async reimport(source: ImportedSource): Promise<void> {
+  async reimport(source: ImportedSource, extraArgs: Record<string, unknown> = {}): Promise<void> {
     const before = this.world.ledger.liveTransactions().length;
-    const created = await this.runImport(source, "re-import");
+    const created = await this.runImport(source, "re-import", extraArgs);
     const after = this.world.ledger.liveTransactions().length;
     if (created !== 0 || after !== before) this.fail("I2", `re-import of ${source.bank.key} created ${created} row(s) (ledger ${before} → ${after})`);
   }
 
-  private async runImport(source: ImportedSource, phase: string): Promise<number> {
-    return source.bank.kind === "wise" ? this.runWise(source, phase) : this.runCamt(source, phase);
+  private async runImport(source: ImportedSource, phase: string, extraArgs: Record<string, unknown> = {}): Promise<number> {
+    return source.bank.kind === "wise" ? this.runWise(source, phase) : this.runCamt(source, phase, extraArgs);
   }
 
-  private async runCamt(source: ImportedSource, phase: string): Promise<number> {
+  private async runCamt(source: ImportedSource, phase: string, extraArgs: Record<string, unknown> = {}): Promise<number> {
     const args = {
       file_path: source.file, accounts_dimensions_id: source.bank.dimensionId, detail: "full",
       ...(source.statementPeriod ? { statement_period: source.statementPeriod } : {}),
+      ...extraArgs,
     };
     const dryResponse = await this.world.camt({ mode: "dry_run", ...args });
     const dryText = dryResponse.content[0]!.text;
@@ -111,9 +113,10 @@ export class ScenarioRun {
       const named = row.duplicate_transaction_ids.length > 0 || (row.journal_ids?.length ?? 0) > 0 || row.skip_code !== undefined || row.review_code !== undefined;
       if (!named) this.fail("I3", `${phase} CAMT ${source.bank.key}: skipped row ${row.date} ${row.amount} has no named counterpart or code (${row.reason.slice(0, 120)})`);
       // A coded skip that names only journals (cross_source_ambiguous, a journal conflict) is a hold, not
-      // proof the row is booked; only an owner-acknowledged review counts the named journal as the booking.
+      // proof the row is booked; only an owner acknowledgement counts the named journal as the booking.
+      const acknowledged = row.skip_code === CAMT_REVIEW_ACKNOWLEDGED || row.skip_code === CAMT_TRANSFER_LEG_ACKNOWLEDGED;
       const held = row.review_code !== undefined || (row.skip_code !== undefined && row.duplicate_transaction_ids.length === 0 &&
-        ((row.journal_ids?.length ?? 0) === 0 || row.skip_code !== CAMT_REVIEW_ACKNOWLEDGED));
+        ((row.journal_ids?.length ?? 0) === 0 || !acknowledged));
       if (!held) continue;
       // CAMT rows carry the AcctSvcrRef; LHV MCP rows the bank reference `LHVT<id>`.
       const leg = source.legs.find(candidate => row.bank_reference?.includes(camtRef(candidate)) ||

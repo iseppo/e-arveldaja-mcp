@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 236112,
+    "toolsListBytes": 237968,
     "descriptionsBytes": 36611,
-    "inputSchemasBytes": 162993,
+    "inputSchemasBytes": 164849,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -7057,6 +7057,31 @@
             "maximum": 9007199254740991,
             "type": "integer"
           },
+          "acknowledged_transfer_legs": {
+            "description": "Owner-confirmed only: { movement_identity, journal_id } from a camt_journal_transfer_leg_review hold's transfer_leg_acknowledgement; skips that entry (not created) only when it names the hold's one journal. Same list at dry run and execute; bound into the plan.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "journal_id": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "movement_identity": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "movement_identity",
+                "journal_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
           "date_from": {
             "description": "Only import entries from this date (YYYY-MM-DD)",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
@@ -7160,6 +7185,31 @@
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "acknowledged_transfer_legs": {
+            "description": "Owner-confirmed only: { movement_identity, journal_id } from a camt_journal_transfer_leg_review hold's transfer_leg_acknowledgement; skips that entry (not created) only when it names the hold's one journal. Same list at dry run and execute; bound into the plan.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "journal_id": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "movement_identity": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "movement_identity",
+                "journal_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
           },
           "date_from": {
             "description": "Only import entries from this date (YYYY-MM-DD)",
@@ -7291,6 +7341,31 @@
               ],
               "type": "object"
             },
+            "type": "array"
+          },
+          "acknowledged_transfer_legs": {
+            "description": "CAMT or LHV MCP: Owner-confirmed only: { movement_identity, journal_id } from a camt_journal_transfer_leg_review hold's transfer_leg_acknowledgement; skips that entry (not created) only when it names the hold's one journal. Same list at dry run and execute; bound into the plan.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "journal_id": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "movement_identity": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "movement_identity",
+                "journal_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "minItems": 1,
             "type": "array"
           },
           "approved_command_digest": {

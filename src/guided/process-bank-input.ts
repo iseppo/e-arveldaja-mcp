@@ -46,7 +46,7 @@ import type { ConnectionDefaultsStore } from "../connection-defaults-store.js";
 import { createOperationResultPageHandler } from "../operation-result-page.js";
 import { getActiveNoticesForFlow, type ReleaseFlow } from "../server/release-notices.js";
 import { failureResponsePayload } from "../operation-outcome.js";
-import { statementPeriodSchema } from "../tools/camt-import.js";
+import { statementPeriodSchema, TRANSFER_LEG_ACKNOWLEDGEMENTS_DESCRIPTION, transferLegAcknowledgementsSchema } from "../tools/camt-import.js";
 import type { LhvStatementPeriod } from "../lhv/statement-adapter.js";
 import { recordLhvMcpStatementUse, takeLhvMcpTip } from "../lhv/lhv-tip.js";
 import { wiseIdentifiedDimensionIds } from "../wise/bank-account-identity.js";
@@ -338,6 +338,7 @@ export function registerProcessBankInputTool(
     approved_command_digest?: string;
     skip_jar_transfers?: boolean;
     skip_inter_account_legs?: "none" | "outgoing" | "incoming";
+    acknowledged_transfer_legs?: Array<{ movement_identity: string; journal_id: number }>;
     statement_period?: LhvStatementPeriod;
     operation_handle?: string;
     cursor?: string;
@@ -356,6 +357,7 @@ export function registerProcessBankInputTool(
           source, accountsDimensionsId, dateFrom: args.date_from, dateTo: args.date_to, snapshot,
           sourceOperation: FILE_REFERENCE_OPERATIONS.bank,
           ...(args.skip_inter_account_legs !== undefined ? { skipInterAccountLegs: args.skip_inter_account_legs } : {}),
+          ...(args.acknowledged_transfer_legs !== undefined ? { transferLegAcknowledgements: args.acknowledged_transfer_legs } : {}),
           ...(args.statement_period !== undefined ? { statementPeriod: args.statement_period } : {}),
         });
         if (!outcome.ok) return emit(failureResponsePayload(outcome.error), true);
@@ -368,6 +370,7 @@ export function registerProcessBankInputTool(
       const outcome = await camtOperations.executeImport({
         source, accountsDimensionsId, dateFrom: args.date_from, dateTo: args.date_to, planHandle: args.plan_handle, snapshot,
         ...(args.skip_inter_account_legs !== undefined ? { skipInterAccountLegs: args.skip_inter_account_legs } : {}),
+        ...(args.acknowledged_transfer_legs !== undefined ? { transferLegAcknowledgements: args.acknowledged_transfer_legs } : {}),
         ...(args.statement_period !== undefined ? { statementPeriod: args.statement_period } : {}),
       });
       if (!outcome.ok) return emit(failureResponsePayload(outcome.error), true);
@@ -448,6 +451,7 @@ export function registerProcessBankInputTool(
       approved_command_digest: z.string().regex(SHA256_HEX).optional().describe("Wise only: exact lowercase SHA-256 command digest from the reviewed dry run. Required for Wise mode='execute'."),
       skip_jar_transfers: z.boolean().optional().describe("Wise only: skip Jar (savings pot) transfers (default true)."),
       skip_inter_account_legs: z.enum(["none", "outgoing", "incoming"]).optional().describe("CAMT or LHV MCP: leave out own-account transfer legs of this direction (counterparty IBAN = another own bank account) because the other account's statement books them. Default none; bound into the plan."),
+      acknowledged_transfer_legs: transferLegAcknowledgementsSchema.optional().describe(`CAMT or LHV MCP: ${TRANSFER_LEG_ACKNOWLEDGEMENTS_DESCRIPTION}`),
       statement_period: statementPeriodSchema.optional().describe("Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn (today alone only for provisional_row_ids). Reuse the same object at execute."),
       operation_handle: z.string().regex(HANDLE_PATTERN).optional().describe("mode='show_details' only: operation-result handle from a prior execute."),
       cursor: z.string().max(128).optional().describe("mode='show_details' only: opaque cursor returned by the preceding page."),
@@ -531,6 +535,14 @@ export function registerProcessBankInputTool(
       }
       if (detected.format === "lhv_json") {
         return handleCamt(mode, args, source, snapshot, detected.iban, "EUR");
+      }
+      if (detected.format === "wise" && args.acknowledged_transfer_legs !== undefined) {
+        return textResult({
+          error: "acknowledged_transfer_legs applies to CAMT.053 and LHV MCP statements only; this file is a Wise CSV (use journalized_transfer_ids).",
+          category: "invalid_argument_for_input",
+          retry: "never",
+          mutation_occurred: false,
+        }, true);
       }
       if (detected.format === "wise" && args.skip_inter_account_legs !== undefined) {
         return textResult({

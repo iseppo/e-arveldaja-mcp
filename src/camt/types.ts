@@ -237,6 +237,24 @@ export interface CamtCreateDescriptor {
 /** #11: which side of an own-account transfer this import books. */
 export type CamtSkipInterAccountLegs = "none" | "outgoing" | "incoming";
 
+/**
+ * Owner acknowledgement for one run (acknowledged_transfer_legs): the entry
+ * held as `camt_journal_transfer_leg_review` is the transfer journal
+ * `journal_id` already books. Never persisted; bound into the plan.
+ */
+export interface CamtTransferLegAcknowledgement {
+  movement_identity: string;
+  journal_id: number;
+}
+
+/** Why an acknowledged_transfer_legs entry was not applied. */
+export type CamtTransferLegAckRefusal =
+  | "transfer_leg_ack_journal_mismatch"
+  | "transfer_leg_ack_nonunique_movement"
+  | "transfer_leg_ack_journal_already_claimed"
+  | "transfer_leg_ack_listed_twice"
+  | "transfer_leg_ack_not_held";
+
 export interface CamtInterAccountTransferTag {
   counterparty_dimension_id: number;
 }
@@ -281,6 +299,9 @@ export interface CamtSkippedRow {
   /** A journal review the owner acknowledged earlier (skip_code
    * `camt_review_acknowledged`, no review_code). */
   acknowledged_review?: { review_code: string; journal_ids: number[] };
+  /** A `camt_journal_transfer_leg_review` hold: what acknowledged_transfer_legs
+   * takes to skip it; `refused` says why a given acknowledgement did not apply. */
+  transfer_leg_acknowledgement?: CamtTransferLegAcknowledgement & { refused?: CamtTransferLegAckRefusal };
   /** A left-out own-account transfer leg (skip_code `inter_account_other_side_kept`). */
   inter_account_transfer?: CamtInterAccountTransferTag;
   /**
@@ -307,6 +328,8 @@ export interface CamtImportProjection {
   totalStatementEntries: number;
   eligibleEntries: number;
   filteredOut: number;
+  /** acknowledged_transfer_legs entries that named no held entry of this statement. */
+  unusedTransferLegAcknowledgements?: Array<CamtTransferLegAcknowledgement & { refused: CamtTransferLegAckRefusal }>;
 }
 
 export interface StatementBalanceCheckResult {
