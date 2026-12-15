@@ -14,9 +14,12 @@
  * snapshot (`SnapshotHttpClient`, which throws on any other method), fixes the
  * clock at each case's capture time and runs each case's dry run. It prints:
  *  (a) per case the decision counts recorded in the live test, at capture and
- *      now, and whether the replay differs from the capture (captured/,
- *      re-normalised) and from the recorded evidence, which is either rows (a
- *      saved payload) or counts only (an inbox summary);
+ *      now (decisions.ts, report columns only), and whether the replay differs
+ *      from the capture (captured/) and from the recorded evidence, which is
+ *      either a saved payload or counts only (an inbox summary). A payload
+ *      verdict compares the whole validated answers field by field
+ *      (compare.ts; only the reviewed exemptions.ts entries are exempt); by
+ *      default a difference prints its paths, with --rows its values;
  *  (b) holds by code with the labels.json verdict counts, and the known open
  *      false_hold labels with their row count (the owner note only with --rows);
  *  (c) the number of stored transaction descriptions (for the marker codec
@@ -56,7 +59,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertDryRunCases, assertNormalisedTools, diffCounts, diffDecisions, holdsByCode, normalizeDecisions, type Decisions } from "./decisions.js";
+import { assertDryRunCases, assertNormalisedTools, diffCounts, holdsByCode, normalizeDecisions, type Decisions } from "./decisions.js";
+import { comparePayloads } from "./compare.js";
 import { routeFor, validateRoute, type ReplayRoute } from "./routes.js";
 import {
   assertCaseIds, assertWritableOutputs, corpusEntries, corpusRoot, entriesWithoutSnapshot, entryRoot, readJson, requiredCompanies, resolveArgs,
@@ -97,6 +101,16 @@ function fmt(d: Decisions | null, rows: boolean): string {
 function codes(d: Decisions): string {
   const entries = [...holdsByCode(d)].map(([code, count]) => `${code}×${count}`);
   return entries.length ? entries.join(", ") : "none";
+}
+
+/** The path patterns of comparison lines (indices as []), each with its count: no values. */
+export function differingPaths(lines: readonly string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const line of lines) {
+    const path = line.slice(0, line.indexOf(":")).replace(/\[\d+\]/g, "[]");
+    counts.set(path, (counts.get(path) ?? 0) + 1);
+  }
+  return [...counts].map(([path, count]) => `${path} ×${count}`);
 }
 
 /** Error type plus, when it names a URL, the path only. */
@@ -220,10 +234,13 @@ export async function runEntry(entry: string, options: Options, deps: RunDepende
         : normalizeDecisions(route, result.isError, valid ? valid.payload : result.payload);
       if (options.write) writePrivateJson(join(outDir, `${replayCase.id}.json`), replay);
 
+      // The verdict compares the whole validated answers (compare.ts); the decisions only feed the report columns and labels.
+      const replayPayload = valid?.ok ? valid.payload : null;
+      const versus = (saved: unknown): string[] => replayPayload === null ? ["replay answer unusable (error or failed schema)"] : comparePayloads(route, saved, replayPayload);
       const captured = await savedAnswer(replayCase, join(entry, "captured", `${replayCase.id}.json`));
       const capture = typeof captured === "string" ? null : captured.decisions;
       if (typeof captured === "string") failures.push(`${replayCase.id}: capture ${captured}`);
-      const vsCapture = capture ? diffDecisions(capture, replay) : null;
+      const vsCapture = typeof captured === "string" ? null : versus(captured.payload);
       if (vsCapture?.length) failures.push(`${replayCase.id}: replay differs from capture (${vsCapture.length})`);
 
       const evidence = replayCase.recorded;
@@ -239,7 +256,7 @@ export async function runEntry(entry: string, options: Options, deps: RunDepende
         kind = "rows";
         const saved = await savedAnswer(replayCase, evidence.file);
         if (typeof saved === "string") failures.push(`${replayCase.id}: recorded evidence ${saved}`);
-        else { recorded = saved.decisions; vsRecorded = diffDecisions(saved.decisions, replay); }
+        else { recorded = saved.decisions; vsRecorded = versus(saved.payload); }
         if (vsRecorded?.length) failures.push(`${replayCase.id}: replay differs from recorded rows (${vsRecorded.length})`);
       }
       if (evidence?.counts !== undefined) {
@@ -259,8 +276,10 @@ export async function runEntry(entry: string, options: Options, deps: RunDepende
       table.push(`| ${replayCase.id} | ${replayCase.tool}${mode ? ` ${mode}` : ""} | ${fmt(recorded, options.rows)} | ${fmt(capture, options.rows)} | ${fmt(replay, options.rows)} | ` +
         `${vsCapture === null ? "**no capture**" : vsCapture.length ? `**${vsCapture.length} diff**` : "identical"} | ` +
         `${vsRecorded === null ? (kind === "none" ? "–" : "**missing**") : vsRecorded.length ? `**${vsRecorded.length} diff**` : "identical"}${kind === "none" ? "" : ` (${kind})`} | ${codes(replay)} |`);
-      if (options.rows && vsCapture?.length) details.push(`${replayCase.id} vs capture:\n  ${vsCapture.join("\n  ")}`);
-      if (options.rows && vsRecorded?.length) details.push(`${replayCase.id} vs recorded (${evidence?.source ?? ""}):\n  ${vsRecorded.join("\n  ")}`);
+      // Values only with --rows; by default the differing paths (no data) and how often each differs.
+      const describe = (lines: string[]) => options.rows ? lines : differingPaths(lines);
+      if (vsCapture?.length) details.push(`${replayCase.id} vs capture:\n  ${describe(vsCapture).join("\n  ")}`);
+      if (vsRecorded?.length) details.push(`${replayCase.id} vs recorded${options.rows ? ` (${evidence?.source ?? ""})` : ""}:\n  ${describe(vsRecorded).join("\n  ")}`);
 
       const verdicts = new Map<string, Map<string, number>>();
       for (const hold of replay.holds) {
