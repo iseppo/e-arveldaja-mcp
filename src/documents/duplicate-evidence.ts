@@ -1,3 +1,4 @@
+import { PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE, PURCHASE_INVOICE_SAME_AMOUNT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { checkIntakeCashDuplicates } from "../bank-posting-duplicate-guard.js";
 import type { PurchaseInvoice } from "../types/api.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
@@ -24,12 +25,9 @@ export interface DetectDuplicateFilters {
   date_to?: string;
   invoice_number?: string;
   gross_price?: number;
-  /** Incoming invoice date: bounds the same-amount candidates to ±SAME_AMOUNT_DATE_WINDOW_DAYS. */
+  /** Incoming invoice date: bounds the same-amount candidates to ±PURCHASE_INVOICE_SAME_AMOUNT_WINDOW_DAYS. */
   invoice_date?: string;
 }
-
-/** Same-amount candidates further than this from the incoming invoice date are not "same amount + date". */
-const SAME_AMOUNT_DATE_WINDOW_DAYS = 7;
 
 function withinDateWindow(date: string | undefined, anchor: string, windowDays: number): boolean {
   if (!date) return false;
@@ -41,8 +39,8 @@ function withinDateWindow(date: string | undefined, anchor: string, windowDays: 
 export function matchesPurchaseAmountDate(
   gross: number | undefined, date: string | undefined, candidateGross: number, candidateDate?: string,
 ): boolean {
-  return gross !== undefined && Math.abs(gross - candidateGross) <= 0.02 &&
-    (candidateDate === undefined || withinDateWindow(date, candidateDate, SAME_AMOUNT_DATE_WINDOW_DAYS));
+  return gross !== undefined && Math.abs(gross - candidateGross) <= PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE &&
+    (candidateDate === undefined || withinDateWindow(date, candidateDate, PURCHASE_INVOICE_SAME_AMOUNT_WINDOW_DAYS));
 }
 
 /**

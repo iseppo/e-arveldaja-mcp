@@ -1,3 +1,4 @@
+import { CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { centsKey } from "../money-cents.js";
@@ -77,12 +78,7 @@ export interface CamtDayHold {
   readonly unmatched_ledger_transaction_ids: number[];
 }
 
-/**
- * The assumed maximum gap, in calendar days, between a movement's booking
- * date in one source and its settlement day in the other; a pending write of
- * this process holds every day within it.
- */
-export const CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS = 7;
+export { CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS };
 
 function dayNumber(date: string): number {
   return Math.round(Date.parse(`${date}T00:00:00Z`) / 86_400_000);

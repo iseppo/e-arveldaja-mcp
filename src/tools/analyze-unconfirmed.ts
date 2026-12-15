@@ -1,3 +1,4 @@
+import { UNCONFIRMED_DUPLICATE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
@@ -46,10 +47,6 @@ const EXPENSE_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
 // by their nominal amount, which may differ from the EUR equivalent.
 const MAX_EXPENSE_AMOUNT = 50;
 
-// ±days around the transaction date searched for an already-booked journal
-// (booking vs value date can differ by a day between the bank and the ledger).
-// Also the Lane B window for own-account transfers — the reconcile default.
-const DUPLICATE_DATE_WINDOW_DAYS = 1;
 const MS_PER_DAY = 86_400_000;
 
 function shiftDate(date: string, days: number): string {
@@ -187,7 +184,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
       const inferenceCache = new Map<number, OneSidedInference>();
       const selfConflicts = new Map<number, number>();
       for (const { tx, mirrors } of sourceIbanConflicts(allProject.filter(row => !hasUnverifiableCamtMarker(row)),
-        inferenceLookups, inferenceCache, DUPLICATE_DATE_WINDOW_DAYS)) {
+        inferenceLookups, inferenceCache, UNCONFIRMED_DUPLICATE_WINDOW_DAYS)) {
         selfConflicts.set(tx.id!, tx.id!);
         for (const { other } of mirrors) selfConflicts.set(other.id!, tx.id!);
       }
@@ -195,7 +192,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         const txDirection = bankTransactionDirection(tx);
         for (const other of allProject) {
           if (other.id === tx.id || other.accounts_dimensions_id !== targetDim) continue;
-          if (Math.abs(toUtcDay(tx.date) - toUtcDay(other.date)) / MS_PER_DAY > DUPLICATE_DATE_WINDOW_DAYS) continue;
+          if (Math.abs(toUtcDay(tx.date) - toUtcDay(other.date)) / MS_PER_DAY > UNCONFIRMED_DUPLICATE_WINDOW_DAYS) continue;
           const otherTarget = inferOneSidedTransfer(other, inferenceLookups, inferenceCache);
           if (otherTarget.targetDimension !== tx.accounts_dimensions_id) continue;
           const otherDirection = bankTransactionDirection(other);
@@ -210,7 +207,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           }
           const reciprocalIbans = otherTarget.reasons.includes("counterparty_iban_is_own_account") &&
             inferOneSidedTransfer(tx, inferenceLookups, inferenceCache).reasons.includes("counterparty_iban_is_own_account");
-          if (possibleFeePair(tx, other, DUPLICATE_DATE_WINDOW_DAYS, reciprocalIbans)) {
+          if (possibleFeePair(tx, other, UNCONFIRMED_DUPLICATE_WINDOW_DAYS, reciprocalIbans)) {
             return `Possible fee-deducted transfer with transaction ${other.id} (${tx.amount} vs ${other.amount}); reconcile holds the pair for review. If they are the same transfer, book it once with the fee split; otherwise confirm each separately.`;
           }
         }
@@ -302,7 +299,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         {
           const found: JournalMatch[] = [];
           // Exact date first, then outward, so the nearest journal leads.
-          for (let offset = 0; offset <= DUPLICATE_DATE_WINDOW_DAYS; offset++) {
+          for (let offset = 0; offset <= UNCONFIRMED_DUPLICATE_WINDOW_DAYS; offset++) {
             const dates = offset === 0 ? [tx.date] : [shiftDate(tx.date, -offset), shiftDate(tx.date, offset)];
             for (const date of dates) {
               for (const postingSide of postingSides) {
@@ -403,7 +400,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             bank_account_name: tx.bank_account_name,
             suggested_action: "likely_duplicate",
             confidence,
-            reason: `Journal #${dupJournalId} already exists with amount ${txDuplicateAmount} within ${DUPLICATE_DATE_WINDOW_DAYS} day(s) of ${tx.date} in ${bankTitle}${ambiguitySuffix}.${refSuffix}`,
+            reason: `Journal #${dupJournalId} already exists with amount ${txDuplicateAmount} within ${UNCONFIRMED_DUPLICATE_WINDOW_DAYS} day(s) of ${tx.date} in ${bankTitle}${ambiguitySuffix}.${refSuffix}`,
             duplicate_journal_id: dupJournalId,
             duplicate_journal_ids: dupJournalIds,
           });
@@ -420,7 +417,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             targetDim,
             amount: txDuplicateAmount,
             date: tx.date,
-            maxGapDays: DUPLICATE_DATE_WINDOW_DAYS,
+            maxGapDays: UNCONFIRMED_DUPLICATE_WINDOW_DAYS,
             reference,
           }, tx, false), false);
           if (resolution.status === "none") return undefined;
@@ -440,7 +437,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             return {
               ...base,
               suggested_action: "manual_review",
-              reason: `Journal #${resolution.journal_id} books an own-account transfer ${bankTitle} <-> "${targetTitle}" of ${txDuplicateAmount} EUR (within ${DUPLICATE_DATE_WINDOW_DAYS} day), but this row carries no signed statement direction, so it cannot be proven to be that journal's mirror leg; check the bank statement before deleting or confirming it.`,
+              reason: `Journal #${resolution.journal_id} books an own-account transfer ${bankTitle} <-> "${targetTitle}" of ${txDuplicateAmount} EUR (within ${UNCONFIRMED_DUPLICATE_WINDOW_DAYS} day), but this row carries no signed statement direction, so it cannot be proven to be that journal's mirror leg; check the bank statement before deleting or confirming it.`,
             };
           }
           if (resolution.status === "matched") {
@@ -448,7 +445,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
               ...base,
               suggested_action: "likely_duplicate",
               confidence: 70,
-              reason: `Own-account transfer ${bankTitle} <-> "${targetTitle}" is already booked as journal #${resolution.journal_id} (within ${DUPLICATE_DATE_WINDOW_DAYS} day). Do not confirm; this PROJECT row is likely the mirror leg — delete it after verifying.`,
+              reason: `Own-account transfer ${bankTitle} <-> "${targetTitle}" is already booked as journal #${resolution.journal_id} (within ${UNCONFIRMED_DUPLICATE_WINDOW_DAYS} day). Do not confirm; this PROJECT row is likely the mirror leg — delete it after verifying.`,
               duplicate_journal_id: resolution.journal_id,
               duplicate_journal_ids: [resolution.journal_id],
             };

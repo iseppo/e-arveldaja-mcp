@@ -1,3 +1,4 @@
+import { LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { Account, AccountDimension, Journal } from "../types/api.js";
 import { isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
 import { validatePostingDimensions } from "../account-validation.js";
@@ -172,7 +173,6 @@ export function matchJournalsByRef(
   return matches;
 }
 
-const LEGACY_DISTRIBUTION_DATE_WINDOW_DAYS = 1;
 /** Max journal detail GETs per run (~30 s at the client's 10 req/s). */
 export const LEGACY_DISTRIBUTION_FETCH_BUDGET = 300;
 /**
@@ -206,7 +206,7 @@ export function indexJournalsByDay(allJournals: readonly Journal[]): JournalDayI
 function journalsNear(index: JournalDayIndex, date: string): Journal[] {
   const day = utcDayNumber(date);
   const near: Journal[] = [];
-  for (let offset = -LEGACY_DISTRIBUTION_DATE_WINDOW_DAYS; offset <= LEGACY_DISTRIBUTION_DATE_WINDOW_DAYS; offset++) {
+  for (let offset = -LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS; offset <= LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS; offset++) {
     near.push(...(index.get(day + offset) ?? []));
   }
   return near;
@@ -373,7 +373,7 @@ export async function findLegacyDistributionCandidates(
     const { suspects, unverified_journal_ids } = scanDuplicatePostingsInJournals(
       shortlist.map(id => journalsById.get(id)!),
       { accountId: brokerAccount, dimensionId: scope, amount: distribution.net_eur!, direction: "D", date: distribution.date },
-      { windowDays: LEGACY_DISTRIBUTION_DATE_WINDOW_DAYS, amountTolerance: 0.005, includeUnregistered: true },
+      { windowDays: LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS, amountTolerance: 0.005, includeUnregistered: true },
     );
     if (unverified_journal_ids.length > 0) incomplete.add(distribution.row_index);
     const hits = [...new Set(suspects.filter(s => s.amount !== null).map(suspect => suspect.journal_id))].sort((a, b) => a - b);

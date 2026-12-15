@@ -1,3 +1,4 @@
+import { RECEIPT_SAME_GROSS_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { PurchaseInvoice } from "../types/api.js";
 import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
@@ -188,7 +189,7 @@ function sameGrossNearDate(purchaseInvoices: readonly PurchaseInvoice[], hint: {
   const target = day(hint.date);
   return purchaseInvoices
     .filter(invoice => typeof invoice.base_document_files_id === "number" && invoice.create_date &&
-      Math.abs((invoice.gross_price ?? Number.NaN) - hint.gross) < 0.005 && Math.abs(day(invoice.create_date) - target) <= 7)
+      Math.abs((invoice.gross_price ?? Number.NaN) - hint.gross) < 0.005 && Math.abs(day(invoice.create_date) - target) <= RECEIPT_SAME_GROSS_WINDOW_DAYS)
     .sort((a, b) => Math.abs(day(a.create_date!) - target) - Math.abs(day(b.create_date!) - target))
     .slice(0, SAME_GROSS_CANDIDATES)
     .map(invoice => invoice.id!);

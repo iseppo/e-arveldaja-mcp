@@ -1,3 +1,4 @@
+import { RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { createHash } from "node:crypto";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { isNotFoundHttpError } from "../http-client.js";
@@ -91,7 +92,7 @@ export async function ownerPurchaseHold(
       if (!invoice.id) return unavailable;
       // Prioritize likely matches, but an attachment can be uploaded against
       // any date, total or number, including through another connection.
-      if (byNumber || (byAmount && (!Number.isFinite(days) || days <= 7))) candidates.add(invoice.id);
+      if (byNumber || (byAmount && (!Number.isFinite(days) || days <= RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS))) candidates.add(invoice.id);
       else remaining.add(invoice.id);
     }
     for (const id of remaining) candidates.add(id);

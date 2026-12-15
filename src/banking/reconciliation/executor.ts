@@ -1,3 +1,4 @@
+import { MAX_INTER_ACCOUNT_DATE_GAP_DAYS, RECONCILE_DEFAULT_MAX_DATE_GAP_DAYS, RECONCILE_WIDE_LEG_EXACT_DATE_GAP_DAYS } from "../../ledger-evidence/windows.js";
 import type { ApiContext } from "../../tools/crud/shared.js";
 import { isLiveClient } from "../../api/clients.api.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, changedLinkedInvoiceFields, TransactionMaterialDriftError } from "../transaction-material-snapshot.js";
@@ -151,7 +152,7 @@ function confirmRefusalErrorCode(err: unknown): string {
   return "confirm_failed";
 }
 
-export const MAX_INTER_ACCOUNT_DATE_GAP_DAYS = 31;
+export { MAX_INTER_ACCOUNT_DATE_GAP_DAYS };
 
 // ---------------------------------------------------------------------------
 // I/O ORCHESTRATION. Every api read/write, audit, plan issue/consume, duplicate
@@ -183,7 +184,7 @@ export class ReconciliationOperationFailedError extends Error {
 }
 
 function validateInterAccountDateGap(maxDateGap: number | undefined): number {
-  const value = maxDateGap ?? 1;
+  const value = maxDateGap ?? RECONCILE_DEFAULT_MAX_DATE_GAP_DAYS;
   if (!Number.isInteger(value) || value < 0 || value > MAX_INTER_ACCOUNT_DATE_GAP_DAYS) {
     throw new Error(`max_date_gap must be an integer between 0 and ${MAX_INTER_ACCOUNT_DATE_GAP_DAYS}.`);
   }
@@ -1318,7 +1319,7 @@ export async function runInterAccountMatching(
   const DAY_MS = 86_400_000;
   const wideLegQuery = (tx: Transaction, targetDim: number, amount: number, date: string, consume: boolean) =>
     resolveWithReferences(transferReferencesOf(tx, guard.journals), (reference, consumeNow) => resolveTransfer(
-      guard, { sourceDim: tx.accounts_dimensions_id, targetDim, amount, date, maxGapDays: 0, reference }, tx, consumeNow,
+      guard, { sourceDim: tx.accounts_dimensions_id, targetDim, amount, date, maxGapDays: RECONCILE_WIDE_LEG_EXACT_DATE_GAP_DAYS, reference }, tx, consumeNow,
     ), consume);
 
   /** True when `journalId` registers a listed bank row of one of `dims`: that

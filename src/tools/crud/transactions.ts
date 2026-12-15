@@ -1,3 +1,4 @@
+import { CONFIRM_TRANSACTION_LANE_B_GAP_DAYS } from "../../ledger-evidence/windows.js";
 import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -679,7 +680,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
               targetDim: row.related_sub_id!,
               amount: row.amount,
               date: tx.date,
-              maxGapDays: 1,
+              maxGapDays: CONFIRM_TRANSACTION_LANE_B_GAP_DAYS,
               reference: tx.bank_ref_number ?? tx.ref_number,
             }, { consume: false });
             if (resolution.status === "matched") existingJournalIds.push(resolution.journal_id);

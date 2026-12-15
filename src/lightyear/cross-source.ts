@@ -1,3 +1,4 @@
+import { LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { Journal } from "../types/api.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { HttpError } from "../http-client.js";
@@ -157,7 +158,7 @@ export async function crossSourceTradeCheck(params: {
     // The two sources can date a trade near midnight differently: same and
     // adjacent days are both candidates.
     const near = live.filter(j => !!j.effective_date && other.test(String(j.document_number ?? "").trim()) &&
-      Math.abs(dayOf(j.effective_date) - dayOf(date)) <= 1);
+      Math.abs(dayOf(j.effective_date) - dayOf(date)) <= LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS);
     if (!near.length) continue;
     const titled = near.filter(j => j.effective_date.slice(0, 10) === date && titleKey(j.title) === key);
     const expected = commands.map(c => ({ ref: c.reference, cents: brokerCents(c.postings, {}, params.target) }));

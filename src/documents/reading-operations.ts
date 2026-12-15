@@ -7,6 +7,7 @@
 // Calls: read (packet) → verify (checkReading + supplier/booking binding + the
 // full §3.6 duplicate set + journal references) → create → confirm.
 
+import { READING_MARKER_GROSS_TOLERANCE, READING_MARKER_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
@@ -670,10 +671,10 @@ function markerMatches(marker: IndeterminateMarker, key: Partial<MarkerKey>): bo
   if (marker.invoiceNumber && key.invoiceNumber &&
     normalizeInvoiceNumberForComparison(marker.invoiceNumber) === normalizeInvoiceNumberForComparison(key.invoiceNumber)) return true;
   if (key.supplierClientId === undefined || marker.supplierClientId !== key.supplierClientId) return false;
-  if (marker.gross === null || key.gross === null || key.gross === undefined || Math.abs(marker.gross - key.gross) > 0.02 + 1e-9) return false;
+  if (marker.gross === null || key.gross === null || key.gross === undefined || Math.abs(marker.gross - key.gross) > READING_MARKER_GROSS_TOLERANCE + 1e-9) return false;
   if (!marker.invoiceDate || !key.invoiceDate) return true;
   const days = dayDiff(marker.invoiceDate, key.invoiceDate);
-  return days === undefined || Math.abs(days) <= 7;
+  return days === undefined || Math.abs(days) <= READING_MARKER_WINDOW_DAYS;
 }
 
 

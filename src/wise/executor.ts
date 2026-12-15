@@ -1,3 +1,4 @@
+import { WISE_LANE_B_GAP_DAYS, WISE_MANUAL_LOOKALIKE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { createHash } from "node:crypto";
 import type { AccountDimension, BankAccount, Client, Journal, Transaction } from "../types/api.js";
 import type { ApiContext } from "../tools/crud/shared.js";
@@ -448,7 +449,7 @@ function manualLookalikes(row: WiseRow, transactions: Transaction[], bank: Accou
   const debited = Math.round(row.sourceAmount * 100);
   const near = transactions.filter(tx => {
     const gap = Date.parse(tx.date) - day;
-    return tx.accounts_dimensions_id === bank.id && (!Number.isFinite(gap) || Math.abs(gap) <= 2 * 86_400_000) &&
+    return tx.accounts_dimensions_id === bank.id && (!Number.isFinite(gap) || Math.abs(gap) <= WISE_MANUAL_LOOKALIKE_WINDOW_DAYS * 86_400_000) &&
       activityTagKey(tx) !== row.id && !strictOtherWiseTag.test(tx.description ?? "");
   });
   const eur = (tx: Transaction) => {
@@ -1893,7 +1894,7 @@ async function runWiseImport(
               targetDim: command.counterpart_dimension_id,
               amount: command.booked_amount,
               date: command.date,
-              maxGapDays: 1,
+              maxGapDays: WISE_LANE_B_GAP_DAYS,
               transferLegWindow: true,
               reference: command.wise_id,
             };
