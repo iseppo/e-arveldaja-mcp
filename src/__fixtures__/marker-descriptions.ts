@@ -251,6 +251,14 @@ export function viewChecks(description: string): Array<[string, ViewKind, unknow
     ["round_trip", "parse", d, renderDescription(parseDescription(d))],
     ["signedDirection", "parse", ORACLES.signedDirection(d), signedDirectionMarker(d)],
     ["camtBodyDirectionReader", "parse", ORACLES.camtBodyDirectionReader(d), camtMarkerLine(d, ci)?.body],
+    // The live callers decode `&#10;` first (bank-transaction-direction.ts, tools/crud/transactions.ts since 0.52.1):
+    // the same readers compared on the text those callers pass.
+    ["signedDirectionDecoded", "parse", ORACLES.signedDirection(decoded), signedDirectionMarker(decoded)],
+    ["camtBodyDirectionReaderDecoded", "parse", ORACLES.camtBodyDirectionReader(decoded), camtMarkerLine(decoded, ci)?.body],
+    ["camtMarkerCrudDecoded", "parse", ORACLES.camtMarkerCrud(decoded), camtMarkerLine(decoded, ci)?.marker],
+    ["withoutCamtCrudDecoded", "parse", ORACLES.withoutCamtCrud(decoded), withoutCamtMarkerLine(decoded)],
+    ["wiseDirectionCiDecoded", "parse", ORACLES.wiseDirectionCi(decoded), wiseDirectionMarker(decoded)],
+    ["withoutDirectionDecoded", "parse", ORACLES.withoutDirection(decoded), withoutDirectionMarker(decoded)],
     ["camtMarkerCrud", "parse", ORACLES.camtMarkerCrud(d), camtMarkerLine(d, ci)?.marker],
     ["camtBodyInterAccount", "parse", ORACLES.camtBodyInterAccount(d), camtMarkerLine(d, { caseInsensitive: true, decodeLineBreaks: true })?.body],
     ["camtBodyMarkerIdentity", "parse", ORACLES.camtBodyMarkerIdentity(d), camtMarkerLine(d, { caseInsensitive: false, decodeLineBreaks: true })?.body],
