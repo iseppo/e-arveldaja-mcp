@@ -78,7 +78,7 @@ describe("applyTransferLegAcknowledgements", () => {
 
   it("never applies to another review code", () => {
     const e = entry();
-    const row = { ...hold(e, 701), review_code: "camt_journal_conflict" };
+    const row = { ...hold(e, 701), review_code: "camt_journal_conflict" as const };
     const skipped = [row];
     const unused = applyTransferLegAcknowledgements(skipped, [e], [], [{ movement_identity: camtMovementIdentity(e), journal_id: 701 }]);
     expect(skipped[0]!.review_code).toBe("camt_journal_conflict");

@@ -97,7 +97,7 @@ describe("renderCamtImportCompact", () => {
     expect(summary.warnings?.some(w => w.code === "camt_description_truncated")).toBe(false);
   });
 
-  it.each(["camt_marker_identity_unfit", "camt_marker_conflict_review", "camt_lossy_identity_ambiguous"])("requires review for an all-held dry run: %s", skip_code => {
+  it.each(["camt_marker_identity_unfit", "camt_marker_conflict_review", "camt_lossy_identity_ambiguous"] as const)("requires review for an all-held dry run: %s", skip_code => {
     const data = makeData(0);
     data.projection.skipped.push({ date: "2026-02-01", amount: 10, duplicate_transaction_ids: [], reason: "Needs review", skip_code });
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data });
@@ -316,7 +316,7 @@ describe("CAMT partial legacy import review", () => {
 describe("CAMT journal reviews and automatic matches in the compact summary", () => {
   it("keeps each review_code, caps journal reviews at 3 with an N-more count, and itemises native-import matches", () => {
     const data = makeData(1);
-    const codes = ["camt_duplicate_journal_conflict", "camt_journal_direction_conflict", "camt_journal_posting_review", "camt_journal_conflict", "camt_duplicate_journal_conflict"];
+    const codes = ["camt_duplicate_journal_conflict", "camt_journal_direction_conflict", "camt_journal_posting_review", "camt_journal_conflict", "camt_duplicate_journal_conflict"] as const;
     const skipped = [
       ...codes.map((code, index) => ({
         date: "2026-02-05", amount: 10 + index, duplicate_transaction_ids: [], journal_ids: [800 + index],
@@ -325,7 +325,7 @@ describe("CAMT journal reviews and automatic matches in the compact summary", ()
       {
         date: "2026-02-06", amount: 42, duplicate_transaction_ids: [9001], journal_ids: [9101],
         reason: "Already imported by e-arveldaja's bank import as transaction 9001 (camt_native_import_match)",
-        skip_code: "camt_native_import_match",
+        skip_code: "camt_native_import_match" as const,
       },
     ];
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: { ...data, projection: { ...data.projection, skipped } } });
@@ -441,7 +441,7 @@ describe("renderCamtImportCompact — zero-create dry run", () => {
   });
 
   it("is needs_review with a journal review, and the overflow hint narrows dates instead of paging a plan", () => {
-    const reviews = [1, 2, 3, 4].map(index => ({
+    const reviews = [1, 2, 3, 4].map((index): CamtImportProjection["skipped"][number] => ({
       date: "2026-02-05", amount: index, duplicate_transaction_ids: [], journal_ids: [800 + index],
       reason: "r", review_code: "camt_journal_posting_review", review_note: `note ${index}`,
     }));
@@ -453,7 +453,7 @@ describe("renderCamtImportCompact — zero-create dry run", () => {
   });
 
   it("every hold code gets a written warning; held new rows name date, amount and counterparty", () => {
-    const skipped = CAMT_HOLD_SKIP_CODES.map((code, index) => ({
+    const skipped = CAMT_HOLD_SKIP_CODES.map((code, index): CamtImportProjection["skipped"][number] => ({
       date: "2026-02-07", amount: 60 + index, duplicate_transaction_ids: [], reason: `held ${code}`, skip_code: code,
       direction: "DBIT" as const, counterparty: "Synthetic Payee OÜ",
     }));

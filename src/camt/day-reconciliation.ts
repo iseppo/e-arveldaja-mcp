@@ -1,4 +1,5 @@
 import { CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import type { CamtDayReviewCode } from "./hold-registry.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { centsKey } from "../money-cents.js";
@@ -40,7 +41,7 @@ export type CamtDayHoldCode =
   | typeof WRITE_OUTCOME_PENDING;
 
 /** Every review code the cross-source rules produce. */
-export const CAMT_DAY_REVIEW_CODES: readonly string[] = [
+export const CAMT_DAY_REVIEW_CODES: readonly CamtDayReviewCode[] = [
   CROSS_SOURCE_AMBIGUOUS,
   CROSS_SOURCE_BALANCE_GATE,
   CROSS_SOURCE_POSSIBLE_DUPLICATE,

@@ -98,6 +98,7 @@ import type {
   CamtParseResult,
   CamtPreflightResult,
   CamtSkipInterAccountLegs,
+  CamtSkippedRow,
   CamtTransferLegAcknowledgement,
   ClientResolution,
   ClientResolutionCache,
@@ -595,7 +596,7 @@ function applyCrossSourceBalanceGate(projection: CamtImportProjection, reason: s
     descriptors: [],
     skipped: [
       ...projection.skipped,
-      ...projection.descriptors.map(descriptor => ({
+      ...projection.descriptors.map((descriptor): CamtSkippedRow => ({
         date: descriptor.entry.date,
         amount: descriptor.entry.amount,
         bank_reference: descriptor.entry.bank_reference,

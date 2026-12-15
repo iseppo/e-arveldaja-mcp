@@ -39,7 +39,7 @@ import {
 } from "../camt/day-reconciliation.js";
 import { CAMT_SETTLEMENT_TIME_UNREADABLE } from "../camt/parser.js";
 import { CAMT_REVIEW_ACKNOWLEDGED } from "../camt/review-acknowledgement.js";
-import { isCamtSkipCode, type CamtSkipCode } from "../camt/hold-registry.js";
+import type { CamtSkipCode } from "../camt/hold-registry.js";
 import type { InterAccountAmbiguousPairCode, InterAccountReflessCode } from "../banking/reconciliation/hold-registry.js";
 import { unroutedHoldCode } from "../hold-spec.js";
 import type { WiseImportPreview } from "../wise/presenter.js";
@@ -453,8 +453,9 @@ export function camtInboxRoute(code: CamtSkipCode): "day_review" | "row_review" 
   }
 }
 
-function camtInboxRouteOf(code: string | undefined): ReturnType<typeof camtInboxRoute> {
-  return isCamtSkipCode(code) ? camtInboxRoute(code) : "not_held";
+/** No skip code is not held; a code outside the registry throws in camtInboxRoute instead of passing as not held (Astra M6). */
+function camtInboxRouteOf(code: CamtSkipCode | undefined): ReturnType<typeof camtInboxRoute> {
+  return code === undefined ? "not_held" : camtInboxRoute(code);
 }
 
 /** Recommendation for an inter-account ambiguous pair. Exhaustive over the hold registry (C1). */

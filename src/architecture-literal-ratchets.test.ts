@@ -46,6 +46,7 @@ describe("literal ratchets (R1–R8)", () => {
     ["const re = /^(WISE):(\\S+)/;"],
     ["const re = /^ *WISE:/;"],
     ["const re = /\\bWISE:/i;"],
+    ["if (d.toLowerCase().startsWith(\"wise:\")) f();"],
   ])("R1 catches a marker literal outside the codec: %s", (source) => {
     expect(ratchetSites("wise/new-reader.ts", source, NO_CODES).R1).toEqual([source]);
     expect(ratchetSites("ledger-markers/description-codec.ts", source, NO_CODES).R1).toEqual([]);
@@ -60,8 +61,6 @@ describe("literal ratchets (R1–R8)", () => {
     ["R2", "camt/x.ts", "const CAMT_EXTRA_WINDOW_DAYS = 3;", "ledger-evidence/windows.ts"],
     ["R3", "camt/x.ts", "const hold = { code: \"camt_new_free_code\" };", "tools/x.ts"],
     ["R4", "tools/x.ts", "store.issue(plan); store.consume(handle);", "plan-store.ts"],
-    ["R5", "tools/x.ts", "api.createAndSetTotals(data);", "api/purchase-invoices.api.ts"],
-    ["R5", "tools/x.ts", "await createWithFollowUpAudit(api, data);", undefined],
     ["R6", "tools/x.ts", "const note = \"KMS § 30\";", "estonian-tax-rules.ts"],
     ["R7", "tools/x.ts", "const t = new Date(); const n = Date.now(); const d = new Date(x).toISOString().slice(0, 10);", undefined],
     ["R8", "tools/x.ts", "await fetch(url); await globalThis.fetch(url);", "http-client.ts"],
@@ -81,6 +80,21 @@ describe("literal ratchets (R1–R8)", () => {
 
   it("R3 skips registered codes and non-code values", () => {
     expect(countOf("camt/x.ts", "const a = { code: \"camt_registered_code\", reason_code: \"Plain\" };", "R3")).toBe(0);
+    expect(countOf("camt/x.ts", "const a = { skip_code: k ? \"camt_registered_code\" : \"camt_registered_code\" as const };", "R3")).toBe(0);
+  });
+
+  it("R3 reads skip_code, conditionals, fallbacks and TS assertions (Astra M6)", () => {
+    expect(countOf("camt/x.ts", "const a = { skip_code: \"camt_new_free_code\" };", "R3")).toBe(1);
+    expect(countOf("camt/x.ts", "const a = { skip_code: k === \"split\" ? \"new_split_hold\" : \"camt_registered_code\" };", "R3")).toBe(1);
+    expect(countOf("lightyear/x.ts", "const a = { code: \"new_review_code\" as const };", "R3")).toBe(1);
+    expect(countOf("wise/x.ts", "const a = { code: (\"new_review_code\" satisfies string)!, hold_code: c ?? \"new_hold_code\" };", "R3")).toBe(2);
+    expect(countOf("wise/x.ts", "const a = { code: <const>\"new_review_code\" };", "R3")).toBe(1);
+  });
+
+  it("R5 pins each purchase-invoice creation call by its line and exempts the owners", () => {
+    const source = "api.createAndSetTotals(data);\nawait createWithFollowUpAudit(api, data);";
+    expect(ratchetSites("tools/x.ts", source, NO_CODES).R5).toEqual(["api.createAndSetTotals(data);", "await createWithFollowUpAudit(api, data);"]);
+    expect(ratchetSites("api/purchase-invoices.api.ts", source, NO_CODES).R5).toEqual(["await createWithFollowUpAudit(api, data);"]);
   });
 
   it("R7 counts exactly the ambient-time forms", () => {
@@ -91,16 +105,18 @@ describe("literal ratchets (R1–R8)", () => {
   });
 
   it("the comparison refuses a new site, a new file and a stale baseline, in both directions", () => {
-    const empty = (): RatchetSnapshot => ({ R1: {}, counts: Object.fromEntries(COUNT_RULES.map(rule => [rule, {}])) as RatchetSnapshot["counts"] });
+    const empty = (): RatchetSnapshot => ({ R1: {}, R5: {}, counts: Object.fromEntries(COUNT_RULES.map(rule => [rule, {}])) as RatchetSnapshot["counts"] });
     const base = empty();
     base.R1["wise/a.ts"] = ["x"];
     base.counts.R7["tools/a.ts"] = 2;
     const more = empty();
     more.R1["wise/a.ts"] = ["x", "y"];
+    more.R5["tools/a.ts"] = ["createWithFollowUpAudit(api, data);"];
     more.counts.R7["tools/a.ts"] = 3;
     more.counts.R6["tools/b.ts"] = 1;
     expect(ratchetViolations(more, base)).toEqual([
       "R1 markers: new marker literal outside src/ledger-markers in wise/a.ts: y",
+      "R5 purchase-invoice creation: new call in tools/a.ts: createWithFollowUpAudit(api, data);",
       "R6: tools/b.ts has 1 sites, baseline 0",
       "R7: tools/a.ts has 3 sites, baseline 2",
     ]);

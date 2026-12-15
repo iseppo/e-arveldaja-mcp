@@ -8,19 +8,27 @@ import { memberName, walk } from "./architecture-ast.js";
 // Each rule finds its sites in one production source file. The baseline
 // (`ratchets` in architecture-baseline.json) may only go down: a new site, or a
 // file that is not in the baseline, fails; so does a file whose count fell
-// below its baseline (lower the baseline in the same commit). R1 is pinned by
-// the exact trimmed line text, the other rules by a count per file.
+// below its baseline (lower the baseline in the same commit). R1 and R5 are
+// pinned by the exact trimmed line text of each site, the other rules by a
+// count per file.
 // Out of scope here, because tests cover them: R2's literal windows
 // (src/ledger-evidence/windows.test.ts) and the hold registries' own contract
 // (src/hold-spec.contract.test.ts).
 
-export type CountRule = "R2" | "R3" | "R4" | "R5" | "R6" | "R7" | "R8";
+export type CountRule = "R2" | "R3" | "R4" | "R6" | "R7" | "R8";
+export type PinnedRule = "R1" | "R5";
 export interface RatchetSnapshot {
   /** file → trimmed source line of every marker literal (one entry per literal). */
   R1: Record<string, string[]>;
+  /** file → trimmed source line of every purchase-invoice creation call (one entry per call). */
+  R5: Record<string, string[]>;
   counts: Record<CountRule, Record<string, number>>;
 }
-export const COUNT_RULES: readonly CountRule[] = ["R2", "R3", "R4", "R5", "R6", "R7", "R8"];
+export const COUNT_RULES: readonly CountRule[] = ["R2", "R3", "R4", "R6", "R7", "R8"];
+const PINNED_RULES: ReadonlyArray<{ rule: PinnedRule; label: string; what: string }> = [
+  { rule: "R1", label: "R1 markers", what: "new marker literal outside src/ledger-markers" },
+  { rule: "R5", label: "R5 purchase-invoice creation", what: "new call" },
+];
 
 /** R1: marker literals belong in the description codec and the CAMT marker modules. */
 const R1_OWNERS = (file: string) => file.startsWith("ledger-markers/") || /^camt\/marker-[^/]+\.ts$/.test(file);
@@ -32,7 +40,7 @@ const R2_NAME = /^[A-Z0-9_]*(?:_WINDOW_DAYS|_GAP_DAYS|_DATE_GAP\w*|_PREPAYMENT_D
 const R2_OWNERS = new Set(["ledger-evidence/windows.ts", "fx/ecb-rates.ts"]);
 /** R3: free hold-code literals in the bank and document domains. */
 const R3_DIRS = /^(?:camt|wise|banking|receipts|documents|lightyear)\//;
-const R3_KEYS = new Set(["code", "review_code", "hold_code", "reason_code"]);
+const R3_KEYS = new Set(["code", "review_code", "hold_code", "reason_code", "skip_code"]);
 const R3_CODE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
 /** R4: plan-store issue/consume calls. */
 const R4_OWNERS = new Set(["plan-projection.ts", "plan-store.ts", "equity-exception-plan.ts", "purchase-invoice-confirm-plan.ts"]);
@@ -47,6 +55,18 @@ const R8_GLOBALS = new Set(["globalThis", "window", "global", "self"]);
 const R8_MODULES = new Set(["node:https", "node:http", "https", "http", "undici"]);
 const R7_ISO_CUTS = new Set(["slice", "split", "substring", "substr"]);
 
+/** The string literals a value can evaluate to, through TS assertions, parentheses, `?:` and `??`/`||`. */
+function valueLiterals(node: Node): string[] {
+  switch (node.type) {
+    case "StringLiteral": return [node.value];
+    case "TSAsExpression": case "TSSatisfiesExpression": case "TSNonNullExpression": case "TSTypeAssertion": case "ParenthesizedExpression":
+      return valueLiterals(node.expression);
+    case "ConditionalExpression": return [...valueLiterals(node.consequent), ...valueLiterals(node.alternate)];
+    case "LogicalExpression": return [...valueLiterals(node.left), ...valueLiterals(node.right)];
+    default: return [];
+  }
+}
+
 function literalTexts(node: Node): string[] {
   if (node.type === "StringLiteral") return [node.value];
   if (node.type === "TemplateLiteral") return [node.quasis.map(quasi => quasi.value.cooked ?? quasi.value.raw).join("${}")];
@@ -60,11 +80,12 @@ function isGlobalFetch(callee: Node): boolean {
 }
 
 /** Every ratchet site of one production file (`file` relative to src/). */
-export function ratchetSites(file: string, source: string, holdCodes: ReadonlySet<string>): { R1: string[]; counts: Record<CountRule, number> } {
+export function ratchetSites(file: string, source: string, holdCodes: ReadonlySet<string>): { R1: string[]; R5: string[]; counts: Record<CountRule, number> } {
   const { program } = parse(source, { sourceType: "module", sourceFilename: file, plugins: ["typescript"], createImportExpressions: true });
   const lines = source.split("\n");
   const R1: string[] = [];
-  const counts: Record<CountRule, number> = { R2: 0, R3: 0, R4: 0, R5: 0, R6: 0, R7: 0, R8: 0 };
+  const R5: string[] = [];
+  const counts: Record<CountRule, number> = { R2: 0, R3: 0, R4: 0, R6: 0, R7: 0, R8: 0 };
   const moduleSources = new Set<Node>();
   walk(program, node => {
     if ((node.type === "ImportDeclaration" || node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source) {
@@ -79,21 +100,21 @@ export function ratchetSites(file: string, source: string, holdCodes: ReadonlySe
     if (!R1_OWNERS(file)) {
       const r1 = node.type === "RegExpLiteral"
         ? R1_TEXT.test(node.pattern) || R1_REGEX_WISE.test(node.pattern)
-        : texts.some(text => R1_TEXT.test(text) || text.startsWith("WISE:"));
+        : texts.some(text => R1_TEXT.test(text) || /^wise:/i.test(text));
       if (r1) R1.push(lines[node.loc!.start.line - 1]!.trim());
     }
     if (!R6_OWNERS(file) && texts.some(text => R6_CITATION.test(text))) counts.R6++;
     if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && R2_NAME.test(node.id.name) && !R2_OWNERS.has(file)) counts.R2++;
     if (node.type === "ObjectProperty" && R3_DIRS.test(file) && !node.computed &&
-        (node.key.type === "Identifier" ? R3_KEYS.has(node.key.name) : node.key.type === "StringLiteral" && R3_KEYS.has(node.key.value)) &&
-        node.value.type === "StringLiteral" && R3_CODE.test(node.value.value) && !holdCodes.has(node.value.value)) counts.R3++;
+        (node.key.type === "Identifier" ? R3_KEYS.has(node.key.name) : node.key.type === "StringLiteral" && R3_KEYS.has(node.key.value))) {
+      for (const code of valueLiterals(node.value)) if (R3_CODE.test(code) && !holdCodes.has(code)) counts.R3++;
+    }
     if (node.type === "NewExpression" && node.callee.type === "Identifier" && node.callee.name === "Date" && node.arguments.length === 0) counts.R7++;
     if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return;
     const callee = node.callee;
     const name = callee.type === "Identifier" ? callee.name : memberName(callee);
     if ((name === "issue" || name === "consume") && callee.type !== "Identifier" && !R4_OWNERS.has(file)) counts.R4++;
-    if (name === "createAndSetTotals" && !R5_CREATE_OWNERS.has(file)) counts.R5++;
-    if (name === "createWithFollowUpAudit") counts.R5++;
+    if ((name === "createAndSetTotals" && !R5_CREATE_OWNERS.has(file)) || name === "createWithFollowUpAudit") R5.push(lines[node.loc!.start.line - 1]!.trim());
     if (name === "now" && (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") && node.arguments.length === 0 &&
         ((callee.object.type === "Identifier" && callee.object.name === "Date") ||
           ((callee.object.type === "MemberExpression" || callee.object.type === "OptionalMemberExpression") &&
@@ -103,14 +124,15 @@ export function ratchetSites(file: string, source: string, holdCodes: ReadonlySe
         memberName(callee.object.callee) === "toISOString") counts.R7++;
     if (isGlobalFetch(callee) && !R8_OWNERS.has(file)) counts.R8++;
   });
-  return { R1, counts };
+  return { R1, R5, counts };
 }
 
 export function ratchetSnapshot(files: readonly string[], read: (file: string) => string, holdCodes: ReadonlySet<string>): RatchetSnapshot {
-  const snapshot: RatchetSnapshot = { R1: {}, counts: { R2: {}, R3: {}, R4: {}, R5: {}, R6: {}, R7: {}, R8: {} } };
+  const snapshot: RatchetSnapshot = { R1: {}, R5: {}, counts: { R2: {}, R3: {}, R4: {}, R6: {}, R7: {}, R8: {} } };
   for (const file of files) {
     const sites = ratchetSites(file, read(file), holdCodes);
     if (sites.R1.length) snapshot.R1[file] = sites.R1;
+    if (sites.R5.length) snapshot.R5[file] = sites.R5;
     for (const rule of COUNT_RULES) if (sites.counts[rule]) snapshot.counts[rule][file] = sites.counts[rule];
   }
   return snapshot;
@@ -119,14 +141,17 @@ export function ratchetSnapshot(files: readonly string[], read: (file: string) =
 /** Differences from the baseline; empty when every count and pinned line is unchanged. */
 export function ratchetViolations(actual: RatchetSnapshot, baseline: RatchetSnapshot): string[] {
   const errors: string[] = [];
-  for (const file of new Set([...Object.keys(actual.R1), ...Object.keys(baseline.R1)])) {
-    const remaining = [...(baseline.R1[file] ?? [])];
-    for (const line of actual.R1[file] ?? []) {
-      const index = remaining.indexOf(line);
-      if (index >= 0) remaining.splice(index, 1);
-      else errors.push(`R1 markers: new marker literal outside src/ledger-markers in ${file}: ${line}`);
+  for (const { rule, label, what } of PINNED_RULES) {
+    const base = baseline[rule] ?? {};
+    for (const file of new Set([...Object.keys(actual[rule]), ...Object.keys(base)])) {
+      const remaining = [...(base[file] ?? [])];
+      for (const line of actual[rule][file] ?? []) {
+        const index = remaining.indexOf(line);
+        if (index >= 0) remaining.splice(index, 1);
+        else errors.push(`${label}: ${what} in ${file}: ${line}`);
+      }
+      for (const line of remaining) errors.push(`${label}: ${file} no longer has "${line}"; remove it from the baseline`);
     }
-    for (const line of remaining) errors.push(`R1 markers: ${file} no longer has "${line}"; remove it from the baseline`);
   }
   for (const rule of COUNT_RULES) {
     const now = actual.counts[rule];

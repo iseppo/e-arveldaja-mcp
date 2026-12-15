@@ -3,6 +3,7 @@ import type { Client, Transaction } from "../types/api.js";
 import type { CreateBankTransactionRequest } from "../types/mutations.js";
 import type { StatementBalanceCheck } from "../statement-balance-check.js";
 import type { ImportRejectedField } from "./preflight.js";
+import type { CamtJournalReviewRowCode, CamtRowHoldCode, CamtSkipCode } from "./hold-registry.js";
 
 // --- Parsed statement data ---------------------------------------------------
 
@@ -105,7 +106,7 @@ export interface ParsedCamtEntry {
   /** A CAMT entry whose BookgDt is not the Europe/Tallinn date of its ValDt/DtTm. */
   booking_date_mismatch?: true;
   /** A row that must not be created and goes to review (fixed text, positional id). */
-  hold?: { code: string; note: string };
+  hold?: { code: CamtRowHoldCode; note: string };
   /**
    * An LHV MCP row of the provisional day the owner listed in
    * `statement_period.provisional_row_ids` and the adapter found eligible
@@ -284,9 +285,9 @@ export interface CamtSkippedRow {
   journal_ids?: number[];
   /** Set when an existing journal may book this movement and needs review.
    * The projection always sets `review_note` with it. */
-  review_code?: string;
-  /** Machine-readable reason for an automatic skip (e.g. `camt_native_import_match`). */
-  skip_code?: string;
+  review_code?: CamtJournalReviewRowCode;
+  /** Machine-readable reason for an automatic skip (e.g. `camt_native_import_match`). Registry union (C1). */
+  skip_code?: CamtSkipCode;
   /**
    * A `cross_source_ambiguous` skip whose one same-key row agrees with it by
    * identity and is booked by its confirmed registration journal: raised for
@@ -301,7 +302,7 @@ export interface CamtSkippedRow {
   acknowledgement?: CamtReviewAcknowledgementCandidate;
   /** A journal review the owner acknowledged earlier (skip_code
    * `camt_review_acknowledged`, no review_code). */
-  acknowledged_review?: { review_code: string; journal_ids: number[] };
+  acknowledged_review?: { review_code: CamtJournalReviewRowCode; journal_ids: number[] };
   /** A `camt_journal_transfer_leg_review` hold: what acknowledged_transfer_legs
    * takes to skip it; `refused` says why a given acknowledgement did not apply. */
   transfer_leg_acknowledgement?: CamtTransferLegAcknowledgement & { refused?: CamtTransferLegAckRefusal };

@@ -142,7 +142,7 @@ const PERIOD_10_11 = { from: "2026-03-10", to: "2026-03-11" };
 const DAY_10 = { from: "2026-03-10", to: "2026-03-10" };
 
 const isReview = (row: CamtSkippedRow) =>
-  (row.skip_code !== undefined && CAMT_DAY_REVIEW_CODES.includes(row.skip_code)) || row.review_code !== undefined;
+  (row.skip_code !== undefined && (CAMT_DAY_REVIEW_CODES as readonly string[]).includes(row.skip_code)) || row.review_code !== undefined;
 const isBookedAs = (row: CamtSkippedRow, id: number) =>
   row.skip_code === undefined && row.review_code === undefined && row.duplicate_transaction_ids.length === 1 && row.duplicate_transaction_ids[0] === id;
 

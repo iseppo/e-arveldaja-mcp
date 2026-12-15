@@ -29,7 +29,7 @@ const XML_DTD_PATTERN = /<!(?:DOCTYPE|ENTITY)/i;
 function valueDateCheck(
   rawValueDate: string | undefined,
   entryDate: string | undefined,
-): { booking_date_mismatch?: true; hold?: { code: string; note: string } } {
+): { booking_date_mismatch?: true; hold?: { code: typeof CAMT_SETTLEMENT_TIME_UNREADABLE; note: string } } {
   if (rawValueDate === undefined || rawValueDate.trim() === "" || entryDate === undefined) return {};
   if (!isStrictDate(rawValueDate.trim())) {
     return { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's value date (ValDt/Dt) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } };
@@ -45,7 +45,7 @@ function valueDateCheck(
 function bookingDateTimeCheck(
   rawBookingDateTime: string | undefined,
   entryDate: string | undefined,
-): { booking_date_mismatch?: true; hold?: { code: string; note: string } } {
+): { booking_date_mismatch?: true; hold?: { code: typeof CAMT_SETTLEMENT_TIME_UNREADABLE; note: string } } {
   const value = rawBookingDateTime?.trim();
   if (value === undefined || value === "" || entryDate === undefined) return {};
   if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) return {};
@@ -666,7 +666,7 @@ function buildStatement(xml: string, rejected: ImportRejectedField[]): CamtParse
           ...(tallinnDateOf(settlementMs) !== entryDate ? { booking_date_mismatch: true as const } : {}),
         }
       : rawSettlement !== undefined && rawSettlement.trim() !== ""
-        ? { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's settlement time (ValDt/DtTm) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } }
+        ? { hold: { code: CAMT_SETTLEMENT_TIME_UNREADABLE, note: "The statement's settlement time (ValDt/DtTm) could not be read, so the row's booking day cannot be checked. Not created; check the row against the bank statement." } satisfies ParsedCamtEntry["hold"] }
         : valueDateCheck(textAt(entryNode, ["ValDt", "Dt"]), entryDate);
     // A BookgDt given as a DtTm with an offset is booked on its date as
     // written; its Europe/Tallinn day must be that day, else the row is held

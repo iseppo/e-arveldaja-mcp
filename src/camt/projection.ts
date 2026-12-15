@@ -1,4 +1,5 @@
 import { TRANSFER_LEG_ACK_FILTER_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import type { CamtSkipCode } from "./hold-registry.js";
 import { centsKey } from "../money-cents.js";
 import { toUtcDay } from "../date-utils.js";
 import { canonicalRefNumber } from "../ref-number.js";
@@ -190,7 +191,7 @@ export function lhvBookedRowMismatches(
     (centsKey(row.amount) !== centsKey(entry.amount) || (row.cl_currencies_id ?? "EUR") !== entry.currency || row.date !== entry.date));
 }
 /** Skip codes of rows held for review: neither created nor skipped as duplicates. */
-export const CAMT_HOLD_SKIP_CODES: readonly string[] = [
+export const CAMT_HOLD_SKIP_CODES: readonly CamtSkipCode[] = [
   CAMT_CLIENT_CODE_AMBIGUOUS,
   CAMT_MARKER_IDENTITY_UNFIT,
   CAMT_MARKER_CONFLICT_REVIEW,

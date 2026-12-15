@@ -22,7 +22,7 @@ import {
 import type { StatementBalanceCheck } from "../statement-balance-check.js";
 import { CAMT_REVIEW_ACKNOWLEDGED, type CamtReviewAcknowledgementCandidate } from "./review-acknowledgement.js";
 import { CAMT_SETTLEMENT_TIME_UNREADABLE } from "./parser.js";
-import { isCamtSkipCode, type CamtSkipCode } from "./hold-registry.js";
+import type { CamtSkipCode } from "./hold-registry.js";
 import { unroutedHoldCode } from "../hold-spec.js";
 import type {
   CamtCreateDescriptor,
@@ -945,7 +945,6 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     message: `acknowledged_transfer_legs entry for journal ${ack.journal_id} (movement_identity ${ack.movement_identity}) was not applied: no entry of this statement is held for that movement and journal.`,
   })), moreHint));
   for (const code of CAMT_HOLD_SKIP_CODES) {
-    if (!isCamtSkipCode(code)) continue;
     if (code === CAMT_CLIENT_CODE_AMBIGUOUS) {
       warnings.push(...cappedWarnings(code, heldRows.filter(row => row.skip_code === code).map(row => ({
         code,
