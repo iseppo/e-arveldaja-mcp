@@ -2,37 +2,71 @@
 /**
  * Bank replay runner (root-cause PLAN §3.2). Local gate, never CI.
  *
- *     EARVELDAJA_REPLAY_CORPUS=<abs path> npx tsx scripts/replay/run.ts [--company oy] [--all-dates] [--descriptions]
+ *     EARVELDAJA_REPLAY_CORPUS=<abs path> npx tsx scripts/replay/run.ts [--company oy] [--all-dates] [--rows] [--write] [--descriptions]
+ *
+ * Corpus in use (2026-12-15): <main checkout>/.omc/research/replay-snapshots/
+ * with one entry per company and capture date, <company>/<YYYY-MM-DD>/ (layout
+ * in corpus.ts). PLAN §3.2 suggested .omc/corpus/bank-replay/; any path works
+ * through EARVELDAJA_REPLAY_CORPUS.
  *
  * For each corpus entry (newest date per company) it starts the production
  * server in-process with synthetic credentials, serves every GET from the
  * snapshot (`SnapshotHttpClient`, which throws on any other method), fixes the
  * clock at each case's capture time and runs each case's dry run. It prints:
  *  (a) per case the decision counts recorded in the live test, at capture and
- *      now, and the row-level diff against expected/ (capture time);
- *  (b) holds by code with the labels.json verdicts;
- *  (c) the stored transaction descriptions for the marker codec tests: their
- *      count, and every one with --descriptions (real data: keep it local).
- * Exit code 1 when a replay differs from expected/ or a non-GET was attempted.
- * Without a corpus it prints "corpus not present, skipped" and exits 0.
+ *      now, and whether the replay differs from expected/ (capture time) and
+ *      from the recorded evidence;
+ *  (b) holds by code with the labels.json verdict counts;
+ *  (c) the number of stored transaction descriptions (for the marker codec
+ *      tests), and every one of them with --descriptions.
+ * By default it prints codes and counts only and writes nothing to the corpus.
+ * --rows adds row keys, label notes, miss paths and error text (real data:
+ * keep that output local). --write saves <case>.replay.json and
+ * descriptions.json into the entry.
+ * Exit code 1 when a replay differs from expected/ or a non-GET to the RIK API
+ * was attempted. Without a corpus it prints "corpus not present, skipped".
  */
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { diffDecisions, holdsByCode, normalizeDecisions, type Decisions } from "./decisions.js";
+import { assertNormalisedTools, diffDecisions, holdsByCode, normalizeDecisions, type Decisions } from "./decisions.js";
 import { corpusEntries, corpusRoot, readJson, resolveArgs, snapshotDescriptions, writePrivateJson, type CaptureMeta, type CasesFile, type Label, type ReplayCase } from "./corpus.js";
 import { installFixedClock, SnapshotHttpClient, type Snapshot } from "./snapshot-client.js";
-import { prepareEnvironment, removeWorkDir, seedRulesFiles, startSession, type LocalStateSeed } from "./session.js";
+import { prepareEnvironment, removeWorkDir, seedRulesFiles, startSession, type LocalStateSeed, type ReplaySession } from "./session.js";
 
 const SYNTHETIC_CONFIG = { apiKeyId: "replay-key", apiPublicValue: "replay-public", apiPassword: "replay-secret", baseUrl: "https://rmp-api.rik.ee/v1" };
+const RIK_HOST = new URL(SYNTHETIC_CONFIG.baseUrl).host;
 
-const fmt = (d: Decisions | null) => d === null ? "–" : d.error ? `error ${d.error}` : `${d.counts.create}/${d.counts.skip}/${d.counts.hold}`;
+interface Options {
+  rows: boolean;
+  write: boolean;
+  descriptions: boolean;
+}
 
-function codes(d: Decisions | null): string {
-  if (!d) return "–";
+/** Error code when it is a plain code; prose (which can quote real data) only with --rows. */
+function errorLabel(error: string, rows: boolean): string {
+  return /^[a-z0-9_]+$/.test(error) || rows ? error : "(text with --rows)";
+}
+
+function fmt(d: Decisions | null, rows: boolean): string {
+  if (d === null) return "–";
+  return d.error ? `error ${errorLabel(d.error, rows)}` : `${d.counts.create}/${d.counts.skip}/${d.counts.hold}`;
+}
+
+function codes(d: Decisions): string {
   const entries = [...holdsByCode(d)].map(([code, count]) => `${code}×${count}`);
   return entries.length ? entries.join(", ") : "none";
+}
+
+/** Error type plus, when it names a URL, the path only. */
+export function safeError(error: unknown): string {
+  if (!(error instanceof Error)) return "Error";
+  const url = (error as { url?: unknown }).url;
+  if (typeof url === "string") {
+    try { return `${error.name} ${new URL(url).pathname}`; } catch { /* not a URL */ }
+  }
+  return error.name;
 }
 
 function labelFor(labels: Label[], caseId: string, code: string, row: string): Label | undefined {
@@ -50,8 +84,9 @@ async function recordedDecisions(replayCase: ReplayCase): Promise<Decisions | nu
   return normalizeDecisions(replayCase.tool, mode, saved.isError === true, saved.result);
 }
 
-async function runEntry(entry: string, printDescriptions: boolean): Promise<number> {
+async function runEntry(entry: string, options: Options): Promise<number> {
   const cases = readJson<CasesFile>(join(entry, "cases.json"));
+  assertNormalisedTools(cases.cases);
   const meta = readJson<CaptureMeta>(join(entry, "meta.json"));
   const snapshot = readJson<Snapshot>(join(entry, "snapshot.json"));
   const labels = existsSync(join(entry, "labels.json")) ? readJson<Label[]>(join(entry, "labels.json")) : [];
@@ -73,20 +108,22 @@ async function runEntry(entry: string, printDescriptions: boolean): Promise<numb
   const workDir = prepareEnvironment([inputsDir], seed);
   const client = new SnapshotHttpClient(snapshot);
   globalThis.fetch = client.fetch;
-  let restoreClock = installFixedClock(meta.captured_at);
-  const session = await startSession(SYNTHETIC_CONFIG);
+  let restoreClock: (() => void) | null = null;
+  let session: ReplaySession | null = null;
   let failures = 0;
   const holdRows: string[] = [];
   const table = ["| case | tool | recorded c/s/h | capture c/s/h | replay c/s/h | replay vs capture | replay vs recorded | hold codes (replay) |", "|---|---|---|---|---|---|---|---|"];
   const details: string[] = [];
   try {
+    restoreClock = installFixedClock(meta.captured_at);
+    session = await startSession(SYNTHETIC_CONFIG);
     for (const replayCase of cases.cases) {
       restoreClock();
       restoreClock = installFixedClock(meta.case_clocks[replayCase.id] ?? meta.captured_at);
       const result = await session.call(replayCase.tool, resolveArgs(replayCase.args, inputsDir));
       const mode = typeof replayCase.args.mode === "string" ? replayCase.args.mode : undefined;
       const replay = normalizeDecisions(replayCase.tool, mode, result.isError, result.payload);
-      writePrivateJson(join(entry, "expected", `${replayCase.id}.replay.json`), replay);
+      if (options.write) writePrivateJson(join(entry, "expected", `${replayCase.id}.replay.json`), replay);
       const expectedPath = join(entry, "expected", `${replayCase.id}.json`);
       const expected = existsSync(expectedPath) ? readJson<Decisions>(expectedPath) : null;
       const recorded = await recordedDecisions(replayCase);
@@ -94,46 +131,61 @@ async function runEntry(entry: string, printDescriptions: boolean): Promise<numb
       // Counts-only evidence (inbox summaries) is compared on the counts alone.
       const vsRecorded = recorded === null ? null
         : replayCase.recorded?.counts ? diffDecisions(recorded, { ...replay, creates: [], skips: [], holds: [] }) : diffDecisions(recorded, replay);
+      const recordedKind = replayCase.recorded?.counts ? " (counts)" : recorded ? " (rows)" : "";
       if (vsExpected.length) failures++;
-      table.push(`| ${replayCase.id} | ${replayCase.tool}${mode ? ` ${mode}` : ""} | ${fmt(recorded)} | ${fmt(expected)} | ${fmt(replay)} | ` +
-        `${vsExpected.length ? `**${vsExpected.length} diff**` : "identical"} | ${vsRecorded === null ? "–" : vsRecorded.length ? `**${vsRecorded.length} diff**` : "identical"} | ${codes(replay)} |`);
-      if (vsExpected.length) details.push(`${replayCase.id} vs capture:\n  ${vsExpected.join("\n  ")}`);
-      if (vsRecorded?.length) details.push(`${replayCase.id} vs recorded (${replayCase.recorded?.source ?? replayCase.recorded?.file ?? ""}):\n  ${vsRecorded.join("\n  ")}`);
+      table.push(`| ${replayCase.id} | ${replayCase.tool}${mode ? ` ${mode}` : ""} | ${fmt(recorded, options.rows)} | ${fmt(expected, options.rows)} | ${fmt(replay, options.rows)} | ` +
+        `${vsExpected.length ? `**${vsExpected.length} diff**` : "identical"} | ${vsRecorded === null ? "–" : vsRecorded.length ? `**${vsRecorded.length} diff**` : "identical"}${recordedKind} | ${codes(replay)} |`);
+      if (options.rows && vsExpected.length) details.push(`${replayCase.id} vs capture:\n  ${vsExpected.join("\n  ")}`);
+      if (options.rows && vsRecorded?.length) details.push(`${replayCase.id} vs recorded (${replayCase.recorded?.source ?? ""}):\n  ${vsRecorded.join("\n  ")}`);
+      const verdicts = new Map<string, Map<string, number>>();
       for (const hold of replay.holds) {
         const label = labelFor(labels, replayCase.id, hold.code, hold.row);
-        holdRows.push(`| ${replayCase.id} | ${hold.code} | ${label?.verdict ?? "unknown"} | ${label?.note ?? ""} |`);
+        const verdict = label?.verdict ?? "unknown";
+        const byVerdict = verdicts.get(hold.code) ?? new Map<string, number>();
+        byVerdict.set(verdict, (byVerdict.get(verdict) ?? 0) + 1);
+        verdicts.set(hold.code, byVerdict);
+        if (options.rows) holdRows.push(`| ${replayCase.id} | ${hold.code} | ${hold.row} | ${verdict} | ${label?.note ?? ""} |`);
+      }
+      if (!options.rows) {
+        for (const [code, byVerdict] of verdicts) {
+          holdRows.push(`| ${replayCase.id} | ${code} | ${[...byVerdict].map(([verdict, count]) => `${verdict} ${count}`).join(", ")} |`);
+        }
       }
     }
   } finally {
-    restoreClock();
-    await session.close();
+    restoreClock?.();
+    await session?.close();
     removeWorkDir(workDir);
   }
 
-  console.log(`\n## ${name} (captured ${meta.captured_at}; local state: ${seed ? `${seed.rulesFiles.length} seeded file(s)` : "empty"})\n`);
+  const counts = cases.cases.reduce((sum, item) => sum + (item.recorded?.counts ? 1 : 0), 0);
+  console.log(`\n## ${name} (captured ${meta.captured_at}; local state: ${seed ? `${seed.rulesFiles.length} seeded file(s)` : "empty"}; ` +
+    `${cases.cases.length} cases, ${counts} recorded as counts only)\n`);
   console.log(table.join("\n"));
   if (details.length) console.log(`\n### Differences\n\n${details.join("\n")}`);
-  console.log(`\n### Holds by code\n\n| case | code | verdict | note |\n|---|---|---|---|\n${holdRows.join("\n") || "| – | – | – | – |"}`);
+  const holdHeader = options.rows ? "| case | code | row | verdict | note |\n|---|---|---|---|---|" : "| case | code | verdicts |\n|---|---|---|";
+  console.log(`\n### Holds by code\n\n${holdHeader}\n${holdRows.join("\n") || "| – | – | – |"}`);
   const missPaths = [...new Set(client.misses.map(url => new URL(url).pathname))];
+  const refusedHosts = [...new Set(client.refused.map(line => new URL(line.slice(line.indexOf(" ") + 1)).host))];
   console.log(`\nSnapshot: ${client.served.size}/${Object.keys(snapshot.responses).length} entries served; ${client.misses.length} GET miss(es)` +
-    `${missPaths.length ? ` (${missPaths.slice(0, 10).join(", ")}${missPaths.length > 10 ? ", …" : ""})` : ""}; ` +
-    `non-GET attempts refused: ${client.refused.length}${client.refused.length ? ` (${[...new Set(client.refused.map(line => line.replace(/\?.*$/, "")))].join(", ")})` : ""}.`);
+    `${options.rows && missPaths.length ? ` (${missPaths.join(", ")})` : ""}; ` +
+    `non-GET attempts refused: ${client.refused.length}${refusedHosts.length ? ` (hosts: ${refusedHosts.join(", ")})` : ""}.`);
   const descriptions = snapshotDescriptions(snapshot);
-  writePrivateJson(join(entry, "descriptions.json"), descriptions);
-  console.log(`Stored transaction descriptions: ${descriptions.length} (written to descriptions.json).`);
-  if (printDescriptions) for (const row of descriptions) console.log(JSON.stringify(row));
-  // A refused non-GET means a dry run tried to write: always a failure.
-  // The server's own company-identity lookup (EMTA POST) is refused in capture too; it is not a booking write.
-  const writes = client.refused.filter(line => line.includes("rmp-api.rik.ee"));
+  if (options.write) writePrivateJson(join(entry, "descriptions.json"), descriptions);
+  console.log(`Stored transaction descriptions: ${descriptions.length}${options.write ? " (written to descriptions.json)" : ""}.`);
+  if (options.descriptions) for (const row of descriptions) console.log(JSON.stringify(row));
+  // A refused non-GET to the RIK API means a dry run tried to write: always a failure.
+  // The server's own company-identity lookup (EMTA POST) is refused too; it is not a booking write.
+  const writes = client.refused.filter(line => new URL(line.slice(line.indexOf(" ") + 1)).host === RIK_HOST);
   return failures > 0 || writes.length > 0 ? 1 : 0;
 }
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const printDescriptions = argv.includes("--descriptions");
+  const options: Options = { rows: argv.includes("--rows"), write: argv.includes("--write"), descriptions: argv.includes("--descriptions") };
   const one = argv.indexOf("--one");
   if (one >= 0) {
-    process.exitCode = await runEntry(argv[one + 1]!, printDescriptions);
+    process.exitCode = await runEntry(argv[one + 1]!, options);
     return;
   }
   const root = corpusRoot(argv);
@@ -148,15 +200,18 @@ async function main(): Promise<void> {
     return;
   }
   let status = 0;
+  const flags = (["rows", "write", "descriptions"] as const).filter(flag => options[flag]).map(flag => `--${flag}`);
   // One process per entry: API caches are process-wide and keyed by connection index.
   for (const entry of entries) {
-    const child = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "--one", entry, ...(printDescriptions ? ["--descriptions"] : [])], { stdio: "inherit" });
+    const child = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "--one", entry, ...flags], { stdio: "inherit" });
     if (child.status !== 0) status = 1;
   }
   process.exitCode = status;
 }
 
-main().catch(error => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
-});
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main().catch(error => {
+    console.error(process.argv.includes("--rows") && error instanceof Error ? error.message : safeError(error));
+    process.exit(1);
+  });
+}

@@ -6,8 +6,9 @@
  *
  * Local state is isolated: config dir, rules bundle, lock dir and audit logs
  * live in a fresh work directory, so the real ~/.config store is never
- * written (a capture with --state only copies files from it). Several src modules read these at import time, hence the
- * dynamic imports after `prepareEnvironment`.
+ * written (a capture with --state only copies files from it). OCR (local and
+ * remote) is off. Several src modules read these at import time, hence the dynamic
+ * imports after `prepareEnvironment`.
  */
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,6 +47,10 @@ export function prepareEnvironment(allowedPaths: string[], seed?: LocalStateSeed
   process.env.EARVELDAJA_PROFILE = "full";
   delete process.env.EARVELDAJA_RULES_FILE;
   delete process.env.EARVELDAJA_API_KEY_FILE;
+  // No OCR traffic of any kind, local or to a remote OCR server.
+  delete process.env.EARVELDAJA_LITEPARSE_OCR_SERVER_URL;
+  delete process.env.EARVELDAJA_LITEPARSE_OCR_SERVER_HEADERS;
+  process.env.EARVELDAJA_LITEPARSE_OCR_ENABLED = "false";
   for (const file of seed?.rulesFiles ?? []) copyFileSync(file, join(workDir, "rules", basename(file)));
   if (seed?.mapping) {
     writeFileSync(join(workDir, "config", "company-identity.json"), JSON.stringify({ version: 1, entries: seed.mapping }), { mode: 0o600 });

@@ -1,8 +1,9 @@
 /**
  * Transport layer of the bank replay corpus (root-cause PLAN §3.2).
  *
- * Both classes replace `fetch` below the production `HttpClient`, so every tool
- * runs its real client code (signing, caching, pagination, guards) unchanged.
+ * Both classes replace the global `fetch` in this thread, below the production
+ * `HttpClient`, so every tool runs its real client code (signing, caching,
+ * pagination, guards) unchanged.
  *
  * - `GetOnlyRecordingFetch` (capture): sends GET requests and records each
  *   answer. Any other method throws BEFORE anything is sent. After a 401 it
@@ -11,8 +12,11 @@
  *   never touches the network. Any other method throws; a GET that is not in
  *   the snapshot throws too, so a gap shows up instead of a silent empty list.
  *
- * Refusing non-GET requests is the books' safety guarantee: a replay or a
- * capture cannot write to e-arveldaja (or to any other service).
+ * Refusing every non-GET request made through the global `fetch` in this
+ * thread is the books' safety guarantee: a replay or a capture cannot write to
+ * e-arveldaja (or to any other service) through it. A module that kept its own
+ * reference to `fetch` would bypass it; src/replay-fetch-alias.test.ts fails on
+ * such a module-level alias.
  */
 
 export interface SnapshotResponse {

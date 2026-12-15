@@ -52,3 +52,14 @@ Before a change to a matcher, a window or a hold merges, run the bank replay
 (`scripts/replay/run.ts`, local only, needs `EARVELDAJA_REPLAY_CORPUS`) and,
 for intake changes, the extraction corpus. Report the hold diff in the handoff
 with the template in `docs/handoff-template.md`.
+
+The corpus is real data and stays out of git. It lives in the main checkout at
+`.omc/research/replay-snapshots/<company>/<YYYY-MM-DD>/` (`cases.json`,
+`inputs/`, `snapshot.json`, `meta.json`, `expected/`, `labels.json`, optional
+`state/`; layout in `scripts/replay/corpus.ts`). Point
+`EARVELDAJA_REPLAY_CORPUS` at `replay-snapshots/`. The runner is read-only on
+the corpus unless given `--write`, and prints codes and counts unless given
+`--rows`.
+
+Follow-on: the capture's GET-only client (`GetOnlyRecordingFetch`) duplicates
+`GetOnlyHttpClient` in `src/lightyear/rebuild.ts`; merge them later.

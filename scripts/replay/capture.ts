@@ -22,10 +22,10 @@ import { copyFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSy
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Config } from "../../src/config.js";
-import { normalizeDecisions } from "./decisions.js";
+import { assertNormalisedTools, normalizeDecisions } from "./decisions.js";
 import { readJson, resolveArgs, writePrivateJson, type CaptureMeta, type CasesFile } from "./corpus.js";
 import { GetOnlyRecordingFetch, type Snapshot } from "./snapshot-client.js";
-import { prepareEnvironment, removeWorkDir, seedRulesFiles, startSession, type LocalStateSeed } from "./session.js";
+import { prepareEnvironment, removeWorkDir, seedRulesFiles, startSession, type LocalStateSeed, type ReplaySession } from "./session.js";
 
 const LIVE_BASE_URL = "https://rmp-api.rik.ee/v1";
 
@@ -119,6 +119,7 @@ async function main(): Promise<void> {
   const entry = argValue(argv, "--entry");
   const config = loadCredential(argValue(argv, "--cred"));
   const cases = readJson<CasesFile>(join(entry, "cases.json"));
+  assertNormalisedTools(cases.cases);
   const inputsDir = join(entry, "inputs");
   copyInputs(entry, inputsDir);
   mkdirSync(join(entry, "expected"), { recursive: true, mode: 0o700 });
@@ -132,8 +133,9 @@ async function main(): Promise<void> {
   globalThis.fetch = recorder.fetch;
   const capturedAt = new Date().toISOString();
   const caseClocks: Record<string, string> = {};
-  const session = await startSession(config);
+  let session: ReplaySession | null = null;
   try {
+    session = await startSession(config);
     for (const replayCase of cases.cases) {
       caseClocks[replayCase.id] = new Date().toISOString();
       const result = await session.call(replayCase.tool, resolveArgs(replayCase.args, inputsDir));
@@ -160,7 +162,7 @@ async function main(): Promise<void> {
     await reference.getBankAccounts();
     if (recorder.stopped) throw new Error("HTTP 401 during the corpus reads: capture stopped.");
   } finally {
-    await session.close();
+    await session?.close();
     removeWorkDir(workDir);
   }
 

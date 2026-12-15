@@ -123,6 +123,24 @@ function lightyear(result: Obj): Decisions {
   };
 }
 
+/** The dry-run tools the normaliser reads; a case naming any other tool is refused before it runs. */
+export const NORMALISED_TOOLS: readonly string[] = [
+  "process_camt053",
+  "import_camt053",
+  "import_wise_transactions",
+  "reconcile_inter_account_transfers",
+  "reconcile_bank_transactions",
+  "auto_confirm_exact_matches",
+  "book_lightyear_trades",
+  "book_lightyear_distributions",
+];
+
+/** Throws unless every case names a tool the normaliser reads. */
+export function assertNormalisedTools(cases: ReadonlyArray<{ id: string; tool: string }>): void {
+  const unknown = cases.filter(item => !NORMALISED_TOOLS.includes(item.tool));
+  if (unknown.length) throw new Error(`Cases name tools without a decision normaliser: ${unknown.map(item => `${item.id} (${item.tool})`).join(", ")}`);
+}
+
 export function normalizeDecisions(tool: string, mode: string | undefined, isError: boolean, payload: unknown): Decisions {
   const result = unwrap(payload);
   if (isError) {
