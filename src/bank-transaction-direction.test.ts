@@ -32,6 +32,14 @@ describe("bankTransactionDirection", () => {
   });
 });
 
+describe("entity-encoded line breaks", () => {
+  it("reads a CAMT marker after &#10; / &#xA; like every CAMT reader", () => {
+    expect(bankTransactionDirection({ description: "x&#10;[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]" })).toBe("incoming");
+    expect(bankTransactionDirection({ description: "x&#XA;[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" })).toBe("outgoing");
+    expect(bankTransactionDirection({ description: "x&#13;[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" })).toBe("unknown");
+  });
+});
+
 describe("bankPostingSideForInvoiceMatch", () => {
   it("uses the signed direction when present", () => {
     expect(bankPostingSideForInvoiceMatch({ description: "x\n[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]" }, "purchase_invoice")).toBe("D");

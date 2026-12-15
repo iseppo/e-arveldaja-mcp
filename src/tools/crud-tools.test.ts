@@ -3070,6 +3070,42 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     expect(create).toHaveBeenCalledTimes(2);
   });
 
+  describe("create_transaction treats an entity-encoded line break before a CAMT marker as a real one", () => {
+    const signedCrdt = "[e-arveldaja-mcp:camt br=ABC dir=CRDT sig=0123456789abcdef]";
+    type Result = { isError?: boolean; content: Array<{ text: string }> };
+    it.each([
+      ["&#10;", signedCrdt],
+      ["&#xA;", signedCrdt],
+      ["&#Xa;", signedCrdt.toUpperCase().replace("SIG=0123456789ABCDEF", "SIG=0123456789abcdef")],
+      ["&#x0a;", signedCrdt.replace("e-arveldaja-mcp:camt", "E-Arveldaja-MCP:CAMT")],
+    ])("break %s: refused against type C, stripped with type D", async (lineBreak, marker) => {
+      const create = vi.fn().mockResolvedValue({ created_object_id: 9 });
+      const { handler } = getCrudToolHarness("create_transaction", { transactions: { create } });
+      const description = `X${lineBreak}${marker}`;
+      const refused = await handler({ accounts_dimensions_id: 1, type: "C", amount: 500, date: "2026-03-02", description }) as Result;
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0]!.text).toContain("direction_marker_conflict");
+      expect(create).not.toHaveBeenCalled();
+      await handler({ accounts_dimensions_id: 1, type: "D", amount: 500, date: "2026-03-02", description });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect((create.mock.calls[0]![0] as { description: string }).description).toBe("X");
+    });
+
+    it("refuses a CAMT marker that is not trailing, also after an entity break", async () => {
+      const create = vi.fn().mockResolvedValue({ created_object_id: 9 });
+      const { handler } = getCrudToolHarness("create_transaction", { transactions: { create } });
+      for (const description of [`X&#10;${signedCrdt}&#10;tail`, `X ${signedCrdt} tail`, "X [E-ARVELDAJA-MCP:CAMT unsigned] y"]) {
+        const refused = await handler({ accounts_dimensions_id: 1, type: "D", amount: 5, date: "2026-03-02", description }) as Result;
+        expect(refused.isError).toBe(true);
+        expect(refused.content[0]!.text).toContain("direction_marker_conflict");
+      }
+      expect(create).not.toHaveBeenCalled();
+      // Ordinary text with an entity break and no marker is written unchanged.
+      await handler({ accounts_dimensions_id: 1, type: "D", amount: 5, date: "2026-03-02", description: "Line 1&#10;Line 2" });
+      expect((create.mock.calls[0]![0] as { description: string }).description).toBe("Line 1&#10;Line 2");
+    });
+  });
+
   it("strips sandbox markers from update_transaction data fields before API", async () => {
     const update = vi.fn().mockResolvedValue({ code: 200, messages: [] });
     const { handler } = getCrudToolHarness("update_transaction", {
@@ -4520,6 +4556,36 @@ describe("M1 update_transaction preserves importer markers", () => {
     const kept = wise.update.mock.calls[0]![1].description as string;
     expect(kept).toBe("WISE:TRANSFER-123 payout [source_direction=OUT]");
     expect(bankTransactionDirection({ description: kept })).toBe("outgoing");
+  });
+
+  it.each(["&#10;", "&#xA;", "&#X0a;"])("strips a caller CAMT marker after an entity break %s on an unmarked row", async lineBreak => {
+    const { handler, update } = harness({ description: "Manual row" });
+    await handler({ id: 9, data: { description: `X${lineBreak}[E-ARVELDAJA-MCP:camt br=ABC dir=CRDT sig=0123456789abcdef]` } });
+    const sent = update.mock.calls[0]![1].description as string;
+    expect(sent).toBe("X");
+    expect(bankTransactionDirection({ description: sent })).toBe("unknown");
+  });
+
+  it("refuses a non-trailing caller CAMT marker; a genuine CAMT row sent back unchanged keeps its marker", async () => {
+    const marker = "[e-arveldaja-mcp:camt br=ABC dir=CRDT sig=0123456789abcdef]";
+    const plain = harness({ description: "Manual row" });
+    const refused = await plain.handler({ id: 9, data: { description: `X&#10;${marker}&#10;tail` } }) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]!.text).toContain("direction_marker_conflict");
+    expect(plain.update).not.toHaveBeenCalled();
+
+    const genuine = harness({ description: `Old\n${marker}`, bank_ref_number: "ABC" });
+    await genuine.handler({ id: 9, data: { description: `Old\n${marker}` } });
+    expect(genuine.update.mock.calls[0]![1].description).toBe(`Old\n${marker}`);
+    // The caller's copy of the stored marker after an entity break is replaced by the stored one.
+    const entity = harness({ description: `Old\n${marker}`, bank_ref_number: "ABC" });
+    await entity.handler({ id: 9, data: { description: `Old&#10;${marker}` } });
+    expect(entity.update.mock.calls[0]![1].description).toBe(`Old\n${marker}`);
+    // A genuine row whose bank text held a (escaped) marker-like line is not refused when sent back unchanged.
+    const escaped = `Old\n\\[e-arveldaja-mcp:camt x]\n${marker}`;
+    const bodyMarker = harness({ description: escaped, bank_ref_number: "ABC" });
+    await bodyMarker.handler({ id: 9, data: { description: escaped } });
+    expect(bodyMarker.update.mock.calls[0]![1].description).toBe(escaped);
   });
 
   it("stripImporterMarkers removes every marker layer", () => {
