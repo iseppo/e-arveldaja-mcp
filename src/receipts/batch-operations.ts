@@ -69,7 +69,7 @@ import { limitedVatPointOfUseNote } from "../limited-vat.js";
 import { isInvoiceImage, textHazardSignals } from "../tools/document-text-hazards.js";
 import { groupByDigest } from "../file-digest-groups.js";
 import { deriveOwnCompanyRegistryCode } from "../company-registry-code.js";
-import { applyReverseChargeAutoDetection, shouldGateCreation, supplierCountryNeedsReview } from "./booking-policy.js";
+import { applyReverseChargeAutoDetection, reverseChargePhraseOnEstonianSupplier, shouldGateCreation, supplierCountryNeedsReview } from "./booking-policy.js";
 import { buildExtractionConfidenceSignals } from "./extraction-signals.js";
 import { buildReferencedInvoiceForPaymentReceipt, selectBatchBankTransactions } from "./payment-matching.js";
 import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
@@ -736,6 +736,9 @@ async function processSingleReceipt(
       if (limitedVatNote) notes.push(limitedVatNote);
       if (bookingSuggestion.reverse_charge_reason === "foreign_supplier_default") {
         signals.foreign_reverse_charge_default_unverified = true;
+      }
+      if (reverseChargePhraseOnEstonianSupplier(bookingSuggestion, supplierResolution)) {
+        signals.domestic_reverse_charge_phrase_unverified = true;
       }
       signals.booking_from_history = bookingSuggestion.source === "supplier_history";
       if (
