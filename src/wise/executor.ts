@@ -1134,8 +1134,8 @@ async function runWiseImport(
     postingDimensionsSnapshot,
     bankDimensionIds,
     journalSnapshot,
-    createInterAccountGuard: (ownDimensionIds: Set<number>) =>
-      BookingGuard.fromSnapshot(api, journalSnapshot, ownDimensionIds),
+    createInterAccountGuard: (ownDimensionIds: Set<number>, journals: Journal[]) =>
+      BookingGuard.fromSnapshot(api, journals, ownDimensionIds),
     approvedTransferIds: new Set(approvedTransferIds),
     journalizedTransferIds: journalized_transfer_ids,
     acknowledgedJournalHolds: canonicalAcknowledgements,
@@ -1878,8 +1878,11 @@ async function runWiseImport(
             // (acknowledged_journal_holds) are exempt only while unchanged
             // since the reviewed snapshot; the exact-label check below never is.
             const acknowledgedIds = new Set(holdCheckByRow.get(command.row_index)?.acknowledged_ids ?? []);
+            const sourceRow = rowsByIndex.get(command.row_index);
+            // As in the plan: another stored Wise row's registration journal is never this row's.
             const pairJournals = priorJournals.filter(journal => !(journal.id !== undefined && acknowledgedIds.has(journal.id) &&
-              exactStateMatches(journal, snapshotJournals.get(journal.id))));
+              exactStateMatches(journal, snapshotJournals.get(journal.id))) &&
+              !(sourceRow !== undefined && otherWiseRegistration(journal, sourceRow, command.wise_dimension_id, freshTransactions, freshJournals)));
             const freshGuard = BookingGuard.fromSnapshot(
               api,
               pairJournals,
@@ -1894,7 +1897,6 @@ async function runWiseImport(
               transferLegWindow: true,
               reference: command.wise_id,
             };
-            const sourceRow = rowsByIndex.get(command.row_index);
             // The booked amount and, with a same-currency fee, the net of it.
             const journalQueries = (sourceRow === undefined ? [command.booked_amount] : wiseRowAmounts(sourceRow))
               .map(amount => ({ ...journalQuery, amount }));

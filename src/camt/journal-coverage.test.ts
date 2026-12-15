@@ -126,10 +126,11 @@ describe("classifyCamtJournalCoverage", () => {
       .toEqual({ kind: "inter_account", journal_ids: [701] });
   });
 
-  it("7a: Lane B within 2 business days (journal Fri, entry Mon / Tue) → skip; 3 business days → none", () => {
+  it("7a: Lane B beyond ±1 day but within 2 business days (journal Fri, entry Mon / Tue) → review naming it; 3 business days → none", () => {
     const friday = wiseTransfer({ effective_date: "2026-01-23" });
-    expect(classify([friday], wiseEntry({ date: "2026-01-26" }))).toEqual({ kind: "inter_account", journal_ids: [701] });
-    expect(classify([friday], wiseEntry({ date: "2026-01-27" }))).toEqual({ kind: "inter_account", journal_ids: [701] });
+    const held = { kind: "review", code: "camt_journal_transfer_leg_review", journal_ids: [701] };
+    expect(classify([friday], wiseEntry({ date: "2026-01-26" }))).toEqual(held);
+    expect(classify([friday], wiseEntry({ date: "2026-01-27" }))).toEqual(held);
     expect(classify([friday], wiseEntry({ date: "2026-01-28" }))).toEqual({ kind: "none" });
   });
 

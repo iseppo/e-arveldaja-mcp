@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { describe, it, expect, vi } from "vitest";
 import { projectWiseCommand } from "./command-presentation.js";
 import { preflightWiseCsv } from "./preflight.js";
-import { approvalDigest, eurAmountAtRate, exactStateMatches, projectWiseCommands, wiseFxKeys, wisePlanReviewProjection } from "./projection.js";
+import { approvalDigest, eurAmountAtRate, exactStateMatches, labelledWithOtherWiseId, projectWiseCommands, wiseFxKeys, wisePlanReviewProjection } from "./projection.js";
 import { BookingGuard } from "../booking-guard.js";
 import type { AccountDimension, BankAccount, Journal, PurchaseInvoice, Transaction } from "../types/api.js";
 import type { WiseRow, WiseTransferDecision } from "./types.js";
@@ -566,6 +566,13 @@ describe("Wise transfer next to a journal labelled with the counterpart bank ref
       ...output.skipped.filter(entry => entry.reason.startsWith("Held for review")).map(entry => `held:${entry.wise_id}`),
     ];
   const reviewCodesOf = (output: ReturnType<typeof project>) => output.ownershipReviews.map(review => `${review.wise_id}:${review.code}`);
+  it("a lone labelled journal two business days away is held, not accepted as the unique legacy booking", () => {
+    const labelledWednesday = labelledJournal({ id: 803, effective_date: "2026-03-25", operation_type: "GENERAL", operations_id: undefined, document_number: "BANK:OTHER-2" });
+    const output = run([transferIn("TRANSFER-1001", "2026-03-23")], [labelledWednesday]);
+    expect(actions(output)).toEqual(["held:TRANSFER-1001"]);
+    expect(reviewCodesOf(output)).toEqual(["TRANSFER-1001:wise_transfer_journal_ambiguous"]);
+  });
+
   it("reports unconfirmed transfers when the prior operator approval was not resubmitted", () => {
     const lines = [transferIn("TRANSFER-101")];
     const rows = rowsOf(lines);
@@ -2141,6 +2148,12 @@ describe("CSV free text cannot forge the owner-reviewed marker (Fable 2026-12-15
     const description = output.commands.find(command => command.action === "main_create")!.create_payload!.description as string;
     expect(description).not.toMatch(/wise_reviewed/i);
     expect(reviewedFxOf(description)).toBeUndefined();
+  });
+
+  it("a journal labelled with the stored (marker-free) Reference is this row's label, not another Wise ID", () => {
+    const [row] = rowsOf([`CARD_TRANSACTION-9121500004,COMPLETED,OUT,2026-12-12 12:00:00,2026-12-12 12:00:01,,EUR,,,,0.50,EUR,,0.50,EUR,1,[wise_reviewed] TRANSFER-5550001,,Test Person,General,`]);
+    const journal = { id: 1, document_number: "TRANSFER-5550001", postings: [] } as unknown as Journal;
+    expect(labelledWithOtherWiseId(journal, row!, [])).toBe(false);
   });
 
   // W1 (live 2026-12-15): blank names, the marker in the over-cap Reference.

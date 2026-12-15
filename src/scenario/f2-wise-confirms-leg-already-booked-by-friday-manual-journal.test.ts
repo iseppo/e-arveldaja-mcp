@@ -19,7 +19,7 @@ it("a Fri → Mon LHV → Wise transfer booked by hand on Friday is not booked a
   const out: Leg = { id: 1, bank: LHV_A, date: "2026-01-23", amount: -400, counterparty: { name: COMPANY, iban: WISE.iban }, text: "Oma kontode vaheline ülekanne" };
   const inc: Leg = { id: 2, bank: WISE, date: "2026-01-26", amount: 400, counterparty: { name: COMPANY, iban: LHV_A.iban }, text: "Oma kontode vaheline ülekanne" };
   await run.importStatement(LHV_A, [out], { from: out.date, to: out.date }); // CAMT: skipped, the journal covers it
-  await run.importStatement(WISE, [inc], { from: inc.date, to: inc.date }); // Wise: the Friday journal covers the Monday leg
+  await run.importStatement(WISE, [inc], { from: inc.date, to: inc.date }); // Wise: the Monday leg is held for review (the Friday journal may be it), not booked again
   await run.finish();
   expect(run.violations).toEqual([]);
 });

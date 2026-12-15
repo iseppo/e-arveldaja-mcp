@@ -34,7 +34,9 @@ export type CamtJournalReviewCode =
   | "camt_journal_posting_review"
   | "camt_journal_inconsistent_amounts"
   | "camt_journal_identity_stale"
-  | "camt_journal_direction_conflict";
+  | "camt_journal_direction_conflict"
+  /** An own-transfer journal found only beyond ±1 day (≤ 2 business days): maybe this row's other leg, maybe another transfer. */
+  | "camt_journal_transfer_leg_review";
 
 export type CamtJournalCoverage =
   | { readonly kind: "none" }
@@ -92,6 +94,7 @@ const REVIEW_PRIORITY: CamtJournalReviewCode[] = [
   "camt_journal_inconsistent_amounts",
   "camt_journal_identity_stale",
   "camt_journal_conflict",
+  "camt_journal_transfer_leg_review",
 ];
 
 const cents = (value: number) => Math.round(value * 100);
@@ -373,8 +376,13 @@ export function classifyCamtJournalCoverage(
     if (resolution.status === "matched") {
       const journal = context.journalsById.get(resolution.journal_id);
       if (journal && bankNetCents(journal, context) === undefined) review("camt_journal_inconsistent_amounts", resolution.journal_id);
-      else if (journal && covers(journal)) covering.set(resolution.journal_id, covering.get(resolution.journal_id) ?? "inter_account");
-      else review("camt_journal_conflict", resolution.journal_id);
+      else if (journal && covers(journal)) {
+        // A journal dated beyond ±LANE_B_WINDOW_DAYS (the transfer-leg window)
+        // never proves the row is booked: hold it, neither create nor skip.
+        if (Math.abs(toUtcDay(journal.effective_date) - toUtcDay(entry.date)) > LANE_B_WINDOW_DAYS * 86_400_000) {
+          review("camt_journal_transfer_leg_review", resolution.journal_id);
+        } else covering.set(resolution.journal_id, covering.get(resolution.journal_id) ?? "inter_account");
+      } else review("camt_journal_conflict", resolution.journal_id);
     } else if (resolution.status === "ambiguous_refless" || context.laneB.hasOtherLabelledInterAccount(query)) {
       review("camt_journal_conflict");
       for (const id of assignment?.candidates ?? []) review("camt_journal_conflict", id);

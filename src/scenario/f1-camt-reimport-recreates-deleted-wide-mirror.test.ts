@@ -17,6 +17,6 @@ it("re-importing a CAMT file after reconcile paired a Fri → Mon transfer creat
   const camt = await run.importStatement(LHV_A, [inc], { from: inc.date, to: inc.date }, "camt");
   await run.reconcile(); // pairs (1 business day), confirms the outgoing leg, deletes the CAMT incoming mirror
   expect(world.ledger.liveTransactions().map(row => row.status)).toEqual(["CONFIRMED"]);
-  await run.reimport(camt); // the same CAMT file again
+  await run.reimport(camt); // the same CAMT file again: the Monday row is held for review, not created
   expect(run.violations).toEqual([]);
 });

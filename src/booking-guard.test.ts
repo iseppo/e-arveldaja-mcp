@@ -876,12 +876,12 @@ describe("BookingGuard Lane B — resolveInterAccount (cardinality-aware)", () =
     const loadWith = async (journals: Journal[]) =>
       BookingGuard.load(setup({ journals, ownDimensionIds: ownDims }).api, { ownDimensionIds: ownDims });
 
-    it("covers a leg 1 or 2 business days away (Fri → Mon, Fri → Tue)", async () => {
-      expect((await loadWith([fridayJournal()])).resolveInterAccount(wide("2026-01-26"), { consume: false }))
-        .toEqual({ status: "matched", journal_id: 1, matched_on: "refless", pool: "snapshot" });
-      expect((await loadWith([fridayJournal()])).resolveInterAccount(wide("2026-01-27"), { consume: false }))
-        .toEqual({ status: "matched", journal_id: 1, matched_on: "refless", pool: "snapshot" });
-      expect((await loadWith([fridayJournal()])).findInterAccount(wide("2026-01-27"))).toBe(1);
+    it("finds a journal 1 or 2 business days away (Fri → Mon, Fri → Tue), flagged as a transfer-leg-window match", async () => {
+      const flagged = { status: "matched", journal_id: 1, matched_on: "refless", pool: "snapshot", transfer_leg_window: true };
+      expect((await loadWith([fridayJournal()])).resolveInterAccount(wide("2026-01-26"), { consume: false })).toEqual(flagged);
+      expect((await loadWith([fridayJournal()])).resolveInterAccount(wide("2026-01-27"), { consume: false })).toEqual(flagged);
+      // findInterAccount answers only within maxGapDays.
+      expect((await loadWith([fridayJournal()])).findInterAccount(wide("2026-01-27"))).toBeUndefined();
     });
 
     it("does not cover a leg 3 business days away (Fri → Wed), nor Fri → Mon without the window", async () => {
@@ -897,14 +897,22 @@ describe("BookingGuard Lane B — resolveInterAccount (cardinality-aware)", () =
       expect(guard.findInterAccount(wide("2026-01-26"))).toBeUndefined();
     });
 
-    it("any live journal within maxGapDays keeps the wider window closed, labelled ones too", async () => {
+    it("a labelled journal of another reference within maxGapDays does not hide a wider candidate (review M3)", async () => {
+      const labelledTuesday = journal({
+        id: 3, document_number: "BANK:OTHER", effective_date: "2026-01-27", registered: true,
+        postings: [bankPosting(10, "C", 500), bankPosting(20, "D", 500)],
+      });
+      const guard = await loadWith([fridayJournal(), labelledTuesday]);
+      expect(guard.resolveInterAccount(wide("2026-01-26"), { consume: false }))
+        .toEqual({ status: "matched", journal_id: 1, matched_on: "refless", pool: "snapshot", transfer_leg_window: true });
+      expect(guard.hasOtherLabelledInterAccount(wide("2026-01-26"))).toBe(true);
+    });
+
+    it("a labelled journal two business days away is seen by the other-label check", async () => {
       const labelledMonday = journal({
         id: 3, document_number: "BANK:OTHER", effective_date: "2026-01-26", registered: true,
         postings: [bankPosting(10, "C", 500), bankPosting(20, "D", 500)],
       });
-      const guard = await loadWith([fridayJournal(), labelledMonday]);
-      expect(guard.resolveInterAccount(wide("2026-01-26"), { consume: false })).toEqual({ status: "none" });
-      expect(guard.hasOtherLabelledInterAccount(wide("2026-01-26"))).toBe(true);
       // The labelled journal alone, two business days away, is seen through the window.
       expect((await loadWith([labelledMonday])).hasOtherLabelledInterAccount(wide("2026-01-28"))).toBe(true);
     });

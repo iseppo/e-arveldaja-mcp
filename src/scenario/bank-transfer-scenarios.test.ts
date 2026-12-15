@@ -164,3 +164,57 @@ describe("the invariant check itself", () => {
     expect(run.violations).toEqual([expect.stringContaining("I2: re-import of lhvA created 1 row(s)")]);
   });
 });
+
+// Review 2026-12-15 (transfer-leg window): a journal found only beyond ±1 day,
+// or the registration journal of another stored row, must never silently
+// cover a genuinely new row; it ends booked or held, never missing (I1).
+describe("a new same-amount transfer next to an already booked one", () => {
+  it("Wise: Monday imported and confirmed, then a CSV with Monday again and a new Wednesday transfer", async () => {
+    const run = newRun("wise mon then mon+wed", [LHV_A, WISE]);
+    const [monOut, monIn] = transfer(LHV_A, WISE, "2026-01-26", "2026-01-26", 400);
+    const [wedOut, wedIn] = transfer(LHV_A, WISE, "2026-01-28", "2026-01-28", 400);
+    await run.importStatement(WISE, [monIn], period([monIn]));
+    await run.importStatement(WISE, [monIn, wedIn], period([monIn, wedIn]));
+    await run.importStatement(LHV_A, [monOut, wedOut], period([monOut, wedOut]));
+    await run.finish();
+    expect(run.violations).toEqual([]);
+  });
+
+  it("Wise: Monday imported and confirmed, then a CSV with Monday again and a new Tuesday transfer (inside ±1 day)", async () => {
+    const run = newRun("wise mon then mon+tue", [LHV_A, WISE]);
+    const [monOut, monIn] = transfer(LHV_A, WISE, "2026-01-26", "2026-01-26", 400);
+    const [tueOut, tueIn] = transfer(LHV_A, WISE, "2026-01-27", "2026-01-27", 400);
+    await run.importStatement(WISE, [monIn], period([monIn]));
+    await run.importStatement(WISE, [monIn, tueIn], period([monIn, tueIn]));
+    await run.importStatement(LHV_A, [monOut, tueOut], period([monOut, tueOut]));
+    await run.finish();
+    expect(run.violations).toEqual([]);
+  });
+
+  it("Wise: a Friday transfer booked by hand, then a new Monday Wise transfer of the same amount", async () => {
+    const run = newRun("wise fri manual then new mon", [LHV_A, WISE]);
+    const [friOut, friIn] = transfer(LHV_A, WISE, "2026-01-23", "2026-01-23", 400);
+    const [monOut, monIn] = transfer(LHV_A, WISE, "2026-01-26", "2026-01-26", 400);
+    run.world.ledger.seedManualJournal({ date: "2026-01-23", postings: [
+      { accounts_id: 1020, accounts_dimensions_id: WISE.dimensionId, type: "D", amount: 400 },
+      { accounts_id: 1020, accounts_dimensions_id: LHV_A.dimensionId, type: "C", amount: 400 },
+    ] });
+    await run.importStatement(WISE, [friIn], period([friIn])); // covered by the Friday journal
+    await run.importStatement(WISE, [monIn], period([monIn])); // a new transfer: booked or held, never skipped
+    await run.importStatement(LHV_A, [friOut, monOut], period([friOut, monOut]));
+    await run.finish();
+    expect(run.violations).toEqual([]);
+  });
+
+  it("CAMT: a Tuesday-only statement with a new incoming transfer after a reconciled Friday → Monday pair", async () => {
+    const run = newRun("camt tue after fri-mon pair", [LHV_B, LHV_A]);
+    const [friOut, monIn] = transfer(LHV_B, LHV_A, "2026-01-23", "2026-01-26", 500);
+    const [, tueIn] = transfer(LHV_B, LHV_A, "2026-01-27", "2026-01-27", 500);
+    await run.importStatement(LHV_B, [friOut], period([friOut]), "lhv_mcp");
+    await run.importStatement(LHV_A, [monIn], period([monIn]));
+    await run.reconcile(); // pairs Fri → Mon, deletes the CAMT Monday mirror
+    await run.importStatement(LHV_A, [tueIn], period([tueIn]));
+    await run.finish();
+    expect(run.violations).toEqual([]);
+  });
+});

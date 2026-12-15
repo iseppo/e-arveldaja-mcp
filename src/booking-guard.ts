@@ -115,7 +115,15 @@ function passesLiveness(a: ExistingArtifact, liveness: Liveness): boolean {
  * - `none`      — no journal covers this transfer; safe to book.
  */
 export type InterAccountResolution =
-  | { status: "matched"; journal_id: number; matched_on: "reference" | "refless"; pool: "snapshot" | "in_run" }
+  | {
+    status: "matched"; journal_id: number; matched_on: "reference" | "refless"; pool: "snapshot" | "in_run";
+    /**
+     * Found only through the transfer-leg window (beyond `maxGapDays`). Never
+     * proof that the row is booked: callers hold it for review, neither
+     * creating nor skipping it.
+     */
+    transfer_leg_window?: true;
+  }
   | { status: "ambiguous_refless" }
   | { status: "none" };
 
@@ -132,8 +140,9 @@ export interface InterAccountQuery {
    * Also look beyond `maxGapDays` at dates at most
    * {@link WIDE_PAIR_MAX_BUSINESS_DAYS} business days (and ≤ 7 calendar days)
    * away: the transfer-leg window reconcile pairs legs with (Fri → Mon).
-   * Consulted only when nothing lies within `maxGapDays`; candidates on two or
-   * more such dates are `ambiguous_refless`, never a pick.
+   * Consulted only when no candidate lies within `maxGapDays`; a match found
+   * there carries `transfer_leg_window: true` (hold for review, never a quiet
+   * skip), and candidates on two or more such dates are `ambiguous_refless`.
    */
   transferLegWindow?: boolean;
 }
@@ -141,20 +150,42 @@ export interface InterAccountQuery {
 /** Calendar bound of the transfer-leg window (the business-day rule binds first). */
 const TRANSFER_LEG_WINDOW_CALENDAR_DAYS = 7;
 
+/** A live in-run entry (a journal booked or a ref-less journal consumed this run). */
+function hasLiveInRunEntry(candidates: readonly InterAccountJournalEntry[] | undefined): boolean {
+  return (candidates ?? []).some(c => !c.consumed && (c.origin ?? "snapshot") === "in_run");
+}
+
+/**
+ * Whether `candidates` hold an entry the Lane B resolution of `reference`
+ * would stop at: a match (a labelled journal answers only its own reference)
+ * or a live in-run entry.
+ */
+function laneBHit(candidates: readonly InterAccountJournalEntry[] | undefined, reference: string | null | undefined): boolean {
+  return findMatchingJournalEntry(candidates as InterAccountJournalEntry[] | undefined, reference, { reflessSkipsLabelled: true }) !== undefined ||
+    hasLiveInRunEntry(candidates);
+}
+
 /**
  * The dates Lane B looks at for `q` in `index`, nearest-first: `q.date`, then
- * ±1 … ±`maxGapDays`; with `transferLegWindow`, and only when none of those
- * holds a live (un-consumed) entry on the key, also the further dates of the
- * transfer-leg window (`wide`). Shared by {@link BookingGuard} and callers
- * that name a review's candidate journals from their own index.
+ * ±1 … ±`maxGapDays`; with `transferLegWindow`, also the further dates of the
+ * transfer-leg window (`wide`), but only when no date within `maxGapDays`
+ * closes it. `closeOn: "hit"` (the resolution): an entry the resolution would
+ * stop at — a labelled journal of another reference does not close it.
+ * `closeOn: "live"` (naming candidates, other-label checks): any live entry.
+ * Shared by {@link BookingGuard} and callers that name a review's candidate
+ * journals from their own index.
  */
 export function interAccountLaneBDates(
   index: ReadonlyMap<string, readonly InterAccountJournalEntry[]>,
-  q: Pick<InterAccountQuery, "sourceDim" | "targetDim" | "amount" | "date" | "maxGapDays" | "transferLegWindow">,
+  q: Pick<InterAccountQuery, "sourceDim" | "targetDim" | "amount" | "date" | "maxGapDays" | "transferLegWindow" | "reference">,
+  closeOn: "hit" | "live" = "live",
 ): { inner: string[]; wide: string[] } {
   const { inner, wide } = interAccountDateWindows(q);
-  const live = (date: string) => (index.get(interAccountKey(q.sourceDim, q.targetDim, q.amount, date)) ?? []).some(c => !c.consumed);
-  return { inner, wide: wide.length > 0 && !inner.some(live) ? wide : [] };
+  const closes = (date: string) => {
+    const candidates = index.get(interAccountKey(q.sourceDim, q.targetDim, q.amount, date));
+    return closeOn === "hit" ? laneBHit(candidates, q.reference) : (candidates ?? []).some(c => !c.consumed);
+  };
+  return { inner, wide: wide.length > 0 && !inner.some(closes) ? wide : [] };
 }
 
 function interAccountDateWindows(q: Pick<InterAccountQuery, "date" | "maxGapDays" | "transferLegWindow">): { inner: string[]; wide: string[] } {
@@ -568,17 +599,14 @@ export class BookingGuard {
    * first, then outward day-by-day within the window.
    */
   findInterAccount(q: InterAccountQuery): number | undefined {
-    const { inner, wide } = interAccountLaneBDates(this.interAccountIndex, q);
+    // A transfer-leg-window match is never an answer here (it proves nothing).
+    const { inner } = interAccountDateWindows(q);
     for (const date of inner) {
       const key = interAccountKey(q.sourceDim, q.targetDim, q.amount, date);
       const match = findMatchingJournal(this.interAccountIndex.get(key), q.reference);
       if (match !== undefined) return match;
     }
-    const wideMatches = wide.flatMap(date => {
-      const match = findMatchingJournal(this.interAccountIndex.get(interAccountKey(q.sourceDim, q.targetDim, q.amount, date)), q.reference);
-      return match === undefined ? [] : [match];
-    });
-    return wideMatches.length === 1 ? wideMatches[0] : undefined;
+    return undefined;
   }
 
   /**
@@ -619,17 +647,14 @@ export class BookingGuard {
     opts?: { consume?: boolean },
   ): InterAccountResolution {
     const consume = opts?.consume !== false;
-    const { inner, wide } = interAccountLaneBDates(this.interAccountIndex, q);
-    // Beyond maxGapDays (the transfer-leg window, consulted only when nothing
-    // live lies inside it) a candidate is taken only when it is the one date
-    // holding any: two dates → review, never a pick.
-    const wideHits = wide.filter(date => {
-      const candidates = this.interAccountIndex.get(interAccountKey(q.sourceDim, q.targetDim, q.amount, date));
-      return findMatchingJournalEntry(candidates, q.reference, { reflessSkipsLabelled: true }) !== undefined ||
-        this.hasLiveInRunEntry(candidates);
-    });
+    const { inner, wide } = interAccountLaneBDates(this.interAccountIndex, q, "hit");
+    // Beyond maxGapDays (the transfer-leg window, consulted only when no
+    // candidate lies inside it) a match is flagged `transfer_leg_window` and
+    // only when it is the one date holding any: two dates → ambiguous_refless.
+    const wideHits = wide.filter(date => laneBHit(this.interAccountIndex.get(interAccountKey(q.sourceDim, q.targetDim, q.amount, date)), q.reference));
     if (wideHits.length > 1) return { status: "ambiguous_refless" };
     for (const date of [...inner, ...wideHits]) {
+      const wideMark = inner.includes(date) ? {} : { transfer_leg_window: true as const };
       const key = interAccountKey(q.sourceDim, q.targetDim, q.amount, date);
       const candidates = this.interAccountIndex.get(key);
       const match = findMatchingJournalEntry(candidates, q.reference, { reflessSkipsLabelled: true });
@@ -639,12 +664,12 @@ export class BookingGuard {
         // input is an indistinguishable mirror-vs-distinct case → review.
         // A differing-ref *snapshot* journal is a distinct prior-run identity,
         // so it does not block: keep scanning the remaining candidate dates.
-        if (this.hasLiveInRunEntry(candidates)) return { status: "ambiguous_refless" };
+        if (hasLiveInRunEntry(candidates)) return { status: "ambiguous_refless" };
         continue;
       }
       const pool = match.entry.origin ?? "snapshot";
       if (match.matchedOn === "reference") {
-        return { status: "matched", journal_id: match.entry.journal_id, matched_on: "reference", pool };
+        return { status: "matched", journal_id: match.entry.journal_id, matched_on: "reference", pool, ...wideMark };
       }
       // ref-less catch-all match
       if (pool === "in_run") {
@@ -672,7 +697,7 @@ export class BookingGuard {
           date,
         );
       }
-      return { status: "matched", journal_id: match.entry.journal_id, matched_on: "refless", pool };
+      return { status: "matched", journal_id: match.entry.journal_id, matched_on: "refless", pool, ...wideMark };
     }
     return { status: "none" };
   }
@@ -696,10 +721,6 @@ export class BookingGuard {
     );
   }
 
-  /** True when `candidates` holds a live (un-consumed) in-run journal entry. */
-  private hasLiveInRunEntry(candidates: InterAccountJournalEntry[] | undefined): boolean {
-    return (candidates ?? []).some(c => !c.consumed && (c.origin ?? "snapshot") === "in_run");
-  }
 
   /**
    * Drop a ref-less in-run "tripwire" marker under both directional keys (each leg at its own amount) for
