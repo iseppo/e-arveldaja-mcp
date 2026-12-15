@@ -37,8 +37,13 @@ export interface ImportedSource {
   statementPeriod?: { from: string; to: string };
 }
 
+/** The code a reported row carries, or `uncoded`. */
+const codeOf = (row: unknown): string => (row as { code?: string }).code ?? "uncoded";
+
 export class ScenarioRun {
   readonly violations: string[] = [];
+  /** What each dry run decided and the final ledger, one line per step (compared per cell by the gap sweep). */
+  readonly decisions: string[] = [];
   readonly sources: ImportedSource[] = [];
   /** Legs the latest import of their source holds for review (key → leg). */
   readonly importHeld = new Map<string, Leg>();
@@ -86,6 +91,9 @@ export class ScenarioRun {
       return 0;
     }
     this.checkCamtRows(source, dry, `${phase} dry run`);
+    const skipCodes = dry.execution.skipped.map(row => row.review_code ?? row.skip_code ??
+      (row.duplicate_transaction_ids.length > 0 ? "duplicate" : (row.journal_ids?.length ?? 0) > 0 ? "journal" : "uncoded"));
+    this.decisions.push(`${phase} ${source.bank.key}: create ${dry.created_count}, skip [${skipCodes.join(", ")}], errors ${dry.error_count}`);
     if (dry.plan_handle === undefined) return 0;
     const before = this.world.ledger.liveTransactions().length;
     const executed = await this.world.camt({ mode: "execute", ...args, plan_handle: dry.plan_handle });
@@ -134,6 +142,7 @@ export class ScenarioRun {
       return 0;
     }
     const dry = parseToolPayload<WiseImportFullPayload>(dryText);
+    this.decisions.push(`${phase} ${source.bank.key}: create ${dry.created}, skip ${dry.skipped}, review [${(dry.ownership_reviews ?? []).map(codeOf).join(", ")}]`);
     for (const leg of source.legs) {
       this.importHeld.delete(legKey(leg));
       if (!dryText.includes(wiseId(leg))) this.fail("I3", `${phase} Wise dry run does not name row ${wiseId(leg)}`);
@@ -187,6 +196,8 @@ export class ScenarioRun {
       const dry = parseToolPayload<InterAccountPayload>(dryText);
       this.lastReconDry = dry;
       const planned = dry.matched_pairs + dry.matched_one_sided;
+      this.decisions.push(`reconcile: pairs ${dry.matched_pairs}, one-sided ${dry.matched_one_sided}, ambiguous [${dry.ambiguous_pairs.map(codeOf).join(", ")}], ` +
+        `refless [${dry.ambiguous_refless.map(codeOf).join(", ")}], cross-currency ${dry.cross_currency_review.length}, handled ${dry.already_handled.length}`);
       if (planned === 0) return;
       this.reconRuns++;
       const registersBefore = this.registerCount();
@@ -231,6 +242,7 @@ export class ScenarioRun {
       if (!named.has(row.id)) this.fail("I3", `PROJECT row ${row.id} (${String(row.date)} ${String(row.amount)} on dim ${String(row.accounts_dimensions_id)}) is left unbooked but the reconcile dry run does not name it`);
     }
     for (const bank of this.world.banks) {
+      this.decisions.push(`ledger ${bank.key}: booked ${ledger.bookedCents(bank.dimensionId) / 100}, project ${project.filter(row => row.accounts_dimensions_id === bank.dimensionId).length}`);
       const truth = [...this.world.truth.values()].filter(leg => leg.bank.key === bank.key).reduce((sum, leg) => sum + legDeltaCents(leg), 0);
       const booked = ledger.bookedCents(bank.dimensionId);
       const diff = booked - truth;
