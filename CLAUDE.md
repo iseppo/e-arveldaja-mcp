@@ -655,27 +655,29 @@ legitimate identical payments are possible).
   bundle (connection-stamped, `src/connection-scoped-bundle-store.ts`; off in
   single-file rules mode). A record is a hint only: `receipt_batch` reports a
   file `already_attached` only after a fresh read of the invoice and a SHA-256
-  of its current `document_user` bytes (≤ 20 downloads per run, incl. a backfill
-  in the dry run and its execute projection for invoices named by the receipt's
-  number, up to 3 same-gross invoices within 7 days, and every nearby-gross
-  (EUR 0.02, 7 days, any supplier) invoice with an `AUTO-` or blank number, for
-  each receipt on its own). An eligible invoice the limits leave unexamined, or
-  whose read/download fails or decodes to no bytes (empty or whitespace-only;
-  backfill or recorded digest; the record is kept), holds the file
-  (`needs_review`, `attachment_check_incomplete`,
-  `attachment_check_unexamined_invoice_ids`), never "no match". Such an invoice
-  stays unresolved for the whole run, also when that receipt found its own
-  invoice; so does, after a receipt matches an invoice, every other live
-  attached invoice near that receipt's gross and date (EUR 0.02, 7 days, any
-  supplier, any number) that no file of the run has examined, and the matched
-  receipt still counts in the sibling-duplicate search while one of them stays
-  unexamined (a later sibling is held naming them). Every receipt of a nearby gross (EUR 0.02,
-  7 days, any supplier, AUTO numbers too) must examine it (uncapped, within the
-  budget) or is held, and after the loop an earlier preview it could pair with
-  is held too (file order never decides). An unreadable digest store skips only
-  the recorded hints; the backfill still runs and every nearby-gross invoice
-  must be examined. An invoice checked through a recorded digest counts as
-  examined for the run (its fresh bytes are reused by later receipts). A record
+  of its current `document_user` bytes (≤ 20 downloads per run, shared by
+  every file, each invoice downloaded at most once per pass and its result —
+  these bytes, other bytes, or unresolved — reused by every later file).
+  Before anything is decided, each receipt gets its own candidate table from
+  its own extracted number, gross and date: invoices named by a recorded
+  digest of its bytes, live attached invoices of any supplier under its
+  invoice number, and every live attached invoice within EUR 0.02 and 7 days
+  of it (any supplier, any number — AUTO or real — any currency; no per-file
+  cap, nearest date first). The backfill (dry run and its execute projection)
+  examines the whole table, also after a match, so one file's match never
+  shortens another file's evidence (Astra A4). A file is `already_attached`
+  only on a byte match (in its table or on any invoice the run has read); it
+  is creatable only when every candidate in its table is resolved as other
+  bytes (or proved deleted, voided or without an attachment). A candidate the
+  budget leaves unexamined, or whose read/download fails or decodes to no
+  bytes (empty or whitespace-only; backfill or recorded digest; the record is
+  kept), holds the file (`needs_review`, `attachment_check_incomplete`,
+  `attachment_check_unexamined_invoice_ids`), never "no match". A matched
+  file whose own table kept such a candidate still counts in the
+  sibling-duplicate search (a later sibling is held naming it). After the
+  loop, a preview whose bytes another file's table proved on an invoice is
+  re-decided as already attached (file order never decides). An unreadable
+  digest store skips only the recorded hints; the backfill still runs. A record
   is dropped only after a successful non-empty download of other bytes or a
   proved deletion/invalidation/removed attachment; changed metadata alone
   (also a number changed between list and fresh read) gets a fresh byte read. A held receipt keeps its

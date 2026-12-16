@@ -13,7 +13,7 @@ import { normalizeCompanyName } from "../company-name.js";
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
-import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, newAttachmentCheckBudget, SAME_GROSS_CANDIDATES, verifyCurrentAttachment, type AttachmentCheckBudget, type AttachmentCheckOutcome } from "./already-booked.js";
+import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, newAttachmentCheckBudget, verifyCurrentAttachment, type AttachmentCheckBudget, type AttachmentCheckOutcome } from "./already-booked.js";
 import { parseDocument } from "../document-parser.js";
 import {
   creationGatingSignalWarning,
@@ -1295,7 +1295,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
             consumedTransactionIds,
             previousResults: results,
             findAttached,
-            attachmentStillUnresolved: (invoiceId: number) => attachmentBudget.unresolved.has(invoiceId) && !attachmentBudget.hashed.has(invoiceId),
+            attachmentStillUnresolved: (invoiceId: number) => !attachmentBudget.hashed.has(invoiceId),
             ...(approved !== undefined && approved.status === "dry_run_preview"
               ? { approvedCreate: createCommandOf(approved), approvedPreparedBooking: preparedBookingOf(approved, context),
                 approvedBankTransactionId: loopOptions.approvedBankTransactionIds?.get(index) ?? null }
@@ -1308,9 +1308,8 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
           }
           results.push(processed);
         }
-        // Astra EV4 B3: file order must not decide. An invoice a later file left
-        // unexamined holds an earlier preview of a nearby gross, and one a later
-        // file proved to carry an earlier preview's bytes makes it already attached.
+        // Astra EV4 B3 / A4: file order must not decide. An invoice a later file's
+        // candidate table proved to carry an earlier preview's bytes makes it already attached.
         if (loopOptions.backfill) {
           for (let index = 0; index < results.length; index++) {
             results[index] = withLaterAttachmentEvidence(results[index]!, snapshot.files[index]!.sha256, attachmentBudget);
@@ -1425,7 +1424,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
 
 function attachmentCheckIncompleteNote(ids: readonly number[], failedIds: readonly number[], storeUnreadable: boolean): string {
   return `attachment_check_incomplete: the already-attached check could not compare this file with purchase invoice(s) ${ids.join(", ")} ` +
-    `(limits: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, ${SAME_GROSS_CANDIDATES} same-amount invoices per file` +
+    `(limit: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, each invoice downloaded once` +
     (failedIds.length > 0 ? `; download failed for ${failedIds.join(", ")}` : "") +
     (storeUnreadable ? "; the recorded attachment digests could not be read" : "") +
     "); nothing was created. " +
@@ -1433,38 +1432,24 @@ function attachmentCheckIncompleteNote(ids: readonly number[], failedIds: readon
 }
 
 /**
- * A previewed file re-decided on what the whole run learned (Astra EV4 B3):
- * an invoice proven in this run to carry its bytes → already attached; an
- * invoice left unexamined for any file whose gross and date are near this
- * file's (purchase_invoice_same_amount_gross, any supplier) → held.
+ * A previewed file re-decided on what the whole run read (Astra EV4 B3, A4):
+ * an invoice another file's candidate table proved to carry its bytes makes
+ * it already attached, whatever the file order. (Its own unresolved
+ * candidates already held it: each file's table covers every nearby invoice.)
  */
 function withLaterAttachmentEvidence(result: ReceiptBatchFileResult, sha256: string, budget: AttachmentCheckBudget): ReceiptBatchFileResult {
   if (result.status !== "dry_run_preview") return result;
-  const proven = [...budget.hashed.values()].find(record => record !== null && record.sha256 === sha256 && record.base_document_files_id !== null);
-  if (proven && proven.base_document_files_id !== null) {
-    return {
-      file: result.file,
-      classification: result.classification,
-      status: "already_attached",
-      ...(result.extracted ? { extracted: result.extracted } : {}),
-      ...(result.llm_fallback ? { llm_fallback: result.llm_fallback } : {}),
-      already_attached_to: { invoice_id: proven.entity_id, base_document_files_id: proven.base_document_files_id },
-      notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${proven.entity_id}; nothing created.`],
-    };
-  }
-  const gross = result.extracted?.total_gross;
-  const date = result.extracted?.invoice_date;
-  const ids = [...budget.unresolved.values()]
-    .filter(invoice => invoice.id !== undefined && !budget.hashed.has(invoice.id) && invoice.create_date !== undefined &&
-      matchesPurchaseAmountDate(gross, date, invoice.gross_price ?? Number.NaN, invoice.create_date))
-    .map(invoice => invoice.id!)
-    .sort((a, b) => a - b);
-  if (ids.length === 0) return result;
+  const proven = [...budget.hashed.values()].filter(record => record !== null && record.sha256 === sha256 && record.base_document_files_id !== null)
+    .sort((a, b) => a!.entity_id - b!.entity_id)[0];
+  if (!proven || proven.base_document_files_id === null) return result;
   return {
-    ...result,
-    status: "needs_review",
-    attachment_check_unexamined_invoice_ids: ids,
-    notes: [...result.notes, attachmentCheckIncompleteNote(ids, ids.filter(id => budget.failed.has(id)), false)],
+    file: result.file,
+    classification: result.classification,
+    status: "already_attached",
+    ...(result.extracted ? { extracted: result.extracted } : {}),
+    ...(result.llm_fallback ? { llm_fallback: result.llm_fallback } : {}),
+    already_attached_to: { invoice_id: proven.entity_id, base_document_files_id: proven.base_document_files_id },
+    notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${proven.entity_id}; nothing created.`],
   };
 }
 

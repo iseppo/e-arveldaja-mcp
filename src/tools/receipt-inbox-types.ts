@@ -148,13 +148,13 @@ export interface ReceiptBatchFileResult {
   /** The journal reference scan was unavailable twice, so the row is held as needs_review (re-run, or book it on its own). */
   journal_reference_scan_unavailable?: boolean;
   /**
-   * `attachment_check_incomplete`: purchase invoices the already-attached check left unexamined (download budget or
-   * same-gross cap); the row is held as needs_review in the dry run and at execute (re-run with fewer files, or compare).
+   * `attachment_check_incomplete`: purchase invoices of the file's own candidate table the already-attached check
+   * left unexamined (run download budget spent, or a failed read); the row is held as needs_review in the dry run and at execute (re-run with fewer files, or compare).
    */
   attachment_check_unexamined_invoice_ids?: number[];
   /**
-   * Internal (not presented, not in the plan fingerprint), already_attached only: attached invoices near this file
-   * that no file of the run had examined when it matched, and the file's read-only supplier (Astra EV5B #2). A later
+   * Internal (not presented, not in the plan fingerprint), already_attached only: candidates of this file's own table
+   * left unexamined (budget or a failed read), and the file's read-only supplier (Astra EV5B #2). A later
    * sibling receipt is held on those still unresolved.
    */
   attachment_unresolved_sibling?: { invoice_ids: number[]; supplier_resolution?: SupplierResolution };
