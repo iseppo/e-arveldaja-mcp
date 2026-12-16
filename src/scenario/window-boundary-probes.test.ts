@@ -188,23 +188,36 @@ describe("S8 module-level boundary probes", () => {
   });
 
   it("purchase_invoice_same_amount_gross: gross within EUR 0.02 is the same amount", async () => {
-    // Base 10: 10.02 − 10 and 10.03 − 10 both round below the cent (see GROSS-FLOAT below).
-    const match = (gross: number) => () => matchesPurchaseAmountDate(gross, undefined, 10);
-    expect(match(10.02)()).toBe(true);
-    expect(match(10.03)()).toBe(false);
-    both(await reached("purchase_invoice_same_amount_gross", [at("widen", "gross 10.03", match(10.03)), at("narrow", "gross 10.02", match(10.02))]));
+    const match = (gross: number) => () => matchesPurchaseAmountDate(gross, undefined, 1);
+    expect(match(1.02)()).toBe(true);
+    expect(match(1.03)()).toBe(false);
+    both(await reached("purchase_invoice_same_amount_gross", [at("widen", "gross 1.03", match(1.03)), at("narrow", "gross 1.02", match(1.02))]));
   });
 
-  // GROSS-FLOAT (S8 finding, reported to the owner, not fixed): the same-amount
-  // check compares a raw float difference with `<=` and no epsilon
-  // (documents/duplicate-evidence.ts), so a difference of exactly EUR 0.02
-  // matches or not depending on the binary representation of the amounts.
-  // The reading marker's gross check adds 1e-9 and has no such edge. This
-  // test pins today's behaviour; a fix moves both 0.02 cases to `true`.
-  it("GROSS-FLOAT: a gross exactly EUR 0.02 away is the same amount for 20.02 vs 20 but not for 1.02 vs 1", () => {
+  // GROSS-FLOAT (S8 finding, fixed 2026-12-16 on the owner's decision): the
+  // tolerance is decided in integer cents, so an exact EUR 0.02 difference is
+  // the same amount for every pair of amounts. Before, the raw float difference
+  // decided: 20.02 vs 20 matched but 1.02 vs 1 (0.020000000000000018) did not.
+  const GROSS_CASES: Array<[number, number, boolean]> = Array.from({ length: 2000 }, (_, i) => i * 0.37)
+    .flatMap(base => [[base + 0.02, base, true], [base, base + 0.02, true], [base - 0.02, base, true], [base + 0.03, base, false], [base, base - 0.03, false]] as Array<[number, number, boolean]>);
+  const toCentsGross = (value: number) => Math.round(value * 100);
+  it("GROSS-FLOAT: an exact EUR 0.02 difference is the same amount for every base, EUR 0.03 never is", () => {
+    expect(matchesPurchaseAmountDate(1.02, undefined, 1)).toBe(true);
     expect(matchesPurchaseAmountDate(20.02, undefined, 20)).toBe(true);
-    expect(matchesPurchaseAmountDate(1.02, undefined, 1)).toBe(false);
-    expect(1.02 - 1).toBeGreaterThan(0.02);
+    expect(matchesPurchaseAmountDate(1.03, undefined, 1)).toBe(false);
+    expect(matchesPurchaseAmountDate(20.03, undefined, 20)).toBe(false);
+    // Inputs are whole cents (as the ledger stores them); a base drawn as i × 0.37 carries float noise.
+    const exact = GROSS_CASES.filter(([gross, candidate, same]) => Math.abs(toCentsGross(gross) - toCentsGross(candidate)) === (same ? 2 : 3));
+    expect(exact.length).toBe(GROSS_CASES.length);
+    expect(exact.filter(([gross, candidate, same]) => matchesPurchaseAmountDate(gross, undefined, candidate) !== same)).toEqual([]);
+  });
+
+  it("GROSS-FLOAT: the cases kill a comparison that falls back to floats", () => {
+    // The mutant: the comparison before the fix.
+    const floatCompare = (gross: number, candidate: number) => Math.abs(gross - candidate) <= EVIDENCE_POLICIES.purchase_invoice_same_amount_gross.value;
+    const killedBy = GROSS_CASES.filter(([gross, candidate, same]) => floatCompare(gross, candidate) !== same);
+    expect(killedBy.length).toBeGreaterThan(0);
+    expect(floatCompare(1.02, 1)).toBe(false);
   });
 
   // --- Lightyear (fixtures as in lightyear/cross-source.test.ts and journal-matching.test.ts) ---
