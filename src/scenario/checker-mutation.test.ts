@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScenarioRun, type DeclaredDecision } from "../__fixtures__/bank-scenario-runner.js";
-import { COMPANY, createWorld, LHV_A, LHV_B, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
+import { COMPANY, createWorld, LHV_A, LHV_B, WISE, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import {
   booked,
   checkerMutants,
@@ -162,13 +162,78 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
     const lastOnes = [...skipped, ...lostEntirely].filter(last);
     expect(lastOnes.length).toBe(2);
     expect(survivorsOfDeclarations(scenario, lastOnes)).toEqual([]);
+
+    // Astra EV #3: the evidence nested in the hold (transfer_leg_acknowledgement) is generated from the raw
+    // answer and belongs to the held row's leg. Its journal moved to the next id, its identity changed or the
+    // whole acknowledgement removed each fails the golden; a journal or identity that no longer agrees with
+    // the held row also fails the declarations.
+    const ack = /^re-import \w+#\d+ camt:dry_run result\.execution\.skipped\.\d+\.transfer_leg_acknowledgement/;
+    const journalMoved = mutantsOf(scenario.rec, "fact-field", new RegExp(`${ack.source}\\.journal_id: 50001 → 50002$`));
+    const identityChanged = mutantsOf(scenario.rec, "fact-field", new RegExp(`${ack.source}\\.movement_identity: "[0-9a-f]+" → "[0-9A-F]+"$`));
+    const removed = mutantsOf(scenario.rec, "fact-removed", /^re-import \w+#\d+ camt:dry_run result\.execution\.skipped\.\d+\.transfer_leg_acknowledgement: removed$/);
+    const nested = mutantsOf(scenario.rec, "fact-removed", new RegExp(`${ack.source}\\.(journal_id|movement_identity): removed$`));
+    expect(survivorsOfGolden(scenario, [...journalMoved, ...identityChanged, ...removed, ...nested])).toEqual([]);
+    expect(survivorsOfDeclarations(scenario, [...journalMoved.filter(last), ...identityChanged.filter(last)])).toEqual([]);
+    // Astra EV MINOR (S7 write operators): the method and the path are one operation.
+    const operations = [
+      ...mutantsOf(scenario.rec, "operation", /PATCH \/transactions\/\d+\/register: method → POST$/),
+      ...mutantsOf(scenario.rec, "operation", /PATCH \/transactions\/\d+\/register: path → \/transactions\/\d+\/invalidate$/),
+      ...mutantsOf(scenario.rec, "operation", /DELETE \/transactions\/\d+: method → PATCH$/),
+    ];
+    expect(survivorsOfGolden(scenario, operations)).toEqual([]);
+    expect(survivorsOfDeclarations(scenario, operations)).toEqual([]);
+  });
+
+  it("a leg reference written in another source format (Astra EV #2: WISE:TRANSFER-2 → WISE:LHVT2)", async () => {
+    const out = transferLeg(1, LHV_A, WISE, "2026-01-21", -200);
+    const inc = transferLeg(2, WISE, LHV_A, "2026-01-21", 200);
+    const scenario = await clean("wise reference", [LHV_A, WISE], [], async run => {
+      await run.importStatement(LHV_A, [out], { from: out.date, to: out.date });
+      await run.importStatement(WISE, [inc], { from: inc.date, to: inc.date });
+    });
+    count("wise reference", scenario.rec);
+    // Generated for every stored reference in every source format, leg number and surrounding text kept.
+    const astra = mutantsOf(scenario.rec, "source-swap", /POST \/transactions: description TRANSFER-2 → LHVT2$/);
+    const all = mutantsOf(scenario.rec, "source-swap");
+    expect(all.length).toBeGreaterThan(astra.length);
+    expect(survivorsOfGolden(scenario, all)).toEqual([]);
+    // The stored Wise ID now reads as an LHV reference no source of this call rendered.
+    const line = JSON.stringify(movementOutcome(astra[0]!.rec()).movements);
+    expect(line).toContain("WISE:{L2:lhv}");
+    expect(line).toMatch(/✗source\{L2:lhv\}/);
+  });
+
+  it("an extra write is inserted inside the call it is advertised in, which is extended (later calls shift)", async () => {
+    const out = transferLeg(1, LHV_A, LHV_B, "2026-01-21", -300);
+    const inc = transferLeg(2, LHV_B, LHV_A, "2026-01-21", 300);
+    const world = createWorld([LHV_A, LHV_B]);
+    process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
+    const run = new ScenarioRun(world, "extra write placement");
+    await run.importStatement(LHV_A, [out], { from: out.date, to: out.date });
+    await run.importStatement(LHV_B, [inc], { from: inc.date, to: inc.date });
+    await run.reconcile();
+    const rec = run.recording();
+    const extra = checkerMutants(rec).filter(mutant => mutant.kind === "extra-write");
+    expect(extra.length).toBeGreaterThan(5);
+    for (const mutant of extra) {
+      const mutated = mutant.rec();
+      const { index, call } = mutant.inserted!;
+      const original = rec.mutations[Number(/^write (\d+) /.exec(mutant.name)![1])]!;
+      expect(mutated.mutations[index], mutant.name).toEqual(original);
+      expect(mutated.mutations).toHaveLength(rec.mutations.length + 1);
+      // The copy lies in the advertised call's window, and that call is the first (the outcome's) owner of it.
+      expect(mutated.calls.find(other => index >= other.from && index < other.to)?.label, mutant.name).toBe(call);
+      // Every other write keeps its call.
+      const callOf = (calls: ScenarioRecording["calls"], at: number) => calls.find(other => at >= other.from && at < other.to)?.label;
+      rec.mutations.forEach((_, at) => expect(callOf(mutated.calls, at < index ? at : at + 1), mutant.name).toBe(callOf(rec.calls, at)));
+    }
   });
 
   it("every mutant of every class is killed in the scenarios above", async () => {
     // The finish() of each clean run above already required 0 survivors; this states it per class.
-    expect(Object.keys(counts).sort()).toEqual(["held mirror", "two mirrors", "two payers"]);
+    expect(Object.keys(counts).sort()).toEqual(["held mirror", "two mirrors", "two payers", "wise reference"]);
     const kinds = new Set(Object.values(counts).flatMap(byKind => Object.keys(byKind)));
-    expect([...kinds].sort()).toEqual(["body-field", "client-swap", "drop-hold", "drop-write", "extra-write", "fact-field", "hold-to-skip", "other-mirror"]);
+    expect([...kinds].sort()).toEqual(["body-field", "client-swap", "drop-hold", "drop-write", "extra-write", "fact-field", "fact-removed", "hold-to-skip", "operation", "other-mirror", "source-swap"]);
   });
 });
 
@@ -196,6 +261,22 @@ describe("S7: the mutants notice a weakened comparison", () => {
     const swaps = checkerMutants(rec).filter(mutant => mutant.kind === "client-swap");
     expect(swaps.length).toBeGreaterThan(0);
     expect(swaps.filter(mutant => diffOutcome(stated, weaken(movementOutcome(mutant.rec()), noClient, "")).length === 0).length).toBe(swaps.length);
+  });
+
+  it("a comparison that drops the source format lets a source swap survive", async () => {
+    const out = transferLeg(1, LHV_A, WISE, "2026-01-21", -200);
+    const inc = transferLeg(2, WISE, LHV_A, "2026-01-21", 200);
+    const world = createWorld([LHV_A, WISE]);
+    process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
+    const run = new ScenarioRun(world, "weakened source");
+    await run.importStatement(LHV_A, [out], { from: out.date, to: out.date });
+    await run.importStatement(WISE, [inc], { from: inc.date, to: inc.date });
+    const rec = run.recording();
+    const blind = (outcome: MovementOutcome) => weaken(weaken(outcome, / ✗source\{[^}]*\}/g, ""), /\{(L\d+):\w+\}/g, "{$1}");
+    const swap = checkerMutants(rec).filter(mutant => /POST \/transactions: description TRANSFER-2 → LHVT2$/.test(mutant.name));
+    expect(swap.length).toBe(1);
+    expect(diffOutcome(blind(movementOutcome(rec)), blind(movementOutcome(swap[0]!.rec())))).toEqual([]);
+    expect(diffOutcome(movementOutcome(rec), movementOutcome(swap[0]!.rec()))).not.toEqual([]);
   });
 
   it("a comparison that drops a distribution's amount lets the one-cent change survive", async () => {

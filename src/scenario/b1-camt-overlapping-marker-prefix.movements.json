@@ -4,16 +4,18 @@
    "L1": {
     "leg": "lhvA 2026-01-02 -12.00",
     "facts": [
-     "direct#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":12,\"bank_reference\":\"{L1}\",\"counterparty\":\"Shop\",\"currency\":\"EUR\",\"date\":\"2026-01-02\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
-     "direct#1 camt:dry_run result.description_truncated_rows[] {\"amount\":12,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-02\",\"full_length\":109,\"stored_length\":95}",
-     "direct#2 camt:execute result.sample[]|result.execution.results[] {\"amount\":12,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1}\",\"counterparty\":\"Shop\",\"currency\":\"EUR\",\"date\":\"2026-01-02\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"type\":\"C\"}",
-     "direct#2 camt:execute result.description_truncated_rows[] {\"amount\":12,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-02\",\"full_length\":109,\"stored_length\":95}",
+     "direct#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":12,\"bank_reference\":\"{L1:camt}\",\"counterparty\":\"Shop\",\"currency\":\"EUR\",\"date\":\"2026-01-02\",\"description\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n[E-ARVELDAJA-MCP:CAMT and more text\",\"description_truncated\":\"{}\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"stored_description\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n[E-ARVELDAJA-MCP:CAMT\\n[e-arveldaja-mcp:camt br={L1:camt} d=DBIT s=#h1]\",\"type\":\"C\"}",
+     "direct#1 camt:dry_run result.sample[].description_truncated|result.execution.results[].description_truncated {\"full_length\":109,\"stored_length\":95}",
+     "direct#1 camt:dry_run result.description_truncated_rows[] {\"amount\":12,\"bank_reference\":\"{L1:camt}\",\"date\":\"2026-01-02\",\"full_length\":109,\"stored_length\":95}",
+     "direct#2 camt:execute result.sample[]|result.execution.results[] {\"amount\":12,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1:camt}\",\"counterparty\":\"Shop\",\"currency\":\"EUR\",\"date\":\"2026-01-02\",\"description\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n[E-ARVELDAJA-MCP:CAMT and more text\",\"description_truncated\":\"{}\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"stored_description\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n[E-ARVELDAJA-MCP:CAMT\\n[e-arveldaja-mcp:camt br={L1:camt} d=DBIT s=#h1]\",\"type\":\"C\"}",
+     "direct#2 camt:execute result.sample[].description_truncated|result.execution.results[].description_truncated {\"full_length\":109,\"stored_length\":95}",
+     "direct#2 camt:execute result.description_truncated_rows[] {\"amount\":12,\"bank_reference\":\"{L1:camt}\",\"date\":\"2026-01-02\",\"full_length\":109,\"stored_length\":95}",
      "direct#2 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
-     "direct#3 camt:dry_run result.execution.skipped[] {\"amount\":12,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-02\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
-     "direct#3 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}"
+     "direct#3 camt:dry_run result.execution.skipped[] {\"amount\":12,\"bank_reference\":\"{L1:camt}\",\"date\":\"2026-01-02\",\"duplicate_transaction_ids\":[\"tx:L1\"],\"reason\":\"Existing transaction matched by bank reference\"}",
+     "direct#3 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1:camt}\"]}"
     ],
     "writes": [
-     "direct#2 camt:execute create tx:L1 {\"accounts_dimensions_id\":7,\"amount\":12,\"bank_account_name\":\"Shop\",\"bank_account_no\":undefined,\"bank_ref_number\":\"{L1}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-02\",\"description\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n[E-ARVELDAJA-MCP:CAMT\\n[camt br={L1} d=DBIT ✓]\",\"ref_number\":undefined,\"type\":\"C\"}"
+     "direct#2 camt:execute create tx:L1 {\"accounts_dimensions_id\":7,\"amount\":12,\"bank_account_name\":\"Shop\",\"bank_account_no\":undefined,\"bank_ref_number\":\"{L1:camt}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-02\",\"description\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n[E-ARVELDAJA-MCP:CAMT\\n[camt br={L1:camt} d=DBIT ✓]\",\"ref_number\":undefined,\"type\":\"C\"}"
     ]
    }
   },

@@ -4,7 +4,7 @@
    "L1": {
     "leg": "lhvA 2026-03-02 500.00",
     "facts": [
-     "direct#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-03-02\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}"
+     "direct#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1:camt}\",\"counterparty\":\"Supplier OÜ\",\"currency\":\"EUR\",\"date\":\"2026-03-02\",\"description\":\"Arve 17\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"stored_description\":\"Arve 17\\n[e-arveldaja-mcp:camt br={L1:camt} dir=CRDT t=37uzk0 sig=#h1]\",\"type\":\"D\"}"
     ],
     "writes": []
    }
@@ -18,9 +18,10 @@
    "L1": {
     "leg": "lhvA 2026-03-02 500.00",
     "facts": [
-     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-03-02\",\"movement_identity\":\"#h1\",\"recommended_default_action\":\"review_status_before_cleanup\",\"source_direction\":\"CRDT\",\"type\":\"D\"}",
-     "direct#1 camt:dry_run result.workflow.needs_review[].existing_transactions[].suggested_patch_missing_fields|result.execution.needs_review[].existing_transactions[].suggested_patch_missing_fields {\"bank_ref_number\":\"{L1}\"}",
-     "direct#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-03-02\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}"
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L1:camt}\",\"counterparty\":\"Supplier OÜ\",\"currency\":\"EUR\",\"date\":\"2026-03-02\",\"existing_transactions\":\"[1]\",\"movement_identity\":\"#h1\",\"recommendation_note\":\"A likely duplicate was found, but the older match is not confirmed. Review both transaction statuses before deciding whether to keep the old row or the newly imported PROJECT transaction.\",\"recommended_default_action\":\"review_status_before_cleanup\",\"source_direction\":\"CRDT\",\"type\":\"D\"}",
+     "direct#1 camt:dry_run result.workflow.needs_review[].existing_transactions[]|result.execution.needs_review[].existing_transactions[] {\"@row\":{\"counterparty\":\"=\"},\"counterparty\":\"Supplier OÜ\",\"description\":\"Arve 17\",\"id\":\"tx:#1001\",\"match_reasons\":[\"counterparty_name\",\"description\"],\"status\":\"PROJECT\",\"suggested_patch_missing_fields\":\"{}\"}",
+     "direct#1 camt:dry_run result.workflow.needs_review[].existing_transactions[].suggested_patch_missing_fields|result.execution.needs_review[].existing_transactions[].suggested_patch_missing_fields {\"bank_ref_number\":\"{L1:camt}\"}",
+     "direct#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1:camt}\",\"counterparty\":\"Supplier OÜ\",\"currency\":\"EUR\",\"date\":\"2026-03-02\",\"description\":\"Arve 17\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"stored_description\":\"Arve 17\\n[e-arveldaja-mcp:camt br={L1:camt} dir=CRDT t=37uzk0 sig=#h2]\",\"type\":\"D\"}"
     ],
     "writes": []
    }

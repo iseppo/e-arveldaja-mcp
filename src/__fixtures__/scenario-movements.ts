@@ -11,8 +11,13 @@ import type { FakeMutation } from "./fake-rik-ledger.js";
 // its CAMT AcctSvcrRef, LHV transaction id or Wise ID in a stored body or a
 // reported row, or the transaction the leg's create answered with. Every body
 // field of every write is kept; ids become names (tx:L1, J:reg(tx:L1),
-// client:own) so an outcome does not depend on the order tests run in. A write
-// no leg claims is listed under `unmapped`, which is always a failure.
+// client:own) so an outcome does not depend on the order tests run in. A leg
+// reference keeps its source format ({L1:camt}, {L1:wise}, {L1:lhv}), and one
+// the call's own rendered source (or, outside an import, any source of the
+// run) never rendered is marked ✗source. A write's operation is its method and
+// path together. An object nested in a reported row (an acknowledgement, …)
+// belongs to that row's leg and is checked against it. A write no leg claims
+// is listed under `unmapped`, which is always a failure.
 //
 // Two checks compare outcomes:
 // - the golden: the whole outcome of each scenario, stated as data before the
@@ -26,6 +31,8 @@ import type { FakeMutation } from "./fake-rik-ledger.js";
 export interface ToolCallRecord {
   /** Phase and tool, e.g. `import#1 lhvA camt:dry_run`. */
   label: string;
+  /** The source the call imported, as rendered (statement or CSV text, Wise activity JSON); none for reconcile. */
+  input?: string;
   /** Parsed payload (desandboxed), or `{ error: <first line> }`. */
   response: unknown;
   /** Mutation index window [from, to) of this call. */
@@ -79,12 +86,37 @@ export function stableJson(value: unknown): string {
 
 const escapeRe = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const ID_KEY = /(^|_)ids?$/;
-const CODE_VALUE = /^[^\s]{0,96}$/;
+
+/** The source formats that name a leg, and the reference each renders for it. */
+const SOURCE_KINDS = ["camt", "wise", "lhv"] as const;
+type SourceKind = typeof SOURCE_KINDS[number];
+const legReferences = (leg: Leg): Record<SourceKind, string> => ({ camt: camtRef(leg), wise: wiseId(leg), lhv: `LHVT${leg.id}` });
+/** A reference in text (a Wise ID or LHV id must not run on into more digits). */
+const referencePattern = (kind: SourceKind, reference: string) => new RegExp(kind === "camt" ? escapeRe(reference) : `${escapeRe(reference)}(?!\\d)`, "g");
+/** A named leg reference: `{L1:wise}`. */
+const LEG_TOKEN = /\{(L\d+):(camt|wise|lhv)\}/g;
+const legOfToken = /\{(L\d+):(?:camt|wise|lhv)\}/;
+
+/** `L<n>:<kind>` of every leg reference `input` renders: the CAMT entry ref, the Wise ID, the LHV MCP transaction id. */
+function renderedReferences(input: string, legs: readonly Leg[]): Set<string> {
+  const out = new Set<string>();
+  legs.forEach((leg, index) => {
+    const references = legReferences(leg);
+    if (input.includes(references.camt)) out.add(`L${index + 1}:camt`);
+    if (referencePattern("wise", references.wise).test(input)) out.add(`L${index + 1}:wise`);
+    if (new RegExp(`"accountsTransactionId":${leg.id}(?!\\d)`).test(input)) out.add(`L${index + 1}:lhv`);
+  });
+  return out;
+}
 
 interface Names {
   legNames: string[];
-  /** Leg ids named; a digest (16+ hex digits, e.g. movement_identity) becomes `#hN` by first appearance, so equal digests stay equal. */
+  /** Leg references named with their source format; a digest (16+ hex digits, e.g. movement_identity) becomes `#hN` by first appearance, so equal digests stay equal. */
   replaceLegIds(text: string): string;
+  /** Leg references some call's input rendered (`L1:camt`, …). */
+  rendered: Set<string>;
+  /** The references one call's input rendered (undefined: the call imported no source). */
+  renderedBy(call: ToolCallRecord | undefined): Set<string> | undefined;
   tx: Map<number, string>;
   txLeg: Map<number, string>;
   journal(id: number): string;
@@ -94,11 +126,16 @@ interface Names {
 
 function buildNames(rec: ScenarioRecording): Names {
   const legNames = rec.legs.map((_, index) => `L${index + 1}`);
-  const patterns = rec.legs.flatMap((leg, index) => [
-    [new RegExp(escapeRe(camtRef(leg)), "g"), `{${legNames[index]}}`],
-    [new RegExp(`${escapeRe(wiseId(leg))}(?!\\d)`, "g"), `{${legNames[index]}}`],
-    [new RegExp(`LHVT${leg.id}(?!\\d)`, "g"), `{${legNames[index]}}`],
-  ] as Array<[RegExp, string]>);
+  const patterns = rec.legs.flatMap((leg, index) => {
+    const references = legReferences(leg);
+    return SOURCE_KINDS.map(kind => [referencePattern(kind, references[kind]), `{${legNames[index]}:${kind}}`] as [RegExp, string]);
+  });
+  const byCall = new Map<string, Set<string>>();
+  const renderedBy = (call: ToolCallRecord | undefined) => {
+    if (call?.input === undefined) return undefined;
+    return byCall.get(call.input) ?? byCall.set(call.input, renderedReferences(call.input, rec.legs)).get(call.input)!;
+  };
+  const rendered = new Set(rec.calls.flatMap(call => [...renderedBy(call) ?? []]));
   const digests = new Map<string, string>();
   const replaceLegIds = (text: string) => patterns.reduce((out, [pattern, name]) => out.replace(pattern, name), text)
     .replace(/\b[0-9a-f]{16,}\b/g, digest => digests.get(digest) ?? digests.set(digest, `#h${digests.size + 1}`).get(digest)!);
@@ -123,7 +160,13 @@ function buildNames(rec: ScenarioRecording): Names {
   const client = (id: number) => rec.clients.has(id) ? `client:${rec.clients.get(id)}` : `client:#${id}`;
   const id = (value: number): string | number => tx.get(value) ??
     (seededJournals.has(value) || rec.registrationJournals.has(value) ? journal(value) : rec.clients.has(value) ? client(value) : value);
-  return { legNames, replaceLegIds, tx, txLeg, journal, client, id };
+  return { legNames, replaceLegIds, rendered, renderedBy, tx, txLeg, journal, client, id };
+}
+
+/** `line` with every leg reference `rendered` does not hold marked: the reference names the leg in a format its source never rendered. */
+function sourceChecked(line: string, rendered: ReadonlySet<string>): string {
+  const foreign = [...new Set([...line.matchAll(LEG_TOKEN)].map(match => `${match[1]}:${match[2]}`))].filter(token => !rendered.has(token));
+  return foreign.length === 0 ? line : `${line} ✗source{${foreign.join(",")}}`;
 }
 
 function legOfBody(body: unknown, replaceLegIds: (text: string) => string): string | undefined {
@@ -131,7 +174,7 @@ function legOfBody(body: unknown, replaceLegIds: (text: string) => string): stri
   for (const key of ["bank_ref_number", "description", "ref_number"]) {
     const value = (body as Record<string, unknown>)[key];
     if (typeof value !== "string") continue;
-    const match = /\{(L\d+)\}/.exec(replaceLegIds(value));
+    const match = legOfToken.exec(replaceLegIds(value));
     if (match) return match[1];
   }
   return undefined;
@@ -161,40 +204,66 @@ function canonicalBody(body: unknown, names: Names): unknown {
   return out;
 }
 
-function writeOf(mutation: FakeMutation, names: Names): { leg?: string; line: string } {
+/** The operation a write on one transaction performs: its path's action with the method it needs; another method is named. */
+function transactionOperation(method: string, action: string | undefined): string {
+  const op = action ?? (method === "DELETE" ? "delete" : "update");
+  const expected = op === "delete" ? "DELETE" : "PATCH";
+  return method === expected ? op : `${op} via ${method}`;
+}
+
+function writeOf(mutation: FakeMutation, names: Names, call?: ToolCallRecord): { leg?: string; line: string } {
+  const rendered = names.renderedBy(call) ?? names.rendered;
   let match: RegExpExecArray | null;
   const body = mutation.body === undefined ? "" : ` ${stableJson(canonicalBody(mutation.body, names))}`;
   if (mutation.method === "POST" && mutation.path === "/transactions") {
     const tx = mutation.created_id !== undefined ? names.tx.get(mutation.created_id) ?? `tx:#${mutation.created_id}` : "tx:(refused)";
-    return { leg: mutation.created_id !== undefined ? names.txLeg.get(mutation.created_id) : legOfBody(mutation.body, names.replaceLegIds), line: `create ${tx}${body}` };
+    return { leg: mutation.created_id !== undefined ? names.txLeg.get(mutation.created_id) : legOfBody(mutation.body, names.replaceLegIds), line: sourceChecked(`create ${tx}${body}`, rendered) };
   }
   if ((match = /^\/transactions\/(\d+)(?:\/(register|invalidate))?$/.exec(mutation.path))) {
     const id = Number(match[1]);
-    const op = match[2] ?? (mutation.method === "DELETE" ? "delete" : "update");
-    return { leg: names.txLeg.get(id), line: `${op} ${names.tx.get(id) ?? `tx:#${id}`}${body}` };
+    return { leg: names.txLeg.get(id), line: sourceChecked(`${transactionOperation(mutation.method, match[2])} ${names.tx.get(id) ?? `tx:#${id}`}${body}`, rendered) };
   }
-  return { line: `${mutation.method} ${mutation.path}${body}` };
+  return { line: sourceChecked(`${mutation.method} ${mutation.path}${body}`, rendered) };
 }
 
-/** Scalar fields of a reported object, ids named, leg ids replaced; free text (with spaces) left out. */
+/**
+ * Scalar fields of a reported object, ids named, leg ids replaced. Free text
+ * is kept too: every leaf of a reported row is a fact, so a change the
+ * checker mutants make anywhere in the row must show.
+ */
 function scalarFacts(object: Record<string, unknown>, names: Names): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const scalar = (key: string, value: unknown): unknown => {
     if (typeof value === "number") return ID_KEY.test(key) ? names.id(value) : value;
-    if (typeof value === "string") {
-      const replaced = names.replaceLegIds(value);
-      return CODE_VALUE.test(replaced) ? replaced : undefined;
-    }
+    if (typeof value === "string") return names.replaceLegIds(value);
     if (typeof value === "boolean" || value === null) return value;
     return undefined;
   };
   for (const [key, value] of Object.entries(object)) {
     if (Array.isArray(value)) {
       if (value.every(item => item === null || typeof item !== "object")) out[key] = value.map(item => scalar(key, item) ?? "<text>");
+      // An array of objects: each element is its own (nested) fact; its length is a fact here.
+      else out[key] = `[${value.length}]`;
     } else if (value === null || typeof value !== "object") {
       const fact = scalar(key, value);
       if (fact !== undefined) out[key] = fact;
-    }
+    } else out[key] = "{}";
+  }
+  return out;
+}
+
+/**
+ * How a nested object's evidence agrees with the row it sits in (the nearest
+ * ancestor naming a leg): for each of its scalar fields that the row also
+ * carries, `=` / `≠`; for one whose plural the row lists (journal_id vs the
+ * row's journal_ids), `∈` / `∉`. Empty when the row carries none of them.
+ */
+function agreementWithRow(nested: Record<string, unknown>, row: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(nested)) {
+    if (value !== null && typeof value === "object") continue;
+    if (Object.hasOwn(row, key) && (row[key] === null || typeof row[key] !== "object")) out[key] = row[key] === value ? "=" : "≠";
+    else if (Array.isArray(row[`${key}s`])) out[key] = (row[`${key}s`] as unknown[]).includes(value) ? `∈${key}s` : `∉${key}s`;
   }
   return out;
 }
@@ -203,7 +272,7 @@ function scalarFacts(object: Record<string, unknown>, names: Names): Record<stri
 function legsNamedBy(object: Record<string, unknown>, names: Names): string[] {
   const legs = new Set<string>();
   const visit = (key: string, value: unknown) => {
-    if (typeof value === "string") for (const match of names.replaceLegIds(value).matchAll(/\{(L\d+)\}/g)) legs.add(match[1]!);
+    if (typeof value === "string") for (const match of names.replaceLegIds(value).matchAll(LEG_TOKEN)) legs.add(match[1]!);
     if (typeof value === "number" && ID_KEY.test(key)) {
       const leg = names.txLeg.get(value);
       if (leg) legs.add(leg);
@@ -216,26 +285,40 @@ function legsNamedBy(object: Record<string, unknown>, names: Names): string[] {
   return [...legs];
 }
 
-/** Facts of one call per leg; an object reported identically under several paths is one line naming every path. */
+/** The row (nearest object naming a leg) above a nested object, and that row's legs. */
+interface RowContext { readonly legs: readonly string[]; readonly row: Record<string, unknown> }
+
+/**
+ * Facts of one call per leg; an object reported identically under several
+ * paths is one line naming every path. An object that names no leg itself but
+ * sits in a row that does (a hold's transfer_leg_acknowledgement, …) belongs to
+ * that row's legs, with its agreement with the row (agreementWithRow) under `@row`.
+ */
 function collectFacts(response: unknown, label: string, names: Names, into: Map<string, string[]>): void {
   const perLeg = new Map<string, Map<string, string[]>>();
-  const walk = (value: unknown, path: string): void => {
-    if (Array.isArray(value)) { for (const item of value) walk(item, `${path}[]`); return; }
+  const walk = (value: unknown, path: string, context: RowContext | undefined): void => {
+    if (Array.isArray(value)) { for (const item of value) walk(item, `${path}[]`, context); return; }
     if (value === null || typeof value !== "object") return;
     const object = value as Record<string, unknown>;
-    const legs = legsNamedBy(object, names);
-    if (legs.length > 0) {
-      const facts = stableJson(scalarFacts(object, names));
-      for (const leg of legs) {
+    const own = legsNamedBy(object, names);
+    const here = own.length > 0 ? { legs: own, row: object } : context;
+    if (here !== undefined) {
+      const fields = scalarFacts(object, names);
+      if (own.length === 0) {
+        const agreement = agreementWithRow(object, here.row);
+        if (Object.keys(agreement).length > 0) fields["@row"] = agreement;
+      }
+      const facts = sourceChecked(stableJson(fields), names.rendered);
+      for (const leg of here.legs) {
         const lines = perLeg.get(leg) ?? perLeg.set(leg, new Map()).get(leg)!;
         (lines.get(facts) ?? lines.set(facts, []).get(facts)!).push(path || ".");
       }
     }
     for (const [key, child] of Object.entries(object)) {
-      if (child !== null && typeof child === "object") walk(child, path ? `${path}.${key}` : key);
+      if (child !== null && typeof child === "object") walk(child, path ? `${path}.${key}` : key, here);
     }
   };
-  walk(response, "");
+  walk(response, "", undefined);
   for (const [leg, lines] of perLeg) {
     for (const [facts, paths] of lines) into.get(leg)?.push(`${label} ${paths.join("|")} ${facts}`);
   }
@@ -258,10 +341,11 @@ function outcomeParts(rec: ScenarioRecording, reuse?: OutcomeParts): OutcomePart
   const unmapped: string[] = [];
   const owner: string[] = [];
   const errors: string[] = [];
-  const callOf = (index: number) => rec.calls.find(call => index >= call.from && index < call.to)?.label ?? "direct";
+  const callAt = (index: number) => rec.calls.find(call => index >= call.from && index < call.to);
   rec.mutations.forEach((mutation, index) => {
-    const { leg, line } = writeOf(mutation, names);
-    const call = callOf(index);
+    const at = callAt(index);
+    const { leg, line } = writeOf(mutation, names, at);
+    const call = at?.label ?? "direct";
     const entry = `${call} ${line}`;
     if (leg !== undefined && movements[leg]) movements[leg].writes.push(entry);
     else if (call.startsWith("owner#")) owner.push(entry);
@@ -442,7 +526,10 @@ export function summarizeMovements(rec: ScenarioRecording): Record<string, Movem
     const match = /^\/transactions\/(\d+)(?:\/(register|invalidate))?$/.exec(mutation.path);
     const row = match ? rows.get(Number(match[1])) : undefined;
     if (!row || !match) continue;
-    if (mutation.method === "DELETE") row.state = "deleted";
+    // The method and the path together are the operation; any other pair is no operation a row declares.
+    const operation = transactionOperation(mutation.method, match[2]);
+    if (operation.includes(" via ")) row.distribution.push(`✗ ${operation}`);
+    else if (operation === "delete") row.state = "deleted";
     else if (match[2] === "register" && Array.isArray(body)) {
       row.state = "confirmed";
       row.distribution = body.map(item => `${String(item.related_id)}/${item.related_sub_id === undefined ? "-" : String(item.related_sub_id)} ${String(item.amount)}`);
@@ -468,6 +555,15 @@ function collectDecisions(value: unknown, names: Names, into: Map<string, Set<st
   if (value === null || typeof value !== "object") return;
   const object = value as Record<string, unknown>;
   const legs = legsNamedBy(object, names);
+  // Evidence nested in the row (a hold's transfer_leg_acknowledgement, …) must agree with it: its movement
+  // identity the row's, its journal one the row names. A disagreeing field is a decision the declarations lack.
+  for (const [key, child] of Object.entries(object)) {
+    if (legs.length === 0 || child === null || typeof child !== "object" || Array.isArray(child)) continue;
+    if (legsNamedBy(child as Record<string, unknown>, names).length > 0) continue;
+    for (const [field, verdict] of Object.entries(agreementWithRow(child as Record<string, unknown>, object))) {
+      if (verdict === "≠" || verdict.startsWith("∉")) for (const leg of legs) (into.get(leg) ?? into.set(leg, new Set()).get(leg)!).add(`✗ ${key}.${field} ${verdict}`);
+    }
+  }
   // A hold and a skip with the same code are different decisions: review_code reads `hold:<code>`, skip_code `skip:<code>`.
   const decisions = DECISION_KEYS.filter(key => typeof object[key] === "string")
     .map(key => key === "review_code" ? `hold:${String(object[key])}` : key === "skip_code" ? `skip:${String(object[key])}` : String(object[key]));
@@ -553,12 +649,14 @@ export class MovementGolden {
 export interface CheckerMutant {
   name: string;
   /** The S7 class this mutant belongs to. */
-  kind: "client-swap" | "other-mirror" | "body-field" | "drop-write" | "extra-write" | "drop-hold" | "hold-to-skip" | "fact-field";
+  kind: "client-swap" | "other-mirror" | "body-field" | "operation" | "source-swap" | "drop-write" | "extra-write" | "drop-hold" | "hold-to-skip" | "fact-field" | "fact-removed";
   /** The mutated recording (built on demand). */
   rec(): ScenarioRecording;
   /** Response mutants only: the call whose response changes, and the change made in place (returns its undo). */
   callIndex?: number;
   applyInPlace?(response: unknown): () => void;
+  /** extra-write only: the copy's index in the mutated recording and the call it is advertised in. */
+  inserted?: { index: number; call: string };
 }
 
 const clone = <T>(value: T): T => structuredClone(value);
@@ -576,9 +674,30 @@ function scalarVariants(value: unknown): unknown[] {
   return [];
 }
 
-/** Every one-fact change of a write body: each scalar leaf by each operator, each key removed, one unknown key added. */
-function bodyVariants(body: unknown): Array<{ name: string; body: unknown }> {
-  const out: Array<{ name: string; body: unknown }> = [];
+/**
+ * `text` with one leg reference written as another source format renders the
+ * same leg (WISE:TRANSFER-2 → WISE:LHVT2): the leg number and the text around
+ * it stay, so the source format is the only change.
+ */
+function sourceSwaps(text: string, legs: readonly Leg[]): Array<{ name: string; text: string }> {
+  const out: Array<{ name: string; text: string }> = [];
+  for (const leg of legs) {
+    const references = legReferences(leg);
+    for (const kind of SOURCE_KINDS) {
+      for (const match of text.matchAll(referencePattern(kind, references[kind]))) {
+        for (const other of SOURCE_KINDS) {
+          if (other === kind || references[other] === references[kind]) continue;
+          out.push({ name: `${references[kind]} → ${references[other]}`, text: `${text.slice(0, match.index)}${references[other]}${text.slice(match.index + match[0].length)}` });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** Every one-fact change of a write body: each scalar leaf by each operator, each leg reference in another source format, each key removed, one unknown key added. */
+function bodyVariants(body: unknown, legs: readonly Leg[]): Array<{ kind: "body-field" | "source-swap"; name: string; body: unknown }> {
+  const out: Array<{ kind: "body-field" | "source-swap"; name: string; body: unknown }> = [];
   const visit = (value: unknown, path: Array<string | number>) => {
     if (Array.isArray(value)) { value.forEach((item, index) => visit(item, [...path, index])); return; }
     if (value !== null && typeof value === "object") {
@@ -586,19 +705,25 @@ function bodyVariants(body: unknown): Array<{ name: string; body: unknown }> {
         visit((value as Record<string, unknown>)[key], [...path, key]);
         const removed = clone(body);
         delete (lookup(removed, path) as Record<string, unknown>)[key];
-        out.push({ name: `remove ${[...path, key].join(".")}`, body: removed });
+        out.push({ kind: "body-field", name: `remove ${[...path, key].join(".")}`, body: removed });
       }
       const added = clone(body);
       (lookup(added, path) as Record<string, unknown>).unknown_key = 1;
-      out.push({ name: `add ${[...path, "unknown_key"].join(".")}`, body: added });
+      out.push({ kind: "body-field", name: `add ${[...path, "unknown_key"].join(".")}`, body: added });
       return;
     }
-    for (const variant of scalarVariants(value)) {
-      if (variant === value) continue;
+    const replaced = (variant: unknown) => {
       const changed = clone(body);
       const parent = lookup(changed, path.slice(0, -1)) as Record<string | number, unknown>;
       parent[path[path.length - 1]!] = variant;
-      out.push({ name: `${path.join(".")} ${JSON.stringify(value)} → ${JSON.stringify(variant)}`, body: changed });
+      return changed;
+    };
+    for (const variant of scalarVariants(value)) {
+      if (variant === value) continue;
+      out.push({ kind: "body-field", name: `${path.join(".")} ${JSON.stringify(value)} → ${JSON.stringify(variant)}`, body: replaced(variant) });
+    }
+    if (typeof value === "string") {
+      for (const swap of sourceSwaps(value, legs)) out.push({ kind: "source-swap", name: `${path.join(".")} ${swap.name}`, body: replaced(swap.text) });
     }
   };
   visit(body, []);
@@ -611,14 +736,37 @@ function lookup(root: unknown, path: ReadonlyArray<string | number>): unknown {
 
 const isRegister = (mutation: FakeMutation) => mutation.method === "PATCH" && /\/register$/.test(mutation.path);
 const txOfPath = (path: string) => Number(/^\/transactions\/(\d+)/.exec(path)?.[1]);
+const WRITE_METHODS: ReadonlyArray<FakeMutation["method"]> = ["POST", "PATCH", "DELETE"];
+const TRANSACTION_ACTIONS = ["", "/register", "/invalidate"];
+
+/**
+ * `rec` with a copy of `write` appended to the end of call `callIndex`'s own
+ * window: that call is extended by one, every later call shifted by one, so
+ * the copy belongs to the call it is advertised in (an extra write on a re-import).
+ */
+function withExtraWrite(rec: ScenarioRecording, write: FakeMutation, callIndex: number): { rec: ScenarioRecording; index: number } {
+  const at = rec.calls[callIndex]!.to;
+  const mutations = rec.mutations.map(item => clone(item));
+  mutations.splice(at, 0, clone(write));
+  const calls = rec.calls.map((call, index) => {
+    if (index === callIndex) return { ...call, to: call.to + 1 };
+    // A call after it (or enclosing it) at the insertion point moves on; one before it ends there or earlier.
+    const later = index > callIndex;
+    const shift = (position: number) => position > at || (later && position === at) ? position + 1 : position;
+    return { ...call, from: shift(call.from), to: shift(call.to) };
+  });
+  return { rec: { ...rec, mutations, calls }, index: at };
+}
 
 /**
  * Every one-fact change of a recording (step S7): each body field of each write
- * by the S5 operators; the clients of two registrations swapped; a DELETE or a
- * registration pointed at another row of the run; a write dropped; a write
- * repeated in a later call (an extra write on a re-import); a reported object
- * that names a leg dropped, its review_code turned into a skip_code, or one of
- * its scalar fields changed.
+ * by the S5 operators, each leg reference in it written in another source
+ * format; each write's method or action changed; the clients of two
+ * registrations swapped; a DELETE or a registration pointed at another row of
+ * the run; a write dropped; a write repeated inside a later call (an extra
+ * write on a re-import); and in each answer, every leaf and every key of every
+ * reported row and of the evidence nested in it changed or removed
+ * (factMutants), a row dropped, or its review_code turned into a skip_code.
  */
 export function checkerMutants(rec: ScenarioRecording): CheckerMutant[] {
   const out: CheckerMutant[] = [];
@@ -631,10 +779,18 @@ export function checkerMutants(rec: ScenarioRecording): CheckerMutant[] {
       return withMutations(rec, copy);
     };
     const label = `write ${index} ${mutation.method} ${mutation.path}`;
-    for (const variant of mutation.body === undefined ? [] : bodyVariants(mutation.body)) {
-      out.push({ kind: "body-field", name: `${label}: ${variant.name}`, rec: () => replace({ ...clone(mutation), body: variant.body }) });
+    for (const variant of mutation.body === undefined ? [] : bodyVariants(mutation.body, rec.legs)) {
+      out.push({ kind: variant.kind, name: `${label}: ${variant.name}`, rec: () => replace({ ...clone(mutation), body: variant.body }) });
     }
     out.push({ kind: "drop-write", name: `${label}: dropped`, rec: () => replace(undefined) });
+    // The operation is the method and the path together: each changed alone.
+    for (const method of WRITE_METHODS) {
+      if (method !== mutation.method) out.push({ kind: "operation", name: `${label}: method → ${method}`, rec: () => replace({ ...clone(mutation), method }) });
+    }
+    const action = /^(\/transactions\/\d+)(\/register|\/invalidate)?$/.exec(mutation.path);
+    for (const suffix of action ? TRANSACTION_ACTIONS : []) {
+      if (suffix !== (action![2] ?? "")) out.push({ kind: "operation", name: `${label}: path → ${action![1]}${suffix}`, rec: () => replace({ ...clone(mutation), path: `${action![1]}${suffix}` }) });
+    }
     const target = txOfPath(mutation.path);
     if (Number.isFinite(target)) {
       for (const other of createdIds) {
@@ -647,15 +803,14 @@ export function checkerMutants(rec: ScenarioRecording): CheckerMutant[] {
       }
     }
     // An extra copy of this write inside every later call (a re-import or reconcile writing again).
-    for (const call of rec.calls) {
-      if (call.from <= index) continue;
-      out.push({ kind: "extra-write", name: `${label}: repeated in ${call.label}`, rec: () => {
-        const copy = mutations.map(item => clone(item));
-        copy.splice(call.from, 0, clone(mutation));
-        const shifted = rec.calls.map(other => other.from >= call.from ? { ...other, from: other.from + 1, to: other.to + 1 } : other.to > call.from ? { ...other, to: other.to + 1 } : other);
-        return { ...withMutations(rec, copy), calls: shifted };
-      } });
-    }
+    rec.calls.forEach((call, callIndex) => {
+      if (call.from <= index) return;
+      out.push({
+        kind: "extra-write", name: `${label}: repeated in ${call.label}`,
+        inserted: { index: call.to, call: call.label },
+        rec: () => withExtraWrite(rec, mutation, callIndex).rec,
+      });
+    });
   });
   // Swap the clients of two registrations (or of two rows' client writes).
   const clientWrites = mutations.map((mutation, index) => ({ index, client: clientOf(mutation) })).filter(entry => entry.client !== undefined);
@@ -700,19 +855,37 @@ function setClient(mutation: FakeMutation, client: number): void {
   (mutation.body as { clients_id: number }).clients_id = client;
 }
 
-/** Reported objects that name a leg: dropped, review_code → skip_code, each scalar changed. */
+/** Restores `target` to `saved` keeping its key order (the fact walk follows it). */
+function restore(target: Record<string, unknown>, saved: Record<string, unknown>): void {
+  for (const key of Object.keys(target)) delete target[key];
+  Object.assign(target, saved);
+}
+
+/**
+ * Response mutants, generated from the raw answer, not from what the fact
+ * projection keeps: in every reported row (an object naming a leg) and every
+ * object nested in it, each key removed and each scalar leaf changed (each leg
+ * reference also in another source format); a nested element dropped; a row
+ * dropped, every report of one leg dropped, or its review_code turned into a
+ * skip_code. A tool error's text changed or its codes dropped.
+ */
 function factMutants(rec: ScenarioRecording): CheckerMutant[] {
   const names = buildNames(rec);
   const out: CheckerMutant[] = [];
   rec.calls.forEach((call, callIndex) => {
+    /** Rows: objects naming a leg themselves. */
     const sites: Array<Array<string | number>> = [];
-    const walk = (value: unknown, path: Array<string | number>) => {
-      if (Array.isArray(value)) { value.forEach((item, index) => walk(item, [...path, index])); return; }
+    /** Every object inside a row's subtree, the row included. */
+    const nodes: Array<Array<string | number>> = [];
+    const walk = (value: unknown, path: Array<string | number>, inRow: boolean) => {
+      if (Array.isArray(value)) { value.forEach((item, index) => walk(item, [...path, index], inRow)); return; }
       if (value === null || typeof value !== "object") return;
-      if (legsNamedBy(value as Record<string, unknown>, names).length > 0) sites.push(path);
-      for (const [key, child] of Object.entries(value)) if (child !== null && typeof child === "object") walk(child, [...path, key]);
+      const row = legsNamedBy(value as Record<string, unknown>, names).length > 0;
+      if (row) sites.push(path);
+      if (row || inRow) nodes.push(path);
+      for (const [key, child] of Object.entries(value)) if (child !== null && typeof child === "object") walk(child, [...path, key], row || inRow);
     };
-    walk(call.response, []);
+    walk(call.response, [], false);
     // A hold reported as a tool error: its text changed, or its codes dropped (the hold lost).
     const error = (call.response as { error?: unknown } | null)?.error;
     if (typeof error === "string") {
@@ -728,6 +901,15 @@ function factMutants(rec: ScenarioRecording): CheckerMutant[] {
         return { ...rec, calls: rec.calls.map((other, index) => index === callIndex ? { ...other, response } : other) };
       },
     });
+    const dropElement = (kind: CheckerMutant["kind"], name: string, path: Array<string | number>) => {
+      const parentPath = path.slice(0, -1);
+      const last = path[path.length - 1] as number;
+      out.push(mutant(kind, name, response => {
+        const list = lookup(response, parentPath) as unknown[];
+        const [removed] = list.splice(last, 1);
+        return () => { list.splice(last, 0, removed); };
+      }));
+    };
     // Every report of one leg dropped from this answer (its hold or skip lost entirely).
     for (const leg of names.legNames) {
       const listed = sites.filter(path => typeof path[path.length - 1] === "number" &&
@@ -748,36 +930,50 @@ function factMutants(rec: ScenarioRecording): CheckerMutant[] {
     for (const path of sites) {
       const site = lookup(call.response, path) as Record<string, unknown>;
       const where = `${call.label} ${path.join(".")}`;
-      const parentPath = path.slice(0, -1);
-      const last = path[path.length - 1];
-      if (typeof last === "number") {
-        out.push(mutant("drop-hold", `${where}: dropped`, response => {
-          const list = lookup(response, parentPath) as unknown[];
-          const [removed] = list.splice(last, 1);
-          return () => { list.splice(last, 0, removed); };
-        }));
-      }
+      if (typeof path[path.length - 1] === "number") dropElement("drop-hold", `${where}: dropped`, path);
       if (typeof site.review_code === "string") {
         out.push(mutant("hold-to-skip", `${where}: review_code ${String(site.review_code)} → skip_code`, response => {
           const target = lookup(response, path) as Record<string, unknown>;
           const saved = { ...target };
           target.skip_code = target.review_code;
           delete target.review_code;
-          return () => { for (const key of Object.keys(target)) delete target[key]; Object.assign(target, saved); };
+          return () => restore(target, saved);
         }));
       }
-      for (const [key, value] of Object.entries(site)) {
-        const facts = scalarFacts({ [key]: value }, names);
-        if (!(key in facts)) continue; // free text: not a fact (left out of the comparison)
-        const variants = Array.isArray(value) ? arrayVariants(value) : factVariants(value);
+    }
+    const isSite = new Set(sites.map(path => path.join("\u0000")));
+    for (const path of nodes) {
+      const node = lookup(call.response, path) as Record<string, unknown>;
+      const where = `${call.label} ${path.join(".")}`;
+      // An object nested in a row, in a list: dropped (rows are dropped above).
+      if (!isSite.has(path.join("\u0000")) && typeof path[path.length - 1] === "number") dropElement("fact-removed", `${where}: dropped`, path);
+      for (const [key, value] of Object.entries(node)) {
+        out.push(mutant("fact-removed", `${where}.${key}: removed`, response => {
+          const target = lookup(response, path) as Record<string, unknown>;
+          const saved = { ...target };
+          delete target[key];
+          return () => restore(target, saved);
+        }));
+        // A nested object, or a list of them, is its own node.
+        if (value !== null && typeof value === "object" && (!Array.isArray(value) || value.some(item => item !== null && typeof item === "object"))) continue;
+        const set = (kind: CheckerMutant["kind"], name: string, variant: unknown) => out.push(mutant(kind, `${where}.${key}: ${name}`, response => {
+          const target = lookup(response, path) as Record<string, unknown>;
+          const saved = target[key];
+          target[key] = variant;
+          return () => { target[key] = saved; };
+        }));
+        // An id also moves to its neighbour (journal 50001 → 50002), which names another record.
+        const variants = Array.isArray(value) ? arrayVariants(value) :
+          [...factVariants(value), ...(typeof value === "number" && ID_KEY.test(key) ? [value + 1] : [])];
         for (const variant of variants) {
-          if (stableJson(scalarFacts({ [key]: variant }, names)) === stableJson(facts)) continue; // a variant the projection cannot tell apart is free text
-          out.push(mutant("fact-field", `${where}.${key}: ${JSON.stringify(value)} → ${JSON.stringify(variant)}`, response => {
-            const target = lookup(response, path) as Record<string, unknown>;
-            const saved = target[key];
-            target[key] = variant;
-            return () => { target[key] = saved; };
-          }));
+          if (stableJson(variant) !== stableJson(value)) set("fact-field", `${JSON.stringify(value)} → ${JSON.stringify(variant)}`, variant);
+        }
+        const strings = Array.isArray(value) ? value.map((item, index) => [item, index] as const) : [[value, -1] as const];
+        for (const [item, index] of strings) {
+          if (typeof item !== "string") continue;
+          for (const swap of sourceSwaps(item, rec.legs)) {
+            set("source-swap", swap.name, index < 0 ? swap.text : (value as unknown[]).map((other, at) => at === index ? swap.text : other));
+          }
         }
       }
     }

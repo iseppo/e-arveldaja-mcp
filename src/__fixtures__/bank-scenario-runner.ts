@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { parseToolPayload } from "./mcp-response.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import { desandboxAllStrings } from "../external-text-renderer.js";
@@ -58,6 +59,12 @@ export interface ImportedSource {
   statementPeriod?: { from: string; to: string };
 }
 
+/** The source a call imports as rendered: the statement or CSV file it reads, or the Wise activity it is handed. */
+function renderedInput(args: Record<string, unknown>): string | undefined {
+  if (typeof args.file_path === "string" && existsSync(args.file_path)) return readFileSync(args.file_path, "utf8");
+  return args.wise_activity !== undefined ? JSON.stringify(args.wise_activity) : undefined;
+}
+
 /** The code a reported row carries, or `uncoded`. */
 const codeOf = (row: unknown): string => (row as { code?: string }).code ?? "uncoded";
 
@@ -102,7 +109,8 @@ export class ScenarioRun {
         try { payload = desandboxAllStrings(parseMcpResponse(text)); } catch { payload = { error: `unparseable ${text.slice(0, 80)}` }; }
       }
       const phase = this.phase || `direct#${++this.directCount}`;
-      this.calls.push({ label: `${phase} ${tool}:${modeOf(args)}`, response: payload, from, to: this.world.ledger.mutations.length });
+      const input = renderedInput(args);
+      this.calls.push({ label: `${phase} ${tool}:${modeOf(args)}`, ...(input !== undefined ? { input } : {}), response: payload, from, to: this.world.ledger.mutations.length });
       return response;
     };
   }
