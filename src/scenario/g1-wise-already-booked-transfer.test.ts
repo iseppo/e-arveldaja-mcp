@@ -171,6 +171,44 @@ describe("G1 owner exit with an all-digit Wise reference: one changed digit of r
 
 });
 
+describe("G1 owner exit: the approval decision of the released dry run is part of the movement comparison (Astra EV5 MAJOR 7)", () => {
+  // The released dry run names the movement only through the nested acknowledgement; its parent action's
+  // approval flag and execution target are call-level decisions that must not drop out of the comparison.
+  type Workflow = { recommended_next_action: { approval_required: boolean }; approval_previews: Array<{ execute_args: { accounts_dimensions_id: number } }> };
+  const CHANGES: Array<[string, (workflow: Workflow) => void]> = [
+    ["recommended_next_action.approval_required true → false", workflow => {
+      expect(workflow.recommended_next_action.approval_required).toBe(true);
+      workflow.recommended_next_action.approval_required = false;
+    }],
+    [`approval_previews[0].execute_args.accounts_dimensions_id ${WISE.dimensionId} → ${LHV_A.dimensionId}`, workflow => {
+      expect(workflow.approval_previews[0]!.execute_args.accounts_dimensions_id).toBe(WISE.dimensionId);
+      workflow.approval_previews[0]!.execute_args.accounts_dimensions_id = LHV_A.dimensionId;
+    }],
+  ];
+  it.each(CHANGES)("journal (EUR 400) s= reference, LHV → Wise Mon+5: %s fails", async (name, change) => {
+    const label = `exit journal s=digit reference, ${name.split(" ")[0]!}`;
+    const run = newRun(label);
+    await ownerExit(run, "journal", "s=123456789012345678901234");
+    run.checkMovements();
+    expect(run.violations).toEqual([]);
+    const rec = run.recording();
+    const stated = golden.expectedOutcome(label);
+    expect(stated).toBeDefined();
+    expect(diffOutcome(stated!, movementOutcome(rec))).toEqual([]);
+    const at = rec.calls.findIndex(call => call.label === "direct#2 wise:dry_run");
+    expect(at).toBeGreaterThanOrEqual(0);
+    const response = structuredClone(rec.calls[at]!.response) as { workflow: Workflow };
+    change(response.workflow);
+    const mutated: ScenarioRecording = { ...rec, calls: rec.calls.map((call, index) => index === at ? { ...call, response } : call) };
+    expect(diffOutcome(stated!, movementOutcome(mutated))).not.toEqual([]);
+    // The generated checker mutants change the action's decision too, and each is killed (run.checkMovements above).
+    const names = checkerMutants(rec).map(mutant => mutant.name);
+    expect(names).toContain("direct#2 wise:dry_run workflow.recommended_next_action.approval_required: true → false");
+    expect(names).toContain(`direct#2 wise:dry_run workflow.approval_previews.0.execute_args.accounts_dimensions_id: ${WISE.dimensionId} → ${WISE.dimensionId + 0.01}`);
+    expect(survivingMutants(rec, stated!)).toEqual([]);
+  });
+});
+
 describe("G1 recording route: journalized_transfer_ids records the held transfer, later imports skip it", () => {
   it("held → journal labelled with the Wise ID and mapped → skipped, and re-imports without the mapping skip it too", async () => {
     const run = newRun("record");

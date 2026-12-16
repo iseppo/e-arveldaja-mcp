@@ -106,9 +106,11 @@ const legOfToken = /\{(L\d+):(?:camt|wise|lhv)\}/;
 /**
  * Literal text escaped so it can never read as a name the checker generates:
  * `\` doubled, `{` followed by `\` (a literal `{L1:wise}` reads `{\L1:wise}`,
- * which LEG_TOKEN does not match), and `#h<n>` (a digest name) as `#\h<n>`.
+ * which LEG_TOKEN does not match), `#h<n>` (a digest name) as `#\h<n>`, and
+ * `[camt ` (the rendering of a CAMT marker checked by canonicalDescription) as
+ * `[\camt `: a literal `[camt … ✓]` never equals a verified marker (Astra EV5 MAJOR 6).
  */
-const escapeLiteral = (text: string) => text.replace(/\\/g, "\\\\").replace(/\{/g, "{\\").replace(/#(?=h\d)/g, "#\\");
+const escapeLiteral = (text: string) => text.replace(/\\/g, "\\\\").replace(/\{/g, "{\\").replace(/#(?=h\d)/g, "#\\").replace(/\[(?=camt )/g, "[\\");
 
 /**
  * Distinct, stable keys for entities whose label may repeat: in ascending id
@@ -343,6 +345,37 @@ function scalarFacts(object: Record<string, unknown>, names: Names): Record<stri
 }
 
 /**
+ * Keys of an enclosing object left out of its facts: bound to the run (a plan handle, a file path) or a digest
+ * of facts compared anyway (approved_command_digest digests the commands, each a row fact).
+ */
+const VOLATILE_ENCLOSING_KEY = /^(?:plan_handle|file_path|source_file|source_documents|[a-z_]*_digest)$/;
+
+/**
+ * The decision of the proposed action a row sits in (Astra EV5 MAJOR 7): a row a tool names only inside an action's
+ * arguments (an acknowledgement in `recommended_next_action.args`, `approval_previews[].execute_args`) belongs to
+ * that action, so whether it needs approval and what it executes against are facts of the row. The action is the
+ * nearest enclosing object carrying `approval_required`; its facts and those of every object between it and the row
+ * (the args) are listed outermost first (enclosingFacts). Undefined outside an action.
+ */
+function actionOf(ancestors: ReadonlyArray<Record<string, unknown>>, names: Names): Array<Record<string, unknown>> | undefined {
+  let at = ancestors.length - 1;
+  while (at >= 0 && !Object.hasOwn(ancestors[at]!, "approval_required")) at--;
+  return at < 0 ? undefined : ancestors.slice(at).map(ancestor => enclosingFacts(ancestor, names));
+}
+
+/** An enclosing object's scalar fields and lists of scalars, ids named, volatile keys (VOLATILE_ENCLOSING_KEY) left out. */
+function enclosingFacts(object: Record<string, unknown>, names: Names): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(object)) {
+    if (VOLATILE_ENCLOSING_KEY.test(key)) continue;
+    if (Array.isArray(value) ? value.some(item => item !== null && typeof item === "object") : value !== null && typeof value === "object") continue;
+    const fact = scalarFacts({ [key]: value }, names)[key];
+    if (fact !== undefined) out[key] = fact;
+  }
+  return out;
+}
+
+/**
  * How a nested object's evidence agrees with the row it sits in (the nearest
  * ancestor naming a leg): for each of its scalar fields that the row also
  * carries, `=` / `≠`; for one whose plural the row lists (journal_id vs the
@@ -399,8 +432,9 @@ function standaloneLegs(object: Record<string, unknown>, names: Names): string[]
  */
 function collectFacts(response: unknown, label: string, names: Names, into: Map<string, string[]>): void {
   const perLeg = new Map<string, Map<string, string[]>>();
-  const walk = (value: unknown, path: string, context: RowContext | undefined): void => {
-    if (Array.isArray(value)) { for (const item of value) walk(item, `${path}[]`, context); return; }
+  /** `ancestors`: the objects above `value`, the answer's root left out, while no row encloses it. */
+  const walk = (value: unknown, path: string, context: RowContext | undefined, ancestors: ReadonlyArray<Record<string, unknown>>): void => {
+    if (Array.isArray(value)) { for (const item of value) walk(item, `${path}[]`, context, ancestors); return; }
     if (value === null || typeof value !== "object") return;
     const object = value as Record<string, unknown>;
     const own = legsNamedBy(object, names);
@@ -412,17 +446,21 @@ function collectFacts(response: unknown, label: string, names: Names, into: Map<
         const agreement = agreementWithRow(object, here.row);
         if (Object.keys(agreement).length > 0) fields["@row"] = agreement;
       }
+      // A row no other row encloses, inside a proposed action: the action's decision (Astra EV5 MAJOR 7).
+      const action = context === undefined ? actionOf(ancestors, names) : undefined;
+      if (action !== undefined) fields["@action"] = action;
       const facts = sourceChecked(stableJson(fields), names.rendered);
       for (const leg of here.legs) {
         const lines = perLeg.get(leg) ?? perLeg.set(leg, new Map()).get(leg)!;
         (lines.get(facts) ?? lines.set(facts, []).get(facts)!).push(path || ".");
       }
     }
+    const below = here === undefined && path !== "" ? [...ancestors, object] : ancestors;
     for (const [key, child] of Object.entries(object)) {
-      if (child !== null && typeof child === "object") walk(child, path ? `${path}.${key}` : key, here);
+      if (child !== null && typeof child === "object") walk(child, path ? `${path}.${key}` : key, here, below);
     }
   };
-  walk(response, "", undefined);
+  walk(response, "", undefined, []);
   for (const [leg, lines] of perLeg) {
     for (const [facts, paths] of lines) (into.get(leg) ?? (leg === UNASSIGNED ? into.set(leg, []).get(leg) : undefined))?.push(`${label} ${paths.join("|")} ${facts}`);
   }
@@ -1053,15 +1091,23 @@ function factMutants(rec: ScenarioRecording): CheckerMutant[] {
     const sites: Array<Array<string | number>> = [];
     /** Every object inside a row's subtree, the row included. */
     const nodes: Array<Array<string | number>> = [];
-    const walk = (value: unknown, path: Array<string | number>, inRow: boolean) => {
-      if (Array.isArray(value)) { value.forEach((item, index) => walk(item, [...path, index], inRow)); return; }
+    /** Objects of a proposed action a row sits in (actionOf), by path: their facts are the row's. */
+    const actionNodes = new Map<string, Array<string | number>>();
+    const walk = (value: unknown, path: Array<string | number>, inRow: boolean, ancestors: ReadonlyArray<Array<string | number>>) => {
+      if (Array.isArray(value)) { value.forEach((item, index) => walk(item, [...path, index], inRow, ancestors)); return; }
       if (value === null || typeof value !== "object") return;
       const row = legsNamedBy(value as Record<string, unknown>, names).length > 0 || (!inRow && standaloneLegs(value as Record<string, unknown>, names) !== undefined);
       if (row) sites.push(path);
       if (row || inRow) nodes.push(path);
-      for (const [key, child] of Object.entries(value)) if (child !== null && typeof child === "object") walk(child, [...path, key], row || inRow);
+      if (row && !inRow) {
+        let at = ancestors.length - 1;
+        while (at >= 0 && !Object.hasOwn(lookup(call.response, ancestors[at]!) as object, "approval_required")) at--;
+        for (const ancestor of at < 0 ? [] : ancestors.slice(at)) actionNodes.set(ancestor.join("\u0000"), ancestor);
+      }
+      const below = row || inRow || path.length === 0 ? ancestors : [...ancestors, path];
+      for (const [key, child] of Object.entries(value)) if (child !== null && typeof child === "object") walk(child, [...path, key], row || inRow, below);
     };
-    walk(call.response, [], false);
+    walk(call.response, [], false, []);
     // A hold reported as a tool error: its text changed, or its codes dropped (the hold lost).
     const error = (call.response as { error?: unknown } | null)?.error;
     if (typeof error === "string") {
@@ -1115,6 +1161,30 @@ function factMutants(rec: ScenarioRecording): CheckerMutant[] {
           delete target.review_code;
           return () => restore(target, saved);
         }));
+      }
+    }
+    // The action's decision (enclosingFacts: scalars and lists of scalars, volatile keys left out): each removed or changed.
+    for (const path of actionNodes.values()) {
+      const node = lookup(call.response, path) as Record<string, unknown>;
+      const where = `${call.label} ${path.join(".")}`;
+      for (const [key, value] of Object.entries(node)) {
+        if (VOLATILE_ENCLOSING_KEY.test(key)) continue;
+        if (Array.isArray(value) ? value.some(item => item !== null && typeof item === "object") : value !== null && typeof value === "object") continue;
+        out.push(mutant("fact-removed", `${where}.${key}: removed`, response => {
+          const target = lookup(response, path) as Record<string, unknown>;
+          const saved = { ...target };
+          delete target[key];
+          return () => restore(target, saved);
+        }));
+        for (const variant of Array.isArray(value) ? arrayVariants(value) : factVariants(value)) {
+          if (stableJson(variant) === stableJson(value)) continue;
+          out.push(mutant("fact-field", `${where}.${key}: ${JSON.stringify(value)} → ${JSON.stringify(variant)}`, response => {
+            const target = lookup(response, path) as Record<string, unknown>;
+            const saved = target[key];
+            target[key] = variant;
+            return () => { target[key] = saved; };
+          }));
+        }
       }
     }
     const isSite = new Set(sites.map(path => path.join("\u0000")));
