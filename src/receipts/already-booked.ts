@@ -11,6 +11,9 @@ import {
 } from "./attachment-digest-store.js";
 
 /** Attachment downloads (checks + backfill) per batch run. Beyond it files are processed normally. */
+/** Hold code of a receipt whose eligible attachment candidates were not all examined (Astra EV3 I1). */
+export const ATTACHMENT_CHECK_INCOMPLETE = "attachment_check_incomplete" as const;
+
 export const MAX_ATTACHMENT_CHECKS = 20;
 
 export interface AttachmentCheckBudget {

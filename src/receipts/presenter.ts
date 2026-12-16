@@ -25,6 +25,7 @@ import type {
   ReceiptBatchSummary,
   ReceiptFileInfo,
 } from "./types.js";
+import { ATTACHMENT_CHECK_INCOMPLETE } from "./already-booked.js";
 
 // OUTPUT layer for the receipt batch. The only receipt-batch module that shapes
 // MCP envelopes. It owns ALL OCR/untrusted-text sandboxing for the batch surface
@@ -535,7 +536,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
       if (unexaminedIds.length > 0) {
         return {
           item_id: itemId,
-          code: "attachment_check_incomplete",
+          code: ATTACHMENT_CHECK_INCOMPLETE,
           message: `Purchase invoice(s) ${unexaminedIds.join(", ")} could not be checked for this exact file within the batch's limits, so nothing was created. Re-run the batch with fewer files, or ask the user to compare those invoices' attachments with this file before booking it.`,
         };
       }
