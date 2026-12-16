@@ -569,7 +569,8 @@ export async function crossSourceBalanceGate(
     // Strict: a PROJECT row of unknown direction or an opening balance
     // without a dimension leaves the expected balance incomplete: no pass.
     if (check.within_tolerance) return { pass: true };
-    if (Math.round(check.difference * 100) === 0) {
+    // A sub-cent difference is a measured mismatch (within_tolerance false), not an incomplete check.
+    if (check.within_tolerance === null && (!Number.isFinite(check.difference) || Math.round(check.difference * 100) === 0)) {
       return { pass: false, reason: "The balance check is incomplete (a draft bank row of unknown direction, or an opening balance without a dimension), so new rows cannot be checked against the closing balance. Not created; compare the period with the bank statement." };
     }
     // Two numbers, each labelled: the books alone against the closing balance

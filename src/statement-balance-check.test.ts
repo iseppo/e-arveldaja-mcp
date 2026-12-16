@@ -332,3 +332,27 @@ describe("checkStatementClosingBalance", () => {
     expect(result.balance_date).toBe(BALANCE_DATE);
   });
 });
+
+describe("checkStatementClosingBalance sums observed amounts exactly (Astra EV4)", () => {
+  // Booked EUR 100 plus two incoming drafts of EUR 0.004: the exact expected balance is 100.008. Rounding the draft
+  // sum to cents first (0.01) put it on the cent of the statement and passed a zero-tolerance gate.
+  async function check(drafts: readonly number[], closing: number, tolerance?: number) {
+    const api = createAccountingWorkflowApi({
+      journals: { listAllWithPostings: vi.fn().mockResolvedValue([confirmedJournal("D", 100)]) },
+      transactionRows: drafts.map((amount, index) => fixtureTransaction({ id: 600 + index, amount, cl_currencies_id: "EUR", date: BALANCE_DATE,
+        accounts_dimensions_id: DIMENSION_ID, description: "Laekumine\n[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]" })),
+    });
+    return checkStatementClosingBalance(api, { dimensionId: DIMENSION_ID, accountId: ACCOUNT_ID, closing: { amount: closing, currency: "EUR" }, fallbackDate: BALANCE_DATE },
+      tolerance === undefined ? undefined : { tolerance, strict: true });
+  }
+
+  it("two EUR 0.004 drafts against a closing of 100.01 fail the zero-tolerance gate; two EUR 0.005 drafts pass", async () => {
+    expect((await check([0.004, 0.004], 100.01, 0)).within_tolerance).toBe(false);
+    expect((await check([0.005, 0.005], 100.01, 0)).within_tolerance).toBe(true);
+  });
+
+  it("at the EUR 0.10 tolerance the exact 100.008 is 0.102 from 100.11: outside (rounded to 100.01 it was inside); 100.10 is inside", async () => {
+    expect((await check([0.004, 0.004], 100.11)).within_tolerance).toBe(false);
+    expect((await check([0.004, 0.004], 100.10)).within_tolerance).toBe(true);
+  });
+});

@@ -4,7 +4,7 @@ import { EUR_AMOUNT_OUT_OF_RANGE, positiveEurAmount } from "./banking/eur-amount
 import { confirmedDistributionEvidence } from "./banking/reconciliation/confirmed-transfer-proof.js";
 import { invoiceLinksFromTransaction, verifyInvoiceReceiptLedger, type ReceiptLedgerApi } from "./banking/receipt-ledger-check.js";
 import { matchSellsToCapitalGains, withinProceedsTolerance, withinStrictTwoCents } from "./lightyear/trade-projection.js";
-import { extractTrades } from "./lightyear/trade-extraction.js";
+import { extractTrades, sellConsiderationEur, type InvestmentTrade } from "./lightyear/trade-extraction.js";
 import { parseCapitalGains, type AccountStatementRow, type CapitalGainsRow } from "./lightyear/csv.js";
 import type { Journal, Transaction } from "./types/api.js";
 
@@ -145,5 +145,22 @@ describe("Lightyear gains proceeds are compared as spelled (Astra EV4 B4 P5)", (
     const header = "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)";
     const csv = (proceeds: string, profit: string) => `${header}\n10/11/2025 08:51:32,AAPL,Apple,US0378331005,United States,equity,0,1000,100000,${proceeds},${profit}\n`;
     expect(exactEuroAmount(parseCapitalGains(csv("120000.00000001", "20000.00000001"))[0]!.proceeds_eur)).toEqual({ units: 12_000_000_000_001n, scale: 8 });
+  });
+});
+
+describe("a sell's EUR consideration is added exactly (Astra EV4)", () => {
+  // EUR 10 received + FX fee 0.001 + a USD 0.02 trade fee at 1:1. The float sum is 10.020999999999999, which lies
+  // beyond the inclusive EUR 0.02 bound from gains proceeds 10.041; the exact consideration 10.021 is at it.
+  const trade = { ccy: "USD", eur_amount: 10, fx_fee_eur: 0.001, fee_eur: 0.02, fx_rate: 1, fx_orientation: "eur_per_foreign" } as unknown as InvestmentTrade;
+
+  it("is 10.021, inside the bound from 10.041", () => {
+    expect(10 + 0.001 + 0.02).not.toBe(10.021);
+    expect(sellConsiderationEur(trade)).toBe(10.021);
+    expect(withinProceedsTolerance(sellConsiderationEur(trade), 10.041)).toBe(true);
+    expect(withinProceedsTolerance(10 + 0.001 + 0.02, 10.041)).toBe(false);
+  });
+
+  it("is NaN when an addend cannot be read exactly", () => {
+    expect(sellConsiderationEur({ ...trade, eur_amount: 1e15 })).toBeNaN();
   });
 });

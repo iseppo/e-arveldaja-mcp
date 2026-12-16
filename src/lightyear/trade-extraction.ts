@@ -19,6 +19,7 @@ import {
 } from "./fx.js";
 import type { EcbRateRecord } from "../fx/ecb-rates.js";
 import { roundMoney } from "../money.js";
+import { exactAmountToNumber, exactEuroAmount, sumExactAmounts } from "../money-cents.js";
 import type { PoolPairing } from "./pool-statement.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
@@ -118,11 +119,14 @@ export function tradeFeeInEur(trade: {
  * EUR sell `eur_amount` is the gross, which IS the consideration; for an FX sell
  * it is the euros that arrived, already net of the trade fee and the FX fee, so
  * both are added back (an unresolved trade fee counts as zero here and is
- * flagged separately by `trade_fee_unresolved`).
+ * flagged separately by `trade_fee_unresolved`). The three are added exactly as spelled
+ * (Astra EV4): EUR 10 + 0.001 + 0.02 is 10.021, never the float 10.020999999999999 that a
+ * proceeds bound would then decide on. NaN when one is not finite or beyond the cent range.
  */
 export function sellConsiderationEur(trade: InvestmentTrade): number {
   if (normalizedCurrency(trade.ccy) === "EUR") return trade.eur_amount;
-  return trade.eur_amount + trade.fx_fee_eur + (tradeFeeInEur(trade) ?? 0);
+  const sum = sumExactAmounts([trade.eur_amount, trade.fx_fee_eur, tradeFeeInEur(trade) ?? 0].map(exactEuroAmount));
+  return sum ? exactAmountToNumber(sum) : Number.NaN;
 }
 
 export type TradeIntrinsicReadiness =
