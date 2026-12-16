@@ -8,7 +8,7 @@ import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { CamtImportFullPayload } from "../camt/presenter.js";
 import type { CamtSkippedRow } from "../camt/types.js";
 import type { ProcessCamt053Payload } from "../tools/camt-import.js";
-import { booked, deletedMirror, draft, MovementGolden, type RowDeclaration } from "../__fixtures__/scenario-movements.js";
+import { booked, checkerMutants, deletedMirror, draft, MovementGolden, type RowDeclaration } from "../__fixtures__/scenario-movements.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -222,5 +222,10 @@ describe("acknowledged_transfer_legs", () => {
     expect(world.ledger.liveTransactions().length).toBe(before);
     await run.finish();
     expect(run.violations).toEqual([]);
+    // Astra EV2 MINOR: the unused acknowledgement names no row; it is kept as evidence of the leg whose movement
+    // identity it carries, and finish() above required its mutants (journal moved, element dropped) to be killed.
+    const standalone = checkerMutants(run.recording()).map(mutant => mutant.name).filter(name => /result\.unused_transfer_leg_acknowledgements\.0/.test(name));
+    expect(standalone.some(name => /\.journal_id: 50001 → 50002$/.test(name))).toBe(true);
+    expect(standalone.some(name => /unused_transfer_leg_acknowledgements\.0: dropped$/.test(name))).toBe(true);
   });
 });
