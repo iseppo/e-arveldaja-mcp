@@ -15,7 +15,7 @@
  * route and evidence-source swaps also run through runEntry on a synthetic
  * corpus in each position (recording, capture, replay).
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -27,6 +27,7 @@ import { ROUTE_IDS, ROUTES, validateRoute, type ReplayRoute, type RouteId } from
 import { matchesPattern, patternOf } from "../scripts/replay/schema-walk.js";
 import { runEntry } from "../scripts/replay/run.js";
 import type { ReplaySession } from "../scripts/replay/session.js";
+import type { AcceptancePins } from "../scripts/replay/corpus.js";
 
 type Path = Array<string | number>;
 type Mutant = {
@@ -345,6 +346,98 @@ describe("route and evidence-source swaps through runEntry (synthetic corpus)", 
       expect(missing.output).toMatch(/case: recorded evidence missing/);
       setCase({ counts: { ...ownCounts, create: ownCounts.create + 1 } });
       expect((await run()).output).toMatch(/case: replay differs from recorded counts/);
+    } finally {
+      log.mockRestore();
+    }
+  }, 120_000);
+});
+
+// --- recorded evidence pins under --acceptance (competing answers, source aliases) ----
+
+describe("recorded evidence pins under --acceptance (synthetic corpus)", () => {
+  const savedFetch = globalThis.fetch;
+  const savedCwd = process.cwd();
+  const dirs: string[] = [];
+  afterEach(() => {
+    globalThis.fetch = savedFetch;
+    process.chdir(savedCwd);
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** The first generated non-exempt single-number mutant of `payload` (a one-fact change). */
+  function changedAnswer(route: ReplayRoute, payload: unknown): unknown {
+    const valid = validateRoute(route, payload);
+    if (!valid.ok) throw new Error(`${route.id}: base fixture fails its route`);
+    const found = mutants(valid.payload, new Map()).find(mutant => mutant.op === "number +1" && !exemptTargets(route, mutant, valid.payload));
+    if (!found) throw new Error(`${route.id}: no numeric leaf to change`);
+    return found.payload;
+  }
+
+  it.each(ROUTE_IDS)("%s: each envelope holds one answer; a recording is never the capture; a change to either answer fails", async id => {
+    const route = ROUTES[id];
+    const own = toolRuns.find(fixture => fixture.route === id)!.payload;
+    const changed = changedAnswer(route, own);
+    const corpus = mkdtempSync(join(tmpdir(), "replay-pins-"));
+    dirs.push(corpus);
+    const entry = join(corpus, "acme", "2026-12-15");
+    mkdirSync(join(entry, "captured"), { recursive: true });
+    const write = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value));
+    write(join(entry, "snapshot.json"), SNAPSHOT);
+    write(join(entry, "meta.json"), META);
+    const capturePath = join(entry, "captured", "case.json");
+    const recordedFile = join(corpus, "recorded.json");
+    const setCase = (file: string) =>
+      write(join(entry, "cases.json"), { company: "acme", cases: [{ id: "case", tool: route.tool, args: caseArgs(route), recorded: { source: "synthetic", file } }] });
+    const pins: AcceptancePins = { required_companies: ["acme"], cases: { acme: { case: { evidence: "payload" } } } };
+    const startSession = async (): Promise<ReplaySession> => ({ call: async () => ({ isError: false, payload: own }), close: async () => undefined });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const run = async () => {
+      log.mockClear();
+      const code = await runEntry(entry, { rows: false, write: false, descriptions: false, acceptance: true }, { startSession, pins });
+      return { code, output: log.mock.calls.flat().join("\n") };
+    };
+    try {
+      write(capturePath, { isError: false, payload: own });
+      write(recordedFile, { isError: false, result: own });
+      setCase(recordedFile);
+      expect((await run()).code, "a separate identical recording passes").toBe(0);
+
+      // Competing answers: both keys (each answer changed independently, or neither) and no key, in each position.
+      const envelopes: Array<[string, Record<string, unknown>]> = [
+        ["both keys, equal answers", { result: own, payload: own }],
+        ["both keys, result changed", { result: changed, payload: own }],
+        ["both keys, payload changed", { result: own, payload: changed }],
+        ["no answer key", {}],
+      ];
+      for (const [position, path] of [["recording", recordedFile], ["capture", capturePath]] as const) {
+        for (const [label, envelope] of envelopes) {
+          write(path, { isError: false, ...envelope });
+          const { code, output } = await run();
+          expect(code, `${position}: ${label}`).toBe(1);
+          expect(output, `${position}: ${label}`).toMatch(/exactly one answer key is required/);
+        }
+        write(path, { isError: false, [position === "recording" ? "result" : "payload"]: changed });
+        expect((await run()).code, `${position}: single changed answer`).toBe(1);
+        write(path, { isError: false, [position === "recording" ? "result" : "payload"]: own });
+      }
+      expect((await run()).code).toBe(0);
+
+      // Source aliases: the recording path resolves to the capture (direct, symlink, '..', hard link);
+      // the stale recording elsewhere holds a changed answer that must not be the one compared.
+      write(recordedFile, { isError: false, result: changed });
+      const symlink = join(corpus, "alias-link.json");
+      symlinkSync(capturePath, symlink);
+      const hardlink = join(corpus, "alias-hard.json");
+      linkSync(capturePath, hardlink);
+      const dotted = join(entry, "captured", "..", "captured", "case.json");
+      for (const [label, file] of [["direct", capturePath], ["symlink", symlink], ["dot segments", dotted], ["hard link", hardlink]] as const) {
+        setCase(file);
+        const { code, output } = await run();
+        expect(code, label).toBe(1);
+        expect(output, label).toMatch(/recorded evidence resolves to the capture itself/);
+      }
+      setCase(recordedFile);
+      expect((await run()).code, "the changed recording itself fails").toBe(1);
     } finally {
       log.mockRestore();
     }

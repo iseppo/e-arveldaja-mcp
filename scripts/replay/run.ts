@@ -36,8 +36,11 @@
  * an unknown key or a count that disagrees with its rows fails), or is a tool
  * error (an error is failed
  * evidence, never a match; expected-error behaviour belongs in unit tests, not
- * in replay cases); the replay differs from the capture or from the recorded
- * evidence; a case's `recorded` declares both or neither of file and counts;
+ * in replay cases); a saved envelope (capture or recording) holds both or
+ * neither of the answer keys `payload` and `result`; a recording resolves to
+ * the case's capture (same real path or inode); the replay differs from the
+ * capture or from the recorded evidence; a case's `recorded` declares both or
+ * neither of file and counts;
  * captured/ or a declared recorded file is missing; a GET missed the
  * snapshot; the capture saw a response change; a non-GET other than the
  * server's own EMTA identity lookup was refused during capture (meta.json) or
@@ -67,7 +70,7 @@ import { comparePayloads } from "./compare.js";
 import { routeFor, validateRoute, type ReplayRoute } from "./routes.js";
 import {
   acceptancePins, acceptanceProblems, assertCaseIds, assertWritableOutputs, corpusEntries, corpusRoot, entriesWithoutSnapshot, entryRoot, readJson,
-  requiredCompanies, resolveArgs, type AcceptancePins,
+  requiredCompanies, resolveArgs, sameFile, type AcceptancePins,
   snapshotDescriptions, writePrivateJson,
   type CaptureMeta, type CasesFile, type Label, type ReplayCase,
 } from "./corpus.js";
@@ -155,8 +158,13 @@ export async function savedAnswer(replayCase: ReplayCase, path: string): Promise
   if (!existsSync(path)) return "missing";
   const { desandboxAllStrings } = await import("../../src/external-text-renderer.js");
   const saved = desandboxAllStrings(readJson<{ isError?: boolean; result?: unknown; payload?: unknown }>(path));
-  const payload = "payload" in saved ? saved.payload : saved.result;
   if (saved.isError === true) return "is a tool error result (failed evidence)";
+  // Exactly one answer key: with both, one answer would be read and the other never checked.
+  const answerKeys = (["payload", "result"] as const).filter(key => key in saved);
+  if (answerKeys.length !== 1) {
+    return `envelope holds ${answerKeys.length ? "both payload and result" : "neither payload nor result"} (exactly one answer key is required)`;
+  }
+  const payload = saved[answerKeys[0]!];
   const route = caseRoute(replayCase);
   const valid = validateRoute(route, payload);
   if (!valid.ok) return `shape: ${valid.problems.join("; ")}`;
@@ -261,7 +269,12 @@ export async function runEntry(entry: string, options: Options, deps: RunDepende
       if (evidence !== undefined && declared.length !== 1) {
         failures.push(`${replayCase.id}: recorded evidence declares ${declared.length ? "both file and counts" : "neither file nor counts"} (exactly one is required)`);
       }
-      if (evidence?.file !== undefined) {
+      const capturePath = join(entry, "captured", `${replayCase.id}.json`);
+      if (evidence?.file !== undefined && sameFile(evidence.file, capturePath)) {
+        // A recording is an earlier live run: one that is the capture compares the capture with itself.
+        kind = "rows";
+        failures.push(`${replayCase.id}: recorded evidence resolves to the capture itself (a recording must be a separate earlier live run)`);
+      } else if (evidence?.file !== undefined) {
         kind = "rows";
         const saved = await savedAnswer(replayCase, evidence.file);
         if (typeof saved === "string") failures.push(`${replayCase.id}: recorded evidence ${saved}`);

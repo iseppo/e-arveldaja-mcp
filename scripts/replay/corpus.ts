@@ -196,6 +196,17 @@ export function assertWritableOutputs(root: string, outputs: readonly string[]):
   }
 }
 
+/**
+ * Whether two paths name the same file: the same real path (links, `..`) or
+ * the same device and inode (a hard link). False when either is missing.
+ */
+export function sameFile(a: string, b: string): boolean {
+  if (!existsSync(a) || !existsSync(b)) return false;
+  if (realpathSync(a) === realpathSync(b)) return true;
+  const [left, right] = [statSync(a), statSync(b)];
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
 /** The corpus root of an entry `<root>/<company>/<date>`. */
 export function entryRoot(entry: string): string {
   return dirname(dirname(resolve(entry)));
