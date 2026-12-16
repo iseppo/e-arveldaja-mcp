@@ -581,6 +581,16 @@ export function renderWiseImportFull(data: WiseImportRenderData): { content: Arr
           },
         }]
       : [],
+    // Astra high B3: an uncertain write is never "done": the owner checks it before any new plan.
+    ...(executionErrors.some(entry => entry.outcome_unknown === true) ? {
+      fallback_actions: [{
+        kind: "review_item" as const,
+        label: "Check the uncertain Wise write before any new plan",
+        why: "An API call of this import may or may not have been applied (outcome_unknown in errors). The import stopped there.",
+        recommendation: "Check the named transaction and the journals in e-arveldaja. Later previews in this session hold that Wise row (wise_write_outcome_pending) until e-arveldaja lists the transaction or shows it deleted. Never retry the write by hand.",
+        approval_required: false,
+      }],
+    } : {}),
   });
   // matched_client_name is a stored client name, which receipt OCR can have
   // auto-created: sandbox it like the other counterparty text.

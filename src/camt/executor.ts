@@ -15,7 +15,7 @@ import { decodeApiResponseCritical } from "../api/critical-codecs.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { checkStatementClosingBalance } from "../statement-balance-check.js";
 import { EurValuationError } from "../account-postings.js";
-import { HttpError, isNotFoundHttpError } from "../http-client.js";
+import { HttpError } from "../http-client.js";
 import { roundMoney } from "../money.js";
 import { CROSS_SOURCE_BALANCE_GATE, dayHoldFor, isCrossSourceSituation } from "./day-reconciliation.js";
 import { appendStatementBalance, getStatementBalanceIdentityWarning, readStatementBalances } from "../statement-balance-store.js";
@@ -82,7 +82,7 @@ import {
   LHV_CURRENCY_MISMATCH,
   lhvBookedRowMismatches,
 } from "./projection.js";
-import { pendingCamtWriteDays, recordPendingCamtWrite, resolvePendingCamtWrite, unlistedPendingCamtWriteIds } from "./pending-writes.js";
+import { pendingCamtWriteDays, recordPendingCamtWrite, resolveRemovedPendingWrites } from "./pending-writes.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import {
   camtPossibleDuplicateRow,
@@ -492,29 +492,6 @@ function camtPendingKey(api: ApiContext, statementIban: string | undefined): str
   return iban
     ? `iban\0${String(api.journals.apiBaseUrl ?? "")}\0${iban}`
     : `connection\0${String(api.journals.connectionFingerprint ?? "")}`;
-}
-
-/**
- * §3.10: a pending write whose created row the list does not show is resolved
- * when a live read of its id shows it deleted or VOID, or not found (the owner
- * removed it). Any other answer or error keeps it pending.
- */
-async function resolveRemovedPendingWrites(
-  api: ApiContext,
-  key: string,
-  dimension: number,
-  ledger: readonly Transaction[],
-  options: { readonly excludeRun?: object } = {},
-): Promise<void> {
-  for (const id of unlistedPendingCamtWriteIds(key, dimension, ledger, options)) {
-    try {
-      api.transactions.invalidateItemCache(id);
-      const row = await api.transactions.get(id);
-      if (row.is_deleted === true || row.status === "VOID") resolvePendingCamtWrite(key, dimension, id);
-    } catch (error) {
-      if (isNotFoundHttpError(error)) resolvePendingCamtWrite(key, dimension, id);
-    }
-  }
 }
 
 /**
