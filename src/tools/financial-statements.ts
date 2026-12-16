@@ -1,3 +1,4 @@
+import { eurosWithinTolerance } from "../money-cents.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { takeLhvMcpTip } from "../lhv/lhv-tip.js";
 import { z } from "zod";
@@ -216,7 +217,7 @@ export async function computeBalanceSheetReport(
   const totalEquityWithCurrentYearPL = totalEquity + currentYearPL;
 
   const warnings: string[] = [];
-  if (Math.abs(currentYearPL) > 0.01) {
+  if (!eurosWithinTolerance(totalRevenue, totalExpenses, 1)) {
     warnings.push(
       `Open P&L accounts show ${roundMoney(currentYearPL)} EUR net profit, summed over every period not yet closed into equity (not only the current financial year). ` +
       `This amount is included in equity for the balance check and should normally be closed into equity at year-end.`
@@ -239,7 +240,7 @@ export async function computeBalanceSheetReport(
     check: {
       assets: roundMoney(totalAssets),
       liabilities_plus_equity: roundMoney(totalLiabilities + totalEquityWithCurrentYearPL),
-      balanced: Math.abs(totalAssets - totalLiabilities - totalEquityWithCurrentYearPL) < 0.01,
+      balanced: eurosWithinTolerance(totalAssets, totalLiabilities + totalEquityWithCurrentYearPL, 0),
     },
     warnings: withOpeningBalanceJournalStatus(warnings, opening, undefined, date),
   };

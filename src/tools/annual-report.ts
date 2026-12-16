@@ -1,3 +1,4 @@
+import { eurosWithinTolerance } from "../money-cents.js";
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -618,11 +619,11 @@ function resolveResultEntries(
 ): Journal[] {
   const onDate = [...existing.result, ...existing.legacy];
   if (onDate.length === 0) return [];
-  if (Math.abs(netCredit(onDate, ids.currentYearProfit) - netProfit) < 0.01) return onDate;
+  if (eurosWithinTolerance(netCredit(onDate, ids.currentYearProfit), netProfit, 0)) return onDate;
   const inPeriod = allJournals.filter((journal) => !journal.is_deleted && !isOpeningBalanceJournal(journal) &&
     !onDate.includes(journal) && journal.effective_date >= period.from && journal.effective_date < period.to &&
     !isNumberedForOtherYear(journal, year) && isResultEntryShape(journal, ids));
-  if (inPeriod.length > 0 && Math.abs(netCredit([...onDate, ...inPeriod], ids.currentYearProfit) - netProfit) < 0.01) {
+  if (inPeriod.length > 0 && eurosWithinTolerance(netCredit([...onDate, ...inPeriod], ids.currentYearProfit), netProfit, 0)) {
     return [...onDate, ...inPeriod];
   }
   return onDate;
@@ -677,7 +678,7 @@ function buildCalculatedResultWarnings(
   }
   if (resultEntries.length > 0) {
     const booked = netCredit(resultEntries, ids.currentYearProfit);
-    if (Math.abs(booked - netProfit) >= 0.01) {
+    if (!eurosWithinTolerance(booked, netProfit, 0)) {
       warnings.push(
         `The ${year} year-end result entry (journal ${resultEntries.map((journal) => journal.id).join(", ")}) books ${booked} EUR to ` +
         `${ids.currentYearProfit}, but the ${year} result is ${netProfit} EUR. Revenue/expense postings may have changed after the close — ` +
@@ -926,7 +927,7 @@ async function analyzeYearEndClose(
   const malformedResultJournals = existing.result.filter((journal) => !isResultEntryShape(journal, ids));
   // A misdated entry is a mismatch too, but its amount warning is suppressed
   // when only the date is wrong: the date warning below names the problem.
-  const resultAmountOrShapeWrong = Math.abs(bookedResult - netProfit) >= 0.01 || malformedResultJournals.length > 0;
+  const resultAmountOrShapeWrong = !eurosWithinTolerance(bookedResult, netProfit, 0) || malformedResultJournals.length > 0;
   const resultEntryMismatch = resultEntryBooked && (resultAmountOrShapeWrong || existing.misdatedResult.length > 0);
   for (const journal of existing.misdatedResult) {
     const reason = `Journal ${journal.id} carries ${yearEndResultDocumentNumber(year)} but is dated ${journal.effective_date} instead of ${to}.`;
@@ -935,7 +936,7 @@ async function analyzeYearEndClose(
   }
   // What entry A put (or will put) on 2970 is what entry B must move on.
   const expectedTransfer = resultEntryBooked ? bookedResult : netProfit;
-  const matchesExpected = (amount: number) => Math.abs(amount - expectedTransfer) < 0.01;
+  const matchesExpected = (amount: number) => eurosWithinTolerance(amount, expectedTransfer, 0);
 
   // Same reconciliation generate_annual_report_data uses: 2970 + open P&L
   // (9000 included) at year-end minus this year's result is what earlier years
@@ -962,7 +963,7 @@ async function analyzeYearEndClose(
   // never subtracted, so there is nothing to add back.
   const isEarlierYearsLateTransfer = (journal: Journal) => {
     const residualWithout = roundMoney(priorYearResidual + (journal.registered ? netDebit([journal], ids.currentYearProfit) : 0));
-    return Math.abs(residualWithout) >= 0.01 && Math.abs(netDebit([journal], ids.currentYearProfit) - residualWithout) < 0.01;
+    return Math.abs(residualWithout) >= 0.01 && eurosWithinTolerance(netDebit([journal], ids.currentYearProfit), residualWithout, 0);
   };
   const sameYearEndAmbiguous: Journal[] = [];
   const offDateCandidates = allJournals.filter((journal) => {
@@ -992,7 +993,7 @@ async function analyzeYearEndClose(
   // Its YEC-RETAINED-YYYY number already says which year it belongs to.
   const offDateAmbiguous = sameYearEndAmbiguous.length > 0 || offDateMatches.length > 1 || (offDateMatches.length === 1 &&
     offDateMatches[0]!.document_number !== transferDocumentNumber && Math.abs(priorYearResidual) >= 0.01 &&
-    Math.abs(netDebit(offDateMatches, ids.currentYearProfit) - priorYearResidual) < 0.01);
+    eurosWithinTolerance(netDebit(offDateMatches, ids.currentYearProfit), priorYearResidual, 0));
   const describeJournals = (journals: Journal[]) =>
     journals.map((journal) => `${journal.id} (${journal.effective_date}: ${netDebit([journal], ids.currentYearProfit)} EUR)`).join(", ");
 

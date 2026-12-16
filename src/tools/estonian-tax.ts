@@ -12,7 +12,7 @@ import { recordOwnerReceipt, reserveOwnerReceipt, releaseRejectedOwnerReceipt } 
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import { computeAllBalances, sumCategory, type AccountBalance } from "./financial-statements.js";
 import { roundMoney, roundMoneyExact } from "../money.js";
-import { toCents } from "../money-cents.js";
+import { eurosWithinTolerance, toCents } from "../money-cents.js";
 import { create, readOnly } from "../annotations.js";
 import {
   computeRepresentationCostLimit,
@@ -387,7 +387,7 @@ export async function computeOwnerExpenseJournalProjection(
     ? "none"
     : vat_deduction_mode
       ?? (deductible_vat_amount !== undefined
-        ? (Math.abs(deductible_vat_amount - grossVat) < 0.01 ? "full" : "partial")
+        ? (eurosWithinTolerance(deductible_vat_amount, grossVat, 0) ? "full" : "partial")
         : configuredMode ?? "full");
 
   if (vatRegistered && grossVat > 0 && requiresReview && vat_deduction_mode === undefined && deductible_vat_amount === undefined && configuredMode === undefined) {
@@ -1453,7 +1453,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         const balanceSheetEquity = roundMoney(sumCategory(byCategory("Omakapital"), "C") +
           sumCategory(byCategory("Tulud"), "C") - sumCategory(byCategory("Kulud"), "D"));
         const assetsMinusLiabilities = roundMoney(totalAssets - totalLiabilities);
-        const ledgerImbalance = Math.abs(assetsMinusLiabilities - balanceSheetEquity) > 0.05;
+        const ledgerImbalance = !eurosWithinTolerance(assetsMinusLiabilities, balanceSheetEquity, 5);
         if (ledgerImbalance) {
           warnings.push(
             `Ledger imbalance: Assets − Liabilities (${assetsMinusLiabilities} EUR) ` +
