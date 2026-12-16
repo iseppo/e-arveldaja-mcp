@@ -336,7 +336,7 @@ export const CONSTANT_BOUNDARIES = {
   // money tolerances
   ecb_invoice_rate_match: {
     module: "fx/invoice-rate-check.ts", constant: "ECB_RATE_RELATIVE_TOLERANCE", value: 0.005, unit: "ratio", inputStep: 0.0001,
-    site: "relative <= ECB_RATE_RELATIVE_TOLERANCE",
+    site: "withinRelativeTolerance(rate, outcome.rate.rate, ECB_RATE_RELATIVE_TOLERANCE)",
     decision: "foreign purchase invoice ECB check: a currency_rate within 0.5 % of the ECB rate of its date matches, else it deviates (a hold note with a proposed correction)",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one invoice rate against one ECB rate: there is no candidate group; the input is the rate in 0.0001 steps",
@@ -907,11 +907,15 @@ const SRC_ROOT = new URL("../", import.meta.url);
 
 /** The module source with its site rewritten, and its relative imports pointed at the real modules. */
 export function rewrittenModuleSource(boundary: ConstantBoundary, move: "widen" | "narrow"): string {
-  const source = readFileSync(new URL(boundary.module, SRC_ROOT), "utf8");
-  if (source.split(boundary.site).length !== 2) throw new Error(`${boundary.module}: the site "${boundary.site}" must occur exactly once`);
-  const moved = movedSite(boundary, move);
-  const directory = new URL(".", new URL(boundary.module, SRC_ROOT));
-  return source.replace(boundary.site, moved)
+  return replacedModuleSource(boundary.module, boundary.site, movedSite(boundary, move));
+}
+
+/** `module`'s source with `site` (which must occur exactly once) replaced, relative imports pointed at the real modules. */
+function replacedModuleSource(module: string, site: string, replacement: string): string {
+  const source = readFileSync(new URL(module, SRC_ROOT), "utf8");
+  if (source.split(site).length !== 2) throw new Error(`${module}: the site "${site}" must occur exactly once`);
+  const directory = new URL(".", new URL(module, SRC_ROOT));
+  return source.replace(site, () => replacement)
     .replace(/((?:from|import)\s*\(?\s*)"(\.{1,2}\/[^"]+)\.js"/g, (_, prefix: string, relative: string) =>
       `${prefix}"${new URL(`${relative}.ts`, directory).pathname}"`);
 }
@@ -921,6 +925,16 @@ async function loadModule<M>(boundary: ConstantBoundary, move?: "widen" | "narro
   // A fresh file per load (os.tmpdir() is the test file's own temp root), so no module cache is shared.
   const file = join(mkdtempSync(join(tmpdir(), "boundary-mutant-")), `${move}-${boundary.module.replace(/\W+/g, "-")}.ts`);
   writeFileSync(file, rewrittenModuleSource(boundary, move));
+  return await import(pathToFileURL(file).href) as M;
+}
+
+/**
+ * A fresh copy of `module` (under src/) with `site` replaced: the mutation check of a fix, e.g. the
+ * comparison put back the way it was before, so a test can show its cases tell the two apart.
+ */
+export async function loadMutant<M>(module: string, site: string, replacement: string): Promise<M> {
+  const file = join(mkdtempSync(join(tmpdir(), "boundary-mutant-")), `revert-${module.replace(/\W+/g, "-")}.ts`);
+  writeFileSync(file, replacedModuleSource(module, site, replacement));
   return await import(pathToFileURL(file).href) as M;
 }
 

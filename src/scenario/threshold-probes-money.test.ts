@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assertConstantBoundary, edgeProbes } from "../__fixtures__/boundary-mutation.js";
+import { assertConstantBoundary, edgeProbes, loadMutant } from "../__fixtures__/boundary-mutation.js";
 import { wiseEcbDeps, wiseEcbFetch } from "../__fixtures__/wise-ecb.js";
 import { BASE_LINES, buildCase } from "../__fixtures__/document-reading/invoice.js";
 import type { PurchaseInvoice, Transaction } from "../types/api.js";
@@ -239,14 +239,40 @@ describe("EV3 receipt ledger EUR 0.01 tolerance", () => {
   });
 });
 
-// Production defects the EV3 probes revealed. Reported, not fixed (no production change in this
-// work): each test pins today's behaviour so a fix shows up as a deliberate test change.
-describe("EV3 reported defects (float comparisons at an inclusive bound)", () => {
-  it("DEFECT EV3-ECB-EDGE: a rate exactly 0.5 % off the ECB rate deviates, although the bound is inclusive (<=)", async () => {
+// Defects the EV3 probes revealed, fixed on the owner's decision (2026-12-16): the bounds are
+// decided exactly (scaled integers), so a value exactly at an inclusive bound is inside for every amount.
+describe("EV3 fixed float edges at inclusive bounds", () => {
+  it("EV3-ECB-EDGE: a rate exactly 0.5 % off the ECB rate matches on both sides; one unit of the rate's precision further deviates", async () => {
     const real = await import("../fx/invoice-rate-check.js");
-    // |1.25625 − 1.25| / 1.25 evaluates to 0.005000000000000071 > 0.005.
-    expect(await ecbDecision(real, 1.25625)).toEqual({ status: "deviates" });
-    expect(await ecbDecision(real, 1.24375)).toEqual({ status: "deviates" });
+    for (const rate of [1.25625, 1.24375]) expect(await ecbDecision(real, rate)).toEqual({ status: "matches" });
+    for (const rate of [1.25626, 1.24374, 1.256251, 1.243749]) expect(await ecbDecision(real, rate)).toEqual({ status: "deviates" });
+  });
+
+  it("EV3-ECB-EDGE: the exact bound holds for every ECB rate and rate precision (4 to 6 decimals)", async () => {
+    const real = await import("../fx/invoice-rate-check.js");
+    const decide = async (ecb: string, rate: number) => (await real.checkInvoiceEcbRate({ currency: "USD", currency_rate: rate, date: "2026-11-04", gross_price: 100, net_price: 100 },
+      wiseEcbDeps(wiseEcbFetch({ USD: ecb }))))?.status;
+    const wrong: string[] = [];
+    // ECB rates 0.5000..2.4950 in 0.0050 steps × 3 precisions: the bound ±0.5 % is a 6-decimal number for a 4-decimal ECB rate.
+    for (let i = 0; i < 400; i++) {
+      const ecbUnits = 5000 + i * 50; // ECB rate in 0.0001 units
+      const ecb = (ecbUnits / 10_000).toFixed(4);
+      const bound = ecbUnits * 50; // 0.5 % of the ECB rate in 1e-8 units
+      for (const sign of [1, -1]) {
+        const atBound = (ecbUnits * 10_000 + sign * bound) / 1e8;
+        const past = (ecbUnits * 10_000 + sign * (bound + 1)) / 1e8;
+        if (await decide(ecb, atBound) !== "matches") wrong.push(`${ecb} ${atBound}`);
+        if (await decide(ecb, past) !== "deviates") wrong.push(`${ecb} ${past}`);
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it("EV3-ECB-EDGE: the cases kill the float comparison it replaced", async () => {
+    const reverted = await loadMutant<InvoiceRateCheck>("fx/invoice-rate-check.ts",
+      "withinRelativeTolerance(rate, outcome.rate.rate, ECB_RATE_RELATIVE_TOLERANCE)", "relative <= ECB_RATE_RELATIVE_TOLERANCE");
+    expect(await ecbDecision(reverted, 1.25625)).toEqual({ status: "deviates" });
+    expect(await ecbDecision(reverted, 1.24375)).toEqual({ status: "deviates" });
   });
 
   it("DEFECT EV3-RECEIPT-LEDGER-CENT: a bank leg one cent off is a mismatch for many amounts, although the tolerance is EUR 0.01", async () => {

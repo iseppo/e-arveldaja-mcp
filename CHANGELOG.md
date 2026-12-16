@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+**A foreign-currency invoice whose rate is exactly 0.5 % from the ECB rate is now accepted as matching ECB.** Before, such a rate (e.g. 1.25625 against ECB 1.25) was reported as differing from ECB because of a rounding artefact in the calculation. Details: `checkInvoiceEcbRate` (`src/fx/invoice-rate-check.ts`, used by the purchase-invoice ECB advisory and the reconciliation `fx_difference_review` note) decides |rate − ECB| ≤ 0.5 % × ECB exactly on the decimals the invoice rate and the published ECB string carry (scaled integers) instead of a float relative difference; the inclusive 0.5 % rule is unchanged, and one more unit of the rate's precision still deviates.
+
 **Two purchase invoices whose totals differ by exactly 2 cents are now always treated as possibly the same invoice.** Before, whether such a pair was flagged as a possible duplicate depended on the amounts themselves: 20.02 and 20.00 were flagged, but 1.02 and 1.00 were not. Details: `matchesPurchaseAmountDate` (`src/documents/duplicate-evidence.ts`, used by `detect_duplicate_purchase_invoice`, the document duplicate scan and the receipt batch sibling check) compares the gross difference in integer cents against the €0.02 `purchase_invoice_same_amount_gross` tolerance instead of a raw float difference; a non-finite gross on either side never matches.
 
 ## [0.52.1] - 2026-12-15
