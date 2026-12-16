@@ -12,7 +12,7 @@ import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
 import { addDays, COMPANY, createWorld, LHV_A, WISE, wiseId, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { WiseImportFullPayload } from "../wise/presenter.js";
-import { booked, diffOutcome, diffSummaries, movement, movementOutcome, MovementGolden, summarizeMovements, type ScenarioRecording } from "../__fixtures__/scenario-movements.js";
+import { booked, checkerMutants, diffOutcome, diffSummaries, movement, movementOutcome, MovementGolden, summarizeMovements, survivingMutants, type ScenarioRecording } from "../__fixtures__/scenario-movements.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -122,14 +122,21 @@ describe("G1 owner exit: acknowledged_journal_holds books the held transfer once
   });
 });
 
-describe("G1 owner exit with an all-digit Wise reference: one changed digit of ref_number shows (Astra EV3 E2)", () => {
-  // The reference is capped to 20 digits in ref_number and kept whole in the description. Before, any 16+ hex-digit
-  // run was named as an ordinal digest, so a changed last digit of ref_number alone left both comparisons empty.
-  const REFERENCE = "123456789012345678901234";
-  it.each([["journal" as const, 400], ["manual-wise-row" as const, 200]])("%s, LHV → Wise Mon+5", async (kind, amount) => {
-    const label = `exit ${kind} digit reference`;
+describe("G1 owner exit with an all-digit Wise reference: one changed digit of ref_number shows (Astra EV3 E2, EV4 E2)", () => {
+  // The reference is capped to 20 characters in ref_number and kept whole in the description. Before, any 16+ hex-digit
+  // run was named as an ordinal digest, so a changed last digit of ref_number alone left both comparisons empty; then
+  // (EV4) a reference starting `s=` still was, read as a marker signature.
+  const DIGITS = "123456789012345678901234";
+  it.each([
+    ["journal" as const, 400, "", "7"],
+    ["manual-wise-row" as const, 200, "", "7"],
+    ["journal" as const, 400, "s=", "5"],
+    ["manual-wise-row" as const, 200, "s=", "5"],
+  ])("%s (EUR %s), LHV → Wise Mon+5, reference prefix '%s'", async (kind, amount, prefix, lastDigit) => {
+    const reference = `${prefix}${DIGITS}`;
+    const label = `exit ${kind} ${prefix}digit reference`;
     const run = newRun(label);
-    const inc = await ownerExit(run, kind, REFERENCE);
+    const inc = await ownerExit(run, kind, reference);
     run.checkMovements();
     expect(run.violations).toEqual([]);
     const rec = run.recording();
@@ -138,10 +145,12 @@ describe("G1 owner exit with an all-digit Wise reference: one changed digit of r
     expect(posts).toHaveLength(1);
     const at = posts[0]!;
     const body = rec.mutations[at]!.body as Record<string, unknown>;
-    expect(body.ref_number).toBe("12345678901234567890");
-    expect(String(body.description)).toContain(REFERENCE);
-    // Only this POST's ref_number changes, last digit 0 → 7; the description keeps the whole reference.
-    const mutations = rec.mutations.map((mutation, index) => index === at ? { ...structuredClone(mutation), body: { ...body, ref_number: "12345678901234567897" } } : mutation);
+    const stored = reference.slice(0, 20);
+    expect(body.ref_number).toBe(stored);
+    expect(String(body.description)).toContain(reference);
+    // Only this POST's ref_number changes, its last digit; the description keeps the whole reference.
+    const changedReference = `${stored.slice(0, -1)}${lastDigit}`;
+    const mutations = rec.mutations.map((mutation, index) => index === at ? { ...structuredClone(mutation), body: { ...body, ref_number: changedReference } } : mutation);
     const mutated: ScenarioRecording = { ...rec, mutations };
     const stated = golden.expectedOutcome(label);
     expect(stated).toBeDefined();
@@ -152,9 +161,14 @@ describe("G1 owner exit with an all-digit Wise reference: one changed digit of r
     // The golden comparison names the changed reference literally; the declarations do not pin ref_number.
     const changed = diffOutcome(stated!, movementOutcome(mutated));
     expect(changed.length).toBeGreaterThan(0);
-    expect(changed.join("\n")).toContain("12345678901234567897");
+    expect(changed.join("\n")).toContain(changedReference);
     expect(diffSummaries(declared, summarizeMovements(mutated))).toEqual([]);
+    // The generated checker mutants, each compared as a new recording, include this change and kill it.
+    const lastDigitMutant = checkerMutants(rec).filter(mutant => mutant.name.includes(`"${stored}" → "${stored.slice(0, -1)}`));
+    expect(lastDigitMutant.length).toBeGreaterThan(0);
+    expect(survivingMutants(rec, stated!)).toEqual([]);
   });
+
 });
 
 describe("G1 recording route: journalized_transfer_ids records the held transfer, later imports skip it", () => {
