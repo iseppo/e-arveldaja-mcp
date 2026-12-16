@@ -13,7 +13,7 @@ import { normalizeCompanyName } from "../company-name.js";
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
-import { findAttachedInvoice, newAttachmentCheckBudget, verifyCurrentAttachment, type AttachedInvoice } from "./already-booked.js";
+import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, newAttachmentCheckBudget, SAME_GROSS_CANDIDATES, verifyCurrentAttachment, type AttachmentCheckOutcome } from "./already-booked.js";
 import { parseDocument } from "../document-parser.js";
 import {
   creationGatingSignalWarning,
@@ -364,8 +364,8 @@ interface ProcessSingleReceiptOptions {
   dryRun: boolean;
   consumedTransactionIds: Set<number>;
   previousResults: ReceiptBatchFileResult[];
-  /** #4(b): the invoice whose current attachment is exactly this file, if proven fresh. */
-  findAttached?: (snapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined, gross?: number, date?: string) => Promise<AttachedInvoice | undefined>;
+  /** #4(b): the invoice whose current attachment is exactly this file (proven fresh), or the invoices the check left unexamined. */
+  findAttached?: (snapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined, gross?: number, date?: string) => Promise<AttachmentCheckOutcome>;
   /** Mutation pass: the create command the reviewed plan approved for this file. */
   approvedCreate?: ApprovedCreateCommand;
   /** Mutation pass: the prepared rows + totals the reviewed plan approved for this file (preparedBookingOf). */
@@ -543,15 +543,34 @@ async function processSingleReceipt(
     // attachment is already booked: decided before supplier resolution and
     // before any write, in every mode.
     const attached = options.findAttached ? await options.findAttached(snapshot, extracted.invoice_number, extracted.total_gross, extracted.invoice_date) : undefined;
-    if (attached) {
+    if (attached?.kind === "attached") {
       return {
         file,
         classification,
         status: "already_attached",
         extracted,
         llm_fallback: llmFallback,
-        already_attached_to: attached,
-        notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${attached.invoice_id}; nothing created.`],
+        already_attached_to: attached.invoice,
+        notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${attached.invoice.invoice_id}; nothing created.`],
+      };
+    }
+    // An eligible invoice the check could not examine may already carry these
+    // bytes: unresolved, never "no match". Held in the dry run and at execute.
+    if (attached?.kind === "incomplete") {
+      const ids = attached.unexamined_invoice_ids;
+      return {
+        file,
+        classification,
+        status: "needs_review",
+        extracted,
+        llm_fallback: llmFallback,
+        attachment_check_unexamined_invoice_ids: ids,
+        notes: [...notes, `attachment_check_incomplete: the already-attached check could not compare this file with purchase invoice(s) ${ids.join(", ")} ` +
+          `(limits: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, ${SAME_GROSS_CANDIDATES} same-amount invoices per file` +
+          (attached.failed_invoice_ids.length > 0 ? `; download failed for ${attached.failed_invoice_ids.join(", ")}` : "") +
+          (attached.store_unreadable ? "; the recorded attachment digests could not be read" : "") +
+          "); nothing was created. " +
+          "Re-run the batch with fewer files, or open those invoices and compare their attachment with this file before booking it on its own."],
       };
     }
 
@@ -1172,7 +1191,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         executionMode: ReceiptBatchExecutionMode,
         dryRun: boolean,
         legacyExecuteCreate: boolean,
-        // #4: `backfill` only in the reviewed dry run; `approved` (mutation pass)
+        // #4: `backfill` in the dry run and its execute projection; `approved` (mutation pass)
         // = the execute projection's per-file results, which equal the plan.
         loopOptions: {
           backfill: boolean;
@@ -1336,7 +1355,9 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
       // effect. A changed bank dimension, date filter, execution effect, booking
       // rule, supplier/article/account/dimension, or live bank transaction all
       // change this fingerprint.
-      const projection = await runLoop("dry_run", true, false, { backfill: false });
+      // The projection repeats the dry run's backfill, so a file the dry run
+      // held because the check left an invoice unexamined is held here too.
+      const projection = await runLoop("dry_run", true, false, { backfill: true });
       const freshFingerprint = computeBatchFingerprint(projection, input, snapshot, bankTransactions, input.executionMode, context);
 
       let storedPlan;

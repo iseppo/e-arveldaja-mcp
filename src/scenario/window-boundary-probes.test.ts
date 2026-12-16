@@ -381,7 +381,7 @@ describe("S8 module-level boundary probes", () => {
       const invoice = purchase(5, 124, addDays("2026-03-10", gap));
       const hit = await findAttachedInvoice(invoicesApi([invoice], 5), [invoice], sha256OfBase64(RECEIPT), undefined,
         { backfill: true, budget: newAttachmentCheckBudget(), grossAndDate: { gross: 124, date: "2026-03-10" } });
-      return hit?.invoice_id ?? null;
+      return hit.kind === "attached" ? hit.invoice.invoice_id : null;
     });
     expect(await attached(7)()).toBe(5);
     expect(await attached(8)()).toBeNull();

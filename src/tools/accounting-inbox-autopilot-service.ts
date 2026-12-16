@@ -853,12 +853,16 @@ function summarizeAutopilotToolResult(
             .filter((id): id is number => typeof id === "number");
           const referencingJournalIds = (arrayAt(item, "referencing_journal_ids") ?? [])
             .filter((id): id is number => typeof id === "number");
+          const unexaminedInvoiceIds = (arrayAt(item, "attachment_check_unexamined_invoice_ids") ?? [])
+            .filter((id): id is number => typeof id === "number");
           const supplierResolution = recordAt(item, "supplier_resolution");
           const identityHoldReason = supplierResolution?.code === "own_company_identity_unavailable"
             ? stringAt(supplierResolution, "reason")
             : undefined;
           const duplicateSuffix = identityHoldReason !== undefined
             ? `: ${identityHoldReason}`
+            : unexaminedInvoiceIds.length > 0
+            ? `: purchase invoice(s) ${unexaminedInvoiceIds.join(", ")} could not be checked for this exact file; re-run with fewer files or compare their attachments`
             : referencingJournalIds.length > 0
             ? `: journal(s) ${referencingJournalIds.join(", ")} already reference its invoice number`
             : item.journal_reference_scan_unavailable === true

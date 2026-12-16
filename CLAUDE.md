@@ -655,8 +655,14 @@ legitimate identical payments are possible).
   bundle (connection-stamped, `src/connection-scoped-bundle-store.ts`; off in
   single-file rules mode). A record is a hint only: `receipt_batch` reports a
   file `already_attached` only after a fresh read of the invoice and a SHA-256
-  of its current `document_user` bytes (≤ 20 downloads per run, incl. a dry-run
-  backfill for invoices named by the receipt's number).
+  of its current `document_user` bytes (≤ 20 downloads per run, incl. a backfill
+  in the dry run and its execute projection for invoices named by the receipt's
+  number and up to 3 same-gross invoices within 7 days). An eligible invoice the
+  limits leave unexamined, or whose read/download fails (backfill or recorded
+  digest; the record is kept), holds the file
+  (`needs_review`, `attachment_check_incomplete`,
+  `attachment_check_unexamined_invoice_ids`), never "no match". An unreadable
+  digest store skips only the recorded hints; the backfill still runs.
 - **CAMT review acknowledgements**: an owner-approved "journal N books this
   statement row" check (`continue_accounting_workflow` prepare/execute on a
   `camt_journal_review` item) is stored in `camt-review-acknowledgements.json`
