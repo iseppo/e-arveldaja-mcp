@@ -152,6 +152,12 @@ export interface ReceiptBatchFileResult {
    * same-gross cap); the row is held as needs_review in the dry run and at execute (re-run with fewer files, or compare).
    */
   attachment_check_unexamined_invoice_ids?: number[];
+  /**
+   * Internal (not presented, not in the plan fingerprint), already_attached only: attached invoices near this file
+   * that no file of the run had examined when it matched, and the file's read-only supplier (Astra EV5B #2). A later
+   * sibling receipt is held on those still unresolved.
+   */
+  attachment_unresolved_sibling?: { invoice_ids: number[]; supplier_resolution?: SupplierResolution };
   /** Detail of `referencing_journal_ids`; document_number / title are raw journal text, wrapped at output. */
   referencing_journals?: Array<{
     journal_id: number;

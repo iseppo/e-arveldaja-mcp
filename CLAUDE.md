@@ -665,7 +665,11 @@ legitimate identical payments are possible).
   (`needs_review`, `attachment_check_incomplete`,
   `attachment_check_unexamined_invoice_ids`), never "no match". Such an invoice
   stays unresolved for the whole run, also when that receipt found its own
-  invoice: every receipt of a nearby gross (EUR 0.02,
+  invoice; so does, after a receipt matches an invoice, every other live
+  attached invoice near that receipt's gross and date (EUR 0.02, 7 days, any
+  supplier, any number) that no file of the run has examined, and the matched
+  receipt still counts in the sibling-duplicate search while one of them stays
+  unexamined (a later sibling is held naming them). Every receipt of a nearby gross (EUR 0.02,
   7 days, any supplier, AUTO numbers too) must examine it (uncapped, within the
   budget) or is held, and after the loop an earlier preview it could pair with
   is held too (file order never decides). An unreadable digest store skips only

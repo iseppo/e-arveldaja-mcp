@@ -131,7 +131,16 @@ async function checkCurrentAttachment(
  * unexamined, so the search is unresolved (never "no match"); the file is held.
  */
 export type AttachmentCheckOutcome =
-  | { kind: "attached"; invoice: AttachedInvoice }
+  | {
+    kind: "attached";
+    invoice: AttachedInvoice;
+    /**
+     * Astra EV5B #2: live attached invoices near this file's gross and date (EUR 0.02, 7 days, any supplier and
+     * number) that no file of the run has examined yet. Each is unresolved for the run: a sibling receipt is held
+     * on it unless it examines it itself.
+     */
+    unresolved_invoice_ids: number[];
+  }
   | {
     kind: "incomplete";
     unexamined_invoice_ids: number[];
@@ -155,7 +164,9 @@ export type AttachmentCheckOutcome =
  * unreadable digest store skips the recorded hints but not the backfill.
  * Nearby-gross invoices without an identifying number (AUTO- or blank) are
  * candidates for every file, and an invoice left unexamined stays unresolved
- * for the run even when this file found its own invoice (Astra EV5 #2).
+ * for the run even when this file found its own invoice (Astra EV5 #2); so
+ * does, after a match, every other attached invoice near the file's gross and
+ * date that no file of the run has examined (Astra EV5B #2).
  */
 export async function findAttachedInvoice(
   api: ApiContext,
@@ -189,6 +200,18 @@ export async function findAttachedInvoice(
       const invoice = byId.get(invoiceId);
       if (invoice) options.budget.unresolved.set(invoiceId, invoice);
     }
+  };
+  const nearby = (invoice: PurchaseInvoice) => options.grossAndDate !== undefined && invoice.create_date !== undefined &&
+    matchesPurchaseAmountDate(options.grossAndDate.gross, options.grossAndDate.date, invoice.gross_price ?? Number.NaN, invoice.create_date);
+  // Astra EV5B #2: a match ends this file's search, so every other attached invoice near its gross and date that no
+  // file of the run has examined (any supplier, any number) stays unresolved: it may carry a sibling receipt's bytes.
+  const attachedOutcome = (invoice: AttachedInvoice): AttachmentCheckOutcome => {
+    for (const candidate of eligible) {
+      if (candidate.id !== invoice.invoice_id && !options.budget.hashed.has(candidate.id!) && nearby(candidate)) unexamined.add(candidate.id!);
+    }
+    retainUnexamined();
+    const unresolved = [...unexamined].filter(id => options.budget.unresolved.has(id)).sort((a, b) => a - b);
+    return { kind: "attached", invoice, unresolved_invoice_ids: unresolved };
   };
   for (const record of records.filter(candidate => candidate.sha256 === sha256)) {
     // Hashed fresh earlier in this run (the dry run never uploads): no second download, no budget.
@@ -241,11 +264,8 @@ export async function findAttachedInvoice(
   if (stale.length > 0) {
     try { receiptAttachmentDigestStore.remove(stale); } catch { /* a hint store; next run retries */ }
   }
-  if (hit) {
-    retainUnexamined();
-    return { kind: "attached", invoice: hit };
-  }
-  const outcome = () => outcomeOf(hit, unexamined, failed, storeUnreadable);
+  if (hit) return attachedOutcome(hit);
+  const outcome = () => outcomeOf(unexamined, failed, storeUnreadable);
   if (!options.backfill) return outcome();
 
   // The same file ID can carry new bytes. A recorded digest can help find
@@ -263,8 +283,6 @@ export async function findAttachedInvoice(
   // nearby gross (within purchase_invoice_same_amount_gross and its date window, any supplier, AUTO numbers too),
   // so holding one receipt never clears another. With the digest store unreadable, every nearby-gross invoice is
   // one (a lost hint could name it). Neither is capped: each must be examined within the budget, else unresolved.
-  const nearby = (invoice: PurchaseInvoice) => options.grossAndDate !== undefined && invoice.create_date !== undefined &&
-    matchesPurchaseAmountDate(options.grossAndDate.gross, options.grossAndDate.date, invoice.gross_price ?? Number.NaN, invoice.create_date);
   // Astra EV5 #2: a nearby-gross invoice without an identifying number (AUTO- placeholder or blank) is a candidate
   // for every file on its own, whatever other files of the run found: the number checks never see it, and a
   // card booking can be a cent off its document.
@@ -332,14 +350,14 @@ export async function findAttachedInvoice(
     if (options.budget.hashed.has(invoiceId)) options.budget.unresolved.delete(invoiceId); // examined: resolved
   }
   // Kept also when this file found its invoice: a failed candidate is never discarded by a hit.
+  if (hit) return attachedOutcome(hit);
   retainUnexamined();
   return outcome();
 }
 
 function outcomeOf(
-  hit: AttachedInvoice | undefined, unexamined: ReadonlySet<number>, failed: ReadonlySet<number>, storeUnreadable: boolean,
+  unexamined: ReadonlySet<number>, failed: ReadonlySet<number>, storeUnreadable: boolean,
 ): AttachmentCheckOutcome {
-  if (hit) return { kind: "attached", invoice: hit };
   const sorted = (ids: ReadonlySet<number>) => [...ids].sort((a, b) => a - b);
   if (unexamined.size > 0) {
     return { kind: "incomplete", unexamined_invoice_ids: sorted(unexamined), failed_invoice_ids: sorted(failed), store_unreadable: storeUnreadable };
