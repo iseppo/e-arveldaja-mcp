@@ -157,7 +157,13 @@ export interface SavedAnswer {
 export async function savedAnswer(replayCase: ReplayCase, path: string): Promise<SavedAnswer | string> {
   if (!existsSync(path)) return "missing";
   const { desandboxAllStrings } = await import("../../src/external-text-renderer.js");
-  const saved = desandboxAllStrings(readJson<{ isError?: boolean; result?: unknown; payload?: unknown }>(path));
+  let read: { isError?: boolean; result?: unknown; payload?: unknown };
+  try {
+    read = readJson(path);
+  } catch (error) {
+    return `unreadable: ${safeError(error)}`;
+  }
+  const saved = desandboxAllStrings(read);
   if (saved.isError === true) return "is a tool error result (failed evidence)";
   // Exactly one answer key: with both, one answer would be read and the other never checked.
   const answerKeys = (["payload", "result"] as const).filter(key => key in saved);

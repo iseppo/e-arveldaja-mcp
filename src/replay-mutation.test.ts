@@ -580,7 +580,19 @@ describe("recorded evidence pins under --acceptance (synthetic corpus)", () => {
           expect(code, `${position}: ${label}`).toBe(1);
           expect(output, `${position}: ${label}`).toMatch(/exactly one answer key is required/);
         }
-        write(path, { isError: false, [position === "recording" ? "result" : "payload"]: changed });
+        // Repeated object members (JSON.parse keeps the last): two answers, or one nested key twice, are refused at input.
+        const key = position === "recording" ? "result" : "payload";
+        const ownText = JSON.stringify(own);
+        for (const [label, text] of [
+          ["the answer key twice, changed first", `{"isError":false,"${key}":${JSON.stringify(changed)},"${key}":${ownText}}`],
+          ["a nested member twice", `{"isError":false,"${key}":{"mode":"EXECUTED",${ownText.slice(1)}}`],
+        ] as const) {
+          writeFileSync(path, text);
+          const { code, output } = await run();
+          expect(code, `${position}: ${label}`).toBe(1);
+          expect(output, `${position}: ${label}`).toMatch(/RepeatedMemberError/);
+        }
+        write(path, { isError: false, [key]: changed });
         expect((await run()).code, `${position}: single changed answer`).toBe(1);
         write(path, { isError: false, [position === "recording" ? "result" : "payload"]: own });
       }

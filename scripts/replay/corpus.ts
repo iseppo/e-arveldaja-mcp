@@ -72,8 +72,55 @@ export interface Label {
 
 export const INPUT_PREFIX = "input:";
 
+/** A JSON file with a repeated object member (the name is what run.ts safeError reports). */
+export class RepeatedMemberError extends Error {
+  override name = "RepeatedMemberError";
+}
+
+/**
+ * Reads a corpus JSON file. A repeated object member at any depth is refused: JSON.parse keeps the last one
+ * silently, so a file holding two answers (or two values of one field) would be validated on one and never
+ * show the other.
+ */
 export function readJson<T>(path: string): T {
-  return JSON.parse(readFileSync(path, "utf8")) as T;
+  const text = readFileSync(path, "utf8");
+  const value = JSON.parse(text) as T;
+  const repeated = repeatedMember(text);
+  if (repeated !== undefined) throw new RepeatedMemberError(`${path}: repeated object member ${JSON.stringify(repeated)}`);
+  return value;
+}
+
+/** The first object key that repeats within one object of valid JSON text (decoded), or undefined. */
+export function repeatedMember(text: string): string | undefined {
+  // One entry per open container: the keys seen so far for an object, null for an array.
+  const open: Array<Set<string> | null> = [];
+  let expectKey = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (char === '"') {
+      let end = index + 1;
+      while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      const keys = open.at(-1);
+      if (expectKey && keys) {
+        const key = JSON.parse(text.slice(index, end + 1)) as string;
+        if (keys.has(key)) return key;
+        keys.add(key);
+        expectKey = false;
+      }
+      index = end;
+    } else if (char === "{") {
+      open.push(new Set());
+      expectKey = true;
+    } else if (char === "[") {
+      open.push(null);
+      expectKey = false;
+    } else if (char === "}" || char === "]") {
+      open.pop();
+    } else if (char === ",") {
+      expectKey = open.at(-1) instanceof Set;
+    }
+  }
+  return undefined;
 }
 
 export function writePrivateJson(path: string, value: unknown): void {
