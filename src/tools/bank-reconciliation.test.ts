@@ -5597,7 +5597,10 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
       expect(payload.already_handled).toEqual([expect.objectContaining({ transaction_id: 5002, existing_journal_id: 9001 })]);
     });
 
-    it("a draft or stale journal with another alias of the hash-only reference does not hide the booking journal (both orders)", async () => {
+    // Astra high 2026-12-16 B1: a second journal carrying the same bank reference
+    // (a draft, or a registered one on another date) is a competing claim: the
+    // row goes to review instead of being skipped on one of them, and is never booked.
+    it("a draft or stale journal with another alias of the hash-only reference is a competing claim: review, never booked (both orders)", async () => {
       const longRef = "LONG-REFERENCE-" + "A".repeat(100);
       const booking = journal({ document_number: longRef });
       const aliases = [
@@ -5611,7 +5614,8 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
           const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
           expect(api.transactions.confirm).not.toHaveBeenCalled();
           expect(payload.matched_one_sided).toBe(0);
-          expect(payload.already_handled).toEqual([expect.objectContaining({ transaction_id: 5002, existing_journal_id: 9001 })]);
+          expect(payload.already_handled).toEqual([]);
+          expect(payload.ambiguous_refless).toEqual([expect.objectContaining({ transaction_ids: [5002] })]);
         }
       }
     });
