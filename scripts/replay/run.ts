@@ -166,7 +166,7 @@ export async function savedAnswer(replayCase: ReplayCase, path: string): Promise
   }
   const payload = saved[answerKeys[0]!];
   const route = caseRoute(replayCase);
-  const valid = validateRoute(route, payload);
+  const valid = validateRoute(route, payload, replayCase.args);
   if (!valid.ok) return `shape: ${valid.problems.join("; ")}`;
   return { payload: valid.payload, decisions: normalizeDecisions(route, false, valid.payload) };
 }
@@ -243,7 +243,7 @@ export async function runEntry(entry: string, options: Options, deps: RunDepende
       const mode = modeOf(replayCase);
       const route = caseRoute(replayCase);
       // Validated against the requested route before anything is read from it.
-      const valid = result.isError ? null : validateRoute(route, result.payload);
+      const valid = result.isError ? null : validateRoute(route, result.payload, replayCase.args);
       if (result.isError) failures.push(`${replayCase.id}: replay answered with a tool error (failed evidence)`);
       else if (valid && !valid.ok) failures.push(`${replayCase.id}: replay payload shape: ${valid.problems.join("; ")}`);
       const replay: Decisions = valid && !valid.ok

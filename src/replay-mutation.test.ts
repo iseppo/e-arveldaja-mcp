@@ -20,6 +20,11 @@
  * that changes or removes one member alone must fail validation, even though
  * each member is exempt from comparison; renaming the anchor and every echo
  * together must stay valid, with an empty difference when every member is exempt.
+ *
+ * Volatile anchors (the plan handle, the input file: exempt from comparison, so the route fixes their presence
+ * and content, scripts/replay/routes.ts planAnchor, fileAnchor, requestAnchorProblems): each anchor an answer
+ * holds must fail validation when removed, blanked, or blanked together with every echo, and a plan handle
+ * added to a no-plan answer must fail; the same mutants also fail through runEntry in each position.
  */
 import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -196,6 +201,45 @@ function linkMembers(link: ExemptionLink, payload: unknown): Path[] {
 const isLinkMember = (link: ExemptionLink, path: Path) =>
   patternOf(path) === link.anchor || link.echoes.some(echo => matchesPattern(patternOf(path), echo));
 
+/** A value at `path`, or undefined when the path does not exist. */
+const lookup = (root: unknown, path: Path): unknown => path.reduce<unknown>((current, part) => isObject(current) || Array.isArray(current)
+  ? (current as Record<string | number, unknown>)[part] : undefined, root);
+
+/** The input-file anchors: a request naming a file_path fixes their presence (routes.ts requestAnchorProblems). */
+const FILE_ANCHORS = new Set(["delegated_args.file_path", "source_file"]);
+
+/** The volatile anchors of a route: its volatile exemptions that are no link's echo. */
+function anchorsOf(id: RouteId): string[] {
+  const echoes = EXEMPTION_LINKS.flatMap(link => link.routes.includes(id) ? link.echoes : []);
+  return exemptionsFor(ROUTES[id]).filter(entry => entry.kind === "volatile" && !echoes.includes(entry.path)).map(entry => entry.path);
+}
+
+/** The request arguments an answer implies for its anchors: a file_path when it echoes an input file. */
+function anchorArgs(id: RouteId, payload: unknown): Record<string, unknown> {
+  return anchorsOf(id).some(anchor => FILE_ANCHORS.has(anchor) && typeof lookup(payload, anchor.split(".")) === "string") ? { file_path: "input:statement" } : {};
+}
+
+/**
+ * The anchor mutants of one answer: each anchor it holds removed, blanked, and blanked with every echo; a plan
+ * anchor it lacks (a no-plan variant) added. Every one must fail validation.
+ */
+function anchorMutants(id: RouteId, payload: unknown): Array<{ op: string; payload: unknown }> {
+  const out: Array<{ op: string; payload: unknown }> = [];
+  for (const anchor of anchorsOf(id)) {
+    const path = anchor.split(".");
+    if (typeof lookup(payload, path) !== "string") {
+      if (!FILE_ANCHORS.has(anchor) && isObject(lookup(payload, path.slice(0, -1)))) out.push({ op: `${anchor} added to a no-plan answer`, payload: setAt(payload, path, "added-handle") });
+      continue;
+    }
+    const link = EXEMPTION_LINKS.find(entry => entry.routes.includes(id) && entry.anchor === anchor);
+    const members = link ? linkMembers(link, payload) : [path];
+    out.push({ op: `${anchor} removed`, payload: setAt(payload, path, DELETE) });
+    out.push({ op: `${anchor} blanked`, payload: setAt(payload, path, "") });
+    if (members.length > 1) out.push({ op: `${anchor} blanked with its ${members.length - 1} echoes`, payload: members.reduce<unknown>((next, member) => setAt(next, member, ""), payload) });
+  }
+  return out;
+}
+
 const WRAPPER_MODES: Record<string, readonly string[]> = {
   process_camt053: ["parse", "dry_run", "execute"],
   reconcile_bank_transactions: ["suggest", "dry_run_auto_confirm", "execute_auto_confirm", "inter_account_dry_run", "execute_inter_account"],
@@ -223,7 +267,7 @@ function routeSwaps(route: ReplayRoute, payload: unknown, all: readonly RouteFix
 
 let fixtures: RouteFixture[] = [];
 let toolRuns: RouteFixture[] = [];
-const counts = new Map<RouteId, { mutants: number; invalid: number; differing: number; exemptIdentical: number; exemptInvalid: number; swaps: number; renames: number }>();
+const counts = new Map<RouteId, { mutants: number; invalid: number; differing: number; exemptIdentical: number; exemptInvalid: number; swaps: number; renames: number; anchors: number }>();
 
 beforeAll(async () => {
   toolRuns = [...await toolRunFixtures(), ...await lightyearFixtures()];
@@ -233,7 +277,7 @@ beforeAll(async () => {
 afterAll(() => {
   const lines = ROUTE_IDS.map(id => {
     const c = counts.get(id);
-    return c ? `${id}: ${c.mutants} mutants (${c.invalid} invalid, ${c.differing} differing, ${c.exemptIdentical} exempt with empty diff, ${c.exemptInvalid} exempt refused as invalid input), ${c.swaps} route swaps, ${c.renames} consistent link renames` : `${id}: not run`;
+    return c ? `${id}: ${c.mutants} mutants (${c.invalid} invalid, ${c.differing} differing, ${c.exemptIdentical} exempt with empty diff, ${c.exemptInvalid} exempt refused as invalid input), ${c.swaps} route swaps, ${c.renames} consistent link renames, ${c.anchors} anchor mutants` : `${id}: not run`;
   });
   console.info(`replay mutation suite\n  ${lines.join("\n  ")}`);
 });
@@ -245,7 +289,7 @@ describe("generated replay mutants", () => {
     const sampleAt = samples(own.map(fixture => fixture.payload));
     const survivors: string[] = [];
     const falseFailures: string[] = [];
-    const tally = { mutants: 0, invalid: 0, differing: 0, exemptIdentical: 0, exemptInvalid: 0, swaps: 0, renames: 0 };
+    const tally = { mutants: 0, invalid: 0, differing: 0, exemptIdentical: 0, exemptInvalid: 0, swaps: 0, renames: 0, anchors: 0 };
     for (const fixture of own) {
       const base = validateRoute(route, fixture.payload);
       if (!base.ok) throw new Error(`${fixture.name}: base fixture fails its route: ${base.problems[0]}`);
@@ -262,6 +306,13 @@ describe("generated replay mutants", () => {
           const diff = comparePayloads(route, base.payload, valid.payload);
           if (diff.length) falseFailures.push(`${where}: differs (${diff[0]})`);
         }
+      }
+      const args = anchorArgs(id, base.payload);
+      const withArgs = validateRoute(route, base.payload, args);
+      if (!withArgs.ok) throw new Error(`${fixture.name}: base fixture fails its anchor request: ${withArgs.problems[0]}`);
+      for (const mutant of anchorMutants(id, base.payload)) {
+        tally.anchors++;
+        if (validateRoute(route, mutant.payload, args).ok) survivors.push(`${fixture.name}: ${mutant.op} still validates`);
       }
       for (const mutant of mutants(base.payload, sampleAt)) {
         tally.mutants++;
@@ -297,6 +348,8 @@ describe("generated replay mutants", () => {
     expect(survivors.slice(0, 20)).toEqual([]);
     expect(falseFailures.slice(0, 20)).toEqual([]);
     expect(tally.mutants).toBeGreaterThan(0);
+    // Every route has a plan-issuing fixture, so its anchor mutants exist.
+    expect(tally.anchors).toBeGreaterThan(0);
   }, 300_000);
 
   it("the slim CAMT envelope (another detail) fails both CAMT routes", () => {
@@ -394,6 +447,72 @@ describe("route and evidence-source swaps through runEntry (synthetic corpus)", 
     } finally {
       log.mockRestore();
     }
+  }, 120_000);
+});
+
+describe("anchor mutants through runEntry (synthetic corpus)", () => {
+  const savedFetch = globalThis.fetch;
+  const savedCwd = process.cwd();
+  const dirs: string[] = [];
+  afterEach(() => {
+    globalThis.fetch = savedFetch;
+    process.chdir(savedCwd);
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each(ROUTE_IDS)("%s: a removed, blank or blank-group anchor (or a handle on a no-plan answer) fails as the recording, the capture and the replay", async id => {
+    const route = ROUTES[id];
+    const corpus = mkdtempSync(join(tmpdir(), "replay-anchor-"));
+    dirs.push(corpus);
+    const entry = join(corpus, "acme", "2026-12-15");
+    mkdirSync(join(entry, "captured"), { recursive: true });
+    const write = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value));
+    write(join(entry, "snapshot.json"), SNAPSHOT);
+    write(join(entry, "meta.json"), META);
+    const recordedFile = join(corpus, "recorded.json");
+    const capturePath = join(entry, "captured", "case.json");
+    let replayAnswer: unknown;
+    const startSession = async (): Promise<ReplaySession> => ({ call: async () => ({ isError: false, payload: replayAnswer }), close: async () => undefined });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const run = async () => {
+      log.mockClear();
+      const code = await runEntry(entry, { rows: false, write: false, descriptions: false, acceptance: false }, { startSession });
+      return { code, output: log.mock.calls.flat().join("\n") };
+    };
+    let tried = 0;
+    try {
+      for (const fixture of toolRuns.filter(item => item.route === id)) {
+        const own = fixture.payload;
+        const mutantsHere = anchorMutants(id, own);
+        if (mutantsHere.length === 0) continue;
+        write(join(entry, "cases.json"), { company: "acme", cases: [{ id: "case", tool: route.tool, args: { ...caseArgs(route), ...anchorArgs(id, own) },
+          recorded: { source: "synthetic", file: recordedFile } }] });
+        const reset = () => {
+          write(recordedFile, { isError: false, result: own });
+          write(capturePath, { isError: false, payload: own });
+          replayAnswer = own;
+        };
+        reset();
+        expect((await run()).code, `${fixture.name}: unchanged`).toBe(0);
+        for (const mutant of mutantsHere) {
+          for (const position of ["recording", "capture", "replay"] as const) {
+            if (position === "recording") write(recordedFile, { isError: false, result: mutant.payload });
+            else if (position === "capture") write(capturePath, { isError: false, payload: mutant.payload });
+            else replayAnswer = mutant.payload;
+            const { code, output } = await run();
+            const where = `${fixture.name}: ${mutant.op} as the ${position}`;
+            expect(code, where).toBe(1);
+            expect(output, where).toMatch(
+              position === "recording" ? /case: recorded evidence shape:/ : position === "capture" ? /case: capture shape:/ : /case: replay payload shape:/);
+            tried++;
+            reset();
+          }
+        }
+      }
+    } finally {
+      log.mockRestore();
+    }
+    expect(tried).toBeGreaterThan(0);
   }, 120_000);
 });
 

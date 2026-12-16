@@ -13,6 +13,7 @@
 import { z } from "zod";
 import { CROSS_SOURCE_AMBIGUOUS } from "../../src/camt/day-reconciliation.js";
 import { CAMT_HELD_NEW_ROW_CODES } from "../../src/camt/projection.js";
+import { echoableSourcePath } from "../../src/file-input-snapshot.js";
 import {
   camtImportFullPayloadSchema,
   lightyearDistributionsPayloadSchema,
@@ -72,6 +73,44 @@ function refined<S extends z.ZodType>(schema: S, rule: Refinement<z.infer<S>>): 
 
 const equalCount = (label: string, count: number | undefined, listed: number, path: PropertyKey[] = []): Issue[] =>
   count === listed ? [] : [{ message: `${label} ${String(count ?? "absent")} ≠ ${listed} listed`, path }];
+
+// --- volatile anchors: presence and content ----------------------------------------
+//
+// The comparator ignores the plan handle and the input file (exemptions.ts: per-process values), so the route
+// fixes whether each is there and that it is usable. Without these rules an answer missing its handle, or holding
+// an empty one, would replay identical to the real one while the owner could not execute it (the executors refuse
+// a missing or empty handle: src/banking/reconciliation/executor.ts, src/tools/lightyear-investments.ts,
+// src/wise/executor.ts).
+
+/**
+ * Plan-handle presence: a plan-issuing dry run carries a non-empty plan_handle, a no-plan dry run carries none.
+ * Whether a dry run issues a plan, per producer (registered tools only: mintPlanHandles:false is passed by
+ * src/accounting-operations.ts and the inbox autopilot, never by a replay route):
+ *  - CAMT (src/camt/operations.ts): issued iff projection.descriptors is non-empty, i.e. execution.results is;
+ *    a statement with nothing to create issues no plan;
+ *  - Wise (src/wise/executor.ts): issued iff there are commands and approvedCommandDigest is set, i.e. the
+ *    answer has approved_command_digest; without one no plan;
+ *  - exact match and inter-account (src/banking/reconciliation/executor.ts prepareExactConfirm, prepareInterAccount):
+ *    always issued, also with no proposed confirmation or pair;
+ *  - Lightyear: trade_run and distribution_run always (plan_handle: non-empty string); monthly_inspection and
+ *    zero_bookable never (the key is omitted, so it is an unknown key there).
+ */
+const planAnchor = (issued: (payload: never) => boolean) => (payload: unknown): Issue[] => {
+  const handle = (payload as { plan_handle?: unknown }).plan_handle;
+  if (!issued(payload as never)) {
+    return handle === undefined ? [] : [{ message: "a dry run that issues no plan names a plan_handle", path: ["plan_handle"] }];
+  }
+  return typeof handle === "string" && handle.length > 0 ? []
+    : [{ message: `a plan-issuing dry run has ${handle === undefined ? "no" : "an empty"} plan_handle`, path: ["plan_handle"] }];
+};
+/** A non-empty plan handle (the Lightyear variants that always issue one). */
+const PLAN_HANDLE = z.string().min(1);
+
+/** An input-file anchor is absent (a no-file variant: inline content or a file_ref) or a non-empty path. */
+const fileAnchor = (read: (payload: Record<string, unknown>) => unknown, path: PropertyKey[]) => (payload: unknown): Issue[] => {
+  const value = read(payload as Record<string, unknown>);
+  return value === undefined || (typeof value === "string" && value.length > 0) ? [] : [{ message: "the input-file anchor is empty", path }];
+};
 
 // --- dry-run narrowing ------------------------------------------------------------------
 //
@@ -285,12 +324,13 @@ const camtCounts: Refinement<Pick<CamtFull, "summary" | "execution" | "created_c
   ];
 };
 
+const camtRules = (payload: CamtFull): Issue[] => [...camtCounts(payload), ...planAnchor((p: CamtFull) => p.execution.results.length > 0)(payload)];
 const camtInner = refined(withContractLinks(emptyArrayPaths(omitPaths(camtImportFullPayloadSchema.extend({ mode: z.literal("DRY_RUN") }),
-  [...CAMT_EXECUTE_ONLY, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), { workflowNeedsReview: true }), camtCounts);
+  [...CAMT_EXECUTE_ONLY, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), { workflowNeedsReview: true }), camtRules);
 const camtProcessedInner = refined(
   withContractLinks(emptyArrayPaths(omitPaths(processCamt053PayloadSchema.shape.result.extend({ mode: z.literal("DRY_RUN") }),
     [...CAMT_EXECUTE_ONLY, ...BLOCKED_WORKFLOW, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), { workflowNeedsReview: true }),
-  camtCounts,
+  camtRules,
 );
 
 type WiseFull = z.infer<typeof wiseImportFullPayloadSchema>;
@@ -302,6 +342,11 @@ const wiseInner = refined(withContractLinks(emptyArrayPaths(omitPaths(wiseImport
     payload.skipped_details.reduce((sum, group) => sum + group.count, 0), ["summary", "skipped"]),
   ...equalCount("summary.created", payload.summary.created, payload.created, ["summary", "created"]),
   ...equalCount("skipped", payload.skipped, payload.summary.skipped, ["skipped"]),
+  ...planAnchor((p: WiseFull) => p.approved_command_digest !== undefined)(payload),
+  // src/wise/presenter.ts names its source exactly one way: source_file_ref, source_file, or a reviewed MCP source to resubmit.
+  ...[payload.source_file_ref, payload.source_file, payload.source_resubmission_required].filter(value => value !== undefined).length === 1 ? []
+    : [{ message: "the answer names its source not exactly once (source_file_ref, source_file, source_resubmission_required)", path: ["source_file"] }],
+  ...fileAnchor(p => p.source_file, ["source_file"])(payload),
 ]);
 
 type InterFull = z.infer<typeof reconInterAccountPayloadSchema>;
@@ -311,7 +356,8 @@ const INTER_LISTS = [
 ] as const;
 const interInner = refined(withContractLinks(emptyArrayPaths(omitPaths(reconInterAccountPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), INTER_EXECUTE_ONLY), INTER_EMPTY),
   { workflowNeedsReview: false }), (payload: InterFull) =>
-  INTER_LISTS.flatMap(([list, count]) => equalCount(`summary.${count}`, payload.summary[count], payload[list].length, ["summary", count])));
+  [...INTER_LISTS.flatMap(([list, count]) => equalCount(`summary.${count}`, payload.summary[count], payload[list].length, ["summary", count])),
+    ...planAnchor(() => true)(payload)]);
 
 type ExactFull = z.infer<typeof reconExactMatchPayloadSchema>;
 const exactInner = refined(withContractLinks(emptyArrayPaths(omitPaths(reconExactMatchPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), EXACT_EXECUTE_ONLY), EXACT_EMPTY),
@@ -322,6 +368,7 @@ const exactInner = refined(withContractLinks(emptyArrayPaths(omitPaths(reconExac
   ...equalCount("auto_confirmed", payload.auto_confirmed, payload.summary.auto_confirmed, ["auto_confirmed"]),
   ...equalCount("skipped", payload.skipped, payload.summary.skipped, ["skipped"]),
   ...equalCount("total_unconfirmed", payload.total_unconfirmed, payload.summary.total_unconfirmed, ["total_unconfirmed"]),
+  ...planAnchor(() => true)(payload),
 ]);
 
 // --- Lightyear rows: the concrete producer fields (the producer types declare open records) ---
@@ -381,7 +428,7 @@ type TradesFull = z.infer<typeof lightyearTradesConcrete>;
  * Variant `trade_run` (src/tools/lightyear-investments.ts, the renderTradesPayload answer after
  * planStore.issue): always a plan handle; every duplicate is listed in duplicate_refs.
  */
-const tradeRun = refined(omitPaths(lightyearTradesConcrete.extend({ plan_handle: z.string() }), LIGHTYEAR_TRADES_EXECUTE_ONLY), (payload: TradesFull) =>
+const tradeRun = refined(omitPaths(lightyearTradesConcrete.extend({ plan_handle: PLAN_HANDLE }), LIGHTYEAR_TRADES_EXECUTE_ONLY), (payload: TradesFull) =>
   equalCount("duplicates_skipped", payload.duplicates_skipped, payload.duplicate_refs.length, ["duplicates_skipped"]));
 /**
  * Variant `monthly_inspection` (src/tools/lightyear-investments.ts `built.inspection`: a dry run whose monthly
@@ -442,7 +489,7 @@ type DistributionsFull = z.infer<typeof lightyearDistributionsConcrete>;
 const reviewCount = (payload: DistributionsFull) =>
   equalCount("review_required", payload.review_required, payload.results.filter(row => row.status === "manual_review").length, ["review_required"]);
 /** Variant `distribution_run` (renderDistributionsPayload after planStore.issue): always a plan handle. */
-const distributionRun = refined(omitPaths(lightyearDistributionsConcrete.extend({ plan_handle: z.string() }), LIGHTYEAR_EXECUTE_ONLY), reviewCount);
+const distributionRun = refined(omitPaths(lightyearDistributionsConcrete.extend({ plan_handle: PLAN_HANDLE }), LIGHTYEAR_EXECUTE_ONLY), reviewCount);
 /**
  * Variant `zero_bookable` (zeroBookableResponse, DRY_RUN): no bookable row, so no plan and nothing to create;
  * every listed row is a review row. Its pending drafts come from loadPendingDuplicateJournals with includeAll, so a
@@ -534,7 +581,8 @@ const processCamtRoute = refined(processCamt053PayloadSchema.extend({
   mode: z.literal("dry_run"),
   delegated_tool: z.literal("import_camt053"),
   result: camtProcessedInner,
-}), payload => [...delegatedDryRun(true)(payload), ...workflowLinks("result", answer => (answer.delegated_args as { file_path?: unknown } | undefined)?.file_path)(payload)]);
+}), payload => [...delegatedDryRun(true)(payload), ...workflowLinks("result", answer => (answer.delegated_args as { file_path?: unknown } | undefined)?.file_path)(payload),
+  ...fileAnchor(answer => (answer.delegated_args as { file_path?: unknown } | undefined)?.file_path, ["delegated_args", "file_path"])(payload)]);
 
 const reconExactRoute = refined(emptyArrayPaths(omitPaths(reconcileExactMatchWrapperSchema.extend({
   mode: z.literal("dry_run_auto_confirm"),
@@ -603,13 +651,33 @@ export type Validation = { ok: true; payload: unknown } | { ok: false; problems:
 const pathText = (path: readonly PropertyKey[]) => path.length ? path.map(part => typeof part === "number" ? `[${part}]` : `.${String(part)}`).join("").replace(/^\./, "") : "(root)";
 
 /**
- * Validates a whole answer against the route's schema. Problems name the JSON
- * path and the rule, never the value (real data stays out of the output).
+ * Request-bound anchor presence: the answer alone cannot tell a missing input-file anchor from the no-file variant
+ * (inline content, a file_ref), the request can. A request naming a file_path must have it echoed:
+ * process_camt053 as delegated_args.file_path unless it is inline content (src/tools/camt-import.ts:
+ * echoableSourcePath), Wise as source_file unless a file_ref is named (src/wise/presenter.ts).
  */
-export function validateRoute(route: ReplayRoute, payload: unknown): Validation {
+function requestAnchorProblems(route: ReplayRoute, payload: unknown, args: Record<string, unknown>): string[] {
+  const answer = payload as Record<string, unknown>;
+  if (typeof args.file_path !== "string") return [];
+  if (route.id === "process_camt053/dry_run" && echoableSourcePath({ file_path: args.file_path }) !== undefined
+    && (answer.delegated_args as { file_path?: unknown } | undefined)?.file_path === undefined) {
+    return [`${route.id}: delegated_args.file_path: the request names a file, the answer does not echo it`];
+  }
+  if (route.id === "import_wise_transactions" && args.file_ref === undefined && answer.source_file === undefined) {
+    return [`${route.id}: source_file: the request names a file, the answer does not echo it`];
+  }
+  return [];
+}
+
+/**
+ * Validates a whole answer against the route's schema, and (given the case's request arguments) the anchors the
+ * request fixes. Problems name the JSON path and the rule, never the value (real data stays out of the output).
+ */
+export function validateRoute(route: ReplayRoute, payload: unknown, args?: Record<string, unknown>): Validation {
   const parsed = route.schema.safeParse(payload);
-  if (parsed.success) return { ok: true, payload: parsed.data };
-  return { ok: false, problems: parsed.error.issues.flatMap(issue => issueLines(route.id, issue, [])) };
+  if (!parsed.success) return { ok: false, problems: parsed.error.issues.flatMap(issue => issueLines(route.id, issue, [])) };
+  const problems = args === undefined ? [] : requestAnchorProblems(route, parsed.data, args);
+  return problems.length ? { ok: false, problems } : { ok: true, payload: parsed.data };
 }
 
 /** One line per issue; a union failure reports the issues of its closest branch. */
