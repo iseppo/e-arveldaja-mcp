@@ -1468,21 +1468,47 @@ describe("classification operations — a payment matching an open purchase invo
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
 
+  // Owner decision after Astra EV5B B1: a deleted invoice on the list is not filtered out of
+  // open-invoice matching; it holds the payment for reconciliation, as before EV5.
   it.each([
     ["deleted invoice still CONFIRMED on the list / 10.99", { description: "OpenAI card payment invoice INV-2026-04" },
       { is_deleted: true, gross_price: 10.99, base_gross_price: 10.99 }],
-  ])("EV5-minor an unrelated same-supplier invoice does not hold the booking (%s)", async (_label, txFields, invoiceFields) => {
+  ])("EV5B-B1 a deleted same-supplier invoice still holds the booking, zero writes (%s)", async (_label, txFields, invoiceFields) => {
     const { api, operations, txGroup } = runEv4(txFields, invoiceFields);
     const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
     expect(analysis.ok).toBe(true);
-    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(1);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
 
     const out = await dryThenExecute(operations, txGroup);
     expect(out?.ok).toBe(true);
-    if (out?.ok) expect(out.value.results[0]!.status).toBe("applied");
-    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
-    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
-    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  // Astra EV5B B1 reproduction: the supplier record was corrected and the invoice entered again.
+  // Deleted purchase 89 on client 7 and live purchase 90 on client 8, both OpenAI Ireland Limited.
+  it.each([
+    ["INV-2026-03 in ref_number", "INV-2026-03"],
+    ["numeric 1234567897 as number and payment reference", "1234567897"],
+  ])("EV5B-B1 a deleted invoice on client 7 and its live re-entry on client 8 hold the payment, zero writes (%s)", async (_label, number) => {
+    const { api, operations, txGroup } = runEv4(
+      { description: "OpenAI card payment", bank_account_name: "OpenAI Ireland Limited", ref_number: number },
+      { number, clients_id: 8, gross_price: 10.01, base_gross_price: 10.01 },
+      [{ ...OPEN, id: 89, clients_id: 7, number, is_deleted: true, gross_price: 10.01, base_gross_price: 10.01 }],
+      [{ ...SAAS_CLIENT, id: 8 }],
+    );
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -2441,6 +2467,36 @@ describe("classification operations — ledger context (F6)", () => {
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]).toMatchObject({ status: "skipped" });
       expect(dry.value.results[0]!.notes.join("\n")).toContain("Transaction 65 skipped — it may pay an open invoice");
+      const executed = await operations.applyClassifications({ classificationsJson: forced, execute: true, planHandle: dry.value.planHandle });
+      if (!executed.ok) throw new Error("execute failed");
+      expect(executed.value.results[0]!.status).toBe("skipped");
+      expect(api.transactions.update).not.toHaveBeenCalled();
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+    });
+
+    // Astra EV5B B1 (history distribution): deleted invoice 701 on client 77 and its live re-entry
+    // 702 on client 78, both Mari Maasikas, number 12345. The payment must not be booked to 1010/391.
+    it("EV5B-B1 a deleted invoice and its live re-entry on a second client record keep the row out of a history distribution, zero writes", async () => {
+      const history = kassaHistory([[1010, 391], [1010, 391]]);
+      const paying = { ...camtRow({ id: 65, amount: 25.2, date: "2026-10-22", direction: "DBIT", name: "Mari Maasikas", iban: PERSON_IBAN, description: "Arve 12345" }), clients_id: 77 };
+      const invoice = (id: number, clientsId: number, extra: Record<string, unknown> = {}) => ({
+        id, status: "CONFIRMED", payment_status: "NOT_PAID", clients_id: clientsId, client_name: "Mari Maasikas", number: "12345",
+        create_date: "2026-10-22", gross_price: 25.21, base_gross_price: 25.21, cl_currencies_id: "EUR", ...extra,
+      });
+      const { api, operations } = historyOperations({
+        rows: [paying, ...history.transactions], journals: history.journals, accounts: KASSA_ACCOUNTS, allowWrites: true,
+        clientRows: [...HISTORY_CLIENTS, liveClient(78, "Mari Maasikas")],
+        purchaseInvoiceRows: [invoice(701, 77, { is_deleted: true }), invoice(702, 78)],
+      });
+      const result = await analyze(operations);
+      for (const group of result.groups) expect(group.apply_mode).not.toBe("account_distribution");
+      const forced = { groups: [{
+        category: "unknown", apply_mode: "account_distribution", normalized_counterparty: "mari maasikas", display_counterparty: "Mari Maasikas",
+        recurring: false, similar_amounts: false, total_amount: 25.2, suggested_booking: { reason: "forced" }, reasons: [], transactions: [paying],
+      }] };
+      const dry = await operations.applyClassifications({ classificationsJson: forced });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]).toMatchObject({ status: "skipped" });
       const executed = await operations.applyClassifications({ classificationsJson: forced, execute: true, planHandle: dry.value.planHandle });
       if (!executed.ok) throw new Error("execute failed");
       expect(executed.value.results[0]!.status).toBe("skipped");

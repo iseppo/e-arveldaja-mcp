@@ -12,7 +12,6 @@ import {
 } from "../tools/receipt-extraction.js";
 import { getInvoiceMatchEligibility, matchScore } from "../banking/reconciliation/match-score.js";
 import { documentReferenceOnTransaction, invoiceNumbersNamedInText, labelledNumberOnInvoice, sameFullCounterpartyName } from "../banking/reconciliation/document-reference.js";
-import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import { textCarriesReferenceToken } from "../journal-reference-scan.js";
 import { readAmountsWithinCents } from "../money-cents.js";
 import { stripCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
@@ -341,12 +340,12 @@ export function findExistingInvoiceMatch(
     ...(invoice.number ? { invoice_number: invoice.number } : {}),
   });
 
-  // An invoice deleted in e-arveldaja is not open, whatever its status reads on the list (Astra EV5 minor).
-  const liveSales = openSales.filter(invoice => (invoice as { is_deleted?: boolean | null }).is_deleted !== true);
-  const livePurchases = openPurchases.filter(invoice => !isInvalidatedPurchaseInvoice(invoice));
+  // Deleted or voided invoices on the list are NOT filtered out (owner decision after Astra
+  // EV5B B1): a deleted invoice carrying the same number often means the invoice was entered
+  // again under another client record, so it holds the payment for reconciliation.
 
   if (allowSaleInvoices) {
-    for (const invoice of liveSales) {
+    for (const invoice of openSales) {
       const { confidence, reasons } = scoreTransactionToInvoice(tx, invoice);
       if (confidence >= POSSIBLE_MATCH_THRESHOLD) {
         return { ...identity("sale_invoice", invoice), matched_by: "match_score", match_reasons: reasons };
@@ -356,7 +355,7 @@ export function findExistingInvoiceMatch(
 
   if (allowPurchaseInvoices) {
     const namedNumbers = invoiceNumbersNamedInText(tx.description);
-    for (const invoice of livePurchases) {
+    for (const invoice of openPurchases) {
       const { confidence, reasons } = scoreTransactionToInvoice(tx, invoice);
       if (confidence >= POSSIBLE_MATCH_THRESHOLD) {
         return { ...identity("purchase_invoice", invoice), matched_by: "match_score", match_reasons: reasons };
@@ -382,7 +381,7 @@ export function findExistingInvoiceMatch(
     }
     // Hold independent of the score (Astra EV4 B1): an open invoice of the same
     // supplier that this payment plausibly pays is never booked a second time.
-    for (const invoice of livePurchases) {
+    for (const invoice of openPurchases) {
       if (!samePurchaseSupplier(tx, invoice)) continue;
       const reasons = plausibleOpenInvoiceReasons(tx, invoice);
       if (reasons.length > 0) {
