@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Journal, Transaction } from "../types/api.js";
 import { buildCounterpartyBookingHistory, lookupCounterpartyHistory } from "./counterparty-booking-history.js";
 import { buildCamtDescriptionWithMetadata, isCamtCounterpartyIbanOmitted } from "../camt/duplicate-identity.js";
+import { assertConstantBoundary, edgeProbes } from "../__fixtures__/boundary-mutation.js";
 
 // Anonymised: company "Näide OÜ", related company "Laenaja OÜ", own bank dims
 // 100/200 on account 1020, loan dim 900 on account 2110, old treatment 1410/901.
@@ -445,5 +446,33 @@ describe("counterparty booking history — client identity", () => {
     const result = lookupCounterpartyHistory(index, { name: "Mari Maasikas", clients_id: 77, direction: "outgoing" });
     expect(result.suggestion).toMatchObject({ account_id: 1010, streak: 3, history_total: 4, consistent: false });
     expect(result.breakdown).toEqual([{ account_id: 1010, dimension_id: 391, count: 3 }, { account_id: 2110, dimension_id: 384, count: 1 }]);
+  });
+});
+
+// Astra EV3 (owner 2026-12-16): the history's count thresholds, registered in CONSTANT_BOUNDARIES and
+// mutation-checked (a copy of the module with the count one higher or lower).
+describe("counterparty booking history count thresholds (EV3 constant boundaries)", () => {
+  type History = typeof import("./counterparty-booking-history.js");
+  const suggested = (module: History, rows: RowSpec[]) => ({
+    suggested: module.lookupCounterpartyHistory(module.buildCounterpartyBookingHistory({ ...ledger(rows), ownBankDimensionIds: OWN_DIMS }),
+      { name: "Laenaja OÜ", direction: "incoming" }).suggestion !== undefined,
+  });
+
+  it("history_min_streak: after an older other treatment, a run of 3 is suggested, a run of 2 is not", async () => {
+    const run = (module: History, length: number) => suggested(module, [
+      { date: month(1), contra: [[1410, 901]] }, ...Array.from({ length }, (_, index) => ({ date: month(index + 2) })),
+    ]);
+    const reach = await assertConstantBoundary("history_min_streak", edgeProbes<History>("run length", [
+      [2, 1, "outside", { suggested: false }], [3, 1, "inside", { suggested: true }],
+    ], run));
+    expect(reach.pairs).toHaveLength(1);
+  });
+
+  it("history_min_consistent: a consistent history of 2 on a legal-form name is suggested, a single row is not", async () => {
+    const consistent = (module: History, length: number) => suggested(module, Array.from({ length }, (_, index) => ({ date: month(index + 1) })));
+    const reach = await assertConstantBoundary("history_min_consistent", edgeProbes<History>("rows", [
+      [1, 1, "outside", { suggested: false }], [2, 1, "inside", { suggested: true }],
+    ], consistent));
+    expect(reach.pairs).toHaveLength(1);
   });
 });

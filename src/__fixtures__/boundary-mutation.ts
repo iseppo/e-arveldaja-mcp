@@ -520,6 +520,81 @@ export const CONSTANT_BOUNDARIES = {
     scope: "with one invoice account the per-account bound is the same comparison; the total is probed with two accounts each a cent off in the same direction",
     harness: "scenario/threshold-probes-money.test.ts",
   },
+  // counts, days and lengths
+  history_min_streak: {
+    module: "receipts/counterparty-booking-history.ts", constant: "MIN_STREAK", value: 3, unit: "count", bound: "min",
+    site: "streak < MIN_STREAK && !shortButConsistent",
+    decision: "counterparty booking history: the newest treatment is suggested (review-only) after an unbroken run of at least 3 rows; a shorter run only when the whole history is consistent on a strong identity (lookupCounterpartyHistory)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum count: only runs at or above it are inside (the positive side); one counterparty's history, its suggestion is one treatment",
+    harness: "receipts/counterparty-booking-history.test.ts",
+  },
+  history_min_consistent: {
+    module: "receipts/counterparty-booking-history.ts", constant: "MIN_CONSISTENT", value: 2, unit: "count", bound: "min",
+    site: "streak >= MIN_CONSISTENT",
+    decision: "counterparty booking history: a history whose every row (at least 2) carries one treatment, on a strong identity (client, IBAN or legal-form name) to a non-bank account, is suggested below the 3-row streak",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum count: only histories at or above it are inside (the positive side); one counterparty's history, its suggestion is one treatment",
+    harness: "receipts/counterparty-booking-history.test.ts",
+  },
+  supplier_history_min_recent: {
+    module: "currency-equivalent-check.ts", constant: "SUPPLIER_HISTORY_MIN_INVOICES", value: 3, unit: "count", bound: "min",
+    site: "recent.length < SUPPLIER_HISTORY_MIN_INVOICES",
+    decision: "receipt currency-equivalent check: a supplier's currency history is a signal only with at least 3 recent invoices (supplierCurrencySignal; the signal makes an extracted EUR-equivalent amount a review)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum count: only histories at or above it are inside (the positive side); one supplier's history",
+    dominated: { move: "widen", reason: "a history of 2 invoices also fails the same minimum on its dominant currency's count (supplier_history_min_count), so a lower minimum here admits nothing more" },
+    harness: "scenario/threshold-probes-matching.test.ts",
+  },
+  supplier_history_min_count: {
+    module: "currency-equivalent-check.ts", constant: "SUPPLIER_HISTORY_MIN_INVOICES", value: 3, unit: "count", bound: "min",
+    site: "count < SUPPLIER_HISTORY_MIN_INVOICES",
+    decision: "receipt currency-equivalent check: the dominant currency must carry at least 3 of the recent invoices",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum count: only counts at or above it are inside (the positive side); one supplier's history",
+    dominated: { move: "widen", reason: "2 invoices of at least 3 recent ones are at most a 67 % share, below the 80 % share minimum (supplier_history_min_share), so a lower minimum here admits nothing more" },
+    harness: "scenario/threshold-probes-matching.test.ts",
+  },
+  supplier_history_min_share: {
+    module: "currency-equivalent-check.ts", constant: "SUPPLIER_HISTORY_MIN_SHARE", value: 0.8, unit: "ratio", step: 0.1, inputStep: 1, bound: "min",
+    site: "count / recent.length < SUPPLIER_HISTORY_MIN_SHARE",
+    decision: "receipt currency-equivalent check: the dominant currency must carry at least 80 % of the recent invoices (window 10); moved by 0.1, one invoice of a full window",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum share: only shares at or above it are inside (the positive side); probed on a full 10-invoice window, input = invoices in the dominant currency",
+    harness: "scenario/threshold-probes-matching.test.ts",
+  },
+  camt_identity_prefix: {
+    module: "camt/day-reconciliation.ts", constant: "IDENTITY_PREFIX_MIN_LENGTH", value: 16, unit: "characters", bound: "min",
+    site: "shorter.length >= IDENTITY_PREFIX_MIN_LENGTH",
+    decision: "cross-source day reconciliation: a statement entry and a booked row of the other source agree on identity when one's text is a prefix of the other's of at least 16 characters (identityAgrees); an agreed lone same-key pair is skipped quietly (identity_agreed), otherwise it stays a possible_duplicate review",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum length: only prefixes at or above it are inside (the positive side); one entry against one booked row (several are held before identity is read)",
+    harness: "scenario/threshold-probes-matching.test.ts",
+  },
+  printed_reference_min_digits: {
+    module: "document-reading-reference.ts", constant: "REFERENCE_MIN_DIGITS", value: 4, unit: "characters", bound: "min",
+    site: "digits.length < REFERENCE_MIN_DIGITS",
+    decision: "document reading: a labelled payment reference (viitenumber) is taken only with at least 4 digits and a valid 7-3-1 check digit (printedPaymentReference)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum length: only references at or above it are inside (the positive side); one printed reference (several distinct ones are ambiguous after this filter)",
+    harness: "scenario/threshold-probes-matching.test.ts",
+  },
+  journal_reference_token_join: {
+    module: "journal-reference-scan.ts", constant: "MAX_TOKEN_JOIN", value: 3, unit: "count",
+    site: "addRunJoins(keys, tokens.map(journalReferenceKey), MAX_TOKEN_JOIN)",
+    decision: "journal reference scan: a document reference matches journal text spread over at most 3 adjacent whitespace tokens (textCarriesStrongReference; the duplicate journal-reference hold)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a maximum count of joined tokens (positive side only); probed with tokens of two sub-tokens each, so the 4-sub-token run cannot reach the join; one reference against one text",
+    harness: "scenario/threshold-probes-matching.test.ts",
+  },
+  journal_reference_subtoken_join: {
+    module: "journal-reference-scan.ts", constant: "MAX_SUBTOKEN_JOIN", value: 4, unit: "count",
+    site: "addRunJoins(keys, subTokens.map(journalReferenceKey), MAX_SUBTOKEN_JOIN)",
+    decision: "journal reference scan: a document reference matches a run of at most 4 adjacent sub-tokens (split at - / . _) inside journal text",
+    sides: ["positive"], groups: ["single"],
+    scope: "a maximum count of joined sub-tokens (positive side only); probed inside one token, so no token join can produce the run; one reference against one text",
+    harness: "scenario/threshold-probes-matching.test.ts",
+  },
 } as const satisfies Record<string, ConstantBoundary>;
 
 export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;
@@ -583,12 +658,10 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD: "ocr_followon", LOW_OCR_CONFIDENCE_THRESHOLD: "ocr_followon",
   SAME_ROW_Y_TOLERANCE: "ocr_followon", SUPPLIER_NAME_COLUMN_X_WINDOW: "ocr_followon", SUPPLIER_NAME_REGION_Y_ABOVE_WINDOW: "ocr_followon",
   SUPPLIER_NAME_REGION_Y_WINDOW: "ocr_followon",
-  // unprobed (16)
+  // unprobed (8)
   AMOUNT_TRIO_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed", EXACT_MATCH_THRESHOLD: "unprobed",
-  IDENTITY_PREFIX_MIN_LENGTH: "unprobed", MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed", MAX_SUBTOKEN_JOIN: "unprobed",
-  MAX_TOKEN_JOIN: "unprobed", MIN_CONSISTENT: "unprobed", MIN_STREAK: "unprobed", ONE_SIDED_MIN_CONFIDENCE: "unprobed",
-  POSSIBLE_MATCH_THRESHOLD: "unprobed", REFERENCE_MIN_DIGITS: "unprobed", SPLIT_SUGGESTION_CONFIDENCE: "unprobed",
-  SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed", SUPPLIER_HISTORY_MIN_INVOICES: "unprobed", SUPPLIER_HISTORY_MIN_SHARE: "unprobed",
+  MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed", ONE_SIDED_MIN_CONFIDENCE: "unprobed", POSSIBLE_MATCH_THRESHOLD: "unprobed",
+  SPLIT_SUGGESTION_CONFIDENCE: "unprobed", SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed",
 };
 
 
