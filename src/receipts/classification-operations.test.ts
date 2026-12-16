@@ -1231,6 +1231,40 @@ describe("classification operations — a payment matching an open purchase invo
     expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
+
+  // Astra EV3 P1: the exact-cent scorer no longer gives 10 vs 10.01 the "exact" 50 points, so the
+  // open invoice the payment names must veto a new purchase on its own, whatever the score.
+  it.each([
+    ["one cent above", 10.01],
+    ["two cents above", 10.02],
+    ["one cent below", 9.99],
+    ["far above", 14],
+  ])("EV3-P1 a payment naming open invoice INV-2026-03 with a conflicting amount (%s) never creates a purchase", async (_label, invoiceGross) => {
+    const TX = withSignedCamtMarker({ ...SAAS_TX, amount: 10, description: "OpenAI card payment invoice INV-2026-03" }, "DBIT");
+    const NAMED = { ...OPEN, gross_price: invoiceGross, base_gross_price: invoiceGross };
+    const namedGroup = { ...group, total_amount: 10, transactions: [TX] };
+    const { api, operations } = makeOperations({
+      transactionRows: [TX], transactionDetails: { 42: TX }, clientRows: [SAAS_CLIENT],
+      purchaseArticles: ARTS, accounts: ACCS, purchaseInvoiceRows: [HIST, NAMED],
+      purchaseInvoiceDetails: {
+        88: { id: 88, number: "OLD-88", liability_accounts_id: 2310, items: ITEMS },
+        90: { ...NAMED, liability_accounts_id: 2310, items: ITEMS },
+      },
+    } as unknown as AccountingWorkflowApiOptions);
+
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const dry = await operations.applyClassifications({ classificationsJson: { groups: [namedGroup] } });
+    expect(dry.ok).toBe(true);
+    if (!dry.ok) return;
+    const out = await operations.applyClassifications({ classificationsJson: { groups: [namedGroup] }, execute: true, planHandle: dry.value.planHandle });
+    if (out.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
 });
 
 describe("classification operations — a supplier-history VAT rate must be in force on the payment date (R1-P1)", () => {

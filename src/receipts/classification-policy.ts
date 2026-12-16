@@ -350,11 +350,14 @@ export function findExistingInvoiceMatch(tx: Transaction, openSales: SaleInvoice
       // Reconcile's document-reference candidate: exact amount plus the
       // invoice's number or order/cart reference in the bank description.
       // A labelled short number needs same-client evidence in both paths.
-      if (matchScore(tx, invoice, tx.amount).reasons.includes("exact_amount")) {
-        const reference = documentReferenceOnTransaction(tx.description, invoice) ?? labelledNumberOnInvoice(namedNumbers, tx, invoice);
-        if (reference !== undefined) {
+      const reference = documentReferenceOnTransaction(tx.description, invoice) ?? labelledNumberOnInvoice(namedNumbers, tx, invoice);
+      if (reference !== undefined) {
+        if (matchScore(tx, invoice, tx.amount).reasons.includes("exact_amount")) {
           return { ...identity("purchase_invoice", invoice), matched_by: "document_reference", matched_reference: reference };
         }
+        // Veto independent of the score (Astra EV3 P1): a payment naming an open invoice with
+        // another amount is never booked as a new purchase. Reconcile/review decides it.
+        return { ...identity("purchase_invoice", invoice), matched_by: "document_reference_amount_conflict", matched_reference: reference };
       }
     }
   }
