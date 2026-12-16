@@ -1,9 +1,12 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
 import { assertBoundaryReached, BOUNDARY_REGISTRY, type BoundaryProbe } from "../__fixtures__/boundary-mutation.js";
 import { MovementGolden, stableJson, type MovementOutcome } from "../__fixtures__/scenario-movements.js";
-import { addDays, COMPANY, createWorld, LHV_A, LHV_B, WISE, type Leg, type LhvFormat, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
+import { addDays, COMPANY, createWorld, LHV_A, LHV_B, truthBalance, WISE, type Leg, type LhvFormat, type World, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
+import { checkStatementClosingBalance } from "../statement-balance-check.js";
 import { EVIDENCE_POLICIES, type EvidencePolicyName } from "../ledger-evidence/windows.js";
 
 // Scenario gap sweep by policy name (refactor milestone 1, step D1; PLAN §6
@@ -54,26 +57,26 @@ const FINDINGS = ".omc/research/root-cause-2026-12-15/gap-sweep-2026-12-15.md";
 // more than 2 business days away) and G1b (the registration journal of an
 // untagged row on the Wise dimension itself, beyond ±1 day) are held by the
 // Wise import's ±7-day bank-posting duplicate scan (wiseTransferPostedNearby).
-//
-// G8 (evidence-checks S8, 2026-12-16; reported to the owner, not fixed): one
-// day past the 7-day windows nothing ties the two records of one movement.
-// Two own-transfer legs 8 calendar days apart are each booked one-sided by
-// reconcile (both bank balances count the transfer twice); a Wise leg 8 days
-// from its hand-entered row is created again; one LHV movement reported by
-// LHV MCP and CAMT with booking dates 8 days apart is created twice; a
-// hand-booked transfer journal 8 days from a leg is booked again.
-const G8 = "G8: beyond every window (8 days) the two records of one movement are booked twice";
-const KNOWN_GAPS: Record<string, string> = Object.fromEntries([
+const KNOWN_GAPS: Record<string, string> = {};
+
+// Outside the threat model (owner decision 2026-12-16; docs/review-threat-model.md):
+// one day past the 7-day windows nothing ties the records of one movement, and
+// the movement is booked twice. Two own-transfer legs 8 calendar days apart are
+// each booked one-sided by reconcile; a hand-booked transfer journal 8 days
+// from a leg is booked again; a Wise leg 8 days from its hand-entered row is
+// created again; one LHV movement reported by LHV MCP and CAMT 8 days apart is
+// created twice. Not fixed. Each cell asserts today's decisions and that the
+// statement closing-balance check (the only signal for these) flags the
+// difference on at least one bank.
+const OUTSIDE_THREAT_MODEL = new Set([
   ...["lhvA->wise", "wise->lhvA", "lhvA->lhvB", "lhvB->lhvA"].flatMap(route => ["Mon", "Thu", "Fri"].map(day => `pair ${route} ${day}+8`)),
   ...["lhvA->wise", "wise->lhvA"].flatMap(route => ["Mon", "Fri"].map(day => `manual-wise-row ${route} ${day}+8`)),
   "cross-source lhvB lhv_mcp_first skew 8", "cross-source lhvB camt_first skew 8",
-  // The hand-booked journal of the transfer is not found 8 days out, so the transfer is booked again
-  // (except lhvA->lhvB with the journal on the out leg, which the CAMT import of lhvB holds).
+  // Except lhvA->lhvB with the journal on the out leg, which the CAMT import of lhvB holds.
   ...["lhvA->wise", "wise->lhvA", "lhvA->lhvB", "lhvB->lhvA"].flatMap(route => ["Mon", "Fri"].flatMap(day => ["out", "in"]
     .filter(on => !(route === "lhvA->lhvB" && on === "out")).map(on => `journal ${route} ${day}+8 on ${on}`))),
-].map(id => [id, G8]));
+]);
 
-// 0..8: one day past the 7-day windows, so each can be widened onto a probe.
 const GAPS = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 const MONDAY = "2026-01-19";
 const THURSDAY = "2026-01-22";
@@ -107,6 +110,7 @@ function newRun(label: string, banks: WorldBank[]): ScenarioRun {
 }
 
 interface ProbeResult {
+  readonly world: World;
   readonly violations: readonly string[];
   readonly decisions: readonly string[];
   /** The per-movement outcome (the S6 decision of every leg). */
@@ -121,7 +125,7 @@ interface Probe {
   run(): Promise<ProbeResult>;
 }
 
-const resultOf = (run: ScenarioRun): ProbeResult => ({ violations: run.violations, decisions: run.decisions, outcome: run.movements() });
+const resultOf = (run: ScenarioRun): ProbeResult => ({ world: run.world, violations: run.violations, decisions: run.decisions, outcome: run.movements() });
 
 const LEG_PAIRING: EvidencePolicyName[] = ["transfer_leg_business_days", "reconcile_default_max_date_gap", "bank_posting_duplicate_scan", "camt_lane_b"];
 
@@ -285,12 +289,41 @@ afterAll(() => {
   writeFileSync(EXPECTED_FILE, `{\n${lines.join(",\n")}\n}\n`);
 });
 
+/** The banks whose statement closing balance (the truth through February) the production check reports out of tolerance. */
+async function closingBalanceFlags(world: World): Promise<string[]> {
+  const rulesDir = mkdtempSync(join(tmpdir(), "sweep-balance-"));
+  const previous = process.env.EARVELDAJA_RULES_DIR;
+  process.env.EARVELDAJA_RULES_DIR = rulesDir;
+  try {
+    world.ledger.api.journals.invalidateListCache();
+    world.ledger.api.transactions.invalidateListCache();
+    const flagged: string[] = [];
+    for (const bank of world.banks) {
+      const closing = truthBalance(world, bank, "2026-02-28");
+      const check = await checkStatementClosingBalance(world.ledger.api, {
+        dimensionId: bank.dimensionId, accountId: 1020, fallbackDate: "2026-02-28",
+        closing: { amount: Math.abs(closing), direction: closing < 0 ? "DBIT" : "CRDT", date: "2026-02-28", currency: "EUR" },
+      });
+      if (check.within_tolerance === false) flagged.push(bank.key);
+    }
+    return flagged;
+  } finally {
+    if (previous === undefined) delete process.env.EARVELDAJA_RULES_DIR;
+    else process.env.EARVELDAJA_RULES_DIR = previous;
+    rmSync(rulesDir, { recursive: true, force: true });
+  }
+}
+
 describe("window gap sweep (gaps 0..8 per policy)", () => {
   it("every probe names only policies of the window table, and every known gap is a probe", () => {
     for (const probe of PROBES) for (const policy of probe.policies) expect(EVIDENCE_POLICIES).toHaveProperty(policy);
     const ids = new Set(PROBES.map(probe => probe.id));
     expect(ids.size).toBe(PROBES.length);
     expect(Object.keys(KNOWN_GAPS).filter(id => !ids.has(id))).toEqual([]);
+    expect([...OUTSIDE_THREAT_MODEL].filter(id => !ids.has(id))).toEqual([]);
+    expect(OUTSIDE_THREAT_MODEL.size).toBe(32);
+    // Only gap-8 cells (beyond every 7-day window) are outside the threat model.
+    for (const id of OUTSIDE_THREAT_MODEL) expect(PROBES.find(probe => probe.id === id)!.gap, id).toBe(8);
   });
 
   it("the probes sweep exactly the policies the boundary registry assigns to this file", () => {
@@ -368,12 +401,23 @@ describe("window gap sweep (gaps 0..8 per policy)", () => {
     }
   }, 120_000);
 
+  it("the closing-balance check is quiet on a clean cell and flags its gap-8 neighbour", async () => {
+    const run = async (id: string) => PROBES.find(probe => probe.id === id)!.run();
+    expect(await closingBalanceFlags((await run("pair lhvA->lhvB Mon+7")).world)).toEqual([]);
+    expect(await closingBalanceFlags((await run("pair lhvA->lhvB Mon+8")).world)).toEqual(["lhvA", "lhvB"]);
+  }, 60_000);
+
   it.each(PROBES.map(probe => [probe.id, probe] as const))("%s", async (id, probe) => {
     cellGolden = golden;
     const run = await probe.run().finally(() => { cellGolden = undefined; });
     if (UPDATE && !Object.hasOwn(EXPECTED, id)) EXPECTED[id] = [...run.decisions];
     const known = KNOWN_GAPS[id];
-    if (known === undefined) expect(run.violations.join("\n")).toBe("");
+    if (OUTSIDE_THREAT_MODEL.has(id)) {
+      // Booked twice: only the balance invariant breaks, and the statement closing-balance check sees it.
+      expect(run.violations.length, `${id} is listed outside the threat model but books correctly now: drop it from OUTSIDE_THREAT_MODEL`).toBeGreaterThan(0);
+      for (const violation of run.violations) expect(violation).toMatch(/\] I1: \w+: booked -?[\d.]+ EUR, true movements -?[\d.]+ EUR/);
+      expect(await closingBalanceFlags(run.world), `${id}: the statement closing-balance check does not flag the double booking`).not.toEqual([]);
+    } else if (known === undefined) expect(run.violations.join("\n")).toBe("");
     else expect(run.violations, `known gap ${known} (${FINDINGS}) no longer breaks an invariant: move it out of KNOWN_GAPS`).not.toEqual([]);
     expect(run.decisions).toEqual(EXPECTED[id]);
   });
