@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { moduleFiles } from "../../scripts/architecture-ast.js";
-import { assertConstantBoundary, CONSTANT_BOUNDARIES, rewrittenModuleSource, unitStep, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
+import { assertConstantBoundary, CONSTANT_BOUNDARIES, movedSite, rewrittenModuleSource, type ConstantBoundary, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
 import { createWorld, LHV_A } from "../__fixtures__/bank-scenario-world.js";
 import type { AccountStatementRow } from "../lightyear/csv.js";
 import * as tradeExtraction from "../lightyear/trade-extraction.js";
@@ -248,36 +248,41 @@ describe("S8 constant boundaries (Astra EV #7)", () => {
 describe("S8 constant boundary registry", () => {
   const SRC = new URL("../", import.meta.url);
   const sourceOf = (file: string) => readFileSync(new URL(file, SRC), "utf8");
+  const boundaries: Array<[string, ConstantBoundary]> = Object.entries(CONSTANT_BOUNDARIES);
 
-  it.each(Object.entries(CONSTANT_BOUNDARIES))("%s: its site occurs once, its value is the constant's, and its harness runs it", (name, boundary) => {
+  it.each(boundaries)("%s: its site occurs once, its value is the constant's, and its harness runs it", (name, boundary) => {
     expect(sourceOf(boundary.module).split(boundary.site)).toHaveLength(2);
-    const definition = new RegExp(`export const ${boundary.constant} = ([\\d.]+);`);
-    const defined = [boundary.module, (boundary as { definedIn?: string }).definedIn ?? "lightyear/trade-extraction.ts"].map(file => definition.exec(sourceOf(file))?.[1]).find(value => value !== undefined);
-    expect(Number(defined), `${boundary.constant} is not defined as ${boundary.value}`).toBe(boundary.value);
+    const definition = new RegExp(`^(?:export )?const ${boundary.constant} = ([\\d._e-]+);`, "m");
+    const defined = definition.exec(sourceOf(boundary.definedIn ?? boundary.module))?.[1];
+    expect(Number(defined?.replace(/_/g, "")), `${boundary.constant} is not defined as ${boundary.value}`).toBe(boundary.value);
     expect(sourceOf(boundary.harness)).toContain(`assertConstantBoundary("${name}"`);
-    if (boundary.sides.length < 2 || boundary.groups.length < 2) expect((boundary as { scope?: string }).scope?.length ?? 0, `${name} needs a scope reason`).toBeGreaterThan(40);
+    if (boundary.sides.length < 2 || boundary.groups.length < 2) expect(boundary.scope?.length ?? 0, `${name} needs a scope reason`).toBeGreaterThan(40);
     // The rewritten copies differ from the module only at the site (imports aside).
     for (const move of ["widen", "narrow"] as const) {
       const rewritten = rewrittenModuleSource(boundary, move);
-      expect(rewritten).toContain(boundary.site.replace(boundary.constant, `(${boundary.constant} ${move === "widen" ? "+" : "-"} ${unitStep(boundary.unit)})`));
+      expect(rewritten).toContain(movedSite(boundary, move));
       expect(rewritten).not.toContain(boundary.site);
     }
   });
 
-  // Every production line naming one of these constants is a registered site, its definition, an import,
-  // or prose quoting the value (no comparison on the line); a new comparison must be registered.
-  const PROSE = /within \$\{FUNDING_WINDOW_SECONDS\} seconds/;
-  it.each(["FUNDING_WINDOW_SECONDS", "STATEMENT_BALANCE_TOLERANCE_EUR", "IDENTITY_PROCEEDS_RELATIVE_BOUND"])("every production read of %s is a registered site", constant => {
-    const sites = Object.values(CONSTANT_BOUNDARIES).filter(boundary => boundary.constant === constant);
-    expect(sites.length).toBeGreaterThan(0);
+  // Every production line naming a registered constant is a registered site, its definition, an import,
+  // prose quoting the value (only inside a template interpolation, no comparison on the line), or a read
+  // listed below with the reason it decides nothing; a new comparison must be registered.
+  const NOT_A_DECISION: Record<string, string> = {
+  };
+  const constants = [...new Set(boundaries.map(([, boundary]) => boundary.constant))];
+  it.each(constants)("every production read of %s is a registered site", constant => {
+    const sites = boundaries.map(([, boundary]) => boundary).filter(boundary => boundary.constant === constant);
     const named = new RegExp(`\\b${constant}\\b`);
+    const quoted = new RegExp(`\\$\\{${constant}\\b[^}]*\\}`, "g");
     const reads: string[] = [];
     const unregistered: string[] = [];
     for (const file of moduleFiles(fileURLToPath(SRC), ".ts")) {
       sourceOf(file).split("\n").forEach((line, index) => {
-        // A definition, an import (one line, or a specifier on its own line of a multi-line one), or a doc comment.
-        if (!named.test(line) || /^export const /.test(line) || /^import /.test(line) || new RegExp(`^\\s*${constant},?$`).test(line) || /^\s*(\*|\/\/)/.test(line)) return;
-        if (PROSE.test(line) && !/[<>]/.test(line.replace(/=>/g, ""))) return;
+        // A definition, an import (one line, or specifiers on their own line of a multi-line one), or a comment.
+        if (!named.test(line) || /^(?:export )?const /.test(line) || /^import /.test(line) || /^\s*[\w$]+(?:\s*,\s*[\w$]+)*,?$/.test(line) || /^\s*(\*|\/\/)/.test(line)) return;
+        if (!named.test(line.replace(quoted, "")) && !/[<>]/.test(line.replace(/=>/g, ""))) return;
+        if (Object.entries(NOT_A_DECISION).some(([read]) => `${file}: ${line.trim()}`.startsWith(read))) return;
         reads.push(file);
         if (!sites.some(boundary => boundary.module === file && line.includes(boundary.site))) unregistered.push(`${file}:${index + 1} ${line.trim()}`);
       });
@@ -285,5 +290,13 @@ describe("S8 constant boundary registry", () => {
     expect(unregistered).toEqual([]);
     // Every registered site is one of these reads.
     expect(reads.length).toBe(sites.length);
+  });
+
+  it("every exemption from the read check names a real line and says why it decides nothing", () => {
+    for (const [read, reason] of Object.entries(NOT_A_DECISION)) {
+      const [file, line] = read.split(": ");
+      expect(sourceOf(file!).split("\n").some(text => text.trim().startsWith(line!)), read).toBe(true);
+      expect(reason.length).toBeGreaterThan(40);
+    }
   });
 });

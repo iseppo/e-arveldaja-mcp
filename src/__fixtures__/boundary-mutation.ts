@@ -62,6 +62,18 @@ export const WINDOW_EXPORTS: ReadonlyMap<string, readonly string[]> = (() => {
 /** One unit of a policy's window: a day (calendar or business) or one cent. */
 export const unitStep = (unit: string): number => unit === "eur" ? 0.01 : unit === "ratio" ? 0.0001 : 1;
 
+/** A constant boundary's move: its `step`, else one unit of its `unit`. */
+const boundaryStep = (boundary: ConstantBoundary): number => boundary.step ?? unitStep(boundary.unit);
+
+/**
+ * The registered site with its constant moved one step: `widen` admits more
+ * input (raises a maximum, lowers a minimum), `narrow` admits less.
+ */
+export function movedSite(boundary: ConstantBoundary, move: "widen" | "narrow"): string {
+  const raise = (move === "widen") === ((boundary.bound ?? "max") === "max");
+  return boundary.site.replace(boundary.constant, `(${boundary.constant} ${raise ? "+" : "-"} ${boundaryStep(boundary)})`);
+}
+
 export interface BoundaryProbe<T = unknown> {
   readonly id: string;
   /** Which move this probe is built to show (both if unset). */
@@ -235,8 +247,20 @@ export interface ConstantBoundary {
   /** Module under src/ that defines the constant, when not `module` itself. */
   readonly definedIn?: string;
   readonly value: number;
-  /** `ratio`: a relative bound, moved by one basis point (0.0001); its probes straddle it at adjacent cents of the input. */
-  readonly unit: "seconds" | "eur" | "ratio";
+  /**
+   * `ratio`: a relative bound, moved by one basis point (0.0001); its probes straddle it at adjacent cents of the input.
+   * `count` / `days` / `confidence` (a 0–100 score) / `characters`: moved by one.
+   */
+  readonly unit: "seconds" | "eur" | "ratio" | "count" | "days" | "confidence" | "characters";
+  /** The move, when one unit of `unit` is not the constant's granularity (stated in `decision`). */
+  readonly step?: number;
+  /**
+   * `max` (default): the input is inside at or below the value (a tolerance, a cap); `min`: inside at or
+   * above it (a minimum confidence, count or length). Decides which way `widen` moves the constant.
+   */
+  readonly bound?: "max" | "min";
+  /** Edge-paired probes only: the input's granularity (default one unit; `ratio`: one cent, `cents` inputs). */
+  readonly inputStep?: number;
   /** The comparison, exactly as written in the module (once); the mutation check rewrites `constant` in it. */
   readonly site: string;
   /** What the comparison decides. */
@@ -269,7 +293,7 @@ export const CONSTANT_BOUNDARIES = {
     harness: "scenario/constant-boundary-probes.test.ts",
   },
   lightyear_mcp_eligibility: {
-    module: "lightyear/mcp-activity.ts", constant: "FUNDING_WINDOW_SECONDS", value: 60, unit: "seconds",
+    module: "lightyear/mcp-activity.ts", constant: "FUNDING_WINDOW_SECONDS", definedIn: "lightyear/trade-extraction.ts", value: 60, unit: "seconds",
     site: "Math.abs(fill - exchange) <= FUNDING_WINDOW_SECONDS",
     decision: "MCP activity: a USD trade is drafted per trade / monthly only with its one exact conversion within ±60 s (eligible_for_mixed_draft)",
     sides: ["negative", "positive"], groups: ["single", "multi"],
@@ -314,7 +338,7 @@ export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;
 // THRESHOLD_CATEGORIES; `unprobed` names a decision threshold no probe moves
 // yet: an open gap, listed so it is reviewed, not an exemption.
 
-export type ThresholdCategory = "size" | "budget" | "display" | "time" | "unit" | "unprobed";
+export type ThresholdCategory = "size" | "budget" | "display" | "time" | "unit" | "ocr_followon" | "unprobed";
 
 export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
   size: "a size or safety limit on input, output or work (bytes, characters, items, nesting, pages, OCR crops): exceeding it refuses or truncates the input with an error or note, it never chooses between two bookings",
@@ -322,6 +346,7 @@ export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
   display: "a display cap or page size: it bounds how much of an answer is listed (with a truncation flag or a cursor), not what is decided",
   time: "a cache age, timeout, retry delay or lock wait in milliseconds: it decides when to re-read or give up, not what is booked",
   unit: "a unit conversion constant (milliseconds per day, bytes per pixel, render DPI, the OS pipe buffer): not a policy value",
+  ocr_followon: "NOT AN EXEMPTION: a reading/OCR geometry or OCR-confidence threshold (line gaps, column windows, smudge and skew limits, OCR confidence floors); probing it needs rendered image or OCR-geometry fixtures, tracked as follow-on F-OCR-THRESHOLD-PROBES",
   unprobed: "OPEN GAP: a decision threshold (amount or ratio tolerance, confidence, count, geometry) that no probe moves yet; registering it in CONSTANT_BOUNDARIES with probes is owner-handoff work",
 };
 
@@ -354,20 +379,23 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   EMTA_LOOKUP_MAX_AGE_MS: "time", FAILURE_RETRY_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time", SUCCESS_REUSE_MS: "time",
   // unit (4)
   BYTES_PER_PIXEL: "unit", LINUX_PIPE_BUF_BYTES: "unit", LOST_VALUE_RENDER_DPI: "unit", MS_PER_DAY: "unit",
-  // unprobed (44)
-  AMOUNT_TRIO_TOLERANCE: "unprobed", BUYER_BLOCK_LINE_GAP_FACTOR: "unprobed", COLUMN_PROXIMITY_THRESHOLD: "unprobed",
-  ECB_RATE_RELATIVE_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed", EXACT_MATCH_THRESHOLD: "unprobed",
-  FX_DIFFERENCE_LIMIT: "unprobed", FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT: "unprobed", FX_LINE_MIN_LIMIT_EUR: "unprobed",
-  HIGH_IMAGE_COVERAGE_FOR_PARTIAL_OCR: "unprobed", IDENTITY_BLOCK_LABEL_PITCH_FACTOR: "unprobed", IDENTITY_PREFIX_MIN_LENGTH: "unprobed",
-  LEADER_BAND_MAX_SCALE_SKEW: "unprobed", LEADER_SMUDGE_MAX: "unprobed", LEADER_SMUDGE_MAX_CONFIDENCE: "unprobed",
-  LEGACY_CENT_MATCH_TOLERANCE: "unprobed", LOST_VALUE_MAX_AXIS_RATIO_SKEW: "unprobed", LOW_FIELD_OCR_CONFIDENCE_THRESHOLD: "unprobed",
-  LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD: "unprobed", LOW_OCR_CONFIDENCE_THRESHOLD: "unprobed", MAX_EXPENSE_AMOUNT: "unprobed",
-  MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed", MAX_SUBTOKEN_JOIN: "unprobed", MAX_TOKEN_JOIN: "unprobed", MIN_CONSISTENT: "unprobed",
-  MIN_FX_RATE: "unprobed", MIN_STREAK: "unprobed", MONEY_TOLERANCE: "unprobed", ONE_CENT: "unprobed", ONE_SIDED_MIN_CONFIDENCE: "unprobed",
-  POSSIBLE_MATCH_THRESHOLD: "unprobed", RECEIPT_LEDGER_AMOUNT_TOLERANCE: "unprobed", REFERENCE_MIN_DIGITS: "unprobed",
-  SAME_ROW_Y_TOLERANCE: "unprobed", SMALL_ROUNDING_THRESHOLD: "unprobed", SPLIT_SUGGESTION_CONFIDENCE: "unprobed",
+  // ocr_followon (15): F-OCR-THRESHOLD-PROBES
+  BUYER_BLOCK_LINE_GAP_FACTOR: "ocr_followon", COLUMN_PROXIMITY_THRESHOLD: "ocr_followon",
+  HIGH_IMAGE_COVERAGE_FOR_PARTIAL_OCR: "ocr_followon", IDENTITY_BLOCK_LABEL_PITCH_FACTOR: "ocr_followon",
+  LEADER_BAND_MAX_SCALE_SKEW: "ocr_followon", LEADER_SMUDGE_MAX: "ocr_followon", LEADER_SMUDGE_MAX_CONFIDENCE: "ocr_followon",
+  LOST_VALUE_MAX_AXIS_RATIO_SKEW: "ocr_followon", LOW_FIELD_OCR_CONFIDENCE_THRESHOLD: "ocr_followon",
+  LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD: "ocr_followon", LOW_OCR_CONFIDENCE_THRESHOLD: "ocr_followon",
+  SAME_ROW_Y_TOLERANCE: "ocr_followon", SUPPLIER_NAME_COLUMN_X_WINDOW: "ocr_followon", SUPPLIER_NAME_REGION_Y_ABOVE_WINDOW: "ocr_followon",
+  SUPPLIER_NAME_REGION_Y_WINDOW: "ocr_followon",
+  // unprobed (29)
+  AMOUNT_TRIO_TOLERANCE: "unprobed", ECB_RATE_RELATIVE_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed",
+  EXACT_MATCH_THRESHOLD: "unprobed", FX_DIFFERENCE_LIMIT: "unprobed", FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT: "unprobed",
+  FX_LINE_MIN_LIMIT_EUR: "unprobed", IDENTITY_PREFIX_MIN_LENGTH: "unprobed", LEGACY_CENT_MATCH_TOLERANCE: "unprobed",
+  MAX_EXPENSE_AMOUNT: "unprobed", MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed", MAX_SUBTOKEN_JOIN: "unprobed", MAX_TOKEN_JOIN: "unprobed",
+  MIN_CONSISTENT: "unprobed", MIN_FX_RATE: "unprobed", MIN_STREAK: "unprobed", MONEY_TOLERANCE: "unprobed", ONE_CENT: "unprobed",
+  ONE_SIDED_MIN_CONFIDENCE: "unprobed", POSSIBLE_MATCH_THRESHOLD: "unprobed", RECEIPT_LEDGER_AMOUNT_TOLERANCE: "unprobed",
+  REFERENCE_MIN_DIGITS: "unprobed", SMALL_ROUNDING_THRESHOLD: "unprobed", SPLIT_SUGGESTION_CONFIDENCE: "unprobed",
   SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed", SUPPLIER_HISTORY_MIN_INVOICES: "unprobed", SUPPLIER_HISTORY_MIN_SHARE: "unprobed",
-  SUPPLIER_NAME_COLUMN_X_WINDOW: "unprobed", SUPPLIER_NAME_REGION_Y_ABOVE_WINDOW: "unprobed", SUPPLIER_NAME_REGION_Y_WINDOW: "unprobed",
   TOLERANCE: "unprobed", VAT_EPSILON: "unprobed",
 };
 
@@ -384,10 +412,14 @@ export interface ConstantProbe<M> {
   /**
    * `ratio` boundaries only: the side of the bound the input lies on, and the
    * input in cents. A relative bound falls between two cents of the input, so
-   * its pair is an inside and an outside probe one cent apart.
+   * its pair is an inside and an outside probe one cent apart. Any other
+   * boundary may pair its probes the same way with `edge` and `input` (the
+   * input value, `inputStep` apart): needed when the value is not itself an
+   * input (EUR 0.005), for minimum bounds, or for strict comparisons.
    */
   readonly edge?: "inside" | "outside";
   readonly cents?: number;
+  readonly input?: number;
 }
 
 const SRC_ROOT = new URL("../", import.meta.url);
@@ -396,8 +428,7 @@ const SRC_ROOT = new URL("../", import.meta.url);
 export function rewrittenModuleSource(boundary: ConstantBoundary, move: "widen" | "narrow"): string {
   const source = readFileSync(new URL(boundary.module, SRC_ROOT), "utf8");
   if (source.split(boundary.site).length !== 2) throw new Error(`${boundary.module}: the site "${boundary.site}" must occur exactly once`);
-  const step = unitStep(boundary.unit);
-  const moved = boundary.site.replace(boundary.constant, `(${boundary.constant} ${move === "widen" ? "+" : "-"} ${step})`);
+  const moved = movedSite(boundary, move);
   const directory = new URL(".", new URL(boundary.module, SRC_ROOT));
   return source.replace(boundary.site, moved)
     .replace(/((?:from|import)\s*\(?\s*)"(\.{1,2}\/[^"]+)\.js"/g, (_, prefix: string, relative: string) =>
@@ -427,7 +458,9 @@ export interface ConstantReach {
  */
 export async function assertConstantBoundary<M>(name: ConstantBoundaryName, probes: ReadonlyArray<ConstantProbe<M>>): Promise<ConstantReach> {
   const boundary: ConstantBoundary = CONSTANT_BOUNDARIES[name];
-  const step = unitStep(boundary.unit);
+  const step = boundaryStep(boundary);
+  const inputStep = boundary.inputStep ?? (boundary.unit === "ratio" ? 1 : step);
+  const inputOf = (probe: ConstantProbe<M>) => probe.input ?? probe.cents;
   const real = await loadModule<M>(boundary);
   for (const probe of probes) {
     if (!same(await probe.run(real), probe.expected)) throw new Error(`${name} ${probe.id}: decides ${JSON.stringify(await probe.run(real))}, stated ${JSON.stringify(probe.expected)}`);
@@ -438,14 +471,15 @@ export async function assertConstantBoundary<M>(name: ConstantBoundaryName, prob
     for (const group of boundary.groups) {
       const sign = side === "negative" ? -1 : 1;
       const at = (offset: number) => probes.filter(probe => probe.group === group && round(probe.offset) === round(sign * offset));
-      const edge = (kind: "inside" | "outside") => probes.filter(probe => probe.group === group && probe.edge === kind && Math.sign(probe.offset) === sign && probe.cents !== undefined);
-      const candidates = boundary.unit === "ratio"
-        ? edge("inside").flatMap(inside => edge("outside").filter(outside => Math.abs(outside.cents! - inside.cents!) === 1).map(outside => ({ inside, outside })))
+      const edge = (kind: "inside" | "outside") => probes.filter(probe => probe.group === group && probe.edge === kind && Math.sign(probe.offset) === sign && inputOf(probe) !== undefined);
+      const edged = boundary.unit === "ratio" || probes.some(probe => probe.edge !== undefined);
+      const candidates = edged
+        ? edge("inside").flatMap(inside => edge("outside").filter(outside => Math.abs(Math.abs(inputOf(outside)! - inputOf(inside)!) - inputStep) < inputStep * 1e-6).map(outside => ({ inside, outside })))
         : at(boundary.value).flatMap(inside => at(boundary.value + step).map(outside => ({ inside, outside })));
       const pair = candidates.find(({ inside, outside }) => !same(inside.expected, outside.expected));
       if (pair === undefined) {
-        throw new Error(boundary.unit === "ratio"
-          ? `${name}: no ${group} inside/outside probe pair one cent apart on the ${side} side that decide differently`
+        throw new Error(edged
+          ? `${name}: no ${group} inside/outside probe pair one input step (${inputStep}) apart on the ${side} side that decide differently`
           : `${name}: no ${group} probe pair at ${sign * boundary.value} and ${sign * (boundary.value + step)} that decide differently`);
       }
       for (const [move, probe] of [["widen", pair.outside], ["narrow", pair.inside]] as const) {
