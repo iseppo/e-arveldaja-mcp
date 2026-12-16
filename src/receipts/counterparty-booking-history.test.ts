@@ -475,4 +475,20 @@ describe("counterparty booking history count thresholds (EV3 constant boundaries
     ], consistent));
     expect(reach.pairs).toHaveLength(1);
   });
+
+  it("history_evidence_journals: of a 6-row streak the journals of the 5 newest rows are cited, the 6th newest is not", async () => {
+    // Whether the suggestion cites the journal of the `rank`-th newest row (1 = newest) of a 6-row streak.
+    const cites = (module: History, rank: number) => {
+      const rows = ledger(Array.from({ length: 6 }, (_, index) => ({ date: month(index + 1) })));
+      const cited = module.lookupCounterpartyHistory(module.buildCounterpartyBookingHistory({ ...rows, ownBankDimensionIds: OWN_DIMS }),
+        { name: "Laenaja OÜ", direction: "incoming" }).suggestion?.last_journal_ids ?? [];
+      return { cited: cited.includes(rows.journals[rows.journals.length - rank]!.id!) };
+    };
+    const probe = (rank: number, expected: boolean) => ({
+      id: `journal of the ${rank}th newest row`, offset: rank - 5, group: "single" as const, expected: { cited: expected },
+      run: (module: History) => cites(module, rank),
+    });
+    const reach = await assertConstantBoundary("history_evidence_journals", [probe(5, true), probe(6, false)]);
+    expect(reach.pairs).toEqual([{ side: "pointwise", group: "single", inside: "journal of the 5th newest row", outside: "journal of the 6th newest row" }]);
+  });
 });

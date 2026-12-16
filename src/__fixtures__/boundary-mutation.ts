@@ -909,6 +909,41 @@ export const CONSTANT_BOUNDARIES = {
     pointwise: "an evidence-selection window: 8 USD of the 10 newest is a signal, 8 of 11 (window 11) and 7 of 9 (window 9) are not, so both moves drop a signal; no edge pair straddles it",
     harness: "scenario/threshold-probes-matching.test.ts",
   },
+  // EV3 I1 follow-on: the attachment-check limits that now hold a receipt (attachment_check_incomplete).
+  receipt_attachment_check_budget: {
+    module: "receipts/already-booked.ts", constant: "MAX_ATTACHMENT_CHECKS", value: 20, unit: "count",
+    site: "remaining: MAX_ATTACHMENT_CHECKS",
+    decision: "receipt batch already-attached check: at most 20 attachment downloads per run (newAttachmentCheckBudget); a receipt whose matching invoice would be the 21st check is held as attachment_check_incomplete (unexamined invoice listed), never reported already attached or created",
+    sides: ["positive"], groups: ["single"],
+    scope: "a run-wide count of checks: the probe is the number of checks the run needs up to and including the matching invoice; one receipt's outcome, one invoice carries its bytes",
+    harness: "receipts/already-booked.boundary.test.ts",
+  },
+  owner_attachment_check_budget: {
+    module: "receipts/owner-booking.ts", constant: "MAX_ATTACHMENT_CHECKS", definedIn: "receipts/already-booked.ts", value: 20, unit: "count", inputStep: 1,
+    site: "++checked > MAX_ATTACHMENT_CHECKS",
+    decision: "owner-expense receipt booking: the purchase-attachment review downloads at most 20 invoices (ownerPurchaseHold); an invoice carrying the receipt as the 20th check is owner_receipt_already_attached, as the 21st the review stops with owner_purchase_check_unavailable (nothing booked)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a count of checks in one review: the probe is the position of the matching invoice in the check order; one receipt, one invoice carries its bytes",
+    harness: "receipts/already-booked.boundary.test.ts",
+  },
+  receipt_same_gross_candidates: {
+    module: "receipts/already-booked.ts", constant: "SAME_GROSS_CANDIDATES", value: 3, unit: "count",
+    site: ".slice(SAME_GROSS_CANDIDATES)",
+    decision: "receipt batch already-attached backfill: the 3 nearest same-gross invoices within 7 days are downloaded (findAttachedInvoice); one beyond them is left unexamined, so a receipt attached to the 4th is held as attachment_check_incomplete",
+    sides: ["positive"], groups: ["single"],
+    scope: "one receipt's same-gross candidates, nearest first; the cap selects which are downloaded, so its probes have more candidates than the cap",
+    pointwise: "an evidence-selection window: the receipt attached to the 3rd candidate is found and to the 4th held; cap 2 holds the 3rd and cap 4 finds the 4th, so both moves change a decision; no edge pair straddles it",
+    harness: "receipts/already-booked.boundary.test.ts",
+  },
+  history_evidence_journals: {
+    module: "receipts/counterparty-booking-history.ts", constant: "EVIDENCE_JOURNALS", value: 5, unit: "count",
+    site: ".slice(0, EVIDENCE_JOURNALS)",
+    decision: "counterparty booking history: the suggestion cites the journals of the 5 newest rows of the streak (last_journal_ids), the evidence the owner reviews and the classification plan carries as history_journal_ids",
+    sides: ["positive"], groups: ["single"],
+    scope: "one counterparty's streak; the window selects which journals are cited, so its probes are streaks longer than the window",
+    pointwise: "an evidence-selection window: of a 6-row streak the 5th newest journal is cited and the 6th is not; window 4 drops the 5th and window 6 cites the 6th, so both moves change the evidence; no edge pair straddles it",
+    harness: "receipts/counterparty-booking-history.test.ts",
+  },
 } as const satisfies Record<string, ConstantBoundary>;
 
 export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;
@@ -951,8 +986,8 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   PACKET_MAX_TEXT_BYTES: "size", PNG_CROP_MAX_INPUT_PIXELS: "size", PNG_CROP_MAX_OUTPUT_BYTES: "size", PROOF_MAX_BYTES: "size",
   READING_MAX_BYTES: "size", SALE_ITEM_TITLE_MAX_LENGTH: "size", STREAM_KEYWORD_MAX_COUNT: "size",
   TRANSACTION_DESCRIPTION_MAX_LENGTH: "size", WISE_BANK_ACCOUNT_NAME_MAX_LENGTH: "size",
-  // budget (8)
-  CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget", MAX_ATTACHMENT_CHECKS: "budget",
+  // budget (7)
+  CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget",
   MAX_MONTH_CANDIDATES: "budget", MAX_POOL_JOURNAL_READS: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
   PENDING_DUPLICATE_DETAIL_LIMIT: "budget",
   // display (10)
