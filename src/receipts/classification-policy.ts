@@ -12,6 +12,9 @@ import {
 } from "../tools/receipt-extraction.js";
 import { getInvoiceMatchEligibility, matchScore } from "../banking/reconciliation/match-score.js";
 import { documentReferenceOnTransaction, invoiceNumbersNamedInText, labelledNumberOnInvoice } from "../banking/reconciliation/document-reference.js";
+import { textCarriesReferenceToken } from "../journal-reference-scan.js";
+import { readAmountsWithinCents } from "../money-cents.js";
+import { stripCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import type { AccountingAutoBookingRule } from "../accounting-rules.js";
 import { DEFAULT_LIABILITY_ACCOUNT, EMTA_PREPAYMENT_ACCOUNT } from "../accounting-defaults.js";
 import type {
@@ -357,12 +360,70 @@ export function findExistingInvoiceMatch(tx: Transaction, openSales: SaleInvoice
         }
         // Veto independent of the score (Astra EV3 P1): a payment naming an open invoice with
         // another amount is never booked as a new purchase. Reconcile/review decides it.
-        return { ...identity("purchase_invoice", invoice), matched_by: "document_reference_amount_conflict", matched_reference: reference };
+        // Not when the client IDs prove another supplier's invoice (Astra EV4 M1): a
+        // shared number with another amount and another client is no evidence.
+        if (!differentClientIds(tx, invoice)) {
+          return { ...identity("purchase_invoice", invoice), matched_by: "document_reference_amount_conflict", matched_reference: reference };
+        }
+      }
+    }
+    // Hold independent of the score (Astra EV4 B1): an open invoice of the same
+    // supplier that this payment plausibly pays is never booked a second time.
+    for (const invoice of openPurchases) {
+      if (!samePurchaseSupplier(tx, invoice)) continue;
+      const reasons = plausibleOpenInvoiceReasons(tx, invoice);
+      if (reasons.length > 0) {
+        return { ...identity("purchase_invoice", invoice), matched_by: SAME_SUPPLIER_OPEN_INVOICE, match_reasons: reasons };
       }
     }
   }
 
   return undefined;
+}
+
+/** matched_by: a same-supplier open purchase invoice the payment plausibly pays (amount, number or bank reference). */
+export const SAME_SUPPLIER_OPEN_INVOICE = "same_supplier_open_invoice";
+
+function differentClientIds(tx: Transaction, invoice: PurchaseInvoice): boolean {
+  return tx.clients_id != null && invoice.clients_id != null && tx.clients_id !== invoice.clients_id;
+}
+
+const referenceKey = (value: string | null | undefined) => (value ?? "").replace(/\s/g, "").toUpperCase();
+
+/**
+ * Why `invoice` may be what `tx` pays: an amount in the close band (under 1.00, any
+ * sub-cent difference included), its number as a token of the visible payment text
+ * or the payment reference (brackets and short numbers included), or equal bank
+ * references. Hold evidence only, never a positive match.
+ */
+function plausibleOpenInvoiceReasons(tx: Transaction, invoice: PurchaseInvoice): string[] {
+  const reasons: string[] = [];
+  const txCurrency = (tx.cl_currencies_id ?? "EUR").trim().toUpperCase();
+  const invoiceCurrency = (invoice.cl_currencies_id ?? "EUR").trim().toUpperCase();
+  if (txCurrency === invoiceCurrency && typeof invoice.gross_price === "number" &&
+    readAmountsWithinCents(Math.abs(tx.amount), invoice.gross_price, 100)) reasons.push("close_amount");
+  const visibleText = stripCamtDescriptionMetadata(tx.description ?? undefined);
+  if (textCarriesReferenceToken(visibleText, invoice.number) || textCarriesReferenceToken(tx.ref_number, invoice.number)) {
+    reasons.push("invoice_number_in_payment_text");
+  }
+  const txRef = referenceKey(tx.ref_number ?? tx.bank_ref_number);
+  if (txRef !== "" && txRef === referenceKey(invoice.bank_ref_number)) reasons.push("reference_number");
+  return reasons;
+}
+
+/**
+ * The same supplier: equal client IDs or IBANs; with no identifier pointing
+ * elsewhere, the same legal person by name ("ABC OÜ" paid from another
+ * client/IBAN is not "ABC Ehitus OÜ").
+ */
+function samePurchaseSupplier(tx: Transaction, invoice: PurchaseInvoice): boolean {
+  if (tx.clients_id && invoice.clients_id && tx.clients_id === invoice.clients_id) return true;
+  const txIban = (tx.bank_account_no ?? "").replace(/\s/g, "").toUpperCase();
+  const invoiceIban = (invoice.bank_account_no ?? "").replace(/\s/g, "").toUpperCase();
+  if (txIban && txIban === invoiceIban) return true;
+  if (tx.clients_id && invoice.clients_id) return false;
+  if (txIban && invoiceIban) return false;
+  return sameCompanyIdentity(tx.bank_account_name, invoice.client_name);
 }
 
 export function existingInvoiceMatch(tx: Transaction, openSales: SaleInvoice[], openPurchases: PurchaseInvoice[]): boolean {
@@ -381,15 +442,7 @@ function mayPayPartialResidual(tx: Transaction, invoice: PurchaseInvoice): boole
   const invoiceCurrency = (invoice.cl_currencies_id ?? "EUR").trim().toUpperCase();
   if (txCurrency !== invoiceCurrency) return false;
   if (!(Math.abs(tx.amount) < (invoice.gross_price ?? 0))) return false;
-  if (tx.clients_id && invoice.clients_id && tx.clients_id === invoice.clients_id) return true;
-  const txIban = (tx.bank_account_no ?? "").replace(/\s/g, "").toUpperCase();
-  const invoiceIban = (invoice.bank_account_no ?? "").replace(/\s/g, "").toUpperCase();
-  if (txIban && txIban === invoiceIban) return true;
-  // Name-only: the same legal person, and no identifier pointing elsewhere
-  // ("ABC OÜ" paid from another client/IBAN is not "ABC Ehitus OÜ").
-  if (tx.clients_id && invoice.clients_id) return false;
-  if (txIban && invoiceIban) return false;
-  return sameCompanyIdentity(tx.bank_account_name, invoice.client_name);
+  return samePurchaseSupplier(tx, invoice);
 }
 
 function validateClassificationGroup(item: unknown, index: number): void {

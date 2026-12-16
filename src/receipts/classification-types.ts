@@ -82,8 +82,8 @@ export interface ExistingInvoiceMatch {
   invoice_id?: number;
   /** Import-origin text (the invoice number may come from a PDF): wrap at output. */
   invoice_number?: string;
-  matched_by: "match_score" | "partial_payment_residual" | "document_reference" | "document_reference_amount_conflict";
-  /** match_score: the scorer's reason codes. */
+  matched_by: "match_score" | "partial_payment_residual" | "document_reference" | "document_reference_amount_conflict" | "same_supplier_open_invoice";
+  /** match_score: the scorer's reason codes; same_supplier_open_invoice: why the invoice may be the one paid. */
   match_reasons?: string[];
   /** document_reference / document_reference_amount_conflict: the invoice number or order/cart reference found in the description (import-origin). */
   matched_reference?: string;
