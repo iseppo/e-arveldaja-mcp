@@ -105,11 +105,19 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
       run.world.ledger.addClient("Maksja Üks OÜ");
       run.world.ledger.addClient("Maksja Kaks OÜ");
       await run.importStatement(LHV_A, [first, second], { from: first.date, to: first.date });
+      // Astra EV2 A: a third client named like the first, written nowhere.
+      run.world.ledger.addClient("Maksja Üks OÜ", "99999999");
     });
     count("two payers", scenario.rec);
     const swaps = mutantsOf(scenario.rec, "client-swap");
     expect(survivorsOfGolden(scenario, swaps)).toEqual([]);
     expect(survivorsOfDeclarations(scenario, swaps)).toEqual([]);
+    // Every client write pointed at every known client (the unwritten namesake included) and at a fresh twin.
+    const namesake = Math.max(...scenario.rec.clients.keys());
+    const substitutes = mutantsOf(scenario.rec, "id-substitute", /clients_id \d+ → (client \d+|a same-name twin)$/);
+    expect(substitutes.some(mutant => mutant.name.endsWith(`→ client ${namesake}`))).toBe(true);
+    expect(survivorsOfGolden(scenario, substitutes)).toEqual([]);
+    expect(survivorsOfDeclarations(scenario, substitutes)).toEqual([]);
   });
 
   it("deleting the other mirror; one cent, the account or the dimension of a distribution; a write repeated on a re-import", async () => {
@@ -233,7 +241,7 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
     // The finish() of each clean run above already required 0 survivors; this states it per class.
     expect(Object.keys(counts).sort()).toEqual(["held mirror", "two mirrors", "two payers", "wise reference"]);
     const kinds = new Set(Object.values(counts).flatMap(byKind => Object.keys(byKind)));
-    expect([...kinds].sort()).toEqual(["body-field", "client-swap", "drop-hold", "drop-write", "extra-write", "fact-field", "fact-removed", "hold-to-skip", "operation", "other-mirror", "source-swap"]);
+    expect([...kinds].sort()).toEqual(["body-field", "client-swap", "drop-hold", "drop-write", "extra-write", "fact-field", "fact-removed", "hold-to-skip", "id-substitute", "operation", "other-mirror", "source-swap"]);
   });
 });
 
@@ -261,6 +269,25 @@ describe("S7: the mutants notice a weakened comparison", () => {
     const swaps = checkerMutants(rec).filter(mutant => mutant.kind === "client-swap");
     expect(swaps.length).toBeGreaterThan(0);
     expect(swaps.filter(mutant => diffOutcome(stated, weaken(movementOutcome(mutant.rec()), noClient, "")).length === 0).length).toBe(swaps.length);
+  });
+
+  it("a comparison that names clients by name alone lets a same-name substitution survive (Astra EV2 A)", async () => {
+    const first: Leg = { id: 1, bank: LHV_A, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Üks OÜ", iban: "EE382200221020145685" }, text: "Arve 101" };
+    const world = createWorld([LHV_A]);
+    process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
+    const run = new ScenarioRun(world, "weakened client key");
+    world.ledger.addClient("Maksja Üks OÜ");
+    await run.importStatement(LHV_A, [first], { from: first.date, to: first.date });
+    world.ledger.addClient("Maksja Üks OÜ");
+    const rec = run.recording();
+    const byName = (outcome: MovementOutcome) => weaken(outcome, /("client:[^"#]*)#\d+"/g, '$1"');
+    const sameName = checkerMutants(rec).filter(mutant => mutant.kind === "id-substitute" && /clients_id \d+ → (client \d+|a same-name twin)$/.test(mutant.name) &&
+      JSON.stringify(movementOutcome(mutant.rec())).includes("client:Maksja Üks OÜ#"));
+    expect(sameName.length).toBeGreaterThan(1);
+    for (const mutant of sameName) {
+      expect(diffOutcome(byName(movementOutcome(rec)), byName(movementOutcome(mutant.rec()))), mutant.name).toEqual([]);
+      expect(diffOutcome(movementOutcome(rec), movementOutcome(mutant.rec())), mutant.name).not.toEqual([]);
+    }
   });
 
   it("a comparison that drops the source format lets a source swap survive", async () => {

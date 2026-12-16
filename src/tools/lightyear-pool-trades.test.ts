@@ -27,6 +27,7 @@ import { parseCapitalGains } from "../lightyear/csv.js";
 import { BookingGuard } from "../booking-guard.js";
 import { pendingJournals, journalReservations } from "../lightyear/journal-reservations.js";
 import { HttpError } from "../http-client.js";
+import { assertConstantBoundary, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
 import { tradeHistory } from "../lightyear/trade-history.js";
 import * as poolLocks from "../lightyear/usd-pool.js";
 
@@ -35,6 +36,16 @@ vi.mock("../bounded-read.js", async () => {
   return { ...actual, readFileCapped: vi.fn() };
 });
 vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
+// Astra EV2 D: the planner the tool calls can be a copy with its proceeds bound moved (assertConstantBoundary);
+// unset, it is the real one.
+type TradePlanner = typeof import("../lightyear/trade-planner.js");
+const planner = vi.hoisted(() => ({ module: undefined as TradePlanner | undefined }));
+vi.mock("../lightyear/trade-planner.js", async importOriginal => {
+  const actual = await importOriginal<TradePlanner>();
+  const planLightyearTrades: TradePlanner["planLightyearTrades"] = input =>
+    (planner.module && planner.module.planLightyearTrades !== planLightyearTrades ? planner.module : actual).planLightyearTrades(input);
+  return { ...actual, planLightyearTrades };
+});
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -604,6 +615,26 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(dry.payload.created).toBe(0);
     expect(reviewCode(dry.payload, S[1]!)).toBe("pool_sell_proceeds_conflict");
     expect(tool.create).not.toHaveBeenCalled();
+  });
+
+  it("lightyear_pool_sell_proceeds: a sale kept in USD is held unless its ECB proceeds lie within 1 % of its gains row (Astra EV2 D)", async () => {
+    // A $2,500.10 sale valued at ECB 1.25: EUR 2,000.08. The gains row's proceeds at the adjacent cents where
+    // the 1 % bound decides: EUR 1,980.27 / 1,980.28 below and EUR 2,020.28 / 2,020.29 above.
+    const decision = async (module: TradePlanner, cents: number) => {
+      load([sell("10/04/2026 10:00:00", "OR-TESTFCS", "2500.10", "0.10")], [gain("10/04/2026 10:00:00", "1500.00", (cents / 100).toFixed(2))]);
+      planner.module = module;
+      try {
+        const dry = await fcTool().run(withGains);
+        return { held: reviewCode(dry.payload, "OR-TESTFCS") === "pool_sell_proceeds_conflict" };
+      } finally { planner.module = undefined; }
+    };
+    const probes: Array<ConstantProbe<TradePlanner>> = ([[198027, -1, "outside", true], [198028, -1, "inside", false], [202028, 1, "inside", false], [202029, 1, "outside", true]] as const)
+      .map(([cents, sign, edge, held]) => ({
+        id: `gains proceeds EUR ${(cents / 100).toFixed(2)}`, offset: sign * 0.01, group: "single", edge, cents, expected: { held },
+        run: (module: TradePlanner) => decision(module, cents),
+      }));
+    const reach = await assertConstantBoundary("lightyear_pool_sell_proceeds", probes);
+    expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "positive single"]);
   });
 
   it("holds a conversion charging its fee in the wrong direction", async () => {

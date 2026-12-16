@@ -49,7 +49,7 @@ export interface ScenarioRecording {
   seededRows: readonly number[];
   /** Registration journal id → the transaction it books (deleted journals included). */
   registrationJournals: ReadonlyMap<number, number>;
-  /** Client id → name; the company's own client is `own`. */
+  /** Client id → name; the company's own client is `own`. Names need not be distinct: the checker keys clients by id (clientKeys). */
   clients: ReadonlyMap<number, string>;
 }
 
@@ -70,6 +70,12 @@ export interface MovementOutcome {
   unmapped: string[];
   /** Tool calls that answered with an error. */
   errors: string[];
+  /**
+   * Evidence outside every reported row that names a movement identity no row
+   * of the run carries (an unused acknowledgement for a movement never seen,
+   * …). Present only when non-empty.
+   */
+  unassigned?: string[];
 }
 
 export const legDescriptor = (leg: Leg): string =>
@@ -97,6 +103,37 @@ const referencePattern = (kind: SourceKind, reference: string) => new RegExp(kin
 const LEG_TOKEN = /\{(L\d+):(camt|wise|lhv)\}/g;
 const legOfToken = /\{(L\d+):(?:camt|wise|lhv)\}/;
 
+/**
+ * Literal text escaped so it can never read as a name the checker generates:
+ * `\` doubled, `{` followed by `\` (a literal `{L1:wise}` reads `{\L1:wise}`,
+ * which LEG_TOKEN does not match), and `#h<n>` (a digest name) as `#\h<n>`.
+ */
+const escapeLiteral = (text: string) => text.replace(/\\/g, "\\\\").replace(/\{/g, "{\\").replace(/#(?=h\d)/g, "#\\");
+
+/**
+ * Distinct, stable keys for entities whose label may repeat: in ascending id
+ * order the first keeps the label, each later one with the same label gets
+ * `#2`, `#3`, … (the first free). An entity added later (a higher id) never
+ * renames an earlier one, and no two ids share a key.
+ */
+function distinctKeys(entries: ReadonlyArray<readonly [number, string]>): Map<number, string> {
+  const keys = new Map<number, string>();
+  const used = new Set<string>();
+  for (const [id, label] of [...entries].sort(([left], [right]) => left - right)) {
+    let key = label;
+    for (let suffix = 2; used.has(key); suffix++) key = `${label}#${suffix}`;
+    used.add(key);
+    keys.set(id, key);
+  }
+  return keys;
+}
+
+/** Client id → its key (clientKeys of the recording): `own`, a name, or a name with `#<n>` when another client has it too. */
+export function clientKeys(clients: ReadonlyMap<number, string>): Map<number, string> {
+  // A name is literal text: escaped, and one starting with `#` cannot read as an unknown id (`client:#7004`).
+  return distinctKeys([...clients].map(([id, name]) => [id, escapeLiteral(name).replace(/^#/, "\\#")] as const));
+}
+
 /** `L<n>:<kind>` of every leg reference `input` renders: the CAMT entry ref, the Wise ID, the LHV MCP transaction id. */
 function renderedReferences(input: string, legs: readonly Leg[]): Set<string> {
   const out = new Set<string>();
@@ -122,6 +159,10 @@ interface Names {
   journal(id: number): string;
   client(id: number): string;
   id(value: number): string | number;
+  /** Movement identity (raw digest) → the legs of the rows reporting it anywhere in the run. */
+  identityLegs: Map<string, string[]>;
+  /** The client and journal keys, so two namings can be compared. */
+  entities: string;
 }
 
 function buildNames(rec: ScenarioRecording): Names {
@@ -137,7 +178,7 @@ function buildNames(rec: ScenarioRecording): Names {
   };
   const rendered = new Set(rec.calls.flatMap(call => [...renderedBy(call) ?? []]));
   const digests = new Map<string, string>();
-  const replaceLegIds = (text: string) => patterns.reduce((out, [pattern, name]) => out.replace(pattern, name), text)
+  const replaceLegIds = (text: string) => patterns.reduce((out, [pattern, name]) => out.replace(pattern, name), escapeLiteral(text))
     .replace(/\b[0-9a-f]{16,}\b/g, digest => digests.get(digest) ?? digests.set(digest, `#h${digests.size + 1}`).get(digest)!);
   const tx = new Map<number, string>();
   const txLeg = new Map<number, string>();
@@ -155,12 +196,32 @@ function buildNames(rec: ScenarioRecording): Names {
     txLeg.set(mutation.created_id, leg);
   }
   const seededJournals = new Map(rec.seededJournals.map((id, index) => [id, `J:seed${index + 1}`]));
-  const journal = (id: number) => seededJournals.get(id) ??
-    (rec.registrationJournals.has(id) ? `J:reg(${tx.get(rec.registrationJournals.get(id)!) ?? `tx:#${rec.registrationJournals.get(id)}`})` : `J:#${id}`);
-  const client = (id: number) => rec.clients.has(id) ? `client:${rec.clients.get(id)}` : `client:#${id}`;
+  // Several registration journals of one row (registered, invalidated, registered again) stay distinct: J:reg(tx:L1), J:reg(tx:L1)#2.
+  const registrations = distinctKeys([...rec.registrationJournals].filter(([id]) => !seededJournals.has(id))
+    .map(([id, row]) => [id, `J:reg(${tx.get(row) ?? `tx:#${row}`})`] as const));
+  const journal = (id: number) => seededJournals.get(id) ?? registrations.get(id) ?? `J:#${id}`;
+  // Clients by id, never by name alone: two clients named alike keep distinct keys (Astra EV2 A).
+  const clientKey = clientKeys(rec.clients);
+  const client = (id: number) => clientKey.has(id) ? `client:${clientKey.get(id)}` : `client:#${id}`;
   const id = (value: number): string | number => tx.get(value) ??
-    (seededJournals.has(value) || rec.registrationJournals.has(value) ? journal(value) : rec.clients.has(value) ? client(value) : value);
-  return { legNames, replaceLegIds, rendered, renderedBy, tx, txLeg, journal, client, id };
+    (seededJournals.has(value) || registrations.has(value) ? journal(value) : clientKey.has(value) ? client(value) : value);
+  const names: Names = { legNames, replaceLegIds, rendered, renderedBy, tx, txLeg, journal, client, id, identityLegs: new Map(), entities: stableJson([[...clientKey], [...registrations]]) };
+  // Movement identities the run's rows report: evidence outside a row that names one belongs to that row's legs.
+  for (const call of rec.calls) {
+    const visit = (value: unknown): void => {
+      if (Array.isArray(value)) { value.forEach(visit); return; }
+      if (value === null || typeof value !== "object") return;
+      const object = value as Record<string, unknown>;
+      const legs = legsNamedBy(object, names);
+      if (legs.length > 0 && typeof object.movement_identity === "string") {
+        const known = names.identityLegs.get(object.movement_identity) ?? [];
+        names.identityLegs.set(object.movement_identity, [...new Set([...known, ...legs])].sort());
+      }
+      Object.values(object).forEach(visit);
+    };
+    visit(call.response);
+  }
+  return names;
 }
 
 /** `line` with every leg reference `rendered` does not hold marked: the reference names the leg in a format its source never rendered. */
@@ -288,6 +349,19 @@ function legsNamedBy(object: Record<string, unknown>, names: Names): string[] {
 /** The row (nearest object naming a leg) above a nested object, and that row's legs. */
 interface RowContext { readonly legs: readonly string[]; readonly row: Record<string, unknown> }
 
+/** Key under which a call's facts list the standalone evidence no leg claims (MovementOutcome.unassigned). */
+const UNASSIGNED = "@unassigned";
+
+/**
+ * Standalone evidence: an object outside every row that carries a movement
+ * identity (an unused acknowledgement, …). It belongs to the legs whose rows
+ * report that identity anywhere in the run, otherwise to `unassigned`.
+ */
+function standaloneLegs(object: Record<string, unknown>, names: Names): string[] | undefined {
+  if (typeof object.movement_identity !== "string") return undefined;
+  return names.identityLegs.get(object.movement_identity) ?? [UNASSIGNED];
+}
+
 /**
  * Facts of one call per leg; an object reported identically under several
  * paths is one line naming every path. An object that names no leg itself but
@@ -301,10 +375,11 @@ function collectFacts(response: unknown, label: string, names: Names, into: Map<
     if (value === null || typeof value !== "object") return;
     const object = value as Record<string, unknown>;
     const own = legsNamedBy(object, names);
-    const here = own.length > 0 ? { legs: own, row: object } : context;
+    const standalone = own.length === 0 && context === undefined ? standaloneLegs(object, names) : undefined;
+    const here = own.length > 0 ? { legs: own, row: object } : standalone ? { legs: standalone, row: object } : context;
     if (here !== undefined) {
       const fields = scalarFacts(object, names);
-      if (own.length === 0) {
+      if (own.length === 0 && standalone === undefined) {
         const agreement = agreementWithRow(object, here.row);
         if (Object.keys(agreement).length > 0) fields["@row"] = agreement;
       }
@@ -320,7 +395,7 @@ function collectFacts(response: unknown, label: string, names: Names, into: Map<
   };
   walk(response, "", undefined);
   for (const [leg, lines] of perLeg) {
-    for (const [facts, paths] of lines) into.get(leg)?.push(`${label} ${paths.join("|")} ${facts}`);
+    for (const [facts, paths] of lines) (into.get(leg) ?? (leg === UNASSIGNED ? into.set(leg, []).get(leg) : undefined))?.push(`${label} ${paths.join("|")} ${facts}`);
   }
 }
 
@@ -360,7 +435,7 @@ function outcomeParts(rec: ScenarioRecording, reuse?: OutcomeParts): OutcomePart
 }
 
 function sameNaming(left: Names, right: Names): boolean {
-  return stableJson([...left.tx]) === stableJson([...right.tx]) && stableJson([...left.txLeg]) === stableJson([...right.txLeg]);
+  return left.entities === right.entities && stableJson([...left.tx]) === stableJson([...right.tx]) && stableJson([...left.txLeg]) === stableJson([...right.txLeg]);
 }
 
 function sameCalls(rec: ScenarioRecording, parts: OutcomeParts): boolean {
@@ -380,7 +455,8 @@ function assemble(parts: OutcomeParts, callFacts: ReadonlyArray<Map<string, stri
   for (const [name, record] of Object.entries(parts.base.movements)) {
     movements[name] = { ...record, facts: callFacts.flatMap(facts => facts.get(name) ?? []) };
   }
-  return { ...parts.base, movements };
+  const unassigned = callFacts.flatMap(facts => facts.get(UNASSIGNED) ?? []);
+  return { ...parts.base, movements, ...(unassigned.length > 0 ? { unassigned } : {}) };
 }
 
 export function movementOutcome(rec: ScenarioRecording): MovementOutcome {
@@ -392,6 +468,7 @@ export function movementOutcome(rec: ScenarioRecording): MovementOutcome {
 export function sameOutcome(expected: MovementOutcome, actual: MovementOutcome): boolean {
   const same = (left: readonly string[], right: readonly string[]) => left.length === right.length && left.every((line, index) => line === right[index]);
   if (actual.unmapped.length > 0 || !same(expected.unmapped, actual.unmapped) || !same(expected.errors, actual.errors) || !same(expected.owner, actual.owner)) return false;
+  if (!same(expected.unassigned ?? [], actual.unassigned ?? [])) return false;
   const legs = Object.keys(expected.movements);
   if (legs.length !== Object.keys(actual.movements).length) return false;
   return legs.every(leg => {
@@ -423,6 +500,7 @@ export function diffOutcome(expected: MovementOutcome, actual: MovementOutcome):
   }
   list("errors", expected.errors, actual.errors);
   list("owner writes", expected.owner, actual.owner);
+  list("unassigned evidence", expected.unassigned ?? [], actual.unassigned ?? []);
   if (actual.unmapped.length > 0) problems.push(`writes no movement claims:\n    ${actual.unmapped.join("\n    ")}`);
   else list("unmapped writes", expected.unmapped, actual.unmapped);
   return problems;
@@ -649,7 +727,7 @@ export class MovementGolden {
 export interface CheckerMutant {
   name: string;
   /** The S7 class this mutant belongs to. */
-  kind: "client-swap" | "other-mirror" | "body-field" | "operation" | "source-swap" | "drop-write" | "extra-write" | "drop-hold" | "hold-to-skip" | "fact-field" | "fact-removed";
+  kind: "client-swap" | "id-substitute" | "other-mirror" | "body-field" | "operation" | "source-swap" | "drop-write" | "extra-write" | "drop-hold" | "hold-to-skip" | "fact-field" | "fact-removed";
   /** The mutated recording (built on demand). */
   rec(): ScenarioRecording;
   /** Response mutants only: the call whose response changes, and the change made in place (returns its undo). */
@@ -689,6 +767,9 @@ function sourceSwaps(text: string, legs: readonly Leg[]): Array<{ name: string; 
           if (other === kind || references[other] === references[kind]) continue;
           out.push({ name: `${references[kind]} → ${references[other]}`, text: `${text.slice(0, match.index)}${references[other]}${text.slice(match.index + match[0].length)}` });
         }
+        // The checker's own name for the reference written literally (WISE:{L1:wise}): it must not read as the reference.
+        const token = `{L${legs.indexOf(leg) + 1}:${kind}}`;
+        out.push({ name: `${references[kind]} → literal ${token}`, text: `${text.slice(0, match.index)}${token}${text.slice(match.index + match[0].length)}` });
       }
     }
   }
@@ -827,6 +908,22 @@ export function checkerMutants(rec: ScenarioRecording): CheckerMutant[] {
       } });
     }
   }
+  // Astra EV2 A: each client write pointed at every other client the ledger knows (written or not, named
+  // alike or not), and at a twin: a client added with the same name that nothing wrote.
+  for (const { index, client } of clientWrites) {
+    const pointed = (other: number, clients = rec.clients) => {
+      const copy = mutations.map(item => clone(item));
+      setClient(copy[index]!, other);
+      return { ...withMutations(rec, copy), clients };
+    };
+    for (const other of rec.clients.keys()) {
+      if (other !== client) out.push({ kind: "id-substitute", name: `write ${index} clients_id ${client!} → client ${other}`, rec: () => pointed(other) });
+    }
+    out.push({ kind: "id-substitute", name: `write ${index} clients_id ${client!} → a same-name twin`, rec: () => {
+      const twin = twinClient(rec, client!);
+      return pointed(twin.id, twin.clients);
+    } });
+  }
   // Two registrations' distributions swapped (equal amounts on other accounts or dimensions).
   const registers = mutations.map((mutation, index) => ({ mutation, index })).filter(entry => isRegister(entry.mutation));
   for (let left = 0; left < registers.length; left++) {
@@ -849,6 +946,26 @@ export function checkerMutants(rec: ScenarioRecording): CheckerMutant[] {
 function clientOf(mutation: FakeMutation): number | undefined {
   const body = mutation.body as { clients_id?: unknown } | undefined;
   return mutation.method !== "DELETE" && body && !Array.isArray(body) && typeof body.clients_id === "number" ? body.clients_id : undefined;
+}
+
+/** A client added to the recording with `of`'s name and a new id (written nowhere). */
+function twinClient(rec: ScenarioRecording, of: number): { id: number; clients: Map<number, string> } {
+  const id = Math.max(0, ...rec.clients.keys()) + 1;
+  return { id, clients: new Map([...rec.clients, [id, rec.clients.get(of) ?? "twin"]]) };
+}
+
+/** A registration journal added to the recording for `of`'s row, with a new id. */
+function twinJournal(rec: ScenarioRecording, of: number): { id: number; registrationJournals: Map<number, number> } {
+  const id = Math.max(0, ...rec.registrationJournals.keys(), ...rec.seededJournals) + 1;
+  return { id, registrationJournals: new Map([...rec.registrationJournals, [id, rec.registrationJournals.get(of)!]]) };
+}
+
+/** Every other known id of `value`'s kind (client, journal, transaction), so a fact naming one entity is pointed at each other one. */
+function knownOthers(rec: ScenarioRecording, value: number): number[] {
+  const journals = [...new Set([...rec.seededJournals, ...rec.registrationJournals.keys()])];
+  const rows = [...new Set([...rec.seededRows, ...rec.mutations.flatMap(mutation => mutation.created_id !== undefined ? [mutation.created_id] : [])])];
+  const kind = [[...rec.clients.keys()], journals, rows].find(ids => ids.includes(value)) ?? [];
+  return kind.filter(other => other !== value);
 }
 
 function setClient(mutation: FakeMutation, client: number): void {
@@ -880,7 +997,7 @@ function factMutants(rec: ScenarioRecording): CheckerMutant[] {
     const walk = (value: unknown, path: Array<string | number>, inRow: boolean) => {
       if (Array.isArray(value)) { value.forEach((item, index) => walk(item, [...path, index], inRow)); return; }
       if (value === null || typeof value !== "object") return;
-      const row = legsNamedBy(value as Record<string, unknown>, names).length > 0;
+      const row = legsNamedBy(value as Record<string, unknown>, names).length > 0 || (!inRow && standaloneLegs(value as Record<string, unknown>, names) !== undefined);
       if (row) sites.push(path);
       if (row || inRow) nodes.push(path);
       for (const [key, child] of Object.entries(value)) if (child !== null && typeof child === "object") walk(child, [...path, key], row || inRow);
@@ -962,11 +1079,28 @@ function factMutants(rec: ScenarioRecording): CheckerMutant[] {
           target[key] = variant;
           return () => { target[key] = saved; };
         }));
-        // An id also moves to its neighbour (journal 50001 → 50002), which names another record.
-        const variants = Array.isArray(value) ? arrayVariants(value) :
-          [...factVariants(value), ...(typeof value === "number" && ID_KEY.test(key) ? [value + 1] : [])];
+        // An id also moves to its neighbour (journal 50001 → 50002), which names another record, and (Astra EV2 A)
+        // to every other known client, journal or row of its kind; in a list, each element alike.
+        const others = (id: unknown) => typeof id === "number" && ID_KEY.test(key) ? knownOthers(rec, id) : [];
+        const variants = Array.isArray(value)
+          ? [...arrayVariants(value), ...value.flatMap((item, index) => others(item).map(other => value.map((element, at) => at === index ? other : element)))]
+          : [...factVariants(value), ...(typeof value === "number" && ID_KEY.test(key) ? [value + 1, ...others(value)] : [])];
         for (const variant of variants) {
           if (stableJson(variant) !== stableJson(value)) set("fact-field", `${JSON.stringify(value)} → ${JSON.stringify(variant)}`, variant);
+        }
+        // A same-name twin client, or a second registration journal of the same row, that nothing else names.
+        const ids = Array.isArray(value) ? value.map((item, index) => [item, index] as const) : [[value, -1] as const];
+        for (const [item, index] of ID_KEY.test(key) ? ids : []) {
+          if (typeof item !== "number") continue;
+          const twin = rec.clients.has(item) ? twinClient(rec, item) : rec.registrationJournals.has(item) ? twinJournal(rec, item) : undefined;
+          if (!twin) continue;
+          out.push({ kind: "id-substitute", name: `${where}.${key}: ${item} → a twin of it`, rec: () => {
+            const response = clone(call.response);
+            const target = lookup(response, path) as Record<string, unknown>;
+            target[key] = index < 0 ? twin.id : (value as unknown[]).map((other, at) => at === index ? twin.id : other);
+            const changed = "clients" in twin ? { clients: twin.clients } : { registrationJournals: twin.registrationJournals };
+            return { ...rec, ...changed, calls: rec.calls.map((other, at) => at === callIndex ? { ...other, response } : other) };
+          } });
         }
         const strings = Array.isArray(value) ? value.map((item, index) => [item, index] as const) : [[value, -1] as const];
         for (const [item, index] of strings) {

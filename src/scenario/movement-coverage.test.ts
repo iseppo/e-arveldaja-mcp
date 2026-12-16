@@ -15,6 +15,7 @@ const EXEMPT: Record<string, string> = {
   "window-boundary-probes.test.ts":
     "S8 module-level boundary probes: each probe returns one function's decision (a code, ids, a boolean) with a window moved; its ScenarioRun only imports a statement to make a draft and never books",
   "window-boundary-registry.test.ts": "S8 static checks of the boundary registry and of module-level window copies; runs no tool",
+  "threshold-inventory.test.ts": "S8 static scan of production thresholds against the boundary registry and inventory; runs no tool",
   "constant-boundary-probes.test.ts":
     "S8 constant boundaries (Lightyear ±60 s, EUR 0.10 tolerance): each probe returns one function's decision from a statement or a balance check; it runs no import or reconcile tool and books nothing",
 };
