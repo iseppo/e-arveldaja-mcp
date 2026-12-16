@@ -5,7 +5,7 @@ import { vi } from "vitest";
 import { lightyearStatementCsv } from "./lightyear-rows.js";
 import { POOL_KEY, poolDistribution, poolJournal, poolOpening, rateFetch, setupPoolTool, sourceDigestOf } from "./lightyear-pool-harness.js";
 import { decodeAnswer, type RouteFixture } from "./replay-route-fixtures.js";
-import { resetAccountingRulesCache } from "../accounting-rules.js";
+import { resetAccountingRulesCache, saveLightyearBookingFrequency } from "../accounting-rules.js";
 import type { Journal } from "../types/api.js";
 import { tradeHistory } from "../lightyear/trade-history.js";
 
@@ -191,6 +191,29 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       trades(`rerun after booking: ${variant}`, decodeAnswer((await funded.run({ dry_run: true })).result));
     }
 
+    // The monthly journal of EUR buys booked, then previewed again: the inspection answer (no plan).
+    freshRules();
+    const inspectedFile = statementFile(folder, "2024-02-01_2024-02-29", [
+      row("10/02/2024 11:15:16", "OR-ONE", "AMD", "US0079031078", "Buy", "1", "EUR", "25", "25.50", "", "0.50", "25", "0"),
+      row("29/02/2024 23:59:59", "OR-TWO", "NVDA", "US67066G1040", "Buy", "2", "EUR", "20", "40.10", "", "0.10", "40", "0"),
+    ]);
+    const inspectedArgs = { monthly_eur_buys: { month: "2024-02", reporting_method: "efs_micro_abridged_cost", complete_statement_confirmed: true, listed_equities_confirmed: true } };
+    const inspected = setupPoolTool<unknown>("book_lightyear_trades", { ...TRADE_ACCOUNTS, lightyear_account: "TESTACCT1", file_path: inspectedFile }, {});
+    await inspected.book(inspectedArgs);
+    trades("monthly journal inspection", decodeAnswer((await inspected.run({ ...inspectedArgs, dry_run: true })).result));
+
+    // A USD sale kept in the pool, matched to its capital-gains row (Lightyear's own gain beside the ECB-valued one).
+    const gainsFile = join(folder, "CapitalGainsStatement-TESTACCT1-2026.csv");
+    writeFileSync(gainsFile, ["Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)",
+      ["17/04/2026 14:10:12", "AMD", "AMD", "US0079031078", "United States", "equity", "0", "1", "61.65", "85.00", "23.35"].map(value => `"${value}"`).join(",")].join("\n") + "\n");
+    const poolSellFile = statementFile(folder, "2026-04-01_2026-04-30", [
+      row("17/04/2026 14:10:12", "OR-TESTQ3S4", "AMD", "US0079031078", "Sell", "1", "USD", "100.00", "100.00", "0", "0.10", "99.90", "0"),
+      row("17/04/2026 14:10:21", "OR-TESTQ3B4", "NVDA", "US67066G1040", "Buy", "1", "USD", "99.80", "99.90", "0", "0.10", "99.80", "0"),
+    ]);
+    trades("USD sale kept in the pool, with its capital-gains row", await dryRun("book_lightyear_trades",
+      { ...TRADE_ACCOUNTS, file_path: poolSellFile }, { pool: [poolOpening(0, 0, "1.1797", "2026-03-31")], fetch: rateFetch("1.1797") },
+      { capital_gains_file: gainsFile, reporting_method: "efs_fair_value" }));
+
     // Lightyear MCP activity: an EUR buy, a USD buy without its conversion (held), a sale with reconciled cost basis.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-03-20T12:00:00Z"));
@@ -210,6 +233,15 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       await crossSource.book({ mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1)]) });
       const csvTwin = statementFile(folder, "2026-03-01_2026-03-19", [
         row("10/03/2026 10:00:00", "OR-CSVSAME", "SAP", EUR_ASSET.isin, "Buy", "1", "EUR", "100", "101", "0", "1", "100", "0")]);
+      // A recorded per-trade frequency, and an MCP order near an existing broker journal of another amount (held).
+      const nearMatch: Journal = { id: 81, document_number: "LY:OR-NEAR", effective_date: "2026-03-10", title: "Lightyear Buy: 1.000000 SAP",
+        registered: true, is_deleted: false, postings: [{ accounts_id: 1120, type: "C", amount: 99.99 }, { accounts_id: 1550, type: "D", amount: 99.99 }] };
+      trades("MCP order near a journal, frequency recorded", await dryRun("book_lightyear_trades", mcpDefaults, { journals: [nearMatch] }, {
+        mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1), mcpOrder("2026-03-17T10:00:00Z", "BUY", 30, 1)]),
+      }, env => {
+        saveLightyearBookingFrequency({ lightyear_account: "TESTACCT1", frequency: "per_trade", effective_from: "2026-03-01" });
+        return env;
+      }));
       trades("register: a CSV trade booked from MCP activity", decodeAnswer((await crossSource.run({
         file_path: csvTwin, monthly_register: true, reporting_method: "efs_fair_value", dry_run: true })).result));
       trades("MCP mixed month", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
@@ -254,6 +286,29 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
         { id: 601, document_number: "LY:DD-TESTEUR01", effective_date: "2026-10-03", registered: false, is_deleted: false, postings: [] },
         { id: 602, document_number: "LY:DD-TESTEUR01", effective_date: "2026-10-03", registered: false, is_deleted: false, postings: [] },
       ] }, { fx_source: "ecb" }));
+    // A USD dividend converted 1:1 on the statement (statement rate) beside one valued by the ECB.
+    const convertedFile = statementFile(folder, "2026-10-01_2026-10-31", [
+      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "USD", "0", "-85.00", "0.9", "0", "-85.00", "0"),
+      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "EUR", "0", "76.50", "1.111111111111", "0", "76.50", "0"),
+      row("02/10/2026 09:00:00", "DD-TESTCONV01", "USCO", "US0000000001", "Dividend", "0", "USD", "0", "100.00", "0", "0", "85.00", "15.00"),
+      distributionRows[1]!,
+    ]);
+    distributions("statement-converted and ECB-valued dividends", await dryRun("book_lightyear_distributions", { ...DISTRIBUTION_ACCOUNTS, file_path: convertedFile },
+      { pool: [poolOpening(0, 0, "1.1225", "2026-09-30")] }, { fx_source: "ecb" }));
+    // No bookable row (USD income without a statement conversion), each reference already claimed by an earlier
+    // draft listed without postings: the zero-bookable answer (no plan) listing them, one registered since listing (its
+    // detail read), the other still without postings.
+    const unconvertedFile = statementFile(folder, "2026-10-01_2026-10-31", distributionRows);
+    const draft = (id: number, ref: string, date: string, postings: Journal["postings"]): Journal =>
+      ({ id, document_number: `LY:${ref}`, effective_date: date, registered: false, is_deleted: false, postings });
+    freshRules();
+    const claimed = setupPoolTool<unknown>("book_lightyear_distributions", { ...DISTRIBUTION_ACCOUNTS, file_path: unconvertedFile }, { journals: [
+      draft(701, "DD-TESTNVDA01", "2026-10-02", []),
+      draft(702, "IN-TESTFUND01", "2026-10-01", []),
+    ] });
+    const claimedDetail = claimed.api.journals.get.getMockImplementation()!;
+    claimed.api.journals.get.mockImplementation(async (id: number) => ({ ...await claimedDetail(id), ...id === 701 ? { registered: true } : {} }));
+    distributions("no bookable row, earlier drafts listed", decodeAnswer((await claimed.run({ dry_run: true })).result));
     const eurIncomeFile = statementFile(folder, "2024-02-01_2024-02-29", [
       row("15/02/2024 10:00:00", "DD-ONE", "AMD", "US0079031078", "Dividend", "0", "EUR", "0", "10", "", "0", "10", "0"),
     ]);

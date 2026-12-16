@@ -2,7 +2,8 @@
  * Leaf coverage of a route schema by a set of answers: every schema path must
  * be present and non-empty (a non-empty string, array or record, a non-null
  * value) in at least one answer, and every union branch must be taken by at
- * least one. A requirement no answer meets is reported as "leaf unreached".
+ * least one, including the root's own branches (a route's answer variants,
+ * required as `#n`). A requirement no answer meets is reported as "leaf unreached".
  * Arrays of `never` (a contract slot the route never fills) are not required.
  */
 import type { z } from "zod";
@@ -22,7 +23,12 @@ export function coverageRequirements(schema: z.ZodType): string[] {
   const arraysOfNever = new Set(never.filter(path => path.endsWith("[]")).map(path => path.slice(0, -2)));
   const out: string[] = [];
   for (const node of nodes) {
-    if (!node.path || underNever(node.path) || arraysOfNever.has(node.path)) continue;
+    // The root's own union (answer variants) is required branch by branch.
+    if (!node.path) {
+      if (node.branches > 1) for (let index = 0; index < node.branches; index++) out.push(`#${index}`);
+      continue;
+    }
+    if (underNever(node.path) || arraysOfNever.has(node.path)) continue;
     out.push(node.path);
     if (node.branches > 1) for (let index = 0; index < node.branches; index++) out.push(`${node.path}#${index}`);
   }

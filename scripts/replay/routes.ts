@@ -17,6 +17,8 @@ import {
   camtImportFullPayloadSchema,
   lightyearDistributionsPayloadSchema,
   lightyearTradesPayloadSchema,
+  orderCostBasisSchema,
+  tradeResultPoolSchema,
   processCamt053PayloadSchema,
   reconcileExactMatchWrapperSchema,
   reconcileInterAccountWrapperSchema,
@@ -51,6 +53,11 @@ export interface ReplayRoute {
   inner: InnerShape;
   /** The whole answer: the wrapper with its `result`, or the granular payload. */
   schema: z.ZodType;
+  /**
+   * The names of the answer variants when the schema is a union of them (branch order): each successful dry-run
+   * return of the producer is one variant, and the fixture coverage requires every branch.
+   */
+  variants?: readonly string[];
 }
 
 type Issue = { message: string; path?: PropertyKey[] };
@@ -205,6 +212,38 @@ const RECON_SUGGEST_ONLY = ["tips"];
 const RECON_WORKFLOW_IMPOSSIBLE = DRY_RUN_WORKFLOW_IMPOSSIBLE;
 const RECON_WORKFLOW_EMPTY = [...DRY_RUN_WORKFLOW_EMPTY, "workflow.needs_review", "workflow.approval_previews[].source_documents"];
 
+// --- execution contract links ----------------------------------------------------
+//
+// buildBatchExecutionContract (src/batch-execution.ts) types `summary` as an open record and
+// buildWorkflowEnvelope (src/workflow-response.ts) types `needs_review` as unknown[]; every route's presenter passes
+// its own `summary` object and its execution.needs_review list (src/camt/presenter.ts, src/wise/presenter.ts,
+// src/banking/reconciliation/presenter.ts). The route names them with those schemas and requires each copy to equal
+// its source within the answer, so neither copy is an unchecked second source.
+
+/** Canonical JSON (object keys sorted): equality of two parsed values. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (typeof value === "object" && value !== null) {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "undefined";
+}
+
+/** execution.summary named as the payload's summary, workflow.needs_review as execution.needs_review; each copy equal to its source. */
+function withContractLinks<S extends z.ZodObject>(schema: S, opts: { workflowNeedsReview: boolean }): S {
+  const shape = schema.shape as Record<string, z.ZodType>;
+  const execution = shape.execution as z.ZodObject;
+  const needsReview = (execution.shape.needs_review as z.ZodArray<z.ZodType>).element;
+  let out: z.ZodType = rewritePath(schema, ["execution", "summary"], "execution.summary", () => shape.summary!);
+  if (opts.workflowNeedsReview) out = rewritePath(out, ["workflow", "needs_review"], "workflow.needs_review", () => z.array(needsReview));
+  type Linked = { summary: unknown; execution: { summary: unknown; needs_review: unknown[] }; workflow?: { needs_review: unknown[] } };
+  return refined(out as z.ZodType<Linked>, (payload: Linked) => [
+    ...canonicalJson(payload.execution.summary) === canonicalJson(payload.summary) ? [] : [{ message: "execution.summary is not the payload's summary", path: ["execution", "summary"] }],
+    ...!opts.workflowNeedsReview || canonicalJson(payload.workflow?.needs_review) === canonicalJson(payload.execution.needs_review) ? []
+      : [{ message: "workflow.needs_review is not execution.needs_review", path: ["workflow", "needs_review"] }],
+  ]) as unknown as S;
+}
+
 // --- inner payloads (mode DRY_RUN) ------------------------------------------------
 
 type CamtFull = z.infer<typeof camtImportFullPayloadSchema>;
@@ -246,16 +285,17 @@ const camtCounts: Refinement<Pick<CamtFull, "summary" | "execution" | "created_c
   ];
 };
 
-const camtInner = refined(emptyArrayPaths(omitPaths(camtImportFullPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), [...CAMT_EXECUTE_ONLY, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), camtCounts);
+const camtInner = refined(withContractLinks(emptyArrayPaths(omitPaths(camtImportFullPayloadSchema.extend({ mode: z.literal("DRY_RUN") }),
+  [...CAMT_EXECUTE_ONLY, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), { workflowNeedsReview: true }), camtCounts);
 const camtProcessedInner = refined(
-  emptyArrayPaths(omitPaths(processCamt053PayloadSchema.shape.result.extend({ mode: z.literal("DRY_RUN") }),
-    [...CAMT_EXECUTE_ONLY, ...BLOCKED_WORKFLOW, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY),
+  withContractLinks(emptyArrayPaths(omitPaths(processCamt053PayloadSchema.shape.result.extend({ mode: z.literal("DRY_RUN") }),
+    [...CAMT_EXECUTE_ONLY, ...BLOCKED_WORKFLOW, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), { workflowNeedsReview: true }),
   camtCounts,
 );
 
 type WiseFull = z.infer<typeof wiseImportFullPayloadSchema>;
-const wiseInner = refined(emptyArrayPaths(omitPaths(wiseImportFullPayloadSchema.extend({ mode: z.literal("DRY_RUN") }),
-  [...WISE_EXECUTE_ONLY, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), (payload: WiseFull) => [
+const wiseInner = refined(withContractLinks(emptyArrayPaths(omitPaths(wiseImportFullPayloadSchema.extend({ mode: z.literal("DRY_RUN") }),
+  [...WISE_EXECUTE_ONLY, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), { workflowNeedsReview: true }), (payload: WiseFull) => [
   ...equalCount("summary.needs_review", payload.summary.needs_review, payload.execution.needs_review.length, ["summary", "needs_review"]),
   // skipped_details groups every skip row, errors included (src/wise/presenter.ts summarizeWiseSkippedEntries(skipped)).
   ...equalCount("summary.skipped + summary.error_count", payload.summary.skipped + payload.summary.error_count,
@@ -269,11 +309,13 @@ const INTER_LISTS = [
   ["pairs", "matched_pairs"], ["one_sided", "matched_one_sided"], ["ambiguous_pairs", "skipped_ambiguous"], ["already_handled", "skipped_already_handled"],
   ["ambiguous_refless", "needs_review_ambiguous_refless"], ["cross_currency_review", "needs_review_cross_currency"], ["errors", "error_count"],
 ] as const;
-const interInner = refined(emptyArrayPaths(omitPaths(reconInterAccountPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), INTER_EXECUTE_ONLY), INTER_EMPTY), (payload: InterFull) =>
+const interInner = refined(withContractLinks(emptyArrayPaths(omitPaths(reconInterAccountPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), INTER_EXECUTE_ONLY), INTER_EMPTY),
+  { workflowNeedsReview: false }), (payload: InterFull) =>
   INTER_LISTS.flatMap(([list, count]) => equalCount(`summary.${count}`, payload.summary[count], payload[list].length, ["summary", count])));
 
 type ExactFull = z.infer<typeof reconExactMatchPayloadSchema>;
-const exactInner = refined(emptyArrayPaths(omitPaths(reconExactMatchPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), EXACT_EXECUTE_ONLY), EXACT_EMPTY), (payload: ExactFull) => [
+const exactInner = refined(withContractLinks(emptyArrayPaths(omitPaths(reconExactMatchPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), EXACT_EXECUTE_ONLY), EXACT_EMPTY),
+  { workflowNeedsReview: false }), (payload: ExactFull) => [
   ...equalCount("summary.auto_confirmed", payload.summary.auto_confirmed, payload.results.filter(row => row.status === "would_confirm").length, ["summary", "auto_confirmed"]),
   ...equalCount("summary.skipped", payload.summary.skipped, payload.errors.length, ["summary", "skipped"]),
   ...equalCount("summary.third_party_payer_reviews", payload.summary.third_party_payer_reviews, payload.third_party_payer_reviews.length, ["summary", "third_party_payer_reviews"]),
@@ -282,13 +324,140 @@ const exactInner = refined(emptyArrayPaths(omitPaths(reconExactMatchPayloadSchem
   ...equalCount("total_unconfirmed", payload.total_unconfirmed, payload.summary.total_unconfirmed, ["total_unconfirmed"]),
 ]);
 
-type TradesFull = z.infer<typeof lightyearTradesPayloadSchema>;
-const tradesInner = refined(omitPaths(lightyearTradesPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), LIGHTYEAR_TRADES_EXECUTE_ONLY), (payload: TradesFull) =>
-  equalCount("duplicates_skipped", payload.duplicates_skipped, payload.duplicate_refs.length, ["duplicates_skipped"]));
+// --- Lightyear rows: the concrete producer fields (the producer types declare open records) ---
+//
+// LightyearTradesPayload.results, LightyearDistributionsPayload.results, mcp_held and booking_frequency are
+// typed Record<string, unknown> by the producer; a dry-run row is built from named fields only, so the route
+// replaces each open record with the rows its producers emit (every key named, unknown keys fail).
 
-type DistributionsFull = z.infer<typeof lightyearDistributionsPayloadSchema>;
-const distributionsInner = refined(omitPaths(lightyearDistributionsPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), LIGHTYEAR_EXECUTE_ONLY), (payload: DistributionsFull) =>
-  equalCount("review_required", payload.review_required, payload.results.filter(row => row.status === "manual_review").length, ["review_required"]));
+const ROW_BASE = { reference: z.string(), ticker: z.string(), type: z.string(), date: z.string(), eur_amount: z.number() };
+const FX_RESULT = z.strictObject({ account: z.number(), amount: z.number(), kind: z.enum(["gain", "loss"]) });
+/** Valuation fields of a planned trade (src/lightyear/trade-projection.ts TradeResultRow). */
+const TRADE_VALUATION = { cost_basis: z.number().optional(), gain_loss: z.number().optional(), lightyear_capital_gains_eur: z.number().optional() };
+/**
+ * Dry-run trade rows (src/tools/lightyear-investments.ts renderTradesPayload; execute-only status, journal ids and
+ * upstream_detail come only from createdByIndex):
+ *  - would_create: a command's resultRow (computeTradesProjection, conversionPlannedRows, groupMonthlyBuys,
+ *    groupMonthlyMixed) plus cost_basis_detail when the command carries reconciled lots;
+ *  - would_record: a journal-free conversion_out (conversionPlannedRows: no fee and no FX, so no fx_result);
+ *  - skipped: a projection hold (skip_reason, candidate_journal_ids on a reference mismatch), or a cross-source hold
+ *    keeping the command's valuation (src/lightyear/cross-source.ts applyCrossSourceOutcome; it refuses pool commands
+ *    and reconciled lots, so no pool, fx_result or cost_basis_detail);
+ *  - duplicate: a cross-source duplicate (journal_id of the other source's journal, skip_reason).
+ */
+export const lightyearTradeRowSchema = z.union([
+  z.strictObject({ ...ROW_BASE, status: z.literal("would_create"), ...TRADE_VALUATION, pool: tradeResultPoolSchema.optional(), fx_result: FX_RESULT.optional(),
+    cost_basis_detail: orderCostBasisSchema.optional() }),
+  z.strictObject({ ...ROW_BASE, status: z.literal("would_record"), pool: tradeResultPoolSchema.extend({ kind: z.literal("conversion_out") }) }),
+  z.strictObject({ ...ROW_BASE, status: z.literal("skipped"), skip_reason: z.string(), candidate_journal_ids: z.array(z.number()).optional(), ...TRADE_VALUATION }),
+  z.strictObject({ ...ROW_BASE, status: z.literal("duplicate"), journal_id: z.number(), skip_reason: z.string(), ...TRADE_VALUATION }),
+]);
+/** The monthly inspection's one row: groupMonthlyBuys' resultRow marked duplicate of the existing monthly journal. */
+const monthlyInspectionRow = z.strictObject({ ...ROW_BASE, type: z.literal("Monthly"), status: z.literal("duplicate"), journal_id: z.number(), cost_basis: z.number() });
+/** src/tools/lightyear-investments.ts bookingFrequencyView. */
+const BOOKING_FREQUENCY = z.enum(["per_trade", "monthly"]);
+const bookingFrequencySchema = refined(z.strictObject({
+  lightyear_account: z.string().nullable(),
+  decided: z.boolean(),
+  history: z.array(z.strictObject({ frequency: BOOKING_FREQUENCY, effective_from: z.string() })),
+  months: z.array(z.strictObject({ month: z.string(), frequency: BOOKING_FREQUENCY.nullable() })),
+  note: z.string().optional(),
+}), view => [
+  ...view.decided === view.history.length > 0 ? [] : [{ message: `decided ${view.decided} disagrees with ${view.history.length} history entries`, path: ["decided"] }],
+  ...(view.note !== undefined) === !view.decided ? [] : [{ message: "note is present exactly when no frequency is recorded", path: ["note"] }],
+]);
+/** src/lightyear/mcp-activity.ts perTradeHeld. */
+const mcpHeldRow = z.strictObject({ reference: z.string(), type: z.string(), date: z.string(), ticker: z.string(), ccy: z.string(), amount: z.number(), reason: z.string() });
+
+const lightyearTradesConcrete = lightyearTradesPayloadSchema.extend({
+  mode: z.literal("DRY_RUN"),
+  results: z.array(lightyearTradeRowSchema),
+  booking_frequency: bookingFrequencySchema.optional(),
+  mcp_held: z.array(mcpHeldRow).optional(),
+});
+
+type TradesFull = z.infer<typeof lightyearTradesConcrete>;
+/**
+ * Variant `trade_run` (src/tools/lightyear-investments.ts, the renderTradesPayload answer after
+ * planStore.issue): always a plan handle; every duplicate is listed in duplicate_refs.
+ */
+const tradeRun = refined(omitPaths(lightyearTradesConcrete.extend({ plan_handle: z.string() }), LIGHTYEAR_TRADES_EXECUTE_ONLY), (payload: TradesFull) =>
+  equalCount("duplicates_skipped", payload.duplicates_skipped, payload.duplicate_refs.length, ["duplicates_skipped"]));
+/**
+ * Variant `monthly_inspection` (src/tools/lightyear-investments.ts `built.inspection`: a dry run whose monthly
+ * journal already exists and inspectMonthlyDuplicate proves it): no plan handle, the one monthly row marked
+ * duplicate with the inspected journal id, monthly_summary.journal_id that same id, created and new_entries 0, and
+ * pending_duplicate_journal_ids that id alone when it is unregistered (no pending snapshots: the inspection does
+ * not load them). Its duplicate count is the duplicate rows plus the listed refs.
+ */
+const MONTHLY_INSPECTION_ABSENT = ["plan_handle", "pending_duplicate_journals", "blocked_journal_ids", "blocked_journals"];
+const inspectionBase = omitPaths(lightyearTradesConcrete, [...LIGHTYEAR_EXECUTE_ONLY, ...MONTHLY_INSPECTION_ABSENT, "mixed_summary.journal_id",
+  "monthly_register.months[].events[].confirmation_blocked"]);
+const monthlyInspection = refined(inspectionBase.extend({
+  results: z.array(monthlyInspectionRow),
+  monthly_summary: lightyearTradesConcrete.shape.monthly_summary.unwrap().extend({ journal_id: z.number() }),
+  created: z.literal(0),
+  new_entries: z.literal(0),
+}), payload => {
+  const [row] = payload.results;
+  const id = payload.monthly_summary.journal_id;
+  return [
+    ...payload.results.length === 1 ? [] : [{ message: `${payload.results.length} result rows, the inspection lists its one monthly row`, path: ["results"] }],
+    ...row === undefined || row.journal_id === id ? [] : [{ message: "results[0].journal_id is not monthly_summary.journal_id", path: ["results", 0, "journal_id"] }],
+    ...row === undefined || `LY:${row.reference}` === payload.monthly_summary.document_number ? []
+      : [{ message: "results[0].reference does not name monthly_summary.document_number", path: ["results", 0, "reference"] }],
+    ...equalCount("duplicates_skipped", payload.duplicates_skipped,
+      payload.duplicate_refs.length + payload.results.filter(item => item.status === "duplicate").length, ["duplicates_skipped"]),
+    ...payload.pending_duplicate_journal_ids === undefined || (payload.pending_duplicate_journal_ids.length === 1 && payload.pending_duplicate_journal_ids[0] === id) ? []
+      : [{ message: "pending_duplicate_journal_ids is not the inspected journal alone", path: ["pending_duplicate_journal_ids"] }],
+  ];
+});
+const tradesInner = z.union([tradeRun, monthlyInspection]);
+
+/** src/lightyear/distribution-projection.ts distributionSourceFields (fx_provenance: src/lightyear/fx.ts DistributionFxProvenance). */
+const DISTRIBUTION_SOURCE = {
+  reference: z.string(), ticker: z.string(), date: z.string(), currency: z.string(),
+  gross_amount: z.number(), tax_amount: z.number(), fee: z.number(), net_amount: z.number(),
+  gross_eur: z.number().nullable(), tax_eur: z.number().nullable(), fee_eur: z.number().nullable(), net_eur: z.number().nullable(),
+  fx_provenance: z.union([
+    z.strictObject({ source: z.literal("statement_conversion"), rate: z.number(), orientation: z.enum(["eur_per_foreign", "foreign_per_eur"]),
+      conversion_reference: z.string(), conversion_row_indexes: z.tuple([z.number(), z.number()]) }),
+    z.strictObject({ source: z.literal("ecb"), series: z.string(), currency: z.string(), rate: z.string(), orientation: z.literal("foreign_per_eur"),
+      rate_date: z.string(), requested_date: z.string(), fetched_at: z.string(), url: z.string() }),
+  ]).nullable(),
+  fx_rate_text: z.string().optional(),
+};
+/**
+ * Dry-run distribution rows (renderDistributionsPayload, zeroBookableResponse): a bookable row
+ * (distributionSourceFields + would_create) or a review row (distributionManualResult: review_reason
+ * = the row's fx_review_reason, candidate_journal_ids for the journal-matching codes).
+ */
+export const lightyearDistributionRowSchema = z.union([
+  z.strictObject({ ...DISTRIBUTION_SOURCE, status: z.literal("would_create") }),
+  z.strictObject({ ...DISTRIBUTION_SOURCE, status: z.literal("manual_review"),
+    review_reason: z.strictObject({ code: z.string(), message: z.string() }).nullable(), candidate_journal_ids: z.array(z.number()).optional() }),
+]);
+const lightyearDistributionsConcrete = lightyearDistributionsPayloadSchema.extend({ mode: z.literal("DRY_RUN"), results: z.array(lightyearDistributionRowSchema) });
+type DistributionsFull = z.infer<typeof lightyearDistributionsConcrete>;
+const reviewCount = (payload: DistributionsFull) =>
+  equalCount("review_required", payload.review_required, payload.results.filter(row => row.status === "manual_review").length, ["review_required"]);
+/** Variant `distribution_run` (renderDistributionsPayload after planStore.issue): always a plan handle. */
+const distributionRun = refined(omitPaths(lightyearDistributionsConcrete.extend({ plan_handle: z.string() }), LIGHTYEAR_EXECUTE_ONLY), reviewCount);
+/**
+ * Variant `zero_bookable` (zeroBookableResponse, DRY_RUN): no bookable row, so no plan and nothing to create;
+ * every listed row is a review row. Its pending drafts come from loadPendingDuplicateJournals with includeAll, so a
+ * listed (unblocked) draft may carry snapshot_mismatch or postings_unavailable; draftConfirmationFields gets no
+ * created row, so no confirm list, no next_actions and no approved date on a blocked journal.
+ */
+const zeroBookable = refined(omitPaths(lightyearDistributionsConcrete.extend({ bookable_distributions: z.literal(0), new_entries: z.literal(0) }),
+  ["execution_report", "unconfirmed_journal_ids", "next_actions", "blocked_journals[].approved_effective_date", "usd_pool_notes", "plan_handle",
+    // A blocked draft moves to blocked_journals, and these come only with confirmation_blocked (loadPendingDuplicateJournals).
+    ...["confirmation_blocked", "recorded_journal_id", "history_guidance"].map(key => `pending_duplicate_journals[].${key}`)]),
+(payload: DistributionsFull) => [
+  ...reviewCount(payload),
+  ...payload.results.every(row => row.status === "manual_review") ? [] : [{ message: "a zero-bookable answer lists a bookable row", path: ["results"] }],
+]);
+const distributionsInner = z.union([distributionRun, zeroBookable]);
 
 // --- wrappers ------------------------------------------------------------------------
 
@@ -333,8 +502,10 @@ export const ROUTES: Readonly<Record<RouteId, ReplayRoute>> = {
   },
   reconcile_inter_account_transfers: { id: "reconcile_inter_account_transfers", tool: "reconcile_inter_account_transfers", inner: "inter_account", schema: interInner },
   auto_confirm_exact_matches: { id: "auto_confirm_exact_matches", tool: "auto_confirm_exact_matches", inner: "exact_match", schema: exactInner },
-  book_lightyear_trades: { id: "book_lightyear_trades", tool: "book_lightyear_trades", inner: "lightyear_trades", schema: tradesInner },
-  book_lightyear_distributions: { id: "book_lightyear_distributions", tool: "book_lightyear_distributions", inner: "lightyear_distributions", schema: distributionsInner },
+  book_lightyear_trades: { id: "book_lightyear_trades", tool: "book_lightyear_trades", inner: "lightyear_trades", schema: tradesInner,
+    variants: ["trade_run", "monthly_inspection"] },
+  book_lightyear_distributions: { id: "book_lightyear_distributions", tool: "book_lightyear_distributions", inner: "lightyear_distributions",
+    schema: distributionsInner, variants: ["distribution_run", "zero_bookable"] },
 };
 
 /**

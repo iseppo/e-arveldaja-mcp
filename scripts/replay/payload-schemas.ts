@@ -1450,3 +1450,8 @@ export const reconcileInterAccountWrapperSchema = ReconcileInterAccountWrapperSc
 export const lightyearTradesPayloadSchema = LightyearTradesPayloadSchema;
 
 export const lightyearDistributionsPayloadSchema = LightyearDistributionsPayloadSchema;
+
+/** Sub-schemas the route narrowing (routes.ts) reuses for the concrete Lightyear rows. */
+export const tradeResultPoolSchema = TradeResultPoolSchema;
+
+export const orderCostBasisSchema = OrderCostBasisSchema;

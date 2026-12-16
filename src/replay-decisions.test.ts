@@ -125,7 +125,7 @@ describe("exact-match and Lightyear decisions classify by status (M3)", () => {
       mode: "DRY_RUN", total_distributions: 1, bookable_distributions: 0, review_required: 1, new_entries: 0, duplicates_skipped: 0,
       results: [distributionManualResult({
         row_index: 0, reference: "R1", ticker: "ABC", date: "2026-03-01", currency: "USD", gross_amount: 1, tax_amount: 0, fee: 0, net_amount: 1,
-        fx_review_reason: { code, message: "review" },
+        gross_eur: null, tax_eur: null, fee_eur: null, net_eur: null, fx_provenance: null, fx_review_reason: { code, message: "review" },
       } as unknown as LightyearDistribution)],
     });
     expect(payloadProblems("book_lightyear_distributions", undefined, payload("invalid_date"))).toEqual([]);
@@ -166,18 +166,21 @@ describe("dry-run cases, shape refinements and counts (the field and route check
 
   it("a review list that disagrees with its summary category fails the shape check", () => {
     const payload = wire(camtWrapper(renderCamtImportPayload({ ...camtData([duplicateOf(7)]), mode: "DRY_RUN" }))) as {
-      result: { summary: Record<string, number> };
+      result: { summary: Record<string, number>; execution: { summary: Record<string, number> } };
     };
-    payload.result.summary.journal_review_count = 1;
+    // The producer's execution.summary is the same object as summary: change both copies.
+    payload.result.summary.journal_review_count = payload.result.execution.summary.journal_review_count = 1;
     expect(payloadProblems("process_camt053", "dry_run", payload)).toEqual([expect.stringMatching(/summary\.journal_review_count 1 ≠ 0 listed/)]);
   });
 
   it("held_new_row_count must equal the nonquiet held rows of execution.skipped", async () => {
     const held: CamtSkippedRow = { ...duplicateOf(7), duplicate_transaction_ids: [], skip_code: "camt_booking_date_mismatch", reason: "Booking date differs" };
-    const payload = wire(camtWrapper(renderCamtImportPayload({ ...camtData([held]), mode: "DRY_RUN" }))) as { result: { summary: Record<string, unknown> } };
+    const payload = wire(camtWrapper(renderCamtImportPayload({ ...camtData([held]), mode: "DRY_RUN" }))) as {
+      result: { summary: Record<string, unknown>; execution: { summary: Record<string, unknown> } };
+    };
     expect(payload.result.summary.held_new_row_count).toBe(1);
     expect(payloadProblems("process_camt053", "dry_run", payload)).toEqual([]);
-    payload.result.summary.held_new_row_count = 0;
+    payload.result.summary.held_new_row_count = payload.result.execution.summary.held_new_row_count = 0;
     expect(payloadProblems("process_camt053", "dry_run", payload)).toEqual([expect.stringMatching(/summary\.held_new_row_count 0 ≠ 1 nonquiet held rows/)]);
     // The same file as recorded evidence fails the run.
     const dir = mkdtempSync(join(tmpdir(), "replay-held-"));
@@ -191,9 +194,11 @@ describe("dry-run cases, shape refinements and counts (the field and route check
     }
     // A quiet cross-source skip is not counted, and absent at zero.
     const quiet: CamtSkippedRow = { ...duplicateOf(7), duplicate_transaction_ids: [], skip_code: "cross_source_ambiguous", quiet_cross_source: true, reason: "Quiet" };
-    const quietPayload = wire(camtWrapper(renderCamtImportPayload({ ...camtData([quiet]), mode: "DRY_RUN" }))) as { result: { summary: Record<string, unknown> } };
+    const quietPayload = wire(camtWrapper(renderCamtImportPayload({ ...camtData([quiet]), mode: "DRY_RUN" }))) as {
+      result: { summary: Record<string, unknown>; execution: { summary: Record<string, unknown> } };
+    };
     expect(payloadProblems("process_camt053", "dry_run", quietPayload)).toEqual([]);
-    quietPayload.result.summary.held_new_row_count = 1;
+    quietPayload.result.summary.held_new_row_count = quietPayload.result.execution.summary.held_new_row_count = 1;
     expect(payloadProblems("process_camt053", "dry_run", quietPayload)).toEqual([expect.stringMatching(/summary\.held_new_row_count 1 ≠ 0/)]);
   });
 

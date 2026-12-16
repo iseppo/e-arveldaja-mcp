@@ -7,11 +7,14 @@
  * never emit it on this route and the route schema must say so (dry-run
  * narrowing in scripts/replay/routes.ts, each with its producer line).
  */
+import { readFileSync } from "node:fs";
 import { beforeAll, describe, expect, it } from "vitest";
 import { lightyearFixtures } from "./__fixtures__/replay-lightyear-fixtures.js";
 import { presenterFixtures, toolRunFixtures, type RouteFixture } from "./__fixtures__/replay-route-fixtures.js";
 import { ROUTE_IDS, ROUTES, validateRoute } from "../scripts/replay/routes.js";
 import { unreachedLeaves } from "../scripts/replay/coverage.js";
+import { OPEN_RECORDS } from "../scripts/replay/open-records.js";
+import { schemaNodes } from "../scripts/replay/schema-walk.js";
 
 let toolRuns: RouteFixture[] = [];
 let fixtures: RouteFixture[] = [];
@@ -36,5 +39,52 @@ describe("replay route fixtures", () => {
 
   it.each(ROUTE_IDS)("%s: every leaf, optional key and union branch is reached", id => {
     expect(unreachedLeaves(ROUTES[id].schema, fixtures.filter(fixture => fixture.route === id).map(fixture => fixture.payload))).toEqual([]);
+  });
+});
+
+describe("replay route inventories", () => {
+  it.each(ROUTE_IDS)("%s: every object is strict unless open-records.ts lists it as a dynamic-key record", id => {
+    const listed = OPEN_RECORDS.filter(entry => entry.routes.includes(id)).map(entry => entry.path);
+    const open = schemaNodes(ROUTES[id].schema).filter(node => node.open || node.kind === "record" || node.kind === "unknown");
+    const unlisted = open.filter(node => !listed.includes(node.path) && !listed.some(path => node.path === `${path}.*`))
+      .map(node => `${node.path} (${node.open ? "object accepting unnamed keys" : node.kind})`);
+    expect(unlisted).toEqual([]);
+    for (const path of listed) expect(open.some(node => node.path === path && node.kind === "record"), `${path} is no record on ${id}`).toBe(true);
+  });
+});
+
+/**
+ * Every answer site of the Lightyear booking tools (src/tools/lightyear-investments.ts, book_lightyear_trades and
+ * book_lightyear_distributions) is named here: a dry-run answer is one route variant, so it enters validation and
+ * the fixture coverage above (each variant is a root union branch); an execute answer is not replayed. A new
+ * `toMcpJson(` site, or one whose call changes, fails until it is classified.
+ */
+const LIGHTYEAR_ANSWER_SITES: ReadonlyArray<{ site: string; variant: readonly [keyof typeof ROUTES, string] } | { site: string; notDryRun: string }> = [
+  { site: "toMcpJson(built.inspection)", variant: ["book_lightyear_trades", "monthly_inspection"] },
+  { site: 'toMcpJson(renderTradesPayload({ mode: "DRY_RUN",', variant: ["book_lightyear_trades", "trade_run"] },
+  { site: 'toMcpJson(renderTradesPayload({ mode: "EXECUTED",', notDryRun: "the execute branch (dry_run false with a plan handle)" },
+  // zeroBookableResponse serves both modes; its DRY_RUN call is the variant, its EXECUTED call is not replayed.
+  { site: "toMcpJson({ mode, total_distributions:", variant: ["book_lightyear_distributions", "zero_bookable"] },
+  { site: 'toMcpJson(renderDistributionsPayload({ mode: "DRY_RUN",', variant: ["book_lightyear_distributions", "distribution_run"] },
+  { site: 'toMcpJson(renderDistributionsPayload({ mode: "EXECUTED",', notDryRun: "the execute branch (dry_run false with a plan handle)" },
+];
+
+describe("replay route variants", () => {
+  it("every Lightyear booking answer site is a named route variant or an execute answer", () => {
+    const source = readFileSync(new URL("./tools/lightyear-investments.ts", import.meta.url), "utf8");
+    const block = source.slice(source.indexOf('registerTool(server, "book_lightyear_trades"'), source.indexOf('registerTool(server, "book_lightyear_fx_revaluation"'));
+    const sites = [...block.matchAll(/toMcpJson\(/g)].map(match => block.slice(match.index, match.index + 80).replace(/\s+/g, " "));
+    expect(sites.length).toBeGreaterThan(0);
+    for (const site of sites) expect(LIGHTYEAR_ANSWER_SITES.filter(entry => site.startsWith(entry.site)), site).toHaveLength(1);
+    for (const entry of LIGHTYEAR_ANSWER_SITES) expect(sites.filter(site => site.startsWith(entry.site)), entry.site).toHaveLength(1);
+    for (const id of ["book_lightyear_trades", "book_lightyear_distributions"] as const) {
+      expect(LIGHTYEAR_ANSWER_SITES.flatMap(entry => "variant" in entry && entry.variant[0] === id ? [entry.variant[1]] : []).sort())
+        .toEqual([...ROUTES[id].variants ?? []].sort());
+    }
+  });
+
+  it.each(ROUTE_IDS)("%s: a route with variants is a root union of exactly those, each reached by a fixture", id => {
+    const root = schemaNodes(ROUTES[id].schema).find(node => node.path === "")!;
+    expect(root.branches).toBe(ROUTES[id].variants?.length ?? 1);
   });
 });

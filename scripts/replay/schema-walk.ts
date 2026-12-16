@@ -20,6 +20,11 @@ export interface SchemaNode {
   branches: number;
   /** The zod types of the branches here (e.g. "string", "literal", "object"). */
   types: string[];
+  /**
+   * An object branch here accepts keys its shape does not name: a catchall (kept) or a plain
+   * z.object (stripped before comparison). Strict objects reject them.
+   */
+  open: boolean;
 }
 
 type Def = { type: string; [key: string]: unknown };
@@ -60,6 +65,14 @@ export function nodeKind(schema: z.ZodType): NodeKind {
   return "unknown";
 }
 
+/** Whether an object schema accepts unnamed keys (a catchall, or a plain z.object that strips them). */
+export function isOpenObject(schema: z.ZodType): boolean {
+  const def = defOf(unwrapSchema(schema).schema);
+  if (def.type !== "object") return false;
+  const catchall = def.catchall as z.ZodType | undefined;
+  return catchall === undefined || defOf(catchall).type !== "never";
+}
+
 /** The object shape of an object schema. */
 export function shapeOf(schema: z.ZodType): Record<string, z.ZodType> {
   return defOf(unwrapSchema(schema).schema).shape as Record<string, z.ZodType>;
@@ -89,7 +102,8 @@ export function schemaNodes(schema: z.ZodType): SchemaNode[] {
     const members = unionMembers(current);
     for (const member of members) {
       const kind = nodeKind(member);
-      const node = nodes.get(path) ?? { path, kind, optional: false, nullable: false, branches: 0, types: [], kinds: new Set<NodeKind>() };
+      const node = nodes.get(path) ?? { path, kind, optional: false, nullable: false, branches: 0, types: [], open: false, kinds: new Set<NodeKind>() };
+      node.open ||= isOpenObject(member);
       const type = defOf(unwrapSchema(member).schema).type;
       if (!node.types.includes(type)) node.types.push(type);
       node.optional ||= optional || unwrapSchema(member).optional;
