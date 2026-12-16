@@ -124,7 +124,7 @@
         "banking/reconciliation/executor.ts": 4,
         "camt/executor.ts": 2,
         "camt/presenter.ts": 1,
-        "documents/operations.ts": 4,
+        "documents/operations.ts": 3,
         "documents/reading-operations.ts": 4,
         "operation-result-store.ts": 1,
         "receipts/batch-operations.ts": 2,

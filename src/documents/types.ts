@@ -175,6 +175,8 @@ export interface ConfirmAccountingDocumentInput {
   readonly planHandle: string | undefined;
   /** Optional: the handle binds the invoice; a given id must equal it. */
   readonly invoiceId: number | undefined;
+  /** The owner's "not a duplicate" for exactly the ids a duplicate refusal's confirm_plan named. */
+  readonly acknowledgedDuplicateInvoiceIds?: readonly number[];
 }
 
 export interface AccountingDocumentConfirmation {

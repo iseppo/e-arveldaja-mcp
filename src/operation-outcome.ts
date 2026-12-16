@@ -58,6 +58,13 @@ export interface OperationFailure {
   readonly invoiceCleanup?: Pick<InvoiceCreationError, "invoiceId" | "cleanup" | "next_actions">;
   /** Why an execute-time source re-read failed (`plan_drift` only). */
   readonly reason?: string;
+  /** A plan-handle confirmation refused on a duplicate: the kept draft, the matches and the fresh handle. */
+  readonly duplicateReview?: Readonly<{
+    created_invoice_id: number;
+    existing_invoice_ids?: readonly number[];
+    next_action: string;
+    confirm_plan?: Readonly<{ invoice_id: number; plan_handle: string; acknowledged_duplicate_invoice_ids?: readonly number[] }>;
+  }>;
 }
 
 export type OperationOutcome<T> =
@@ -84,6 +91,7 @@ export function failureResponsePayload(error: OperationFailure): Record<string, 
       ...(error.invoiceCleanup.next_actions ? { next_actions: error.invoiceCleanup.next_actions } : {}),
     } : {}),
     ...(error.recovery ? { recovery: error.recovery } : {}),
+    ...(error.duplicateReview ? { ...error.duplicateReview, automatic_retry_forbidden: true } : {}),
     ...(error.mutatedObjects !== undefined && error.mutatedObjects.length > 0
       ? { mutated_objects: error.mutatedObjects.map(object => ({ type: object.type, id: object.id })) }
       : {}),
@@ -123,6 +131,7 @@ export function plainFailureOutcome<T>(
       ...(mutation?.recovery ? { recovery: mutation.recovery } : {}),
       ...(mutation?.mutatedObjects !== undefined ? { mutatedObjects: mutation.mutatedObjects } : {}),
       ...(mutation?.reason !== undefined ? { reason: mutation.reason } : {}),
+      ...(mutation?.duplicateReview ? { duplicateReview: mutation.duplicateReview } : {}),
     },
     blockers: [],
   };
