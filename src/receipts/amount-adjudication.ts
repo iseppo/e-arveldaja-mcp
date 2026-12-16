@@ -333,7 +333,7 @@ export function adjudicateTextAmounts(candidates: TextAmountCandidates, ocr: boo
     const derivedNet = roundMoney(totalGross - totalVat);
     if (
       totalNet === undefined ||
-      Math.abs(roundMoney(totalNet + totalVat) - totalGross) > 0.02
+      !readAmountsWithinCents(roundMoney(totalNet + totalVat), totalGross, 2)
     ) {
       totalNet = derivedNet;
       netMetadata = {
@@ -359,7 +359,7 @@ export function adjudicateTextAmounts(candidates: TextAmountCandidates, ocr: boo
 
   if (totalGross !== undefined && componentAmounts.length > 0) {
     const componentSum = roundMoney(componentAmounts.reduce((sum, amount) => sum + amount, 0));
-    if (Math.abs(componentSum - totalGross) < 0.02 && !hasExplicitVatLine) {
+    if (readAmountsWithinCents(componentSum, totalGross, 1) && !hasExplicitVatLine) {
       totalNet = totalGross;
       totalVat = 0;
       netMetadata = {

@@ -8,8 +8,8 @@ export type { ExtractedAmountsWithMetadata, FieldProvenance } from "../receipts/
 import { buildKeywordSuggestion } from "../receipts/booking-keywords.js";
 import { dayDiff } from "../receipts/term-days.js";
 import { normalizeCompanyName as normalizeCompanyNameShared, sameCompanyIdentity } from "../company-name.js";
-import { roundMoney } from "../money.js";
-import { readAmountsWithinCents } from "../money-cents.js";
+import { decimalFraction, roundMoney } from "../money.js";
+import { readAmountsWithinCents, toCents } from "../money-cents.js";
 import {
   type LayoutTextItem,
   type MarkerPosition,
@@ -582,12 +582,13 @@ export function extractAmountsFromLine(
  * The unique a + b = c assignment of exactly three amounts (±0.01), if there
  * is exactly one. Extra amounts or competing assignments yield nothing.
  */
-function uniqueAmountTriple(values: readonly number[]): { sum: number; parts: [number, number] } | undefined {
+// Exported for unit tests.
+export function uniqueAmountTriple(values: readonly number[]): { sum: number; parts: [number, number] } | undefined {
   if (values.length !== 3) return undefined;
   const hits = [0, 1, 2].flatMap(sumIndex => {
     const [a, b] = values.filter((_value, index) => index !== sumIndex) as [number, number];
     const sum = values[sumIndex]!;
-    return sum > 0 && Math.abs(roundMoney(a + b) - sum) <= 0.01 ? [{ sum, parts: [a, b] as [number, number] }] : [];
+    return sum > 0 && readAmountsWithinCents(roundMoney(a + b), sum, 1) ? [{ sum, parts: [a, b] as [number, number] }] : [];
   });
   return hits.length === 1 ? hits[0] : undefined;
 }
@@ -597,7 +598,8 @@ function uniqueAmountTriple(values: readonly number[]): { sum: number; parts: [n
  * the part equal to the stated rate × the other part. No stated rate, or no
  * part matching it, yields nothing (today's pick stays).
  */
-function vatOfAmountTriple(values: readonly number[], line: string): number | undefined {
+// Exported for unit tests.
+export function vatOfAmountTriple(values: readonly number[], line: string): number | undefined {
   const triple = uniqueAmountTriple(values);
   if (!triple) return undefined;
   const rates = [...line.matchAll(/(\d{1,2}(?:[.,]\d+)?)\s*%/g)]
@@ -606,8 +608,8 @@ function vatOfAmountTriple(values: readonly number[], line: string): number | un
   if (rates.length !== 1) return undefined;
   const [a, b] = triple.parts;
   const matches = [
-    Math.abs(roundMoney(b * rates[0]! / 100) - a) <= 0.01 ? a : undefined,
-    Math.abs(roundMoney(a * rates[0]! / 100) - b) <= 0.01 ? b : undefined,
+    readAmountsWithinCents(roundMoney(b * rates[0]! / 100), a, 1) ? a : undefined,
+    readAmountsWithinCents(roundMoney(a * rates[0]! / 100), b, 1) ? b : undefined,
   ].filter((value): value is number => value !== undefined);
   return matches.length === 1 ? matches[0] : undefined;
 }
@@ -1940,7 +1942,8 @@ function amountMetadataFromLayout(field: AmountField, cell: LayoutAmountCell): A
   };
 }
 
-function reconcileLayoutAmounts(bindings: ReadonlyMap<AmountField, LayoutAmountCell>, ocr: boolean): ExtractedAmountsWithMetadata | undefined {
+// Exported for unit tests.
+export function reconcileLayoutAmounts(bindings: ReadonlyMap<AmountField, LayoutAmountCell>, ocr: boolean): ExtractedAmountsWithMetadata | undefined {
   const grossBinding = bindings.get("total_gross");
   if (!grossBinding) return undefined;
 
@@ -1973,7 +1976,7 @@ function reconcileLayoutAmounts(bindings: ReadonlyMap<AmountField, LayoutAmountC
     const derivedNet = roundMoney(totalGross - totalVat);
     if (
       totalNet === undefined ||
-      Math.abs(roundMoney(totalNet + totalVat) - totalGross) > 0.02
+      !readAmountsWithinCents(roundMoney(totalNet + totalVat), totalGross, 2)
     ) {
       totalNet = derivedNet;
       netMetadata = {
@@ -2111,7 +2114,7 @@ export function extractAmountsFromLayout(textItems: readonly LayoutTextItem[]): 
 export function mergeLayoutAmounts(layoutAmounts: ExtractedAmountsWithMetadata, textAmounts: ExtractedAmountsWithMetadata): ExtractedAmountsWithMetadata {
   const grossValuesDisagree = layoutAmounts.total_gross !== undefined &&
     textAmounts.total_gross !== undefined &&
-    Math.abs(layoutAmounts.total_gross - textAmounts.total_gross) > 0.02;
+    !readAmountsWithinCents(layoutAmounts.total_gross, textAmounts.total_gross, 2);
   const textGrossIsPlausible = layoutAmounts.total_gross !== undefined &&
     textAmounts.total_gross !== undefined &&
     Math.abs(textAmounts.total_gross) <= MAX_RECEIPT_FALLBACK_AMOUNT &&
@@ -2156,7 +2159,7 @@ export function mergeLayoutAmounts(layoutAmounts: ExtractedAmountsWithMetadata, 
   // when the two disagree, so a correct text VAT can override a wrong layout VAT.
   const vatValuesDisagree = totalVat !== undefined &&
     textAmounts.total_vat !== undefined &&
-    Math.abs(totalVat - textAmounts.total_vat) > 0.02;
+    !readAmountsWithinCents(totalVat, textAmounts.total_vat, 2);
   const textVatIsPlausible = textAmounts.total_vat !== undefined &&
     textAmounts.vat_explicit === true &&
     totalGross !== undefined &&
@@ -2176,7 +2179,7 @@ export function mergeLayoutAmounts(layoutAmounts: ExtractedAmountsWithMetadata, 
   // consistent values.
   if (totalGross !== undefined && totalVat !== undefined) {
     const trioReconciles = totalNet !== undefined &&
-      Math.abs(roundMoney(totalNet + totalVat) - totalGross) <= 0.02;
+      readAmountsWithinCents(roundMoney(totalNet + totalVat), totalGross, 2);
     if (!trioReconciles) {
       // #5: a negative layout VAT (e.g. -5 against gross 100) is implausible —
       // re-deriving net from it (net = 105) keeps the bad VAT and inflates net.
@@ -2456,7 +2459,8 @@ function extractAmountsFromTextWithMetadata(text: string, ocr = false): Extracte
  * show a valid Estonian VAT number: a foreign invoice whose rate happens to
  * equal an Estonian one must not become Estonian input VAT.
  */
-function withTotalRowTripleNetVat(
+// Exported for unit tests.
+export function withTotalRowTripleNetVat(
   amounts: ExtractedAmountsWithMetadata,
   text: string,
   invoiceDate: string | undefined,
@@ -2483,7 +2487,7 @@ function withTotalRowTripleNetVat(
     [triple.sum, ...triple.parts].sort((a, b) => a - b).join("|");
   if (triples.length === 0 || new Set(triples.map(tripleKey)).size !== 1) return amounts;
   const totalRow = triples.find(({ entry }) => entry.hasTotalLikeLabel && !entry.hasNetLikeLabel && !entry.blockedAsReference);
-  if (!totalRow || Math.abs(totalRow.sum - gross) > 0.01) return amounts;
+  if (!totalRow || !readAmountsWithinCents(totalRow.sum, gross, 1)) return amounts;
   const [a, b] = totalRow.parts;
   const readings = ([[a, b], [b, a]] as const).flatMap(([net, vat]) => vat > 0 && vat < net
     ? rates.filter(rate => snapVatRate(net, vat, [rate]) !== undefined).map(rate => ({ net, vat, rate }))
@@ -4315,8 +4319,18 @@ export function hasAutoBookableReceiptFields(
 /** Snap the VAT to one of `rates` with the receipt rate tolerance max(0.02, net * 0.0005). */
 export function snapVatRate(netAmount: number, vatAmount: number, rates: readonly number[]): number | undefined {
   if (!(netAmount > 0)) return undefined;
-  const tolerance = Math.max(0.02, netAmount * 0.0005);
-  return rates.find(rate => Math.abs(netAmount * rate / 100 - vatAmount) <= tolerance);
+  // |net × rate / 100 − VAT| ≤ max(0.02, net × 0.0005), decided exactly in cents:
+  // 20 × |net¢ × rate − 100 × VAT¢| ≤ max(4000, net¢) (rate as its exact decimal).
+  if (!readAmountsWithinCents(netAmount, netAmount, 0) || !readAmountsWithinCents(vatAmount, vatAmount, 0)) return undefined;
+  const netCents = BigInt(toCents(netAmount));
+  const vatCents = BigInt(toCents(vatAmount));
+  const bound = netCents > 4000n ? netCents : 4000n;
+  return rates.find(rate => {
+    if (!Number.isFinite(rate)) return false;
+    const [rn, rd] = decimalFraction(rate);
+    const gap = netCents * rn - 100n * vatCents * rd;
+    return 20n * (gap < 0n ? -gap : gap) <= bound * rd;
+  });
 }
 
 /** One printed line of a per-rate VAT breakdown: `rate` null = the non-taxed subtotal ("Käibemaksuta"). */
@@ -4812,13 +4826,13 @@ export function scoreTransactionToInvoice(tx: Transaction, invoice: InvoiceSumma
   const txCurrency = tx.cl_currencies_id?.trim().toUpperCase();
   const canCompareNominalAmounts = !invoiceCurrency || !txCurrency || invoiceCurrency === txCurrency;
 
-  if (canCompareNominalAmounts && Math.abs(txAmount - invoiceAmount) < 0.01) {
+  if (canCompareNominalAmounts && readAmountsWithinCents(txAmount, invoiceAmount, 0)) {
     confidence += 50;
     reasons.push("exact_amount");
-  } else if (txBaseAmount !== undefined && invoiceBaseAmount !== undefined && Math.abs(txBaseAmount - invoiceBaseAmount) < 0.01) {
+  } else if (txBaseAmount !== undefined && invoiceBaseAmount !== undefined && readAmountsWithinCents(txBaseAmount, invoiceBaseAmount, 0)) {
     confidence += 50;
     reasons.push("exact_base_amount");
-  } else if (canCompareNominalAmounts && Math.abs(txAmount - invoiceAmount) <= 1) {
+  } else if (canCompareNominalAmounts && readAmountsWithinCents(txAmount, invoiceAmount, 100)) {
     confidence += 20;
     reasons.push("close_amount");
   }
