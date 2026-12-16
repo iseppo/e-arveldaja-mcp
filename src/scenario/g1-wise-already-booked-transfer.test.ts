@@ -12,7 +12,7 @@ import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
 import { addDays, COMPANY, createWorld, LHV_A, WISE, wiseId, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { WiseImportFullPayload } from "../wise/presenter.js";
-import { booked, MovementGolden } from "../__fixtures__/scenario-movements.js";
+import { booked, diffOutcome, diffSummaries, movement, movementOutcome, MovementGolden, summarizeMovements, type ScenarioRecording } from "../__fixtures__/scenario-movements.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -85,33 +85,75 @@ async function wiseDryRun(run: ScenarioRun, file: string, extra: Record<string, 
   return { args, payload: parseToolPayload<WiseImportFullPayload>(response.content[0]!.text) };
 }
 
+/** The G1 owner exit, LHV → Wise Mon+5: held, then released by acknowledged_journal_holds; `text` replaces the leg text. */
+async function ownerExit(run: ScenarioRun, kind: "journal" | "manual-wise-row", text?: string) {
+  const { inc } = seed(run, kind, LHV_A, WISE, MONDAY, 5);
+  if (text !== undefined) inc.text = text;
+  // Released by the acknowledgement: created once and confirmed against LHV, the acknowledged journal named.
+  const acknowledged = kind === "journal" ? "J:seed1" : "J:reg(tx:seed1)";
+  run.declare([inc, [booked(LHV_A.dimensionId)], ["inter_account", `journal_ids ${acknowledged}`, "main_create", "would_create"]]);
+  const source = await run.importStatement(WISE, [inc], single(inc));
+  const { payload: held } = await wiseDryRun(run, source.file);
+  const review = (held.ownership_reviews ?? []).find(candidate => candidate.code === "wise_transfer_journal_ambiguous");
+  expect(review, JSON.stringify(held.ownership_reviews)).toBeDefined();
+  const journalIds = review!.required_acknowledgement_ids ?? review!.candidate_journal_ids ?? [];
+  expect(journalIds.length).toBeGreaterThan(0);
+
+  const registersBefore = run.world.ledger.mutations.filter(m => m.method === "PATCH" && m.path.endsWith("/register")).length;
+  const rowsBefore = run.world.ledger.liveTransactions().length;
+  const { args, payload: released } = await wiseDryRun(run, source.file, {
+    acknowledged_journal_holds: [{ wise_id: review!.wise_id, journal_ids: journalIds }],
+  });
+  expect((released.ownership_reviews ?? []).some(candidate => candidate.wise_id === review!.wise_id)).toBe(false);
+  const executed = await run.world.wise({ ...args, execute: true, approved_command_digest: released.approved_command_digest, plan_handle: released.plan_handle });
+  expect(executed.isError, executed.content[0]!.text.slice(0, 400)).toBeFalsy();
+  const registers = run.world.ledger.mutations.filter(m => m.method === "PATCH" && m.path.endsWith("/register")).length - registersBefore;
+  expect(run.world.ledger.liveTransactions().length - rowsBefore).toBe(1);
+  expect(registers).toBe(1);
+  return inc;
+}
+
 describe("G1 owner exit: acknowledged_journal_holds books the held transfer once", () => {
   it.each([["journal" as const], ["manual-wise-row" as const]])("%s, LHV → Wise Mon+5", async kind => {
     const run = newRun(`exit ${kind}`);
-    const { inc } = seed(run, kind, LHV_A, WISE, MONDAY, 5);
-    // Released by the acknowledgement: created once and confirmed against LHV, the acknowledged journal named.
-    const acknowledged = kind === "journal" ? "J:seed1" : "J:reg(tx:seed1)";
-    run.declare([inc, [booked(LHV_A.dimensionId)], ["inter_account", `journal_ids ${acknowledged}`, "main_create", "would_create"]]);
-    const source = await run.importStatement(WISE, [inc], single(inc));
-    const { payload: held } = await wiseDryRun(run, source.file);
-    const review = (held.ownership_reviews ?? []).find(candidate => candidate.code === "wise_transfer_journal_ambiguous");
-    expect(review, JSON.stringify(held.ownership_reviews)).toBeDefined();
-    const journalIds = review!.required_acknowledgement_ids ?? review!.candidate_journal_ids ?? [];
-    expect(journalIds.length).toBeGreaterThan(0);
-
-    const registersBefore = run.world.ledger.mutations.filter(m => m.method === "PATCH" && m.path.endsWith("/register")).length;
-    const rowsBefore = run.world.ledger.liveTransactions().length;
-    const { args, payload: released } = await wiseDryRun(run, source.file, {
-      acknowledged_journal_holds: [{ wise_id: review!.wise_id, journal_ids: journalIds }],
-    });
-    expect((released.ownership_reviews ?? []).some(candidate => candidate.wise_id === review!.wise_id)).toBe(false);
-    const executed = await run.world.wise({ ...args, execute: true, approved_command_digest: released.approved_command_digest, plan_handle: released.plan_handle });
-    expect(executed.isError, executed.content[0]!.text.slice(0, 400)).toBeFalsy();
-    const registers = run.world.ledger.mutations.filter(m => m.method === "PATCH" && m.path.endsWith("/register")).length - registersBefore;
-    expect(run.world.ledger.liveTransactions().length - rowsBefore).toBe(1);
-    expect(registers).toBe(1);
+    await ownerExit(run, kind);
     run.checkMovements();
     expect(run.violations).toEqual([]);
+  });
+});
+
+describe("G1 owner exit with an all-digit Wise reference: one changed digit of ref_number shows (Astra EV3 E2)", () => {
+  // The reference is capped to 20 digits in ref_number and kept whole in the description. Before, any 16+ hex-digit
+  // run was named as an ordinal digest, so a changed last digit of ref_number alone left both comparisons empty.
+  const REFERENCE = "123456789012345678901234";
+  it.each([["journal" as const, 400], ["manual-wise-row" as const, 200]])("%s, LHV → Wise Mon+5", async (kind, amount) => {
+    const label = `exit ${kind} digit reference`;
+    const run = newRun(label);
+    const inc = await ownerExit(run, kind, REFERENCE);
+    run.checkMovements();
+    expect(run.violations).toEqual([]);
+    const rec = run.recording();
+    const posts = rec.mutations.flatMap((mutation, index) => mutation.method === "POST" && mutation.path === "/transactions" &&
+      (mutation.body as { amount?: unknown; ref_number?: unknown }).amount === amount ? [index] : []);
+    expect(posts).toHaveLength(1);
+    const at = posts[0]!;
+    const body = rec.mutations[at]!.body as Record<string, unknown>;
+    expect(body.ref_number).toBe("12345678901234567890");
+    expect(String(body.description)).toContain(REFERENCE);
+    // Only this POST's ref_number changes, last digit 0 → 7; the description keeps the whole reference.
+    const mutations = rec.mutations.map((mutation, index) => index === at ? { ...structuredClone(mutation), body: { ...body, ref_number: "12345678901234567897" } } : mutation);
+    const mutated: ScenarioRecording = { ...rec, mutations };
+    const stated = golden.expectedOutcome(label);
+    expect(stated).toBeDefined();
+    const declared = { [run.legName(inc)]: movement(inc, run.legName(inc), [booked(LHV_A.dimensionId)],
+      ["inter_account", `journal_ids ${kind === "journal" ? "J:seed1" : "J:reg(tx:seed1)"}`, "main_create", "would_create"]) };
+    expect(diffSummaries(declared, summarizeMovements(rec))).toEqual([]);
+    expect(diffOutcome(stated!, movementOutcome(rec))).toEqual([]);
+    // The golden comparison names the changed reference literally; the declarations do not pin ref_number.
+    const changed = diffOutcome(stated!, movementOutcome(mutated));
+    expect(changed.length).toBeGreaterThan(0);
+    expect(changed.join("\n")).toContain("12345678901234567897");
+    expect(diffSummaries(declared, summarizeMovements(mutated))).toEqual([]);
   });
 });
 
