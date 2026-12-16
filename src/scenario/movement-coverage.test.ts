@@ -18,6 +18,16 @@ const EXEMPT: Record<string, string> = {
   "threshold-inventory.test.ts": "S8 static scan of production thresholds against the boundary registry and inventory; runs no tool",
   "constant-boundary-probes.test.ts":
     "S8 constant boundaries (Lightyear ±60 s, EUR 0.10 tolerance): each probe returns one function's decision from a statement or a balance check; it runs no import or reconcile tool and books nothing",
+  "threshold-probes-money.test.ts":
+    "EV3 constant boundaries (FX, ECB, one-cent, VAT, receipt-ledger EUR tolerances): each probe returns one function's or projection's decision at adjacent cents; it books nothing",
+  "threshold-probes-matching.test.ts":
+    "EV3 constant boundaries (history counts, identity prefix, reference digits, token joins): each probe returns one matching decision; it books nothing",
+  "threshold-probes-receipt-amounts.test.ts":
+    "EV3 constant boundaries (EUR 0.02 receipt trio, EUR 50,000 fallback cap): each probe returns one extraction or adjudication decision from text; it books nothing",
+  "threshold-probes-confidence.test.ts":
+    "EV3 constant boundaries (receipt match confidences 70/90): each probe returns whether one receipt is linked, against a vi.fn API with a mocked scorer; the one movement is the probe input, not a statement run",
+  "threshold-probes-reconciliation.test.ts":
+    "EV3 constant boundaries (suggest/exact/split/one-sided confidences): each probe returns one projection's or one planned row's confirm decision, against a vi.fn API with a mocked scorer; no statement is imported",
 };
 
 const dir = new URL("./", import.meta.url);
