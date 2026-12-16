@@ -3439,6 +3439,50 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
       expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
     });
 
+    describe("stored-digest hint whose fresh check fails", () => {
+      // Invoice 840 is no backfill candidate (other number, gross and month); only the recorded digest names it.
+      const hinted = (): Existing => ({ id: 840, clients_id: 9, number: "hint-840", create_date: "2026-01-05", gross_price: 999,
+        status: "CONFIRMED", is_deleted: false, base_document_files_id: 9840 });
+      const seedHint = () => receiptAttachmentDigestStore.upsert([{
+        sha256: sha(bytesOf("d.pdf")), entity: "purchase_invoice", entity_id: 840, base_document_files_id: 9840,
+        number: "hint-840", clients_id: 9, gross_price: 999, recorded_at: "2026-10-01T00:00:00.000Z",
+      }]);
+      const hintKept = () => (receiptAttachmentDigestStore.read() ?? []).some(record => record.entity_id === 840 && record.sha256 === sha(bytesOf("d.pdf")));
+
+      it.each([
+        ["the attachment download fails", "download"],
+        ["the invoice read fails", "read"],
+      ] as const)("%s → held in preview and execute, zero writes, the record is kept", async (_label, failing) => {
+        primeFolder(["d.pdf"]);
+        seedHint();
+        const { api, spies } = apiWith([hinted()], () => failing === "download" ? undefined : bytesOf("d.pdf"));
+        if (failing === "read") {
+          (api as unknown as { purchaseInvoices: Record<string, ReturnType<typeof vi.fn>> }).purchaseInvoices.get!
+            .mockRejectedValue(new Error("503 Service Unavailable"));
+        }
+        const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+        for (const results of [dry.results, executed.results]) {
+          expect(results[0]).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [840] });
+        }
+        expect(dry.results[0]!.notes).toEqual(expect.arrayContaining([expect.stringContaining("download failed for 840")]));
+        expect(hintKept()).toBe(true);
+        expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+        expect(spies.uploadDocument).not.toHaveBeenCalled();
+        expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+      });
+
+      it("control: the read succeeds with other bytes → the record is dropped and d.pdf is created", async () => {
+        primeFolder(["d.pdf"]);
+        seedHint();
+        const { api, spies } = apiWith([hinted()], () => "other bytes");
+        const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+        expect(dry.results[0]!.status).toBe("dry_run_preview");
+        expect(executed.results[0]!.status).toBe("created");
+        expect(hintKept()).toBe(false);
+        expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
+      });
+    });
+
     describe("unreadable digest store", () => {
       let readSpy: { mockRestore: () => void } | undefined;
       beforeEach(() => {

@@ -2,6 +2,7 @@ import { RECEIPT_SAME_GROSS_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { PurchaseInvoice } from "../types/api.js";
 import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
+import { isNotFoundHttpError } from "../http-client.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
 import {
   receiptAttachmentDigestStore,
@@ -58,24 +59,50 @@ export async function verifyCurrentAttachment(
   api: ApiContext,
   invoiceId: number,
   sha256: string,
-  expected: Partial<Pick<ReceiptAttachmentDigestRecord, "base_document_files_id" | "number" | "clients_id" | "gross_price">> = {},
+  expected: AttachmentExpectation = {},
 ): Promise<AttachedInvoice | undefined> {
+  const checked = await checkCurrentAttachment(api, invoiceId, sha256, expected);
+  return checked.status === "attached" ? checked.invoice : undefined;
+}
+
+type AttachmentExpectation = Partial<Pick<ReceiptAttachmentDigestRecord, "base_document_files_id" | "number" | "clients_id" | "gross_price">>;
+
+/**
+ * verifyCurrentAttachment with the failure kept apart: `not_attached` only
+ * after a successful read (deleted — 404 on the invoice —, invalidated, no or
+ * another attachment, changed metadata, other bytes); `failed` when the invoice
+ * read or the attachment download failed or returned no contents.
+ */
+async function checkCurrentAttachment(
+  api: ApiContext,
+  invoiceId: number,
+  sha256: string,
+  expected: AttachmentExpectation,
+): Promise<{ status: "attached"; invoice: AttachedInvoice } | { status: "not_attached" } | { status: "failed" }> {
+  const notAttached = { status: "not_attached" } as const;
+  let invoice: PurchaseInvoice;
   try {
     api.purchaseInvoices.invalidateListCache();
-    const invoice = await api.purchaseInvoices.get(invoiceId);
-    if (isInvalidatedPurchaseInvoice(invoice)) return undefined;
-    const fileId = invoice.base_document_files_id;
-    if (typeof fileId !== "number") return undefined;
-    if (expected.base_document_files_id != null && expected.base_document_files_id !== fileId) return undefined;
-    if (expected.number != null && expected.number !== invoice.number) return undefined;
-    if (expected.clients_id != null && expected.clients_id !== invoice.clients_id) return undefined;
-    if (expected.gross_price != null && Math.abs(expected.gross_price - (invoice.gross_price ?? Number.NaN)) >= 0.005) return undefined;
-    const document = await api.purchaseInvoices.getDocument(invoiceId);
-    if (typeof document?.contents !== "string" || sha256OfBase64(document.contents) !== sha256) return undefined;
-    return { invoice_id: invoiceId, base_document_files_id: fileId };
-  } catch {
-    return undefined;
+    invoice = await api.purchaseInvoices.get(invoiceId);
+  } catch (error) {
+    return isNotFoundHttpError(error) ? notAttached : { status: "failed" };
   }
+  if (isInvalidatedPurchaseInvoice(invoice)) return notAttached;
+  const fileId = invoice.base_document_files_id;
+  if (typeof fileId !== "number") return notAttached;
+  if (expected.base_document_files_id != null && expected.base_document_files_id !== fileId) return notAttached;
+  if (expected.number != null && expected.number !== invoice.number) return notAttached;
+  if (expected.clients_id != null && expected.clients_id !== invoice.clients_id) return notAttached;
+  if (expected.gross_price != null && Math.abs(expected.gross_price - (invoice.gross_price ?? Number.NaN)) >= 0.005) return notAttached;
+  let contents: unknown;
+  try {
+    contents = (await api.purchaseInvoices.getDocument(invoiceId))?.contents;
+  } catch {
+    return { status: "failed" };
+  }
+  if (typeof contents !== "string") return { status: "failed" };
+  if (sha256OfBase64(contents) !== sha256) return notAttached;
+  return { status: "attached", invoice: { invoice_id: invoiceId, base_document_files_id: fileId } };
 }
 
 /**
@@ -140,13 +167,28 @@ export async function findAttachedInvoice(
       }
       continue;
     }
+    if (options.budget.failed.has(record.entity_id)) {
+      unexamined.add(record.entity_id);
+      failed.add(record.entity_id);
+      continue;
+    }
     if (!take(options.budget)) {
       // A record names an invoice that carried these bytes; unchecked, it is unresolved.
       if (byId.has(record.entity_id)) unexamined.add(record.entity_id);
       continue;
     }
-    hit = await verifyCurrentAttachment(api, record.entity_id, sha256, record);
-    if (hit) break;
+    const checked = await checkCurrentAttachment(api, record.entity_id, sha256, record);
+    if (checked.status === "attached") {
+      hit = checked.invoice;
+      break;
+    }
+    if (checked.status === "failed") {
+      // A failed read proves nothing: the record stays, the invoice is unresolved for the rest of the run.
+      options.budget.failed.add(record.entity_id);
+      unexamined.add(record.entity_id);
+      failed.add(record.entity_id);
+      continue;
+    }
     stale.push(digestKey(record));
   }
   if (stale.length > 0) {

@@ -658,7 +658,8 @@ legitimate identical payments are possible).
   of its current `document_user` bytes (≤ 20 downloads per run, incl. a backfill
   in the dry run and its execute projection for invoices named by the receipt's
   number and up to 3 same-gross invoices within 7 days). An eligible invoice the
-  limits leave unexamined, or whose backfill read/download fails, holds the file
+  limits leave unexamined, or whose read/download fails (backfill or recorded
+  digest; the record is kept), holds the file
   (`needs_review`, `attachment_check_incomplete`,
   `attachment_check_unexamined_invoice_ids`), never "no match". An unreadable
   digest store skips only the recorded hints; the backfill still runs.
