@@ -1526,6 +1526,109 @@ describe("classification operations — a payment matching an open purchase invo
     expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
+
+  // Astra high 2026-12-16 A1/A3: a failed exact match is no permission to book. An open invoice of the
+  // same supplier (also on its second client record with the same full name) within the purchase
+  // same-amount tolerance (EUR 0.02) on the nominal amount or the EUR base holds the payment.
+  const RECORD_8 = { ...SAAS_CLIENT, id: 8 };
+  const FULL_NAME_TX = { description: "OpenAI card payment", bank_account_name: "OpenAI Ireland Limited" };
+  async function expectHeldEverywhere(made: ReturnType<typeof runEv4>, note = "reconcile instead") {
+    const { api, operations, txGroup } = made;
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) {
+      expect(analysis.value.totalUnmatched).toBe(0);
+      expect(analysis.value.invoiceMatched.map(row => row.invoice_id)).toEqual([90]);
+    }
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain(note);
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  }
+  async function expectBooked(made: ReturnType<typeof runEv4>) {
+    const { api, operations, txGroup } = made;
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(1);
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results[0]!.status).toBe("applied");
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+  }
+
+  it.each([
+    ["number in the structured ref_number", { ref_number: "INV-2026-03" }, {}],
+    ["short labelled number", { description: "Arve 12345" }, { number: "12345" }],
+    ["matching payment reference", { ref_number: "1234567897" }, { bank_ref_number: "1234567897", create_date: "2026-03-18" }],
+  ])("Astra-high A1 a EUR 10 payment and EUR 10.01 open invoice on the supplier's second record are held, zero writes (%s)", async (_label, txFields, invoiceFields) => {
+    await expectHeldEverywhere(runEv4({ ...FULL_NAME_TX, ...txFields },
+      { clients_id: 8, gross_price: 10.01, base_gross_price: 10.01, ...invoiceFields }, [], [RECORD_8]));
+  });
+
+  it.each([
+    ["no reference", {}],
+    ["invoice number in ref_number", { ref_number: "INV-2026-03" }],
+  ])("Astra-high A3 a EUR 10 card payment and a USD invoice with EUR base 10.01 of the same supplier are held, zero writes (%s)", async (_label, txFields) => {
+    await expectHeldEverywhere(runEv4({ ...FULL_NAME_TX, base_amount: 10, ...txFields },
+      { clients_id: 7, cl_currencies_id: "USD", gross_price: 11.2, base_gross_price: 10.01 }));
+  });
+
+  it("Astra-high A1 the creation-lock recheck holds a EUR 10.01 invoice of the second record first seen inside the lock", async () => {
+    const made = runEv4({ ...FULL_NAME_TX, ref_number: "INV-2026-03" }, { clients_id: 8, gross_price: 10.01, base_gross_price: 10.01 }, [], [RECORD_8]);
+    const { api, operations, rows, txGroup } = made;
+    const named = rows.splice(1, 1)[0];
+    const out = await dryThenExecute(operations, txGroup, () => {
+      let drops = 0;
+      api.purchaseInvoices.invalidateListCache.mockImplementation(() => { if (++drops === 2) rows.push(named); });
+    });
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("may pay open purchase invoice 90 (open_invoice_near_amount");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  // Invariant sweep: gap 0/1/2 cents × supplier record 7/8 × evidence channel × nominal/EUR base. A payment
+  // within the tolerance of an open invoice it may pay is never booked as a new purchase (dry run and execute).
+  const CHANNELS: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+    ["number in description", { description: "Arve INV-2026-03" }, {}],
+    ["number in ref_number", { ref_number: "INV-2026-03" }, {}],
+    ["short labelled number", { description: "Arve 12345" }, { number: "12345" }],
+    ["payment reference", { ref_number: "1234567897" }, { bank_ref_number: "1234567897", create_date: "2026-03-18" }],
+    ["supplier identity only", {}, {}],
+  ];
+  const amountFields = (kind: "nominal" | "base", gap: number) => {
+    const gross = (1000 + gap) / 100;
+    return kind === "nominal"
+      ? { tx: {}, invoice: { gross_price: gross, base_gross_price: gross } }
+      : { tx: { base_amount: 10 }, invoice: { cl_currencies_id: "USD", gross_price: 11.2, base_gross_price: gross } };
+  };
+  const SWEEP = ([0, 1, 2] as const).flatMap(gap => ([7, 8] as const).flatMap(record => (["nominal", "base"] as const).flatMap(kind =>
+    CHANNELS.map(([channel, tx, invoice]) => [`${channel}, record ${record}, ${kind}, gap ${gap}¢`, gap, record, kind, tx, invoice] as const))));
+  it.each(SWEEP)("Astra-high invariant: an open invoice within EUR 0.02 is never booked again (%s)", async (_label, gap, record, kind, txFields, invoiceFields) => {
+    const amounts = amountFields(kind, gap);
+    await expectHeldEverywhere(runEv4({ ...FULL_NAME_TX, ...amounts.tx, ...txFields },
+      { clients_id: record, ...amounts.invoice, ...invoiceFields }, [], record === 8 ? [RECORD_8] : []));
+  });
+
+  // Controls: what v0.52.1 booked stays bookable.
+  it.each([
+    ["supplier's second record, no reference, EUR 10.03", 8, "nominal"],
+    ["same record, USD invoice with EUR base 10.03", 7, "base"],
+  ] as const)("Astra-high control: a three-cent gap with no reference to the invoice is booked (%s)", async (_label, record, kind) => {
+    const amounts = amountFields(kind, 3);
+    await expectBooked(runEv4({ ...FULL_NAME_TX, ...amounts.tx }, { clients_id: record, ...amounts.invoice }, [], record === 8 ? [RECORD_8] : []));
+  });
+
+  it.each([1, 3])("Astra-high control: a clearly distinct company's invoice with the named number and a %i-cent gap does not block", async gap => {
+    const gross = (1000 + gap) / 100;
+    await expectBooked(runEv4({ ...FULL_NAME_TX, ref_number: "INV-2026-03" },
+      { clients_id: 8, client_name: "Other company OÜ", gross_price: gross, base_gross_price: gross }, [], [OTHER_COMPANY]));
+  });
 });
 
 describe("classification operations — a supplier-history VAT rate must be in force on the payment date (R1-P1)", () => {
@@ -2043,6 +2146,62 @@ describe("classification operations — ledger context (F6)", () => {
       { ...camtRow({ id: 61, amount: 19, date: "2026-10-19", direction: "DBIT", name: "Mari Maasikas", iban: PERSON_IBAN, description: "Kassasse" }), clients_id: 77 },
       { ...camtRow({ id: 62, amount: 25, date: "2026-10-20", direction: "DBIT", name: "Mari Maasikas", iban: PERSON_IBAN, description: "Kassasse" }), clients_id: null },
     ];
+
+    // Astra high 2026-12-16 A2: client 77's earlier incoming payments went to loan receivable 1410/901.
+    // EUR 10 credit 61 names the client's open sale INV-2026-1019. The sale is never bypassed by a
+    // history distribution, whether analysis sees it or it appears between the preview and execute.
+    const loanHistory = () => {
+      const history = historyRows("Mari Maasikas", "D", [1410, 901], ["2026-05-01", "2026-06-01"], 950);
+      history.transactions.forEach(row => Object.assign(row, { clients_id: 77, bank_account_no: PERSON_IBAN }));
+      return history;
+    };
+    const LOAN_ACCOUNTS_1410 = [{ id: 1410, name_est: "Laenunõuded", is_valid: true, transaction_in_bindable: true }];
+    const sale701 = (gross: number, date: string) => ({ id: 701, status: "CONFIRMED", payment_status: "", clients_id: 77, client_name: "Mari Maasikas",
+      number: "INV-2026-1019", create_date: date, gross_price: gross, base_gross_price: gross, cl_currencies_id: "EUR" });
+    async function runLoanPayment(gross: number, description: string, saleTiming: "before_analysis" | "before_preview" | "before_execute") {
+      const history = loanHistory();
+      const row = { ...camtRow({ id: 61, amount: 10, date: "2026-10-19", direction: "CRDT", name: "Mari Maasikas", iban: PERSON_IBAN, description }), clients_id: 77 };
+      const saleRows: unknown[] = saleTiming === "before_analysis" ? [sale701(gross, row.date)] : [];
+      const { api, operations } = historyOperations({ rows: [row, ...history.transactions], journals: history.journals, allowWrites: true,
+        accounts: LOAN_ACCOUNTS_1410, saleInvoiceRows: saleRows });
+      const { groups, invoiceMatched } = await analyze(operations);
+      if (saleTiming === "before_preview") saleRows.push(sale701(gross, row.date));
+      if (groups.length > 0) {
+        const classificationsJson = { groups };
+        const dry = await operations.applyClassifications({ classificationsJson });
+        if (!dry.ok) throw new Error("dry run failed");
+        if (saleTiming === "before_execute") saleRows.push(sale701(gross, row.date));
+        if (dry.value.planHandle !== undefined) {
+          const out = await operations.applyClassifications({ classificationsJson, execute: true, planHandle: dry.value.planHandle });
+          expect(out.ok || out.error.code === "plan_drift").toBe(true);
+        }
+      }
+      return { api, groups, invoiceMatched };
+    }
+
+    it.each([10, 10.01, 10.02, 14])("Astra-high A2 a named open sale of EUR %s stops a EUR 10 history loan distribution in analysis", async gross => {
+      const { api, groups, invoiceMatched } = await runLoanPayment(gross, "Arve INV-2026-1019", "before_analysis");
+      expect(groups).toEqual([]);
+      expect(invoiceMatched).toEqual([expect.objectContaining({ transaction_id: 61, invoice_type: "sale_invoice", invoice_id: 701 })]);
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+    });
+
+    // Invariant sweep: gap 0/1/2 cents × named/unnamed × sale seen at preview or only at execute → no confirm.
+    it.each(([0, 1, 2] as const).flatMap(gap => (["Arve INV-2026-1019", "laen"] as const).flatMap(description =>
+      (["before_preview", "before_execute"] as const).map(timing => [gap, description, timing] as const))))(
+      "Astra-high invariant: an open sale %i cent(s) from the EUR 10 payment (%s, sale appears %s) is never bypassed by a history distribution",
+      async (gap, description, timing) => {
+        const { api, groups } = await runLoanPayment((1000 + gap) / 100, description, timing);
+        expect(groups.length).toBeGreaterThan(0);
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+      });
+
+    it("Astra-high A2 control: an unnamed open sale three cents off does not stop the history loan distribution", async () => {
+      const { api, groups } = await runLoanPayment(10.03, "laen", "before_analysis");
+      expect(groups.length).toBeGreaterThan(0);
+      expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+      expect(api.transactions.confirm.mock.calls[0]!.slice(0, 2)).toEqual([61, [expect.objectContaining({ related_table: "accounts", related_id: 1410, related_sub_id: 901, amount: 10 })]]);
+    });
 
     it.each(["update", "confirm"] as const)("keeps unknown history %s and earlier confirmed IDs visible in guided apply", async operation => {
       const history = kassaHistory([[1010, 391], [1010, 391]]);

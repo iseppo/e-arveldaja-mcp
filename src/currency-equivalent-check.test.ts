@@ -209,6 +209,28 @@ describe("checkCurrencyEquivalent", () => {
     expect(warning!.supplier_history).toBeUndefined();
   });
 
+  // Astra high A5: a one- or two-cent gap keeps the payment signal, but only when no payment is exact,
+  // so the tolerant pass never turns an exact single-currency signal into a conflict (no warning lost).
+  it.each([
+    ["a EUR payment one cent off alone supports EUR", [{ id: 511, amount: 100.01, cl_currencies_id: "EUR" }], { suggested_currency: "EUR", transaction_ids: [511] }],
+    ["a EUR payment two cents off alone supports EUR", [{ id: 512, amount: 99.98, cl_currencies_id: "EUR" }], { suggested_currency: "EUR", transaction_ids: [512] }],
+    ["three cents off is no signal", [{ id: 513, amount: 100.03, cl_currencies_id: "EUR" }], undefined],
+    ["an exact EUR payment decides over a USD payment one cent off", [
+      { id: 514, amount: 100, cl_currencies_id: "EUR" }, { id: 515, amount: 110.01, cl_currencies_id: "USD" }], { suggested_currency: "EUR", transaction_ids: [514] }],
+  ] as const)("payment signal within EUR 0.02 (%s)", async (_label, rows, expected) => {
+    const extracted = extract(USD_WITH_EUR_EQUIVALENT);
+    const warning = await checkCurrencyEquivalent({
+      rawText: extracted.raw_text,
+      extractedCurrency: extracted.currency,
+      extractedGross: extracted.total_gross,
+      invoiceDate: "2026-03-10",
+      supplierClientId: SUPPLIER_ID,
+      loadPurchaseInvoices: async () => [],
+      loadTransactions: async () => rows.map(row => tx({ ...row, clients_id: SUPPLIER_ID })),
+    });
+    expect(warning?.payment).toEqual(expected);
+  });
+
   it("links a payment by the invoice number it quotes", async () => {
     const extracted = extract(USD_WITH_EUR_EQUIVALENT);
     const warning = await checkCurrencyEquivalent({
