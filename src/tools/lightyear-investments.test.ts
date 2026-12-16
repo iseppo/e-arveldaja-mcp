@@ -4392,9 +4392,16 @@ describe("H18 bounded proceeds tolerance", () => {
 
   it.each([
     { actual: 9.98, expected: 10, absolute: 0.02, relative: 0.001, result: true, description: "absolute boundary is inclusive" },
-    { actual: testNextDown(9.98), expected: 10, absolute: 0.02, relative: 0.001, result: false, description: "next float beyond absolute boundary" },
+    // Decided exactly (Astra EV3 P5/P6): the next float is representation noise of the same cent, a genuine
+    // sub-cent excess is outside, and an exact endpoint whose float difference overshoots stays inside.
+    { actual: testNextDown(9.98), expected: 10, absolute: 0.02, relative: 0.001, result: true, description: "next float at the absolute boundary is the same cent" },
+    { actual: 9.9799999, expected: 10, absolute: 0.02, relative: 0.001, result: false, description: "a sub-cent excess beyond the absolute boundary" },
+    { actual: 1.02, expected: 1, absolute: 0.02, relative: 0.001, result: true, description: "exact endpoint 1.02 vs 1.00 (float gap 0.020000000000000018) is inside" },
+    { actual: 80.19, expected: 81, absolute: 0.02, relative: 0.01, result: true, description: "exact 1 % endpoint (float gap 0.8100000000000023) is inside" },
+    { actual: 80.18, expected: 81, absolute: 0.02, relative: 0.01, result: false, description: "one cent beyond the 1 % endpoint" },
     { actual: 9990, expected: 10_000, absolute: 0.02, relative: 0.001, result: true, description: "relative boundary is inclusive" },
-    { actual: testNextDown(9990), expected: 10_000, absolute: 0.02, relative: 0.001, result: false, description: "next float beyond relative boundary" },
+    { actual: testNextDown(9990), expected: 10_000, absolute: 0.02, relative: 0.001, result: true, description: "next float at the relative boundary is the same cent" },
+    { actual: 9989.9999999, expected: 10_000, absolute: 0.02, relative: 0.001, result: false, description: "a sub-cent excess beyond the relative boundary" },
     { actual: 100, expected: 100, absolute: 0, relative: 0, result: true, description: "zero tolerances allow equality" },
     { actual: Number.NaN, expected: 100, absolute: 0.02, relative: 0.001, result: false, description: "NaN actual" },
     { actual: 100, expected: Number.POSITIVE_INFINITY, absolute: 0.02, relative: 0.001, result: false, description: "infinite expected" },
@@ -4408,9 +4415,9 @@ describe("H18 bounded proceeds tolerance", () => {
 
   it("uses the documented defaults", () => {
     expect(withinProceedsTolerance(9.98, 10)).toBe(true);
-    expect(withinProceedsTolerance(testNextDown(9.98), 10)).toBe(false);
+    expect(withinProceedsTolerance(9.97, 10)).toBe(false);
     expect(withinProceedsTolerance(9990, 10_000)).toBe(true);
-    expect(withinProceedsTolerance(testNextDown(9990), 10_000)).toBe(false);
+    expect(withinProceedsTolerance(9989.99, 10_000)).toBe(false);
   });
 
   function h18StatementSell(reference: string, proceeds: string): string[] {

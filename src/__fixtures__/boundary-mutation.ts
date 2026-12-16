@@ -498,7 +498,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_ledger_bank_leg: {
     module: "banking/receipt-ledger-check.ts", constant: "RECEIPT_LEDGER_AMOUNT_TOLERANCE", value: 0.01, unit: "eur", inputStep: 1,
-    site: "toCents(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100)",
+    site: "exactEuroAmount(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100)",
     decision: "receipt ledger check: the registration journal's bank leg must post the transaction's EUR amount within EUR 0.01, else ledger_posting_mismatch (checkReceiptLedger)",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one transaction's one bank leg: there is no candidate group",
@@ -506,7 +506,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_ledger_per_account: {
     module: "banking/receipt-ledger-check.ts", constant: "RECEIPT_LEDGER_AMOUNT_TOLERANCE", value: 0.01, unit: "eur", inputStep: 1,
-    site: "expectedCents,Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100)",
+    site: "exactInvoiceSum(invoices.filter(inv=>inv.ledger_accounts_id===id)),Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100)",
     decision: "receipt ledger check: each receivable/payable account must carry its own invoices' amounts within EUR 0.01, even when the contra total agrees, else ledger_posting_mismatch",
     sides: ["negative", "positive"], groups: ["multi"],
     scope: "the per-account bound only differs from the contra total with several invoice accounts (two accounts off in opposite directions), so only that group is probed",
@@ -514,7 +514,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_ledger_contra_total: {
     module: "banking/receipt-ledger-check.ts", constant: "RECEIPT_LEDGER_AMOUNT_TOLERANCE", value: 0.01, unit: "eur", inputStep: 1,
-    site: "sumInvoiceCents(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100)",
+    site: "exactInvoiceSum(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100)",
     decision: "receipt ledger check: the contra leg must post the linked invoices' total within EUR 0.01, else ledger_posting_mismatch",
     sides: ["negative", "positive"], groups: ["multi"],
     scope: "with one invoice account the per-account bound is the same comparison; the total is probed with two accounts each a cent off in the same direction",
@@ -868,8 +868,8 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   // time (9)
   AUDIT_LABEL_FAILURE_RETRY_MS: "time", AUDIT_LOCK_SLOW_WAIT_MS: "time", BUNDLE_LOCK_MAX_WAIT_MS: "time", COMPANY_IDENTITY_RETRY_MS: "time",
   EMTA_LOOKUP_MAX_AGE_MS: "time", FAILURE_RETRY_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time", SUCCESS_REUSE_MS: "time",
-  // unit (4)
-  BYTES_PER_PIXEL: "unit", LINUX_PIPE_BUF_BYTES: "unit", LOST_VALUE_RENDER_DPI: "unit", MS_PER_DAY: "unit",
+  // unit (5); CENT_SNAP_NOISE is float representation error of a cent value (1e-13 relative), no money bound
+  BYTES_PER_PIXEL: "unit", CENT_SNAP_NOISE: "unit", LINUX_PIPE_BUF_BYTES: "unit", LOST_VALUE_RENDER_DPI: "unit", MS_PER_DAY: "unit",
   // ocr_followon (15): F-OCR-THRESHOLD-PROBES
   BUYER_BLOCK_LINE_GAP_FACTOR: "ocr_followon", COLUMN_PROXIMITY_THRESHOLD: "ocr_followon",
   HIGH_IMAGE_COVERAGE_FOR_PARTIAL_OCR: "ocr_followon", IDENTITY_BLOCK_LABEL_PITCH_FACTOR: "ocr_followon",

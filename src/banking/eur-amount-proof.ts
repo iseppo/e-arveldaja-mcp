@@ -1,4 +1,4 @@
-import { readAmountsWithinCents } from "../money-cents.js";
+import { exactAbsDifferenceAtMost, exactDecimal, exactEuroAmount, multiplyExact, readAmountsWithinCents, type ExactAmount } from "../money-cents.js";
 
 export interface EurAmountRow {
   amount?: number | null;
@@ -25,7 +25,20 @@ export function positiveEurAmount(row: EurAmountRow, inheritedCurrency?: string 
   const value=base ?? (currency===undefined || currency==="EUR" ? nominal : undefined);
   if (value==null) return {ok:false,reason:currency && currency!=="EUR"?"foreign_eur_base_unavailable":"amount_unavailable"};
   if (nominal!=null && base!=null && currency==="EUR" && !readAmountsWithinCents(nominal,base,1)) return {ok:false,reason:"eur_nominal_base_conflict"};
-  // nominal / rate is no whole-cent amount: the bound stays EUR 0.01, guarded against float noise.
-  if (nominal!=null && rate!=null && Math.abs(nominal/rate-value)>.01+1e-9) return {ok:false,reason:"nominal_rate_base_conflict"};
+  if (nominal!=null && rate!=null && !nominalRateAgreesWithBase(nominal,rate,value)) return {ok:false,reason:"nominal_rate_base_conflict"};
   return {ok:true,value};
+}
+
+/**
+ * |nominal / rate − base| ≤ EUR 0.01 for a positive rate, decided exactly as
+ * 100 × |nominal − base × rate| ≤ rate by decimal cross-multiplication (Astra EV3 P3):
+ * no float division and no epsilon, so a gap of 0.01 + 1/(100 × rate) is a conflict.
+ */
+function nominalRateAgreesWithBase(nominal: number, rate: number, base: number): boolean {
+  const n = exactEuroAmount(nominal);
+  const b = exactEuroAmount(base);
+  const r = exactDecimal(rate);
+  if (n === undefined || b === undefined || r === undefined) return false;
+  const bound: ExactAmount = { units: r.units, scale: r.scale + 2 };
+  return exactAbsDifferenceAtMost(n, multiplyExact(b, r), bound);
 }

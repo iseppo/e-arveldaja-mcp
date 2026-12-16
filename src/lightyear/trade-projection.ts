@@ -7,6 +7,7 @@ import {
   type TradeIntrinsicReadiness,
 } from "./trade-extraction.js";
 import { roundMoney } from "../money.js";
+import { compareExact, exactAbsDifference, exactAbsDifferenceAtMost, exactDecimal, exactEuroAmount, multiplyExact } from "../money-cents.js";
 import { FX_REVIEW_MESSAGES, fxReason, moneyToSafeCents, normalizedCurrency, type FxReviewCode } from "./fx.js";
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
@@ -49,8 +50,24 @@ export function withinProceedsTolerance(
     return false;
   }
 
-  const difference = Math.abs(actual - expected);
-  return difference <= Math.max(absolute, Math.abs(expected) * relative);
+  // Decided exactly (Astra EV3 P5/P6): a float subtraction put exact endpoints such as
+  // 1.02 − 1.00 or the 1 % fallback's 0.81 just outside the inclusive bound.
+  const a = exactEuroAmount(actual);
+  const e = exactEuroAmount(expected);
+  const abs = exactDecimal(absolute);
+  const rel = exactDecimal(relative);
+  if (!a || !e || !abs || !rel) return false;
+  const magnitude = e.units < 0n ? { units: -e.units, scale: e.scale } : e;
+  const relativeBound = multiplyExact(magnitude, rel);
+  const bound = compareExact(abs, relativeBound) >= 0 ? abs : relativeBound;
+  return exactAbsDifferenceAtMost(a, e, bound);
+}
+
+/** |actual − expected| < EUR 0.02, decided exactly; false when either is not finite. */
+export function withinStrictTwoCents(actual: number, expected: number): boolean {
+  const a = exactEuroAmount(actual);
+  const e = exactEuroAmount(expected);
+  return a !== undefined && e !== undefined && compareExact(exactAbsDifference(a, e), { units: 2n, scale: 2 }) < 0;
 }
 
 /**
@@ -171,9 +188,9 @@ export function matchSellsToCapitalGains(
         continue;
       }
 
-      // The consideration can carry a converted fee finer than a cent, so the strict EUR 0.02 bound is kept
-      // in euros, guarded so an exact two-cent difference never falls inside through float noise.
-      if (Math.abs(gain.proceeds_eur - consideration) < 0.02 - 1e-9) {
+      // The consideration can carry a converted fee finer than a cent: the strict EUR 0.02 bound is
+      // decided exactly on the unrounded values (Astra EV3 P5).
+      if (withinStrictTwoCents(gain.proceeds_eur, consideration)) {
         exactMatches.push(i);
       } else if (withinProceedsTolerance(consideration, gain.proceeds_eur)) {
         tolerantMatches.push(i);

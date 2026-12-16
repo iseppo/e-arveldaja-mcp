@@ -322,13 +322,13 @@ describe("EV3 fixed float edges at inclusive bounds", () => {
   it("EV3-RECEIPT-LEDGER-CENT: the cases kill the float comparisons it replaced", async () => {
     const real = await import("../banking/receipt-ledger-check.js");
     const bank = await loadMutant<ReceiptLedger>("banking/receipt-ledger-check.ts",
-      "!centsWithinTolerance(sumPostingCents(bankPostings,journal.cl_currencies_id), toCents(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))",
+      "!sumsAgree(exactPostingSum(bankPostings,journal.cl_currencies_id), exactEuroAmount(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))",
       "Math.abs(bankTotal - expected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE");
     const invoice = await loadMutant<ReceiptLedger>("banking/receipt-ledger-check.ts",
-      "const expectedCents=sumInvoiceCents(invoices.filter(inv=>inv.ledger_accounts_id===id));\n      return centsWithinTolerance(sumPostingCents(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id),expectedCents,Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100));",
+      "return sumsAgree(exactPostingSum(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id),exactInvoiceSum(invoices.filter(inv=>inv.ledger_accounts_id===id)),Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100));",
       "const expectedAmount=invoices.filter(inv=>inv.ledger_accounts_id===id).reduce((sum,inv)=>sum+(inv.amount??0),0);\n      return Math.abs(sumPostings(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id)-expectedAmount)<=RECEIPT_LEDGER_AMOUNT_TOLERANCE;");
     const total = await loadMutant<ReceiptLedger>("banking/receipt-ledger-check.ts",
-      "!centsWithinTolerance(sumPostingCents(contraPostings,journal.cl_currencies_id), sumInvoiceCents(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))",
+      "!sumsAgree(exactPostingSum(contraPostings,journal.cl_currencies_id), exactInvoiceSum(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))",
       "Math.abs(contraTotal - contraExpected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE");
     expect(ledgerOk(real, 100, 100.01)).toBe(true);
     expect(ledgerOk(bank, 100, 100.01)).toBe(false);

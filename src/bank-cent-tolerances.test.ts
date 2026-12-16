@@ -12,8 +12,8 @@ type TradeProjection = typeof import("./lightyear/trade-projection.js");
 
 // Owner decision 2026-12-16 (EV3 float-edge sweep, class (a)): bank, receipt-inbox and Lightyear amount
 // comparisons with a literal cent bound. Whole-cent comparisons are decided in integer cents
-// (readAmountsWithinCents); a bound over a value finer than a cent (an FX conversion) keeps its euro bound
-// with the codebase's documented 1e-9 guard. Each site is swept over whole-cent amounts EUR 0.03–1,000.00
+// (readAmountsWithinCents); a bound over a value finer than a cent (an FX conversion, a converted fee) is
+// decided exactly on the unrounded decimals (Astra EV3 P3/P5). Each site is swept over whole-cent amounts EUR 0.03–1,000.00
 // (99,998) at the bound (inside) and one cent past it (outside), and a copy with the site's old float
 // comparison put back must misjudge a swept amount.
 
@@ -55,11 +55,11 @@ describe("bank and inbox amount tolerances in integer cents", () => {
     });
   });
 
-  it("positiveEurAmount: nominal / rate one cent from the base agrees, two cents conflict (the guarded euro bound)", async () => {
+  it("positiveEurAmount: nominal / rate one cent from the base agrees, two cents conflict (exact cross-multiplication)", async () => {
     // USD at rate 2: nominal = 2 × (base ± d), so nominal / rate is exactly d cents from the base.
     await sweep<EurProof>("nominal_rate_base", {
       module: "banking/eur-amount-proof.ts", inside: [1, -1], outside: [2, -2],
-      site: "Math.abs(nominal/rate-value)>.01+1e-9", float: "Math.abs(nominal/rate-value)>.01",
+      site: "!nominalRateAgreesWithBase(nominal,rate,value)", float: "Math.abs(nominal/rate-value)>.01",
       decide: (m, cents, d) => m.positiveEurAmount({ amount: eur(2 * (cents + 100 + d)), currency_rate: 2, base_amount: eur(cents + 100), cl_currencies_id: "USD" }).ok,
     });
   });
@@ -104,7 +104,7 @@ describe("bank and inbox amount tolerances in integer cents", () => {
     await sweep<TradeProjection>("lightyear_exact_proceeds", {
       module: "lightyear/trade-projection.ts", inside: [1, -1], outside: [2, -2],
       amounts: Array.from({ length: 20_000 }, (_, i) => 3_000 + Math.floor(i * 97_000 / 19_999)),
-      site: "Math.abs(gain.proceeds_eur - consideration) < 0.02 - 1e-9", float: "Math.abs(gain.proceeds_eur - consideration) < 0.02",
+      site: "withinStrictTwoCents(gain.proceeds_eur, consideration)", float: "Math.abs(gain.proceeds_eur - consideration) < 0.02",
       decide: (m, cents, d) => {
         if (!trades.has(cents)) trades.set(cents, extractTrades(statement(cents)).trades);
         const warnings: string[] = [];

@@ -2,7 +2,7 @@ import type { Journal, Posting, PurchaseInvoice, SaleInvoice, Transaction } from
 import { snapshotBankTransaction } from "./transaction-material-snapshot.js";
 import { isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { positiveEurAmount, type EurAmountRow } from "./eur-amount-proof.js";
-import { centsWithinTolerance, toCents, type Cents } from "../money-cents.js";
+import { exactAmountsWithinCents, exactEuroAmount, sumExactAmounts, type ExactAmount } from "../money-cents.js";
 
 /**
  * Post-confirm receipt-ledger invariant.
@@ -106,17 +106,23 @@ function sumPostings(postings: readonly Posting[], currency?: string | null): nu
   return postings.reduce((total, p) => total + eurMagnitude(p,currency), 0);
 }
 
-/** The postings' EUR magnitudes in integer cents, each rounded to cents before summing (NaN when one is unproved). */
-function sumPostingCents(postings: readonly Posting[], currency?: string | null): Cents {
-  return postings.reduce((total, p) => {
-    const value = eurMagnitude(p, currency);
-    return Number.isFinite(value) ? total + toCents(value) : NaN;
-  }, 0) as Cents;
+/**
+ * The postings' EUR magnitudes summed exactly (Astra EV3 P4: never rounded per posting, so five
+ * EUR 20.004 postings are 100.02, not 100.00). Undefined when one is unproved, not finite or beyond
+ * the safe cent range: the check then fails as a mismatch, never as a thrown range error.
+ */
+function exactPostingSum(postings: readonly Posting[], currency?: string | null): ExactAmount | undefined {
+  return sumExactAmounts(postings.map(p => exactEuroAmount(eurMagnitude(p, currency))));
 }
 
-/** The invoices' distribution amounts in integer cents, each rounded to cents before summing. */
-function sumInvoiceCents(invoices: readonly LinkedReceiptInvoice[]): Cents {
-  return invoices.reduce((total, inv) => total + toCents(inv.amount ?? 0), 0) as Cents;
+/** The invoices' distribution amounts summed exactly; undefined when one is missing or not finite. */
+function exactInvoiceSum(invoices: readonly LinkedReceiptInvoice[]): ExactAmount | undefined {
+  return sumExactAmounts(invoices.map(inv => typeof inv.amount === "number" ? exactEuroAmount(inv.amount) : undefined));
+}
+
+/** Both sums proved and within `toleranceCents`. */
+function sumsAgree(actual: ExactAmount | undefined, expected: ExactAmount | undefined, toleranceCents: number): boolean {
+  return actual !== undefined && expected !== undefined && exactAmountsWithinCents(actual, expected, toleranceCents);
 }
 
 function uniqueNumbers(values: readonly (number | null | undefined)[]): number[] {
@@ -229,7 +235,7 @@ export function checkReceiptLedger(input: {
     const bankSides = [...new Set(bankPostings.map(p => p.type).filter((t): t is "D" | "C" => t === "D" || t === "C"))];
     const bankTotal = sumPostings(bankPostings,journal.cl_currencies_id);
     // Decided in integer cents (EV3-RECEIPT-LEDGER-CENT): a float sum put some one-cent differences above EUR 0.01.
-    if (bankSides.length !== 1 || !Number.isFinite(bankTotal) || !Number.isFinite(expected) || (expectedDirection !== undefined && bankSides[0] !== expectedDirection) || !centsWithinTolerance(sumPostingCents(bankPostings,journal.cl_currencies_id), toCents(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))) {
+    if (bankSides.length !== 1 || !Number.isFinite(bankTotal) || !Number.isFinite(expected) || (expectedDirection !== undefined && bankSides[0] !== expectedDirection) || !sumsAgree(exactPostingSum(bankPostings,journal.cl_currencies_id), exactEuroAmount(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))) {
       return {
         ok: false,
         code: "ledger_posting_mismatch",
@@ -266,10 +272,9 @@ export function checkReceiptLedger(input: {
       ledgerAccountIds.includes(p.accounts_id));
     const contraTotal = sumPostings(contraPostings,journal.cl_currencies_id);
     const perAccount = ledgerAccountIds.every(id=>{
-      const expectedCents=sumInvoiceCents(invoices.filter(inv=>inv.ledger_accounts_id===id));
-      return centsWithinTolerance(sumPostingCents(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id),expectedCents,Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100));
+      return sumsAgree(exactPostingSum(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id),exactInvoiceSum(invoices.filter(inv=>inv.ledger_accounts_id===id)),Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100));
     });
-    if (!Number.isFinite(contraTotal) || (contraDirection !== undefined && contraPostings.some(p=>p.type!==contraDirection)) || !perAccount || !centsWithinTolerance(sumPostingCents(contraPostings,journal.cl_currencies_id), sumInvoiceCents(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))) {
+    if (!Number.isFinite(contraTotal) || (contraDirection !== undefined && contraPostings.some(p=>p.type!==contraDirection)) || !perAccount || !sumsAgree(exactPostingSum(contraPostings,journal.cl_currencies_id), exactInvoiceSum(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))) {
       return {
         ok: false,
         code: "ledger_posting_mismatch",

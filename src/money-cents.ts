@@ -119,13 +119,106 @@ export function eurosWithinTolerance(aEur: number, bEur: number, toleranceCents:
 }
 
 /**
- * `eurosWithinTolerance` for amounts read from documents, which may be absurd: an amount
- * that is not finite or lies beyond the safe-integer cent range is never within (instead
- * of throwing). Use it only where "not within" is the cautious answer (a hold, a conflict,
- * no repair).
+ * Within-cents test for amounts read from documents or the API, which may be absurd or carry
+ * more than cent precision: an amount that is not finite or lies beyond the safe-integer cent
+ * range is never within (instead of throwing). Operands are compared exactly (`exactEuroAmount`):
+ * float noise around a cent snaps to it, a genuine sub-cent part is kept, so 500.014 is not
+ * within one cent of 500. Use it only where "not within" is the cautious answer (a hold, a
+ * conflict, no repair).
  */
 export function readAmountsWithinCents(aEur: number, bEur: number, toleranceCents: number): boolean {
-  const centSafe = (euros: number) => Math.abs(Math.round(euros * 100)) < Number.MAX_SAFE_INTEGER;
-  if (!centSafe(aEur) || !centSafe(bEur)) return false;
-  return eurosWithinTolerance(aEur, bEur, toleranceCents);
+  const a = exactEuroAmount(aEur);
+  const b = exactEuroAmount(bEur);
+  if (a === undefined || b === undefined) return false;
+  return exactAmountsWithinCents(a, b, toleranceCents);
+}
+
+/**
+ * An exact decimal euro amount: `units / 10^scale` EUR. Built by `exactEuroAmount`, which
+ * snaps a value within float noise of a whole cent onto that cent and keeps any other value
+ * exactly as its shortest decimal spelling. So a computed 10.010000000000002 is EUR 10.01,
+ * while a read-back 500.014 stays 500.014 and is never rounded into a one-cent bound
+ * (Astra EV3 P2/P4).
+ */
+export interface ExactAmount { readonly units: bigint; readonly scale: number }
+
+/**
+ * Float representation error of a cent value, relative to its size in cents: a few hundred ulps
+ * (2.2e-16 each), enough for sums of many postings, far below any sub-cent amount a document or
+ * the API can carry (9.9799999 stays 9.9799999). Never below 1e-9 cents near zero.
+ */
+const CENT_SNAP_NOISE = 1e-13;
+
+/** The exact decimal value of a finite number, from its shortest round-trip spelling. */
+function decimalOf(value: number): ExactAmount {
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(String(value));
+  if (!match) throw new Error("decimalOf received a value without a decimal spelling");
+  const [, sign, whole, fraction = "", exponentText = "0"] = match;
+  const exponent = Number(exponentText);
+  let units = BigInt(`${whole}${fraction}`);
+  let scale = fraction.length - exponent;
+  if (scale < 0) { units *= 10n ** BigInt(-scale); scale = 0; }
+  return { units: sign === "-" ? -units : units, scale };
+}
+
+/**
+ * `ExactAmount` for a euro number, or undefined when it is not finite or lies beyond the
+ * safe-integer cent range (callers treat that as "not within").
+ */
+export function exactEuroAmount(euros: number): ExactAmount | undefined {
+  if (typeof euros !== "number" || !Number.isFinite(euros)) return undefined;
+  const scaled = euros * 100;
+  const nearest = Math.round(scaled);
+  if (!Number.isSafeInteger(nearest)) return undefined;
+  if (Math.abs(scaled - nearest) <= Math.max(1e-9, Math.abs(scaled) * CENT_SNAP_NOISE)) return { units: BigInt(nearest), scale: 2 };
+  return decimalOf(euros);
+}
+
+/** The exact decimal value of a finite number (no cent snapping: for rates and factors). */
+export function exactDecimal(value: number): ExactAmount | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? decimalOf(value) : undefined;
+}
+
+/** Exact product. */
+export function multiplyExact(a: ExactAmount, b: ExactAmount): ExactAmount {
+  return { units: a.units * b.units, scale: a.scale + b.scale };
+}
+
+/** Exact |a − b|. */
+export function exactAbsDifference(a: ExactAmount, b: ExactAmount): ExactAmount {
+  const scale = Math.max(a.scale, b.scale);
+  const difference = atScale(a, scale) - atScale(b, scale);
+  return { units: difference < 0n ? -difference : difference, scale };
+}
+
+/** Exact sign of a − b. */
+export function compareExact(a: ExactAmount, b: ExactAmount): -1 | 0 | 1 {
+  const scale = Math.max(a.scale, b.scale);
+  const left = atScale(a, scale);
+  const right = atScale(b, scale);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** True when |a − b| ≤ bound, decided exactly. */
+export function exactAbsDifferenceAtMost(a: ExactAmount, b: ExactAmount, bound: ExactAmount): boolean {
+  return compareExact(exactAbsDifference(a, b), bound) <= 0;
+}
+
+function atScale(amount: ExactAmount, scale: number): bigint {
+  return amount.units * 10n ** BigInt(scale - amount.scale);
+}
+
+/** Exact sum of amounts; undefined when any is undefined. */
+export function sumExactAmounts(amounts: readonly (ExactAmount | undefined)[]): ExactAmount | undefined {
+  if (amounts.some(amount => amount === undefined)) return undefined;
+  const scale = Math.max(2, ...amounts.map(amount => amount!.scale));
+  return { units: amounts.reduce((total, amount) => total + atScale(amount!, scale), 0n), scale };
+}
+
+/** True when |a − b| ≤ toleranceCents cents, decided exactly. */
+export function exactAmountsWithinCents(a: ExactAmount, b: ExactAmount, toleranceCents: number): boolean {
+  if (!Number.isSafeInteger(toleranceCents) || toleranceCents < 0) {
+    throw new Error("exactAmountsWithinCents needs a non-negative whole number of cents");
+  }
+  return exactAbsDifferenceAtMost(a, b, { units: BigInt(toleranceCents), scale: 2 });
 }
