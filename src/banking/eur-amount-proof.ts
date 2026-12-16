@@ -1,3 +1,5 @@
+import { readAmountsWithinCents } from "../money-cents.js";
+
 export interface EurAmountRow {
   amount?: number | null;
   base_amount?: number | null;
@@ -22,7 +24,8 @@ export function positiveEurAmount(row: EurAmountRow, inheritedCurrency?: string 
   // omission never overrides an explicitly foreign row or journal currency.
   const value=base ?? (currency===undefined || currency==="EUR" ? nominal : undefined);
   if (value==null) return {ok:false,reason:currency && currency!=="EUR"?"foreign_eur_base_unavailable":"amount_unavailable"};
-  if (nominal!=null && base!=null && currency==="EUR" && Math.abs(nominal-base)>.01) return {ok:false,reason:"eur_nominal_base_conflict"};
-  if (nominal!=null && rate!=null && Math.abs(nominal/rate-value)>.01) return {ok:false,reason:"nominal_rate_base_conflict"};
+  if (nominal!=null && base!=null && currency==="EUR" && !readAmountsWithinCents(nominal,base,1)) return {ok:false,reason:"eur_nominal_base_conflict"};
+  // nominal / rate is no whole-cent amount: the bound stays EUR 0.01, guarded against float noise.
+  if (nominal!=null && rate!=null && Math.abs(nominal/rate-value)>.01+1e-9) return {ok:false,reason:"nominal_rate_base_conflict"};
   return {ok:true,value};
 }

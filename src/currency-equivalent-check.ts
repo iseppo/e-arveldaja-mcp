@@ -7,6 +7,7 @@ import {
 } from "./tools/receipt-extraction.js";
 import { signedBankTransactionDirection } from "./bank-transaction-direction.js";
 import { wiseOppositeSide as wiseOppositeSideText } from "./ledger-markers/description-codec.js";
+import { readAmountsWithinCents } from "./money-cents.js";
 
 // F-CURRENCY-EQUIVALENT: advisory out-of-band cross-check for a document whose
 // text names EUR and one supported foreign currency. "Currency USD … Summa
@@ -164,7 +165,7 @@ export function paymentCurrencySignal(
   // Which document figure (if any) an amount in `currency` equals.
   const figureCurrency = (currency: string, amount: number): string | undefined => {
     const figure = currency === "EUR" ? figures.eur : currency === foreign ? figures.foreign : undefined;
-    return figure !== undefined && Math.abs(Math.abs(amount) - figure) < 0.01 ? currency : undefined;
+    return figure !== undefined && readAmountsWithinCents(Math.abs(amount), figure, 0) ? currency : undefined;
   };
   const supported = new Map<string, number[]>();
   for (const transaction of transactions) {

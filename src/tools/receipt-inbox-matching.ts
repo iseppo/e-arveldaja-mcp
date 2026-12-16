@@ -6,6 +6,7 @@ import { scoreTransactionToInvoice } from "./receipt-extraction.js";
 import { detectDuplicatePurchaseInvoice } from "../documents/duplicate-evidence.js";
 import type { ExtractedReceiptFields } from "./receipt-extraction.js";
 import type { AlreadyBookedCandidate, InvoiceDuplicateMatch, InvoiceNumberCandidate, TransactionMatchCandidate } from "./receipt-inbox-types.js";
+import { readAmountsWithinCents } from "../money-cents.js";
 
 const POSSIBLE_MATCH_THRESHOLD = 70;
 
@@ -79,7 +80,7 @@ export function findDuplicateInvoices(
     }
     if ((invoice.cl_currencies_id ?? "EUR").trim().toUpperCase() !== receiptCurrency) continue;
     sameCurrency.push(invoice);
-    if (invoice.create_date === createDate && Math.abs((invoice.gross_price ?? 0) - grossPrice) < 0.01 &&
+    if (invoice.create_date === createDate && readAmountsWithinCents(invoice.gross_price ?? 0, grossPrice, 0) &&
         (!invoice.number?.trim() || !normalizedNumber)) add(invoice, "supplier_amount_date");
   }
   // An older number hit can coexist with the real duplicate under a

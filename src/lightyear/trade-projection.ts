@@ -171,7 +171,9 @@ export function matchSellsToCapitalGains(
         continue;
       }
 
-      if (Math.abs(gain.proceeds_eur - consideration) < 0.02) {
+      // The consideration can carry a converted fee finer than a cent, so the strict EUR 0.02 bound is kept
+      // in euros, guarded so an exact two-cent difference never falls inside through float noise.
+      if (Math.abs(gain.proceeds_eur - consideration) < 0.02 - 1e-9) {
         exactMatches.push(i);
       } else if (withinProceedsTolerance(consideration, gain.proceeds_eur)) {
         tolerantMatches.push(i);
