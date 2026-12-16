@@ -21,6 +21,7 @@ Out of scope. Label these `contrived` and do not ask for a fix:
 - several server processes writing the same company at the same time;
 - contrived sequences of manual journals built to defeat a guard;
 - records of the same movement more than 7 calendar days apart (own-transfer legs, a hand journal and the bank row it books, or an LHV MCP and a CAMT report of one row): these are not supported, and the statement closing-balance check is the only signal for them (owner decision 2026-12-16, sweep cells `OUTSIDE_THREAT_MODEL` in `src/scenario/window-gap-sweep.test.ts`).
+- amounts written with 16 or more significant digits (for example 12000000.01000001) in an API readback, a bank or broker file or a sum of such amounts: the comparisons snap them to cents as float noise (`FLOAT_NOISE_MIN_DIGITS` in `src/money-cents.ts`), so a sub-cent gap hidden in the 16th digit is not detected (owner decision 2026-12-16, Astra EV5 findings 3–5).
 
 ## Two questions, both required
 
