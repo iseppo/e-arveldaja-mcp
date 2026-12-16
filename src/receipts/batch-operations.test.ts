@@ -21,7 +21,7 @@ import { fixturePurchaseReadback } from "../__fixtures__/purchase-readback.js";
 import { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
-import { createReceiptBatchOperations } from "./batch-operations.js";
+import { createReceiptBatchOperations, RECEIPT_BATCH_HELD_FILE_DECIDED } from "./batch-operations.js";
 import { renderReceiptBatchCompact, renderReceiptBatchFull } from "./presenter.js";
 import { createExecutionPlanPageHandler } from "../plan-tools.js";
 import { parseMcpResponse } from "../mcp-json.js";
@@ -3221,6 +3221,8 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     expect(executed.ok).toBe(false);
     if (executed.ok) throw new Error("expected plan_drift");
     expect(executed.error.code).toBe("plan_drift");
+    // Not a held file decided later: the generic drift text, without the convergence hint.
+    expect(executed.error.message).not.toContain(RECEIPT_BATCH_HELD_FILE_DECIDED);
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     expect(spies.uploadDocument).not.toHaveBeenCalled();
   });
@@ -3363,6 +3365,9 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
       const dryDownloads = getDocument.mock.calls.length;
       const executed = await ops.runBatch({ ...baseRun, executionMode: mode, dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles![mode] });
       expect(executed.ok ? "executed" : executed.error.code).toBe("plan_drift");
+      // The next step names the way out: re-run the dry run, it converges.
+      expect(executed.ok ? "" : executed.error.message).toContain(RECEIPT_BATCH_HELD_FILE_DECIDED);
+      expect(RECEIPT_BATCH_HELD_FILE_DECIDED).toMatch(/Re-run the dry_run \(it converges\)/);
       getDocument.mockClear();
       const rerun = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
       if (!rerun.ok) throw new Error("re-run dry run failed");
@@ -3380,6 +3385,7 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
       expect(rerun.results.filter(result => result.status === "already_attached")).toHaveLength(21);
       expect(rerunDownloads).toBe(0);
       expect(resultOf(dry.results, "d.pdf").notes).toEqual(expect.arrayContaining([expect.stringContaining("attachment_check_incomplete")]));
+      expect(resultOf(dry.results, "d.pdf").notes).toEqual(expect.arrayContaining([expect.stringContaining("Re-run the dry run: each run records the attachment ids it proved")]));
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
       expect(spies.uploadDocument).not.toHaveBeenCalled();
       expect(spies.confirmWithTotals).not.toHaveBeenCalled();

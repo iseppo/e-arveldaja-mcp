@@ -537,7 +537,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
         return {
           item_id: itemId,
           code: ATTACHMENT_CHECK_INCOMPLETE,
-          message: `Purchase invoice(s) ${unexaminedIds.join(", ")} could not be checked for this exact file within the batch's limits, so nothing was created. Re-run the batch with fewer files, or ask the user to compare those invoices' attachments with this file before booking it.`,
+          message: `Purchase invoice(s) ${unexaminedIds.join(", ")} could not be checked for this exact file within the batch's limits, so nothing was created. Re-run the dry run (each run records the attachment ids it proved, so the next one checks the rest), or ask the user to compare those invoices' attachments with this file before booking it.`,
         };
       }
       if (referencingIds.length > 0) {

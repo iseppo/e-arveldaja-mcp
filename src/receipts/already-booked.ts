@@ -239,7 +239,6 @@ export async function findAttachedInvoice(
   const { budget } = options;
   const eligible = purchaseInvoices.filter(invoice => invoice.id !== undefined
     && !isInvalidatedPurchaseInvoice(invoice) && typeof invoice.base_document_files_id === "number");
-  const byId = new Map(eligible.map(invoice => [invoice.id!, invoice]));
   const unexamined = new Set<number>();
   const failed = new Set<number>();
   const stale: string[] = [];
@@ -258,8 +257,9 @@ export async function findAttachedInvoice(
     }
     const read = await readCandidate(api, record.entity_id, records, budget);
     if (read.status === "unexamined") {
-      // A record names an invoice that carried these bytes; unchecked, it is unresolved.
-      if (byId.has(record.entity_id)) unexamined.add(record.entity_id);
+      // A record names an invoice that carried these bytes; unchecked, it is unresolved, also when the (cached)
+      // list no longer shows it: only a fresh read proves it deleted or voided.
+      unexamined.add(record.entity_id);
       continue;
     }
     if (read.status === "failed") {

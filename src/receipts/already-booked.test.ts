@@ -226,6 +226,35 @@ describe("vetoes the reuse must not weaken", () => {
   });
 });
 
+describe("a hint whose invoice the (cached) list no longer shows", () => {
+  // Only a fresh read proves a hinted invoice deleted or voided; missing from the list alone, an unexamined hint
+  // still holds the file.
+  it.each([
+    ["the downloads are spent", (budget: AttachmentCheckBudget) => { budget.remaining = 0; }, (_ledger: Ledger) => {}],
+    ["the read cap is spent", (budget: AttachmentCheckBudget) => { budget.reads = MAX_ATTACHMENT_READS; }, (_ledger: Ledger) => {}],
+    ["its fresh read fails", (_budget: AttachmentCheckBudget) => {},
+      (ledger: Ledger) => ledger.getErrors.set(invoiceId(0), new HttpError("unavailable", 503, "GET", "/purchase_invoices/1000"))],
+  ] as const)("%s → held naming it, never none, the record kept", async (_label, spend, change) => {
+    const ledger = ledgerOf(1);
+    record(0, null);
+    change(ledger);
+    const budget = newAttachmentCheckBudget();
+    spend(budget);
+    const outcome = await findAttachedInvoice(apiOf(ledger), [], shaOf(receiptBytes(0)), "R-0", { backfill: true, budget });
+    expect(decision(outcome)).toEqual({ kind: "incomplete", invoices: [invoiceId(0)] });
+    expect(stored()).toHaveLength(1);
+  });
+
+  it("control: read fresh and proved deleted (404) → none, the record dropped", async () => {
+    const ledger = ledgerOf(1);
+    record(0, null);
+    ledger.getErrors.set(invoiceId(0), new HttpError("not found", 404, "GET", "/purchase_invoices/1000"));
+    const outcome = await findAttachedInvoice(apiOf(ledger), [], shaOf(receiptBytes(0)), "R-0", { backfill: true, budget: newAttachmentCheckBudget() });
+    expect(outcome.kind).toBe("none");
+    expect(stored()).toEqual([]);
+  });
+});
+
 describe("order independence (metamorphic)", () => {
   // 30 receipts: 0–23 recorded on their current ids, 24–26 replaced since (new id, other bytes), 27–29 recorded
   // without ids. Six downloads in all, inside the budget, so every permutation must decide alike.
