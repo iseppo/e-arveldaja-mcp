@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { assertConstantBoundary, edgeProbes } from "../__fixtures__/boundary-mutation.js";
 import { wiseEcbDeps, wiseEcbFetch } from "../__fixtures__/wise-ecb.js";
+import { BASE_LINES, buildCase } from "../__fixtures__/document-reading/invoice.js";
 import type { PurchaseInvoice, Transaction } from "../types/api.js";
 
 type InvoiceRateCheck = typeof import("../fx/invoice-rate-check.js");
@@ -131,5 +132,67 @@ describe("EV3 Lightyear cent and rate bounds", () => {
       [0.000099, 1, "outside", { fee_eur: null }], [0.0001, 1, "inside", { fee_eur: 0 }],
     ], (module, rate) => ({ fee_eur: module.tradeFeeInEur({ ccy: "USD", fee_eur: 1, fx_rate: rate, fx_orientation: "eur_per_foreign" }) })));
     expect(pairs(fee)).toEqual(["positive single"]);
+  });
+});
+
+type LimitedVat = typeof import("../limited-vat.js");
+type SaleInvoices = typeof import("../tools/crud/sale-invoices.js");
+type ReadingCheck = typeof import("../document-reading-check.js");
+
+describe("EV3 VAT and reading EUR 0.005 tolerances", () => {
+  const CENTS: ReadonlyArray<readonly [number, -1 | 1, "inside" | "outside", unknown]> = [
+    [-1, -1, "outside", { charged: true }], [0, -1, "inside", { charged: false }], [0, 1, "inside", { charged: false }], [1, 1, "outside", { charged: true }],
+  ];
+  // A foreign supplier's EUR 100.00 invoice with one row; `edit` moves one figure `cents` away from no VAT.
+  const charged = (edit: (cents: number) => Partial<PurchaseInvoice> & { item_vat?: number }) => (module: LimitedVat, cents: number) => {
+    const { item_vat, ...fields } = edit(cents);
+    return { charged: module.supplierChargedVat({ id: 1, net_price: 100, gross_price: 100, vat_price: 0,
+      items: [{ total_net_price: 100, vat_amount: item_vat ?? 0 }], ...fields } as unknown as PurchaseInvoice) };
+  };
+  it("limited_vat_charged_*: VAT of EUR 0.00 is not charged, EUR ±0.01 is (total, gross − net, row)", async () => {
+    const total = await assertConstantBoundary("limited_vat_charged_vat_total", edgeProbes<LimitedVat>("VAT total cents", CENTS, charged(cents => ({ vat_price: cents / 100 }))));
+    const grossNet = await assertConstantBoundary("limited_vat_charged_gross_net", edgeProbes<LimitedVat>("gross − net cents", CENTS, charged(cents => ({ gross_price: (10000 + cents) / 100 }))));
+    const item = await assertConstantBoundary("limited_vat_charged_item_vat", edgeProbes<LimitedVat>("row VAT cents", CENTS, charged(cents => ({ item_vat: cents / 100 }))));
+    for (const reach of [total, grossNet, item]) expect(pairs(reach)).toEqual(["negative single", "positive single"]);
+  });
+
+  // A sale invoice read back with `cents` of VAT, for a regular VAT payer (the EMTA lookup is faked as full) or a company without a VAT number.
+  const apiOf = (vat_number: string | null) => ({ readonly: { getVatInfo: async () => ({ vat_number }) } }) as unknown as Parameters<SaleInvoices["saleInvoiceVatCheck"]>[0];
+  const findings = async (module: SaleInvoices, readback: Record<string, unknown>, requested?: Array<Record<string, unknown>>) =>
+    ({ findings: (await module.saleInvoiceVatCheck(apiOf(requested ? "EE100000007" : null), { invoice: { id: 9, cl_currencies_id: "EUR", ...readback } as never }, requested)).vat_check.findings });
+  const FLAGGED = (finding: string): ReadonlyArray<readonly [number, -1 | 1, "inside" | "outside", unknown]> =>
+    [[0, 1, "inside", { findings: [] }], [1, 1, "outside", { findings: [finding] }]];
+  it("sale_invoice_*: VAT of EUR 0.00 passes, EUR 0.01 is flagged (line, total, non-VAT payer)", async () => {
+    const line = await assertConstantBoundary("sale_invoice_line_vat_replaced", edgeProbes<SaleInvoices>("line VAT cents", FLAGGED("vat_replaced"),
+      (module, cents) => findings(module, { net_price: 100, gross_price: 100, items: [{ vat_rate: 0, vat_amount: cents / 100 }] }, [{ vat_rate: 0 }])));
+    const total = await assertConstantBoundary("sale_invoice_total_vat_replaced", edgeProbes<SaleInvoices>("invoice VAT cents", FLAGGED("vat_replaced"),
+      (module, cents) => findings(module, { net_price: 100, gross_price: (10000 + cents) / 100, items: [{ vat_rate: 0, vat_amount: 0 }] }, [{ vat_rate: 0 }])));
+    const status = await assertConstantBoundary("sale_invoice_vat_on_non_vat_payer", edgeProbes<SaleInvoices>("invoice VAT cents", FLAGGED("vat_on_non_vat_payer"),
+      (module, cents) => findings(module, { net_price: 100, gross_price: (10000 + cents) / 100, items: [] }, undefined)));
+    for (const reach of [line, total, status]) expect(pairs(reach)).toEqual(["positive single"]);
+  });
+
+  it("reading_money_near: an answered gross within EUR 0.005 of the document's 124,00 is accepted, a cent off is held", async () => {
+    const verdict = (module: ReadingCheck, cents: number) => {
+      const { packet, reading, proof, ctx } = buildCase({ values: { gross: (12400 + cents) / 100 } });
+      return { holds: module.checkReading(packet, reading, proof, ctx).holds.map(hold => hold.code) };
+    };
+    // A cent off, the quote does not carry the value, the read trio is not the document's, and below it 124,00 is an omitted larger value.
+    const off = ["value_not_complete_token", "competing_consistent_total", "trio_not_read"];
+    const reach = await assertConstantBoundary("reading_money_near", edgeProbes<ReadingCheck>("answered gross cents", [
+      [-1, -1, "outside", { holds: [off[0], "competitor_omitted", ...off.slice(1)] }], [0, -1, "inside", { holds: [] }], [0, 1, "inside", { holds: [] }], [1, 1, "outside", { holds: off }],
+    ], verdict));
+    expect(pairs(reach)).toEqual(["negative single", "positive single"]);
+  });
+
+  it("reading_a1_larger_value: another 124,00 on the document is no competitor, 124,01 must be cited", async () => {
+    const omitted = (module: ReadingCheck, cents: number) => {
+      const { packet, reading, proof, ctx } = buildCase({ lines: [...BASE_LINES, `Ettemaks ${((12400 + cents) / 100).toFixed(2).replace(".", ",")}`] });
+      return { competitor_omitted: module.checkReading(packet, reading, proof, ctx).holds.some(hold => hold.code === "competitor_omitted") };
+    };
+    const reach = await assertConstantBoundary("reading_a1_larger_value", edgeProbes<ReadingCheck>("other value cents", [
+      [0, 1, "inside", { competitor_omitted: false }], [1, 1, "outside", { competitor_omitted: true }],
+    ], omitted));
+    expect(pairs(reach)).toEqual(["positive single"]);
   });
 });
