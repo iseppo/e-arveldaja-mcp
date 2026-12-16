@@ -56,6 +56,7 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import { buildBankDimensionCandidates } from "../resolution/bank-account-resolution.js";
 import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
 import { selectClientByName } from "../camt/executor.js";
+import { pendingWriteIdentities, recordPendingCamtWrite, resolveRemovedPendingWrites } from "../camt/pending-writes.js";
 import { isLiveClient } from "../api/clients.api.js";
 import { companyIdentityKey, normalizeCompanyName, sameCompanyIdentity } from "../company-name.js";
 import { roundMoney } from "../money.js";
@@ -118,6 +119,7 @@ import {
   wisePlanReviewProjection,
   wiseFxKeys,
   wiseRowNeedsClientResolution,
+  wiseFeeHandBookingEvidence,
   wiseLegEvidence,
   wiseTransferPostedNearby,
   WISE_APPROVAL_DOMAIN,
@@ -808,6 +810,13 @@ async function runWiseImport(
     return { ok: false, failure: { kind: "wise_dimension_not_bank_account" } };
   }
 
+  // Astra high B3: uncertain writes of this Wise account in this process that
+  // the fresh list does not show yet hold their Wise IDs (the projection's
+  // last pass); a live read showing the row deleted, VOID or gone frees one.
+  const pendingKey = wisePendingWriteKey(api);
+  await resolveRemovedPendingWrites(api, pendingKey, accounts_dimensions_id, existingTx);
+  const pendingWriteTags = pendingWriteIdentities(pendingKey, accounts_dimensions_id, existingTx, tx => wiseTag(tx.description));
+
   const wiseBank = postingDimensionsSnapshot.get(accounts_dimensions_id)!;
   // Read journal evidence before any activity or reviewed skip.
   // Journals are also read for every transfer CSV (counterpart evidence, Lane B and
@@ -1157,6 +1166,7 @@ async function runWiseImport(
     clientResolutions,
     companyLegalName: invoiceInfoSnapshot?.invoice_company_name ?? undefined,
     bankAccountLookups,
+    pendingWriteTags,
   };
   let finalProjectionInput: WiseProjectionInput = projectionInput;
   let projected = projectWiseCommands(projectionInput);
@@ -1520,12 +1530,15 @@ async function runWiseImport(
         if (identityIds.length > 0) {
           return `journal ${identityIds.sort((left, right) => left - right).join(", ")} labelled with this Wise transfer appeared or changed before the ${legKind} leg was written`;
         }
-        const evidence = wiseLegEvidence(buildWiseSideJournalIndex(freshJournals, command.wise_dimension_id), leg.leg,
-          journal => labelledWithOtherWiseId(journal, row, wiseLabels) ||
-            otherWiseRegistration(journal, row, command.wise_dimension_id, freshTransactions, freshJournals));
+        const wiseSide = buildWiseSideJournalIndex(freshJournals, command.wise_dimension_id);
+        const skipOther = (journal: Journal) => labelledWithOtherWiseId(journal, row, wiseLabels) ||
+          otherWiseRegistration(journal, row, command.wise_dimension_id, freshTransactions, freshJournals);
+        const evidence = wiseLegEvidence(wiseSide, leg.leg, skipOther);
+        // B2, as in the plan: a fee-only or combined hand journal up to 7 days away.
+        const handBookedFee = legKind === "fee" ? wiseFeeHandBookingEvidence(wiseSide, row, skipOther) : [];
         const byId = new Map(freshJournals.map(journal => [journal.id, journal]));
         const legCoverage = new Set(leg.coverage);
-        const blocking = sortedUniqueIds(evidence.certain, evidence.uncertain)
+        const blocking = sortedUniqueIds(evidence.certain, evidence.uncertain, handBookedFee)
           .filter(id => !exempt(byId.get(id), legCoverage));
         return blocking.length > 0
           ? `journal ${blocking.join(", ")} on the Wise account may already book this transfer's ${legKind} leg (appeared or changed since the reviewed plan)`
@@ -2052,6 +2065,23 @@ async function runWiseImport(
             interAccountResults.push({ api_id: transactionId, wise_id: command.wise_id,
               amount: command.booked_amount, status, ownership_basis: command.ownership_basis });
           }
+          // Astra high B3: later previews and executes in this process hold
+          // this Wise ID until a fresh read shows the write's outcome.
+          const createCommand = command.action === "inter_account"
+            ? commands.find((candidate): candidate is MainCreateCommand => candidate.action === "main_create" && candidate.row_key === command.depends_on)
+            : command;
+          const identity = wiseTag(createCommand?.create_payload.description);
+          if (identity !== undefined) {
+            recordPendingCamtWrite({
+              key: wisePendingWriteKey(api),
+              dimension: command.wise_dimension_id,
+              date: command.date,
+              amount: command.booked_amount,
+              description: createCommand?.create_payload.description ?? undefined,
+              identity,
+              ...(transactionId ? { transactionId } : {}),
+            });
+          }
           logAudit({ tool: "import_wise_transactions", action: "MUTATION_INDETERMINATE", entity_type: "transaction",
             ...(transactionId ? { entity_id: transactionId } : {}),
             summary: "Wise import stopped after an uncertain bank write.",
@@ -2195,6 +2225,11 @@ async function runWiseImport(
     },
   };
   return { ok: true, data };
+}
+
+/** The pending-write store's key of a Wise import (Astra high B3): the API server and connection. */
+function wisePendingWriteKey(api: ApiContext): string {
+  return `wise\0${String(api.journals.apiBaseUrl ?? "")}\0${String(api.journals.connectionFingerprint ?? "")}`;
 }
 
 export async function prepareWiseImport(

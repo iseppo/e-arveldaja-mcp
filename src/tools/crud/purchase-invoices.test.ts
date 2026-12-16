@@ -314,14 +314,15 @@ describe("confirmation scan and first write boundary", () => {
     w.expectNoWrites();
   });
 
-  it("consumes the reviewed fingerprint, skips the scan and refuses a changed draft", async () => {
+  it("consumes the reviewed fingerprint, rescans and refuses a changed draft", async () => {
     const w = setup();
     const plan_handle = issuePurchaseInvoiceConfirmPlan(w.runtime, draft);
     w.get.mockResolvedValue({ ...draft, number: "changed" });
     const result = await w.confirm({ id: 600, plan_handle });
     expect(result.content[0]!.text).toContain("draft_changed");
     expect(() => w.runtime.planStore.consume(plan_handle, "purchase_invoice_pdf_confirm")).toThrow();
-    expect(w.list).not.toHaveBeenCalled();
+    // Astra B5: the plan-handle confirm repeats the duplicate scan right before registration.
+    expect(w.list).toHaveBeenCalledOnce();
     w.expectNoWrites();
   });
 });

@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 195630,
+    "toolsListBytes": 195694,
     "descriptionsBytes": 30436,
-    "inputSchemasBytes": 132857,
+    "inputSchemasBytes": 132921,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -2709,7 +2709,7 @@
         "additionalProperties": false,
         "properties": {
           "allow_duplicate_invoice_number": {
-            "description": "Without plan_handle only: acknowledge a live invoice of the same supplier with the same number (or same gross within 7 days); default false refuses.",
+            "description": "Without plan_handle only: acknowledge a live invoice of the same supplier with the same number (or same gross within 7 days); default false refuses. A plan_handle accepts only the matches its create acknowledged.",
             "type": "boolean"
           },
           "approved_correction": {

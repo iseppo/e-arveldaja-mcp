@@ -83,10 +83,11 @@ describe("bank and inbox amount tolerances in integer cents", () => {
     });
   });
 
-  it("paymentCurrencySignal: a payment equal to the document's EUR figure to the cent supports EUR, a cent off does not", async () => {
+  // Astra high A5: with no payment equal to the cent, one within EUR 0.02 still supports the figure.
+  it("paymentCurrencySignal: a payment within two cents of the document's EUR figure supports EUR, three cents off does not", async () => {
     await sweep<CurrencyCheck>("currency_equivalent_figure", {
-      module: "currency-equivalent-check.ts", inside: [0], outside: [1, -1],
-      site: "readAmountsWithinCents(Math.abs(amount), figure, 0)", float: "Math.abs(Math.abs(amount) - figure) < 0.01",
+      module: "currency-equivalent-check.ts", inside: [0, 1, -1, 2, -2], outside: [3, -3],
+      site: "readAmountsWithinCents(Math.abs(amount), figure, toleranceCents)", float: "Math.abs(Math.abs(amount) - figure) <= toleranceCents / 100",
       decide: (m, cents, d) => m.paymentCurrencySignal(
         [{ id: 5, amount: eur(cents + d), cl_currencies_id: "EUR", clients_id: 7, date: "2026-10-07" } as Transaction],
         { foreign_currency: "USD" } as never, { eur: eur(cents) }, { clientId: 7, invoiceDate: "2026-10-07" } as never)?.suggested_currency === "EUR",

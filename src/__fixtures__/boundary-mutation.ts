@@ -926,15 +926,6 @@ export const CONSTANT_BOUNDARIES = {
     scope: "a count of checks in one review: the probe is the position of the matching invoice in the check order; one receipt, one invoice carries its bytes",
     harness: "receipts/already-booked.boundary.test.ts",
   },
-  receipt_same_gross_candidates: {
-    module: "receipts/already-booked.ts", constant: "SAME_GROSS_CANDIDATES", value: 3, unit: "count",
-    site: ".slice(SAME_GROSS_CANDIDATES)",
-    decision: "receipt batch already-attached backfill: the 3 nearest same-gross invoices within 7 days are downloaded (findAttachedInvoice); one beyond them is left unexamined, so a receipt attached to the 4th is held as attachment_check_incomplete",
-    sides: ["positive"], groups: ["single"],
-    scope: "one receipt's same-gross candidates, nearest first; the cap selects which are downloaded, so its probes have more candidates than the cap",
-    pointwise: "an evidence-selection window: the receipt attached to the 3rd candidate is found and to the 4th held; cap 2 holds the 3rd and cap 4 finds the 4th, so both moves change a decision; no edge pair straddles it",
-    harness: "receipts/already-booked.boundary.test.ts",
-  },
   history_evidence_journals: {
     module: "receipts/counterparty-booking-history.ts", constant: "EVIDENCE_JOURNALS", value: 5, unit: "count",
     site: ".slice(0, EVIDENCE_JOURNALS)",

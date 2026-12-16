@@ -67,6 +67,7 @@ export interface WiseTransferReview {
     | "wise_exact_label_possible_double_booking"
     | "not_own_transfer_conflicts_evidence"
     | "wise_fx_rate_unavailable"
+    | "wise_write_outcome_pending"
     | "wise_transfer_counterpart_mirror";
   reason: string;
   source_verified: boolean;
@@ -86,7 +87,8 @@ export interface WiseTransferReview {
    * row's fee, so the fee row is held out of the plan with the review. */
   fee_held_journal_ids?: number[];
   /** wise_untagged_ledger_match / wise_exact_label_possible_double_booking:
-   * the stored untagged rows that look like this one. */
+   * the stored untagged rows that look like this one; wise_write_outcome_pending:
+   * the transactions of the uncertain write. */
   ledger_transaction_ids?: number[];
   /** Counterpart holds: the own bank account dimensions the evidence points to
    * (conflict), or every other configured bank account (unresolved). */

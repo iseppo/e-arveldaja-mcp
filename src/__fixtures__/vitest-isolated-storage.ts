@@ -16,7 +16,6 @@ import { join } from "path";
 import { afterAll, beforeEach } from "vitest";
 import { clearRegistryNameCache } from "../receipts/registry-name-cache.js";
 import { EMTA_KMKR_FORM_URL, EMTA_KMKR_QUERY_URL, resetEmtaKmkrCache } from "../emta-kmkr.js";
-import { resetPendingCamtWritesForTests } from "../camt/pending-writes.js";
 import { resetLhvMcpTipForTests } from "../lhv/lhv-tip.js";
 
 const root = mkdtempSync(join(tmpdir(), "earveldaja-test-config-"));
@@ -51,13 +50,17 @@ function fakeEmtaKmkr(url: string, init: RequestInit | undefined): Response | un
 }
 process.env.EARVELDAJA_CONFIG_DIR = join(root, "module");
 
-beforeEach(() => {
+beforeEach(async () => {
   process.env.EARVELDAJA_CONFIG_DIR = join(root, `t${counter++}`);
   // Business-register names cached by the extraction cross-check never carry
   // from one test's fetch stub into the next.
   clearRegistryNameCache();
   resetEmtaKmkrCache();
   // §3.10 pending bank writes are in-process state: never carried between tests.
+  // Loaded lazily: the module imports http-client → mcp-json, and a static
+  // import here would load them before a test file's vi.mock (e.g. of
+  // @toon-format/toon) is registered, so the test would get the real module.
+  const { resetPendingCamtWritesForTests } = await import("../camt/pending-writes.js");
   resetPendingCamtWritesForTests();
   resetLhvMcpTipForTests();
 });

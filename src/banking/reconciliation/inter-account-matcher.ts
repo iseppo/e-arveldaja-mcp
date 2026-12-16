@@ -7,6 +7,7 @@ import { businessDaysApart, toUtcDay, WIDE_PAIR_MAX_BUSINESS_DAYS } from "../../
 import { toCents } from "../../money-cents.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
 import { REF_NUMBER_MAX_LENGTH } from "../../ref-number.js";
+import { normalizeReference } from "../../tools/inter-account-utils.js";
 import { comparableTransactionAmount, sameAmountToTheCent } from "./match-score.js";
 import { resolveOneSidedTransferAmount } from "./amount-resolution.js";
 import {
@@ -186,8 +187,68 @@ export function journalMovesTransfer(journal: Journal | undefined, tx: Transacti
   return sides.some(side => own === side * cents && target * side < 0);
 }
 
-/** A Lane B outcome, or a matched snapshot journal that does not move the row's transfer. */
-export type TransferResolution = InterAccountResolution | { status: "uncovered"; journal_id: number };
+/** A snapshot journal matched by the row's reference or key that does not move its transfer. */
+export type UncoveredByNonMovingJournal = { status: "uncovered"; kind: "does_not_move"; journal_id: number };
+
+/**
+ * A Lane B outcome, or an `uncovered` review: a matched journal that does not
+ * move the transfer (`does_not_move`), journals moving it under a label no leg
+ * carries (`moves_transfer_other_label`), or several journals (or a draft)
+ * claiming a leg's bank reference (`competing_claims`). The last two may
+ * already book this transfer; `journal_ids` lists every one.
+ */
+export type TransferResolution = InterAccountResolution | UncoveredByNonMovingJournal
+  | { status: "uncovered"; kind: "moves_transfer_other_label" | "competing_claims"; journal_ids: number[] };
+
+/**
+ * The live journals (registered or not) whose document number carries the bank
+ * reference of one of the transfer's legs: plain, "BANK:"-prefixed or the hashed
+ * lookup key of a capped marker reference ({@link journalDocumentReferenceKeys}).
+ */
+export function journalsClaimingTransferReference(legs: readonly Transaction[], journals: readonly Journal[]): Journal[] {
+  const keys = new Set(legs.map(storedBankReferenceLookupKey).filter((key): key is string => key !== undefined));
+  if (keys.size === 0) return [];
+  return journals.filter(journal => !journal.is_deleted &&
+    journalDocumentReferenceKeys(journal.document_number).some(key => keys.has(key)));
+}
+
+/**
+ * B1: a journal labelled with a leg's bank reference claims this transfer, on
+ * either leg and on any date. A single registered claimant that moves the
+ * transfer (amount and both dimensions, {@link journalMovesTransfer}) is the
+ * booking: `matched`. Any other claim (several claimants, a draft, or a journal
+ * that books something else) is `uncovered`, a review. `undefined` when no
+ * journal carries either leg's reference.
+ */
+export function transferReferenceClaim(
+  legs: readonly Transaction[], journals: readonly Journal[], source: Transaction, targetDim: number, amountEur: number,
+): TransferResolution | undefined {
+  const claimants = journalsClaimingTransferReference(legs, journals).filter(journal => journal.id != null);
+  const first = claimants[0];
+  if (first === undefined) return undefined;
+  if (claimants.length === 1 && first.registered === true) {
+    return journalMovesTransfer(first, source, targetDim, amountEur)
+      ? { status: "matched", journal_id: first.id!, matched_on: "reference", pool: "snapshot" }
+      : { status: "uncovered", kind: "does_not_move", journal_id: first.id! };
+  }
+  return { status: "uncovered", kind: "competing_claims", journal_ids: claimants.map(journal => journal.id!) };
+}
+
+/**
+ * B1: the live registered journals dated in [`lo`, `hi`] (UTC-midnight epoch ms) that move this
+ * transfer under a label none of its legs carries: possibly this very transfer
+ * booked from the other side under that side's reference (the mirror row may
+ * not be imported yet). Never proof that it is a different transfer; the
+ * caller reviews instead of booking.
+ */
+export function otherLabelledTransferJournals(
+  journals: readonly Journal[], source: Transaction, targetDim: number, amountEur: number, lo: number, hi: number,
+): number[] {
+  return journals.filter(journal => journal.id != null && !journal.is_deleted && journal.registered === true &&
+    normalizeReference(journal.document_number) !== "" &&
+    toUtcDay(journal.effective_date) >= lo && toUtcDay(journal.effective_date) <= hi &&
+    journalMovesTransfer(journal, source, targetDim, amountEur)).map(journal => journal.id!);
+}
 
 /**
  * Lane B keys are direction-blind: a snapshot journal matched by reference or
@@ -197,11 +258,11 @@ export type TransferResolution = InterAccountResolution | { status: "uncovered";
 export function resolveTransfer(
   guard: Pick<BookingGuard, "resolveInterAccount" | "journals">,
   query: InterAccountQuery, tx: Transaction, consume: boolean,
-): TransferResolution {
+): InterAccountResolution | UncoveredByNonMovingJournal {
   const probe = guard.resolveInterAccount(query, { consume: false });
   if (probe.status === "matched" && probe.pool === "snapshot" &&
     !journalMovesTransfer(guard.journals.find(journal => journal.id === probe.journal_id), tx, query.targetDim, query.amount)) {
-    return { status: "uncovered", journal_id: probe.journal_id };
+    return { status: "uncovered", kind: "does_not_move", journal_id: probe.journal_id };
   }
   return consume ? guard.resolveInterAccount(query, { consume: true }) : probe;
 }

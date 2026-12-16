@@ -68,6 +68,41 @@ function world(titles = ["Teenus"], dimensions?: number[], currentTitle?: string
     blockCreate: (fn: () => Promise<void>) => { beforeCommit = fn; } };
 }
 
+describe("process confirm rescans for a duplicate entered after create (Astra B5)", () => {
+  const competitor = (header: Record<string, unknown>, status = "CONFIRMED") =>
+    ({ id: 950, clients_id: 4242, create_date: "2026-03-15", gross_price: 124, cl_currencies_id: "EUR", status, ...header });
+  const variants = [
+    [{ number: "A-17" }, "duplicate_purchase_invoice"],
+    [{ number: "A17" }, "duplicate_purchase_invoice"],
+    [{ number: "OTHER-7" }, "possible_duplicate_purchase_invoice"],
+    [{ number: "" }, "possible_duplicate_purchase_invoice"],
+  ] as const;
+  it.each(variants.flatMap(([header, code]) => (["CONFIRMED", "PROJECT"] as const).map(status => [header, code, status] as const)))(
+    "%j entered after create (%s, %s) refuses with zero registrations", async (header, code, status) => {
+      const w = world();
+      const created = await w.legacyCreate(await w.prepare());
+      if (!created.ok || !created.value.confirmPlan) throw new Error(JSON.stringify(created));
+      w.rows.push(competitor(header, status));
+      const result = await w.ops.confirmDraft({ invoiceId: 900, planHandle: created.value.confirmPlan.planHandle });
+      expect(result).toMatchObject({ ok: false, error: { code } });
+      if (!result.ok) expect(result.error.message).toContain("Draft 900 is kept and was not registered");
+      expect(w.confirm).not.toHaveBeenCalled();
+    });
+
+  it("a duplicate the owner accepted at create still confirms; a new one does not", async () => {
+    for (const late of [false, true]) {
+      const w = world();
+      w.rows.push(competitor({ number: "A-17" }));
+      const created = await w.legacyCreate(await w.prepare({ allowDuplicateInvoiceNumber: true }), { allowDuplicateInvoiceNumber: true });
+      if (!created.ok || !created.value.confirmPlan) throw new Error(JSON.stringify(created));
+      if (late) w.rows.push(competitor({ id: 951, number: "A17" }));
+      const result = await w.ops.confirmDraft({ invoiceId: 900, planHandle: created.value.confirmPlan.planHandle });
+      expect(result.ok).toBe(!late);
+      expect(w.confirm).toHaveBeenCalledTimes(late ? 0 : 1);
+    }
+  });
+});
+
 describe("process M1: confirm is bound to the actual reviewed draft", () => {
   it.each([1.68, 1.67])("issues the confirm plan only for the exact half-cent conversion (read back %s EUR)", async base => {
     const w = world();

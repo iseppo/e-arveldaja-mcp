@@ -1,4 +1,4 @@
-import { WISE_LANE_B_GAP_DAYS, WISE_SAME_MOVEMENT_WINDOW_DAYS, WISE_SIDE_JOURNAL_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import { DUPLICATE_SCAN_WINDOW_DAYS, WISE_LANE_B_GAP_DAYS, WISE_SAME_MOVEMENT_WINDOW_DAYS, WISE_SIDE_JOURNAL_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import {
   exactWiseTag,
   lenientWiseTag,
@@ -263,6 +263,11 @@ export interface WiseProjectionInput {
    * whose rate is missing or failed (wise_fx_rate_unavailable); never a
    * guessed rate. Omitted only by the operation layer's preliminary passes. */
   readonly fxOutcomes?: FrozenFxOutcomes;
+  /** Astra high B3: the tags of this Wise account's uncertain writes in this
+   * process that a fresh read has not resolved (pendingWriteIdentities), with
+   * the transaction ids known for them. Every row of such a Wise ID that
+   * would write is held (wise_write_outcome_pending). */
+  readonly pendingWriteTags?: ReadonlyMap<string, readonly number[]>;
   /** Company name (invoice_info) and own bank-account lookups: identify a stored
    * PROJECT row on the counterpart bank as another own transfer (C5). Without
    * the name every same-key PROJECT row counts (fail closed). */
@@ -353,6 +358,12 @@ const WISE_UNTAGGED_LEDGER_MATCH_TRANSFER_REASON =
   "A bank row without a WISE: identity tag, already stored on this Wise account, has the same date, amount and currency as this transfer. It may be this transfer entered by hand, so the row and its fee are not imported. If the stored row is this transfer, nothing is left to do; otherwise book the transfer with the owner.";
 const WISE_TRANSFER_JOURNAL_EXISTING_ELSEWHERE_REASON =
   `A registered journal already moves this amount on the Wise account within one day of this transfer (or may, for a journal of several Wise postings). The row and its fee are not imported. First check whether one of those journals IS this transfer: then its principal is already booked (an inter-account journal can be recorded with journalized_transfer_ids), but its fee is booked only when a journal in fee_leg_journal_ids books it (otherwise see unbooked_fee). ${WISE_JOURNAL_HOLD_RELEASE}`;
+const WISE_WRITE_OUTCOME_PENDING_REASON = (transactionIds: readonly number[]): string =>
+  `An earlier import in this server session wrote this Wise movement with an unknown outcome (the answer was lost)${transactionIds.length > 0 ? `: transaction ${transactionIds.join(", ")}` : ""}, and e-arveldaja does not list it yet (its lists can lag a write). The write may have been applied, so the row is not imported again. ` +
+  "Nothing to do if it was: the hold clears by itself once the transaction is listed (a later preview then skips the row as already imported). " +
+  `${transactionIds.length > 0 ? "If it was not applied, delete the transaction (or check that it is gone): a read showing it deleted, VOID or missing clears the hold." : "No transaction id came back, so only a listed row of this Wise ID or a server restart clears the hold; compare the Wise account with the statement first."} Never retry the write by hand.`;
+const WISE_FEE_BOOKED_NEARBY_REASON =
+  `A journal on the Wise account already moves this transfer's fee (a fee-only journal), or the transfer together with its fee (one combined journal), up to 7 days from this Wise transfer. It may be this transfer's fee booked by hand, so the row and its fee are not imported and nothing is booked again. If a journal in fee_leg_journal_ids books this fee, the fee is done; the principal still needs its own booking or proof. ${WISE_JOURNAL_HOLD_RELEASE}`;
 const WISE_EXACT_LABEL_POSSIBLE_DOUBLE_BOOKING_REASON = (journalId: number, releasable: boolean): string =>
   `Journal ${journalId} (journal_id) is labelled with this Wise ID and books this movement on the Wise account, but another booking of the same amount in the same direction within one day is also on the Wise account (candidate_journal_ids, ledger_transaction_ids), so the movement may be booked twice. The row and its fee are not imported. Check them with the owner: if one also books this movement, remove the duplicate booking (after approval) and re-run the preview. ${releasable
     ? `Only if the owner confirms every journal in required_acknowledgement_ids is a different movement, re-run with acknowledged_journal_holds [{ wise_id, journal_ids: <required_acknowledgement_ids> }]: the row is then recorded as already journalized by journal ${journalId} (nothing is created).`
@@ -716,8 +727,8 @@ function wiseFeeLeg(row: WiseRow): WiseLeg | undefined {
 }
 
 /**
- * Journals on the Wise account that may book `leg` (±1 day; journals `skip`
- * names, e.g. labelled with another Wise ID, are left out).
+ * Journals on the Wise account that may book `leg` (±`windowDays`, default
+ * ±1 day; journals `skip` names, e.g. labelled with another Wise ID, are left out).
  * Certain: the journal's Wise postings in total, or any single one, move one
  * of the leg's amounts in its direction (base EUR for an EUR leg, else the
  * nominal in the leg's currency). Uncertain: a composite journal (≥2 Wise
@@ -729,6 +740,7 @@ export function wiseLegEvidence(
   index: WiseSideJournalIndex,
   leg: WiseLeg,
   skip: (journal: Journal) => boolean,
+  windowDays: number = WISE_SIDE_JOURNAL_WINDOW_DAYS,
 ): { certain: number[]; uncertain: number[] } {
   const dir = leg.direction === "IN" ? 1 : -1;
   const legCents = leg.amounts.map(amount => Math.round(amount * 100));
@@ -738,7 +750,7 @@ export function wiseLegEvidence(
   if (ISO_DAY.test(leg.date)) {
     const day = toUtcDay(leg.date);
     nearby = [
-      ...Array.from({ length: 2 * WISE_SIDE_JOURNAL_WINDOW_DAYS + 1 }, (_, i) => i - WISE_SIDE_JOURNAL_WINDOW_DAYS).flatMap(offset => index.byDay.get(new Date(day + offset * 86400000).toISOString().slice(0, 10)) ?? []),
+      ...Array.from({ length: 2 * windowDays + 1 }, (_, i) => i - windowDays).flatMap(offset => index.byDay.get(new Date(day + offset * 86400000).toISOString().slice(0, 10)) ?? []),
       ...index.undated,
     ];
   } else {
@@ -774,6 +786,29 @@ export function wiseLegEvidence(
     }
   }
   return { certain: sortedUniqueIds(certain), uncertain: sortedUniqueIds(uncertain) };
+}
+
+/**
+ * Astra high B2: a hand booking of this row's fee as far away as the principal
+ * checks reach (±DUPLICATE_SCAN_WINDOW_DAYS): a journal whose Wise postings,
+ * in total or singly, move the fee out (a fee-only journal), or move the
+ * payment together with its fee in the row's direction (one combined journal,
+ * e.g. D cost 100 + D fee 0.50 / C Wise 100.50). Only exact amounts count
+ * (the wider uncertain shapes stay ±1 day, wiseLegEvidence); `skip` as there.
+ * Evidence only: the caller holds the row for the owner, never treats it as
+ * the booking.
+ */
+export function wiseFeeHandBookingEvidence(
+  index: WiseSideJournalIndex,
+  row: WiseRow,
+  skip: (journal: Journal) => boolean,
+): number[] {
+  const feeLeg = wiseFeeLeg(row);
+  if (feeLeg === undefined) return [];
+  const mainLeg = wiseMainLeg(row);
+  const combined = mainLeg === undefined ? undefined : wiseLegAmountNetOfFee(row, bookedAmountForWiseRow(row));
+  const legs = combined === undefined ? [feeLeg] : [feeLeg, { ...mainLeg!, amounts: [combined] }];
+  return sortedUniqueIds(...legs.map(leg => wiseLegEvidence(index, leg, skip, DUPLICATE_SCAN_WINDOW_DAYS).certain));
 }
 
 /** Lower-case letter/digit tokens of a free-text field. */
@@ -942,6 +977,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     allPurchaseInvoices,
     clientResolutions,
     fxOutcomes,
+    pendingWriteTags,
     companyLegalName,
     bankAccountLookups,
   } = input;
@@ -2432,7 +2468,14 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const sameTransferFeeIds = feeLeg === undefined ? [] : journalSnapshot
       .filter(journal => journal.id !== undefined && !journal.is_deleted && !feeCoverage.has(journal.id) && labelledAsSameTransferFee(journal, row))
       .map(journal => journal.id!);
-    const feeEvidence = { certain: amountFeeEvidence.certain, uncertain: sortedUniqueIds(amountFeeEvidence.uncertain, sameTransferFeeIds) };
+    // B2: a fee-only or combined hand journal as far away as the principal checks reach.
+    // The row's own proven main coverage books the payment, not the fee (as in the fee pass).
+    const handBookedFeeIds = feeLeg === undefined ? [] :
+      wiseFeeHandBookingEvidence(wiseSideIndex, row, skipOtherLabelled).filter(id => !feeCoverage.has(id) && !mainCoverage.has(id));
+    const feeEvidence = {
+      certain: sortedUniqueIds(amountFeeEvidence.certain, handBookedFeeIds),
+      uncertain: sortedUniqueIds(amountFeeEvidence.uncertain, sameTransferFeeIds),
+    };
     const otherNumberedFeeIds = sortedUniqueIds(sameTransferFeeIds.filter(id => normalizeReference(
       journalSnapshot.find(journal => journal.id === id)?.document_number).toUpperCase() !== wiseFeeDocumentNumber(legId).toUpperCase()));
     const ambiguous = ownershipReviews.find(review => reviewRows.get(review) === row.rowIndex && review.code === "wise_transfer_journal_ambiguous") ??
@@ -2467,10 +2510,14 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const unbookedFee = feeLeg !== undefined && feeLegIds.length === 0
       ? { wise_id: `FEE:${legId}`, amount: feeLeg.amounts[0]!, currency: feeLeg.currency, document_number: wiseFeeDocumentNumber(legId) }
       : undefined;
+    // Only a hand-booked fee further than one day away: the ambiguous hold, not "within one day".
+    const nearIds = new Set(sortedUniqueIds(mainEvidence.certain, mainEvidence.uncertain,
+      amountFeeEvidence.certain, amountFeeEvidence.uncertain, sameTransferFeeIds));
+    const onlyHandBookedFee = evidenceIds.every(id => !nearIds.has(id) && handBookedFeeIds.includes(id));
     const base: WiseTransferReview = ambiguous ?? {
       wise_id: row.id,
-      code: "wise_transfer_journal_existing_elsewhere",
-      reason: WISE_TRANSFER_JOURNAL_EXISTING_ELSEWHERE_REASON,
+      code: onlyHandBookedFee ? "wise_transfer_journal_ambiguous" : "wise_transfer_journal_existing_elsewhere",
+      reason: onlyHandBookedFee ? WISE_FEE_BOOKED_NEARBY_REASON : WISE_TRANSFER_JOURNAL_EXISTING_ELSEWHERE_REASON,
       source_verified: decision.sourceVerified,
       target_verified: decision.targetVerified,
       approval_required: false,
@@ -2511,6 +2558,25 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       { eligible, transferDecisions, legIdOf, legsById, fxOutcomes },
       { commands, created, acknowledgedHolds, holdRow, holdCheckRows },
     );
+  }
+
+  // Astra high B3: an earlier write of this Wise ID in this process has an
+  // unknown outcome and a fresh read does not show it yet (the API list can lag
+  // a write): every row of the ID that would write is held, after every other
+  // pass, so no new plan books the movement a second time.
+  for (const row of eligible) {
+    const pending = [...(pendingWriteTags ?? [])].filter(([tag]) => wiseLegTagMatch(wiseTagIdPart(tag), row.id) !== undefined);
+    if (pending.length === 0 || !commands.some(command => command.row_index === row.rowIndex)) continue;
+    const transactionIds = sortedUniqueIds(...pending.map(([, ids]) => ids));
+    holdRow(row, {
+      wise_id: row.id,
+      code: "wise_write_outcome_pending",
+      reason: WISE_WRITE_OUTCOME_PENDING_REASON(transactionIds),
+      source_verified: false,
+      target_verified: false,
+      approval_required: false,
+      ...(transactionIds.length > 0 ? { ledger_transaction_ids: transactionIds } : {}),
+    });
   }
 
   // not_own_transfer_ids on a row held for its counterpart: the hold stays,
@@ -2648,16 +2714,18 @@ export function nonTransferFeeJournalIds(
     journalDocumentReferenceKeys(journal.document_number).some(key => feeKeys.includes(key)) || labelledAsSameTransferFee(journal, row);
   // The row's own proven main coverage books the payment, not the fee: it is no amount
   // evidence (Astra full2 C2). A fee label on it still holds, through identityIds below.
-  const amountEvidence = wiseLegEvidence(wiseSideIndex, feeLeg, journal =>
-    !labelledAsThisFee(journal) && (
-      labelledWithOtherWiseId(journal, row, knownWiseLabels) || otherTaggedRegistration(journal) ||
-      (journal.id !== undefined && ownJournals.has(journal.id))));
+  const skip = (journal: Journal) => !labelledAsThisFee(journal) && (
+    labelledWithOtherWiseId(journal, row, knownWiseLabels) || otherTaggedRegistration(journal) ||
+    (journal.id !== undefined && ownJournals.has(journal.id)));
+  const amountEvidence = wiseLegEvidence(wiseSideIndex, feeLeg, skip);
+  // B2: a fee-only or combined hand journal up to 7 days away.
+  const handBookedIds = wiseFeeHandBookingEvidence(wiseSideIndex, row, skip);
   const identityIds = journalSnapshot
     .filter(journal => journal.id !== undefined && !journal.is_deleted && (
       labelledAsThisFee(journal) ||
       (journalLabelledWithWiseId(journal, row.id) && !ownJournals.has(journal.id))))
     .map(journal => journal.id!);
-  return sortedUniqueIds(amountEvidence.certain, amountEvidence.uncertain, identityIds);
+  return sortedUniqueIds(amountEvidence.certain, amountEvidence.uncertain, handBookedIds, identityIds);
 }
 
 function applyWiseFeeHolds(
