@@ -272,6 +272,43 @@
   "unmapped": [],
   "errors": []
  },
+ "two payers, literal marker": {
+  "movements": {
+   "L1": {
+    "leg": "lhvA 2026-01-21 150.00",
+    "facts": [
+     "import lhvA#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":150,\"bank_reference\":\"{L1:camt}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:Maksja Üks OÜ\",\"counterparty\":\"Maksja Üks OÜ\",\"currency\":\"EUR\",\"date\":\"2026-01-21\",\"description\":\"Arve 101\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"stored_description\":\"Arve 101\\n[e-arveldaja-mcp:camt br={L1:camt} iban=EE382200221020145685 dir=CRDT t=35sww0 sig=#h1]\",\"type\":\"D\"}",
+     "import lhvA#1 camt:execute result.sample[]|result.execution.results[] {\"amount\":150,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1:camt}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:Maksja Üks OÜ\",\"counterparty\":\"Maksja Üks OÜ\",\"currency\":\"EUR\",\"date\":\"2026-01-21\",\"description\":\"Arve 101\",\"source_direction\":\"CRDT\",\"status\":\"created\",\"stored_description\":\"Arve 101\\n[e-arveldaja-mcp:camt br={L1:camt} iban=EE382200221020145685 dir=CRDT t=35sww0 sig=#h1]\",\"type\":\"D\"}",
+     "import lhvA#1 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "re-import lhvA#3 camt:dry_run result.execution.skipped[] {\"amount\":150,\"bank_reference\":\"{L1:camt}\",\"date\":\"2026-01-21\",\"duplicate_transaction_ids\":[\"tx:L1\"],\"reason\":\"Existing transaction matched by bank reference\"}",
+     "re-import lhvA#3 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L1:camt}\",\"{L2:camt}\"]}",
+     "re-import lhvA#4 camt:dry_run result.execution.skipped[] {\"amount\":150,\"bank_reference\":\"{L1:camt}\",\"date\":\"2026-01-21\",\"duplicate_transaction_ids\":[\"tx:L1\"],\"reason\":\"Existing transaction matched by bank reference\"}",
+     "re-import lhvA#4 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L1:camt}\",\"{L2:camt}\"]}"
+    ],
+    "writes": [
+     "import lhvA#1 camt:execute create tx:L1 {\"accounts_dimensions_id\":100,\"amount\":150,\"bank_account_name\":\"Maksja Üks OÜ\",\"bank_account_no\":\"EE382200221020145685\",\"bank_ref_number\":\"{L1:camt}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":\"client:Maksja Üks OÜ\",\"date\":\"2026-01-21\",\"description\":\"Arve 101\\n[camt br={L1:camt} iban=EE382200221020145685 dir=CRDT t=35sww0 ✓]\",\"ref_number\":undefined,\"type\":\"D\"}"
+    ]
+   },
+   "L2": {
+    "leg": "lhvA 2026-01-21 150.00",
+    "facts": [
+     "import lhvA#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":150,\"bank_reference\":\"{L2:camt}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:Maksja Kaks OÜ\",\"counterparty\":\"Maksja Kaks OÜ\",\"currency\":\"EUR\",\"date\":\"2026-01-21\",\"description\":\"Arve 102\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"stored_description\":\"Arve 102\\n[e-arveldaja-mcp:camt br={L2:camt} iban=EE342200221020145686 dir=CRDT t=35sww0 sig=#h2]\",\"type\":\"D\"}",
+     "import lhvA#1 camt:execute result.sample[]|result.execution.results[] {\"amount\":150,\"api_id\":\"tx:L2\",\"bank_reference\":\"{L2:camt}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:Maksja Kaks OÜ\",\"counterparty\":\"Maksja Kaks OÜ\",\"currency\":\"EUR\",\"date\":\"2026-01-21\",\"description\":\"Arve 102\",\"source_direction\":\"CRDT\",\"status\":\"created\",\"stored_description\":\"Arve 102\\n[e-arveldaja-mcp:camt br={L2:camt} iban=EE342200221020145686 dir=CRDT t=35sww0 sig=#h2]\",\"type\":\"D\"}",
+     "import lhvA#1 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-1\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "re-import lhvA#3 camt:dry_run result.execution.skipped[] {\"amount\":150,\"bank_reference\":\"{L2:camt}\",\"date\":\"2026-01-21\",\"duplicate_transaction_ids\":[\"tx:L2\"],\"reason\":\"Existing transaction matched by bank reference\"}",
+     "re-import lhvA#3 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L1:camt}\",\"{L2:camt}\"]}",
+     "re-import lhvA#4 camt:dry_run result.execution.skipped[] {\"amount\":150,\"bank_reference\":\"{L2:camt}\",\"date\":\"2026-01-21\",\"duplicate_transaction_ids\":[\"tx:L2\"],\"reason\":\"Existing transaction matched by bank reference\"}",
+     "re-import lhvA#4 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L1:camt}\",\"{L2:camt}\"]}"
+    ],
+    "writes": [
+     "import lhvA#1 camt:execute create tx:L2 {\"accounts_dimensions_id\":100,\"amount\":150,\"bank_account_name\":\"Maksja Kaks OÜ\",\"bank_account_no\":\"EE342200221020145686\",\"bank_ref_number\":\"{L2:camt}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":\"client:Maksja Kaks OÜ\",\"date\":\"2026-01-21\",\"description\":\"Arve 102\\n[camt br={L2:camt} iban=EE342200221020145686 dir=CRDT t=35sww0 ✓]\",\"ref_number\":undefined,\"type\":\"D\"}"
+    ]
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": []
+ },
  "wise reference": {
   "movements": {
    "L1": {

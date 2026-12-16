@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { ScenarioRun, type DeclaredDecision } from "../__fixtures__/bank-scenario-runner.js";
 import { COMPANY, createWorld, LHV_A, LHV_B, WISE, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import {
@@ -118,6 +119,43 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
     expect(substitutes.some(mutant => mutant.name.endsWith(`→ client ${namesake}`))).toBe(true);
     expect(survivorsOfGolden(scenario, substitutes)).toEqual([]);
     expect(survivorsOfDeclarations(scenario, substitutes)).toEqual([]);
+  });
+
+  it("a literal look-alike of the verified CAMT marker in a stored description (Astra EV5 MAJOR 6)", async () => {
+    const first: Leg = { id: 1, bank: LHV_A, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Üks OÜ", iban: "EE382200221020145685" }, text: "Arve 101" };
+    const second: Leg = { id: 2, bank: LHV_A, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Kaks OÜ", iban: "EE342200221020145686" }, text: "Arve 102" };
+    const scenario = await clean("two payers, literal marker", [LHV_A], [
+      [first, [draft("Maksja Üks OÜ")], duplicateOf(first)],
+      [second, [draft("Maksja Kaks OÜ")], duplicateOf(second)],
+    ], async run => {
+      run.world.ledger.addClient("Maksja Üks OÜ");
+      run.world.ledger.addClient("Maksja Kaks OÜ");
+      await run.importStatement(LHV_A, [first, second], { from: first.date, to: first.date });
+    });
+    const { rec, stated, declared } = scenario;
+    // The first EUR 150 POST /transactions: only its description's marker is replaced by literal text.
+    const at = rec.mutations.findIndex(mutation => mutation.method === "POST" && mutation.path === "/transactions" &&
+      String((mutation.body as { description?: unknown }).description).startsWith("Arve 101\n"));
+    expect(at).toBeGreaterThanOrEqual(0);
+    const body = rec.mutations[at]!.body as Record<string, unknown>;
+    const description = String(body.description);
+    const marker = /^Arve 101\n\[e-arveldaja-mcp:camt (br=\S+) (iban=EE382200221020145685 dir=CRDT t=35sww0) sig=[0-9a-f]+\]$/.exec(description);
+    expect(marker, description).not.toBeNull();
+    const trusted = (text: string) => isTrustedCamtDescriptionMetadata({ ...body, description: text } as unknown as Parameters<typeof isTrustedCamtDescriptionMetadata>[0]);
+    expect(trusted(description)).toBe(true);
+    const withDescription = (text: string): ScenarioRecording => ({
+      ...rec, mutations: rec.mutations.map((mutation, index) => index === at ? { ...structuredClone(mutation), body: { ...body, description: text } } : mutation),
+    });
+    // The look-alike with ✓ (Astra's case), with ✗ (control), and in the escaped form the checker writes for a literal.
+    for (const [mark, open] of [["✓", "[camt"], ["✗", "[camt"], ["✓", "[\\camt"]] as const) {
+      const literal = `Arve 101\n${open} ${marker![1]!} ${marker![2]!} ${mark}]`;
+      // The production metadata check no longer trusts the row.
+      expect(trusted(literal)).toBe(false);
+      const mutated = withDescription(literal);
+      expect(diffOutcome(stated, movementOutcome(mutated)), `literal ${open} ${mark}`).not.toEqual([]);
+      // The declarations do not pin the description; the golden comparison must.
+      expect(diffSummaries(declared, summarizeMovements(mutated))).toEqual([]);
+    }
   });
 
   it("deleting the other mirror; one cent, the account or the dimension of a distribution; a write repeated on a re-import", async () => {
