@@ -34,6 +34,19 @@ export function sha256OfBase64(contentsBase64: string): string {
 }
 
 /**
+ * SHA-256 of a downloaded attachment, or undefined when the download carries
+ * no document: contents missing, not a string, or decoding to zero bytes
+ * (empty or whitespace-only base64). Such a download is a failed read, never
+ * evidence of other bytes (Astra EV5 #2).
+ */
+export function sha256OfDownloadedDocument(contents: unknown): string | undefined {
+  if (typeof contents !== "string") return undefined;
+  const bytes = Buffer.from(contents, "base64");
+  if (bytes.length === 0) return undefined;
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
  * Record an upload that succeeded. Never throws: a store failure must never
  * fail the booking, so it returns a note instead (undefined when recorded).
  */

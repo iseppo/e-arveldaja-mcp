@@ -657,19 +657,24 @@ legitimate identical payments are possible).
   file `already_attached` only after a fresh read of the invoice and a SHA-256
   of its current `document_user` bytes (≤ 20 downloads per run, incl. a backfill
   in the dry run and its execute projection for invoices named by the receipt's
-  number and up to 3 same-gross invoices within 7 days). An eligible invoice the
-  limits leave unexamined, or whose read/download fails or is empty (backfill or
-  recorded digest; the record is kept), holds the file
+  number, up to 3 same-gross invoices within 7 days, and every nearby-gross
+  (EUR 0.02, 7 days, any supplier) invoice with an `AUTO-` or blank number, for
+  each receipt on its own). An eligible invoice the limits leave unexamined, or
+  whose read/download fails or decodes to no bytes (empty or whitespace-only;
+  backfill or recorded digest; the record is kept), holds the file
   (`needs_review`, `attachment_check_incomplete`,
   `attachment_check_unexamined_invoice_ids`), never "no match". Such an invoice
-  stays unresolved for the whole run: every receipt of a nearby gross (EUR 0.02,
+  stays unresolved for the whole run, also when that receipt found its own
+  invoice: every receipt of a nearby gross (EUR 0.02,
   7 days, any supplier, AUTO numbers too) must examine it (uncapped, within the
   budget) or is held, and after the loop an earlier preview it could pair with
   is held too (file order never decides). An unreadable digest store skips only
   the recorded hints; the backfill still runs and every nearby-gross invoice
-  must be examined. A record is dropped only after a successful non-empty
-  download of other bytes or a proved deletion/invalidation/removed attachment;
-  changed metadata alone gets a fresh byte read. A held receipt keeps its
+  must be examined. An invoice checked through a recorded digest counts as
+  examined for the run (its fresh bytes are reused by later receipts). A record
+  is dropped only after a successful non-empty download of other bytes or a
+  proved deletion/invalidation/removed attachment; changed metadata alone
+  (also a number changed between list and fresh read) gets a fresh byte read. A held receipt keeps its
   supplier and still counts in the sibling-duplicate search.
 - **CAMT review acknowledgements**: an owner-approved "journal N books this
   statement row" check (`continue_accounting_workflow` prepare/execute on a
