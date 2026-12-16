@@ -1,5 +1,6 @@
 import type { LayoutTextItem } from "../document-identifiers.js";
 import { roundMoney } from "../money.js";
+import { readAmountsWithinCents } from "../money-cents.js";
 
 export const MAX_RECEIPT_FALLBACK_AMOUNT = 50_000;
 
@@ -105,7 +106,7 @@ function explicitAmountConflictCodes(explicit: ExplicitAmountSnapshot, final: Ex
   const codes: string[] = [];
   const { net, vat, gross } = explicit;
   if (net !== undefined && vat !== undefined && gross !== undefined &&
-    Math.abs(roundMoney(net + vat) - gross) > AMOUNT_TRIO_TOLERANCE) {
+    !readAmountsWithinCents(roundMoney(net + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100))) {
     codes.push("explicit_trio_mismatch");
   }
   if (net !== undefined && net < 0) codes.push("explicit_net_negative");
@@ -115,7 +116,7 @@ function explicitAmountConflictCodes(explicit: ExplicitAmountSnapshot, final: Ex
     const explicitValue = explicit[field];
     const finalValue = final[field];
     if (explicitValue === undefined) continue;
-    if (finalValue === undefined || Math.abs(finalValue - explicitValue) > AMOUNT_TRIO_TOLERANCE) {
+    if (finalValue === undefined || !readAmountsWithinCents(finalValue, explicitValue, Math.round(AMOUNT_TRIO_TOLERANCE * 100))) {
       codes.push(`explicit_${field}_overridden`);
     }
   }
@@ -147,10 +148,10 @@ function withOcrDecimalShiftRepaired(
 ): { explicit: ExplicitAmountSnapshot; repaired?: { field: "net" | "vat" | "gross"; read: number; value: number } } {
   const { net, vat, gross } = final;
   if (net === undefined || vat === undefined || gross === undefined ||
-    Math.abs(roundMoney(net + vat) - gross) > AMOUNT_TRIO_TOLERANCE) return { explicit };
+    !readAmountsWithinCents(roundMoney(net + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100))) return { explicit };
   const fields = ["net", "vat", "gross"] as const;
   const matches = (field: typeof fields[number]) =>
-    explicit[field] !== undefined && Math.abs(explicit[field]! - final[field]!) <= AMOUNT_TRIO_TOLERANCE;
+    explicit[field] !== undefined && readAmountsWithinCents(explicit[field]!, final[field]!, Math.round(AMOUNT_TRIO_TOLERANCE * 100));
   const shifted = fields.filter(field => explicit[field] !== undefined && isOcrDecimalShiftOf(explicit[field]!, final[field]!));
   if (shifted.length !== 1) return { explicit };
   const field = shifted[0]!;
@@ -275,7 +276,7 @@ export function adjudicateTextAmounts(candidates: TextAmountCandidates, ocr: boo
       grossUnlabelled = !(
         explicitAmounts.net !== undefined &&
         explicitAmounts.vat !== undefined &&
-        Math.abs(roundMoney(explicitAmounts.net + explicitAmounts.vat) - fallbackCandidate.amount) <= AMOUNT_TRIO_TOLERANCE
+        readAmountsWithinCents(roundMoney(explicitAmounts.net + explicitAmounts.vat), fallbackCandidate.amount, Math.round(AMOUNT_TRIO_TOLERANCE * 100))
       );
       grossMetadata = {
         field: "total_gross",

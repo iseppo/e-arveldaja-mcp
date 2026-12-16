@@ -8,6 +8,7 @@ import {
   compareCents,
   centsWithinTolerance,
   eurosWithinTolerance,
+  readAmountsWithinCents,
   ONE_CENT,
   TEN_CENTS,
 } from "./money-cents.js";
@@ -101,5 +102,19 @@ describe("cent comparison helpers", () => {
     expect(eurosWithinTolerance(1.00, 1.11, TEN_CENTS)).toBe(false);
     // Float subtraction of these would be 0.09999999999999998; cents is exact.
     expect(eurosWithinTolerance(1.30, 1.20, TEN_CENTS)).toBe(true);
+  });
+});
+
+describe("readAmountsWithinCents", () => {
+  it("decides like eurosWithinTolerance for ordinary amounts", () => {
+    expect(readAmountsWithinCents(125.15, 125.13, 2)).toBe(true);
+    expect(readAmountsWithinCents(125.16, 125.13, 2)).toBe(false);
+  });
+
+  it("never agrees on a non-finite or out-of-range amount, instead of throwing", () => {
+    for (const absurd of [Number.NaN, Number.POSITIVE_INFINITY, -Number.POSITIVE_INFINITY, 1e20, -1e14]) {
+      expect(readAmountsWithinCents(absurd, absurd, 2)).toBe(false);
+      expect(readAmountsWithinCents(1, absurd, 2)).toBe(false);
+    }
   });
 });

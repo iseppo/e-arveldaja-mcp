@@ -117,3 +117,15 @@ export function centsWithinTolerance(a: Cents, b: Cents, toleranceCents: number)
 export function eurosWithinTolerance(aEur: number, bEur: number, toleranceCents: number): boolean {
   return centsWithinTolerance(toCents(aEur), toCents(bEur), toleranceCents);
 }
+
+/**
+ * `eurosWithinTolerance` for amounts read from documents, which may be absurd: an amount
+ * that is not finite or lies beyond the safe-integer cent range is never within (instead
+ * of throwing). Use it only where "not within" is the cautious answer (a hold, a conflict,
+ * no repair).
+ */
+export function readAmountsWithinCents(aEur: number, bEur: number, toleranceCents: number): boolean {
+  const centSafe = (euros: number) => Math.abs(Math.round(euros * 100)) < Number.MAX_SAFE_INTEGER;
+  if (!centSafe(aEur) || !centSafe(bEur)) return false;
+  return eurosWithinTolerance(aEur, bEur, toleranceCents);
+}

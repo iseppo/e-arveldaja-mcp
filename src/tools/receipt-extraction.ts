@@ -9,6 +9,7 @@ import { buildKeywordSuggestion } from "../receipts/booking-keywords.js";
 import { dayDiff } from "../receipts/term-days.js";
 import { normalizeCompanyName as normalizeCompanyNameShared, sameCompanyIdentity } from "../company-name.js";
 import { roundMoney } from "../money.js";
+import { readAmountsWithinCents } from "../money-cents.js";
 import {
   type LayoutTextItem,
   type MarkerPosition,
@@ -4418,10 +4419,10 @@ export function detectMixedVatRates(
   ];
   const subtotal = [...zero, ...rated.map(line => line.net)].reduce((sum, amount) => sum + amount, 0);
   const proven = vat !== undefined && gross !== undefined && net !== undefined && onlyRated !== undefined &&
-    Math.abs(roundMoney(subtotal + vat) - gross) <= AMOUNT_TRIO_TOLERANCE &&
-    Math.abs(roundMoney(gross - vat) - net) <= AMOUNT_TRIO_TOLERANCE &&
+    readAmountsWithinCents(roundMoney(subtotal + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100)) &&
+    readAmountsWithinCents(roundMoney(gross - vat), net, Math.round(AMOUNT_TRIO_TOLERANCE * 100)) &&
     vatRatesInForceOn(fields.invoice_date).includes(onlyRated.rate) &&
-    Math.abs(roundMoney(onlyRated.net * onlyRated.rate / 100) - vat) <= AMOUNT_TRIO_TOLERANCE;
+    readAmountsWithinCents(roundMoney(onlyRated.net * onlyRated.rate / 100), vat, Math.round(AMOUNT_TRIO_TOLERANCE * 100));
   return { lines, proven };
 }
 
@@ -4452,7 +4453,7 @@ export function amountConsistencyIssues(
   if (vat !== undefined && gross !== undefined && vat > gross) issues.push("vat_exceeds_gross");
   if (net !== undefined && vat !== undefined && net <= 0 && vat > 0) issues.push("net_nonpositive_with_vat");
   if (net !== undefined && vat !== undefined && gross !== undefined &&
-    Math.abs(roundMoney(net + vat) - gross) > AMOUNT_TRIO_TOLERANCE) {
+    !readAmountsWithinCents(roundMoney(net + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100))) {
     issues.push("trio_mismatch");
   }
   if (net !== undefined && vat !== undefined && net > 0 && vat > 0) {
@@ -4668,7 +4669,7 @@ export function extractReceiptFieldsFromText(
   // ("Netosumma 200,00") keeps the conflict codes and the hold.
   const mixedVatExplainsNets = mixedVatRates?.proven === true && (explicitNetCandidates ?? []).every(candidate =>
     [...mixedVatRates.lines.map(line => line.net), ...(amountFields.total_net !== undefined ? [amountFields.total_net] : [])]
-      .some(explained => Math.abs(explained - candidate) <= AMOUNT_TRIO_TOLERANCE));
+      .some(explained => readAmountsWithinCents(explained, candidate, Math.round(AMOUNT_TRIO_TOLERANCE * 100))));
   const amountIssues = [...new Set([
     ...(explicitAmountConflicts ?? []),
     ...amountConsistencyIssues({ ...amountFields, invoice_date }),

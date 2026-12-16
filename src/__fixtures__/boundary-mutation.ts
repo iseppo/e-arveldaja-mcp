@@ -695,7 +695,7 @@ export const CONSTANT_BOUNDARIES = {
   // receipt amounts
   receipt_explicit_trio_mismatch: {
     module: "receipts/amount-adjudication.ts", constant: "AMOUNT_TRIO_TOLERANCE", value: 0.02, unit: "eur", inputStep: 1,
-    site: "Math.abs(roundMoney(net + vat) - gross) > AMOUNT_TRIO_TOLERANCE) {\n    codes.push",
+    site: "!readAmountsWithinCents(roundMoney(net + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100))) {\n    codes.push",
     decision: "receipt amounts: labelled net + VAT more than EUR 0.02 from the labelled gross is explicit_trio_mismatch (an amount conflict: the receipt is held)",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
@@ -703,7 +703,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_explicit_overridden: {
     module: "receipts/amount-adjudication.ts", constant: "AMOUNT_TRIO_TOLERANCE", value: 0.02, unit: "eur", inputStep: 1,
-    site: "Math.abs(finalValue - explicitValue) > AMOUNT_TRIO_TOLERANCE",
+    site: "!readAmountsWithinCents(finalValue, explicitValue, Math.round(AMOUNT_TRIO_TOLERANCE * 100))",
     decision: "receipt amounts: a labelled amount more than EUR 0.02 from the final (reconciled) value is explicit_<field>_overridden (an amount conflict)",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
@@ -711,7 +711,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_ocr_shift_final_trio: {
     module: "receipts/amount-adjudication.ts", constant: "AMOUNT_TRIO_TOLERANCE", value: 0.02, unit: "eur", inputStep: 1,
-    site: "Math.abs(roundMoney(net + vat) - gross) > AMOUNT_TRIO_TOLERANCE) return { explicit }",
+    site: "!readAmountsWithinCents(roundMoney(net + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100))) return { explicit }",
     decision: "receipt amounts (OCR): a labelled amount read 10/100/1000 times too large is repaired only when the final net + VAT is within EUR 0.02 of the final gross",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
@@ -719,7 +719,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_ocr_shift_confirming_amount: {
     module: "receipts/amount-adjudication.ts", constant: "AMOUNT_TRIO_TOLERANCE", value: 0.02, unit: "eur", inputStep: 1,
-    site: "Math.abs(explicit[field]! - final[field]!) <= AMOUNT_TRIO_TOLERANCE",
+    site: "readAmountsWithinCents(explicit[field]!, final[field]!, Math.round(AMOUNT_TRIO_TOLERANCE * 100))",
     decision: "receipt amounts (OCR): the decimal-shift repair needs the two other labelled amounts within EUR 0.02 of their final values",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
@@ -727,7 +727,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_fallback_gross_labelled: {
     module: "receipts/amount-adjudication.ts", constant: "AMOUNT_TRIO_TOLERANCE", value: 0.02, unit: "eur", inputStep: 1,
-    site: "Math.abs(roundMoney(explicitAmounts.net + explicitAmounts.vat) - fallbackCandidate.amount) <= AMOUNT_TRIO_TOLERANCE",
+    site: "readAmountsWithinCents(roundMoney(explicitAmounts.net + explicitAmounts.vat), fallbackCandidate.amount, Math.round(AMOUNT_TRIO_TOLERANCE * 100))",
     decision: "receipt amounts (G3): an unlabelled fallback gross counts as evidenced only within EUR 0.02 of the labelled net + VAT, else gross_unlabelled (held)",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
@@ -743,7 +743,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   mixed_vat_subtotal: {
     module: "tools/receipt-extraction.ts", constant: "AMOUNT_TRIO_TOLERANCE", definedIn: "receipts/amount-adjudication.ts", value: 0.02, unit: "eur", inputStep: 1,
-    site: "Math.abs(roundMoney(subtotal + vat) - gross) <= AMOUNT_TRIO_TOLERANCE",
+    site: "readAmountsWithinCents(roundMoney(subtotal + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100))",
     decision: "mixed VAT rates (non-taxed + one rated line): the breakdown is proven only when its subtotals + VAT are within EUR 0.02 of the gross (detectMixedVatRates; a proven breakdown books two lines instead of holding)",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
@@ -751,7 +751,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   mixed_vat_net: {
     module: "tools/receipt-extraction.ts", constant: "AMOUNT_TRIO_TOLERANCE", definedIn: "receipts/amount-adjudication.ts", value: 0.02, unit: "eur", inputStep: 1,
-    site: "Math.abs(roundMoney(gross - vat) - net) <= AMOUNT_TRIO_TOLERANCE",
+    site: "readAmountsWithinCents(roundMoney(gross - vat), net, Math.round(AMOUNT_TRIO_TOLERANCE * 100))",
     decision: "mixed VAT rates: proven only when gross − VAT is within EUR 0.02 of the net",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
@@ -759,7 +759,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   mixed_vat_rated_vat: {
     module: "tools/receipt-extraction.ts", constant: "AMOUNT_TRIO_TOLERANCE", definedIn: "receipts/amount-adjudication.ts", value: 0.02, unit: "eur", inputStep: 1,
-    site: "Math.abs(roundMoney(onlyRated.net * onlyRated.rate / 100) - vat) <= AMOUNT_TRIO_TOLERANCE",
+    site: "readAmountsWithinCents(roundMoney(onlyRated.net * onlyRated.rate / 100), vat, Math.round(AMOUNT_TRIO_TOLERANCE * 100))",
     decision: "mixed VAT rates: proven only when the rated line's net × its rate is within EUR 0.02 of the VAT",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
@@ -767,7 +767,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_trio_consistency: {
     module: "tools/receipt-extraction.ts", constant: "AMOUNT_TRIO_TOLERANCE", definedIn: "receipts/amount-adjudication.ts", value: 0.02, unit: "eur", inputStep: 1,
-    site: "Math.abs(roundMoney(net + vat) - gross) > AMOUNT_TRIO_TOLERANCE",
+    site: "!readAmountsWithinCents(roundMoney(net + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100))",
     decision: "receipt amount plausibility: final net + VAT more than EUR 0.02 from the final gross is trio_mismatch (amountConsistencyIssues; the receipt is held)",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
@@ -775,7 +775,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   mixed_vat_explains_nets: {
     module: "tools/receipt-extraction.ts", constant: "AMOUNT_TRIO_TOLERANCE", definedIn: "receipts/amount-adjudication.ts", value: 0.02, unit: "eur", inputStep: 1,
-    site: ".some(explained => Math.abs(explained - candidate) <= AMOUNT_TRIO_TOLERANCE)",
+    site: ".some(explained => readAmountsWithinCents(explained, candidate, Math.round(AMOUNT_TRIO_TOLERANCE * 100)))",
     decision: "mixed VAT rates: a proven breakdown clears the net conflict codes only when every labelled net is within EUR 0.02 of one of its subtotals or the net (extractReceiptFieldsFromText)",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one receipt's amounts: each comparison is one pair of figures, there is no candidate group",
