@@ -11,7 +11,8 @@ import {
   scoreTransactionToInvoice,
 } from "../tools/receipt-extraction.js";
 import { getInvoiceMatchEligibility, matchScore } from "../banking/reconciliation/match-score.js";
-import { documentReferenceOnTransaction, invoiceNumbersNamedInText, labelledNumberOnInvoice } from "../banking/reconciliation/document-reference.js";
+import { documentReferenceOnTransaction, invoiceNumbersNamedInText, labelledNumberOnInvoice, sameFullCounterpartyName } from "../banking/reconciliation/document-reference.js";
+import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import { textCarriesReferenceToken } from "../journal-reference-scan.js";
 import { readAmountsWithinCents } from "../money-cents.js";
 import { stripCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
@@ -333,8 +334,12 @@ export function findExistingInvoiceMatch(tx: Transaction, openSales: SaleInvoice
     ...(invoice.number ? { invoice_number: invoice.number } : {}),
   });
 
+  // An invoice deleted in e-arveldaja is not open, whatever its status reads on the list (Astra EV5 minor).
+  const liveSales = openSales.filter(invoice => (invoice as { is_deleted?: boolean | null }).is_deleted !== true);
+  const livePurchases = openPurchases.filter(invoice => !isInvalidatedPurchaseInvoice(invoice));
+
   if (allowSaleInvoices) {
-    for (const invoice of openSales) {
+    for (const invoice of liveSales) {
       const { confidence, reasons } = scoreTransactionToInvoice(tx, invoice);
       if (confidence >= POSSIBLE_MATCH_THRESHOLD) {
         return { ...identity("sale_invoice", invoice), matched_by: "match_score", match_reasons: reasons };
@@ -344,7 +349,7 @@ export function findExistingInvoiceMatch(tx: Transaction, openSales: SaleInvoice
 
   if (allowPurchaseInvoices) {
     const namedNumbers = invoiceNumbersNamedInText(tx.description);
-    for (const invoice of openPurchases) {
+    for (const invoice of livePurchases) {
       const { confidence, reasons } = scoreTransactionToInvoice(tx, invoice);
       if (confidence >= POSSIBLE_MATCH_THRESHOLD) {
         return { ...identity("purchase_invoice", invoice), matched_by: "match_score", match_reasons: reasons };
@@ -360,18 +365,22 @@ export function findExistingInvoiceMatch(tx: Transaction, openSales: SaleInvoice
         }
         // Veto independent of the score (Astra EV3 P1): a payment naming an open invoice with
         // another amount is never booked as a new purchase. Reconcile/review decides it.
-        // Not when the client IDs prove another supplier's invoice (Astra EV4 M1): a
-        // shared number with another amount and another client is no evidence.
-        if (!differentClientIds(tx, invoice)) {
+        // Not when the invoice clearly belongs to another company (Astra EV4 M1): a shared
+        // number with another amount, another client ID and no common IBAN or name is no
+        // evidence. Two client records of one supplier keep the veto (Astra EV5 B1).
+        if (!clearlyDistinctSupplier(tx, invoice)) {
           return { ...identity("purchase_invoice", invoice), matched_by: "document_reference_amount_conflict", matched_reference: reference };
         }
       }
     }
     // Hold independent of the score (Astra EV4 B1): an open invoice of the same
     // supplier that this payment plausibly pays is never booked a second time.
-    for (const invoice of openPurchases) {
+    for (const invoice of livePurchases) {
       if (!samePurchaseSupplier(tx, invoice)) continue;
       const reasons = plausibleOpenInvoiceReasons(tx, invoice);
+      // A close amount alone is no tie when the payment carries another payment reference
+      // than the invoice's (Astra EV5 minor): the payment names a different document.
+      if (reasons.length === 1 && reasons[0] === "close_amount" && paymentReferencesConflict(tx, invoice)) continue;
       if (reasons.length > 0) {
         return { ...identity("purchase_invoice", invoice), matched_by: SAME_SUPPLIER_OPEN_INVOICE, match_reasons: reasons };
       }
@@ -388,7 +397,30 @@ function differentClientIds(tx: Transaction, invoice: PurchaseInvoice): boolean 
   return tx.clients_id != null && invoice.clients_id != null && tx.clients_id !== invoice.clients_id;
 }
 
+const ibanKey = (value: string | null | undefined) => (value ?? "").replace(/\s/g, "").toUpperCase();
+
+/**
+ * Another company beyond doubt: both client IDs set and different, and no other supplier
+ * evidence ties the two (no common IBAN, not the same full or legal name). One supplier
+ * entered as two client records is not distinct.
+ */
+function clearlyDistinctSupplier(tx: Transaction, invoice: PurchaseInvoice): boolean {
+  if (!differentClientIds(tx, invoice)) return false;
+  const txIban = ibanKey(tx.bank_account_no);
+  if (txIban !== "" && txIban === ibanKey(invoice.bank_account_no)) return false;
+  return !sameFullCounterpartyName(tx.bank_account_name, invoice.client_name);
+}
+
 const referenceKey = (value: string | null | undefined) => (value ?? "").replace(/\s/g, "").toUpperCase();
+
+const PAYMENT_REFERENCE_RE = /^\d{2,20}$/u;
+
+/** Both sides carry a numeric payment reference (viitenumber) and they differ. The bank's own reference never counts. */
+function paymentReferencesConflict(tx: Transaction, invoice: PurchaseInvoice): boolean {
+  const txRef = referenceKey(tx.ref_number);
+  const invoiceRef = referenceKey(invoice.bank_ref_number);
+  return PAYMENT_REFERENCE_RE.test(txRef) && PAYMENT_REFERENCE_RE.test(invoiceRef) && txRef !== invoiceRef;
+}
 
 /**
  * Why `invoice` may be what `tx` pays: an amount in the close band (under 1.00, any
@@ -418,8 +450,8 @@ function plausibleOpenInvoiceReasons(tx: Transaction, invoice: PurchaseInvoice):
  */
 function samePurchaseSupplier(tx: Transaction, invoice: PurchaseInvoice): boolean {
   if (tx.clients_id && invoice.clients_id && tx.clients_id === invoice.clients_id) return true;
-  const txIban = (tx.bank_account_no ?? "").replace(/\s/g, "").toUpperCase();
-  const invoiceIban = (invoice.bank_account_no ?? "").replace(/\s/g, "").toUpperCase();
+  const txIban = ibanKey(tx.bank_account_no);
+  const invoiceIban = ibanKey(invoice.bank_account_no);
   if (txIban && txIban === invoiceIban) return true;
   if (tx.clients_id && invoice.clients_id) return false;
   if (txIban && invoiceIban) return false;

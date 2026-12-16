@@ -1371,6 +1371,91 @@ describe("classification operations — a payment matching an open purchase invo
     expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
   });
+
+  // Astra EV5 B1: one supplier entered as two client records (7 and 8). The M1 exit needs a
+  // clearly distinct company; a shared IBAN or the same full name keeps the veto.
+  const IBAN = "EE382200221020145685";
+  const ORDER_NOTES = "Ostukorvi/tellimuse nr: 990011223344";
+  it.each([
+    ["shared IBAN + order number / 14", { description: "OpenAI card payment order 990011223344", bank_account_no: IBAN },
+      { clients_id: 8, bank_account_no: IBAN, notes: ORDER_NOTES, gross_price: 14, base_gross_price: 14 }],
+    ["shared IBAN + order number / 10.01", { description: "OpenAI card payment order 990011223344", bank_account_no: IBAN },
+      { clients_id: 8, bank_account_no: IBAN, notes: ORDER_NOTES, gross_price: 10.01, base_gross_price: 10.01 }],
+    ["same legal name + INV-2026-03 / 10.01", { description: "OpenAI card payment invoice INV-2026-03", bank_account_name: "OpenAI Ireland Limited" },
+      { clients_id: 8, gross_price: 10.01, base_gross_price: 10.01 }],
+    ["same legal name + INV-2026-03 / 10", { description: "OpenAI card payment invoice INV-2026-03", bank_account_name: "OpenAI Ireland Limited" },
+      { clients_id: 8, gross_price: 10, base_gross_price: 10 }],
+    ["same legal name + shared IBAN + INV-2026-03 / 10.01", { description: "OpenAI card payment invoice INV-2026-03", bank_account_name: "OpenAI Ireland Limited", bank_account_no: IBAN },
+      { clients_id: 8, bank_account_no: IBAN, gross_price: 10.01, base_gross_price: 10.01 }],
+  ])("EV5-B1 a named open invoice on the supplier's second client record is held, zero writes (%s)", async (_label, txFields, invoiceFields) => {
+    const { api, operations, txGroup } = runEv4(txFields, invoiceFields);
+
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("EV5-B1 the creation-lock recheck holds an order-number invoice of the second client record first seen inside the lock", async () => {
+    const { api, operations, rows, txGroup } = runEv4(
+      { description: "OpenAI card payment order 990011223344", bank_account_no: IBAN },
+      { clients_id: 8, bank_account_no: IBAN, notes: ORDER_NOTES, gross_price: 14, base_gross_price: 14 },
+    );
+    const named = rows.splice(1, 1)[0];
+    const out = await dryThenExecute(operations, txGroup, () => {
+      let drops = 0;
+      api.purchaseInvoices.invalidateListCache.mockImplementation(() => { if (++drops === 2) rows.push(named); });
+    });
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("may pay open purchase invoice 90 (document_reference_amount_conflict)");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  // Astra EV5 minor: an unrelated open invoice of the same supplier must not block the purchase.
+  it.each([
+    ["conflicting payment references / 10.99", { description: "OpenAI card payment invoice INV-2026-04", ref_number: "1234567897" },
+      { bank_ref_number: "7654321", gross_price: 10.99, base_gross_price: 10.99 }],
+    ["conflicting payment references / 11", { description: "OpenAI card payment invoice INV-2026-04", ref_number: "1234567897" },
+      { bank_ref_number: "7654321", gross_price: 11, base_gross_price: 11 }],
+    ["deleted invoice still CONFIRMED on the list / 10.99", { description: "OpenAI card payment invoice INV-2026-04" },
+      { is_deleted: true, gross_price: 10.99, base_gross_price: 10.99 }],
+  ])("EV5-minor an unrelated same-supplier invoice does not hold the booking (%s)", async (_label, txFields, invoiceFields) => {
+    const { api, operations, txGroup } = runEv4(txFields, invoiceFields);
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(1);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results[0]!.status).toBe("applied");
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["live invoice / 10.99", { description: "OpenAI card payment invoice INV-2026-04" }, { gross_price: 10.99, base_gross_price: 10.99 }],
+    ["same payment reference / 10.99", { description: "OpenAI card payment invoice INV-2026-04", ref_number: "1234567897" },
+      { bank_ref_number: "1234567897", gross_price: 10.99, base_gross_price: 10.99 }],
+    ["conflicting references but named number / 10.99", { description: "OpenAI card payment invoice INV-2026-03", ref_number: "1234567897" },
+      { bank_ref_number: "7654321", gross_price: 10.99, base_gross_price: 10.99 }],
+  ])("EV5-minor control: a close same-supplier invoice still holds (%s)", async (_label, txFields, invoiceFields) => {
+    const { api, operations, txGroup } = runEv4(txFields, invoiceFields);
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
 });
 
 describe("classification operations — a supplier-history VAT rate must be in force on the payment date (R1-P1)", () => {
