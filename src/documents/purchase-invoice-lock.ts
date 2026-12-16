@@ -1,4 +1,5 @@
 import type { ApiContext } from "../tools/crud-tools.js";
+import type { PurchaseInvoice } from "../types/api.js";
 import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { isStrictDate } from "../strict-date.js";
@@ -111,6 +112,40 @@ export function purchaseIntakeDuplicateRefusal(
       // allow_duplicate_invoice_number never lifts a blank-number match (Fable B2): name what does.
       : `Review purchase invoice(s) ${ids.join(", ")}; if this is a deliberate re-booking, delete the existing invoice after the owner approves (invalidate it first if it is confirmed; an invalidated invoice still counts), ` +
         "or enter the invoice number from the document if this is a separate invoice.",
+  };
+}
+
+/**
+ * A plan-handle confirmation's own rescan (Astra B5): run inside the intake FIFO,
+ * immediately before registering `draft`, uncached and excluding the draft itself.
+ * `acceptedInvoiceIds` are the matches the create approval acknowledged with
+ * allow_duplicate_invoice_number; they pass as they did at create. Any other match
+ * (one booked after the approval, e.g. the same invoice entered in the UI) refuses.
+ */
+export async function planConfirmDuplicateRefusal(
+  api: Pick<ApiContext, "purchaseInvoices">,
+  draft: PurchaseInvoice,
+  acceptedInvoiceIds: readonly number[],
+): Promise<PurchaseIntakeDuplicateRefusal | undefined> {
+  // A readback may carry amounts as numeric strings ("124.00").
+  const rawGross: unknown = draft.gross_price;
+  const grossPrice = typeof rawGross === "number" ? rawGross
+    : typeof rawGross === "string" && rawGross.trim() !== "" ? Number(rawGross) : undefined;
+  const duplicates = await scanPurchaseIntakeDuplicates(api, {
+    supplierClientId: draft.clients_id, invoiceNumber: draft.number ?? "",
+    grossPrice, invoiceDate: draft.create_date, currency: draft.cl_currencies_id ?? undefined,
+    excludeInvoiceId: draft.id, zeroGrossIsValue: true,
+  });
+  const accepted = new Set(acceptedInvoiceIds);
+  const refusal = purchaseIntakeDuplicateRefusal(duplicates, duplicates.invoiceIds.every(id => accepted.has(id)));
+  if (!refusal) return undefined;
+  const newIds = duplicates.invoiceIds.filter(id => !accepted.has(id));
+  return {
+    ...refusal,
+    next_action: `Draft ${draft.id} is kept and was not registered. ` +
+      (newIds.length ? `Purchase invoice(s) ${newIds.join(", ")} are not covered by the approval of this draft. ` : "") +
+      `Compare the draft and every listed invoice with the original document. If they are the same invoice, delete draft ${draft.id} after the owner approves; never register both. ` +
+      `Otherwise: ${refusal.next_action} Then, with the owner's renewed approval, register draft ${draft.id} with confirm_purchase_invoice without plan_handle (it repeats this check) or in e-arveldaja. Do not create the invoice again.`,
   };
 }
 

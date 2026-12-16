@@ -2,6 +2,7 @@ import { crossCheckSupplierWithRegistry } from "../receipts/registry-supplier-ch
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { planAcceptedDuplicateInvoiceIds } from "../purchase-invoice-confirm-plan.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type CompactReviewItem, type CompactWarning, type OperationOutcome } from "../operation-outcome.js";
 import type { ExecutionPlanInput, PlanData, PlanRecord } from "../plan-store.js";
 import type { ApiContext } from "../tools/crud-tools.js";
@@ -64,7 +65,7 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
-import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { planConfirmDuplicateRefusal, purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";
 import { checkInvoiceEcbRate, creationRateCheckInput } from "../fx/invoice-rate-check.js";
@@ -1004,7 +1005,9 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         if (actualDraft.id !== result.id) readbackMismatch.push("id");
         if (actualDraft.status !== "PROJECT") readbackMismatch.push("status");
         if (readbackMismatch.length === 0) {
-          const confirmArgs = { invoice_id: result.id, draft_fingerprint: draftFingerprint(actualDraft) };
+          // The matches this approval acknowledged (allow_duplicate_invoice_number); confirm rescans.
+          const confirmArgs = { invoice_id: result.id, draft_fingerprint: draftFingerprint(actualDraft),
+            accepted_duplicate_invoice_ids: [...duplicates.invoiceIds].sort((a, b) => a - b) };
           confirmPlanHandle = this.runtimeSafetyContext.planStore.issue(ACCOUNTING_DOCUMENT_CONFIRM_DOMAIN, {
           normalizedArgs: confirmArgs,
           sourceIdentities: [],
@@ -1065,7 +1068,9 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     }
 
     const planned = storedPlan.normalizedArgs;
-    if (typeof planned.invoice_id !== "number" || !Number.isSafeInteger(planned.invoice_id) || planned.invoice_id <= 0 || typeof planned.draft_fingerprint !== "string") {
+    const acceptedDuplicateIds = planAcceptedDuplicateInvoiceIds(planned.accepted_duplicate_invoice_ids);
+    if (typeof planned.invoice_id !== "number" || !Number.isSafeInteger(planned.invoice_id) || planned.invoice_id <= 0 || typeof planned.draft_fingerprint !== "string"
+      || acceptedDuplicateIds === undefined) {
       return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
     }
     const invoiceId = input.invoiceId ?? planned.invoice_id;
@@ -1105,6 +1110,12 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     }
     if (refusal) {
       return fail("purchase_totals_mismatch", "Check the existing draft's line amounts, VAT and base totals against the document before confirming.", "never");
+    }
+    // The same invoice may have been entered elsewhere since create (Astra B5):
+    // rescan right before registering; only the matches the approval accepted pass.
+    const duplicateRefusal = await planConfirmDuplicateRefusal(this.api, latest, acceptedDuplicateIds);
+    if (duplicateRefusal) {
+      return fail(duplicateRefusal.category, `${duplicateRefusal.error}${duplicateRefusal.existing_invoice_ids ? ` (id ${duplicateRefusal.existing_invoice_ids.join(", ")})` : ""}. ${duplicateRefusal.next_action}`, "never");
     }
     // Register via the same API confirm_purchase_invoice uses (PATCH .../register).
     const result = await this.api.purchaseInvoices.confirm(invoiceId);

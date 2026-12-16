@@ -10,8 +10,9 @@ import { fakeEarveldaja, resetApiCaches } from "../__fixtures__/nondeductible-va
 import { TOOL_SURFACE_SETUP_INFO } from "../__fixtures__/tool-surface.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
-import { registerPdfWorkflowTools } from "../tools/pdf-workflow.js";
-import { registerPurchaseInvoiceTools } from "../tools/crud/purchase-invoices.js";
+import { registerPdfWorkflowTools, type CreatePurchaseInvoiceFromPdfPayload } from "../tools/pdf-workflow.js";
+import { registerPurchaseInvoiceTools, type PurchaseInvoiceDuplicateRefusalPayload } from "../tools/crud/purchase-invoices.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { issuePurchaseInvoiceConfirmPlan } from "../purchase-invoice-confirm-plan.js";
 import { readingApi, SUPPLIER_ID } from "../__fixtures__/document-reading/verified-draft.js";
 
@@ -206,7 +207,7 @@ describe("PDF plan failure ownership and consume guards", () => {
   it("does not resurrect a handle after a register result is unknown", async () => {
     const w = directWorld();
     w.fake.state.vatNumber = "EE100000010";
-    const id = w.fake.seed({ clients_id: 42, number: "unknown", net_price: 100, vat_price: 24, gross_price: 124 },
+    const id = w.fake.seed({ clients_id: 42, number: "unknown", create_date: "2026-03-15", net_price: 100, vat_price: 24, gross_price: 124 },
       [{ amount: 1, total_net_price: 100, vat_rate_dropdown: "24", vat_amount: 24, purchase_accounts_id: 5000 }]);
     const handle = issuePurchaseInvoiceConfirmPlan(w.runtime, w.fake.state.invoices.get(id) as any);
     w.fake.patch.mockRejectedValueOnce(new Error("register network result unknown"));
@@ -229,5 +230,103 @@ describe("PDF plan failure ownership and consume guards", () => {
     expect(response.isError).toBe(true);
     expect(w.fake.state.calls).toHaveLength(0);
     expect(() => w.runtime.planStore.consume(handle, "purchase_invoice_pdf_confirm")).toThrow();
+  });
+});
+
+describe("plan-handle confirm rescans for a duplicate entered after create (Astra B5)", () => {
+  type CreatedPayload = CreatePurchaseInvoiceFromPdfPayload;
+  type Refusal = PurchaseInvoiceDuplicateRefusalPayload;
+  const ITEMS = [{ custom_title: "Service", cl_purchase_articles_id: 45, purchase_accounts_id: 6000, total_net_price: 100, amount: 1,
+    cl_vat_articles_id: 11, vat_rate_dropdown: "-" }];
+  function world() {
+    const w = directWorld();
+    const seedInvoice = (header: Record<string, unknown>, status = "CONFIRMED") => {
+      const id = w.fake.seed({ clients_id: SUPPLIER_ID, create_date: "2026-03-15", gross_price: 100, vat_price: 0, cl_currencies_id: "EUR", ...header }, ITEMS);
+      w.fake.state.invoices.get(id)!.status = status;
+      return id;
+    };
+    const create = async (extra: Record<string, unknown> = {}) => {
+      const response = await w.handler("create_purchase_invoice_from_pdf")({ ...sourceArgs("A901"), supplier_client_id: SUPPLIER_ID, ...extra });
+      const created = parseToolPayload<CreatedPayload>(response.content[0].text);
+      if (!created.confirm_plan || created.created_invoice_id === undefined) throw new Error(JSON.stringify(created));
+      return { id: created.created_invoice_id, handle: created.confirm_plan.plan_handle };
+    };
+    const confirm = (args: Record<string, unknown>) => w.handler("confirm_purchase_invoice")(args);
+    return { ...w, seedInvoice, create, confirm };
+  }
+
+  const competitors = [
+    ["the same number", { number: "A901" }, "duplicate_purchase_invoice"],
+    ["the number spelled A-901", { number: "A-901" }, "duplicate_purchase_invoice"],
+    ["another number, same gross and date", { number: "OTHER-7" }, "possible_duplicate_purchase_invoice"],
+    ["a blank number, same gross and date", { number: "" }, "possible_duplicate_purchase_invoice"],
+    ["another number, same gross, 6 days later", { number: "OTHER-8", create_date: "2026-03-21" }, "possible_duplicate_purchase_invoice"],
+  ] as const;
+  it.each(competitors.flatMap(([label, header, category]) => (["CONFIRMED", "PROJECT"] as const).map(status => [label, header, category, status] as const)))(
+    "an invoice with %s (%j) entered after create refuses as %s while %s, zero registrations", async (_, header, category, status) => {
+      const w = world();
+      const draft = await w.create();
+      const competitor = w.seedInvoice(header, status);
+      const response = await w.confirm({ id: draft.id, plan_handle: draft.handle });
+      expect(response.isError).toBe(true);
+      expect(parseToolPayload<Refusal>(response.content[0].text)).toMatchObject({
+        category, existing_invoice_ids: [competitor], created_invoice_id: draft.id, mutation_occurred: false, automatic_retry_forbidden: true,
+      });
+      expect(w.fake.registers()).toHaveLength(0);
+      expect(w.fake.state.invoices.get(draft.id)!.status).toBe("PROJECT");
+      expect(w.fake.posts()).toHaveLength(1);
+    });
+
+  it("no competitor: the handle confirms as before", async () => {
+    const w = world();
+    const draft = await w.create();
+    expect((await w.confirm({ id: draft.id, plan_handle: draft.handle })).isError).not.toBe(true);
+    expect(w.fake.registers()).toHaveLength(1);
+  });
+
+  it.each([
+    ["another supplier, same number", { clients_id: SUPPLIER_ID + 1, number: "A901" }],
+    ["another number and gross", { number: "OTHER-9", gross_price: 120 }],
+    ["another number, same gross, 8 days later", { number: "OTHER-10", create_date: "2026-03-23" }],
+  ])("an unrelated invoice (%s) entered after create does not stop the handle", async (_, header) => {
+    const w = world();
+    const draft = await w.create();
+    w.seedInvoice(header);
+    expect((await w.confirm({ id: draft.id, plan_handle: draft.handle })).isError).not.toBe(true);
+    expect(w.fake.registers()).toHaveLength(1);
+  });
+
+  it.each([{ number: "A901" }, { number: "OTHER-7" }])("a duplicate the owner accepted at create (%j) still confirms", async header => {
+    const w = world();
+    w.seedInvoice(header);
+    const draft = await w.create({ allow_duplicate_invoice_number: true });
+    expect((await w.confirm({ id: draft.id, plan_handle: draft.handle })).isError).not.toBe(true);
+    expect(w.fake.registers()).toHaveLength(1);
+  });
+
+  it("an accepted duplicate does not cover a new one entered after create", async () => {
+    const w = world();
+    const accepted = w.seedInvoice({ number: "A901" });
+    const draft = await w.create({ allow_duplicate_invoice_number: true });
+    const competitor = w.seedInvoice({ number: "A-901" });
+    const response = await w.confirm({ id: draft.id, plan_handle: draft.handle });
+    expect(response.isError).toBe(true);
+    const refusal = parseToolPayload<Refusal>(response.content[0].text);
+    expect(refusal).toMatchObject({ category: "duplicate_purchase_invoice", existing_invoice_ids: [accepted, competitor], created_invoice_id: draft.id });
+    expect(refusal.next_action).toContain(`Purchase invoice(s) ${competitor} are not covered`);
+    expect(w.fake.registers()).toHaveLength(0);
+  });
+
+  it("the refusal's exit: after review, a handle-free confirm with the acknowledgement registers the kept draft", async () => {
+    const w = world();
+    const draft = await w.create();
+    w.seedInvoice({ number: "A-901" });
+    expect((await w.confirm({ id: draft.id, plan_handle: draft.handle })).isError).toBe(true);
+    expect((await w.confirm({ id: draft.id, plan_handle: draft.handle })).isError).toBe(true);
+    expect((await w.confirm({ id: draft.id })).isError).toBe(true);
+    expect(w.fake.registers()).toHaveLength(0);
+    expect((await w.confirm({ id: draft.id, allow_duplicate_invoice_number: true })).isError).not.toBe(true);
+    expect(w.fake.registers()).toHaveLength(1);
+    expect(w.fake.posts()).toHaveLength(1);
   });
 });
