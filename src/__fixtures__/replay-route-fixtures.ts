@@ -367,11 +367,26 @@ async function exactMatchToolRuns(): Promise<RouteFixture[]> {
   ];
 }
 
-/** The wrapper fields of a tool-run fixture of `route`, around another delegated answer. */
+/**
+ * The wrapper fields of a tool-run fixture of `route`, around another delegated answer. The wrapper's own
+ * workflow echoes the plan handle of the answer it wrapped; they are renamed to the new answer's handle, and the
+ * delegated file is the one the new answer names, as the producer would have issued them (the echo links of routes.ts).
+ */
 function rewrap(toolRuns: readonly RouteFixture[], route: RouteId, result: unknown): unknown {
   const wrapper = toolRuns.find(fixture => fixture.route === route)?.payload as Record<string, unknown> | undefined;
   if (wrapper === undefined) throw new Error(`no tool-run fixture of ${route} to wrap`);
-  return wire({ ...wrapper, result });
+  const issued = (wrapper.result as { plan_handle?: unknown } | undefined)?.plan_handle;
+  const handle = (result as { plan_handle?: unknown }).plan_handle;
+  const workflow = typeof issued === "string" && typeof handle === "string" && wrapper.workflow !== undefined
+    ? JSON.parse(JSON.stringify(wrapper.workflow).split(JSON.stringify(issued)).join(JSON.stringify(handle))) as unknown
+    : wrapper.workflow;
+  // The delegated call read the file the wrapped answer names (its next call's file_path or source_documents).
+  const answerWorkflow = (result as { workflow?: { available_actions?: Array<{ args?: { file_path?: unknown; source_documents?: unknown } }> } }).workflow;
+  const named = (answerWorkflow?.available_actions ?? []).flatMap(action =>
+    [action.args?.file_path, ...Array.isArray(action.args?.source_documents) ? action.args.source_documents as unknown[] : []]).find(value => typeof value === "string");
+  const delegated = wrapper.delegated_args as Record<string, unknown> | undefined;
+  const delegatedArgs = delegated?.file_path !== undefined && named !== undefined ? { delegated_args: { ...delegated, file_path: named } } : {};
+  return wire({ ...wrapper, ...workflow !== undefined ? { workflow } : {}, ...delegatedArgs, result });
 }
 
 export function presenterFixtures(toolRuns: readonly RouteFixture[]): RouteFixture[] {

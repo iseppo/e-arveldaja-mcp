@@ -58,3 +58,33 @@ export const EXEMPTIONS: readonly Exemption[] = [
     reason: "the LHV MCP pointer (fixed texts, src/lhv/lhv-tip.ts): shown once per process, so its presence depends on which call came first, not on the statement",
   },
 ];
+
+/**
+ * The internal links of the volatile anchors: within one answer every echo holds the anchor's value, which
+ * routes.ts (workflowLinkProblems) checks before the comparator ignores the anchor. Echo patterns are concrete
+ * (patternOf) paths; a source_documents entry is `…source_documents[]`. Mutation suite: renaming the anchor and
+ * every echo together must stay valid (with an empty difference when every member is exempt); changing or
+ * removing one member alone must fail validation.
+ */
+export interface ExemptionLink {
+  routes: readonly RouteId[];
+  anchor: string;
+  echoes: readonly string[];
+}
+
+const ACTION_ECHOES = (prefix: string, key: string) => [
+  `${prefix}workflow.recommended_next_action.args.${key}`,
+  `${prefix}workflow.available_actions[].args.${key}`,
+  `${prefix}workflow.approval_previews[].execute_args.${key}`,
+];
+const FILE_ECHOES = (prefix: string) => [...ACTION_ECHOES(prefix, "file_path"),
+  `${prefix}workflow.recommended_next_action.args.source_documents[]`, `${prefix}workflow.available_actions[].args.source_documents[]`];
+
+export const EXEMPTION_LINKS: readonly ExemptionLink[] = [
+  { routes: ["import_camt053", "import_wise_transactions"], anchor: "plan_handle", echoes: ACTION_ECHOES("", "plan_handle") },
+  { routes: ["reconcile_bank_transactions/dry_run_auto_confirm", "reconcile_bank_transactions/inter_account_dry_run"], anchor: "result.plan_handle",
+    echoes: ACTION_ECHOES("", "plan_handle") },
+  { routes: ["process_camt053/dry_run"], anchor: "result.plan_handle", echoes: ACTION_ECHOES("result.", "plan_handle") },
+  { routes: ["process_camt053/dry_run"], anchor: "delegated_args.file_path", echoes: FILE_ECHOES("result.") },
+  { routes: ["import_wise_transactions"], anchor: "source_file", echoes: FILE_ECHOES("") },
+];

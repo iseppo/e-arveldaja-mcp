@@ -14,6 +14,12 @@
  * route, mode, delegate, inner mode and detail must fail validation. The
  * route and evidence-source swaps also run through runEntry on a synthetic
  * corpus in each position (recording, capture, replay).
+ *
+ * Linked volatile values (exemptions.ts EXEMPTION_LINKS: the plan handle, the
+ * input file and their echoes in the workflow's next-call arguments): a mutant
+ * that changes or removes one member alone must fail validation, even though
+ * each member is exempt from comparison; renaming the anchor and every echo
+ * together must stay valid, with an empty difference when every member is exempt.
  */
 import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +28,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { lightyearFixtures } from "./__fixtures__/replay-lightyear-fixtures.js";
 import { camtSlimAnswers, presenterFixtures, toolRunFixtures, type RouteFixture } from "./__fixtures__/replay-route-fixtures.js";
 import { comparePayloads, exemptionsFor } from "../scripts/replay/compare.js";
+import { EXEMPTION_LINKS, type ExemptionLink } from "../scripts/replay/exemptions.js";
 import { normalizeDecisions } from "../scripts/replay/decisions.js";
 import { ROUTE_IDS, ROUTES, validateRoute, type ReplayRoute, type RouteId } from "../scripts/replay/routes.js";
 import { matchesPattern, patternOf } from "../scripts/replay/schema-walk.js";
@@ -174,6 +181,21 @@ function exemptTargets(route: ReplayRoute, mutant: Mutant, original: unknown): "
   return kinds.includes("leaf") ? "leaf" : "notice";
 }
 
+/** The paths of a link's anchor and echoes in `payload` that hold the anchor's value (the anchor first). */
+function linkMembers(link: ExemptionLink, payload: unknown): Path[] {
+  const anchorPath = link.anchor.split(".");
+  const value = getAt(payload, anchorPath);
+  if (typeof value !== "string") return [];
+  const members: Path[] = [anchorPath];
+  walk(payload, [], (leaf, path) => {
+    if (leaf === value && link.echoes.some(echo => matchesPattern(patternOf(path), echo))) members.push(path);
+  });
+  return members;
+}
+
+const isLinkMember = (link: ExemptionLink, path: Path) =>
+  patternOf(path) === link.anchor || link.echoes.some(echo => matchesPattern(patternOf(path), echo));
+
 const WRAPPER_MODES: Record<string, readonly string[]> = {
   process_camt053: ["parse", "dry_run", "execute"],
   reconcile_bank_transactions: ["suggest", "dry_run_auto_confirm", "execute_auto_confirm", "inter_account_dry_run", "execute_inter_account"],
@@ -201,7 +223,7 @@ function routeSwaps(route: ReplayRoute, payload: unknown, all: readonly RouteFix
 
 let fixtures: RouteFixture[] = [];
 let toolRuns: RouteFixture[] = [];
-const counts = new Map<RouteId, { mutants: number; invalid: number; differing: number; exempt: number; swaps: number }>();
+const counts = new Map<RouteId, { mutants: number; invalid: number; differing: number; exempt: number; swaps: number; renames: number }>();
 
 beforeAll(async () => {
   toolRuns = [...await toolRunFixtures(), ...await lightyearFixtures()];
@@ -211,7 +233,7 @@ beforeAll(async () => {
 afterAll(() => {
   const lines = ROUTE_IDS.map(id => {
     const c = counts.get(id);
-    return c ? `${id}: ${c.mutants} mutants (${c.invalid} invalid, ${c.differing} differing, ${c.exempt} exempt with empty diff), ${c.swaps} route swaps` : `${id}: not run`;
+    return c ? `${id}: ${c.mutants} mutants (${c.invalid} invalid, ${c.differing} differing, ${c.exempt} exempt with empty diff), ${c.swaps} route swaps, ${c.renames} consistent link renames` : `${id}: not run`;
   });
   console.info(`replay mutation suite\n  ${lines.join("\n  ")}`);
 });
@@ -223,15 +245,35 @@ describe("generated replay mutants", () => {
     const sampleAt = samples(own.map(fixture => fixture.payload));
     const survivors: string[] = [];
     const falseFailures: string[] = [];
-    const tally = { mutants: 0, invalid: 0, differing: 0, exempt: 0, swaps: 0 };
+    const tally = { mutants: 0, invalid: 0, differing: 0, exempt: 0, swaps: 0, renames: 0 };
     for (const fixture of own) {
       const base = validateRoute(route, fixture.payload);
       if (!base.ok) throw new Error(`${fixture.name}: base fixture fails its route: ${base.problems[0]}`);
+      const links = EXEMPTION_LINKS.filter(link => link.routes.includes(id)).map(link => ({ link, members: linkMembers(link, base.payload) }));
+      for (const { link, members } of links) {
+        if (members.length === 0) continue;
+        // Consistent rename: the anchor and every echo get the same new value.
+        tally.renames++;
+        const renamed = members.reduce<unknown>((payload, path) => setAt(payload, path, `${String(getAt(base.payload, path))}-renamed`), base.payload);
+        const valid = validateRoute(route, renamed);
+        const where = `${fixture.name}: consistent rename of ${link.anchor} (${members.length} members)`;
+        if (!valid.ok) falseFailures.push(`${where}: fails validation (${valid.problems[0]})`);
+        else if (members.every(path => exemptTargets(route, { op: "rename", targets: [path], payload: renamed }, base.payload))) {
+          const diff = comparePayloads(route, base.payload, valid.payload);
+          if (diff.length) falseFailures.push(`${where}: differs (${diff[0]})`);
+        }
+      }
       for (const mutant of mutants(base.payload, sampleAt)) {
         tally.mutants++;
         const where = `${fixture.name}: ${mutant.op} at ${mutant.targets.map(patternOf).join(" → ")}`;
         const valid = validateRoute(route, mutant.payload);
         const diff = valid.ok ? comparePayloads(route, base.payload, valid.payload) : null;
+        // One member of a linked group changed or removed alone (the group has another member here): the link fails.
+        if (links.some(({ link, members }) => members.length > 1 && mutant.targets.every(target => isLinkMember(link, target)))) {
+          tally.invalid++;
+          if (diff !== null) survivors.push(`${where}: breaks a link of ${mutant.targets.map(patternOf).join(", ")} but validates`);
+          continue;
+        }
         const exempt = exemptTargets(route, mutant, base.payload);
         if (exempt) {
           tally.exempt++;

@@ -468,30 +468,95 @@ const delegatedDryRun = (detail: boolean) => (payload: { delegated_args: Record<
     : [{ message: `delegated_args.detail is ${JSON.stringify(payload.delegated_args.detail ?? null)}, not "full"`, path: ["delegated_args", "detail"] }],
 ];
 
+// --- workflow echo links ------------------------------------------------------------
+//
+// The plan handle and the input file are exempt from comparison (exemptions.ts: per-process values), but within
+// one answer each echo is the producer's copy of its anchor (src/workflow-response.ts buildWorkflowEnvelope):
+// approval_previews[].execute_args carry the issued plan handle; available_actions open with one approve_tool_call
+// per preview whose args are that preview's execute_args (actionFromApprovalPreview); recommended_next_action is
+// available_actions[0] (else the done action); the next call's file_path and a review item's source_documents
+// name the file the answer read (delegated_args.file_path, Wise source_file). A missing or divergent echo fails.
+
+type LinkedWorkflow = {
+  approval_previews: Array<{ execute_tool: string; title: string; summary: string; execute_args: Record<string, unknown> }>;
+  available_actions: Array<Record<string, unknown> & { kind: string; args?: Record<string, unknown> }>;
+  recommended_next_action: Record<string, unknown> & { kind: string; args?: Record<string, unknown> };
+};
+
+/**
+ * Echo problems of one answer: `handle` / `file` are the anchors (file undefined: the route has no file link;
+ * null: it has one but the answer names no file, so no echo may name one), `at` the workflow's path.
+ */
+function workflowLinkProblems(workflow: LinkedWorkflow, handle: string | undefined, file: string | null | undefined, at: PropertyKey[]): Issue[] {
+  const out: Issue[] = [];
+  workflow.approval_previews.forEach((preview, index) => {
+    const path = [...at, "approval_previews", index, "execute_args", "plan_handle"];
+    if (preview.execute_args.plan_handle === undefined) out.push({ message: "an approval preview's execute_args lacks the plan handle", path });
+    else if (preview.execute_args.plan_handle !== handle) out.push({ message: "an approval preview's execute_args.plan_handle is not the issued plan_handle", path });
+    const action = workflow.available_actions[index];
+    const expected = { kind: "approve_tool_call", label: preview.title, tool: preview.execute_tool, args: preview.execute_args, why: preview.summary, approval_required: true };
+    if (action === undefined || canonicalJson(action) !== canonicalJson(expected)) {
+      out.push({ message: `available_actions[${index}] is not the approve action of approval_previews[${index}]`, path: [...at, "available_actions", index] });
+    }
+  });
+  const first = workflow.available_actions[0];
+  if (first !== undefined ? canonicalJson(workflow.recommended_next_action) !== canonicalJson(first) : workflow.recommended_next_action.kind !== "done") {
+    out.push({ message: "recommended_next_action is not available_actions[0] (or the done action)", path: [...at, "recommended_next_action"] });
+  }
+  const echoes: Array<[Record<string, unknown> | undefined, PropertyKey[]]> = [
+    ...workflow.approval_previews.map((preview, index): [Record<string, unknown>, PropertyKey[]] => [preview.execute_args, [...at, "approval_previews", index, "execute_args"]]),
+    ...workflow.available_actions.map((action, index): [Record<string, unknown> | undefined, PropertyKey[]] => [action.args, [...at, "available_actions", index, "args"]]),
+    [workflow.recommended_next_action.args, [...at, "recommended_next_action", "args"]],
+  ];
+  for (const [args, path] of echoes) {
+    if (args === undefined) continue;
+    if (args.plan_handle !== undefined && args.plan_handle !== handle) out.push({ message: "an echoed plan_handle is not the issued plan_handle", path: [...path, "plan_handle"] });
+    if (file === undefined) continue;
+    if (args.file_path !== undefined && args.file_path !== file) out.push({ message: "an echoed file_path is not the file this answer read", path: [...path, "file_path"] });
+    const documents = Array.isArray(args.source_documents) ? args.source_documents : [];
+    if (documents.some(document => document !== file)) out.push({ message: "a source_documents entry is not the file this answer read", path: [...path, "source_documents"] });
+  }
+  return out;
+}
+
+const workflowLinks = (where: "top" | "result", file?: (payload: Record<string, unknown>) => unknown) => (payload: unknown): Issue[] => {
+  const answer = payload as Record<string, unknown> & { result?: Record<string, unknown> };
+  const handleAt = where === "result" ? answer.result : answer;
+  const workflow = (answer.workflow ?? answer.result?.workflow) as LinkedWorkflow | undefined;
+  // A missing workflow is a schema issue of its own (zod runs refinements after non-fatal issues).
+  if (workflow?.approval_previews === undefined || workflow.available_actions === undefined || workflow.recommended_next_action === undefined) return [];
+  const at = answer.workflow !== undefined ? ["workflow"] : ["result", "workflow"];
+  const anchor = file === undefined ? undefined : file(answer);
+  return workflowLinkProblems(workflow, handleAt?.plan_handle as string | undefined, file === undefined ? undefined : typeof anchor === "string" ? anchor : null, at);
+};
+
 const processCamtRoute = refined(processCamt053PayloadSchema.extend({
   mode: z.literal("dry_run"),
   delegated_tool: z.literal("import_camt053"),
   result: camtProcessedInner,
-}), delegatedDryRun(true));
+}), payload => [...delegatedDryRun(true)(payload), ...workflowLinks("result", answer => (answer.delegated_args as { file_path?: unknown } | undefined)?.file_path)(payload)]);
 
 const reconExactRoute = refined(emptyArrayPaths(omitPaths(reconcileExactMatchWrapperSchema.extend({
   mode: z.literal("dry_run_auto_confirm"),
   delegated_tool: z.literal("auto_confirm_exact_matches"),
   result: exactInner,
-}), [...BLOCKED_WORKFLOW, ...RECON_SUGGEST_ONLY, ...RECON_WORKFLOW_IMPOSSIBLE]), RECON_WORKFLOW_EMPTY), delegatedDryRun(false));
+}), [...BLOCKED_WORKFLOW, ...RECON_SUGGEST_ONLY, ...RECON_WORKFLOW_IMPOSSIBLE]), RECON_WORKFLOW_EMPTY),
+payload => [...delegatedDryRun(false)(payload), ...workflowLinks("result")(payload)]);
 
 const reconInterRoute = refined(emptyArrayPaths(omitPaths(reconcileInterAccountWrapperSchema.extend({
   mode: z.literal("inter_account_dry_run"),
   delegated_tool: z.literal("reconcile_inter_account_transfers"),
   result: interInner,
-}), [...BLOCKED_WORKFLOW, ...RECON_SUGGEST_ONLY, ...RECON_WORKFLOW_IMPOSSIBLE]), RECON_WORKFLOW_EMPTY), delegatedDryRun(false));
+}), [...BLOCKED_WORKFLOW, ...RECON_SUGGEST_ONLY, ...RECON_WORKFLOW_IMPOSSIBLE]), RECON_WORKFLOW_EMPTY),
+payload => [...delegatedDryRun(false)(payload), ...workflowLinks("result")(payload)]);
 
 export const ROUTES: Readonly<Record<RouteId, ReplayRoute>> = {
   "process_camt053/dry_run": {
     id: "process_camt053/dry_run", tool: "process_camt053", wrapper: { mode: "dry_run", delegate: "import_camt053" }, detail: "full", inner: "camt", schema: processCamtRoute,
   },
-  import_camt053: { id: "import_camt053", tool: "import_camt053", detail: "full", inner: "camt", schema: camtInner },
-  import_wise_transactions: { id: "import_wise_transactions", tool: "import_wise_transactions", inner: "wise", schema: wiseInner },
+  import_camt053: { id: "import_camt053", tool: "import_camt053", detail: "full", inner: "camt", schema: refined(camtInner, workflowLinks("top")) },
+  import_wise_transactions: { id: "import_wise_transactions", tool: "import_wise_transactions", inner: "wise",
+    schema: refined(wiseInner, workflowLinks("top", answer => answer.source_file)) },
   "reconcile_bank_transactions/dry_run_auto_confirm": {
     id: "reconcile_bank_transactions/dry_run_auto_confirm", tool: "reconcile_bank_transactions",
     wrapper: { mode: "dry_run_auto_confirm", delegate: "auto_confirm_exact_matches" }, inner: "exact_match", schema: reconExactRoute,
