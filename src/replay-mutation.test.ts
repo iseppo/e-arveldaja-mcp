@@ -223,7 +223,7 @@ function routeSwaps(route: ReplayRoute, payload: unknown, all: readonly RouteFix
 
 let fixtures: RouteFixture[] = [];
 let toolRuns: RouteFixture[] = [];
-const counts = new Map<RouteId, { mutants: number; invalid: number; differing: number; exempt: number; swaps: number; renames: number }>();
+const counts = new Map<RouteId, { mutants: number; invalid: number; differing: number; exemptIdentical: number; exemptInvalid: number; swaps: number; renames: number }>();
 
 beforeAll(async () => {
   toolRuns = [...await toolRunFixtures(), ...await lightyearFixtures()];
@@ -233,7 +233,7 @@ beforeAll(async () => {
 afterAll(() => {
   const lines = ROUTE_IDS.map(id => {
     const c = counts.get(id);
-    return c ? `${id}: ${c.mutants} mutants (${c.invalid} invalid, ${c.differing} differing, ${c.exempt} exempt with empty diff), ${c.swaps} route swaps, ${c.renames} consistent link renames` : `${id}: not run`;
+    return c ? `${id}: ${c.mutants} mutants (${c.invalid} invalid, ${c.differing} differing, ${c.exemptIdentical} exempt with empty diff, ${c.exemptInvalid} exempt refused as invalid input), ${c.swaps} route swaps, ${c.renames} consistent link renames` : `${id}: not run`;
   });
   console.info(`replay mutation suite\n  ${lines.join("\n  ")}`);
 });
@@ -245,7 +245,7 @@ describe("generated replay mutants", () => {
     const sampleAt = samples(own.map(fixture => fixture.payload));
     const survivors: string[] = [];
     const falseFailures: string[] = [];
-    const tally = { mutants: 0, invalid: 0, differing: 0, exempt: 0, swaps: 0, renames: 0 };
+    const tally = { mutants: 0, invalid: 0, differing: 0, exemptIdentical: 0, exemptInvalid: 0, swaps: 0, renames: 0 };
     for (const fixture of own) {
       const base = validateRoute(route, fixture.payload);
       if (!base.ok) throw new Error(`${fixture.name}: base fixture fails its route: ${base.problems[0]}`);
@@ -276,7 +276,10 @@ describe("generated replay mutants", () => {
         }
         const exempt = exemptTargets(route, mutant, base.payload);
         if (exempt) {
-          tally.exempt++;
+          // An exempt mutant either replays identical (empty difference) or is refused as invalid input (a notice
+          // edit the schema still pins): counted apart, so neither total hides the other.
+          if (diff === null) tally.exemptInvalid++;
+          else tally.exemptIdentical++;
           if (diff !== null && diff.length) falseFailures.push(`${where}: exempt but differs (${diff[0]})`);
           if (diff === null && exempt === "leaf" && mutant.mustStayValid) falseFailures.push(`${where}: exempt but fails validation`);
           continue;
