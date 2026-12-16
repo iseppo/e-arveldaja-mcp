@@ -40,6 +40,8 @@ import { matchesPattern, patternOf } from "../scripts/replay/schema-walk.js";
 import { runEntry } from "../scripts/replay/run.js";
 import type { ReplaySession } from "../scripts/replay/session.js";
 import type { AcceptancePins } from "../scripts/replay/corpus.js";
+import { encodeStoreHandle, isCanonicalStoreHandle, STORE_HANDLE_BYTES } from "./handle-store-core.js";
+import { ExecutionPlanStore, PlanStoreError } from "./plan-store.js";
 
 type Path = Array<string | number>;
 type Mutant = {
@@ -219,23 +221,66 @@ function anchorArgs(id: RouteId, payload: unknown): Record<string, unknown> {
   return anchorsOf(id).some(anchor => FILE_ANCHORS.has(anchor) && typeof lookup(payload, anchor.split(".")) === "string") ? { file_path: "input:statement" } : {};
 }
 
+/** A canonical plan handle (the plan store's own encoding of 32 bytes) other than `handle`. */
+function freshHandle(handle: unknown): string {
+  for (const fill of [0xa5, 0x5a]) {
+    const fresh = encodeStoreHandle(new Uint8Array(STORE_HANDLE_BYTES).fill(fill))!;
+    if (fresh !== handle) return fresh;
+  }
+  throw new Error("no fresh handle");
+}
+
+const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/**
+ * Forms of a canonical handle that ExecutionPlanStore.consume rejects as plan_handle_invalid
+ * (isCanonicalStoreHandle false): one character short or long, a character outside base64url, leading or
+ * trailing whitespace, the whole handle a space, and non-canonical trailing bits (the 43rd character carries
+ * 4 data bits and 2 zero bits; flipping its lowest bit sets a pad bit, so it still decodes to 32 bytes).
+ */
+function malformedHandles(handle: string): Array<{ form: string; value: string }> {
+  const last = BASE64URL.indexOf(handle.at(-1)!);
+  return [
+    { form: "truncated by one character", value: handle.slice(0, -1) },
+    { form: "extended by one character", value: `${handle}A` },
+    { form: "a character outside base64url", value: `+${handle.slice(1)}` },
+    { form: "a leading space", value: ` ${handle}` },
+    { form: "a trailing space", value: `${handle} ` },
+    { form: "replaced by a single space", value: " " },
+    { form: "non-canonical trailing bits", value: `${handle.slice(0, -1)}${BASE64URL[last ^ 1]}` },
+  ];
+}
+
+/** The paths of an anchor and its echoes holding the anchor's value in `payload`. */
+function anchorMembers(id: RouteId, anchor: string, payload: unknown): Path[] {
+  const link = EXEMPTION_LINKS.find(entry => entry.routes.includes(id) && entry.anchor === anchor);
+  return link ? linkMembers(link, payload) : [anchor.split(".")];
+}
+
 /**
  * The anchor mutants of one answer: each anchor it holds removed, blanked, and blanked with every echo; a plan
- * anchor it lacks (a no-plan variant) added. Every one must fail validation.
+ * anchor it lacks (a no-plan variant) added; a plan handle replaced, together with every echo, by each form the
+ * plan store rejects (malformedHandles). Every one must fail validation.
  */
 function anchorMutants(id: RouteId, payload: unknown): Array<{ op: string; payload: unknown }> {
   const out: Array<{ op: string; payload: unknown }> = [];
   for (const anchor of anchorsOf(id)) {
     const path = anchor.split(".");
-    if (typeof lookup(payload, path) !== "string") {
-      if (!FILE_ANCHORS.has(anchor) && isObject(lookup(payload, path.slice(0, -1)))) out.push({ op: `${anchor} added to a no-plan answer`, payload: setAt(payload, path, "added-handle") });
+    const value = lookup(payload, path);
+    if (typeof value !== "string") {
+      if (!FILE_ANCHORS.has(anchor) && isObject(lookup(payload, path.slice(0, -1)))) {
+        out.push({ op: `${anchor} added to a no-plan answer`, payload: setAt(payload, path, freshHandle(undefined)) });
+      }
       continue;
     }
-    const link = EXEMPTION_LINKS.find(entry => entry.routes.includes(id) && entry.anchor === anchor);
-    const members = link ? linkMembers(link, payload) : [path];
+    const members = anchorMembers(id, anchor, payload);
     out.push({ op: `${anchor} removed`, payload: setAt(payload, path, DELETE) });
     out.push({ op: `${anchor} blanked`, payload: setAt(payload, path, "") });
     if (members.length > 1) out.push({ op: `${anchor} blanked with its ${members.length - 1} echoes`, payload: members.reduce<unknown>((next, member) => setAt(next, member, ""), payload) });
+    if (FILE_ANCHORS.has(anchor)) continue;
+    for (const { form, value: malformed } of malformedHandles(value)) {
+      out.push({ op: `${anchor} ${form} with its ${members.length - 1} echoes`, payload: members.reduce<unknown>((next, member) => setAt(next, member, malformed), payload) });
+    }
   }
   return out;
 }
@@ -298,7 +343,10 @@ describe("generated replay mutants", () => {
         if (members.length === 0) continue;
         // Consistent rename: the anchor and every echo get the same new value.
         tally.renames++;
-        const renamed = members.reduce<unknown>((payload, path) => setAt(payload, path, `${String(getAt(base.payload, path))}-renamed`), base.payload);
+        // A plan handle is renamed to a fresh canonical handle (the only kind the plan store accepts), a file path by suffix.
+        const anchorValue = getAt(base.payload, link.anchor.split("."));
+        const next = FILE_ANCHORS.has(link.anchor) ? `${String(anchorValue)}-renamed` : freshHandle(anchorValue);
+        const renamed = members.reduce<unknown>((payload, path) => setAt(payload, path, next), base.payload);
         const valid = validateRoute(route, renamed);
         const where = `${fixture.name}: consistent rename of ${link.anchor} (${members.length} members)`;
         if (!valid.ok) falseFailures.push(`${where}: fails validation (${valid.problems[0]})`);
@@ -313,6 +361,18 @@ describe("generated replay mutants", () => {
       for (const mutant of anchorMutants(id, base.payload)) {
         tally.anchors++;
         if (validateRoute(route, mutant.payload, args).ok) survivors.push(`${fixture.name}: ${mutant.op} still validates`);
+      }
+      // Positive control: each plan handle (with its echoes) renamed to a fresh canonical handle replays identical.
+      for (const anchor of anchorsOf(id).filter(item => !FILE_ANCHORS.has(item))) {
+        const value = lookup(base.payload, anchor.split("."));
+        if (typeof value !== "string") continue;
+        const members = anchorMembers(id, anchor, base.payload);
+        const fresh = freshHandle(value);
+        const renamed = members.reduce<unknown>((payload, path) => setAt(payload, path, fresh), base.payload);
+        const valid = validateRoute(route, renamed, args);
+        const where = `${fixture.name}: ${anchor} renamed to a fresh canonical handle`;
+        if (!valid.ok) falseFailures.push(`${where}: fails validation (${valid.problems[0]})`);
+        else if (comparePayloads(route, base.payload, valid.payload).length) falseFailures.push(`${where}: differs`);
       }
       for (const mutant of mutants(base.payload, sampleAt)) {
         tally.mutants++;
@@ -332,7 +392,13 @@ describe("generated replay mutants", () => {
           if (diff === null) tally.exemptInvalid++;
           else tally.exemptIdentical++;
           if (diff !== null && diff.length) falseFailures.push(`${where}: exempt but differs (${diff[0]})`);
-          if (diff === null && exempt === "leaf" && mutant.mustStayValid) falseFailures.push(`${where}: exempt but fails validation`);
+          // A plan-handle string edit stays valid only when it is still a canonical handle; any other must fail.
+          const handleEdit = mutant.targets.length === 1 && keyOf(mutant.targets[0]) === "plan_handle" && mutant.mustStayValid;
+          if (handleEdit) {
+            const canonical = isCanonicalStoreHandle(getAt(mutant.payload, mutant.targets[0]));
+            if (canonical && diff === null) falseFailures.push(`${where}: a canonical handle edit fails validation`);
+            if (!canonical && diff !== null) survivors.push(`${where}: a non-canonical plan handle validates`);
+          } else if (diff === null && exempt === "leaf" && mutant.mustStayValid) falseFailures.push(`${where}: exempt but fails validation`);
           continue;
         }
         if (diff === null) tally.invalid++;
@@ -351,6 +417,25 @@ describe("generated replay mutants", () => {
     // Every route has a plan-issuing fixture, so its anchor mutants exist.
     expect(tally.anchors).toBeGreaterThan(0);
   }, 300_000);
+
+  it("every generated malformed handle is one the plan store refuses as plan_handle_invalid; the rename handle is canonical", () => {
+    const store = new ExecutionPlanStore({ getActiveScope: () => { throw new Error("scope is read only after the handle check"); } });
+    const handles = new Set<string>();
+    for (const fixture of fixtures) {
+      walk(fixture.payload, [], (value, path) => { if (keyOf(path) === "plan_handle" && typeof value === "string") handles.add(value); });
+    }
+    expect(handles.size).toBeGreaterThan(0);
+    for (const handle of handles) {
+      expect(isCanonicalStoreHandle(handle), handle).toBe(true);
+      expect(isCanonicalStoreHandle(freshHandle(handle))).toBe(true);
+      expect(freshHandle(handle)).not.toBe(handle);
+      for (const { form, value } of malformedHandles(handle)) {
+        const refusal = (() => { try { store.consume(value, "replay"); } catch (error) { return error; } return undefined; })();
+        expect(refusal, `${handle}: ${form}`).toBeInstanceOf(PlanStoreError);
+        expect((refusal as PlanStoreError).code, `${handle}: ${form}`).toBe("plan_handle_invalid");
+      }
+    }
+  });
 
   it("the slim CAMT envelope (another detail) fails both CAMT routes", () => {
     const process = fixtures.find(fixture => fixture.route === "process_camt053/dry_run")!.payload as Record<string, unknown>;
