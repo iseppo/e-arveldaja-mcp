@@ -19,6 +19,10 @@ import { buildInterAccountPayload, renderExactMatchPayload } from "../banking/re
 import type { ExactConfirmDescriptor, InterAccountMatchResult } from "../banking/reconciliation/types.js";
 import type { DuplicatePostingSuspect } from "../bank-posting-duplicate-guard.js";
 import type { RouteId } from "../../scripts/replay/routes.js";
+import { encodeStoreHandle, STORE_HANDLE_BYTES } from "../handle-store-core.js";
+
+/** A synthetic plan handle in the plan store's canonical encoding (a replay route refuses any other form). */
+const SYNTHETIC_PLAN_HANDLE = encodeStoreHandle(new Uint8Array(STORE_HANDLE_BYTES).fill(0x3c))!;
 
 // SYNTHETIC base fixtures of the replay routes (scripts/replay/routes.ts):
 // real answers of the real tools against FakeRikLedger, decoded the way the
@@ -205,7 +209,7 @@ function camtRenderInputs(): Array<Parameters<typeof renderCamtImportPayload>[0]
     possibleDuplicates: [camtPossibleDuplicateRow(duplicate)],
     createdCount: 2, errorCount: 0,
     workflowArgs: { file_path: "/synthetic/statement.json", accounts_dimensions_id: 101, execute: false },
-    planHandle: "synthetic-plan-handle",
+    planHandle: SYNTHETIC_PLAN_HANDLE,
   };
   const check = { dimension_id: 101, statement_closing_balance: 907.5, balance_date: "2026-03-06", booked_balance: 900, unconfirmed_amount: 7.4,
     expected_balance: 907.4, difference: 0.1, within_tolerance: true, tolerance: 0.1, warnings: ["Synthetic warning."], notes: ["Check note."], pending_import_amount: 7.4 };
@@ -264,7 +268,7 @@ function wiseRenderData(source: FileInputSource, sourceIdentity: WiseSourceIdent
     ],
     alreadyJournalized: [{ row_index: 4, row_key: "row:4", wise_id: "OLD-2", date: "2026-03-01", booked_amount: 30, booked_currency: "EUR", source_direction: "OUT",
       ownership_basis: "operator_approved", existing_journal_id: 604, current_journal_state: {} }],
-    approvedCommandDigest: "e".repeat(64), planHandle: "synthetic-plan-handle", autoDetectedInterAccountDimId: 101, hasHintedRows: true,
+    approvedCommandDigest: "e".repeat(64), planHandle: SYNTHETIC_PLAN_HANDLE, autoDetectedInterAccountDimId: 101, hasHintedRows: true,
     interAccountResults: [], ownershipReviews: [review],
     invoiceFixCandidates: [{ ...invoice, proposed_correction: { gross_price: 11.11 }, result: "advisory" }, { ...invoice, wise_id: "CARD-2", result: "ambiguous_skipped" }],
     foreignInvoiceNotes: [{ row_index: 0, wise_id: "CARD-1", invoice_id: 902, invoice_number: "INV-10", invoice_currency: "USD", invoice_gross: 12, source_amount_eur: 11.11,
@@ -300,7 +304,7 @@ function exactPresenterAnswer(): unknown {
   };
   return wire(renderExactMatchPayload({
     mode: "DRY_RUN",
-    planHandle: "synthetic-plan-handle",
+    planHandle: SYNTHETIC_PLAN_HANDLE,
     projection: {
       totalUnconfirmed: 4, confirms: [confirm], skipped: [{ transaction_id: 1002, reason: "Below the confidence threshold." }],
       thirdPartyPayerReviews: [{ transaction_id: 1003, date: "2026-03-04", amount: 20, currency: "EUR", invoice_type: "purchase_invoice", invoice_id: 12, invoice_number: "OST-1",
@@ -335,7 +339,7 @@ function interPresenterAnswer(): unknown {
     confirmActions: [], mirrorDeleteActions: [{} as NonNullable<InterAccountMatchResult["mirrorDeleteActions"]>[number]],
     companyClientsId: null, normalizedArgs: {}, fingerprint: "f".repeat(64), warnings: ["No name-based own-origin evidence."],
   };
-  return wire(buildInterAccountPayload({ mode: "DRY_RUN", match, planHandle: "synthetic-plan-handle" }));
+  return wire(buildInterAccountPayload({ mode: "DRY_RUN", match, planHandle: SYNTHETIC_PLAN_HANDLE }));
 }
 
 /**

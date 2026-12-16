@@ -14,6 +14,7 @@ import { z } from "zod";
 import { CROSS_SOURCE_AMBIGUOUS } from "../../src/camt/day-reconciliation.js";
 import { CAMT_HELD_NEW_ROW_CODES } from "../../src/camt/projection.js";
 import { echoableSourcePath } from "../../src/file-input-snapshot.js";
+import { isCanonicalStoreHandle } from "../../src/handle-store-core.js";
 import {
   camtImportFullPayloadSchema,
   lightyearDistributionsPayloadSchema,
@@ -83,7 +84,8 @@ const equalCount = (label: string, count: number | undefined, listed: number, pa
 // src/wise/executor.ts).
 
 /**
- * Plan-handle presence: a plan-issuing dry run carries a non-empty plan_handle, a no-plan dry run carries none.
+ * Plan-handle presence: a plan-issuing dry run carries a canonical plan_handle (isCanonicalStoreHandle, the plan
+ * store's own check), a no-plan dry run carries none.
  * Whether a dry run issues a plan, per producer (registered tools only: mintPlanHandles:false is passed by
  * src/accounting-operations.ts and the inbox autopilot, never by a replay route):
  *  - CAMT (src/camt/operations.ts): issued iff projection.descriptors is non-empty, i.e. execution.results is;
@@ -92,7 +94,7 @@ const equalCount = (label: string, count: number | undefined, listed: number, pa
  *    answer has approved_command_digest; without one no plan;
  *  - exact match and inter-account (src/banking/reconciliation/executor.ts prepareExactConfirm, prepareInterAccount):
  *    always issued, also with no proposed confirmation or pair;
- *  - Lightyear: trade_run and distribution_run always (plan_handle: non-empty string); monthly_inspection and
+ *  - Lightyear: trade_run and distribution_run always (plan_handle: canonical handle); monthly_inspection and
  *    zero_bookable never (the key is omitted, so it is an unknown key there).
  */
 const planAnchor = (issued: (payload: never) => boolean) => (payload: unknown): Issue[] => {
@@ -100,11 +102,16 @@ const planAnchor = (issued: (payload: never) => boolean) => (payload: unknown): 
   if (!issued(payload as never)) {
     return handle === undefined ? [] : [{ message: "a dry run that issues no plan names a plan_handle", path: ["plan_handle"] }];
   }
-  return typeof handle === "string" && handle.length > 0 ? []
-    : [{ message: `a plan-issuing dry run has ${handle === undefined ? "no" : "an empty"} plan_handle`, path: ["plan_handle"] }];
+  if (isCanonicalStoreHandle(handle)) return [];
+  const what = handle === undefined ? "no" : handle === "" ? "an empty" : "a non-canonical";
+  return [{ message: `a plan-issuing dry run has ${what} plan_handle`, path: ["plan_handle"] }];
 };
-/** A non-empty plan handle (the Lightyear variants that always issue one). */
-const PLAN_HANDLE = z.string().min(1);
+/**
+ * A plan handle the executor would accept (the Lightyear variants that always issue one): the canonical encoding
+ * of 32 bytes, the same check ExecutionPlanStore.consume runs (src/handle-store-core.ts isCanonicalStoreHandle),
+ * so a truncated, padded, blank or non-canonical handle is refused before the comparator exempts its value.
+ */
+const PLAN_HANDLE = z.string().refine(isCanonicalStoreHandle, { message: "the plan_handle is not a canonical 32-byte handle" });
 
 /** An input-file anchor is absent (a no-file variant: inline content or a file_ref) or a non-empty path. */
 const fileAnchor = (read: (payload: Record<string, unknown>) => unknown, path: PropertyKey[]) => (payload: unknown): Issue[] => {
