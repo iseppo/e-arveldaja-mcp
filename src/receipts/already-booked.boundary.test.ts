@@ -94,22 +94,15 @@ describe("receipt attachment-check limits (EV3 constant boundaries)", () => {
     expect(await ownerRun(flipped, 20)).toBe("owner_purchase_check_unavailable");
   });
 
-  // Four same-gross invoices dated 0..3 days from the receipt; the receipt is attached to the `position`-th nearest.
-  const sameGrossRun = (module: AlreadyBooked, position: number) => withRulesDir(async () => {
-    const invoices = Array.from({ length: 4 }, (_, i) => purchase(830 + i, `OTHER-${830 + i}`, 124, `2026-03-${String(10 + i).padStart(2, "0")}`));
-    const outcome = await module.findAttachedInvoice(invoicesApi(invoices), invoices, sha256OfBase64(bytesOf(830 + position - 1)), undefined,
-      { backfill: true, budget: module.newAttachmentCheckBudget(), grossAndDate: { gross: 124, date: "2026-03-10" } });
-    return decision(outcome);
-  });
-
-  it("receipt_same_gross_candidates: a receipt attached to the 3rd nearest same-gross invoice is found, to the 4th it is held", async () => {
-    const probe = (position: number, expected: unknown) => ({
-      id: `attached to candidate ${position}`, offset: position - 3, group: "single" as const, expected,
-      run: (module: AlreadyBooked) => sameGrossRun(module, position),
+  // Astra A6: no per-file candidate cap. Four same-gross invoices dated 0..3 days from the receipt: whichever carries
+  // the receipt, every one is examined within the run budget.
+  it.each([1, 2, 3, 4])("every same-gross invoice is examined: a receipt attached to the %i. nearest is found", async position => {
+    const outcome = await withRulesDir(async () => {
+      const invoices = Array.from({ length: 4 }, (_, i) => purchase(830 + i, `OTHER-${830 + i}`, 124, `2026-03-${String(10 + i).padStart(2, "0")}`));
+      const alreadyBooked: AlreadyBooked = await import("./already-booked.js");
+      return decision(await alreadyBooked.findAttachedInvoice(invoicesApi(invoices), invoices, sha256OfBase64(bytesOf(830 + position - 1)), undefined,
+        { backfill: true, budget: alreadyBooked.newAttachmentCheckBudget(), grossAndDate: { gross: 124, date: "2026-03-10" } }));
     });
-    const reach = await assertConstantBoundary("receipt_same_gross_candidates", [
-      probe(3, { kind: "attached", invoices: [832] }), probe(4, { kind: "incomplete", invoices: [833] }),
-    ]);
-    expect(reach.pairs).toEqual([{ side: "pointwise", group: "single", inside: "attached to candidate 3", outside: "attached to candidate 4" }]);
+    expect(outcome).toEqual({ kind: "attached", invoices: [830 + position - 1] });
   });
 });

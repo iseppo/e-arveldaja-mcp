@@ -2980,6 +2980,10 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     ...Object.fromEntries(["b", "x"].flatMap(prefix => Array.from({ length: 20 }, (_, i) =>
       [`${prefix}${String(i).padStart(2, "0")}.pdf`, { invoice_number: `INV-${prefix}${i}`, total_gross: 100 + i, description: "A-service" }]))),
   };
+  // Astra A4: "p1-" / "p2-" copies of the B and D files, so a test can put either first in the (name-sorted) scan.
+  for (const prefix of ["p1-", "p2-"]) {
+    for (const base of ["b70s.pdf", "b70.pdf", "b71.pdf", "d.pdf", "d72.pdf"]) FIELDS[`${prefix}${base}`] = FIELDS[base]!;
+  }
   type Existing = { id: number; clients_id: number; number: string; create_date: string; gross_price: number; cl_currencies_id?: string; status: string; is_deleted: boolean; base_document_files_id: number | null };
   const invoice801 = (): Existing => ({ id: 801, clients_id: 7, number: "INV-A", create_date: "2026-03-20", gross_price: 50, status: "CONFIRMED", is_deleted: false, base_document_files_id: 9801 });
   const invoice802 = (): Existing => ({ id: 802, clients_id: 7, number: "INV-B", create_date: "2026-03-20", gross_price: 60, cl_currencies_id: "EUR", status: "CONFIRMED", is_deleted: false, base_document_files_id: null });
@@ -3388,15 +3392,16 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
       expect(spies.createAndSetTotals.mock.calls.map(call => (call[0] as { number: string }).number)).toEqual(["INV-D"]);
     });
 
-    it.each(["create", "create_and_confirm"] as const)("candidate cap: 821 as the 4th same-gross candidate → held in preview and execute, zero creates (%s)", async mode => {
+    it.each(["create", "create_and_confirm"] as const)("no candidate cap (Astra A6): 821 as the 4th same-gross candidate is examined → already attached in preview and execute, zero creates (%s)", async mode => {
       primeFolder(["d.pdf"]);
-      const { api, spies } = apiWith(
+      const { api, spies, getDocument } = apiWith(
         [sameGross(830, "2026-03-20"), sameGross(831, "2026-03-21"), sameGross(832, "2026-03-22"), invoice821("2026-03-23")],
         id => id === 821 ? bytesOf("d.pdf") : `other ${id}`);
       const { dry, executed } = await dryThenExecute(api, mode);
       for (const results of [dry.results, executed.results]) {
-        expect(results[0]).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+        expect(results[0]).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
       }
+      expect(getDocument).toHaveBeenCalledWith(821);
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
       expect(spies.uploadDocument).not.toHaveBeenCalled();
       expect(spies.confirmWithTotals).not.toHaveBeenCalled();
@@ -3521,11 +3526,11 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
         expect(spies.createAndSetTotals).not.toHaveBeenCalled();
       });
 
-      it.each(["create", "create_and_confirm"] as const)("the backfill cannot cover the candidates → held naming the unreadable store, zero writes (%s)", async mode => {
+      it.each(["create", "create_and_confirm"] as const)("the backfill cannot cover the candidates (821's download fails) → held naming the unreadable store, zero writes (%s)", async mode => {
         primeFolder(["d.pdf"]);
         const { api, spies } = apiWith(
           [sameGross(830, "2026-03-20"), sameGross(831, "2026-03-21"), sameGross(832, "2026-03-22"), invoice821("2026-03-23")],
-          id => `other ${id}`);
+          id => id === 821 ? undefined : `other ${id}`);
         const { dry, executed } = await dryThenExecute(api, mode);
         for (const results of [dry.results, executed.results]) {
           expect(results[0]).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
@@ -3560,31 +3565,32 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
         expect(spies.confirmWithTotals).not.toHaveBeenCalled();
       };
 
-      it.each(["create", "create_and_confirm"] as const)("a7.pdf held on 821 (4th candidate); d.pdf is checked against 821 → already attached, zero writes (%s)", async mode => {
+      it.each(["create", "create_and_confirm"] as const)("a7.pdf examines all four candidates (no cap, Astra A6); d.pdf is recognized on 821, a7.pdf (other bytes) is created once (%s)", async mode => {
         primeFolder(["a7.pdf", "d.pdf"]);
-        const { api, spies } = apiWith([other83x(830), other83x(831), other83x(832), auto821()], bytes);
+        const { api, spies, getDocument } = apiWith([other83x(830), other83x(831), other83x(832), auto821()], bytes);
         const { dry, executed } = await dryThenExecute(api, mode);
         for (const results of [dry.results, executed.results]) {
-          expect(resultOf(results, "a7.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
-          expect(resultOf(results, "a7.pdf").supplier_resolution?.client?.id).toBe(7);
           expect(resultOf(results, "d.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
         }
-        expectNoWrites(spies);
+        expect(resultOf(dry.results, "a7.pdf").status).toBe("dry_run_preview");
+        expect(resultOf(executed.results, "a7.pdf").status).toBe("created");
+        expect(getDocument).toHaveBeenCalledWith(821);
+        expect(spies.createAndSetTotals.mock.calls.map(call => (call[0] as { number: string }).number)).toEqual(["INV-A"]);
+        expect(spies.uploadDocument.mock.calls.map(call => createHash("sha256").update(Buffer.from(call[2] as string, "base64")).digest("hex")))
+          .toEqual([sha(bytesOf("a7.pdf"))]);
       });
 
-      it.each(["create", "create_and_confirm"] as const)("830–832 first, d.pdf read before z7.pdf: d.pdf is held on 821 after z7.pdf leaves it unexamined, zero writes (%s)", async mode => {
+      it.each(["create", "create_and_confirm"] as const)("830–832 first, d.pdf read before z7.pdf: d.pdf's own table holds numbered 821 of another supplier (a cent off) → already attached; z7.pdf created once (%s)", async mode => {
         primeFolder(["d.pdf", "z7.pdf"]);
-        // 821 under another supplier and a real number: d.pdf (a cent off) does not examine it by itself
-        // (an AUTO number would make it d.pdf's own candidate, Astra EV5 #2), so only z7.pdf's limit decides.
+        // 821 under another supplier and a real number: within EUR 0.02 of d.pdf, so in d.pdf's own table (Astra A4).
         const numbered821: Existing = { ...auto821(), clients_id: 9, number: "other-821" };
         const { api, spies } = apiWith([other83x(830), other83x(831), other83x(832), numbered821], bytes);
         const { dry, executed } = await dryThenExecute(api, mode);
         for (const results of [dry.results, executed.results]) {
-          expect(resultOf(results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
-          expect(resultOf(results, "z7.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+          expect(resultOf(results, "d.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
         }
-        expect(resultOf(dry.results, "d.pdf").notes).toEqual(expect.arrayContaining([expect.stringContaining("attachment_check_incomplete")]));
-        expectNoWrites(spies);
+        expect(resultOf(executed.results, "z7.pdf").status).toBe("created");
+        expect(spies.createAndSetTotals.mock.calls.map(call => (call[0] as { number: string }).number)).toEqual(["INV-A"]);
       });
 
       it.each([["a7.pdf", "d.pdf"], ["d.pdf", "z7.pdf"]])("only 821, its download fails: %s and %s are both held on 821, zero writes", async (first, second) => {
@@ -3602,9 +3608,9 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
 
       it("a held file still counts as a sibling: d.pdf (same supplier, a cent apart, another number) is held with a7.pdf's invoice ids", async () => {
         primeFolder(["a7.pdf", "d.pdf"]);
-        // 821 is not d.pdf's attachment here, and only a7.pdf's limit leaves it unexamined: 821 is examined for d.pdf
-        // (other bytes), so only the sibling rule can hold d.pdf.
-        const { api, spies } = apiWith([other83x(830), other83x(831), other83x(832), auto821()], id => `other ${id}`);
+        // 821 at EUR 70.03 is in a7.pdf's table (two cents) but not d.pdf's (three): its download fails, so a7.pdf is
+        // held on it and only the sibling rule can hold d.pdf.
+        const { api, spies } = apiWith([auto821(70.03)], () => undefined);
         const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
         for (const results of [dry.results, executed.results]) {
           expect(resultOf(results, "a7.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
@@ -3614,15 +3620,15 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
         expectNoWrites(spies);
       });
 
-      it("control: 821 first among the candidates → d.pdf already attached, a7.pdf held on 832, zero writes", async () => {
+      it("list order does not decide: 821 first among the candidates → the same outcome (d.pdf already attached, a7.pdf created once)", async () => {
         primeFolder(["a7.pdf", "d.pdf"]);
         const { api, spies } = apiWith([auto821(), other83x(830), other83x(831), other83x(832)], bytes);
         const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
         for (const results of [dry.results, executed.results]) {
-          expect(resultOf(results, "a7.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [832] });
           expect(resultOf(results, "d.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
         }
-        expectNoWrites(spies);
+        expect(resultOf(executed.results, "a7.pdf").status).toBe("created");
+        expect(spies.createAndSetTotals.mock.calls.map(call => (call[0] as { number: string }).number)).toEqual(["INV-A"]);
       });
 
       it("control: 821 at EUR 70 → a7.pdf is created and confirmed, d.pdf recognized as already attached", async () => {
@@ -3915,11 +3921,23 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
           expectNoWrites(spies);
         });
 
-        it.each(["create", "create_and_confirm"] as const)("same client, both AUTO: b71.pdf matches 822 (EUR 70.02, listed first) before 821 (EUR 70.03); d.pdf is held on 821 as b71.pdf's sibling, zero writes (%s)", async mode => {
+        it.each(["create", "create_and_confirm"] as const)("same client, both AUTO: b71.pdf matches 822 (EUR 70.02, listed first) and still finishes its table with 821 (EUR 70.03) → d.pdf already attached to 821, zero writes (%s)", async mode => {
           primeFolder(["b71.pdf", "d.pdf"]);
           const auto821b: Existing = { ...auto822(70.03), id: 821, number: "AUTO-TX-42", base_document_files_id: 9821 };
           const { api, spies } = apiWith([auto822(70.02), auto821b], bytesFor("b71.pdf"));
           const { dry, executed } = await dryThenExecute(api, mode);
+          for (const results of [dry.results, executed.results]) {
+            expect(resultOf(results, "b71.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 822 } });
+            expect(resultOf(results, "d.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
+          }
+          expectNoWrites(spies);
+        });
+
+        it("same client, both AUTO, 821's download fails: b71.pdf stays matched to 822, d.pdf is held naming 821 as b71.pdf's unexamined sibling candidate, zero writes", async () => {
+          primeFolder(["b71.pdf", "d.pdf"]);
+          const auto821b: Existing = { ...auto822(70.03), id: 821, number: "AUTO-TX-42", base_document_files_id: 9821 };
+          const { api, spies } = apiWith([auto822(70.02), auto821b], id => id === 821 ? undefined : bytesFor("b71.pdf")(id));
+          const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
           for (const results of [dry.results, executed.results]) {
             expect(resultOf(results, "b71.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 822 } });
             expect(resultOf(results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
@@ -3952,6 +3970,163 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
           expect(spies.createAndSetTotals.mock.calls.map(call => (call[0] as { number: string }).number)).toEqual(["INV-D"]);
           expect(spies.uploadDocument).toHaveBeenCalledTimes(1);
           expect(spies.confirmWithTotals).toHaveBeenCalledTimes(1);
+        });
+      });
+      describe("Astra A4/A6: every file has its own candidate table; one file's match never clears another's", () => {
+        // 821: the D file's bytes under a real number on another client record; 822: the B file's bytes, supplier 7, AUTO number.
+        const numbered821 = (gross: number): Existing => ({
+          id: 821, clients_id: 8, number: "March-2026", create_date: "2026-03-20", gross_price: gross, status: "CONFIRMED", is_deleted: false, base_document_files_id: 9821,
+        });
+        const auto822 = (gross = 70.01): Existing => ({
+          id: 822, clients_id: 7, number: "AUTO-TX-43", create_date: "2026-03-20", gross_price: gross, status: "CONFIRMED", is_deleted: false, base_document_files_id: 9822,
+        });
+        // Astra A6: attached USD 70 invoices of clients 8–11 the same day, other numbers and bytes.
+        const usd83x = (id: number): Existing => ({ ...sameGross(id, "2026-03-20"), clients_id: 8 + id - 830, cl_currencies_id: "USD" });
+        const distractors = () => [830, 831, 832, 833].map(id => sameGross(id, "2026-03-20"));
+        type Order = "B first" | "D first";
+        const FILE_ORDERS: Order[] = ["B first", "D first"];
+        /** The B and D file names, B or D first in the scan. */
+        const filesOf = (order: Order, b: string, d: string) => order === "B first"
+          ? { b: `p1-${b}`, d: `p2-${d}` } : { b: `p2-${b}`, d: `p1-${d}` };
+        const digestOf = (contents: string) => createHash("sha256").update(Buffer.from(contents, "base64")).digest("hex");
+
+        /** Dry run, then execute with the returned manifest and handle; downloads of the dry run alone are kept apart. */
+        async function run(names: string[], ledger: Existing[], bytes: (id: number) => string | undefined,
+          mode: "create" | "create_and_confirm" = "create_and_confirm") {
+          // Every run starts without recorded digests (an earlier run's upload would be a hint here).
+          receiptAttachmentDigestStore.remove((receiptAttachmentDigestStore.read() ?? []).map(record => `${record.sha256}:${record.entity_id}`));
+          primeFolder([...names].sort());
+          const { api, spies, getDocument } = apiWith(ledger, bytes);
+          const { ops } = makeOperationsWithContext(api);
+          const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+          if (!dry.ok) throw new Error("dry run failed");
+          const dryDownloads = getDocument.mock.calls.map(call => call[0] as number).sort((a, b) => a - b);
+          const executed = await ops.runBatch({ ...baseRun, executionMode: mode, dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles![mode] });
+          if (!executed.ok) throw new Error(`execute failed: ${executed.error.code}`);
+          // Writes by logical file (the p1-/p2- prefix only orders the scan).
+          const logical = new Map(names.map(name => [sha(bytesOf(name)), name.replace(/^p[12]-/, "")]));
+          const uploads = spies.uploadDocument.mock.calls.map(call => digestOf(call[2] as string));
+          return {
+            dry: dry.value.results, executed: executed.value.results, dryDownloads, spies, uploads,
+            effects: {
+              creates: spies.createAndSetTotals.mock.calls.map(call => (call[0] as { number: string }).number).sort(),
+              uploads: uploads.map(digest => logical.get(digest) ?? `unknown ${digest}`).sort(),
+              confirms: spies.confirmWithTotals.mock.calls.length,
+            },
+          };
+        }
+        const NO_WRITES = { creates: [], uploads: [], confirms: 0 };
+
+        it.each(FILE_ORDERS.flatMap(order => [["821 listed first", order], ["822 listed first", order]] as const))(
+          "the A4 'switch' run (%s, %s): b70s.pdf is on 822, d72.pdf on 821 (one cent off it, three off b70s.pdf) → both already attached, zero writes, each invoice downloaded once",
+          async (listOrder, fileOrder) => {
+            const { b, d } = filesOf(fileOrder, "b70s.pdf", "d72.pdf");
+            const ledger = listOrder === "821 listed first" ? [numbered821(70.03), auto822()] : [auto822(), numbered821(70.03)];
+            const outcome = await run([b, d], ledger, id => id === 821 ? bytesOf(d) : id === 822 ? bytesOf(b) : `other ${id}`);
+            for (const results of [outcome.dry, outcome.executed]) {
+              expect(resultOf(results, b)).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 822 } });
+              expect(resultOf(results, d)).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
+            }
+            expect(outcome.effects).toEqual(NO_WRITES);
+            expect(outcome.dryDownloads).toEqual([821, 822]);
+          });
+
+        // 821 from EUR 70 to 70.04 is within two cents of d72.pdf (EUR 70.02); with and without the 830–833 distractors.
+        it.each([70, 70.01, 70.02, 70.03, 70.04].flatMap(gross => [false, true].map(withDistractors => [gross, withDistractors] as const)))(
+          "gross sweep: 821 at EUR %s (distractors 830–833: %s) → d72.pdf already attached to 821 in every file and list order, zero writes",
+          async (gross821, withDistractors) => {
+            for (const fileOrder of FILE_ORDERS) {
+              const { b, d } = filesOf(fileOrder, "b70s.pdf", "d72.pdf");
+              const ledger = [numbered821(gross821), auto822(), ...(withDistractors ? distractors() : [])];
+              for (const list of [ledger, [...ledger].reverse()]) {
+                const outcome = await run([b, d], list, id => id === 821 ? bytesOf(d) : id === 822 ? bytesOf(b) : `other ${id}`);
+                for (const results of [outcome.dry, outcome.executed]) {
+                  expect(resultOf(results, b)).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 822 } });
+                  expect(resultOf(results, d)).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
+                }
+                expect(outcome.effects).toEqual(NO_WRITES);
+                expect(new Set(outcome.dryDownloads).size).toBe(outcome.dryDownloads.length); // one download per invoice
+              }
+            }
+          });
+
+        // Invariant: the set of creates, uploads and confirms never depends on the file order or the invoice list order.
+        const SCENARIOS = {
+          "A4 switch (821 carries d72.pdf)": { b: "b70s.pdf", d: "d72.pdf", ledger: () => [numbered821(70.03), auto822(), ...distractors()], d821: "d" as const, expected: NO_WRITES },
+          "EV5B residual (b70.pdf without a suggestion)": { b: "b70.pdf", d: "d72.pdf", ledger: () => [numbered821(70.03), auto822()], d821: "d" as const, expected: NO_WRITES },
+          "EV5B same client, both AUTO (821 three cents from d.pdf)": {
+            b: "b71.pdf", d: "d.pdf", ledger: () => [{ ...auto822(70.03), id: 821, number: "AUTO-TX-42", base_document_files_id: 9821 }, auto822(70.02)],
+            d821: "d" as const, expected: NO_WRITES,
+          },
+          "821 read fails → d72.pdf held": { b: "b70s.pdf", d: "d72.pdf", ledger: () => [numbered821(70.03), auto822()], d821: "fail" as const, expected: NO_WRITES },
+          "control: 821 carries other bytes → d72.pdf created once": {
+            b: "b70s.pdf", d: "d72.pdf", ledger: () => [numbered821(70.03), auto822(), ...distractors()], d821: "other" as const,
+            expected: { creates: ["INV-D"], uploads: ["d72.pdf"], confirms: 1 },
+          },
+        };
+        it.each(Object.keys(SCENARIOS) as Array<keyof typeof SCENARIOS>)("invariant over file × list order: %s", async name => {
+          const scenario = SCENARIOS[name];
+          for (const fileOrder of FILE_ORDERS) {
+            const { b, d } = filesOf(fileOrder, scenario.b, scenario.d);
+            const bytes = (id: number) => id === 822 ? bytesOf(b)
+              : id === 821 ? (scenario.d821 === "d" ? bytesOf(d) : scenario.d821 === "fail" ? undefined : "other 821") : `other ${id}`;
+            for (const list of [scenario.ledger(), scenario.ledger().reverse()]) {
+              const outcome = await run([b, d], list, bytes);
+              expect(outcome.effects).toEqual(scenario.expected);
+              expect(resultOf(outcome.executed, b)).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 822 } });
+              if (scenario.d821 === "fail") {
+                for (const results of [outcome.dry, outcome.executed]) {
+                  expect(resultOf(results, d)).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+                }
+              }
+              if (scenario.expected.uploads.length > 0) expect(outcome.uploads).toEqual([sha(bytesOf(d))]);
+            }
+          }
+        });
+
+        // Invariant: an already-attached sibling never turns the D file's hold into a create (nor its match into one).
+        it.each([
+          ...(["d", "fail", "other"] as const).flatMap(d821 => [70.01, 70.03].map(gross => [d821, gross] as const)),
+        ])("adding b70s.pdf (on 822) to d72.pdf alone never adds a create: 821 %s at EUR %s", async (d821, gross821) => {
+          const effectsOf = async (names: string[]) => {
+            const d = names.find(name => name.includes("d72"))!;
+            const b = names.find(name => name.includes("b70s"));
+            const outcome = await run(names, [numbered821(gross821), auto822()],
+              id => id === 822 ? bytesOf(b ?? "b70s.pdf") : id === 821 ? (d821 === "d" ? bytesOf(d) : d821 === "fail" ? undefined : "other 821") : `other ${id}`);
+            return outcome.effects.creates;
+          };
+          const alone = await effectsOf(["p1-d72.pdf"]);
+          expect(alone).toEqual(d821 === "other" ? ["INV-D"] : []);
+          for (const fileOrder of FILE_ORDERS) {
+            const { b, d } = filesOf(fileOrder, "b70s.pdf", "d72.pdf");
+            const withSibling = await effectsOf([b, d]);
+            expect(withSibling.filter(number => !alone.includes(number))).toEqual([]);
+          }
+        });
+
+        it.each([["many", 4], ["three", 3]] as const)("A6 '%s': d.pdf and %i attached USD 70 invoices of other clients, all other bytes → every one downloaded, d.pdf created and confirmed once", async (_label, count) => {
+          const ids = Array.from({ length: count }, (_, i) => 830 + i);
+          const outcome = await run(["d.pdf"], ids.map(usd83x), id => `other ${id}`);
+          expect(resultOf(outcome.dry, "d.pdf").status).toBe("dry_run_preview");
+          expect(resultOf(outcome.executed, "d.pdf").status).toBe("created");
+          expect(outcome.dryDownloads).toEqual(ids);
+          expect(outcome.effects).toEqual({ creates: ["INV-D"], uploads: ["d.pdf"], confirms: 1 });
+          expect(outcome.uploads).toEqual([sha(bytesOf("d.pdf"))]);
+        });
+
+        it.each([[20, "created"], [21, "needs_review"]] as const)("A6: one file spends the whole run budget on its own table: %i nearby invoices → %s", async (count, status) => {
+          const ids = Array.from({ length: count }, (_, i) => 840 + i);
+          const outcome = await run(["d.pdf"], ids.map(id => sameGross(id, "2026-03-20")), id => `other ${id}`);
+          expect(resultOf(outcome.executed, "d.pdf").status).toBe(status);
+          expect(outcome.dryDownloads).toEqual(ids.slice(0, 20));
+          if (status === "needs_review") {
+            for (const results of [outcome.dry, outcome.executed]) {
+              expect(resultOf(results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [860] });
+            }
+            expect(outcome.effects).toEqual(NO_WRITES);
+          } else {
+            expect(outcome.uploads).toEqual([sha(bytesOf("d.pdf"))]);
+          }
         });
       });
     });

@@ -144,7 +144,7 @@ export const EVIDENCE_POLICIES = {
   },
   receipt_same_gross: {
     value: 7, unit: "calendar_days",
-    question: "How far from a receipt's date may an invoice with an attachment and the same gross be and still be checked as already booked?",
+    question: "How far from a receipt's date may an invoice with an attachment and a gross within EUR 0.02 be and still be checked as already booked?",
   },
   receipt_attachment_priority: {
     value: 7, unit: "calendar_days",
