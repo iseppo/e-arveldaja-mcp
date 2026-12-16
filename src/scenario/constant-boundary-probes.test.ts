@@ -252,9 +252,11 @@ describe("S8 constant boundary registry", () => {
 
   it.each(boundaries)("%s: its site occurs once, its value is the constant's, and its harness runs it", (name, boundary) => {
     expect(sourceOf(boundary.module).split(boundary.site)).toHaveLength(2);
-    const definition = new RegExp(`^(?:export )?const ${boundary.constant} = ([\\d._e-]+);`, "m");
+    // A literal, or a product of literals (`7 * 86_400_000`).
+    const definition = new RegExp(`^(?:export )?const ${boundary.constant} = ([\\d._e-]+(?: \\* [\\d._e-]+)*);`, "m");
     const defined = definition.exec(sourceOf(boundary.definedIn ?? boundary.module))?.[1];
-    expect(Number(defined?.replace(/_/g, "")), `${boundary.constant} is not defined as ${boundary.value}`).toBe(boundary.value);
+    const literal = defined?.split(" * ").reduce((product, factor) => product * Number(factor.replace(/_/g, "")), 1);
+    expect(literal, `${boundary.constant} is not defined as ${boundary.value}`).toBe(boundary.value);
     expect(sourceOf(boundary.harness)).toContain(`assertConstantBoundary("${name}"`);
     if (boundary.sides.length < 2 || boundary.groups.length < 2) expect(boundary.scope?.length ?? 0, `${name} needs a scope reason`).toBeGreaterThan(40);
     // The rewritten copies differ from the module only at the site (imports aside).
@@ -269,6 +271,8 @@ describe("S8 constant boundary registry", () => {
   // prose quoting the value (only inside a template interpolation, no comparison on the line), or a read
   // listed below with the reason it decides nothing; a new comparison must be registered.
   const NOT_A_DECISION: Record<string, string> = {
+    "ref-number.ts: value: trimmed.slice(0, REF_NUMBER_MAX_LENGTH),":
+      "the length a cut reference keeps; whether the reference is cut at all is the registered comparison two lines above (ref_number_wire_cap)",
     "banking/reconciliation/executor.ts: confidence: SPLIT_SUGGESTION_CONFIDENCE,":
       "the score reported on the split suggestion; whether the split is suggested is the registered comparison with the caller's min_confidence (split_suggestion_confidence)",
     "tools/receipt-inbox-booking.ts: } else if (matchedCandidate && !crossCurrencyMatch && !bankLinkApproved && matchedCandidate.confidence >= EXACT_MATCH_THRESHOLD) {":

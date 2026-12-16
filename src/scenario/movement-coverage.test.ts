@@ -28,6 +28,8 @@ const EXEMPT: Record<string, string> = {
     "EV3 constant boundaries (receipt match confidences 70/90): each probe returns whether one receipt is linked, against a vi.fn API with a mocked scorer; the one movement is the probe input, not a statement run",
   "threshold-probes-reconciliation.test.ts":
     "EV3 constant boundaries (suggest/exact/split/one-sided confidences): each probe returns one projection's or one planned row's confirm decision, against a vi.fn API with a mocked scorer; no statement is imported",
+  "threshold-probes-references.test.ts":
+    "EV3 I2/I3 constant boundaries (bank reference cap, EMTA freshness): each probe returns one function's decision (an instruction id, a cross-source outcome, a VAT status); the executor-level €500 tie is stated per movement in tools/bank-reconciliation.test.ts",
 };
 
 const dir = new URL("./", import.meta.url);

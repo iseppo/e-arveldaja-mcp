@@ -16,6 +16,8 @@ import { getComparableBaseInvoiceAmount } from "../banking/reconciliation/invoic
 import { runWithToolProfile } from "../tool-profile.js";
 import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import { canonicalRefNumber } from "../ref-number.js";
+import { weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 
 /**
  * Re-sign a fixture's CAMT marker with a real checksum. Reconciliation excludes
@@ -5891,6 +5893,32 @@ describe("reconcile_inter_account_transfers: LHV InstrId ↔ Wise reference suff
     expect(payload.matched_pairs).toBe(1);
     expect(payload.pairs[0]).toMatchObject({ outgoing_transaction_id: 1, incoming_transaction_id: 12 });
   });
+
+  // Astra EV3 I2: the €500 tie at the storage cap. A reference shorter than the cap is whole; at or above
+  // it the stored value may be cut and names the id only through the full reference woven into the description.
+  for (const length of [19, 20, 21]) {
+    const full = `${"A".repeat(length - 3)}/68`;
+    it(`a ${length}-character reference without the woven full reference ${length < 20 ? "confirms the pair and deletes the mirror" : "holds the tie"}`, async () => {
+      const { handler, api } = setupInterAccountTool({ transactions: [lhvOut(1, "68"), wiseIn(11, "OTHER/69"), wiseIn(12, full)], bankAccounts: accounts, companyName: company });
+      const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+      if (length < 20) {
+        expect(api.transactions.delete.mock.calls).toEqual([[12]]);
+      } else {
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(done.ambiguous_pairs.length).toBeGreaterThan(0);
+      }
+    });
+
+    it(`a ${length}-character reference stored through the write boundary (cut and woven past the cap) confirms the pair`, async () => {
+      const stored = canonicalRefNumber(full);
+      const tx = wiseIn(12, stored.value!);
+      const woven = { ...tx, description: weaveFullRefIntoDescription(tx.description, full) };
+      const { handler, api } = setupInterAccountTool({ transactions: [lhvOut(1, "68"), wiseIn(11, "OTHER/69"), woven], bankAccounts: accounts, companyName: company });
+      await executeInterAccount(handler);
+      expect(api.transactions.delete.mock.calls).toEqual([[12]]);
+    });
+  }
 
   it("stays ambiguous when no candidate's reference carries the id", async () => {
     const payload = await run([lhvOut(1, "68"), lhvOut(2, "69"), wiseIn(11, "NÄIDE OÜ/70"), wiseIn(12, "NÄIDE OÜ/71")]);

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parse } from "@babel/parser";
 import { describe, expect, it } from "vitest";
 import { moduleFiles } from "../../scripts/architecture-ast.js";
-import { CONSTANT_BOUNDARIES, THRESHOLD_CATEGORIES, THRESHOLD_INVENTORY } from "../__fixtures__/boundary-mutation.js";
+import { CONSTANT_BOUNDARIES, THRESHOLD_CATEGORIES, THRESHOLD_INVENTORY, type ConstantBoundary } from "../__fixtures__/boundary-mutation.js";
 
 // Astra EV2 D (S8): a numeric decision threshold must not appear in production
 // without being registered as a constant boundary (probed and mutation-checked)
@@ -18,10 +18,14 @@ import { CONSTANT_BOUNDARIES, THRESHOLD_CATEGORIES, THRESHOLD_INVENTORY } from "
 //   calls such as Math.abs/Math.max), through local `const`/`let`
 //   initialisers or parameter defaults that are themselves compared, or as an
 //   argument at a parameter position that some function of src/ (matched by
-//   name) compares, transitively.
+//   name) compares, transitively, or as a value returned by a function
+//   (matched by name, called as a plain function) whose call result is
+//   compared, transitively (a limit computed by a helper, compared by its caller).
 // Not detected (scope, stated honestly): inline numeric literals (`<= 0.02`,
 // a parameter default `relative = 0.001`), constants in equality comparisons
-// (`===`), values held in objects, arrays or class fields, constants read
+// (`===`), slice bounds (`.slice(0, N)`: an evidence-selection window is
+// registered by hand, see `selection` in CONSTANT_BOUNDARIES), values returned
+// by a method call, values held in objects, arrays or class fields, constants read
 // through a namespace or property access, and functions passed by reference
 // or called through a member of another name. Those need review by hand.
 
@@ -62,6 +66,9 @@ function flow(node: Node | null | undefined, out = new Set<string>()): Set<strin
   else if (node.type === "UnaryExpression") flow(node.argument, out);
   else if (WRAPPERS.has(node.type)) flow(node.expression, out);
   else if (node.type === "CallExpression" && node.callee!.type === "MemberExpression" && node.callee!.object!.name === "Math") for (const arg of node.arguments!) flow(arg, out);
+  // A plain function call's result: the token `()name` marks it, so the values that function returns are
+  // followed (see `returning`). Method calls are left out: `.slice()` would match any src function named slice.
+  else if (node.type === "CallExpression" && node.callee!.type === "Identifier") out.add(`()${node.callee!.name}`);
   return out;
 }
 
@@ -101,10 +108,14 @@ export function detectThresholds(sources: ReadonlyMap<string, string>): Map<stri
     visit(program);
   }
   const decisionParams = new Map<string, Set<number>>();
-  const reaching = (fn: Node): Set<string> => {
+  /** Functions whose call result reaches a decision: what they return does too. */
+  const returning = new Set<string>();
+  const reaching = (fn: Node, name?: string): Set<string> => {
     const out = new Set<string>();
     const locals: Array<[string, Set<string>]> = [];
+    if (name !== undefined && returning.has(name) && fn.body && !Array.isArray(fn.body) && fn.body.type !== "BlockStatement") flow(fn.body, out);
     for (const node of own(fn)) {
+      if (name !== undefined && returning.has(name) && node.type === "ReturnStatement") flow(node.argument, out);
       if (node.type === "BinaryExpression" && RELATIONAL.has(node.operator!)) { flow(node.left, out); flow(node.right, out); }
       if (node.type === "CallExpression") {
         const positions = decisionParams.get(calleeName(node) ?? "");
@@ -123,7 +134,8 @@ export function detectThresholds(sources: ReadonlyMap<string, string>): Map<stri
     changed = false;
     for (const { fn, name } of functions) {
       if (!name) continue;
-      const reached = reaching(fn);
+      const reached = reaching(fn, name);
+      for (const token of reached) if (token.startsWith("()") && !returning.has(token.slice(2))) { returning.add(token.slice(2)); changed = true; }
       const positions = decisionParams.get(name) ?? new Set<number>();
       const before = positions.size;
       (fn.params ?? []).forEach((param, index) => {
@@ -135,8 +147,8 @@ export function detectThresholds(sources: ReadonlyMap<string, string>): Map<stri
   }
   const hits = new Map<string, string[]>();
   const hit = (name: string, file: string, node: Node) => { if (constants.has(name)) (hits.get(name) ?? hits.set(name, []).get(name)!).push(`${file}:${node.loc!.start.line}`); };
-  for (const { file, fn } of functions) {
-    const reached = reaching(fn);
+  for (const { file, fn, name } of functions) {
+    const reached = reaching(fn, name);
     for (const node of own(fn)) if (node.type === "Identifier" && reached.has(node.name!)) hit(node.name!, file, node);
   }
   for (const [file, program] of programs) {
@@ -147,6 +159,9 @@ export function detectThresholds(sources: ReadonlyMap<string, string>): Map<stri
 
 const production = () => new Map(moduleFiles(SRC, ".ts").map(file => [file, readFileSync(join(SRC, file), "utf8")]));
 const registered = new Set(Object.values(CONSTANT_BOUNDARIES).map(boundary => boundary.constant as string));
+/** Registered evidence-selection windows (`.slice(0, N)`), a form the scan does not detect (see `pointwise`). */
+const selectionWindows = new Set(Object.values(CONSTANT_BOUNDARIES as Record<string, ConstantBoundary>)
+  .filter(boundary => boundary.pointwise !== undefined && boundary.site.includes(".slice(")).map(boundary => boundary.constant));
 
 describe("S8 threshold inventory (Astra EV2 D)", () => {
   const detected = detectThresholds(production());
@@ -159,7 +174,9 @@ describe("S8 threshold inventory (Astra EV2 D)", () => {
   it("the inventory names no constant the scan no longer detects, and nothing registered twice", () => {
     expect(Object.keys(THRESHOLD_INVENTORY).filter(name => !detected.has(name))).toEqual([]);
     expect(Object.keys(THRESHOLD_INVENTORY).filter(name => registered.has(name))).toEqual([]);
-    expect([...registered].filter(name => !detected.has(name))).toEqual([]);
+    expect([...registered].filter(name => !detected.has(name) && !selectionWindows.has(name))).toEqual([]);
+    // A selection window the scan starts to detect drops its by-hand registration reason.
+    expect([...selectionWindows].filter(name => detected.has(name))).toEqual([]);
     for (const category of new Set(Object.values(THRESHOLD_INVENTORY))) expect(THRESHOLD_CATEGORIES[category].length).toBeGreaterThan(60);
   });
 
@@ -168,7 +185,7 @@ describe("S8 threshold inventory (Astra EV2 D)", () => {
     for (const category of Object.values(THRESHOLD_INVENTORY)) byCategory[category] = (byCategory[category] ?? 0) + 1;
     console.info(`thresholds detected: ${detected.size}; registered: ${registered.size} (${[...registered].join(", ")}); by category: ${JSON.stringify(byCategory)}; ` +
       `ocr_followon (F-OCR-THRESHOLD-PROBES, not exempt): ${byCategory.ocr_followon ?? 0}; unprobed: ${byCategory.unprobed ?? 0}`);
-    expect(registered.size + Object.keys(THRESHOLD_INVENTORY).length).toBe(detected.size);
+    expect(registered.size - selectionWindows.size + Object.keys(THRESHOLD_INVENTORY).length).toBe(detected.size);
     // Owner decision 2026-12-16: every decision threshold is probed; the OCR geometry ones are the tracked follow-on.
     expect(byCategory.unprobed ?? 0).toBe(0);
     expect(byCategory.ocr_followon).toBe(15);
@@ -191,5 +208,21 @@ describe("S8 threshold inventory (Astra EV2 D)", () => {
       ].join("\n")],
     ]));
     expect([...found.keys()].sort()).toEqual(["DIRECT", "VIA_ABS", "VIA_ARG", "VIA_DEFAULT", "VIA_LOCAL"]);
+  });
+
+  it("detects a threshold returned by a helper whose result its caller compares (Astra EV3 I4), not a slice bound", () => {
+    const found = detectThresholds(new Map([
+      ["b.ts", [
+        "export const RELATIVE = 0.03;", "export const FLOOR = 100;", "export const WINDOW = 10;", "export const UNCOMPARED = 0.5;",
+        "export function limitCents(base: number) { return Math.max(FLOOR, Math.round(base * RELATIVE)); }",
+        "const scaled = (base: number) => base * UNCOMPARED;",
+        "export function plan(diff: number, base: number, rows: number[]) {",
+        "  const limit = limitCents(base);",
+        "  scaled(base);",
+        "  return Math.abs(diff) > limit && rows.slice(0, WINDOW).length > 0;",
+        "}",
+      ].join("\n")],
+    ]));
+    expect([...found.keys()].sort()).toEqual(["FLOOR", "RELATIVE"]);
   });
 });

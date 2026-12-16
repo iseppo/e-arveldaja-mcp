@@ -65,6 +65,20 @@ describe("EV3 money tolerances", () => {
     expect(pairs(reach)).toEqual(["negative single", "positive single"]);
   });
 
+  it("fx_line_relative_limit: on a EUR 1,000 base a difference up to EUR 30.00 (3 %) is an FX line, a cent more is held", async () => {
+    // USD 1,080 at 1.08 = EUR 1,000.00; the limit is max(EUR 1.00, 3 % of the base) = EUR 30.00, returned by fxLineLimitCents.
+    const big = { ...usdInvoice, gross_price: 1080, currency_rate: 1.08, base_gross_price: 1000 } as PurchaseInvoice;
+    const bigRow = (amount: number): Transaction => ({ ...wiseRow(amount), description: wiseRow(amount).description!.replace("fx=USD:20.00", "fx=USD:1080.00") });
+    const reach = await assertConstantBoundary("fx_line_relative_limit", edgeProbes<FxSettlement>("paid EUR", [
+      [969.99, -1, "outside", { kind: "hold" }], [970, -1, "inside", { kind: "line" }],
+      [1030, 1, "inside", { kind: "line" }], [1030.01, 1, "outside", { kind: "hold" }],
+    ], (module, amount) => ({ kind: module.planFxSettlement(bigRow(amount), big)?.kind ?? null })));
+    expect(pairs(reach)).toEqual(["negative single", "positive single"]);
+    // The returned limit's comparison flipped (> to >=): exactly 3 % is held.
+    const flipped = await loadMutant<FxSettlement>("banking/reconciliation/fx-settlement.ts", "Math.abs(diffCents) > limitCents", "Math.abs(diffCents) >= limitCents");
+    expect(flipped.planFxSettlement(bigRow(970), big)?.kind).toBe("hold");
+  });
+
   it("fx_invoice_max_days: an invoice 62 days before the payment fits, 63 days is a date problem", async () => {
     const reach = await assertConstantBoundary("fx_invoice_max_days", edgeProbes<FxSettlement>("invoice days before payment", [
       [62, 1, "inside", { problem: false }], [63, 1, "outside", { problem: true }],
