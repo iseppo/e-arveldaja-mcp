@@ -189,7 +189,8 @@ export interface CamtPossibleDuplicateMatch {
   description?: string | null;
   ref_number?: string | null;
   match_reasons: string[];
-  suggested_patch_missing_fields: Partial<Transaction>;
+  /** The statement values for the existing row's empty fields (duplicate-identity.ts possibleDuplicateMatches). */
+  suggested_patch_missing_fields: Partial<Pick<Transaction, "bank_ref_number" | "ref_number" | "bank_account_no" | "bank_account_name" | "description">>;
 }
 
 // --- Client resolution / create payload --------------------------------------
