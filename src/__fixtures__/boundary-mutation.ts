@@ -251,9 +251,9 @@ export interface ConstantBoundary {
   readonly value: number;
   /**
    * `ratio`: a relative bound, moved by one basis point (0.0001); its probes straddle it at adjacent cents of the input.
-   * `cents` / `count` / `days` / `confidence` (a 0–100 score) / `characters`: moved by one.
+   * `cents` / `count` / `days` / `confidence` (a 0–100 score) / `characters` / `milliseconds`: moved by one.
    */
-  readonly unit: "seconds" | "eur" | "cents" | "ratio" | "count" | "days" | "confidence" | "characters";
+  readonly unit: "seconds" | "milliseconds" | "eur" | "cents" | "ratio" | "count" | "days" | "confidence" | "characters";
   /** The move, when one unit of `unit` is not the constant's granularity (stated in `decision`). */
   readonly step?: number;
   /**
@@ -279,6 +279,13 @@ export interface ConstantBoundary {
   readonly groups: ReadonlyArray<"single" | "multi">;
   /** Why a side or group is not probed (required when sides or groups are not both). */
   readonly scope?: string;
+  /**
+   * The site has no inside/outside edge, and why: an evidence-selection window (`.slice(0, N)` of the newest
+   * candidates, where one row more and one row less each change what the later checks see) or an equality
+   * with the value. The check then requires each move to change some probe's decision, without an edge pair.
+   * A `.slice(` window is invisible to the static threshold scan, so it is registered by this reason alone.
+   */
+  readonly pointwise?: string;
   /** Test file (under src/) that runs assertConstantBoundary for it. */
   readonly harness: string;
 }
@@ -815,6 +822,128 @@ export const CONSTANT_BOUNDARIES = {
     scope: "a cap on one labelled amount (its magnitude); one labelled line",
     harness: "scenario/threshold-probes-receipt-amounts.test.ts",
   },
+  // ---- Astra EV3 S8 I2–I5 (2026-12-16): constants the inventory exempted or missed that decide bookings.
+  // I2: the storage cap of a bank reference, read as "a reference this long may have been cut".
+  ref_number_wire_cap: {
+    module: "ref-number.ts", constant: "REF_NUMBER_MAX_LENGTH", value: 20, unit: "characters",
+    site: "trimmed.length <= REF_NUMBER_MAX_LENGTH",
+    decision: "write boundary: a bank reference up to 20 characters is stored whole, a longer one is cut to 20 with the full value woven into the description (canonicalRefNumber)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a cap on one reference's length (positive lengths only); one reference, no candidate group",
+    harness: "scenario/threshold-probes-references.test.ts",
+  },
+  wise_instruction_reference_trust: {
+    module: "banking/reconciliation/inter-account-matcher.ts", constant: "REF_NUMBER_MAX_LENGTH", definedIn: "ref-number.ts", value: 20, unit: "characters", inputStep: 1,
+    site: "ref.length >= REF_NUMBER_MAX_LENGTH",
+    decision: "inter-account reconciliation: a Wise top-up's stored reference shorter than 20 characters is its full reference, so its \"/<id>\" suffix is the LHV instruction id that breaks a same-amount tie (the executor confirms and deletes the named mirror); at 20 or more it may be cut and counts only through the full reference woven into the description (wiseReferenceInstructionIdOf)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a length cap on one stored reference: the tie between candidates is decided after each candidate's id is read here (probed through the executor in tools/bank-reconciliation.test.ts)",
+    harness: "scenario/threshold-probes-references.test.ts",
+  },
+  camt_legacy_reference_cap: {
+    module: "camt/day-reconciliation.ts", constant: "REF_NUMBER_MAX_LENGTH", definedIn: "ref-number.ts", value: 20, unit: "characters", inputStep: 1,
+    site: "row.ref_number.length >= REF_NUMBER_MAX_LENGTH) return false;",
+    decision: "cross-source day reconciliation: a CAMT row's reference without the r=p flag stands for an LHV entry's payment reference (with name and IBAN agreeing) only when shorter than 20 characters; at the storage cap it may be cut and proves nothing (legacyReferenceAgrees)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a length cap on one stored reference; one entry against one booked row (several same-key rows are held before this check)",
+    harness: "scenario/threshold-probes-references.test.ts",
+  },
+  lhv_row_reference_cap: {
+    module: "camt/day-reconciliation.ts", constant: "REF_NUMBER_MAX_LENGTH", definedIn: "ref-number.ts", value: 20, unit: "characters", inputStep: 1,
+    site: "? row.ref_number.length >= REF_NUMBER_MAX_LENGTH",
+    decision: "cross-source day reconciliation: an LHV-sourced row's reference without the r=p flag proves a CAMT entry's reference only when shorter than 20 characters; at the cap it may be a cut longer reference (mayProveOtherSource)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a length cap on one stored reference; one entry against one booked row",
+    harness: "scenario/threshold-probes-references.test.ts",
+  },
+  lhv_reference_completeness_proof: {
+    module: "camt/duplicate-identity.ts", constant: "REF_NUMBER_MAX_LENGTH", definedIn: "ref-number.ts", value: 20, unit: "characters",
+    site: "ref.value?.length === REF_NUMBER_MAX_LENGTH",
+    decision: "LHV import marker: an LHV reference of exactly 20 characters that was not cut gets the r=p proof that it is complete (renderCamtMarkerForm), so a later cross-source check may trust it at the cap",
+    sides: ["positive"], groups: ["single"],
+    scope: "one reference's length against one value; one entry",
+    pointwise: "an equality with the cap: 20 characters carry the proof, 19 need none and 21 are cut; each move one character loses the proof at 20",
+    harness: "scenario/threshold-probes-references.test.ts",
+  },
+  // I3: EMTA registration freshness: a change of registration type at expiry changes VAT eligibility.
+  emta_lookup_reuse: {
+    module: "company-vat-status.ts", constant: "EMTA_LOOKUP_MAX_AGE_MS", value: 7 * 86_400_000, unit: "milliseconds", inputStep: 1,
+    site: "startedAt - Date.parse(stored.looked_up_at) < EMTA_LOOKUP_MAX_AGE_MS",
+    decision: "company VAT status: a stored EMTA registration younger than 7 days is reused without asking EMTA; at 7 days EMTA is asked again, so a registration that changed type (full → limited) decides VAT eligibility (companyVatStatusFromInfo, isCompanyVatRegistered)",
+    sides: ["positive"], groups: ["single"],
+    scope: "an age cap on one stored lookup (ages are positive); one VAT number's record, probed with a cold in-process cache (the in-process reuse is emta_success_reuse)",
+    harness: "scenario/threshold-probes-references.test.ts",
+  },
+  emta_lookup_stale: {
+    module: "company-vat-status.ts", constant: "EMTA_LOOKUP_MAX_AGE_MS", value: 7 * 86_400_000, unit: "milliseconds", inputStep: 1,
+    site: "now - Date.parse(winner.looked_up_at) >= EMTA_LOOKUP_MAX_AGE_MS",
+    decision: "company VAT status: a stored EMTA registration 7 days old or older is reported stale (limited_vat status and the sale-invoice VAT notes say the answer is old and its re-check failed) (winningLookup)",
+    sides: ["positive"], groups: ["single"],
+    scope: "an age cap on one stored lookup (ages are positive); one VAT number's record",
+    harness: "scenario/threshold-probes-references.test.ts",
+  },
+  emta_success_reuse: {
+    module: "emta-kmkr.ts", constant: "SUCCESS_REUSE_MS", value: 7 * 86_400_000, unit: "milliseconds", inputStep: 1,
+    site: "cached.outcome.ok ? SUCCESS_REUSE_MS",
+    decision: "EMTA KMKR lookup: an in-process answer younger than 7 days is reused without asking EMTA, so a warm cache keeps a registration type EMTA has since changed (lookupEmtaKmkrCached)",
+    sides: ["positive"], groups: ["single"],
+    scope: "an age cap on one cached answer (ages are positive); one VAT number",
+    harness: "scenario/threshold-probes-references.test.ts",
+  },
+  // I4: the relative term of the automatic FX-line limit, returned by fxLineLimitCents to its callers.
+  fx_line_relative_limit: {
+    module: "banking/reconciliation/fx-settlement.ts", constant: "FX_LINE_RELATIVE_LIMIT", value: 0.03, unit: "ratio", step: 0.00001, inputStep: 0.01,
+    site: "Math.round(toCents(invoiceBase) * FX_LINE_RELATIVE_LIMIT)",
+    decision: "full FX settlement: above a EUR 33.34 base the automatic exchange-difference line is allowed up to 3 % of the invoice EUR base, more is held (fxLineLimitCents, read by planFxSettlement and by the confirm-time gain-row check in api/transactions.api.ts); moved by 0.00001 (0.1 basis point), one cent on a EUR 1,000 base",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "one payment against one invoice: there is no candidate group; probed on a EUR 1,000 base, where 3 % (EUR 30.00) is above the EUR 1.00 floor",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  // I5: the supplier history window feeding the registered count and share minimums.
+  supplier_history_window: {
+    module: "currency-equivalent-check.ts", constant: "SUPPLIER_HISTORY_WINDOW", value: 10, unit: "count",
+    site: ".slice(0, SUPPLIER_HISTORY_WINDOW)",
+    decision: "receipt currency-equivalent check: the supplier's 10 newest live invoices are the history the count and share minimums read (supplierCurrencySignal); one invoice more or less in the window moves the share across 80 % and with it the currency_equivalent_ambiguity review",
+    sides: ["positive"], groups: ["single"],
+    scope: "one supplier's history; the window selects which invoices count, so its probes are histories longer than the window",
+    pointwise: "an evidence-selection window: 8 USD of the 10 newest is a signal, 8 of 11 (window 11) and 7 of 9 (window 9) are not, so both moves drop a signal; no edge pair straddles it",
+    harness: "scenario/threshold-probes-matching.test.ts",
+  },
+  // EV3 I1 follow-on: the attachment-check limits that now hold a receipt (attachment_check_incomplete).
+  receipt_attachment_check_budget: {
+    module: "receipts/already-booked.ts", constant: "MAX_ATTACHMENT_CHECKS", value: 20, unit: "count",
+    site: "remaining: MAX_ATTACHMENT_CHECKS",
+    decision: "receipt batch already-attached check: at most 20 attachment downloads per run (newAttachmentCheckBudget); a receipt whose matching invoice would be the 21st check is held as attachment_check_incomplete (unexamined invoice listed), never reported already attached or created",
+    sides: ["positive"], groups: ["single"],
+    scope: "a run-wide count of checks: the probe is the number of checks the run needs up to and including the matching invoice; one receipt's outcome, one invoice carries its bytes",
+    harness: "receipts/already-booked.boundary.test.ts",
+  },
+  owner_attachment_check_budget: {
+    module: "receipts/owner-booking.ts", constant: "MAX_ATTACHMENT_CHECKS", definedIn: "receipts/already-booked.ts", value: 20, unit: "count", inputStep: 1,
+    site: "++checked > MAX_ATTACHMENT_CHECKS",
+    decision: "owner-expense receipt booking: the purchase-attachment review downloads at most 20 invoices (ownerPurchaseHold); an invoice carrying the receipt as the 20th check is owner_receipt_already_attached, as the 21st the review stops with owner_purchase_check_unavailable (nothing booked)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a count of checks in one review: the probe is the position of the matching invoice in the check order; one receipt, one invoice carries its bytes",
+    harness: "receipts/already-booked.boundary.test.ts",
+  },
+  receipt_same_gross_candidates: {
+    module: "receipts/already-booked.ts", constant: "SAME_GROSS_CANDIDATES", value: 3, unit: "count",
+    site: ".slice(SAME_GROSS_CANDIDATES)",
+    decision: "receipt batch already-attached backfill: the 3 nearest same-gross invoices within 7 days are downloaded (findAttachedInvoice); one beyond them is left unexamined, so a receipt attached to the 4th is held as attachment_check_incomplete",
+    sides: ["positive"], groups: ["single"],
+    scope: "one receipt's same-gross candidates, nearest first; the cap selects which are downloaded, so its probes have more candidates than the cap",
+    pointwise: "an evidence-selection window: the receipt attached to the 3rd candidate is found and to the 4th held; cap 2 holds the 3rd and cap 4 finds the 4th, so both moves change a decision; no edge pair straddles it",
+    harness: "receipts/already-booked.boundary.test.ts",
+  },
+  history_evidence_journals: {
+    module: "receipts/counterparty-booking-history.ts", constant: "EVIDENCE_JOURNALS", value: 5, unit: "count",
+    site: ".slice(0, EVIDENCE_JOURNALS)",
+    decision: "counterparty booking history: the suggestion cites the journals of the 5 newest rows of the streak (last_journal_ids), the evidence the owner reviews and the classification plan carries as history_journal_ids",
+    sides: ["positive"], groups: ["single"],
+    scope: "one counterparty's streak; the window selects which journals are cited, so its probes are streaks longer than the window",
+    pointwise: "an evidence-selection window: of a 6-row streak the 5th newest journal is cited and the 6th is not; window 4 drops the 5th and window 6 cites the 6th, so both moves change the evidence; no edge pair straddles it",
+    harness: "receipts/counterparty-booking-history.test.ts",
+  },
 } as const satisfies Record<string, ConstantBoundary>;
 
 export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;
@@ -843,7 +972,7 @@ export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
 
 /** Every detected threshold that is not a registered constant boundary, by constant name. */
 export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
-  // size (52)
+  // size (51)
   ARIREGISTER_MAX_BYTES: "size", BINARY_RESPONSE_MAX_BYTES: "size", CACHE_MAX_ENTRIES: "size", CSV_MAX_SIZE_DEFAULT: "size",
   ECB_CACHE_MAX_ENTRIES: "size", ECB_MAX_BODY_BYTES: "size", EMTA_MAX_BODY_BYTES: "size", JOURNAL_TITLE_MAX_LENGTH: "size",
   LHV_PROVISIONAL_ROW_IDS_MAX: "size", LOST_VALUE_MAX_CROPS: "size", LOST_VALUE_MAX_PAGES: "size", LOST_VALUE_OCR_QUEUE_MAX: "size",
@@ -855,19 +984,19 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   MAX_STRIP_PASSES: "size", MAX_UNAMBIGUOUS_MONEY_CENTS: "size", MAX_UNTRUSTED_TEXT_CHARS: "size", MAX_UPLOAD_FILE_NAME_BYTES: "size",
   MIN_AUTO_BOOKING_RULE_MATCH_LENGTH: "size", OBJ_STM_MAX_COUNT: "size", OBJ_STM_TOTAL_MAX_BYTES: "size", PACKET_MAX_LINES: "size",
   PACKET_MAX_TEXT_BYTES: "size", PNG_CROP_MAX_INPUT_PIXELS: "size", PNG_CROP_MAX_OUTPUT_BYTES: "size", PROOF_MAX_BYTES: "size",
-  READING_MAX_BYTES: "size", REF_NUMBER_MAX_LENGTH: "size", SALE_ITEM_TITLE_MAX_LENGTH: "size", STREAM_KEYWORD_MAX_COUNT: "size",
+  READING_MAX_BYTES: "size", SALE_ITEM_TITLE_MAX_LENGTH: "size", STREAM_KEYWORD_MAX_COUNT: "size",
   TRANSACTION_DESCRIPTION_MAX_LENGTH: "size", WISE_BANK_ACCOUNT_NAME_MAX_LENGTH: "size",
-  // budget (8)
-  CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget", MAX_ATTACHMENT_CHECKS: "budget",
+  // budget (7)
+  CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget",
   MAX_MONTH_CANDIDATES: "budget", MAX_POOL_JOURNAL_READS: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
   PENDING_DUPLICATE_DETAIL_LIMIT: "budget",
   // display (10)
   COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
   MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
   PROMPT_SURFACE_LIMIT: "display", STANDALONE_LIST_CAP: "display",
-  // time (9)
+  // time (7)
   AUDIT_LABEL_FAILURE_RETRY_MS: "time", AUDIT_LOCK_SLOW_WAIT_MS: "time", BUNDLE_LOCK_MAX_WAIT_MS: "time", COMPANY_IDENTITY_RETRY_MS: "time",
-  EMTA_LOOKUP_MAX_AGE_MS: "time", FAILURE_RETRY_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time", SUCCESS_REUSE_MS: "time",
+  FAILURE_RETRY_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time",
   // unit (5); CENT_SNAP_NOISE is float representation error of a cent value (1e-13 relative), no money bound
   BYTES_PER_PIXEL: "unit", CENT_SNAP_NOISE: "unit", LINUX_PIPE_BUF_BYTES: "unit", LOST_VALUE_RENDER_DPI: "unit", MS_PER_DAY: "unit",
   // ocr_followon (15): F-OCR-THRESHOLD-PROBES
@@ -967,6 +1096,25 @@ export async function assertConstantBoundary<M>(name: ConstantBoundaryName, prob
     if (!same(await probe.run(real), probe.expected)) throw new Error(`${name} ${probe.id}: decides ${JSON.stringify(await probe.run(real))}, stated ${JSON.stringify(probe.expected)}`);
   }
   const copies = { widen: await loadModule<M>(boundary, "widen"), narrow: await loadModule<M>(boundary, "narrow") };
+  if (boundary.pointwise !== undefined) {
+    const changed: Partial<Record<"widen" | "narrow", string>> = {};
+    for (const move of ["widen", "narrow"] as const) {
+      for (const probe of probes) {
+        let moved: unknown;
+        try {
+          moved = await probe.run(copies[move]);
+        } catch (error) {
+          throw new Error(`${name} ${move} ${probe.id}: the rewritten site threw: ${String(error)}`, { cause: error });
+        }
+        if (same(moved, probe.expected)) continue;
+        if (!sameKind(moved, probe.expected)) throw new Error(`${name} ${move} ${probe.id}: answered a ${decisionKind(moved)}, not a ${decisionKind(probe.expected)} decision`);
+        changed[move] = probe.id;
+        break;
+      }
+      if (changed[move] === undefined) throw new Error(`${name}: the site moved one unit (${move}) changes no probe's decision`);
+    }
+    return { name, pairs: [{ side: "pointwise", group: "single", inside: changed.narrow!, outside: changed.widen! }] };
+  }
   const pairs: Array<{ side: string; group: string; inside: string; outside: string }> = [];
   for (const side of boundary.sides) {
     for (const group of boundary.groups) {
