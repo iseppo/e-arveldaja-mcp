@@ -16,8 +16,9 @@ import {
 import { transactionCurrency } from "./amount-resolution.js";
 import { fxInvoiceDateProblem, fxLineDistributionAmount, planFxSettlement } from "./fx-settlement.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
-import { normalizeCompanyName } from "../../company-name.js";
-import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
+import { companyIdentityKey, normalizeCompanyName } from "../../company-name.js";
+import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint, storedBankAccountNo } from "../../camt/duplicate-identity.js";
+import { normalizeIban } from "../../resolution/bank-account-resolution.js";
 import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
@@ -230,6 +231,49 @@ function fxPayeeMatches(tx: Transaction, inv: PurchaseInvoice): boolean {
   return (tx.clients_id != null && tx.clients_id === inv.clients_id) || (payee !== "" && payee === normalizeCompanyName(inv.client_name ?? ""));
 }
 
+/**
+ * Every not-yet-paid invoice carrying the row's structured reference, drafts
+ * included; paid and voided ones do not count (a stale reference of a paid
+ * invoice stays the owner's text-number rule).
+ */
+function unpaidReferenceTargets(
+  tx: Transaction, sales: readonly SaleInvoice[], purchases: readonly PurchaseInvoice[],
+): Array<{ type: MatchCandidate["type"]; inv: SaleInvoice | PurchaseInvoice; number: string }> {
+  const ref = tx.ref_number?.trim();
+  if (!ref) return [];
+  const unpaidWithRef = (inv: SaleInvoice | PurchaseInvoice) =>
+    !isInvalidatedPurchaseInvoice(inv) && inv.payment_status !== "PAID" && inv.bank_ref_number?.trim() === ref;
+  return [
+    ...sales.filter(unpaidWithRef).map(inv => ({ type: "sale_invoice" as const, inv, number: saleInvoiceNumber(inv) })),
+    ...purchases.filter(unpaidWithRef).map(inv => ({ type: "purchase_invoice" as const, inv, number: inv.number ?? "" })),
+  ];
+}
+
+/**
+ * Why the row's payee is positively not the invoice's party, or `undefined`.
+ * The same client id, the purchase invoice's own account, or the party's name
+ * (normalised) settles it: a supplier often has accounts in several banks and
+ * the invoice stores one. Otherwise a known counterparty IBAN differing from
+ * the purchase invoice's account, or two registered names (with legal form)
+ * that differ, contradict. A missing IBAN, account or legal-form name is no
+ * contradiction.
+ */
+function payeeContradiction(tx: Transaction, type: MatchCandidate["type"], inv: SaleInvoice | PurchaseInvoice): string | undefined {
+  if (tx.clients_id != null && tx.clients_id === inv.clients_id) return undefined;
+  const payeeIban = normalizeIban(storedBankAccountNo(tx));
+  // A sale invoice's account is the company's own, never the payer's.
+  const invoiceIban = type === "purchase_invoice" ? normalizeIban((inv as PurchaseInvoice).bank_account_no) : undefined;
+  if (payeeIban !== undefined && payeeIban === invoiceIban) return undefined;
+  const payeeName = normalizeCompanyName(tx.bank_account_name ?? "");
+  if (payeeName !== "" && payeeName === normalizeCompanyName(inv.client_name ?? "")) return undefined;
+  if (payeeIban !== undefined && invoiceIban !== undefined) return "the payee's bank account and name are not the invoice's";
+  const payeeKey = companyIdentityKey(tx.bank_account_name);
+  const clientKey = companyIdentityKey(inv.client_name);
+  return payeeKey !== "" && clientKey !== "" && payeeKey !== clientKey
+    ? "the payee's registered name is not the invoice's client"
+    : undefined;
+}
+
 function ambiguousInvoiceCandidatesReason(candidates: ReadonlyArray<{ type: MatchCandidate["type"]; id: number }>): string {
   const named = [...new Map(candidates.map(c => [`${c.type} #${c.id}`, c])).values()]
     .sort((a, b) => a.type.localeCompare(b.type) || a.id - b.id)
@@ -389,12 +433,14 @@ export function computeExactMatchProjection(
     const documentHit = documentHits[0];
     if (documentHit !== undefined) {
       const { inv, matchedReference } = documentHit;
-      // A structured payment reference naming another invoice contradicts the text.
+      // A structured payment reference naming another invoice contradicts the text:
+      // an open one, or any other not-yet-paid one, drafts included (Astra B4).
       const refTargets = tx.ref_number
-        ? [
+        ? [...new Map([
             ...(saleIndex.byRef.get(tx.ref_number) ?? []).map(other => ({ type: "sale_invoice" as const, id: other.id! })),
             ...(purchaseIndex.byRef.get(tx.ref_number) ?? []).map(other => ({ type: "purchase_invoice" as const, id: other.id! })),
-          ]
+            ...unpaidReferenceTargets(tx, referenceSales, referencePurchases).map(other => ({ type: other.type, id: other.inv.id! })),
+          ].map(target => [`${target.type}:${target.id}`, target])).values()]
         : [];
       if (refTargets.some(target => target.type !== "purchase_invoice" || target.id !== inv.id)) {
         skipped.push({
@@ -442,16 +488,8 @@ export function computeExactMatchProjection(
       const inv = named === undefined ? undefined : named.type === "sale_invoice" ? salesById.get(named.id) : purchasesById.get(named.id);
       if (named !== undefined && inv !== undefined && inv.status === "CONFIRMED" && isUnpaidPaymentStatus(inv.payment_status)
         && explicitCurrency(inv.cl_currencies_id) === "EUR" && hasProvenDirectionFor(tx, named.type)) {
-        // Every not-yet-paid invoice carrying the reference counts, drafts included; paid and voided ones do not.
-        const ref = tx.ref_number?.trim();
-        const unpaidWithRef = (inv: SaleInvoice | PurchaseInvoice) =>
-          !isInvalidatedPurchaseInvoice(inv) && inv.payment_status !== "PAID" && inv.bank_ref_number?.trim() === ref;
-        const referenced = ref
-          ? [
-              ...referenceSales.filter(unpaidWithRef).map(other => ({ type: "sale_invoice" as const, inv: other as SaleInvoice | PurchaseInvoice, number: saleInvoiceNumber(other) })),
-              ...referencePurchases.filter(unpaidWithRef).map(other => ({ type: "purchase_invoice" as const, inv: other as SaleInvoice | PurchaseInvoice, number: other.number ?? "" })),
-            ].filter(other => other.type !== named.type || other.inv.id !== named.id)
-          : [];
+        const referenced = unpaidReferenceTargets(tx, referenceSales, referencePurchases)
+          .filter(other => other.type !== named.type || other.inv.id !== named.id);
         const label = invoiceLabel(named.type, named.id, named.number);
         if (referenced.length > 0) {
           skipped.push({
@@ -532,6 +570,21 @@ export function computeExactMatchProjection(
     }
     if (candidates.length !== 1) continue;
     const match = candidates[0]!;
+
+    // Astra B4: the payment text alone selected the invoice. A payee whose
+    // account or registered name positively contradicts the invoice's party is
+    // someone else; a missing account or name keeps the rule.
+    if (match.auto_confirm_rule === "document_reference_exact" || match.auto_confirm_rule === "payment_text_invoice_number") {
+      const named = match.type === "sale_invoice" ? salesById.get(match.id) : purchasesById.get(match.id);
+      const contradiction = named === undefined ? undefined : payeeContradiction(tx, match.type, named);
+      if (contradiction !== undefined) {
+        skipped.push({
+          transaction_id: tx.id,
+          reason: `document_reference_review: ${match.type} #${match.id} is named in the payment text but ${contradiction}; no invoice is matched automatically. Check who was paid, then allocate the payment by hand.`,
+        });
+        continue;
+      }
+    }
 
     // A known reference conflict or explicit list needs review before allocating the whole payment.
     const namedOther = otherNamedInvoice(namedNumbers, match, namedInvoicePool);
