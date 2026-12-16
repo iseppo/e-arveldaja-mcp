@@ -1036,6 +1036,15 @@ describe("reading confirm (§5.5)", () => {
     expect(vi.mocked(logAudit)).toHaveBeenCalledWith(expect.objectContaining({ action: "CONFIRMED", details: { reading_path: true, draft_fingerprint_verified: true, client_name: "smoke-client" } }));
   });
 
+  it.each(["INV-202617", "INV202617"])("an invoice %s of the same supplier entered between create and confirm is held, 0 registers (Astra B5)", async number => {
+    const w = world();
+    const plan = await createdDraft(w);
+    w.rows.push({ ...HISTORY_INVOICE, id: 950, number, create_date: "2026-03-15", gross_price: 124, status: "CONFIRMED" });
+    const outcome = await w.ops.confirm(plan);
+    expect(outcome).toMatchObject({ ok: true, value: { status: "held" } });
+    expect(w.confirm).not.toHaveBeenCalled();
+  });
+
   it("a draft edited between create and confirm is draft_changed, 0 registers", async () => {
     const w = world();
     const plan = await createdDraft(w);
