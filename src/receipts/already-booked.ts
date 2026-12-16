@@ -17,9 +17,20 @@ export const ATTACHMENT_CHECK_INCOMPLETE = "attachment_check_incomplete" as cons
 /** Attachment downloads (checks + backfill) per batch run, shared by every file; each invoice is read at most once. */
 export const MAX_ATTACHMENT_CHECKS = 20;
 
+/**
+ * Fresh invoice reads (GET past the cache) per batch run, shared by every file. A read whose attachment id a
+ * stored digest record already names spends no download, so a re-scan of a booked folder needs reads, not
+ * downloads. 200 covers ~100 receipts at two candidates each and is ~20 s at the client's ~10 requests/s; past
+ * it a candidate stays unexamined (the file is held), never "no match".
+ */
+export const MAX_ATTACHMENT_READS = 200;
+
 export interface AttachmentCheckBudget {
+  /** Downloads left (MAX_ATTACHMENT_CHECKS). */
   remaining: number;
   exhausted: boolean;
+  /** Fresh invoice reads taken in this run (at most MAX_ATTACHMENT_READS). */
+  reads: number;
   /**
    * Backfill hashes taken in this run, by invoice id (null = not hashable). The dry run never uploads, so one
    * fresh download per invoice serves every later receipt of the run without spending the budget again.
@@ -27,10 +38,12 @@ export interface AttachmentCheckBudget {
   hashed: Map<number, ReceiptAttachmentDigestRecord | null>;
   /** Backfill reads that failed in this run: unresolved for every later receipt too (never "no match"). */
   failed: Set<number>;
+  /** Read, but its bytes needed a download after the downloads were spent: unresolved for the rest of the run, not re-read. */
+  undownloaded: Set<number>;
 }
 
 export function newAttachmentCheckBudget(): AttachmentCheckBudget {
-  return { remaining: MAX_ATTACHMENT_CHECKS, exhausted: false, hashed: new Map(), failed: new Set() };
+  return { remaining: MAX_ATTACHMENT_CHECKS, exhausted: false, reads: 0, hashed: new Map(), failed: new Set(), undownloaded: new Set() };
 }
 
 export interface AttachedInvoice {
@@ -61,6 +74,75 @@ function freshDigestRecord(sha256: string, invoiceId: number, fileId: number, in
 }
 
 /**
+ * The bytes a stored record proves for attachment `fileId` of invoice `invoiceId`: every PUT gives the invoice a
+ * new attachment id, also for identical bytes, and the download is byte-identical to the upload (live
+ * 2026-12-17), so a record of the same invoice and attachment id names its current bytes. Several records of that
+ * pair naming different bytes prove nothing (undefined: download).
+ */
+function recordedBytes(records: readonly ReceiptAttachmentDigestRecord[], invoiceId: number, fileId: number): string | undefined {
+  const named = new Set(records.filter(record => record.entity_id === invoiceId && record.base_document_files_id === fileId)
+    .map(record => record.sha256));
+  return named.size === 1 ? [...named][0] : undefined;
+}
+
+type CandidateRead =
+  /** The run's read cap, or its download budget when the bytes needed one, is spent. */
+  | { status: "unexamined" }
+  /** The invoice read or the attachment download failed, or decoded to no bytes. */
+  | { status: "failed" }
+  /** The fresh invoice read answered 404. */
+  | { status: "not_found" }
+  /** Its current bytes (null: voided or without an attachment); `downloaded` false = named by a stored record. */
+  | { status: "examined"; examined: ReceiptAttachmentDigestRecord | null; downloaded: boolean };
+
+/**
+ * One fresh read of a candidate invoice past the cache (spends a read), then its current bytes: from a stored
+ * record of the same invoice and attachment id (no download), else a download (spends one of the run's
+ * MAX_ATTACHMENT_CHECKS).
+ */
+async function readCandidate(
+  api: ApiContext,
+  invoiceId: number,
+  records: readonly ReceiptAttachmentDigestRecord[],
+  budget: AttachmentCheckBudget,
+): Promise<CandidateRead> {
+  if (budget.undownloaded.has(invoiceId)) return { status: "unexamined" };
+  if (budget.reads >= MAX_ATTACHMENT_READS) {
+    budget.exhausted = true;
+    return { status: "unexamined" };
+  }
+  budget.reads += 1;
+  let invoice: PurchaseInvoice;
+  try {
+    api.purchaseInvoices.invalidateListCache();
+    invoice = await api.purchaseInvoices.get(invoiceId);
+  } catch (error) {
+    return isNotFoundHttpError(error) ? { status: "not_found" } : { status: "failed" };
+  }
+  if (!invoice) return { status: "failed" };
+  const fileId = invoice.base_document_files_id;
+  if (isInvalidatedPurchaseInvoice(invoice) || typeof fileId !== "number") return { status: "examined", examined: null, downloaded: false };
+  const recorded = recordedBytes(records, invoiceId, fileId);
+  if (recorded !== undefined) {
+    return { status: "examined", examined: freshDigestRecord(recorded, invoiceId, fileId, invoice), downloaded: false };
+  }
+  if (!take(budget)) {
+    budget.undownloaded.add(invoiceId);
+    return { status: "unexamined" };
+  }
+  let contents: unknown;
+  try {
+    contents = (await api.purchaseInvoices.getDocument(invoiceId))?.contents;
+  } catch {
+    return { status: "failed" };
+  }
+  // A download decoding to no bytes (empty or whitespace-only) is a failed read, never proof of other bytes.
+  const sha256 = sha256OfDownloadedDocument(contents);
+  if (sha256 === undefined) return { status: "failed" };
+  return { status: "examined", examined: freshDigestRecord(sha256, invoiceId, fileId, invoice), downloaded: true };
+}
+
+/**
  * Fresh proof that invoice `invoiceId` currently carries exactly the bytes
  * `sha256`: the invoice is re-read past the cache and must be live with an
  * attachment, and the current attachment bytes must hash to `sha256` (the API
@@ -73,50 +155,22 @@ export async function verifyCurrentAttachment(
   invoiceId: number,
   sha256: string,
 ): Promise<AttachedInvoice | undefined> {
-  const checked = await checkCurrentAttachment(api, invoiceId, sha256);
-  return checked.status === "attached" ? checked.invoice : undefined;
-}
-
-/**
- * verifyCurrentAttachment with the failure kept apart: `not_attached` only
- * after a successful read (deleted — 404 on the invoice —, invalidated, no
- * attachment, or a non-empty download of other bytes); `failed` when the
- * invoice read or the attachment download failed or returned no or empty contents.
- * `examined`: what the fresh read proved about the invoice for the rest of the
- * run (its current bytes, or null when it carries no attachment).
- */
-async function checkCurrentAttachment(
-  api: ApiContext,
-  invoiceId: number,
-  sha256: string,
-): Promise<
-  | { status: "attached"; invoice: AttachedInvoice; current: PurchaseInvoice; examined: ReceiptAttachmentDigestRecord }
-  | { status: "not_attached"; examined: ReceiptAttachmentDigestRecord | null }
-  | { status: "failed" }
-> {
-  const notAttached = { status: "not_attached", examined: null } as const;
   let invoice: PurchaseInvoice;
   try {
     api.purchaseInvoices.invalidateListCache();
     invoice = await api.purchaseInvoices.get(invoiceId);
-  } catch (error) {
-    return isNotFoundHttpError(error) ? notAttached : { status: "failed" };
+  } catch {
+    return undefined;
   }
-  if (isInvalidatedPurchaseInvoice(invoice)) return notAttached;
-  const fileId = invoice.base_document_files_id;
-  if (typeof fileId !== "number") return notAttached;
+  const fileId = invoice?.base_document_files_id;
+  if (!invoice || isInvalidatedPurchaseInvoice(invoice) || typeof fileId !== "number") return undefined;
   let contents: unknown;
   try {
     contents = (await api.purchaseInvoices.getDocument(invoiceId))?.contents;
   } catch {
-    return { status: "failed" };
+    return undefined;
   }
-  // A download decoding to no bytes (empty or whitespace-only) is a failed read, never proof of other bytes.
-  const currentSha = sha256OfDownloadedDocument(contents);
-  if (currentSha === undefined) return { status: "failed" };
-  const examined = freshDigestRecord(currentSha, invoiceId, fileId, invoice);
-  if (currentSha !== sha256) return { status: "not_attached", examined };
-  return { status: "attached", invoice: { invoice_id: invoiceId, base_document_files_id: fileId }, current: invoice, examined };
+  return sha256OfDownloadedDocument(contents) === sha256 ? { invoice_id: invoiceId, base_document_files_id: fileId } : undefined;
 }
 
 /**
@@ -154,14 +208,15 @@ export type AttachmentCheckOutcome =
  * invoice near its gross and date (EUR 0.02, 7 days; any supplier, any number,
  * AUTO or real, any currency). With `backfill` every candidate of the table is
  * examined within the run budget, also after a match: one file's match never
- * shortens the search another file relies on. Each invoice is downloaded at
+ * shortens the search another file relies on. Each invoice is read fresh at
  * most once per run (`budget.hashed` / `budget.failed`) and reused by every
- * later file. The file is `attached` only on a byte match (in its table or
+ * later file; its bytes come from a stored record of its current attachment id
+ * (`recordedBytes`) or a download. The file is `attached` only on a byte match (in its table or
  * anywhere the run has already read); with no match it is `none` only when
  * every candidate is resolved as other bytes (or proved deleted, voided or
  * without an attachment); otherwise `incomplete`, naming the unresolved IDs.
- * Stored records are hints: one is dropped only when a successful read proves
- * other bytes or a deleted/voided/attachment-less invoice.
+ * Stored records are hints: one is dropped only when a successful download proves
+ * other bytes or a read proves a deleted/voided/attachment-less invoice.
  */
 export async function findAttachedInvoice(
   api: ApiContext,
@@ -201,31 +256,34 @@ export async function findAttachedInvoice(
       failed.add(record.entity_id);
       continue;
     }
-    if (!take(budget)) {
+    const read = await readCandidate(api, record.entity_id, records, budget);
+    if (read.status === "unexamined") {
       // A record names an invoice that carried these bytes; unchecked, it is unresolved.
       if (byId.has(record.entity_id)) unexamined.add(record.entity_id);
       continue;
     }
-    const checked = await checkCurrentAttachment(api, record.entity_id, sha256);
-    if (checked.status === "failed") {
+    if (read.status === "failed") {
       // A failed read proves nothing: the record stays, the invoice is unresolved for the rest of the run.
       budget.failed.add(record.entity_id);
       unexamined.add(record.entity_id);
       failed.add(record.entity_id);
       continue;
     }
-    budget.hashed.set(record.entity_id, checked.examined);
-    if (checked.status === "attached") {
+    const examined = read.status === "examined" ? read.examined : null;
+    budget.hashed.set(record.entity_id, examined);
+    if (examined !== null && examined.sha256 === sha256) {
       // Same bytes under changed metadata: the record is refreshed, never dropped.
       const refreshed: ReceiptAttachmentDigestRecord = {
-        ...record, base_document_files_id: checked.invoice.base_document_files_id, number: checked.current.number ?? null,
-        clients_id: checked.current.clients_id ?? null, gross_price: checked.current.gross_price ?? null,
+        ...record, base_document_files_id: examined.base_document_files_id, number: examined.number,
+        clients_id: examined.clients_id, gross_price: examined.gross_price,
       };
       if (refreshed.base_document_files_id !== record.base_document_files_id || refreshed.number !== record.number ||
         refreshed.clients_id !== record.clients_id || refreshed.gross_price !== record.gross_price) {
         try { receiptAttachmentDigestStore.upsert([refreshed]); } catch { /* a hint store */ }
       }
-    } else {
+    } else if (examined === null || (read.status === "examined" && read.downloaded)) {
+      // Dropped only on a download of other bytes or a proved deleted/voided/attachment-less invoice; other bytes
+      // named by another record (no download) keep it.
       stale.push(digestKey(record));
     }
   }
@@ -248,34 +306,26 @@ export async function findAttachedInvoice(
       failed.add(invoiceId);
       continue;
     }
-    // The budget is spent: never downloaded, so unresolved.
-    if (!take(budget)) {
-      unexamined.add(invoiceId);
-      continue;
-    }
     // The listed invoice is a cached hint: re-read it past the cache. Only a
     // proved state rules it out without a download: voided in the UI (it keeps
     // its file) or no attachment. Changed metadata (number, supplier, gross)
-    // alone proves nothing: the bytes decide (Astra EV5 #2).
-    try {
-      api.purchaseInvoices.invalidateListCache();
-      const current = await api.purchaseInvoices.get(invoiceId);
-      if (isInvalidatedPurchaseInvoice(current) || typeof current.base_document_files_id !== "number") {
-        budget.hashed.set(invoiceId, null);
-        continue;
-      }
-      const document = await api.purchaseInvoices.getDocument(invoiceId);
-      const downloaded = sha256OfDownloadedDocument(document?.contents);
-      if (downloaded === undefined) throw new Error("attachment download returned no contents");
-      const record = freshDigestRecord(downloaded, invoiceId, current.base_document_files_id, current);
-      budget.hashed.set(invoiceId, record);
-      fresh.push(record);
-    } catch {
+    // alone proves nothing: the bytes decide (Astra EV5 #2), from a record of
+    // the same attachment id or a download.
+    const read = await readCandidate(api, invoiceId, records, budget);
+    // The read cap or the download budget is spent: never examined, so unresolved.
+    if (read.status === "unexamined") {
+      unexamined.add(invoiceId);
+      continue;
+    }
+    if (read.status !== "examined") {
       // A failed read or download proves nothing either way: unresolved, for later receipts of the run too.
       budget.failed.add(invoiceId);
       unexamined.add(invoiceId);
       failed.add(invoiceId);
+      continue;
     }
+    budget.hashed.set(invoiceId, read.examined);
+    if (read.downloaded && read.examined !== null) fresh.push(read.examined);
   }
   if (fresh.length > 0) {
     try { receiptAttachmentDigestStore.upsert(fresh); } catch { /* backfill is best effort */ }

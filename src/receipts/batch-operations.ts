@@ -13,7 +13,7 @@ import { normalizeCompanyName } from "../company-name.js";
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
-import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, newAttachmentCheckBudget, verifyCurrentAttachment, type AttachmentCheckBudget, type AttachmentCheckOutcome } from "./already-booked.js";
+import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, MAX_ATTACHMENT_READS, newAttachmentCheckBudget, verifyCurrentAttachment, type AttachmentCheckBudget, type AttachmentCheckOutcome } from "./already-booked.js";
 import { parseDocument } from "../document-parser.js";
 import {
   creationGatingSignalWarning,
@@ -1424,7 +1424,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
 
 function attachmentCheckIncompleteNote(ids: readonly number[], failedIds: readonly number[], storeUnreadable: boolean): string {
   return `attachment_check_incomplete: the already-attached check could not compare this file with purchase invoice(s) ${ids.join(", ")} ` +
-    `(limit: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, each invoice downloaded once` +
+    `(limit: ${MAX_ATTACHMENT_CHECKS} attachment downloads and ${MAX_ATTACHMENT_READS} invoice reads per run, each invoice downloaded once` +
     (failedIds.length > 0 ? `; download failed for ${failedIds.join(", ")}` : "") +
     (storeUnreadable ? "; the recorded attachment digests could not be read" : "") +
     "); nothing was created. " +
