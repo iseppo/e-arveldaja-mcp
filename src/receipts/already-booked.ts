@@ -4,6 +4,7 @@ import type { PurchaseInvoice } from "../types/api.js";
 import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import { isNotFoundHttpError } from "../http-client.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
+import { matchesPurchaseAmountDate } from "../documents/duplicate-evidence.js";
 import {
   receiptAttachmentDigestStore,
   sha256OfBase64,
@@ -26,10 +27,16 @@ export interface AttachmentCheckBudget {
   hashed: Map<number, ReceiptAttachmentDigestRecord | null>;
   /** Backfill reads that failed in this run: unresolved for every later receipt too (never "no match"). */
   failed: Set<number>;
+  /**
+   * Invoices a receipt of this run left unexamined (limits or a failed read), by id (Astra EV4 B3). Each later
+   * receipt of a nearby gross (purchase_invoice_same_amount_gross, any supplier, AUTO numbers included) checks
+   * it too, and the batch holds an earlier receipt that could pair with one still unexamined after the loop.
+   */
+  unresolved: Map<number, PurchaseInvoice>;
 }
 
 export function newAttachmentCheckBudget(): AttachmentCheckBudget {
-  return { remaining: MAX_ATTACHMENT_CHECKS, exhausted: false, hashed: new Map(), failed: new Set() };
+  return { remaining: MAX_ATTACHMENT_CHECKS, exhausted: false, hashed: new Map(), failed: new Set(), unresolved: new Map() };
 }
 
 export interface AttachedInvoice {
@@ -53,35 +60,31 @@ function take(budget: AttachmentCheckBudget): boolean {
 /**
  * Fresh proof that invoice `invoiceId` currently carries exactly the bytes
  * `sha256`: the invoice is re-read past the cache and must be live with an
- * attachment; when `expected` holds recorded values, its number, supplier,
- * gross and attachment id must still equal them; and the current attachment
- * bytes must hash to `sha256` (the API returns uploads byte-identical, live
- * check L4). Any read failure is "not proven".
+ * attachment, and the current attachment bytes must hash to `sha256` (the API
+ * returns uploads byte-identical, live check L4). Changed metadata (number,
+ * supplier, gross, attachment id) alone proves nothing: the bytes decide
+ * (Astra EV4 B3). Any read failure is "not proven".
  */
 export async function verifyCurrentAttachment(
   api: ApiContext,
   invoiceId: number,
   sha256: string,
-  expected: AttachmentExpectation = {},
 ): Promise<AttachedInvoice | undefined> {
-  const checked = await checkCurrentAttachment(api, invoiceId, sha256, expected);
+  const checked = await checkCurrentAttachment(api, invoiceId, sha256);
   return checked.status === "attached" ? checked.invoice : undefined;
 }
 
-type AttachmentExpectation = Partial<Pick<ReceiptAttachmentDigestRecord, "base_document_files_id" | "number" | "clients_id" | "gross_price">>;
-
 /**
  * verifyCurrentAttachment with the failure kept apart: `not_attached` only
- * after a successful read (deleted — 404 on the invoice —, invalidated, no or
- * another attachment, changed metadata, other bytes); `failed` when the invoice
- * read or the attachment download failed or returned no contents.
+ * after a successful read (deleted — 404 on the invoice —, invalidated, no
+ * attachment, or a non-empty download of other bytes); `failed` when the
+ * invoice read or the attachment download failed or returned no or empty contents.
  */
 async function checkCurrentAttachment(
   api: ApiContext,
   invoiceId: number,
   sha256: string,
-  expected: AttachmentExpectation,
-): Promise<{ status: "attached"; invoice: AttachedInvoice } | { status: "not_attached" } | { status: "failed" }> {
+): Promise<{ status: "attached"; invoice: AttachedInvoice; current: PurchaseInvoice } | { status: "not_attached" } | { status: "failed" }> {
   const notAttached = { status: "not_attached" } as const;
   let invoice: PurchaseInvoice;
   try {
@@ -93,19 +96,16 @@ async function checkCurrentAttachment(
   if (isInvalidatedPurchaseInvoice(invoice)) return notAttached;
   const fileId = invoice.base_document_files_id;
   if (typeof fileId !== "number") return notAttached;
-  if (expected.base_document_files_id != null && expected.base_document_files_id !== fileId) return notAttached;
-  if (expected.number != null && expected.number !== invoice.number) return notAttached;
-  if (expected.clients_id != null && expected.clients_id !== invoice.clients_id) return notAttached;
-  if (expected.gross_price != null && Math.abs(expected.gross_price - (invoice.gross_price ?? Number.NaN)) >= 0.005) return notAttached;
   let contents: unknown;
   try {
     contents = (await api.purchaseInvoices.getDocument(invoiceId))?.contents;
   } catch {
     return { status: "failed" };
   }
-  if (typeof contents !== "string") return { status: "failed" };
+  // An empty download is a failed read, never proof of other bytes.
+  if (typeof contents !== "string" || contents === "") return { status: "failed" };
   if (sha256OfBase64(contents) !== sha256) return notAttached;
-  return { status: "attached", invoice: { invoice_id: invoiceId, base_document_files_id: fileId } };
+  return { status: "attached", invoice: { invoice_id: invoiceId, base_document_files_id: fileId }, current: invoice };
 }
 
 /**
@@ -127,8 +127,10 @@ export type AttachmentCheckOutcome =
 
 /**
  * #4(b): the purchase invoice this receipt file is already attached to, if
- * proven fresh in this run. Stored digest records are hints. A record whose
- * fresh check fails is discarded. With `backfill`, eligible invoices are also
+ * proven fresh in this run. Stored digest records are hints. A record is
+ * discarded only when a successful read proves the invoice deleted, voided,
+ * without attachment or carrying other (non-empty) bytes; changed metadata
+ * alone gets a fresh byte read. With `backfill`, eligible invoices are also
  * downloaded and hashed within the budget. An eligible invoice left unexamined
  * (budget spent, or beyond the same-gross candidate cap) makes the outcome
  * `incomplete`, unless another invoice is proven to carry the bytes; so does
@@ -180,9 +182,18 @@ export async function findAttachedInvoice(
       if (byId.has(record.entity_id)) unexamined.add(record.entity_id);
       continue;
     }
-    const checked = await checkCurrentAttachment(api, record.entity_id, sha256, record);
+    const checked = await checkCurrentAttachment(api, record.entity_id, sha256);
     if (checked.status === "attached") {
       hit = checked.invoice;
+      // Same bytes under changed metadata: the record is refreshed, never dropped.
+      const refreshed: ReceiptAttachmentDigestRecord = {
+        ...record, base_document_files_id: checked.invoice.base_document_files_id, number: checked.current.number ?? null,
+        clients_id: checked.current.clients_id ?? null, gross_price: checked.current.gross_price ?? null,
+      };
+      if (refreshed.base_document_files_id !== record.base_document_files_id || refreshed.number !== record.number ||
+        refreshed.clients_id !== record.clients_id || refreshed.gross_price !== record.gross_price) {
+        try { receiptAttachmentDigestStore.upsert([refreshed]); } catch { /* a hint store */ }
+      }
       break;
     }
     if (checked.status === "failed") {
@@ -212,7 +223,15 @@ export async function findAttachedInvoice(
   const otherCandidates = eligible.filter(invoice => !numberedIds.has(invoice.id!));
   const sameGross = sameGrossNearDate(otherCandidates, options.grossAndDate);
   const capped = new Set(sameGross.slice(SAME_GROSS_CANDIDATES));
-  const candidateIds = [...numberedIds, ...sameGross];
+  // Astra EV4 B3: an invoice another receipt of this run left unexamined stays a candidate for every receipt of a
+  // nearby gross (within purchase_invoice_same_amount_gross and its date window, any supplier, AUTO numbers too),
+  // so holding one receipt never clears another. With the digest store unreadable, every nearby-gross invoice is
+  // one (a lost hint could name it). Neither is capped: each must be examined within the budget, else unresolved.
+  const nearby = (invoice: PurchaseInvoice) => options.grossAndDate !== undefined && invoice.create_date !== undefined &&
+    matchesPurchaseAmountDate(options.grossAndDate.gross, options.grossAndDate.date, invoice.gross_price ?? Number.NaN, invoice.create_date);
+  const required = otherCandidates.filter(invoice => !capped.has(invoice.id!) && nearby(invoice) &&
+    (storeUnreadable || options.budget.unresolved.has(invoice.id!))).map(invoice => invoice.id!);
+  const candidateIds = [...new Set([...numberedIds, ...sameGross, ...required])];
   for (const invoiceId of candidateIds) {
     const invoice = byId.get(invoiceId);
     if (!invoice) continue;
@@ -248,7 +267,7 @@ export async function findAttachedInvoice(
       if (isInvalidatedPurchaseInvoice(current) || typeof current.base_document_files_id !== "number" ||
         current.number !== invoice.number) continue;
       const document = await api.purchaseInvoices.getDocument(invoiceId);
-      if (typeof document?.contents !== "string") throw new Error("attachment download returned no contents");
+      if (typeof document?.contents !== "string" || document.contents === "") throw new Error("attachment download returned no contents");
       documentSha = sha256OfBase64(document.contents);
     } catch {
       // A failed read or download proves nothing either way: unresolved, for later receipts of the run too.
@@ -273,6 +292,15 @@ export async function findAttachedInvoice(
   }
   if (fresh.length > 0) {
     try { receiptAttachmentDigestStore.upsert(fresh); } catch { /* backfill is best effort */ }
+  }
+  for (const invoiceId of candidateIds) {
+    if (options.budget.hashed.has(invoiceId)) options.budget.unresolved.delete(invoiceId); // examined: resolved
+  }
+  if (!hit) {
+    for (const invoiceId of unexamined) {
+      const invoice = byId.get(invoiceId);
+      if (invoice) options.budget.unresolved.set(invoiceId, invoice);
+    }
   }
   return outcome();
 }

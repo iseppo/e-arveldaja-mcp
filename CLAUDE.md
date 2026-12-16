@@ -658,11 +658,19 @@ legitimate identical payments are possible).
   of its current `document_user` bytes (≤ 20 downloads per run, incl. a backfill
   in the dry run and its execute projection for invoices named by the receipt's
   number and up to 3 same-gross invoices within 7 days). An eligible invoice the
-  limits leave unexamined, or whose read/download fails (backfill or recorded
-  digest; the record is kept), holds the file
+  limits leave unexamined, or whose read/download fails or is empty (backfill or
+  recorded digest; the record is kept), holds the file
   (`needs_review`, `attachment_check_incomplete`,
-  `attachment_check_unexamined_invoice_ids`), never "no match". An unreadable
-  digest store skips only the recorded hints; the backfill still runs.
+  `attachment_check_unexamined_invoice_ids`), never "no match". Such an invoice
+  stays unresolved for the whole run: every receipt of a nearby gross (EUR 0.02,
+  7 days, any supplier, AUTO numbers too) must examine it (uncapped, within the
+  budget) or is held, and after the loop an earlier preview it could pair with
+  is held too (file order never decides). An unreadable digest store skips only
+  the recorded hints; the backfill still runs and every nearby-gross invoice
+  must be examined. A record is dropped only after a successful non-empty
+  download of other bytes or a proved deletion/invalidation/removed attachment;
+  changed metadata alone gets a fresh byte read. A held receipt keeps its
+  supplier and still counts in the sibling-duplicate search.
 - **CAMT review acknowledgements**: an owner-approved "journal N books this
   statement row" check (`continue_accounting_workflow` prepare/execute on a
   `camt_journal_review` item) is stored in `camt-review-acknowledgements.json`

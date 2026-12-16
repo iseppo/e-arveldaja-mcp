@@ -13,7 +13,7 @@ import { normalizeCompanyName } from "../company-name.js";
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
-import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, newAttachmentCheckBudget, SAME_GROSS_CANDIDATES, verifyCurrentAttachment, type AttachmentCheckOutcome } from "./already-booked.js";
+import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, newAttachmentCheckBudget, SAME_GROSS_CANDIDATES, verifyCurrentAttachment, type AttachmentCheckBudget, type AttachmentCheckOutcome } from "./already-booked.js";
 import { parseDocument } from "../document-parser.js";
 import {
   creationGatingSignalWarning,
@@ -554,23 +554,32 @@ async function processSingleReceipt(
         notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${attached.invoice.invoice_id}; nothing created.`],
       };
     }
+    // A blank or missing own-company name is unavailable: no new supplier is
+    // created without it (it is what tells the buyer's code from the supplier's).
+    const ownCompanyOptions = {
+      ...(options.ownCompanyVat ? { ownCompanyVat: options.ownCompanyVat } : {}),
+      ...(options.ownCompanyRegistryCode ? { ownCompanyRegistryCode: options.ownCompanyRegistryCode } : {}),
+      ...(options.ownIbans?.length ? { ownIbans: options.ownIbans } : {}),
+      ...(options.ownCompanyName?.trim() ? { ownCompanyName: options.ownCompanyName.trim() } : {}),
+      ownCompanyNameRequired: true,
+    };
     // An eligible invoice the check could not examine may already carry these
     // bytes: unresolved, never "no match". Held in the dry run and at execute.
     if (attached?.kind === "incomplete") {
-      const ids = attached.unexamined_invoice_ids;
+      // Astra EV4 B3: the held file keeps its (read-only) supplier, so a later
+      // file of the batch still finds it in the sibling-duplicate search.
+      const heldSupplier = classification === "purchase_invoice" && !options.ownIdentityUnavailable && hasAutoBookableReceiptFields(extracted)
+        ? await resolveSupplierInternal(api, context.clients, extracted, false, ownCompanyOptions)
+        : undefined;
       return {
         file,
         classification,
         status: "needs_review",
         extracted,
         llm_fallback: llmFallback,
-        attachment_check_unexamined_invoice_ids: ids,
-        notes: [...notes, `attachment_check_incomplete: the already-attached check could not compare this file with purchase invoice(s) ${ids.join(", ")} ` +
-          `(limits: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, ${SAME_GROSS_CANDIDATES} same-amount invoices per file` +
-          (attached.failed_invoice_ids.length > 0 ? `; download failed for ${attached.failed_invoice_ids.join(", ")}` : "") +
-          (attached.store_unreadable ? "; the recorded attachment digests could not be read" : "") +
-          "); nothing was created. " +
-          "Re-run the batch with fewer files, or open those invoices and compare their attachment with this file before booking it on its own."],
+        ...(heldSupplier?.client || heldSupplier?.preview_client ? { supplier_resolution: heldSupplier } : {}),
+        attachment_check_unexamined_invoice_ids: attached.unexamined_invoice_ids,
+        notes: [...notes, attachmentCheckIncompleteNote(attached.unexamined_invoice_ids, attached.failed_invoice_ids, attached.store_unreadable)],
       };
     }
 
@@ -643,15 +652,6 @@ async function processSingleReceipt(
       });
     }
 
-    // A blank or missing own-company name is unavailable: no new supplier is
-    // created without it (it is what tells the buyer's code from the supplier's).
-    const ownCompanyOptions = {
-      ...(options.ownCompanyVat ? { ownCompanyVat: options.ownCompanyVat } : {}),
-      ...(options.ownCompanyRegistryCode ? { ownCompanyRegistryCode: options.ownCompanyRegistryCode } : {}),
-      ...(options.ownIbans?.length ? { ownIbans: options.ownIbans } : {}),
-      ...(options.ownCompanyName?.trim() ? { ownCompanyName: options.ownCompanyName.trim() } : {}),
-      ownCompanyNameRequired: true,
-    };
     const supplierResolution = await resolveSupplierInternal(
       api,
       context.clients,
@@ -807,9 +807,10 @@ async function processSingleReceipt(
         return name ? "name:" + name : undefined;
       };
       const identity = siblingKey(supplierResolution);
+      // A held file still counts (Astra EV4 B3): holding one receipt never clears its sibling.
       const sibling = options.previousResults.find(prev => {
         const other = prev.extracted;
-        if (prev.status !== "dry_run_preview" || !other) return false;
+        if ((prev.status !== "dry_run_preview" && prev.status !== "needs_review") || !other) return false;
         if (resolvedClientId ? prev.supplier_resolution?.client?.id !== resolvedClientId :
           !identity || siblingKey(prev.supplier_resolution) !== identity) return false;
         if ((extracted.currency ?? "EUR").trim().toUpperCase() !== (other.currency ?? "EUR").trim().toUpperCase()) return false;
@@ -821,8 +822,14 @@ async function processSingleReceipt(
       if (sibling) {
         signals.duplicate_invoice_in_batch = true;
         notes.push(`Possible duplicate of ${wrapUntrustedOcr(sibling.file.name)} in this batch (same supplier, amount and nearby date, different number). Review before booking.`);
+        const siblingUnexamined = sibling.attachment_check_unexamined_invoice_ids;
+        if (siblingUnexamined?.length) {
+          notes.push(`attachment_check_incomplete: that file is held because purchase invoice(s) ${siblingUnexamined.join(", ")} could not be compared; ` +
+            "compare their attachment with this file too before booking it.");
+        }
         return buildNeedsReviewResult(file, classification, extracted, summarize(), notes, {
           supplier_resolution: supplierResolution, booking_suggestion: bookingSuggestion,
+          ...(siblingUnexamined?.length ? { attachment_check_unexamined_invoice_ids: siblingUnexamined } : {}),
         });
       }
     }
@@ -1280,6 +1287,14 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
           }
           results.push(processed);
         }
+        // Astra EV4 B3: file order must not decide. An invoice a later file left
+        // unexamined holds an earlier preview of a nearby gross, and one a later
+        // file proved to carry an earlier preview's bytes makes it already attached.
+        if (loopOptions.backfill) {
+          for (let index = 0; index < results.length; index++) {
+            results[index] = withLaterAttachmentEvidence(results[index]!, snapshot.files[index]!.sha256, attachmentBudget);
+          }
+        }
         return results.map((result, index) => {
           const keptIndex = fileCopies[index]!.duplicate_of;
           return keptIndex === undefined ? result : { ...result, classification: results[keptIndex]!.classification };
@@ -1385,6 +1400,51 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
       await snapshot.cleanup();
     }
   }
+}
+
+function attachmentCheckIncompleteNote(ids: readonly number[], failedIds: readonly number[], storeUnreadable: boolean): string {
+  return `attachment_check_incomplete: the already-attached check could not compare this file with purchase invoice(s) ${ids.join(", ")} ` +
+    `(limits: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, ${SAME_GROSS_CANDIDATES} same-amount invoices per file` +
+    (failedIds.length > 0 ? `; download failed for ${failedIds.join(", ")}` : "") +
+    (storeUnreadable ? "; the recorded attachment digests could not be read" : "") +
+    "); nothing was created. " +
+    "Re-run the batch with fewer files, or open those invoices and compare their attachment with this file before booking it on its own.";
+}
+
+/**
+ * A previewed file re-decided on what the whole run learned (Astra EV4 B3):
+ * an invoice proven in this run to carry its bytes → already attached; an
+ * invoice left unexamined for any file whose gross and date are near this
+ * file's (purchase_invoice_same_amount_gross, any supplier) → held.
+ */
+function withLaterAttachmentEvidence(result: ReceiptBatchFileResult, sha256: string, budget: AttachmentCheckBudget): ReceiptBatchFileResult {
+  if (result.status !== "dry_run_preview") return result;
+  const proven = [...budget.hashed.values()].find(record => record !== null && record.sha256 === sha256 && record.base_document_files_id !== null);
+  if (proven && proven.base_document_files_id !== null) {
+    return {
+      file: result.file,
+      classification: result.classification,
+      status: "already_attached",
+      ...(result.extracted ? { extracted: result.extracted } : {}),
+      ...(result.llm_fallback ? { llm_fallback: result.llm_fallback } : {}),
+      already_attached_to: { invoice_id: proven.entity_id, base_document_files_id: proven.base_document_files_id },
+      notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${proven.entity_id}; nothing created.`],
+    };
+  }
+  const gross = result.extracted?.total_gross;
+  const date = result.extracted?.invoice_date;
+  const ids = [...budget.unresolved.values()]
+    .filter(invoice => invoice.id !== undefined && !budget.hashed.has(invoice.id) && invoice.create_date !== undefined &&
+      matchesPurchaseAmountDate(gross, date, invoice.gross_price ?? Number.NaN, invoice.create_date))
+    .map(invoice => invoice.id!)
+    .sort((a, b) => a - b);
+  if (ids.length === 0) return result;
+  return {
+    ...result,
+    status: "needs_review",
+    attachment_check_unexamined_invoice_ids: ids,
+    notes: [...result.notes, attachmentCheckIncompleteNote(ids, ids.filter(id => budget.failed.has(id)), false)],
+  };
 }
 
 /** The prepared invoice rows + totals of a previewed receipt (null when the row is not created). */
