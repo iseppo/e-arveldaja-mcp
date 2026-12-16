@@ -3403,6 +3403,84 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
       expect(executed.results[0]!.status).toBe("created");
       expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
     });
+
+    it.each(["create", "create_and_confirm"] as const)("a failed attachment download leaves 821 unexamined → held in preview and execute, zero writes (%s)", async mode => {
+      primeFolder(["d.pdf"]);
+      const { api, spies } = apiWith([invoice821()], () => undefined); // getDocument throws "404 No file found."
+      const { dry, executed } = await dryThenExecute(api, mode);
+      for (const results of [dry.results, executed.results]) {
+        expect(results[0]).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+      }
+      expect(dry.results[0]!.notes).toEqual(expect.arrayContaining([expect.stringContaining("download failed for 821")]));
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+      expect(spies.uploadDocument).not.toHaveBeenCalled();
+      expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+    });
+
+    it("a failed invoice read leaves 821 unexamined → held in preview and execute, zero writes", async () => {
+      primeFolder(["d.pdf"]);
+      const { api, spies } = apiWith([invoice821()], () => bytesOf("d.pdf"));
+      const invoices = api as unknown as { purchaseInvoices: Record<string, ReturnType<typeof vi.fn>> };
+      invoices.purchaseInvoices.get!.mockRejectedValue(new Error("503 Service Unavailable"));
+      const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+      for (const results of [dry.results, executed.results]) {
+        expect(results[0]).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+      }
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+      expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+    });
+
+    it("control: the read and download succeed, other bytes → created", async () => {
+      primeFolder(["d.pdf"]);
+      const { api, spies } = apiWith([invoice821()], () => "other bytes");
+      const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+      expect(dry.results[0]!.status).toBe("dry_run_preview");
+      expect(executed.results[0]!.status).toBe("created");
+      expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
+    });
+
+    describe("unreadable digest store", () => {
+      let readSpy: { mockRestore: () => void } | undefined;
+      beforeEach(() => {
+        readSpy = vi.spyOn(receiptAttachmentDigestStore, "read").mockImplementation(() => { throw new Error("EACCES"); });
+      });
+      afterEach(() => readSpy?.mockRestore());
+
+      it("the backfill still runs: 821 carrying the bytes → already attached in preview and execute", async () => {
+        primeFolder(["d.pdf"]);
+        const { api, spies, getDocument } = apiWith([invoice821()], () => bytesOf("d.pdf"));
+        const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+        for (const results of [dry.results, executed.results]) {
+          expect(results[0]).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
+        }
+        expect(getDocument).toHaveBeenCalledWith(821);
+        expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+      });
+
+      it.each(["create", "create_and_confirm"] as const)("the backfill cannot cover the candidates → held naming the unreadable store, zero writes (%s)", async mode => {
+        primeFolder(["d.pdf"]);
+        const { api, spies } = apiWith(
+          [sameGross(830, "2026-03-20"), sameGross(831, "2026-03-21"), sameGross(832, "2026-03-22"), invoice821("2026-03-23")],
+          id => `other ${id}`);
+        const { dry, executed } = await dryThenExecute(api, mode);
+        for (const results of [dry.results, executed.results]) {
+          expect(results[0]).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+        }
+        expect(dry.results[0]!.notes).toEqual(expect.arrayContaining([expect.stringContaining("recorded attachment digests could not be read")]));
+        expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+        expect(spies.uploadDocument).not.toHaveBeenCalled();
+        expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+      });
+
+      it("control: the backfill covers every candidate, none matches → created", async () => {
+        primeFolder(["d.pdf"]);
+        const { api, spies } = apiWith([invoice821()], () => "other bytes");
+        const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+        expect(dry.results[0]!.status).toBe("dry_run_preview");
+        expect(executed.results[0]!.status).toBe("created");
+        expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
+      });
+    });
   });
 });
 

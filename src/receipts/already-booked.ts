@@ -20,10 +20,12 @@ export interface AttachmentCheckBudget {
    * fresh download per invoice serves every later receipt of the run without spending the budget again.
    */
   hashed: Map<number, ReceiptAttachmentDigestRecord | null>;
+  /** Backfill reads that failed in this run: unresolved for every later receipt too (never "no match"). */
+  failed: Set<number>;
 }
 
 export function newAttachmentCheckBudget(): AttachmentCheckBudget {
-  return { remaining: MAX_ATTACHMENT_CHECKS, exhausted: false, hashed: new Map() };
+  return { remaining: MAX_ATTACHMENT_CHECKS, exhausted: false, hashed: new Map(), failed: new Set() };
 }
 
 export interface AttachedInvoice {
@@ -83,7 +85,14 @@ export async function verifyCurrentAttachment(
  */
 export type AttachmentCheckOutcome =
   | { kind: "attached"; invoice: AttachedInvoice }
-  | { kind: "incomplete"; unexamined_invoice_ids: number[] }
+  | {
+    kind: "incomplete";
+    unexamined_invoice_ids: number[];
+    /** The subset whose invoice read or attachment download failed. */
+    failed_invoice_ids: number[];
+    /** The digest store could not be read, so recorded attachments were not consulted. */
+    store_unreadable: boolean;
+  }
   | { kind: "none" };
 
 /**
@@ -92,7 +101,9 @@ export type AttachmentCheckOutcome =
  * fresh check fails is discarded. With `backfill`, eligible invoices are also
  * downloaded and hashed within the budget. An eligible invoice left unexamined
  * (budget spent, or beyond the same-gross candidate cap) makes the outcome
- * `incomplete`, unless another invoice is proven to carry the bytes.
+ * `incomplete`, unless another invoice is proven to carry the bytes; so does
+ * a failed invoice read or download. An unreadable digest store skips the
+ * recorded hints but not the backfill.
  */
 export async function findAttachedInvoice(
   api: ApiContext,
@@ -102,10 +113,13 @@ export async function findAttachedInvoice(
   options: { backfill: boolean; budget: AttachmentCheckBudget; grossAndDate?: { gross: number; date: string } },
 ): Promise<AttachmentCheckOutcome> {
   let records: ReceiptAttachmentDigestRecord[] | null;
+  let storeUnreadable = false;
   try {
     records = receiptAttachmentDigestStore.read();
   } catch {
-    return { kind: "none" }; // an unreadable store is no evidence either way
+    // No hints, but the backfill still decides; whatever it cannot cover is unresolved.
+    records = [];
+    storeUnreadable = true;
   }
   if (records === null) return { kind: "none" }; // single-file rules mode: feature off
 
@@ -113,6 +127,7 @@ export async function findAttachedInvoice(
     && !isInvalidatedPurchaseInvoice(invoice) && typeof invoice.base_document_files_id === "number");
   const byId = new Map(eligible.map(invoice => [invoice.id, invoice]));
   const unexamined = new Set<number>();
+  const failed = new Set<number>();
   const stale: string[] = [];
   let hit: AttachedInvoice | undefined;
   for (const record of records.filter(candidate => candidate.sha256 === sha256)) {
@@ -138,7 +153,8 @@ export async function findAttachedInvoice(
     try { receiptAttachmentDigestStore.remove(stale); } catch { /* a hint store; next run retries */ }
   }
   if (hit) return { kind: "attached", invoice: hit };
-  if (!options.backfill) return outcomeOf(undefined, unexamined);
+  const outcome = () => outcomeOf(hit, unexamined, failed, storeUnreadable);
+  if (!options.backfill) return outcome();
 
   // The same file ID can carry new bytes. A recorded digest can help find
   // candidates, but only a fresh hash can rule a candidate in or out.
@@ -155,6 +171,11 @@ export async function findAttachedInvoice(
   for (const invoiceId of candidateIds) {
     const invoice = byId.get(invoiceId);
     if (!invoice) continue;
+    if (options.budget.failed.has(invoiceId)) {
+      unexamined.add(invoiceId);
+      failed.add(invoiceId);
+      continue;
+    }
     const earlier = options.budget.hashed.get(invoiceId);
     if (earlier !== undefined) {
       if (earlier !== null && earlier.sha256 === sha256 && earlier.base_document_files_id !== null) {
@@ -182,9 +203,14 @@ export async function findAttachedInvoice(
       if (isInvalidatedPurchaseInvoice(current) || typeof current.base_document_files_id !== "number" ||
         current.number !== invoice.number) continue;
       const document = await api.purchaseInvoices.getDocument(invoiceId);
-      if (typeof document?.contents !== "string") continue;
+      if (typeof document?.contents !== "string") throw new Error("attachment download returned no contents");
       documentSha = sha256OfBase64(document.contents);
     } catch {
+      // A failed read or download proves nothing either way: unresolved, for later receipts of the run too.
+      options.budget.hashed.delete(invoiceId);
+      options.budget.failed.add(invoiceId);
+      unexamined.add(invoiceId);
+      failed.add(invoiceId);
       continue;
     }
     const record: ReceiptAttachmentDigestRecord = {
@@ -203,12 +229,17 @@ export async function findAttachedInvoice(
   if (fresh.length > 0) {
     try { receiptAttachmentDigestStore.upsert(fresh); } catch { /* backfill is best effort */ }
   }
-  return outcomeOf(hit, unexamined);
+  return outcome();
 }
 
-function outcomeOf(hit: AttachedInvoice | undefined, unexamined: ReadonlySet<number>): AttachmentCheckOutcome {
+function outcomeOf(
+  hit: AttachedInvoice | undefined, unexamined: ReadonlySet<number>, failed: ReadonlySet<number>, storeUnreadable: boolean,
+): AttachmentCheckOutcome {
   if (hit) return { kind: "attached", invoice: hit };
-  if (unexamined.size > 0) return { kind: "incomplete", unexamined_invoice_ids: [...unexamined].sort((a, b) => a - b) };
+  const sorted = (ids: ReadonlySet<number>) => [...ids].sort((a, b) => a - b);
+  if (unexamined.size > 0) {
+    return { kind: "incomplete", unexamined_invoice_ids: sorted(unexamined), failed_invoice_ids: sorted(failed), store_unreadable: storeUnreadable };
+  }
   return { kind: "none" };
 }
 

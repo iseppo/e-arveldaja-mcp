@@ -566,7 +566,10 @@ async function processSingleReceipt(
         llm_fallback: llmFallback,
         attachment_check_unexamined_invoice_ids: ids,
         notes: [...notes, `attachment_check_incomplete: the already-attached check could not compare this file with purchase invoice(s) ${ids.join(", ")} ` +
-          `(limits: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, ${SAME_GROSS_CANDIDATES} same-amount invoices per file); nothing was created. ` +
+          `(limits: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, ${SAME_GROSS_CANDIDATES} same-amount invoices per file` +
+          (attached.failed_invoice_ids.length > 0 ? `; download failed for ${attached.failed_invoice_ids.join(", ")}` : "") +
+          (attached.store_unreadable ? "; the recorded attachment digests could not be read" : "") +
+          "); nothing was created. " +
           "Re-run the batch with fewer files, or open those invoices and compare their attachment with this file before booking it on its own."],
       };
     }
