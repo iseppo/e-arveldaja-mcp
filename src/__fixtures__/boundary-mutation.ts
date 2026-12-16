@@ -636,6 +636,62 @@ export const CONSTANT_BOUNDARIES = {
     scope: "a minimum score: only scores at or above it are inside (the positive side); one approved bank row",
     harness: "scenario/threshold-probes-confidence.test.ts",
   },
+  suggest_default_min_confidence: {
+    module: "banking/reconciliation/executor.ts", constant: "SUGGEST_DEFAULT_MIN_CONFIDENCE", value: 50, unit: "confidence", bound: "min",
+    site: "input.minConfidence ?? SUGGEST_DEFAULT_MIN_CONFIDENCE",
+    decision: "reconcile suggest: without a min_confidence, an invoice is suggested for a bank row only at a score of at least 50 (runSuggestMatches)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum score: only scores at or above it are inside (the positive side); one invoice candidate per row (several are ranked after this filter)",
+    harness: "scenario/threshold-probes-reconciliation.test.ts",
+  },
+  exact_confirm_default_min_confidence: {
+    module: "banking/reconciliation/executor.ts", constant: "EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE", definedIn: "banking/reconciliation/duplicate-policy.ts", value: 90, unit: "confidence", bound: "min",
+    site: "input.minConfidence ?? EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE",
+    decision: "reconcile exact confirm: without a min_confidence, a bank row is auto-confirmed against an invoice scoring at least 90 (prepareExactConfirm / loadExactMatchProjection)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum score: only scores at or above it are inside (the positive side); one invoice candidate (several are held as ambiguous after this filter)",
+    harness: "scenario/threshold-probes-reconciliation.test.ts",
+  },
+  exact_confirm_ref_rule: {
+    module: "banking/reconciliation/duplicate-policy.ts", constant: "EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE", value: 90, unit: "confidence",
+    site: "const refRuleApplies = threshold <= EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE",
+    decision: "reconcile exact confirm: an exact amount plus the invoice's unique reference on a direction-proven row confirms below the score only while min_confidence is at most 90 (a higher one opts out of the rule)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a cap on the caller's min_confidence (positive values only); one row with one referenced invoice",
+    harness: "scenario/threshold-probes-reconciliation.test.ts",
+  },
+  exact_confirm_document_rule: {
+    module: "banking/reconciliation/duplicate-policy.ts", constant: "EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE", value: 90, unit: "confidence",
+    site: "const documentRuleApplies = threshold <= EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE",
+    decision: "reconcile exact confirm: an exact amount plus the invoice number named in the payment text confirms below the score only while min_confidence is at most 90",
+    sides: ["positive"], groups: ["single"],
+    scope: "a cap on the caller's min_confidence (positive values only); one row naming one invoice",
+    harness: "scenario/threshold-probes-reconciliation.test.ts",
+  },
+  split_suggestion_confidence: {
+    module: "banking/reconciliation/executor.ts", constant: "SPLIT_SUGGESTION_CONFIDENCE", value: 60, unit: "confidence",
+    site: "SPLIT_SUGGESTION_CONFIDENCE >= threshold",
+    decision: "reconcile suggest: a payment text naming several invoices of one client that add up to the payment is suggested as a split (scored 60) only while min_confidence is at most 60",
+    sides: ["positive"], groups: ["multi"],
+    scope: "a cap on the caller's min_confidence (positive values only); the split is itself a group of named invoices, probed with two",
+    harness: "scenario/threshold-probes-reconciliation.test.ts",
+  },
+  one_sided_plan_min_confidence: {
+    module: "banking/reconciliation/executor.ts", constant: "ONE_SIDED_MIN_CONFIDENCE", definedIn: "banking/reconciliation/inter-account-matcher.ts", value: 50, unit: "confidence", bound: "min",
+    site: "confidence < ONE_SIDED_MIN_CONFIDENCE || !targetDimension",
+    decision: "inter-account reconciliation: a row whose counterparty is the company itself, with no mirror row, is planned as a one-sided transfer to the inferred own account only at an inferred confidence of at least 50 (runInterAccountMatching)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum confidence: only confidences at or above it are inside (the positive side); one row with one inferred target (several targets are held before this)",
+    harness: "scenario/threshold-probes-reconciliation.test.ts",
+  },
+  one_sided_execute_min_confidence: {
+    module: "banking/reconciliation/executor.ts", constant: "ONE_SIDED_MIN_CONFIDENCE", definedIn: "banking/reconciliation/inter-account-matcher.ts", value: 50, unit: "confidence", bound: "min",
+    site: "sourceInference.confidence >= ONE_SIDED_MIN_CONFIDENCE",
+    decision: "inter-account execute: a planned one-sided transfer is confirmed only when the fresh re-inference still names the planned account at a confidence of at least 50 (executeInterAccount verification)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum confidence: only confidences at or above it are inside (the positive side); one planned row",
+    harness: "scenario/threshold-probes-reconciliation.test.ts",
+  },
 } as const satisfies Record<string, ConstantBoundary>;
 
 export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;
@@ -699,9 +755,8 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD: "ocr_followon", LOW_OCR_CONFIDENCE_THRESHOLD: "ocr_followon",
   SAME_ROW_Y_TOLERANCE: "ocr_followon", SUPPLIER_NAME_COLUMN_X_WINDOW: "ocr_followon", SUPPLIER_NAME_REGION_Y_ABOVE_WINDOW: "ocr_followon",
   SUPPLIER_NAME_REGION_Y_WINDOW: "ocr_followon",
-  // unprobed (6)
-  AMOUNT_TRIO_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed", MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed",
-  ONE_SIDED_MIN_CONFIDENCE: "unprobed", SPLIT_SUGGESTION_CONFIDENCE: "unprobed", SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed",
+  // unprobed (2)
+  AMOUNT_TRIO_TOLERANCE: "unprobed", MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed",
 };
 
 

@@ -269,6 +269,8 @@ describe("S8 constant boundary registry", () => {
   // prose quoting the value (only inside a template interpolation, no comparison on the line), or a read
   // listed below with the reason it decides nothing; a new comparison must be registered.
   const NOT_A_DECISION: Record<string, string> = {
+    "banking/reconciliation/executor.ts: confidence: SPLIT_SUGGESTION_CONFIDENCE,":
+      "the score reported on the split suggestion; whether the split is suggested is the registered comparison with the caller's min_confidence (split_suggestion_confidence)",
     "tools/receipt-inbox-booking.ts: } else if (matchedCandidate && !crossCurrencyMatch && !bankLinkApproved && matchedCandidate.confidence >= EXACT_MATCH_THRESHOLD) {":
       "picks the explanatory note for a candidate that is not linked (link not approved); whether it links is canAutoLink's decision (receipt_exact_auto_link), already made",
     "tools/receipt-inbox-booking.ts: } else if (matchedCandidate && !crossCurrencyMatch && matchedCandidate.confidence < EXACT_MATCH_THRESHOLD) {":
