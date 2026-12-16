@@ -238,6 +238,15 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
       expect(writes, mutant.name).toContain(`"ref_number":"${changed}"`);
       expect(writes, mutant.name).toContain(`Synthetic Own OÜ ${cappedText} [source_direction=IN]`);
     }
+    // A real source-marker signature stays volatile (Astra EV4 E2: only the marker's sig= is a digest): a recording
+    // whose responses differ only in it compares equal, as a new recording would.
+    const responses = JSON.stringify(scenario.rec.calls.map(call => call.response));
+    const signature = /\[e-arveldaja-mcp:camt [^\]]*?\ssig=([0-9a-f]{16,})\]/.exec(responses)?.[1];
+    expect(signature).toBeDefined();
+    const other = signature!.replace(/[0-9a-f]/g, digit => ((parseInt(digit, 16) + 1) % 16).toString(16));
+    const calls = scenario.rec.calls.map(call => ({ ...call, response: JSON.parse(JSON.stringify(call.response).split(signature!).join(other)) as unknown }));
+    expect(JSON.stringify(calls)).not.toContain(signature!);
+    expect(diffOutcome(scenario.stated, movementOutcome({ ...scenario.rec, calls }))).toEqual([]);
   });
 
   it("an extra write is inserted inside the call it is advertised in, which is extended (later calls shift)", async () => {

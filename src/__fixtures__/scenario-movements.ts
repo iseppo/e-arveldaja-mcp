@@ -150,8 +150,9 @@ interface Names {
   legNames: string[];
   /**
    * Leg references named with their source format. A digest becomes `#hN` by first appearance (equal digests stay
-   * equal), but only where it is known to be one: the whole value of a digest field (DIGEST_KEY, given as `key`) or a
-   * digest span in text (DIGEST_SPAN). Other digit runs (a payment reference, a ref_number) stay literal.
+   * equal), but only where it is known to be one: the whole value of a digest field (DIGEST_KEY, given as `key`), a
+   * digest field's value in text (DIGEST_SPAN) or a source marker's signature (SOURCE_MARKER). Other digit runs (a
+   * payment reference, a ref_number, `s=1234…` outside a marker) stay literal.
    */
   replaceLegIds(text: string, key?: string): string;
   /** Leg references some call's input rendered (`L1:camt`, …). */
@@ -167,16 +168,26 @@ interface Names {
   identityLegs: Map<string, string[]>;
   /** The client and journal keys, so two namings can be compared. */
   entities: string;
+  /** Digest → its `#hN` name, in naming order (grows as text is named). */
+  digests: Map<string, string>;
 }
 
 /** Fields whose value is a digest (16+ hex digits): the movement identity, a Wise identity hash, a statement digest. */
 const DIGEST_KEY = /^(?:movement_identity|identity_hash|[a-z_]*_digest)$/;
 const DIGEST_VALUE = /^[0-9a-f]{16,}$/;
 /**
- * A digest inside text: a source marker's signature (`sig=…`, `s=…`), or a digest field's value in embedded JSON
- * (an owner-exit example such as `{ "movement_identity": "…" }`). Group 1 is the prefix kept, group 2 the digest.
+ * A digest field's value inside text (embedded JSON, an owner-exit example such as `{ "movement_identity": "…" }`).
+ * Group 1 is the prefix kept, group 2 the digest.
  */
-const DIGEST_SPAN = /(\b(?:sig|s)=|\b(?:movement_identity|identity_hash|[a-z_]*_digest)"?\s*[:=]\s*"?)([0-9a-f]{16,})\b/g;
+const DIGEST_SPAN = /(\b(?:movement_identity|identity_hash|[a-z_]*_digest)"?\s*[:=]\s*"?)([0-9a-f]{16,})\b/g;
+/**
+ * The importer's source marker (`[e-arveldaja-mcp:camt … sig=…]`, description-codec.ts) and, inside it only, its
+ * signature field (`sig=`/`s=`). The same text elsewhere (a payment reference `s=1234…`, a ref_number) stays literal
+ * (Astra EV4 E2).
+ */
+const SOURCE_MARKER = /\[e-arveldaja-mcp:camt [^\]\n]*\]/g;
+const MARKER_SIGNATURE = /(\s(?:sig|s)=)([0-9a-f]{16,})(?=[\s\]])/g;
+const DIGEST_TEXT = new RegExp(`(${SOURCE_MARKER.source})|${DIGEST_SPAN.source}`, "g");
 
 function buildNames(rec: ScenarioRecording): Names {
   const legNames = rec.legs.map((_, index) => `L${index + 1}`);
@@ -194,7 +205,10 @@ function buildNames(rec: ScenarioRecording): Names {
   const digestName = (digest: string) => digests.get(digest) ?? digests.set(digest, `#h${digests.size + 1}`).get(digest)!;
   const replaceLegIds = (text: string, key?: string) => key !== undefined && DIGEST_KEY.test(key) && DIGEST_VALUE.test(text) ? digestName(text)
     : patterns.reduce((out, [pattern, name]) => out.replace(pattern, name), escapeLiteral(text))
-      .replace(DIGEST_SPAN, (_, prefix: string, digest: string) => `${prefix}${digestName(digest)}`);
+      // One left-to-right pass, so digests are named in order of appearance.
+      .replace(DIGEST_TEXT, (_: string, marker: string | undefined, prefix: string | undefined, digest: string | undefined) => marker !== undefined
+        ? marker.replace(MARKER_SIGNATURE, (_, key: string, signature: string) => `${key}${digestName(signature)}`)
+        : `${prefix!}${digestName(digest!)}`);
   const tx = new Map<number, string>();
   const txLeg = new Map<number, string>();
   rec.seededRows.forEach((id, index) => tx.set(id, `tx:seed${index + 1}`));
@@ -220,7 +234,7 @@ function buildNames(rec: ScenarioRecording): Names {
   const client = (id: number) => clientKey.has(id) ? `client:${clientKey.get(id)}` : `client:#${id}`;
   const id = (value: number): string | number => tx.get(value) ??
     (seededJournals.has(value) || registrations.has(value) ? journal(value) : clientKey.has(value) ? client(value) : value);
-  const names: Names = { legNames, replaceLegIds, rendered, renderedBy, tx, txLeg, journal, client, id, identityLegs: new Map(), entities: stableJson([[...clientKey], [...registrations]]) };
+  const names: Names = { legNames, replaceLegIds, rendered, renderedBy, tx, txLeg, journal, client, id, identityLegs: new Map(), entities: stableJson([[...clientKey], [...registrations]]), digests };
   // Movement identities the run's rows report: evidence outside a row that names one belongs to that row's legs.
   for (const call of rec.calls) {
     const visit = (value: unknown): void => {
@@ -420,12 +434,19 @@ interface OutcomeParts {
   /** Per call: leg → its fact lines. */
   callFacts: Array<Map<string, string[]>>;
   calls: readonly ToolCallRecord[];
+  /** Everything but the digests that a call's facts depend on. */
+  context: string;
+  /** Per call: how many digests were named before its facts (the last entry: after all of them). */
+  digestsBefore: number[];
 }
 
-function outcomeParts(rec: ScenarioRecording, reuse?: OutcomeParts): OutcomeParts {
-  const fresh = buildNames(rec);
-  // Same transaction names as `reuse` (the write mutants that change no create): its facts still hold.
-  const names = reuse && sameNaming(fresh, reuse.names) ? reuse.names : fresh;
+/**
+ * The parts of `rec`'s outcome, always named afresh as for a new recording. A call's facts are taken over from
+ * `reuse` only when they cannot differ from a fresh computation: same call (not `changedCall`), same naming context
+ * and the very same digests named, in the same order, before it (a digest's `#hN` depends on what was named first).
+ */
+function outcomeParts(rec: ScenarioRecording, reuse?: OutcomeParts, changedCall?: number): OutcomeParts {
+  const names = buildNames(rec);
   const movements: Record<string, MovementRecord> = {};
   rec.legs.forEach((leg, index) => { movements[names.legNames[index]!] = { leg: legDescriptor(leg), facts: [], writes: [] }; });
   const unmapped: string[] = [];
@@ -445,18 +466,34 @@ function outcomeParts(rec: ScenarioRecording, reuse?: OutcomeParts): OutcomePart
     const error = (call.response as { error?: unknown } | null)?.error;
     if (typeof error === "string" && Object.keys(call.response as object).length === 1) errors.push(`${call.label} ${names.replaceLegIds(error)}`);
   }
-  const callFacts = names === reuse?.names && sameCalls(rec, reuse) ? reuse.callFacts : rec.calls.map(call => factsOfCall(call, names));
-  return { names, base: { movements, owner, unmapped, errors }, callFacts, calls: rec.calls };
+  const context = stableJson([names.entities, [...names.tx], [...names.txLeg], [...names.identityLegs], [...names.rendered]]);
+  const reusable = reuse !== undefined && reuse.context === context && rec.calls.length === reuse.calls.length;
+  const reuseOrder = reusable ? [...reuse.names.digests.keys()] : [];
+  // inStep: the fresh digests are a prefix of reuse's, in order (checked again after each call computed afresh).
+  let inStep = reusable && sameDigests(names.digests, reuseOrder);
+  const digestsBefore: number[] = [];
+  const callFacts = rec.calls.map((call, index) => {
+    digestsBefore.push(names.digests.size);
+    const before = reuse?.digestsBefore[index];
+    const other = reuse?.calls[index];
+    if (inStep && index !== changedCall && other !== undefined && before === names.digests.size &&
+      call.label === other.label && call.input === other.input && call.response === other.response) {
+      for (const digest of reuseOrder.slice(before, reuse!.digestsBefore[index + 1])) names.digests.set(digest, reuse!.names.digests.get(digest)!);
+      return reuse!.callFacts[index]!;
+    }
+    const facts = factsOfCall(call, names);
+    inStep = reusable && sameDigests(names.digests, reuseOrder);
+    return facts;
+  });
+  digestsBefore.push(names.digests.size);
+  return { names, base: { movements, owner, unmapped, errors }, callFacts, calls: rec.calls, context, digestsBefore };
 }
 
-function sameNaming(left: Names, right: Names): boolean {
-  return left.entities === right.entities && stableJson([...left.tx]) === stableJson([...right.tx]) && stableJson([...left.txLeg]) === stableJson([...right.txLeg]);
-}
-
-function sameCalls(rec: ScenarioRecording, parts: OutcomeParts): boolean {
-  // Facts depend only on a call's label and response (a shifted mutation window changes neither).
-  return rec.calls.length === parts.calls.length &&
-    rec.calls.every((call, index) => call.label === parts.calls[index]!.label && call.response === parts.calls[index]!.response);
+/** `digests` names exactly the first `digests.size` digests of `order`, in that order. */
+function sameDigests(digests: ReadonlyMap<string, string>, order: readonly string[]): boolean {
+  let index = 0;
+  for (const digest of digests.keys()) if (order[index++] !== digest) return false;
+  return true;
 }
 
 function factsOfCall(call: ToolCallRecord, names: Names): Map<string, string[]> {
@@ -1160,26 +1197,32 @@ function arrayVariants(value: unknown[]): unknown[][] {
 
 /**
  * Names of the mutants the comparison does not reject. `expected` is the
- * stated outcome; `extra` an optional further check (declarations).
+ * stated outcome; `extra` an optional further check (declarations). Each
+ * mutant is named afresh, as a new recording would be: a naming state reused
+ * from the original keeps a changed digest's own ordinal and so rejects a
+ * change a fresh comparison accepts (Astra EV4 E2).
  */
 export function survivingMutants(rec: ScenarioRecording, expected: MovementOutcome, extra?: (mutant: ScenarioRecording) => string[]): string[] {
-  const parts = outcomeParts(rec);
   // Response mutants change a private copy of the responses in place and undo it.
   const own: ScenarioRecording = { ...rec, calls: rec.calls.map(call => ({ ...call, response: clone(call.response) })) };
+  const ownParts = outcomeParts(own);
+  const parts = outcomeParts(rec);
+  const outcome = (mutated: ScenarioRecording, reuse: OutcomeParts, changedCall?: number) => {
+    const mutatedParts = outcomeParts(mutated, reuse, changedCall);
+    return assemble(mutatedParts, mutatedParts.callFacts);
+  };
   const survivors: string[] = [];
   for (const mutant of checkerMutants(rec)) {
     if (mutant.callIndex !== undefined && mutant.applyInPlace) {
       const index = mutant.callIndex;
       const undo = mutant.applyInPlace(own.calls[index]!.response);
       try {
-        const outcome = assemble(parts, parts.callFacts.map((facts, at) => at === index ? factsOfCall(own.calls[at]!, parts.names) : facts));
-        if (sameOutcome(expected, outcome) && (extra?.(own).length ?? 0) === 0) survivors.push(mutant.name);
+        if (sameOutcome(expected, outcome(own, ownParts, index)) && (extra?.(own).length ?? 0) === 0) survivors.push(mutant.name);
       } finally { undo(); }
       continue;
     }
     const mutated = mutant.rec();
-    const mutatedParts = outcomeParts(mutated, parts);
-    if (sameOutcome(expected, assemble(mutatedParts, mutatedParts.callFacts)) && (extra?.(mutated).length ?? 0) === 0) survivors.push(mutant.name);
+    if (sameOutcome(expected, outcome(mutated, parts)) && (extra?.(mutated).length ?? 0) === 0) survivors.push(mutant.name);
   }
   return survivors;
 }
