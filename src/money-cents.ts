@@ -122,9 +122,10 @@ export function eurosWithinTolerance(aEur: number, bEur: number, toleranceCents:
  * Within-cents test for amounts read from documents or the API, which may be absurd or carry
  * more than cent precision: an amount that is not finite or lies beyond the safe-integer cent
  * range is never within (instead of throwing). Operands are compared exactly (`exactEuroAmount`):
- * float noise around a cent snaps to it, a genuine sub-cent part is kept, so 500.014 is not
- * within one cent of 500. Use it only where "not within" is the cautious answer (a hold, a
- * conflict, no repair).
+ * an observation is compared as its decimal spelling, so 500.014 is not within one cent of 500
+ * and 12000000.010001 is not within one cent of 12000000; only float noise of a computed value
+ * (0.1 + 0.2) snaps to its cent. Use it only where "not within" is the cautious answer (a hold,
+ * a conflict, no repair).
  */
 export function readAmountsWithinCents(aEur: number, bEur: number, toleranceCents: number): boolean {
   const a = exactEuroAmount(aEur);
@@ -134,20 +135,29 @@ export function readAmountsWithinCents(aEur: number, bEur: number, toleranceCent
 }
 
 /**
- * An exact decimal euro amount: `units / 10^scale` EUR. Built by `exactEuroAmount`, which
- * snaps a value within float noise of a whole cent onto that cent and keeps any other value
- * exactly as its shortest decimal spelling. So a computed 10.010000000000002 is EUR 10.01,
- * while a read-back 500.014 stays 500.014 and is never rounded into a one-cent bound
- * (Astra EV3 P2/P4).
+ * An exact decimal euro amount: `units / 10^scale` EUR. Built by `exactEuroAmount`, which keeps a
+ * read or stored observation exactly as its decimal spelling and snaps only the float noise of a
+ * computed value onto its cent. So a computed 10.010000000000002 is EUR 10.01, while a read-back
+ * 500.014 or 12000000.010001 stays as spelled and is never rounded into a one-cent bound
+ * (Astra EV3 P2/P4, EV4 B2/B4/B5).
  */
 export interface ExactAmount { readonly units: bigint; readonly scale: number }
 
 /**
  * Float representation error of a cent value, relative to its size in cents: a few hundred ulps
- * (2.2e-16 each), enough for sums of many postings, far below any sub-cent amount a document or
- * the API can carry (9.9799999 stays 9.9799999). Never below 1e-9 cents near zero.
+ * (2.2e-16 each), enough for sums of many postings. Applied only to a value that is float noise
+ * by its spelling (`FLOAT_NOISE_MIN_DIGITS`). Never below 1e-9 cents near zero.
  */
 const CENT_SNAP_NOISE = 1e-13;
+
+/**
+ * A double spells every decimal of up to 15 significant digits exactly (it round-trips), so such
+ * a spelling is the observation itself, whatever its size: it is never snapped. A shortest
+ * round-trip spelling of 16 or 17 significant digits is what float arithmetic leaves behind
+ * (0.1 + 0.2 = 0.30000000000000004); no read amount is faithfully carried at that precision, so
+ * only such a value may be snapped onto a nearby cent (owner rule, Astra EV4 B2).
+ */
+const FLOAT_NOISE_MIN_DIGITS = 16;
 
 /** The exact decimal value of a finite number, from its shortest round-trip spelling. */
 function decimalOf(value: number): ExactAmount {
@@ -161,22 +171,41 @@ function decimalOf(value: number): ExactAmount {
   return { units: sign === "-" ? -units : units, scale };
 }
 
+/** Significant digits of a finite number's shortest round-trip spelling. */
+function significantDigits(value: number): number {
+  return String(Math.abs(value)).split("e")[0]!.replace(".", "").replace(/^0+/, "").replace(/0+$/, "").length;
+}
+
 /**
  * `ExactAmount` for a euro number, or undefined when it is not finite or lies beyond the
- * safe-integer cent range (callers treat that as "not within").
+ * safe-integer cent range (callers treat that as "not within"). A spelling of up to 15
+ * significant digits is kept exactly; only float noise (16+ digits within `CENT_SNAP_NOISE` of a
+ * cent) is snapped onto that cent. Sum observations with `sumExactAmounts` over their own
+ * `exactEuroAmount`s rather than summing floats first.
  */
 export function exactEuroAmount(euros: number): ExactAmount | undefined {
   if (typeof euros !== "number" || !Number.isFinite(euros)) return undefined;
   const scaled = euros * 100;
   const nearest = Math.round(scaled);
   if (!Number.isSafeInteger(nearest)) return undefined;
-  if (Math.abs(scaled - nearest) <= Math.max(1e-9, Math.abs(scaled) * CENT_SNAP_NOISE)) return { units: BigInt(nearest), scale: 2 };
+  // A whole-cent double: its spelling is that cent (or, past 15 digits, snaps onto it anyway).
+  if (nearest / 100 === euros) return { units: BigInt(nearest), scale: 2 };
+  if (significantDigits(euros) >= FLOAT_NOISE_MIN_DIGITS
+    && Math.abs(scaled - nearest) <= Math.max(1e-9, Math.abs(scaled) * CENT_SNAP_NOISE)) return { units: BigInt(nearest), scale: 2 };
   return decimalOf(euros);
 }
 
 /** The exact decimal value of a finite number (no cent snapping: for rates and factors). */
 export function exactDecimal(value: number): ExactAmount | undefined {
   return typeof value === "number" && Number.isFinite(value) ? decimalOf(value) : undefined;
+}
+
+/**
+ * The number nearest an exact amount. It spells the amount exactly whenever the amount has at
+ * most 15 significant digits, so `exactEuroAmount` reads it back unchanged.
+ */
+export function exactAmountToNumber(amount: ExactAmount): number {
+  return Number(`${amount.units}e-${amount.scale}`);
 }
 
 /** Exact product. */

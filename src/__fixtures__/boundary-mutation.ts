@@ -997,8 +997,10 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   // time (7)
   AUDIT_LABEL_FAILURE_RETRY_MS: "time", AUDIT_LOCK_SLOW_WAIT_MS: "time", BUNDLE_LOCK_MAX_WAIT_MS: "time", COMPANY_IDENTITY_RETRY_MS: "time",
   FAILURE_RETRY_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time",
-  // unit (5); CENT_SNAP_NOISE is float representation error of a cent value (1e-13 relative), no money bound
-  BYTES_PER_PIXEL: "unit", CENT_SNAP_NOISE: "unit", LINUX_PIPE_BUF_BYTES: "unit", LOST_VALUE_RENDER_DPI: "unit", MS_PER_DAY: "unit",
+  // unit (6); CENT_SNAP_NOISE is float representation error of a cent value (1e-13 relative), no money bound;
+  // FLOAT_NOISE_MIN_DIGITS is DBL_DIG + 1 (a double keeps every decimal of up to 15 significant digits), pinned both
+  // ways by src/ev4-exact-observations.test.ts (a 15-digit spelling is literal, a 16-digit one is noise)
+  BYTES_PER_PIXEL: "unit", CENT_SNAP_NOISE: "unit", FLOAT_NOISE_MIN_DIGITS: "unit", LINUX_PIPE_BUF_BYTES: "unit", LOST_VALUE_RENDER_DPI: "unit", MS_PER_DAY: "unit",
   // ocr_followon (15): F-OCR-THRESHOLD-PROBES
   BUYER_BLOCK_LINE_GAP_FACTOR: "ocr_followon", COLUMN_PROXIMITY_THRESHOLD: "ocr_followon",
   HIGH_IMAGE_COVERAGE_FOR_PARTIAL_OCR: "ocr_followon", IDENTITY_BLOCK_LABEL_PITCH_FACTOR: "ocr_followon",

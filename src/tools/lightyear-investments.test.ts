@@ -4484,6 +4484,44 @@ describe("H18 bounded proceeds tolerance", () => {
     expect(response.content[0]!.text).toContain("another Lightyear account");
   });
 
+  // Astra EV4 B4 P5: the gains proceeds are compared as spelled, never snapped onto a cent first.
+  describe("H18 decides on the spelled proceeds (Astra EV4 B4 P5)", () => {
+    const sell1000 = ["10/11/2025 08:51:32", "OR-EV4-P5", "AAPL", "US0378331005", "Sell", "1000", "EUR", "119.88", "119880", "", "0", "119880", ""];
+    const gainRow = (proceeds: string, cost: string, quantity = "1000") => [
+      "10/11/2025 08:51:32", "AAPL", "Apple", "US0378331005", "United States", "equity", "0", quantity, cost, proceeds,
+      String(Number(proceeds) - Number(cost)),
+    ];
+
+    it.each([
+      ["120000.00000001", 0],
+      ["120000.00000002", 0],
+      ["120000", 1],
+    ])("a 1,000 × 119.88 sale against gains proceeds %s creates %i", async (proceeds, creates) => {
+      const { payload, run } = await h18Book([sell1000], [gainRow(proceeds, "100000")]);
+      expect(payload.created).toBe(creates);
+      expect(run.api.journals.create).toHaveBeenCalledTimes(creates);
+    });
+
+    it("with a second exact row of basis 90,000 the out-of-bound row does not compete: the exact row books", async () => {
+      const { payload, run } = await h18Book([sell1000], [gainRow("120000.00000001", "100000"), gainRow("119880", "90000")]);
+      expect(payload.created).toBe(1);
+      expect(payload.results).toEqual([expect.objectContaining({ reference: "OR-EV4-P5", status: "created", cost_basis: 90000 })]);
+      expect(run.api.journals.create).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["12000000.000001", 0],
+      ["12000000.000002", 0],
+      ["12000000", 1],
+    ])("scaled by 100 (100,000 × 119.88) against proceeds %s creates %i", async (proceeds, creates) => {
+      const row = [...sell1000];
+      row[5] = "100000"; row[8] = "11988000"; row[11] = "11988000";
+      const { payload, run } = await h18Book([row], [gainRow(proceeds, "10000000", "100000")]);
+      expect(payload.created).toBe(creates);
+      expect(run.api.journals.create).toHaveBeenCalledTimes(creates);
+    });
+  });
+
   it("H18 preserves the raw-exact gains match", async () => {
     const { payload, run } = await h18Book(
       [h18StatementSell("OR-H18-RAW", "9990")],

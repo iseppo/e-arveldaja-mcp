@@ -7,6 +7,12 @@ export interface EurAmountRow {
   cl_currencies_id?: string | null;
 }
 
+/**
+ * A nominal or base amount that is beyond the safe-integer cent range (EUR 10^15 or more) cannot be
+ * compared exactly, so it is no proof even when it stands alone (Astra EV4 P2).
+ */
+export const EUR_AMOUNT_OUT_OF_RANGE = "amount_out_of_safe_cent_range";
+
 /** EUR base is evidence, never an absolute value or an inferred FX conversion. */
 export function positiveEurAmount(row: EurAmountRow, inheritedCurrency?: string | null):
   {ok:true; value:number} | {ok:false; reason:string} {
@@ -20,6 +26,7 @@ export function positiveEurAmount(row: EurAmountRow, inheritedCurrency?: string 
   if (nominal!=null && (!Number.isFinite(nominal) || nominal<=0)) return {ok:false,reason:"nominal_amount_nonpositive_or_invalid"};
   if (base!=null && (!Number.isFinite(base) || base<=0)) return {ok:false,reason:"base_amount_nonpositive_or_invalid"};
   if (rate!=null && (!Number.isFinite(rate) || rate<=0)) return {ok:false,reason:"currency_rate_nonpositive_or_invalid"};
+  if ((nominal!=null && exactEuroAmount(nominal)===undefined) || (base!=null && exactEuroAmount(base)===undefined)) return {ok:false,reason:EUR_AMOUNT_OUT_OF_RANGE};
   // Native journal rows may omit currency and base. That established EUR
   // omission never overrides an explicitly foreign row or journal currency.
   const value=base ?? (currency===undefined || currency==="EUR" ? nominal : undefined);
@@ -32,7 +39,9 @@ export function positiveEurAmount(row: EurAmountRow, inheritedCurrency?: string 
 /**
  * |nominal / rate − base| ≤ EUR 0.01 for a positive rate, decided exactly as
  * 100 × |nominal − base × rate| ≤ rate by decimal cross-multiplication (Astra EV3 P3):
- * no float division and no epsilon, so a gap of 0.01 + 1/(100 × rate) is a conflict.
+ * no float division and no epsilon, so a gap of 0.01 + 1/(100 × rate) is a conflict. The nominal
+ * and base are the observed spellings (EV4 B2): EUR 12000000.010001 at 1.10 against USD 13200000
+ * is a conflict, not EUR 12000000.01.
  */
 function nominalRateAgreesWithBase(nominal: number, rate: number, base: number): boolean {
   const n = exactEuroAmount(nominal);

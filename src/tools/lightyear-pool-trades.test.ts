@@ -637,6 +637,23 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "positive single"]);
   });
 
+  // Astra EV4 B4 P6: 100,000 AMD at $148.50 (gross $14,850,000, fee $0.10) at ECB 1.25 is EUR 11,880,000. The gains
+  // proceeds are compared as spelled: 12000000.000001 is 120000.000001 away, beyond the 1 % bound 120000.00000001.
+  it.each([
+    ["12000000.000001", true],
+    ["12000000.000002", true],
+    ["12000000", false],
+  ])("a pool sale against gains proceeds %s is held: %s (Astra EV4 B4 P6)", async (proceeds, held) => {
+    const ts = "10/04/2026 10:00:00";
+    load([[ts, "OR-TESTEV4P6", "AMD", "US0079031078", "Sell", "100000", "USD", "148.50", "14850000", "0", "0.10", "14849999.90", "0"]],
+      [[ts, "AMD", "AMD", "US0079031078", "United States", "equity", "0", "100000", "10000000", proceeds, (Number(proceeds) - 10_000_000).toFixed(2)]]);
+    const tool = fcTool();
+    const { dry, exec } = await tool.book(withGains);
+    expect(reviewCode(dry.payload, "OR-TESTEV4P6") === "pool_sell_proceeds_conflict").toBe(held);
+    expect(tool.create).toHaveBeenCalledTimes(held ? 0 : 1);
+    if (held) expect(exec.payload.created ?? 0).toBe(0);
+  });
+
   it("holds a conversion charging its fee in the wrong direction", async () => {
     const ts = "10/04/2026 10:00:00";
     const pair = convIn(ts, "CN-REVERSE", "101.00", "81.10", "0.30");

@@ -1387,6 +1387,42 @@ describe("bank_reconciliation plan binding", () => {
     });
   });
 
+  // Astra EV4 B2: the confirmed GET item is an observation, compared as spelled. A base one millionth of a
+  // cent beyond the rate bound must not be snapped onto the cent and then delete the mirror leg.
+  describe("the mirror delete reads the confirmed item exactly (Astra EV4 B2)", () => {
+    const bigPair = (amount: number) => [
+      { id: 40, status: "PROJECT", is_deleted: false, type: "C", amount, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE222", clients_id: 99 },
+      camtSigned({ id: 41, status: "PROJECT", is_deleted: false, type: "D", description: "[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]", amount, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE111", clients_id: 99 }),
+    ];
+    async function decide(amount: number, item: Record<string, unknown>) {
+      const { handler, api } = setupInterAccountTool({ transactions: bigPair(amount), bankAccounts: iaBankAccounts });
+      const get = api.transactions.get.getMockImplementation()!;
+      api.transactions.get.mockImplementation(async (id: number) => {
+        const tx = await get(id);
+        return id === 40 && tx.status === "CONFIRMED" ? { ...tx, items: [{ accounts_id: 1020, accounts_dimensions_id: 200, ...item }] } : tx;
+      });
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: false })).content[0]!.text);
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+      expect(api.transactions.delete).not.toHaveBeenCalled();
+      await handler({ execute: true, plan_handle: dry.plan_handle });
+      return { confirms: api.transactions.confirm.mock.calls.length, deletes: api.transactions.delete.mock.calls.length };
+    }
+
+    it.each([
+      [12_000_000.01, 1],
+      [12_000_000.010001, 0],
+      [12_000_000.010002, 0],
+    ])("USD 13,200,000 at 1.10 read back with EUR base %s: deletes %i", async (base, deletes) => {
+      expect(await decide(12_000_000.01, { amount: 13_200_000, currency_rate: 1.1, base_amount: base, cl_currencies_id: "USD" }))
+        .toEqual({ confirms: 1, deletes });
+    });
+
+    it("a EUR-only item of 12000000.010001 against an approved 12000000 keeps the mirror; 12000000.01 deletes it", async () => {
+      expect(await decide(12_000_000, { amount: 12_000_000.010001, base_amount: 12_000_000.010001, cl_currencies_id: "EUR" })).toEqual({ confirms: 1, deletes: 0 });
+      expect(await decide(12_000_000, { amount: 12_000_000.01, base_amount: 12_000_000.01, cl_currencies_id: "EUR" })).toEqual({ confirms: 1, deletes: 1 });
+    });
+  });
+
   describe("execute re-verifies the dry run's pair admission", () => {
     // Three own accounts: the kept row's own counterparty identity (company
     // name, no IBAN) cannot single out the target, so the pair is admitted only

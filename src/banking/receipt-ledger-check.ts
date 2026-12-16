@@ -2,7 +2,7 @@ import type { Journal, Posting, PurchaseInvoice, SaleInvoice, Transaction } from
 import { snapshotBankTransaction } from "./transaction-material-snapshot.js";
 import { isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { positiveEurAmount, type EurAmountRow } from "./eur-amount-proof.js";
-import { exactAmountsWithinCents, exactEuroAmount, sumExactAmounts, type ExactAmount } from "../money-cents.js";
+import { exactAmountToNumber, exactAmountsWithinCents, exactEuroAmount, sumExactAmounts, type ExactAmount } from "../money-cents.js";
 
 /**
  * Post-confirm receipt-ledger invariant.
@@ -323,13 +323,15 @@ export interface TransactionInvoiceLink {
  * Distinct invoice links carried by a transaction's items
  * (relation_table/relation_id), each with the EUR amount booked against it.
  *
- * Several item rows may point at one invoice, so amounts are summed. A row
- * whose amount is not a finite number makes the whole invoice's amount unknown
- * (`null`) rather than silently under-counting the expectation.
+ * Several item rows may point at one invoice, so amounts are summed exactly over
+ * their observed spellings (Astra EV4 M2: EUR 10.001 + 90.013 is 100.014, never the
+ * float 100.01400000000001). A row whose amount is not a finite number makes the
+ * whole invoice's amount unknown (`null`) rather than silently under-counting the
+ * expectation.
  */
 export function invoiceLinksFromTransaction(tx: Transaction): TransactionInvoiceLink[] {
   const order: Array<{ table: InvoiceTable; id: number; key: string }> = [];
-  const sums = new Map<string, number | null>();
+  const sums = new Map<string, ExactAmount | null>();
   for (const item of tx.items ?? []) {
     const table = item.relation_table;
     const id = item.relation_id;
@@ -338,17 +340,17 @@ export function invoiceLinksFromTransaction(tx: Transaction): TransactionInvoice
     const key = `${table}:${id}`;
     if (!sums.has(key)) {
       order.push({ table, id, key });
-      sums.set(key, 0);
+      sums.set(key, { units: 0n, scale: 2 });
     }
     const proof=positiveEurAmount(item,tx.cl_currencies_id);
-    if (!proof.ok) {
-      sums.set(key, null);
-      continue;
-    }
     const running = sums.get(key);
-    if (running !== null && running !== undefined) sums.set(key, running + proof.value);
+    if (running === null || running === undefined) continue;
+    sums.set(key, proof.ok ? sumExactAmounts([running, exactEuroAmount(proof.value)]) ?? null : null);
   }
-  return order.map(({ table, id, key }) => ({ table, id, amount: sums.get(key) ?? null }));
+  return order.map(({ table, id, key }) => {
+    const sum = sums.get(key);
+    return { table, id, amount: sum ? exactAmountToNumber(sum) : null };
+  });
 }
 
 /**
