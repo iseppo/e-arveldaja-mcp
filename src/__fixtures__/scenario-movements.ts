@@ -76,6 +76,11 @@ export interface MovementOutcome {
    * …). Present only when non-empty.
    */
   unassigned?: string[];
+  /**
+   * The decision of every proposed action outside a reported row (an object carrying `approval_required`):
+   * `<call> <path>|<path>… <actionFacts>`, whether or not a row sits in it (Astra EV5B MAJOR 7). Present only when non-empty.
+   */
+  actions?: string[];
 }
 
 export const legDescriptor = (leg: Leg): string =>
@@ -375,6 +380,25 @@ function enclosingFacts(object: Record<string, unknown>, names: Names): Record<s
   return out;
 }
 
+/** A proposed action: an object carrying `approval_required`. */
+const isAction = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, "approval_required");
+
+/** Plain objects (not lists) under an action's keys: its args, execute_args, … (each a part of its decision). */
+const isActionPart = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value) && !isAction(value);
+
+/**
+ * An action's decision at call level (Astra EV5B MAJOR 7): its enclosingFacts and, under their key, those of each
+ * plain object below it (args, execute_args, … recursively; lists and nested actions left out, a nested action is
+ * listed on its own). Independent of rows, so an action naming no leg keeps its approval flag and execute target.
+ */
+function actionFacts(action: Record<string, unknown>, names: Names): Record<string, unknown> {
+  const out = enclosingFacts(action, names);
+  for (const [key, child] of Object.entries(action)) if (isActionPart(child)) out[key] = actionFacts(child, names);
+  return out;
+}
+
 /**
  * How a nested object's evidence agrees with the row it sits in (the nearest
  * ancestor naming a leg): for each of its scalar fields that the row also
@@ -413,6 +437,8 @@ interface RowContext { readonly legs: readonly string[]; readonly row: Record<st
 
 /** Key under which a call's facts list the standalone evidence no leg claims (MovementOutcome.unassigned). */
 const UNASSIGNED = "@unassigned";
+/** Key under which a call's facts list its proposed actions (MovementOutcome.actions). */
+const ACTIONS = "@actions";
 
 /**
  * Standalone evidence: an object outside every row that carries a movement
@@ -432,6 +458,8 @@ function standaloneLegs(object: Record<string, unknown>, names: Names): string[]
  */
 function collectFacts(response: unknown, label: string, names: Names, into: Map<string, string[]>): void {
   const perLeg = new Map<string, Map<string, string[]>>();
+  /** Proposed actions by their facts: one listed identically under several paths is one line naming every path. */
+  const actions = new Map<string, string[]>();
   /** `ancestors`: the objects above `value`, the answer's root left out, while no row encloses it. */
   const walk = (value: unknown, path: string, context: RowContext | undefined, ancestors: ReadonlyArray<Record<string, unknown>>): void => {
     if (Array.isArray(value)) { for (const item of value) walk(item, `${path}[]`, context, ancestors); return; }
@@ -455,6 +483,11 @@ function collectFacts(response: unknown, label: string, names: Names, into: Map<
         (lines.get(facts) ?? lines.set(facts, []).get(facts)!).push(path || ".");
       }
     }
+    // A proposed action outside every row: its decision at call level (a row's own subtree is all facts already).
+    if (here === undefined && isAction(object)) {
+      const facts = sourceChecked(stableJson(actionFacts(object, names)), names.rendered);
+      (actions.get(facts) ?? actions.set(facts, []).get(facts)!).push(path || ".");
+    }
     const below = here === undefined && path !== "" ? [...ancestors, object] : ancestors;
     for (const [key, child] of Object.entries(object)) {
       if (child !== null && typeof child === "object") walk(child, path ? `${path}.${key}` : key, here, below);
@@ -464,6 +497,7 @@ function collectFacts(response: unknown, label: string, names: Names, into: Map<
   for (const [leg, lines] of perLeg) {
     for (const [facts, paths] of lines) (into.get(leg) ?? (leg === UNASSIGNED ? into.set(leg, []).get(leg) : undefined))?.push(`${label} ${paths.join("|")} ${facts}`);
   }
+  if (actions.size > 0) into.set(ACTIONS, [...actions].map(([facts, paths]) => `${label} ${paths.join("|")} ${facts}`));
 }
 
 interface OutcomeParts {
@@ -546,7 +580,9 @@ function assemble(parts: OutcomeParts, callFacts: ReadonlyArray<Map<string, stri
     movements[name] = { ...record, facts: callFacts.flatMap(facts => facts.get(name) ?? []) };
   }
   const unassigned = callFacts.flatMap(facts => facts.get(UNASSIGNED) ?? []);
-  return { ...parts.base, movements, ...(unassigned.length > 0 ? { unassigned } : {}) };
+  const actions = callFacts.flatMap(facts => facts.get(ACTIONS) ?? []);
+  // `actions` first: the golden files' existing keys keep their lines.
+  return { ...(actions.length > 0 ? { actions } : {}), ...parts.base, movements, ...(unassigned.length > 0 ? { unassigned } : {}) };
 }
 
 export function movementOutcome(rec: ScenarioRecording): MovementOutcome {
@@ -558,7 +594,7 @@ export function movementOutcome(rec: ScenarioRecording): MovementOutcome {
 export function sameOutcome(expected: MovementOutcome, actual: MovementOutcome): boolean {
   const same = (left: readonly string[], right: readonly string[]) => left.length === right.length && left.every((line, index) => line === right[index]);
   if (actual.unmapped.length > 0 || !same(expected.unmapped, actual.unmapped) || !same(expected.errors, actual.errors) || !same(expected.owner, actual.owner)) return false;
-  if (!same(expected.unassigned ?? [], actual.unassigned ?? [])) return false;
+  if (!same(expected.unassigned ?? [], actual.unassigned ?? []) || !same(expected.actions ?? [], actual.actions ?? [])) return false;
   const legs = Object.keys(expected.movements);
   if (legs.length !== Object.keys(actual.movements).length) return false;
   return legs.every(leg => {
@@ -591,6 +627,7 @@ export function diffOutcome(expected: MovementOutcome, actual: MovementOutcome):
   list("errors", expected.errors, actual.errors);
   list("owner writes", expected.owner, actual.owner);
   list("unassigned evidence", expected.unassigned ?? [], actual.unassigned ?? []);
+  list("proposed actions", expected.actions ?? [], actual.actions ?? []);
   if (actual.unmapped.length > 0) problems.push(`writes no movement claims:\n    ${actual.unmapped.join("\n    ")}`);
   else list("unmapped writes", expected.unmapped, actual.unmapped);
   return problems;
@@ -1091,7 +1128,10 @@ function factMutants(rec: ScenarioRecording): CheckerMutant[] {
     const sites: Array<Array<string | number>> = [];
     /** Every object inside a row's subtree, the row included. */
     const nodes: Array<Array<string | number>> = [];
-    /** Objects of a proposed action a row sits in (actionOf), by path: their facts are the row's. */
+    /**
+     * Objects of a proposed action a row sits in (actionOf), and of every action outside a row with its plain parts
+     * (actionFacts, independent of rows; a part that is a row is mutated as a row), by path.
+     */
     const actionNodes = new Map<string, Array<string | number>>();
     const walk = (value: unknown, path: Array<string | number>, inRow: boolean, ancestors: ReadonlyArray<Array<string | number>>) => {
       if (Array.isArray(value)) { value.forEach((item, index) => walk(item, [...path, index], inRow, ancestors)); return; }
@@ -1099,6 +1139,15 @@ function factMutants(rec: ScenarioRecording): CheckerMutant[] {
       const row = legsNamedBy(value as Record<string, unknown>, names).length > 0 || (!inRow && standaloneLegs(value as Record<string, unknown>, names) !== undefined);
       if (row) sites.push(path);
       if (row || inRow) nodes.push(path);
+      if (!row && !inRow && isAction(value)) {
+        const parts = (node: Record<string, unknown>, at: Array<string | number>): void => {
+          actionNodes.set(at.join("\u0000"), at);
+          for (const [key, child] of Object.entries(node)) {
+            if (isActionPart(child) && legsNamedBy(child, names).length === 0 && standaloneLegs(child, names) === undefined) parts(child, [...at, key]);
+          }
+        };
+        parts(value as Record<string, unknown>, path);
+      }
       if (row && !inRow) {
         let at = ancestors.length - 1;
         while (at >= 0 && !Object.hasOwn(lookup(call.response, ancestors[at]!) as object, "approval_required")) at--;

@@ -1,5 +1,11 @@
 {
  "B1": {
+  "actions": [
+   "direct#1 camt:dry_run result.workflow.recommended_next_action|result.workflow.available_actions[] {\"approval_required\":true,\"args\":{\"accounts_dimensions_id\":7,\"mode\":\"execute\"},\"kind\":\"approve_tool_call\",\"label\":\"Approve CAMT transaction import\",\"tool\":\"process_camt053\",\"why\":\"CAMT dry run would create 1 bank transaction(s), skip 0, flag 0 possible duplicate(s), and report 0 error(s).\"}",
+   "direct#1 camt:dry_run result.workflow.approval_previews[] {\"accounting_impact\":[\"1 bank transaction\"],\"approval_required\":true,\"duplicate_risk\":\"No possible duplicate transactions were reported by the dry run.\",\"execute_args\":{\"accounts_dimensions_id\":7,\"mode\":\"execute\"},\"execute_tool\":\"process_camt053\",\"source_tool\":\"process_camt053\",\"summary\":\"CAMT dry run would create 1 bank transaction(s), skip 0, flag 0 possible duplicate(s), and report 0 error(s).\",\"title\":\"Approve CAMT transaction import\"}",
+   "direct#2 camt:execute result.workflow.recommended_next_action {\"approval_required\":false,\"kind\":\"done\",\"label\":\"No workflow action is currently pending\",\"why\":\"There are no unanswered questions, review items, approval cards, or recommended dry-run steps in this response.\"}",
+   "direct#3 camt:dry_run result.workflow.recommended_next_action {\"approval_required\":false,\"kind\":\"done\",\"label\":\"No workflow action is currently pending\",\"why\":\"There are no unanswered questions, review items, approval cards, or recommended dry-run steps in this response.\"}"
+  ],
   "movements": {
    "L1": {
     "leg": "lhvA 2026-01-02 -12.00",

@@ -247,6 +247,38 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
     const line = JSON.stringify(movementOutcome(astra[0]!.rec()).movements);
     expect(line).toContain("WISE:{L2:lhv}");
     expect(line).toMatch(/✗source\{L2:lhv\}/);
+    // Astra EV5B MAJOR 7: the Wise dry run's action holds no acknowledgement or leg row, so its decision is recorded
+    // at call level. One change at a time to `import wise#2 wise:dry_run`, the golden kept.
+    type DryRun = {
+      workflow: { recommended_next_action: { approval_required: boolean }; approval_previews: Array<{ execute_args: { accounts_dimensions_id: number } }> };
+      execution: { commands: Array<{ create_payload: { amount: number } }> };
+    };
+    const at = scenario.rec.calls.findIndex(call => call.label === "import wise#2 wise:dry_run");
+    expect(at).toBeGreaterThanOrEqual(0);
+    const changed = (change: (response: DryRun) => void): ScenarioRecording => {
+      const response = structuredClone(scenario.rec.calls[at]!.response) as DryRun;
+      change(response);
+      return { ...scenario.rec, calls: scenario.rec.calls.map((call, index) => index === at ? { ...call, response } : call) };
+    };
+    const changes: Array<[string, (response: DryRun) => void]> = [
+      ["recommended_next_action.approval_required true → false", response => {
+        expect(response.workflow.recommended_next_action.approval_required).toBe(true);
+        response.workflow.recommended_next_action.approval_required = false;
+      }],
+      [`approval_previews[0].execute_args.accounts_dimensions_id ${WISE.dimensionId} → ${LHV_A.dimensionId}`, response => {
+        expect(response.workflow.approval_previews[0]!.execute_args.accounts_dimensions_id).toBe(WISE.dimensionId);
+        response.workflow.approval_previews[0]!.execute_args.accounts_dimensions_id = LHV_A.dimensionId;
+      }],
+      // Control (caught before this fix too): EUR 1 more in the create payload.
+      ["execution.commands[0].create_payload.amount + 1", response => { response.execution.commands[0]!.create_payload.amount += 1; }],
+    ];
+    for (const [name, change] of changes) expect(diffOutcome(scenario.stated, movementOutcome(changed(change))), name).not.toEqual([]);
+    // The generated checker mutants make the same changes (each killed: survivorsOfGolden, and finish() above).
+    const decisions = [
+      ...mutantsOf(scenario.rec, "fact-field", /^import wise#2 wise:dry_run workflow\.recommended_next_action\.approval_required: true → false$/),
+      ...mutantsOf(scenario.rec, "fact-field", new RegExp(`^import wise#2 wise:dry_run workflow\\.approval_previews\\.0\\.execute_args\\.accounts_dimensions_id: ${WISE.dimensionId} → `)),
+    ];
+    expect(survivorsOfGolden(scenario, decisions)).toEqual([]);
   });
 
   it("one digit of an all-digit payment reference, capped or not, changed apart from the description (Astra EV3 E2)", async () => {
