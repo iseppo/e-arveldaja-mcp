@@ -498,7 +498,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_ledger_bank_leg: {
     module: "banking/receipt-ledger-check.ts", constant: "RECEIPT_LEDGER_AMOUNT_TOLERANCE", value: 0.01, unit: "eur", inputStep: 1,
-    site: "Math.abs(bankTotal - expected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE",
+    site: "toCents(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100)",
     decision: "receipt ledger check: the registration journal's bank leg must post the transaction's EUR amount within EUR 0.01, else ledger_posting_mismatch (checkReceiptLedger)",
     sides: ["negative", "positive"], groups: ["single"],
     scope: "one transaction's one bank leg: there is no candidate group",
@@ -506,7 +506,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_ledger_per_account: {
     module: "banking/receipt-ledger-check.ts", constant: "RECEIPT_LEDGER_AMOUNT_TOLERANCE", value: 0.01, unit: "eur", inputStep: 1,
-    site: "-expectedAmount)<=RECEIPT_LEDGER_AMOUNT_TOLERANCE",
+    site: "expectedCents,Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100)",
     decision: "receipt ledger check: each receivable/payable account must carry its own invoices' amounts within EUR 0.01, even when the contra total agrees, else ledger_posting_mismatch",
     sides: ["negative", "positive"], groups: ["multi"],
     scope: "the per-account bound only differs from the contra total with several invoice accounts (two accounts off in opposite directions), so only that group is probed",
@@ -514,7 +514,7 @@ export const CONSTANT_BOUNDARIES = {
   },
   receipt_ledger_contra_total: {
     module: "banking/receipt-ledger-check.ts", constant: "RECEIPT_LEDGER_AMOUNT_TOLERANCE", value: 0.01, unit: "eur", inputStep: 1,
-    site: "Math.abs(contraTotal - contraExpected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE",
+    site: "sumInvoiceCents(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100)",
     decision: "receipt ledger check: the contra leg must post the linked invoices' total within EUR 0.01, else ledger_posting_mismatch",
     sides: ["negative", "positive"], groups: ["multi"],
     scope: "with one invoice account the per-account bound is the same comparison; the total is probed with two accounts each a cent off in the same direction",

@@ -199,6 +199,20 @@ describe("EV3 VAT and reading EUR 0.005 tolerances", () => {
 
 type ReceiptLedger = typeof import("../banking/receipt-ledger-check.js");
 
+// One sale invoice on 1210 paid by a receipt of `amount`; the bank leg posts `bank`, the receivable leg `contra`.
+const ledgerOk = (module: ReceiptLedger, amount: number, bank: number, contra = amount) => module.checkReceiptLedger({
+  tx: { id: 4001, accounts_id: 1020, accounts_dimensions_id: 500, status: "CONFIRMED", type: "D", clients_id: 7, amount, cl_currencies_id: "EUR", date: "2026-09-10" } as Transaction,
+  expectedBankDirection: "D",
+  invoices: [{ gross_price: amount, sale_invoice_type: "INVOICE", table: "sale_invoices", id: 77, clients_id: 7, ledger_accounts_id: 1210, amount }],
+  journals: [{ id: 1, clients_id: 7, operation_type: "TRANSACTION", operations_id: 4001, registered: true, is_deleted: false, cl_currencies_id: "EUR", postings: [
+    { accounts_id: 1020, accounts_dimensions_id: 500, type: "D", amount: bank }, { accounts_id: 1210, type: "C", amount: contra },
+  ] } as never],
+}).ok;
+// Every whole-cent amount EUR 0.03–1,000.00 in steps of one cent (99,998 amounts), each with a leg ±1 and ±2 cents off.
+const LEDGER_AMOUNTS = Array.from({ length: 99_998 }, (_, i) => (i + 3) / 100);
+const off = (amount: number, cents: number) => (Math.round(amount * 100) + cents) / 100;
+
+
 describe("EV3 receipt ledger EUR 0.01 tolerance", () => {
   // A EUR 10.00 receipt (transaction 4001, bank 1020 / dimension 500) paying sale invoices on receivable accounts 1210 and 1211.
   // EUR 10.00 and 5.00 are amounts whose one-cent float differences come out at or below 0.01 (see the reported defect below).
@@ -223,6 +237,12 @@ describe("EV3 receipt ledger EUR 0.01 tolerance", () => {
     const reach = await assertConstantBoundary("receipt_ledger_bank_leg", edgeProbes<ReceiptLedger>("bank leg cents", STEPS,
       (module, cents) => decide(module, cents, [[1210, 10, 0]])));
     expect(pairs(reach)).toEqual(["negative single", "positive single"]);
+    // EUR 100.00 and 125.13: amounts whose one-cent float differences came out above EUR 0.01 before EV3-RECEIPT-LEDGER-CENT.
+    for (const amount of [100, 125.13]) {
+      const flaky = await assertConstantBoundary("receipt_ledger_bank_leg", edgeProbes<ReceiptLedger>(`EUR ${amount} bank leg cents`, STEPS,
+        (module, cents) => ledgerOk(module, amount, off(amount, cents)) ? OK : MISMATCH));
+      expect(pairs(flaky)).toEqual(["negative single", "positive single"]);
+    }
   });
 
   it("receipt_ledger_per_account: two accounts off by ±1 cent agree, by ±2 cents (total still exact) mismatch", async () => {
@@ -275,19 +295,45 @@ describe("EV3 fixed float edges at inclusive bounds", () => {
     expect(await ecbDecision(reverted, 1.24375)).toEqual({ status: "deviates" });
   });
 
-  it("DEFECT EV3-RECEIPT-LEDGER-CENT: a bank leg one cent off is a mismatch for many amounts, although the tolerance is EUR 0.01", async () => {
+  it("EV3-RECEIPT-LEDGER-CENT: a bank leg one cent off agrees and two cents off mismatch, at EUR 100.00 as at EUR 10.00", async () => {
     const real = await import("../banking/receipt-ledger-check.js");
-    const check = (amount: number, posted: number) => real.checkReceiptLedger({
-      tx: { id: 4001, accounts_id: 1020, accounts_dimensions_id: 500, status: "CONFIRMED", type: "D", clients_id: 7, amount, cl_currencies_id: "EUR", date: "2026-09-10" } as Transaction,
-      expectedBankDirection: "D",
-      invoices: [{ gross_price: amount, sale_invoice_type: "INVOICE", table: "sale_invoices", id: 77, clients_id: 7, ledger_accounts_id: 1210, amount }],
-      journals: [{ id: 1, clients_id: 7, operation_type: "TRANSACTION", operations_id: 4001, registered: true, is_deleted: false, cl_currencies_id: "EUR", postings: [
-        { accounts_id: 1020, accounts_dimensions_id: 500, type: "D", amount: posted }, { accounts_id: 1210, type: "C", amount },
-      ] } as never],
-    }).ok;
-    // |100.01 − 100| evaluates to 0.010000000000005116 > 0.01; at EUR 10.00 the same cent is within tolerance.
-    expect(check(100, 100.01)).toBe(false);
-    expect(check(100, 99.99)).toBe(false);
-    expect(check(10, 10.01)).toBe(true);
+    for (const amount of [100, 10, 125.13]) {
+      expect([ledgerOk(real, amount, off(amount, 1)), ledgerOk(real, amount, off(amount, -1))]).toEqual([true, true]);
+      expect([ledgerOk(real, amount, off(amount, 2)), ledgerOk(real, amount, off(amount, -2))]).toEqual([false, false]);
+    }
+  });
+
+  it("EV3-RECEIPT-LEDGER-CENT: for every amount EUR 0.03–1,000.00 a one-cent leg agrees and a two-cent leg mismatches (bank and invoice legs)", async () => {
+    const real = await import("../banking/receipt-ledger-check.js");
+    const wrong: string[] = [];
+    for (const amount of LEDGER_AMOUNTS) {
+      for (const cents of [1, -1]) {
+        if (!ledgerOk(real, amount, off(amount, cents))) wrong.push(`bank ${amount} ${cents}`);
+        if (!ledgerOk(real, amount, amount, off(amount, cents))) wrong.push(`invoice ${amount} ${cents}`);
+      }
+      for (const cents of [2, -2]) {
+        if (ledgerOk(real, amount, off(amount, cents))) wrong.push(`bank ${amount} ${cents}`);
+        if (ledgerOk(real, amount, amount, off(amount, cents))) wrong.push(`invoice ${amount} ${cents}`);
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it("EV3-RECEIPT-LEDGER-CENT: the cases kill the float comparisons it replaced", async () => {
+    const real = await import("../banking/receipt-ledger-check.js");
+    const bank = await loadMutant<ReceiptLedger>("banking/receipt-ledger-check.ts",
+      "!centsWithinTolerance(sumPostingCents(bankPostings,journal.cl_currencies_id), toCents(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))",
+      "Math.abs(bankTotal - expected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE");
+    const invoice = await loadMutant<ReceiptLedger>("banking/receipt-ledger-check.ts",
+      "const expectedCents=sumInvoiceCents(invoices.filter(inv=>inv.ledger_accounts_id===id));\n      return centsWithinTolerance(sumPostingCents(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id),expectedCents,Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100));",
+      "const expectedAmount=invoices.filter(inv=>inv.ledger_accounts_id===id).reduce((sum,inv)=>sum+(inv.amount??0),0);\n      return Math.abs(sumPostings(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id)-expectedAmount)<=RECEIPT_LEDGER_AMOUNT_TOLERANCE;");
+    const total = await loadMutant<ReceiptLedger>("banking/receipt-ledger-check.ts",
+      "!centsWithinTolerance(sumPostingCents(contraPostings,journal.cl_currencies_id), sumInvoiceCents(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))",
+      "Math.abs(contraTotal - contraExpected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE");
+    expect(ledgerOk(real, 100, 100.01)).toBe(true);
+    expect(ledgerOk(bank, 100, 100.01)).toBe(false);
+    expect(ledgerOk(real, 100, 100, 99.99)).toBe(true);
+    expect(LEDGER_AMOUNTS.some(amount => !ledgerOk(invoice, amount, amount, off(amount, 1)))).toBe(true);
+    expect(LEDGER_AMOUNTS.some(amount => !ledgerOk(total, amount, amount, off(amount, 1)))).toBe(true);
   });
 });

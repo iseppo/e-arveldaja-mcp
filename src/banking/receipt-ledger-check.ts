@@ -2,6 +2,7 @@ import type { Journal, Posting, PurchaseInvoice, SaleInvoice, Transaction } from
 import { snapshotBankTransaction } from "./transaction-material-snapshot.js";
 import { isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { positiveEurAmount, type EurAmountRow } from "./eur-amount-proof.js";
+import { centsWithinTolerance, toCents, type Cents } from "../money-cents.js";
 
 /**
  * Post-confirm receipt-ledger invariant.
@@ -103,6 +104,19 @@ function eurMagnitude(row: EurAmountRow, inheritedCurrency?: string | null): num
 
 function sumPostings(postings: readonly Posting[], currency?: string | null): number {
   return postings.reduce((total, p) => total + eurMagnitude(p,currency), 0);
+}
+
+/** The postings' EUR magnitudes in integer cents, each rounded to cents before summing (NaN when one is unproved). */
+function sumPostingCents(postings: readonly Posting[], currency?: string | null): Cents {
+  return postings.reduce((total, p) => {
+    const value = eurMagnitude(p, currency);
+    return Number.isFinite(value) ? total + toCents(value) : NaN;
+  }, 0) as Cents;
+}
+
+/** The invoices' distribution amounts in integer cents, each rounded to cents before summing. */
+function sumInvoiceCents(invoices: readonly LinkedReceiptInvoice[]): Cents {
+  return invoices.reduce((total, inv) => total + toCents(inv.amount ?? 0), 0) as Cents;
 }
 
 function uniqueNumbers(values: readonly (number | null | undefined)[]): number[] {
@@ -214,7 +228,8 @@ export function checkReceiptLedger(input: {
       && (tx.accounts_dimensions_id == null || p.accounts_dimensions_id === tx.accounts_dimensions_id));
     const bankSides = [...new Set(bankPostings.map(p => p.type).filter((t): t is "D" | "C" => t === "D" || t === "C"))];
     const bankTotal = sumPostings(bankPostings,journal.cl_currencies_id);
-    if (bankSides.length !== 1 || !Number.isFinite(bankTotal) || !Number.isFinite(expected) || (expectedDirection !== undefined && bankSides[0] !== expectedDirection) || Math.abs(bankTotal - expected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE) {
+    // Decided in integer cents (EV3-RECEIPT-LEDGER-CENT): a float sum put some one-cent differences above EUR 0.01.
+    if (bankSides.length !== 1 || !Number.isFinite(bankTotal) || !Number.isFinite(expected) || (expectedDirection !== undefined && bankSides[0] !== expectedDirection) || !centsWithinTolerance(sumPostingCents(bankPostings,journal.cl_currencies_id), toCents(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))) {
       return {
         ok: false,
         code: "ledger_posting_mismatch",
@@ -251,10 +266,10 @@ export function checkReceiptLedger(input: {
       ledgerAccountIds.includes(p.accounts_id));
     const contraTotal = sumPostings(contraPostings,journal.cl_currencies_id);
     const perAccount = ledgerAccountIds.every(id=>{
-      const expectedAmount=invoices.filter(inv=>inv.ledger_accounts_id===id).reduce((sum,inv)=>sum+(inv.amount??0),0);
-      return Math.abs(sumPostings(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id)-expectedAmount)<=RECEIPT_LEDGER_AMOUNT_TOLERANCE;
+      const expectedCents=sumInvoiceCents(invoices.filter(inv=>inv.ledger_accounts_id===id));
+      return centsWithinTolerance(sumPostingCents(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id),expectedCents,Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100));
     });
-    if (!Number.isFinite(contraTotal) || (contraDirection !== undefined && contraPostings.some(p=>p.type!==contraDirection)) || !perAccount || Math.abs(contraTotal - contraExpected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE) {
+    if (!Number.isFinite(contraTotal) || (contraDirection !== undefined && contraPostings.some(p=>p.type!==contraDirection)) || !perAccount || !centsWithinTolerance(sumPostingCents(contraPostings,journal.cl_currencies_id), sumInvoiceCents(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))) {
       return {
         ok: false,
         code: "ledger_posting_mismatch",
