@@ -269,6 +269,10 @@ describe("S8 constant boundary registry", () => {
   // prose quoting the value (only inside a template interpolation, no comparison on the line), or a read
   // listed below with the reason it decides nothing; a new comparison must be registered.
   const NOT_A_DECISION: Record<string, string> = {
+    "tools/receipt-inbox-booking.ts: } else if (matchedCandidate && !crossCurrencyMatch && !bankLinkApproved && matchedCandidate.confidence >= EXACT_MATCH_THRESHOLD) {":
+      "picks the explanatory note for a candidate that is not linked (link not approved); whether it links is canAutoLink's decision (receipt_exact_auto_link), already made",
+    "tools/receipt-inbox-booking.ts: } else if (matchedCandidate && !crossCurrencyMatch && matchedCandidate.confidence < EXACT_MATCH_THRESHOLD) {":
+      "picks the explanatory note (score below the auto-link threshold) for a candidate canAutoLink already refused (receipt_exact_auto_link); it changes no booking or link",
   };
   const constants = [...new Set(boundaries.map(([, boundary]) => boundary.constant))];
   it.each(constants)("every production read of %s is a registered site", constant => {

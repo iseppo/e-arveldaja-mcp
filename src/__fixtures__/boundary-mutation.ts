@@ -595,6 +595,47 @@ export const CONSTANT_BOUNDARIES = {
     scope: "a maximum count of joined sub-tokens (positive side only); probed inside one token, so no token join can produce the run; one reference against one text",
     harness: "scenario/threshold-probes-matching.test.ts",
   },
+  // matching and reconciliation confidences (0–100 scores)
+  receipt_possible_match_candidate: {
+    module: "tools/receipt-inbox-matching.ts", constant: "POSSIBLE_MATCH_THRESHOLD", value: 70, unit: "confidence", bound: "min",
+    site: "candidate.confidence >= POSSIBLE_MATCH_THRESHOLD",
+    decision: "receipt inbox: a bank row is a candidate payment for a receipt's invoice only at a score of at least 70 (findBestTransactionMatch; auto-linking then needs 90)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum score: only scores at or above it are inside (the positive side); one bank row (ties among several are ambiguous after this filter)",
+    harness: "scenario/threshold-probes-confidence.test.ts",
+  },
+  classification_possible_sale_match: {
+    module: "receipts/classification-policy.ts", constant: "POSSIBLE_MATCH_THRESHOLD", value: 70, unit: "confidence", bound: "min",
+    site: "if (confidence >= POSSIBLE_MATCH_THRESHOLD) {\n        return { ...identity(\"sale_invoice\"",
+    decision: "bank-row classification: an incoming row scoring at least 70 against an open sale invoice is classified as that invoice's payment (findExistingInvoiceMatch), not left for other classification",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum score: only scores at or above it are inside (the positive side); the first open invoice reaching it wins, so one invoice is probed",
+    harness: "scenario/threshold-probes-confidence.test.ts",
+  },
+  classification_possible_purchase_match: {
+    module: "receipts/classification-policy.ts", constant: "POSSIBLE_MATCH_THRESHOLD", value: 70, unit: "confidence", bound: "min",
+    site: "if (confidence >= POSSIBLE_MATCH_THRESHOLD) {\n        return { ...identity(\"purchase_invoice\"",
+    decision: "bank-row classification: an outgoing row scoring at least 70 against an open purchase invoice is classified as that invoice's payment (findExistingInvoiceMatch)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum score: only scores at or above it are inside (the positive side); the first open invoice reaching it wins, so one invoice is probed",
+    harness: "scenario/threshold-probes-confidence.test.ts",
+  },
+  receipt_exact_auto_link: {
+    module: "tools/receipt-inbox-booking.ts", constant: "EXACT_MATCH_THRESHOLD", value: 90, unit: "confidence", bound: "min",
+    site: "candidate.confidence >= EXACT_MATCH_THRESHOLD && !crossCurrencyMatch && bankLinkApproved",
+    decision: "receipt inbox: a created purchase invoice is auto-linked (and confirmed against) its bank candidate only at a score of at least 90 (canAutoLink; the dry run reserves that row)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum score: only scores at or above it are inside (the positive side); one best candidate (a tie is ambiguous before this)",
+    harness: "scenario/threshold-probes-confidence.test.ts",
+  },
+  receipt_exact_link_recheck: {
+    module: "tools/receipt-inbox-booking.ts", constant: "EXACT_MATCH_THRESHOLD", value: 90, unit: "confidence", bound: "min",
+    site: "score.candidate.confidence < EXACT_MATCH_THRESHOLD ||",
+    decision: "receipt inbox: right before the auto-link, the freshly read bank row must still score at least 90 against the created invoice, else the invoice is held (match_score) and not linked",
+    sides: ["positive"], groups: ["single"],
+    scope: "a minimum score: only scores at or above it are inside (the positive side); one approved bank row",
+    harness: "scenario/threshold-probes-confidence.test.ts",
+  },
 } as const satisfies Record<string, ConstantBoundary>;
 
 export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;
@@ -658,10 +699,9 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD: "ocr_followon", LOW_OCR_CONFIDENCE_THRESHOLD: "ocr_followon",
   SAME_ROW_Y_TOLERANCE: "ocr_followon", SUPPLIER_NAME_COLUMN_X_WINDOW: "ocr_followon", SUPPLIER_NAME_REGION_Y_ABOVE_WINDOW: "ocr_followon",
   SUPPLIER_NAME_REGION_Y_WINDOW: "ocr_followon",
-  // unprobed (8)
-  AMOUNT_TRIO_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed", EXACT_MATCH_THRESHOLD: "unprobed",
-  MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed", ONE_SIDED_MIN_CONFIDENCE: "unprobed", POSSIBLE_MATCH_THRESHOLD: "unprobed",
-  SPLIT_SUGGESTION_CONFIDENCE: "unprobed", SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed",
+  // unprobed (6)
+  AMOUNT_TRIO_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed", MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed",
+  ONE_SIDED_MIN_CONFIDENCE: "unprobed", SPLIT_SUGGESTION_CONFIDENCE: "unprobed", SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed",
 };
 
 
