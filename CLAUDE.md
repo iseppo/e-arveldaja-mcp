@@ -496,6 +496,7 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
 - Same-type reciprocal legs (both stored `C`, or both `D`) are auto-confirmed only when exactly one leg carries a signed outgoing marker agreeing with its stored `C`; otherwise they go to `ambiguous_pairs` with `code: "direction_unresolved"` (the stored type cannot say which account the money left). A mirror leg is deleted automatically only with a signed incoming direction (the importer's marker), whatever IBAN or name it carries, and the delete's final check repeats this: otherwise the signed leg is booked one-sided and the mirror goes to `ambiguous_refless` with `code: "mirror_direction_unproven"`, since it could be a separate transfer. On a later run an unsigned row that a ref-less journal would cover in either direction is not reported as already journalized: it stays in that review unless the journal shares its transfer reference
 - Legs dated beyond `max_date_gap` (e.g. Fri → Mon): when no candidate lies inside the gap, a leg at most 2 business days (Mon–Fri, no holiday calendar) and ≤ 7 days away pairs normally; two or more such candidates go to `ambiguous_pairs` with `code: "transfer_leg_outside_date_gap"`. Before a one-sided booking, a reciprocal pending row or Lane B journal within ±7 days (same EUR amount, opposite own dimension) is searched: one journal within 2 business days counts as the booked other leg, any other hit holds the row for review. A pair beyond the gap counts as already booked only by a journal dated within [earlier leg − `max_date_gap`, later leg + `max_date_gap`] that registers no row of either leg's own account. A fee-deducted leg beyond the gap (in-window `possibleFeePair` limits) is review only. A lone row matched only by a ref-less registration journal (operation_type TRANSACTION) beyond the gap goes to `ambiguous_refless` (`transfer_leg_outside_date_gap`), not a quiet skip. Deliberate exception (owner, 2026-12-15): when pairing two wide pending legs, a ref-less registration journal on the other leg's account inside the window is not treated as a competing candidate — it cannot double-book (both outflows are real), at worst the pairing picks a different same-amount row
 - CAMT / LHV MCP import uses the same transfer-leg window: a row whose only Lane B journal lies beyond ±1 day but within 2 business days is held as `camt_journal_transfer_leg_review` (e.g. the mirror row reconcile deleted after pairing a weekend transfer, on every re-import). Owner exit, per run and never stored: `acknowledged_transfer_legs: [{ movement_identity, journal_id }]` on `process_camt053` / `import_camt053` / `process_bank_input`, copied from the hold's `transfer_leg_acknowledgement`, skips that row as `camt_transfer_leg_acknowledged`. It applies only when it names exactly the hold's one journal, the movement occurs once in the statement, no other row or acknowledgement names that journal, and no entry left out by `date_from`/`date_to` has the same amount and direction within 14 days (else `refused`, row stays held); it is bound into the plan arguments; unmatched ones come back as `unused_transfer_leg_acknowledgements` / `camt_transfer_leg_acknowledgement_unused`.
+- Not supported (outside the threat model, owner 2026-12-16): own-transfer legs, hand journals and cross-source reports of the same movement more than 7 calendar days apart. No window ties them, so the movement can be booked twice; the statement closing-balance check is the only signal (`docs/review-threat-model.md`, sweep `OUTSIDE_THREAT_MODEL`)
 - Inter-account pair distributions use authoritative EUR amounts on both legs, validated with the one-sided amount resolver. A foreign pair leg must carry an explicit `base_amount` agreeing with any supplied `currency_rate`; missing or conflicting evidence holds both legs for review, never substituting nominal currency or deriving a pair's value from the rate alone. One-sided transfers retain their existing amount-resolution rules (H10).
 
 ### Cross-mechanism bank-posting duplicate guard
@@ -654,8 +655,31 @@ legitimate identical payments are possible).
   bundle (connection-stamped, `src/connection-scoped-bundle-store.ts`; off in
   single-file rules mode). A record is a hint only: `receipt_batch` reports a
   file `already_attached` only after a fresh read of the invoice and a SHA-256
-  of its current `document_user` bytes (≤ 20 downloads per run, incl. a dry-run
-  backfill for invoices named by the receipt's number).
+  of its current `document_user` bytes (≤ 20 downloads per run, incl. a backfill
+  in the dry run and its execute projection for invoices named by the receipt's
+  number, up to 3 same-gross invoices within 7 days, and every nearby-gross
+  (EUR 0.02, 7 days, any supplier) invoice with an `AUTO-` or blank number, for
+  each receipt on its own). An eligible invoice the limits leave unexamined, or
+  whose read/download fails or decodes to no bytes (empty or whitespace-only;
+  backfill or recorded digest; the record is kept), holds the file
+  (`needs_review`, `attachment_check_incomplete`,
+  `attachment_check_unexamined_invoice_ids`), never "no match". Such an invoice
+  stays unresolved for the whole run, also when that receipt found its own
+  invoice; so does, after a receipt matches an invoice, every other live
+  attached invoice near that receipt's gross and date (EUR 0.02, 7 days, any
+  supplier, any number) that no file of the run has examined, and the matched
+  receipt still counts in the sibling-duplicate search while one of them stays
+  unexamined (a later sibling is held naming them). Every receipt of a nearby gross (EUR 0.02,
+  7 days, any supplier, AUTO numbers too) must examine it (uncapped, within the
+  budget) or is held, and after the loop an earlier preview it could pair with
+  is held too (file order never decides). An unreadable digest store skips only
+  the recorded hints; the backfill still runs and every nearby-gross invoice
+  must be examined. An invoice checked through a recorded digest counts as
+  examined for the run (its fresh bytes are reused by later receipts). A record
+  is dropped only after a successful non-empty download of other bytes or a
+  proved deletion/invalidation/removed attachment; changed metadata alone
+  (also a number changed between list and fresh read) gets a fresh byte read. A held receipt keeps its
+  supplier and still counts in the sibling-duplicate search.
 - **CAMT review acknowledgements**: an owner-approved "journal N books this
   statement row" check (`continue_accounting_workflow` prepare/execute on a
   `camt_journal_review` item) is stored in `camt-review-acknowledgements.json`

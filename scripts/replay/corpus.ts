@@ -72,8 +72,55 @@ export interface Label {
 
 export const INPUT_PREFIX = "input:";
 
+/** A JSON file with a repeated object member (the name is what run.ts safeError reports). */
+export class RepeatedMemberError extends Error {
+  override name = "RepeatedMemberError";
+}
+
+/**
+ * Reads a corpus JSON file. A repeated object member at any depth is refused: JSON.parse keeps the last one
+ * silently, so a file holding two answers (or two values of one field) would be validated on one and never
+ * show the other.
+ */
 export function readJson<T>(path: string): T {
-  return JSON.parse(readFileSync(path, "utf8")) as T;
+  const text = readFileSync(path, "utf8");
+  const value = JSON.parse(text) as T;
+  const repeated = repeatedMember(text);
+  if (repeated !== undefined) throw new RepeatedMemberError(`${path}: repeated object member ${JSON.stringify(repeated)}`);
+  return value;
+}
+
+/** The first object key that repeats within one object of valid JSON text (decoded), or undefined. */
+export function repeatedMember(text: string): string | undefined {
+  // One entry per open container: the keys seen so far for an object, null for an array.
+  const open: Array<Set<string> | null> = [];
+  let expectKey = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (char === '"') {
+      let end = index + 1;
+      while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      const keys = open.at(-1);
+      if (expectKey && keys) {
+        const key = JSON.parse(text.slice(index, end + 1)) as string;
+        if (keys.has(key)) return key;
+        keys.add(key);
+        expectKey = false;
+      }
+      index = end;
+    } else if (char === "{") {
+      open.push(new Set());
+      expectKey = true;
+    } else if (char === "[") {
+      open.push(null);
+      expectKey = false;
+    } else if (char === "}" || char === "]") {
+      open.pop();
+    } else if (char === ",") {
+      expectKey = open.at(-1) instanceof Set;
+    }
+  }
+  return undefined;
 }
 
 export function writePrivateJson(path: string, value: unknown): void {
@@ -196,6 +243,17 @@ export function assertWritableOutputs(root: string, outputs: readonly string[]):
   }
 }
 
+/**
+ * Whether two paths name the same file: the same real path (links, `..`) or
+ * the same device and inode (a hard link). False when either is missing.
+ */
+export function sameFile(a: string, b: string): boolean {
+  if (!existsSync(a) || !existsSync(b)) return false;
+  if (realpathSync(a) === realpathSync(b)) return true;
+  const [left, right] = [statSync(a), statSync(b)];
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
 /** The corpus root of an entry `<root>/<company>/<date>`. */
 export function entryRoot(entry: string): string {
   return dirname(dirname(resolve(entry)));
@@ -246,12 +304,67 @@ export function entriesWithoutSnapshot(root: string, company?: string): string[]
 
 /** Companies whose newest entry an --acceptance run requires (scripts/replay/acceptance.json). */
 export function requiredCompanies(): string[] {
-  const inventory = readJson<{ required_companies?: unknown }>(fileURLToPath(new URL("./acceptance.json", import.meta.url)));
-  const companies = inventory.required_companies;
+  return acceptancePins().required_companies;
+}
+
+/**
+ * The evidence a pinned case must carry: `payload` (a saved tool answer,
+ * compared field by field) or `counts` (headline counts only, with the reason
+ * no payload exists).
+ */
+export type PinnedEvidence = { evidence: "payload" } | { evidence: "counts"; reason: string };
+
+/** scripts/replay/acceptance.json: the required companies and, per company, every required case and its evidence level. */
+export interface AcceptancePins {
+  required_companies: string[];
+  cases: Record<string, Record<string, PinnedEvidence>>;
+}
+
+/** Reads and checks scripts/replay/acceptance.json. */
+export function acceptancePins(path = fileURLToPath(new URL("./acceptance.json", import.meta.url))): AcceptancePins {
+  const file = readJson<{ required_companies?: unknown; cases?: unknown }>(path);
+  const fail = (why: string) => new Error(`scripts/replay/acceptance.json: ${why}`);
+  const companies = file.required_companies;
   if (!Array.isArray(companies) || companies.length === 0 || !companies.every(name => typeof name === "string" && name)) {
-    throw new Error("scripts/replay/acceptance.json: required_companies must be a non-empty list of company directory names.");
+    throw fail("required_companies must be a non-empty list of company directory names.");
   }
-  return companies as string[];
+  const cases = file.cases;
+  if (typeof cases !== "object" || cases === null || Array.isArray(cases)) throw fail("cases must map each company to its pinned cases.");
+  for (const company of companies as string[]) {
+    const pinned = (cases as Record<string, unknown>)[company];
+    if (typeof pinned !== "object" || pinned === null || Object.keys(pinned).length === 0) throw fail(`no pinned cases for required company ${company}.`);
+    for (const [id, pin] of Object.entries(pinned as Record<string, Record<string, unknown>>)) {
+      const keys = Object.keys(pin).sort().join(",");
+      const ok = (pin.evidence === "payload" && keys === "evidence")
+        || (pin.evidence === "counts" && keys === "evidence,reason" && typeof pin.reason === "string" && pin.reason.trim().length > 0);
+      if (!ok) throw fail(`${company}/${id}: evidence must be "payload", or "counts" with a reason.`);
+    }
+  }
+  return file as AcceptancePins;
+}
+
+/**
+ * Why an entry's cases fall short of its pins (empty = accepted): a pinned
+ * case missing, a case not pinned, a case declaring a source other than its
+ * one pinned source, or evidence below the pinned level (counts where a
+ * payload is pinned).
+ */
+export function acceptanceProblems(company: string, cases: readonly ReplayCase[], pins: AcceptancePins): string[] {
+  const pinned = pins.cases[company];
+  if (!pinned) return [`company ${company} has no pinned cases in acceptance.json`];
+  const problems: string[] = [];
+  const present = new Set(cases.map(item => item.id));
+  for (const id of Object.keys(pinned)) if (!present.has(id)) problems.push(`${id}: pinned case missing from cases.json`);
+  for (const item of cases) {
+    const pin = pinned[item.id];
+    if (!pin) { problems.push(`${item.id}: case not pinned in acceptance.json`); continue; }
+    const sources = [...(item.recorded?.file !== undefined ? ["file"] : []), ...(item.recorded?.counts !== undefined ? ["counts"] : [])];
+    const wanted = pin.evidence === "payload" ? "file" : "counts";
+    if (sources.length !== 1 || sources[0] !== wanted) {
+      problems.push(`${item.id}: evidence ${sources.join("+") || "none"}, pinned ${pin.evidence}${pin.evidence === "payload" ? " (a saved tool answer)" : ""}`);
+    }
+  }
+  return problems;
 }
 
 /** Transaction descriptions in the snapshot, one per transaction id. */

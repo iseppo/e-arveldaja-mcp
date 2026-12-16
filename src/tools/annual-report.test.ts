@@ -12,6 +12,7 @@ import { UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
 import { parseMcpResponse } from "../__fixtures__/mcp-response.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
+import { loadMutant } from "../__fixtures__/boundary-mutation.js";
 import type { CashFlowAccountReview, SaveAnnualReportAccountRulePayload, YearEndClosePreview } from "./annual-report.js";
 import { makePosting, makeJournal } from "../__fixtures__/accounting.js";
 import {
@@ -3222,5 +3223,85 @@ describe("e-arveldaja's own year-end close comes first (owner decision 2026-12-0
     })).content[0]!.text);
     expect(result.error_code).toBe("native_year_end_close_exists");
     expect(journalsCreate).not.toHaveBeenCalled();
+  });
+});
+
+// Owner decision 2026-12-16 (EV3 float-edge sweep, class (a)): comparisons of two cent amounts in the
+// year-end close and the balance sheet are decided in integer cents (eurosWithinTolerance). A booked
+// entry one cent off the result was judged equal for some amounts (|0.29 − 0.28| < 0.01) before.
+describe("year-end and balance-sheet cent comparisons in integer cents", () => {
+  type AnnualReport = typeof import("./annual-report.js");
+  type FinancialStatements = typeof import("./financial-statements.js");
+  // 1,000 profits EUR 0.03–999.99 (whole cents).
+  const PROFITS = Array.from({ length: 1_000 }, (_, i) => 3 + Math.floor(i * 99_996 / 999));
+  const eur = (cents: number) => cents / 100;
+  const prepare = async (module: AnnualReport, journals: Journal[]) => {
+    const server = { registerTool: vi.fn() } as unknown as Parameters<AnnualReport["registerAnnualReportTools"]>[0];
+    module.registerAnnualReportTools(server, createApi(journals), createTestRuntimeSafetyContext());
+    const calls = (server.registerTool as unknown as { mock: { calls: Array<[string, unknown, (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>]> } }).mock.calls;
+    const handler = calls.find(([name]) => name === "prepare_year_end_close")![2];
+    return parseToolPayload<YearEndClosePreview>((await handler({ year: 2025 })).content[0]!.text);
+  };
+  // Profit `cents` (revenue on 3100), the result entry D 9000 / C 2970 `entry` cents, the transfer D 2970 / C 2960 `transfer` cents.
+  const closeJournals = (cents: number, entry: number, transfer?: number) => [
+    makeJournal("2025-01-01", [makePosting(1020, "D", 100), makePosting(2900, "C", 100)], { id: 2001, registered: true }),
+    makeJournal("2025-06-01", [makePosting(1020, "D", eur(cents)), makePosting(3100, "C", eur(cents))], { id: 2002, registered: true }),
+    makeJournal("2025-12-31", [makePosting(9000, "D", eur(entry)), makePosting(2970, "C", eur(entry))], { id: 2003, registered: true }),
+    ...(transfer === undefined ? [] : [makeJournal("2026-01-01", [makePosting(2970, "D", eur(transfer)), makePosting(2960, "C", eur(transfer))], { id: 2004, registered: true })]),
+  ];
+  const sweep = async (decide: (cents: number, offset: number) => Promise<boolean>, inside: number[], outside: number[], limit = Infinity) => {
+    const wrong: string[] = [];
+    for (const cents of PROFITS) {
+      for (const d of inside) if (!await decide(cents, d)) wrong.push(`${cents} in ${d}`);
+      for (const d of outside) if (await decide(cents, d)) wrong.push(`${cents} out ${d}`);
+      if (wrong.length >= limit) break;
+    }
+    return wrong.slice(0, 10);
+  };
+  const mutant = <M,>(module: string, site: string, float: string) => loadMutant<M>(module, site, float);
+
+  it("result entry: booked equal to the profit to the cent exists, a cent off is a mismatch, for every swept profit", async () => {
+    const decide = (module: AnnualReport) => async (cents: number, d: number) =>
+      (await prepare(module, closeJournals(cents, cents + d))).close_status.result_entry === "exists";
+    expect(await sweep(decide(annualReport), [0], [1, -1])).toEqual([]);
+    const reverted = await mutant<AnnualReport>("tools/annual-report.ts",
+      "!eurosWithinTolerance(bookedResult, netProfit, 0)", "Math.abs(bookedResult - netProfit) >= 0.01");
+    expect((await sweep(decide(reverted), [0], [1, -1], 1)).length).toBeGreaterThan(0);
+  });
+
+  it("retained transfer: a next-day transfer equal to the result to the cent exists, a cent off does not", async () => {
+    const decide = (module: AnnualReport) => async (cents: number, d: number) =>
+      (await prepare(module, closeJournals(cents, cents, cents + d))).close_status.retained_transfer_entry === "exists";
+    expect(await sweep(decide(annualReport), [0], [1, -1])).toEqual([]);
+    const reverted = await mutant<AnnualReport>("tools/annual-report.ts",
+      "eurosWithinTolerance(amount, expectedTransfer, 0)", "Math.abs(amount - expectedTransfer) < 0.01");
+    expect((await sweep(decide(reverted), [0], [1, -1], 1)).length).toBeGreaterThan(0);
+  });
+
+  it("balance sheet: balanced only when assets equal liabilities + equity to the cent", async () => {
+    // An unbalanced journal: the bank leg `d` cents off the share-capital leg.
+    const decide = (module: FinancialStatements) => async (cents: number, d: number) =>
+      (await module.computeBalanceSheetReport(createApi([
+        makeJournal("2025-01-01", [makePosting(1020, "D", eur(cents + d)), makePosting(2900, "C", eur(cents))], { id: 2101, registered: true }),
+      ]), "2025-12-31")).check.balanced;
+    const real = await import("./financial-statements.js");
+    expect(await sweep(decide(real), [0], [1, -1])).toEqual([]);
+    const reverted = await mutant<FinancialStatements>("tools/financial-statements.ts",
+      "eurosWithinTolerance(totalAssets, totalLiabilities + totalEquityWithCurrentYearPL, 0)", "Math.abs(totalAssets - totalLiabilities - totalEquityWithCurrentYearPL) < 0.01");
+    expect((await sweep(decide(reverted), [0], [1, -1], 1)).length).toBeGreaterThan(0);
+  });
+
+  it("balance sheet: open P&L is warned about only beyond one cent", async () => {
+    // Revenue `cents` + d against an expense of `cents`: the open P&L is d cents.
+    const decide = (module: FinancialStatements) => async (cents: number, d: number) =>
+      !(await module.computeBalanceSheetReport(createApi([
+        makeJournal("2025-03-01", [makePosting(1020, "D", eur(cents + 1000 + d)), makePosting(3100, "C", eur(cents + 1000 + d))], { id: 2201, registered: true }),
+        makeJournal("2025-03-02", [makePosting(5990, "D", eur(cents + 1000)), makePosting(1020, "C", eur(cents + 1000))], { id: 2202, registered: true }),
+      ]), "2025-12-31")).warnings.some(warning => warning.startsWith("Open P&L accounts"));
+    const real = await import("./financial-statements.js");
+    expect(await sweep(decide(real), [1, -1], [2, -2])).toEqual([]);
+    const reverted = await mutant<FinancialStatements>("tools/financial-statements.ts",
+      "!eurosWithinTolerance(totalRevenue, totalExpenses, 1)", "Math.abs(currentYearPL) > 0.01");
+    expect((await sweep(decide(reverted), [1, -1], [2, -2], 1)).length).toBeGreaterThan(0);
   });
 });

@@ -188,10 +188,18 @@ export function labelledNumberOnInvoice(
     .some(([left, joins]) => namedNumbers.has(left) && joins.some(join => join.key === key));
   if (!number || !(namedNumbers.has(key) || joined)) return undefined;
   if (tx.clients_id != null) return tx.clients_id === invoice.clients_id ? number : undefined;
+  return sameFullCounterpartyName(tx.bank_account_name, invoice.client_name) ? number : undefined;
+}
+
+/**
+ * The bank row's counterparty name and the invoice's client name are the same full name
+ * (NFKC, case and whitespace folded) or the same legal person (`sameCompanyIdentity`).
+ * An empty name never matches.
+ */
+export function sameFullCounterpartyName(bankName: string | null | undefined, clientName: string | null | undefined): boolean {
   const nameKey = (name: string | null | undefined) => (name ?? "").normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
-  const txName = nameKey(tx.bank_account_name);
-  return (txName !== "" && txName === nameKey(invoice.client_name)) || sameCompanyIdentity(tx.bank_account_name, invoice.client_name)
-    ? number : undefined;
+  const key = nameKey(bankName);
+  return (key !== "" && key === nameKey(clientName)) || sameCompanyIdentity(bankName, clientName);
 }
 
 interface NamedInvoiceCandidate {

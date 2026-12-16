@@ -4392,9 +4392,16 @@ describe("H18 bounded proceeds tolerance", () => {
 
   it.each([
     { actual: 9.98, expected: 10, absolute: 0.02, relative: 0.001, result: true, description: "absolute boundary is inclusive" },
-    { actual: testNextDown(9.98), expected: 10, absolute: 0.02, relative: 0.001, result: false, description: "next float beyond absolute boundary" },
+    // Decided exactly (Astra EV3 P5/P6): the next float is representation noise of the same cent, a genuine
+    // sub-cent excess is outside, and an exact endpoint whose float difference overshoots stays inside.
+    { actual: testNextDown(9.98), expected: 10, absolute: 0.02, relative: 0.001, result: true, description: "next float at the absolute boundary is the same cent" },
+    { actual: 9.9799999, expected: 10, absolute: 0.02, relative: 0.001, result: false, description: "a sub-cent excess beyond the absolute boundary" },
+    { actual: 1.02, expected: 1, absolute: 0.02, relative: 0.001, result: true, description: "exact endpoint 1.02 vs 1.00 (float gap 0.020000000000000018) is inside" },
+    { actual: 80.19, expected: 81, absolute: 0.02, relative: 0.01, result: true, description: "exact 1 % endpoint (float gap 0.8100000000000023) is inside" },
+    { actual: 80.18, expected: 81, absolute: 0.02, relative: 0.01, result: false, description: "one cent beyond the 1 % endpoint" },
     { actual: 9990, expected: 10_000, absolute: 0.02, relative: 0.001, result: true, description: "relative boundary is inclusive" },
-    { actual: testNextDown(9990), expected: 10_000, absolute: 0.02, relative: 0.001, result: false, description: "next float beyond relative boundary" },
+    { actual: testNextDown(9990), expected: 10_000, absolute: 0.02, relative: 0.001, result: true, description: "next float at the relative boundary is the same cent" },
+    { actual: 9989.9999999, expected: 10_000, absolute: 0.02, relative: 0.001, result: false, description: "a sub-cent excess beyond the relative boundary" },
     { actual: 100, expected: 100, absolute: 0, relative: 0, result: true, description: "zero tolerances allow equality" },
     { actual: Number.NaN, expected: 100, absolute: 0.02, relative: 0.001, result: false, description: "NaN actual" },
     { actual: 100, expected: Number.POSITIVE_INFINITY, absolute: 0.02, relative: 0.001, result: false, description: "infinite expected" },
@@ -4408,9 +4415,9 @@ describe("H18 bounded proceeds tolerance", () => {
 
   it("uses the documented defaults", () => {
     expect(withinProceedsTolerance(9.98, 10)).toBe(true);
-    expect(withinProceedsTolerance(testNextDown(9.98), 10)).toBe(false);
+    expect(withinProceedsTolerance(9.97, 10)).toBe(false);
     expect(withinProceedsTolerance(9990, 10_000)).toBe(true);
-    expect(withinProceedsTolerance(testNextDown(9990), 10_000)).toBe(false);
+    expect(withinProceedsTolerance(9989.99, 10_000)).toBe(false);
   });
 
   function h18StatementSell(reference: string, proceeds: string): string[] {
@@ -4475,6 +4482,44 @@ describe("H18 bounded proceeds tolerance", () => {
       capital_gains_file: "/tmp/LightyearCapitalGainsStatement-LY-OTHER123-2025.csv", investment_account: 1550, broker_account: 1120 });
     expect(response.isError).toBe(true);
     expect(response.content[0]!.text).toContain("another Lightyear account");
+  });
+
+  // Astra EV4 B4 P5: the gains proceeds are compared as spelled, never snapped onto a cent first.
+  describe("H18 decides on the spelled proceeds (Astra EV4 B4 P5)", () => {
+    const sell1000 = ["10/11/2025 08:51:32", "OR-EV4-P5", "AAPL", "US0378331005", "Sell", "1000", "EUR", "119.88", "119880", "", "0", "119880", ""];
+    const gainRow = (proceeds: string, cost: string, quantity = "1000") => [
+      "10/11/2025 08:51:32", "AAPL", "Apple", "US0378331005", "United States", "equity", "0", quantity, cost, proceeds,
+      String(Number(proceeds) - Number(cost)),
+    ];
+
+    it.each([
+      ["120000.00000001", 0],
+      ["120000.00000002", 0],
+      ["120000", 1],
+    ])("a 1,000 × 119.88 sale against gains proceeds %s creates %i", async (proceeds, creates) => {
+      const { payload, run } = await h18Book([sell1000], [gainRow(proceeds, "100000")]);
+      expect(payload.created).toBe(creates);
+      expect(run.api.journals.create).toHaveBeenCalledTimes(creates);
+    });
+
+    it("with a second exact row of basis 90,000 the out-of-bound row does not compete: the exact row books", async () => {
+      const { payload, run } = await h18Book([sell1000], [gainRow("120000.00000001", "100000"), gainRow("119880", "90000")]);
+      expect(payload.created).toBe(1);
+      expect(payload.results).toEqual([expect.objectContaining({ reference: "OR-EV4-P5", status: "created", cost_basis: 90000 })]);
+      expect(run.api.journals.create).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["12000000.000001", 0],
+      ["12000000.000002", 0],
+      ["12000000", 1],
+    ])("scaled by 100 (100,000 × 119.88) against proceeds %s creates %i", async (proceeds, creates) => {
+      const row = [...sell1000];
+      row[5] = "100000"; row[8] = "11988000"; row[11] = "11988000";
+      const { payload, run } = await h18Book([row], [gainRow(proceeds, "10000000", "100000")]);
+      expect(payload.created).toBe(creates);
+      expect(run.api.journals.create).toHaveBeenCalledTimes(creates);
+    });
   });
 
   it("H18 preserves the raw-exact gains match", async () => {

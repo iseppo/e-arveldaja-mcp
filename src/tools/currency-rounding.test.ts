@@ -6,6 +6,9 @@ import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { CurrencyRoundingBatchStopped, ReconcileCurrencyRoundingPayload } from "./currency-rounding.js";
 import { logAudit } from "../audit-log.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
+import { assertConstantBoundary, edgeProbes } from "../__fixtures__/boundary-mutation.js";
+
+type CurrencyRounding = typeof import("./currency-rounding.js");
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -33,7 +36,7 @@ function setupVerifiedSettlement(options: SetupOptions) {
   return setupTool(options, options.invoices.map(invoice => Number(invoice.id)));
 }
 
-function setupTool(options: SetupOptions, verifiedIds?: number[]) {
+function setupTool(options: SetupOptions, verifiedIds?: number[], module: Pick<CurrencyRounding, "registerCurrencyRoundingTools"> = { registerCurrencyRoundingTools }) {
   const server = { registerTool: vi.fn() } as any;
   const txGet = vi.fn().mockImplementation((id: number) => {
     const tx = options.transactionsById?.[id];
@@ -83,7 +86,7 @@ function setupTool(options: SetupOptions, verifiedIds?: number[]) {
   } as any;
 
   const ctx = createTestRuntimeSafetyContext();
-  registerCurrencyRoundingTools(server, api, ctx);
+  module.registerCurrencyRoundingTools(server, api, ctx);
   const registration = server.registerTool.mock.calls.find(
     ([name]: [string]) => name === "reconcile_currency_rounding",
   );
@@ -2191,5 +2194,53 @@ describe("reconcile_currency_rounding small residual: FX journal by default, in-
     expect(result.content[0]!.text).not.toContain("plan_handle");
     expect(api.purchaseInvoices.update).not.toHaveBeenCalled();
     expect(api.journals.create).not.toHaveBeenCalled();
+  });
+});
+
+// Astra EV3 (owner 2026-12-16): the residual categories' EUR bounds, registered in CONSTANT_BOUNDARIES and
+// mutation-checked through the tool (a copy of the module registers it with the site one cent wider or narrower).
+describe("reconcile_currency_rounding residual bounds (EV3 constant boundaries)", () => {
+  // A USD invoice paid in full whose EUR base is EUR 100.00 + `cents` / 100; the bank paid EUR 100.00.
+  const residual = (module: CurrencyRounding, cents: number, optIn?: boolean) => {
+    const invoice = { id: 1, number: "FX", status: "CONFIRMED", payment_status: "PARTIALLY_PAID",
+      create_date: "2025-12-10", cl_currencies_id: "USD", gross_price: 120, net_price: 120, vat_price: 0,
+      items: [{ total_net_price: 120 }], base_gross_price: (10000 + cents) / 100, liability_accounts_id: 2310, transactions: [2] };
+    const { rawHandler } = setupTool({ invoices: [invoice], transactionsById: { 2: {
+      id: 2, date: "2026-01-05", status: "CONFIRMED", description: OUT_MARKER, type: "C", amount: 120, cl_currencies_id: "USD", base_amount: 100, currency_rate: 1.2,
+      items: [{ accounts_id: 2310, relation_table: "purchase_invoices", relation_id: 1, amount: 120 }],
+    } } }, [1], module);
+    return rawHandler(optIn ? { adjust_invoice_rate_invoice_ids: [1] } : {});
+  };
+  const category = async (module: CurrencyRounding, cents: number) => {
+    const candidate = parseToolPayload<ReconcileCurrencyRoundingPayload>((await residual(module, cents)).content[0]!.text).candidates[0];
+    return { category: candidate?.category ?? null, small_residual_options: candidate?.small_residual_options !== undefined };
+  };
+
+  // Without an opt-in a small residual is booked as an FX journal too (owner 2026-12-14); it is offered the in-place fix.
+  const SMALL = { category: "fx_difference", small_residual_options: true };
+  const FX = { category: "fx_difference", small_residual_options: false };
+  const REVIEW = { category: "review", small_residual_options: false };
+  it("currency_rounding_small: a residual below EUR 0.10 is offered the in-place fix, EUR 0.10 is not", async () => {
+    const reach = await assertConstantBoundary("currency_rounding_small", edgeProbes<CurrencyRounding>("residual cents", [
+      [-10, -1, "outside", FX], [-9, -1, "inside", SMALL], [9, 1, "inside", SMALL], [10, 1, "outside", FX],
+    ], category));
+    expect(reach.pairs).toHaveLength(2);
+  });
+
+  it("currency_rounding_fx_limit: a residual up to EUR 1.00 is an FX difference, EUR 1.01 is review", async () => {
+    const reach = await assertConstantBoundary("currency_rounding_fx_limit", edgeProbes<CurrencyRounding>("residual cents", [
+      [-101, -1, "outside", REVIEW], [-100, -1, "inside", FX], [100, 1, "inside", FX], [101, 1, "outside", REVIEW],
+    ], category));
+    expect(reach.pairs).toHaveLength(2);
+  });
+
+  it("currency_rounding_opt_in: the in-place rate fix may name a residual below EUR 0.10, not EUR 0.10", async () => {
+    const refused = async (module: CurrencyRounding, cents: number) =>
+      ({ refused: /adjust_invoice_rate_invoice_ids 1: not a scanned/.test((await residual(module, cents, true)).content[0]!.text) });
+    const reach = await assertConstantBoundary("currency_rounding_opt_in", edgeProbes<CurrencyRounding>("residual cents", [
+      [-10, -1, "outside", { refused: true }], [-9, -1, "inside", { refused: false }],
+      [9, 1, "inside", { refused: false }], [10, 1, "outside", { refused: true }],
+    ], refused));
+    expect(reach.pairs).toHaveLength(2);
   });
 });

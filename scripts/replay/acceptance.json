@@ -1,3 +1,99 @@
 {
-  "required_companies": ["ai", "oy"]
+  "required_companies": [
+    "ai",
+    "oy"
+  ],
+  "cases": {
+    "ai": {
+      "camt-1101-1210": {
+        "evidence": "payload"
+      },
+      "camt-1101-1130": {
+        "evidence": "payload"
+      },
+      "wise-1201-1213": {
+        "evidence": "payload"
+      },
+      "wise-1201-1213-explicit": {
+        "evidence": "payload"
+      },
+      "wise-full": {
+        "evidence": "payload"
+      },
+      "recon-inter-granular-dry": {
+        "evidence": "payload"
+      },
+      "recon-inter-dry": {
+        "evidence": "payload"
+      },
+      "recon-exact-dry": {
+        "evidence": "payload"
+      },
+      "camt-1001-1117": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-0901-1029": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-0801-0925": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-0701-0824": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-0601-0722": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-2023-0720": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-0101-0720": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      }
+    },
+    "oy": {
+      "recon-exact-dry": {
+        "evidence": "payload"
+      },
+      "recon-inter-dry": {
+        "evidence": "payload"
+      },
+      "ly-trades-0101-1203-monthly": {
+        "evidence": "payload"
+      },
+      "ly-dist-0101-1203": {
+        "evidence": "payload"
+      },
+      "ly-trades-1101-1129": {
+        "evidence": "payload"
+      },
+      "camt-valjavote-1211": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-942313-1101-1209": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-942313-1001-1130": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-942313-0901-1031": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      },
+      "camt-942313-0801-0925": {
+        "evidence": "counts",
+        "reason": "The live test ran this statement through the accounting inbox, whose summary keeps the create/skip/hold counts only; its capture is still compared field by field."
+      }
+    }
+  }
 }

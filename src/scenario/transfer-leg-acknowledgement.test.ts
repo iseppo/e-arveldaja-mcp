@@ -1,13 +1,14 @@
 // Owner exit for the `camt_journal_transfer_leg_review` hold (round 4, 2026-12-15):
 // acknowledged_transfer_legs skips a held entry the owner confirmed is the
 // transfer its one named journal already books. Per run, bound into the plan.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ScenarioRun, type DeclaredDecision } from "../__fixtures__/bank-scenario-runner.js";
 import { COMPANY, createWorld, LHV_A, LHV_B, renderStatement, type Leg, type LhvFormat, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { CamtImportFullPayload } from "../camt/presenter.js";
 import type { CamtSkippedRow } from "../camt/types.js";
 import type { ProcessCamt053Payload } from "../tools/camt-import.js";
+import { booked, checkerMutants, deletedMirror, draft, MovementGolden, type RowDeclaration } from "../__fixtures__/scenario-movements.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -18,6 +19,9 @@ afterEach(() => {
   if (previousAllowed === undefined) delete process.env.EARVELDAJA_ALLOWED_PATHS;
   else process.env.EARVELDAJA_ALLOWED_PATHS = previousAllowed;
 });
+
+const golden = new MovementGolden(new URL("./transfer-leg-acknowledgement.movements.json", import.meta.url));
+afterAll(() => golden.flush());
 
 const TEXT = "Oma kontode vaheline ülekanne";
 function leg(id: number, bank: WorldBank, other: WorldBank, date: string, amount: number): Leg {
@@ -40,13 +44,27 @@ async function dryRunSkipped(run: ScenarioRun, source: Imported, extra: Record<s
 const rowOn = (payload: CamtImportFullPayload, date: string): CamtSkippedRow | undefined =>
   payload.execution.skipped.find(row => row.date === date);
 
-/** Fri → Mon own transfer, out on B, in on A; reconcile keeps one leg and deletes the other statement's mirror. */
-async function reconciledWeekendPair(label: string, outFormat: LhvFormat, inFormat: LhvFormat) {
+type Declared = Array<[Leg, RowDeclaration[], DeclaredDecision]>;
+
+/** The Friday leg confirmed against LHV A; its last import a duplicate of it (re-imported) or its only create. */
+const friBooked = (fri: Leg, reimported = true): [Leg, RowDeclaration[], DeclaredDecision] =>
+  [fri, [booked(LHV_A.dimensionId)], reimported ? name => [`duplicate_transaction_ids tx:${name(fri)}`, "skipped"] : ["would_create"]];
+/** Held against the Friday leg's registration journal with `codes`. */
+const heldOn = (fri: Leg, ...codes: string[]): DeclaredDecision => name => [...codes, `journal_ids J:reg(tx:${name(fri)})`, "skipped"];
+const TRANSFER_LEG_HOLD = ["camt_journal_review", "hold:camt_journal_transfer_leg_review"];
+const JOURNAL_CONFLICT = ["hold:camt_journal_conflict", "camt_journal_review"];
+
+/**
+ * Fri → Mon own transfer, out on B, in on A; reconcile keeps one leg and deletes the other statement's mirror.
+ * `declared` states every leg's outcome before the tools run.
+ */
+async function reconciledWeekendPair(label: string, outFormat: LhvFormat, inFormat: LhvFormat, declared: (fri: Leg, mon: Leg) => Declared) {
   const world = createWorld([LHV_B, LHV_A]);
   process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
-  const run = new ScenarioRun(world, label);
+  const run = new ScenarioRun(world, label, { golden });
   const fri = leg(1, LHV_B, LHV_A, "2026-01-23", -500);
   const mon = leg(2, LHV_A, LHV_B, "2026-01-26", 500);
+  run.declare(...declared(fri, mon));
   const outSource = await run.importStatement(LHV_B, [fri], { from: fri.date, to: fri.date }, outFormat);
   const inSource = await run.importStatement(LHV_A, [mon], { from: mon.date, to: mon.date }, inFormat);
   await run.reconcile();
@@ -56,7 +74,9 @@ async function reconciledWeekendPair(label: string, outFormat: LhvFormat, inForm
 
 describe("acknowledged_transfer_legs", () => {
   it("a reconciled weekend pair: re-import holds the deleted mirror; with the acknowledgement it is skipped, nothing created", async () => {
-    const { run, world, inSource } = await reconciledWeekendPair("ack weekend pair", "lhv_mcp", "camt");
+    const { run, world, inSource } = await reconciledWeekendPair("ack weekend pair", "lhv_mcp", "camt", (fri, mon) => [
+      friBooked(fri), [mon, [deletedMirror("own")], heldOn(fri, ...TRANSFER_LEG_HOLD)],
+    ]);
     const held = await dryRunSkipped(run, inSource);
     const hold = rowOn(held, "2026-01-26")!;
     expect(hold.review_code).toBe("camt_journal_transfer_leg_review");
@@ -80,7 +100,9 @@ describe("acknowledged_transfer_legs", () => {
   });
 
   it("an LHV MCP mirror deleted by reconcile is acknowledged the same way", async () => {
-    const { run, world, inSource } = await reconciledWeekendPair("ack lhv mcp mirror", "camt", "lhv_mcp");
+    const { run, world, inSource } = await reconciledWeekendPair("ack lhv mcp mirror", "camt", "lhv_mcp", (fri, mon) => [
+      friBooked(fri), [mon, [deletedMirror()], heldOn(fri, ...TRANSFER_LEG_HOLD)],
+    ]);
     const held = await dryRunSkipped(run, inSource);
     const hold = rowOn(held, "2026-01-26")!;
     expect(hold.review_code).toBe("camt_journal_transfer_leg_review");
@@ -94,8 +116,10 @@ describe("acknowledged_transfer_legs", () => {
   });
 
   it("with a new row to create, execute skips the acknowledged entry too, and the plan binds the acknowledgement", async () => {
-    const { world, mon } = await reconciledWeekendPair("ack execute", "lhv_mcp", "camt");
     const rent: Leg = { id: 4, bank: LHV_A, date: "2026-01-27", amount: -120, counterparty: { name: "Landlord OÜ", iban: "EE382200221020145685" }, text: "Rent" };
+    const { run, world, mon } = await reconciledWeekendPair("ack execute", "lhv_mcp", "camt", (fri, monday) => [
+      friBooked(fri, false), [monday, [deletedMirror("own")], heldOn(fri, "skip:camt_transfer_leg_acknowledged")], [rent, [draft()], ["would_create"]],
+    ]);
     const file = renderStatement(world, LHV_A, [mon, rent], { from: mon.date, to: rent.date }).file;
     const call = (extra: Record<string, unknown>) => world.camt({ file_path: file, accounts_dimensions_id: LHV_A.dimensionId, detail: "full", ...extra });
     const result = async (extra: Record<string, unknown>) =>
@@ -115,10 +139,14 @@ describe("acknowledged_transfer_legs", () => {
     expect(executed.created_count).toBe(1);
     expect(rowOn(executed, "2026-01-26")!.skip_code).toBe("camt_transfer_leg_acknowledged");
     expect(world.ledger.liveTransactions().length).toBe(before + 1);
+    run.checkMovements();
+    expect(run.violations).toEqual([]);
   });
 
   it("an acknowledgement naming another journal leaves the entry held and says why", async () => {
-    const { run, inSource } = await reconciledWeekendPair("ack wrong journal", "lhv_mcp", "camt");
+    const { run, inSource } = await reconciledWeekendPair("ack wrong journal", "lhv_mcp", "camt", (fri, mon) => [
+      friBooked(fri), [mon, [deletedMirror("own")], heldOn(fri, ...TRANSFER_LEG_HOLD)],
+    ]);
     const hold = rowOn(await dryRunSkipped(run, inSource), "2026-01-26")!;
     const wrong = { movement_identity: hold.movement_identity!, journal_id: hold.journal_ids![0]! + 1 };
     const result = await dryRunSkipped(run, inSource, { acknowledged_transfer_legs: [wrong] });
@@ -132,8 +160,10 @@ describe("acknowledged_transfer_legs", () => {
   });
 
   it("two entries naming one journal: the acknowledgement is refused and both stay held", async () => {
-    const { run, world, mon } = await reconciledWeekendPair("ack two entries one journal", "lhv_mcp", "camt");
     const tue = leg(3, LHV_A, LHV_B, "2026-01-27", 500); // a genuinely new transfer, no other leg imported
+    const { run, world, mon } = await reconciledWeekendPair("ack two entries one journal", "lhv_mcp", "camt", (fri, monday) => [
+      friBooked(fri), [monday, [deletedMirror("own")], heldOn(fri, ...TRANSFER_LEG_HOLD)], [tue, [], heldOn(fri, ...JOURNAL_CONFLICT)],
+    ]);
     const both = await run.importStatement(LHV_A, [mon, tue], { from: mon.date, to: tue.date });
     const held = await dryRunSkipped(run, both);
     const monHold = rowOn(held, "2026-01-26")!;
@@ -153,8 +183,10 @@ describe("acknowledged_transfer_legs", () => {
   });
 
   it("a date filter that leaves out a second entry naming the same journal refuses the acknowledgement", async () => {
-    const { world, mon } = await reconciledWeekendPair("ack date filter", "lhv_mcp", "camt");
     const tue = leg(3, LHV_A, LHV_B, "2026-01-27", 500);
+    const { run, world, mon } = await reconciledWeekendPair("ack date filter", "lhv_mcp", "camt", (fri, monday) => [
+      friBooked(fri, false), [monday, [deletedMirror("own")], heldOn(fri, ...TRANSFER_LEG_HOLD)], [tue, [], heldOn(fri, ...JOURNAL_CONFLICT)],
+    ]);
     const file = renderStatement(world, LHV_A, [mon, tue], { from: mon.date, to: tue.date }).file;
     const result = async (extra: Record<string, unknown>) => parseToolPayload<ProcessCamt053Payload<CamtImportFullPayload>>((await world.camt({
       mode: "dry_run", file_path: file, accounts_dimensions_id: LHV_A.dimensionId, detail: "full", ...extra,
@@ -170,13 +202,17 @@ describe("acknowledged_transfer_legs", () => {
     // The Tuesday entry alone still names the same journal: neither side may be quietly dropped.
     const tueOnly = await result({ date_from: "2026-01-27", date_to: "2026-01-27" });
     expect(rowOn(tueOnly, "2026-01-27")!.journal_ids).toEqual(hold.journal_ids);
+    run.checkMovements();
+    expect(run.violations).toEqual([]);
   });
 
   it("an acknowledgement for the Monday mirror does not touch a new Tuesday-only statement", async () => {
-    const { run, world, inSource } = await reconciledWeekendPair("ack mon then new tue", "lhv_mcp", "camt");
+    const tue = leg(3, LHV_A, LHV_B, "2026-01-27", 500);
+    const { run, world, inSource } = await reconciledWeekendPair("ack mon then new tue", "lhv_mcp", "camt", (fri, mon) => [
+      friBooked(fri), [mon, [deletedMirror("own")], heldOn(fri, ...TRANSFER_LEG_HOLD)], [tue, [], heldOn(fri, ...TRANSFER_LEG_HOLD)],
+    ]);
     const hold = rowOn(await dryRunSkipped(run, inSource), "2026-01-26")!;
     const ack = { acknowledged_transfer_legs: [hold.transfer_leg_acknowledgement!] };
-    const tue = leg(3, LHV_A, LHV_B, "2026-01-27", 500);
     const tueSource = await run.importStatement(LHV_A, [tue], { from: tue.date, to: tue.date });
     const result = await dryRunSkipped(run, tueSource, ack);
     expect(result.execution.skipped.some(row => row.skip_code === "camt_transfer_leg_acknowledged")).toBe(false);
@@ -186,5 +222,10 @@ describe("acknowledged_transfer_legs", () => {
     expect(world.ledger.liveTransactions().length).toBe(before);
     await run.finish();
     expect(run.violations).toEqual([]);
+    // Astra EV2 MINOR: the unused acknowledgement names no row; it is kept as evidence of the leg whose movement
+    // identity it carries, and finish() above required its mutants (journal moved, element dropped) to be killed.
+    const standalone = checkerMutants(run.recording()).map(mutant => mutant.name).filter(name => /result\.unused_transfer_leg_acknowledgements\.0/.test(name));
+    expect(standalone.some(name => /\.journal_id: 50001 → 50002$/.test(name))).toBe(true);
+    expect(standalone.some(name => /unused_transfer_leg_acknowledgements\.0: dropped$/.test(name))).toBe(true);
   });
 });

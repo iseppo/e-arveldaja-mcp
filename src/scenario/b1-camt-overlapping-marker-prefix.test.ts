@@ -5,8 +5,10 @@
 // The short AcctSvcrRef "AB" leaves 95 characters of text, so the cut ends on
 // the upper-case line; read-back then drops the payer and bank fields, so the
 // marker no longer verifies and the stored-text check has to find it.
-import { expect, it, vi } from "vitest";
-import { createWorld, LHV_A } from "../__fixtures__/bank-scenario-world.js";
+import { afterAll, expect, it, vi } from "vitest";
+import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
+import { createWorld, LHV_A, type Leg } from "../__fixtures__/bank-scenario-world.js";
+import { draft, MovementGolden } from "../__fixtures__/scenario-movements.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -19,10 +21,21 @@ const xml = (iban: string, remittance: string) => `<?xml version="1.0" encoding=
 <NtryDtls><TxDtls><RltdPties><Cdtr><Nm>Shop</Nm></Cdtr></RltdPties>
 <RmtInf><Ustrd>${remittance}</Ustrd></RmtInf></TxDtls></NtryDtls></Ntry></Stmt></BkToCstmrStmt></Document>`;
 
+const golden = new MovementGolden(new URL("./b1-camt-overlapping-marker-prefix.movements.json", import.meta.url));
+afterAll(() => golden.flush());
+
+const REMITTANCE = "A".repeat(73) + "\n[E-ARVELDAJA-MCP:CAMT and more text";
+/** The statement's one entry, as the movement check knows it (the XML above is written by hand). */
+const shopPayment: Leg = { id: 1, bank: { ...LHV_A, dimensionId: 7 }, date: "2026-01-02", amount: -12, counterparty: { name: "Shop" }, text: REMITTANCE, bankRef: "AB" };
+
 it("re-importing a CAMT draft whose text ends in an upper-case marker line keeps the draft when read-back drops the payer", async () => {
   const world = createWorld([{ ...LHV_A, dimensionId: 7 }]);
   process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
-  const file = world.writeFile("b1.xml", xml(LHV_A.iban, "A".repeat(73) + "\n[E-ARVELDAJA-MCP:CAMT and more text"));
+  world.truth.set(shopPayment.id, shopPayment);
+  const run = new ScenarioRun(world, "B1", { golden });
+  // One draft, kept on re-import (a duplicate of itself), never a second draft.
+  run.declare([shopPayment, [draft()], name => [`duplicate_transaction_ids tx:${name(shopPayment)}`, "skipped"]]);
+  const file = world.writeFile("b1.xml", xml(LHV_A.iban, REMITTANCE));
   const args = { file_path: file, accounts_dimensions_id: 7, detail: "full" };
   const importOnce = async (): Promise<number> => {
     const dry = JSON.parse((await world.camt({ mode: "dry_run", ...args })).content[0]!.text).result;
@@ -39,4 +52,6 @@ it("re-importing a CAMT draft whose text ends in an upper-case marker line keeps
 
   expect(await importOnce()).toBe(0);
   expect(world.ledger.liveTransactions().map(live => live.id)).toEqual([row!.id]);
+  run.checkMovements();
+  expect(run.violations).toEqual([]);
 });

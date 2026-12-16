@@ -1231,6 +1231,301 @@ describe("classification operations — a payment matching an open purchase invo
     expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
+
+  // Astra EV3 P1: the exact-cent scorer no longer gives 10 vs 10.01 the "exact" 50 points, so the
+  // open invoice the payment names must veto a new purchase on its own, whatever the score.
+  it.each([
+    ["one cent above", 10.01],
+    ["two cents above", 10.02],
+    ["one cent below", 9.99],
+    ["far above", 14],
+  ])("EV3-P1 a payment naming open invoice INV-2026-03 with a conflicting amount (%s) never creates a purchase", async (_label, invoiceGross) => {
+    const TX = withSignedCamtMarker({ ...SAAS_TX, amount: 10, description: "OpenAI card payment invoice INV-2026-03" }, "DBIT");
+    const NAMED = { ...OPEN, gross_price: invoiceGross, base_gross_price: invoiceGross };
+    const namedGroup = { ...group, total_amount: 10, transactions: [TX] };
+    const { api, operations } = makeOperations({
+      transactionRows: [TX], transactionDetails: { 42: TX }, clientRows: [SAAS_CLIENT],
+      purchaseArticles: ARTS, accounts: ACCS, purchaseInvoiceRows: [HIST, NAMED],
+      purchaseInvoiceDetails: {
+        88: { id: 88, number: "OLD-88", liability_accounts_id: 2310, items: ITEMS },
+        90: { ...NAMED, liability_accounts_id: 2310, items: ITEMS },
+      },
+    } as unknown as AccountingWorkflowApiOptions);
+
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const dry = await operations.applyClassifications({ classificationsJson: { groups: [namedGroup] } });
+    expect(dry.ok).toBe(true);
+    if (!dry.ok) return;
+    const out = await operations.applyClassifications({ classificationsJson: { groups: [namedGroup] }, execute: true, planHandle: dry.value.planHandle });
+    if (out.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  // Astra EV4 B1: a same-supplier open invoice the payment plausibly pays is held,
+  // whatever the score: close or sub-cent amount, its number anywhere, or equal bank references.
+  function runEv4(txFields: Record<string, unknown>, invoiceFields: Record<string, unknown>, extraRows: unknown[] = [], extraClients: unknown[] = []) {
+    const TX = withSignedCamtMarker({ ...SAAS_TX, amount: 10, ...txFields }, "DBIT");
+    const INVOICE = { ...OPEN, ...invoiceFields };
+    const rows: unknown[] = [HIST, INVOICE, ...extraRows];
+    const made = makeOperations({
+      allowWrites: true,
+      transactionRows: [TX], transactionDetails: { 42: TX }, clientRows: [...extraClients, SAAS_CLIENT], // an extra record 7 overrides SAAS_CLIENT
+      purchaseArticles: ARTS, accounts: ACCS, purchaseInvoiceRows: rows,
+      purchaseInvoiceDetails: {
+        88: { id: 88, number: "OLD-88", liability_accounts_id: 2310, items: ITEMS },
+        90: { ...INVOICE, liability_accounts_id: 2310, items: ITEMS },
+      },
+    } as unknown as AccountingWorkflowApiOptions);
+    return { ...made, rows, txGroup: { ...group, total_amount: 10, transactions: [TX] } };
+  }
+
+  async function dryThenExecute(operations: ReturnType<typeof makeOperations>["operations"], txGroup: unknown, beforeExecute?: () => void) {
+    const dry = await operations.applyClassifications({ classificationsJson: { groups: [txGroup] } });
+    expect(dry.ok).toBe(true);
+    if (!dry.ok) return undefined;
+    beforeExecute?.();
+    return operations.applyClassifications({ classificationsJson: { groups: [txGroup] }, execute: true, planHandle: dry.value.planHandle });
+  }
+
+  it.each([
+    ["invoice INV-2026-03 / 10.01", { description: "OpenAI card payment invoice INV-2026-03" }, { number: "INV-2026-03", gross_price: 10.01, base_gross_price: 10.01 }],
+    ["invoice 12345 / 10.01", { description: "OpenAI card payment invoice 12345" }, { number: "12345", gross_price: 10.01, base_gross_price: 10.01 }],
+    ["invoice (12345) / 10.01", { description: "OpenAI card payment invoice (12345)" }, { number: "12345", gross_price: 10.01, base_gross_price: 10.01 }],
+    ["invoice (12345) / 10.004", { description: "OpenAI card payment invoice (12345)" }, { number: "12345", gross_price: 10.004, base_gross_price: 10.004 }],
+    ["number only in ref_number / 10.004", { description: "OpenAI card payment", ref_number: "INV-2026-03" }, { number: "INV-2026-03", gross_price: 10.004, base_gross_price: 10.004 }],
+    ["number only in ref_number / 10.01", { description: "OpenAI card payment", ref_number: "INV-2026-03" }, { number: "INV-2026-03", gross_price: 10.01, base_gross_price: 10.01 }],
+    ["number in parentheses, far amount / 14", { description: "OpenAI card payment invoice (12345)" }, { number: "12345", gross_price: 14, base_gross_price: 14 }],
+    ["matching bank reference / 10.02", { description: "OpenAI subscription", ref_number: "1234567897" }, { number: "SUB-77", bank_ref_number: "1234567897", create_date: "2026-03-18", gross_price: 10.02, base_gross_price: 10.02 }],
+    ["matching bank reference, far amount / 14", { description: "OpenAI subscription", ref_number: "1234567897" }, { number: "SUB-77", bank_ref_number: "1234567897", create_date: "2026-03-18", gross_price: 14, base_gross_price: 14 }],
+    ["sub-cent amount, no number / 10.004", { description: "OpenAI subscription" }, { number: "SUB-77", gross_price: 10.004, base_gross_price: 10.004 }],
+  ])("EV4-B1 a same-supplier open invoice the payment plausibly pays is held, never booked again (%s)", async (_label, txFields, invoiceFields) => {
+    const { api, operations, txGroup } = runEv4(txFields, invoiceFields);
+
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("EV4-B1 an open invoice first seen on the purchase-list read inside the creation lock holds the row", async () => {
+    const { api, operations, rows, txGroup } = runEv4(
+      { description: "OpenAI card payment invoice INV-2026-03" },
+      { number: "INV-2026-03", gross_price: 10.01, base_gross_price: 10.01 },
+    );
+    const named = rows.splice(1, 1)[0];
+    const out = await dryThenExecute(operations, txGroup, () => {
+      // Execute drops the list cache once at its start; the second drop is the
+      // intake scan inside the lock. From there on the ledger shows the invoice.
+      let drops = 0;
+      api.purchaseInvoices.invalidateListCache.mockImplementation(() => { if (++drops === 2) rows.push(named); });
+    });
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("may pay open purchase invoice 90");
+    expect(rows).toContain(named);
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  const OTHER_COMPANY = { ...SAAS_CLIENT, id: 8, name: "Other company OÜ", cl_code_country: "EST" };
+  it("EV4-M1 another client's invoice with the named number and another amount does not block the booking", async () => {
+    const { api, operations, txGroup } = runEv4(
+      { description: "OpenAI card payment invoice INV-2026-03" },
+      { number: "INV-2026-03", clients_id: 8, client_name: "Other company OÜ", gross_price: 250.5, base_gross_price: 250.5 },
+      [], [OTHER_COMPANY],
+    );
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(1);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results[0]!.status).toBe("applied");
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("EV4-B1 control: a same-supplier open invoice with another amount, number and reference does not hold", async () => {
+    const { api, operations, txGroup } = runEv4(
+      { description: "OpenAI card payment invoice INV-2026-04", ref_number: "1234567897" },
+      { number: "INV-2026-03", bank_ref_number: "7654321", gross_price: 14, base_gross_price: 14 },
+    );
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(1);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results[0]!.status).toBe("applied");
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  // Astra EV5 B1: one supplier entered as two client records (7 and 8). The M1 exit needs a
+  // clearly distinct company; a shared IBAN or the same full name keeps the veto.
+  const IBAN = "EE382200221020145685";
+  const ORDER_NOTES = "Ostukorvi/tellimuse nr: 990011223344";
+  it.each([
+    ["shared IBAN + order number / 14", { description: "OpenAI card payment order 990011223344", bank_account_no: IBAN },
+      { clients_id: 8, bank_account_no: IBAN, notes: ORDER_NOTES, gross_price: 14, base_gross_price: 14 }],
+    ["shared IBAN + order number / 10.01", { description: "OpenAI card payment order 990011223344", bank_account_no: IBAN },
+      { clients_id: 8, bank_account_no: IBAN, notes: ORDER_NOTES, gross_price: 10.01, base_gross_price: 10.01 }],
+    ["same legal name + INV-2026-03 / 10.01", { description: "OpenAI card payment invoice INV-2026-03", bank_account_name: "OpenAI Ireland Limited" },
+      { clients_id: 8, gross_price: 10.01, base_gross_price: 10.01 }],
+    ["same legal name + INV-2026-03 / 10", { description: "OpenAI card payment invoice INV-2026-03", bank_account_name: "OpenAI Ireland Limited" },
+      { clients_id: 8, gross_price: 10, base_gross_price: 10 }],
+    ["same legal name + shared IBAN + INV-2026-03 / 10.01", { description: "OpenAI card payment invoice INV-2026-03", bank_account_name: "OpenAI Ireland Limited", bank_account_no: IBAN },
+      { clients_id: 8, bank_account_no: IBAN, gross_price: 10.01, base_gross_price: 10.01 }],
+  ])("EV5-B1 a named open invoice on the supplier's second client record is held, zero writes (%s)", async (_label, txFields, invoiceFields) => {
+    const { api, operations, txGroup } = runEv4(txFields, invoiceFields);
+
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("EV5-B1 the creation-lock recheck holds an order-number invoice of the second client record first seen inside the lock", async () => {
+    const { api, operations, rows, txGroup } = runEv4(
+      { description: "OpenAI card payment order 990011223344", bank_account_no: IBAN },
+      { clients_id: 8, bank_account_no: IBAN, notes: ORDER_NOTES, gross_price: 14, base_gross_price: 14 },
+    );
+    const named = rows.splice(1, 1)[0];
+    const out = await dryThenExecute(operations, txGroup, () => {
+      let drops = 0;
+      api.purchaseInvoices.invalidateListCache.mockImplementation(() => { if (++drops === 2) rows.push(named); });
+    });
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("may pay open purchase invoice 90 (document_reference_amount_conflict)");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  // The bank row says only "OpenAI": the two client records themselves must not be one supplier.
+  it.each([
+    ["record 8 has the same name as record 7", [{ ...SAAS_CLIENT, id: 8 }]],
+    ["record 8 shares record 7's IBAN under another name", [{ ...SAAS_CLIENT, bank_account_no: IBAN }, { ...SAAS_CLIENT, id: 8, name: "OAI Europe Ltd", bank_account_no: IBAN }]],
+    ["record 8 missing from the client list", []],
+  ])("EV5-B1 a named open invoice on client record 8 is held when the records are not clearly distinct (%s)", async (_label, extraClients) => {
+    const { api, operations, txGroup } = runEv4(
+      { description: "OpenAI card payment invoice INV-2026-03" },
+      { clients_id: 8, client_name: "OpenAI Ireland Limited", gross_price: 10.01, base_gross_price: 10.01 },
+      [], extraClients,
+    );
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("(document_reference_amount_conflict); skipped — reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  // Astra EV5 minor: an unrelated open invoice of the same supplier must not block the purchase.
+  it.each([
+    ["10.99", 10.99],
+    ["11", 11],
+  ])("EV5-minor a close same-supplier invoice with a conflicting payment reference stays held, the note names the conflict (%s)", async (_label, gross) => {
+    const { api, operations, txGroup } = runEv4(
+      { description: "OpenAI card payment invoice INV-2026-04", ref_number: "1234567897" },
+      { bank_ref_number: "7654321", gross_price: gross, base_gross_price: gross },
+    );
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) {
+      expect(out.value.results.flatMap(r => r.notes).join("\n"))
+        .toContain("matches open purchase invoice 90 (same_supplier_open_invoice: close_amount, payment_reference_differs); skipped — reconcile instead");
+    }
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  // Owner decision after Astra EV5B B1: a deleted invoice on the list is not filtered out of
+  // open-invoice matching; it holds the payment for reconciliation, as before EV5.
+  it.each([
+    ["deleted invoice still CONFIRMED on the list / 10.99", { description: "OpenAI card payment invoice INV-2026-04" },
+      { is_deleted: true, gross_price: 10.99, base_gross_price: 10.99 }],
+  ])("EV5B-B1 a deleted same-supplier invoice still holds the booking, zero writes (%s)", async (_label, txFields, invoiceFields) => {
+    const { api, operations, txGroup } = runEv4(txFields, invoiceFields);
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  // Astra EV5B B1 reproduction: the supplier record was corrected and the invoice entered again.
+  // Deleted purchase 89 on client 7 and live purchase 90 on client 8, both OpenAI Ireland Limited.
+  it.each([
+    ["INV-2026-03 in ref_number", "INV-2026-03"],
+    ["numeric 1234567897 as number and payment reference", "1234567897"],
+  ])("EV5B-B1 a deleted invoice on client 7 and its live re-entry on client 8 hold the payment, zero writes (%s)", async (_label, number) => {
+    const { api, operations, txGroup } = runEv4(
+      { description: "OpenAI card payment", bank_account_name: "OpenAI Ireland Limited", ref_number: number },
+      { number, clients_id: 8, gross_price: 10.01, base_gross_price: 10.01 },
+      [{ ...OPEN, id: 89, clients_id: 7, number, is_deleted: true, gross_price: 10.01, base_gross_price: 10.01 }],
+      [{ ...SAAS_CLIENT, id: 8 }],
+    );
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["live invoice / 10.99", { description: "OpenAI card payment invoice INV-2026-04" }, { gross_price: 10.99, base_gross_price: 10.99 }],
+    ["same payment reference / 10.99", { description: "OpenAI card payment invoice INV-2026-04", ref_number: "1234567897" },
+      { bank_ref_number: "1234567897", gross_price: 10.99, base_gross_price: 10.99 }],
+    ["conflicting references but named number / 10.99", { description: "OpenAI card payment invoice INV-2026-03", ref_number: "1234567897" },
+      { bank_ref_number: "7654321", gross_price: 10.99, base_gross_price: 10.99 }],
+  ])("EV5-minor control: a close same-supplier invoice still holds (%s)", async (_label, txFields, invoiceFields) => {
+    const { api, operations, txGroup } = runEv4(txFields, invoiceFields);
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
 });
 
 describe("classification operations — a supplier-history VAT rate must be in force on the payment date (R1-P1)", () => {
@@ -1372,7 +1667,7 @@ describe("classification operations — a document-reference candidate is never 
     const out = await operations.applyClassifications({ classificationsJson: { groups: [group] }, execute: true, planHandle: dry.value.planHandle });
     expect(out.ok).toBe(true);
     if (!out.ok) return;
-    expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("Transaction 43 matches an open purchase invoice; skipped — reconcile instead.");
+    expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain(`Transaction 43 matches open purchase invoice ${TICKET.id} (document_reference); skipped — reconcile instead.`);
     expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
@@ -2172,6 +2467,36 @@ describe("classification operations — ledger context (F6)", () => {
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]).toMatchObject({ status: "skipped" });
       expect(dry.value.results[0]!.notes.join("\n")).toContain("Transaction 65 skipped — it may pay an open invoice");
+      const executed = await operations.applyClassifications({ classificationsJson: forced, execute: true, planHandle: dry.value.planHandle });
+      if (!executed.ok) throw new Error("execute failed");
+      expect(executed.value.results[0]!.status).toBe("skipped");
+      expect(api.transactions.update).not.toHaveBeenCalled();
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+    });
+
+    // Astra EV5B B1 (history distribution): deleted invoice 701 on client 77 and its live re-entry
+    // 702 on client 78, both Mari Maasikas, number 12345. The payment must not be booked to 1010/391.
+    it("EV5B-B1 a deleted invoice and its live re-entry on a second client record keep the row out of a history distribution, zero writes", async () => {
+      const history = kassaHistory([[1010, 391], [1010, 391]]);
+      const paying = { ...camtRow({ id: 65, amount: 25.2, date: "2026-10-22", direction: "DBIT", name: "Mari Maasikas", iban: PERSON_IBAN, description: "Arve 12345" }), clients_id: 77 };
+      const invoice = (id: number, clientsId: number, extra: Record<string, unknown> = {}) => ({
+        id, status: "CONFIRMED", payment_status: "NOT_PAID", clients_id: clientsId, client_name: "Mari Maasikas", number: "12345",
+        create_date: "2026-10-22", gross_price: 25.21, base_gross_price: 25.21, cl_currencies_id: "EUR", ...extra,
+      });
+      const { api, operations } = historyOperations({
+        rows: [paying, ...history.transactions], journals: history.journals, accounts: KASSA_ACCOUNTS, allowWrites: true,
+        clientRows: [...HISTORY_CLIENTS, liveClient(78, "Mari Maasikas")],
+        purchaseInvoiceRows: [invoice(701, 77, { is_deleted: true }), invoice(702, 78)],
+      });
+      const result = await analyze(operations);
+      for (const group of result.groups) expect(group.apply_mode).not.toBe("account_distribution");
+      const forced = { groups: [{
+        category: "unknown", apply_mode: "account_distribution", normalized_counterparty: "mari maasikas", display_counterparty: "Mari Maasikas",
+        recurring: false, similar_amounts: false, total_amount: 25.2, suggested_booking: { reason: "forced" }, reasons: [], transactions: [paying],
+      }] };
+      const dry = await operations.applyClassifications({ classificationsJson: forced });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]).toMatchObject({ status: "skipped" });
       const executed = await operations.applyClassifications({ classificationsJson: forced, execute: true, planHandle: dry.value.planHandle });
       if (!executed.ok) throw new Error("execute failed");
       expect(executed.value.results[0]!.status).toBe("skipped");

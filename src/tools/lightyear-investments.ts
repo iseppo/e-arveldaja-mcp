@@ -1072,7 +1072,8 @@ function sandboxResultRow<T extends Record<string, unknown>>(row: T): T {
  */
 export interface LightyearDraftConfirmationFields {
   blocked_journal_ids?: number[];
-  blocked_journals?: Array<{ journal_id: number; recorded_journal_id?: number; confirmation_blocked: true; reference?: string; document_number?: string | null; effective_date?: string; approved_effective_date?: string; postings?: LightyearPendingDuplicateJournal["postings"] }>;
+  /** A blocked earlier draft carries every field of its pending-duplicate snapshot (spread in draftConfirmationFields). */
+  blocked_journals?: Array<Partial<Omit<LightyearPendingDuplicateJournal, "journal_id" | "confirmation_blocked">> & { journal_id: number; recorded_journal_id?: number; confirmation_blocked: true; reference?: string; document_number?: string | null; effective_date?: string; approved_effective_date?: string; postings?: LightyearPendingDuplicateJournal["postings"] }>;
   unconfirmed_journal_ids?: number[];
   pending_duplicate_journal_ids?: number[];
   pending_duplicate_journals?: LightyearPendingDuplicateJournal[];

@@ -2,6 +2,7 @@ import type { Journal, Posting, PurchaseInvoice, SaleInvoice, Transaction } from
 import { snapshotBankTransaction } from "./transaction-material-snapshot.js";
 import { isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { positiveEurAmount, type EurAmountRow } from "./eur-amount-proof.js";
+import { exactAmountToNumber, exactAmountsWithinCents, exactEuroAmount, sumExactAmounts, type ExactAmount } from "../money-cents.js";
 
 /**
  * Post-confirm receipt-ledger invariant.
@@ -103,6 +104,25 @@ function eurMagnitude(row: EurAmountRow, inheritedCurrency?: string | null): num
 
 function sumPostings(postings: readonly Posting[], currency?: string | null): number {
   return postings.reduce((total, p) => total + eurMagnitude(p,currency), 0);
+}
+
+/**
+ * The postings' EUR magnitudes summed exactly (Astra EV3 P4: never rounded per posting, so five
+ * EUR 20.004 postings are 100.02, not 100.00). Undefined when one is unproved, not finite or beyond
+ * the safe cent range: the check then fails as a mismatch, never as a thrown range error.
+ */
+function exactPostingSum(postings: readonly Posting[], currency?: string | null): ExactAmount | undefined {
+  return sumExactAmounts(postings.map(p => exactEuroAmount(eurMagnitude(p, currency))));
+}
+
+/** The invoices' distribution amounts summed exactly; undefined when one is missing or not finite. */
+function exactInvoiceSum(invoices: readonly LinkedReceiptInvoice[]): ExactAmount | undefined {
+  return sumExactAmounts(invoices.map(inv => typeof inv.amount === "number" ? exactEuroAmount(inv.amount) : undefined));
+}
+
+/** Both sums proved and within `toleranceCents`. */
+function sumsAgree(actual: ExactAmount | undefined, expected: ExactAmount | undefined, toleranceCents: number): boolean {
+  return actual !== undefined && expected !== undefined && exactAmountsWithinCents(actual, expected, toleranceCents);
 }
 
 function uniqueNumbers(values: readonly (number | null | undefined)[]): number[] {
@@ -214,7 +234,8 @@ export function checkReceiptLedger(input: {
       && (tx.accounts_dimensions_id == null || p.accounts_dimensions_id === tx.accounts_dimensions_id));
     const bankSides = [...new Set(bankPostings.map(p => p.type).filter((t): t is "D" | "C" => t === "D" || t === "C"))];
     const bankTotal = sumPostings(bankPostings,journal.cl_currencies_id);
-    if (bankSides.length !== 1 || !Number.isFinite(bankTotal) || !Number.isFinite(expected) || (expectedDirection !== undefined && bankSides[0] !== expectedDirection) || Math.abs(bankTotal - expected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE) {
+    // Decided in integer cents (EV3-RECEIPT-LEDGER-CENT): a float sum put some one-cent differences above EUR 0.01.
+    if (bankSides.length !== 1 || !Number.isFinite(bankTotal) || !Number.isFinite(expected) || (expectedDirection !== undefined && bankSides[0] !== expectedDirection) || !sumsAgree(exactPostingSum(bankPostings,journal.cl_currencies_id), exactEuroAmount(expected), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))) {
       return {
         ok: false,
         code: "ledger_posting_mismatch",
@@ -251,10 +272,9 @@ export function checkReceiptLedger(input: {
       ledgerAccountIds.includes(p.accounts_id));
     const contraTotal = sumPostings(contraPostings,journal.cl_currencies_id);
     const perAccount = ledgerAccountIds.every(id=>{
-      const expectedAmount=invoices.filter(inv=>inv.ledger_accounts_id===id).reduce((sum,inv)=>sum+(inv.amount??0),0);
-      return Math.abs(sumPostings(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id)-expectedAmount)<=RECEIPT_LEDGER_AMOUNT_TOLERANCE;
+      return sumsAgree(exactPostingSum(contraPostings.filter(p=>p.accounts_id===id),journal.cl_currencies_id),exactInvoiceSum(invoices.filter(inv=>inv.ledger_accounts_id===id)),Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100));
     });
-    if (!Number.isFinite(contraTotal) || (contraDirection !== undefined && contraPostings.some(p=>p.type!==contraDirection)) || !perAccount || Math.abs(contraTotal - contraExpected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE) {
+    if (!Number.isFinite(contraTotal) || (contraDirection !== undefined && contraPostings.some(p=>p.type!==contraDirection)) || !perAccount || !sumsAgree(exactPostingSum(contraPostings,journal.cl_currencies_id), exactInvoiceSum(invoices), Math.round(RECEIPT_LEDGER_AMOUNT_TOLERANCE * 100))) {
       return {
         ok: false,
         code: "ledger_posting_mismatch",
@@ -303,13 +323,15 @@ export interface TransactionInvoiceLink {
  * Distinct invoice links carried by a transaction's items
  * (relation_table/relation_id), each with the EUR amount booked against it.
  *
- * Several item rows may point at one invoice, so amounts are summed. A row
- * whose amount is not a finite number makes the whole invoice's amount unknown
- * (`null`) rather than silently under-counting the expectation.
+ * Several item rows may point at one invoice, so amounts are summed exactly over
+ * their observed spellings (Astra EV4 M2: EUR 10.001 + 90.013 is 100.014, never the
+ * float 100.01400000000001). A row whose amount is not a finite number makes the
+ * whole invoice's amount unknown (`null`) rather than silently under-counting the
+ * expectation.
  */
 export function invoiceLinksFromTransaction(tx: Transaction): TransactionInvoiceLink[] {
   const order: Array<{ table: InvoiceTable; id: number; key: string }> = [];
-  const sums = new Map<string, number | null>();
+  const sums = new Map<string, ExactAmount | null>();
   for (const item of tx.items ?? []) {
     const table = item.relation_table;
     const id = item.relation_id;
@@ -318,17 +340,17 @@ export function invoiceLinksFromTransaction(tx: Transaction): TransactionInvoice
     const key = `${table}:${id}`;
     if (!sums.has(key)) {
       order.push({ table, id, key });
-      sums.set(key, 0);
+      sums.set(key, { units: 0n, scale: 2 });
     }
     const proof=positiveEurAmount(item,tx.cl_currencies_id);
-    if (!proof.ok) {
-      sums.set(key, null);
-      continue;
-    }
     const running = sums.get(key);
-    if (running !== null && running !== undefined) sums.set(key, running + proof.value);
+    if (running === null || running === undefined) continue;
+    sums.set(key, proof.ok ? sumExactAmounts([running, exactEuroAmount(proof.value)]) ?? null : null);
   }
-  return order.map(({ table, id, key }) => ({ table, id, amount: sums.get(key) ?? null }));
+  return order.map(({ table, id, key }) => {
+    const sum = sums.get(key);
+    return { table, id, amount: sum ? exactAmountToNumber(sum) : null };
+  });
 }
 
 /**

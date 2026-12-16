@@ -1,6 +1,7 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { parseJsonObjectArray } from "../tools/crud/shared.js";
 import { roundMoney } from "../money.js";
+import { readAmountsWithinCents } from "../money-cents.js";
 import { asNumber, purchaseItemNet, purchaseItemPricesConflict } from "../purchase-invoice-readback-numbers.js";
 import { isForeignVatShape, isValidEeRegistryCode, isValidEeVatNumber } from "../document-identifiers.js";
 import { toIsoDate } from "../tools/receipt-extraction.js";
@@ -77,9 +78,10 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
   // Check net + vat = gross (within 2 cents for rounding)
   const computedGross = roundMoney(total_net + total_vat);
   const diff = Math.abs(computedGross - total_gross);
-  if (diff > 0.02) {
+  // Decided in integer cents: a float difference put some exact 2-cent differences above 0.02.
+  if (!readAmountsWithinCents(computedGross, total_gross, 2)) {
     errors.push(`net (${total_net}) + VAT (${total_vat}) = ${computedGross}, but gross is ${total_gross} (diff: ${diff.toFixed(2)})`);
-  } else if (diff > 0) {
+  } else if (!readAmountsWithinCents(computedGross, total_gross, 0)) {
     warnings.push(`Minor rounding: net + VAT = ${computedGross}, gross = ${total_gross} (diff: ${diff.toFixed(2)})`);
   }
 
@@ -87,9 +89,9 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
   if (parsedItems.length > 0) {
     const itemNetSum = roundMoney(parsedItems.reduce((s, i) => s + (purchaseItemNet(i) ?? 0), 0));
     const netDiff = Math.abs(itemNetSum - total_net);
-    if (netDiff > 0.02) {
+    if (!readAmountsWithinCents(itemNetSum, total_net, 2)) {
       errors.push(`Item net sum (${itemNetSum}) does not match invoice net (${total_net}) (diff: ${netDiff.toFixed(2)})`);
-    } else if (netDiff > 0) {
+    } else if (!readAmountsWithinCents(itemNetSum, total_net, 0)) {
       warnings.push(`Minor item rounding: sum ${itemNetSum} vs net ${total_net} (diff: ${netDiff.toFixed(2)})`);
     }
   }
@@ -149,7 +151,7 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
   if (itemVatInputs > 0) {
     computedItemVat = roundMoney(computedItemVat);
     const itemVatDiff = Math.abs(computedItemVat - total_vat);
-    if (itemVatDiff > 0.05) {
+    if (!readAmountsWithinCents(computedItemVat, total_vat, 5)) {
       warnings.push(`Summed per-item VAT (${computedItemVat}) does not match total VAT (${total_vat}) (diff: ${itemVatDiff.toFixed(2)})`);
     }
   }

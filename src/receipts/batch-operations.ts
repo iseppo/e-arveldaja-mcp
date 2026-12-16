@@ -13,7 +13,7 @@ import { normalizeCompanyName } from "../company-name.js";
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
-import { findAttachedInvoice, newAttachmentCheckBudget, verifyCurrentAttachment, type AttachedInvoice } from "./already-booked.js";
+import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, newAttachmentCheckBudget, SAME_GROSS_CANDIDATES, verifyCurrentAttachment, type AttachmentCheckBudget, type AttachmentCheckOutcome } from "./already-booked.js";
 import { parseDocument } from "../document-parser.js";
 import {
   creationGatingSignalWarning,
@@ -364,8 +364,10 @@ interface ProcessSingleReceiptOptions {
   dryRun: boolean;
   consumedTransactionIds: Set<number>;
   previousResults: ReceiptBatchFileResult[];
-  /** #4(b): the invoice whose current attachment is exactly this file, if proven fresh. */
-  findAttached?: (snapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined, gross?: number, date?: string) => Promise<AttachedInvoice | undefined>;
+  /** #4(b): the invoice whose current attachment is exactly this file (proven fresh), or the invoices the check left unexamined. */
+  findAttached?: (snapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined, gross?: number, date?: string) => Promise<AttachmentCheckOutcome>;
+  /** Astra EV5B #2: whether no file of the run has examined this invoice yet (still unresolved). */
+  attachmentStillUnresolved?: (invoiceId: number) => boolean;
   /** Mutation pass: the create command the reviewed plan approved for this file. */
   approvedCreate?: ApprovedCreateCommand;
   /** Mutation pass: the prepared rows + totals the reviewed plan approved for this file (preparedBookingOf). */
@@ -543,15 +545,52 @@ async function processSingleReceipt(
     // attachment is already booked: decided before supplier resolution and
     // before any write, in every mode.
     const attached = options.findAttached ? await options.findAttached(snapshot, extracted.invoice_number, extracted.total_gross, extracted.invoice_date) : undefined;
-    if (attached) {
+    // A blank or missing own-company name is unavailable: no new supplier is
+    // created without it (it is what tells the buyer's code from the supplier's).
+    const ownCompanyOptions = {
+      ...(options.ownCompanyVat ? { ownCompanyVat: options.ownCompanyVat } : {}),
+      ...(options.ownCompanyRegistryCode ? { ownCompanyRegistryCode: options.ownCompanyRegistryCode } : {}),
+      ...(options.ownIbans?.length ? { ownIbans: options.ownIbans } : {}),
+      ...(options.ownCompanyName?.trim() ? { ownCompanyName: options.ownCompanyName.trim() } : {}),
+      ownCompanyNameRequired: true,
+    };
+    // A held file, or a matched one that left nearby attached invoices unexamined, keeps its (read-only) supplier,
+    // so a later file of the batch still finds it in the sibling-duplicate search (Astra EV4 B3, EV5B #2).
+    const readOnlySupplier = () => classification === "purchase_invoice" && !options.ownIdentityUnavailable && hasAutoBookableReceiptFields(extracted)
+      ? resolveSupplierInternal(api, context.clients, extracted, false, ownCompanyOptions)
+      : Promise.resolve(undefined);
+    if (attached?.kind === "attached") {
+      const unresolvedNearby = attached.unresolved_invoice_ids;
+      const nearbySupplier = unresolvedNearby.length > 0 ? await readOnlySupplier() : undefined;
       return {
         file,
         classification,
         status: "already_attached",
         extracted,
         llm_fallback: llmFallback,
-        already_attached_to: attached,
-        notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${attached.invoice_id}; nothing created.`],
+        ...(unresolvedNearby.length > 0 ? {
+          attachment_unresolved_sibling: {
+            invoice_ids: unresolvedNearby,
+            ...(nearbySupplier?.client || nearbySupplier?.preview_client ? { supplier_resolution: nearbySupplier } : {}),
+          },
+        } : {}),
+        already_attached_to: attached.invoice,
+        notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${attached.invoice.invoice_id}; nothing created.`],
+      };
+    }
+    // An eligible invoice the check could not examine may already carry these
+    // bytes: unresolved, never "no match". Held in the dry run and at execute.
+    if (attached?.kind === "incomplete") {
+      const heldSupplier = await readOnlySupplier();
+      return {
+        file,
+        classification,
+        status: "needs_review",
+        extracted,
+        llm_fallback: llmFallback,
+        ...(heldSupplier?.client || heldSupplier?.preview_client ? { supplier_resolution: heldSupplier } : {}),
+        attachment_check_unexamined_invoice_ids: attached.unexamined_invoice_ids,
+        notes: [...notes, attachmentCheckIncompleteNote(attached.unexamined_invoice_ids, attached.failed_invoice_ids, attached.store_unreadable)],
       };
     }
 
@@ -624,15 +663,6 @@ async function processSingleReceipt(
       });
     }
 
-    // A blank or missing own-company name is unavailable: no new supplier is
-    // created without it (it is what tells the buyer's code from the supplier's).
-    const ownCompanyOptions = {
-      ...(options.ownCompanyVat ? { ownCompanyVat: options.ownCompanyVat } : {}),
-      ...(options.ownCompanyRegistryCode ? { ownCompanyRegistryCode: options.ownCompanyRegistryCode } : {}),
-      ...(options.ownIbans?.length ? { ownIbans: options.ownIbans } : {}),
-      ...(options.ownCompanyName?.trim() ? { ownCompanyName: options.ownCompanyName.trim() } : {}),
-      ownCompanyNameRequired: true,
-    };
     const supplierResolution = await resolveSupplierInternal(
       api,
       context.clients,
@@ -788,11 +818,18 @@ async function processSingleReceipt(
         return name ? "name:" + name : undefined;
       };
       const identity = siblingKey(supplierResolution);
+      // A held file still counts (Astra EV4 B3): holding one receipt never clears its sibling. So does a matched
+      // file that left nearby attached invoices no file has examined since (Astra EV5B #2): one may carry this file.
+      const stillUnresolved = (prev: ReceiptBatchFileResult) =>
+        (prev.attachment_unresolved_sibling?.invoice_ids ?? []).filter(id => options.attachmentStillUnresolved?.(id) ?? true);
       const sibling = options.previousResults.find(prev => {
         const other = prev.extracted;
-        if (prev.status !== "dry_run_preview" || !other) return false;
-        if (resolvedClientId ? prev.supplier_resolution?.client?.id !== resolvedClientId :
-          !identity || siblingKey(prev.supplier_resolution) !== identity) return false;
+        if (!other) return false;
+        if (prev.status !== "dry_run_preview" && prev.status !== "needs_review" &&
+          !(prev.status === "already_attached" && stillUnresolved(prev).length > 0)) return false;
+        const prevSupplier = prev.supplier_resolution ?? prev.attachment_unresolved_sibling?.supplier_resolution;
+        if (resolvedClientId ? prevSupplier?.client?.id !== resolvedClientId :
+          !identity || siblingKey(prevSupplier) !== identity) return false;
         if ((extracted.currency ?? "EUR").trim().toUpperCase() !== (other.currency ?? "EUR").trim().toUpperCase()) return false;
         if (!normalizeInvoiceNumberForComparison(number) || number.trim().toUpperCase().startsWith("AUTO-") ||
             other.invoice_number?.trim().toUpperCase().startsWith("AUTO-") ||
@@ -802,8 +839,17 @@ async function processSingleReceipt(
       if (sibling) {
         signals.duplicate_invoice_in_batch = true;
         notes.push(`Possible duplicate of ${wrapUntrustedOcr(sibling.file.name)} in this batch (same supplier, amount and nearby date, different number). Review before booking.`);
+        const siblingUnexamined = sibling.status === "already_attached" ? stillUnresolved(sibling) : sibling.attachment_check_unexamined_invoice_ids;
+        if (siblingUnexamined?.length) {
+          notes.push(sibling.status === "already_attached"
+            ? `attachment_check_incomplete: that file is already attached to another invoice, and nearby purchase invoice(s) ${siblingUnexamined.join(", ")} were not compared with this file; ` +
+              "compare their attachment with this file before booking it."
+            : `attachment_check_incomplete: that file is held because purchase invoice(s) ${siblingUnexamined.join(", ")} could not be compared; ` +
+              "compare their attachment with this file too before booking it.");
+        }
         return buildNeedsReviewResult(file, classification, extracted, summarize(), notes, {
           supplier_resolution: supplierResolution, booking_suggestion: bookingSuggestion,
+          ...(siblingUnexamined?.length ? { attachment_check_unexamined_invoice_ids: siblingUnexamined } : {}),
         });
       }
     }
@@ -1172,7 +1218,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         executionMode: ReceiptBatchExecutionMode,
         dryRun: boolean,
         legacyExecuteCreate: boolean,
-        // #4: `backfill` only in the reviewed dry run; `approved` (mutation pass)
+        // #4: `backfill` in the dry run and its execute projection; `approved` (mutation pass)
         // = the execute projection's per-file results, which equal the plan.
         loopOptions: {
           backfill: boolean;
@@ -1249,6 +1295,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
             consumedTransactionIds,
             previousResults: results,
             findAttached,
+            attachmentStillUnresolved: (invoiceId: number) => attachmentBudget.unresolved.has(invoiceId) && !attachmentBudget.hashed.has(invoiceId),
             ...(approved !== undefined && approved.status === "dry_run_preview"
               ? { approvedCreate: createCommandOf(approved), approvedPreparedBooking: preparedBookingOf(approved, context),
                 approvedBankTransactionId: loopOptions.approvedBankTransactionIds?.get(index) ?? null }
@@ -1260,6 +1307,14 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
             createdSupplierClientIds.set(approvedSupplierIdentity, createdClientId);
           }
           results.push(processed);
+        }
+        // Astra EV4 B3: file order must not decide. An invoice a later file left
+        // unexamined holds an earlier preview of a nearby gross, and one a later
+        // file proved to carry an earlier preview's bytes makes it already attached.
+        if (loopOptions.backfill) {
+          for (let index = 0; index < results.length; index++) {
+            results[index] = withLaterAttachmentEvidence(results[index]!, snapshot.files[index]!.sha256, attachmentBudget);
+          }
         }
         return results.map((result, index) => {
           const keptIndex = fileCopies[index]!.duplicate_of;
@@ -1336,7 +1391,9 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
       // effect. A changed bank dimension, date filter, execution effect, booking
       // rule, supplier/article/account/dimension, or live bank transaction all
       // change this fingerprint.
-      const projection = await runLoop("dry_run", true, false, { backfill: false });
+      // The projection repeats the dry run's backfill, so a file the dry run
+      // held because the check left an invoice unexamined is held here too.
+      const projection = await runLoop("dry_run", true, false, { backfill: true });
       const freshFingerprint = computeBatchFingerprint(projection, input, snapshot, bankTransactions, input.executionMode, context);
 
       let storedPlan;
@@ -1364,6 +1421,51 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
       await snapshot.cleanup();
     }
   }
+}
+
+function attachmentCheckIncompleteNote(ids: readonly number[], failedIds: readonly number[], storeUnreadable: boolean): string {
+  return `attachment_check_incomplete: the already-attached check could not compare this file with purchase invoice(s) ${ids.join(", ")} ` +
+    `(limits: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, ${SAME_GROSS_CANDIDATES} same-amount invoices per file` +
+    (failedIds.length > 0 ? `; download failed for ${failedIds.join(", ")}` : "") +
+    (storeUnreadable ? "; the recorded attachment digests could not be read" : "") +
+    "); nothing was created. " +
+    "Re-run the batch with fewer files, or open those invoices and compare their attachment with this file before booking it on its own.";
+}
+
+/**
+ * A previewed file re-decided on what the whole run learned (Astra EV4 B3):
+ * an invoice proven in this run to carry its bytes → already attached; an
+ * invoice left unexamined for any file whose gross and date are near this
+ * file's (purchase_invoice_same_amount_gross, any supplier) → held.
+ */
+function withLaterAttachmentEvidence(result: ReceiptBatchFileResult, sha256: string, budget: AttachmentCheckBudget): ReceiptBatchFileResult {
+  if (result.status !== "dry_run_preview") return result;
+  const proven = [...budget.hashed.values()].find(record => record !== null && record.sha256 === sha256 && record.base_document_files_id !== null);
+  if (proven && proven.base_document_files_id !== null) {
+    return {
+      file: result.file,
+      classification: result.classification,
+      status: "already_attached",
+      ...(result.extracted ? { extracted: result.extracted } : {}),
+      ...(result.llm_fallback ? { llm_fallback: result.llm_fallback } : {}),
+      already_attached_to: { invoice_id: proven.entity_id, base_document_files_id: proven.base_document_files_id },
+      notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${proven.entity_id}; nothing created.`],
+    };
+  }
+  const gross = result.extracted?.total_gross;
+  const date = result.extracted?.invoice_date;
+  const ids = [...budget.unresolved.values()]
+    .filter(invoice => invoice.id !== undefined && !budget.hashed.has(invoice.id) && invoice.create_date !== undefined &&
+      matchesPurchaseAmountDate(gross, date, invoice.gross_price ?? Number.NaN, invoice.create_date))
+    .map(invoice => invoice.id!)
+    .sort((a, b) => a - b);
+  if (ids.length === 0) return result;
+  return {
+    ...result,
+    status: "needs_review",
+    attachment_check_unexamined_invoice_ids: ids,
+    notes: [...result.notes, attachmentCheckIncompleteNote(ids, ids.filter(id => budget.failed.has(id)), false)],
+  };
 }
 
 /** The prepared invoice rows + totals of a previewed receipt (null when the row is not created). */

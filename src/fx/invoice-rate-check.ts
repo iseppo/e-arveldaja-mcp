@@ -1,4 +1,4 @@
-import { quotedEuroAmount, roundMoney } from "../money.js";
+import { decimalFraction, quotedEuroAmount, roundMoney } from "../money.js";
 import { resolveEcbRate, type EcbRateDeps, type FxOutcome } from "./ecb-rates.js";
 
 /**
@@ -16,8 +16,23 @@ import { resolveEcbRate, type EcbRateDeps, type FxOutcome } from "./ecb-rates.js
 
 /** A rate more than 0.5 % away from the ECB rate is reported. Rounding a rate
  * to 4-6 decimals stays far below this, while a card/Wise conversion rate
- * (typically 0.5-2 % off ECB) or a rate of 1 is caught. */
+ * (typically 0.5-2 % off ECB) or a rate of 1 is caught. Inclusive: a rate
+ * exactly 0.5 % away matches. */
 export const ECB_RATE_RELATIVE_TOLERANCE = 0.005;
+
+/**
+ * |rate − ecb| ≤ tolerance × ecb, decided exactly on the decimals the rates
+ * carry (the invoice's number as written, the ECB's published string), so a
+ * rate exactly at the bound is never pushed outside by float division.
+ */
+function withinRelativeTolerance(rate: number, ecb: number | string, tolerance: number): boolean {
+  if (!(tolerance >= 0)) return false;
+  const [rn, rd] = decimalFraction(rate);
+  const [en, ed] = decimalFraction(ecb);
+  const [tn, td] = decimalFraction(tolerance);
+  const gap = rn * ed - en * rd;
+  return (gap < 0n ? -gap : gap) * td <= tn * en * rd;
+}
 
 export interface InvoiceRateCheckInput {
   currency: string | null | undefined;
@@ -93,7 +108,7 @@ export async function checkInvoiceEcbRate(input: InvoiceRateCheckInput, deps: Ra
   const ecb = Number(outcome.rate.rate);
   const rateDate = outcome.rate.rate_date;
   const relative = Math.abs(rate - ecb) / ecb;
-  if (rate !== 1 && relative <= ECB_RATE_RELATIVE_TOLERANCE) return { status: "matches", ecb_rate: ecb, ecb_rate_date: rateDate };
+  if (rate !== 1 && withinRelativeTolerance(rate, outcome.rate.rate, ECB_RATE_RELATIVE_TOLERANCE)) return { status: "matches", ecb_rate: ecb, ecb_rate_date: rateDate };
 
   const ecbGross = quotedEuroAmount(input.gross_price, ecb)!;
   const ecbNet = finite(input.net_price) ? quotedEuroAmount(input.net_price, ecb) : undefined;

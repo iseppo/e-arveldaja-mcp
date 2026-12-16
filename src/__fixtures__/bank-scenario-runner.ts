@@ -1,4 +1,19 @@
+import { existsSync, readFileSync } from "node:fs";
 import { parseToolPayload } from "./mcp-response.js";
+import { parseMcpResponse } from "../mcp-json.js";
+import { desandboxAllStrings } from "../external-text-renderer.js";
+import type { ToolHandler } from "./accounting-workflow.js";
+import {
+  diffSummaries,
+  movement,
+  type MovementGolden,
+  type RowDeclaration,
+  movementOutcome,
+  summarizeMovements,
+  type MovementOutcome,
+  type ScenarioRecording,
+  type ToolCallRecord,
+} from "./scenario-movements.js";
 import {
   camtRef,
   legDeltaCents,
@@ -25,8 +40,15 @@ import type { ReconInterAccountPayload as InterAccountPayload } from "../banking
 //  I2 re-importing creates nothing;
 //  I3 no row disappears silently (created, skipped with a named reason, or held);
 //  I4 the dry-run plan is what execute does.
+// Every tool call and fake-ledger write is recorded (evidence-checks plan, S6):
+// checkMovements() compares the per-movement outcome with the one the test
+// stated in advance (scenario-movements.ts), expectMovements() with the
+// material facts a test declares in code.
 // Violations are collected (not thrown) so one run reports every broken
 // invariant of every scenario.
+
+/** A leg's declared last-import decision; a function receives the leg → name (L1, …) map to name rows and journals. */
+export type DeclaredDecision = string[] | ((name: (leg: Leg) => string) => string[]);
 
 type CamtEnvelope = ProcessCamt053Payload<CamtProcessedImportPayload & CamtPlanErrorPayload>;
 
@@ -35,6 +57,12 @@ export interface ImportedSource {
   legs: Leg[];
   file: string;
   statementPeriod?: { from: string; to: string };
+}
+
+/** The source a call imports as rendered: the statement or CSV file it reads, or the Wise activity it is handed. */
+function renderedInput(args: Record<string, unknown>): string | undefined {
+  if (typeof args.file_path === "string" && existsSync(args.file_path)) return readFileSync(args.file_path, "utf8");
+  return args.wise_activity !== undefined ? JSON.stringify(args.wise_activity) : undefined;
 }
 
 /** The code a reported row carries, or `uncoded`. */
@@ -49,8 +77,126 @@ export class ScenarioRun {
   readonly importHeld = new Map<string, Leg>();
   lastReconDry?: InterAccountPayload;
   reconRuns = 0;
+  /** Every tool call through the world's handlers, with its mutation window. */
+  readonly calls: ToolCallRecord[] = [];
+  private phase = "";
+  private phaseCount = 0;
+  private directCount = 0;
 
-  constructor(readonly world: World, readonly label: string) {}
+  /** The material facts per leg the test stated before the run (declare()). */
+  private declared: Array<[Leg, RowDeclaration[], DeclaredDecision]> = [];
+
+  constructor(readonly world: World, readonly label: string, readonly options: { golden?: MovementGolden } = {}) {
+    world.camt = this.recorded("camt", world.camt, args => String(args.mode ?? "default"));
+    world.wise = this.recorded("wise", world.wise, args => args.execute === true ? "execute" : "dry_run");
+    world.recon = this.recorded("recon", world.recon, args => args.execute === true ? "execute" : "dry_run");
+    world.reconBank = this.recorded("recon-bank", world.reconBank, args => String(args.mode ?? "default"));
+  }
+
+  private recorded(tool: string, handler: ToolHandler, modeOf: (args: Record<string, unknown>) => string): ToolHandler {
+    return async (args: Record<string, unknown>) => {
+      const from = this.world.ledger.mutations.length;
+      const response = await handler(args);
+      const text = response.content[0]?.text ?? "";
+      let payload: unknown;
+      if (response.isError) {
+        // The first line and every snake_case code the error names (plan_drift, wise_possible_manual_duplicate, …).
+        const clean = desandboxAllStrings(text);
+        const codes = [...new Set(clean.match(/\b[a-z]+(?:_[a-z0-9]+)+\b/g) ?? [])].sort();
+        payload = { error: `${clean.split("\n")[0] ?? ""} [${codes.join(" ")}]` };
+      }
+      else {
+        try { payload = desandboxAllStrings(parseMcpResponse(text)); } catch { payload = { error: `unparseable ${text.slice(0, 80)}` }; }
+      }
+      const phase = this.phase || `direct#${++this.directCount}`;
+      const input = renderedInput(args);
+      this.calls.push({ label: `${phase} ${tool}:${modeOf(args)}`, ...(input !== undefined ? { input } : {}), response: payload, from, to: this.world.ledger.mutations.length });
+      return response;
+    };
+  }
+
+  /**
+   * A write the owner makes by hand (create_transaction, the UI) inside a
+   * scenario: its writes are listed under the outcome's `owner` writes
+   * instead of failing as unclaimed.
+   */
+  async ownerAction<T>(name: string, body: () => Promise<T>): Promise<T> {
+    const from = this.world.ledger.mutations.length;
+    try { return await body(); } finally {
+      this.calls.push({ label: `owner#${++this.phaseCount} ${name}`, response: {}, from, to: this.world.ledger.mutations.length });
+    }
+  }
+
+  /** Runs `body` with its tool calls labelled `<name>#<n>`. */
+  private async inPhase<T>(name: string, body: () => Promise<T>): Promise<T> {
+    const previous = this.phase;
+    this.phase = `${name}#${++this.phaseCount}`;
+    try { return await body(); } finally { this.phase = previous; }
+  }
+
+  /** The recorded calls and writes of this run, with the names the movement check needs. */
+  recording(): ScenarioRecording {
+    const ledger = this.world.ledger;
+    const registrationJournals = new Map<number, number>();
+    for (const journal of ledger.journals.values()) {
+      if (journal.operation_type === "TRANSACTION" && typeof journal.operations_id === "number") registrationJournals.set(journal.id, journal.operations_id);
+    }
+    const clients = new Map<number, string>();
+    for (const client of ledger.clients.values()) clients.set(client.id, client.id === ledger.companyClientId ? "own" : String(client.name));
+    return {
+      legs: [...this.world.truth.values()],
+      calls: this.calls,
+      mutations: ledger.mutations,
+      seededJournals: ledger.seeded.journals,
+      seededRows: ledger.seeded.rows,
+      registrationJournals,
+      clients,
+    };
+  }
+
+  movements(): MovementOutcome {
+    return movementOutcome(this.recording());
+  }
+
+  /**
+   * States, before the tools run, the material facts each leg must end with
+   * (rows, their state, distribution and client; the last import's decision).
+   * checkMovements() compares them, and every checker mutant must fail them or the golden.
+   */
+  declare(...entries: Array<[Leg, RowDeclaration[], DeclaredDecision]>): this {
+    this.declared.push(...entries);
+    return this;
+  }
+
+  /** The name (L1, L2, …) of a rendered leg in this run's outcome. */
+  legName(leg: Leg): string {
+    const index = [...this.world.truth.keys()].indexOf(leg.id);
+    if (index < 0) throw new Error(`leg ${leg.id} was never rendered`);
+    return `L${index + 1}`;
+  }
+
+  /**
+   * S6/S7: compares the per-movement outcome with the golden stated for this
+   * scenario and with the declarations, then requires every checker mutant of
+   * the recording to fail the comparison. Failures become violations.
+   */
+  checkMovements(): void {
+    const rec = this.recording();
+    const declared = this.declared.length > 0
+      ? Object.fromEntries(this.declared.map(([leg, rows, lastImport]) =>
+        [this.legName(leg), movement(leg, this.legName(leg), rows, typeof lastImport === "function" ? lastImport(other => this.legName(other)) : lastImport)]))
+      : undefined;
+    if (declared) {
+      for (const problem of diffSummaries(declared, summarizeMovements(rec))) this.violations.push(`[${this.label}] S6 declared: ${problem}`);
+    }
+    const golden = this.options.golden;
+    if (!golden) {
+      if (!declared) this.violations.push(`[${this.label}] S6: no per-movement outcome stated (golden or declarations)`);
+      return;
+    }
+    const extra = declared ? (mutant: ScenarioRecording) => diffSummaries(declared, summarizeMovements(mutant)) : undefined;
+    for (const problem of golden.check(this.label, rec, extra)) this.violations.push(`[${this.label}] ${problem}`);
+  }
 
   private fail(invariant: string, message: string): void {
     this.violations.push(`[${this.label}] ${invariant}: ${message}`);
@@ -61,14 +207,14 @@ export class ScenarioRun {
     const rendered = renderStatement(this.world, bank, legs, period, lhvFormat);
     const source: ImportedSource = { bank, legs, file: rendered.file, ...(rendered.statementPeriod ? { statementPeriod: rendered.statementPeriod } : {}) };
     this.sources.push(source);
-    await this.runImport(source, "first");
+    await this.inPhase(`import ${bank.key}`, () => this.runImport(source, "first"));
     return source;
   }
 
   /** Imports an already rendered source again (I2: nothing new). */
   async reimport(source: ImportedSource, extraArgs: Record<string, unknown> = {}): Promise<void> {
     const before = this.world.ledger.liveTransactions().length;
-    const created = await this.runImport(source, "re-import", extraArgs);
+    const created = await this.inPhase(`re-import ${source.bank.key}`, () => this.runImport(source, "re-import", extraArgs));
     const after = this.world.ledger.liveTransactions().length;
     if (created !== 0 || after !== before) this.fail("I2", `re-import of ${source.bank.key} created ${created} row(s) (ledger ${before} → ${after})`);
   }
@@ -187,18 +333,26 @@ export class ScenarioRun {
   async reconcile(options: { maxDateGap?: number } = {}): Promise<void> {
     const args = options.maxDateGap !== undefined ? { max_date_gap: options.maxDateGap } : {};
     for (let round = 0; round < 3; round++) {
+      if (await this.inPhase("reconcile", () => this.reconcileRound(args))) return;
+    }
+    this.fail("I4", "reconcile still plans work after 3 execute rounds");
+  }
+
+  /** One reconcile dry run (and execute when it plans work); true when it planned nothing or failed. */
+  private async reconcileRound(args: Record<string, unknown>): Promise<boolean> {
+    {
       const dryResponse = await this.world.recon(args);
       const dryText = dryResponse.content[0]!.text;
       if (dryResponse.isError) {
         this.fail("I3", `reconcile dry run failed: ${dryText.slice(0, 400)}`);
-        return;
+        return true;
       }
       const dry = parseToolPayload<InterAccountPayload>(dryText);
       this.lastReconDry = dry;
       const planned = dry.matched_pairs + dry.matched_one_sided;
       this.decisions.push(`reconcile: pairs ${dry.matched_pairs}, one-sided ${dry.matched_one_sided}, ambiguous [${dry.ambiguous_pairs.map(codeOf).join(", ")}], ` +
         `refless [${dry.ambiguous_refless.map(codeOf).join(", ")}], cross-currency ${dry.cross_currency_review.length}, handled ${dry.already_handled.length}`);
-      if (planned === 0) return;
+      if (planned === 0) return true;
       this.reconRuns++;
       const registersBefore = this.registerCount();
       const deletesBefore = this.deleteCount();
@@ -208,14 +362,14 @@ export class ScenarioRun {
       const deleted = this.deleteCount() - deletesBefore;
       if (executed.isError) {
         this.fail("I4", `reconcile execute failed after its dry run: ${execText.slice(0, 400)}`);
-        return;
+        return true;
       }
       // Each matched pair confirms one leg and deletes its mirror.
       const plannedDeletes = dry.matched_pairs + (dry.summary.mirror_deletions_planned ?? 0);
       if (registered !== planned) this.fail("I4", `reconcile dry run planned ${planned} confirm(s) (${dry.matched_pairs} pair(s) + ${dry.matched_one_sided} one-sided), execute registered ${registered}: ${execText.slice(0, 300)}`);
       if (deleted !== plannedDeletes) this.fail("I4", `reconcile dry run planned ${plannedDeletes} mirror deletion(s), execute deleted ${deleted}`);
+      return false;
     }
-    this.fail("I4", "reconcile still plans work after 3 execute rounds");
   }
 
   /** Transaction ids the last reconcile dry run names for review / as already handled. */
@@ -238,7 +392,10 @@ export class ScenarioRun {
     const ledger = this.world.ledger;
     const named = this.reconNamedIds();
     const project = ledger.liveTransactions().filter(row => row.status === "PROJECT");
+    const ownIbans = new Set(this.world.banks.map(bank => bank.iban));
     for (const row of project) {
+      // Reconcile handles own transfers only: a draft paid to or by a third party waits for invoice matching.
+      if (typeof row.bank_account_no === "string" && !ownIbans.has(row.bank_account_no)) continue;
       if (!named.has(row.id)) this.fail("I3", `PROJECT row ${row.id} (${String(row.date)} ${String(row.amount)} on dim ${String(row.accounts_dimensions_id)}) is left unbooked but the reconcile dry run does not name it`);
     }
     for (const bank of this.world.banks) {
@@ -269,6 +426,7 @@ export class ScenarioRun {
       this.fail("I2", `re-importing every source and reconciling again wrote ${extra.length} time(s): ${extra.join(", ")}`);
     }
     this.checkLedger();
+    this.checkMovements();
   }
 }
 

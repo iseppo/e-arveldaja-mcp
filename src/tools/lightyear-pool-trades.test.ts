@@ -27,6 +27,7 @@ import { parseCapitalGains } from "../lightyear/csv.js";
 import { BookingGuard } from "../booking-guard.js";
 import { pendingJournals, journalReservations } from "../lightyear/journal-reservations.js";
 import { HttpError } from "../http-client.js";
+import { assertConstantBoundary, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
 import { tradeHistory } from "../lightyear/trade-history.js";
 import * as poolLocks from "../lightyear/usd-pool.js";
 
@@ -35,6 +36,16 @@ vi.mock("../bounded-read.js", async () => {
   return { ...actual, readFileCapped: vi.fn() };
 });
 vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
+// Astra EV2 D: the planner the tool calls can be a copy with its proceeds bound moved (assertConstantBoundary);
+// unset, it is the real one.
+type TradePlanner = typeof import("../lightyear/trade-planner.js");
+const planner = vi.hoisted(() => ({ module: undefined as TradePlanner | undefined }));
+vi.mock("../lightyear/trade-planner.js", async importOriginal => {
+  const actual = await importOriginal<TradePlanner>();
+  const planLightyearTrades: TradePlanner["planLightyearTrades"] = input =>
+    (planner.module && planner.module.planLightyearTrades !== planLightyearTrades ? planner.module : actual).planLightyearTrades(input);
+  return { ...actual, planLightyearTrades };
+});
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -604,6 +615,43 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(dry.payload.created).toBe(0);
     expect(reviewCode(dry.payload, S[1]!)).toBe("pool_sell_proceeds_conflict");
     expect(tool.create).not.toHaveBeenCalled();
+  });
+
+  it("lightyear_pool_sell_proceeds: a sale kept in USD is held unless its ECB proceeds lie within 1 % of its gains row (Astra EV2 D)", async () => {
+    // A $2,500.10 sale valued at ECB 1.25: EUR 2,000.08. The gains row's proceeds at the adjacent cents where
+    // the 1 % bound decides: EUR 1,980.27 / 1,980.28 below and EUR 2,020.28 / 2,020.29 above.
+    const decision = async (module: TradePlanner, cents: number) => {
+      load([sell("10/04/2026 10:00:00", "OR-TESTFCS", "2500.10", "0.10")], [gain("10/04/2026 10:00:00", "1500.00", (cents / 100).toFixed(2))]);
+      planner.module = module;
+      try {
+        const dry = await fcTool().run(withGains);
+        return { held: reviewCode(dry.payload, "OR-TESTFCS") === "pool_sell_proceeds_conflict" };
+      } finally { planner.module = undefined; }
+    };
+    const probes: Array<ConstantProbe<TradePlanner>> = ([[198027, -1, "outside", true], [198028, -1, "inside", false], [202028, 1, "inside", false], [202029, 1, "outside", true]] as const)
+      .map(([cents, sign, edge, held]) => ({
+        id: `gains proceeds EUR ${(cents / 100).toFixed(2)}`, offset: sign * 0.01, group: "single", edge, cents, expected: { held },
+        run: (module: TradePlanner) => decision(module, cents),
+      }));
+    const reach = await assertConstantBoundary("lightyear_pool_sell_proceeds", probes);
+    expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "positive single"]);
+  });
+
+  // Astra EV4 B4 P6: 100,000 AMD at $148.50 (gross $14,850,000, fee $0.10) at ECB 1.25 is EUR 11,880,000. The gains
+  // proceeds are compared as spelled: 12000000.000001 is 120000.000001 away, beyond the 1 % bound 120000.00000001.
+  it.each([
+    ["12000000.000001", true],
+    ["12000000.000002", true],
+    ["12000000", false],
+  ])("a pool sale against gains proceeds %s is held: %s (Astra EV4 B4 P6)", async (proceeds, held) => {
+    const ts = "10/04/2026 10:00:00";
+    load([[ts, "OR-TESTEV4P6", "AMD", "US0079031078", "Sell", "100000", "USD", "148.50", "14850000", "0", "0.10", "14849999.90", "0"]],
+      [[ts, "AMD", "AMD", "US0079031078", "United States", "equity", "0", "100000", "10000000", proceeds, (Number(proceeds) - 10_000_000).toFixed(2)]]);
+    const tool = fcTool();
+    const { dry, exec } = await tool.book(withGains);
+    expect(reviewCode(dry.payload, "OR-TESTEV4P6") === "pool_sell_proceeds_conflict").toBe(held);
+    expect(tool.create).toHaveBeenCalledTimes(held ? 0 : 1);
+    if (held) expect(exec.payload.created ?? 0).toBe(0);
   });
 
   it("holds a conversion charging its fee in the wrong direction", async () => {

@@ -1,5 +1,6 @@
 import type { Transaction, TransactionDistribution } from "../../types/api.js";
 import { positiveEurAmount } from "../eur-amount-proof.js";
+import { readAmountsWithinCents } from "../../money-cents.js";
 
 export interface ConfirmedDistributionRow {
   table: string; relation_id: number; accounts_id: number | null;
@@ -37,7 +38,7 @@ export function confirmedDistributionEvidence(tx: Transaction, reviewed: readonl
   if (rows.length && (rows.length !== expected.length || rows.some((row,index) => {
     const approved = expected[index]!;
     return row.table !== approved.table || row.relation_id !== approved.relation_id || row.accounts_id !== approved.accounts_id
-      || row.accounts_dimensions_id !== approved.accounts_dimensions_id || Math.abs(row.amount_eur - approved.amount_eur) > .01;
+      || row.accounts_dimensions_id !== approved.accounts_dimensions_id || !readAmountsWithinCents(row.amount_eur, approved.amount_eur, 1);
   }))) return {ok:false, reason:"distribution_material_drift"};
   return {ok:true, rows, linkage_absent:rows.length === 0};
 }

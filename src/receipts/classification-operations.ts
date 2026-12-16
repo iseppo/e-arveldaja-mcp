@@ -551,6 +551,11 @@ function historyLookup(history: CounterpartyBookingHistory, transaction: Transac
  * have a client to book under (its own, or the history's single client) that
  * exists in the freshly read client list and is live (not deleted or deactivated).
  */
+/** matched_by plus its reasons, e.g. "same_supplier_open_invoice: close_amount, payment_reference_differs". */
+function describeOpenInvoiceMatch(match: { matched_by: string; match_reasons?: readonly string[] }): string {
+  return match.match_reasons?.length ? `${match.matched_by}: ${match.match_reasons.join(", ")}` : match.matched_by;
+}
+
 function historyApplicable(history: CounterpartyHistorySuggestion, transaction: Transaction, clients: readonly Client[]): boolean {
   const clientsId = transaction.clients_id ?? history.clients_id;
   return history.consistent &&
@@ -802,7 +807,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           accounts_dimensions_id: transaction.accounts_dimensions_id ?? null,
           clients_id: transaction.clients_id ?? null,
           // An open invoice appearing after the preview must drift the plan.
-          matches_open_invoice: existingInvoiceMatch(transaction, [], context.openPurchases),
+          matches_open_invoice: existingInvoiceMatch(transaction, [], context.openPurchases, context.clients),
         };
         if (transaction.status === "CONFIRMED") {
           cache.set(stub.id, { kind: "confirmed" });
@@ -1078,7 +1083,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
 
     const invoiceMatched: InvoiceMatchedRow[] = [];
     const unmatched = unconfirmed.filter(transaction => {
-      const match = findExistingInvoiceMatch(transaction, openSales, openPurchases);
+      const match = findExistingInvoiceMatch(transaction, openSales, openPurchases, clients);
       if (!match) return true;
       if (transaction.id === undefined) return false;
       const invoice = `${match.invoice_type === "sale_invoice" ? "sale" : "purchase"} invoice ${match.invoice_id ?? "(no id)"}`;
@@ -1368,7 +1373,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
               }
             }
             for (const transaction of distributionRows) {
-              const distribution = existingInvoiceMatch(transaction, openSales, openPurchases) || ruleDecided.has(transaction.id!)
+              const distribution = existingInvoiceMatch(transaction, openSales, openPurchases, clients) || ruleDecided.has(transaction.id!)
                 ? undefined
                 : historyDistributionFor(history, transaction, clients);
               if (distribution) historyDistributions.set(transaction.id!, distribution);
@@ -1546,8 +1551,9 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           }
           // The payment settles an existing open purchase invoice — booking a
           // new expense invoice for it would double the expense/payable.
-          if (existingInvoiceMatch(transaction, [], openPurchases)) {
-            notes.push(`Transaction ${transaction.id} matches an open purchase invoice; skipped — reconcile instead.`);
+          const openMatch = findExistingInvoiceMatch(transaction, [], openPurchases, clients);
+          if (openMatch) {
+            notes.push(`Transaction ${transaction.id} matches open purchase invoice ${openMatch.invoice_id ?? "(no id)"} (${describeOpenInvoiceMatch(openMatch)}); skipped — reconcile instead.`);
             continue;
           }
           // Resolve historical VAT before supplier resolution can create a client.
@@ -1680,6 +1686,18 @@ class ClassificationOperationsImpl implements ClassificationOperations {
               invoiceNumber: `AUTO-TX-${transaction.id}`, grossPrice: grossAmount, invoiceDate: transaction.date, currency: transactionCurrency });
             if (duplicates.invoiceIds.length) {
               notes.push(`Transaction ${transaction.id} held: existing purchase invoice(s) ${duplicates.invoiceIds.join(", ")}; reuse the existing invoice.`);
+              return undefined;
+            }
+            // The open-invoice veto again on the purchase list read inside the lock (Astra EV4 B1):
+            // an invoice that appeared after the plan was built, also of the resolved supplier.
+            const freshOpenPurchases = (await api.purchaseInvoices.listAll()).filter(invoice =>
+              invoice.status === "CONFIRMED" && invoice.payment_status !== "PAID",
+            );
+            const lockClients = clients.some(client => client.id === supplierId) ? clients : [...clients, supplier];
+            const freshMatch = findExistingInvoiceMatch(transaction, [], freshOpenPurchases, lockClients)
+              ?? findExistingInvoiceMatch({ ...transaction, clients_id: supplierId }, [], freshOpenPurchases, lockClients);
+            if (freshMatch) {
+              notes.push(`Transaction ${transaction.id} held: it may pay open purchase invoice ${freshMatch.invoice_id ?? "(no id)"} (${describeOpenInvoiceMatch(freshMatch)}); reconcile instead.`);
               return undefined;
             }
             api.journals.invalidateListCache();

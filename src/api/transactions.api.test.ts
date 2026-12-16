@@ -161,6 +161,9 @@ describe("TransactionsApi.confirm", () => {
     ["gain row on a foreign bank row", { amount: 18.40, cl_currencies_id: "GBP" }, {}, [inv(18.52), fxRow(-0.12)], 8500, false],
     ["credit to a non-FX account", { amount: 18.40 }, {}, [inv(18.52), fxRow(-0.12, 4000)], 8500, false],
     ["credit above the FX limit", { amount: 17.50 }, {}, [inv(18.52), fxRow(-1.02)], 8500, false],
+    // Above the EUR 1.00 floor the limit is 3 % of the base (Astra EV3 I4): USD 1,080 at 1.08 = EUR 1,000.00.
+    ["gain row at 3 % of a EUR 1,000 base", { amount: 970 }, { gross_price: 1080, currency_rate: 1.08, base_gross_price: 1000 }, [inv(1000), fxRow(-30)], 8500, true],
+    ["gain row a cent above 3 % of a EUR 1,000 base", { amount: 969.99 }, { gross_price: 1080, currency_rate: 1.08, base_gross_price: 1000 }, [inv(1000), fxRow(-30.01)], 8500, false],
     ["invoice row below the base (not full settlement)", { amount: 18.30 }, {}, [inv(18.40), fxRow(-0.10)], 8500, false],
     ["EUR invoice overpaid with a negative row", { amount: 100 }, { cl_currencies_id: "EUR", currency_rate: 1, gross_price: 130, base_gross_price: 130 }, [inv(130), fxRow(-30)], 8500, false],
     ["EUR invoice overpaid within the limit", { amount: 99.5 }, { cl_currencies_id: "EUR", currency_rate: 1, gross_price: 100, base_gross_price: 100 }, [inv(100), fxRow(-0.5)], 8500, false],

@@ -47,6 +47,8 @@ export interface Leg {
   text: string;
   /** Wise ID prefix (default TRANSFER for own transfers). */
   wisePrefix?: string;
+  /** CAMT AcctSvcrRef override (default derived from `id`), for a statement a test writes by hand. */
+  bankRef?: string;
 }
 
 export type LhvFormat = "camt" | "lhv_mcp";
@@ -70,6 +72,7 @@ export function legKey(leg: Leg): string {
 }
 
 export function camtRef(leg: Leg): string {
+  if (leg.bankRef !== undefined) return leg.bankRef;
   return `SCN${leg.id.toString(16).toUpperCase().padStart(29, "0")}`;
 }
 

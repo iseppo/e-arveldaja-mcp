@@ -1981,3 +1981,22 @@ describe("statement_period.provisional_row_ids: an outgoing payment of today, cr
     expect(env.ledger.map(row => row.amount).sort((a, b) => Number(a) - Number(b))).toEqual([9.9, 30, 120]);
   });
 });
+
+describe("the balance gate reads a draft's EUR base exactly (Astra EV4 B2)", () => {
+  // Previous-day Wise PROJECT row USD 13,200,000 at 1.10 on this dimension, opening EUR 12,000,000.01, LHV M1 −24.50
+  // on DAY_10, closing 11,999,975.51. Only the stored EUR base varies.
+  it.each([
+    [12_000_000.01, 1],
+    [12_000_000.010001, 0],
+    [12_000_000.010002, 0],
+  ])("EUR base %s: creates %i", async (base, creates) => {
+    const env = setup();
+    env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-09", amount: 13_200_000, cl_currencies_id: "USD", currency_rate: 1.1, base_amount: base,
+      description: "WISE:SYNTH-9001 Transfer in [source_direction=IN]" });
+    env.record([{ id: 9101, dtime: "2026-03-09T08:00:00Z", amount: 12_000_000.01, text: "Wise" }]);
+    const mcp = await env.importOnce(env.lhvOf(DAY_10, M1), DAY_10);
+    expect(mcp.created).toBe(creates);
+    expect(env.api.transactions.create).toHaveBeenCalledTimes(creates);
+    if (creates === 0) expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_balance_gate" })]);
+  });
+});

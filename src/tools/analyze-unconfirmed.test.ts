@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { registerAnalyzeUnconfirmedTools, type AnalyzeUnconfirmedPayload } from "./analyze-unconfirmed.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
+import { assertConstantBoundary, edgeProbes } from "../__fixtures__/boundary-mutation.js";
 import { buildCamtDescriptionWithMetadata, isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 
 /**
@@ -33,7 +34,7 @@ function setupTool(options: {
   bankAccounts?: unknown[];
   accountDimensions?: unknown[];
   companyName?: string;
-} = {}) {
+} = {}, module: Pick<typeof import("./analyze-unconfirmed.js"), "registerAnalyzeUnconfirmedTools"> = { registerAnalyzeUnconfirmedTools }) {
   const server = { registerTool: vi.fn() } as any;
   const api = {
     transactions: {
@@ -67,7 +68,7 @@ function setupTool(options: {
     },
   } as any;
 
-  registerAnalyzeUnconfirmedTools(server, api);
+  module.registerAnalyzeUnconfirmedTools(server, api);
 
   const registration = server.registerTool.mock.calls.find(
     ([name]: [string]) => name === "analyze_unconfirmed_transactions"
@@ -1258,3 +1259,22 @@ describe("analyze_unconfirmed_transactions F5 Tier A when the foreign gross equa
   });
 });
 
+
+// Astra EV3 (owner 2026-12-16): the small-expense cap, registered in CONSTANT_BOUNDARIES and mutation-checked
+// through the tool (a copy of the module registers it with the cap one cent higher or lower).
+describe("analyze_unconfirmed_transactions small-expense cap (EV3 constant boundary)", () => {
+  it("unconfirmed_small_expense: an outgoing bank fee of EUR 50.00 is suggested as an expense, EUR 50.01 is not", async () => {
+    const action = async (module: typeof import("./analyze-unconfirmed.js"), cents: number) => {
+      const handler = setupTool({ transactions: [{
+        id: 6, status: "PROJECT", is_deleted: false, type: "C", amount: cents / 100, date: "2026-03-15", accounts_dimensions_id: 100,
+        cl_currencies_id: "EUR", description: "Konto hooldustasu\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]", bank_account_name: null, bank_account_no: null,
+      }], bankAccounts: defaultBankAccounts }, module);
+      const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
+      return { confirm_expense: payload.suggestions.some(suggestion => suggestion.suggested_action === "confirm_expense") };
+    };
+    const reach = await assertConstantBoundary("unconfirmed_small_expense", edgeProbes<typeof import("./analyze-unconfirmed.js")>("outgoing cents", [
+      [5000, 1, "inside", { confirm_expense: true }], [5001, 1, "outside", { confirm_expense: false }],
+    ], action));
+    expect(reach.pairs).toHaveLength(1);
+  });
+});

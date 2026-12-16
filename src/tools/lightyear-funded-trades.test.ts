@@ -250,6 +250,17 @@ describe("book_lightyear_trades — buys paid from the USD pool (C4, generalised
     expect(trades.find(t => t.reference === "OR-TESTBUY004")!.fx_review_reason?.code).toBe("usd_pool_funded");
   });
 
+  // Evidence-checks plan S8: the ±60 s pairing literal (FUNDING_WINDOW_SECONDS)
+  // at its boundary. A buy links to a smaller conversion whose USD leg is 0..60 s
+  // before it: 60 s before links, 61 s before or 1 s after does not.
+  it.each([
+    ["14:44:48", "CN-TESTFUND1"], ["14:44:49", null], ["14:43:48", "CN-TESTFUND1"], ["14:43:47", null],
+  ])("S8: a funded buy at %s links the conversion of 14:43:48: %s", (time, linked) => {
+    const buy = [`19/10/2026 ${time}`, ...FUNDED_BUY.slice(1)];
+    const { trades } = extractTradesForTesting(parseRowsForTest([FUNDING_SELL, ...CONVERSION, buy]), { fundingTickers: new Set(["ICSUSSDP"]) });
+    expect(trades.find(t => t.reference === "OR-TESTBUY001")!.pool?.conversion_ref ?? null).toBe(linked);
+  });
+
   it("parse/portfolio see a funded buy as a usd_pool_funded review; distributions never claim its conversion", () => {
     const rows = parseRowsForTest([FUNDING_SELL, ...CONVERSION, FUNDED_BUY]);
     const { trades, fundedConversionRefs } = extractTradesForTesting(rows, { fundingTickers: new Set(["ICSUSSDP"]) });

@@ -16,6 +16,8 @@ import { getComparableBaseInvoiceAmount } from "../banking/reconciliation/invoic
 import { runWithToolProfile } from "../tool-profile.js";
 import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import { canonicalRefNumber } from "../ref-number.js";
+import { weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 
 /**
  * Re-sign a fixture's CAMT marker with a real checksum. Reconciliation excludes
@@ -1382,6 +1384,42 @@ describe("bank_reconciliation plan binding", () => {
       await executeInterAccount(handler);
       expect(api.transactions.confirm).toHaveBeenCalledWith(40, expect.any(Array), expect.any(Object));
       expect(api.transactions.delete).toHaveBeenCalledWith(41);
+    });
+  });
+
+  // Astra EV4 B2: the confirmed GET item is an observation, compared as spelled. A base one millionth of a
+  // cent beyond the rate bound must not be snapped onto the cent and then delete the mirror leg.
+  describe("the mirror delete reads the confirmed item exactly (Astra EV4 B2)", () => {
+    const bigPair = (amount: number) => [
+      { id: 40, status: "PROJECT", is_deleted: false, type: "C", amount, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE222", clients_id: 99 },
+      camtSigned({ id: 41, status: "PROJECT", is_deleted: false, type: "D", description: "[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]", amount, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE111", clients_id: 99 }),
+    ];
+    async function decide(amount: number, item: Record<string, unknown>) {
+      const { handler, api } = setupInterAccountTool({ transactions: bigPair(amount), bankAccounts: iaBankAccounts });
+      const get = api.transactions.get.getMockImplementation()!;
+      api.transactions.get.mockImplementation(async (id: number) => {
+        const tx = await get(id);
+        return id === 40 && tx.status === "CONFIRMED" ? { ...tx, items: [{ accounts_id: 1020, accounts_dimensions_id: 200, ...item }] } : tx;
+      });
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: false })).content[0]!.text);
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+      expect(api.transactions.delete).not.toHaveBeenCalled();
+      await handler({ execute: true, plan_handle: dry.plan_handle });
+      return { confirms: api.transactions.confirm.mock.calls.length, deletes: api.transactions.delete.mock.calls.length };
+    }
+
+    it.each([
+      [12_000_000.01, 1],
+      [12_000_000.010001, 0],
+      [12_000_000.010002, 0],
+    ])("USD 13,200,000 at 1.10 read back with EUR base %s: deletes %i", async (base, deletes) => {
+      expect(await decide(12_000_000.01, { amount: 13_200_000, currency_rate: 1.1, base_amount: base, cl_currencies_id: "USD" }))
+        .toEqual({ confirms: 1, deletes });
+    });
+
+    it("a EUR-only item of 12000000.010001 against an approved 12000000 keeps the mirror; 12000000.01 deletes it", async () => {
+      expect(await decide(12_000_000, { amount: 12_000_000.010001, base_amount: 12_000_000.010001, cl_currencies_id: "EUR" })).toEqual({ confirms: 1, deletes: 0 });
+      expect(await decide(12_000_000, { amount: 12_000_000.01, base_amount: 12_000_000.01, cl_currencies_id: "EUR" })).toEqual({ confirms: 1, deletes: 1 });
     });
   });
 
@@ -5891,6 +5929,32 @@ describe("reconcile_inter_account_transfers: LHV InstrId ↔ Wise reference suff
     expect(payload.matched_pairs).toBe(1);
     expect(payload.pairs[0]).toMatchObject({ outgoing_transaction_id: 1, incoming_transaction_id: 12 });
   });
+
+  // Astra EV3 I2: the €500 tie at the storage cap. A reference shorter than the cap is whole; at or above
+  // it the stored value may be cut and names the id only through the full reference woven into the description.
+  for (const length of [19, 20, 21]) {
+    const full = `${"A".repeat(length - 3)}/68`;
+    it(`a ${length}-character reference without the woven full reference ${length < 20 ? "confirms the pair and deletes the mirror" : "holds the tie"}`, async () => {
+      const { handler, api } = setupInterAccountTool({ transactions: [lhvOut(1, "68"), wiseIn(11, "OTHER/69"), wiseIn(12, full)], bankAccounts: accounts, companyName: company });
+      const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+      if (length < 20) {
+        expect(api.transactions.delete.mock.calls).toEqual([[12]]);
+      } else {
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(done.ambiguous_pairs.length).toBeGreaterThan(0);
+      }
+    });
+
+    it(`a ${length}-character reference stored through the write boundary (cut and woven past the cap) confirms the pair`, async () => {
+      const stored = canonicalRefNumber(full);
+      const tx = wiseIn(12, stored.value!);
+      const woven = { ...tx, description: weaveFullRefIntoDescription(tx.description, full) };
+      const { handler, api } = setupInterAccountTool({ transactions: [lhvOut(1, "68"), wiseIn(11, "OTHER/69"), woven], bankAccounts: accounts, companyName: company });
+      await executeInterAccount(handler);
+      expect(api.transactions.delete.mock.calls).toEqual([[12]]);
+    });
+  }
 
   it("stays ambiguous when no candidate's reference carries the id", async () => {
     const payload = await run([lhvOut(1, "68"), lhvOut(2, "69"), wiseIn(11, "NÄIDE OÜ/70"), wiseIn(12, "NÄIDE OÜ/71")]);

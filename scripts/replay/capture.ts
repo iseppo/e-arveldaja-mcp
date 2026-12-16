@@ -26,6 +26,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Config } from "../../src/config.js";
 import { assertDryRunCases, assertNormalisedTools, normalizeDecisions } from "./decisions.js";
+import { routeFor, validateRoute } from "./routes.js";
 import { assertCaseIds, assertPlainName, assertWritableOutputs, entryRoot, readJson, resolveArgs, writePrivateJson, type CaptureMeta, type CasesFile } from "./corpus.js";
 import { GetOnlyRecordingFetch, type Snapshot } from "./snapshot-client.js";
 import { prepareEnvironment, removeWorkDir, seedRulesFiles, startSession, type LocalStateSeed, type ReplaySession } from "./session.js";
@@ -159,10 +160,16 @@ async function main(): Promise<void> {
       caseClocks[replayCase.id] = new Date().toISOString();
       const result = await session.call(replayCase.tool, resolveArgs(replayCase.args, inputsDir));
       if (recorder.stopped) throw new Error(`HTTP 401 during case ${replayCase.id}: capture stopped.`);
-      const mode = typeof replayCase.args.mode === "string" ? replayCase.args.mode : undefined;
-      const decisions = normalizeDecisions(replayCase.tool, mode, result.isError, result.payload);
-      writePrivateJson(join(entry, "expected", `${replayCase.id}.json`), decisions);
       writePrivateJson(join(entry, "captured", `${replayCase.id}.json`), result);
+      // Validated against the case's route before it is read (assertDryRunCases guarantees a route).
+      const route = routeFor(replayCase.tool, replayCase.args)!;
+      const valid = result.isError ? null : validateRoute(route, result.payload);
+      if (valid && !valid.ok) {
+        console.log(`${replayCase.id}: answer fails its route schema (${valid.problems.length} problem(s)); run.ts will fail this case`);
+        continue;
+      }
+      const decisions = normalizeDecisions(route, result.isError, valid ? valid.payload : result.payload);
+      writePrivateJson(join(entry, "expected", `${replayCase.id}.json`), decisions);
       console.log(`${replayCase.id}: create ${decisions.counts.create}, skip ${decisions.counts.skip}, hold ${decisions.counts.hold}${decisions.error ? `, error ${decisions.error}` : ""}`);
     }
     // Whole-ledger reads for the corpus (descriptions for the marker codec tests).

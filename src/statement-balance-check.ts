@@ -2,7 +2,7 @@ import type { ApiContext } from "./tools/crud-tools.js";
 import type { Transaction } from "./types/api.js";
 import { roundMoney } from "./money.js";
 import { positiveEurAmount } from "./banking/eur-amount-proof.js";
-import { eurosWithinTolerance } from "./money-cents.js";
+import { exactAmountToNumber, exactAmountsWithinCents, exactEuroAmount, sumExactAmounts, type ExactAmount } from "./money-cents.js";
 import { EurValuationError, listAccountDimensionPostings, valuationRecordId, verifiedPostingEurAmount } from "./account-postings.js";
 import { loadJournalsWithOpeningBalance } from "./opening-balance-journal.js";
 import { withOpeningBalanceJournalStatus } from "./opening-balance-limitations.js";
@@ -79,16 +79,20 @@ export async function checkStatementClosingBalance(
   // the dimension, D-account signed, raw-accumulated then rounded once.
   const { opening, journals: allJournals } = await loadJournalsWithOpeningBalance(api);
   const rows = listAccountDimensionPostings(allJournals, input.accountId, { dateTo: balanceDate, dimensionId: input.dimensionId });
-  let bookedRaw = 0;
-  for (const row of rows) {
-    bookedRaw += row.type === "D" ? row.amount : -row.amount;
-  }
-  const bookedBalance = roundMoney(bookedRaw);
+  // Every observed amount is added exactly as spelled (Astra EV4): a float sum, or a sum rounded
+  // to cents before the comparison, never decides the tolerance. Undefined when one amount is
+  // beyond the exact cent range (the check is then incomplete, never a pass).
+  const signedExact = (amount: number, negative: boolean): ExactAmount | undefined => {
+    const exact = exactEuroAmount(amount);
+    return exact && negative ? { units: -exact.units, scale: exact.scale } : exact;
+  };
+  const bookedExact = sumExactAmounts(rows.map(row => signedExact(row.amount, row.type !== "D")));
+  const bookedBalance = bookedExact ? roundMoney(exactAmountToNumber(bookedExact)) : Number.NaN;
 
   // Unconfirmed side: signed sum (incoming +, outgoing −) of non-void PROJECT
   // transactions in the dimension dated on or before the balance date.
   const transactions = input.transactions ?? (await api.transactions.listAll()) as Transaction[];
-  let unconfirmedRaw = 0;
+  const unconfirmedParts: Array<ExactAmount | undefined> = [];
   // In-scope PROJECT rows whose direction cannot be determined are added to
   // neither sum. Count them so their silent exclusion can be surfaced — we must
   // NOT guess a sign, but the operator should know the expected balance omits
@@ -106,14 +110,17 @@ export async function checkStatementClosingBalance(
     }
     const amount = proof.value;
     const direction = bankTransactionDirection(tx);
-    if (direction === "incoming") unconfirmedRaw += amount;
-    else if (direction === "outgoing") unconfirmedRaw -= amount;
+    if (direction === "incoming") unconfirmedParts.push(signedExact(amount, false));
+    else if (direction === "outgoing") unconfirmedParts.push(signedExact(amount, true));
     else excludedIndeterminateDirection += 1;
   }
-  if (input.pendingImportAmount !== undefined) unconfirmedRaw += input.pendingImportAmount;
-  const unconfirmedAmount = roundMoney(unconfirmedRaw);
+  if (input.pendingImportAmount !== undefined) unconfirmedParts.push(signedExact(input.pendingImportAmount, false));
+  const unconfirmedExact = sumExactAmounts(unconfirmedParts);
+  const unconfirmedAmount = unconfirmedExact ? roundMoney(exactAmountToNumber(unconfirmedExact)) : Number.NaN;
 
-  const expectedBalance = roundMoney(bookedBalance + unconfirmedAmount);
+  const expectedExact = bookedExact && unconfirmedExact ? sumExactAmounts([bookedExact, unconfirmedExact]) : undefined;
+  const closingExact = exactEuroAmount(statementClosing);
+  const expectedBalance = expectedExact ? roundMoney(exactAmountToNumber(expectedExact)) : Number.NaN;
   const difference = roundMoney(expectedBalance - statementClosing);
 
   const warnings: string[] = [];
@@ -148,15 +155,18 @@ export async function checkStatementClosingBalance(
   // every statement. Return the figures but skip the FX reconciliation warning.
   const currency = input.closing.currency ?? BASE_CURRENCY;
   const reconcilable = currency === BASE_CURRENCY;
-  // Decide the tolerance by EXACT integer cents (±0.10 EUR → ±10 cents) so a
-  // float-epsilon difference like 0.09999999999999998 can never spuriously trip
-  // or clear the check. `difference`/`tolerance` stay euros for emission.
+  // Decide the tolerance EXACTLY (±0.10 EUR → ±10 cents) on the unrounded exact sum, so neither a
+  // float-epsilon difference nor a sub-cent part rounded away can trip or clear the check.
+  // `difference`/`tolerance` stay euros for emission.
   const toleranceCents = Math.round(tolerance * 100);
   const withinTolerance =
-    reconcilable && !openingDimensionUnmapped && excludedIndeterminateDirection === 0
-      ? eurosWithinTolerance(expectedBalance, statementClosing, toleranceCents)
+    reconcilable && !openingDimensionUnmapped && excludedIndeterminateDirection === 0 && expectedExact && closingExact
+      ? exactAmountsWithinCents(expectedExact, closingExact, toleranceCents)
       : null;
 
+  if (reconcilable && (!expectedExact || !closingExact)) {
+    notes.push("An amount on this dimension or the closing balance is beyond the exact cent range; the tolerance check is skipped.");
+  }
   if (!reconcilable) {
     notes.push(
       `Closing balance is in ${currency} but ledger balances are in ${BASE_CURRENCY} base currency; ` +
