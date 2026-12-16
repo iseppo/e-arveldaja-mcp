@@ -4,13 +4,15 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { moduleFiles } from "../../scripts/architecture-ast.js";
-import { assertConstantBoundary, CONSTANT_BOUNDARIES, rewrittenModuleSource, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
+import { assertConstantBoundary, CONSTANT_BOUNDARIES, rewrittenModuleSource, unitStep, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
 import { createWorld, LHV_A } from "../__fixtures__/bank-scenario-world.js";
 import type { AccountStatementRow } from "../lightyear/csv.js";
+import * as tradeExtraction from "../lightyear/trade-extraction.js";
 
 type TradeExtraction = typeof import("../lightyear/trade-extraction.js");
 type McpActivity = typeof import("../lightyear/mcp-activity.js");
 type BalanceCheck = typeof import("../statement-balance-check.js");
+type TradeProjection = typeof import("../lightyear/trade-projection.js");
 
 // Astra EV #7 (S8): the ±60 s Lightyear trade↔conversion boundaries and the
 // EUR 0.10 statement closing-balance tolerance are module constants, not
@@ -134,6 +136,25 @@ async function balanceDecision(module: BalanceCheck, offset: number) {
   }
 }
 
+// ------------------------------------------- exact-identity proceeds bound (1 %)
+// The real 13 July BRK.B sale (tools/lightyear-investments.test.ts): $2,067.12 net,
+// converted to EUR 1,803.66 plus the EUR 7.23 conversion fee; its one gains row
+// carries the exact statement time. The row's proceeds are moved one cent at a time.
+const BRK_STATEMENT = [
+  ["13/07/2026 13:45:19", "CN-ANZLU3KFE8", "EUR", "", "Conversion", "", "EUR", "", "1803.66", "1.14206", "", "1803.66", ""],
+  ["13/07/2026 13:45:19", "CN-ANZLU3KFE8", "USD", "", "Conversion", "", "USD", "", "-2067.12", "0.87561", "7.23", "-2059.89", ""],
+  ["13/07/2026 13:41:07", "OR-FA2LM3FYJQ", "BRK.B", "US0846707026", "Sell", "4.143531051", "USD", "499.130000000", "2068.16", "", "1.04", "2067.12", ""],
+];
+const identityDecision = (module: TradeProjection, cents: number) => {
+  const { extractTrades } = tradeExtraction;
+  const proceeds = cents / 100;
+  const matched = module.matchSellsToCapitalGains(extractTrades(rows(BRK_STATEMENT)).trades, [{
+    date: "13/07/2026 13:41:07", ticker: "BRK.B", name: "Berkshire Hathaway", isin: "US0846707026", country: "United States",
+    fees_eur: 0, quantity: 4.143531051, cost_basis_eur: 1722.57, proceeds_eur: proceeds, capital_gains_eur: proceeds - 1722.57,
+  }]);
+  return { matched: matched.has("OR-FA2LM3FYJQ") };
+};
+
 // The stated decisions.
 const PAIRED = [
   { reference: "OR-SYNPAIR01", conversion_ref: "CN-SYNPAIR1", pool: null, review: null },
@@ -184,6 +205,18 @@ describe("S8 constant boundaries (Astra EV #7)", () => {
     expect(reach.pairs).toHaveLength(4);
   });
 
+  it("lightyear_identity_proceeds: an FX sell takes its exact-identity gains row only within 1 % of the row's proceeds (Astra EV2 D)", async () => {
+    // Gains proceeds below the EUR received (negative side) and above it (positive side), at the adjacent cents
+    // where the 1 % bound decides: EUR 1,792.97 / 1,792.98 and EUR 1,829.19 / 1,829.20.
+    const probes: Array<ConstantProbe<TradeProjection>> = ([[179297, -1, "outside", false], [179298, -1, "inside", true], [182919, 1, "inside", true], [182920, 1, "outside", false]] as const)
+      .map(([cents, sign, edge, matched]) => ({
+        id: `gains proceeds EUR ${(cents / 100).toFixed(2)}`, offset: sign * 0.01, group: "single", edge, cents, expected: { matched },
+        run: (module: TradeProjection) => identityDecision(module, cents),
+      }));
+    const reach = await assertConstantBoundary("lightyear_identity_proceeds", probes);
+    expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "positive single"]);
+  });
+
   it("statement_balance_tolerance: a closing within ±EUR 0.10 of the ledger is within tolerance", async () => {
     const probes: Array<ConstantProbe<BalanceCheck>> = [[-0.11, BREACH], [-0.1, WITHIN], [0.1, WITHIN], [0.11, BREACH]].map(([offset, expected]) => ({
       id: `closing ${offset} EUR`, offset: offset as number, group: "single", expected,
@@ -219,14 +252,14 @@ describe("S8 constant boundary registry", () => {
   it.each(Object.entries(CONSTANT_BOUNDARIES))("%s: its site occurs once, its value is the constant's, and its harness runs it", (name, boundary) => {
     expect(sourceOf(boundary.module).split(boundary.site)).toHaveLength(2);
     const definition = new RegExp(`export const ${boundary.constant} = ([\\d.]+);`);
-    const defined = [boundary.module, "lightyear/trade-extraction.ts"].map(file => definition.exec(sourceOf(file))?.[1]).find(value => value !== undefined);
+    const defined = [boundary.module, (boundary as { definedIn?: string }).definedIn ?? "lightyear/trade-extraction.ts"].map(file => definition.exec(sourceOf(file))?.[1]).find(value => value !== undefined);
     expect(Number(defined), `${boundary.constant} is not defined as ${boundary.value}`).toBe(boundary.value);
     expect(sourceOf(boundary.harness)).toContain(`assertConstantBoundary("${name}"`);
     if (boundary.sides.length < 2 || boundary.groups.length < 2) expect((boundary as { scope?: string }).scope?.length ?? 0, `${name} needs a scope reason`).toBeGreaterThan(40);
     // The rewritten copies differ from the module only at the site (imports aside).
     for (const move of ["widen", "narrow"] as const) {
       const rewritten = rewrittenModuleSource(boundary, move);
-      expect(rewritten).toContain(boundary.site.replace(boundary.constant, `(${boundary.constant} ${move === "widen" ? "+" : "-"} ${boundary.unit === "eur" ? 0.01 : 1})`));
+      expect(rewritten).toContain(boundary.site.replace(boundary.constant, `(${boundary.constant} ${move === "widen" ? "+" : "-"} ${unitStep(boundary.unit)})`));
       expect(rewritten).not.toContain(boundary.site);
     }
   });
@@ -234,7 +267,7 @@ describe("S8 constant boundary registry", () => {
   // Every production line naming one of these constants is a registered site, its definition, an import,
   // or prose quoting the value (no comparison on the line); a new comparison must be registered.
   const PROSE = /within \$\{FUNDING_WINDOW_SECONDS\} seconds/;
-  it.each(["FUNDING_WINDOW_SECONDS", "STATEMENT_BALANCE_TOLERANCE_EUR"])("every production read of %s is a registered site", constant => {
+  it.each(["FUNDING_WINDOW_SECONDS", "STATEMENT_BALANCE_TOLERANCE_EUR", "IDENTITY_PROCEEDS_RELATIVE_BOUND"])("every production read of %s is a registered site", constant => {
     const sites = Object.values(CONSTANT_BOUNDARIES).filter(boundary => boundary.constant === constant);
     expect(sites.length).toBeGreaterThan(0);
     const named = new RegExp(`\\b${constant}\\b`);
@@ -242,7 +275,8 @@ describe("S8 constant boundary registry", () => {
     const unregistered: string[] = [];
     for (const file of moduleFiles(fileURLToPath(SRC), ".ts")) {
       sourceOf(file).split("\n").forEach((line, index) => {
-        if (!named.test(line) || /^export const /.test(line) || /^import /.test(line)) return;
+        // A definition, an import (one line, or a specifier on its own line of a multi-line one), or a doc comment.
+        if (!named.test(line) || /^export const /.test(line) || /^import /.test(line) || new RegExp(`^\\s*${constant},?$`).test(line) || /^\s*(\*|\/\/)/.test(line)) return;
         if (PROSE.test(line) && !/[<>]/.test(line.replace(/=>/g, ""))) return;
         reads.push(file);
         if (!sites.some(boundary => boundary.module === file && line.includes(boundary.site))) unregistered.push(`${file}:${index + 1} ${line.trim()}`);

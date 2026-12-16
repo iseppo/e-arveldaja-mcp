@@ -60,7 +60,7 @@ export const WINDOW_EXPORTS: ReadonlyMap<string, readonly string[]> = (() => {
 })();
 
 /** One unit of a policy's window: a day (calendar or business) or one cent. */
-export const unitStep = (unit: string): number => unit === "eur" ? 0.01 : 1;
+export const unitStep = (unit: string): number => unit === "eur" ? 0.01 : unit === "ratio" ? 0.0001 : 1;
 
 export interface BoundaryProbe<T = unknown> {
   readonly id: string;
@@ -232,8 +232,11 @@ export interface ConstantBoundary {
   readonly module: string;
   /** The constant the comparison reads. */
   readonly constant: string;
+  /** Module under src/ that defines the constant, when not `module` itself. */
+  readonly definedIn?: string;
   readonly value: number;
-  readonly unit: "seconds" | "eur";
+  /** `ratio`: a relative bound, moved by one basis point (0.0001); its probes straddle it at adjacent cents of the input. */
+  readonly unit: "seconds" | "eur" | "ratio";
   /** The comparison, exactly as written in the module (once); the mutation check rewrites `constant` in it. */
   readonly site: string;
   /** What the comparison decides. */
@@ -273,6 +276,22 @@ export const CONSTANT_BOUNDARIES = {
     scope: "multi = several USD trades, each with its own exact conversion; a same-amount group is decided by the statement pairing site first (lightyear_statement_pairing)",
     harness: "scenario/constant-boundary-probes.test.ts",
   },
+  lightyear_identity_proceeds: {
+    module: "lightyear/trade-projection.ts", constant: "IDENTITY_PROCEEDS_RELATIVE_BOUND", value: 0.01, unit: "ratio",
+    site: "withinProceedsTolerance(consideration, gains[idx]!.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND)",
+    decision: "FX sell exact-identity fallback: a sell outside the ordinary proceeds tolerance takes its sole exact-identity gains row only within 1 % (+ EUR 0.02) of the row's proceeds (CLAUDE.md, matchSellsToCapitalGains)",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "the fallback takes a row only when it is the sell's one exact-identity row with one same-day owner; several candidates are refused before the bound is read (the ambiguity branches), so there is no multi-candidate group",
+    harness: "scenario/constant-boundary-probes.test.ts",
+  },
+  lightyear_pool_sell_proceeds: {
+    module: "lightyear/trade-planner.ts", constant: "IDENTITY_PROCEEDS_RELATIVE_BOUND", definedIn: "lightyear/trade-projection.ts", value: 0.01, unit: "ratio",
+    site: "!withinProceedsTolerance(gross / 100, gain.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND)",
+    decision: "USD pool sale kept in USD: its ECB-valued proceeds must lie within 1 % (+ EUR 0.02) of its gains row, else the sale is held pool_sell_proceeds_conflict (planLightyearTrades)",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "one sale against the one gains row its identity matched (matchSellsToCapitalGains decides the row first): there is no candidate group",
+    harness: "tools/lightyear-pool-trades.test.ts",
+  },
   statement_balance_tolerance: {
     module: "statement-balance-check.ts", constant: "STATEMENT_BALANCE_TOLERANCE_EUR", value: 0.10, unit: "eur",
     site: "opts?.tolerance ?? STATEMENT_BALANCE_TOLERANCE_EUR",
@@ -285,6 +304,74 @@ export const CONSTANT_BOUNDARIES = {
 
 export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;
 
+// ------------------------------------------------------ threshold inventory
+//
+// Astra EV2 D: every named numeric constant of production src/ that reaches a
+// decision (see scenario/threshold-inventory.test.ts for the detection rule)
+// is a registered constant boundary (CONSTANT_BOUNDARIES, probed both ways at
+// adjacent units and mutation-checked) or listed here with its category. A
+// category other than `unprobed` is an exemption whose reason is stated in
+// THRESHOLD_CATEGORIES; `unprobed` names a decision threshold no probe moves
+// yet: an open gap, listed so it is reviewed, not an exemption.
+
+export type ThresholdCategory = "size" | "budget" | "display" | "time" | "unit" | "unprobed";
+
+export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
+  size: "a size or safety limit on input, output or work (bytes, characters, items, nesting, pages, OCR crops): exceeding it refuses or truncates the input with an error or note, it never chooses between two bookings",
+  budget: "a read or retry budget: exhausting it fails closed (an error, a hold, or work reported as unread), it never books on its own",
+  display: "a display cap or page size: it bounds how much of an answer is listed (with a truncation flag or a cursor), not what is decided",
+  time: "a cache age, timeout, retry delay or lock wait in milliseconds: it decides when to re-read or give up, not what is booked",
+  unit: "a unit conversion constant (milliseconds per day, bytes per pixel, render DPI, the OS pipe buffer): not a policy value",
+  unprobed: "OPEN GAP: a decision threshold (amount or ratio tolerance, confidence, count, geometry) that no probe moves yet; registering it in CONSTANT_BOUNDARIES with probes is owner-handoff work",
+};
+
+/** Every detected threshold that is not a registered constant boundary, by constant name. */
+export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
+  // size (52)
+  ARIREGISTER_MAX_BYTES: "size", BINARY_RESPONSE_MAX_BYTES: "size", CACHE_MAX_ENTRIES: "size", CSV_MAX_SIZE_DEFAULT: "size",
+  ECB_CACHE_MAX_ENTRIES: "size", ECB_MAX_BODY_BYTES: "size", EMTA_MAX_BODY_BYTES: "size", JOURNAL_TITLE_MAX_LENGTH: "size",
+  LHV_PROVISIONAL_ROW_IDS_MAX: "size", LOST_VALUE_MAX_CROPS: "size", LOST_VALUE_MAX_PAGES: "size", LOST_VALUE_OCR_QUEUE_MAX: "size",
+  MAX_CANONICAL_PATH_CHARS: "size", MAX_COMMANDS: "size", MAX_COMPANY_DATA_BYTES: "size", MAX_INLINE_DOCUMENT_BYTES: "size",
+  MAX_INVOICE_DOCUMENT_SIZE: "size", MAX_JSON_INPUT_SIZE: "size", MAX_KNOWN_OBJECTS_PER_COMMAND: "size", MAX_KNOWN_OBJECTS_TOTAL: "size",
+  MAX_MAPPING_BYTES: "size", MAX_PAGES: "size", MAX_PLAN_ARRAY_ITEMS: "size", MAX_PLAN_CANONICAL_BYTES: "size", MAX_PLAN_DEPTH: "size",
+  MAX_PLAN_NODES: "size", MAX_PLAN_OBJECT_KEYS: "size", MAX_PLAN_STRING_CHARS: "size", MAX_RAW_INPUT_BYTES: "size",
+  MAX_RECEIPT_BATCH_TOTAL_SIZE: "size", MAX_RECEIPT_SIZE: "size", MAX_RENDER_BYTES: "size", MAX_RULE_FILE_BYTES: "size", MAX_SOURCE_BYTES: "size",
+  MAX_STRIP_PASSES: "size", MAX_UNAMBIGUOUS_MONEY_CENTS: "size", MAX_UNTRUSTED_TEXT_CHARS: "size", MAX_UPLOAD_FILE_NAME_BYTES: "size",
+  MIN_AUTO_BOOKING_RULE_MATCH_LENGTH: "size", OBJ_STM_MAX_COUNT: "size", OBJ_STM_TOTAL_MAX_BYTES: "size", PACKET_MAX_LINES: "size",
+  PACKET_MAX_TEXT_BYTES: "size", PNG_CROP_MAX_INPUT_PIXELS: "size", PNG_CROP_MAX_OUTPUT_BYTES: "size", PROOF_MAX_BYTES: "size",
+  READING_MAX_BYTES: "size", REF_NUMBER_MAX_LENGTH: "size", SALE_ITEM_TITLE_MAX_LENGTH: "size", STREAM_KEYWORD_MAX_COUNT: "size",
+  TRANSACTION_DESCRIPTION_MAX_LENGTH: "size", WISE_BANK_ACCOUNT_NAME_MAX_LENGTH: "size",
+  // budget (8)
+  CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget", MAX_ATTACHMENT_CHECKS: "budget",
+  MAX_MONTH_CANDIDATES: "budget", MAX_POOL_JOURNAL_READS: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
+  PENDING_DUPLICATE_DETAIL_LIMIT: "budget",
+  // display (10)
+  COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
+  MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
+  PROMPT_SURFACE_LIMIT: "display", STANDALONE_LIST_CAP: "display",
+  // time (9)
+  AUDIT_LABEL_FAILURE_RETRY_MS: "time", AUDIT_LOCK_SLOW_WAIT_MS: "time", BUNDLE_LOCK_MAX_WAIT_MS: "time", COMPANY_IDENTITY_RETRY_MS: "time",
+  EMTA_LOOKUP_MAX_AGE_MS: "time", FAILURE_RETRY_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time", SUCCESS_REUSE_MS: "time",
+  // unit (4)
+  BYTES_PER_PIXEL: "unit", LINUX_PIPE_BUF_BYTES: "unit", LOST_VALUE_RENDER_DPI: "unit", MS_PER_DAY: "unit",
+  // unprobed (44)
+  AMOUNT_TRIO_TOLERANCE: "unprobed", BUYER_BLOCK_LINE_GAP_FACTOR: "unprobed", COLUMN_PROXIMITY_THRESHOLD: "unprobed",
+  ECB_RATE_RELATIVE_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed", EXACT_MATCH_THRESHOLD: "unprobed",
+  FX_DIFFERENCE_LIMIT: "unprobed", FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT: "unprobed", FX_LINE_MIN_LIMIT_EUR: "unprobed",
+  HIGH_IMAGE_COVERAGE_FOR_PARTIAL_OCR: "unprobed", IDENTITY_BLOCK_LABEL_PITCH_FACTOR: "unprobed", IDENTITY_PREFIX_MIN_LENGTH: "unprobed",
+  LEADER_BAND_MAX_SCALE_SKEW: "unprobed", LEADER_SMUDGE_MAX: "unprobed", LEADER_SMUDGE_MAX_CONFIDENCE: "unprobed",
+  LEGACY_CENT_MATCH_TOLERANCE: "unprobed", LOST_VALUE_MAX_AXIS_RATIO_SKEW: "unprobed", LOW_FIELD_OCR_CONFIDENCE_THRESHOLD: "unprobed",
+  LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD: "unprobed", LOW_OCR_CONFIDENCE_THRESHOLD: "unprobed", MAX_EXPENSE_AMOUNT: "unprobed",
+  MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed", MAX_SUBTOKEN_JOIN: "unprobed", MAX_TOKEN_JOIN: "unprobed", MIN_CONSISTENT: "unprobed",
+  MIN_FX_RATE: "unprobed", MIN_STREAK: "unprobed", MONEY_TOLERANCE: "unprobed", ONE_CENT: "unprobed", ONE_SIDED_MIN_CONFIDENCE: "unprobed",
+  POSSIBLE_MATCH_THRESHOLD: "unprobed", RECEIPT_LEDGER_AMOUNT_TOLERANCE: "unprobed", REFERENCE_MIN_DIGITS: "unprobed",
+  SAME_ROW_Y_TOLERANCE: "unprobed", SMALL_ROUNDING_THRESHOLD: "unprobed", SPLIT_SUGGESTION_CONFIDENCE: "unprobed",
+  SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed", SUPPLIER_HISTORY_MIN_INVOICES: "unprobed", SUPPLIER_HISTORY_MIN_SHARE: "unprobed",
+  SUPPLIER_NAME_COLUMN_X_WINDOW: "unprobed", SUPPLIER_NAME_REGION_Y_ABOVE_WINDOW: "unprobed", SUPPLIER_NAME_REGION_Y_WINDOW: "unprobed",
+  TOLERANCE: "unprobed", VAT_EPSILON: "unprobed",
+};
+
+
 export interface ConstantProbe<M> {
   readonly id: string;
   /** Signed input offset (input − reference) in the boundary's unit: ±value is inside, ±(value + one unit) outside. */
@@ -294,6 +381,13 @@ export interface ConstantProbe<M> {
   run(module: M): unknown;
   /** The decision as stated, at the real value. */
   readonly expected: unknown;
+  /**
+   * `ratio` boundaries only: the side of the bound the input lies on, and the
+   * input in cents. A relative bound falls between two cents of the input, so
+   * its pair is an inside and an outside probe one cent apart.
+   */
+  readonly edge?: "inside" | "outside";
+  readonly cents?: number;
 }
 
 const SRC_ROOT = new URL("../", import.meta.url);
@@ -344,9 +438,16 @@ export async function assertConstantBoundary<M>(name: ConstantBoundaryName, prob
     for (const group of boundary.groups) {
       const sign = side === "negative" ? -1 : 1;
       const at = (offset: number) => probes.filter(probe => probe.group === group && round(probe.offset) === round(sign * offset));
-      const pair = at(boundary.value).flatMap(inside => at(boundary.value + step).map(outside => ({ inside, outside })))
-        .find(({ inside, outside }) => !same(inside.expected, outside.expected));
-      if (pair === undefined) throw new Error(`${name}: no ${group} probe pair at ${sign * boundary.value} and ${sign * (boundary.value + step)} that decide differently`);
+      const edge = (kind: "inside" | "outside") => probes.filter(probe => probe.group === group && probe.edge === kind && Math.sign(probe.offset) === sign && probe.cents !== undefined);
+      const candidates = boundary.unit === "ratio"
+        ? edge("inside").flatMap(inside => edge("outside").filter(outside => Math.abs(outside.cents! - inside.cents!) === 1).map(outside => ({ inside, outside })))
+        : at(boundary.value).flatMap(inside => at(boundary.value + step).map(outside => ({ inside, outside })));
+      const pair = candidates.find(({ inside, outside }) => !same(inside.expected, outside.expected));
+      if (pair === undefined) {
+        throw new Error(boundary.unit === "ratio"
+          ? `${name}: no ${group} inside/outside probe pair one cent apart on the ${side} side that decide differently`
+          : `${name}: no ${group} probe pair at ${sign * boundary.value} and ${sign * (boundary.value + step)} that decide differently`);
+      }
       for (const [move, probe] of [["widen", pair.outside], ["narrow", pair.inside]] as const) {
         let moved: unknown;
         try {
