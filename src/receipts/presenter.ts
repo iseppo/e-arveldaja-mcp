@@ -177,6 +177,9 @@ export function receiptReference(row: PublicReceiptRow): PublicReceiptRow {
     ...(row.possible_duplicate_postings !== undefined ? { possible_duplicate_postings: row.possible_duplicate_postings } : {}),
     ...(row.referencing_journal_ids !== undefined ? { referencing_journal_ids: row.referencing_journal_ids } : {}),
     ...(row.journal_reference_scan_unavailable ? { journal_reference_scan_unavailable: true } : {}),
+    ...(row.attachment_check_unexamined_invoice_ids !== undefined
+      ? { attachment_check_unexamined_invoice_ids: row.attachment_check_unexamined_invoice_ids }
+      : {}),
     ...(row.duplicate_file_of !== undefined ? { duplicate_file_of: row.duplicate_file_of } : {}),
     // Nothing was created; the notes carry the re-run instruction.
     ...(row.exclusion_changed_after_review ? { exclusion_changed_after_review: true, notes: row.notes } : {}),
@@ -526,6 +529,14 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
           item_id: itemId,
           code: "exclusion_changed_after_review",
           message: "Reviewed as already booked, but its invoice attachment changed before execution; nothing was created. Re-run the dry run to decide this file again.",
+        };
+      }
+      const unexaminedIds = row.attachment_check_unexamined_invoice_ids ?? [];
+      if (unexaminedIds.length > 0) {
+        return {
+          item_id: itemId,
+          code: "attachment_check_incomplete",
+          message: `Purchase invoice(s) ${unexaminedIds.join(", ")} could not be checked for this exact file within the batch's limits, so nothing was created. Re-run the batch with fewer files, or ask the user to compare those invoices' attachments with this file before booking it.`,
         };
       }
       if (referencingIds.length > 0) {

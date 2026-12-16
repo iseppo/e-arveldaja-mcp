@@ -2966,6 +2966,9 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     "d.pdf": { invoice_number: "INV-D", total_gross: 70, description: "D-service" },
     "e.pdf": { invoice_number: "INV-E", total_gross: 50, description: "A-service" },
     "f.pdf": { invoice_number: "INV-F", total_gross: 50, description: "A-service" },
+    // I1 fillers: b00…b19 sort before d.pdf, x00…x19 after it; each is attached to invoice 800 + i.
+    ...Object.fromEntries(["b", "x"].flatMap(prefix => Array.from({ length: 20 }, (_, i) =>
+      [`${prefix}${String(i).padStart(2, "0")}.pdf`, { invoice_number: `INV-${prefix}${i}`, total_gross: 100 + i, description: "A-service" }]))),
   };
   type Existing = { id: number; clients_id: number; number: string; create_date: string; gross_price: number; cl_currencies_id?: string; status: string; is_deleted: boolean; base_document_files_id: number | null };
   const invoice801 = (): Existing => ({ id: 801, clients_id: 7, number: "INV-A", create_date: "2026-03-20", gross_price: 50, status: "CONFIRMED", is_deleted: false, base_document_files_id: 9801 });
@@ -3283,6 +3286,123 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!dry.ok) throw new Error("dry run failed");
     expect(dry.value.results[0]!.status).toBe("needs_review");
+  });
+
+  describe("I1: an attachment check that leaves an eligible invoice unexamined holds the file", () => {
+    const filler = (prefix: "b" | "x", i: number) => `${prefix}${String(i).padStart(2, "0")}.pdf`;
+    const fillerInvoice = (prefix: "b" | "x", i: number): Existing => ({
+      id: 800 + i, clients_id: 7, number: `INV-${prefix}${i}`, create_date: "2026-03-20", gross_price: 100 + i,
+      status: "CONFIRMED", is_deleted: false, base_document_files_id: 9800 + i,
+    });
+    // Confirmed invoice 821: another supplier and number, the same gross and date as d.pdf, no cached digest.
+    const invoice821 = (create_date = "2026-03-20"): Existing => ({
+      id: 821, clients_id: 9, number: "other2026", create_date, gross_price: 70, status: "CONFIRMED", is_deleted: false, base_document_files_id: 9821,
+    });
+    const sameGross = (id: number, create_date: string): Existing => ({ ...invoice821(create_date), id, number: `other-${id}`, base_document_files_id: 9000 + id });
+
+    /** `count` fillers already attached (recorded digests), so each spends one check, plus d.pdf. */
+    function budgetScenario(prefix: "b" | "x", count: number, duplicate: boolean) {
+      const names = Array.from({ length: count }, (_, i) => filler(prefix, i));
+      primeFolder([...names, "d.pdf"]);
+      receiptAttachmentDigestStore.upsert(names.map((name, i) => ({
+        sha256: sha(bytesOf(name)), entity: "purchase_invoice" as const, entity_id: 800 + i, base_document_files_id: 9800 + i,
+        number: `INV-${prefix}${i}`, clients_id: 7, gross_price: 100 + i, recorded_at: "2026-10-01T00:00:00.000Z",
+      })));
+      return apiWith([...names.map((_, i) => fillerInvoice(prefix, i)), invoice821()],
+        id => id === 821 ? (duplicate ? bytesOf("d.pdf") : "other bytes") : bytesOf(filler(prefix, id - 800)));
+    }
+
+    async function dryThenExecute(api: never, mode: "create" | "create_and_confirm") {
+      const { ops } = makeOperationsWithContext(api);
+      const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      const executed = await ops.runBatch({ ...baseRun, executionMode: mode, dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles![mode] });
+      if (!executed.ok) throw new Error(`execute failed: ${executed.error.code}`);
+      return { dry: dry.value, executed: executed.value };
+    }
+    const resultOf = <T extends { file: { name: string } }>(results: readonly T[], name: string): T => results.find(result => result.file.name === name)!;
+
+    it.each(["create", "create_and_confirm"] as const)("budget: 20 earlier checks, d.pdf last → held in preview and execute, zero creates (%s)", async mode => {
+      const { api, spies } = budgetScenario("b", 20, true);
+      const { dry, executed } = await dryThenExecute(api, mode);
+      for (const results of [dry.results, executed.results]) {
+        expect(resultOf(results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+        expect(results.filter(result => result.status === "already_attached")).toHaveLength(20);
+      }
+      expect(resultOf(dry.results, "d.pdf").notes).toEqual(expect.arrayContaining([expect.stringContaining("attachment_check_incomplete")]));
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+      expect(spies.uploadDocument).not.toHaveBeenCalled();
+      expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+      const { summary } = renderReceiptBatchCompact({ result: dry, accountsDimensionsId: 1, executionMode: "dry_run", workflowFolderPath: "/receipts" });
+      expect(summary.warnings).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "attachment_check_incomplete", message: expect.stringContaining("821") }),
+      ]));
+    });
+
+    it("budget control: 19 earlier checks leave the 20th for d.pdf → already attached to 821", async () => {
+      const { api, spies } = budgetScenario("b", 19, true);
+      const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+      for (const results of [dry.results, executed.results]) {
+        expect(resultOf(results, "d.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
+        expect(results.every(result => result.status === "already_attached")).toBe(true);
+      }
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    it("budget order: d.pdf first is checked against 821 (already attached); the filler past the budget is held instead", async () => {
+      const { api, spies } = budgetScenario("x", 20, true);
+      const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+      for (const results of [dry.results, executed.results]) {
+        expect(resultOf(results, "d.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
+        expect(resultOf(results, "x19.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [819] });
+      }
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+      expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+    });
+
+    it("budget control: every candidate examined and none matches → d.pdf is still created", async () => {
+      const { api, spies } = budgetScenario("b", 19, false);
+      const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+      expect(resultOf(dry.results, "d.pdf").status).toBe("dry_run_preview");
+      expect(resultOf(executed.results, "d.pdf").status).toBe("created");
+      expect(spies.createAndSetTotals.mock.calls.map(call => (call[0] as { number: string }).number)).toEqual(["INV-D"]);
+    });
+
+    it.each(["create", "create_and_confirm"] as const)("candidate cap: 821 as the 4th same-gross candidate → held in preview and execute, zero creates (%s)", async mode => {
+      primeFolder(["d.pdf"]);
+      const { api, spies } = apiWith(
+        [sameGross(830, "2026-03-20"), sameGross(831, "2026-03-21"), sameGross(832, "2026-03-22"), invoice821("2026-03-23")],
+        id => id === 821 ? bytesOf("d.pdf") : `other ${id}`);
+      const { dry, executed } = await dryThenExecute(api, mode);
+      for (const results of [dry.results, executed.results]) {
+        expect(results[0]).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+      }
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+      expect(spies.uploadDocument).not.toHaveBeenCalled();
+      expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+    });
+
+    it("candidate cap order: 821 as the nearest candidate is examined → already attached", async () => {
+      primeFolder(["d.pdf"]);
+      const { api, spies } = apiWith(
+        [sameGross(830, "2026-03-21"), sameGross(831, "2026-03-22"), sameGross(832, "2026-03-23"), invoice821("2026-03-20")],
+        id => id === 821 ? bytesOf("d.pdf") : `other ${id}`);
+      const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+      for (const results of [dry.results, executed.results]) {
+        expect(results[0]).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
+      }
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    it("candidate cap control: three same-gross candidates, all examined, none matches → created", async () => {
+      primeFolder(["d.pdf"]);
+      const { api, spies } = apiWith(
+        [sameGross(830, "2026-03-20"), sameGross(831, "2026-03-21"), sameGross(832, "2026-03-22")], id => `other ${id}`);
+      const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+      expect(dry.results[0]!.status).toBe("dry_run_preview");
+      expect(executed.results[0]!.status).toBe("created");
+      expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

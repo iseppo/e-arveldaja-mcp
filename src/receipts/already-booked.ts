@@ -77,10 +77,22 @@ export async function verifyCurrentAttachment(
 }
 
 /**
+ * The outcome of the already-attached check for one receipt file. `incomplete`:
+ * the check budget or the same-gross candidate cap left eligible invoices
+ * unexamined, so the search is unresolved (never "no match"); the file is held.
+ */
+export type AttachmentCheckOutcome =
+  | { kind: "attached"; invoice: AttachedInvoice }
+  | { kind: "incomplete"; unexamined_invoice_ids: number[] }
+  | { kind: "none" };
+
+/**
  * #4(b): the purchase invoice this receipt file is already attached to, if
  * proven fresh in this run. Stored digest records are hints. A record whose
- * fresh check fails is discarded. The reviewed dry run may backfill eligible
- * invoices by downloading and hashing their attachments within the budget.
+ * fresh check fails is discarded. With `backfill`, eligible invoices are also
+ * downloaded and hashed within the budget. An eligible invoice left unexamined
+ * (budget spent, or beyond the same-gross candidate cap) makes the outcome
+ * `incomplete`, unless another invoice is proven to carry the bytes.
  */
 export async function findAttachedInvoice(
   api: ApiContext,
@@ -88,15 +100,19 @@ export async function findAttachedInvoice(
   sha256: string,
   invoiceNumber: string | undefined,
   options: { backfill: boolean; budget: AttachmentCheckBudget; grossAndDate?: { gross: number; date: string } },
-): Promise<AttachedInvoice | undefined> {
+): Promise<AttachmentCheckOutcome> {
   let records: ReceiptAttachmentDigestRecord[] | null;
   try {
     records = receiptAttachmentDigestStore.read();
   } catch {
-    return undefined; // an unreadable store is no evidence either way
+    return { kind: "none" }; // an unreadable store is no evidence either way
   }
-  if (records === null) return undefined; // single-file rules mode: feature off
+  if (records === null) return { kind: "none" }; // single-file rules mode: feature off
 
+  const eligible = purchaseInvoices.filter(invoice => invoice.id !== undefined
+    && !isInvalidatedPurchaseInvoice(invoice) && typeof invoice.base_document_files_id === "number");
+  const byId = new Map(eligible.map(invoice => [invoice.id, invoice]));
+  const unexamined = new Set<number>();
   const stale: string[] = [];
   let hit: AttachedInvoice | undefined;
   for (const record of records.filter(candidate => candidate.sha256 === sha256)) {
@@ -109,7 +125,11 @@ export async function findAttachedInvoice(
       }
       continue;
     }
-    if (!take(options.budget)) break;
+    if (!take(options.budget)) {
+      // A record names an invoice that carried these bytes; unchecked, it is unresolved.
+      if (byId.has(record.entity_id)) unexamined.add(record.entity_id);
+      continue;
+    }
     hit = await verifyCurrentAttachment(api, record.entity_id, sha256, record);
     if (hit) break;
     stale.push(digestKey(record));
@@ -117,21 +137,21 @@ export async function findAttachedInvoice(
   if (stale.length > 0) {
     try { receiptAttachmentDigestStore.remove(stale); } catch { /* a hint store; next run retries */ }
   }
-  if (hit || !options.backfill) return hit;
+  if (hit) return { kind: "attached", invoice: hit };
+  if (!options.backfill) return outcomeOf(undefined, unexamined);
 
   // The same file ID can carry new bytes. A recorded digest can help find
   // candidates, but only a fresh hash can rule a candidate in or out.
-  const eligible = purchaseInvoices.filter(invoice => invoice.id !== undefined
-    && !isInvalidatedPurchaseInvoice(invoice) && typeof invoice.base_document_files_id === "number");
-  const byId = new Map(eligible.map(invoice => [invoice.id, invoice]));
   const fresh: ReceiptAttachmentDigestRecord[] = [];
   // Candidates: invoices under the receipt's number, then (live 2026-11-28: invoices booked under a made-up number
-  // such as "delfi_10_2026") a few of the same gross dated within a week. Only the byte hash decides.
+  // such as "delfi_10_2026") those of the same gross dated within a week, nearest first. Only the byte hash decides.
   const numberedIds = new Set(invoiceNumber
     ? findInvoiceNumberMatchesAnySupplier(eligible, invoiceNumber).map(candidate => candidate.invoice_id)
     : []);
   const otherCandidates = eligible.filter(invoice => !numberedIds.has(invoice.id!));
-  const candidateIds = [...numberedIds, ...sameGrossNearDate(otherCandidates, options.grossAndDate)];
+  const sameGross = sameGrossNearDate(otherCandidates, options.grossAndDate);
+  const capped = new Set(sameGross.slice(SAME_GROSS_CANDIDATES));
+  const candidateIds = [...numberedIds, ...sameGross];
   for (const invoiceId of candidateIds) {
     const invoice = byId.get(invoiceId);
     if (!invoice) continue;
@@ -141,9 +161,15 @@ export async function findAttachedInvoice(
         hit = { invoice_id: invoiceId, base_document_files_id: earlier.base_document_files_id };
         break;
       }
+      unexamined.delete(invoiceId);
       continue;
     }
-    if (!take(options.budget)) break;
+    // Beyond the same-gross cap, or the budget is spent: never downloaded, so unresolved.
+    if (capped.has(invoiceId) || !take(options.budget)) {
+      unexamined.add(invoiceId);
+      continue;
+    }
+    unexamined.delete(invoiceId);
     // The listed invoice is a cached hint: re-read it past the cache, and only
     // a live invoice still carrying an attachment under the matched number is
     // recorded or excludes the receipt (one voided in the UI keeps its file).
@@ -177,12 +203,19 @@ export async function findAttachedInvoice(
   if (fresh.length > 0) {
     try { receiptAttachmentDigestStore.upsert(fresh); } catch { /* backfill is best effort */ }
   }
-  return hit;
+  return outcomeOf(hit, unexamined);
 }
 
-const SAME_GROSS_CANDIDATES = 3;
+function outcomeOf(hit: AttachedInvoice | undefined, unexamined: ReadonlySet<number>): AttachmentCheckOutcome {
+  if (hit) return { kind: "attached", invoice: hit };
+  if (unexamined.size > 0) return { kind: "incomplete", unexamined_invoice_ids: [...unexamined].sort((a, b) => a - b) };
+  return { kind: "none" };
+}
 
-/** Up to three invoices with an attachment, the same gross and a date within 7 days, nearest first. */
+/** Same-gross invoices downloaded per file; an eligible one beyond it leaves the check incomplete. */
+export const SAME_GROSS_CANDIDATES = 3;
+
+/** Invoices with an attachment, the same gross and a date within 7 days, nearest first (the first three are downloaded). */
 function sameGrossNearDate(purchaseInvoices: readonly PurchaseInvoice[], hint: { gross: number; date: string } | undefined): number[] {
   if (hint === undefined || !Number.isFinite(hint.gross) || !/^\d{4}-\d{2}-\d{2}$/.test(hint.date)) return [];
   const day = (value: string) => Date.parse(`${value.slice(0, 10)}T00:00:00Z`) / 86_400_000;
@@ -191,6 +224,5 @@ function sameGrossNearDate(purchaseInvoices: readonly PurchaseInvoice[], hint: {
     .filter(invoice => typeof invoice.base_document_files_id === "number" && invoice.create_date &&
       Math.abs((invoice.gross_price ?? Number.NaN) - hint.gross) < 0.005 && Math.abs(day(invoice.create_date) - target) <= RECEIPT_SAME_GROSS_WINDOW_DAYS)
     .sort((a, b) => Math.abs(day(a.create_date!) - target) - Math.abs(day(b.create_date!) - target))
-    .slice(0, SAME_GROSS_CANDIDATES)
     .map(invoice => invoice.id!);
 }
