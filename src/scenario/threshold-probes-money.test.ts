@@ -196,3 +196,72 @@ describe("EV3 VAT and reading EUR 0.005 tolerances", () => {
     expect(pairs(reach)).toEqual(["positive single"]);
   });
 });
+
+type ReceiptLedger = typeof import("../banking/receipt-ledger-check.js");
+
+describe("EV3 receipt ledger EUR 0.01 tolerance", () => {
+  // A EUR 10.00 receipt (transaction 4001, bank 1020 / dimension 500) paying sale invoices on receivable accounts 1210 and 1211.
+  // EUR 10.00 and 5.00 are amounts whose one-cent float differences come out at or below 0.01 (see the reported defect below).
+  const tx = { id: 4001, accounts_id: 1020, accounts_dimensions_id: 500, status: "CONFIRMED", type: "D", clients_id: 7, amount: 10, cl_currencies_id: "EUR", date: "2026-09-10" } as Transaction;
+  const invoice = (id: number, account: number, amount: number) =>
+    ({ gross_price: amount, sale_invoice_type: "INVOICE", table: "sale_invoices", id, clients_id: 7, ledger_accounts_id: account, amount }) as const;
+  const decide = (module: ReceiptLedger, bankCents: number, contra: ReadonlyArray<readonly [number, number, number]>) => {
+    const result = module.checkReceiptLedger({ tx, expectedBankDirection: "D",
+      invoices: contra.map(([account, amount], index) => invoice(77 + index, account, amount)),
+      journals: [{ id: 1, clients_id: 7, operation_type: "TRANSACTION", operations_id: 4001, registered: true, is_deleted: false, cl_currencies_id: "EUR", postings: [
+        { accounts_id: 1020, accounts_dimensions_id: 500, type: "D", amount: (1000 + bankCents) / 100 },
+        ...contra.map(([account, amount, cents]) => ({ accounts_id: account, type: "C", amount: Math.round(amount * 100 + cents) / 100 })),
+      ] } as never] });
+    return { ok: result.ok, code: result.ok ? null : result.code };
+  };
+  const OK = { ok: true, code: null };
+  const MISMATCH = { ok: false, code: "ledger_posting_mismatch" };
+  const STEPS: ReadonlyArray<readonly [number, -1 | 1, "inside" | "outside", unknown]> =
+    [[-2, -1, "outside", MISMATCH], [-1, -1, "inside", OK], [1, 1, "inside", OK], [2, 1, "outside", MISMATCH]];
+
+  it("receipt_ledger_bank_leg: a bank leg a cent off the transaction agrees, two cents off is a mismatch", async () => {
+    const reach = await assertConstantBoundary("receipt_ledger_bank_leg", edgeProbes<ReceiptLedger>("bank leg cents", STEPS,
+      (module, cents) => decide(module, cents, [[1210, 10, 0]])));
+    expect(pairs(reach)).toEqual(["negative single", "positive single"]);
+  });
+
+  it("receipt_ledger_per_account: two accounts off by ±1 cent agree, by ±2 cents (total still exact) mismatch", async () => {
+    const reach = await assertConstantBoundary("receipt_ledger_per_account", edgeProbes<ReceiptLedger>("account 1210 cents (1211 opposite)", STEPS,
+      (module, cents) => decide(module, 0, [[1210, 5, cents], [1211, 5, -cents]]), "multi"));
+    expect(pairs(reach)).toEqual(["negative multi", "positive multi"]);
+  });
+
+  it("receipt_ledger_contra_total: two accounts each within a cent, totalling one cent off, agree; two cents off mismatch", async () => {
+    // Input: the contra total's offset; account 1210 carries ±1 cent, 1211 the rest (0 or ±1).
+    const reach = await assertConstantBoundary("receipt_ledger_contra_total", edgeProbes<ReceiptLedger>("contra total cents", STEPS,
+      (module, cents) => decide(module, 0, [[1210, 5, Math.sign(cents)], [1211, 5, cents - Math.sign(cents)]]), "multi"));
+    expect(pairs(reach)).toEqual(["negative multi", "positive multi"]);
+  });
+});
+
+// Production defects the EV3 probes revealed. Reported, not fixed (no production change in this
+// work): each test pins today's behaviour so a fix shows up as a deliberate test change.
+describe("EV3 reported defects (float comparisons at an inclusive bound)", () => {
+  it("DEFECT EV3-ECB-EDGE: a rate exactly 0.5 % off the ECB rate deviates, although the bound is inclusive (<=)", async () => {
+    const real = await import("../fx/invoice-rate-check.js");
+    // |1.25625 − 1.25| / 1.25 evaluates to 0.005000000000000071 > 0.005.
+    expect(await ecbDecision(real, 1.25625)).toEqual({ status: "deviates" });
+    expect(await ecbDecision(real, 1.24375)).toEqual({ status: "deviates" });
+  });
+
+  it("DEFECT EV3-RECEIPT-LEDGER-CENT: a bank leg one cent off is a mismatch for many amounts, although the tolerance is EUR 0.01", async () => {
+    const real = await import("../banking/receipt-ledger-check.js");
+    const check = (amount: number, posted: number) => real.checkReceiptLedger({
+      tx: { id: 4001, accounts_id: 1020, accounts_dimensions_id: 500, status: "CONFIRMED", type: "D", clients_id: 7, amount, cl_currencies_id: "EUR", date: "2026-09-10" } as Transaction,
+      expectedBankDirection: "D",
+      invoices: [{ gross_price: amount, sale_invoice_type: "INVOICE", table: "sale_invoices", id: 77, clients_id: 7, ledger_accounts_id: 1210, amount }],
+      journals: [{ id: 1, clients_id: 7, operation_type: "TRANSACTION", operations_id: 4001, registered: true, is_deleted: false, cl_currencies_id: "EUR", postings: [
+        { accounts_id: 1020, accounts_dimensions_id: 500, type: "D", amount: posted }, { accounts_id: 1210, type: "C", amount },
+      ] } as never],
+    }).ok;
+    // |100.01 − 100| evaluates to 0.010000000000005116 > 0.01; at EUR 10.00 the same cent is within tolerance.
+    expect(check(100, 100.01)).toBe(false);
+    expect(check(100, 99.99)).toBe(false);
+    expect(check(10, 10.01)).toBe(true);
+  });
+});

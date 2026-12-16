@@ -488,6 +488,38 @@ export const CONSTANT_BOUNDARIES = {
     scope: "A1 looks only at values above the gross (one-sided); one extra value, no candidate group",
     harness: "scenario/threshold-probes-money.test.ts",
   },
+  unconfirmed_small_expense: {
+    module: "tools/analyze-unconfirmed.ts", constant: "MAX_EXPENSE_AMOUNT", value: 50, unit: "eur", inputStep: 1,
+    site: "absAmount <= MAX_EXPENSE_AMOUNT",
+    decision: "analyze_unconfirmed_transactions: an outgoing bank row of at most EUR 50 whose description is a known fee pattern is suggested as confirm_expense, a larger one is not",
+    sides: ["positive"], groups: ["single"],
+    scope: "a cap on one row's magnitude (|amount|): the input is the outgoing amount, positive; each row is suggested alone",
+    harness: "tools/analyze-unconfirmed.test.ts",
+  },
+  receipt_ledger_bank_leg: {
+    module: "banking/receipt-ledger-check.ts", constant: "RECEIPT_LEDGER_AMOUNT_TOLERANCE", value: 0.01, unit: "eur", inputStep: 1,
+    site: "Math.abs(bankTotal - expected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE",
+    decision: "receipt ledger check: the registration journal's bank leg must post the transaction's EUR amount within EUR 0.01, else ledger_posting_mismatch (checkReceiptLedger)",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "one transaction's one bank leg: there is no candidate group",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  receipt_ledger_per_account: {
+    module: "banking/receipt-ledger-check.ts", constant: "RECEIPT_LEDGER_AMOUNT_TOLERANCE", value: 0.01, unit: "eur", inputStep: 1,
+    site: "-expectedAmount)<=RECEIPT_LEDGER_AMOUNT_TOLERANCE",
+    decision: "receipt ledger check: each receivable/payable account must carry its own invoices' amounts within EUR 0.01, even when the contra total agrees, else ledger_posting_mismatch",
+    sides: ["negative", "positive"], groups: ["multi"],
+    scope: "the per-account bound only differs from the contra total with several invoice accounts (two accounts off in opposite directions), so only that group is probed",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  receipt_ledger_contra_total: {
+    module: "banking/receipt-ledger-check.ts", constant: "RECEIPT_LEDGER_AMOUNT_TOLERANCE", value: 0.01, unit: "eur", inputStep: 1,
+    site: "Math.abs(contraTotal - contraExpected) > RECEIPT_LEDGER_AMOUNT_TOLERANCE",
+    decision: "receipt ledger check: the contra leg must post the linked invoices' total within EUR 0.01, else ledger_posting_mismatch",
+    sides: ["negative", "positive"], groups: ["multi"],
+    scope: "with one invoice account the per-account bound is the same comparison; the total is probed with two accounts each a cent off in the same direction",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
 } as const satisfies Record<string, ConstantBoundary>;
 
 export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;
@@ -551,13 +583,12 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD: "ocr_followon", LOW_OCR_CONFIDENCE_THRESHOLD: "ocr_followon",
   SAME_ROW_Y_TOLERANCE: "ocr_followon", SUPPLIER_NAME_COLUMN_X_WINDOW: "ocr_followon", SUPPLIER_NAME_REGION_Y_ABOVE_WINDOW: "ocr_followon",
   SUPPLIER_NAME_REGION_Y_WINDOW: "ocr_followon",
-  // unprobed (18)
+  // unprobed (16)
   AMOUNT_TRIO_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed", EXACT_MATCH_THRESHOLD: "unprobed",
-  IDENTITY_PREFIX_MIN_LENGTH: "unprobed", MAX_EXPENSE_AMOUNT: "unprobed", MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed",
-  MAX_SUBTOKEN_JOIN: "unprobed", MAX_TOKEN_JOIN: "unprobed", MIN_CONSISTENT: "unprobed", MIN_STREAK: "unprobed",
-  ONE_SIDED_MIN_CONFIDENCE: "unprobed", POSSIBLE_MATCH_THRESHOLD: "unprobed", RECEIPT_LEDGER_AMOUNT_TOLERANCE: "unprobed",
-  REFERENCE_MIN_DIGITS: "unprobed", SPLIT_SUGGESTION_CONFIDENCE: "unprobed", SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed",
-  SUPPLIER_HISTORY_MIN_INVOICES: "unprobed", SUPPLIER_HISTORY_MIN_SHARE: "unprobed",
+  IDENTITY_PREFIX_MIN_LENGTH: "unprobed", MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed", MAX_SUBTOKEN_JOIN: "unprobed",
+  MAX_TOKEN_JOIN: "unprobed", MIN_CONSISTENT: "unprobed", MIN_STREAK: "unprobed", ONE_SIDED_MIN_CONFIDENCE: "unprobed",
+  POSSIBLE_MATCH_THRESHOLD: "unprobed", REFERENCE_MIN_DIGITS: "unprobed", SPLIT_SUGGESTION_CONFIDENCE: "unprobed",
+  SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed", SUPPLIER_HISTORY_MIN_INVOICES: "unprobed", SUPPLIER_HISTORY_MIN_SHARE: "unprobed",
 };
 
 
