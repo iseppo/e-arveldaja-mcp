@@ -395,12 +395,15 @@ const TRADE_VALUATION = { cost_basis: z.number().optional(), gain_loss: z.number
 export const lightyearTradeRowSchema = z.union([
   z.strictObject({ ...ROW_BASE, status: z.literal("would_create"), ...TRADE_VALUATION, pool: tradeResultPoolSchema.optional(), fx_result: FX_RESULT.optional(),
     cost_basis_detail: orderCostBasisSchema.optional() }),
-  z.strictObject({ ...ROW_BASE, status: z.literal("would_record"), pool: tradeResultPoolSchema.extend({ kind: z.literal("conversion_out") }) }),
+  // src/lightyear/trade-projection.ts:449,477-481: a conversion's base row has ticker "", and its pool names the conversion
+  // and the relief only (no ECB comparison, which the sell and buy branches add).
+  z.strictObject({ ...ROW_BASE, ticker: z.literal(""), status: z.literal("would_record"),
+    pool: tradeResultPoolSchema.omit({ pool_ecb_eur: true, ecb: true, fx_rate_text: true }).extend({ kind: z.literal("conversion_out"), conversion_reference: z.string(), relief_eur: z.number() }) }),
   z.strictObject({ ...ROW_BASE, status: z.literal("skipped"), skip_reason: z.string(), candidate_journal_ids: z.array(z.number()).optional(), ...TRADE_VALUATION }),
   z.strictObject({ ...ROW_BASE, status: z.literal("duplicate"), journal_id: z.number(), skip_reason: z.string(), ...TRADE_VALUATION }),
 ]);
 /** The monthly inspection's one row: groupMonthlyBuys' resultRow marked duplicate of the existing monthly journal. */
-const monthlyInspectionRow = z.strictObject({ ...ROW_BASE, type: z.literal("Monthly"), status: z.literal("duplicate"), journal_id: z.number(), cost_basis: z.number() });
+const monthlyInspectionRow = z.strictObject({ ...ROW_BASE, ticker: z.literal(""), type: z.literal("Monthly"), status: z.literal("duplicate"), journal_id: z.number(), cost_basis: z.number() });
 /** src/tools/lightyear-investments.ts bookingFrequencyView. */
 const BOOKING_FREQUENCY = z.enum(["per_trade", "monthly"]);
 const bookingFrequencySchema = refined(z.strictObject({
@@ -437,10 +440,24 @@ const tradeRun = refined(omitPaths(lightyearTradesConcrete.extend({ plan_handle:
  * pending_duplicate_journal_ids that id alone when it is unregistered (no pending snapshots: the inspection does
  * not load them). Its duplicate count is the duplicate rows plus the listed refs.
  */
-const MONTHLY_INSPECTION_ABSENT = ["plan_handle", "pending_duplicate_journals", "blocked_journal_ids", "blocked_journals"];
-const inspectionBase = omitPaths(lightyearTradesConcrete, [...LIGHTYEAR_EXECUTE_ONLY, ...MONTHLY_INSPECTION_ABSENT, "mixed_summary.journal_id",
-  "monthly_register.months[].events[].confirmation_blocked"]);
+const MONTHLY_INSPECTION_ABSENT = ["plan_handle", "pending_duplicate_journals", "blocked_journal_ids", "blocked_journals",
+  // renderTradesPayload gets no register and no reportingMethod (src/tools/lightyear-investments.ts `built.inspection`);
+  // monthly_eur_buys refuses reporting_method, cost_basis (it needs reporting_method), mcp_activity, monthly_register and
+  // skip_tickers (lightyear-investments.ts argument checks), so no cost basis, MCP hold or suppressed skip; monthlySummary
+  // (src/lightyear/monthly-buys.ts) admits EUR buys only, so no USD pool opening decision and no mixed summary.
+  "reporting_method", "cost_basis", "monthly_register", "mixed_summary", "mcp_held", "needs_decision", "suppressed_warnings",
+  // The inspection returns before releaseDeletedTradeClaims (the only warning an EUR-buys month can get), and monthlySummary
+  // refuses the rows behind every other warning (non-buys, foreign currency, conversions): no warnings.
+  "warnings"];
+const inspectionBase = omitPaths(lightyearTradesConcrete, [...LIGHTYEAR_EXECUTE_ONLY, ...MONTHLY_INSPECTION_ABSENT]);
 const monthlyInspection = refined(inspectionBase.extend({
+  // groupMonthlyBuys (src/lightyear/monthly-buys.ts) refuses a projection with duplicates: the list is always empty.
+  duplicate_refs: z.array(z.never()),
+  // renderTradesPayload without reportingMethod: the monthly policy's capitalized fees (no FX conversion fee), else expensed.
+  fee_policy: z.union([
+    z.strictObject({ trade_fee: z.literal("expensed"), fx_conversion_fee: z.literal("expensed"), account: z.number(), cost_basis: z.literal("fee_exclusive") }),
+    z.strictObject({ trade_fee: z.literal("capitalized"), fx_conversion_fee: z.literal("not_applicable"), account: z.number(), cost_basis: z.literal("fee_inclusive") }),
+  ]),
   results: z.array(monthlyInspectionRow),
   monthly_summary: lightyearTradesConcrete.shape.monthly_summary.unwrap().extend({ journal_id: z.number() }),
   created: z.literal(0),
@@ -488,21 +505,38 @@ const lightyearDistributionsConcrete = lightyearDistributionsPayloadSchema.exten
 type DistributionsFull = z.infer<typeof lightyearDistributionsConcrete>;
 const reviewCount = (payload: DistributionsFull) =>
   equalCount("review_required", payload.review_required, payload.results.filter(row => row.status === "manual_review").length, ["review_required"]);
+/**
+ * src/tools/lightyear-investments.ts previewConfirmationFields: every plan-issuing distributions dry run ends its note
+ * with this instruction, and zeroBookableResponse never gives it. The variants share every other field (a run whose rows
+ * are all booked lists none of them), so the note is what tells a no-plan answer given a handle from a plan answer.
+ */
+const DISTRIBUTION_PLAN_NOTE = "Set dry_run=false and pass the plan_handle from this reviewed dry run to create journal entries. The plan handle is not approval — review the plan first.";
+const planNote = (issued: boolean) => (payload: { note?: string }): Issue[] =>
+  (payload.note?.endsWith(DISTRIBUTION_PLAN_NOTE) ?? false) === issued ? []
+    : [{ message: issued ? "a plan-issuing answer lacks the plan instruction in its note" : "a no-plan answer carries the plan instruction", path: ["note"] }];
 /** Variant `distribution_run` (renderDistributionsPayload after planStore.issue): always a plan handle. */
-const distributionRun = refined(omitPaths(lightyearDistributionsConcrete.extend({ plan_handle: PLAN_HANDLE }), LIGHTYEAR_EXECUTE_ONLY), reviewCount);
+const distributionRun = refined(omitPaths(lightyearDistributionsConcrete.extend({ plan_handle: PLAN_HANDLE }), LIGHTYEAR_EXECUTE_ONLY),
+  payload => [...reviewCount(payload), ...planNote(true)(payload)]);
 /**
  * Variant `zero_bookable` (zeroBookableResponse, DRY_RUN): no bookable row, so no plan and nothing to create;
  * every listed row is a review row. Its pending drafts come from loadPendingDuplicateJournals with includeAll, so a
  * listed (unblocked) draft may carry snapshot_mismatch or postings_unavailable; draftConfirmationFields gets no
  * created row, so no confirm list, no next_actions and no approved date on a blocked journal.
  */
-const zeroBookable = refined(omitPaths(lightyearDistributionsConcrete.extend({ bookable_distributions: z.literal(0), new_entries: z.literal(0) }),
+const zeroBookable = refined(omitPaths(lightyearDistributionsConcrete.extend({ bookable_distributions: z.literal(0), new_entries: z.literal(0),
+  // Every row is distributionManualResult (src/lightyear/distribution-projection.ts): manual_review only. A row is here
+  // because extraction left it unbookable, and src/lightyear/distribution-extraction.ts sets fx_provenance only after every
+  // check a bookable row passes (or nulls it with the review reason), and the EUR amounts likewise: no provenance, no
+  // fx_rate_text, no EUR amount.
+  results: z.array(lightyearDistributionRowSchema.options[1].omit({ fx_rate_text: true })
+    .extend({ fx_provenance: z.null(), gross_eur: z.null(), tax_eur: z.null(), fee_eur: z.null(), net_eur: z.null() })) }),
   ["execution_report", "unconfirmed_journal_ids", "next_actions", "blocked_journals[].approved_effective_date", "usd_pool_notes", "plan_handle",
     // A blocked draft moves to blocked_journals, and these come only with confirmation_blocked (loadPendingDuplicateJournals).
     ...["confirmation_blocked", "recorded_journal_id", "history_guidance"].map(key => `pending_duplicate_journals[].${key}`)]),
 (payload: DistributionsFull) => [
   ...reviewCount(payload),
   ...payload.results.every(row => row.status === "manual_review") ? [] : [{ message: "a zero-bookable answer lists a bookable row", path: ["results"] }],
+  ...planNote(false)(payload),
 ]);
 const distributionsInner = z.union([distributionRun, zeroBookable]);
 

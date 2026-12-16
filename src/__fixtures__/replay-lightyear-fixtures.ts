@@ -104,6 +104,15 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
         lots: [{ isin: "DE0007164600", reference: "OR-OPEN", acquired_on: "2026-01-12", quantity: "1", carrying_cents: 3000 }] } },
       withBrokerDimension));
 
+    // A USD→EUR conversion with no fee and no FX: no journal, the pool relief recorded on its evidence (would_record,
+    // src/lightyear/trade-projection.ts conversionPlannedRows); cf. src/tools/lightyear-pool-conversions.test.ts example 5.
+    const journalFreeFile = statementFile(folder, "2026-01-01_2026-01-31", [
+      row("13/01/2026 10:00:00", "CN-TESTQ4C5", "", "", "Conversion", "0", "USD", "0", "-0.37", String(0.31 / 0.37), "0", "-0.37", "0"),
+      row("13/01/2026 10:00:00", "CN-TESTQ4C5", "", "", "Conversion", "0", "EUR", "0", "0.31", String(0.37 / 0.31), "0", "0.31", "0"),
+    ]);
+    trades("journal-free USD conversion", await dryRun("book_lightyear_trades", { ...TRADE_ACCOUNTS, file_path: journalFreeFile },
+      { pool: [poolOpening(37, 31, "1.1935", "2025-12-31")] }));
+
     // One monthly journal of EUR buys, after a mid-year switch from per-trade journals (broker dimension).
     const monthlyFile = statementFile(folder, "2024-07-01_2024-07-31", [
       row("10/07/2024 11:15:16", "OR-JULY", "AMD", "US0079031078", "Buy", "1", "EUR", "25", "25.50", "", "0.50", "25", "0"),
@@ -201,6 +210,15 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     const inspected = setupPoolTool<unknown>("book_lightyear_trades", { ...TRADE_ACCOUNTS, lightyear_account: "TESTACCT1", file_path: inspectedFile }, {});
     await inspected.book(inspectedArgs);
     trades("monthly journal inspection", decodeAnswer((await inspected.run({ ...inspectedArgs, dry_run: true })).result));
+    // The other inspection shape: fair value (fees expensed), after a transition from per-trade journals, on a broker
+    // dimension, with the monthly frequency recorded for the account.
+    freshRules();
+    saveLightyearBookingFrequency({ lightyear_account: "TESTACCT1", frequency: "monthly", effective_from: "2024-01-01" });
+    const fairValueArgs = { monthly_eur_buys: { month: "2024-02", reporting_method: "efs_fair_value", complete_statement_confirmed: true, listed_equities_confirmed: true,
+      transition: { through: "2024-01-31", reconciliation_id: "LY-202401", balances_and_fees_reconciled: true } }, broker_dimension_id: 77 };
+    const fairValue = withBrokerDimension(setupPoolTool<unknown>("book_lightyear_trades", { ...TRADE_ACCOUNTS, lightyear_account: "TESTACCT1", file_path: inspectedFile }, {}));
+    await fairValue.book(fairValueArgs);
+    trades("monthly journal inspection, fair value after a transition", decodeAnswer((await fairValue.run({ ...fairValueArgs, dry_run: true })).result));
 
     // A USD sale kept in the pool, matched to its capital-gains row (Lightyear's own gain beside the ECB-valued one).
     const gainsFile = join(folder, "CapitalGainsStatement-TESTACCT1-2026.csv");
@@ -244,6 +262,21 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       }));
       trades("register: a CSV trade booked from MCP activity", decodeAnswer((await crossSource.run({
         file_path: csvTwin, monthly_register: true, reporting_method: "efs_fair_value", dry_run: true })).result));
+      // A CSV sale valued from Lightyear's capital-gains file beside a same-day broker journal of the same sale booked from
+      // another source: the cross-source duplicate, and the hold when the broker cash differs (both keep the sale's valuation,
+      // src/lightyear/cross-source.ts applyCrossSourceOutcome).
+      const saleFile = statementFile(folder, "2026-03-01_2026-03-19", [
+        row("11/03/2026 10:00:00", "OR-CSVSALE", "SAP", EUR_ASSET.isin, "Sell", "1", "EUR", "120", "120", "0", "1", "119", "0")]);
+      const gainsFile = join(folder, "CapitalGainsStatement-TESTACCT1-2026.csv");
+      writeFileSync(gainsFile, "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)\n"
+        + ["11/03/2026 10:00:00", "SAP", "SAP", EUR_ASSET.isin, "Germany", "equity", "1", "1", "90", "120", "29.99"].map(value => `"${value}"`).join(",") + "\n");
+      const otherSourceSale = (id: number, amount: number): Journal => ({ id, document_number: `LY:OR-MCP-SALE${id}`, effective_date: "2026-03-11",
+        title: "Lightyear Sell: 1.000000 SAP", registered: true, is_deleted: false,
+        postings: [{ accounts_id: 1120, type: "D", amount }, { accounts_id: 1550, type: "C", amount: 90 }, { accounts_id: 8330, type: "C", amount: amount - 90 }] });
+      for (const [label, journal] of [["cross-source duplicate", otherSourceSale(91, 119)], ["cross-source hold", otherSourceSale(92, 118.5)]] as const) {
+        trades(`CSV sale with its capital gains, ${label}`, await dryRun("book_lightyear_trades", { ...TRADE_ACCOUNTS, lightyear_account: "TESTACCT1", file_path: saleFile },
+          { journals: [journal] }, { capital_gains_file: gainsFile }));
+      }
       trades("MCP mixed month", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
         mcp_activity: mcpActivity([mcpOrder("2026-02-10T10:00:00Z", "BUY", 100, 1)], { month: "2026-02" }), reporting_method: "efs_micro_abridged_cost",
         monthly_mixed: { ...signoff, month: "2026-02" }, cost_basis: { ...signoff, method: "fifo", as_of: "2026-01-31", lots: [] } }));
@@ -268,6 +301,8 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       return id === 9002 ? { ...journal, postings: journal.postings!.map(p => ({ ...p, cl_currencies_id: "EUR", base_amount: p.amount })) } : journal;
     });
     distributions("rerun: earlier drafts pending", decodeAnswer((await income.run({ ...incomeArgs, dry_run: true })).result));
+    const unvaluedArgs = { broker_dimension_id: 77, file_path: statementFile(folder, "2026-09-01_2026-10-30", distributionRows), dry_run: true };
+    distributions("rerun unvalued: earlier drafts pending", decodeAnswer((await income.run(unvaluedArgs)).result));
     income.api.journals.get.mockImplementation(async (id: number) => {
       const journal = await listed(id);
       if (id === 9001) return { ...journal, postings: [] };
@@ -276,8 +311,13 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     const logged = income.store.records.find(record => record.record === "event" && record.ref === "DD-TESTNVDA01")!;
     income.store.upsert([{ ...logged, state: "intent" } as typeof logged]);
     distributions("rerun: earlier drafts held", decodeAnswer((await income.run({ ...incomeArgs, dry_run: true })).result));
+    // The same held drafts when the USD rows are not valued (no ECB source, the EUR row left out): nothing bookable, so the
+    // zero-bookable answer lists them, blocked with their history guidance and recorded journal (likewise pending above and
+    // registered since listing below).
+    distributions("rerun unvalued: earlier drafts held", decodeAnswer((await income.run(unvaluedArgs)).result));
     income.api.journals.get.mockImplementation(async (id: number) => ({ ...await listed(id), registered: true }));
     distributions("rerun: drafts registered since listing", decodeAnswer((await income.run({ ...incomeArgs, dry_run: true })).result));
+    distributions("rerun unvalued: drafts registered since listing", decodeAnswer((await income.run(unvaluedArgs)).result));
     // Journals that claim the statement references but do not agree: every row to review, with warnings.
     const conflictFile = statementFile(folder, "2026-09-01_2026-10-30", incomeRows);
     distributions("conflicting earlier journals", await dryRun("book_lightyear_distributions", { ...DISTRIBUTION_ACCOUNTS, file_path: conflictFile },
@@ -309,6 +349,45 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     const claimedDetail = claimed.api.journals.get.getMockImplementation()!;
     claimed.api.journals.get.mockImplementation(async (id: number) => ({ ...await claimedDetail(id), ...id === 701 ? { registered: true } : {} }));
     distributions("no bookable row, earlier drafts listed", decodeAnswer((await claimed.run({ dry_run: true })).result));
+    // Review rows of both valuations: a statement-converted USD dividend and an ECB-valued one, each claimed by earlier
+    // drafts of its reference dated on another day (reference_journal_date_mismatch), so nothing is bookable. The drafts
+    // are listed blocked (their date is not the statement's): one with its title and postings, one registered since
+    // listing, one without postings.
+    const reviewFile = statementFile(folder, "2026-10-01_2026-10-31", [
+      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "USD", "0", "-85.00", "0.9", "0", "-85.00", "0"),
+      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "EUR", "0", "76.50", "1.111111111111", "0", "76.50", "0"),
+      row("02/10/2026 09:00:00", "DD-TESTCONV01", "USCO", "US0000000001", "Dividend", "0", "USD", "0", "100.00", "0", "0", "85.00", "15.00"),
+      distributionRows[1]!,
+    ]);
+    const lateDrafts: Journal[] = [
+      { ...draft(711, "DD-TESTCONV01", "2026-10-05", [{ accounts_id: 1120, accounts_dimensions_id: 77, type: "D", amount: 76.5, cl_currencies_id: "EUR", base_amount: 76.5 },
+        { accounts_id: 8330, type: "C", amount: 76.5, cl_currencies_id: "EUR", base_amount: 76.5 }]), title: "Lightyear dividend USCO" },
+      draft(712, "DD-TESTNVDA01", "2026-10-06", []),
+      draft(713, "DD-TESTNVDA01", "2026-10-07", []),
+    ];
+    freshRules();
+    const late = setupPoolTool<unknown>("book_lightyear_distributions", { ...DISTRIBUTION_ACCOUNTS, file_path: reviewFile }, { journals: lateDrafts });
+    const lateDetail = late.api.journals.get.getMockImplementation()!;
+    late.api.journals.get.mockImplementation(async (id: number) => ({ ...await lateDetail(id), ...id === 712 ? { registered: true } : {} }));
+    distributions("review rows of both valuations, late drafts blocked", decodeAnswer((await late.run({ fx_source: "ecb", dry_run: true })).result));
+    // The same review rows beside a bookable EUR dividend: the plan-issuing answer with a statement-converted review row.
+    const reviewWithBookable = statementFile(folder, "2026-10-01_2026-10-31", [
+      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "USD", "0", "-85.00", "0.9", "0", "-85.00", "0"),
+      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "EUR", "0", "76.50", "1.111111111111", "0", "76.50", "0"),
+      row("02/10/2026 09:00:00", "DD-TESTCONV01", "USCO", "US0000000001", "Dividend", "0", "USD", "0", "100.00", "0", "0", "85.00", "15.00"),
+      row("03/10/2026 10:00:00", "DD-TESTEUR02", "SAP", "DE0007164600", "Dividend", "0", "EUR", "0", "5", "", "0", "5", "0"),
+    ]);
+    distributions("statement-converted review row beside a bookable dividend", await dryRun("book_lightyear_distributions",
+      { ...DISTRIBUTION_ACCOUNTS, file_path: reviewWithBookable }, { journals: [lateDrafts[0]!] }, { fx_source: "ecb" }));
+    // Nothing bookable with review rows: an unvalued USD dividend claimed by a journal of another day (its candidate) and
+    // an EUR dividend whose net and tax do not add up to its gross.
+    const unbookableFile = statementFile(folder, "2026-10-01_2026-10-31", [
+      distributionRows[1]!,
+      row("04/10/2026 10:00:00", "DD-TESTZERO1", "SAP", "DE0007164600", "Dividend", "0", "EUR", "0", "5", "", "0", "4", "0.5"),
+    ]);
+    distributions("no bookable row, review rows with a candidate journal", await dryRun("book_lightyear_distributions",
+      { ...DISTRIBUTION_ACCOUNTS, file_path: unbookableFile }, { journals: [{ id: 731, document_number: "LY:DD-TESTNVDA01", effective_date: "2026-10-03",
+        registered: true, is_deleted: false, postings: [{ accounts_id: 1120, type: "D", amount: 1.16 }, { accounts_id: 8330, type: "C", amount: 1.16 }] }] }));
     const eurIncomeFile = statementFile(folder, "2024-02-01_2024-02-29", [
       row("15/02/2024 10:00:00", "DD-ONE", "AMD", "US0079031078", "Dividend", "0", "EUR", "0", "10", "", "0", "10", "0"),
     ]);

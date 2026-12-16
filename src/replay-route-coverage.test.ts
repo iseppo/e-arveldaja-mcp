@@ -9,12 +9,13 @@
  */
 import { readFileSync } from "node:fs";
 import { beforeAll, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { lightyearFixtures } from "./__fixtures__/replay-lightyear-fixtures.js";
 import { presenterFixtures, toolRunFixtures, type RouteFixture } from "./__fixtures__/replay-route-fixtures.js";
 import { ROUTE_IDS, ROUTES, validateRoute } from "../scripts/replay/routes.js";
-import { unreachedLeaves } from "../scripts/replay/coverage.js";
+import { coverageRequirements, unreachedLeaves } from "../scripts/replay/coverage.js";
 import { OPEN_RECORDS } from "../scripts/replay/open-records.js";
-import { schemaNodes } from "../scripts/replay/schema-walk.js";
+import { elementOf, nodeKind, recordValueOf, schemaNodes, shapeOf, tupleItemsOf, unionMembers } from "../scripts/replay/schema-walk.js";
 
 let toolRuns: RouteFixture[] = [];
 let fixtures: RouteFixture[] = [];
@@ -39,6 +40,56 @@ describe("replay route fixtures", () => {
 
   it.each(ROUTE_IDS)("%s: every leaf, optional key and union branch is reached", id => {
     expect(unreachedLeaves(ROUTES[id].schema, fixtures.filter(fixture => fixture.route === id).map(fixture => fixture.payload))).toEqual([]);
+  });
+});
+
+/** Union sites of a schema (one per path within its enclosing branches), each with its branch count: a walk apart from coverage.ts. */
+function unionSites(schema: z.ZodType): number[] {
+  const out: number[] = [];
+  const visit = (current: z.ZodType, depth: number): void => {
+    if (depth > 40) return;
+    const members = unionMembers(current).filter(member => nodeKind(member) !== "never");
+    if (members.length > 1) out.push(members.length);
+    for (const member of members) {
+      const kind = nodeKind(member);
+      const children = kind === "object" ? Object.values(shapeOf(member)) : kind === "array" ? [elementOf(member)] : kind === "record" ? [recordValueOf(member)]
+        : kind === "tuple" ? tupleItemsOf(member) : [];
+      for (const child of children) {
+        // An array of `never` is a slot the route never fills: no requirement inside it.
+        if (unionMembers(child).every(item => nodeKind(item) === "never" || (nodeKind(item) === "array" && unionMembers(elementOf(item)).every(inner => nodeKind(inner) === "never")))) continue;
+        visit(child, depth + 1);
+      }
+    }
+  };
+  visit(schema, 0);
+  return out;
+}
+
+describe("coverage walker keys requirements by enclosing branch", () => {
+  const row = (kind: string) => z.strictObject({ kind: z.literal(kind), amount: z.number() });
+  const twoBranch = z.union([
+    z.strictObject({ variant: z.literal("a"), rows: z.array(z.union([row("x"), row("y")])) }),
+    z.strictObject({ variant: z.literal("b"), rows: z.array(row("y")) }),
+  ]);
+
+  it("a union whose branches share a path with another variant's schema: reaching one branch fails", () => {
+    const answers = [{ variant: "a", rows: [{ kind: "x", amount: 1 }] }, { variant: "b", rows: [{ kind: "y", amount: 1 }] }];
+    expect(unreachedLeaves(twoBranch, answers)).toEqual([
+      "leaf unreached: rows[]#1 @ #0",
+      "leaf unreached: rows[].kind @ #0 > rows[]#1",
+      "leaf unreached: rows[].amount @ #0 > rows[]#1",
+    ]);
+    expect(unreachedLeaves(twoBranch, [...answers, { variant: "a", rows: [{ kind: "y", amount: 2 }] }])).toEqual([]);
+  });
+
+  it("a leaf reached in one variant does not cover the same path in another", () => {
+    const schema = z.union([z.strictObject({ variant: z.literal("a"), note: z.string().optional() }), z.strictObject({ variant: z.literal("b"), note: z.string().optional() })]);
+    expect(unreachedLeaves(schema, [{ variant: "a", note: "n" }, { variant: "b" }])).toEqual(["leaf unreached: note @ #1"]);
+  });
+
+  it.each(ROUTE_IDS)("%s: no two branches collapse into one requirement", id => {
+    const branchRequirements = coverageRequirements(ROUTES[id].schema).filter(requirement => /^[^@]*#\d+( @ |$)/.test(requirement));
+    expect(branchRequirements.length).toBe(unionSites(ROUTES[id].schema).reduce((sum, count) => sum + count, 0));
   });
 });
 

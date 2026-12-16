@@ -72,7 +72,8 @@ function camtData(skipped: CamtSkippedRow[]): CamtImportRenderData {
     eligibleEntries: skipped.length,
     filteredOut: 0,
   };
-  return { projection, results: [], possibleDuplicates: [], createdCount: 0, errorCount: 0, workflowArgs: {}, planHandle: "PLAN" };
+  // No descriptors, so no plan (src/camt/operations.ts issues one only with rows to create).
+  return { projection, results: [], possibleDuplicates: [], createdCount: 0, errorCount: 0, workflowArgs: {}, planHandle: undefined };
 }
 
 const duplicateOf = (id: number): CamtSkippedRow => ({

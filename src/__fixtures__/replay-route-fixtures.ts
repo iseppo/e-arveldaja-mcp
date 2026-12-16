@@ -191,7 +191,7 @@ function camtRenderInputs(): Array<Parameters<typeof renderCamtImportPayload>[0]
     { date: "2026-03-04", amount: 20, duplicate_transaction_ids: [3002, 3003], reason: "split", allocation_unverified: true, bank_reference: "SYNTH-REF-4" },
     { date: "2026-03-05", amount: 30, duplicate_transaction_ids: [3004], reason: "unsplit", skip_code: CAMT_CLIENT_CODE_AMBIGUOUS, review_note: "Two clients share the code.",
       registry_code: "12345678", candidate_client_ids: [7, 8], bank_reference: "SYNTH-REF-5" },
-    { date: "2026-03-05", amount: 40, duplicate_transaction_ids: [], reason: "held", skip_code: CROSS_SOURCE_POSSIBLE_DUPLICATE, direction: "DBIT", counterparty: SUPPLIER.name,
+    { date: "2026-03-05", amount: 40, duplicate_transaction_ids: [3006], reason: "held", skip_code: CROSS_SOURCE_POSSIBLE_DUPLICATE, direction: "DBIT", counterparty: SUPPLIER.name,
       bank_reference: "SYNTH-REF-6", currency: "EUR" },
     { date: "2026-03-05", amount: 45, duplicate_transaction_ids: [], reason: "quiet", skip_code: CROSS_SOURCE_AMBIGUOUS, quiet_cross_source: true, journal_ids: [502] },
     { date: "2026-03-05", amount: 60, duplicate_transaction_ids: [], reason: "acknowledged", skip_code: CAMT_REVIEW_ACKNOWLEDGED, journal_ids: [503],
