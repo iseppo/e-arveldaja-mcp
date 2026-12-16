@@ -52,6 +52,8 @@ export interface FakeMutation {
   method: "POST" | "PATCH" | "DELETE";
   path: string;
   body?: unknown;
+  /** The id a successful create answered with (the scenario movement check maps writes through it). */
+  created_id?: number;
 }
 
 interface StoredTransaction extends Row {
@@ -76,6 +78,8 @@ export class FakeRikLedger {
   readonly dimensions: AccountDimension[];
   readonly accounts: Account[];
   readonly mutations: FakeMutation[] = [];
+  /** Journals and bank rows a test seeded (no mutation is recorded for them), in seeding order. */
+  readonly seeded: { journals: number[]; rows: number[] } = { journals: [], rows: [] };
   readonly companyName: string;
   readonly companyClientId: number;
   private nextTransactionId = 1001;
@@ -149,6 +153,7 @@ export class FakeRikLedger {
   /** A hand-made, registered GENERAL journal (as entered in the e-arveldaja UI). */
   seedManualJournal(input: { date: string; postings: Array<{ accounts_id: number; accounts_dimensions_id?: number | null; type: "D" | "C"; amount: number }>; title?: string; document_number?: string | null }): number {
     const id = this.nextJournalId++;
+    this.seeded.journals.push(id);
     this.journals.set(id, {
       id, number: id, title: input.title ?? "Manual transfer", effective_date: input.date, registered: true, is_deleted: false,
       operation_type: "GENERAL", document_number: input.document_number ?? null, cl_currencies_id: "EUR", clients_id: null,
@@ -168,6 +173,7 @@ export class FakeRikLedger {
       cl_currencies_id: "EUR", date: input.date, description: input.description ?? "Oma kontode vaheline ülekanne", clients_id: this.companyClientId,
     }) as { created_object_id: number };
     const id = created.created_object_id;
+    this.seeded.rows.push(id);
     this.register(id, [{
       related_table: "accounts", related_id: this.accountOf(input.counterDimensionId), related_sub_id: input.counterDimensionId, amount: Math.abs(input.amount),
     }], `/transactions/${id}/register`);
@@ -269,7 +275,15 @@ export class FakeRikLedger {
 
   private async write(method: "POST" | "PATCH" | "DELETE", rawPath: string, body: unknown): Promise<unknown> {
     const path = rawPath.split("?")[0]!;
-    this.mutations.push({ method, path, ...(body !== undefined ? { body: structuredClone(body) } : {}) });
+    const mutation: FakeMutation = { method, path, ...(body !== undefined ? { body: structuredClone(body) } : {}) };
+    this.mutations.push(mutation);
+    const result = await this.applyWrite(method, path, body);
+    const created = (result as { created_object_id?: unknown } | undefined)?.created_object_id;
+    if (typeof created === "number") mutation.created_id = created;
+    return result;
+  }
+
+  private async applyWrite(method: "POST" | "PATCH" | "DELETE", path: string, body: unknown): Promise<unknown> {
     let match: RegExpExecArray | null;
     if (method === "POST" && path === "/transactions") return this.createTransaction(body as Row);
     if (method === "POST" && path === "/clients") {

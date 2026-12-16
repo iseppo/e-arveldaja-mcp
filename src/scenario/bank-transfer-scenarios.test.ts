@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
+import { booked, deletedMirror, draft, MovementGolden } from "../__fixtures__/scenario-movements.js";
 import { addDays, COMPANY, createWorld, LHV_A, LHV_B, WISE, type Leg, type LhvFormat, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -12,6 +13,17 @@ afterEach(() => {
   else process.env.EARVELDAJA_ALLOWED_PATHS = previousAllowed;
 });
 
+// Every scenario's per-movement outcome (writes and reported facts per leg),
+// stated before the runs; finish() compares it and runs the checker mutants.
+const golden = new MovementGolden(new URL("./bank-transfer-scenarios.movements.json", import.meta.url));
+afterAll(() => golden.flush());
+
+// Last-import decisions, as the tests declare them.
+const SKIPPED = ["skipped"];
+const duplicateOf = (leg: Leg) => (name: (leg: Leg) => string) => [`duplicate_transaction_ids tx:${name(leg)}`, "skipped"];
+const coveredByRegistrationOf = (leg: Leg, ...codes: string[]) => (name: (leg: Leg) => string) =>
+  [...codes, `journal_ids J:reg(tx:${name(leg)})`, "skipped"];
+
 let nextLegId = 1;
 function transfer(from: WorldBank, to: WorldBank, outDate: string, inDate: string, amount: number, options: { inFee?: number; outFee?: number } = {}): [Leg, Leg] {
   const out: Leg = { id: nextLegId++, bank: from, date: outDate, amount: -amount, ...(options.outFee ? { fee: options.outFee } : {}), counterparty: { name: COMPANY, iban: to.iban }, text: "Oma kontode vaheline ülekanne" };
@@ -22,7 +34,7 @@ function transfer(from: WorldBank, to: WorldBank, outDate: string, inDate: strin
 function newRun(label: string, banks: WorldBank[]) {
   const world = createWorld(banks);
   process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
-  return new ScenarioRun(world, label);
+  return new ScenarioRun(world, label, { golden });
 }
 
 const period = (legs: Leg[]) => {
@@ -112,6 +124,16 @@ describe("overlapping statement periods", () => {
     const t1 = transfer(LHV_A, WISE, "2026-01-19", "2026-01-20", 120);
     const t2 = transfer(LHV_A, WISE, "2026-01-21", "2026-01-21", 80);
     const t3 = transfer(WISE, LHV_A, "2026-01-22", "2026-01-23", 50);
+    // The Wise import confirms each Wise leg against LHV; the LHV rows of t1 and t2 stay drafts
+    // (reconcile names them), t3's LHV leg is covered by the Wise leg's registration.
+    run.declare(
+      [t1[0], [draft("own")], duplicateOf(t1[0])],
+      [t2[0], [draft("own")], duplicateOf(t2[0])],
+      [t1[1], [booked(LHV_A.dimensionId)], SKIPPED],
+      [t2[1], [booked(LHV_A.dimensionId)], SKIPPED],
+      [t3[0], [booked(LHV_A.dimensionId)], SKIPPED],
+      [t3[1], [], coveredByRegistrationOf(t3[0])],
+    );
     await run.importStatement(LHV_A, [t1[0], t2[0]], { from: "2026-01-19", to: "2026-01-21" });
     await run.importStatement(WISE, [t1[1], t2[1], t3[0]], { from: "2026-01-19", to: "2026-01-22" });
     await run.reconcile();
@@ -124,6 +146,12 @@ describe("overlapping statement periods", () => {
     const run = newRun("overlap mcp", [LHV_B, WISE]);
     const t1 = transfer(LHV_B, WISE, "2026-01-19", "2026-01-19", 70);
     const t2 = transfer(WISE, LHV_B, "2026-01-20", "2026-01-21", 30);
+    run.declare(
+      [t1[0], [draft("own")], duplicateOf(t1[0])],
+      [t1[1], [booked(LHV_B.dimensionId)], SKIPPED],
+      [t2[0], [booked(LHV_B.dimensionId)], SKIPPED],
+      [t2[1], [], coveredByRegistrationOf(t2[0])],
+    );
     await run.importStatement(LHV_B, [t1[0]], { from: "2026-01-19", to: "2026-01-20" }, "camt");
     await run.importStatement(WISE, [t1[1], t2[0]], { from: "2026-01-19", to: "2026-01-20" });
     await run.reconcile();
@@ -148,6 +176,7 @@ describe("the invariant check itself", () => {
       ],
     });
     run.checkLedger();
+    run.checkMovements();
     expect(run.violations).toEqual([
       expect.stringContaining("I1: lhvA: booked -500 EUR, true movements -250 EUR"),
       expect.stringContaining("I1: wise: booked 500 EUR, true movements 250 EUR"),
@@ -161,6 +190,7 @@ describe("the invariant check itself", () => {
     const created = run.world.ledger.liveTransactions()[0]!;
     await run.world.ledger.api.transactions.delete(created.id);
     await run.reimport(source);
+    run.checkMovements();
     expect(run.violations).toEqual([expect.stringContaining("I2: re-import of lhvA created 1 row(s)")]);
   });
 });
@@ -173,6 +203,12 @@ describe("a new same-amount transfer next to an already booked one", () => {
     const run = newRun("wise mon then mon+wed", [LHV_A, WISE]);
     const [monOut, monIn] = transfer(LHV_A, WISE, "2026-01-26", "2026-01-26", 400);
     const [wedOut, wedIn] = transfer(LHV_A, WISE, "2026-01-28", "2026-01-28", 400);
+    run.declare(
+      [monIn, [booked(LHV_A.dimensionId)], SKIPPED],
+      [wedIn, [booked(LHV_A.dimensionId)], SKIPPED],
+      [monOut, [], coveredByRegistrationOf(monIn)],
+      [wedOut, [], coveredByRegistrationOf(wedIn)],
+    );
     await run.importStatement(WISE, [monIn], period([monIn]));
     await run.importStatement(WISE, [monIn, wedIn], period([monIn, wedIn]));
     await run.importStatement(LHV_A, [monOut, wedOut], period([monOut, wedOut]));
@@ -184,6 +220,12 @@ describe("a new same-amount transfer next to an already booked one", () => {
     const run = newRun("wise mon then mon+tue", [LHV_A, WISE]);
     const [monOut, monIn] = transfer(LHV_A, WISE, "2026-01-26", "2026-01-26", 400);
     const [tueOut, tueIn] = transfer(LHV_A, WISE, "2026-01-27", "2026-01-27", 400);
+    run.declare(
+      [monIn, [booked(LHV_A.dimensionId)], SKIPPED],
+      [tueIn, [booked(LHV_A.dimensionId)], SKIPPED],
+      [monOut, [], coveredByRegistrationOf(monIn)],
+      [tueOut, [], coveredByRegistrationOf(tueIn)],
+    );
     await run.importStatement(WISE, [monIn], period([monIn]));
     await run.importStatement(WISE, [monIn, tueIn], period([monIn, tueIn]));
     await run.importStatement(LHV_A, [monOut, tueOut], period([monOut, tueOut]));
@@ -195,6 +237,13 @@ describe("a new same-amount transfer next to an already booked one", () => {
     const run = newRun("wise fri manual then new mon", [LHV_A, WISE]);
     const [friOut, friIn] = transfer(LHV_A, WISE, "2026-01-23", "2026-01-23", 400);
     const [monOut, monIn] = transfer(LHV_A, WISE, "2026-01-26", "2026-01-26", 400);
+    // Friday is covered by the hand journal (J:seed1) on both sides; Monday is held on both sides.
+    run.declare(
+      [friIn, [], ["existing_journal_id J:seed1", "record_id J:seed1", "skipped"]],
+      [monIn, [], ["candidate_journal_ids J:seed1", "required_acknowledgement_ids J:seed1", "skipped", "wise_transfer_journal_ambiguous"]],
+      [friOut, [], ["journal_ids J:seed1", "skipped"]],
+      [monOut, [], ["hold:camt_journal_conflict", "camt_journal_review", "journal_ids J:seed1", "skipped"]],
+    );
     run.world.ledger.seedManualJournal({ date: "2026-01-23", postings: [
       { accounts_id: 1020, accounts_dimensions_id: WISE.dimensionId, type: "D", amount: 400 },
       { accounts_id: 1020, accounts_dimensions_id: LHV_A.dimensionId, type: "C", amount: 400 },
@@ -210,6 +259,12 @@ describe("a new same-amount transfer next to an already booked one", () => {
     const run = newRun("camt tue after fri-mon pair", [LHV_B, LHV_A]);
     const [friOut, monIn] = transfer(LHV_B, LHV_A, "2026-01-23", "2026-01-26", 500);
     const [, tueIn] = transfer(LHV_B, LHV_A, "2026-01-27", "2026-01-27", 500);
+    // Friday confirmed against LHV A, the Monday CAMT mirror deleted; the new Tuesday row is held.
+    run.declare(
+      [friOut, [booked(LHV_A.dimensionId)], duplicateOf(friOut)],
+      [monIn, [deletedMirror("own")], coveredByRegistrationOf(friOut, "camt_journal_review", "hold:camt_journal_transfer_leg_review")],
+      [tueIn, [], coveredByRegistrationOf(friOut, "camt_journal_review", "hold:camt_journal_transfer_leg_review")],
+    );
     await run.importStatement(LHV_B, [friOut], period([friOut]), "lhv_mcp");
     await run.importStatement(LHV_A, [monIn], period([monIn]));
     await run.reconcile(); // pairs Fri → Mon, deletes the CAMT Monday mirror
@@ -222,6 +277,11 @@ describe("a new same-amount transfer next to an already booked one", () => {
     const run = newRun("camt fri-mon pair reimported twice then tue", [LHV_B, LHV_A]);
     const [friOut, monIn] = transfer(LHV_B, LHV_A, "2026-01-23", "2026-01-26", 500);
     const [, tueIn] = transfer(LHV_B, LHV_A, "2026-01-27", "2026-01-27", 500);
+    run.declare(
+      [friOut, [booked(LHV_A.dimensionId)], duplicateOf(friOut)],
+      [monIn, [deletedMirror("own")], coveredByRegistrationOf(friOut, "camt_journal_review", "hold:camt_journal_transfer_leg_review")],
+      [tueIn, [], coveredByRegistrationOf(friOut, "hold:camt_journal_conflict", "camt_journal_review")],
+    );
     await run.importStatement(LHV_B, [friOut], period([friOut]), "lhv_mcp");
     const camt = await run.importStatement(LHV_A, [monIn], period([monIn]));
     await run.reconcile(); // pairs Fri → Mon, deletes the CAMT Monday mirror
@@ -236,11 +296,68 @@ describe("a new same-amount transfer next to an already booked one", () => {
     const run = newRun("lhv_mcp mon pair then tue", [LHV_A, LHV_B]);
     const [monOut, monIn] = transfer(LHV_A, LHV_B, "2026-01-26", "2026-01-26", 500);
     const [tueOut, tueIn] = transfer(LHV_A, LHV_B, "2026-01-27", "2026-01-27", 500);
+    // Monday confirmed against LHV B, its LHV MCP mirror deleted; Tuesday held on both sides.
+    run.declare(
+      [monOut, [booked(LHV_B.dimensionId)], duplicateOf(monOut)],
+      [monIn, [deletedMirror()], coveredByRegistrationOf(monOut, "camt_held_row", "skip:cross_source_ambiguous")],
+      [tueOut, [], coveredByRegistrationOf(monOut, "hold:camt_journal_conflict", "camt_journal_review")],
+      [tueIn, [], coveredByRegistrationOf(monOut, "hold:camt_journal_conflict", "camt_journal_review")],
+    );
     await run.importStatement(LHV_A, [monOut], period([monOut]));
     await run.importStatement(LHV_B, [monIn], period([monIn]), "lhv_mcp");
     await run.reconcile(); // pairs Monday, deletes one mirror
     await run.importStatement(LHV_A, [tueOut], period([tueOut]));
     await run.importStatement(LHV_B, [monIn, tueIn], period([monIn, tueIn]), "lhv_mcp");
+    await run.finish();
+    expect(run.violations).toEqual([]);
+  });
+});
+
+// Evidence-checks plan S6: equal movements that only their payer or their
+// mirror tells apart. A swapped client or a deleted wrong mirror keeps every
+// balance right, so only the per-movement outcome can tell.
+describe("equal movements told apart only by payer or mirror", () => {
+  it.each(["camt", "lhv_mcp"] as const)("two equal same-day payments from two payers (%s)", async format => {
+    const run = newRun(`two payers ${format}`, [LHV_B, LHV_A]);
+    const bank = format === "camt" ? LHV_A : LHV_B;
+    run.world.ledger.addClient("Maksja Üks OÜ");
+    run.world.ledger.addClient("Maksja Kaks OÜ");
+    const first: Leg = { id: nextLegId++, bank, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Üks OÜ", iban: "EE382200221020145685" }, text: "Arve 101" };
+    const second: Leg = { id: nextLegId++, bank, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Kaks OÜ", iban: "EE342200221020145686" }, text: "Arve 102" };
+    // Each payment is its own draft with its own payer (CAMT matches the client by name; LHV MCP leaves it to
+    // invoice matching), and a re-import names each one's own row, never the other's.
+    const payer = (name: string) => format === "camt" ? name : null;
+    run.declare(
+      [first, [draft(payer("Maksja Üks OÜ"))], duplicateOf(first)],
+      [second, [draft(payer("Maksja Kaks OÜ"))], duplicateOf(second)],
+    );
+    await run.importStatement(bank, [first, second], period([first, second]), format);
+    await run.finish();
+    expect(run.violations).toEqual([]);
+  });
+
+  it.each(["third_party", "own_iban"] as const)("a fee-free transfer with two candidate mirrors on the receiving account (%s)", async other => {
+    const run = newRun(`two mirrors ${other}`, [LHV_A, LHV_B]);
+    const [out, inc] = transfer(LHV_A, LHV_B, "2026-01-21", "2026-01-21", 300);
+    const rival: Leg = { id: nextLegId++, bank: LHV_B, date: "2026-01-21", amount: 300,
+      counterparty: other === "own_iban" ? { name: COMPANY, iban: LHV_A.iban } : { name: "Võõras AS", iban: "EE382200221020145685" }, text: other === "own_iban" ? "Oma kontode vaheline ülekanne" : "Arve 9" };
+    if (other === "third_party") {
+      // Only the row naming LHV A is the mirror: it is deleted, the third party's payment stays a draft.
+      run.declare(
+        [out, [booked(LHV_B.dimensionId)], duplicateOf(out)],
+        [rival, [draft()], duplicateOf(rival)],
+        [inc, [deletedMirror("own")], coveredByRegistrationOf(out)],
+      );
+    } else {
+      // Two rows naming LHV A: which one is the mirror cannot be told, so nothing is paired or deleted.
+      run.declare(
+        [out, [draft("own")], duplicateOf(out)],
+        [rival, [draft("own")], duplicateOf(rival)],
+        [inc, [draft("own")], duplicateOf(inc)],
+      );
+    }
+    await run.importStatement(LHV_A, [out], period([out]));
+    await run.importStatement(LHV_B, [rival, inc], period([rival, inc]));
     await run.finish();
     expect(run.violations).toEqual([]);
   });

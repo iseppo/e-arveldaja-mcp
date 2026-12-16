@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+**Two purchase invoices whose totals differ by exactly 2 cents are now always treated as possibly the same invoice.** Before, whether such a pair was flagged as a possible duplicate depended on the amounts themselves: 20.02 and 20.00 were flagged, but 1.02 and 1.00 were not. Details: `matchesPurchaseAmountDate` (`src/documents/duplicate-evidence.ts`, used by `detect_duplicate_purchase_invoice`, the document duplicate scan and the receipt batch sibling check) compares the gross difference in integer cents against the €0.02 `purchase_invoice_same_amount_gross` tolerance instead of a raw float difference; a non-finite gross on either side never matches.
+
 ## [0.52.1] - 2026-12-15
 
 **What changes for you.** A Wise import no longer books an own transfer twice when you already booked it by hand a few days away; it holds it for you instead. A bank transaction created or edited by hand can no longer carry a hidden bank-import marker that would make a later statement import skip a real payment.

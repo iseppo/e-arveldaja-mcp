@@ -1,0 +1,36 @@
+{
+ "F2": {
+  "movements": {
+   "L1": {
+    "leg": "lhvA 2026-01-23 -400.00",
+    "facts": [
+     "import lhvA#1 camt:dry_run result.execution.skipped[] {\"amount\":400,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:seed1\"]}",
+     "import lhvA#1 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}",
+     "re-import lhvA#4 camt:dry_run result.execution.skipped[] {\"amount\":400,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:seed1\"]}",
+     "re-import lhvA#4 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}",
+     "re-import lhvA#6 camt:dry_run result.execution.skipped[] {\"amount\":400,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:seed1\"]}",
+     "re-import lhvA#6 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}"
+    ],
+    "writes": []
+   },
+   "L2": {
+    "leg": "wise 2026-01-26 400.00",
+    "facts": [
+     "import wise#2 wise:dry_run workflow.needs_review[]|ownership_reviews[]|execution.needs_review[] {\"approval_required\":false,\"candidate_journal_ids\":[\"J:seed1\"],\"code\":\"wise_transfer_journal_ambiguous\",\"required_acknowledgement_ids\":[\"J:seed1\"],\"source_verified\":true,\"target_verified\":true,\"wise_id\":\"{L2}\"}",
+     "import wise#2 wise:dry_run skipped_details[] {\"count\":1,\"sample_ids\":[\"{L2}\"]}",
+     "import wise#2 wise:dry_run execution.skipped[] {\"wise_id\":\"{L2}\"}",
+     "re-import wise#5 wise:dry_run workflow.needs_review[]|ownership_reviews[]|execution.needs_review[] {\"approval_required\":false,\"candidate_journal_ids\":[\"J:seed1\"],\"code\":\"wise_transfer_journal_ambiguous\",\"required_acknowledgement_ids\":[\"J:seed1\"],\"source_verified\":true,\"target_verified\":true,\"wise_id\":\"{L2}\"}",
+     "re-import wise#5 wise:dry_run skipped_details[] {\"count\":1,\"sample_ids\":[\"{L2}\"]}",
+     "re-import wise#5 wise:dry_run execution.skipped[] {\"wise_id\":\"{L2}\"}",
+     "re-import wise#7 wise:dry_run workflow.needs_review[]|ownership_reviews[]|execution.needs_review[] {\"approval_required\":false,\"candidate_journal_ids\":[\"J:seed1\"],\"code\":\"wise_transfer_journal_ambiguous\",\"required_acknowledgement_ids\":[\"J:seed1\"],\"source_verified\":true,\"target_verified\":true,\"wise_id\":\"{L2}\"}",
+     "re-import wise#7 wise:dry_run skipped_details[] {\"count\":1,\"sample_ids\":[\"{L2}\"]}",
+     "re-import wise#7 wise:dry_run execution.skipped[] {\"wise_id\":\"{L2}\"}"
+    ],
+    "writes": []
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": []
+ }
+}

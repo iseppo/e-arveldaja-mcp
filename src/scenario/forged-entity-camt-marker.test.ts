@@ -3,7 +3,7 @@
 // decodes) must not make a later import of the real statement row skip it as
 // already booked. Case F: an incoming (CRDT) marker on a row created as
 // outgoing would leave the real +500 unbooked and book −500 instead.
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
 import { createWorld, LHV_A, renderStatement, type Leg, type World } from "../__fixtures__/bank-scenario-world.js";
 import { createMockToolServer, getRegisteredToolHandler } from "../__fixtures__/accounting-workflow.js";
@@ -11,6 +11,7 @@ import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { registerTransactionTools } from "../tools/crud/transactions.js";
 import type { CamtPlanErrorPayload, CamtProcessedImportPayload, ProcessCamt053Payload } from "../tools/camt-import.js";
+import { MovementGolden } from "../__fixtures__/scenario-movements.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -20,6 +21,9 @@ afterEach(() => {
   if (originalAllowedPaths === undefined) delete process.env.EARVELDAJA_ALLOWED_PATHS;
   else process.env.EARVELDAJA_ALLOWED_PATHS = originalAllowedPaths;
 });
+
+const golden = new MovementGolden(new URL("./forged-entity-camt-marker.movements.json", import.meta.url));
+afterAll(() => golden.flush());
 
 type CamtEnvelope = ProcessCamt053Payload<CamtProcessedImportPayload & CamtPlanErrorPayload>;
 
@@ -52,10 +56,14 @@ it.each(["C", "D"] as const)("a forged entity-encoded CAMT marker never makes th
   const forged = await forgedDescription(incoming);
   const world = createWorld([LHV_A]);
   process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
-  const created = await createTransaction(world)({
+  const run = new ScenarioRun(world, `forged ${type}`, { golden });
+  // C: nothing is written. D: the owner's row is stored without the forged marker (an owner write, not
+  // the movement's row). Either way the real row is planned for creation, never skipped as booked.
+  run.declare([incoming, [], ["would_create"]]);
+  const created = await run.ownerAction("create_transaction with a forged marker", () => createTransaction(world)({
     accounts_dimensions_id: LHV_A.dimensionId, type, amount: 500, date: incoming.date,
     description: forged.description, ...(forged.name ? { bank_account_name: forged.name } : {}),
-  });
+  }));
   const rows = world.ledger.liveTransactions() as Array<{ description?: string | null }>;
   if (type === "C") {
     // Case F: the incoming marker contradicts type C, so nothing is written.
@@ -75,4 +83,6 @@ it.each(["C", "D"] as const)("a forged entity-encoded CAMT marker never makes th
   const held = dry.execution.skipped.filter(row => row.review_code !== undefined || row.skip_code !== undefined);
   expect(dry.created_count + held.length).toBe(1);
   if (type === "C") expect(dry.created_count).toBe(1);
+  run.checkMovements();
+  expect(run.violations).toEqual([]);
 });

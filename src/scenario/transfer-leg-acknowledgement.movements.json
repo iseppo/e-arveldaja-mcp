@@ -1,0 +1,454 @@
+{
+ "ack date filter": {
+  "movements": {
+   "L1": {
+    "leg": "lhvB 2026-01-23 -500.00",
+    "facts": [
+     "import lhvB#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-update-client-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"updated\"}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-confirm-transfer-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"confirmed\"}"
+    ],
+    "writes": [
+     "import lhvB#1 camt:execute create tx:L1 {\"accounts_dimensions_id\":110,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE997700000000000001\",\"bank_ref_number\":\"{L1}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-23\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L1} iban=EE997700000000000001 dir=DBIT src=lhv t=35wm80 ✓]\",\"ref_number\":undefined,\"type\":\"C\"}",
+     "reconcile#3 recon:execute update tx:L1 {\"clients_id\":\"client:own\"}",
+     "reconcile#3 recon:execute register tx:L1 [{\"amount\":500,\"related_id\":1020,\"related_sub_id\":100,\"related_table\":\"accounts\"}]"
+    ]
+   },
+   "L2": {
+    "leg": "lhvA 2026-01-26 500.00",
+    "facts": [
+     "import lhvA#2 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L2\",\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"created\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-delete-duplicate-tx-1002\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"deleted\"}",
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "direct#2 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#2 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#2 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}"
+    ],
+    "writes": [
+     "import lhvA#2 camt:execute create tx:L2 {\"accounts_dimensions_id\":100,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE557700000000000002\",\"bank_ref_number\":\"{L2}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":\"client:own\",\"date\":\"2026-01-26\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L2} i=EE557700000000000002 d=CRDT t=362680 ✓]\",\"ref_number\":undefined,\"type\":\"D\"}",
+     "reconcile#3 recon:execute delete tx:L2"
+    ]
+   },
+   "L3": {
+    "leg": "lhvA 2026-01-27 500.00",
+    "facts": [
+     "direct#3 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_conflict\"}",
+     "direct#3 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_conflict\"}",
+     "direct#3 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L3}\"]}"
+    ],
+    "writes": []
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": []
+ },
+ "ack execute": {
+  "movements": {
+   "L1": {
+    "leg": "lhvB 2026-01-23 -500.00",
+    "facts": [
+     "import lhvB#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-update-client-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"updated\"}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-confirm-transfer-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"confirmed\"}"
+    ],
+    "writes": [
+     "import lhvB#1 camt:execute create tx:L1 {\"accounts_dimensions_id\":110,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE997700000000000001\",\"bank_ref_number\":\"{L1}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-23\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L1} iban=EE997700000000000001 dir=DBIT src=lhv t=35wm80 ✓]\",\"ref_number\":undefined,\"type\":\"C\"}",
+     "reconcile#3 recon:execute update tx:L1 {\"clients_id\":\"client:own\"}",
+     "reconcile#3 recon:execute register tx:L1 [{\"amount\":500,\"related_id\":1020,\"related_sub_id\":100,\"related_table\":\"accounts\"}]"
+    ]
+   },
+   "L2": {
+    "leg": "lhvA 2026-01-26 500.00",
+    "facts": [
+     "import lhvA#2 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L2\",\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"created\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-delete-duplicate-tx-1002\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"deleted\"}",
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "direct#2 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"skip_code\":\"camt_transfer_leg_acknowledged\"}",
+     "direct#2 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "direct#4 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"skip_code\":\"camt_transfer_leg_acknowledged\"}",
+     "direct#4 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "direct#5 camt:execute result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"skip_code\":\"camt_transfer_leg_acknowledged\"}",
+     "direct#5 camt:execute result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}"
+    ],
+    "writes": [
+     "import lhvA#2 camt:execute create tx:L2 {\"accounts_dimensions_id\":100,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE557700000000000002\",\"bank_ref_number\":\"{L2}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":\"client:own\",\"date\":\"2026-01-26\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L2} i=EE557700000000000002 d=CRDT t=362680 ✓]\",\"ref_number\":undefined,\"type\":\"D\"}",
+     "reconcile#3 recon:execute delete tx:L2"
+    ]
+   },
+   "L3": {
+    "leg": "lhvA 2026-01-27 -120.00",
+    "facts": [
+     "direct#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":120,\"bank_reference\":\"{L3}\",\"currency\":\"EUR\",\"date\":\"2026-01-27\",\"description\":\"Rent\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "direct#2 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":120,\"bank_reference\":\"{L3}\",\"currency\":\"EUR\",\"date\":\"2026-01-27\",\"description\":\"Rent\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "direct#4 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":120,\"bank_reference\":\"{L3}\",\"currency\":\"EUR\",\"date\":\"2026-01-27\",\"description\":\"Rent\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "direct#5 camt:execute result.sample[]|result.execution.results[] {\"amount\":120,\"api_id\":\"tx:L3\",\"bank_reference\":\"{L3}\",\"currency\":\"EUR\",\"date\":\"2026-01-27\",\"description\":\"Rent\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"type\":\"C\"}",
+     "direct#5 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L3\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}"
+    ],
+    "writes": [
+     "direct#5 camt:execute create tx:L3 {\"accounts_dimensions_id\":100,\"amount\":120,\"bank_account_name\":\"Landlord OÜ\",\"bank_account_no\":\"EE382200221020145685\",\"bank_ref_number\":\"{L3}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-27\",\"description\":\"Rent\\n[camt br={L3} iban=EE382200221020145685 dir=DBIT t=3640w0 ✓]\",\"ref_number\":undefined,\"type\":\"C\"}"
+    ]
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": [
+   "direct#3 camt:execute recommended_entry_point: process_camt053 [accounts_dimensions_id delegated_args delegated_tool file_path import_camt053 mutation_occurred plan_drift plan_handle process_camt053 recommended_entry_point]"
+  ]
+ },
+ "ack lhv mcp mirror": {
+  "movements": {
+   "L1": {
+    "leg": "lhvB 2026-01-23 -500.00",
+    "facts": [
+     "import lhvB#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-confirm-transfer-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"confirmed\"}",
+     "re-import lhvB#7 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#7 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}",
+     "re-import lhvB#9 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#9 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}"
+    ],
+    "writes": [
+     "import lhvB#1 camt:execute create tx:L1 {\"accounts_dimensions_id\":110,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE997700000000000001\",\"bank_ref_number\":\"{L1}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":\"client:own\",\"date\":\"2026-01-23\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L1} i=EE997700000000000001 d=DBIT t=35wm80 ✓]\",\"ref_number\":undefined,\"type\":\"C\"}",
+     "reconcile#3 recon:execute register tx:L1 [{\"amount\":500,\"related_id\":1020,\"related_sub_id\":100,\"related_table\":\"accounts\"}]"
+    ]
+   },
+   "L2": {
+    "leg": "lhvA 2026-01-26 500.00",
+    "facts": [
+     "import lhvA#2 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L2\",\"bank_reference\":\"{L2}\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"created\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-delete-duplicate-tx-1002\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"deleted\"}",
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "direct#2 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"skip_code\":\"camt_transfer_leg_acknowledged\"}",
+     "direct#2 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#5 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"skip_code\":\"camt_transfer_leg_acknowledged\"}",
+     "re-import lhvA#5 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#8 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#8 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#8 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#10 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#10 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#10 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}"
+    ],
+    "writes": [
+     "import lhvA#2 camt:execute create tx:L2 {\"accounts_dimensions_id\":100,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE557700000000000002\",\"bank_ref_number\":\"{L2}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-26\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L2} iban=EE557700000000000002 dir=CRDT src=lhv t=362680 ✓]\",\"ref_number\":undefined,\"type\":\"D\"}",
+     "reconcile#3 recon:execute delete tx:L2"
+    ]
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": []
+ },
+ "ack mon then new tue": {
+  "movements": {
+   "L1": {
+    "leg": "lhvB 2026-01-23 -500.00",
+    "facts": [
+     "import lhvB#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-update-client-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"updated\"}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-confirm-transfer-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"confirmed\"}",
+     "re-import lhvB#8 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#8 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}",
+     "re-import lhvB#11 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#11 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}"
+    ],
+    "writes": [
+     "import lhvB#1 camt:execute create tx:L1 {\"accounts_dimensions_id\":110,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE997700000000000001\",\"bank_ref_number\":\"{L1}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-23\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L1} iban=EE997700000000000001 dir=DBIT src=lhv t=35wm80 ✓]\",\"ref_number\":undefined,\"type\":\"C\"}",
+     "reconcile#3 recon:execute update tx:L1 {\"clients_id\":\"client:own\"}",
+     "reconcile#3 recon:execute register tx:L1 [{\"amount\":500,\"related_id\":1020,\"related_sub_id\":100,\"related_table\":\"accounts\"}]"
+    ]
+   },
+   "L2": {
+    "leg": "lhvA 2026-01-26 500.00",
+    "facts": [
+     "import lhvA#2 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L2\",\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"created\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-delete-duplicate-tx-1002\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"deleted\"}",
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#9 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#9 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#9 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#12 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#12 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#12 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}"
+    ],
+    "writes": [
+     "import lhvA#2 camt:execute create tx:L2 {\"accounts_dimensions_id\":100,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE557700000000000002\",\"bank_ref_number\":\"{L2}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":\"client:own\",\"date\":\"2026-01-26\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L2} i=EE557700000000000002 d=CRDT t=362680 ✓]\",\"ref_number\":undefined,\"type\":\"D\"}",
+     "reconcile#3 recon:execute delete tx:L2"
+    ]
+   },
+   "L3": {
+    "leg": "lhvA 2026-01-27 500.00",
+    "facts": [
+     "import lhvA#5 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "import lhvA#5 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "import lhvA#5 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L3}\"]}",
+     "direct#2 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#2 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#2 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L3}\"]}",
+     "re-import lhvA#6 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#6 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#6 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L3}\"]}",
+     "re-import lhvA#10 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#10 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#10 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L3}\"]}",
+     "re-import lhvA#13 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#13 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#13 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L3}\"]}"
+    ],
+    "writes": []
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": []
+ },
+ "ack two entries one journal": {
+  "movements": {
+   "L1": {
+    "leg": "lhvB 2026-01-23 -500.00",
+    "facts": [
+     "import lhvB#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-update-client-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"updated\"}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-confirm-transfer-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"confirmed\"}",
+     "re-import lhvB#8 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#8 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}",
+     "re-import lhvB#11 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#11 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}"
+    ],
+    "writes": [
+     "import lhvB#1 camt:execute create tx:L1 {\"accounts_dimensions_id\":110,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE997700000000000001\",\"bank_ref_number\":\"{L1}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-23\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L1} iban=EE997700000000000001 dir=DBIT src=lhv t=35wm80 ✓]\",\"ref_number\":undefined,\"type\":\"C\"}",
+     "reconcile#3 recon:execute update tx:L1 {\"clients_id\":\"client:own\"}",
+     "reconcile#3 recon:execute register tx:L1 [{\"amount\":500,\"related_id\":1020,\"related_sub_id\":100,\"related_table\":\"accounts\"}]"
+    ]
+   },
+   "L2": {
+    "leg": "lhvA 2026-01-26 500.00",
+    "facts": [
+     "import lhvA#2 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L2\",\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"created\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-delete-duplicate-tx-1002\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"deleted\"}",
+     "import lhvA#5 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "import lhvA#5 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "import lhvA#5 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "direct#2 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#2 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#2 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "re-import lhvA#6 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#6 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#6 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "re-import lhvA#9 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#9 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#9 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#10 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#10 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#10 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "re-import lhvA#12 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#12 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#12 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#13 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#13 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#13 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}"
+    ],
+    "writes": [
+     "import lhvA#2 camt:execute create tx:L2 {\"accounts_dimensions_id\":100,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE557700000000000002\",\"bank_ref_number\":\"{L2}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":\"client:own\",\"date\":\"2026-01-26\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L2} i=EE557700000000000002 d=CRDT t=362680 ✓]\",\"ref_number\":undefined,\"type\":\"D\"}",
+     "reconcile#3 recon:execute delete tx:L2"
+    ]
+   },
+   "L3": {
+    "leg": "lhvA 2026-01-27 500.00",
+    "facts": [
+     "import lhvA#5 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_conflict\"}",
+     "import lhvA#5 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_conflict\"}",
+     "import lhvA#5 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_conflict\"}",
+     "direct#1 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_conflict\"}",
+     "direct#1 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "direct#2 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_conflict\"}",
+     "direct#2 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_conflict\"}",
+     "direct#2 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "re-import lhvA#6 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_conflict\"}",
+     "re-import lhvA#6 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_conflict\"}",
+     "re-import lhvA#6 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "re-import lhvA#10 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_conflict\"}",
+     "re-import lhvA#10 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_conflict\"}",
+     "re-import lhvA#10 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}",
+     "re-import lhvA#13 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-27\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_conflict\"}",
+     "re-import lhvA#13 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L3}\",\"date\":\"2026-01-27\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h4\",\"review_code\":\"camt_journal_conflict\"}",
+     "re-import lhvA#13 camt:dry_run result.skipped_summary {\"count\":2,\"sample_refs\":[\"{L2}\",\"{L3}\"]}"
+    ],
+    "writes": []
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": []
+ },
+ "ack weekend pair": {
+  "movements": {
+   "L1": {
+    "leg": "lhvB 2026-01-23 -500.00",
+    "facts": [
+     "import lhvB#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-update-client-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"updated\"}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-confirm-transfer-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"confirmed\"}",
+     "re-import lhvB#8 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#8 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}",
+     "re-import lhvB#10 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#10 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}"
+    ],
+    "writes": [
+     "import lhvB#1 camt:execute create tx:L1 {\"accounts_dimensions_id\":110,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE997700000000000001\",\"bank_ref_number\":\"{L1}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-23\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L1} iban=EE997700000000000001 dir=DBIT src=lhv t=35wm80 ✓]\",\"ref_number\":undefined,\"type\":\"C\"}",
+     "reconcile#3 recon:execute update tx:L1 {\"clients_id\":\"client:own\"}",
+     "reconcile#3 recon:execute register tx:L1 [{\"amount\":500,\"related_id\":1020,\"related_sub_id\":100,\"related_table\":\"accounts\"}]"
+    ]
+   },
+   "L2": {
+    "leg": "lhvA 2026-01-26 500.00",
+    "facts": [
+     "import lhvA#2 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L2\",\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"created\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-delete-duplicate-tx-1002\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"deleted\"}",
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#5 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#5 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#5 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "direct#2 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"skip_code\":\"camt_transfer_leg_acknowledged\"}",
+     "direct#2 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#6 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"skip_code\":\"camt_transfer_leg_acknowledged\"}",
+     "re-import lhvA#6 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#9 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#9 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#9 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#11 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#11 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#11 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}"
+    ],
+    "writes": [
+     "import lhvA#2 camt:execute create tx:L2 {\"accounts_dimensions_id\":100,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE557700000000000002\",\"bank_ref_number\":\"{L2}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":\"client:own\",\"date\":\"2026-01-26\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L2} i=EE557700000000000002 d=CRDT t=362680 ✓]\",\"ref_number\":undefined,\"type\":\"D\"}",
+     "reconcile#3 recon:execute delete tx:L2"
+    ]
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": []
+ },
+ "ack wrong journal": {
+  "movements": {
+   "L1": {
+    "leg": "lhvB 2026-01-23 -500.00",
+    "facts": [
+     "import lhvB#1 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"would_create\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L1\",\"bank_reference\":\"{L1}\",\"currency\":\"EUR\",\"date\":\"2026-01-23\",\"source_direction\":\"DBIT\",\"status\":\"created\",\"type\":\"C\"}",
+     "import lhvB#1 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-update-client-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"updated\"}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-confirm-transfer-tx-1001\",\"entity_id\":\"tx:L1\",\"entity_type\":\"transaction\",\"outcome\":\"confirmed\"}",
+     "re-import lhvB#7 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#7 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}",
+     "re-import lhvB#9 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L1}\",\"date\":\"2026-01-23\",\"duplicate_transaction_ids\":[\"tx:L1\"]}",
+     "re-import lhvB#9 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L1}\"]}"
+    ],
+    "writes": [
+     "import lhvB#1 camt:execute create tx:L1 {\"accounts_dimensions_id\":110,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE997700000000000001\",\"bank_ref_number\":\"{L1}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":undefined,\"date\":\"2026-01-23\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L1} iban=EE997700000000000001 dir=DBIT src=lhv t=35wm80 ✓]\",\"ref_number\":undefined,\"type\":\"C\"}",
+     "reconcile#3 recon:execute update tx:L1 {\"clients_id\":\"client:own\"}",
+     "reconcile#3 recon:execute register tx:L1 [{\"amount\":500,\"related_id\":1020,\"related_sub_id\":100,\"related_table\":\"accounts\"}]"
+    ]
+   },
+   "L2": {
+    "leg": "lhvA 2026-01-26 500.00",
+    "facts": [
+     "import lhvA#2 camt:dry_run result.sample[]|result.execution.results[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"would_create\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.sample[]|result.execution.results[] {\"amount\":500,\"api_id\":\"tx:L2\",\"bank_reference\":\"{L2}\",\"client_match\":\"exact_name\",\"clients_id\":\"client:own\",\"currency\":\"EUR\",\"date\":\"2026-01-26\",\"source_direction\":\"CRDT\",\"status\":\"created\",\"type\":\"D\"}",
+     "import lhvA#2 camt:execute result.execution.execution_report.known_object_ids[] {\"command_id\":\"camt-create-0\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"created\"}",
+     "reconcile#3 recon:dry_run pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"would_delete_duplicate\",\"incoming_transaction_id\":\"tx:L2\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"status\":\"would_confirm\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute pairs[]|execution.results[] {\"amount\":500,\"confidence\":100,\"date_in\":\"2026-01-26\",\"date_out\":\"2026-01-23\",\"from_dimension_id\":110,\"incoming_action\":\"deleted\",\"incoming_transaction_id\":\"tx:L2\",\"linkage_evidence\":\"get_distribution\",\"match_reasons\":[\"exact_amount\",\"date_gap_3d\",\"outgoing_iban_matches_incoming_account\",\"incoming_iban_matches_outgoing_account\",\"business_day_gap_1\"],\"outgoing_transaction_id\":\"tx:L1\",\"registration_journal_id\":\"J:reg(tx:L1)\",\"status\":\"confirmed\",\"to_dimension_id\":100}",
+     "reconcile#3 recon:execute execution.execution_report.known_object_ids[] {\"command_id\":\"recon-delete-duplicate-tx-1002\",\"entity_id\":\"tx:L2\",\"entity_type\":\"transaction\",\"outcome\":\"deleted\"}",
+     "direct#1 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#1 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "direct#2 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#2 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "direct#2 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#5 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#5 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#5 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#8 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#8 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#8 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}",
+     "re-import lhvA#10 camt:dry_run result.workflow.needs_review[]|result.execution.needs_review[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"code\":\"camt_journal_review\",\"date\":\"2026-01-26\",\"journal_ids\":[\"J:reg(tx:L1)\"],\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#10 camt:dry_run result.execution.skipped[] {\"amount\":500,\"bank_reference\":\"{L2}\",\"date\":\"2026-01-26\",\"duplicate_transaction_ids\":[],\"journal_ids\":[\"J:reg(tx:L1)\"],\"movement_identity\":\"#h3\",\"review_code\":\"camt_journal_transfer_leg_review\"}",
+     "re-import lhvA#10 camt:dry_run result.skipped_summary {\"count\":1,\"sample_refs\":[\"{L2}\"]}"
+    ],
+    "writes": [
+     "import lhvA#2 camt:execute create tx:L2 {\"accounts_dimensions_id\":100,\"amount\":500,\"bank_account_name\":\"Synthetic Own OÜ\",\"bank_account_no\":\"EE557700000000000002\",\"bank_ref_number\":\"{L2}\",\"cl_currencies_id\":\"EUR\",\"clients_id\":\"client:own\",\"date\":\"2026-01-26\",\"description\":\"Oma kontode vaheline ülekanne\\n[camt br={L2} i=EE557700000000000002 d=CRDT t=362680 ✓]\",\"ref_number\":undefined,\"type\":\"D\"}",
+     "reconcile#3 recon:execute delete tx:L2"
+    ]
+   }
+  },
+  "owner": [],
+  "unmapped": [],
+  "errors": []
+ }
+}

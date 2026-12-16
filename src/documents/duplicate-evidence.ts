@@ -1,6 +1,7 @@
 import { PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE, PURCHASE_INVOICE_SAME_AMOUNT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { checkIntakeCashDuplicates } from "../bank-posting-duplicate-guard.js";
 import type { PurchaseInvoice } from "../types/api.js";
+import { eurosWithinTolerance } from "../money-cents.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 
 /** One journal can have both a verified match and an unvalued movement. */
@@ -35,11 +36,16 @@ function withinDateWindow(date: string | undefined, anchor: string, windowDays: 
   return Number.isFinite(diff) && diff <= windowDays * 86_400_000;
 }
 
-/** Shared by ledger matching and projected sibling invoices in receipt batches. */
+/**
+ * Shared by ledger matching and projected sibling invoices in receipt batches.
+ * The gross tolerance is decided in integer cents: an exact EUR 0.02 difference
+ * matches whatever the amounts' float representation (1.02 vs 1 as 20.02 vs 20).
+ */
 export function matchesPurchaseAmountDate(
   gross: number | undefined, date: string | undefined, candidateGross: number, candidateDate?: string,
 ): boolean {
-  return gross !== undefined && Math.abs(gross - candidateGross) <= PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE &&
+  return gross !== undefined && Number.isFinite(gross) && Number.isFinite(candidateGross) &&
+    eurosWithinTolerance(gross, candidateGross, Math.round(PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE * 100)) &&
     (candidateDate === undefined || withinDateWindow(date, candidateDate, PURCHASE_INVOICE_SAME_AMOUNT_WINDOW_DAYS));
 }
 

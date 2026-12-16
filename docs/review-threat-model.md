@@ -19,7 +19,8 @@ Out of scope. Label these `contrived` and do not ask for a fix:
 
 - markers edited by hand in e-arveldaja;
 - several server processes writing the same company at the same time;
-- contrived sequences of manual journals built to defeat a guard.
+- contrived sequences of manual journals built to defeat a guard;
+- records of the same movement more than 7 calendar days apart (own-transfer legs, a hand journal and the bank row it books, or an LHV MCP and a CAMT report of one row): these are not supported, and the statement closing-balance check is the only signal for them (owner decision 2026-12-16, sweep cells `OUTSIDE_THREAT_MODEL` in `src/scenario/window-gap-sweep.test.ts`).
 
 ## Two questions, both required
 
