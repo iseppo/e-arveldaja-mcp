@@ -252,8 +252,8 @@ function unpaidReferenceTargets(
 /**
  * Why the row's payee is positively not the invoice's party, or `undefined`.
  * The same client id, the purchase invoice's own account, or the party's name
- * (normalised) settles it: a supplier often has accounts in several banks and
- * the invoice stores one. Otherwise a known counterparty IBAN differing from
+ * (legal-form-aware when both names carry one, else normalised) settles it: a
+ * supplier often has accounts in several banks and the invoice stores one. Otherwise a known counterparty IBAN differing from
  * the purchase invoice's account, or two registered names (with legal form)
  * that differ, contradict. A missing IBAN, account or legal-form name is no
  * contradiction.
@@ -264,14 +264,15 @@ function payeeContradiction(tx: Transaction, type: MatchCandidate["type"], inv: 
   // A sale invoice's account is the company's own, never the payer's.
   const invoiceIban = type === "purchase_invoice" ? normalizeIban((inv as PurchaseInvoice).bank_account_no) : undefined;
   if (payeeIban !== undefined && payeeIban === invoiceIban) return undefined;
-  const payeeName = normalizeCompanyName(tx.bank_account_name ?? "");
-  if (payeeName !== "" && payeeName === normalizeCompanyName(inv.client_name ?? "")) return undefined;
-  if (payeeIban !== undefined && invoiceIban !== undefined) return "the payee's bank account and name are not the invoice's";
   const payeeKey = companyIdentityKey(tx.bank_account_name);
   const clientKey = companyIdentityKey(inv.client_name);
-  return payeeKey !== "" && clientKey !== "" && payeeKey !== clientKey
-    ? "the payee's registered name is not the invoice's client"
-    : undefined;
+  // Two legal forms must agree ("Alfa AS" is not "Alfa OÜ"); a name lacking one compares normalised.
+  const bothRegistered = payeeKey !== "" && clientKey !== "";
+  const payeeName = normalizeCompanyName(tx.bank_account_name ?? "");
+  const sameName = bothRegistered ? payeeKey === clientKey : payeeName !== "" && payeeName === normalizeCompanyName(inv.client_name ?? "");
+  if (sameName) return undefined;
+  if (payeeIban !== undefined && invoiceIban !== undefined) return "the payee's bank account and name are not the invoice's";
+  return bothRegistered ? "the payee's registered name is not the invoice's client" : undefined;
 }
 
 function ambiguousInvoiceCandidatesReason(candidates: ReadonlyArray<{ type: MatchCandidate["type"]; id: number }>): string {

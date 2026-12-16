@@ -1577,6 +1577,18 @@ describe("classification operations — a payment matching an open purchase invo
       { clients_id: 7, cl_currencies_id: "USD", gross_price: 11.2, base_gross_price: 10.01 }));
   });
 
+  it("the open_invoice_near_amount hold names its exit: a genuinely separate purchase is booked through single-document intake", async () => {
+    const { operations } = runEv4({ ...FULL_NAME_TX, ref_number: "INV-2026-03" }, { clients_id: 8, gross_price: 10.01, base_gross_price: 10.01 }, [], [RECORD_8]);
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (!analysis.ok) return;
+    expect(analysis.value.invoiceMatched).toEqual([expect.objectContaining({ invoice_id: 90, matched_by: "open_invoice_near_amount" })]);
+    expect(analysis.value.invoiceMatched[0]!.next_action).toBe(
+      'reconcile_bank_transactions mode="suggest" and confirm the row against open purchase invoice 90 if it pays it; never book it as a new expense. '
+      + "If comparing them shows a genuinely separate purchase, book its receipt on its own through single-document intake "
+      + "(process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface), then reconcile the row against that invoice");
+  });
+
   it("Astra-high A1 the creation-lock recheck holds a EUR 10.01 invoice of the second record first seen inside the lock", async () => {
     const made = runEv4({ ...FULL_NAME_TX, ref_number: "INV-2026-03" }, { clients_id: 8, gross_price: 10.01, base_gross_price: 10.01 }, [], [RECORD_8]);
     const { api, operations, rows, txGroup } = made;

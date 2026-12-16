@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 115333,
+    "toolsListBytes": 115397,
     "descriptionsBytes": 16461,
-    "inputSchemasBytes": 78220,
+    "inputSchemasBytes": 78284,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 8802
@@ -1817,7 +1817,7 @@
         "additionalProperties": false,
         "properties": {
           "allow_duplicate_invoice_number": {
-            "description": "Without plan_handle only: acknowledge a live invoice of the same supplier with the same number (or same gross within 7 days); default false refuses.",
+            "description": "Without plan_handle only: acknowledge a live invoice of the same supplier with the same number (or same gross within 7 days); default false refuses. A plan_handle accepts only the matches its create acknowledged.",
             "type": "boolean"
           },
           "approved_correction": {

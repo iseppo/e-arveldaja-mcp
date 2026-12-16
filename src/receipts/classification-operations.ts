@@ -87,6 +87,7 @@ import {
   findExistingInvoiceMatch,
   groupTransactionsByCounterparty,
   invoiceClassificationStatus,
+  OPEN_INVOICE_NEAR_AMOUNT,
   shouldProcessExpenseAsPurchaseInvoice,
   transactionClassificationStatus,
 } from "./classification-policy.js";
@@ -1093,7 +1094,11 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         amount: transaction.amount,
         ...(transaction.bank_account_name ? { counterparty: transaction.bank_account_name } : {}),
         ...match,
-        next_action: `reconcile_bank_transactions mode="suggest" and confirm the row against open ${invoice} if it pays it; never book it as a new expense`,
+        next_action: `reconcile_bank_transactions mode="suggest" and confirm the row against open ${invoice} if it pays it; never book it as a new expense`
+          // The near-amount veto is tolerant, so its exit names the genuinely separate purchase.
+          + (match.matched_by === OPEN_INVOICE_NEAR_AMOUNT
+            ? `. If comparing them shows a genuinely separate purchase, book its receipt on its own through single-document intake (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface), then reconcile the row against that invoice`
+            : ""),
       });
       return false;
     });

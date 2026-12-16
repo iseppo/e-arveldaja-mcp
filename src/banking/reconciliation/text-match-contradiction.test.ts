@@ -139,6 +139,9 @@ describe("B4 sweep: competing reference × timing, payee evidence", () => {
     ["other IBAN, no name", { name: "", iban: BETA.iban }, ALFA.iban],
     ["no invoice account, other registered name", { name: BETA.name, iban: BETA.iban }, null],
     ["no IBAN, other registered name", { name: BETA.name }, ALFA.iban],
+    // Review 2026-12-16: the name exemption dropped the legal form, so "Alfa AS" passed as Alfa OÜ.
+    ["other IBAN, same base name under another legal form", { name: "Alfa AS", iban: BETA.iban }, ALFA.iban],
+    ["no IBAN, same base name under another legal form", { name: "Alfa AS" }, ALFA.iban],
   ] as const)("contradicting payee (%s): no register", async (_name, payee, invoiceIban) => {
     const outcome = await run({ payee, invoiceIban });
     expect(outcome.registers).toEqual([]);
@@ -155,6 +158,9 @@ describe("B4 controls that stay bookable", () => {
     // A supplier often has accounts in several banks; the invoice stores one.
     ["another account under the supplier's name", { name: ALFA.name, iban: BETA.iban }, ALFA.iban],
     ["a payee name without a legal form", { name: "BETA" }, ALFA.iban],
+    // Without a legal form on the payee, the normalised name still exempts another account.
+    ["another account under the supplier's name without a legal form", { name: "ALFA", iban: BETA.iban }, ALFA.iban],
+    ["another account under the supplier's spelled-out legal form", { name: "Osaühing Alfa", iban: BETA.iban }, ALFA.iban],
   ] as const)("%s: the allocation to 81 is dispatched", async (_name, payee, invoiceIban) => {
     const outcome = await run({ payee, invoiceIban });
     expect(outcome.registers).toEqual(["/transactions/1001/register"]);

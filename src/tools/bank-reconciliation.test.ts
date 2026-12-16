@@ -5616,6 +5616,12 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
           expect(payload.matched_one_sided).toBe(0);
           expect(payload.already_handled).toEqual([]);
           expect(payload.ambiguous_refless).toEqual([expect.objectContaining({ transaction_ids: [5002] })]);
+          // The registered booking 9001 is named as a claimant, never as "not this row's booking".
+          const reason = payload.ambiguous_refless[0]!.reason;
+          expect(reason).toMatch(/#9000\b/);
+          expect(reason).toMatch(/#9001\b/);
+          expect(reason).not.toContain("not this row's booking");
+          expect(reason).toContain("Do not confirm the row");
         }
       }
     });

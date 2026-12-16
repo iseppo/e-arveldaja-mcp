@@ -11,6 +11,7 @@ import { COMPANY, createWorld, LHV_A, LHV_B, type World } from "../../__fixtures
 import { ScenarioRun } from "../../__fixtures__/bank-scenario-runner.js";
 import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
 import { buildCamtDescriptionWithMetadata } from "../../camt/duplicate-identity.js";
+import { interAccountReflessRecommendation } from "../../tools/accounting-inbox-autopilot-service.js";
 import type { ReconInterAccountPayload } from "./presenter.js";
 
 vi.mock("../../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -231,5 +232,82 @@ describe("B1 controls", () => {
     const dry = await reconcileWithHandle(world);
     expect(dry.matched_pairs).toBe(1);
     expect(writes(world)).toEqual(["PATCH /transactions/1001/register", "DELETE /transactions/1002"]);
+  });
+});
+
+// Review 2026-12-16 of the B1 fix: the new reviews reused the "does not move …
+// so it is not this row's booking … confirm the row inline" reason, false when
+// the journal does move the transfer (or is its registered booking) and
+// following it double-books. Each uncovered kind has its own reason naming
+// every claimant; only the genuine non-moving journal keeps the old text.
+describe("B1 review reasons by uncovered kind", () => {
+  const OLD_TEXT = "not this row's booking";
+  const DO_NOT_CONFIRM = "Do not confirm the row: if one of them is this movement, nothing is left to book";
+  const SEPARATE_ONLY = "Only if the owner confirms it is a separate transfer, confirm the row inline.";
+
+  async function heldReason(world: World, rows: number[]): Promise<string> {
+    const dry = await reconcileWithHandle(world);
+    expect(dry.ambiguous_refless.map(row => row.transaction_ids)).toEqual([rows]);
+    expect(dry.already_handled).toEqual([]);
+    expect(writes(world)).toEqual([]);
+    return dry.ambiguous_refless[0]!.reason;
+  }
+
+  it.each(["IN001", "OTHER-LABEL"])("moves_transfer_other_label (%s, one leg imported): the journal already moves it", async document => {
+    const world = await setup("out");
+    const journalId = seedJournal(world, document);
+    const reason = await heldReason(world, [1001]);
+    expect(reason).toContain(`Journal(s) #${journalId} already move 100 EUR between`);
+    expect(reason).toContain(DO_NOT_CONFIRM);
+    expect(reason).toContain("delete the PROJECT row(s) after the owner approves");
+    expect(reason).toContain(SEPARATE_ONLY);
+    expect(reason).not.toContain(OLD_TEXT);
+  });
+
+  it("moves_transfer_other_label: every journal moving the transfer is listed", async () => {
+    const world = await setup("out");
+    const first = seedJournal(world, "OTHER-LABEL");
+    const second = seedJournal(world, "ANOTHER-LABEL");
+    const reason = await heldReason(world, [1001]);
+    expect(reason).toContain(`Journal(s) #${first}, #${second} already move`);
+    expect(reason).not.toContain(OLD_TEXT);
+  });
+
+  it("competing_claims: two labelled journals are both named", async () => {
+    const world = await setup("pair");
+    const first = seedJournal(world, "BANK:OUT001");
+    const second = seedJournal(world, "IN001");
+    const reason = await heldReason(world, [1001, 1002]);
+    expect(reason).toContain(`Journal(s) #${first}, #${second} carry this transfer's bank reference`);
+    expect(reason).toContain(DO_NOT_CONFIRM);
+    expect(reason).toContain(SEPARATE_ONLY);
+    expect(reason).not.toContain(OLD_TEXT);
+  });
+
+  it("competing_claims: a lone draft claimant is named, to be registered rather than booked beside", async () => {
+    const world = await setup("pair");
+    const journalId = seedJournal(world, "BANK:OUT001");
+    world.ledger.journals.get(journalId)!.registered = false;
+    const reason = await heldReason(world, [1001, 1002]);
+    expect(reason).toContain(`Journal(s) #${journalId} carry this transfer's bank reference`);
+    expect(reason).toContain("register it if it is still a draft");
+    expect(reason).not.toContain(OLD_TEXT);
+  });
+
+  it("does_not_move: a labelled journal booking another amount keeps the old reason", async () => {
+    const world = await setup("pair");
+    const journalId = seedJournal(world, "BANK:OUT001", 50);
+    const reason = await heldReason(world, [1001, 1002]);
+    expect(reason).toContain(`Journal #${journalId} matches this transfer's reference or key, but it does not move 100 EUR`);
+    expect(reason).toContain(OLD_TEXT);
+    expect(reason).toContain("confirm the row inline or correct the journal");
+    expect(reason).not.toContain(DO_NOT_CONFIRM);
+  });
+
+  it("the inbox next step for these rows never recommends confirming", () => {
+    const step = interAccountReflessRecommendation("ambiguous_refless");
+    expect(step).toContain("resolve these rows with the owner");
+    expect(step).toContain("only after explicit approval");
+    expect(step).not.toMatch(/confirm (the|this) row inline/i);
   });
 });

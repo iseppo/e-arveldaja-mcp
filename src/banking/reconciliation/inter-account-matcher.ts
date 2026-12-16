@@ -187,8 +187,18 @@ export function journalMovesTransfer(journal: Journal | undefined, tx: Transacti
   return sides.some(side => own === side * cents && target * side < 0);
 }
 
-/** A Lane B outcome, or a matched snapshot journal that does not move the row's transfer. */
-export type TransferResolution = InterAccountResolution | { status: "uncovered"; journal_id: number };
+/** A snapshot journal matched by the row's reference or key that does not move its transfer. */
+export type UncoveredByNonMovingJournal = { status: "uncovered"; kind: "does_not_move"; journal_id: number };
+
+/**
+ * A Lane B outcome, or an `uncovered` review: a matched journal that does not
+ * move the transfer (`does_not_move`), journals moving it under a label no leg
+ * carries (`moves_transfer_other_label`), or several journals (or a draft)
+ * claiming a leg's bank reference (`competing_claims`). The last two may
+ * already book this transfer; `journal_ids` lists every one.
+ */
+export type TransferResolution = InterAccountResolution | UncoveredByNonMovingJournal
+  | { status: "uncovered"; kind: "moves_transfer_other_label" | "competing_claims"; journal_ids: number[] };
 
 /**
  * The live journals (registered or not) whose document number carries the bank
@@ -216,26 +226,28 @@ export function transferReferenceClaim(
   const claimants = journalsClaimingTransferReference(legs, journals).filter(journal => journal.id != null);
   const first = claimants[0];
   if (first === undefined) return undefined;
-  if (claimants.length === 1 && first.registered === true && journalMovesTransfer(first, source, targetDim, amountEur)) {
-    return { status: "matched", journal_id: first.id!, matched_on: "reference", pool: "snapshot" };
+  if (claimants.length === 1 && first.registered === true) {
+    return journalMovesTransfer(first, source, targetDim, amountEur)
+      ? { status: "matched", journal_id: first.id!, matched_on: "reference", pool: "snapshot" }
+      : { status: "uncovered", kind: "does_not_move", journal_id: first.id! };
   }
-  return { status: "uncovered", journal_id: first.id! };
+  return { status: "uncovered", kind: "competing_claims", journal_ids: claimants.map(journal => journal.id!) };
 }
 
 /**
- * B1: a live registered journal dated in [`lo`, `hi`] (UTC-midnight epoch ms) that moves this
+ * B1: the live registered journals dated in [`lo`, `hi`] (UTC-midnight epoch ms) that move this
  * transfer under a label none of its legs carries: possibly this very transfer
  * booked from the other side under that side's reference (the mirror row may
  * not be imported yet). Never proof that it is a different transfer; the
  * caller reviews instead of booking.
  */
-export function otherLabelledTransferJournal(
+export function otherLabelledTransferJournals(
   journals: readonly Journal[], source: Transaction, targetDim: number, amountEur: number, lo: number, hi: number,
-): number | undefined {
-  return journals.find(journal => journal.id != null && !journal.is_deleted && journal.registered === true &&
+): number[] {
+  return journals.filter(journal => journal.id != null && !journal.is_deleted && journal.registered === true &&
     normalizeReference(journal.document_number) !== "" &&
     toUtcDay(journal.effective_date) >= lo && toUtcDay(journal.effective_date) <= hi &&
-    journalMovesTransfer(journal, source, targetDim, amountEur))?.id ?? undefined;
+    journalMovesTransfer(journal, source, targetDim, amountEur)).map(journal => journal.id!);
 }
 
 /**
@@ -246,11 +258,11 @@ export function otherLabelledTransferJournal(
 export function resolveTransfer(
   guard: Pick<BookingGuard, "resolveInterAccount" | "journals">,
   query: InterAccountQuery, tx: Transaction, consume: boolean,
-): TransferResolution {
+): InterAccountResolution | UncoveredByNonMovingJournal {
   const probe = guard.resolveInterAccount(query, { consume: false });
   if (probe.status === "matched" && probe.pool === "snapshot" &&
     !journalMovesTransfer(guard.journals.find(journal => journal.id === probe.journal_id), tx, query.targetDim, query.amount)) {
-    return { status: "uncovered", journal_id: probe.journal_id };
+    return { status: "uncovered", kind: "does_not_move", journal_id: probe.journal_id };
   }
   return consume ? guard.resolveInterAccount(query, { consume: true }) : probe;
 }

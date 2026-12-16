@@ -69,7 +69,7 @@ import {
   inferOneSidedTransfer,
   isCamtCounterpartyIbanOmitted,
   journalsClaimingTransferReference,
-  otherLabelledTransferJournal,
+  otherLabelledTransferJournals,
   resolveTransfer,
   resolveWithReferences,
   transferReferenceClaim,
@@ -1329,9 +1329,9 @@ export async function runInterAccountMatching(
     ), consume);
     if (resolution.status !== "none") return resolution;
     const day = toUtcDay(tx.date);
-    const otherLabelled = otherLabelledTransferJournal(guard.journals, tx, targetDim, amount,
+    const otherLabelled = otherLabelledTransferJournals(guard.journals, tx, targetDim, amount,
       day - maxGapDays * DAY_MS, day + maxGapDays * DAY_MS);
-    return otherLabelled !== undefined ? { status: "uncovered", journal_id: otherLabelled } : resolution;
+    return otherLabelled.length > 0 ? { status: "uncovered", kind: "moves_transfer_other_label", journal_ids: otherLabelled } : resolution;
   }
 
   const wideLegQuery = (tx: Transaction, targetDim: number, amount: number, date: string, consume: boolean) =>
@@ -1372,14 +1372,21 @@ export async function runInterAccountMatching(
         registersRowOn(probe.journal_id, legDims)) continue;
       return probe.status === "matched" ? wideLegQuery(txOut, txIn.accounts_dimensions_id, amount, date, true) : probe;
     }
-    const otherLabelled = otherLabelledTransferJournal(guard.journals, txOut, txIn.accounts_dimensions_id, amount,
+    const otherLabelled = otherLabelledTransferJournals(guard.journals, txOut, txIn.accounts_dimensions_id, amount,
       Math.min(outDay, inDay) - maxGap * DAY_MS, Math.max(outDay, inDay) + maxGap * DAY_MS);
-    return otherLabelled !== undefined ? { status: "uncovered", journal_id: otherLabelled } : { status: "none" };
+    return otherLabelled.length > 0 ? { status: "uncovered", kind: "moves_transfer_other_label", journal_ids: otherLabelled } : { status: "none" };
   }
 
-  /** Review reason for a row whose matched journal does not move its transfer. */
-  function uncoveredReason(journalId: number, amount: number, sourceTitle: string, targetTitle: string): string {
-    return `Journal #${journalId} matches this transfer's reference or key, but it does not move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this row's direction, so it is not this row's booking. Check the bank statement and the journal, then confirm the row inline or correct the journal.`;
+  /** Review reason for an `uncovered` row, by why its journal(s) do not settle it. */
+  function uncoveredReason(resolution: Extract<TransferResolution, { status: "uncovered" }>, amount: number, sourceTitle: string, targetTitle: string): string {
+    if (resolution.kind === "does_not_move") {
+      return `Journal #${resolution.journal_id} matches this transfer's reference or key, but it does not move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this row's direction, so it is not this row's booking. Check the bank statement and the journal, then confirm the row inline or correct the journal.`;
+    }
+    const ids = resolution.journal_ids.map(id => `#${id}`).join(", ");
+    const claim = resolution.kind === "moves_transfer_other_label"
+      ? `Journal(s) ${ids} already move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this row's direction under a document number no imported leg carries (possibly this transfer booked from the other account's side)`
+      : `Journal(s) ${ids} carry this transfer's bank reference (more than one journal, or one not yet registered), so this transfer may already be booked`;
+    return `${claim}. Do not confirm the row: if one of them is this movement, nothing is left to book (register it if it is still a draft, correct any duplicate journal) and delete the PROJECT row(s) after the owner approves. Only if the owner confirms it is a separate transfer, confirm the row inline.`;
   }
 
   function recordInterAccountJournal(
@@ -1686,7 +1693,7 @@ export async function runInterAccountMatching(
       ambiguousRefless.push({
         transaction_ids: [txOut.id, txIn.id!], amount: txOut.amount, date: txOut.date,
         source_account: fromTitle, target_account: toTitle,
-        reason: resolution.status === "uncovered" ? uncoveredReason(resolution.journal_id, bestCandidate.comparableAmount, fromTitle, toTitle) : "A same-key inter-account journal (matching amount/date/accounts) was already booked this run and its reference does not disambiguate; cannot tell a genuine second transfer from a duplicate mirror leg. Confirm inline if this is a real second transfer.",
+        reason: resolution.status === "uncovered" ? uncoveredReason(resolution, bestCandidate.comparableAmount, fromTitle, toTitle) : "A same-key inter-account journal (matching amount/date/accounts) was already booked this run and its reference does not disambiguate; cannot tell a genuine second transfer from a duplicate mirror leg. Confirm inline if this is a real second transfer.",
       });
       continue;
     }
@@ -1995,7 +2002,7 @@ export async function runInterAccountMatching(
       ambiguousRefless.push({
         transaction_ids: [sourceId, counterpartId], amount: source.amount, date: source.date,
         source_account: fromTitleEarly, target_account: toTitleEarly,
-        reason: resolution.status === "uncovered" ? uncoveredReason(resolution.journal_id, distributionAmount, fromTitleEarly, toTitleEarly) : "A same-key inter-account journal (matching amount/date/accounts) was already booked this run and its reference does not disambiguate; cannot tell a genuine second transfer from a duplicate mirror leg. Confirm inline if this is a real second transfer.",
+        reason: resolution.status === "uncovered" ? uncoveredReason(resolution, distributionAmount, fromTitleEarly, toTitleEarly) : "A same-key inter-account journal (matching amount/date/accounts) was already booked this run and its reference does not disambiguate; cannot tell a genuine second transfer from a duplicate mirror leg. Confirm inline if this is a real second transfer.",
       });
       continue;
     }
@@ -2420,7 +2427,7 @@ export async function runInterAccountMatching(
       ambiguousRefless.push({
         transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
         source_account: sourceTitle, target_account: targetTitle,
-        reason: resolution.status === "uncovered" ? uncoveredReason(resolution.journal_id, amountEur, sourceTitle, targetTitle) : "A same-key inter-account journal (matching amount/date/accounts) was already booked this run and its reference does not disambiguate; cannot tell a genuine second transfer from a duplicate mirror leg. Confirm inline if this is a real second transfer.",
+        reason: resolution.status === "uncovered" ? uncoveredReason(resolution, amountEur, sourceTitle, targetTitle) : "A same-key inter-account journal (matching amount/date/accounts) was already booked this run and its reference does not disambiguate; cannot tell a genuine second transfer from a duplicate mirror leg. Confirm inline if this is a real second transfer.",
       });
       continue;
     }
@@ -2642,8 +2649,8 @@ export async function executeInterAccount(
       const gap = Math.max(validateInterAccountDateGap(input.maxDateGap), action.pairEvidence?.maxDateGap ?? 0);
       const days = legs.map(leg => toUtcDay(leg.date));
       const source = legs.find(leg => leg.id === action.confirmedTxId) ?? legs[0]!;
-      return otherLabelledTransferJournal(others, source, action.targetDimensionId, action.distributionAmount,
-        Math.min(...days) - gap * 86_400_000, Math.max(...days) + gap * 86_400_000) !== undefined;
+      return otherLabelledTransferJournals(others, source, action.targetDimensionId, action.distributionAmount,
+        Math.min(...days) - gap * 86_400_000, Math.max(...days) + gap * 86_400_000).length > 0;
     };
     const verifyTransferMaterial = async (source: Transaction) => {
       const expected = sourceExpected();
