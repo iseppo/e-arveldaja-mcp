@@ -148,8 +148,12 @@ function renderedReferences(input: string, legs: readonly Leg[]): Set<string> {
 
 interface Names {
   legNames: string[];
-  /** Leg references named with their source format; a digest (16+ hex digits, e.g. movement_identity) becomes `#hN` by first appearance, so equal digests stay equal. */
-  replaceLegIds(text: string): string;
+  /**
+   * Leg references named with their source format. A digest becomes `#hN` by first appearance (equal digests stay
+   * equal), but only where it is known to be one: the whole value of a digest field (DIGEST_KEY, given as `key`) or a
+   * digest span in text (DIGEST_SPAN). Other digit runs (a payment reference, a ref_number) stay literal.
+   */
+  replaceLegIds(text: string, key?: string): string;
   /** Leg references some call's input rendered (`L1:camt`, …). */
   rendered: Set<string>;
   /** The references one call's input rendered (undefined: the call imported no source). */
@@ -165,6 +169,15 @@ interface Names {
   entities: string;
 }
 
+/** Fields whose value is a digest (16+ hex digits): the movement identity, a Wise identity hash, a statement digest. */
+const DIGEST_KEY = /^(?:movement_identity|identity_hash|[a-z_]*_digest)$/;
+const DIGEST_VALUE = /^[0-9a-f]{16,}$/;
+/**
+ * A digest inside text: a source marker's signature (`sig=…`, `s=…`), or a digest field's value in embedded JSON
+ * (an owner-exit example such as `{ "movement_identity": "…" }`). Group 1 is the prefix kept, group 2 the digest.
+ */
+const DIGEST_SPAN = /(\b(?:sig|s)=|\b(?:movement_identity|identity_hash|[a-z_]*_digest)"?\s*[:=]\s*"?)([0-9a-f]{16,})\b/g;
+
 function buildNames(rec: ScenarioRecording): Names {
   const legNames = rec.legs.map((_, index) => `L${index + 1}`);
   const patterns = rec.legs.flatMap((leg, index) => {
@@ -178,8 +191,10 @@ function buildNames(rec: ScenarioRecording): Names {
   };
   const rendered = new Set(rec.calls.flatMap(call => [...renderedBy(call) ?? []]));
   const digests = new Map<string, string>();
-  const replaceLegIds = (text: string) => patterns.reduce((out, [pattern, name]) => out.replace(pattern, name), escapeLiteral(text))
-    .replace(/\b[0-9a-f]{16,}\b/g, digest => digests.get(digest) ?? digests.set(digest, `#h${digests.size + 1}`).get(digest)!);
+  const digestName = (digest: string) => digests.get(digest) ?? digests.set(digest, `#h${digests.size + 1}`).get(digest)!;
+  const replaceLegIds = (text: string, key?: string) => key !== undefined && DIGEST_KEY.test(key) && DIGEST_VALUE.test(text) ? digestName(text)
+    : patterns.reduce((out, [pattern, name]) => out.replace(pattern, name), escapeLiteral(text))
+      .replace(DIGEST_SPAN, (_, prefix: string, digest: string) => `${prefix}${digestName(digest)}`);
   const tx = new Map<number, string>();
   const txLeg = new Map<number, string>();
   rec.seededRows.forEach((id, index) => tx.set(id, `tx:seed${index + 1}`));
@@ -253,14 +268,14 @@ function canonicalDescription(body: Record<string, unknown>, names: Names): stri
   return `${names.replaceLegIds(marker[1]!)}${marker[2]}[camt ${names.replaceLegIds(fields)} ${verified ? "✓" : "✗"}]`;
 }
 
-function canonicalBody(body: unknown, names: Names): unknown {
-  if (Array.isArray(body)) return body.map(item => canonicalBody(item, names));
-  if (body === null || typeof body !== "object") return typeof body === "string" ? names.replaceLegIds(body) : body;
+function canonicalBody(body: unknown, names: Names, key?: string): unknown {
+  if (Array.isArray(body)) return body.map(item => canonicalBody(item, names, key));
+  if (body === null || typeof body !== "object") return typeof body === "string" ? names.replaceLegIds(body, key) : body;
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
-    if (key === "description" && typeof value === "string") out[key] = canonicalDescription(body as Record<string, unknown>, names);
-    else if (key === "clients_id" && typeof value === "number") out[key] = names.client(value);
-    else out[key] = canonicalBody(value, names);
+  for (const [field, value] of Object.entries(body as Record<string, unknown>)) {
+    if (field === "description" && typeof value === "string") out[field] = canonicalDescription(body as Record<string, unknown>, names);
+    else if (field === "clients_id" && typeof value === "number") out[field] = names.client(value);
+    else out[field] = canonicalBody(value, names, field);
   }
   return out;
 }
@@ -296,7 +311,7 @@ function scalarFacts(object: Record<string, unknown>, names: Names): Record<stri
   const out: Record<string, unknown> = {};
   const scalar = (key: string, value: unknown): unknown => {
     if (typeof value === "number") return ID_KEY.test(key) ? names.id(value) : value;
-    if (typeof value === "string") return names.replaceLegIds(value);
+    if (typeof value === "string") return names.replaceLegIds(value, key);
     if (typeof value === "boolean" || value === null) return value;
     return undefined;
   };
@@ -333,7 +348,7 @@ function agreementWithRow(nested: Record<string, unknown>, row: Record<string, u
 function legsNamedBy(object: Record<string, unknown>, names: Names): string[] {
   const legs = new Set<string>();
   const visit = (key: string, value: unknown) => {
-    if (typeof value === "string") for (const match of names.replaceLegIds(value).matchAll(LEG_TOKEN)) legs.add(match[1]!);
+    if (typeof value === "string") for (const match of names.replaceLegIds(value, key).matchAll(LEG_TOKEN)) legs.add(match[1]!);
     if (typeof value === "number" && ID_KEY.test(key)) {
       const leg = names.txLeg.get(value);
       if (leg) legs.add(leg);
@@ -743,10 +758,17 @@ function withMutations(rec: ScenarioRecording, mutations: FakeMutation[]): Scena
   return { ...rec, mutations };
 }
 
-/** One-value variants of a scalar (S5 operators). */
+/**
+ * One-value variants of a scalar (S5 operators). A string holding a digit also gets its last digit changed, length
+ * kept (a payment reference one digit off must show, Astra EV3 E2: an all-digit reference read as a digest did not).
+ */
 function scalarVariants(value: unknown): unknown[] {
   if (typeof value === "number") return [value + 1, value - 1, value * 10, Math.round(value * 100 + 1) / 100];
-  if (typeof value === "string") return [`${value} `, ` ${value}`, value.toUpperCase() === value ? value.toLowerCase() : value.toUpperCase(), "replaced"];
+  if (typeof value === "string") {
+    const variants = [`${value} `, ` ${value}`, value.toUpperCase() === value ? value.toLowerCase() : value.toUpperCase(), "replaced"];
+    if (/\d/.test(value)) variants.push(value.replace(/\d(?=\D*$)/, digit => String((Number(digit) + 7) % 10)));
+    return variants;
+  }
   if (typeof value === "boolean") return [!value];
   if (value === null) return ["value"];
   return [];

@@ -211,6 +211,35 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
     expect(line).toMatch(/✗source\{L2:lhv\}/);
   });
 
+  it("one digit of an all-digit payment reference, capped or not, changed apart from the description (Astra EV3 E2)", async () => {
+    // The Wise rows: a 24-digit reference is capped to 20 digits in ref_number and kept whole in the description; an
+    // 18-digit one is stored whole in ref_number. Neither is a digest, so a one-digit change of ref_number alone must
+    // show (before, any 16+ hex-digit run became a digest alias and the change vanished).
+    const cappedText = "123456789012345678901234";
+    const uncappedText = "987654321098765432";
+    const out1 = { ...transferLeg(1, LHV_A, WISE, "2026-01-21", -400), text: cappedText };
+    const inc1 = { ...transferLeg(2, WISE, LHV_A, "2026-01-21", 400), text: cappedText };
+    const out2 = { ...transferLeg(3, LHV_A, WISE, "2026-01-22", -200), text: uncappedText };
+    const inc2 = { ...transferLeg(4, WISE, LHV_A, "2026-01-22", 200), text: uncappedText };
+    const scenario = await clean("digit references", [LHV_A, WISE], [], async run => {
+      await run.importStatement(LHV_A, [out1, out2], { from: out1.date, to: out2.date });
+      await run.importStatement(WISE, [inc1, inc2], { from: inc1.date, to: inc2.date });
+    });
+    count("digit references", scenario.rec);
+    const references = [
+      ...mutantsOf(scenario.rec, "body-field", /POST \/transactions: ref_number "12345678901234567890" → "12345678901234567897"$/),
+      ...mutantsOf(scenario.rec, "body-field", /POST \/transactions: ref_number "987654321098765432" → "987654321098765439"$/),
+    ];
+    expect(survivorsOfGolden(scenario, references)).toEqual([]);
+    // The changed reference is named literally in the outcome (never a digest alias), the description untouched.
+    for (const mutant of references) {
+      const changed = /→ "(\d+)"$/.exec(mutant.name)![1]!;
+      const writes = Object.values(movementOutcome(mutant.rec()).movements).flatMap(record => record.writes).join("\n");
+      expect(writes, mutant.name).toContain(`"ref_number":"${changed}"`);
+      expect(writes, mutant.name).toContain(`Synthetic Own OÜ ${cappedText} [source_direction=IN]`);
+    }
+  });
+
   it("an extra write is inserted inside the call it is advertised in, which is extended (later calls shift)", async () => {
     const out = transferLeg(1, LHV_A, LHV_B, "2026-01-21", -300);
     const inc = transferLeg(2, LHV_B, LHV_A, "2026-01-21", 300);
@@ -239,7 +268,7 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
 
   it("every mutant of every class is killed in the scenarios above", async () => {
     // The finish() of each clean run above already required 0 survivors; this states it per class.
-    expect(Object.keys(counts).sort()).toEqual(["held mirror", "two mirrors", "two payers", "wise reference"]);
+    expect(Object.keys(counts).sort()).toEqual(["digit references", "held mirror", "two mirrors", "two payers", "wise reference"]);
     const kinds = new Set(Object.values(counts).flatMap(byKind => Object.keys(byKind)));
     expect([...kinds].sort()).toEqual(["body-field", "client-swap", "drop-hold", "drop-write", "extra-write", "fact-field", "fact-removed", "hold-to-skip", "id-substitute", "operation", "other-mirror", "source-swap"]);
   });
