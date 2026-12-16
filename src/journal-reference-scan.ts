@@ -113,6 +113,18 @@ export function textCarriesStrongReference(text: string | null | undefined, refe
   return candidateKeys(text).has(key);
 }
 
+/**
+ * Whether `text` carries `reference` as a token (or token join) under the same
+ * tokenization, with no strength gate: any number with a digit counts, so
+ * `invoice (12345)` carries 12345. Only for holds, never for a positive match.
+ */
+export function textCarriesReferenceToken(text: string | null | undefined, reference: string | null | undefined): boolean {
+  if (typeof text !== "string" || text === "") return false;
+  const key = journalReferenceKey(reference);
+  if (!/\d/.test(key)) return false;
+  return candidateKeys(text).has(key);
+}
+
 /** Whole document_number keys a weak reference may equal: the value, and its remainder after one `PREFIX:`. */
 function wholeDocumentNumberKeys(documentNumber: string): Set<string> {
   const trimmed = documentNumber.trim();

@@ -1265,6 +1265,112 @@ describe("classification operations — a payment matching an open purchase invo
     expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
+
+  // Astra EV4 B1: a same-supplier open invoice the payment plausibly pays is held,
+  // whatever the score: close or sub-cent amount, its number anywhere, or equal bank references.
+  function runEv4(txFields: Record<string, unknown>, invoiceFields: Record<string, unknown>, extraRows: unknown[] = []) {
+    const TX = withSignedCamtMarker({ ...SAAS_TX, amount: 10, ...txFields }, "DBIT");
+    const INVOICE = { ...OPEN, ...invoiceFields };
+    const rows: unknown[] = [HIST, INVOICE, ...extraRows];
+    const made = makeOperations({
+      allowWrites: true,
+      transactionRows: [TX], transactionDetails: { 42: TX }, clientRows: [SAAS_CLIENT],
+      purchaseArticles: ARTS, accounts: ACCS, purchaseInvoiceRows: rows,
+      purchaseInvoiceDetails: {
+        88: { id: 88, number: "OLD-88", liability_accounts_id: 2310, items: ITEMS },
+        90: { ...INVOICE, liability_accounts_id: 2310, items: ITEMS },
+      },
+    } as unknown as AccountingWorkflowApiOptions);
+    return { ...made, rows, txGroup: { ...group, total_amount: 10, transactions: [TX] } };
+  }
+
+  async function dryThenExecute(operations: ReturnType<typeof makeOperations>["operations"], txGroup: unknown, beforeExecute?: () => void) {
+    const dry = await operations.applyClassifications({ classificationsJson: { groups: [txGroup] } });
+    expect(dry.ok).toBe(true);
+    if (!dry.ok) return undefined;
+    beforeExecute?.();
+    return operations.applyClassifications({ classificationsJson: { groups: [txGroup] }, execute: true, planHandle: dry.value.planHandle });
+  }
+
+  it.each([
+    ["invoice INV-2026-03 / 10.01", { description: "OpenAI card payment invoice INV-2026-03" }, { number: "INV-2026-03", gross_price: 10.01, base_gross_price: 10.01 }],
+    ["invoice 12345 / 10.01", { description: "OpenAI card payment invoice 12345" }, { number: "12345", gross_price: 10.01, base_gross_price: 10.01 }],
+    ["invoice (12345) / 10.01", { description: "OpenAI card payment invoice (12345)" }, { number: "12345", gross_price: 10.01, base_gross_price: 10.01 }],
+    ["invoice (12345) / 10.004", { description: "OpenAI card payment invoice (12345)" }, { number: "12345", gross_price: 10.004, base_gross_price: 10.004 }],
+    ["number only in ref_number / 10.004", { description: "OpenAI card payment", ref_number: "INV-2026-03" }, { number: "INV-2026-03", gross_price: 10.004, base_gross_price: 10.004 }],
+    ["number only in ref_number / 10.01", { description: "OpenAI card payment", ref_number: "INV-2026-03" }, { number: "INV-2026-03", gross_price: 10.01, base_gross_price: 10.01 }],
+    ["number in parentheses, far amount / 14", { description: "OpenAI card payment invoice (12345)" }, { number: "12345", gross_price: 14, base_gross_price: 14 }],
+    ["matching bank reference / 10.02", { description: "OpenAI subscription", ref_number: "1234567897" }, { number: "SUB-77", bank_ref_number: "1234567897", create_date: "2026-03-18", gross_price: 10.02, base_gross_price: 10.02 }],
+    ["matching bank reference, far amount / 14", { description: "OpenAI subscription", ref_number: "1234567897" }, { number: "SUB-77", bank_ref_number: "1234567897", create_date: "2026-03-18", gross_price: 14, base_gross_price: 14 }],
+    ["sub-cent amount, no number / 10.004", { description: "OpenAI subscription" }, { number: "SUB-77", gross_price: 10.004, base_gross_price: 10.004 }],
+  ])("EV4-B1 a same-supplier open invoice the payment plausibly pays is held, never booked again (%s)", async (_label, txFields, invoiceFields) => {
+    const { api, operations, txGroup } = runEv4(txFields, invoiceFields);
+
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(0);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("reconcile instead");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("EV4-B1 an open invoice first seen on the purchase-list read inside the creation lock holds the row", async () => {
+    const { api, operations, rows, txGroup } = runEv4(
+      { description: "OpenAI card payment invoice INV-2026-03" },
+      { number: "INV-2026-03", gross_price: 10.01, base_gross_price: 10.01 },
+    );
+    const named = rows.splice(1, 1)[0];
+    const out = await dryThenExecute(operations, txGroup, () => {
+      // Execute drops the list cache once at its start; the second drop is the
+      // intake scan inside the lock. From there on the ledger shows the invoice.
+      let drops = 0;
+      api.purchaseInvoices.invalidateListCache.mockImplementation(() => { if (++drops === 2) rows.push(named); });
+    });
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results.flatMap(r => r.notes).join("\n")).toContain("may pay open purchase invoice 90");
+    expect(rows).toContain(named);
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.confirmWithTotals).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it("EV4-M1 another client's invoice with the named number and another amount does not block the booking", async () => {
+    const { api, operations, txGroup } = runEv4(
+      { description: "OpenAI card payment invoice INV-2026-03" },
+      { number: "INV-2026-03", clients_id: 8, client_name: "Other company OÜ", gross_price: 250.5, base_gross_price: 250.5 },
+    );
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(1);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results[0]!.status).toBe("applied");
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("EV4-B1 control: a same-supplier open invoice with another amount, number and reference does not hold", async () => {
+    const { api, operations, txGroup } = runEv4(
+      { description: "OpenAI card payment invoice INV-2026-04", ref_number: "1234567897" },
+      { number: "INV-2026-03", bank_ref_number: "7654321", gross_price: 14, base_gross_price: 14 },
+    );
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) expect(analysis.value.totalUnmatched).toBe(1);
+
+    const out = await dryThenExecute(operations, txGroup);
+    expect(out?.ok).toBe(true);
+    if (out?.ok) expect(out.value.results[0]!.status).toBe("applied");
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+    expect(api.purchaseInvoices.confirmWithTotals).toHaveBeenCalledTimes(1);
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("classification operations — a supplier-history VAT rate must be in force on the payment date (R1-P1)", () => {

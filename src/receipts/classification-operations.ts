@@ -1682,6 +1682,17 @@ class ClassificationOperationsImpl implements ClassificationOperations {
               notes.push(`Transaction ${transaction.id} held: existing purchase invoice(s) ${duplicates.invoiceIds.join(", ")}; reuse the existing invoice.`);
               return undefined;
             }
+            // The open-invoice veto again on the purchase list read inside the lock (Astra EV4 B1):
+            // an invoice that appeared after the plan was built, also of the resolved supplier.
+            const freshOpenPurchases = (await api.purchaseInvoices.listAll()).filter(invoice =>
+              invoice.status === "CONFIRMED" && invoice.payment_status !== "PAID",
+            );
+            const freshMatch = findExistingInvoiceMatch(transaction, [], freshOpenPurchases)
+              ?? findExistingInvoiceMatch({ ...transaction, clients_id: supplierId }, [], freshOpenPurchases);
+            if (freshMatch) {
+              notes.push(`Transaction ${transaction.id} held: it may pay open purchase invoice ${freshMatch.invoice_id ?? "(no id)"} (${freshMatch.matched_by}); reconcile instead.`);
+              return undefined;
+            }
             api.journals.invalidateListCache();
             api.transactions.invalidateListCache();
             const ledger = await loadLedgerContext(api);
