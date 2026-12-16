@@ -366,6 +366,8 @@ interface ProcessSingleReceiptOptions {
   previousResults: ReceiptBatchFileResult[];
   /** #4(b): the invoice whose current attachment is exactly this file (proven fresh), or the invoices the check left unexamined. */
   findAttached?: (snapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined, gross?: number, date?: string) => Promise<AttachmentCheckOutcome>;
+  /** Astra EV5B #2: whether no file of the run has examined this invoice yet (still unresolved). */
+  attachmentStillUnresolved?: (invoiceId: number) => boolean;
   /** Mutation pass: the create command the reviewed plan approved for this file. */
   approvedCreate?: ApprovedCreateCommand;
   /** Mutation pass: the prepared rows + totals the reviewed plan approved for this file (preparedBookingOf). */
@@ -543,17 +545,6 @@ async function processSingleReceipt(
     // attachment is already booked: decided before supplier resolution and
     // before any write, in every mode.
     const attached = options.findAttached ? await options.findAttached(snapshot, extracted.invoice_number, extracted.total_gross, extracted.invoice_date) : undefined;
-    if (attached?.kind === "attached") {
-      return {
-        file,
-        classification,
-        status: "already_attached",
-        extracted,
-        llm_fallback: llmFallback,
-        already_attached_to: attached.invoice,
-        notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${attached.invoice.invoice_id}; nothing created.`],
-      };
-    }
     // A blank or missing own-company name is unavailable: no new supplier is
     // created without it (it is what tells the buyer's code from the supplier's).
     const ownCompanyOptions = {
@@ -563,14 +554,34 @@ async function processSingleReceipt(
       ...(options.ownCompanyName?.trim() ? { ownCompanyName: options.ownCompanyName.trim() } : {}),
       ownCompanyNameRequired: true,
     };
+    // A held file, or a matched one that left nearby attached invoices unexamined, keeps its (read-only) supplier,
+    // so a later file of the batch still finds it in the sibling-duplicate search (Astra EV4 B3, EV5B #2).
+    const readOnlySupplier = () => classification === "purchase_invoice" && !options.ownIdentityUnavailable && hasAutoBookableReceiptFields(extracted)
+      ? resolveSupplierInternal(api, context.clients, extracted, false, ownCompanyOptions)
+      : Promise.resolve(undefined);
+    if (attached?.kind === "attached") {
+      const unresolvedNearby = attached.unresolved_invoice_ids;
+      const nearbySupplier = unresolvedNearby.length > 0 ? await readOnlySupplier() : undefined;
+      return {
+        file,
+        classification,
+        status: "already_attached",
+        extracted,
+        llm_fallback: llmFallback,
+        ...(unresolvedNearby.length > 0 ? {
+          attachment_unresolved_sibling: {
+            invoice_ids: unresolvedNearby,
+            ...(nearbySupplier?.client || nearbySupplier?.preview_client ? { supplier_resolution: nearbySupplier } : {}),
+          },
+        } : {}),
+        already_attached_to: attached.invoice,
+        notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${attached.invoice.invoice_id}; nothing created.`],
+      };
+    }
     // An eligible invoice the check could not examine may already carry these
     // bytes: unresolved, never "no match". Held in the dry run and at execute.
     if (attached?.kind === "incomplete") {
-      // Astra EV4 B3: the held file keeps its (read-only) supplier, so a later
-      // file of the batch still finds it in the sibling-duplicate search.
-      const heldSupplier = classification === "purchase_invoice" && !options.ownIdentityUnavailable && hasAutoBookableReceiptFields(extracted)
-        ? await resolveSupplierInternal(api, context.clients, extracted, false, ownCompanyOptions)
-        : undefined;
+      const heldSupplier = await readOnlySupplier();
       return {
         file,
         classification,
@@ -807,12 +818,18 @@ async function processSingleReceipt(
         return name ? "name:" + name : undefined;
       };
       const identity = siblingKey(supplierResolution);
-      // A held file still counts (Astra EV4 B3): holding one receipt never clears its sibling.
+      // A held file still counts (Astra EV4 B3): holding one receipt never clears its sibling. So does a matched
+      // file that left nearby attached invoices no file has examined since (Astra EV5B #2): one may carry this file.
+      const stillUnresolved = (prev: ReceiptBatchFileResult) =>
+        (prev.attachment_unresolved_sibling?.invoice_ids ?? []).filter(id => options.attachmentStillUnresolved?.(id) ?? true);
       const sibling = options.previousResults.find(prev => {
         const other = prev.extracted;
-        if ((prev.status !== "dry_run_preview" && prev.status !== "needs_review") || !other) return false;
-        if (resolvedClientId ? prev.supplier_resolution?.client?.id !== resolvedClientId :
-          !identity || siblingKey(prev.supplier_resolution) !== identity) return false;
+        if (!other) return false;
+        if (prev.status !== "dry_run_preview" && prev.status !== "needs_review" &&
+          !(prev.status === "already_attached" && stillUnresolved(prev).length > 0)) return false;
+        const prevSupplier = prev.supplier_resolution ?? prev.attachment_unresolved_sibling?.supplier_resolution;
+        if (resolvedClientId ? prevSupplier?.client?.id !== resolvedClientId :
+          !identity || siblingKey(prevSupplier) !== identity) return false;
         if ((extracted.currency ?? "EUR").trim().toUpperCase() !== (other.currency ?? "EUR").trim().toUpperCase()) return false;
         if (!normalizeInvoiceNumberForComparison(number) || number.trim().toUpperCase().startsWith("AUTO-") ||
             other.invoice_number?.trim().toUpperCase().startsWith("AUTO-") ||
@@ -822,10 +839,13 @@ async function processSingleReceipt(
       if (sibling) {
         signals.duplicate_invoice_in_batch = true;
         notes.push(`Possible duplicate of ${wrapUntrustedOcr(sibling.file.name)} in this batch (same supplier, amount and nearby date, different number). Review before booking.`);
-        const siblingUnexamined = sibling.attachment_check_unexamined_invoice_ids;
+        const siblingUnexamined = sibling.status === "already_attached" ? stillUnresolved(sibling) : sibling.attachment_check_unexamined_invoice_ids;
         if (siblingUnexamined?.length) {
-          notes.push(`attachment_check_incomplete: that file is held because purchase invoice(s) ${siblingUnexamined.join(", ")} could not be compared; ` +
-            "compare their attachment with this file too before booking it.");
+          notes.push(sibling.status === "already_attached"
+            ? `attachment_check_incomplete: that file is already attached to another invoice, and nearby purchase invoice(s) ${siblingUnexamined.join(", ")} were not compared with this file; ` +
+              "compare their attachment with this file before booking it."
+            : `attachment_check_incomplete: that file is held because purchase invoice(s) ${siblingUnexamined.join(", ")} could not be compared; ` +
+              "compare their attachment with this file too before booking it.");
         }
         return buildNeedsReviewResult(file, classification, extracted, summarize(), notes, {
           supplier_resolution: supplierResolution, booking_suggestion: bookingSuggestion,
@@ -1275,6 +1295,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
             consumedTransactionIds,
             previousResults: results,
             findAttached,
+            attachmentStillUnresolved: (invoiceId: number) => attachmentBudget.unresolved.has(invoiceId) && !attachmentBudget.hashed.has(invoiceId),
             ...(approved !== undefined && approved.status === "dry_run_preview"
               ? { approvedCreate: createCommandOf(approved), approvedPreparedBooking: preparedBookingOf(approved, context),
                 approvedBankTransactionId: loopOptions.approvedBankTransactionIds?.get(index) ?? null }
