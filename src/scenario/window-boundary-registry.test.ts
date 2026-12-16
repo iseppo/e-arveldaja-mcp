@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parse } from "@babel/parser";
 import { describe, expect, it } from "vitest";
 import { moduleFiles } from "../../scripts/architecture-ast.js";
-import { BOUNDARY_REGISTRY, WINDOW_EXPORTS } from "../__fixtures__/boundary-mutation.js";
+import { assertBoundaryReached, BOUNDARY_REGISTRY, newWindowState, WINDOW_EXPORTS, type BoundaryProbe } from "../__fixtures__/boundary-mutation.js";
 import { EVIDENCE_POLICIES } from "../ledger-evidence/windows.js";
 
 // Evidence-checks plan S8 (static part): every policy of the window table is
@@ -61,6 +61,13 @@ describe("S8 boundary registry", () => {
       const named = new RegExp(`(?:reached|assertBoundaryReached\\(EVIDENCE_POLICIES, windows,)\\s*\\(?\\s*"${escape(policy)}"`).test(source);
       const swept = /it\.each\(HARNESSED\)/.test(source) && source.includes(`harness === "${coverage.harness}"`);
       expect(named || swept, `${coverage.harness} does not move ${policy}`).toBe(true);
+      if (coverage.floor !== undefined) {
+        // A floor skips the narrow move: only for a value of 0, with a reason and a proof test that −1 decides as 0.
+        expect(EVIDENCE_POLICIES[policy as keyof typeof EVIDENCE_POLICIES].value, `${policy} records a floor but is not 0`).toBe(0);
+        expect(coverage.floor.reason.length, policy).toBeGreaterThan(40);
+        expect(sourceOf(coverage.floor.proof.file), `${coverage.floor.proof.file} has no test "${coverage.floor.proof.test}"`)
+          .toContain(`it("${coverage.floor.proof.test}"`);
+      }
     } else {
       expect(coverage.exempt.length, policy).toBeGreaterThan(40);
       expect(sourceOf(coverage.proof.file), `${coverage.proof.file} has no test "${coverage.proof.test}"`)
@@ -83,6 +90,50 @@ describe("S8 boundary registry", () => {
 
   it("no production module reads the window table except through its named exports", () => {
     expect(productionFiles().filter(file => /\bEVIDENCE_POLICIES\b/.test(sourceOf(file)))).toEqual([]);
+  });
+
+  // Astra EV MINOR (S8 can count an exception as success): the harness itself,
+  // mutation-checked. A probe whose moved run throws, or answers a decision of
+  // another kind, must fail the check, not count as a changed decision; a policy
+  // at 0 without a registered floor must fail, not skip its narrow move.
+  describe("the harness rejects what is not a decision", () => {
+    const policy = "purchase_invoice_same_amount_gross" as const;
+    const exportName = WINDOW_EXPORTS.get(policy)![0]!;
+    /** A probe deciding `unmoved` at the table's value and `moved(value)` otherwise, reading the policy's export. */
+    const probe = (moved: (value: number) => unknown, unmoved: unknown = true): { state: ReturnType<typeof newWindowState>; probes: BoundaryProbe[] } => {
+      const state = newWindowState();
+      return { state, probes: [{ id: "synthetic", run: () => {
+        state.reads.add(exportName);
+        const value = state.overrides.get(exportName);
+        return value === undefined ? unmoved : moved(value);
+      } }] };
+    };
+
+    it("a real decision change passes both ways (control)", async () => {
+      const { state, probes } = probe(() => false);
+      await expect(assertBoundaryReached(EVIDENCE_POLICIES, state, policy, probes)).resolves.toMatchObject({ policy });
+    });
+
+    it("a moved run that throws fails the check", async () => {
+      const { state, probes } = probe(() => { throw new Error("tolerance mutant"); });
+      await expect(assertBoundaryReached(EVIDENCE_POLICIES, state, policy, probes)).rejects.toThrow(/the moved run threw: Error: tolerance mutant/);
+    });
+
+    it("a moved run answering another kind of decision fails the check", async () => {
+      const { state, probes } = probe(() => "threw something");
+      await expect(assertBoundaryReached(EVIDENCE_POLICIES, state, policy, probes)).rejects.toThrow(/answered a string, not a boolean decision/);
+      const shaped = probe(() => ({ error: "x" }), { hit: 1 });
+      await expect(assertBoundaryReached(EVIDENCE_POLICIES, shaped.state, policy, shaped.probes)).rejects.toThrow(/answered a object\{error\}/);
+    });
+
+    it("a policy at 0 without a registered floor fails instead of skipping its narrow move", async () => {
+      const unfloored = "camt_lane_b" as const;
+      const name = WINDOW_EXPORTS.get(unfloored)![0]!;
+      const state = newWindowState();
+      const atZero = { ...EVIDENCE_POLICIES, [unfloored]: { ...EVIDENCE_POLICIES[unfloored], value: 0 } };
+      const probes: BoundaryProbe[] = [{ id: "synthetic", run: () => { state.reads.add(name); return state.overrides.has(name) ? "moved" : "unmoved"; } }];
+      await expect(assertBoundaryReached(atZero, state, unfloored, probes)).rejects.toThrow(/below zero, and the registry records no floor/);
+    });
   });
 
   it("the copy check flags a module-level copy and passes a call-time read", () => {

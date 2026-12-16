@@ -73,12 +73,27 @@ export interface BoundaryReach {
   readonly policy: string;
   readonly value: number;
   readonly widened: { readonly to: number; readonly probe: string };
-  /** `floor`: the value is 0 (the exact date or exact amount), and no window is narrower. */
+  /** `floor`: the value is 0 and the registry records the floor (BOUNDARY_REGISTRY …floor) with its proof test. */
   readonly narrowed: { readonly to: number; readonly probe: string } | "floor";
 }
 
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 const round = (value: number) => Math.round(value * 100) / 100;
+
+/**
+ * The kind of a decision: its JSON type, and for an object its sorted keys. A
+ * moved run must answer with a decision of the unmoved one's kind (null, "no
+ * match", goes with any kind), so an error text, a missing field or another
+ * shape never counts as a changed decision.
+ */
+export function decisionKind(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "object") return `object{${Object.keys(value).sort().join(",")}}`;
+  return typeof value;
+}
+
+const sameKind = (left: unknown, right: unknown) => left === null || right === null || decisionKind(left) === decisionKind(right);
 
 /**
  * Moves `policy` one unit wider and one unit narrower; in each direction some
@@ -100,8 +115,15 @@ export async function assertBoundaryReached(
   const misses: string[] = [];
   for (const direction of ["widen", "narrow"] as const) {
     const to = round(direction === "widen" ? value + step : value - step);
-    // A window of 0 is the exact date (or amount): the sites clamp a negative one to it.
-    if (to < 0) continue;
+    // A window of 0 is the exact date (or amount). Narrowing it is skipped only
+    // when the registry records that floor with a test proving −1 decides as 0.
+    if (to < 0) {
+      const coverage = BOUNDARY_REGISTRY[policy];
+      if (!("harness" in coverage) || coverage.floor === undefined) {
+        throw new Error(`${policy} ${value} → ${to} (${direction}): below zero, and the registry records no floor with a proof for it`);
+      }
+      continue;
+    }
     for (const probe of probes.filter(candidate => candidate.direction === undefined || candidate.direction === direction)) {
       state.overrides.clear();
       const baseline = probe.expected ?? await probe.run();
@@ -111,12 +133,16 @@ export async function assertBoundaryReached(
       try {
         moved = await probe.run();
       } catch (error) {
-        moved = `threw ${String(error)}`;
+        // An exception is no decision: it fails the check instead of counting as a change.
+        throw new Error(`${policy} ${value} → ${to} (${direction}) ${probe.id}: the moved run threw: ${String(error)}`, { cause: error });
       } finally {
         state.overrides.clear();
       }
       const read = exports.some(name => state.reads.has(name));
       if (same(baseline, moved)) { misses.push(`${direction} ${probe.id}: unchanged`); continue; }
+      if (!sameKind(moved, baseline)) {
+        throw new Error(`${policy} ${value} → ${to} (${direction}) ${probe.id}: the moved run answered a ${decisionKind(moved)}, not a ${decisionKind(baseline)} decision`);
+      }
       if (!read) { misses.push(`${direction} ${probe.id}: changed without reading ${exports.join("/")}`); continue; }
       // The unmoved decision is reproducible, so the change is the moved policy's.
       if (probe.expected === undefined && !same(baseline, await probe.run())) { misses.push(`${direction} ${probe.id}: not reproducible unmoved`); continue; }
@@ -131,8 +157,12 @@ export async function assertBoundaryReached(
 }
 
 export type BoundaryCoverage =
-  /** Runs through assertBoundaryReached in the named test file (under src/). */
-  | { readonly harness: string }
+  /**
+   * Runs through assertBoundaryReached in the named test file (under src/).
+   * `floor`: the value is 0 and cannot narrow; `proof` names the test showing
+   * that −1 decides exactly as 0 (the reason the narrow move is skipped).
+   */
+  | { readonly harness: string; readonly floor?: { readonly reason: string; readonly proof: { readonly file: string; readonly test: string } } }
   /** Not movable as a window; `proof` names the test (file + test title) that shows why. */
   | { readonly exempt: string; readonly proof: { readonly file: string; readonly test: string } };
 
@@ -140,7 +170,13 @@ export type BoundaryCoverage =
 export const BOUNDARY_REGISTRY: Record<EvidencePolicyName, BoundaryCoverage> = {
   transfer_leg_business_days: { harness: "scenario/window-gap-sweep.test.ts" },
   reconcile_default_max_date_gap: { harness: "scenario/window-gap-sweep.test.ts" },
-  reconcile_wide_leg_exact_date: { harness: "scenario/window-gap-sweep.test.ts" },
+  reconcile_wide_leg_exact_date: {
+    harness: "scenario/window-gap-sweep.test.ts",
+    floor: {
+      reason: "the value is 0 (the other leg's exact date); its one read site passes it as maxGapDays to the booking guard's inter-account date windows, which clamp it with Math.max(0, …), so −1 decides exactly as 0",
+      proof: { file: "scenario/window-gap-sweep.test.ts", test: "reconcile_wide_leg_exact_date: narrowed to −1 it decides exactly as 0 (the booking-guard clamp)" },
+    },
+  },
   wise_lane_b_gap: { harness: "scenario/window-gap-sweep.test.ts" },
   camt_lane_b: { harness: "scenario/window-gap-sweep.test.ts" },
   bank_posting_duplicate_scan: { harness: "scenario/window-gap-sweep.test.ts" },

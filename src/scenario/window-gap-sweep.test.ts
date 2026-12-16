@@ -8,6 +8,8 @@ import { MovementGolden, stableJson, type MovementOutcome } from "../__fixtures_
 import { addDays, COMPANY, createWorld, LHV_A, LHV_B, truthBalance, WISE, type Leg, type LhvFormat, type World, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import { checkStatementClosingBalance } from "../statement-balance-check.js";
 import { EVIDENCE_POLICIES, type EvidencePolicyName } from "../ledger-evidence/windows.js";
+import { interAccountLaneBDates } from "../booking-guard.js";
+import { moduleFiles } from "../../scripts/architecture-ast.js";
 
 // Scenario gap sweep by policy name (refactor milestone 1, step D1; PLAN §6
 // criterion 5). Each probe moves one date apart by 0..8 calendar days and runs
@@ -379,6 +381,44 @@ describe("window gap sweep (gaps 0..8 per policy)", () => {
     expect(reach.widened.to).toBeGreaterThan(value);
     if (reach.narrowed === "floor") expect(value).toBe(0);
     else expect(reach.narrowed.to).toBeLessThan(value);
+  }, 600_000);
+
+  // The zero-day floor (BOUNDARY_REGISTRY.reconcile_wide_leg_exact_date.floor):
+  // the narrow move would be −1, which the harness skips only with this proof
+  // that −1 decides exactly as 0.
+  it("reconcile_wide_leg_exact_date: narrowed to −1 it decides exactly as 0 (the booking-guard clamp)", async () => {
+    const policy = "reconcile_wide_leg_exact_date";
+    const exportName = "RECONCILE_WIDE_LEG_EXACT_DATE_GAP_DAYS";
+    expect(EVIDENCE_POLICIES[policy].value).toBe(0);
+    // 1. Its one read site hands it to the booking guard as maxGapDays.
+    const src = new URL("../", import.meta.url);
+    const readers = moduleFiles(src.pathname, ".ts").filter(file => file !== "ledger-evidence/windows.ts" &&
+      readFileSync(new URL(file, src), "utf8").includes(exportName));
+    expect(readers).toEqual(["banking/reconciliation/executor.ts"]);
+    const executor = readFileSync(new URL("banking/reconciliation/executor.ts", src), "utf8");
+    expect(executor.match(new RegExp(`\\b${exportName}\\b`, "g"))).toHaveLength(2); // the import and the one use
+    expect(executor).toContain(`maxGapDays: ${exportName},`);
+    // 2. The guard's date windows (every read of maxGapDays goes through them) are the same at −1 and 0.
+    for (let day = 0; day < 14; day++) {
+      for (const transferLegWindow of [false, true]) {
+        const query = (maxGapDays: number) => ({ sourceDim: 100, targetDim: 110, amount: 400, date: addDays(MONDAY, day), maxGapDays, transferLegWindow, reference: null });
+        expect(interAccountLaneBDates(new Map(), query(-1))).toEqual(interAccountLaneBDates(new Map(), query(0)));
+      }
+    }
+    // 3. Every probe tagged with it decides at −1 as stated for 0 (decisions and per-movement outcome); the −1 reaches the site.
+    const tagged = PROBES.filter(probe => probe.policies.includes(policy));
+    expect(tagged.length).toBeGreaterThan(100);
+    const reading: string[] = [];
+    for (const probe of tagged) {
+      windows.reads.clear();
+      windows.overrides.set(exportName, -1);
+      const result = await probe.run().finally(() => windows.overrides.clear());
+      if (windows.reads.has(exportName)) reading.push(probe.id);
+      expect(result.decisions, probe.id).toEqual(EXPECTED[probe.id]);
+      expect(stableJson(result.outcome), probe.id).toBe(stableJson(golden.expectedOutcome(probe.id)));
+    }
+    // The wide-pair search reads it (50 of the 144 cells today): the −1 did reach the site.
+    expect(reading.length, "no probe reads the moved value").toBeGreaterThan(0);
   }, 600_000);
 
   // Astra round 3 (R3): a non-transfer CAMT payment beside a same-amount
