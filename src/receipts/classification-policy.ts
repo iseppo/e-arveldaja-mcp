@@ -6,6 +6,7 @@ import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } 
 import { CATEGORY_KEYWORD_MAP, findAccountByKeywords, findPurchaseArticleByKeywords } from "./booking-keywords.js";
 import {
   type BookingSuggestion,
+  type InvoiceSummaryForMatching,
   type TransactionClassificationCategory,
   normalizeCounterpartyName,
   scoreTransactionToInvoice,
@@ -14,6 +15,7 @@ import { getInvoiceMatchEligibility, matchScore } from "../banking/reconciliatio
 import { documentReferenceOnTransaction, invoiceNumbersNamedInText, labelledNumberOnInvoice, sameFullCounterpartyName } from "../banking/reconciliation/document-reference.js";
 import { textCarriesReferenceToken } from "../journal-reference-scan.js";
 import { readAmountsWithinCents } from "../money-cents.js";
+import { PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE } from "../ledger-evidence/windows.js";
 import { stripCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import type { AccountingAutoBookingRule } from "../accounting-rules.js";
 import { DEFAULT_LIABILITY_ACCOUNT, EMTA_PREPAYMENT_ACCOUNT } from "../accounting-defaults.js";
@@ -344,6 +346,8 @@ export function findExistingInvoiceMatch(
   // EV5B B1): a deleted invoice carrying the same number often means the invoice was entered
   // again under another client record, so it holds the payment for reconciliation.
 
+  const namedNumbers = invoiceNumbersNamedInText(tx.description);
+
   if (allowSaleInvoices) {
     for (const invoice of openSales) {
       const { confidence, reasons } = scoreTransactionToInvoice(tx, invoice);
@@ -351,10 +355,24 @@ export function findExistingInvoiceMatch(
         return { ...identity("sale_invoice", invoice), matched_by: "match_score", match_reasons: reasons };
       }
     }
+    // Independent of the score (Astra high A2): a payment naming an open sale is never booked
+    // elsewhere (a history distribution), whatever its amount, unless the sale clearly belongs
+    // to another company. The owner settles it on the sale (partial payment) or reviews it.
+    for (const invoice of openSales) {
+      const reference = documentReferenceOnTransaction(tx.description, { number: invoice.number ?? "", notes: invoice.notes })
+        ?? labelledNumberOnInvoice(namedNumbers, tx, invoice);
+      if (reference !== undefined && !clearlyDistinctSupplier(tx, invoice, clients)) {
+        const exact = matchScore(tx, invoice, tx.amount).reasons.includes("exact_amount");
+        return { ...identity("sale_invoice", invoice), matched_by: exact ? "document_reference" : "document_reference_amount_conflict", matched_reference: reference };
+      }
+    }
+    for (const invoice of openSales) {
+      const reasons = openInvoiceNearAmountReasons(tx, invoice, clients);
+      if (reasons) return { ...identity("sale_invoice", invoice), matched_by: OPEN_INVOICE_NEAR_AMOUNT, match_reasons: reasons };
+    }
   }
 
   if (allowPurchaseInvoices) {
-    const namedNumbers = invoiceNumbersNamedInText(tx.description);
     for (const invoice of openPurchases) {
       const { confidence, reasons } = scoreTransactionToInvoice(tx, invoice);
       if (confidence >= POSSIBLE_MATCH_THRESHOLD) {
@@ -390,9 +408,56 @@ export function findExistingInvoiceMatch(
         return { ...identity("purchase_invoice", invoice), matched_by: SAME_SUPPLIER_OPEN_INVOICE, match_reasons: reasons };
       }
     }
+    for (const invoice of openPurchases) {
+      const reasons = openInvoiceNearAmountReasons(tx, invoice, clients);
+      if (reasons) return { ...identity("purchase_invoice", invoice), matched_by: OPEN_INVOICE_NEAR_AMOUNT, match_reasons: reasons };
+    }
   }
 
   return undefined;
+}
+
+/** matched_by: an open invoice within the same-amount tolerance that the payment names or whose supplier/customer is the payment's. */
+export const OPEN_INVOICE_NEAR_AMOUNT = "open_invoice_near_amount";
+
+/** The fields of an open sale or purchase invoice the alternative-booking veto reads. */
+type OpenInvoiceEvidence = InvoiceSummaryForMatching & { bank_account_no?: string | null };
+
+/**
+ * Why an open invoice blocks booking `tx` as anything else (a new purchase, a history
+ * distribution), or undefined. Score-independent (Astra high A1–A3, A2): linking stays exact,
+ * this veto is tolerant. Holds when
+ * - the amount is within the purchase same-amount tolerance (EUR 0.02) on the nominal amount
+ *   in one currency, or on the EUR base (`base_amount` / `base_gross_price`, a EUR amount is
+ *   its own base), and
+ * - the payment names the invoice (its number in the visible text or `ref_number`, a labelled
+ *   short number, an equal payment reference) or the same supplier/customer stands behind both
+ *   (client ID, IBAN, full or legal name, registry code or VAT number, also across two client
+ *   records) and the dates are within the match score's 10-day window, and
+ * - the invoice is not clearly another company's (the EV4 M1 exit).
+ * Deleted invoices on the list count (EV5B). Hold evidence only, never a positive match.
+ */
+function openInvoiceNearAmountReasons(tx: Transaction, invoice: OpenInvoiceEvidence, clients: readonly Client[] | undefined): string[] | undefined {
+  const toleranceCents = Math.round(PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE * 100);
+  const txCurrency = (tx.cl_currencies_id ?? "EUR").trim().toUpperCase();
+  const invoiceCurrency = (invoice.cl_currencies_id ?? "EUR").trim().toUpperCase();
+  const amount = Math.abs(tx.amount);
+  const txBase = tx.base_amount ?? (txCurrency === "EUR" ? tx.amount : undefined);
+  const invoiceBase = invoice.base_gross_price ?? (invoiceCurrency === "EUR" ? invoice.gross_price : undefined);
+  const amountReason =
+    txCurrency === invoiceCurrency && typeof invoice.gross_price === "number" && readAmountsWithinCents(amount, invoice.gross_price, toleranceCents)
+      ? "near_amount"
+      : typeof txBase === "number" && typeof invoiceBase === "number" && readAmountsWithinCents(Math.abs(txBase), invoiceBase, toleranceCents)
+        ? "near_base_amount"
+        : undefined;
+  if (amountReason === undefined || clearlyDistinctSupplier(tx, invoice, clients)) return undefined;
+  const named = documentEvidenceReasons(tx, invoice);
+  if (named.length > 0) return [amountReason, ...named];
+  if (!sameCounterpartyEvidence(tx, invoice, clients)) return undefined;
+  const { reasons } = scoreTransactionToInvoice(tx, invoice);
+  const dated = Boolean(tx.date && invoice.create_date);
+  if (dated && !reasons.includes("date_within_3_days") && !reasons.includes("date_within_10_days")) return undefined;
+  return [amountReason, "same_counterparty"];
 }
 
 /** matched_by: a same-supplier open purchase invoice the payment plausibly pays (amount, number or bank reference). */
@@ -400,7 +465,7 @@ export const SAME_SUPPLIER_OPEN_INVOICE = "same_supplier_open_invoice";
 /** match_reasons note on a same-supplier hold: the payment's and the invoice's payment references differ. */
 export const PAYMENT_REFERENCE_DIFFERS = "payment_reference_differs";
 
-function differentClientIds(tx: Transaction, invoice: PurchaseInvoice): boolean {
+function differentClientIds(tx: Transaction, invoice: { clients_id?: number | null }): boolean {
   return tx.clients_id != null && invoice.clients_id != null && tx.clients_id !== invoice.clients_id;
 }
 
@@ -416,20 +481,31 @@ const sameNonEmpty = (a: string | null | undefined, b: string | null | undefined
  * records), no equal registry code or VAT number. One supplier entered as two client
  * records is not distinct; a missing list or record keeps the veto.
  */
-function clearlyDistinctSupplier(tx: Transaction, invoice: PurchaseInvoice, clients: readonly Client[] | undefined): boolean {
+function clearlyDistinctSupplier(tx: Transaction, invoice: OpenInvoiceEvidence, clients: readonly Client[] | undefined): boolean {
   if (!differentClientIds(tx, invoice) || clients === undefined) return false;
   const txClient = clients.find(client => client.id === tx.clients_id);
   const invoiceClient = clients.find(client => client.id === invoice.clients_id);
   if (!txClient || !invoiceClient) return false;
-  const txIbans = [tx.bank_account_no, txClient.bank_account_no];
-  const invoiceIbans = [invoice.bank_account_no, invoiceClient.bank_account_no];
-  if (txIbans.some(a => invoiceIbans.some(b => sameNonEmpty(a, b, ibanKey)))) return false;
-  if (sameFullCounterpartyName(tx.bank_account_name, invoice.client_name)) return false;
-  const txNames = [tx.bank_account_name, txClient.name];
-  const invoiceNames = [invoice.client_name, invoiceClient.name];
-  if (txNames.some(a => invoiceNames.some(b => sameFullCounterpartyName(a, b)))) return false;
-  if (sameNonEmpty(txClient.code, invoiceClient.code, referenceKey)) return false;
-  return !sameNonEmpty(txClient.invoice_vat_no, invoiceClient.invoice_vat_no, referenceKey);
+  return !sameCounterpartyEvidence(tx, invoice, clients);
+}
+
+/**
+ * Positive evidence that one supplier/customer stands behind the payment and the invoice:
+ * equal client IDs, a common IBAN (bank row, invoice or either client record), the same full
+ * or legal name (bank row vs invoice, or across the records), equal registry code or VAT number.
+ */
+function sameCounterpartyEvidence(tx: Transaction, invoice: OpenInvoiceEvidence, clients: readonly Client[] | undefined): boolean {
+  if (tx.clients_id != null && tx.clients_id === invoice.clients_id) return true;
+  const txClient = tx.clients_id != null ? clients?.find(client => client.id === tx.clients_id) : undefined;
+  const invoiceClient = invoice.clients_id != null ? clients?.find(client => client.id === invoice.clients_id) : undefined;
+  const txIbans = [tx.bank_account_no, txClient?.bank_account_no];
+  const invoiceIbans = [invoice.bank_account_no, invoiceClient?.bank_account_no];
+  if (txIbans.some(a => invoiceIbans.some(b => sameNonEmpty(a, b, ibanKey)))) return true;
+  const txNames = [tx.bank_account_name, txClient?.name];
+  const invoiceNames = [invoice.client_name, invoiceClient?.name];
+  if (txNames.some(a => invoiceNames.some(b => sameFullCounterpartyName(a, b)))) return true;
+  if (txClient && invoiceClient && sameNonEmpty(txClient.code, invoiceClient.code, referenceKey)) return true;
+  return txClient !== undefined && invoiceClient !== undefined && sameNonEmpty(txClient.invoice_vat_no, invoiceClient.invoice_vat_no, referenceKey);
 }
 
 const referenceKey = (value: string | null | undefined) => (value ?? "").replace(/\s/g, "").toUpperCase();
@@ -455,6 +531,12 @@ function plausibleOpenInvoiceReasons(tx: Transaction, invoice: PurchaseInvoice):
   const invoiceCurrency = (invoice.cl_currencies_id ?? "EUR").trim().toUpperCase();
   if (txCurrency === invoiceCurrency && typeof invoice.gross_price === "number" &&
     readAmountsWithinCents(Math.abs(tx.amount), invoice.gross_price, 100)) reasons.push("close_amount");
+  return [...reasons, ...documentEvidenceReasons(tx, invoice)];
+}
+
+/** The payment names the invoice: its number as a token of the visible text or `ref_number`, or equal payment references. */
+function documentEvidenceReasons(tx: Transaction, invoice: OpenInvoiceEvidence): string[] {
+  const reasons: string[] = [];
   const visibleText = stripCamtDescriptionMetadata(tx.description ?? undefined);
   if (textCarriesReferenceToken(visibleText, invoice.number) || textCarriesReferenceToken(tx.ref_number, invoice.number)) {
     reasons.push("invoice_number_in_payment_text");

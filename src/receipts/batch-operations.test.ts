@@ -4130,6 +4130,60 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
         });
       });
     });
+
+    // Astra high 2026-12-16 A5: the extractor picks EUR 9.00 from a USD invoice that prints its EUR
+    // equivalent. A same-day PROJECT payment naming INV-2026-03 in USD 10.00, 10.01 or 10.02 supports
+    // the USD figure (EUR 0.02 tolerance when nothing is exact), so the file is held for the currency
+    // check in dry run and execute; USD 10.03 is no payment for this figure and the file is booked.
+    describe("A5: a payment naming the document within two cents keeps the currency warning", () => {
+      const A5_TEXT = "Seller: Supplier OÜ\nInvoice INV-2026-03\nInvoice date: 2026-03-20\nDue date: 2026-03-20\nConsulting services\n" +
+        "Invoice currency: USD\nVAT 0.00\nAmount due 9.00 EUR\nTotal paid 10.00 USD";
+      async function runA5(paymentUsd: number) {
+        primeFolder(["d.pdf"]);
+        const { api, spies } = apiWith([], () => undefined);
+        const ports = api as unknown as {
+          readonly: { getAccountDimensions: unknown }; journals: { listAllWithPostings: unknown };
+          transactions: { listAll: ReturnType<typeof vi.fn>; get: unknown };
+        };
+        ports.readonly.getAccountDimensions = async () => [{ id: 100, accounts_id: 1020 }];
+        ports.journals.listAllWithPostings = async () => [];
+        const actualFallback = await vi.importActual<typeof import("../invoice-extraction-fallback.js")>("../invoice-extraction-fallback.js");
+        const extraction = await vi.importActual<typeof import("../tools/receipt-extraction.js")>("../tools/receipt-extraction.js");
+        vi.mocked(suggestBookingInternal).mockResolvedValue({
+          item: { custom_title: "D-service", amount: 1, total_net_price: 1, cl_purchase_articles_id: 501, purchase_accounts_id: 5230 },
+          source: "supplier_history", matched_invoice_id: 89, suggested_purchase_article: { id: 501, name: "Software" },
+        } as never);
+        vi.mocked(summarizeInvoiceExtraction).mockImplementation(actualFallback.summarizeInvoiceExtraction);
+        const fields = extraction.extractReceiptFieldsFromText(A5_TEXT, "d.pdf");
+        expect([fields.currency, fields.total_gross, fields.invoice_number]).toEqual(["EUR", 9, "INV-2026-03"]);
+        vi.mocked(extractReceiptFieldsFromText).mockReturnValue(fields);
+        vi.mocked(hasAutoBookableReceiptFields).mockImplementation(extraction.hasAutoBookableReceiptFields);
+        const payment = { id: 88, clients_id: 7, date: "2026-03-20", status: "PROJECT", type: "C", accounts_dimensions_id: 100,
+          cl_currencies_id: "USD", amount: paymentUsd, bank_account_name: "Supplier OÜ", description: "INV-2026-03" };
+        ports.transactions.listAll.mockResolvedValue([payment]);
+        ports.transactions.get = async () => payment;
+        const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+        return { dry: resultOf(dry.results, "d.pdf"), executed: resultOf(executed.results, "d.pdf"), spies };
+      }
+
+      it.each([10, 10.01, 10.02])("USD %s: held for the currency check, zero creates/confirms", async paymentUsd => {
+        const { dry, executed, spies } = await runA5(paymentUsd);
+        expect(dry.status).toBe("needs_review");
+        expect(executed.status).toBe("needs_review");
+        expect(JSON.stringify(dry)).toContain("currency_equivalent_ambiguity");
+        expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+        expect(spies.uploadDocument).not.toHaveBeenCalled();
+        expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+      });
+
+      it("control: USD 10.03 is no payment for the figure, the file is created and confirmed as on v0.52.1", async () => {
+        const { dry, executed, spies } = await runA5(10.03);
+        expect(JSON.stringify(dry)).not.toContain("currency_equivalent_ambiguity");
+        expect(executed.status).not.toBe("needs_review");
+        expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
+        expect(spies.confirmWithTotals).toHaveBeenCalledTimes(1);
+      });
+    });
   });
 });
 

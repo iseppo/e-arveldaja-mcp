@@ -8,6 +8,7 @@ import {
 import { signedBankTransactionDirection } from "./bank-transaction-direction.js";
 import { wiseOppositeSide as wiseOppositeSideText } from "./ledger-markers/description-codec.js";
 import { readAmountsWithinCents } from "./money-cents.js";
+import { PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE } from "./ledger-evidence/windows.js";
 
 // F-CURRENCY-EQUIVALENT: advisory out-of-band cross-check for a document whose
 // text names EUR and one supported foreign currency. "Currency USD … Summa
@@ -162,31 +163,39 @@ export function paymentCurrencySignal(
       [candidate.ref_number, candidate.bank_ref_number, candidate.description]
         .some(field => invoiceRe.test((field ?? "").replace(IBAN_TOKEN_RE, " ")));
   };
-  // Which document figure (if any) an amount in `currency` equals.
-  const figureCurrency = (currency: string, amount: number): string | undefined => {
+  // Which document figure (if any) an amount in `currency` equals, within `toleranceCents`.
+  const figureCurrency = (currency: string, amount: number, toleranceCents: number): string | undefined => {
     const figure = currency === "EUR" ? figures.eur : currency === foreign ? figures.foreign : undefined;
-    return figure !== undefined && readAmountsWithinCents(Math.abs(amount), figure, 0) ? currency : undefined;
+    return figure !== undefined && readAmountsWithinCents(Math.abs(amount), figure, toleranceCents) ? currency : undefined;
   };
-  const supported = new Map<string, number[]>();
-  for (const transaction of transactions) {
-    if (transaction.id === undefined || transaction.is_deleted) continue;
-    const bookedCurrency = normalizeCurrency(transaction.cl_currencies_id) ?? "EUR";
-    const wise = wiseOppositeSide(transaction);
-    let currency: string | undefined;
-    if (wise) {
-      // Only an outgoing Wise row has a known target side.
-      if (signedBankTransactionDirection(transaction) !== "outgoing") continue;
-      const target = figureCurrency(wise.currency, wise.amount);
-      const source = figureCurrency(bookedCurrency, transaction.amount);
-      // The merchant-paid (target) currency is the signal; when the funding
-      // side matches the other figure the row supports both, so neither.
-      currency = target !== undefined && (source === undefined || source === target) ? target : undefined;
-    } else {
-      currency = figureCurrency(bookedCurrency, transaction.amount);
+  const supportedAt = (toleranceCents: number): Map<string, number[]> => {
+    const supported = new Map<string, number[]>();
+    for (const transaction of transactions) {
+      if (transaction.id === undefined || transaction.is_deleted) continue;
+      const bookedCurrency = normalizeCurrency(transaction.cl_currencies_id) ?? "EUR";
+      const wise = wiseOppositeSide(transaction);
+      let currency: string | undefined;
+      if (wise) {
+        // Only an outgoing Wise row has a known target side.
+        if (signedBankTransactionDirection(transaction) !== "outgoing") continue;
+        const target = figureCurrency(wise.currency, wise.amount, toleranceCents);
+        const source = figureCurrency(bookedCurrency, transaction.amount, toleranceCents);
+        // The merchant-paid (target) currency is the signal; when the funding
+        // side matches the other figure the row supports both, so neither.
+        currency = target !== undefined && (source === undefined || source === target) ? target : undefined;
+      } else {
+        currency = figureCurrency(bookedCurrency, transaction.amount, toleranceCents);
+      }
+      if (currency === undefined || !linked(transaction)) continue;
+      supported.set(currency, [...(supported.get(currency) ?? []), transaction.id]);
     }
-    if (currency === undefined || !linked(transaction)) continue;
-    supported.set(currency, [...(supported.get(currency) ?? []), transaction.id]);
-  }
+    return supported;
+  };
+  // A payment equal to a figure to the cent decides. Only when none is, a linked payment within the
+  // same-amount tolerance (EUR 0.02) still counts (Astra high A5: a one-cent gap must not remove the
+  // only contradicting signal). The tolerant pass only adds a signal, so it never releases a warning.
+  const exact = supportedAt(0);
+  const supported = exact.size > 0 ? exact : supportedAt(Math.round(PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE * 100));
   if (supported.size !== 1) return undefined;
   const [currency, ids] = [...supported.entries()][0]!;
   return { suggested_currency: currency, transaction_ids: ids };
