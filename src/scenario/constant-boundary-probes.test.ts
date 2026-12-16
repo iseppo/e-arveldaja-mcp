@@ -278,13 +278,15 @@ describe("S8 constant boundary registry", () => {
     const reads: string[] = [];
     const unregistered: string[] = [];
     for (const file of moduleFiles(fileURLToPath(SRC), ".ts")) {
-      sourceOf(file).split("\n").forEach((line, index) => {
+      const lines = sourceOf(file).split("\n");
+      const importsEnd = lines.findIndex(line => /^(?!import\b|\s|\}|$|\/\/|\/\*|\*)/.test(line));
+      lines.forEach((line, index) => {
         // A definition, an import (one line, or specifiers on their own line of a multi-line one), or a comment.
-        if (!named.test(line) || /^(?:export )?const /.test(line) || /^import /.test(line) || /^\s*[\w$]+(?:\s*,\s*[\w$]+)*,?$/.test(line) || /^\s*(\*|\/\/)/.test(line)) return;
+        if (!named.test(line) || /^(?:export )?const /.test(line) || /^import /.test(line) || (index < importsEnd && /^\s*[\w$]+(?:\s*,\s*[\w$]+)*,?$/.test(line)) || /^\s*(\*|\/\/)/.test(line)) return;
         if (!named.test(line.replace(quoted, "")) && !/[<>]/.test(line.replace(/=>/g, ""))) return;
         if (Object.entries(NOT_A_DECISION).some(([read]) => `${file}: ${line.trim()}`.startsWith(read))) return;
         reads.push(file);
-        if (!sites.some(boundary => boundary.module === file && line.includes(boundary.site))) unregistered.push(`${file}:${index + 1} ${line.trim()}`);
+        if (!sites.some(boundary => boundary.module === file && line.includes(boundary.site.split("\n").find(part => part.includes(constant))!.trim()))) unregistered.push(`${file}:${index + 1} ${line.trim()}`);
       });
     }
     expect(unregistered).toEqual([]);

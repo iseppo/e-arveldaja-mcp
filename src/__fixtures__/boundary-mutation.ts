@@ -71,7 +71,9 @@ const boundaryStep = (boundary: ConstantBoundary): number => boundary.step ?? un
  */
 export function movedSite(boundary: ConstantBoundary, move: "widen" | "narrow"): string {
   const raise = (move === "widen") === ((boundary.bound ?? "max") === "max");
-  return boundary.site.replace(boundary.constant, `(${boundary.constant} ${raise ? "+" : "-"} ${boundaryStep(boundary)})`);
+  // The moved value as a literal (12 significant digits), so float drift of `value ± step` cannot blur it.
+  const moved = Number((boundary.value + (raise ? 1 : -1) * boundaryStep(boundary)).toPrecision(12));
+  return boundary.site.replace(boundary.constant, `(${moved} /* ${boundary.constant} ${raise ? "+" : "-"} ${boundaryStep(boundary)} */)`);
 }
 
 export interface BoundaryProbe<T = unknown> {
@@ -249,9 +251,9 @@ export interface ConstantBoundary {
   readonly value: number;
   /**
    * `ratio`: a relative bound, moved by one basis point (0.0001); its probes straddle it at adjacent cents of the input.
-   * `count` / `days` / `confidence` (a 0–100 score) / `characters`: moved by one.
+   * `cents` / `count` / `days` / `confidence` (a 0–100 score) / `characters`: moved by one.
    */
-  readonly unit: "seconds" | "eur" | "ratio" | "count" | "days" | "confidence" | "characters";
+  readonly unit: "seconds" | "eur" | "cents" | "ratio" | "count" | "days" | "confidence" | "characters";
   /** The move, when one unit of `unit` is not the constant's granularity (stated in `decision`). */
   readonly step?: number;
   /**
@@ -259,7 +261,13 @@ export interface ConstantBoundary {
    * above it (a minimum confidence, count or length). Decides which way `widen` moves the constant.
    */
   readonly bound?: "max" | "min";
-  /** Edge-paired probes only: the input's granularity (default one unit; `ratio`: one cent, `cents` inputs). */
+  /**
+   * The one move that cannot change a decision, and why (another registered site applies the same bound to
+   * every candidate this site lets through): the check then requires the copy moved that way to leave the
+   * pair's probe unchanged, and the other move to change it.
+   */
+  readonly dominated?: { readonly move: "widen" | "narrow"; readonly reason: string };
+  /** Edge-paired probes only: the input's granularity (default one unit; `ratio`: one cent, `cents` inputs; 1 for inputs given in cents). */
   readonly inputStep?: number;
   /** The comparison, exactly as written in the module (once); the mutation check rewrites `constant` in it. */
   readonly site: string;
@@ -324,6 +332,73 @@ export const CONSTANT_BOUNDARIES = {
     scope: "one statement balance against one ledger balance: there is no candidate group",
     harness: "scenario/constant-boundary-probes.test.ts",
   },
+  // ---- Astra EV3 (owner 2026-12-16): every decision threshold of the inventory, probed per site.
+  // money tolerances
+  ecb_invoice_rate_match: {
+    module: "fx/invoice-rate-check.ts", constant: "ECB_RATE_RELATIVE_TOLERANCE", value: 0.005, unit: "ratio", inputStep: 0.0001,
+    site: "relative <= ECB_RATE_RELATIVE_TOLERANCE",
+    decision: "foreign purchase invoice ECB check: a currency_rate within 0.5 % of the ECB rate of its date matches, else it deviates (a hold note with a proposed correction)",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "one invoice rate against one ECB rate: there is no candidate group; the input is the rate in 0.0001 steps",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  fx_line_min_limit: {
+    module: "banking/reconciliation/fx-settlement.ts", constant: "FX_LINE_MIN_LIMIT_EUR", value: 1, unit: "eur",
+    site: "toCents(FX_LINE_MIN_LIMIT_EUR)",
+    decision: "full FX settlement: a payment differing from the invoice EUR base by at most max(EUR 1.00, 3 % of the base) gets an automatic exchange-difference line, more is held (planFxSettlement)",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "one payment against one invoice: there is no candidate group; probed on a base below EUR 33.34, where the EUR 1.00 floor is the limit",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  fx_invoice_max_days: {
+    module: "banking/reconciliation/fx-settlement.ts", constant: "FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT", value: 62, unit: "days",
+    site: "days > FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT",
+    decision: "full FX settlement: an invoice dated at most 62 days before the payment can take an FX line, an older one is a date problem (review) (fxInvoiceDateProblem)",
+    sides: ["positive"], groups: ["single"],
+    scope: "the bound is one-sided (invoice before payment); an invoice after the payment is the purchase_prepayment window's; one invoice date against one payment date",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  one_sided_eur_conflict: {
+    module: "banking/reconciliation/amount-resolution.ts", constant: "ONE_CENT", definedIn: "money-cents.ts", value: 1, unit: "cents",
+    site: "centsWithinTolerance(toCents(left), toCents(right), ONE_CENT)",
+    decision: "one-sided transfer EUR amount: a EUR amount and its base_amount (or a foreign row's base and amount / rate) more than one cent apart are one_sided_eur_amount_conflict (resolveOneSidedTransferAmount)",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "one row's two EUR figures: there is no candidate group",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  lightyear_legacy_cent_match: {
+    module: "lightyear/fx.ts", constant: "LEGACY_CENT_MATCH_TOLERANCE", value: 0.0100000001, unit: "eur", inputStep: 1,
+    site: "Math.abs(roundMoney(left) - roundMoney(right)) <= LEGACY_CENT_MATCH_TOLERANCE",
+    decision: "Lightyear amounts agree to the cent (agreesToCent): a rate fits a trade's EUR and foreign net within EUR 0.01, else the rate is contradictory (resolveFxPair; also the legacy conversion pairing, gross = net + tax + fee and the distribution EUR checks)",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "one EUR amount against one converted amount (the one rate of the probe): a candidate group is decided by resolveFxPair's orientation rules after this comparison",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  lightyear_legacy_reservation_prefilter: {
+    module: "lightyear/conversion-reservations.ts", constant: "LEGACY_CENT_MATCH_TOLERANCE", definedIn: "lightyear/fx.ts", value: 0.0100000001, unit: "eur", inputStep: 1,
+    site: "roundedConversionAmount,\n          LEGACY_CENT_MATCH_TOLERANCE,",
+    decision: "statement conversion reservation, legacy (cent-tolerant) pass: the index visits conversions within EUR 0.01 of a trade's conversion amount; a visited one is reserved for the trade (collectTradeReservedConversionRefs)",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "one trade against one conversion: there is no candidate group",
+    dominated: { move: "widen", reason: "every conversion the widened index visits is still filtered by agreesToCent with the same EUR 0.01 (lightyear_legacy_cent_match), so a wider prefilter reserves nothing more" },
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  lightyear_min_fx_rate_pair: {
+    module: "lightyear/fx.ts", constant: "MIN_FX_RATE", value: 0.0001, unit: "ratio", step: 0.000001, inputStep: 0.000001, bound: "min",
+    site: "rate < MIN_FX_RATE",
+    decision: "Lightyear FX pair: a statement rate below 0.0001 is invalid_rate (resolveFxPair refuses the trade's EUR resolution); moved by 0.000001, the precision of a statement rate",
+    sides: ["positive"], groups: ["single"],
+    scope: "a rate floor: only rates at or above it are inside (the positive side); one rate is probed, a list is refused at its first invalid rate",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
+  lightyear_min_fx_rate_fee: {
+    module: "lightyear/trade-extraction.ts", constant: "MIN_FX_RATE", definedIn: "lightyear/fx.ts", value: 0.0001, unit: "ratio", step: 0.000001, inputStep: 0.000001, bound: "min",
+    site: "rate < MIN_FX_RATE ||",
+    decision: "Lightyear trade fee in EUR: a foreign fee converts only at a rate of at least 0.0001, else it is unknown (null) and the trade's EUR cost leaves it out (tradeFeeInEur, also read by book_lightyear_trades)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a rate floor: only rates at or above it are inside (the positive side); one trade's one rate, no candidate group",
+    harness: "scenario/threshold-probes-money.test.ts",
+  },
 } as const satisfies Record<string, ConstantBoundary>;
 
 export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;
@@ -387,16 +462,14 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   LOW_INVOICE_NUMBER_OCR_CONFIDENCE_THRESHOLD: "ocr_followon", LOW_OCR_CONFIDENCE_THRESHOLD: "ocr_followon",
   SAME_ROW_Y_TOLERANCE: "ocr_followon", SUPPLIER_NAME_COLUMN_X_WINDOW: "ocr_followon", SUPPLIER_NAME_REGION_Y_ABOVE_WINDOW: "ocr_followon",
   SUPPLIER_NAME_REGION_Y_WINDOW: "ocr_followon",
-  // unprobed (29)
-  AMOUNT_TRIO_TOLERANCE: "unprobed", ECB_RATE_RELATIVE_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed",
-  EXACT_MATCH_THRESHOLD: "unprobed", FX_DIFFERENCE_LIMIT: "unprobed", FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT: "unprobed",
-  FX_LINE_MIN_LIMIT_EUR: "unprobed", IDENTITY_PREFIX_MIN_LENGTH: "unprobed", LEGACY_CENT_MATCH_TOLERANCE: "unprobed",
-  MAX_EXPENSE_AMOUNT: "unprobed", MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed", MAX_SUBTOKEN_JOIN: "unprobed", MAX_TOKEN_JOIN: "unprobed",
-  MIN_CONSISTENT: "unprobed", MIN_FX_RATE: "unprobed", MIN_STREAK: "unprobed", MONEY_TOLERANCE: "unprobed", ONE_CENT: "unprobed",
-  ONE_SIDED_MIN_CONFIDENCE: "unprobed", POSSIBLE_MATCH_THRESHOLD: "unprobed", RECEIPT_LEDGER_AMOUNT_TOLERANCE: "unprobed",
-  REFERENCE_MIN_DIGITS: "unprobed", SMALL_ROUNDING_THRESHOLD: "unprobed", SPLIT_SUGGESTION_CONFIDENCE: "unprobed",
-  SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed", SUPPLIER_HISTORY_MIN_INVOICES: "unprobed", SUPPLIER_HISTORY_MIN_SHARE: "unprobed",
-  TOLERANCE: "unprobed", VAT_EPSILON: "unprobed",
+  // unprobed (23)
+  AMOUNT_TRIO_TOLERANCE: "unprobed", EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE: "unprobed", EXACT_MATCH_THRESHOLD: "unprobed",
+  FX_DIFFERENCE_LIMIT: "unprobed", IDENTITY_PREFIX_MIN_LENGTH: "unprobed", MAX_EXPENSE_AMOUNT: "unprobed",
+  MAX_RECEIPT_FALLBACK_AMOUNT: "unprobed", MAX_SUBTOKEN_JOIN: "unprobed", MAX_TOKEN_JOIN: "unprobed", MIN_CONSISTENT: "unprobed",
+  MIN_STREAK: "unprobed", MONEY_TOLERANCE: "unprobed", ONE_SIDED_MIN_CONFIDENCE: "unprobed", POSSIBLE_MATCH_THRESHOLD: "unprobed",
+  RECEIPT_LEDGER_AMOUNT_TOLERANCE: "unprobed", REFERENCE_MIN_DIGITS: "unprobed", SMALL_ROUNDING_THRESHOLD: "unprobed",
+  SPLIT_SUGGESTION_CONFIDENCE: "unprobed", SUGGEST_DEFAULT_MIN_CONFIDENCE: "unprobed", SUPPLIER_HISTORY_MIN_INVOICES: "unprobed",
+  SUPPLIER_HISTORY_MIN_SHARE: "unprobed", TOLERANCE: "unprobed", VAT_EPSILON: "unprobed",
 };
 
 
@@ -441,6 +514,12 @@ async function loadModule<M>(boundary: ConstantBoundary, move?: "widen" | "narro
   const file = join(mkdtempSync(join(tmpdir(), "boundary-mutant-")), `${move}-${boundary.module.replace(/\W+/g, "-")}.ts`);
   writeFileSync(file, rewrittenModuleSource(boundary, move));
   return await import(pathToFileURL(file).href) as M;
+}
+
+/** Edge-paired probes: `[input, side (−1 below / +1 above the reference), edge, stated decision]`. */
+export function edgeProbes<M>(label: string, rows: ReadonlyArray<readonly [number, -1 | 1, "inside" | "outside", unknown]>,
+  run: (module: M, input: number) => unknown, group: "single" | "multi" = "single"): Array<ConstantProbe<M>> {
+  return rows.map(([input, side, edge, expected]) => ({ id: `${label} ${input} (${edge})`, offset: side, group, edge, input, expected, run: (module: M) => run(module, input) }));
 }
 
 export interface ConstantReach {
@@ -488,6 +567,10 @@ export async function assertConstantBoundary<M>(name: ConstantBoundaryName, prob
           moved = await probe.run(copies[move]);
         } catch (error) {
           throw new Error(`${name} ${move} ${probe.id}: the rewritten site threw: ${String(error)}`, { cause: error });
+        }
+        if (boundary.dominated?.move === move) {
+          if (!same(moved, probe.expected)) throw new Error(`${name}: the site moved one unit (${move}) changes ${probe.id}, so the move is not dominated`);
+          continue;
         }
         if (same(moved, probe.expected)) throw new Error(`${name}: the site moved one unit (${move}) does not change ${probe.id}`);
         if (!sameKind(moved, probe.expected)) throw new Error(`${name} ${move} ${probe.id}: answered a ${decisionKind(moved)}, not a ${decisionKind(probe.expected)} decision`);
