@@ -1,0 +1,352 @@
+/**
+ * S5 generated mutation suite. Every leaf, array and object of every base
+ * fixture (src/__fixtures__/replay-route-fixtures.ts) is mutated by each
+ * operator that fits it; each mutant must fail its route's validation or make
+ * comparePayloads report a difference. A mutant of an exempt leaf
+ * (scripts/replay/exemptions.ts) must pass with an EMPTY difference, which
+ * proves that changing only a handle still replays identical.
+ *
+ * Operators: numbers +1, −1, ×10; ID-named integers also swapped with a
+ * sibling ID; strings with a space appended or prepended, the case changed,
+ * replaced; booleans flipped; null ↔ value; arrays: an element dropped,
+ * duplicated, two swapped, moved to a sibling array; objects: each key
+ * removed, an unknown key added. Route swap: each fixture under every other
+ * route, mode, delegate, inner mode and detail must fail validation. The
+ * route and evidence-source swaps also run through runEntry on a synthetic
+ * corpus in each position (recording, capture, replay).
+ */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { lightyearFixtures } from "./__fixtures__/replay-lightyear-fixtures.js";
+import { camtSlimAnswers, presenterFixtures, toolRunFixtures, type RouteFixture } from "./__fixtures__/replay-route-fixtures.js";
+import { comparePayloads, exemptionsFor } from "../scripts/replay/compare.js";
+import { normalizeDecisions } from "../scripts/replay/decisions.js";
+import { ROUTE_IDS, ROUTES, validateRoute, type ReplayRoute, type RouteId } from "../scripts/replay/routes.js";
+import { matchesPattern, patternOf } from "../scripts/replay/schema-walk.js";
+import { runEntry } from "../scripts/replay/run.js";
+import type { ReplaySession } from "../scripts/replay/session.js";
+
+type Path = Array<string | number>;
+type Mutant = {
+  op: string;
+  /** The locations the mutant changes (exempt only when every one is). */
+  targets: Path[];
+  payload: unknown;
+  /** Exempt string edits must stay valid; other exempt mutants may fail validation. */
+  mustStayValid?: boolean;
+};
+
+const DELETE = Symbol("delete");
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const ID_KEY = /(^|_)ids?$/;
+
+function getAt(root: unknown, path: Path): unknown {
+  let current = root;
+  for (const part of path) current = (current as Record<string | number, unknown>)[part];
+  return current;
+}
+
+/** A copy of `root` with the value at `path` replaced (or removed), copying only along the path. */
+function setAt(root: unknown, path: Path, value: unknown): unknown {
+  if (path.length === 0) return value;
+  const [head, ...rest] = path;
+  if (Array.isArray(root)) {
+    const copy = [...root];
+    if (rest.length === 0 && value === DELETE) copy.splice(head as number, 1);
+    else copy[head as number] = setAt(root[head as number], rest, value);
+    return copy;
+  }
+  const copy = { ...(root as Record<string, unknown>) };
+  if (rest.length === 0 && value === DELETE) delete copy[head as string];
+  else copy[head as string] = setAt(copy[head as string], rest, value);
+  return copy;
+}
+
+function walk(value: unknown, path: Path, visit: (value: unknown, path: Path) => void): void {
+  visit(value, path);
+  if (Array.isArray(value)) value.forEach((item, index) => walk(item, [...path, index], visit));
+  else if (isObject(value)) for (const [key, item] of Object.entries(value)) walk(item, [...path, key], visit);
+}
+
+/** The key a leaf is named by: its own key, or its array's key. */
+function keyOf(path: Path): string {
+  for (let index = path.length - 1; index >= 0; index--) if (typeof path[index] === "string") return path[index] as string;
+  return "";
+}
+
+/** A non-null primitive seen at each leaf pattern of a route (the "value" of null → value). */
+function samples(payloads: readonly unknown[]): Map<string, unknown> {
+  const out = new Map<string, unknown>();
+  for (const payload of payloads) {
+    walk(payload, [], (value, path) => {
+      if (value !== null && typeof value !== "object" && !out.has(patternOf(path))) out.set(patternOf(path), value);
+    });
+  }
+  return out;
+}
+
+function mutants(payload: unknown, sampleAt: Map<string, unknown>): Mutant[] {
+  const out: Mutant[] = [];
+  const add = (op: string, targets: Path[], next: unknown, mustStayValid = false) => {
+    if (!same(next, payload)) out.push({ op, targets, payload: next, mustStayValid });
+  };
+  walk(payload, [], (value, path) => {
+    if (Array.isArray(value)) {
+      if (value.length === 0) return;
+      add("array drop first", [path], setAt(payload, [...path, 0], DELETE));
+      if (value.length > 1) add("array drop last", [path], setAt(payload, [...path, value.length - 1], DELETE));
+      add("array duplicate", [path], setAt(payload, path, [value[0], ...value]));
+      if (value.length > 1) add("array swap", [path], setAt(payload, path, [value[1], value[0], ...value.slice(2)]));
+      // Move the first element to each sibling array (for example a skip to a needs_review row).
+      const parentPath = path.slice(0, -1);
+      const parent = getAt(payload, parentPath);
+      if (isObject(parent)) {
+        for (const [key, sibling] of Object.entries(parent)) {
+          if (key === path.at(-1) || !Array.isArray(sibling)) continue;
+          const moved = setAt(setAt(payload, [...path, 0], DELETE), [...parentPath, key], [...sibling, value[0]]);
+          add(`array move to ${key}`, [path, [...parentPath, key]], moved);
+        }
+      }
+      return;
+    }
+    if (isObject(value)) {
+      for (const key of Object.keys(value)) add("object remove key", [[...path, key]], setAt(payload, [...path, key], DELETE));
+      add("object add unknown key", [[...path, "__mutant__"]], setAt(payload, [...path, "__mutant__"], "x"));
+      return;
+    }
+    if (path.length === 0) return;
+    if (value === null) {
+      add("null to value", [path], setAt(payload, path, sampleAt.get(patternOf(path)) ?? 1));
+      return;
+    }
+    add("value to null", [path], setAt(payload, path, null));
+    if (typeof value === "number") {
+      add("number +1", [path], setAt(payload, path, value + 1));
+      add("number -1", [path], setAt(payload, path, value - 1));
+      add("number ×10", [path], setAt(payload, path, value * 10));
+      if (ID_KEY.test(keyOf(path)) && Number.isInteger(value)) {
+        // Swapped with a sibling ID: another ID of the same array, or another ID-named key of the same object.
+        const parentPath = path.slice(0, -1);
+        const parent = getAt(payload, parentPath);
+        const siblings: Path[] = Array.isArray(parent)
+          ? parent.flatMap((item, index) => typeof item === "number" && item !== value ? [[...parentPath, index]] : [])
+          : isObject(parent) ? Object.entries(parent).flatMap(([key, item]) => key !== path.at(-1) && ID_KEY.test(key) && typeof item === "number" && item !== value ? [[...parentPath, key]] : []) : [];
+        const [other] = siblings;
+        if (other) add("id sibling swap", [path, other], setAt(setAt(payload, path, getAt(payload, other)), other, value));
+      }
+    } else if (typeof value === "string") {
+      add("string space appended", [path], setAt(payload, path, `${value} `), true);
+      add("string space prepended", [path], setAt(payload, path, ` ${value}`), true);
+      const upper = value.toUpperCase();
+      add("string case changed", [path], setAt(payload, path, upper !== value ? upper : value.toLowerCase()), true);
+      add("string replaced", [path], setAt(payload, path, "MUTANT-REPLACED"), true);
+    } else if (typeof value === "boolean") {
+      add("boolean flipped", [path], setAt(payload, path, !value));
+    }
+  });
+  return out;
+}
+
+/**
+ * Whether every location a mutant changes is exempt on `route`: "leaf" when a volatile/display leaf
+ * is among them (its string edits must stay valid), "notice" when only notice content is touched
+ * (the schema still pins it, so such a mutant may fail validation), else false.
+ */
+function exemptTargets(route: ReplayRoute, mutant: Mutant, original: unknown): "leaf" | "notice" | false {
+  const exemptions = exemptionsFor(route);
+  const leafExempt = (pattern: string) => exemptions.some(entry => (entry.kind === "volatile" || entry.kind === "display") && matchesPattern(pattern, entry.path));
+  const noticeCovers = (pattern: string) => exemptions.some(entry => entry.kind === "notice" &&
+    (pattern === entry.path || pattern.startsWith(`${entry.path}[`) || pattern.startsWith(`${entry.path}.`)));
+  const unordered = (pattern: string) => exemptions.some(entry => entry.kind === "unordered" && matchesPattern(pattern, entry.path));
+  const kinds = mutant.targets.map(target => {
+    const pattern = patternOf(target);
+    if (noticeCovers(pattern)) return "notice";
+    if (mutant.op === "array swap" && unordered(pattern)) return "leaf";
+    const before = target.at(-1) === "__mutant__" ? undefined : getAt(original, target);
+    const primitive = (value: unknown) => value === undefined || value === null || typeof value !== "object";
+    return primitive(before) && primitive(getAt(mutant.payload, target)) && leafExempt(pattern) ? "leaf" : false;
+  });
+  if (kinds.some(kind => kind === false)) return false;
+  return kinds.includes("leaf") ? "leaf" : "notice";
+}
+
+const WRAPPER_MODES: Record<string, readonly string[]> = {
+  process_camt053: ["parse", "dry_run", "execute"],
+  reconcile_bank_transactions: ["suggest", "dry_run_auto_confirm", "execute_auto_confirm", "inter_account_dry_run", "execute_inter_account"],
+};
+const DELEGATES = ["parse_camt053", "import_camt053", "reconcile_transactions", "auto_confirm_exact_matches", "reconcile_inter_account_transfers"];
+
+/** The same answer under another route, mode, delegate or inner mode: each must fail validation. */
+function routeSwaps(route: ReplayRoute, payload: unknown, all: readonly RouteFixture[]): Array<{ op: string; route: ReplayRoute; payload: unknown }> {
+  const out: Array<{ op: string; route: ReplayRoute; payload: unknown }> = [];
+  for (const id of ROUTE_IDS) if (id !== route.id) out.push({ op: `as route ${id}`, route: ROUTES[id], payload });
+  if (!isObject(payload)) return out;
+  if (route.wrapper) {
+    for (const mode of WRAPPER_MODES[route.tool] ?? []) if (mode !== route.wrapper.mode) out.push({ op: `wrapper mode ${mode}`, route, payload: { ...payload, mode } });
+    for (const delegate of DELEGATES) if (delegate !== route.wrapper.delegate) out.push({ op: `delegate ${delegate}`, route, payload: { ...payload, delegated_tool: delegate } });
+    if (isObject(payload.result)) out.push({ op: "inner mode EXECUTED", route, payload: { ...payload, result: { ...payload.result, mode: "EXECUTED" } } });
+  } else if (payload.mode === "DRY_RUN") {
+    out.push({ op: "mode EXECUTED", route, payload: { ...payload, mode: "EXECUTED" } });
+  }
+  // Another route's answer put into this wrapper's `result`.
+  if (route.wrapper && isObject(payload.result)) {
+    for (const other of all) if (other.route !== route.wrapper.delegate && !ROUTES[other.route].wrapper) out.push({ op: `result from ${other.route}`, route, payload: { ...payload, result: other.payload } });
+  }
+  return out;
+}
+
+let fixtures: RouteFixture[] = [];
+let toolRuns: RouteFixture[] = [];
+const counts = new Map<RouteId, { mutants: number; invalid: number; differing: number; exempt: number; swaps: number }>();
+
+beforeAll(async () => {
+  toolRuns = [...await toolRunFixtures(), ...await lightyearFixtures()];
+  fixtures = [...toolRuns, ...presenterFixtures(toolRuns)];
+}, 120_000);
+
+afterAll(() => {
+  const lines = ROUTE_IDS.map(id => {
+    const c = counts.get(id);
+    return c ? `${id}: ${c.mutants} mutants (${c.invalid} invalid, ${c.differing} differing, ${c.exempt} exempt with empty diff), ${c.swaps} route swaps` : `${id}: not run`;
+  });
+  console.info(`replay mutation suite\n  ${lines.join("\n  ")}`);
+});
+
+describe("generated replay mutants", () => {
+  it.each(ROUTE_IDS)("%s: every mutant fails validation or differs; every exempt mutant passes identical", id => {
+    const route = ROUTES[id];
+    const own = fixtures.filter(fixture => fixture.route === id);
+    const sampleAt = samples(own.map(fixture => fixture.payload));
+    const survivors: string[] = [];
+    const falseFailures: string[] = [];
+    const tally = { mutants: 0, invalid: 0, differing: 0, exempt: 0, swaps: 0 };
+    for (const fixture of own) {
+      const base = validateRoute(route, fixture.payload);
+      if (!base.ok) throw new Error(`${fixture.name}: base fixture fails its route: ${base.problems[0]}`);
+      for (const mutant of mutants(base.payload, sampleAt)) {
+        tally.mutants++;
+        const where = `${fixture.name}: ${mutant.op} at ${mutant.targets.map(patternOf).join(" → ")}`;
+        const valid = validateRoute(route, mutant.payload);
+        const diff = valid.ok ? comparePayloads(route, base.payload, valid.payload) : null;
+        const exempt = exemptTargets(route, mutant, base.payload);
+        if (exempt) {
+          tally.exempt++;
+          if (diff !== null && diff.length) falseFailures.push(`${where}: exempt but differs (${diff[0]})`);
+          if (diff === null && exempt === "leaf" && mutant.mustStayValid) falseFailures.push(`${where}: exempt but fails validation`);
+          continue;
+        }
+        if (diff === null) tally.invalid++;
+        else if (diff.length) tally.differing++;
+        else survivors.push(where);
+      }
+      for (const swap of routeSwaps(route, base.payload, fixtures)) {
+        tally.swaps++;
+        if (validateRoute(swap.route, swap.payload).ok) survivors.push(`${fixture.name}: ${swap.op} still validates`);
+      }
+    }
+    counts.set(id, tally);
+    expect(survivors.slice(0, 20)).toEqual([]);
+    expect(falseFailures.slice(0, 20)).toEqual([]);
+    expect(tally.mutants).toBeGreaterThan(0);
+  }, 300_000);
+
+  it("the slim CAMT envelope (another detail) fails both CAMT routes", () => {
+    const process = fixtures.find(fixture => fixture.route === "process_camt053/dry_run")!.payload as Record<string, unknown>;
+    for (const slim of camtSlimAnswers()) {
+      expect(validateRoute(ROUTES.import_camt053, slim).ok).toBe(false);
+      expect(validateRoute(ROUTES["process_camt053/dry_run"], { ...process, result: slim }).ok).toBe(false);
+    }
+  });
+});
+
+// --- route and evidence-source swaps through runEntry -------------------------
+
+const SNAPSHOT = { version: 1, captured_at: "2026-12-15T10:00:00.000Z", responses: {} };
+const META = { captured_at: SNAPSHOT.captured_at, finished_at: SNAPSHOT.captured_at, request_count: 0, snapshot_entries: 0,
+  refused_before_sending: [], changed_during_capture: [], case_clocks: {} };
+
+/** The arguments of a dry-run case on `route`. */
+function caseArgs(route: ReplayRoute): Record<string, unknown> {
+  return { ...(route.wrapper ? { mode: route.wrapper.mode } : {}), ...(route.detail ? { detail: route.detail } : {}) };
+}
+
+describe("route and evidence-source swaps through runEntry (synthetic corpus)", () => {
+  const savedEnv = { ...process.env };
+  const savedCwd = process.cwd();
+  const savedFetch = globalThis.fetch;
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    globalThis.fetch = savedFetch;
+    process.chdir(savedCwd);
+    for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+    Object.assign(process.env, savedEnv);
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each(ROUTE_IDS)("%s: another route's answer fails as the recording, the capture and the replay; both or no sources fail", async id => {
+    const route = ROUTES[id];
+    const own = toolRuns.find(fixture => fixture.route === id)!.payload;
+    const corpus = mkdtempSync(join(tmpdir(), "replay-mutation-"));
+    dirs.push(corpus);
+    const entry = join(corpus, "acme", "2026-12-15");
+    mkdirSync(join(entry, "captured"), { recursive: true });
+    const write = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value));
+    write(join(entry, "snapshot.json"), SNAPSHOT);
+    write(join(entry, "meta.json"), META);
+    const recordedFile = join(corpus, "recorded.json");
+    const setCase = (recorded: Record<string, unknown>) =>
+      write(join(entry, "cases.json"), { company: "acme", cases: [{ id: "case", tool: route.tool, args: caseArgs(route), recorded: { source: "synthetic", ...recorded } }] });
+    const set = (position: "recording" | "capture", payload: unknown) => position === "recording"
+      ? write(recordedFile, { isError: false, result: payload })
+      : write(join(entry, "captured", "case.json"), { isError: false, payload });
+    let replayAnswer: unknown = own;
+    const startSession = async (): Promise<ReplaySession> => ({ call: async () => ({ isError: false, payload: replayAnswer }), close: async () => undefined });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const run = async () => {
+      log.mockClear();
+      const code = await runEntry(entry, { rows: false, write: false, descriptions: false, acceptance: false }, { startSession });
+      return { code, output: log.mock.calls.flat().join("\n") };
+    };
+    try {
+      set("recording", own);
+      set("capture", own);
+      setCase({ file: recordedFile });
+      expect((await run()).code).toBe(0);
+
+      for (const other of ROUTE_IDS.filter(otherId => otherId !== id)) {
+        const foreign = toolRuns.find(fixture => fixture.route === other)!.payload;
+        for (const position of ["recording", "capture", "replay"] as const) {
+          if (position === "replay") replayAnswer = foreign;
+          else set(position, foreign);
+          const { code, output } = await run();
+          expect(code, `${other} as the ${position}`).toBe(1);
+          expect(output, `${other} as the ${position}`).toMatch(
+            position === "recording" ? /case: recorded evidence shape:/ : position === "capture" ? /case: capture shape:/ : /case: replay payload shape:/);
+          if (position === "replay") replayAnswer = own;
+          else set(position, own);
+        }
+      }
+
+      // Evidence sources: matching counts alone pass; both sources, no source, a missing file and other counts fail.
+      const ownCounts = normalizeDecisions(route, false, validateRoute(route, own).ok ? (validateRoute(route, own) as { payload: unknown }).payload : own).counts;
+      setCase({ counts: ownCounts });
+      expect((await run()).code).toBe(0);
+      setCase({ counts: ownCounts, file: recordedFile });
+      expect((await run()).output).toMatch(/case: recorded evidence declares both file and counts/);
+      setCase({});
+      expect((await run()).output).toMatch(/case: recorded evidence declares neither file nor counts/);
+      setCase({ file: join(corpus, "absent.json") });
+      const missing = await run();
+      expect(missing.code).toBe(1);
+      expect(missing.output).toMatch(/case: recorded evidence missing/);
+      setCase({ counts: { ...ownCounts, create: ownCounts.create + 1 } });
+      expect((await run()).output).toMatch(/case: replay differs from recorded counts/);
+    } finally {
+      log.mockRestore();
+    }
+  }, 120_000);
+});

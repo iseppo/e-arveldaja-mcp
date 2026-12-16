@@ -6,7 +6,7 @@ import { registerCamtImportTools } from "../tools/camt-import.js";
 import { getToolExposureConfig } from "../config.js";
 import { desandboxAllStrings } from "../external-text-renderer.js";
 import { parseMcpResponse, toMcpJson } from "../mcp-json.js";
-import { camtPossibleDuplicateRow, camtResultRow, renderCamtImportPayload } from "../camt/presenter.js";
+import { camtPossibleDuplicateRow, camtResultRow, renderCamtImportPayload, renderCamtImportSlim } from "../camt/presenter.js";
 import { CAMT_CLIENT_CODE_AMBIGUOUS, CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT } from "../camt/projection.js";
 import { CROSS_SOURCE_AMBIGUOUS, CROSS_SOURCE_POSSIBLE_DUPLICATE, PROVISIONAL_DAY } from "../camt/day-reconciliation.js";
 import { CAMT_REVIEW_ACKNOWLEDGED, type CamtAckRefusalCode, type CamtAcknowledgeableReviewCode } from "../camt/review-acknowledgement.js";
@@ -162,6 +162,15 @@ function camtProjection(skipped: CamtSkippedRow[], metadata: Partial<CamtStateme
 }
 
 function camtPresenterAnswers(): unknown[] {
+  return camtRenderInputs().map(renderCamtImportPayload);
+}
+
+/** The same imports rendered as the slim (default detail) envelope: another route's shape, for the detail swap. */
+export function camtSlimAnswers(): unknown[] {
+  return camtRenderInputs().map(input => wire(renderCamtImportSlim(input)));
+}
+
+function camtRenderInputs(): Array<Parameters<typeof renderCamtImportPayload>[0]> {
   const truncated = descriptor({
     entry: entry({ review_note: "Fixed review text.", description: "Arve 2026-17 kaubad ja teenused pikk tekst" }),
     storedDescription: "Arve 2026-17 kaubad", description_truncated: { stored_length: 19, full_length: 41 }, counterparty_iban_omitted: true,
@@ -201,9 +210,9 @@ function camtPresenterAnswers(): unknown[] {
   const check = { dimension_id: 101, statement_closing_balance: 907.5, balance_date: "2026-03-06", booked_balance: 900, unconfirmed_amount: 7.4,
     expected_balance: 907.4, difference: 0.1, within_tolerance: true, tolerance: 0.1, warnings: ["Synthetic warning."], notes: ["Check note."], pending_import_amount: 7.4 };
   return [
-    renderCamtImportPayload({ ...base, projection: camtProjection(skipped), statementBalanceCheck: { check, persisted: false, notes: ["Balance note."] } }),
-    renderCamtImportPayload({ ...base, projection: camtProjection(skipped.slice(1), { source: undefined }),
-      statementBalanceCheck: { comparisonUnavailable: true, observedClosing: { dimension_id: 101, statement_closing_balance: 907.5, balance_date: "2026-03-06", statement_currency: "USD" }, persisted: false, notes: [] } }),
+    { ...base, projection: camtProjection(skipped), statementBalanceCheck: { check, persisted: false, notes: ["Balance note."] } },
+    { ...base, projection: camtProjection(skipped.slice(1), { source: undefined }),
+      statementBalanceCheck: { comparisonUnavailable: true, observedClosing: { dimension_id: 101, statement_closing_balance: 907.5, balance_date: "2026-03-06", statement_currency: "USD" }, persisted: false, notes: [] } },
   ];
 }
 
