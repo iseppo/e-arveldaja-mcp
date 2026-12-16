@@ -163,11 +163,15 @@ describe("S8 threshold inventory (Astra EV2 D)", () => {
     for (const category of new Set(Object.values(THRESHOLD_INVENTORY))) expect(THRESHOLD_CATEGORIES[category].length).toBeGreaterThan(60);
   });
 
-  it("reports the inventory (registered / exempt by category / unprobed)", () => {
+  it("reports the inventory (registered / exempt by category / ocr_followon / unprobed): no threshold is left unprobed", () => {
     const byCategory: Record<string, number> = {};
     for (const category of Object.values(THRESHOLD_INVENTORY)) byCategory[category] = (byCategory[category] ?? 0) + 1;
-    console.info(`thresholds detected: ${detected.size}; registered: ${registered.size} (${[...registered].join(", ")}); by category: ${JSON.stringify(byCategory)}`);
+    console.info(`thresholds detected: ${detected.size}; registered: ${registered.size} (${[...registered].join(", ")}); by category: ${JSON.stringify(byCategory)}; ` +
+      `ocr_followon (F-OCR-THRESHOLD-PROBES, not exempt): ${byCategory.ocr_followon ?? 0}; unprobed: ${byCategory.unprobed ?? 0}`);
     expect(registered.size + Object.keys(THRESHOLD_INVENTORY).length).toBe(detected.size);
+    // Owner decision 2026-12-16: every decision threshold is probed; the OCR geometry ones are the tracked follow-on.
+    expect(byCategory.unprobed ?? 0).toBe(0);
+    expect(byCategory.ocr_followon).toBe(15);
   });
 
   // The rule itself, on synthetic modules: each form it claims is detected, each form it leaves out is not.

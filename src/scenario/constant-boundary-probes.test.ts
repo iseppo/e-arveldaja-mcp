@@ -288,7 +288,7 @@ describe("S8 constant boundary registry", () => {
       const importsEnd = lines.findIndex(line => /^(?!import\b|\s|\}|$|\/\/|\/\*|\*)/.test(line));
       lines.forEach((line, index) => {
         // A definition, an import (one line, or specifiers on their own line of a multi-line one), or a comment.
-        if (!named.test(line) || new RegExp(`^(?:export )?const ${constant} = `).test(line) || /^import /.test(line) || (index < importsEnd && /^\s*[\w$]+(?:\s*,\s*[\w$]+)*,?$/.test(line)) || /^\s*(\*|\/\/)/.test(line)) return;
+        if (!named.test(line) || new RegExp(`^(?:export )?const ${constant} = `).test(line) || /^import /.test(line) || (index < importsEnd && /^\s*[\w$]+(?:\s*,\s*[\w$]+)*,?$/.test(line)) || /^\s*(\*|\/\/|\/\*)/.test(line)) return;
         if (!named.test(line.replace(quoted, "")) && !/[<>]/.test(line.replace(/=>/g, ""))) return;
         if (Object.entries(NOT_A_DECISION).some(([read]) => `${file}: ${line.trim()}`.startsWith(read))) return;
         reads.push(file);
