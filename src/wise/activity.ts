@@ -11,6 +11,7 @@ const name = z.string().min(1).max(WISE_BANK_ACCOUNT_NAME_MAX_LENGTH)
   .refine(value => value === value.trim() && !/[<>\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value));
 const id = z.string().min(1).max(512).regex(/^[^\s\p{Cc}\p{Cf}]+$/u);
 const date = z.string().length(10).refine(isStrictDate);
+const reference = z.string().min(1).max(140).refine(value => value === value.trim() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value));
 
 // A selection, never an assertion of complete account coverage. Keep the
 // owner's independent evidence beside, and distinct from, the display data.
@@ -48,6 +49,12 @@ export const activitySchema = z.object({
       // payment, releasing wise_possible_manual_duplicate for exactly those.
       not_duplicate_of: z.array(z.number().int().positive().max(Number.MAX_SAFE_INTEGER)).min(1).max(20)
         .refine(ids => new Set(ids).size === ids.length).optional(),
+      // The payment reference as Wise shows it on the transfer itself (the
+      // activity list omits it). Stored as ref_number like the CSV Reference.
+      reference: reference.optional(),
+      // The owner's answer for an outgoing transfer to a payroll recipient
+      // without a reference: salary (payroll liability) or an advance/other.
+      payroll_recipient_purpose: z.enum(["salary", "advance_or_other"]).optional(),
     }).strict().optional(),
   }).strict()).min(1).max(40),
 }).strict();
@@ -121,7 +128,11 @@ function classify(input: ActivityInput, activity: Activity, index: number, today
   if (activity.status !== "COMPLETED") return "not_completed";
   if (!resource || !/^[1-9]\d{0,18}$/.test(resource.id)) return "unverified_resource";
   const card = activity.type === "CARD_PAYMENT" && resource.type === "CARD_TRANSACTION";
-  if (!card && !(activity.type === "TRANSFER" && resource.type === "TRANSFER")) return "unsupported_activity";
+  if (!card && !(activity.type === "TRANSFER" && resource.type === "TRANSFER")) {
+    // Named so the balance difference they leave is explained (no fileless route for either).
+    return /ASSET_FEE/.test(activity.type) ? "asset_fee_not_supported"
+      : /INTEREST/.test(activity.type) ? "interest_not_supported" : "unsupported_activity";
+  }
   const foreign = activity.secondaryAmount === undefined ? undefined : card ? foreignCardSides(input, activity) : undefined;
   if (activity.secondaryAmount !== undefined && !foreign) return "multiple_amounts";
   if (!verified || !(foreign ? verified.foreign_card_payment_settled_in_eur : verified.fee_free_third_party_settled_on_balance)) {
@@ -141,6 +152,7 @@ function classify(input: ActivityInput, activity: Activity, index: number, today
   if (!matchesAmount(foreign?.eur ?? activity.primaryAmount ?? "", verified.direction, verified.amount_eur)) return "amount_mismatch";
   if (!consistentDate(activity, verified.booking_date, input, today)) return "date_mismatch";
   if (!consistentCounterparty(activity.title ?? "", verified.counterparty, input.companyName)) return "counterparty_mismatch";
+  if (verified.payroll_recipient_purpose && (card || isIn)) return "payroll_purpose_not_applicable";
 
   // Preserve Wise CSV identity and direction. Only verified details enter
   // the existing projection. Never copy titles, notes or display markup.
@@ -152,9 +164,10 @@ function classify(input: ActivityInput, activity: Activity, index: number, today
     targetName: isIn ? input.companyName : verified.counterparty,
     sourceAmount: amount, targetAmount: amount, sourceCurrency: "EUR", targetCurrency: "EUR",
     sourceFeeAmount: 0, targetFeeAmount: 0, sourceFeeCurrency: "EUR", targetFeeCurrency: "EUR",
-    exchangeRate: 1, reference: "", note: "", category: "",
+    exchangeRate: 1, reference: verified.reference ?? "", note: "", category: "",
     ...(foreign ? { reviewedFx: foreign.fx } : {}),
     ...(verified.not_duplicate_of ? { reviewedNotDuplicateOf: [...verified.not_duplicate_of].sort((a, b) => a - b) } : {}),
+    ...(verified.payroll_recipient_purpose ? { reviewedPayrollPurpose: verified.payroll_recipient_purpose } : {}),
   };
 }
 

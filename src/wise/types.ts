@@ -32,6 +32,9 @@ export interface WiseRow {
   /** Fileless route only: untagged ledger transaction IDs the owner confirmed
    * are a different payment (releases wise_possible_manual_duplicate). Never from a CSV. */
   reviewedNotDuplicateOf?: number[];
+  /** Fileless route only: the owner's salary-or-advance answer for an outgoing
+   * transfer to a payroll recipient without a reference. Never from a CSV. */
+  reviewedPayrollPurpose?: "salary" | "advance_or_other";
 }
 
 export type WiseTransferOwnershipBasis = "verified_endpoints" | "operator_approved";

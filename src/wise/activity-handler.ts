@@ -7,7 +7,7 @@ import { renderWiseFailure, renderWiseOperationFailure, wiseDigestInputRejection
 import { isWiseTransferCandidate } from "./preflight.js";
 
 export const activityInputs = {
-  wise_activity: activitySchema.optional().describe("Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts."),
+  wise_activity: activitySchema.optional().describe("Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts. The activity list omits payment references: get each transfer's from Wise (search or transfer details) as verified.reference (stored as ref_number). A reference-less outgoing transfer to a payroll recipient is held until verified.reference or the owner's verified.payroll_recipient_purpose is given."),
   approved_wise_ids: z.array(z.string().regex(/^(TRANSFER|CARD_TRANSACTION)-[1-9]\d*$/)).min(1).max(40).optional()
     .describe("Fileless execution only. Exact ordered Wise IDs of every draft explicitly approved after preview."),
 };
@@ -20,6 +20,13 @@ export interface ActivityArgs {
   plan_handle?: string;
 }
 
+// Held rows with no fileless route: say how their amount is booked, so the Wise
+// balance difference they leave is not written off.
+const HELD_NOTES: Readonly<Record<string, string>> = {
+  asset_fee_not_supported: "A Wise balance asset fee (e.g. Wise Assets Europe fee) is not drafted from the activity list. Book it from the Wise CSV statement or by a journal (Wise fee expense / Wise bank account). Until then the Wise balance differs by this amount.",
+  interest_not_supported: "Wise interest is not drafted from the activity list. Book it by a journal (Wise bank account / interest income) with the amount Wise shows. Until then the Wise balance differs by this amount.",
+};
+
 function report(input: ActivityInput, dimension: number, held: ReturnType<typeof reviewActivity>["held"], data?: WiseImportRenderData) {
   const drafts = data?.commands.map(c => {
     const preview = data.created.find(row => row.wise_id === c.wise_id);
@@ -27,6 +34,8 @@ function report(input: ActivityInput, dimension: number, held: ReturnType<typeof
     return {
       wise_id: c.wise_id, booking_date: c.date, amount_eur: c.booked_amount, direction: c.source_direction,
       counterparty: wrapUntrustedOcr(verified.counterparty),
+      ...(verified.reference ? { reference: wrapUntrustedOcr(verified.reference) } : {}),
+      ...(verified.payroll_recipient_purpose ? { payroll_recipient_purpose: verified.payroll_recipient_purpose } : {}),
       ...(verified.foreign_card_payment_settled_in_eur ? {
         original_amount: `${verified.foreign_amount} ${verified.foreign_currency}`, wise_fee: "not separated (included)",
       } : {}),
@@ -45,6 +54,9 @@ function report(input: ActivityInput, dimension: number, held: ReturnType<typeof
     profileId: input.profileId, balanceId: input.balanceId, accounts_dimensions_id: dimension,
     date_from: input.date_from, date_to: input.date_to, selected: input.activities.length,
     mode: data?.mode ?? "DRY_RUN", held, drafts, skipped, created,
+    ...(held.some(item => HELD_NOTES[item.reason]) ? {
+      held_notes: Object.fromEntries([...new Set(held.map(item => item.reason))].filter(reason => HELD_NOTES[reason]).map(reason => [reason, HELD_NOTES[reason]!])),
+    } : {}),
     reviews: data?.ownershipReviews.map(r => ({ wise_id: r.wise_id, code: r.code })) ?? [],
     ...(data?.foreignInvoiceNotes?.length ? {
       foreign_invoice_notes: data.foreignInvoiceNotes.map(note => ({ wise_id: note.wise_id, invoice_id: note.invoice_id, message: note.message ?? "" })),

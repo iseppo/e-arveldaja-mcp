@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 196045,
+    "toolsListBytes": 196488,
     "descriptionsBytes": 30436,
-    "inputSchemasBytes": 133272,
+    "inputSchemasBytes": 133715,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -6431,7 +6431,7 @@
           },
           "wise_activity": {
             "additionalProperties": false,
-            "description": "Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts.",
+            "description": "Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts. The activity list omits payment references: get each transfer's from Wise (search or transfer details) as verified.reference (stored as ref_number). A reference-less outgoing transfer to a payroll recipient is held until verified.reference or the owner's verified.payroll_recipient_purpose is given.",
             "properties": {
               "activities": {
                 "items": {
@@ -6536,6 +6536,18 @@
                           "maxItems": 20,
                           "minItems": 1,
                           "type": "array"
+                        },
+                        "payroll_recipient_purpose": {
+                          "enum": [
+                            "salary",
+                            "advance_or_other"
+                          ],
+                          "type": "string"
+                        },
+                        "reference": {
+                          "maxLength": 140,
+                          "minLength": 1,
+                          "type": "string"
                         },
                         "wise_id": {
                           "maxLength": 512,

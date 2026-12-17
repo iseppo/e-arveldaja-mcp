@@ -99,6 +99,50 @@ describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed W
     }
   });
 
+  // Owner run 2026-12-17 (A-S1, A-S6).
+  it("shows the verified reference, explains held asset fees, and asks salary or advance for a payroll recipient", async () => {
+    const { api, runtimeSafetyContext } = setup();
+    api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
+    api.clients.listAll.mockResolvedValue([{ id: 8, name: "Mari Maasikas", is_staff: true }]);
+    const transfer = {
+      id: "tr1=", type: "TRANSFER", resource: { type: "TRANSFER", id: "2550505021" },
+      title: "<strong>Mari Maasikas</strong>", description: "Sent", status: "COMPLETED", primaryAmount: "1,200 EUR",
+      visibleOn: "2026-03-02T00:00:00Z",
+      verified: { wise_id: "TRANSFER-2550505021", direction: "OUT" as const, amount_eur: "1200.00", booking_date: "2026-03-02",
+        counterparty: "Mari Maasikas", fee_free_third_party_settled_on_balance: true, reference: "palk" as string | undefined },
+    };
+    const assetFee = {
+      id: "fee1=", type: "BALANCE_ASSET_FEE", resource: { type: "ACCRUAL_CHARGE", id: "28338574" },
+      title: "<strong>Wise Assets Europe fee</strong>", status: "COMPLETED", primaryAmount: "0.21 EUR",
+      visibleOn: "2026-03-02T19:52:42.263Z",
+    };
+    const wiseActivity = { ...selection(), outgoingIds: ["tr1=", "fee1="], activities: [transfer, assetFee] };
+    const server = new McpServer({ name: "test", version: "1" });
+    const register = name === "process_bank_input" ? registerProcessBankInputTool : registerWiseImportTools;
+    register(server, api as never, runtimeSafetyContext);
+    const client = new Client({ name: "test", version: "1" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), server.connect(st)]);
+    try {
+      const result = await client.callTool({ name, arguments: { accounts_dimensions_id: 5, wise_activity: wiseActivity } });
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      const payload = parseToolPayload<WiseActivityPayload>((result.content as Array<{text: string}>)[0]!.text);
+      expect(payload.drafts).toMatchObject([{ wise_id: "TRANSFER-2550505021", reference: expect.stringMatching(/UNTRUSTED_OCR_START[\s\S]*palk/) }]);
+      expect(payload.held).toEqual([{ index: 1, reason: "asset_fee_not_supported" }]);
+      expect(payload.held_notes?.asset_fee_not_supported).toContain("Wise balance differs");
+
+      delete transfer.verified.reference;
+      const held = await client.callTool({ name, arguments: { accounts_dimensions_id: 5, wise_activity: wiseActivity } });
+      expect(held.isError).toBe(true);
+      const failure = parseToolPayload<WiseFailurePayload>((held.content as Array<{text: string}>)[0]!.text);
+      expect(failure).toMatchObject({ code: "wise_activity_review_required", mutation_occurred: false });
+      expect(failure.error).toContain("payroll_recipient_salary_or_advance");
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    } finally {
+      await Promise.allSettled([client.close(), server.close()]);
+    }
+  });
+
   it("holds unsupported rows, binds the entire selection, and creates only an approved draft once", async () => {
     const server = new McpServer({ name: "test", version: "1" });
     const create = vi.fn().mockResolvedValue({ created_object_id: 9001 });
