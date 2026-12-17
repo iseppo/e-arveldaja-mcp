@@ -1,10 +1,10 @@
 import type { ApiContext } from "./tools/crud-tools.js";
-import type { Transaction } from "./types/api.js";
+import type { Journal, Transaction } from "./types/api.js";
 import { roundMoney } from "./money.js";
 import { positiveEurAmount } from "./banking/eur-amount-proof.js";
 import { exactAmountToNumber, exactAmountsWithinCents, exactEuroAmount, sumExactAmounts, type ExactAmount } from "./money-cents.js";
 import { EurValuationError, listAccountDimensionPostings, valuationRecordId, verifiedPostingEurAmount } from "./account-postings.js";
-import { loadJournalsWithOpeningBalance } from "./opening-balance-journal.js";
+import { loadJournalsWithOpeningBalance, openingFromApi } from "./opening-balance-journal.js";
 import { withOpeningBalanceJournalStatus } from "./opening-balance-limitations.js";
 import { bankTransactionDirection } from "./bank-transaction-direction.js";
 import { isProjectTransaction } from "./transaction-status.js";
@@ -59,6 +59,8 @@ export async function checkStatementClosingBalance(
     pendingImportAmount?: number;
     /** A ledger read to use instead of a new one (the caller counted pendingImportAmount against it). */
     transactions?: readonly Transaction[];
+    /** A journal read (with postings) to use instead of a new one; read after `transactions`. */
+    journals?: readonly Journal[];
   },
   /**
    * `strict` (the cross-source balance gate): an incomplete comparison
@@ -77,7 +79,9 @@ export async function checkStatementClosingBalance(
 
   // Booked side: opening fold + confirmed postings on the account, filtered to
   // the dimension, D-account signed, raw-accumulated then rounded once.
-  const { opening, journals: allJournals } = await loadJournalsWithOpeningBalance(api);
+  const { opening, journals: allJournals } = input.journals !== undefined
+    ? { opening: openingFromApi([...input.journals]), journals: [...input.journals] }
+    : await loadJournalsWithOpeningBalance(api);
   const rows = listAccountDimensionPostings(allJournals, input.accountId, { dateTo: balanceDate, dimensionId: input.dimensionId });
   // Every observed amount is added exactly as spelled (Astra EV4): a float sum, or a sum rounded
   // to cents before the comparison, never decides the tolerance. Undefined when one amount is

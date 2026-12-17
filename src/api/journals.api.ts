@@ -53,14 +53,18 @@ export class JournalsApi extends BaseResource<Journal> {
    * Load all journals with postings guaranteed to be populated.
    * The list endpoint may omit postings; this method fetches individual
    * journals as needed and caches the enriched result for 120s.
+   * `range`: only journals whose effective_date lies in it (filtered
+   * server-side by `/journals`); callers filter again by date.
    */
-  async listAllWithPostings(): Promise<Journal[]> {
-    const cacheKey = this.cacheKey(`${this.basePath}:allWithPostings`);
+  async listAllWithPostings(range?: { start_date: string; end_date: string }): Promise<Journal[]> {
+    const cacheKey = this.cacheKey(range === undefined
+      ? `${this.basePath}:allWithPostings`
+      : `${this.basePath}:allWithPostings:${range.start_date}:${range.end_date}`);
     const cached = cache.get<Journal[]>(cacheKey);
     if (cached) return cached;
 
     const gen = cache.generation;
-    const all = await this.listAll();
+    const all = await this.listAll(range);
 
     // Identify which journals need individual fetch (missing postings)
     const fetchIndices: number[] = [];

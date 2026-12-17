@@ -30,7 +30,7 @@ import { runWithToolProfile } from "../tool-profile.js";
 import { preflightLhvStatementJson } from "../lhv/statement-adapter.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { preflightCamt053Xml } from "./parser.js";
-import { crossSourceBalanceGate } from "./executor.js";
+import { camtRecheckWindow, CAMT_RECHECK_MARGIN_DAYS, crossSourceBalanceGate, mergeRecheckWindow } from "./executor.js";
 import { HttpError } from "../http-client.js";
 import { renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
@@ -1166,7 +1166,7 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     const dry = await env.dryRun(lhv, DAY_10);
     expect(dry.payload.result.created_count).toBe(2);
     // After the first write a hand-made +5.00 row lands: the balance no longer reconciles before the second.
-    const create = env.api.transactions.create.getMockImplementation()!;
+    const create = env.api.transactions.create.getMockImplementation() as (payload: Record<string, unknown>) => Promise<unknown>;
     env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
       const answer = await create(payload);
       env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-09", amount: 5, cl_currencies_id: "EUR",
@@ -1194,6 +1194,40 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
       args: { mode: "dry_run", accounts_dimensions_id: DIMENSION, statement_period: DAY_10 },
     });
     expect(result.workflow.recommended_next_action.args!.plan_handle).toBeUndefined();
+  });
+
+  it("each write is re-checked against the statement's dates, not a re-read of the whole ledger (owner run 2026-12-17, O-S4)", async () => {
+    // Counts the list reads one execute requests: whole-ledger reads (no date
+    // range) and reads limited to the statement's dates.
+    const countReads = async (rows: number) => {
+      const env = setup();
+      const movements = Array.from({ length: rows }, (_, index): CrossSourceMovement =>
+        ({ id: 700 + index, dtime: `2026-03-10T0${index}:00:00Z`, amount: -(10 + index), text: `Synthetic payment ${index}`, counterparty: SUPPLIER }));
+      const lhv = env.lhvOf(DAY_10, ...movements);
+      const dry = await env.dryRun(lhv, DAY_10);
+      expect(dry.payload.result.created_count).toBe(rows);
+      env.api.transactions.listAll.mockClear();
+      env.api.journals.listAllWithPostings.mockClear();
+      const executed = await env.execute(lhv, DAY_10, dry.payload.result.plan_handle!);
+      expect(executed.payload.result.created_count).toBe(rows);
+      const ranged = (call: unknown[]) => typeof (call[0] as { start_date?: unknown } | undefined)?.start_date === "string";
+      const tx = env.api.transactions.listAll.mock.calls as unknown[][];
+      const journals = env.api.journals.listAllWithPostings.mock.calls as unknown[][];
+      return {
+        whole: { transactions: tx.filter(call => !ranged(call)).length, journals: journals.filter(call => !ranged(call)).length },
+        ranged: { transactions: tx.filter(ranged).length, journals: journals.filter(ranged).length },
+      };
+    };
+    const two = await countReads(2);
+    const five = await countReads(5);
+    // Before (0.53.0): every write re-read the whole transaction and journal
+    // lists (live: 22 + 40 pages per row, ~15 s): 2 rows -> 5 + 7 whole reads, 5 rows -> 8 + 13.
+    // Now: the whole ledger is read once for the run (plus the closing-balance
+    // check after it); each write reads only the statement's dates.
+    expect(five.whole).toEqual(two.whole);
+    expect(two.whole).toEqual({ transactions: 3, journals: 3 });
+    expect(two.ranged).toEqual({ transactions: 2, journals: 2 });
+    expect(five.ranged).toEqual({ transactions: 5, journals: 5 });
   });
 
   it("a create that times out holds its day and window for the rest of the process", async () => {
@@ -2089,5 +2123,36 @@ describe("the balance gate reads a draft's EUR base exactly (Astra EV4 B2)", () 
     expect(mcp.created).toBe(creates);
     expect(env.api.transactions.create).toHaveBeenCalledTimes(creates);
     if (creates === 0) expect(mcp.skipped).toEqual([expect.objectContaining({ skip_code: "cross_source_balance_gate" })]);
+  });
+});
+
+describe("the pre-write re-check window (owner run 2026-12-17, O-S4)", () => {
+  it("spans the statement's entries, period and closing day, widened by the margin", () => {
+    const loaded = preflightLhvStatementJson(JSON.stringify(lhvStatement({ from: "2026-03-10", to: "2026-03-11", rows: [movementAsLhvRow(M1)], opening: 0 })),
+      PERIOD_10_11, "2026-12-11");
+    if (!loaded.ok) throw new Error("fixture statement refused");
+    expect(CAMT_RECHECK_MARGIN_DAYS).toBeGreaterThanOrEqual(28);
+    expect(camtRecheckWindow(loaded.value)).toEqual({ start_date: "2026-02-03", end_date: "2026-04-15" });
+  });
+
+  it("takes the fresh copy inside the window, keeps the whole read outside it and a row the fresh read lost (fail closed)", () => {
+    const inWindow = (row: { date: string }) => row.date >= "2026-03-01" && row.date <= "2026-03-31";
+    const whole = [
+      { id: 1, date: "2025-06-01", status: "PROJECT" },
+      { id: 2, date: "2026-03-10", status: "PROJECT" },
+      { id: 3, date: "2026-03-11", status: "PROJECT" },
+    ];
+    const fresh = [
+      { id: 2, date: "2026-03-10", status: "CONFIRMED" },
+      { id: 4, date: "2026-03-12", status: "PROJECT" },
+      // A server that ignores the range: an old row's fresh copy outside the window is not used.
+      { id: 1, date: "2025-06-01", status: "CONFIRMED" },
+    ];
+    expect(mergeRecheckWindow(whole, fresh, inWindow)).toEqual([
+      { id: 1, date: "2025-06-01", status: "PROJECT" },
+      { id: 2, date: "2026-03-10", status: "CONFIRMED" },
+      { id: 3, date: "2026-03-11", status: "PROJECT" },
+      { id: 4, date: "2026-03-12", status: "PROJECT" },
+    ]);
   });
 });

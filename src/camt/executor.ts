@@ -72,6 +72,7 @@ import {
   type LhvStatementPeriod,
 } from "../lhv/statement-adapter.js";
 import { todayInTallinn } from "../local-date.js";
+import { toUtcDay } from "../date-utils.js";
 import {
   applyCrossSourceMatches,
   CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT,
@@ -91,6 +92,7 @@ import {
   type CamtUnwrittenRow,
 } from "./presenter.js";
 import type { PlanExecutionReport } from "../plan-execution.js";
+import type { Journal } from "../types/api.js";
 import { isRecord } from "../record-utils.js";
 import { hasRetainedCamtStatement, retainedCamtMovementOccurrences } from "./statement-context.js";
 import type {
@@ -453,13 +455,19 @@ export class CamtJournalSnapshotError extends Error {
  * account. `freshBankAccounts`: bypass the bank-account cache, so an execute
  * never reuses the ownership evidence its preview saw (the `x=i` decision).
  */
-async function loadCamtJournalSnapshot(api: ApiContext, accountsDimensionsId: number, freshBankAccounts = false): Promise<CamtJournalSnapshot> {
+async function loadCamtJournalSnapshot(
+  api: ApiContext,
+  accountsDimensionsId: number,
+  freshBankAccounts = false,
+  /** Journals (with postings) already read by the caller: no journal list read here. */
+  journalsRead?: (() => Promise<Journal[]>),
+): Promise<CamtJournalSnapshot> {
   let dimensions, bankAccounts, journals;
   try {
     [dimensions, bankAccounts, journals] = await Promise.all([
       api.readonly.getAccountDimensions(),
       freshBankAccounts ? api.readonly.getBankAccounts({ fresh: true }) : api.readonly.getBankAccounts(),
-      api.journals.listAllWithPostings(),
+      journalsRead !== undefined ? journalsRead() : api.journals.listAllWithPostings(),
     ]);
   } catch (error) {
     throw new CamtJournalSnapshotError(
@@ -509,6 +517,8 @@ export async function crossSourceBalanceGate(
   descriptors: readonly CamtCreateDescriptor[],
   /** The ledger read the descriptors were counted against (execute: the fresh read); else the gate reads it. */
   transactions?: readonly Transaction[],
+  /** The journal read made after `transactions` (execute: the pre-write re-check); else the gate reads it. */
+  journals?: readonly Journal[],
 ): Promise<{ readonly pass: true } | { readonly pass: false; readonly reason: string }> {
   // A statement generated before its last day ended has a provisional close.
   const incomplete = loaded.statement_metadata.incomplete_day;
@@ -544,6 +554,7 @@ export async function crossSourceBalanceGate(
       fallbackDate: closing.date,
       pendingImportAmount: pendingCents / 100,
       ...(transactions !== undefined ? { transactions } : {}),
+      ...(journals !== undefined ? { journals } : {}),
     }, { tolerance: 0, strict: true });
     // Strict: a PROJECT row of unknown direction or an opening balance
     // without a dimension leaves the expected balance incomplete: no pass.
@@ -606,9 +617,15 @@ export async function buildImportProjection(
   statementDigest?: string,
   /** acknowledged_transfer_legs (owner, this run only). */
   transferLegAcknowledgements: readonly CamtTransferLegAcknowledgement[] = [],
+  /** Execute: receives the whole-ledger reads the projection made, for the run's pre-write re-checks. */
+  readsOut?: { ledger?: readonly Transaction[]; journals?: readonly Journal[] },
 ): Promise<CamtImportProjection> {
   const ledgerTransactions = (await api.transactions.listAll()).filter(isNonVoidTransaction);
   const journalCoverage = await loadCamtJournalSnapshot(api, accountsDimensionsId, freshBankAccounts);
+  if (readsOut !== undefined) {
+    readsOut.ledger = ledgerTransactions;
+    readsOut.journals = journalCoverage.journals;
+  }
   const pendingKey = camtPendingKey(api, loaded.statement_metadata.iban);
   await resolveRemovedPendingWrites(api, pendingKey, accountsDimensionsId, ledgerTransactions);
   const pendingDays = pendingCamtWriteDays(pendingKey, accountsDimensionsId, ledgerTransactions);
@@ -1039,6 +1056,51 @@ export async function executeCamtImport(
   }
 }
 
+/**
+ * O-S4: the pre-write re-check reads the books again only within this many
+ * days of the statement's own dates (entries, period, closing day). Every
+ * ledger rule of the import looks at most 14 days away from a statement date
+ * (settlement window 7, bank-posting scan 7, a left-out neighbour 14); the
+ * rest of the ledger comes from the run's one whole read before the plan
+ * check, updated with the run's own rows.
+ */
+export const CAMT_RECHECK_MARGIN_DAYS = 35;
+
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+function shiftIsoDay(day: string, days: number): string {
+  const shifted = new Date(toUtcDay(day) + days * 86_400_000);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
+}
+
+/** The date range the pre-write re-check reads again; undefined (read everything) when the statement has no dates. */
+export function camtRecheckWindow(loaded: CamtParseResult): { start_date: string; end_date: string } | undefined {
+  const { period, closing_balance: closing } = loaded.statement_metadata;
+  const days = [...loaded.entries.map(entry => entry.date), period.from?.slice(0, 10), period.to?.slice(0, 10), closing?.date]
+    .filter((day): day is string => typeof day === "string" && ISO_DAY.test(day) && Number.isFinite(toUtcDay(day)))
+    .sort();
+  if (days.length === 0) return undefined;
+  return { start_date: shiftIsoDay(days[0]!, -CAMT_RECHECK_MARGIN_DAYS), end_date: shiftIsoDay(days[days.length - 1]!, CAMT_RECHECK_MARGIN_DAYS) };
+}
+
+/**
+ * The whole read with the window replaced by a fresh read of it. A record the
+ * fresh read no longer lists in the window keeps its earlier copy (fail
+ * closed: it may still book a movement); a fresh record outside the window
+ * (a server ignoring the range) is not used.
+ */
+export function mergeRecheckWindow<T extends { id?: number }>(
+  whole: readonly T[],
+  fresh: readonly T[],
+  inWindow: (record: T) => boolean,
+): T[] {
+  const freshInWindow = fresh.filter(inWindow);
+  const freshById = new Map(freshInWindow.flatMap(record => record.id !== undefined ? [[record.id, record] as const] : []));
+  // The whole read's order is kept (later checks compare candidate lists in order); new records follow.
+  const merged = whole.map(record => record.id !== undefined ? freshById.get(record.id) ?? record : record);
+  const wholeIds = new Set(whole.flatMap(record => record.id !== undefined ? [record.id] : []));
+  return [...merged, ...freshInWindow.filter(record => record.id === undefined || !wholeIds.has(record.id))];
+}
+
 /** Why a row of the plan was not written, by the stop code (the balance gate keeps its own measured reason). */
 const CAMT_STOP_REASONS: Readonly<Record<string, string>> = {
   duplicate_appeared: "A row with this movement's bank reference appeared in the books after the preview.",
@@ -1066,16 +1128,17 @@ function camtUnwrittenRows(
 ): CamtUnwrittenRow[] {
   const partitions = report.command_partitions;
   const byId = new Map<string, { status: CamtUnwrittenRow["status"]; code: string }>();
-  for (const item of partitions.failed) byId.set(item.command_id, { status: "failed", code: item.code ?? report.stop_reason?.code ?? "failed" });
-  for (const item of partitions.indeterminate) byId.set(item.command_id, { status: "indeterminate", code: item.code ?? "mutation_outcome_unknown" });
-  for (const item of partitions.not_attempted) byId.set(item.command_id, { status: "not_attempted", code: "not_attempted" });
   const stopCode = report.stop_reason?.code;
+  // A command not attempted carries the code that stopped the run.
+  for (const item of partitions.failed) byId.set(item.command_id, { status: "failed", code: item.code ?? stopCode ?? item.category });
+  for (const item of partitions.indeterminate) byId.set(item.command_id, { status: "indeterminate", code: item.code ?? stopCode ?? item.category });
+  for (const item of partitions.not_attempted) byId.set(item.command_id, { status: "not_attempted", code: stopCode ?? item.category });
   return descriptors.flatMap((descriptor, index) => {
     const commandId = camtPlanCommandId(index);
     const state = byId.get(commandId);
     if (state === undefined) return [];
     const reason = state.status === "not_attempted"
-      ? `Not attempted: the run stopped at an earlier row (${stopCode ?? "stopped"}).`
+      ? `Not attempted: the run stopped at an earlier row (${state.code}).`
       : stopReasons.get(index) ?? CAMT_STOP_REASONS[state.code] ?? `Not written (${state.code}).`;
     return [{
       command_id: commandId,
@@ -1156,13 +1219,15 @@ async function executeLockedCamtImport(
   await assertStatementAccountMatchesDimension(api, loaded.statement_metadata.iban, accountsDimensionsId, { fresh: true });
 
   let projection: CamtImportProjection;
+  /** The run's one whole-ledger read (O-S4): the pre-write re-checks read only the window again. */
+  const wholeReads: { ledger?: readonly Transaction[]; journals?: readonly Journal[] } = {};
   try {
     api.transactions.invalidateListCache();
     api.journals.invalidateListCache();
     api.clients.invalidateListCache();
     // Uncached bank accounts: a changed `x=i` decision changes a stored
     // description, which the fingerprint compare below reports as plan_drift.
-    projection = await buildImportProjection(api, loaded, accountsDimensionsId, dateFrom, dateTo, true, skipInterAccountLegs, snapshot.identity.digest_sha256, transferLegAcknowledgements);
+    projection = await buildImportProjection(api, loaded, accountsDimensionsId, dateFrom, dateTo, true, skipInterAccountLegs, snapshot.identity.digest_sha256, transferLegAcknowledgements, wholeReads);
   } catch (error) {
     if (error instanceof CamtJournalSnapshotError) return { ok: false, code: error.code, message: error.message };
     throw error;
@@ -1212,9 +1277,18 @@ async function executeLockedCamtImport(
   let latestListed: Transaction[] = [];
   /** Tags this run's pending records: they do not hold its own later rows. */
   const runToken = {};
+  const recheckWindow = camtRecheckWindow(loaded);
+  const inRecheckWindow = (day: string | undefined) =>
+    recheckWindow !== undefined && day !== undefined && day >= recheckWindow.start_date && day <= recheckWindow.end_date;
+  /** The latest journal read of the re-check (whole read merged with the window), for the balance gate. */
+  let latestJournals: readonly Journal[] | undefined;
   const loadFreshRunState = async (): Promise<FreshRunState | { readonly error_code: string }> => {
     api.transactions.invalidateListCache();
-    const listed = (await api.transactions.listAll()).filter(isNonVoidTransaction);
+    // O-S4: within the statement window a fresh read; outside it the run's
+    // whole read (no row of it can match or hold a statement row).
+    const listed = (recheckWindow !== undefined && wholeReads.ledger !== undefined
+      ? mergeRecheckWindow(wholeReads.ledger, await api.transactions.listAll(recheckWindow), row => inRecheckWindow(row.date))
+      : await api.transactions.listAll()).filter(isNonVoidTransaction);
     latestListed = listed;
     const listedIds = new Set(listed.map(row => row.id));
     // A create without a usable id (-1) is listed when a row of its payload
@@ -1252,9 +1326,15 @@ async function executeLockedCamtImport(
     api.journals.invalidateListCache();
     let snapshot: CamtJournalSnapshot;
     try {
+      // Read after the transactions (the balance gate's order, O-S2).
+      const wholeJournals = wholeReads.journals;
       snapshot = await loadCamtJournalSnapshot(
         api, accountsDimensionsId, projection.descriptors.some(descriptor => descriptor.counterparty_iban_omitted === true),
+        recheckWindow !== undefined && wholeJournals !== undefined
+          ? async () => mergeRecheckWindow(wholeJournals, await api.journals.listAllWithPostings(recheckWindow), journal => inRecheckWindow(journal.effective_date))
+          : undefined,
       );
+      latestJournals = snapshot.journals;
     } catch (error) {
       if (error instanceof CamtJournalSnapshotError) return { error_code: error.code };
       throw error;
@@ -1370,7 +1450,7 @@ async function executeLockedCamtImport(
         // Rows this run created that the API does not list yet are still pending
         // in the books the gate reads.
         const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId,
-          [...unlistedCreated, ...projection.descriptors.slice(index)].filter(other => !isProvisionalOptInCreate(other, loaded)), latestListed);
+          [...unlistedCreated, ...projection.descriptors.slice(index)].filter(other => !isProvisionalOptInCreate(other, loaded)), latestListed, latestJournals);
         if (!gate.pass) {
           stopReasons.set(index, gate.reason);
           return { outcome: "drift", error_code: CROSS_SOURCE_BALANCE_GATE };

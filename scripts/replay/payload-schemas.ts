@@ -261,6 +261,31 @@ const CamtHeldRowReviewItemSchema = z.strictObject({
   review_note: z.string(),
 });
 
+const CamtUnwrittenStatusSchema = z.enum(["failed", "indeterminate", "not_attempted"]);
+
+const CamtUnwrittenRowSchema = z.strictObject({
+  command_id: z.string(),
+  date: z.string(),
+  amount: z.number(),
+  direction: z.enum(["CRDT", "DBIT"]),
+  bank_reference: z.string().optional(),
+  status: CamtUnwrittenStatusSchema,
+  code: z.string(),
+  reason: z.string(),
+});
+
+const CamtNotWrittenReviewItemSchema = z.strictObject({
+  code: z.literal("camt_row_not_written"),
+  stop_code: z.string(),
+  date: z.string(),
+  amount: z.number(),
+  direction: z.enum(["CRDT", "DBIT"]),
+  bank_reference: z.string().optional(),
+  status: CamtUnwrittenStatusSchema,
+  reason: z.string(),
+  review_note: z.string(),
+});
+
 const BatchAuditReferenceSchema = z.strictObject({
   review_tool: z.literal("get_session_log"),
   list_tool: z.literal("list_audit_logs"),
@@ -314,8 +339,8 @@ const CamtExecutionContractSchema = z.strictObject({
   summary: JsonRecordSchema,
   results: z.array(CamtImportResultRowSchema),
   skipped: z.array(CamtSkippedRowSchema),
-  errors: z.array(z.never()),
-  needs_review: z.array(z.union([CamtPossibleDuplicatePayloadSchema, CamtJournalReviewItemSchema, CamtBatchReviewItemSchema, CamtHeldRowReviewItemSchema])),
+  errors: z.array(CamtUnwrittenRowSchema),
+  needs_review: z.array(z.union([CamtPossibleDuplicatePayloadSchema, CamtJournalReviewItemSchema, CamtBatchReviewItemSchema, CamtHeldRowReviewItemSchema, CamtNotWrittenReviewItemSchema])),
   audit_reference: BatchAuditReferenceSchema,
   execution_report: PlanExecutionReportSchema.optional(),
 });

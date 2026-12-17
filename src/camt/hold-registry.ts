@@ -67,7 +67,8 @@ export type CamtJournalReviewRowCode = CamtJournalReviewCode | "camt_duplicate_j
 export type CamtReviewFlagCode =
   | "camt_partial_legacy_import"
   | "camt_allocation_unverified"
-  | "camt_transfer_leg_acknowledgement_unused";
+  | "camt_transfer_leg_acknowledgement_unused"
+  | "camt_row_not_written";
 
 /** Refusals of an owner acknowledgement: the row stays held under its review code. */
 export type CamtAcknowledgementRefusalCode = CamtTransferLegAckRefusal | CamtAckRefusalCode;
@@ -209,6 +210,10 @@ export const CAMT_REVIEW_FLAG_SPECS = {
     correctStoredRow("Check the allocation against the statement before confirming the drafts; correct only with owner approval.")),
   camt_transfer_leg_acknowledgement_unused: camt("camt_transfer_leg_acknowledgement_unused", "advisory", {
     kind: "fix_input", what: "Drop the acknowledged_transfer_legs entry that names no held movement and journal.",
+  }),
+  camt_row_not_written: camt("camt_row_not_written", "review", {
+    kind: "clears_when",
+    evidence: "A fresh dry run of the same statement decides the row again (the executed plan is used up); a row whose create outcome is unknown stays held until it is listed.",
   }),
 } as const satisfies HoldRegistry<CamtReviewFlagCode>;
 
