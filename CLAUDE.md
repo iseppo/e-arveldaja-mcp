@@ -424,6 +424,7 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
 - When a workflow leaves behind `PROJECT` (unconfirmed) transactions, journals, or `needs_review` items and the agent has the IDs/amounts/counterparties loaded, **always offer inline confirmation** via `confirm_transaction` / `reconcile_inter_account_transfers` / `update_transaction` (for supported writable metadata, verified with a fresh readback; `bank_ref_number` is read-only) / `delete_transaction`. Ask the user yes/no for each item.
 - **Never** close a workflow with "these need your manual confirmation in e-arveldaja" / "tee see e-arveldaja UI-s käsitsi" as the default. That is a last-resort fallback only when (a) no MCP tool can perform the action, AND (b) the exact API error has already been shown to the user with what was tried.
 - If the API rejects an inline attempt, show the raw API error and the exact body that was sent before suggesting manual UI fallback.
+- **A bank row that pays an open payroll liability** (e.g. the remainder of an earlier month's salary on 2610) has no confirm route: the API cannot link a SALARY_PAYMENT, and the payroll UI refuses a payout outside its declaration period. `month_end_close_checklist`, `run_accounting_report` `month_end` and `analyze_unconfirmed_transactions` (`code: "payroll_remainder_journal_route"`) attach a `journal_route` (`src/banking/payroll-remainder-route.ts`, built by the same `bankRowJournalRoute` recipe as the `account_not_bank_bindable` refusal) to an unconfirmed, not-incoming row when the registered open credit of "Võlad töövõtjatele" (standard 2610) up to the row's date covers its EUR amount and the amount equals that open balance (account-wide or of the row's client on the journals) or the row's text names payroll. Route: owner confirms it is salary → `create_journal` D 2610 / C bank (bank dimension of the row) with `document_number` `BANK:<bank reference>` (Wise main leg: `WISE:<Wise ID>`) → verify/confirm the journal → only then `delete_transaction`. Never delete first. Advisory only; an unreadable chart or a payroll posting without a verified EUR amount drops the hint. Wise fee and split legs get no recipe.
 
 ### Transaction type field — SEMANTIC on the write path, not cosmetic
 - **The API `type` field drives the cash-account (e.g. 1020) leg at confirmation.** The
@@ -959,14 +960,28 @@ chars) via `capUntrustedText` before wrapping, with `raw_text_truncated` /
 fields, so a pathological/oversized document cannot flood the consuming LLM's
 context.
 
-**Intentionally NOT wrapped — conscious architectural decision:**
+**Stored import-origin text in CRUD reads (wrapped since D01, 2026-07-18, 5147c681):**
 - Generic CRUD read handlers (`get_journal`, `list_journals`, `get_client`,
   `list_clients`, `get_transaction`, `list_transactions`, `get_sale_invoice`,
   `list_sale_invoices`, `get_purchase_invoice`, `list_purchase_invoices`,
-  etc.) return raw API payloads verbatim. Rationale: the trust gate for
-  OCR/CAMT-origin data is at **import** time, where the direct-processing
-  tool wraps it. Once the operator has reviewed and persisted the record
-  in e-arveldaja, list/get calls are treated as reading trusted state.
+  etc.), the guided `search_accounting_records` / `inspect_accounting_record`
+  and the dynamic resources return the API payload with ONLY the
+  import-origin free-text fields of `EXTERNAL_TEXT_POLICY`
+  (`src/external-text-renderer.ts`: client/product `name`, journal `title`,
+  transaction `description` / `bank_account_name`, invoice `client_name` and
+  `items[].custom_title`) wrapped by `renderExternalEntity`. These fields can be
+  auto-created from OCR/CAMT/CSV and persisted without character-by-character
+  review, so reading them back was a stored (second-order) prompt-injection
+  vector; the earlier "trusted once persisted" decision is superseded for them.
+  Every other field (ids, amounts, dates, references, status) stays raw, and the
+  write side strips markers from the same fields (`desandboxExternalEntity` /
+  `desandboxAllStrings`). Each wrapped value costs about 90 characters of
+  output; the 128-bit nonce is deliberate, do not shorten it.
+
+**Intentionally NOT wrapped — conscious architectural decision:**
+- Operator-configured reference data in CRUD reads (chart of accounts,
+  dimensions, currencies, articles, templates, bank and invoice settings) is
+  returned raw: it is not import-origin.
 - MCP resources in `src/resources/static-resources.ts` follow the same
   policy: they expose configured reference data (accounts, articles,
   templates), not imported content.
@@ -992,8 +1007,9 @@ keys its destination declares in that profile — pinned per profile by
 **When adding a new tool:** if it emits text from OCR/CAMT/CSV, upstream API
 errors, or fields known to be populated by import flows (journal title
 originating from auto-booking, client/supplier names auto-created from
-receipt OCR), wrap at MCP output. CRUD `get_*`/`list_*` over unfiltered
-API data remains raw.
+receipt OCR), wrap at MCP output. CRUD `get_*`/`list_*` render through
+`renderExternalEntity` (import-origin fields wrapped, everything else raw);
+add a new import-origin field to `EXTERNAL_TEXT_POLICY`.
 
 ## Estonian Tax Rules
 

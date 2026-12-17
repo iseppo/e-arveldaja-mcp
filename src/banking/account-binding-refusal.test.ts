@@ -57,8 +57,19 @@ describe("bank account binding refusal", () => {
     expect(refusal.next_action).toContain("\"BANK:<the statement's bank reference>\"");
   });
 
-  it("gives no bank-statement recipe for a Wise row", () => {
-    const refusal = accountBindingRefusal(refused(), { ...refundRow, description: "WISE:TRANSFER-1 refund [source_direction=IN]" })!;
+  it("gives a Wise main-leg row the recipe labelled with its Wise ID", () => {
+    const refusal = accountBindingRefusal(refused(), { ...refundRow, bank_ref_number: null, description: "WISE:TRANSFER-1 refund [source_direction=IN]" })!;
+    expect(refusal.journal_recipe).toMatchObject({ direction: "incoming", bank_reference: "TRANSFER-1", document_number: "WISE:TRANSFER-1" });
+    expect(refusal.next_action).toContain("so a Wise re-import recognises the row as booked");
+    expect(refusal.next_action).toContain("never delete the row before the journal is booked");
+  });
+
+  it.each([
+    "WISE:FEE:TRANSFER-1 fee [source_direction=OUT]",
+    "WISE:TRANSFER-1:EUR-1 split leg [source_direction=OUT]",
+    "WISE:something odd",
+  ])("gives no recipe for a Wise fee leg, split leg or untagged Wise text (%s)", description => {
+    const refusal = accountBindingRefusal(refused(), { ...refundRow, description })!;
     expect(refusal.journal_recipe).toBeUndefined();
     expect(refusal.next_action).toContain("enable it in the chart settings");
   });

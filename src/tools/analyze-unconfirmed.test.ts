@@ -34,6 +34,7 @@ function setupTool(options: {
   bankAccounts?: unknown[];
   accountDimensions?: unknown[];
   companyName?: string;
+  accounts?: unknown[];
 } = {}, module: Pick<typeof import("./analyze-unconfirmed.js"), "registerAnalyzeUnconfirmedTools"> = { registerAnalyzeUnconfirmedTools }) {
   const server = { registerTool: vi.fn() } as any;
   const api = {
@@ -65,6 +66,7 @@ function setupTool(options: {
       getInvoiceInfo: vi.fn().mockResolvedValue({
         invoice_company_name: options.companyName ?? "Test OÜ",
       }),
+      getAccounts: vi.fn().mockResolvedValue(options.accounts ?? []),
     },
   } as any;
 
@@ -1276,5 +1278,37 @@ describe("analyze_unconfirmed_transactions small-expense cap (EV3 constant bound
       [5000, 1, "inside", { confirm_expense: true }], [5001, 1, "outside", { confirm_expense: false }],
     ], action));
     expect(reach.pairs).toHaveLength(1);
+  });
+});
+
+describe("analyze_unconfirmed_transactions payroll remainder (owner run 2026-12-17, A-S3)", () => {
+  // Synthetic: 1000 net declared, 999.99 paid → 0.01 open on 2610; the 0.01 Wise row pays it.
+  const accounts = [{ id: 2610, name_est: "Võlad töövõtjatele", is_valid: true }];
+  const journals = [
+    { id: 501, effective_date: "2026-11-30", registered: true, postings: [
+      { accounts_id: 5000, type: "D", amount: 1000 }, { accounts_id: 2610, type: "C", amount: 1000 }] },
+    { id: 502, effective_date: "2026-11-30", registered: true, postings: [
+      { accounts_id: 2610, type: "D", amount: 999.99 }, { accounts_id: 1020, type: "C", amount: 999.99 }] },
+  ];
+  const wiseRow = {
+    id: 14000011, status: "PROJECT", type: "C", date: "2026-12-10", amount: 0.01, cl_currencies_id: "EUR",
+    accounts_dimensions_id: 900002, description: "WISE:TRANSFER-2552083977 Palk [source_direction=OUT]",
+  };
+
+  it("names the journal route, labelled with the Wise ID, instead of a plain manual review", async () => {
+    const handler = setupTool({ transactions: [wiseRow], journals, accounts, bankAccounts: defaultBankAccounts });
+    const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
+    const suggestion = payload.suggestions.find(s => s.transaction_id === 14000011)!;
+    expect(suggestion).toMatchObject({
+      suggested_action: "manual_review", code: "payroll_remainder_journal_route",
+      journal_route: { account_number: "2610", journal_recipe: { document_number: "WISE:TRANSFER-2552083977", direction: "outgoing" } },
+    });
+    expect(suggestion.reason).toContain("create_journal dated 2026-12-10: D 2610 / C bank");
+  });
+
+  it("keeps the plain manual review when nothing is open on the payroll liability", async () => {
+    const handler = setupTool({ transactions: [wiseRow], journals: [], accounts, bankAccounts: defaultBankAccounts });
+    const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
+    expect(payload.suggestions.find(s => s.transaction_id === 14000011)).toMatchObject({ suggested_action: "manual_review", reason: "No automatic match found" });
   });
 });

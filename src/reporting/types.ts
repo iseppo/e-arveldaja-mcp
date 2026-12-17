@@ -2,6 +2,7 @@ import type { OperationOutcome } from "../operation-outcome.js";
 import type { AccountBalance, MonthEndChecklistExtras } from "../tools/financial-statements.js";
 import type { MissingDocumentsCore } from "../tools/document-audit.js";
 import type { ReceiptClientAlignmentCore } from "./receipt-client-alignment.js";
+import type { PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
 
 // Typed accounting-report operations (Task 14, PR 8C). MCP-free: inputs and
 // results are plain typed, UNWRAPPED domain data. The guided façade
@@ -118,7 +119,14 @@ export interface MonthEndCountedItems<T> {
   readonly items: readonly T[];
 }
 export interface MonthEndJournalRow { readonly id: number; readonly date: string; readonly title: string; readonly dividend_shaped?: true }
-export interface MonthEndTxRow { readonly id: number; readonly date: string; readonly amount: number; readonly description: string }
+export interface MonthEndTxRow {
+  readonly id: number;
+  readonly date: string;
+  readonly amount: number;
+  readonly description: string;
+  /** Up-front journal route for a row that may pay an open payroll liability (no confirm route exists). */
+  readonly journal_route?: PayrollRemainderRoute;
+}
 export interface MonthEndInvoiceRow {
   readonly id: number;
   readonly number: string;

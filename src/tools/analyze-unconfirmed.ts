@@ -33,6 +33,7 @@ import { toUtcDay } from "../date-utils.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
 import { BookingGuard } from "../booking-guard.js";
+import { payrollRemainderRoutes, type PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
 
 /** Known fee/charge patterns for expense detection */
 const EXPENSE_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
@@ -75,7 +76,10 @@ interface Suggestion {
   match_confidence?: number;
   candidate_invoices?: Array<{ related_table: string; related_id: number }>;
   /** Set on a review whose CAMT marker sig fails the checksum. */
-  code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "source_iban_conflict" | "mirror_iban_conflict";
+  code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "source_iban_conflict" | "mirror_iban_conflict"
+    | "payroll_remainder_journal_route";
+  /** With code payroll_remainder_journal_route: the journal that books the row (then delete the row). */
+  journal_route?: PayrollRemainderRoute;
 }
 
 /** One analyze_unconfirmed_transactions suggestion on the wire: the free text is sandbox-wrapped (absent when empty). */
@@ -152,6 +156,14 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
       let unconfirmed = allTx.filter(isProjectTransaction);
       if (accounts_dimensions_id !== undefined) {
         unconfirmed = unconfirmed.filter(tx => tx.accounts_dimensions_id === accounts_dimensions_id);
+      }
+      // A row paying an open payroll liability has no confirm route (A-S3): name the journal route.
+      // Advisory; an unreadable chart only drops the hint.
+      let payrollRoutes = new Map<number, PayrollRemainderRoute>();
+      try {
+        payrollRoutes = payrollRemainderRoutes({ transactions: unconfirmed, journals: allJournals, accounts: await api.readonly.getAccounts() });
+      } catch (error) {
+        process.stderr.write(`analyze_unconfirmed_transactions: payroll journal route check skipped: ${error instanceof Error ? error.message : String(error)}\n`);
       }
 
       // Open invoices — the same fail-closed decode as the reconcile paths: a
@@ -706,7 +718,25 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           continue;
         }
 
-        // --- 4. Expense detection ---
+        // --- 4. Payroll liability: no confirm route, the journal route ---
+        const payrollRoute = payrollRoutes.get(tx.id!);
+        if (payrollRoute) {
+          suggestions.push({
+            transaction_id: tx.id!,
+            date: tx.date,
+            amount: tx.amount,
+            currency: tx.cl_currencies_id,
+            description: tx.description,
+            bank_account_name: tx.bank_account_name,
+            suggested_action: "manual_review",
+            code: "payroll_remainder_journal_route",
+            reason: payrollRoute.next_action,
+            journal_route: payrollRoute,
+          });
+          continue;
+        }
+
+        // --- 5. Expense detection ---
         const desc = (tx.description ?? "").toLowerCase();
         const absAmount = Math.abs(tx.amount);
         // Only outgoing bank transactions should be suggested as expenses.
@@ -728,7 +758,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           }
         }
 
-        // --- 5. Fallback: manual review ---
+        // --- 6. Fallback: manual review ---
         suggestions.push({
           transaction_id: tx.id!,
           date: tx.date,

@@ -24,6 +24,8 @@ import { resolveCalculatedResultAccount, resolveCurrentYearProfitAccount } from 
 import { getCurrentYearProfitAccountRule } from "../accounting-rules.js";
 import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts, type EmtaCitDoubleExpenseFinding } from "../emta-cit-double-expense.js";
 import { detectDividendShape } from "../equity-journal-guard.js";
+import { payrollRemainderRoutes, type PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
+import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import type {
   BalanceSheetResult,
   MonthEndDueList,
@@ -458,7 +460,7 @@ export async function loadMonthEndScan(
   month: string,
   enableSales: boolean,
   hintMode: "standard" | "guided" | "off" = "standard",
-): Promise<{ scan: MonthEndScan; dateTo: string; extras: MonthEndChecklistExtras; warnings: string[]; dividendShaped: Set<number>; emtaBlockers: number }> {
+): Promise<{ scan: MonthEndScan; dateTo: string; extras: MonthEndChecklistExtras; warnings: string[]; dividendShaped: Set<number>; emtaBlockers: number; payrollRoutes: Map<number, PayrollRemainderRoute> }> {
   const dateFrom = `${month}-01`;
   const lastDay = getMonthLastDay(month);
   const dateTo = `${month}-${String(lastDay).padStart(2, "0")}`;
@@ -528,6 +530,17 @@ export async function loadMonthEndScan(
       warnings.push("The dividend draft check could not read the chart or a journal's postings; check every unconfirmed journal's postings before confirming it.");
     }
   }
+  // A bank row paying an open payroll liability has no confirm route: name the journal route up front
+  // (owner run 2026-12-17, A-S3). Advisory; an unreadable chart or ledger only drops the hint.
+  let payrollRoutes = new Map<number, PayrollRemainderRoute>();
+  if (scan.unconfirmedTransactions.some(tx => bankTransactionDirection(tx) !== "incoming")) {
+    try {
+      const [accounts, journals] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings()]);
+      payrollRoutes = payrollRemainderRoutes({ transactions: scan.unconfirmedTransactions, journals, accounts });
+    } catch (error) {
+      process.stderr.write(`month_end_close_checklist: payroll journal route check skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+  }
   // Year-end hint in the last two months of the resolved financial year;
   // when it cannot be resolved, November and December of the calendar year.
   let yearEnd: { year: number; to: string; lastTwoMonths: string[]; unresolved?: true; nativeCloseJournalId?: number } | undefined;
@@ -579,7 +592,7 @@ export async function loadMonthEndScan(
         (hintMode === "standard" ? `run prepare_year_end_close with year ${yearEnd.year} (read-only) to check that the year is ready to close.` : "review the financial year with the accountant."),
     }),
   };
-  return { scan, dateTo, extras, warnings, dividendShaped, emtaBlockers };
+  return { scan, dateTo, extras, warnings, dividendShaped, emtaBlockers, payrollRoutes };
 }
 
 /** Month-end `summary` block (issue count + ready_to_close). */
@@ -794,7 +807,7 @@ export function registerFinancialStatementTools(
     { ...readOnly, title: "Month-End Close Checklist" },
     async ({ month, fresh }) => {
       const cacheClear = fresh ? clearRuntimeCaches() : undefined;
-      const { scan, extras, warnings, dividendShaped, emtaBlockers } = await loadMonthEndScan(api, month, enableSales, enableAnnualReport ? "standard" : "off");
+      const { scan, extras, warnings, dividendShaped, emtaBlockers, payrollRoutes } = await loadMonthEndScan(api, month, enableSales, enableAnnualReport ? "standard" : "off");
       const {
         unconfirmedJournals,
         unconfirmedTransactions: unconfirmedTx,
@@ -839,7 +852,11 @@ export function registerFinancialStatementTools(
             },
             unconfirmed_transactions: {
               count: unconfirmedTx.length,
-              items: unconfirmedTx.map(tx => ({ id: tx.id, date: tx.date, amount: tx.amount, description: wrapUntrustedOcr(tx.description ?? undefined) })),
+              items: unconfirmedTx.map(tx => {
+                const journalRoute = tx.id != null ? payrollRoutes.get(tx.id) : undefined;
+                return { id: tx.id, date: tx.date, amount: tx.amount, description: wrapUntrustedOcr(tx.description ?? undefined),
+                  ...(journalRoute && { journal_route: journalRoute }) };
+              }),
             },
             ...(enableSales && {
               unconfirmed_sale_invoices: {
