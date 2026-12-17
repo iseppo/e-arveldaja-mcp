@@ -428,7 +428,7 @@ export function buildClassificationReviewGuidance(params: {
       return {
         recommendation: "Recommendation: do not create a purchase invoice for this. Salaries, payroll taxes and payments to employees must be booked from the payroll or wage source documents. " +
           "Do not book a salary payment straight to the payroll liability (standard 2610), neither as a journal D 2610 / C bank nor by confirming the bank row to 2610: e-arveldaja's payroll calculation then stays unpaid (tasumata) and the withheld income tax stays on 2521 instead of 2520, which breaks the TSD. " +
-          "The public API has no payroll endpoints, so the owner links the bank payment to the payroll calculation in e-arveldaja (Palgad, payout), or, when the money went through another route, cancels the calculation's entries, ticks \"Märgi makstuks\" with the paying account and date and re-confirms. " +
+          "The public API has no payroll endpoints, so the owner links the bank payment to the payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus), or, when the money went through another route, presses „Tühista väljamakse kanded” on the calculation, ticks \"Märgi makstuks\" with the paying account and date and re-confirms. " +
           "The month-end report and analyze_unconfirmed_transactions carry this as payroll_guidance for each such row.",
         compliance_basis: [
           BASIS_RPS_DOCUMENT,

@@ -38,15 +38,15 @@ export interface PayrollRemainderRoute {
 export function payrollPaymentGuidance(accountNumber: string): { owner_sentence_et: string; next_action: string } {
   return {
     owner_sentence_et: "See on palgamakse: ära kirjenda seda otse kontole " + accountNumber + ". Seo makse e-arveldajas palgaarvestusega " +
-      "(Palgad → väljamakse, pangatehingu sidumine arvestusega) või, kui raha läks muud teed (nt Wise'i raha aruandvale isikule), " +
-      "tühista arvestuse kanded, märgi arvestus valikuga „Märgi makstuks” koos maksva konto ja kuupäevaga ning kinnita uuesti. " +
+      "(Personal → Väljamaksete arvestus, ava arvestus; seotud makse on plokis „Tasumised”) või, kui raha läks muud teed (nt Wise'i raha aruandvale isikule), " +
+      "vajuta arvestusel „Tühista väljamakse kanded”, märgi arvestus valikuga „Märgi makstuks” koos maksva konto ja kuupäevaga ning kinnita uuesti. " +
       "Otse kontole " + accountNumber + " kirjendamisel jääb arvestus „tasumata” ja tulumaks kontole 2521, mitte 2520, ja TSD läheb valeks.",
     next_action: `This row may be a salary payment (payroll liability account ${accountNumber}). Do not book it straight to ${accountNumber}: ` +
       `neither a journal D ${accountNumber} / C bank nor confirming the bank row to ${accountNumber}, and do not delete the row. ` +
       `That leaves e-arveldaja's payroll calculation unpaid ("tasumata") and keeps the withheld income tax on 2521 (viitvõlg) instead of 2520, which breaks the TSD. ` +
       "The public API has no payroll endpoints, so the MCP cannot do this itself: ask the owner to link the bank payment to the payroll calculation in e-arveldaja " +
-      "(Palgad → payout / link the bank transaction to the calculation), or, when the money went through another route (e.g. Wise money booked to 1360 aruandev isik), " +
-      "to cancel the calculation's entries, tick \"Märgi makstuks\" with the paying account and date, and re-confirm. " +
+      "(menu Personal → Väljamaksete arvestus, open the calculation; a linked payment appears under „Tasumised”), or, when the money went through another route (e.g. Wise money booked to 1360 aruandev isik), " +
+      "to press „Tühista väljamakse kanded” on the calculation, tick \"Märgi makstuks\" with the paying account and date, and re-confirm. " +
       "This is a hint only: nothing is held or written, and the row stays unconfirmed until the owner has done this.",
   };
 }
