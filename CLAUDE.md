@@ -658,6 +658,16 @@ legitimate identical payments are possible).
   of its current `document_user` bytes (≤ 20 downloads per run, shared by
   every file, each invoice downloaded at most once per pass and its result —
   these bytes, other bytes, or unresolved — reused by every later file).
+  Every upload gets a new `base_document_files_id`, also for identical bytes,
+  and downloads are byte-identical (live 2026-12-17): a stored record of the
+  same invoice whose numeric id equals the fresh read's gives its `sha256` as
+  the current bytes without a download (hints and backfill alike; several
+  records of that id naming different bytes, another id, or no id download).
+  Only downloads spend the 20; fresh reads have their own cap of 200 per run
+  (`MAX_ATTACHMENT_READS`); a candidate past either cap is unexamined. Upload
+  sites record no id, so a check's download records it and the next scan
+  reuses it; an execute after a download-capped dry run may then end in
+  `plan_drift` (nothing written; the next dry run decides every file).
   Before anything is decided, each receipt gets its own candidate table from
   its own extracted number, gross and date: invoices named by a recorded
   digest of its bytes, live attached invoices of any supplier under its
@@ -679,7 +689,8 @@ legitimate identical payments are possible).
   re-decided as already attached (file order never decides). An unreadable
   digest store skips only the recorded hints; the backfill still runs. A record
   is dropped only after a successful non-empty download of other bytes or a
-  proved deletion/invalidation/removed attachment; changed metadata alone
+  proved deletion/invalidation/removed attachment (not when only another
+  record of the current id names other bytes); changed metadata alone
   (also a number changed between list and fresh read) gets a fresh byte read. A held receipt keeps its
   supplier and still counts in the sibling-duplicate search.
 - **CAMT review acknowledgements**: an owner-approved "journal N books this

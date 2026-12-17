@@ -13,7 +13,7 @@ import { normalizeCompanyName } from "../company-name.js";
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
-import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, newAttachmentCheckBudget, verifyCurrentAttachment, type AttachmentCheckBudget, type AttachmentCheckOutcome } from "./already-booked.js";
+import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, MAX_ATTACHMENT_READS, newAttachmentCheckBudget, verifyCurrentAttachment, type AttachmentCheckBudget, type AttachmentCheckOutcome } from "./already-booked.js";
 import { parseDocument } from "../document-parser.js";
 import {
   creationGatingSignalWarning,
@@ -1403,7 +1403,9 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         return fail(code, "The reviewed receipt-batch plan could not be consumed.");
       }
       if (canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson(freshFingerprint)) {
-        return fail("plan_drift", "The receipt batch no longer matches the reviewed dry_run plan (bank dimension, date filters, execution effect, booking rule, supplier/article/account/dimension, or a live bank transaction changed). Re-run the dry_run and review again.");
+        return fail("plan_drift", heldFileNowDecided(storedPlan.normalizedArgs, freshFingerprint)
+          ? `The receipt batch no longer matches the reviewed dry_run plan. ${RECEIPT_BATCH_HELD_FILE_DECIDED}`
+          : "The receipt batch no longer matches the reviewed dry_run plan (bank dimension, date filters, execution effect, booking rule, supplier/article/account/dimension, or a live bank transaction changed). Re-run the dry_run and review again.");
       }
 
       // Only now mutate. The manifest already bound the file bytes; the plan bound
@@ -1422,13 +1424,25 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
   }
 }
 
+/** plan_drift next step when a file the plan held is decided at execute (a download-capped dry run recorded ids). */
+export const RECEIPT_BATCH_HELD_FILE_DECIDED = "A file the reviewed dry run held is decided now: the attachment check records the attachment ids it proved, so each dry run gets further than the last. Re-run the dry_run (it converges) and review again.";
+
+/** A file the reviewed plan held (needs_review) has another status in the execute projection. */
+function heldFileNowDecided(stored: unknown, fresh: unknown): boolean {
+  type Files = { files?: Array<{ relative_path?: unknown; status?: unknown }> };
+  const freshStatus = new Map(((fresh as Files).files ?? []).map(file => [file.relative_path, file.status]));
+  return ((stored as Files).files ?? []).some(file => file.status === "needs_review" &&
+    freshStatus.has(file.relative_path) && freshStatus.get(file.relative_path) !== "needs_review");
+}
+
 function attachmentCheckIncompleteNote(ids: readonly number[], failedIds: readonly number[], storeUnreadable: boolean): string {
   return `attachment_check_incomplete: the already-attached check could not compare this file with purchase invoice(s) ${ids.join(", ")} ` +
-    `(limit: ${MAX_ATTACHMENT_CHECKS} attachment downloads per run, each invoice downloaded once` +
+    `(limit: ${MAX_ATTACHMENT_CHECKS} attachment downloads and ${MAX_ATTACHMENT_READS} invoice reads per run, each invoice downloaded once` +
     (failedIds.length > 0 ? `; download failed for ${failedIds.join(", ")}` : "") +
     (storeUnreadable ? "; the recorded attachment digests could not be read" : "") +
     "); nothing was created. " +
-    "Re-run the batch with fewer files, or open those invoices and compare their attachment with this file before booking it on its own.";
+    "Re-run the dry run: each run records the attachment ids it proved, so the next one checks the rest (it converges; " +
+    "executing this plan may stop as plan_drift for that reason). Or open those invoices and compare their attachment with this file before booking it on its own.";
 }
 
 /**

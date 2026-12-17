@@ -862,7 +862,7 @@ function summarizeAutopilotToolResult(
           const duplicateSuffix = identityHoldReason !== undefined
             ? `: ${identityHoldReason}`
             : unexaminedInvoiceIds.length > 0
-            ? `: purchase invoice(s) ${unexaminedInvoiceIds.join(", ")} could not be checked for this exact file; re-run with fewer files or compare their attachments`
+            ? `: purchase invoice(s) ${unexaminedInvoiceIds.join(", ")} could not be checked for this exact file; re-run the dry run (it checks the rest) or compare their attachments`
             : referencingJournalIds.length > 0
             ? `: journal(s) ${referencingJournalIds.join(", ")} already reference its invoice number`
             : item.journal_reference_scan_unavailable === true

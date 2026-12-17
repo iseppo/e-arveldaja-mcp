@@ -149,7 +149,7 @@ export interface ReceiptBatchFileResult {
   journal_reference_scan_unavailable?: boolean;
   /**
    * `attachment_check_incomplete`: purchase invoices of the file's own candidate table the already-attached check
-   * left unexamined (run download budget spent, or a failed read); the row is held as needs_review in the dry run and at execute (re-run with fewer files, or compare).
+   * left unexamined (run download budget spent, or a failed read); the row is held as needs_review in the dry run and at execute (re-run the dry run, which checks the rest, or compare).
    */
   attachment_check_unexamined_invoice_ids?: number[];
   /**

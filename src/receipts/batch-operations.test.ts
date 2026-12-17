@@ -21,7 +21,7 @@ import { fixturePurchaseReadback } from "../__fixtures__/purchase-readback.js";
 import { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
-import { createReceiptBatchOperations } from "./batch-operations.js";
+import { createReceiptBatchOperations, RECEIPT_BATCH_HELD_FILE_DECIDED } from "./batch-operations.js";
 import { renderReceiptBatchCompact, renderReceiptBatchFull } from "./presenter.js";
 import { createExecutionPlanPageHandler } from "../plan-tools.js";
 import { parseMcpResponse } from "../mcp-json.js";
@@ -3034,9 +3034,11 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     return { ...made, getDocument: invoices.purchaseInvoices.getDocument! };
   }
 
+  // Upload-time records carry no attachment id (every upload site records null); a record whose id equals the
+  // invoice's current one names its bytes without a download (live 2026-12-17), so pass base_document_files_id for that.
   const seedRecord = (overrides: Partial<{ sha256: string; base_document_files_id: number | null; number: string | null }> = {}) =>
     receiptAttachmentDigestStore.upsert([{
-      sha256: sha(bytesOf("a.pdf")), entity: "purchase_invoice", entity_id: 801, base_document_files_id: 9801,
+      sha256: sha(bytesOf("a.pdf")), entity: "purchase_invoice", entity_id: 801, base_document_files_id: null,
       number: "INV-A", clients_id: 7, gross_price: 50, recorded_at: "2026-10-01T00:00:00.000Z", ...overrides,
     }]);
 
@@ -3207,15 +3209,20 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
   it("excluded in the dry run, not at execute (attachment replaced in between) → plan_drift, zero writes", async () => {
     primeFolder(["a.pdf"]);
     seedRecord();
-    const { api, spies } = apiWith([invoice801()], (_id, call) => call === 1 ? bytesOf("a.pdf") : "replaced bytes");
+    const current = invoice801();
+    const { api, spies } = apiWith([current], (_id, call) => call === 1 ? bytesOf("a.pdf") : "replaced bytes");
     const { ops } = makeOperationsWithContext(api);
     const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!dry.ok) throw new Error("dry run failed");
     expect(dry.value.results[0]!.status).toBe("already_attached");
+    // A replacing upload gives the invoice a new attachment id (live 2026-12-17): the record of 9801 names nothing.
+    current.base_document_files_id = 9802;
     const executed = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create });
     expect(executed.ok).toBe(false);
     if (executed.ok) throw new Error("expected plan_drift");
     expect(executed.error.code).toBe("plan_drift");
+    // Not a held file decided later: the generic drift text, without the convergence hint.
+    expect(executed.error.message).not.toContain(RECEIPT_BATCH_HELD_FILE_DECIDED);
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     expect(spies.uploadDocument).not.toHaveBeenCalled();
   });
@@ -3223,8 +3230,9 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
   it("evidence gone between the execute projection and mutation → still nothing written, exclusion_changed_after_review", async () => {
     primeFolder(["a.pdf"]);
     seedRecord();
-    // Calls 1 (dry run) and 2 (execute projection) see the attachment; the mutation-pass re-check does not.
-    const { api, spies } = apiWith([invoice801()], (_id, call) => call <= 2 ? bytesOf("a.pdf") : undefined);
+    // The dry run downloads the attachment (call 1) and records its id; the execute projection proves it from that
+    // record (same attachment id, no download); the mutation-pass re-check downloads again (call 2) and finds none.
+    const { api, spies } = apiWith([invoice801()], (_id, call) => call <= 1 ? bytesOf("a.pdf") : undefined);
     const { ops } = makeOperationsWithContext(api);
     const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!dry.ok) throw new Error("dry run failed");
@@ -3240,7 +3248,7 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
   it("a changed exclusion is reported as a review item with the rerun instruction, never as already booked", async () => {
     primeFolder(["a.pdf"]);
     seedRecord();
-    const { api } = apiWith([invoice801()], (_id, call) => call <= 2 ? bytesOf("a.pdf") : undefined);
+    const { api } = apiWith([invoice801()], (_id, call) => call <= 1 ? bytesOf("a.pdf") : undefined);
     const { ops } = makeOperationsWithContext(api);
     const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!dry.ok) throw new Error("dry run failed");
@@ -3328,8 +3336,9 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     function budgetScenario(prefix: "b" | "x", count: number, duplicate: boolean) {
       const names = Array.from({ length: count }, (_, i) => filler(prefix, i));
       primeFolder([...names, "d.pdf"]);
+      // Upload-time records (no attachment id): each filler needs a download.
       receiptAttachmentDigestStore.upsert(names.map((name, i) => ({
-        sha256: sha(bytesOf(name)), entity: "purchase_invoice" as const, entity_id: 800 + i, base_document_files_id: 9800 + i,
+        sha256: sha(bytesOf(name)), entity: "purchase_invoice" as const, entity_id: 800 + i, base_document_files_id: null,
         number: `INV-${prefix}${i}`, clients_id: 7, gross_price: 100 + i, recorded_at: "2026-10-01T00:00:00.000Z",
       })));
       return apiWith([...names.map((_, i) => fillerInvoice(prefix, i)), invoice821()],
@@ -3344,16 +3353,39 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
       if (!executed.ok) throw new Error(`execute failed: ${executed.error.code}`);
       return { dry: dry.value, executed: executed.value };
     }
+    /**
+     * A dry run held by the download budget: its downloads recorded the attachment ids, so the execute projection
+     * proves those invoices without a download and reaches the held candidates. Its result differs from the
+     * reviewed plan → plan_drift, nothing written; the next dry run decides every file.
+     */
+    async function dryThenDrift(api: never, getDocument: ReturnType<typeof vi.fn>, mode: "create" | "create_and_confirm") {
+      const { ops } = makeOperationsWithContext(api);
+      const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      const dryDownloads = getDocument.mock.calls.length;
+      const executed = await ops.runBatch({ ...baseRun, executionMode: mode, dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles![mode] });
+      expect(executed.ok ? "executed" : executed.error.code).toBe("plan_drift");
+      // The next step names the way out: re-run the dry run, it converges.
+      expect(executed.ok ? "" : executed.error.message).toContain(RECEIPT_BATCH_HELD_FILE_DECIDED);
+      expect(RECEIPT_BATCH_HELD_FILE_DECIDED).toMatch(/Re-run the dry_run \(it converges\)/);
+      getDocument.mockClear();
+      const rerun = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!rerun.ok) throw new Error("re-run dry run failed");
+      return { dry: dry.value, dryDownloads, rerun: rerun.value, rerunDownloads: getDocument.mock.calls.length };
+    }
     const resultOf = <T extends { file: { name: string } }>(results: readonly T[], name: string): T => results.find(result => result.file.name === name)!;
 
-    it.each(["create", "create_and_confirm"] as const)("budget: 20 earlier checks, d.pdf last → held in preview and execute, zero creates (%s)", async mode => {
-      const { api, spies } = budgetScenario("b", 20, true);
-      const { dry, executed } = await dryThenExecute(api, mode);
-      for (const results of [dry.results, executed.results]) {
-        expect(resultOf(results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
-        expect(results.filter(result => result.status === "already_attached")).toHaveLength(20);
-      }
+    it.each(["create", "create_and_confirm"] as const)("budget: 20 earlier downloads, d.pdf last → held in preview; execute refuses plan_drift, zero creates; the next dry run proves d.pdf on 821 (%s)", async mode => {
+      const { api, spies, getDocument } = budgetScenario("b", 20, true);
+      const { dry, dryDownloads, rerun, rerunDownloads } = await dryThenDrift(api, getDocument, mode);
+      expect(resultOf(dry.results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+      expect(dry.results.filter(result => result.status === "already_attached")).toHaveLength(20);
+      expect(dryDownloads).toBe(20);
+      // The projection downloaded 821 and recorded it: the re-run reads every invoice from its record.
+      expect(rerun.results.filter(result => result.status === "already_attached")).toHaveLength(21);
+      expect(rerunDownloads).toBe(0);
       expect(resultOf(dry.results, "d.pdf").notes).toEqual(expect.arrayContaining([expect.stringContaining("attachment_check_incomplete")]));
+      expect(resultOf(dry.results, "d.pdf").notes).toEqual(expect.arrayContaining([expect.stringContaining("Re-run the dry run: each run records the attachment ids it proved")]));
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
       expect(spies.uploadDocument).not.toHaveBeenCalled();
       expect(spies.confirmWithTotals).not.toHaveBeenCalled();
@@ -3361,6 +3393,64 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
       expect(summary.warnings).toEqual(expect.arrayContaining([
         expect.objectContaining({ code: "attachment_check_incomplete", message: expect.stringContaining("821") }),
       ]));
+    });
+
+    /** b00–b19 on invoices 800–819, x00–x19 on 900–919, each recorded with `recordedId(invoice)` (null: upload-time). */
+    function bookedFolder(recordedId: (invoice: Existing) => number | null) {
+      const files = ["b", "x"].flatMap(prefix => Array.from({ length: 20 }, (_, i) => ({
+        name: filler(prefix as "b" | "x", i),
+        invoice: { ...fillerInvoice(prefix as "b" | "x", i), id: (prefix === "b" ? 800 : 900) + i, base_document_files_id: (prefix === "b" ? 9800 : 9900) + i },
+      })));
+      primeFolder(files.map(file => file.name));
+      receiptAttachmentDigestStore.upsert(files.map(({ name, invoice }) => ({
+        sha256: sha(bytesOf(name)), entity: "purchase_invoice" as const, entity_id: invoice.id, base_document_files_id: recordedId(invoice),
+        number: invoice.number, clients_id: 7, gross_price: invoice.gross_price, recorded_at: "2026-10-01T00:00:00.000Z",
+      })));
+      const byId = new Map(files.map(file => [file.invoice.id, file.name]));
+      return apiWith(files.map(file => file.invoice), id => bytesOf(byId.get(id)!));
+    }
+
+    it.each(["create", "create_and_confirm"] as const)("regression (live 2026-12-16): 40 booked receipts whose records name the current attachment ids → zero downloads, no attachment_check_incomplete, all already attached in preview and execute, zero writes (%s)", async mode => {
+      const { api, spies, getDocument } = bookedFolder(invoice => invoice.base_document_files_id);
+      const { ops } = makeOperationsWithContext(api);
+      const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(getDocument).not.toHaveBeenCalled();
+      expect(dry.value.results.filter(result => result.status !== "already_attached")).toEqual([]);
+      expect(dry.value.results).toHaveLength(40);
+      const { summary } = renderReceiptBatchCompact({ result: dry.value, accountsDimensionsId: 1, executionMode: "dry_run", workflowFolderPath: "/receipts" });
+      expect((summary.warnings ?? []).filter(warning => warning.code === "attachment_check_incomplete")).toEqual([]);
+      const executed = await ops.runBatch({ ...baseRun, executionMode: mode, dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles![mode] });
+      if (!executed.ok) throw new Error(`execute failed: ${executed.error.code}`);
+      expect(executed.value.results.every(result => result.status === "already_attached")).toBe(true);
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+      expect(spies.uploadDocument).not.toHaveBeenCalled();
+      expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+    });
+
+    it("veto: the same 40 receipts recorded without attachment ids → 20 downloads, 20 held as attachment_check_incomplete (as before), zero creates", async () => {
+      const { api, spies, getDocument } = bookedFolder(() => null);
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(getDocument).toHaveBeenCalledTimes(20);
+      expect(dry.value.results.filter(result => result.status === "already_attached")).toHaveLength(20);
+      const held = dry.value.results.filter(result => result.status === "needs_review");
+      expect(held).toHaveLength(20);
+      for (const result of held) expect(result.attachment_check_unexamined_invoice_ids?.length).toBeGreaterThan(0);
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    it("veto: one of the 40 replaced since its record (new attachment id, other bytes) → only it is downloaded and it is no longer already attached", async () => {
+      const { api, getDocument } = bookedFolder(invoice => invoice.base_document_files_id);
+      const invoices = api as unknown as { purchaseInvoices: Record<string, ReturnType<typeof vi.fn>> };
+      const originalGet = invoices.purchaseInvoices.get!.getMockImplementation() as (id: number) => Promise<Existing>;
+      invoices.purchaseInvoices.get!.mockImplementation(async (id: number) => id === 805 ? { ...(await originalGet(id)), base_document_files_id: 7805 } : originalGet(id));
+      getDocument.mockImplementation(async (id: number) => ({ name: "doc.pdf", contents: Buffer.from(`replacement ${id}`).toString("base64") }));
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(getDocument.mock.calls).toEqual([[805]]);
+      expect(statusByFile(dry.value.results)["b05.pdf"]).not.toBe("already_attached");
+      expect(dry.value.results.filter(result => result.status === "already_attached")).toHaveLength(39);
     });
 
     it("budget control: 19 earlier checks leave the 20th for d.pdf → already attached to 821", async () => {
@@ -3374,12 +3464,12 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
     });
 
     it("budget order: d.pdf first is checked against 821 (already attached); the filler past the budget is held instead", async () => {
-      const { api, spies } = budgetScenario("x", 20, true);
-      const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
-      for (const results of [dry.results, executed.results]) {
-        expect(resultOf(results, "d.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
-        expect(resultOf(results, "x19.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [819] });
-      }
+      const { api, spies, getDocument } = budgetScenario("x", 20, true);
+      const { dry, rerun, rerunDownloads } = await dryThenDrift(api, getDocument, "create_and_confirm");
+      expect(resultOf(dry.results, "d.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
+      expect(resultOf(dry.results, "x19.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [819] });
+      expect(rerun.results.every(result => result.status === "already_attached")).toBe(true);
+      expect(rerunDownloads).toBe(0);
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
       expect(spies.confirmWithTotals).not.toHaveBeenCalled();
     });
@@ -3469,7 +3559,7 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
       const hinted = (): Existing => ({ id: 840, clients_id: 9, number: "hint-840", create_date: "2026-01-05", gross_price: 999,
         status: "CONFIRMED", is_deleted: false, base_document_files_id: 9840 });
       const seedHint = () => receiptAttachmentDigestStore.upsert([{
-        sha256: sha(bytesOf("d.pdf")), entity: "purchase_invoice", entity_id: 840, base_document_files_id: 9840,
+        sha256: sha(bytesOf("d.pdf")), entity: "purchase_invoice", entity_id: 840, base_document_files_id: null,
         number: "hint-840", clients_id: 9, gross_price: 999, recorded_at: "2026-10-01T00:00:00.000Z",
       }]);
       const hintKept = () => (receiptAttachmentDigestStore.read() ?? []).some(record => record.entity_id === 840 && record.sha256 === sha(bytesOf("d.pdf")));
@@ -3645,8 +3735,8 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
       });
 
       describe("d.pdf alone with a recorded digest for 821", () => {
-        const record821 = (overrides: Partial<{ gross_price: number; base_document_files_id: number }> = {}) => receiptAttachmentDigestStore.upsert([{
-          sha256: sha(bytesOf("d.pdf")), entity: "purchase_invoice", entity_id: 821, base_document_files_id: 9821,
+        const record821 = (overrides: Partial<{ gross_price: number; base_document_files_id: number | null }> = {}) => receiptAttachmentDigestStore.upsert([{
+          sha256: sha(bytesOf("d.pdf")), entity: "purchase_invoice", entity_id: 821, base_document_files_id: null,
           number: "AUTO-TX-42", clients_id: 7, gross_price: 70.01, recorded_at: "2026-10-01T00:00:00.000Z", ...overrides,
         }]);
         const recordKept = () => (receiptAttachmentDigestStore.read() ?? []).some(record => record.entity_id === 821 && record.sha256 === sha(bytesOf("d.pdf")));
@@ -3744,7 +3834,7 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
           number: "AUTO-TX-43", clients_id: 7, gross_price: 70.01, recorded_at: "2026-10-01T00:00:00.000Z",
         }]);
         const record821 = () => receiptAttachmentDigestStore.upsert([{
-          sha256: sha(bytesOf("d.pdf")), entity: "purchase_invoice", entity_id: 821, base_document_files_id: 9821,
+          sha256: sha(bytesOf("d.pdf")), entity: "purchase_invoice", entity_id: 821, base_document_files_id: null,
           number: "AUTO-TX-42", clients_id: 7, gross_price: 70.01, recorded_at: "2026-10-01T00:00:00.000Z",
         }]);
 
@@ -3839,15 +3929,14 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
           const names = Array.from({ length: 20 }, (_, i) => filler("b", i));
           primeFolder([...names, "d.pdf"]);
           receiptAttachmentDigestStore.upsert(names.map((name, i) => ({
-            sha256: sha(bytesOf(name)), entity: "purchase_invoice" as const, entity_id: 800 + i, base_document_files_id: 9800 + i,
+            sha256: sha(bytesOf(name)), entity: "purchase_invoice" as const, entity_id: 800 + i, base_document_files_id: null,
             number: `INV-b${i}`, clients_id: 7, gross_price: 100 + i, recorded_at: "2026-10-01T00:00:00.000Z",
           })));
-          const { api, spies } = apiWith([...names.map((_, i) => fillerInvoice("b", i)), auto821()],
+          const { api, spies, getDocument } = apiWith([...names.map((_, i) => fillerInvoice("b", i)), auto821()],
             id => id === 821 ? bytesOf("d.pdf") : bytesOf(filler("b", id - 800)));
-          const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
-          for (const results of [dry.results, executed.results]) {
-            expect(resultOf(results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
-          }
+          const { dry, rerun } = await dryThenDrift(api, getDocument, "create_and_confirm");
+          expect(resultOf(dry.results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+          expect(resultOf(rerun.results, "d.pdf")).toMatchObject({ status: "already_attached", already_attached_to: { invoice_id: 821 } });
           expectNoWrites(spies);
         });
 
@@ -4114,19 +4203,26 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
           expect(outcome.uploads).toEqual([sha(bytesOf("d.pdf"))]);
         });
 
-        it.each([[20, "created"], [21, "needs_review"]] as const)("A6: one file spends the whole run budget on its own table: %i nearby invoices → %s", async (count, status) => {
-          const ids = Array.from({ length: count }, (_, i) => 840 + i);
+        it("A6: one file spends the whole run budget on its own table: 20 nearby invoices → created", async () => {
+          const ids = Array.from({ length: 20 }, (_, i) => 840 + i);
           const outcome = await run(["d.pdf"], ids.map(id => sameGross(id, "2026-03-20")), id => `other ${id}`);
-          expect(resultOf(outcome.executed, "d.pdf").status).toBe(status);
-          expect(outcome.dryDownloads).toEqual(ids.slice(0, 20));
-          if (status === "needs_review") {
-            for (const results of [outcome.dry, outcome.executed]) {
-              expect(resultOf(results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [860] });
-            }
-            expect(outcome.effects).toEqual(NO_WRITES);
-          } else {
-            expect(outcome.uploads).toEqual([sha(bytesOf("d.pdf"))]);
-          }
+          expect(resultOf(outcome.executed, "d.pdf").status).toBe("created");
+          expect(outcome.dryDownloads).toEqual(ids);
+          expect(outcome.uploads).toEqual([sha(bytesOf("d.pdf"))]);
+        });
+
+        it("A6: 21 nearby invoices → held naming 860 in the preview, execute refuses plan_drift with zero writes; the next dry run examines 860 alone", async () => {
+          receiptAttachmentDigestStore.remove((receiptAttachmentDigestStore.read() ?? []).map(record => `${record.sha256}:${record.entity_id}`));
+          const ids = Array.from({ length: 21 }, (_, i) => 840 + i);
+          primeFolder(["d.pdf"]);
+          const { api, spies, getDocument } = apiWith(ids.map(id => sameGross(id, "2026-03-20")), id => `other ${id}`);
+          const { dry, dryDownloads, rerun, rerunDownloads } = await dryThenDrift(api, getDocument, "create_and_confirm");
+          expect(resultOf(dry.results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [860] });
+          expect(dryDownloads).toBe(20);
+          // The projection proved 840–859 from the dry run's records and downloaded 860; the re-run downloads nothing.
+          expect(resultOf(rerun.results, "d.pdf").status).toBe("dry_run_preview");
+          expect(rerunDownloads).toBe(0);
+          expectNoWrites(spies);
         });
       });
     });
