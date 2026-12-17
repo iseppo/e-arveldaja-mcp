@@ -356,3 +356,32 @@ describe("checkStatementClosingBalance sums observed amounts exactly (Astra EV4)
     expect((await check([0.004, 0.004], 100.10)).within_tolerance).toBe(true);
   });
 });
+
+describe("checkStatementClosingBalance: a draft confirmed between the transaction and journal reads (owner run 2026-12-17, O-S2)", () => {
+  // The transaction list was read while row 601 was a draft; the journal list,
+  // read a moment later, already holds the journal its confirmation booked.
+  const draft = () => fixtureTransaction({ id: 601, status: "PROJECT", amount: 30, date: "2026-02-10", accounts_dimensions_id: DIMENSION_ID,
+    description: "Payment\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" });
+  const registration = (overrides: Partial<Journal> = {}) =>
+    confirmedJournal("C", 30, { id: 701, operation_type: "TRANSACTION", operations_id: 601, effective_date: "2026-02-10", ...overrides });
+  const run = (journals: Journal[]) => {
+    const api = createAccountingWorkflowApi({ journals: { listAllWithPostings: vi.fn().mockResolvedValue(journals) }, transactionRows: [draft()] });
+    return checkStatementClosingBalance(api, {
+      dimensionId: DIMENSION_ID, accountId: ACCOUNT_ID,
+      closing: { amount: 30, direction: "DBIT", currency: "EUR", date: BALANCE_DATE }, fallbackDate: BALANCE_DATE,
+    }, { tolerance: 0, strict: true });
+  };
+
+  it("counts the movement once: its registration journal, not the stale draft as well", async () => {
+    const result = await run([registration()]);
+    expect(result.expected_balance).toBe(-30);
+    expect(result.within_tolerance).toBe(true);
+  });
+
+  it("still counts the draft when its journal is deleted, unregistered or books another row", async () => {
+    for (const journal of [registration({ is_deleted: true }), registration({ registered: false }), registration({ operations_id: 602 })]) {
+      const result = await run([journal]);
+      expect(result.unconfirmed_amount).toBe(-30);
+    }
+  });
+});

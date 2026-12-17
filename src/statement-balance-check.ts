@@ -92,6 +92,14 @@ export async function checkStatementClosingBalance(
   // Unconfirmed side: signed sum (incoming +, outgoing −) of non-void PROJECT
   // transactions in the dimension dated on or before the balance date.
   const transactions = input.transactions ?? (await api.transactions.listAll()) as Transaction[];
+  // The two lists are read one after the other. A draft confirmed in between
+  // is still PROJECT in the transaction read while its registration journal
+  // (operation_type TRANSACTION, operations_id = the row) is already in the
+  // journal read: the journal counts it, so the draft is not counted again.
+  const registeredRows = new Set(allJournals
+    .filter(journal => journal.operation_type === "TRANSACTION" && journal.registered === true && journal.is_deleted !== true &&
+      typeof journal.operations_id === "number")
+    .map(journal => journal.operations_id as number));
   const unconfirmedParts: Array<ExactAmount | undefined> = [];
   // In-scope PROJECT rows whose direction cannot be determined are added to
   // neither sum. Count them so their silent exclusion can be surfaced — we must
@@ -101,6 +109,7 @@ export async function checkStatementClosingBalance(
   for (const tx of transactions) {
     if (!isProjectTransaction(tx)) continue;
     if (tx.accounts_dimensions_id !== input.dimensionId) continue;
+    if (tx.id !== undefined && registeredRows.has(tx.id)) continue;
     if (tx.date > balanceDate) continue;
     const proof = positiveEurAmount(tx);
     if (!proof.ok) {

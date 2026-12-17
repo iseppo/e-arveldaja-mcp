@@ -1135,6 +1135,31 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(executed.payload.result.execution.execution_report!.stop_reason).toMatchObject({ category: "plan_drift", code: "cross_source_balance_gate" });
   });
 
+  it("a draft of the account confirmed while the run reads the books is counted once, not twice (owner run 2026-12-17, O-S2)", async () => {
+    const env = setup();
+    // An earlier outgoing 30.00 draft of the account, in the books and on the bank's record.
+    env.record([{ id: 299, dtime: "2026-03-05T10:00:00Z", amount: -30, text: "Synthetic utility" }]);
+    const draftId = env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-05", amount: 30, cl_currencies_id: "EUR",
+      description: "Synthetic utility\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" });
+    const lhv = env.lhvOf(DAY_10, M1, M2);
+    const dry = await env.dryRun(lhv, DAY_10);
+    expect(dry.payload.result.created_count).toBe(2);
+    // Someone confirms the draft: the journal list already has its registration
+    // journal while the transaction list still reads it as a draft.
+    env.api.journals.listAllWithPostings.mockResolvedValue([{
+      id: 7001, operation_type: "TRANSACTION", operations_id: draftId, registered: true, is_deleted: false, effective_date: "2026-03-05",
+      title: "Tasumine", clients_id: null,
+      postings: [
+        { accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount: 30, base_amount: 30, is_deleted: false },
+        { accounts_id: 5000, accounts_dimensions_id: null, type: "D", amount: 30, base_amount: 30, is_deleted: false },
+      ],
+    }]);
+    const executed = await env.execute(lhv, DAY_10, dry.payload.result.plan_handle!);
+    expect(executed.isError).toBe(false);
+    expect(executed.payload.result.created_count).toBe(2);
+    expect(executed.payload.result.execution.execution_report!.status).toBe("completed");
+  });
+
   it("a create that times out holds its day and window for the rest of the process", async () => {
     const env = setup();
     const input = env.lhvOf(PERIOD_10_11, M1, M3);
