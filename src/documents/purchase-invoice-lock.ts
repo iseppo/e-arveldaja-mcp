@@ -162,9 +162,11 @@ export async function planConfirmDuplicateRefusal(
     excludeInvoiceId: draft.id, zeroGrossIsValue: true,
   });
   const ids = duplicates.invoiceIds;
-  // The draft has no number, or no comparison values: only a draft correction helps, so no handle.
+  // A numberless draft with a match, or no comparison values (held even without a match, as at
+  // intake: an unavailable comparison is never an empty scan): only a draft correction helps, so no handle.
   const blankIds = duplicates.existingBlankNumberIds ?? [];
-  const draftMustChange = duplicates.comparisonUnavailable !== undefined || (duplicates.kind === "amount_date" && blankIds.length === 0);
+  const draftMustChange = duplicates.comparisonUnavailable !== undefined
+    || (duplicates.kind === "amount_date" && blankIds.length === 0 && ids.length > 0);
   if (acknowledgementMatches && !draftMustChange && blankIds.length === 0 && ids.every(id => accepted.has(id))) return undefined;
 
   const intake = purchaseIntakeDuplicateRefusal(duplicates, false);

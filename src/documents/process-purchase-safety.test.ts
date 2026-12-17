@@ -168,6 +168,23 @@ describe("process confirm duplicate refusal returns a fresh handle (owner decisi
     expect(w.confirm).not.toHaveBeenCalled();
   });
 
+  it("a numberless draft with no match registers once; veto: one with a same-amount match still refuses, without a handle", async () => {
+    for (const withMatch of [false, true]) {
+      const w = world();
+      const created = await w.legacyCreate(await w.prepare({ invoiceNumber: "" }), { invoiceNumber: "" });
+      if (!created.ok || !created.value.confirmPlan) throw new Error(JSON.stringify(created));
+      if (withMatch) w.rows.push({ ...competitor, number: "OTHER-7" });
+      const result = await w.call({ mode: "confirm", plan_handle: created.value.confirmPlan.planHandle });
+      if (withMatch) {
+        expect(result).toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: [950], mutation_occurred: false });
+        expect(result.confirm_plan).toBeUndefined();
+      } else {
+        expect(result).toMatchObject({ result: { confirmed_invoice_id: 900 }, mutation_occurred: true });
+      }
+      expect(w.confirm).toHaveBeenCalledTimes(withMatch ? 0 : 1);
+    }
+  });
+
   it("guided: the confirm call with the acknowledgement is declared on the guided surface", () => {
     expect(isToolVisibleForProfile("process_accounting_document", "guided")).toBe(true);
     const guided = JSON.parse(readFileSync(new URL("../../testdata/tool-surface/guided.json", import.meta.url), "utf8")) as { tools: Array<{ name: string; inputSchema: unknown }> };

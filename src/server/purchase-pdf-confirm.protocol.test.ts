@@ -457,6 +457,23 @@ describe("plan-handle confirm rescans for a duplicate entered after create (Astr
     }
   });
 
+  it("a numberless draft with no match registers once; veto: one with a same-amount match still refuses, without a handle", async () => {
+    for (const withMatch of [false, true]) {
+      const w = world();
+      const draft = await w.create({ invoice_number: "" });
+      expect(w.fake.state.invoices.get(draft.id)!.number ?? "").toBe("");
+      if (withMatch) w.seedInvoice({ number: "OTHER-7" });
+      const response = await w.confirm({ id: draft.id, plan_handle: draft.handle });
+      expect(response.isError === true).toBe(withMatch);
+      if (withMatch) {
+        const refusal = parseToolPayload<Refusal>(response.content[0].text);
+        expect(refusal.category).toBe("possible_duplicate_purchase_invoice");
+        expect(refusal.confirm_plan).toBeUndefined();
+      }
+      expect(w.fake.registers()).toHaveLength(withMatch ? 0 : 1);
+    }
+  });
+
   it("the acknowledgement is refused without plan_handle; the handle-free path is unchanged", async () => {
     const w = world();
     const draft = await w.create();
