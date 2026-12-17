@@ -1160,6 +1160,42 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(executed.payload.result.execution.execution_report!.status).toBe("completed");
   });
 
+  it("a run stopped part-way names the rows it did not write, the reason, and a fresh preview as the next step (owner run 2026-12-17, O-S3)", async () => {
+    const env = setup();
+    const lhv = env.lhvOf(DAY_10, M1, M2);
+    const dry = await env.dryRun(lhv, DAY_10);
+    expect(dry.payload.result.created_count).toBe(2);
+    // After the first write a hand-made +5.00 row lands: the balance no longer reconciles before the second.
+    const create = env.api.transactions.create.getMockImplementation()!;
+    env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+      const answer = await create(payload);
+      env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-09", amount: 5, cl_currencies_id: "EUR",
+        description: "Hand entry\n[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]" });
+      return answer;
+    });
+    // Default (compact) detail, as the owner ran it.
+    const executed = await env.call({ mode: "execute", file_path: lhv, accounts_dimensions_id: DIMENSION, statement_period: DAY_10,
+      plan_handle: dry.payload.result.plan_handle! });
+    const result = executed.payload.result;
+    expect(result.created_count).toBe(1);
+    expect(result.execution.execution_report!.status).toBe("partial_execution");
+    // error_count and errors[] agree; each unwritten row says why.
+    expect(result.error_count).toBe(1);
+    const errors = result.execution.errors as unknown as Array<Record<string, unknown>>;
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ date: "2026-03-10", amount: 100, direction: "CRDT", status: "failed", code: "cross_source_balance_gate" });
+    expect(String(errors[0]!.reason)).toMatch(/The balance does not reconcile/);
+    const review = (result.workflow.needs_review as Array<Record<string, unknown>>).filter(item => item.code === "camt_row_not_written");
+    expect(review.map(item => [item.amount, item.code])).toEqual([[100, "camt_row_not_written"]]);
+    expect(result.workflow.summary).toMatch(/1 row\(s\) not written .*cross_source_balance_gate/);
+    // Never "done": the next step is a fresh dry run with the same statement arguments.
+    expect(result.workflow.recommended_next_action).toMatchObject({
+      kind: "tool_call", tool: "process_camt053",
+      args: { mode: "dry_run", accounts_dimensions_id: DIMENSION, statement_period: DAY_10 },
+    });
+    expect(result.workflow.recommended_next_action.args!.plan_handle).toBeUndefined();
+  });
+
   it("a create that times out holds its day and window for the rest of the process", async () => {
     const env = setup();
     const input = env.lhvOf(PERIOD_10_11, M1, M3);

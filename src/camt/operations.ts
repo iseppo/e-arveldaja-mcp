@@ -43,6 +43,30 @@ function balanceGateNote(skipped: readonly CamtSkippedRow[], difference: number 
     (difference !== undefined ? `; with them the difference would be ${signed(roundMoney(difference + net))}.` : ".");
 }
 
+/** The import arguments a dry run of `input` is called with (no plan handle, no execute flag). */
+function importWorkflowArgs(input: CamtImportInput): Record<string, unknown> {
+  const filePath = echoableSourcePath(input.source);
+  const fileRef = input.source.file_ref;
+  const skipInterAccountLegs = input.skipInterAccountLegs ?? "none";
+  const transferLegAcknowledgements = input.transferLegAcknowledgements ?? [];
+  return {
+    ...(fileRef !== undefined ? { file_ref: fileRef } : {}),
+    ...(fileRef === undefined && filePath !== undefined ? { file_path: filePath } : {}),
+    accounts_dimensions_id: input.accountsDimensionsId,
+    ...(input.dateFrom ? { date_from: input.dateFrom } : {}),
+    ...(input.dateTo ? { date_to: input.dateTo } : {}),
+    ...(skipInterAccountLegs !== "none" ? { skip_inter_account_legs: skipInterAccountLegs } : {}),
+    ...(transferLegAcknowledgements.length > 0 ? { acknowledged_transfer_legs: canonicalTransferLegAcknowledgements(transferLegAcknowledgements) } : {}),
+    ...(input.statementPeriod !== undefined ? {
+      statement_period: {
+        from: input.statementPeriod.from,
+        to: input.statementPeriod.to,
+        ...(input.statementPeriod.provisional_row_ids !== undefined ? { provisional_row_ids: [...input.statementPeriod.provisional_row_ids] } : {}),
+      },
+    } : {}),
+  };
+}
+
 function periodOption(statementPeriod: LhvStatementPeriod | undefined): { statementPeriod?: LhvStatementPeriod } {
   return statementPeriod !== undefined ? { statementPeriod } : {};
 }
@@ -167,23 +191,8 @@ class CamtOperationsImpl implements CamtOperations {
     const possibleDuplicates = projection.descriptors
       .filter(descriptor => descriptor.possibleDuplicateMatches.length > 0)
       .map(descriptor => camtPossibleDuplicateRow(descriptor));
-    const filePath = echoableSourcePath(source);
-    const fileRef = source.file_ref;
     const workflowArgs = {
-      ...(fileRef !== undefined ? { file_ref: fileRef } : {}),
-      ...(fileRef === undefined && filePath !== undefined ? { file_path: filePath } : {}),
-      accounts_dimensions_id: accountsDimensionsId,
-      ...(dateFrom ? { date_from: dateFrom } : {}),
-      ...(dateTo ? { date_to: dateTo } : {}),
-      ...(skipInterAccountLegs !== "none" ? { skip_inter_account_legs: skipInterAccountLegs } : {}),
-      ...(transferLegAcknowledgements.length > 0 ? { acknowledged_transfer_legs: canonicalTransferLegAcknowledgements(transferLegAcknowledgements) } : {}),
-      ...(input.statementPeriod !== undefined ? {
-        statement_period: {
-          from: input.statementPeriod.from,
-          to: input.statementPeriod.to,
-          ...(input.statementPeriod.provisional_row_ids !== undefined ? { provisional_row_ids: [...input.statementPeriod.provisional_row_ids] } : {}),
-        },
-      } : {}),
+      ...importWorkflowArgs(input),
       execute: false,
       ...(planHandle !== undefined ? { plan_handle: planHandle } : {}),
     };
@@ -212,8 +221,11 @@ class CamtOperationsImpl implements CamtOperations {
       ...(input.transferLegAcknowledgements !== undefined ? { transferLegAcknowledgements: input.transferLegAcknowledgements } : {}),
       ...(input.snapshot !== undefined ? { snapshot: input.snapshot } : {}),
     });
+    // A run that left rows unwritten points at a fresh dry run of the same input.
     return result.ok
-      ? ok(result.execution)
+      ? ok((result.execution.unwritten?.length ?? 0) > 0
+        ? { ...result.execution, workflowArgs: { ...importWorkflowArgs(input), execute: false } }
+        : result.execution)
       // A failed company identity lookup or a busy lock refuses before any
       // mutation and keeps the reviewed plan, so the same call is safe to retry.
       : fail(result.code, result.message, result.code === "company_identity_unavailable" || result.code === "execution_lock_busy" ? "safe" : "never",

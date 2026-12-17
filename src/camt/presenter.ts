@@ -140,7 +140,7 @@ export type CamtHeldRowReviewItem = {
   review_note: string;
 };
 
-export type CamtImportReviewItem = CamtPossibleDuplicatePayload | CamtJournalReviewItem | CamtBatchReviewItem | CamtHeldRowReviewItem;
+export type CamtImportReviewItem = CamtPossibleDuplicatePayload | CamtJournalReviewItem | CamtBatchReviewItem | CamtHeldRowReviewItem | CamtNotWrittenReviewItem;
 
 export type CamtImportSummary = {
   total_statement_entries: number;
@@ -192,7 +192,7 @@ export type CamtImportFullPayload = {
   error_count: number;
   sample: CamtImportResultRow[];
   description_truncated_rows?: CamtDescriptionTruncatedRow[];
-  execution: BatchExecutionContract<CamtImportResultRow, CamtSkippedRow, never, CamtImportReviewItem>;
+  execution: BatchExecutionContract<CamtImportResultRow, CamtSkippedRow, CamtUnwrittenRow, CamtImportReviewItem>;
   /** A row without a bank reference is undefined in memory and decodes as null. */
   skipped_summary?: { count: number; sample_refs: Array<string | null | undefined> };
   possible_duplicate_summary?: {
@@ -432,6 +432,25 @@ export function camtPossibleDuplicateRow(descriptor: CamtCreateDescriptor, newAp
   };
 }
 
+/** A row an executed run did not write (O-S3): why, and its place in the plan. */
+export type CamtUnwrittenRow = {
+  command_id: string;
+  date: string;
+  amount: number;
+  direction: "CRDT" | "DBIT";
+  bank_reference?: string;
+  status: "failed" | "indeterminate" | "not_attempted";
+  code: string;
+  reason: string;
+};
+
+/** A needs_review item for a row an executed run did not write. */
+export type CamtNotWrittenReviewItem = Omit<CamtUnwrittenRow, "command_id" | "code"> & {
+  code: "camt_row_not_written";
+  stop_code: string;
+  review_note: string;
+};
+
 interface CamtImportRenderInput {
   mode: "DRY_RUN" | "EXECUTED";
   projection: CamtImportProjection;
@@ -441,6 +460,8 @@ interface CamtImportRenderInput {
   errorCount: number;
   workflowArgs: Record<string, unknown>;
   executionReport?: PlanExecutionReport;
+  /** Execute only: the plan's rows not written (stopped, failed or not attempted). */
+  unwritten?: CamtUnwrittenRow[];
   planHandle?: string;
   statementBalanceCheck?: StatementBalanceCheckResult;
 }
@@ -570,15 +591,32 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     duplicate_transaction_ids: row.duplicate_transaction_ids,
     review_note: row.reason,
   }]);
-  const needsReview = [...sanitizedPossibleDuplicates, ...journalReviews, ...batchReviews, ...heldReviews];
+  // Execute: the plan's rows this run did not write, with the stop reason.
+  const unwritten = dryRun ? [] : (input.unwritten ?? []).map(row => ({ ...row, bank_reference: wrapUntrustedOcr(row.bank_reference) }));
+  const notWrittenReviews = unwritten.map<CamtNotWrittenReviewItem>(({ command_id: _id, code, reason, ...row }) => ({
+    ...row, code: "camt_row_not_written", stop_code: code, reason, review_note: reason,
+  }));
+  const needsReview = [...sanitizedPossibleDuplicates, ...journalReviews, ...batchReviews, ...heldReviews, ...notWrittenReviews];
 
   const heldClause = heldNewRowClause(projection.skipped, dryRun);
+  const stop = input.executionReport?.stop_reason;
+  const stopClause = unwritten.length === 0 ? "" :
+    ` ${unwritten.length} row(s) not written (${stop?.code ?? "stopped"}): ${unwritten.find(row => row.status !== "not_attempted")?.reason ?? ""}` +
+    " The reviewed plan is used up; run a fresh dry run (listed in needs_review).";
   const workflowSummary = dryRun
     ? `CAMT dry run would create ${summary.created_count} bank transaction(s)${heldClause}, skip ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flag ${summary.possible_duplicate_count} possible duplicate(s), and report ${summary.error_count} error(s).${provisionalDayClause(projection.statementMetadata, true)}`
-    : `CAMT import created ${summary.created_count} bank transaction(s)${heldClause}, skipped ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flagged ${summary.possible_duplicate_count} possible duplicate(s), and reported ${summary.error_count} error(s).${provisionalDayClause(projection.statementMetadata, false)}`;
+    : `CAMT import created ${summary.created_count} bank transaction(s)${heldClause}, skipped ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flagged ${summary.possible_duplicate_count} possible duplicate(s), and reported ${summary.error_count} error(s).${stopClause}${provisionalDayClause(projection.statementMetadata, false)}`;
   const workflow = buildWorkflowEnvelope({
     summary: workflowSummary,
     needs_review: needsReview,
+    // A run that stopped is never "done": the next step is a fresh dry run.
+    ...(unwritten.length > 0 ? {
+      recommended_step: {
+        tool: "import_camt053",
+        suggested_args: { ...input.workflowArgs, execute: false },
+        reason: `The run stopped before ${unwritten.length} row(s) were written (${stop?.code ?? "stopped"}). Run a fresh dry run of the same statement; the used plan cannot be retried.`,
+      },
+    } : {}),
     dry_run_steps: dryRun
       ? [{
           tool: "import_camt053",
@@ -607,7 +645,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
       summary,
       results: sanitizedResults,
       skipped: sanitizedSkipped,
-      errors: [],
+      errors: unwritten,
       needs_review: needsReview,
       ...(input.executionReport !== undefined ? { execution_report: input.executionReport } : {}),
     }),
@@ -981,7 +1019,9 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     blockers.push({
       item_id: typeof stop?.command_id === "string" ? stop.command_id : "camt-import",
       code: typeof stop?.category === "string" ? stop.category : "import_incomplete",
-      message: `${data.errorCount} CAMT row(s) were not created. Re-preview before retrying; a prior plan is not approval.`,
+      message: `${data.errorCount} CAMT row(s) were not created.` +
+        `${(() => { const first = data.unwritten?.find(row => row.status !== "not_attempted"); return first ? ` ${first.date} ${first.amount.toFixed(2)}: ${first.reason}` : ""; })()}` +
+        " Re-preview before retrying; a prior plan is not approval.",
       severity: "blocker",
     });
   }

@@ -88,7 +88,9 @@ import {
   camtPossibleDuplicateRow,
   camtResultRow,
   type CamtImportExecution,
+  type CamtUnwrittenRow,
 } from "./presenter.js";
+import type { PlanExecutionReport } from "../plan-execution.js";
 import { isRecord } from "../record-utils.js";
 import { hasRetainedCamtStatement, retainedCamtMovementOccurrences } from "./statement-context.js";
 import type {
@@ -1037,6 +1039,57 @@ export async function executeCamtImport(
   }
 }
 
+/** Why a row of the plan was not written, by the stop code (the balance gate keeps its own measured reason). */
+const CAMT_STOP_REASONS: Readonly<Record<string, string>> = {
+  duplicate_appeared: "A row with this movement's bank reference appeared in the books after the preview.",
+  poisoned_marker_appeared: "A stored row with a contradictory import marker for this movement appeared after the preview.",
+  [LHV_BOOKED_ROW_MISMATCH]: "A stored LHV row took this movement's bank reference with another amount, currency or date after the preview.",
+  partial_legacy_appeared: "An older aggregate row of this movement's group appeared in the books after the preview.",
+  changed_since_preview: "The books changed after the preview: this movement is now matched, ambiguous or on a held day.",
+  possible_duplicate_changed: "The possible duplicates of this movement changed after the preview.",
+  camt_iban_ownership_changed: "The counterparty IBAN is now one of the company's own bank accounts.",
+  journal_coverage_appeared: "A journal that may book this movement appeared after the preview.",
+  camt_lossy_identity_ambiguous: "Another statement row now shares this movement's shortened identity.",
+  journal_snapshot_unavailable: "The journals could not be read before this write.",
+  camt_bank_account_unresolved: "The bank account of the dimension could not be resolved before this write.",
+  preparation_failed: "The check before this write failed.",
+  mutation_outcome_unknown: "The create ended without a confirmed outcome: the row may exist. Do not create it by hand; its day stays held until the row is listed.",
+  mutation_result_invalid: "The create answer could not be read: the row may exist. Do not create it by hand; its day stays held until the row is listed.",
+  mutation_result_limit_exceeded: "The create answer named more objects than expected; check the books before anything else.",
+};
+
+/** The rows of a run that were not written, with the stop code and reason (O-S3). */
+function camtUnwrittenRows(
+  descriptors: readonly CamtCreateDescriptor[],
+  report: PlanExecutionReport,
+  stopReasons: ReadonlyMap<number, string>,
+): CamtUnwrittenRow[] {
+  const partitions = report.command_partitions;
+  const byId = new Map<string, { status: CamtUnwrittenRow["status"]; code: string }>();
+  for (const item of partitions.failed) byId.set(item.command_id, { status: "failed", code: item.code ?? report.stop_reason?.code ?? "failed" });
+  for (const item of partitions.indeterminate) byId.set(item.command_id, { status: "indeterminate", code: item.code ?? "mutation_outcome_unknown" });
+  for (const item of partitions.not_attempted) byId.set(item.command_id, { status: "not_attempted", code: "not_attempted" });
+  const stopCode = report.stop_reason?.code;
+  return descriptors.flatMap((descriptor, index) => {
+    const commandId = camtPlanCommandId(index);
+    const state = byId.get(commandId);
+    if (state === undefined) return [];
+    const reason = state.status === "not_attempted"
+      ? `Not attempted: the run stopped at an earlier row (${stopCode ?? "stopped"}).`
+      : stopReasons.get(index) ?? CAMT_STOP_REASONS[state.code] ?? `Not written (${state.code}).`;
+    return [{
+      command_id: commandId,
+      date: descriptor.entry.date,
+      amount: descriptor.entry.amount,
+      direction: descriptor.entry.direction,
+      ...(descriptor.entry.bank_reference !== undefined ? { bank_reference: descriptor.entry.bank_reference } : {}),
+      status: state.status,
+      code: state.code,
+      reason,
+    }];
+  });
+}
+
 /** executeCamtImport after the row lock is taken; the lock is released when the commands end. */
 async function executeLockedCamtImport(
   api: ApiContext,
@@ -1148,6 +1201,8 @@ async function executeLockedCamtImport(
     readonly changedSincePreview: ReadonlySet<ParsedCamtEntry>;
     readonly crossSourceMode: boolean;
   }
+  /** The measured reason of a stop, by command index (the balance gate's text). */
+  const stopReasons = new Map<number, string>();
   const createdThisRun: Transaction[] = [];
   /** The descriptors of createdThisRun, in the same order. */
   const createdDescriptors: CamtCreateDescriptor[] = [];
@@ -1316,7 +1371,10 @@ async function executeLockedCamtImport(
         // in the books the gate reads.
         const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId,
           [...unlistedCreated, ...projection.descriptors.slice(index)].filter(other => !isProvisionalOptInCreate(other, loaded)), latestListed);
-        if (!gate.pass) return { outcome: "drift", error_code: CROSS_SOURCE_BALANCE_GATE };
+        if (!gate.pass) {
+          stopReasons.set(index, gate.reason);
+          return { outcome: "drift", error_code: CROSS_SOURCE_BALANCE_GATE };
+        }
       }
       return { outcome: "ready" };
     },
@@ -1438,6 +1496,7 @@ async function executeLockedCamtImport(
       errorCount: projection.descriptors.length - completedIndices.size,
       workflowArgs: {},
       executionReport,
+      unwritten: camtUnwrittenRows(projection.descriptors, executionReport, stopReasons),
       ...(statementBalanceCheck ? { statementBalanceCheck } : {}),
     },
   };
