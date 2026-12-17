@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+**Two identical payments on the same day from your LHV statement are both imported.** Before, when you paid the same amount with the same text twice on one day (for example a dividend in two parts) and the first payment was already in the books, the second was held as "no unique verified match" against the first, and the balance check then held every other new row of the statement too. Now a row already recognised by its own bank reference is no longer a look-alike for its twin, so the twin is created. Details: `findCrossSourceMatches` (`src/camt/day-reconciliation.ts`) drops ledger rows P1 consumed (matched by bank reference to another entry) from an entry's key rows, and leaves P1-matched entries out of the per-key entry count; a key with no free row now has nothing to hold against. Still held (`cross_source_ambiguous` / `cross_source_possible_duplicate`): two free rows of the key for one new row, two new rows against one free row, and an unmarked row of the key that nothing matched. Owner run 2026-12-17 (O-S1).
+
 ## [0.53.0] - 2026-12-17
 
 **What changes for you.** Fewer double bookings: a Wise fee or own transfer you already booked by hand, a payment that may pay an open invoice, and an invoice entered while you were approving it from a PDF are all held for you instead of booked twice. When a PDF invoice is stopped as a possible duplicate, you can compare the two and finish the booking right in the chat. Re-checking a folder of receipts you already booked no longer holds files just because the folder is large. Amount checks treat a difference of exactly the allowed cent or two the same way everywhere. PDF reading uses liteparse 2.25.0, with identical results.

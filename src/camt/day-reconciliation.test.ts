@@ -80,3 +80,46 @@ describe("findCrossSourceMatches: a cross-day claimant already held for opposite
     expect(result.ambiguous.get(d2)).toEqual({ ids: [11], kind: "possible_duplicate" });
   });
 });
+
+describe("findCrossSourceMatches: a twin already matched by its bank reference (owner run 2026-12-17, O-S1)", () => {
+  // Two identical payments on one day with different bank references; the
+  // first is stored (P1 matched it by reference), the second is new.
+  const first = lhvEntry({ date: "2026-12-15", amount: 100, direction: "DBIT", counterparty_name: "Mari Maasikas", description: "Dividendid",
+    bank_reference: "LHVT1", duplicate: true, duplicate_transaction_ids: [1] });
+  const second = lhvEntry({ date: "2026-12-15", amount: 100, direction: "DBIT", counterparty_name: "Mari Maasikas", description: "Dividendid",
+    bank_reference: "LHVT2" });
+  const run = (entries: ParsedCamtEntry[], ledger: Transaction[], consumed: number[]) =>
+    findCrossSourceMatches({ entries, ledger, dimension: DIMENSION, consumed: new Set(consumed), closingDate: "2026-12-16" });
+  const stored = { ...camtRow({ id: 1, date: "2026-12-15", amount: 100, direction: "DBIT", text: "Dividendid", bank_account_name: "Mari Maasikas" }),
+    description: "Dividendid\n[e-arveldaja-mcp:camt dir=DBIT br=LHVT1 src=lhv]" } as Transaction;
+  /** A confirmed unmarked row of the same movement key (no bank reference: P1 never matches it). */
+  const camtTwin = (id: number) => ({ ...camtRow({ id, date: "2026-12-15", amount: 100, direction: "DBIT", text: "Dividendid", bank_account_name: "Mari Maasikas" }),
+    description: "Dividendid" } as Transaction);
+
+  it("the stored twin does not hold the new row: it is created", () => {
+    const result = run([first, second], [stored], [1]);
+    expect(result.matches.has(second)).toBe(false);
+    expect(result.ambiguous.has(second)).toBe(false);
+  });
+
+  it("an unmatched unmarked row with the key is still an exact match for the new row", () => {
+    const result = run([first, second], [stored, camtTwin(2)], [1]);
+    expect(result.matches.get(second)).toEqual({ transaction_id: 2, proof: "exact" });
+  });
+
+  it("still holds: two unmatched rows of the key for one new row", () => {
+    expect(run([first, second], [stored, camtTwin(2), camtTwin(3)], [1]).ambiguous.get(second)?.kind).toBe("key");
+  });
+
+  it("still holds: two new rows of the key against one unmatched row", () => {
+    const third = { ...second, bank_reference: "LHVT3" } as ParsedCamtEntry;
+    const result = run([first, second, third], [stored, camtTwin(2)], [1]);
+    expect(result.ambiguous.get(second)?.kind).toBe("key");
+    expect(result.ambiguous.get(third)?.kind).toBe("key");
+  });
+
+  it("still holds: a row of the key that nothing matched (no bank reference) is a possible duplicate of the new row", () => {
+    const unmatched = { ...stored, id: 5 } as Transaction;
+    expect(run([second], [unmatched], []).ambiguous.has(second)).toBe(true);
+  });
+});

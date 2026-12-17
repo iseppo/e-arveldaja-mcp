@@ -245,8 +245,11 @@ export function findCrossSourceMatches(input: {
   /** Ledger rows already matched to an entry by P1. */
   readonly consumed: ReadonlySet<number>;
 }): CamtCrossSourceResult {
+  // An entry P1 already matched by its bank reference (its row is consumed)
+  // is accounted for: it does not compete for the rows left of its key.
   const entryKeyCounts = new Map<string, number>();
   for (const entry of input.entries) {
+    if (entry.duplicate && entry.duplicate_transaction_ids.every(id => input.consumed.has(id))) continue;
     const key = entryKey(entry);
     entryKeyCounts.set(key, (entryKeyCounts.get(key) ?? 0) + 1);
   }
@@ -269,7 +272,9 @@ export function findCrossSourceMatches(input: {
   for (const entry of input.entries) {
     if (entry.duplicate || entry.hold !== undefined) continue;
     const key = entryKey(entry);
-    const keyRows = rowsByKey.get(key) ?? [];
+    // A row P1 matched to another entry is that entry's movement, not a
+    // candidate for this one (two identical same-day payments, O-S1).
+    const keyRows = (rowsByKey.get(key) ?? []).filter(row => !input.consumed.has(row.id));
     if (entry.leg_count !== undefined) {
       ambiguous.set(entry, { ids: ids(keyRows), kind: "split_entry" });
       continue;
@@ -284,7 +289,7 @@ export function findCrossSourceMatches(input: {
     if (keyRows.length === 0) continue;
     const entryTime = encodeMarkerTime(entry.settlement_time);
     const candidates = keyRows.filter((row) => {
-      if (input.consumed.has(row.id) || !mayProveOtherSource(row, entry)) return false;
+      if (!mayProveOtherSource(row, entry)) return false;
       if (row.cl_currencies_id !== entry.currency) return false;
       if (entryReference(entry) && canonicalRefNumber(entry.reference_number).truncated) return false;
       // A stored text another statement entry of the movement extends may be

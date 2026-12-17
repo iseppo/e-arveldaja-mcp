@@ -242,6 +242,36 @@ describe("every import order books each movement once", () => {
   });
 });
 
+describe("two identical payments on one day (owner run 2026-12-17, O-S1)", () => {
+  const A: CrossSourceMovement = { id: 301, dtime: "2026-03-10T08:00:00Z", amount: -100, text: "Synthetic dividend", counterparty: BUYER };
+  const B: CrossSourceMovement = { ...A, id: 302, dtime: "2026-03-10T09:00:00Z" };
+
+  it("the stored one (matched by its bank reference) does not hold the new one: it is created", async () => {
+    const env = setup();
+    const statement = env.lhvOf(DAY_10, A, B);
+    expect((await env.importOnce(statement, DAY_10)).created).toBe(2);
+    // The run that should have written B stopped after A (a later process: no pending write of B).
+    env.ledger.splice(1, 1);
+    resetPendingCamtWritesForTests();
+    const again = await env.importOnce(statement, DAY_10);
+    expect(again.skipped.map(row => [row.skip_code, row.duplicate_transaction_ids])).toEqual([[undefined, [9001]]]);
+    expect(again.created).toBe(1);
+    expect(env.ledger.map(row => row.amount)).toEqual([100, 100]);
+  });
+
+  it("still held: a hand-made row of the same day, amount and text (no bank reference) next to both", async () => {
+    const env = setup();
+    const statement = env.lhvOf(DAY_10, A, B);
+    expect((await env.importOnce(statement, DAY_10)).created).toBe(2);
+    env.ledger.splice(1, 1);
+    resetPendingCamtWritesForTests();
+    env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-10", amount: 100, cl_currencies_id: "EUR", description: "Synthetic dividend" });
+    const again = await env.importOnce(statement, DAY_10);
+    expect(again.created).toBe(0);
+    expect(again.skipped.filter(isReview).map(row => row.amount)).toEqual([100]);
+  });
+});
+
 describe("replay of the live shape (synthetic)", () => {
   // Books imported earlier from CAMT files without settlement times (no t=);
   // then an LHV MCP statement over a closed range with three new movements.
