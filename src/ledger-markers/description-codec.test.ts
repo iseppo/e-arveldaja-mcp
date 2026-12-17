@@ -14,6 +14,9 @@ import { ORACLES } from "../__fixtures__/marker-reader-oracles.js";
 import {
   camtMarkerLine,
   exactWiseTag,
+  isWiseJournalLabel,
+  unsuffixedMainWiseId,
+  wiseJournalLabel,
   firstSpaceToken,
   hasCamtMarkerLine,
   leadingWiseTag,
@@ -412,5 +415,19 @@ describe("description codec: parse parts against the readers", () => {
       .filter(([, kind, oracle, codec]) => kind === "parse" && JSON.stringify(oracle ?? null) !== JSON.stringify(codec ?? null))
       .map(([name]) => `${JSON.stringify(description)} ${name}`));
     expect(failing).toEqual([]);
+  });
+});
+
+describe("Wise journal label helpers (bank-row journal recipe)", () => {
+  it("reads the unsuffixed main-leg Wise ID only", () => {
+    expect(unsuffixedMainWiseId("WISE:TRANSFER-12 Palk [source_direction=OUT]")).toBe("TRANSFER-12");
+    expect(unsuffixedMainWiseId("WISE:TRANSFER-12")).toBe("TRANSFER-12");
+    expect(unsuffixedMainWiseId("WISE:FEE:TRANSFER-12 fee")).toBeUndefined();
+    expect(unsuffixedMainWiseId("WISE:TRANSFER-12:EUR-1 leg")).toBeUndefined();
+    expect(unsuffixedMainWiseId("WISE:odd")).toBeUndefined();
+    expect(unsuffixedMainWiseId("Palk")).toBeUndefined();
+    expect(wiseJournalLabel("TRANSFER-12")).toBe("WISE:TRANSFER-12");
+    expect(isWiseJournalLabel("WISE:TRANSFER-12")).toBe(true);
+    expect(isWiseJournalLabel("BANK:LHVT1")).toBe(false);
   });
 });

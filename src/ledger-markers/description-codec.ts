@@ -505,6 +505,27 @@ export function registrationWiseTag(text: string | null | undefined): { fee: boo
 }
 
 /**
+ * Parse view. The Wise ID of an importer-tagged main-leg row written without a split-leg suffix
+ * (`WISE:TRANSFER-1` then a space or the end); a fee leg or a `:EUR-n` leg gives undefined.
+ */
+export function unsuffixedMainWiseId(text: string | null | undefined): string | undefined {
+  const tag = registrationWiseTag(text);
+  if (!tag || tag.fee) return undefined;
+  const value = text ?? "";
+  return value === `WISE:${tag.id}` || value.startsWith(`WISE:${tag.id} `) ? tag.id : undefined;
+}
+
+/** The journal document_number that labels a Wise movement as booked: `WISE:<Wise ID>`. */
+export function wiseJournalLabel(wiseId: string): string {
+  return `WISE:${wiseId}`;
+}
+
+/** Whether a journal document_number is a Wise label (`WISE:…`, case-sensitive). */
+export function isWiseJournalLabel(label: string | null | undefined): boolean {
+  return startsWithWiseTag(label, true);
+}
+
+/**
  * Parse view. The importer's exact signed form: strict tag, a space, optional
  * single-line text ending in a space, `[source_direction=IN|OUT]` at the very end.
  */

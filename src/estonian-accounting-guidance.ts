@@ -426,7 +426,10 @@ export function buildClassificationReviewGuidance(params: {
       };
     case "salary_payroll":
       return {
-        recommendation: "Recommendation: do not create a purchase invoice for this. Salaries, payroll taxes and payments to employees must be booked from the payroll or wage source documents.",
+        recommendation: "Recommendation: do not create a purchase invoice for this. Salaries, payroll taxes and payments to employees must be booked from the payroll or wage source documents. " +
+          "A bank row cannot be linked to a salary payment through the API, and e-arveldaja's payroll does not accept a payout dated outside its declaration period (e.g. the remainder of an earlier month's salary). " +
+          "Such a row is booked as a journal (debit the payroll liability account, standard 2610, credit the bank) labelled BANK:<bank reference> or WISE:<Wise ID); verify the journal, then delete the bank row, never the other way round. " +
+          "The month-end report lists the exact journal_route for each such row.",
         compliance_basis: [
           BASIS_RPS_DOCUMENT,
           BASIS_RPS_SUBSTANCE,

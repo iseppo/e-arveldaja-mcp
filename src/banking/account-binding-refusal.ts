@@ -1,13 +1,15 @@
 import { HttpError } from "../http-client.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
-import { startsWithWiseTag } from "../ledger-markers/description-codec.js";
+import { isWiseJournalLabel, startsWithWiseTag, unsuffixedMainWiseId, wiseJournalLabel } from "../ledger-markers/description-codec.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, normalizeOptionalReference } from "../camt/duplicate-identity.js";
 
 /**
  * The bank row as a journal (live 2026-11-30): a journal on the row's date with
  * document_number "BANK:<bank reference>" replaces the unconfirmed row (deleted after the
  * journal is verified and the owner approves); a CAMT re-import recognises it as booked.
+ * A Wise main-leg row gets "WISE:<Wise ID>", which a Wise re-import recognises the same way
+ * (live 2026-12-17, journalLabelledWithWiseId).
  */
 export interface BankRowJournalRecipe {
   transaction_id: number;
@@ -19,8 +21,9 @@ export interface BankRowJournalRecipe {
   direction: "incoming" | "outgoing" | "unknown";
   /** The bank account's dimension: post the bank line to the account that owns it. */
   bank_accounts_dimensions_id: number;
+  /** The bank reference, or the Wise ID for a Wise row. */
   bank_reference: string | null;
-  /** "BANK:<bank_reference>", or null when the row stores no bank reference. */
+  /** "BANK:<bank_reference>" ("WISE:<Wise ID>" for a Wise row), or null when the row stores no bank reference. */
   document_number: string | null;
   account_number: string;
 }
@@ -51,9 +54,24 @@ export interface RecipeSource {
 }
 
 function bankRowJournalRecipe(tx: RecipeSource, accountNumber: string): BankRowJournalRecipe | undefined {
-  // A Wise row has its own source references (WISE:…); a row without date or bank dimension cannot be rebuilt.
-  if (typeof tx.id !== "number" || typeof tx.date !== "string" || typeof tx.accounts_dimensions_id !== "number"
-    || startsWithWiseTag(tx.description, false)) return undefined;
+  // A row without date or bank dimension cannot be rebuilt.
+  if (typeof tx.id !== "number" || typeof tx.date !== "string" || typeof tx.accounts_dimensions_id !== "number") return undefined;
+  const currency = (tx.cl_currencies_id ?? "EUR").toUpperCase();
+  const eur = currency === "EUR" ? tx.amount : tx.base_amount;
+  const base = {
+    transaction_id: tx.id,
+    date: tx.date,
+    amount_eur: typeof eur === "number" ? Math.abs(eur) : null,
+    currency,
+    direction: tx.trusted_direction ?? bankTransactionDirection(tx),
+    bank_accounts_dimensions_id: tx.accounts_dimensions_id,
+  };
+  if (startsWithWiseTag(tx.description, false)) {
+    // A fee leg, a split leg (`:EUR-1`) or other Wise text gets no recipe: its label would not name one row.
+    const wiseId = unsuffixedMainWiseId(tx.description);
+    return wiseId === undefined ? undefined
+      : { ...base, bank_reference: wiseId, document_number: wiseJournalLabel(wiseId), account_number: accountNumber };
+  }
   const metadata = extractCamtDescriptionMetadata(tx.description);
   // The live API reads every row back as type "C"; a snapshot carries no type.
   const markerRow = {
@@ -64,37 +82,43 @@ function bankRowJournalRecipe(tx: RecipeSource, accountNumber: string): BankRowJ
   const markerReference = !metadata.poisoned && isTrustedCamtDescriptionMetadata(markerRow, metadata)
     ? normalizeOptionalReference(metadata.bank_ref_number) : undefined;
   const bankReference = (metadata.poisoned ? undefined : normalizeOptionalReference(tx.bank_ref_number ?? undefined)) ?? markerReference ?? null;
-  const currency = (tx.cl_currencies_id ?? "EUR").toUpperCase();
-  const eur = currency === "EUR" ? tx.amount : tx.base_amount;
   return {
-    transaction_id: tx.id,
-    date: tx.date,
-    amount_eur: typeof eur === "number" ? Math.abs(eur) : null,
-    currency,
-    direction: tx.trusted_direction ?? bankTransactionDirection(tx),
-    bank_accounts_dimensions_id: tx.accounts_dimensions_id,
+    ...base,
     bank_reference: bankReference,
     document_number: bankReference ? `BANK:${bankReference}` : null,
     account_number: accountNumber,
   };
 }
 
-function recipeNextAction(recipe: BankRowJournalRecipe): string {
+function recipeNextAction(recipe: BankRowJournalRecipe, lead: string): string {
   const account = recipe.account_number;
   const lines = recipe.direction === "incoming"
     ? `D bank / C ${account}`
     : recipe.direction === "outgoing"
       ? `D ${account} / C bank`
       : `D bank / C ${account} for money in, D ${account} / C bank for money out (check the statement)`;
-  const reference = recipe.document_number !== null
-    ? "document_number = journal_recipe.document_number, so a bank statement re-import recognises the row as booked"
-    : "document_number \"BANK:<the statement's bank reference>\" (the row stores none), so a bank statement re-import recognises the row as booked";
-  return `Account ${account} cannot be used on a bank row in e-arveldaja. Book this row as a journal instead: ` +
+  const reference = recipe.document_number === null
+    ? "document_number \"BANK:<the statement's bank reference>\" (the row stores none), so a bank statement re-import recognises the row as booked"
+    : isWiseJournalLabel(recipe.document_number)
+      ? "document_number = journal_recipe.document_number, so a Wise re-import recognises the row as booked"
+      : "document_number = journal_recipe.document_number, so a bank statement re-import recognises the row as booked";
+  return `${lead}` +
     `create_journal dated ${recipe.date}: ${lines}, amount journal_recipe.amount_eur, the bank line on the bank account ` +
     `that owns dimension ${recipe.bank_accounts_dimensions_id}, ${reference}; then, after verifying that journal and with the owner's approval, ` +
-    `delete unconfirmed bank row ${recipe.transaction_id}. ` +
+    `delete unconfirmed bank row ${recipe.transaction_id}. Journal first: never delete the row before the journal is booked. ` +
     "A purchase invoice fits only an outgoing expense, never a refund or other incoming row. " +
     `If your chart allows it, you can instead enable account ${account} for bank rows in the chart settings and confirm again.`;
+}
+
+/**
+ * The same journal route offered up front, before any confirm attempt (owner run 2026-12-17: a payroll
+ * remainder on 2610 had no visible MCP route). `lead` says why the row needs it; undefined when the row
+ * cannot be rebuilt (no id, date or bank dimension, or a Wise fee/split leg).
+ */
+export function bankRowJournalRoute(tx: RecipeSource, accountNumber: string, lead: string):
+  { journal_recipe: BankRowJournalRecipe; next_action: string } | undefined {
+  const recipe = bankRowJournalRecipe(tx, accountNumber);
+  return recipe ? { journal_recipe: recipe, next_action: recipeNextAction(recipe, lead) } : undefined;
 }
 
 /**
@@ -119,7 +143,7 @@ export function accountBindingRefusal(error: unknown, transaction?: RecipeSource
     code: "account_not_bank_bindable",
     account_number: match[1]!,
     next_action: recipe
-      ? recipeNextAction(recipe)
+      ? recipeNextAction(recipe, `Account ${match[1]} cannot be used on a bank row in e-arveldaja. Book this row as a journal instead: `)
       : `Account ${match[1]} cannot be used on a bank row in e-arveldaja — enable it in the chart settings, choose an allowed account, or book a separate journal.`,
     upstream_detail: error.upstream_detail,
     ...(recipe ? { journal_recipe: recipe } : {}),

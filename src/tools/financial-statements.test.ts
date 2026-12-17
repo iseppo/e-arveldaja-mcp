@@ -7,6 +7,7 @@ import { makeAccount, makePosting, makeJournal } from "../__fixtures__/accountin
 import { clearRuntimeCaches } from "../cache-control.js";
 import type { ToolExposureConfig } from "../config.js";
 import { createReportingOperations } from "../reporting/operations.js";
+import type { PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
 
 vi.mock("../cache-control.js", () => ({
   clearRuntimeCaches: vi.fn(() => ({
@@ -1823,5 +1824,51 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     expect(payload.summary.ready_to_close).toBe(false);
     expect(payload.warnings!.some(w => w.includes("EMTA dividend tax check") && w.includes("skipped"))).toBe(true);
     expect(payload.warnings!.join(" ")).not.toContain("upstream down");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Payroll remainder bank row: the journal route up front (owner run 2026-12-17, A-S3)
+// ---------------------------------------------------------------------------
+
+describe("month-end payroll remainder journal route", () => {
+  const accounts = [makeAccount(1020, "D", "Varad", "Arvelduskonto"), makeAccount(2610, "C", "Kohustused", "Võlad töövõtjatele")];
+  // Synthetic: 1000 net declared, 999.99 paid in November → 0.01 open.
+  const journals = [
+    makeJournal("2026-11-30", [makePosting(5000, "D", 1000), makePosting(2610, "C", 1000)], { id: 501 }),
+    makeJournal("2026-11-30", [makePosting(2610, "D", 999.99), makePosting(1020, "C", 999.99)], { id: 502 }),
+  ];
+  const remainder = {
+    id: 14000010, status: "PROJECT", type: "C", date: "2026-12-10", amount: 0.01, cl_currencies_id: "EUR",
+    accounts_dimensions_id: 900001, bank_ref_number: "LHVT0000000001", description: "Palk [source_direction=OUT]",
+  };
+
+  type Items = { unconfirmed_transactions: { items: Array<{ id: number; journal_route?: PayrollRemainderRoute }> } };
+
+  it("month_end_close_checklist attaches the journal route to the remainder row", async () => {
+    const handler = setupTool("month_end_close_checklist", { accounts, journals, transactions: [remainder] });
+    const payload = parseToolPayload<Items>((await handler({ month: "2026-12" })).content[0]!.text);
+    const item = payload.unconfirmed_transactions.items[0];
+    expect(item.journal_route).toMatchObject({
+      code: "payroll_remainder_journal_route", account_number: "2610", open_balance_eur: 0.01,
+      journal_recipe: { transaction_id: 14000010, document_number: "BANK:LHVT0000000001" },
+    });
+    expect(item?.journal_route?.next_action).toContain("D 2610 / C bank");
+  });
+
+  it("names no route for an ordinary row", async () => {
+    const handler = setupTool("month_end_close_checklist", { accounts, journals, transactions: [{ ...remainder, amount: 25, description: "Kontor [source_direction=OUT]" }] });
+    const payload = parseToolPayload<Items>((await handler({ month: "2026-12" })).content[0]!.text);
+    expect(payload.unconfirmed_transactions.items[0]).not.toHaveProperty("journal_route");
+  });
+
+  it("run_accounting_report month_end carries the route and says where the tools are on the guided profile", async () => {
+    const api = createApi({ accounts, journals, transactions: [remainder] });
+    const standard = await createReportingOperations(api, true).run({ report: "month_end", month: "2026-12" });
+    const guided = await createReportingOperations(api, true, tool => tool === "run_accounting_report").run({ report: "month_end", month: "2026-12" });
+    const routeOf = (outcome: typeof standard) =>
+      outcome.ok && outcome.value.report === "month_end" ? outcome.value.unconfirmed_transactions.items[0]?.journal_route : undefined;
+    expect(routeOf(standard)?.next_action).not.toContain("EARVELDAJA_PROFILE");
+    expect(routeOf(guided)?.next_action).toContain("This profile has no create_journal or delete_transaction");
   });
 });
