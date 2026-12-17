@@ -4,6 +4,8 @@
 
 MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 131 tools on the standard profile, 16 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
 
+> **Fewer double bookings, duplicate decisions in the chat, cleaner receipt re-checks (0.53.0).** A Wise fee or own transfer booked by hand, a payment that may pay an open invoice, and an invoice entered while you approved it from a PDF are held instead of booked twice; a stopped PDF invoice can be compared and finished right in the chat; re-checking a folder of booked receipts no longer holds files just because it is large. See the [changelog](CHANGELOG.md).
+>
 > **Safer own transfers and hand-made bank rows (0.52.1).** A Wise transfer you already booked by hand a few days away is held instead of booked twice, and a hand-made bank row can no longer hide a bank-import marker. See the [changelog](CHANGELOG.md).
 >
 > **Lightyear your way, Wise foreign-currency card payments, exchange difference with the payment, safer own transfers (0.52.0).** For Lightyear you choose per account between per-trade and monthly booking, both also through the Lightyear MCP. Foreign-currency card payments from the Wise euro balance can be drafted without the CSV. A foreign-currency invoice stays at the ECB rate and the small difference is booked as an exchange difference with the payment. An own transfer that takes a few days is no longer booked twice; when in doubt it is held and you can confirm it. See the [changelog](CHANGELOG.md).
