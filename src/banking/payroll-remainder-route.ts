@@ -43,7 +43,8 @@ function rowEurCents(tx: Transaction): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value !== 0 ? Math.abs(cents(value)) : undefined;
 }
 
-function payrollLiabilityAccount(accounts: readonly Account[]): number | undefined {
+/** The payroll liability account of the chart: by name, else the standard 2610 when valid. */
+export function payrollLiabilityAccount(accounts: readonly Account[]): number | undefined {
   const byName = findAccountByName([...accounts], PAYROLL_LIABILITY_NAME);
   if (byName !== undefined) return byName;
   return accounts.some(a => a.id === PAYROLL_LIABILITY_ACCOUNT && a.is_valid !== false) ? PAYROLL_LIABILITY_ACCOUNT : undefined;

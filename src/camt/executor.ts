@@ -1058,11 +1058,15 @@ export async function executeCamtImport(
 
 /**
  * O-S4: the pre-write re-check reads the books again only within this many
- * days of the statement's own dates (entries, period, closing day). Every
- * ledger rule of the import looks at most 14 days away from a statement date
- * (settlement window 7, bank-posting scan 7, a left-out neighbour 14); the
- * rest of the ledger comes from the run's one whole read before the plan
- * check, updated with the run's own rows.
+ * days of the statement's own dates (entries, period, closing day). Most
+ * ledger rules of the import look at most 14 days away from a statement date
+ * (settlement window 7, bank-posting scan 7, a left-out neighbour 14), but
+ * some match on any date (a bank reference on a journal, the bank-reference
+ * duplicate check, `lhv_booked_row_mismatch`). The rest of the ledger comes
+ * from the run's one whole read before the plan check, updated with the
+ * run's own rows. Residual: a concurrent write by someone else dated more
+ * than this margin from every statement date is not re-checked before the
+ * write (it is seen only if it existed at the whole read).
  */
 export const CAMT_RECHECK_MARGIN_DAYS = 35;
 

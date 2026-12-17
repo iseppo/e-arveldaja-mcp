@@ -46,6 +46,7 @@ import { reviewedFxOf, wiseActivityConflictKey } from "./activity-identity.js";
 import type { ReviewedActivity } from "./activity.js";
 import { createBankTransaction } from "../bank-transaction-create.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
+import { payrollLiabilityAccount } from "../banking/payroll-remainder-route.js";
 import { isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
 import { BookingGuard, companyLedgerLockScope } from "../booking-guard.js";
 import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
@@ -434,31 +435,30 @@ function activityHold(index: number, reason: string) {
   } as const;
 }
 
-/** The payroll liability account (Võlad töövõtjatele) of the standard chart. */
-const PAYROLL_LIABILITY_ACCOUNT = 2610;
-
 /** A person the company pays salary to: a staff client, or a client on a live
- * journal posting to the payroll liability 2610 (a payroll journal, or an
- * earlier bank row confirmed to 2610, whose registration carries the payee). */
-function isPayrollRecipient(clientId: number | undefined, clients: readonly Client[], journals: readonly Journal[]): boolean {
+ * journal posting to the payroll liability account (a payroll journal, or an
+ * earlier bank row confirmed to it, whose registration carries the payee). */
+function isPayrollRecipient(
+  clientId: number | undefined, clients: readonly Client[], journals: readonly Journal[], payrollAccount: number | undefined,
+): boolean {
   if (clientId === undefined) return false;
   if (clients.some(client => client.id === clientId && client.is_staff === true)) return true;
-  return journals.some(journal => !journal.is_deleted && journal.clients_id === clientId &&
-    (journal.postings ?? []).some(posting => !posting.is_deleted && posting.accounts_id === PAYROLL_LIABILITY_ACCOUNT));
+  return payrollAccount !== undefined && journals.some(journal => !journal.is_deleted && journal.clients_id === clientId &&
+    (journal.postings ?? []).some(posting => !posting.is_deleted && posting.accounts_id === payrollAccount));
 }
 
 /** A reference-less outgoing transfer to a payroll recipient: salary or advance is the owner's call. */
-function payrollRecipientHold(rows: readonly WiseRow[]) {
+function payrollRecipientHold(rows: readonly WiseRow[], payrollAccount: number | undefined) {
   return {
     ok: false,
     failure: {
       kind: "wise_activity_review_required",
       detail: `Wise activity index ${rows.map(row => row.rowIndex).join(", ")} (zero-based) requires review for ` +
         `payroll_recipient_salary_or_advance: an outgoing transfer without a payment reference to a person the company pays salary to ` +
-        `(a staff client, or a client with postings on the payroll liability ${PAYROLL_LIABILITY_ACCOUNT}): ${rows.map(row => row.id).join(", ")}. ` +
+        `(a staff client, or a client with postings on the payroll liability${payrollAccount === undefined ? "" : " " + payrollAccount}): ${rows.map(row => row.id).join(", ")}. ` +
         `The Wise activity list omits payment references. Look each transfer up in Wise (wise_list_activities search by keyword such as "palk", ` +
         `or the transfer's details) and add the reference it shows as verified.reference; if it has none, ask the owner whether it is salary ` +
-        `(payroll liability ${PAYROLL_LIABILITY_ACCOUNT}) or an advance or other payment, and set verified.payroll_recipient_purpose to ` +
+        `(payroll liability${payrollAccount === undefined ? "" : " " + payrollAccount}) or an advance or other payment, and set verified.payroll_recipient_purpose to ` +
         `"salary" or "advance_or_other". No drafts were created. Run a fresh preview.`,
     },
   } as const;
@@ -1167,10 +1167,11 @@ async function runWiseImport(
   }
 
   if (activity && activityClients) {
+    const payrollAccount = payrollLiabilityAccount(await api.readonly.getAccounts());
     const payrollRows = eligible.filter(row => row.id.startsWith("TRANSFER-") && row.direction === "OUT" &&
       !row.reference && !row.reviewedPayrollPurpose &&
-      isPayrollRecipient(clientResolutions.get(row)?.clients_id, activityClients, journalSnapshot));
-    if (payrollRows.length) return payrollRecipientHold(payrollRows);
+      isPayrollRecipient(clientResolutions.get(row)?.clients_id, activityClients, journalSnapshot, payrollAccount));
+    if (payrollRows.length) return payrollRecipientHold(payrollRows, payrollAccount);
   }
 
   const paymentRows = eligible.filter(r => sourceDirectionForWiseDirection(r.direction) === "OUT" && bookedAmountForWiseRow(r) > 0);

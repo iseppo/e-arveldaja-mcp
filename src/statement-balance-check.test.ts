@@ -379,7 +379,9 @@ describe("checkStatementClosingBalance: a draft confirmed between the transactio
   });
 
   it("still counts the draft when its journal is deleted, unregistered or books another row", async () => {
-    for (const journal of [registration({ is_deleted: true }), registration({ registered: false }), registration({ operations_id: 602 })]) {
+    // A registration journal dated after the balance date is outside the booked sum, so the draft row still counts.
+    for (const journal of [registration({ is_deleted: true }), registration({ registered: false }), registration({ operations_id: 602 }),
+      registration({ effective_date: "2099-01-01" })]) {
       const result = await run([journal]);
       expect(result.unconfirmed_amount).toBe(-30);
     }

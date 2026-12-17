@@ -92,6 +92,33 @@ describe("reference-less Wise transfer to a payroll recipient", () => {
     expect(command).not.toHaveProperty("create_payload.ref_number", expect.anything());
   });
 
+  // The answer must reach the draft: only "salary" carries the payroll word the unconfirmed-row analysis routes on.
+  it("carries a salary answer into the draft text; advance_or_other drafts exactly like no answer", async () => {
+    const descriptionFor = async (purpose?: "salary" | "advance_or_other") => {
+      const context = setup("TRANSFER-101", purpose ? { reviewedPayrollPurpose: purpose } : { reference: "x" });
+      context.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
+      const command = await expectDraft(context);
+      return (command as { create_payload: { description: string } }).create_payload.description;
+    };
+    const salary = await descriptionFor("salary");
+    const advance = await descriptionFor("advance_or_other");
+    const none = await descriptionFor();
+    expect(salary).toBe("WISE:TRANSFER-101 [wise_reviewed] palk Mari Maasikas [source_direction=OUT]");
+    expect(advance).toBe("WISE:TRANSFER-101 [wise_reviewed] Mari Maasikas [source_direction=OUT]");
+    expect(none).toBe(advance);
+  });
+
+  it("finds the payroll liability by chart, not the fixed number 2610", async () => {
+    const context = setup();
+    context.api.readonly.getAccounts.mockResolvedValue([{ id: 2615, name_est: "Võlad töövõtjatele", is_valid: true }]);
+    context.api.journals.listAllWithPostings.mockResolvedValue([payrollJournal(PERSON.id, 2615)]);
+    await expectPayrollHold(context);
+    const other = setup();
+    other.api.readonly.getAccounts.mockResolvedValue([{ id: 2615, name_est: "Võlad töövõtjatele", is_valid: true }]);
+    other.api.journals.listAllWithPostings.mockResolvedValue([payrollJournal(PERSON.id, 2610)]);
+    expect(await expectDraft(other)).toMatchObject({ create_payload: { clients_id: PERSON.id } });
+  });
+
   it("does not ask for a card payment or an incoming transfer of a staff client", async () => {
     const card = setup("CARD_TRANSACTION-101");
     card.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);

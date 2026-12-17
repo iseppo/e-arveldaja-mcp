@@ -99,10 +99,11 @@ export async function checkStatementClosingBalance(
   // The two lists are read one after the other. A draft confirmed in between
   // is still PROJECT in the transaction read while its registration journal
   // (operation_type TRANSACTION, operations_id = the row) is already in the
-  // journal read: the journal counts it, so the draft is not counted again.
+  // journal read: the journal counts it, so the draft is not counted again. Only a journal dated on or
+  // before the balance date counts here: a later one is outside the booked sum, so the row stays a draft row.
   const registeredRows = new Set(allJournals
     .filter(journal => journal.operation_type === "TRANSACTION" && journal.registered === true && journal.is_deleted !== true &&
-      typeof journal.operations_id === "number")
+      typeof journal.operations_id === "number" && journal.effective_date <= balanceDate)
     .map(journal => journal.operations_id as number));
   const unconfirmedParts: Array<ExactAmount | undefined> = [];
   // In-scope PROJECT rows whose direction cannot be determined are added to

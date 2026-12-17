@@ -6,7 +6,7 @@ import { wiseEcbDeps } from "./wise-ecb.js";
 
 type WiseOperationsApiMock = {
   clients: Record<"invalidateListCache" | "listAll" | "findByName", Mock>;
-  readonly: Record<"getAccountDimensions" | "getBankAccounts" | "getInvoiceInfo" | "getVatInfo", Mock>;
+  readonly: Record<"getAccountDimensions" | "getAccounts" | "getBankAccounts" | "getInvoiceInfo" | "getVatInfo", Mock>;
   journals: { listAllWithPostings: Mock };
   transactions: Record<"listAll" | "create" | "get" | "update" | "confirm", Mock> & { connectionFingerprint: string };
   purchaseInvoices: undefined;
@@ -30,6 +30,7 @@ export function setup(): {
         { id: 5, accounts_id: 1010, title_est: "Wise", is_deleted: false },
         { id: 9, accounts_id: 8610, title_est: "Muud finantskulud", is_deleted: false },
       ]),
+      getAccounts: vi.fn().mockResolvedValue([{ id: 2610, name_est: "Võlad töövõtjatele", is_valid: true }]),
       getBankAccounts: vi.fn().mockResolvedValue([{ accounts_dimensions_id: 5, account_name_est: "Wise EUR" }]),
       getInvoiceInfo: vi.fn().mockResolvedValue({}),
       getVatInfo: vi.fn().mockResolvedValue({}),

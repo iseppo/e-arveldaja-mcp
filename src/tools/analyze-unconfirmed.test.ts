@@ -1306,6 +1306,20 @@ describe("analyze_unconfirmed_transactions payroll remainder (owner run 2026-12-
     expect(suggestion.reason).toContain("create_journal dated 2026-12-10: D 2610 / C bank");
   });
 
+  // The owner's "salary" answer on a reference-less Wise draft (A-S1 follow-up) is the payroll word in the draft text.
+  it.each([
+    ["salary answer", "WISE:TRANSFER-2552083977 [wise_reviewed] palk Mari Maasikas [source_direction=OUT]", true],
+    ["advance_or_other answer", "WISE:TRANSFER-2552083977 [wise_reviewed] Mari Maasikas [source_direction=OUT]", false],
+  ])("routes a reviewed Wise draft with the %s only when it says salary", async (_label, description, routed) => {
+    // 0.02 open, the 0.01 row is neither the whole balance nor a client's: only the payroll word links it.
+    const wider = [journals[0]!, { ...journals[1]!, postings: [
+      { accounts_id: 2610, type: "D", amount: 999.98 }, { accounts_id: 1020, type: "C", amount: 999.98 }] }];
+    const handler = setupTool({ transactions: [{ ...wiseRow, description }], journals: wider, accounts, bankAccounts: defaultBankAccounts });
+    const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
+    expect(payload.suggestions.find(s => s.transaction_id === 14000011)).toMatchObject(routed
+      ? { code: "payroll_remainder_journal_route" } : { suggested_action: "manual_review", reason: "No automatic match found" });
+  });
+
   it("keeps the plain manual review when nothing is open on the payroll liability", async () => {
     const handler = setupTool({ transactions: [wiseRow], journals: [], accounts, bankAccounts: defaultBankAccounts });
     const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
