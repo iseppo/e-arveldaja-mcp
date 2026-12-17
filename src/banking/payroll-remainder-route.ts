@@ -3,23 +3,23 @@ import { findAccountByName } from "../account-resolution.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { isProjectTransaction } from "../transaction-status.js";
-import { bankRowJournalRoute, type BankRowJournalRecipe } from "./account-binding-refusal.js";
 
 /** Advisory route code (not a hold: nothing is held). */
-export const PAYROLL_REMAINDER_ROUTE_CODE = "payroll_remainder_journal_route" as const;
+export const PAYROLL_REMAINDER_ROUTE_CODE = "payroll_payment_link_in_e_arveldaja" as const;
 
 /** Standard-chart payroll liability "Võlad töövõtjatele". */
-const PAYROLL_LIABILITY_ACCOUNT = 2610;
+export const PAYROLL_LIABILITY_ACCOUNT = 2610;
 const PAYROLL_LIABILITY_NAME = /^võlad töövõtjatele$/i;
 /** Payroll words in a bank row's text (Estonian and English). */
 const PAYROLL_TEXT = /(?:^|[^\p{L}\p{N}])(?:palk|palga\p{L}*|töötasu\p{L}*|salary|salaries|wages?|payroll)(?=$|[^\p{L}\p{N}])/iu;
 
 /**
- * Up-front journal route for an unconfirmed outgoing bank row that pays an open payroll liability
- * (owner run 2026-12-17, A-S3): confirm_transaction cannot link a bank row to a salary payment, and
- * e-arveldaja's payroll refuses a payout dated outside its declaration period, so the MCP route is
- * a journal D <payroll liability> / C bank labelled with the row's bank reference, then the row's
- * deletion. Advisory only: nothing is held or written.
+ * Guidance for an unconfirmed outgoing bank row that pays an open payroll liability (owner run
+ * 2026-12-17, A-S3; corrected 2026-12-17, live): booking a salary payment straight to the payroll
+ * liability (a journal D 2610 / C bank, or a bank row confirmed to 2610) leaves e-arveldaja's payroll
+ * calculation "tasumata" and the withheld income tax on 2521 instead of 2520, which breaks the TSD. The
+ * payment must be linked to the payroll calculation in e-arveldaja, which the public API cannot do.
+ * Advisory only: nothing is held or written.
  */
 export interface PayrollRemainderRoute {
   code: typeof PAYROLL_REMAINDER_ROUTE_CODE;
@@ -28,8 +28,27 @@ export interface PayrollRemainderRoute {
   open_balance_eur: number;
   /** Why the row was linked to the payroll liability. */
   basis: "amount_equals_open_balance" | "amount_equals_client_open_balance" | "payroll_text";
-  journal_recipe: BankRowJournalRecipe;
+  /** One sentence for the owner, in Estonian. */
+  owner_sentence_et: string;
+  /** What the agent does and does not do, in English. */
   next_action: string;
+}
+
+/** The salary-payment guidance, shared by the payroll hint and the 409 refusal for the payroll liability account. */
+export function payrollPaymentGuidance(accountNumber: string): { owner_sentence_et: string; next_action: string } {
+  return {
+    owner_sentence_et: "See on palgamakse: ära kirjenda seda otse kontole " + accountNumber + ". Seo makse e-arveldajas palgaarvestusega " +
+      "(Palgad → väljamakse, pangatehingu sidumine arvestusega) või, kui raha läks muud teed (nt Wise'i raha aruandvale isikule), " +
+      "tühista arvestuse kanded, märgi arvestus valikuga „Märgi makstuks” koos maksva konto ja kuupäevaga ning kinnita uuesti. " +
+      "Otse kontole " + accountNumber + " kirjendamisel jääb arvestus „tasumata” ja tulumaks kontole 2521, mitte 2520, ja TSD läheb valeks.",
+    next_action: `This row may be a salary payment (payroll liability account ${accountNumber}). Do not book it straight to ${accountNumber}: ` +
+      `neither a journal D ${accountNumber} / C bank nor confirming the bank row to ${accountNumber}, and do not delete the row. ` +
+      `That leaves e-arveldaja's payroll calculation unpaid ("tasumata") and keeps the withheld income tax on 2521 (viitvõlg) instead of 2520, which breaks the TSD. ` +
+      "The public API has no payroll endpoints, so the MCP cannot do this itself: ask the owner to link the bank payment to the payroll calculation in e-arveldaja " +
+      "(Palgad → payout / link the bank transaction to the calculation), or, when the money went through another route (e.g. Wise money booked to 1360 aruandev isik), " +
+      "to cancel the calculation's entries, tick \"Märgi makstuks\" with the paying account and date, and re-confirm. " +
+      "This is a hint only: nothing is held or written, and the row stays unconfirmed until the owner has done this.",
+  };
 }
 
 function cents(value: number): number {
@@ -53,11 +72,11 @@ export function payrollLiabilityAccount(accounts: readonly Account[]): number | 
 interface LiabilityMovement { date: string; clientId: number | null; creditCents: number }
 
 /**
- * Journal routes keyed by transaction id. A row qualifies when it is a PROJECT row whose direction is not
+ * Payroll guidance keyed by transaction id. A row qualifies when it is a PROJECT row whose direction is not
  * incoming, the payroll liability account has an open registered credit balance at the row's date that
  * covers the row's EUR amount, and either the amount equals that open balance (account-wide or of the
  * row's client on the journals) or the row's text names payroll. A posting without a verified EUR amount
- * makes the balance unknown: no route is offered then.
+ * makes the balance unknown: no guidance is offered then.
  */
 export function payrollRemainderRoutes(input: {
   transactions: readonly Transaction[];
@@ -104,14 +123,7 @@ export function payrollRemainderRoutes(input: {
         ? "amount_equals_client_open_balance"
         : PAYROLL_TEXT.test(tx.description ?? "") ? "payroll_text" : undefined;
     if (basis === undefined) continue;
-    const accountNumber = String(account);
-    const openEur = open / 100;
-    const route = bankRowJournalRoute(tx, accountNumber,
-      `This row may pay the open payroll liability on account ${accountNumber} (open ${openEur.toFixed(2)} EUR up to ${tx.date}). ` +
-      "confirm_transaction cannot link a bank row to a salary payment, and e-arveldaja's payroll does not accept a payout dated " +
-      "outside its declaration period (e.g. a remainder of an earlier month's salary), so the MCP route, after the owner confirms " +
-      "that the row is salary, is a journal: ");
-    if (route) routes.set(tx.id!, { code: PAYROLL_REMAINDER_ROUTE_CODE, account_number: accountNumber, open_balance_eur: openEur, basis, ...route });
+    routes.set(tx.id!, { code: PAYROLL_REMAINDER_ROUTE_CODE, account_number: String(account), open_balance_eur: open / 100, basis, ...payrollPaymentGuidance(String(account)) });
   }
   return routes;
 }

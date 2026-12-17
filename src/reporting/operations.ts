@@ -15,7 +15,6 @@ import { computeMissingDocuments } from "../tools/document-audit.js";
 import { computeReceiptClientAlignment } from "./receipt-client-alignment.js";
 import { todayInTallinn } from "../local-date.js";
 import { parseStrictMonth } from "../strict-date.js";
-import type { PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
 import type {
   AccountingReportResult,
   AgingSide,
@@ -146,8 +145,8 @@ class ReportingOperationsImpl implements ReportingOperations {
       month,
       unconfirmed_journals: { count: unconfirmedJournals.length, items: unconfirmedJournals.map(j => ({ id: j.id!, date: j.effective_date, title: j.title ?? "", ...(j.id != null && dividendShaped.has(j.id) ? { dividend_shaped: true as const } : {}) })) },
       unconfirmed_transactions: { count: unconfirmedTx.length, items: unconfirmedTx.map(tx => {
-        const journalRoute = withProfileNote(payrollRoutes.get(tx.id!), this.visibleTool);
-        return { id: tx.id!, date: tx.date, amount: tx.amount, description: tx.description ?? "", ...(journalRoute ? { journal_route: journalRoute } : {}) };
+        const payrollGuidance = payrollRoutes.get(tx.id!);
+        return { id: tx.id!, date: tx.date, amount: tx.amount, description: tx.description ?? "", ...(payrollGuidance ? { payroll_guidance: payrollGuidance } : {}) };
       }) },
       ...(this.enableSales ? { unconfirmed_sale_invoices: { count: unconfirmedSales.length, items: unconfirmedSales.map(invRow) } } : {}),
       unconfirmed_purchase_invoices: { count: unconfirmedPurchases.length, items: unconfirmedPurchases.map(invRow) },
@@ -209,12 +208,6 @@ class ReportingOperationsImpl implements ReportingOperations {
       ],
     });
   }
-}
-
-/** The journal route names create_journal and delete_transaction; a profile without them says where they are. */
-function withProfileNote(route: PayrollRemainderRoute | undefined, visibleTool?: (tool: string) => boolean): PayrollRemainderRoute | undefined {
-  if (!route || !visibleTool || (visibleTool("create_journal") && visibleTool("delete_transaction"))) return route;
-  return { ...route, next_action: `${route.next_action} This profile has no create_journal or delete_transaction; they need the standard or full profile (EARVELDAJA_PROFILE).` };
 }
 
 export function createReportingOperations(api: ApiContext, enableSales: boolean, visibleTool?: (tool: string) => boolean): ReportingOperations {

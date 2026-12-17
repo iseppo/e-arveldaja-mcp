@@ -124,8 +124,8 @@ export interface MonthEndTxRow {
   readonly date: string;
   readonly amount: number;
   readonly description: string;
-  /** Up-front journal route for a row that may pay an open payroll liability (no confirm route exists). */
-  readonly journal_route?: PayrollRemainderRoute;
+  /** Guidance for a row that may pay an open payroll liability: link it to the payroll calculation in e-arveldaja, never book it to the liability. */
+  readonly payroll_guidance?: PayrollRemainderRoute;
 }
 export interface MonthEndInvoiceRow {
   readonly id: number;

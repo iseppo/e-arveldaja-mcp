@@ -2,6 +2,7 @@ import { HttpError } from "../http-client.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { isWiseJournalLabel, startsWithWiseTag, unsuffixedMainWiseId, wiseJournalLabel } from "../ledger-markers/description-codec.js";
+import { PAYROLL_LIABILITY_ACCOUNT, payrollPaymentGuidance } from "./payroll-remainder-route.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, normalizeOptionalReference } from "../camt/duplicate-identity.js";
 
 /**
@@ -111,17 +112,6 @@ function recipeNextAction(recipe: BankRowJournalRecipe, lead: string): string {
 }
 
 /**
- * The same journal route offered up front, before any confirm attempt (owner run 2026-12-17: a payroll
- * remainder on 2610 had no visible MCP route). `lead` says why the row needs it; undefined when the row
- * cannot be rebuilt (no id, date or bank dimension, or a Wise fee/split leg).
- */
-export function bankRowJournalRoute(tx: RecipeSource, accountNumber: string, lead: string):
-  { journal_recipe: BankRowJournalRecipe; next_action: string } | undefined {
-  const recipe = bankRowJournalRecipe(tx, accountNumber);
-  return recipe ? { journal_recipe: recipe, next_action: recipeNextAction(recipe, lead) } : undefined;
-}
-
-/**
  * Only the register endpoint's specific refusal is interpreted; no chart flags are guessed.
  * With the refused row, the refusal carries the journal recipe and leads with it.
  */
@@ -138,13 +128,18 @@ export function accountBindingRefusal(error: unknown, transaction?: RecipeSource
     unwrapUntrustedOcr(error.upstream_detail).trim(),
   );
   if (!match) return undefined;
-  const recipe = transaction ? bankRowJournalRecipe(transaction, match[1]!) : undefined;
+  // The payroll liability is never a journal-recipe account: a salary payment booked straight to it leaves the payroll
+  // calculation unpaid and the income tax on 2521 (live 2026-12-17). The owner links it to the calculation instead.
+  const payroll = match[1] === String(PAYROLL_LIABILITY_ACCOUNT);
+  const recipe = transaction && !payroll ? bankRowJournalRecipe(transaction, match[1]!) : undefined;
   return {
     code: "account_not_bank_bindable",
     account_number: match[1]!,
-    next_action: recipe
-      ? recipeNextAction(recipe, `Account ${match[1]} cannot be used on a bank row in e-arveldaja. Book this row as a journal instead: `)
-      : `Account ${match[1]} cannot be used on a bank row in e-arveldaja — enable it in the chart settings, choose an allowed account, or book a separate journal.`,
+    next_action: payroll
+      ? payrollPaymentGuidance(match[1]!).next_action
+      : recipe
+        ? recipeNextAction(recipe, `Account ${match[1]} cannot be used on a bank row in e-arveldaja. Book this row as a journal instead: `)
+        : `Account ${match[1]} cannot be used on a bank row in e-arveldaja — enable it in the chart settings, choose an allowed account, or book a separate journal.`,
     upstream_detail: error.upstream_detail,
     ...(recipe ? { journal_recipe: recipe } : {}),
   };

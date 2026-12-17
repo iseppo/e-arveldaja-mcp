@@ -1295,15 +1295,17 @@ describe("analyze_unconfirmed_transactions payroll remainder (owner run 2026-12-
     accounts_dimensions_id: 900002, description: "WISE:TRANSFER-2552083977 Palk [source_direction=OUT]",
   };
 
-  it("names the journal route, labelled with the Wise ID, instead of a plain manual review", async () => {
+  it("tells the owner to link the payment to the payroll calculation instead of a plain manual review", async () => {
     const handler = setupTool({ transactions: [wiseRow], journals, accounts, bankAccounts: defaultBankAccounts });
     const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
     const suggestion = payload.suggestions.find(s => s.transaction_id === 14000011)!;
     expect(suggestion).toMatchObject({
-      suggested_action: "manual_review", code: "payroll_remainder_journal_route",
-      journal_route: { account_number: "2610", journal_recipe: { document_number: "WISE:TRANSFER-2552083977", direction: "outgoing" } },
+      suggested_action: "manual_review", code: "payroll_payment_link_in_e_arveldaja",
+      payroll_guidance: { account_number: "2610", owner_sentence_et: expect.stringContaining("Märgi makstuks") },
     });
-    expect(suggestion.reason).toContain("create_journal dated 2026-12-10: D 2610 / C bank");
+    expect(suggestion).not.toHaveProperty("journal_route");
+    expect(suggestion.reason).toContain("Do not book it straight to 2610");
+    expect(suggestion.reason).not.toContain("create_journal");
   });
 
   // The owner's "salary" answer on a reference-less Wise draft (A-S1 follow-up) is the payroll word in the draft text.
@@ -1317,7 +1319,7 @@ describe("analyze_unconfirmed_transactions payroll remainder (owner run 2026-12-
     const handler = setupTool({ transactions: [{ ...wiseRow, description }], journals: wider, accounts, bankAccounts: defaultBankAccounts });
     const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
     expect(payload.suggestions.find(s => s.transaction_id === 14000011)).toMatchObject(routed
-      ? { code: "payroll_remainder_journal_route" } : { suggested_action: "manual_review", reason: "No automatic match found" });
+      ? { code: "payroll_payment_link_in_e_arveldaja" } : { suggested_action: "manual_review", reason: "No automatic match found" });
   });
 
   it("keeps the plain manual review when nothing is open on the payroll liability", async () => {

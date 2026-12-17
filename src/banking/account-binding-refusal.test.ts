@@ -73,5 +73,16 @@ describe("bank account binding refusal", () => {
     expect(refusal.journal_recipe).toBeUndefined();
     expect(refusal.next_action).toContain("enable it in the chart settings");
   });
+
+  it("sends the payroll liability to the payroll calculation, not to a journal recipe", () => {
+    const refusal = accountBindingRefusal(refused("2610"), { ...refundRow, description: "Palk [source_direction=OUT]" })!;
+    expect(refusal).toMatchObject({ code: "account_not_bank_bindable", account_number: "2610" });
+    expect(refusal.journal_recipe).toBeUndefined();
+    expect(refusal.next_action).toContain("Do not book it straight to 2610");
+    expect(refusal.next_action).toContain("\"Märgi makstuks\"");
+    expect(refusal.next_action).not.toContain("create_journal");
+    // Paired: another refused account keeps the recipe.
+    expect(accountBindingRefusal(refused("5230"), refundRow)!.journal_recipe).toBeDefined();
+  });
 });
 

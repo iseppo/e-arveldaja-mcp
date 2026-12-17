@@ -1843,32 +1843,34 @@ describe("month-end payroll remainder journal route", () => {
     accounts_dimensions_id: 900001, bank_ref_number: "LHVT0000000001", description: "Palk [source_direction=OUT]",
   };
 
-  type Items = { unconfirmed_transactions: { items: Array<{ id: number; journal_route?: PayrollRemainderRoute }> } };
+  type Items = { unconfirmed_transactions: { items: Array<{ id: number; payroll_guidance?: PayrollRemainderRoute }> } };
 
-  it("month_end_close_checklist attaches the journal route to the remainder row", async () => {
+  it("month_end_close_checklist attaches the payroll guidance to the remainder row", async () => {
     const handler = setupTool("month_end_close_checklist", { accounts, journals, transactions: [remainder] });
     const payload = parseToolPayload<Items>((await handler({ month: "2026-12" })).content[0]!.text);
     const item = payload.unconfirmed_transactions.items[0];
-    expect(item.journal_route).toMatchObject({
-      code: "payroll_remainder_journal_route", account_number: "2610", open_balance_eur: 0.01,
-      journal_recipe: { transaction_id: 14000010, document_number: "BANK:LHVT0000000001" },
+    expect(item.payroll_guidance).toMatchObject({
+      code: "payroll_payment_link_in_e_arveldaja", account_number: "2610", open_balance_eur: 0.01,
     });
-    expect(item?.journal_route?.next_action).toContain("D 2610 / C bank");
+    expect(item).not.toHaveProperty("journal_route");
+    expect(item.payroll_guidance).not.toHaveProperty("journal_recipe");
+    expect(item?.payroll_guidance?.next_action).toContain("Do not book it straight to 2610");
   });
 
   it("names no route for an ordinary row", async () => {
     const handler = setupTool("month_end_close_checklist", { accounts, journals, transactions: [{ ...remainder, amount: 25, description: "Kontor [source_direction=OUT]" }] });
     const payload = parseToolPayload<Items>((await handler({ month: "2026-12" })).content[0]!.text);
-    expect(payload.unconfirmed_transactions.items[0]).not.toHaveProperty("journal_route");
+    expect(payload.unconfirmed_transactions.items[0]).not.toHaveProperty("payroll_guidance");
   });
 
-  it("run_accounting_report month_end carries the route and says where the tools are on the guided profile", async () => {
+  it("run_accounting_report month_end carries the same guidance on the guided profile, with no tool the profile lacks", async () => {
     const api = createApi({ accounts, journals, transactions: [remainder] });
     const standard = await createReportingOperations(api, true).run({ report: "month_end", month: "2026-12" });
     const guided = await createReportingOperations(api, true, tool => tool === "run_accounting_report").run({ report: "month_end", month: "2026-12" });
-    const routeOf = (outcome: typeof standard) =>
-      outcome.ok && outcome.value.report === "month_end" ? outcome.value.unconfirmed_transactions.items[0]?.journal_route : undefined;
-    expect(routeOf(standard)?.next_action).not.toContain("EARVELDAJA_PROFILE");
-    expect(routeOf(guided)?.next_action).toContain("This profile has no create_journal or delete_transaction");
+    const guidanceOf = (outcome: typeof standard) =>
+      outcome.ok && outcome.value.report === "month_end" ? outcome.value.unconfirmed_transactions.items[0]?.payroll_guidance : undefined;
+    expect(guidanceOf(standard)?.next_action).toContain("Do not book it straight to 2610");
+    expect(guidanceOf(guided)).toEqual(guidanceOf(standard));
+    expect(guidanceOf(guided)?.next_action).not.toContain("EARVELDAJA_PROFILE");
   });
 });

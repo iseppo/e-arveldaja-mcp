@@ -530,7 +530,7 @@ export async function loadMonthEndScan(
       warnings.push("The dividend draft check could not read the chart or a journal's postings; check every unconfirmed journal's postings before confirming it.");
     }
   }
-  // A bank row paying an open payroll liability has no confirm route: name the journal route up front
+  // A bank row paying an open payroll liability must be linked to the payroll calculation in e-arveldaja: say so up front
   // (owner run 2026-12-17, A-S3). Advisory; an unreadable chart or ledger only drops the hint.
   let payrollRoutes = new Map<number, PayrollRemainderRoute>();
   if (scan.unconfirmedTransactions.some(tx => bankTransactionDirection(tx) !== "incoming")) {
@@ -538,7 +538,7 @@ export async function loadMonthEndScan(
       const [accounts, journals] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings()]);
       payrollRoutes = payrollRemainderRoutes({ transactions: scan.unconfirmedTransactions, journals, accounts });
     } catch (error) {
-      process.stderr.write(`month_end_close_checklist: payroll journal route check skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+      process.stderr.write(`month_end_close_checklist: payroll guidance check skipped: ${error instanceof Error ? error.message : String(error)}\n`);
     }
   }
   // Year-end hint in the last two months of the resolved financial year;
@@ -853,9 +853,9 @@ export function registerFinancialStatementTools(
             unconfirmed_transactions: {
               count: unconfirmedTx.length,
               items: unconfirmedTx.map(tx => {
-                const journalRoute = tx.id != null ? payrollRoutes.get(tx.id) : undefined;
+                const payrollGuidance = tx.id != null ? payrollRoutes.get(tx.id) : undefined;
                 return { id: tx.id, date: tx.date, amount: tx.amount, description: wrapUntrustedOcr(tx.description ?? undefined),
-                  ...(journalRoute && { journal_route: journalRoute }) };
+                  ...(payrollGuidance && { payroll_guidance: payrollGuidance }) };
               }),
             },
             ...(enableSales && {

@@ -1233,7 +1233,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     if (input.reviewedActivity) narrativeParts.push("[wise_reviewed]");
     if (input.reviewedActivity && row.reviewedFx) narrativeParts.push(reviewedFxNarrative(row.reviewedFx));
     // The owner's "salary" answer travels in the draft as the payroll word, early so the cap never trims
-    // it: the unconfirmed-row analysis then offers the payroll-liability journal route, not an expense or 1360.
+    // it: the unconfirmed-row analysis then says to link the payment to the payroll calculation in e-arveldaja, not an expense or 1360.
     if (input.reviewedActivity && row.reviewedPayrollPurpose === "salary") narrativeParts.push("palk");
     const narrativeName = counterpartyName && withoutReviewedMarker(counterpartyName);
     const narrativeCategory = row.category && withoutReviewedMarker(row.category);

@@ -28,29 +28,31 @@ const row = (overrides: Partial<Transaction> = {}): Transaction => withSignedCam
   bank_account_name: "Näidis Töötaja", description: "Palk", ...overrides,
 } as Transaction, "DBIT", "LHVT0000000001");
 
-describe("payroll remainder journal route", () => {
-  it("names the journal route for a remainder equal to the open 2610 balance, journal first", () => {
+describe("payroll payment guidance", () => {
+  it("tells the owner to link a remainder equal to the open 2610 balance to the payroll calculation, never to book it", () => {
     const routes = payrollRemainderRoutes({ transactions: [row()], journals: payroll, accounts });
     const route = routes.get(14000010)!;
     expect(route).toMatchObject({
-      code: "payroll_remainder_journal_route", account_number: "2610", open_balance_eur: 0.01, basis: "amount_equals_open_balance",
-      journal_recipe: {
-        transaction_id: 14000010, date: "2026-12-10", amount_eur: 0.01, direction: "outgoing",
-        bank_accounts_dimensions_id: 900001, document_number: "BANK:LHVT0000000001", account_number: "2610",
-      },
+      code: "payroll_payment_link_in_e_arveldaja", account_number: "2610", open_balance_eur: 0.01, basis: "amount_equals_open_balance",
     });
-    expect(route.next_action).toContain("D 2610 / C bank");
-    expect(route.next_action).toContain("confirm_transaction cannot link a bank row to a salary payment");
-    // Journal first, then the row's deletion — never the other way round.
-    expect(route.next_action.indexOf("create_journal")).toBeLessThan(route.next_action.indexOf("delete unconfirmed bank row 14000010"));
-    expect(route.next_action).toContain("never delete the row before the journal is booked");
+    expect(route.owner_sentence_et).toContain("Märgi makstuks");
+    expect(route.owner_sentence_et).toContain("kontole 2521, mitte 2520");
+    expect(route.owner_sentence_et).not.toContain("broneeri");
+    expect(route.next_action).toContain("Do not book it straight to 2610");
+    expect(route.next_action).toContain("\"Märgi makstuks\"");
+    expect(route.next_action).toContain("2521");
+    expect(route.next_action).toContain("nothing is held or written");
+    // The old journal recipe is gone: no journal, no row deletion.
+    expect(route).not.toHaveProperty("journal_recipe");
+    expect(route.next_action).not.toContain("create_journal");
+    expect(route.next_action).not.toContain("BANK:");
   });
 
-  it("offers the route for a Wise row, labelled with its Wise ID", () => {
+  it("gives a Wise row the same guidance", () => {
     const wise = { ...row(), description: "WISE:TRANSFER-2552083977 Palk [source_direction=OUT]", bank_ref_number: null };
     const route = payrollRemainderRoutes({ transactions: [wise], journals: payroll, accounts }).get(14000010)!;
-    expect(route.journal_recipe).toMatchObject({ bank_reference: "TRANSFER-2552083977", document_number: "WISE:TRANSFER-2552083977", direction: "outgoing" });
-    expect(route.next_action).toContain("a Wise re-import recognises the row as booked");
+    expect(route.next_action).toContain("1360 aruandev isik");
+    expect(route).not.toHaveProperty("journal_recipe");
   });
 
   it("matches a part of the open balance only with payroll text or the client's own open balance", () => {

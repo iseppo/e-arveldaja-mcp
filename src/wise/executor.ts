@@ -459,7 +459,8 @@ function payrollRecipientHold(rows: readonly WiseRow[], payrollAccount: number |
         `The Wise activity list omits payment references. Look each transfer up in Wise (wise_list_activities search by keyword such as "palk", ` +
         `or the transfer's details) and add the reference it shows as verified.reference; if it has none, ask the owner whether it is salary ` +
         `(payroll liability${payrollAccount === undefined ? "" : " " + payrollAccount}) or an advance or other payment, and set verified.payroll_recipient_purpose to ` +
-        `"salary" or "advance_or_other". No drafts were created. Run a fresh preview.`,
+        `"salary" or "advance_or_other". A salary payment is then linked to the payroll calculation in e-arveldaja by the owner (never booked straight to the payroll liability). ` +
+        `No drafts were created. Run a fresh preview.`,
     },
   } as const;
 }

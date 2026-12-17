@@ -77,9 +77,9 @@ interface Suggestion {
   candidate_invoices?: Array<{ related_table: string; related_id: number }>;
   /** Set on a review whose CAMT marker sig fails the checksum. */
   code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "source_iban_conflict" | "mirror_iban_conflict"
-    | "payroll_remainder_journal_route";
-  /** With code payroll_remainder_journal_route: the journal that books the row (then delete the row). */
-  journal_route?: PayrollRemainderRoute;
+    | "payroll_payment_link_in_e_arveldaja";
+  /** With code payroll_payment_link_in_e_arveldaja: the row is a salary payment; link it to the payroll calculation in e-arveldaja (no journal, no booking to the liability). */
+  payroll_guidance?: PayrollRemainderRoute;
 }
 
 /** One analyze_unconfirmed_transactions suggestion on the wire: the free text is sandbox-wrapped (absent when empty). */
@@ -157,13 +157,13 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
       if (accounts_dimensions_id !== undefined) {
         unconfirmed = unconfirmed.filter(tx => tx.accounts_dimensions_id === accounts_dimensions_id);
       }
-      // A row paying an open payroll liability has no confirm route (A-S3): name the journal route.
+      // A row paying an open payroll liability is linked to the payroll calculation in e-arveldaja (A-S3): say so.
       // Advisory; an unreadable chart only drops the hint.
       let payrollRoutes = new Map<number, PayrollRemainderRoute>();
       try {
         payrollRoutes = payrollRemainderRoutes({ transactions: unconfirmed, journals: allJournals, accounts: await api.readonly.getAccounts() });
       } catch (error) {
-        process.stderr.write(`analyze_unconfirmed_transactions: payroll journal route check skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+        process.stderr.write(`analyze_unconfirmed_transactions: payroll guidance check skipped: ${error instanceof Error ? error.message : String(error)}\n`);
       }
 
       // Open invoices — the same fail-closed decode as the reconcile paths: a
@@ -718,7 +718,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           continue;
         }
 
-        // --- 4. Payroll liability: no confirm route, the journal route ---
+        // --- 4. Payroll liability: link to the payroll calculation in e-arveldaja, never a journal ---
         const payrollRoute = payrollRoutes.get(tx.id!);
         if (payrollRoute) {
           suggestions.push({
@@ -729,9 +729,9 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             description: tx.description,
             bank_account_name: tx.bank_account_name,
             suggested_action: "manual_review",
-            code: "payroll_remainder_journal_route",
+            code: "payroll_payment_link_in_e_arveldaja",
             reason: payrollRoute.next_action,
-            journal_route: payrollRoute,
+            payroll_guidance: payrollRoute,
           });
           continue;
         }
