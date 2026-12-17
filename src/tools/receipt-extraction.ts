@@ -404,7 +404,7 @@ export interface InvoiceSummaryForMatching {
 export type ClassificationApplyMode = "purchase_invoice" | "account_distribution" | "review_only";
 
 /** An OCR document: most of its text items come from OCR (they carry a confidence), not from a text layer. */
-function isOcrDominant(textItems: readonly LayoutTextItem[] | undefined): boolean {
+export function isOcrDominant(textItems: readonly LayoutTextItem[] | undefined): boolean {
   if (!textItems || textItems.length === 0) return false;
   const ocrItems = textItems.filter(item => item.confidence !== undefined).length;
   return ocrItems > textItems.length - ocrItems;
@@ -3655,6 +3655,31 @@ export function extractDates(text: string): { invoice_date?: string; due_date?: 
       ? { invoice_date_ambiguous: true as const }
       : {}),
   };
+}
+
+/**
+ * Every calendar date printed anywhere in the text, in ISO form. A slash date
+ * with both parts 12 or less also yields its month-first reading, so a check
+ * "is this date printed?" never misses a US-style date.
+ */
+export function printedDateValues(text: string): Set<string> {
+  const dates = new Set<string>();
+  for (const match of text.matchAll(new RegExp(`\\b(${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})\\b`, "giu"))) {
+    const raw = match[1] ?? "";
+    const value = normalizeDate(raw);
+    if (value) dates.add(value);
+    const slashed = /(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/.exec(raw.trim());
+    if (slashed) {
+      const monthFirst = toIsoDate(normalizeYearToken(slashed[3]!), Number(slashed[1]), Number(slashed[2]));
+      if (monthFirst) dates.add(monthFirst);
+    }
+  }
+  return dates;
+}
+
+/** Every amount printed on any line of the text (absolute values; a check "is this amount printed?"). */
+export function printedAmountValues(text: string): number[] {
+  return [...new Set(text.split(/\r?\n/).flatMap(line => extractAmountsFromLine(line, text, { includeZero: true }).map(Math.abs)))];
 }
 
 function normalizeProvenanceSearchValue(value: string): string {

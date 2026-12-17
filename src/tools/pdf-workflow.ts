@@ -27,7 +27,7 @@ import { appendOrderReferenceNote, orderReferenceNoteLine } from "../order-refer
 import { CREATION_GATING_EXTRACTION_SIGNALS, CREATION_GATING_SIGNAL_WARNINGS, creationGatingSignalWarning, summarizeInvoiceExtraction, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
 import { checkCurrencyEquivalent, type CurrencyEquivalentWarning } from "../currency-equivalent-check.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
-import { computeMinOcrConfidence, mixedVatRateLinesText, detectCurrencyEquivalentAmbiguity, extractOrderReferences, extractReceiptFieldsFromText, inferSupplierCountry, type FieldProvenance, type ExtractedReceiptFields } from "./receipt-extraction.js";
+import { computeMinOcrConfidence, isOcrDominant, mixedVatRateLinesText, detectCurrencyEquivalentAmbiguity, extractOrderReferences, extractReceiptFieldsFromText, inferSupplierCountry, type FieldProvenance, type ExtractedReceiptFields } from "./receipt-extraction.js";
 import { resolveSupplierInternal, type SupplierResolution } from "./supplier-resolution.js";
 import { isOwnCompanyClient, resolveOwnCompanyIdentifiers } from "./own-company-identity.js";
 import { normalizeCompanyName } from "../company-name.js";
@@ -45,6 +45,7 @@ import { checkJournalReferences, formatJournalReferenceWarnings } from "../journ
 import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock } from "../documents/purchase-invoice-lock.js";
 import { INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE, prepareInvoiceDocumentUpload } from "../documents/invoice-document-input.js";
 import { validateInvoiceData } from "../documents/invoice-validation.js";
+import { DOCUMENT_CHECK_FIELDS, documentFieldMismatches, reverseChargeRowCheck, type DocumentFieldMismatch, type ReverseChargeRowMismatch } from "../documents/direct-create-checks.js";
 import { parsedBuyerMismatch, textItemsWithPageNums } from "../documents/buyer-evidence.js";
 import { computeBookingSuggestion, limitedVatTaxNote, type BookingSuggestionCore, type BookingSuggestionPastInvoice, type BookingSuggestionPastInvoiceItem } from "../documents/booking-suggestion.js";
 import { logDocumentPurchaseInvoiceAudit, uploadSourceDocumentOrDelete } from "../documents/source-document-operations.js";
@@ -681,6 +682,10 @@ export type CreatePurchaseInvoiceFromPdfFailurePayload = {
   confirmation_status?: "held";
   document_uploaded?: true;
   mismatches?: string[];
+  /** reverse_charge_row_mismatch: items whose option disagrees with the supplier region. */
+  reverse_charge_mismatches?: ReverseChargeRowMismatch[];
+  /** document_field_mismatch: fields the uploaded document clearly does not carry (document values of text fields sandbox-wrapped). */
+  document_mismatches?: DocumentFieldMismatch[];
   cleanup?: CreatedDraftCleanup;
   next_actions?: InvoiceCreationError["next_actions"];
 };
@@ -714,6 +719,8 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       file_name: z.string().optional().describe("Name for the uploaded document (e.g. the original filename for base64 input); defaults to the source file's name. The file's extension is kept."),
       block_on_duplicate: z.boolean().optional().describe("Refuse creation when this receipt's cash outflow looks like an already-booked duplicate (default false: warn only)."),
       allow_duplicate_invoice_number: z.boolean().optional().describe("Explicit acknowledgement that the supplier reuses this invoice number (e.g. across years): an existing live invoice with the same supplier and number becomes a warning instead of a refusal (default false: refuse)."),
+      reverse_charge_row_acknowledged: z.boolean().optional().describe("Owner-confirmed: keep the given reversed_vat_id although the supplier region suggests the other KMD row (6 EU / 7 non-EU). Default false: refuse."),
+      acknowledged_document_mismatches: z.array(z.enum(DOCUMENT_CHECK_FIELDS)).optional().describe("Owner-checked fields to book although the server's reading of the uploaded document differs (only after a document_field_mismatch refusal)."),
     },
     { ...create, openWorldHint: true, title: "Create Purchase Invoice from PDF" },
     async (rawParams) => {
@@ -792,6 +799,52 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       // deductible VAT fields (applyPurchaseVatDefaults would silently strip them).
       const nonVatRefusal = refuseNonVatItemsWithVatFields(isVatReg, rawItems);
       if (nonVatRefusal) return nonVatRefusal;
+
+      // A-S2: the direct path gets the same reading checks the suggestion
+      // paths make, on the parse of the snapshot being uploaded. A reading
+      // failure skips the document cross-check (supplier record still decides
+      // the KMD row); it never fails the create.
+      let extracted: ExtractedReceiptFields | undefined;
+      try {
+        extracted = extractReceiptFieldsFromText(parsed.text, documentUpload.fileName, {
+          textItems: textItemsWithPageNums(parsed.result?.pages),
+          ownCompanyVat: own.ownCompanyVat, ownCompanyRegistryCode: own.ownCompanyRegistryCode,
+          ownIbans: own.ownIbans, ownCompanyName: own.ownCompanyName,
+        });
+      } catch {
+        extracted = undefined;
+      }
+      const reverseCharge = isVatReg
+        ? reverseChargeRowCheck(rawItems, supplier, extracted?.supplier_vat_no)
+        : { mismatches: [], notes: [] };
+      if (reverseCharge.mismatches.length > 0 && params.reverse_charge_row_acknowledged !== true) {
+        return toolError({
+          category: "reverse_charge_row_mismatch",
+          error: `${reverseCharge.mismatches.map(m => `Item ${m.item}: reversed_vat_id ${m.given_reversed_vat_id} → ${m.suggested_reversed_vat_id}. ${m.reason}`).join(" ")} ` +
+            "Resend with the suggested reversed_vat_id, or pass reverse_charge_row_acknowledged: true only when the owner confirmed the given KMD row. Nothing was written.",
+          reverse_charge_mismatches: reverseCharge.mismatches,
+          mutation_occurred: false,
+        } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+      }
+      const acknowledgedFields = new Set(params.acknowledged_document_mismatches ?? []);
+      const documentMismatches = extracted
+        ? documentFieldMismatches(extracted, parsed.text, {
+            gross_price: params.gross_price, vat_price: params.vat_price,
+            invoice_number: params.invoice_number, invoice_date: params.invoice_date,
+          }, { ocrDominant: isOcrDominant(textItemsWithPageNums(parsed.result?.pages)) }).filter(m => !acknowledgedFields.has(m.field))
+        : [];
+      if (documentMismatches.length > 0) {
+        return toolError({
+          category: "document_field_mismatch",
+          error: `The uploaded document does not show the given ${documentMismatches.map(m => m.field).join(", ")}: ` +
+            `${documentMismatches.map(m => `${m.field} given ${m.given}, document ${typeof m.document === "number" ? m.document : "(see document_mismatches)"}`).join("; ")}. ` +
+            "Check the document (extract_pdf_invoice) and resend the printed values; if the owner confirms the given values, pass acknowledged_document_mismatches with these fields. Nothing was written.",
+          document_mismatches: documentMismatches.map(m => m.field === "invoice_number"
+            ? { ...m, document: wrapUntrustedOcr(String(m.document)) ?? "" }
+            : m),
+          mutation_occurred: false,
+        } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+      }
 
       // Validate dimension requirements before hitting the API
       const { items, dimErrors, accounts } = await applyPurchaseVatDefaultsAndValidateDimensions(
@@ -980,7 +1033,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       const duplicateWarnings = duplicateScan.skipped_no_eur_amount
         ? [duplicateScan.scan_note ?? "Duplicate scan skipped: no EUR-equivalent gross amount available."]
         : formatDuplicatePostingWarnings(duplicateScan, duplicateCandidate, t => wrapUntrustedOcr(t) ?? "");
-      const warnings = [...readbackWarnings, ...duplicateWarnings, ...formatJournalReferenceWarnings(journalReferenceScan)];
+      const warnings = [...readbackWarnings, ...duplicateWarnings, ...formatJournalReferenceWarnings(journalReferenceScan), ...reverseCharge.notes];
       const referencingJournalIds = journalReferenceScan.hits.map(hit => hit.journal_id);
       const limitedVatNote = await limitedVatTaxNote(api, supplier);
       const ecbFields = ecbRateCheckFields(await checkInvoiceEcbRate(creationRateCheckInput({

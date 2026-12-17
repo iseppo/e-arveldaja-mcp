@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 115748,
+    "toolsListBytes": 116264,
     "descriptionsBytes": 16461,
-    "inputSchemasBytes": 78635,
+    "inputSchemasBytes": 79151,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 8802
@@ -2539,6 +2539,19 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "acknowledged_document_mismatches": {
+            "description": "Owner-checked fields to book although the server's reading of the uploaded document differs (only after a document_field_mismatch refusal).",
+            "items": {
+              "enum": [
+                "gross_price",
+                "vat_price",
+                "invoice_number",
+                "invoice_date"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
           "allow_duplicate_invoice_number": {
             "description": "Explicit acknowledgement that the supplier reuses this invoice number (e.g. across years): an existing live invoice with the same supplier and number becomes a warning instead of a refusal (default false: refuse).",
             "type": "boolean"
@@ -2628,6 +2641,10 @@
           },
           "require_confirm_plan": {
             "description": "Read back the actual uploaded draft and issue a single-use confirmation plan; default false for legacy direct calls.",
+            "type": "boolean"
+          },
+          "reverse_charge_row_acknowledged": {
+            "description": "Owner-confirmed: keep the given reversed_vat_id although the supplier region suggests the other KMD row (6 EU / 7 non-EU). Default false: refuse.",
             "type": "boolean"
           },
           "source_sha256": {
