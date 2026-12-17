@@ -332,10 +332,21 @@ const camtCounts: Refinement<Pick<CamtFull, "summary" | "execution" | "created_c
 };
 
 const camtRules = (payload: CamtFull): Issue[] => [...camtCounts(payload), ...planAnchor((p: CamtFull) => p.execution.results.length > 0)(payload)];
-const camtInner = refined(withContractLinks(emptyArrayPaths(omitPaths(camtImportFullPayloadSchema.extend({ mode: z.literal("DRY_RUN") }),
+/**
+ * src/camt/operations.ts: a dry run passes no `unwritten` rows to renderCamtImportPayload (only src/camt/executor.ts does, after a
+ * partial execute), so execution.errors stays empty and execution.needs_review has no camt_row_not_written item (the only branch with stop_code).
+ */
+const camtDryRunOnly = <S extends z.ZodType>(schema: S): S => {
+  const dropNotWritten = (child: z.ZodType): z.ZodType => {
+    const members = defOf(defOf(child).element!).options!.filter(member => !(member instanceof z.ZodObject && "stop_code" in member.shape));
+    return z.array(z.union(members as [z.ZodType, z.ZodType, ...z.ZodType[]]));
+  };
+  return rewritePath(emptyArrayPaths(schema, ["execution.errors"]), ["execution", "needs_review"], "execution.needs_review", dropNotWritten) as S;
+};
+const camtInner = refined(withContractLinks(emptyArrayPaths(omitPaths(camtDryRunOnly(camtImportFullPayloadSchema.extend({ mode: z.literal("DRY_RUN") })),
   [...CAMT_EXECUTE_ONLY, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), { workflowNeedsReview: true }), camtRules);
 const camtProcessedInner = refined(
-  withContractLinks(emptyArrayPaths(omitPaths(processCamt053PayloadSchema.shape.result.extend({ mode: z.literal("DRY_RUN") }),
+  withContractLinks(emptyArrayPaths(omitPaths(camtDryRunOnly(processCamt053PayloadSchema.shape.result.extend({ mode: z.literal("DRY_RUN") })),
     [...CAMT_EXECUTE_ONLY, ...BLOCKED_WORKFLOW, ...DRY_RUN_WORKFLOW_IMPOSSIBLE]), DRY_RUN_WORKFLOW_EMPTY), { workflowNeedsReview: true }),
   camtRules,
 );
