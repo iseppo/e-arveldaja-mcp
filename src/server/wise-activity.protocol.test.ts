@@ -155,6 +155,7 @@ describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed W
         getBankAccounts: async () => [{ accounts_dimensions_id: 5, account_name_est: "Wise EUR", cl_currencies_id: "EUR" }],
         getInvoiceInfo: async () => ({ invoice_company_name: "Example OÜ" }),
         getVatInfo: async () => ({ tax_refnumber: "12345678", vat_number: null }),
+        getAccounts: async () => [{ id: 2610, name_est: "Võlad töövõtjatele", is_valid: true }],
       },
       journals: { listAllWithPostings: async () => [] },
       transactions: { connectionFingerprint: "synthetic", listAll: async () => [], create, confirm, update },
