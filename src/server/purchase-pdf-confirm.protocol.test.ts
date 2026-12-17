@@ -329,4 +329,156 @@ describe("plan-handle confirm rescans for a duplicate entered after create (Astr
     expect(w.fake.registers()).toHaveLength(1);
     expect(w.fake.posts()).toHaveLength(1);
   });
+
+  // Owner decision 2026-12-17: the refusal returns a fresh handle bound to the matches shown, so the owner
+  // can continue inline after comparing. Each positive is paired with the veto it must not weaken.
+  async function refused(w: ReturnType<typeof world>, args: Record<string, unknown>) {
+    const response = await w.confirm(args);
+    expect(response.isError).toBe(true);
+    return parseToolPayload<Refusal>(response.content[0].text);
+  }
+
+  it("the refusal returns a fresh handle; with the owner's acknowledgement of exactly the shown ids it registers once, and the handle is single-use", async () => {
+    const w = world();
+    const draft = await w.create();
+    const competitor = w.seedInvoice({ number: "A-901" });
+    const refusal = await refused(w, { id: draft.id, plan_handle: draft.handle });
+    expect(refusal).toMatchObject({ category: "duplicate_purchase_invoice", existing_invoice_ids: [competitor], created_invoice_id: draft.id,
+      confirm_plan: { invoice_id: draft.id, acknowledged_duplicate_invoice_ids: [competitor] } });
+    expect(refusal.confirm_plan!.plan_handle).not.toBe(draft.handle);
+    expect(refusal.next_action).toContain("Only when the owner answers that it is not a duplicate");
+    expect(refusal.next_action).toContain(`acknowledged_duplicate_invoice_ids exactly [${competitor}]`);
+    expect(refusal.next_action).not.toContain("in e-arveldaja");
+    const ack = { id: draft.id, plan_handle: refusal.confirm_plan!.plan_handle, acknowledged_duplicate_invoice_ids: [competitor] };
+    expect((await w.confirm(ack)).isError).not.toBe(true);
+    expect(w.fake.registers()).toHaveLength(1);
+    expect(payload(await w.confirm(ack))).toMatchObject({ category: "plan_handle_consumed" });
+    expect(w.fake.registers()).toHaveLength(1);
+    expect(w.fake.posts()).toHaveLength(1);
+  });
+
+  it.each([
+    ["no acknowledgement", undefined],
+    ["another id", [99_999]],
+    ["the shown id plus another", "extra"],
+  ] as const)("veto: the fresh handle with %s refuses, registers nothing and issues a handle for the same matches", async (_, given) => {
+    const w = world();
+    const draft = await w.create();
+    const competitor = w.seedInvoice({ number: "A-901" });
+    const first = await refused(w, { id: draft.id, plan_handle: draft.handle });
+    const acknowledged = given === "extra" ? [competitor, 99_999] : given;
+    const second = await refused(w, { id: draft.id, plan_handle: first.confirm_plan!.plan_handle,
+      ...(acknowledged ? { acknowledged_duplicate_invoice_ids: acknowledged } : {}) });
+    expect(second).toMatchObject({ category: "duplicate_acknowledgement_mismatch", existing_invoice_ids: [competitor],
+      confirm_plan: { acknowledged_duplicate_invoice_ids: [competitor] }, mutation_occurred: false });
+    expect(w.fake.registers()).toHaveLength(0);
+  });
+
+  it("veto: an acknowledgement with the create handle refuses even with no duplicate; the fresh handle then needs none", async () => {
+    const w = world();
+    const draft = await w.create();
+    const unexpected = await refused(w, { id: draft.id, plan_handle: draft.handle, acknowledged_duplicate_invoice_ids: [99_999] });
+    expect(unexpected).toMatchObject({ category: "duplicate_acknowledgement_mismatch", created_invoice_id: draft.id });
+    expect(unexpected.confirm_plan!.acknowledged_duplicate_invoice_ids).toBeUndefined();
+    expect(unexpected.next_action).toContain("without acknowledged_duplicate_invoice_ids");
+    expect(w.fake.registers()).toHaveLength(0);
+    expect((await w.confirm({ id: draft.id, plan_handle: unexpected.confirm_plan!.plan_handle })).isError).not.toBe(true);
+    expect(w.fake.registers()).toHaveLength(1);
+  });
+
+  it("veto: another duplicate entered after the reissue refuses with a fresh handle over the full set", async () => {
+    const w = world();
+    const draft = await w.create();
+    const first = w.seedInvoice({ number: "A-901" });
+    const refusal1 = await refused(w, { id: draft.id, plan_handle: draft.handle });
+    const second = w.seedInvoice({ number: "OTHER-7" });
+    const refusal2 = await refused(w, { id: draft.id, plan_handle: refusal1.confirm_plan!.plan_handle, acknowledged_duplicate_invoice_ids: [first] });
+    expect(refusal2).toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: [first, second],
+      confirm_plan: { acknowledged_duplicate_invoice_ids: [first, second] } });
+    expect(refusal2.next_action).toContain(`Purchase invoice(s) ${second} are not covered`);
+    expect(w.fake.registers()).toHaveLength(0);
+    // Acknowledging only the first match of the full set is not enough.
+    const refusal3 = await refused(w, { id: draft.id, plan_handle: refusal2.confirm_plan!.plan_handle, acknowledged_duplicate_invoice_ids: [first] });
+    expect(refusal3.category).toBe("duplicate_acknowledgement_mismatch");
+    expect(w.fake.registers()).toHaveLength(0);
+    expect((await w.confirm({ id: draft.id, plan_handle: refusal3.confirm_plan!.plan_handle, acknowledged_duplicate_invoice_ids: [second, first] })).isError).not.toBe(true);
+    expect(w.fake.registers()).toHaveLength(1);
+  });
+
+  it("veto: a draft changed after the refusal is draft_changed and gets no handle", async () => {
+    const w = world();
+    const draft = await w.create();
+    const competitor = w.seedInvoice({ number: "A-901" });
+    const refusal = await refused(w, { id: draft.id, plan_handle: draft.handle });
+    w.fake.state.invoices.get(draft.id)!.notes = "edited in the UI";
+    const changed = await refused(w, { id: draft.id, plan_handle: refusal.confirm_plan!.plan_handle, acknowledged_duplicate_invoice_ids: [competitor] });
+    expect(changed).toMatchObject({ category: "draft_changed", created_invoice_id: draft.id });
+    expect(changed.confirm_plan).toBeUndefined();
+    expect(w.fake.registers()).toHaveLength(0);
+  });
+
+  it("veto: an expired fresh handle is refused before any API call", async () => {
+    const w = world();
+    const draft = await w.create();
+    const competitor = w.seedInvoice({ number: "A-901" });
+    const refusal = await refused(w, { id: draft.id, plan_handle: draft.handle });
+    w.runtime.advanceTime(600_001);
+    const calls = w.fake.state.calls.length;
+    expect(payload(await w.confirm({ id: draft.id, plan_handle: refusal.confirm_plan!.plan_handle, acknowledged_duplicate_invoice_ids: [competitor] })))
+      .toMatchObject({ category: "plan_handle_expired" });
+    expect(w.fake.state.calls).toHaveLength(calls);
+    expect(w.fake.registers()).toHaveLength(0);
+  });
+
+  it("veto: an acknowledgement never clears a blank-number match until that invoice has its number", async () => {
+    const w = world();
+    const draft = await w.create();
+    const blank = w.seedInvoice({ number: "" });
+    const refusal = await refused(w, { id: draft.id, plan_handle: draft.handle });
+    expect(refusal.next_action).toContain(`existing invoice(s) with a blank number (${blank})`);
+    const again = await refused(w, { id: draft.id, plan_handle: refusal.confirm_plan!.plan_handle, acknowledged_duplicate_invoice_ids: [blank] });
+    expect(again).toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: [blank] });
+    expect(w.fake.registers()).toHaveLength(0);
+    w.fake.state.invoices.get(blank)!.number = "OTHER-1";
+    expect((await w.confirm({ id: draft.id, plan_handle: again.confirm_plan!.plan_handle, acknowledged_duplicate_invoice_ids: [blank] })).isError).not.toBe(true);
+    expect(w.fake.registers()).toHaveLength(1);
+  });
+
+  it("a number match plus another-number match registers once both are acknowledged; a blank-number match beside them never does", async () => {
+    for (const withBlank of [false, true]) {
+      const w = world();
+      const draft = await w.create();
+      const ids = [w.seedInvoice({ number: "A-901" }), w.seedInvoice({ number: "OTHER-7" }), ...(withBlank ? [w.seedInvoice({ number: "" })] : [])];
+      const refusal = await refused(w, { id: draft.id, plan_handle: draft.handle });
+      expect(refusal).toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: ids, confirm_plan: { acknowledged_duplicate_invoice_ids: ids } });
+      const response = await w.confirm({ id: draft.id, plan_handle: refusal.confirm_plan!.plan_handle, acknowledged_duplicate_invoice_ids: ids });
+      expect(response.isError === true).toBe(withBlank);
+      expect(w.fake.registers()).toHaveLength(withBlank ? 0 : 1);
+    }
+  });
+
+  it("a numberless draft with no match registers once; veto: one with a same-amount match still refuses, without a handle", async () => {
+    for (const withMatch of [false, true]) {
+      const w = world();
+      const draft = await w.create({ invoice_number: "" });
+      expect(w.fake.state.invoices.get(draft.id)!.number ?? "").toBe("");
+      if (withMatch) w.seedInvoice({ number: "OTHER-7" });
+      const response = await w.confirm({ id: draft.id, plan_handle: draft.handle });
+      expect(response.isError === true).toBe(withMatch);
+      if (withMatch) {
+        const refusal = parseToolPayload<Refusal>(response.content[0].text);
+        expect(refusal.category).toBe("possible_duplicate_purchase_invoice");
+        expect(refusal.confirm_plan).toBeUndefined();
+      }
+      expect(w.fake.registers()).toHaveLength(withMatch ? 0 : 1);
+    }
+  });
+
+  it("the acknowledgement is refused without plan_handle; the handle-free path is unchanged", async () => {
+    const w = world();
+    const draft = await w.create();
+    const competitor = w.seedInvoice({ number: "A-901" });
+    expect(await refused(w, { id: draft.id, acknowledged_duplicate_invoice_ids: [competitor] })).toMatchObject({ category: "duplicate_acknowledgement_mismatch" });
+    expect(w.fake.registers()).toHaveLength(0);
+  });
 });

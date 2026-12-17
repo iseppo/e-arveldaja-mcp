@@ -946,7 +946,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
         }
         try {
           confirmation = { created_invoice_id: result.id, draft_readback_verified: true, confirmation_status: "ready_for_review",
-            confirm_plan: { invoice_id: result.id, plan_handle: issuePurchaseInvoiceConfirmPlan(runtimeSafetyContext!, draft, duplicateNumberIds) },
+            confirm_plan: { invoice_id: result.id, plan_handle: issuePurchaseInvoiceConfirmPlan(runtimeSafetyContext!, draft, { accepted: duplicateNumberIds, acknowledgementRequired: [] }) },
             automatic_retry_forbidden: true };
         } catch {
           return toolError({ category: "confirmation_plan_unavailable", confirmation_status: "held", created_invoice_id: result.id,

@@ -1,4 +1,5 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -10,6 +11,7 @@ import { parseMcpResponse } from "../mcp-json.js";
 import { fixtureAccount } from "../__fixtures__/accounting-workflow.js";
 import { createAccountingDocumentOperations, ACCOUNTING_DOCUMENT_CONFIRM_DOMAIN } from "./operations.js";
 import { createReadingDocumentOperations } from "./reading-operations.js";
+import { isToolVisibleForProfile } from "../tool-profile.js";
 import { BASE_LINES, FIXTURE_NOW, HISTORY_DETAIL, HISTORY_INVOICE, packetFor, readingApi, readingFor, readingParse, served } from "../__fixtures__/document-reading/verified-draft.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -85,7 +87,7 @@ describe("process confirm rescans for a duplicate entered after create (Astra B5
       w.rows.push(competitor(header, status));
       const result = await w.ops.confirmDraft({ invoiceId: 900, planHandle: created.value.confirmPlan.planHandle });
       expect(result).toMatchObject({ ok: false, error: { code } });
-      if (!result.ok) expect(result.error.message).toContain("Draft 900 is kept and was not registered");
+      if (!result.ok) expect(result.error.duplicateReview?.next_action).toContain("Draft 900 is kept and was not registered");
       expect(w.confirm).not.toHaveBeenCalled();
     });
 
@@ -100,6 +102,96 @@ describe("process confirm rescans for a duplicate entered after create (Astra B5
       expect(result.ok).toBe(!late);
       expect(w.confirm).toHaveBeenCalledTimes(late ? 0 : 1);
     }
+  });
+});
+
+describe("process confirm duplicate refusal returns a fresh handle (owner decision 2026-12-17)", () => {
+  const competitor = { id: 950, clients_id: 4242, create_date: "2026-03-15", gross_price: 124, cl_currencies_id: "EUR", status: "CONFIRMED", number: "A17" };
+  async function refusedDraft() {
+    const w = world();
+    const created = await w.legacyCreate(await w.prepare());
+    if (!created.ok || !created.value.confirmPlan) throw new Error(JSON.stringify(created));
+    w.rows.push({ ...competitor });
+    const refusal = await w.call({ mode: "confirm", plan_handle: created.value.confirmPlan.planHandle });
+    return { w, refusal, createHandle: created.value.confirmPlan.planHandle };
+  }
+
+  it("the façade refusal returns confirm_plan; the owner's acknowledgement registers exactly once and the handle is single-use", async () => {
+    const { w, refusal } = await refusedDraft();
+    expect(refusal).toMatchObject({ category: "duplicate_purchase_invoice", mutation_occurred: false, created_invoice_id: 900, existing_invoice_ids: [950],
+      automatic_retry_forbidden: true, confirm_plan: { invoice_id: 900, acknowledged_duplicate_invoice_ids: [950] } });
+    expect(refusal.next_action).toContain("process_accounting_document with mode='confirm'");
+    expect(refusal.next_action).not.toContain("in e-arveldaja");
+    expect(w.confirm).not.toHaveBeenCalled();
+    const ack = { mode: "confirm", plan_handle: refusal.confirm_plan.plan_handle, acknowledged_duplicate_invoice_ids: [950] };
+    expect(await w.call(ack)).toMatchObject({ result: { confirmed_invoice_id: 900, status: "CONFIRMED" }, mutation_occurred: true });
+    expect(await w.call(ack)).toMatchObject({ category: "plan_handle_consumed", mutation_occurred: false });
+    expect(w.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([["no acknowledgement", undefined], ["another id", [951]], ["a superset", [950, 951]]] as const)(
+    "veto: the fresh handle with %s refuses with zero registrations and a fresh handle", async (_, acknowledged) => {
+      const { w, refusal } = await refusedDraft();
+      const again = await w.call({ mode: "confirm", plan_handle: refusal.confirm_plan.plan_handle, ...(acknowledged ? { acknowledged_duplicate_invoice_ids: acknowledged } : {}) });
+      expect(again).toMatchObject({ category: "duplicate_acknowledgement_mismatch", existing_invoice_ids: [950], confirm_plan: { acknowledged_duplicate_invoice_ids: [950] } });
+      expect(w.confirm).not.toHaveBeenCalled();
+    });
+
+  it("veto: another duplicate after the reissue refuses with a fresh handle over the full set", async () => {
+    const { w, refusal } = await refusedDraft();
+    w.rows.push({ ...competitor, id: 951, number: "A-17" });
+    const again = await w.call({ mode: "confirm", plan_handle: refusal.confirm_plan.plan_handle, acknowledged_duplicate_invoice_ids: [950] });
+    expect(again).toMatchObject({ category: "duplicate_purchase_invoice", existing_invoice_ids: [950, 951], confirm_plan: { acknowledged_duplicate_invoice_ids: [950, 951] } });
+    expect(w.confirm).not.toHaveBeenCalled();
+    expect(await w.call({ mode: "confirm", plan_handle: again.confirm_plan.plan_handle, acknowledged_duplicate_invoice_ids: [951, 950] }))
+      .toMatchObject({ mutation_occurred: true });
+    expect(w.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("veto: a draft changed after the refusal is draft_changed with no handle", async () => {
+    const { w, refusal } = await refusedDraft();
+    w.details[900] = { ...w.details[900], notes: "edited in the UI" };
+    const changed = await w.call({ mode: "confirm", plan_handle: refusal.confirm_plan.plan_handle, acknowledged_duplicate_invoice_ids: [950] });
+    expect(changed).toMatchObject({ category: "draft_changed", mutation_occurred: false });
+    expect(changed.confirm_plan).toBeUndefined();
+    expect(w.confirm).not.toHaveBeenCalled();
+  });
+
+  it("the acknowledgement is refused outside mode='confirm' and with the create handle of a clean draft", async () => {
+    const w = world();
+    expect(await w.call({ mode: "prepare", file_path: w.path, acknowledged_duplicate_invoice_ids: [950] })).toMatchObject({ category: "duplicate_acknowledgement_mismatch" });
+    const created = await w.legacyCreate(await w.prepare());
+    if (!created.ok || !created.value.confirmPlan) throw new Error(JSON.stringify(created));
+    const unexpected = await w.call({ mode: "confirm", plan_handle: created.value.confirmPlan.planHandle, acknowledged_duplicate_invoice_ids: [950] });
+    expect(unexpected).toMatchObject({ category: "duplicate_acknowledgement_mismatch", created_invoice_id: 900 });
+    expect(unexpected.confirm_plan.acknowledged_duplicate_invoice_ids).toBeUndefined();
+    expect(w.confirm).not.toHaveBeenCalled();
+  });
+
+  it("a numberless draft with no match registers once; veto: one with a same-amount match still refuses, without a handle", async () => {
+    for (const withMatch of [false, true]) {
+      const w = world();
+      const created = await w.legacyCreate(await w.prepare({ invoiceNumber: "" }), { invoiceNumber: "" });
+      if (!created.ok || !created.value.confirmPlan) throw new Error(JSON.stringify(created));
+      if (withMatch) w.rows.push({ ...competitor, number: "OTHER-7" });
+      const result = await w.call({ mode: "confirm", plan_handle: created.value.confirmPlan.planHandle });
+      if (withMatch) {
+        expect(result).toMatchObject({ category: "possible_duplicate_purchase_invoice", existing_invoice_ids: [950], mutation_occurred: false });
+        expect(result.confirm_plan).toBeUndefined();
+      } else {
+        expect(result).toMatchObject({ result: { confirmed_invoice_id: 900 }, mutation_occurred: true });
+      }
+      expect(w.confirm).toHaveBeenCalledTimes(withMatch ? 0 : 1);
+    }
+  });
+
+  it("guided: the confirm call with the acknowledgement is declared on the guided surface", () => {
+    expect(isToolVisibleForProfile("process_accounting_document", "guided")).toBe(true);
+    const guided = JSON.parse(readFileSync(new URL("../../testdata/tool-surface/guided.json", import.meta.url), "utf8")) as { tools: Array<{ name: string; inputSchema: unknown }> };
+    const schema = guided.tools.find(tool => tool.name === "process_accounting_document")!.inputSchema;
+    const validate = new AjvJsonSchemaValidator().getValidator(schema as never);
+    expect(validate({ mode: "confirm", plan_handle: "h".repeat(43), acknowledged_duplicate_invoice_ids: [950] }).valid).toBe(true);
+    expect(validate({ mode: "confirm", plan_handle: "h".repeat(43), acknowledged_duplicate_invoice_ids: [] }).valid).toBe(false);
   });
 });
 

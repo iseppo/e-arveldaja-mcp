@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 195694,
+    "toolsListBytes": 196045,
     "descriptionsBytes": 30436,
-    "inputSchemasBytes": 132921,
+    "inputSchemasBytes": 133272,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -2708,6 +2708,17 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "acknowledged_duplicate_invoice_ids": {
+            "description": "With the plan_handle of a duplicate refusal's confirm_plan only, after the owner compared and answered 'not a duplicate': exactly confirm_plan.acknowledged_duplicate_invoice_ids.",
+            "items": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          },
           "allow_duplicate_invoice_number": {
             "description": "Without plan_handle only: acknowledge a live invoice of the same supplier with the same number (or same gross within 7 days); default false refuses. A plan_handle accepts only the matches its create acknowledged.",
             "type": "boolean"

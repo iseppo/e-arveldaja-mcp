@@ -246,6 +246,7 @@ interface DocArgs {
   base_gross_price?: number;
   block_on_duplicate?: boolean;
   allow_duplicate_invoice_number?: boolean;
+  acknowledged_duplicate_invoice_ids?: number[];
 }
 
 export interface ProcessAccountingDocumentDeps {
@@ -423,6 +424,7 @@ export function registerProcessAccountingDocumentTool(
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed booking-binding mode='prepare' (the prepare that included the final booking fields). REQUIRED for mode='create': the handle binds the full canonical write model — consume-once, scope-bound, and drift-checked field by field at create. (For mode='confirm', pass the confirm_plan handle returned by create.)"),
       source_sha256: z.string().optional().describe("mode='create': the source_sha256 from the reviewed preview; binds the booking to the reviewed bytes."),
       invoice_id: coerceId.optional().describe("mode='confirm': optional; the confirm_plan handle already names the invoice, and a given id must match it."),
+      acknowledged_duplicate_invoice_ids: z.array(z.number().int().positive()).min(1).max(50).optional().describe("mode='confirm' with the plan_handle of a duplicate refusal's confirm_plan only, after the owner compared and answered 'not a duplicate': exactly confirm_plan.acknowledged_duplicate_invoice_ids."),
       supplier_client_id: coerceId.optional().describe("Booking-binding prepare + mode='create': the resolved supplier client ID. (In an extraction-only prepare it acts as a supplier-resolution override.)"),
       invoice_number: z.string().optional().describe("Booking-binding prepare + mode='create': invoice number."),
       invoice_date: z.string().optional().describe("Booking-binding prepare + mode='create': invoice date (YYYY-MM-DD)."),
@@ -451,6 +453,9 @@ export function registerProcessAccountingDocumentTool(
       if (args.vision && (!visual.enabled || mode !== "prepare" ||
           Object.keys(args).some(key => !["vision", "mode", "file_ref", "file_path"].includes(key)))) {
         return visionFailure("vision_preview_only");
+      }
+      if (args.acknowledged_duplicate_invoice_ids !== undefined && (mode !== "confirm" || readingOperations?.ownsHandle(args.plan_handle))) {
+        return textResult({ error: "acknowledged_duplicate_invoice_ids is taken only by mode='confirm' with the confirm_plan a duplicate refusal returned", category: "duplicate_acknowledgement_mismatch", retry: "never", mutation_occurred: false }, true);
       }
       if (args.item_title !== undefined && mode !== "verify") {
         return textResult({ error: "item_title is taken only by mode='verify' on a verified reading", category: "reading_args_refused", retry: "never", mutation_occurred: false }, true);
@@ -490,7 +495,8 @@ export function registerProcessAccountingDocumentTool(
         if (missing.length > 0) {
           return textResult({ error: `Missing required fields for mode='confirm': ${missing.join(", ")}`, category: "missing_required_fields", retry: "never", mutation_occurred: false }, true);
         }
-        const outcome = await operations.confirmDraft({ planHandle: args.plan_handle, invoiceId: args.invoice_id });
+        const outcome = await operations.confirmDraft({ planHandle: args.plan_handle, invoiceId: args.invoice_id,
+          ...(args.acknowledged_duplicate_invoice_ids !== undefined ? { acknowledgedDuplicateInvoiceIds: args.acknowledged_duplicate_invoice_ids } : {}) });
         if (!outcome.ok) {
           return textResult(failureResponsePayload(outcome.error), true);
         }

@@ -1,5 +1,6 @@
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { PurchaseInvoice } from "../types/api.js";
+import type { ConfirmPlanDuplicateBinding } from "../purchase-invoice-confirm-plan.js";
 import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { isStrictDate } from "../strict-date.js";
@@ -44,7 +45,7 @@ export async function withPurchaseInvoiceLock<T>(
 export type PurchaseIntakeDuplicateScan = {
   kind: "number" | "amount_date" | "amount_date_other_number" | "mixed";
   invoiceIds: number[];
-  /** Numbered input held because an existing amount/date match lacks a number. */
+  /** Numbered input held because an existing amount/date match lacks a number (also listed on a mixed result). */
   existingBlankNumberIds?: number[];
   comparisonUnavailable?: Array<"gross_price" | "invoice_date">;
 };
@@ -115,18 +116,42 @@ export function purchaseIntakeDuplicateRefusal(
   };
 }
 
+/** A plan-handle confirmation's duplicate refusal; `confirm_plan` is the owner's way on after comparing. */
+export type PlanConfirmDuplicateRefusal = Omit<PurchaseIntakeDuplicateRefusal, "category"> & {
+  category: PurchaseIntakeDuplicateRefusal["category"] | "duplicate_acknowledgement_mismatch";
+  /**
+   * A fresh single-use handle for the same unchanged draft, binding the matches shown here. Used only
+   * after the owner answers "not a duplicate", with acknowledged_duplicate_invoice_ids exactly as given.
+   */
+  confirm_plan?: { invoice_id: number; plan_handle: string; acknowledged_duplicate_invoice_ids?: number[] };
+};
+
+const sameIds = (a: readonly number[], b: readonly number[]) => {
+  const left = new Set(a);
+  const right = new Set(b);
+  return left.size === right.size && [...left].every(id => right.has(id));
+};
+
 /**
  * A plan-handle confirmation's own rescan (Astra B5): run inside the intake FIFO,
- * immediately before registering `draft`, uncached and excluding the draft itself.
- * `acceptedInvoiceIds` are the matches the create approval acknowledged with
- * allow_duplicate_invoice_number; they pass as they did at create. Any other match
- * (one booked after the approval, e.g. the same invoice entered in the UI) refuses.
+ * immediately before registering `draft` (already verified against the plan's
+ * fingerprint), uncached and excluding the draft itself. Matches the plan accepted
+ * pass; a refusal's ids pass only when `acknowledged` names exactly them. Any other
+ * match (one booked after the approval, e.g. the same invoice entered in the UI)
+ * refuses and, unless a draft correction is the only way on, returns a fresh handle
+ * (`reissue.mintHandle`) binding the matches shown, so the owner can continue after
+ * comparing. A blank-number match or a missing comparison value is never lifted.
  */
 export async function planConfirmDuplicateRefusal(
   api: Pick<ApiContext, "purchaseInvoices">,
   draft: PurchaseInvoice,
-  acceptedInvoiceIds: readonly number[],
-): Promise<PurchaseIntakeDuplicateRefusal | undefined> {
+  binding: ConfirmPlanDuplicateBinding,
+  acknowledged: readonly number[] | undefined,
+  reissue: { call: string; mintHandle: (binding: ConfirmPlanDuplicateBinding) => string },
+): Promise<PlanConfirmDuplicateRefusal | undefined> {
+  const required = binding.acknowledgementRequired;
+  const acknowledgementMatches = sameIds(acknowledged ?? [], required);
+  const accepted = new Set(binding.accepted.filter(id => acknowledgementMatches || !required.includes(id)));
   // A readback may carry amounts as numeric strings ("124.00").
   const rawGross: unknown = draft.gross_price;
   const grossPrice = typeof rawGross === "number" ? rawGross
@@ -136,17 +161,55 @@ export async function planConfirmDuplicateRefusal(
     grossPrice, invoiceDate: draft.create_date, currency: draft.cl_currencies_id ?? undefined,
     excludeInvoiceId: draft.id, zeroGrossIsValue: true,
   });
-  const accepted = new Set(acceptedInvoiceIds);
-  const refusal = purchaseIntakeDuplicateRefusal(duplicates, duplicates.invoiceIds.every(id => accepted.has(id)));
-  if (!refusal) return undefined;
-  const newIds = duplicates.invoiceIds.filter(id => !accepted.has(id));
-  return {
-    ...refusal,
-    next_action: `Draft ${draft.id} is kept and was not registered. ` +
-      (newIds.length ? `Purchase invoice(s) ${newIds.join(", ")} are not covered by the approval of this draft. ` : "") +
-      `Compare the draft and every listed invoice with the original document. If they are the same invoice, delete draft ${draft.id} after the owner approves; never register both. ` +
-      `Otherwise: ${refusal.next_action} Then, with the owner's renewed approval, register draft ${draft.id} with confirm_purchase_invoice without plan_handle (it repeats this check) or in e-arveldaja. Do not create the invoice again.`,
+  const ids = duplicates.invoiceIds;
+  // A numberless draft with a match, or no comparison values (held even without a match, as at
+  // intake: an unavailable comparison is never an empty scan): only a draft correction helps, so no handle.
+  const blankIds = duplicates.existingBlankNumberIds ?? [];
+  const draftMustChange = duplicates.comparisonUnavailable !== undefined
+    || (duplicates.kind === "amount_date" && blankIds.length === 0 && ids.length > 0);
+  if (acknowledgementMatches && !draftMustChange && blankIds.length === 0 && ids.every(id => accepted.has(id))) return undefined;
+
+  const intake = purchaseIntakeDuplicateRefusal(duplicates, false);
+  const refusal: PlanConfirmDuplicateRefusal = acknowledgementMatches && intake ? { ...intake } : {
+    category: "duplicate_acknowledgement_mismatch",
+    error: `acknowledged_duplicate_invoice_ids must name exactly the invoices this confirm handle was issued for (${required.length ? required.join(", ") : "none"})`,
+    ...(ids.length ? { existing_invoice_ids: ids } : {}),
+    next_action: "",
   };
+  const id = draft.id;
+  const newIds = ids.filter(candidate => !accepted.has(candidate));
+  const lead = `Draft ${id} is kept and was not registered. ` +
+    (newIds.length ? `Purchase invoice(s) ${newIds.join(", ")} are not covered by the approval of this draft. ` : "");
+  if (draftMustChange) {
+    refusal.next_action = lead + (duplicates.comparisonUnavailable
+      ? `The draft lacks a usable gross or invoice date for the duplicate check: correct it from the original document with update_purchase_invoice and confirm it with confirm_purchase_invoice without plan_handle (it repeats this check), or delete draft ${id}. `
+      : `The draft has no invoice number, so an acknowledgement cannot clear a same-amount match: show the owner the draft and invoice(s) ${ids.join(", ")} next to the original document; delete draft ${id} if it is the same invoice, otherwise enter the number from the document with update_purchase_invoice and confirm it with confirm_purchase_invoice without plan_handle (it repeats this check). `) +
+      "Do not create the invoice again.";
+    return refusal;
+  }
+  let planHandle: string | undefined;
+  try {
+    planHandle = reissue.mintHandle({ accepted: [...accepted, ...ids], acknowledgementRequired: ids });
+  } catch {
+    planHandle = undefined;
+  }
+  if (planHandle === undefined || id === undefined) {
+    refusal.next_action = lead + `No new confirm handle could be issued: report this to the owner, compare the draft and every listed invoice with the original document, and delete draft ${id} if it is the same invoice. Do not create the invoice again.`;
+    return refusal;
+  }
+  refusal.confirm_plan = { invoice_id: id, plan_handle: planHandle, ...(ids.length ? { acknowledged_duplicate_invoice_ids: [...ids] } : {}) };
+  refusal.next_action = lead + (ids.length === 0
+    ? `No duplicate is found now: call ${reissue.call} with confirm_plan.plan_handle from this answer and without acknowledged_duplicate_invoice_ids.`
+    : `Show the owner the draft and each listed invoice (${ids.join(", ")}) next to the original document and ask whether they are the same invoice. ` +
+      `Same invoice: delete draft ${id} after the owner approves; never register both. ` +
+      `Only when the owner answers that it is not a duplicate: ` +
+      (blankIds.length
+        ? `first enter the invoice number from its own document on the existing invoice(s) with a blank number (${blankIds.join(", ")}), since an acknowledgement does not clear a blank-number match; then `
+        : "") +
+      `call ${reissue.call} with confirm_plan.plan_handle from this answer and acknowledged_duplicate_invoice_ids exactly ${JSON.stringify(ids)}. ` +
+      "The handle is single-use and the confirmation repeats this check; another match refuses again with a fresh handle. " +
+      "Never pass the acknowledgement without the owner's answer. Do not create the invoice again.");
+  return refusal;
 }
 
 /** Run inside the intake FIFO, after waiting, immediately before create. */
@@ -208,7 +271,8 @@ export async function scanPurchaseIntakeDuplicates(
       const blankIds = other.filter(row => !normalizeInvoiceNumberForComparison(row.number)).map(row => row.id!);
       return {
         kind: invoiceIds.length ? "mixed" : blankIds.length ? "amount_date" : "amount_date_other_number",
-        ...(!invoiceIds.length && blankIds.length ? { existingBlankNumberIds: blankIds } : {}),
+        // Also on a mixed result, so an id-by-id acknowledgement never clears a blank-number match.
+        ...(blankIds.length ? { existingBlankNumberIds: blankIds } : {}),
         invoiceIds: [...invoiceIds, ...other.map(row => row.id!)],
       };
     }

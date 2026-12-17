@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 45955,
+    "toolsListBytes": 46321,
     "descriptionsBytes": 6354,
-    "inputSchemasBytes": 34731,
+    "inputSchemasBytes": 35097,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 9594
@@ -912,6 +912,17 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "acknowledged_duplicate_invoice_ids": {
+            "description": "mode='confirm' with the plan_handle of a duplicate refusal's confirm_plan only, after the owner compared and answered 'not a duplicate': exactly confirm_plan.acknowledged_duplicate_invoice_ids.",
+            "items": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          },
           "allow_duplicate_invoice_number": {
             "description": "Booking-binding prepare + mode='create': explicit acknowledgement that the supplier reuses this invoice number (e.g. across years) — an existing live invoice with the same supplier and number becomes a warning instead of a blocker (default false). Bound into the plan; pass the SAME value at create.",
             "type": "boolean"

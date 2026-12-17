@@ -31,7 +31,7 @@ import {
 import type { ApiContext } from "./shared.js";
 import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import { checkInvoiceEcbRate, creationRateCheckInput, ecbRateCheckFields, type EcbRateDeviation } from "../../fx/invoice-rate-check.js";
-import { PURCHASE_INVOICE_PDF_CONFIRM_DOMAIN, planAcceptedDuplicateInvoiceIds } from "../../purchase-invoice-confirm-plan.js";
+import { PURCHASE_INVOICE_PDF_CONFIRM_DOMAIN, issuePurchaseInvoiceConfirmPlan, planConfirmDuplicateBinding, type ConfirmPlanDuplicateBinding } from "../../purchase-invoice-confirm-plan.js";
 import { draftFingerprint } from "../../purchase-invoice-draft-fingerprint.js";
 import { PlanStoreError } from "../../plan-store.js";
 import {
@@ -39,7 +39,7 @@ import {
   purchaseIntakeDuplicateRefusal,
   scanPurchaseIntakeDuplicates,
   withPurchaseInvoiceLock,
-  type PurchaseIntakeDuplicateRefusal,
+  type PlanConfirmDuplicateRefusal,
 } from "../../documents/purchase-invoice-lock.js";
 import { isCompanyVatRegistered, PurchaseVatHistoricalReviewError } from "../../company-vat-status.js";
 import { isStrictDate } from "../../strict-date.js";
@@ -72,8 +72,11 @@ const allowDuplicateInvoiceNumberParam = z.boolean().optional().describe(
   "Explicit acknowledgement that the supplier reuses this invoice number (e.g. across years): an existing live invoice with the same supplier and number becomes a warning instead of a refusal (default false: refuse).",
 );
 
-/** create_purchase_invoice / confirm_purchase_invoice refusal when the intake duplicate scan finds a live duplicate. */
-export type PurchaseInvoiceDuplicateRefusalPayload = PurchaseIntakeDuplicateRefusal & {
+/**
+ * create_purchase_invoice / confirm_purchase_invoice refusal when the intake duplicate scan finds a live duplicate.
+ * A plan-handle confirmation may also refuse `duplicate_acknowledgement_mismatch` and return a fresh `confirm_plan`.
+ */
+export type PurchaseInvoiceDuplicateRefusalPayload = PlanConfirmDuplicateRefusal & {
   mutation_occurred?: false;
   /** Plan-handle confirmation: the kept, unregistered draft. */
   created_invoice_id?: number;
@@ -496,17 +499,21 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       approved_correction: purchaseInvoiceTotalsCorrectionApprovalSchema.optional(),
       pre_registration_vat_deduction_approved: historicalVatReviewParam,
       allow_duplicate_invoice_number: allowDuplicateInvoiceNumberParam.describe("Without plan_handle only: acknowledge a live invoice of the same supplier with the same number (or same gross within 7 days); default false refuses. A plan_handle accepts only the matches its create acknowledged."),
-    }, { ...destructive, title: "Confirm Purchase Invoice" }, async ({ id, plan_handle, recalculate_totals, approved_correction, pre_registration_vat_deduction_approved, allow_duplicate_invoice_number }) => {
+      acknowledged_duplicate_invoice_ids: z.array(z.number().int().positive()).min(1).max(50).optional().describe("With the plan_handle of a duplicate refusal's confirm_plan only, after the owner compared and answered 'not a duplicate': exactly confirm_plan.acknowledged_duplicate_invoice_ids."),
+    }, { ...destructive, title: "Confirm Purchase Invoice" }, async ({ id, plan_handle, recalculate_totals, approved_correction, pre_registration_vat_deduction_approved, allow_duplicate_invoice_number, acknowledged_duplicate_invoice_ids }) => {
       let expectedDraftFingerprint: string | undefined;
-      let planAcceptedDuplicateIds: number[] | undefined;
+      let planDuplicates: ConfirmPlanDuplicateBinding | undefined;
+      if (plan_handle === undefined && acknowledged_duplicate_invoice_ids !== undefined) {
+        return toolError({ category: "duplicate_acknowledgement_mismatch", error: "acknowledged_duplicate_invoice_ids is taken only with the plan_handle a duplicate refusal returned; without plan_handle, allow_duplicate_invoice_number decides.", mutation_occurred: false });
+      }
       if (plan_handle !== undefined) {
         if (!runtimeSafetyContext) return toolError({ category: "runtime_safety_context_required", error: "Confirmation plan runtime unavailable.", mutation_occurred: false });
         try {
           const plan = runtimeSafetyContext.planStore.consume(plan_handle, PURCHASE_INVOICE_PDF_CONFIRM_DOMAIN);
           const args = plan.normalizedArgs;
-          planAcceptedDuplicateIds = planAcceptedDuplicateInvoiceIds(args.accepted_duplicate_invoice_ids);
+          planDuplicates = planConfirmDuplicateBinding(args);
           if (args.invoice_id !== id || typeof args.draft_fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(args.draft_fingerprint)
-            || planAcceptedDuplicateIds === undefined || recalculate_totals === true || approved_correction !== undefined) {
+            || planDuplicates === undefined || recalculate_totals === true || approved_correction !== undefined) {
             return toolError({ category: "confirmation_plan_mismatch", error: "Consumed plan does not authorize this invoice or a totals correction.", mutation_occurred: false });
           }
           expectedDraftFingerprint = args.draft_fingerprint;
@@ -564,9 +571,16 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
       // Non-VAT: the fresh chart for the register proof (GitHub #63).
       const chart = isVatReg ? {} : { accounts: await api.readonly.getAccounts({ fresh: true }) };
       // Plan handle: the same invoice may have been entered elsewhere since the
-      // create scan (Astra B5). Only the matches the approval accepted pass.
-      if (planAcceptedDuplicateIds !== undefined) {
-        const duplicateRefusal = await planConfirmDuplicateRefusal(api, draft, planAcceptedDuplicateIds);
+      // create scan (Astra B5). Only the matches the owner accepted pass; a refusal
+      // returns a fresh handle bound to this verified draft and the matches shown.
+      if (planDuplicates !== undefined) {
+        if (draftFingerprint(draft) !== expectedDraftFingerprint) {
+          return toolError({ category: "draft_changed", error: new PurchaseInvoiceDraftVerificationError("draft_changed").message, mutation_occurred: false, automatic_retry_forbidden: true, created_invoice_id: id });
+        }
+        const duplicateRefusal = await planConfirmDuplicateRefusal(api, draft, planDuplicates, acknowledged_duplicate_invoice_ids, {
+          call: `confirm_purchase_invoice with id ${id}`,
+          mintHandle: binding => issuePurchaseInvoiceConfirmPlan(runtimeSafetyContext!, draft, binding),
+        });
         if (duplicateRefusal) {
           return toolError({ ...duplicateRefusal, mutation_occurred: false, created_invoice_id: id, automatic_retry_forbidden: true } satisfies PurchaseInvoiceDuplicateRefusalPayload);
         }

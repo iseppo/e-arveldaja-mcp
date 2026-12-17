@@ -2,7 +2,7 @@ import { crossCheckSupplierWithRegistry } from "../receipts/registry-supplier-ch
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { planAcceptedDuplicateInvoiceIds } from "../purchase-invoice-confirm-plan.js";
+import { issueConfirmPlan, planConfirmDuplicateBinding } from "../purchase-invoice-confirm-plan.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type CompactReviewItem, type CompactWarning, type OperationOutcome } from "../operation-outcome.js";
 import type { ExecutionPlanInput, PlanData, PlanRecord } from "../plan-store.js";
 import type { ApiContext } from "../tools/crud-tools.js";
@@ -1006,19 +1006,8 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         if (actualDraft.status !== "PROJECT") readbackMismatch.push("status");
         if (readbackMismatch.length === 0) {
           // The matches this approval acknowledged (allow_duplicate_invoice_number); confirm rescans.
-          const confirmArgs = { invoice_id: result.id, draft_fingerprint: draftFingerprint(actualDraft),
-            accepted_duplicate_invoice_ids: [...duplicates.invoiceIds].sort((a, b) => a - b) };
-          confirmPlanHandle = this.runtimeSafetyContext.planStore.issue(ACCOUNTING_DOCUMENT_CONFIRM_DOMAIN, {
-          normalizedArgs: confirmArgs,
-          sourceIdentities: [],
-          liveSnapshot: { invoice_id: result.id },
-          commands: [{ id: "accounting-document-confirm", category: "purchase_invoice_confirm", reviewProjection: confirmArgs }],
-          counts: {},
-          totals: {},
-          exclusions: [],
-          reviews: [],
-          privatePayload: { invoice_id: result.id },
-        });
+          confirmPlanHandle = issueConfirmPlan(this.runtimeSafetyContext, ACCOUNTING_DOCUMENT_CONFIRM_DOMAIN, "accounting-document-confirm",
+            result.id, draftFingerprint(actualDraft), { accepted: duplicates.invoiceIds, acknowledgementRequired: [] });
         }
       } catch {
         // Fail-safe: the invoice already exists; a plan-mint failure degrades to
@@ -1068,9 +1057,9 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     }
 
     const planned = storedPlan.normalizedArgs;
-    const acceptedDuplicateIds = planAcceptedDuplicateInvoiceIds(planned.accepted_duplicate_invoice_ids);
+    const planDuplicates = planConfirmDuplicateBinding(planned);
     if (typeof planned.invoice_id !== "number" || !Number.isSafeInteger(planned.invoice_id) || planned.invoice_id <= 0 || typeof planned.draft_fingerprint !== "string"
-      || acceptedDuplicateIds === undefined) {
+      || planDuplicates === undefined) {
       return fail("plan_drift", "The reviewed confirm plan no longer matches the requested invoice_id.", "never");
     }
     const invoiceId = input.invoiceId ?? planned.invoice_id;
@@ -1112,10 +1101,23 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       return fail("purchase_totals_mismatch", "Check the existing draft's line amounts, VAT and base totals against the document before confirming.", "never");
     }
     // The same invoice may have been entered elsewhere since create (Astra B5):
-    // rescan right before registering; only the matches the approval accepted pass.
-    const duplicateRefusal = await planConfirmDuplicateRefusal(this.api, latest, acceptedDuplicateIds);
+    // rescan right before registering; only the matches the owner accepted pass. A
+    // refusal returns a fresh handle bound to this verified draft and the matches shown.
+    const draftFingerprintReviewed = draftFingerprint(latest);
+    const duplicateRefusal = await planConfirmDuplicateRefusal(this.api, latest, planDuplicates, input.acknowledgedDuplicateInvoiceIds, {
+      call: "process_accounting_document with mode='confirm'",
+      mintHandle: binding => issueConfirmPlan(this.runtimeSafetyContext, ACCOUNTING_DOCUMENT_CONFIRM_DOMAIN, "accounting-document-confirm",
+        invoiceId, draftFingerprintReviewed, binding),
+    });
     if (duplicateRefusal) {
-      return fail(duplicateRefusal.category, `${duplicateRefusal.error}${duplicateRefusal.existing_invoice_ids ? ` (id ${duplicateRefusal.existing_invoice_ids.join(", ")})` : ""}. ${duplicateRefusal.next_action}`, "never");
+      return fail(duplicateRefusal.category, `${duplicateRefusal.error}${duplicateRefusal.existing_invoice_ids ? ` (id ${duplicateRefusal.existing_invoice_ids.join(", ")})` : ""}.`, "never", {
+        duplicateReview: {
+          created_invoice_id: invoiceId,
+          ...(duplicateRefusal.existing_invoice_ids ? { existing_invoice_ids: duplicateRefusal.existing_invoice_ids } : {}),
+          next_action: duplicateRefusal.next_action,
+          ...(duplicateRefusal.confirm_plan ? { confirm_plan: duplicateRefusal.confirm_plan } : {}),
+        },
+      });
     }
     // Register via the same API confirm_purchase_invoice uses (PATCH .../register).
     const result = await this.api.purchaseInvoices.confirm(invoiceId);
