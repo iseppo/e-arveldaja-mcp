@@ -254,3 +254,77 @@ describe("foreign-currency card payment settled on the EUR balance", () => {
     expect(reviewActivity(input).held).toEqual([{ index: 1, reason: "foreign_amount_mismatch" }]);
   });
 });
+
+// Owner run 2026-12-17 (A-S1): the activity list carries no payment reference
+// ("Sent"), so a "palk" salary transfer reached the model unmarked.
+function outgoingTransfer(): ActivityInput {
+  const input = sample();
+  const payment = input.activities[1]!;
+  payment.type = "TRANSFER";
+  payment.resource!.type = "TRANSFER";
+  payment.title = "<strong>Shop</strong>";
+  payment.description = "Sent";
+  payment.verified!.wise_id = "TRANSFER-125";
+  return input;
+}
+
+describe("verified payment reference (A-S1)", () => {
+  it("keeps the verified reference as the row reference, like a CSV Reference", () => {
+    const input = outgoingTransfer();
+    input.activities[1]!.verified!.reference = "palk";
+    const { reviewed, held } = reviewActivity(input);
+    expect(held).toEqual([]);
+    expect(reviewed.rows[1]).toMatchObject({ id: "TRANSFER-125", reference: "palk" });
+  });
+
+  it("leaves the reference empty without a verified one, and never copies the activity description", () => {
+    const { reviewed } = reviewActivity(outgoingTransfer());
+    expect(reviewed.rows[1]!.reference).toBe("");
+  });
+
+  it("binds the reference in the selection digest", () => {
+    const input = outgoingTransfer();
+    const before = reviewActivity(input).reviewed.digest;
+    input.activities[1]!.verified!.reference = "palk";
+    expect(reviewActivity(input).reviewed.digest).not.toBe(before);
+  });
+
+  it.each(["", " palk", "palk ", "pa\u0000lk", "a".repeat(141)])("rejects the malformed reference %j", reference => {
+    const input = outgoingTransfer();
+    input.activities[1]!.verified!.reference = reference;
+    expect(() => reviewActivity(input)).toThrow("Invalid Wise activity selection");
+  });
+
+  it("carries the owner's salary-or-advance answer on an outgoing transfer", () => {
+    const input = outgoingTransfer();
+    input.activities[1]!.verified!.payroll_recipient_purpose = "salary";
+    expect(reviewActivity(input).reviewed.rows[1]).toMatchObject({ reviewedPayrollPurpose: "salary" });
+  });
+
+  it("holds a salary-or-advance answer on a row that is not an outgoing transfer", () => {
+    const input = sample();
+    input.activities[1]!.verified!.payroll_recipient_purpose = "advance_or_other";
+    input.activities[0]!.verified!.payroll_recipient_purpose = "salary";
+    expect(reviewActivity(input).held).toEqual([
+      { index: 0, reason: "payroll_purpose_not_applicable" }, { index: 1, reason: "payroll_purpose_not_applicable" },
+    ]);
+  });
+});
+
+describe("interest and asset-fee activities (A-S6)", () => {
+  // Live shape 2026-12-02: BALANCE_ASSET_FEE / ACCRUAL_CHARGE "Wise Assets Europe fee".
+  it.each([
+    ["BALANCE_ASSET_FEE", "ACCRUAL_CHARGE", "asset_fee_not_supported"],
+    ["BALANCE_INTEREST", "BALANCE_INTEREST", "interest_not_supported"],
+    ["INTERBALANCE", "TRANSFER", "unsupported_activity"],
+  ])("holds %s with a named reason", (type, resourceType, reason) => {
+    const input = sample();
+    const row = input.activities[1]!;
+    row.type = type;
+    row.resource = { type: resourceType, id: "28338574" };
+    row.title = "<strong>Wise Assets Europe fee</strong>";
+    row.primaryAmount = "0.21 EUR";
+    delete row.verified;
+    expect(reviewActivity(input).held).toEqual([{ index: 1, reason }]);
+  });
+});

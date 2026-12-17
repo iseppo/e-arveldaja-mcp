@@ -434,6 +434,36 @@ function activityHold(index: number, reason: string) {
   } as const;
 }
 
+/** The payroll liability account (Võlad töövõtjatele) of the standard chart. */
+const PAYROLL_LIABILITY_ACCOUNT = 2610;
+
+/** A person the company pays salary to: a staff client, or a client on a live
+ * journal posting to the payroll liability 2610 (a payroll journal, or an
+ * earlier bank row confirmed to 2610, whose registration carries the payee). */
+function isPayrollRecipient(clientId: number | undefined, clients: readonly Client[], journals: readonly Journal[]): boolean {
+  if (clientId === undefined) return false;
+  if (clients.some(client => client.id === clientId && client.is_staff === true)) return true;
+  return journals.some(journal => !journal.is_deleted && journal.clients_id === clientId &&
+    (journal.postings ?? []).some(posting => !posting.is_deleted && posting.accounts_id === PAYROLL_LIABILITY_ACCOUNT));
+}
+
+/** A reference-less outgoing transfer to a payroll recipient: salary or advance is the owner's call. */
+function payrollRecipientHold(rows: readonly WiseRow[]) {
+  return {
+    ok: false,
+    failure: {
+      kind: "wise_activity_review_required",
+      detail: `Wise activity index ${rows.map(row => row.rowIndex).join(", ")} (zero-based) requires review for ` +
+        `payroll_recipient_salary_or_advance: an outgoing transfer without a payment reference to a person the company pays salary to ` +
+        `(a staff client, or a client with postings on the payroll liability ${PAYROLL_LIABILITY_ACCOUNT}): ${rows.map(row => row.id).join(", ")}. ` +
+        `The Wise activity list omits payment references. Look each transfer up in Wise (wise_list_activities search by keyword such as "palk", ` +
+        `or the transfer's details) and add the reference it shows as verified.reference; if it has none, ask the owner whether it is salary ` +
+        `(payroll liability ${PAYROLL_LIABILITY_ACCOUNT}) or an advance or other payment, and set verified.payroll_recipient_purpose to ` +
+        `"salary" or "advance_or_other". No drafts were created. Run a fresh preview.`,
+    },
+  } as const;
+}
+
 const activityTagKey = (tx: Transaction) => {
   const tag = lenientWiseTag(tx.description)?.id;
   return tag && wiseActivityConflictKey(tag);
@@ -673,6 +703,9 @@ async function runWiseImport(
           (r.reviewedFx !== undefined && (!r.id.startsWith("CARD_TRANSACTION-") || r.direction !== "OUT" ||
             !/^[A-Z]{3}$/.test(r.reviewedFx.currency) || r.reviewedFx.currency === "EUR" ||
             !/^(?:0|[1-9]\d{0,9})\.\d{2}$/.test(r.reviewedFx.amount) || r.reviewedFx.amount === "0.00")) ||
+          r.reference.length > 140 ||
+          (r.reviewedPayrollPurpose !== undefined && (!["salary", "advance_or_other"].includes(r.reviewedPayrollPurpose) ||
+            !r.id.startsWith("TRANSFER-") || r.direction !== "OUT")) ||
           (r.reviewedNotDuplicateOf !== undefined && (!r.reviewedNotDuplicateOf.length || r.reviewedNotDuplicateOf.length > 20 ||
             r.reviewedNotDuplicateOf.some(id => !isPositiveSafeInteger(id)) ||
             new Set(r.reviewedNotDuplicateOf).size !== r.reviewedNotDuplicateOf.length)) ||
@@ -1131,6 +1164,13 @@ async function runWiseImport(
         clients_id: clientsId, match_type: "confirmed_history", matched_client_name: client.name, matched_client_code: client.code ?? null,
       } : {});
     }
+  }
+
+  if (activity && activityClients) {
+    const payrollRows = eligible.filter(row => row.id.startsWith("TRANSFER-") && row.direction === "OUT" &&
+      !row.reference && !row.reviewedPayrollPurpose &&
+      isPayrollRecipient(clientResolutions.get(row)?.clients_id, activityClients, journalSnapshot));
+    if (payrollRows.length) return payrollRecipientHold(payrollRows);
   }
 
   const paymentRows = eligible.filter(r => sourceDirectionForWiseDirection(r.direction) === "OUT" && bookedAmountForWiseRow(r) > 0);
