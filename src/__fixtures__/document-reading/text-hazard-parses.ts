@@ -53,6 +53,13 @@ export function twoPageParse(page2: PageCoverageCase, page1Lines: string[] = COM
 /** A page that alone carries supplier, number, date and closing totals. */
 export const COMPLETE_INVOICE_LINES = ["Supplier OÜ", "Arve nr AB1234", "Kuupäev 20.03.2026", "Summa km-ta 100,00", "Käibemaks 24,00", "Kokku 124,00 EUR"];
 
+/**
+ * A page whose invoice number, date and totals the reader does not find: for
+ * direct-create tests whose arguments do not model the document (the A-S2
+ * document cross-check then has nothing to compare).
+ */
+export const UNREAD_FIELDS_LINES = ["Supplier OÜ", "Teenus"];
+
 /** The signals each two-page case must raise, on every intake path. */
 export const PAGE_COVERAGE_EXPECTED: Record<PageCoverageCase, ExtractionConfidenceSignals> = {
   ok: {},

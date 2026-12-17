@@ -181,8 +181,9 @@ describe("actual automated purchase writers share one FIFO", () => {
   it.each(["amount", "date", "currency"])("blank-number unrelated %s permits the next actual writer", async (difference) => {
     const w = setup("");
     const first = await w.prepareLegacy(); expect((await first()).ok).toBe(true);
-    const changes: any = difference === "amount" ? { gross_price: 248, vat_price: 48, items: [{ ...HISTORY_DETAIL.items[0], total_net_price: 200 }] }
-      : difference === "date" ? { invoice_date: "2026-04-15", journal_date: "2026-04-15" }
+    // The next writer books another document than the one the parse shows: its values are owner-checked.
+    const changes: any = difference === "amount" ? { gross_price: 248, vat_price: 48, items: [{ ...HISTORY_DETAIL.items[0], total_net_price: 200 }], acknowledged_document_mismatches: ["gross_price", "vat_price"] }
+      : difference === "date" ? { invoice_date: "2026-04-15", journal_date: "2026-04-15", acknowledged_document_mismatches: ["invoice_date"] }
       : { currency: "USD", currency_rate: 1 };
     await w.pdf(w.api, changes)();
     expect(w.create).toHaveBeenCalledTimes(2);

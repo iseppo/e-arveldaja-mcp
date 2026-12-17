@@ -32,7 +32,7 @@ import { ESTONIAN_VAT_METADATA, vatSourceById } from "../estonian-tax-rules.js";
 import { ARIREGISTER_AUTOCOMPLETE_DELETED, ARIREGISTER_AUTOCOMPLETE_TELIA } from "../__fixtures__/ariregister-autocomplete.js";
 import { toolMetadataText } from "../__fixtures__/tool-metadata.js";
 import { textHazardSignals } from "./document-text-hazards.js";
-import { LEADER_CELL_LINES, TEXT_HAZARD_EXPECTED, parseOfLines, textHazardParse, twoPageParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
+import { LEADER_CELL_LINES, TEXT_HAZARD_EXPECTED, UNREAD_FIELDS_LINES, parseOfLines, textHazardParse, twoPageParse, type TextHazardFixture } from "../__fixtures__/document-reading/text-hazard-parses.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 vi.mock("../file-validation.js", async () => ({
@@ -191,7 +191,7 @@ function setupPdfWorkflowTool(
 // create_purchase_invoice_from_pdf parses the upload snapshot for page coverage (#65):
 // by default every page was read; a test overrides this to model a partly read document.
 beforeEach(() => {
-  mockedParseDocument.mockResolvedValue(twoPageParse("ok"));
+  mockedParseDocument.mockResolvedValue(twoPageParse("ok", UNREAD_FIELDS_LINES));
 });
 
 afterEach(() => {
@@ -2566,7 +2566,8 @@ describe("#65: a partly read PDF is a preview warning naming the page", () => {
     mockedResolveFileInput.mockResolvedValue({ path: filePath });
     mockedParseDocument.mockResolvedValue(twoPageParse("ok"));
     const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf");
-    const response = await handler(coverageCreateArgs(filePath));
+    // The document's own number (COMPLETE_INVOICE_LINES): the A-S2 cross-check passes.
+    const response = await handler({ ...coverageCreateArgs(filePath), invoice_number: "AB1234" });
     expect(response.isError).not.toBe(true);
     expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
   });
@@ -2605,5 +2606,135 @@ describe("P2 E2: a value lost under a dot leader is a preview warning", () => {
     expect(payload.llm_fallback.confidence_signals).toContain("text_layer_value_lost");
     expect(payload.extracted.invoice_date).toBeUndefined();
     expect(payload.llm_fallback.confidence_signals).not.toContain("invoice_date_unlabelled");
+  });
+});
+
+describe("A-S2: direct create_purchase_invoice_from_pdf runs the KMD-row and document checks", () => {
+  const createArgs = (filePath: string, overrides: Record<string, unknown> = {}, item: Record<string, unknown> = {}) => ({
+    supplier_client_id: 7,
+    invoice_number: "AB1234",
+    invoice_date: "2026-03-20",
+    journal_date: "2026-03-20",
+    term_days: 14,
+    items: JSON.stringify([{
+      cl_purchase_articles_id: 45, custom_title: "Cloud service", purchase_accounts_id: 5230,
+      total_net_price: 100, vat_rate_dropdown: "0", reversed_vat_id: 1, ...item,
+    }]),
+    vat_price: 0,
+    gross_price: 100,
+    file_path: filePath,
+    source_sha256: sha256Hex(Buffer.from("%PDF-pdf-bytes")),
+    ...overrides,
+  });
+  const run = async (supplier: Record<string, unknown>, overrides: Record<string, unknown> = {}, item: Record<string, unknown> = {}) => {
+    const filePath = createTempInvoiceFile("rc.pdf", "%PDF-pdf-bytes");
+    mockedResolveFileInput.mockResolvedValue({ path: filePath });
+    const tool = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", {
+      clients: { get: vi.fn().mockResolvedValue({ id: 7, name: "Cloud Inc", ...supplier }) },
+    });
+    const response = await tool.handler(createArgs(filePath, overrides, item));
+    return { response, api: tool.api };
+  };
+  const USA = { cl_code_country: "USA" };
+
+  it("refuses a non-EU supplier's reverse charge on KMD row 6 (option 1) before any write, naming option 7", async () => {
+    const { response, api } = await run(USA);
+    expect(response.isError).toBe(true);
+    const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(response.content[0]!.text);
+    expect(payload).toMatchObject({ category: "reverse_charge_row_mismatch", mutation_occurred: false,
+      reverse_charge_mismatches: [{ item: 1, given_reversed_vat_id: 1, suggested_reversed_vat_id: 7 }] });
+    expect(payload.error).toContain("KMD row 7");
+    expect(payload.error).toContain("Nothing was written.");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+  });
+
+  it("creates a non-EU supplier's invoice on option 7", async () => {
+    const { response, api } = await run(USA, {}, { reversed_vat_id: 7 });
+    expect(response.isError).not.toBe(true);
+    expect(api.purchaseInvoices.createAndSetTotals.mock.calls[0]![0].items[0]).toMatchObject({ reversed_vat_id: 7 });
+  });
+
+  it("an owner-confirmed reverse_charge_row_acknowledged keeps option 1", async () => {
+    const { response, api } = await run(USA, { reverse_charge_row_acknowledged: true });
+    expect(response.isError).not.toBe(true);
+    expect(api.purchaseInvoices.createAndSetTotals.mock.calls[0]![0].items[0]).toMatchObject({ reversed_vat_id: 1 });
+  });
+
+  it("an EU supplier stays on option 1; option 7 is refused naming option 1", async () => {
+    const eu = await run({ cl_code_country: "IRL", invoice_vat_no: "IE1234567T" });
+    expect(eu.response.isError).not.toBe(true);
+    expect(eu.api.purchaseInvoices.createAndSetTotals.mock.calls[0]![0].items[0]).toMatchObject({ reversed_vat_id: 1 });
+    // An EU VAT prefix wins over a non-EU stored country.
+    const wrong = await run({ cl_code_country: "USA", invoice_vat_no: "IE1234567T" }, {}, { reversed_vat_id: 7 });
+    expect(parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(wrong.response.content[0]!.text))
+      .toMatchObject({ category: "reverse_charge_row_mismatch", reverse_charge_mismatches: [{ suggested_reversed_vat_id: 1 }] });
+    expect(wrong.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it("an unknown supplier region keeps the given option with a note to verify the KMD row", async () => {
+    const { response, api } = await run({});
+    expect(response.isError).not.toBe(true);
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+    const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfPayload>(response.content[0]!.text);
+    expect(payload.warnings).toEqual(expect.arrayContaining([expect.stringContaining("supplier region is unknown")]));
+  });
+
+  it("a domestic invoice without reverse charge is unaffected", async () => {
+    const { response, api } = await run({ cl_code_country: "EST" }, { vat_price: 24, gross_price: 124 },
+      { reversed_vat_id: undefined, vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 });
+    expect(response.isError).not.toBe(true);
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+  });
+
+  describe("document cross-check on the parse of the uploaded snapshot", () => {
+    const domestic = (overrides: Record<string, unknown> = {}) => run({ cl_code_country: "EST" }, { vat_price: 24, gross_price: 124, ...overrides },
+      { reversed_vat_id: undefined, vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 });
+    beforeEach(() => {
+      // Arve nr AB1234, Kuupäev 20.03.2026, Summa km-ta 100,00, Käibemaks 24,00, Kokku 124,00 EUR.
+      mockedParseDocument.mockResolvedValue(twoPageParse("ok"));
+    });
+
+    it("matching gross, VAT, number and date pass; a one-glyph number difference (I/1) never refuses", async () => {
+      for (const invoice_number of ["AB1234", "ABI234", "AB 1234"]) {
+        const { response, api } = await domestic({ invoice_number });
+        expect(response.isError, invoice_number).not.toBe(true);
+        expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+      }
+    });
+
+    it.each([
+      ["invoice_number", { invoice_number: "XY-999" }],
+      ["invoice_date", { invoice_date: "2026-03-21", journal_date: "2026-03-21" }],
+    ] as const)("refuses a %s the document does not show, before any write", async (field, overrides) => {
+      const { response, api } = await domestic(overrides);
+      expect(response.isError).toBe(true);
+      const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(response.content[0]!.text);
+      expect(payload).toMatchObject({ category: "document_field_mismatch", mutation_occurred: false });
+      expect(payload.document_mismatches!.map(m => m.field)).toEqual([field]);
+      expect(payload.error).toContain(field);
+      expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+      expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+      if (field === "invoice_number") expect(String(payload.document_mismatches![0]!.document)).toContain(UNTRUSTED_OCR_START_PREFIX);
+    });
+
+    it("refuses a gross and VAT the document does not show", async () => {
+      const { response, api } = await domestic({ gross_price: 136.4, vat_price: 36.4 });
+      const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(response.content[0]!.text);
+      expect(payload.document_mismatches).toEqual([
+        { field: "gross_price", given: 136.4, document: 124 },
+        { field: "vat_price", given: 36.4, document: 24 },
+      ]);
+      expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    it("acknowledged_document_mismatches lifts only the named field", async () => {
+      const lifted = await domestic({ invoice_date: "2026-03-21", journal_date: "2026-03-21", acknowledged_document_mismatches: ["invoice_date"] });
+      expect(lifted.response.isError).not.toBe(true);
+      expect(lifted.api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+      const other = await domestic({ invoice_date: "2026-03-21", journal_date: "2026-03-21", acknowledged_document_mismatches: ["gross_price"] });
+      expect(other.response.isError).toBe(true);
+      expect(other.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    });
   });
 });
