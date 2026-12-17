@@ -13,7 +13,8 @@ import { echoableSourcePath, type FileInputSource } from "../file-input-snapshot
 import { LHV_PROVISIONAL_ROW_ID_PATTERN, LHV_PROVISIONAL_ROW_IDS_MAX, type LhvStatementPeriod } from "../lhv/statement-adapter.js";
 import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { readOnly, batch } from "../annotations.js";
-import { remapHiddenGranularWorkflowResult, type RemappedWorkflowEnvelope } from "../workflow-response.js";
+import { remapHiddenGranularWorkflowResult, type ApprovalPreview, type RemappedWorkflowEnvelope, type WorkflowAction } from "../workflow-response.js";
+import { isRecord } from "../record-utils.js";
 import { createCamtOperations } from "../camt/operations.js";
 import { CamtPreflightRejectedError } from "../camt/executor.js";
 import type { CamtSkipInterAccountLegs, CamtStatementMetadata, CamtTransferLegAcknowledgement } from "../camt/types.js";
@@ -48,8 +49,54 @@ export type CamtPlanErrorPayload = {
 /** The full import envelope as process_camt053 forwards it: its workflow names the merged entry points. */
 export type CamtProcessedImportPayload = Omit<CamtImportFullPayload, "workflow"> & { workflow: RemappedWorkflowEnvelope };
 
+/** Where the slim envelope keeps the execute arguments once (A-S5). */
+export const EXECUTE_ARGS_REF = "recommended_next_action.args";
+
+/**
+ * The slim envelope's workflow: an available action or approval card for the
+ * same call as recommended_next_action points at its args instead of repeating them.
+ */
+export type SlimWorkflowEnvelope = Omit<RemappedWorkflowEnvelope, "available_actions" | "approval_previews"> & {
+  available_actions: Array<WorkflowAction | (Omit<WorkflowAction, "args"> & { args_ref: typeof EXECUTE_ARGS_REF })>;
+  approval_previews: Array<ApprovalPreview | (Omit<ApprovalPreview, "execute_args"> & { execute_args_ref: typeof EXECUTE_ARGS_REF })>;
+};
+
 /** The slim (default) import envelope as process_camt053 forwards it. */
-export type CamtProcessedSlimImportPayload = Omit<CamtImportSlimPayload, "workflow"> & { workflow: RemappedWorkflowEnvelope };
+export type CamtProcessedSlimImportPayload = Omit<CamtImportSlimPayload, "workflow"> & { workflow: SlimWorkflowEnvelope };
+
+/**
+ * A-S5 (owner run 2026-12-17): the slim envelope carried the same execute
+ * arguments three times (recommended_next_action, available_actions[0],
+ * approval_previews[0].execute_args). Keep them in recommended_next_action;
+ * an available action or approval card for the same tool and arguments gets a
+ * reference instead. detail='full' is left byte-compatible.
+ */
+function withExecuteArgsOnce(result: unknown): unknown {
+  if (!isRecord(result) || result.detail !== "compact" || !isRecord(result.workflow)) return result;
+  const workflow = result.workflow;
+  const recommended = workflow.recommended_next_action;
+  if (!isRecord(recommended) || typeof recommended.tool !== "string" || !isRecord(recommended.args)) return result;
+  const tool = recommended.tool;
+  const argsKey = JSON.stringify(recommended.args);
+  const actions = Array.isArray(workflow.available_actions) ? workflow.available_actions : [];
+  const previews = Array.isArray(workflow.approval_previews) ? workflow.approval_previews : [];
+  return {
+    ...result,
+    workflow: {
+      ...workflow,
+      available_actions: actions.map(action => {
+        if (!isRecord(action) || action.tool !== tool || JSON.stringify(action.args) !== argsKey) return action;
+        const { args: _args, ...rest } = action;
+        return { ...rest, args_ref: EXECUTE_ARGS_REF };
+      }),
+      approval_previews: previews.map(preview => {
+        if (!isRecord(preview) || preview.execute_tool !== tool || JSON.stringify(preview.execute_args) !== argsKey) return preview;
+        const { execute_args: _executeArgs, ...rest } = preview;
+        return { ...rest, execute_args_ref: EXECUTE_ARGS_REF };
+      }),
+    },
+  };
+}
 
 /**
  * The process_camt053 envelope. R is the delegated payload for the invoked mode:
@@ -333,7 +380,7 @@ export function registerCamtImportTools(
         });
       }
 
-      const result = remapHiddenGranularWorkflowResult(inner.payload);
+      const result = withExecuteArgsOnce(remapHiddenGranularWorkflowResult(inner.payload));
       // §7: added after the plan is issued; never on execute or an error.
       if (inner.statement?.source === "lhv_mcp") recordLhvMcpStatementUse(api);
       const tips = selectedMode !== "execute" && !inner.isError && inner.statement !== undefined

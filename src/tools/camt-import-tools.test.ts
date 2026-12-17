@@ -1311,17 +1311,30 @@ describe("camt import tool", () => {
           date_to: "2026-02-28",
         },
       });
+      // A-S5 (owner run 2026-12-17): the execute arguments appear once, in
+      // recommended_next_action.args; the matching available action and
+      // approval card point at them instead of repeating them.
       expect(payload.result.workflow.approval_previews[0]).toMatchObject({
         source_tool: "process_camt053",
         execute_tool: "process_camt053",
-        execute_args: {
-          mode: "execute",
-          file_path: "/tmp/camt.xml",
-          accounts_dimensions_id: 7,
-          date_from: "2026-02-01",
-          date_to: "2026-02-28",
-        },
+        execute_args_ref: "recommended_next_action.args",
       });
+      expect(payload.result.workflow.approval_previews[0]).not.toHaveProperty("execute_args");
+      expect(payload.result.workflow.available_actions[0]).toMatchObject({
+        kind: "approve_tool_call", tool: "process_camt053", args_ref: "recommended_next_action.args",
+      });
+      expect(payload.result.workflow.available_actions[0]).not.toHaveProperty("args");
+      expect(result.content[0]!.text.match(/"mode":"execute"/g)).toHaveLength(1);
+    });
+
+    it("keeps the execute arguments in every place with detail='full' (A-S5)", async () => {
+      mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
+      mockedReadFile.mockResolvedValue(singleEntryXml);
+      const { handler } = setupCamtTool({ toolName: "process_camt053" });
+      const result = await handler({ mode: "dry_run", file_path: "/tmp/camt.xml", accounts_dimensions_id: 7, detail: "full" });
+      const payload = parseToolPayload<ProcessCamt053Payload<CamtProcessedImportPayload>>(result.content[0]!.text);
+      expect(payload.result.workflow.approval_previews[0]!.execute_args).toMatchObject({ mode: "execute", accounts_dimensions_id: 7 });
+      expect(payload.result.workflow.available_actions[0]!.args).toMatchObject({ mode: "execute", accounts_dimensions_id: 7 });
     });
   });
 
