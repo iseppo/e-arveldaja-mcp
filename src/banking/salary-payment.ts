@@ -1,5 +1,5 @@
 import type { Account } from "../types/api.js";
-import { parseDescription, reviewedWisePayrollPurpose } from "../ledger-markers/description-codec.js";
+import { outsideOwnerAnswerSlot, parseDescription, reviewedWiseHead, reviewedWisePayrollPurpose, withoutReviewedMarker } from "../ledger-markers/description-codec.js";
 
 /** Standard-chart payroll liability "Võlad töövõtjatele". */
 export const STANDARD_PAYROLL_LIABILITY_ACCOUNT = 2610;
@@ -23,16 +23,17 @@ function normalizedName(name: string | null | undefined): string {
   return (name ?? "").normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-/** An account the chart does not mark as something other than a liability. */
+/** An active account the chart does not mark as something other than a liability (a disabled account never counts). */
 function maybeLiability(account: Account): boolean {
-  return account.is_valid !== false && (!account.account_type_est || account.account_type_est === "Kohustused");
+  return account.is_valid !== false && account.is_disabled !== true &&
+    (!account.account_type_est || account.account_type_est === "Kohustused");
 }
 
 /**
  * Resolve the payroll liability on the active chart: the active account named
  * "Võlad töövõtjatele" (trimmed, case- and space-normalised); only when no
- * account has that name, the valid standard 2610 whose name and type do not
- * contradict the role.
+ * active account has that name, the valid standard 2610 whose name and type do not
+ * contradict the role. A disabled account (`is_disabled`) is never a candidate.
  */
 export function resolvePayrollLiability(accounts: readonly Account[]): PayrollLiabilityResolution {
   const named = accounts.filter(a => maybeLiability(a) && normalizedName(a.name_est) === PAYROLL_LIABILITY_NAME)
@@ -42,6 +43,11 @@ export function resolvePayrollLiability(accounts: readonly Account[]): PayrollLi
   const standard = accounts.find(a => a.id === STANDARD_PAYROLL_LIABILITY_ACCOUNT);
   return standard && maybeLiability(standard) && (!normalizedName(standard.name_est) || PAYROLL_ROLE_NAME.test(standard.name_est))
     ? { kind: "resolved", account: STANDARD_PAYROLL_LIABILITY_ACCOUNT } : { kind: "none" };
+}
+
+/** Every account the resolution names: the resolved one, or all ambiguous candidates. */
+export function payrollLiabilityCandidates(resolution: PayrollLiabilityResolution): readonly number[] {
+  return resolution.kind === "resolved" ? [resolution.account] : resolution.kind === "ambiguous" ? resolution.accounts : [];
 }
 
 /** The payroll liability account number, or undefined when the chart does not name exactly one. */
@@ -60,11 +66,20 @@ export function isPayrollLiabilityAccount(resolution: PayrollLiabilityResolution
   return resolution.kind === "ambiguous" && resolution.accounts.some(account => accountNumber === String(account));
 }
 
-/** The bank-row fields salary evidence is read from. The counterparty name is never read. */
+/** Whether a text names payroll (`PAYROLL_TEXT`, Estonian and English). */
+export function hasPayrollWording(text: string | null | undefined): boolean {
+  return PAYROLL_TEXT.test(text ?? "");
+}
+
+/**
+ * The bank-row fields salary evidence is read from. The counterparty name is never evidence: `bank_account_name`
+ * is read only to drop the Wise importer's copy of it from the description narrative (astra r2).
+ */
 export interface SalaryEvidenceSource {
   readonly description?: string | null;
   readonly ref_number?: string | null;
   readonly bank_ref_number?: string | null;
+  readonly bank_account_name?: string | null;
 }
 
 export type SalaryTextField = "description" | "ref_number" | "bank_ref_number";
@@ -79,11 +94,35 @@ export interface SalaryPaymentEvidence {
   readonly explicitSalary: boolean;
 }
 
+/**
+ * The description narrative salary wording is read from. On a Wise row the importer copies the counterparty name
+ * right after the tag (and the owner's reviewed head): that copy is the payee, not a statement about the payment,
+ * so it is dropped (astra r2: a supplier "Palk OÜ" is no salary declaration). Only the name as the importer wrote
+ * it there (the stored `bank_account_name`, owner-reviewed marker removed) is dropped, up to a word boundary; any
+ * other text, a reference woven after it included, stays evidence.
+ */
+function evidenceNarrative(description: string, bankAccountName: string | null | undefined): string {
+  const parts = parseDescription(description);
+  if (!parts.wise) return parts.narrative;
+  const rest = parts.reviewed ? reviewedWiseHead(description)?.rest ?? parts.narrative : parts.narrative;
+  const raw = withoutReviewedMarker(bankAccountName ?? "").trim();
+  // The importer copies the payee name as read (older drafts) or kept out of the answer slot (astra r2).
+  for (const name of new Set([raw, outsideOwnerAnswerSlot(raw)])) {
+    if (name === "") continue;
+    let common = 0;
+    while (common < name.length && common < rest.length && rest[common] === name[common]) common++;
+    // The copy may be cut by the description budget ("Palk O"): drop it only up to a word boundary of the narrative.
+    if (common === 0 || (common < rest.length && !/\s/.test(rest[common]!))) continue;
+    return rest.slice(common).trimStart();
+  }
+  return rest;
+}
+
 /** Pure: which explicit salary evidence the row carries. An `advance_or_other` answer defeats payroll wording. */
 export function salaryPaymentEvidence(row: SalaryEvidenceSource): SalaryPaymentEvidence {
   const ownerAnswer = reviewedWisePayrollPurpose(row.description);
   const texts: Record<SalaryTextField, string | null | undefined> = {
-    description: row.description == null ? undefined : parseDescription(row.description).narrative,
+    description: row.description == null ? undefined : evidenceNarrative(row.description, row.bank_account_name),
     ref_number: row.ref_number,
     bank_ref_number: row.bank_ref_number,
   };

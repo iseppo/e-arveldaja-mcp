@@ -246,6 +246,33 @@ describe("analyze_unconfirmed_transactions", () => {
       expect(payload.suggestions[0]!.reason).toContain("safe to delete");
     });
 
+    // Astra r2: a salary row is never deleted with delete_transaction, so the duplicate advice names the permitted
+    // exits instead of "safe to delete"; the same row without salary wording keeps the delete advice.
+    it.each([["Palk märts", true], ["Re-imported payment", false]] as const)("duplicate advice for %j (salary %s)", async (text, salary) => {
+      const handler = setupTool({
+        transactions: [camtSigned({
+          id: 3, status: "PROJECT", is_deleted: false, type: "C", amount: 75, date: "2026-03-22", accounts_dimensions_id: 100,
+          cl_currencies_id: "EUR", description: `${text}\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]`,
+          bank_account_name: "Mari Maasikas", bank_account_no: null, bank_ref_number: "REF-XYZ-123",
+        })],
+        bankAccounts: defaultBankAccounts,
+        journals: [{
+          id: 99, effective_date: "2026-03-22", document_number: "REF-XYZ-123", operation_type: "TRANSACTION", is_deleted: false, registered: true,
+          postings: [{ accounts_dimensions_id: 100, type: "C", amount: 75, base_amount: null, is_deleted: false }],
+        }],
+      });
+      const suggestion = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text).suggestions[0]!;
+      expect(suggestion.duplicate_journal_id).toBe(99);
+      if (salary) {
+        expect(suggestion).toMatchObject({ suggested_action: "manual_review", code: "payroll_payment_link_in_e_arveldaja" });
+        expect(suggestion.reason).toContain("cleanup_camt_possible_duplicate");
+        expect(suggestion.reason).not.toContain("safe to delete");
+      } else {
+        expect(suggestion.suggested_action).toBe("reimport_duplicate");
+        expect(suggestion.reason).toContain("safe to delete");
+      }
+    });
+
     it("does NOT promote to reimport_duplicate when the matching journal is a PURCHASE_INVOICE (document_number is the invoice number, not a bank ref)", async () => {
       // Regression guard: bank_ref_number "123" must not be treated as identical
       // to a purchase-invoice journal whose document_number happens to be "123".
@@ -1322,10 +1349,15 @@ describe("analyze_unconfirmed_transactions payroll remainder (owner run 2026-12-
       ? { code: "payroll_payment_link_in_e_arveldaja" } : { suggested_action: "manual_review", reason: "No automatic match found" });
   });
 
-  it("keeps the plain manual review when nothing is open on the payroll liability", async () => {
-    const handler = setupTool({ transactions: [wiseRow], journals: [], accounts, bankAccounts: defaultBankAccounts });
+  // Astra r2: explicit salary wording routes to the payroll calculation even when nothing is open on the liability
+  // (the calculation may not be booked yet); a row without the wording keeps the plain manual review.
+  it("routes salary wording to the payroll calculation when nothing is open; a plain row keeps the manual review", async () => {
+    const plainRow = { ...wiseRow, id: 14000012, description: "WISE:TRANSFER-2552083978 Ülekanne [source_direction=OUT]" };
+    const handler = setupTool({ transactions: [wiseRow, plainRow], journals: [], accounts, bankAccounts: defaultBankAccounts });
     const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
-    expect(payload.suggestions.find(s => s.transaction_id === 14000011)).toMatchObject({ suggested_action: "manual_review", reason: "No automatic match found" });
+    const salary = payload.suggestions.find(s => s.transaction_id === 14000011)!;
+    expect(salary).toMatchObject({ suggested_action: "manual_review", code: "payroll_payment_link_in_e_arveldaja", payroll_guidance: { basis: "payroll_text" } });
+    expect(payload.suggestions.find(s => s.transaction_id === 14000012)).toMatchObject({ suggested_action: "manual_review", reason: "No automatic match found" });
   });
 
   // Astra high 2026-12-17 M3 (probe S): €100 open salary of client 77 and Wise draft #5 with the owner's "salary"
@@ -1360,6 +1392,18 @@ describe("analyze_unconfirmed_transactions payroll remainder (owner run 2026-12-
       expect(suggestion!.match_confidence).toBeUndefined();
       expect(suggestion!.reason).toContain("Personal → Väljamaksete arvestus");
       expect(suggestion!.reason).toContain("open purchase invoice 20");
+    });
+
+    // Astra r2: the owner's answer still routes to payroll review when no accrual is open (the calculation may be
+    // booked later), never to confirm_invoice against the same person's open invoice.
+    it("routes the salary answer to payroll review before the invoice even with nothing open on the liability", async () => {
+      const handler = setupTool({ transactions: [salary], journals: [], accounts, bankAccounts: defaultBankAccounts, purchases: [invoice20] });
+      const [suggestion] = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text).suggestions;
+      expect(suggestion).toMatchObject({
+        transaction_id: 5, suggested_action: "manual_review", code: "payroll_payment_link_in_e_arveldaja",
+        payroll_guidance: { basis: "payroll_text" }, candidate_invoices: [{ related_id: 20 }],
+      });
+      expect(suggestion!.distribution).toBeUndefined();
     });
 
     it("without an invoice the salary row gets the same payroll review and no candidate list", async () => {

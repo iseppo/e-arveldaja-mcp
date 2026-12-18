@@ -266,7 +266,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     if (titleError) return titleError;
     const postings = parsePostings(params.postings, params.cl_currencies_id);
     const [accounts, accountDimensions] = await Promise.all([
-      api.readonly.getAccounts(),
+      api.readonly.getAccounts({ fresh: true }),
       api.readonly.getAccountDimensions(),
     ]);
     const postingErrors = validatePostingDimensions(postings, accounts, accountDimensions);
@@ -572,12 +572,13 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       // as create_journal, evaluated on the merged draft. A title-only edit is not.
       const guarded = !isConfirmed && ["postings", "effective_date", "cl_currencies_id", "currency_rate", "clients_id", "subclients_id"]
         .some(field => parsed[field] !== undefined);
-      const accounts = guarded ? await api.readonly.getAccounts() : undefined;
+      const accounts = guarded ? await api.readonly.getAccounts({ fresh: true }) : undefined;
       const mergedPostings = livePostings((parsed.postings as Posting[] | undefined) ?? current.postings);
       const mergedCurrency = (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id;
       // B5: the merged draft meets the create_journal salary-payment check when its postings or text change.
       if (!isConfirmed && (guarded || parsed.title !== undefined || parsed.document_number !== undefined)) {
-        const salary = await salaryJournalCheck(api, accounts ?? await api.readonly.getAccounts(), {
+        const chart = accounts ?? await api.readonly.getAccounts({ fresh: true });
+        const salary = await salaryJournalCheck(api, chart, {
           id,
           title: (parsed.title as string | null | undefined) ?? current.title,
           document_number: (parsed.document_number as string | null | undefined) ?? current.document_number,
@@ -585,6 +586,18 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           postings: mergedPostings,
         });
         if (salary.refusal) return toolError(salary.refusal);
+        // Astra r2: an edit that keeps the payout (the merged draft still debits the liability against a bank) cannot
+        // drop the evidence the draft already carries, e.g. by renaming "Palk" to "March payment".
+        if (salary.warnings.length > 0) {
+          const before = await salaryJournalCheck(api, chart, { ...current, id, postings: livePostings(current.postings) });
+          if (before.refusal) {
+            return toolError({
+              ...before.refusal,
+              error: `Journal ${id} debits the payroll liability and credits a bank account, and the draft is a salary payment; ` +
+                "this edit keeps the payout and would only remove the salary evidence. Nothing was written.",
+            });
+          }
+        }
         equityWarnings.push(...salary.warnings);
       }
       // Equity check through the update under the connection's equity lock (Astra rr1 A1).
@@ -657,7 +670,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       // Fresh read under the journal lock: the guard must see the draft as it will be registered.
       api.journals.invalidateListCache();
       const journal = await api.journals.get(id);
-      const accounts = journal.registered === true ? undefined : await api.readonly.getAccounts();
+      const accounts = journal.registered === true ? undefined : await api.readonly.getAccounts({ fresh: true });
       // B5: a salary payment is never registered D payroll liability / C bank.
       const salary = accounts === undefined ? undefined
         : await salaryJournalCheck(api, accounts, { ...journal, id, postings: livePostings(journal.postings) });
@@ -739,7 +752,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             results.push({ id, status: "skipped_already_confirmed", error: "Journal is already registered — nothing to confirm." });
             continue;
           }
-          accounts ??= await api.readonly.getAccounts();
+          accounts ??= await api.readonly.getAccounts({ fresh: true });
           // B5: a salary payment is held like an equity exception; the rest of the batch goes on.
           const salary = await salaryJournalCheck(api, accounts, { ...journal, id, postings: livePostings(journal.postings) });
           if (salary.refusal) {

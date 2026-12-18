@@ -6,7 +6,10 @@ import { createTestRuntimeSafetyContext } from "../../__fixtures__/runtime-safet
 import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
 import { registerJournalTools, type BatchConfirmJournalsPayload } from "./journals.js";
 import { registerTransactionTools } from "./transactions.js";
-import type { HttpClient } from "../../http-client.js";
+import { HttpError, type HttpClient } from "../../http-client.js";
+import { wrapUntrustedOcr } from "../../mcp-json.js";
+import { buildCamtDescriptionWithMetadata } from "../../camt/duplicate-identity.js";
+import { bankReferenceClipped } from "../../bank-transaction-create.js";
 import type { ApiContext } from "./shared.js";
 import type { Account, Journal, Posting, Transaction } from "../../types/api.js";
 
@@ -46,6 +49,8 @@ interface Setup {
   /** Registered payroll accruals (credit on the liability), for the payroll-guidance evidence. */
   ledger?: Journal[];
   drafts?: Journal[];
+  /** An upstream error the register PATCH throws (e.g. the account-binding 409). */
+  registerError?: () => Error | undefined;
 }
 
 interface ToolResult { content: Array<{ text: string }>; isError?: boolean }
@@ -56,6 +61,10 @@ function harness(setup: Setup = {}) {
   const rows = new Map((setup.rows ?? []).map(row => [row.id!, structuredClone(row)]));
   const journalStore = new Map<number, Journal>([...(setup.ledger ?? []), ...(setup.drafts ?? [])].map(j => [j.id!, structuredClone(j)]));
   const writes: string[] = [];
+  const bodies: unknown[] = [];
+  // The chart behind a 10-minute cache: a plain read keeps the cached copy, `fresh` re-reads (as ReferenceDataApi).
+  let chartState = chart;
+  let cachedChart: Account[] | undefined;
   const client = {
     cacheNamespace: "salary-guard-test",
     get: vi.fn(async (path: string) => {
@@ -63,7 +72,15 @@ function harness(setup: Setup = {}) {
       return match ? structuredClone(rows.get(Number(match[1]))) : undefined;
     }),
     post: vi.fn(async (path: string) => { writes.push(`POST ${path}`); return { code: 200, messages: [] }; }),
-    patch: vi.fn(async (path: string) => { writes.push(`PATCH ${path}`); return { code: 200, messages: [] }; }),
+    patch: vi.fn(async (path: string, body?: unknown) => {
+      const refused = /\/register$/.test(path) ? setup.registerError?.() : undefined;
+      if (refused) throw refused;
+      writes.push(`PATCH ${path}`);
+      bodies.push(body);
+      const match = /^\/transactions\/(\d+)$/.exec(path);
+      if (match && body && typeof body === "object") Object.assign(rows.get(Number(match[1]))!, body);
+      return { code: 200, messages: [] };
+    }),
     delete: vi.fn(async (path: string) => { writes.push(`DELETE ${path}`); return { code: 200, messages: [] }; }),
   } as unknown as HttpClient;
   const transactions = new TransactionsApi(client);
@@ -81,14 +98,21 @@ function harness(setup: Setup = {}) {
       journalStore.set(id, { ...structuredClone(body), id, registered: false, is_deleted: false });
       return { code: 200, messages: [], created_object_id: id };
     }),
-    update: vi.fn(async (id: number) => { writes.push(`journal update ${id}`); return { code: 200, messages: [] }; }),
+    update: vi.fn(async (id: number, body: Partial<Journal>) => {
+      writes.push(`journal update ${id}`);
+      Object.assign(journalStore.get(id)!, body);
+      return { code: 200, messages: [] };
+    }),
     confirm: vi.fn(async (id: number) => { writes.push(`journal confirm ${id}`); journalStore.get(id)!.registered = true; return { code: 200, messages: [] }; }),
   };
   const api = {
     transactions,
     journals,
     readonly: {
-      getAccounts: vi.fn(async () => chart),
+      getAccounts: vi.fn(async (options?: { fresh?: boolean }) => {
+        if (cachedChart === undefined || options?.fresh === true) cachedChart = structuredClone(chartState);
+        return cachedChart;
+      }),
       getAccountDimensions: vi.fn(async () => [{ id: BANK_DIM, accounts_id: 1020, is_deleted: false, title_est: "LHV" }]),
       getBankAccounts: vi.fn(async () => [{ id: 1, accounts_dimensions_id: BANK_DIM, account_no: "EE111", iban_code: "EE111" }]),
       getInvoiceInfo: vi.fn(async () => ({ invoice_company_name: "Test OÜ" })),
@@ -104,7 +128,10 @@ function harness(setup: Setup = {}) {
   registerJournalTools(server as never, context, runtime);
   registerTransactionTools(server as never, context, runtime);
   const call = (name: string, args: Record<string, unknown>) => tools.get(name)!(args);
-  return { call, writes, journals: journalStore };
+  return {
+    call, writes, bodies, journals: journalStore, rows, api,
+    setChart: (next: Account[]) => { chartState = next; },
+  };
 }
 
 const payload = (result: ToolResult) => parseToolPayload<Record<string, unknown>>(result.content[0]!.text);
@@ -299,5 +326,182 @@ describe("B5 journals: D payroll liability / C bank", () => {
       { id: 81, status: "confirmed" },
     ]);
     expect(h.writes).toEqual(["journal confirm 81"]);
+  });
+});
+
+// Astra r2 (2026-12-18): the review's payroll-ext probes, at the tool boundary with exact ids and zero forbidden writes.
+describe("astra r2: an edit cannot reopen registration and deletion", () => {
+  it("update_transaction keeps the reviewed head on a narrative edit; registration and deletion stay refused", async () => {
+    const h = harness({ rows: [bankRow(5, SALARY_WISE, { bank_account_name: "Mari Test" })] });
+    const updated = await h.call("update_transaction", { id: 5, data: { description: "Mari Test" } });
+    expect(updated.isError).not.toBe(true);
+    expect(h.bodies).toEqual([{ description: "WISE:TRANSFER-123 [wise_reviewed] palk Mari Test [source_direction=OUT]" }]);
+    expect(payload(await h.call("confirm_transaction", { id: 5, distributions: [{ related_table: "accounts", related_id: 2610, amount: 100 }] })))
+      .toMatchObject({ category: "payroll_payment_link_in_e_arveldaja", salary_evidence: ["wise_owner_answer_salary"] });
+    expect(payload(await h.call("delete_transaction", { id: 5 }))).toMatchObject({ category: "payroll_payment_link_in_e_arveldaja" });
+    expect(h.writes).toEqual(["PATCH /transactions/5"]);
+  });
+
+  it("update_transaction refuses a pasted owner answer token with zero writes", async () => {
+    const h = harness({ rows: [bankRow(5, SALARY_WISE)], ledger: [accrual(2610, 100)] });
+    const pasted = await h.call("update_transaction", { id: 5, data: { description: "[wise_reviewed] [wise_purpose=advance_or_other] palk" } });
+    expect(payload(pasted)).toMatchObject({ category: "owner_answer_marker_conflict" });
+    // A row without a reviewed head cannot gain one either.
+    const plain = harness({ rows: [bankRow(6, SUPPLIER_WISE)] });
+    expect(payload(await plain.call("update_transaction", { id: 6, data: { description: "[wise_reviewed] palk" } })))
+      .toMatchObject({ category: "owner_answer_marker_conflict" });
+    expect(payload(await h.call("delete_transaction", { id: 5 }))).toMatchObject({ category: "payroll_payment_link_in_e_arveldaja" });
+    expect([...h.writes, ...plain.writes]).toEqual([]);
+  });
+
+  it("update_transaction refuses removing the only payroll wording; a neutral correction that keeps it passes", async () => {
+    const h = harness({ rows: [bankRow(5, "Palk märts"), bankRow(6, "Palk märts")] });
+    expect(payload(await h.call("update_transaction", { id: 5, data: { description: "March payment" } })))
+      .toMatchObject({ category: "salary_evidence_would_be_removed" });
+    expect(h.writes).toEqual([]);
+    const kept = await h.call("update_transaction", { id: 6, data: { description: "Palk 03/2026" } });
+    expect(kept.isError).not.toBe(true);
+    expect(h.writes).toEqual(["PATCH /transactions/6"]);
+  });
+
+  it("update_journal refuses a text edit that keeps the payout and drops the salary title; a neutral draft still updates", async () => {
+    const neutral = salaryJournal(2610, { id: 81, title: "Makse" });
+    const h = harness({ drafts: [salaryJournal(), neutral] });
+    expect(payload(await h.call("update_journal", { id: 80, data: { title: "March payment" } })))
+      .toMatchObject({ category: "payroll_payment_link_in_e_arveldaja", journal_id: 80 });
+    expect(payload(await h.call("confirm_journal", { id: 80 }))).toMatchObject({ category: "payroll_payment_link_in_e_arveldaja" });
+    expect(h.writes).toEqual([]);
+    const other = await h.call("update_journal", { id: 81, data: { title: "Makse märts" } });
+    expect(other.isError).not.toBe(true);
+    expect(h.writes).toEqual(["journal update 81"]);
+  });
+});
+
+describe("astra r2: journal linkage, chart state and refusal wording", () => {
+  const camtRow = (narrative: string) => {
+    const description = buildCamtDescriptionWithMetadata(narrative, {
+      date: DATE, amount: 100, currency: "EUR", direction: "DBIT", counterparty_name: "Mari Test", bank_reference: "ABC123", description: narrative,
+    });
+    return bankRow(5, description!, { bank_account_name: "Mari Test", bank_ref_number: null });
+  };
+  const transferDraft = salaryJournal(2610, { title: "Transfer", document_number: "BANK:ABC123", clients_id: 77 });
+
+  it("confirm_journal reads the signed CAMT br= of a row without a native bank reference", async () => {
+    const h = harness({ rows: [camtRow("Palk")], drafts: [transferDraft] });
+    expect(payload(await h.call("confirm_journal", { id: 80 })))
+      .toMatchObject({ category: "payroll_payment_link_in_e_arveldaja", salary_evidence: ["payroll_text"], evidence_transaction_ids: [5] });
+    expect(h.writes).toEqual([]);
+    const ordinary = harness({ rows: [camtRow("Arve 12")], drafts: [transferDraft] });
+    const confirmed = await ordinary.call("confirm_journal", { id: 80 });
+    expect(confirmed.isError).not.toBe(true);
+    expect(ordinary.writes).toEqual(["journal confirm 80"]);
+  });
+
+  it("a disabled account named \"Võlad töövõtjatele\" does not shadow the active 2610", async () => {
+    const chart = [
+      ...STANDARD_CHART.map(a => a.id === 2610 ? { ...a, name_est: "Palgavõlad" } : a),
+      { id: 2625, name_est: "Võlad töövõtjatele", account_type_est: "Kohustused", is_valid: true, is_disabled: true, allows_dimensions: false },
+    ] as Account[];
+    const h = harness({ chart, rows: [bankRow(5, SALARY_WISE)], drafts: [salaryJournal()] });
+    expect(payload(await h.call("confirm_transaction", { id: 5, distributions: [{ related_table: "accounts", related_id: 2610, amount: 100 }] })))
+      .toMatchObject({ account_number: "2610" });
+    expect(payload(await h.call("confirm_journal", { id: 80 }))).toMatchObject({ account_number: "2610" });
+    expect(h.writes).toEqual([]);
+  });
+
+  it("a chart change inside the reference cache still refuses: the write decision reads the chart fresh", async () => {
+    const before = [...STANDARD_CHART.map(a => a.id === 2610 ? { ...a, name_est: "Palgavõlad" } : a),
+      { id: 2625, name_est: "Muud võlad", account_type_est: "Kohustused", is_valid: true, allows_dimensions: false }] as Account[];
+    const h = harness({ chart: before, rows: [bankRow(5, SALARY_WISE)] });
+    await h.api.readonly.getAccounts();
+    h.setChart(before.map(a => a.id === 2610 ? { ...a, name_est: "Muud võlad" } : a.id === 2625 ? { ...a, name_est: "Võlad töövõtjatele" } : a));
+    expect(payload(await h.call("confirm_transaction", { id: 5, distributions: [{ related_table: "accounts", related_id: 2625, amount: 100 }] })))
+      .toMatchObject({ category: "payroll_payment_link_in_e_arveldaja", account_number: "2625" });
+    expect(h.writes).toEqual([]);
+  });
+
+  it("an amount-only refusal keeps the deletion refused but its advice conditional", async () => {
+    const h = harness({ rows: [bankRow(5, "Invoice payment", { clients_id: 88 })], ledger: [accrual()] });
+    const refused = payload(await h.call("delete_transaction", { id: 5 }));
+    expect(refused).toMatchObject({ salary_evidence: ["payroll_guidance"], payroll_guidance_basis: "amount_equals_open_balance" });
+    expect(String(refused.error)).toContain("may be a salary payment");
+    expect(String(refused.next_action)).not.toContain("Märgi makstuks");
+    expect(String(refused.owner_sentence_et)).toMatch(/^Summa kattub maksmata palgaga/);
+    expect(h.writes).toEqual([]);
+    // Explicit evidence keeps the definite wording.
+    const explicit = harness({ rows: [bankRow(6, SALARY_WISE)] });
+    expect(String(payload(await explicit.call("delete_transaction", { id: 6 })).owner_sentence_et)).toMatch(/^See on palgamakse/);
+  });
+});
+
+describe("astra r2: the account-binding 409 recipe", () => {
+  const refusal = (account: number) => () => new HttpError("409", 409, "PATCH", "/transactions/5/register", {
+    upstream_detail: wrapUntrustedOcr(`The account ${account} has not been allowed to be reconciled ([1020])!`),
+  });
+  const confirm = async (h: ReturnType<typeof harness>, distributions: unknown[]) => {
+    try {
+      await h.call("confirm_transaction", { id: 5, distributions });
+      return undefined;
+    } catch (error) {
+      return error as { journal_recipe?: unknown; next_action?: string };
+    }
+  };
+  const chart = [...STANDARD_CHART, { id: 5230, name_est: "Kulud", account_type_est: "Kulud", is_valid: true, allows_dimensions: false }] as Account[];
+
+  it("a salary row refused on another account gets the payroll route, never a journal-and-delete recipe", async () => {
+    const h = harness({ chart, rows: [bankRow(5, SALARY_WISE)], registerError: refusal(5230) });
+    const error = await confirm(h, [{ related_table: "accounts", related_id: 5230, amount: 100 }]);
+    expect(error?.journal_recipe).toBeUndefined();
+    expect(error?.next_action).toContain("Personal → Väljamaksete arvestus");
+    expect(error?.next_action).not.toContain("delete unconfirmed bank row");
+  });
+
+  it("a split or a mismatched account gets no single-account recipe; one full allocation to the refused account does", async () => {
+    const split = harness({ chart, rows: [bankRow(5, SUPPLIER_WISE)], registerError: refusal(5230) });
+    const splitError = await confirm(split, [
+      { related_table: "accounts", related_id: 5230, amount: 20 }, { related_table: "accounts", related_id: 5000, amount: 80 },
+    ]);
+    expect(splitError?.journal_recipe).toBeUndefined();
+    expect(splitError?.next_action).toContain("split");
+    const mismatch = harness({ chart, rows: [bankRow(5, SUPPLIER_WISE)], registerError: refusal(5230) });
+    expect((await confirm(mismatch, [{ related_table: "accounts", related_id: 5000, amount: 100 }]))?.journal_recipe).toBeUndefined();
+    const single = harness({ chart, rows: [bankRow(5, SUPPLIER_WISE)], registerError: refusal(5230) });
+    expect((await confirm(single, [{ related_table: "accounts", related_id: 5230, amount: 100 }]))?.journal_recipe)
+      .toMatchObject({ transaction_id: 5, account_number: "5230" });
+  });
+});
+
+describe("astra r2: the payee copy is not a salary declaration", () => {
+  it("deletes a supplier draft named \"Palk OÜ\" (the importer's payee copy), keeps one whose reference says salary", async () => {
+    const h = harness({ rows: [
+      bankRow(5, "WISE:TRANSFER-124 Palk OÜ [source_direction=OUT]", { bank_account_name: "Palk OÜ", ref_number: "INV-72" }),
+      bankRow(6, "WISE:TRANSFER-125 Palk OÜ [source_direction=OUT]", { bank_account_name: "Palk OÜ", ref_number: "palk 03/2026" }),
+    ] });
+    expect((await h.call("delete_transaction", { id: 5 })).isError).not.toBe(true);
+    expect(payload(await h.call("delete_transaction", { id: 6 }))).toMatchObject({ salary_evidence: ["payroll_text"] });
+    expect(h.writes).toEqual(["DELETE /transactions/5"]);
+  });
+});
+
+describe("astra r2 (B3): a narrative edit keeps the clipped reference's weave", () => {
+  const CLIPPED = "WISE:TRANSFER-123 Long Payee 12345678901234567894 Arve nr XYZ-10 [source_direction=OUT]";
+  const clippedRow = () => bankRow(9001, CLIPPED, { amount: 300, clients_id: 8, ref_number: "12345678901234567894" });
+
+  it("re-weaves the stored continuation into the new description, so the prefix stays marked as cut", async () => {
+    const h = harness({ rows: [clippedRow()] });
+    expect((await h.call("update_transaction", { id: 9001, data: { description: "Machinery lease" } })).isError).not.toBe(true);
+    const stored = h.rows.get(9001)!;
+    expect(stored.description).toBe("WISE:TRANSFER-123 Machinery lease 12345678901234567894 Arve nr XYZ-10 [source_direction=OUT]");
+    expect(bankReferenceClipped(stored)).toBe(true);
+  });
+
+  it("refuses a description that leaves no room for the continuation; a new complete reference needs none", async () => {
+    const h = harness({ rows: [clippedRow(), clippedRow()].map((row, index) => ({ ...row, id: 9001 + index })) });
+    expect(payload(await h.call("update_transaction", { id: 9001, data: { description: "x".repeat(100) } })))
+      .toMatchObject({ category: "reference_weave_would_be_lost" });
+    expect(h.writes).toEqual([]);
+    const replaced = await h.call("update_transaction", { id: 9002, data: { description: "Machinery lease", ref_number: "XYZ-10" } });
+    expect(replaced.isError).not.toBe(true);
+    expect(h.writes).toEqual(["PATCH /transactions/9002"]);
   });
 });

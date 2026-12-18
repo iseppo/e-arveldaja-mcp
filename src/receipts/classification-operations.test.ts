@@ -2421,10 +2421,22 @@ describe("classification operations — ledger context (F6)", () => {
         expect(api.transactions.update).not.toHaveBeenCalled();
       });
 
-      it("near-neighbour: a \"Palk\" row whose history is the cash account keeps its history distribution", async () => {
+      // Astra r2: explicit salary wording is payroll review whatever the history names (an earlier cash booking
+      // does not make a salary payment a cash payment); the same history without the wording still books.
+      it("a \"Palk\" row whose history is the cash account is payroll review; without the wording it keeps its history distribution", async () => {
         const history = kassaHistory([[1010, 391], [1010, 391]]);
-        const { api, operations } = historyOperations({
+        const salary = historyOperations({
           rows: [salaryRow("Palk", 19), ...history.transactions], journals: history.journals, allowWrites: true,
+          accounts: [...KASSA_ACCOUNTS, payroll(2610, true)],
+        });
+        const reviewed = (await analyze(salary.operations)).groups[0]!;
+        expect(reviewed).toMatchObject({ apply_mode: "review_only", payroll_guidance: { basis: "payroll_text", account_number: "2610" } });
+        expect(reviewed.suggested_booking.suggested_distribution).toBeUndefined();
+        await forcedApply(salary.operations, reviewed);
+        expect(salary.api.transactions.confirm).not.toHaveBeenCalled();
+
+        const { api, operations } = historyOperations({
+          rows: [salaryRow("Sularaha", 19), ...history.transactions], journals: history.journals, allowWrites: true,
           accounts: [...KASSA_ACCOUNTS, payroll(2610, true)],
         });
         const group = (await analyze(operations)).groups[0]!;
@@ -2437,6 +2449,38 @@ describe("classification operations — ledger context (F6)", () => {
         if (!executed.ok) throw new Error(executed.error.code);
         expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
         expect(api.transactions.confirm.mock.calls[0]!.slice(0, 2)).toEqual([61, [{ related_table: "accounts", related_id: 1010, related_sub_id: 391, amount: 19 }]]);
+      });
+
+      // Astra r2 (e): the payroll review set is built over every bookable row before the apply branch, so a group
+      // edited to purchase_invoice mode cannot book an invoice (or create a supplier) for a salary payment.
+      it.each([
+        ["history to the payroll liability", "Mari", [[2610, null], [2610, null]] as const],
+        ["salary wording with cash history", "Palk", [[1010, 391], [1010, 391]] as const],
+      ])("purchase_invoice mode: %s is skipped with the payroll review before any supplier or invoice write", async (_label, text, rows) => {
+        const history = kassaHistory(rows.map(([account, dim]) => [account, dim]) as Parameters<typeof kassaHistory>[0]);
+        const { api, operations } = historyOperations({
+          rows: [salaryRow(text), ...history.transactions], journals: history.journals, allowWrites: true,
+          accounts: [...KASSA_ACCOUNTS, payroll(2610, true)],
+        });
+        const group = (await analyze(operations)).groups[0]!;
+        const forced = {
+          ...group, apply_mode: "purchase_invoice" as const, category: "card_purchases" as const,
+          suggested_booking: { ...group.suggested_booking, purchase_article_id: 501, purchase_account_id: 5230, liability_account_id: 2310 },
+        };
+        const classificationsJson = { groups: [forced] };
+        const dry = await operations.applyClassifications({ classificationsJson });
+        if (!dry.ok) throw new Error(dry.error.code);
+        expect(dry.value.results[0]).toMatchObject({
+          status: "skipped", review_reasons: [expect.objectContaining({ code: "payroll_payment_link_in_e_arveldaja", transaction_id: 61 })],
+        });
+        if (dry.value.planHandle !== undefined) {
+          const executed = await operations.applyClassifications({ classificationsJson, execute: true, planHandle: dry.value.planHandle });
+          if (!executed.ok) throw new Error(executed.error.code);
+          expect(executed.value.results[0]!.status).toBe("skipped");
+        }
+        expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+        expect(api.clients.create).not.toHaveBeenCalled();
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
       });
 
       it("near-neighbour: the same person's incoming history in the same counterparty group is not hidden", async () => {
@@ -2462,7 +2506,7 @@ describe("classification operations — ledger context (F6)", () => {
         const vetoed = historyOperations({ rows: [salaryRow(), ...toPayroll.transactions], journals: toPayroll.journals, accounts });
         expect((await analyze(vetoed.operations)).groups[0]).toMatchObject({ apply_mode: "review_only", payroll_guidance: { account_number: "2625" } });
         const toOther = kassaHistory([[2610, null], [2610, null]]);
-        const ordinary = historyOperations({ rows: [salaryRow(), ...toOther.transactions], journals: toOther.journals, accounts });
+        const ordinary = historyOperations({ rows: [salaryRow("Mari"), ...toOther.transactions], journals: toOther.journals, accounts });
         const group = (await analyze(ordinary.operations)).groups[0]!;
         expect(group.apply_mode).toBe("account_distribution");
         expect(group).not.toHaveProperty("payroll_guidance");
@@ -2472,7 +2516,7 @@ describe("classification operations — ledger context (F6)", () => {
         const accounts = [payroll(2625, true), payroll(2610, true, "Muud võlad")];
         const history = kassaHistory([[2610, null], [2610, null]]);
         const { api, operations } = historyOperations({
-          rows: [salaryRow(), ...history.transactions], journals: history.journals, allowWrites: true, accounts,
+          rows: [salaryRow("Mari"), ...history.transactions], journals: history.journals, allowWrites: true, accounts,
         });
         const group = (await analyze(operations)).groups[0]!;
         expect(group.apply_mode).toBe("account_distribution");

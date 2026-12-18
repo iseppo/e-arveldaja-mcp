@@ -626,7 +626,7 @@ export async function evaluateEquityBankDistribution(
  */
 export function createAccountDistributionGuard(api: ApiContext, runtime?: RuntimeSafetyContext): AccountDistributionGuard {
   return async ({ transactionId, transaction, distributions, approval }) => {
-    const accounts = await api.readonly.getAccounts();
+    const accounts = await api.readonly.getAccounts({ fresh: true });
     // B5: a salary payment is never registered to the payroll liability; checked before the equity guards.
     const salary = await salaryBankConfirmCheck(api, accounts, { ...transaction, id: transactionId }, distributions);
     if (salary.refusal) throw new SalaryPaymentRefusedError(salary.refusal);

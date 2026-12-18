@@ -2,7 +2,7 @@ import type { Account, Journal, Transaction } from "../types/api.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { isProjectTransaction } from "../transaction-status.js";
-import { payrollLiabilityAccount, salaryPaymentEvidence } from "./salary-payment.js";
+import { resolvePayrollLiability, salaryPaymentEvidence, STANDARD_PAYROLL_LIABILITY_ACCOUNT } from "./salary-payment.js";
 
 /** Advisory route code (not a hold: nothing is held). */
 export const PAYROLL_REMAINDER_ROUTE_CODE = "payroll_payment_link_in_e_arveldaja" as const;
@@ -18,8 +18,12 @@ export const PAYROLL_REMAINDER_ROUTE_CODE = "payroll_payment_link_in_e_arveldaja
 export interface PayrollRemainderRoute {
   code: typeof PAYROLL_REMAINDER_ROUTE_CODE;
   account_number: string;
-  /** Registered open credit balance of the payroll liability account up to the row's date (EUR). */
-  open_balance_eur: number;
+  /**
+   * Registered open credit balance of the payroll liability account up to the row's date (EUR). Absent when the
+   * balance is unknown (no single resolved liability, or a posting without a verified EUR amount): explicit salary
+   * evidence still gets the route then (astra r2), an amount basis never does.
+   */
+  open_balance_eur?: number;
   /**
    * Why the row was linked to the payroll liability. `payroll_text`: explicit salary evidence (the owner's
    * Wise "salary" answer, or payroll wording in the description or a reference), definite guidance. The
@@ -75,12 +79,13 @@ function rowEurCents(tx: Transaction): number | undefined {
 interface LiabilityMovement { date: string; clientId: number | null; creditCents: number }
 
 /**
- * Payroll guidance keyed by transaction id. A row qualifies when it is a PROJECT row whose direction is not
- * incoming, the payroll liability account has an open registered credit balance at the row's date that
- * covers the row's EUR amount, and either the row carries explicit salary evidence (`salaryPaymentEvidence`:
- * definite guidance) or the amount equals that open balance (account-wide or of the row's client on the
- * journals: conditional guidance). The owner's Wise `advance_or_other` answer offers nothing. A posting
- * without a verified EUR amount makes the balance unknown: no guidance is offered then.
+ * Payroll guidance keyed by transaction id, for PROJECT rows whose direction is not incoming. A row with explicit
+ * salary evidence (`salaryPaymentEvidence`: the owner's Wise "salary" answer or payroll wording) always gets the
+ * definite route (`payroll_text`), also before the payroll accrual is entered or when the chart names no single
+ * liability (astra r2: a salary answer never falls through to invoice or history selection). Otherwise the amount
+ * must equal the registered open credit balance of the resolved payroll liability at the row's date, account-wide
+ * or of the row's client on the journals (conditional guidance). The owner's Wise `advance_or_other` answer offers
+ * nothing. A posting without a verified EUR amount makes the balance unknown: no amount guidance then.
  */
 export function payrollRemainderRoutes(input: {
   transactions: readonly Transaction[];
@@ -91,11 +96,41 @@ export function payrollRemainderRoutes(input: {
   const candidates = input.transactions.filter(tx => typeof tx.id === "number" && isProjectTransaction(tx)
     && bankTransactionDirection(tx) !== "incoming" && rowEurCents(tx) !== undefined);
   if (candidates.length === 0) return routes;
-  const account = payrollLiabilityAccount(input.accounts);
-  if (account === undefined) return routes;
+  const resolution = resolvePayrollLiability(input.accounts);
+  const account = resolution.kind === "resolved" ? resolution.account : undefined;
+  const label = String(account ?? (resolution.kind === "ambiguous" ? resolution.accounts[0]! : STANDARD_PAYROLL_LIABILITY_ACCOUNT));
+  const movements = account === undefined ? undefined : liabilityMovements(input.journals, account);
 
+  for (const tx of candidates) {
+    const evidence = salaryPaymentEvidence(tx);
+    if (evidence.ownerAnswer === "advance_or_other") continue;
+    const amount = rowEurCents(tx)!;
+    const upToDate = movements?.filter(m => m.date <= tx.date);
+    const open = upToDate?.reduce((sum, m) => sum + m.creditCents, 0);
+    if (evidence.explicitSalary) {
+      routes.set(tx.id!, {
+        code: PAYROLL_REMAINDER_ROUTE_CODE, account_number: label, ...(open !== undefined ? { open_balance_eur: open / 100 } : {}),
+        basis: "payroll_text", ...payrollPaymentGuidance(label),
+      });
+      continue;
+    }
+    if (upToDate === undefined || open === undefined || open <= 0 || amount > open) continue;
+    const clientOpen = tx.clients_id != null
+      ? upToDate.filter(m => m.clientId === tx.clients_id).reduce((sum, m) => sum + m.creditCents, 0)
+      : undefined;
+    const basis: PayrollRemainderRoute["basis"] | undefined = amount === open
+      ? "amount_equals_open_balance"
+      : clientOpen === amount ? "amount_equals_client_open_balance" : undefined;
+    if (basis === undefined) continue;
+    routes.set(tx.id!, { code: PAYROLL_REMAINDER_ROUTE_CODE, account_number: label, open_balance_eur: open / 100, basis, ...payrollAmountOnlyGuidance(label) });
+  }
+  return routes;
+}
+
+/** Registered movements of the payroll liability; undefined when a posting has no verified EUR amount. */
+function liabilityMovements(journals: readonly Journal[], account: number): LiabilityMovement[] | undefined {
   const movements: LiabilityMovement[] = [];
-  for (const journal of input.journals) {
+  for (const journal of journals) {
     if (journal.is_deleted || journal.registered !== true) continue;
     let creditCents = 0;
     for (const posting of journal.postings ?? []) {
@@ -104,33 +139,12 @@ export function payrollRemainderRoutes(input: {
       try {
         eur = verifiedPostingEurAmount(posting, journal);
       } catch {
-        return routes;
+        return undefined;
       }
       creditCents += (posting.type === "C" ? 1 : posting.type === "D" ? -1 : NaN) * cents(Math.abs(eur));
     }
-    if (Number.isNaN(creditCents)) return routes;
+    if (Number.isNaN(creditCents)) return undefined;
     if (creditCents !== 0) movements.push({ date: journal.effective_date, clientId: journal.clients_id ?? null, creditCents });
   }
-  if (movements.length === 0) return routes;
-
-  for (const tx of candidates) {
-    const amount = rowEurCents(tx)!;
-    const upToDate = movements.filter(m => m.date <= tx.date);
-    const open = upToDate.reduce((sum, m) => sum + m.creditCents, 0);
-    if (open <= 0 || amount > open) continue;
-    const clientOpen = tx.clients_id != null
-      ? upToDate.filter(m => m.clientId === tx.clients_id).reduce((sum, m) => sum + m.creditCents, 0)
-      : undefined;
-    const evidence = salaryPaymentEvidence(tx);
-    if (evidence.ownerAnswer === "advance_or_other") continue;
-    const basis: PayrollRemainderRoute["basis"] | undefined = evidence.explicitSalary
-      ? "payroll_text"
-      : amount === open
-        ? "amount_equals_open_balance"
-        : clientOpen === amount ? "amount_equals_client_open_balance" : undefined;
-    if (basis === undefined) continue;
-    const guidance = basis === "payroll_text" ? payrollPaymentGuidance(String(account)) : payrollAmountOnlyGuidance(String(account));
-    routes.set(tx.id!, { code: PAYROLL_REMAINDER_ROUTE_CODE, account_number: String(account), open_balance_eur: open / 100, basis, ...guidance });
-  }
-  return routes;
+  return movements;
 }

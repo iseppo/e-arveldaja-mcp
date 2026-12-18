@@ -34,6 +34,7 @@ import {
 import { applyListView, viewParam } from "../../list-views.js";
 import { validateTransactionDistributionDimensions } from "../../account-validation.js";
 import {
+  clippedReferenceText,
   createBankTransaction,
   refNumberCarriesImporterMarker,
   TRANSACTION_DESCRIPTION_MAX_LENGTH,
@@ -46,9 +47,12 @@ import { normalizeCamtDescriptionLineBreaks } from "../../camt/marker-identity.j
 import {
   camtMarkerLine,
   leadingWiseTag,
+  mentionsOwnerAnswerToken,
+  reviewedWiseHead,
   stripImporterMarkerParts,
   wiseDirectionMarker,
 } from "../../ledger-markers/description-codec.js";
+import { salaryPaymentEvidence } from "../../banking/salary-payment.js";
 import {
   annotateDistinctSourceReferences,
   findDuplicateBankPostings,
@@ -122,6 +126,13 @@ export function stripImporterMarkers(
   return stripImporterMarkerParts(text, options);
 }
 
+const OWNER_ANSWER_REFUSAL = {
+  category: "owner_answer_marker_conflict",
+  error: "The new description contains an owner-review token (the reviewed marker, the salary/advance answer tag or a reviewed fx token) that only the reviewed Wise import writes",
+  next_action: "Leave these tokens out of the description: the stored row's own reviewed marker, fx amount and salary/advance answer are kept " +
+    "automatically. A different answer about the payment's purpose is recorded in the e-arveldaja UI, not by editing the text.",
+} as const;
+
 export type TransactionMetadataUpdateResult =
   | { ok: true; payload: Record<string, string | null>; notes: string[] }
   | { ok: false; error: string; category: string; next_action: string };
@@ -134,6 +145,10 @@ export type TransactionMetadataUpdateResult =
  *   markers inside the caller text are machine-owned and dropped;
  * - `ref_number` is canonicalized like createBankTransaction (over-cap value
  *   woven into the description before the trailing marker);
+ * - the owner-written head of a reviewed Wise row (`[wise_reviewed]`, fx, the salary/advance answer) is kept and
+ *   caller text may not carry those tokens (astra r2);
+ * - a clipped reference's weave is kept on a narrative edit while the prefix stays (astra r2, B3);
+ * - an edit may not remove the row's only explicit salary evidence (astra r2);
  * - the result must fit the 150-char description cap (refused, never truncated);
  * - on a CAMT-marked row, a change to any field the signed marker covers is
  *   refused (camt_identity_would_break); bank_ref_number is never sent.
@@ -175,6 +190,8 @@ export function buildTransactionMetadataUpdate(
         next_action: "Leave importer markers (WISE:{id}, [source_direction=…], [e-arveldaja-mcp:camt …]) out of the description; the stored row's own markers are kept automatically.",
       };
     }
+    // Astra r2: the reviewed Wise head is owner-written; caller text can neither drop nor invent it.
+    const storedHead = wisePrefix ? reviewedWiseHead(storedDescription)?.head : undefined;
     const decodedRequested = requested == null ? undefined : normalizeCamtDescriptionLineBreaks(requested);
     const hasCallerMarker = decodedRequested !== undefined && (
       leadingWiseTag(decodedRequested) !== undefined || wiseDirectionMarker(decodedRequested) !== undefined ||
@@ -182,6 +199,12 @@ export function buildTransactionMetadataUpdate(
     );
     if (wisePrefix || wiseDirection || camtMarker || hasCallerMarker) {
       let text = stripImporterMarkers(requested ?? "", { wisePrefix: true }).text;
+      if (wisePrefix) {
+        // The caller may send the stored head back unchanged; anything else naming an owner token is refused.
+        if (storedHead !== undefined && (text === storedHead || text.startsWith(`${storedHead} `))) text = text.slice(storedHead.length).trimStart();
+        if (mentionsOwnerAnswerToken(text) || (storedHead !== undefined && /^fx=/i.test(text))) return { ok: false, ...OWNER_ANSWER_REFUSAL };
+        if (storedHead !== undefined) text = text ? `${storedHead} ${text}` : storedHead;
+      }
       if (wisePrefix) text = text ? `${wisePrefix} ${text}` : wisePrefix;
       if (wiseDirection) text = withWiseSourceDirection(text, wiseDirection).trimStart();
       if (camtMarker) text = text ? `${text}\n${camtMarker}` : camtMarker;
@@ -200,6 +223,25 @@ export function buildTransactionMetadataUpdate(
       const woven = weaveFullRefIntoDescription(base, canonical.full, TRANSACTION_DESCRIPTION_MAX_LENGTH);
       if (woven !== base) payload.description = woven;
     }
+  }
+
+  // Astra r2 (B3): a stored prefix whose weave shows the cut stays marked as cut. A new description is re-woven
+  // with the stored continuation while the reference stays that prefix; a change that cannot keep it is refused.
+  const storedWeave = clippedReferenceText(stored);
+  const finalRef = "ref_number" in payload ? payload.ref_number : stored.ref_number;
+  if (storedWeave !== undefined && typeof payload.description === "string" && payload.description !== storedDescription &&
+    (finalRef ?? "").trim() === (stored.ref_number ?? "").trim()) {
+    const rewoven = weaveFullRefIntoDescription(payload.description, storedWeave, TRANSACTION_DESCRIPTION_MAX_LENGTH);
+    if (clippedReferenceText({ ref_number: finalRef, description: rewoven }) === undefined) {
+      return {
+        ok: false,
+        category: "reference_weave_would_be_lost",
+        error: "The stored payment reference is only the first 20 characters of a longer reference that the description continues; " +
+          "the new description would drop that continuation, so the prefix would look like a complete reference.",
+        next_action: "Shorten the new description so the full reference still fits (it is re-added automatically), or keep the description unchanged.",
+      };
+    }
+    payload.description = rewoven;
   }
 
   // Markers are written only by the importers: the new description, as it
@@ -228,6 +270,27 @@ export function buildTransactionMetadataUpdate(
       error: `Transaction description would be ${finalDescription.length} characters (max ${TRANSACTION_DESCRIPTION_MAX_LENGTH}, including preserved importer markers).`,
       next_action: "Shorten the description text; importer markers are kept and cannot be truncated.",
     };
+  }
+
+  // Astra r2: an edit may not remove the row's only explicit salary evidence (payroll wording in the text or the
+  // reference, or the owner's answer); neutral corrections that keep it pass.
+  const before = salaryPaymentEvidence(stored);
+  if (before.explicitSalary) {
+    const after = salaryPaymentEvidence({
+      description: "description" in payload ? payload.description : stored.description,
+      ref_number: "ref_number" in payload ? payload.ref_number : stored.ref_number,
+      bank_ref_number: stored.bank_ref_number,
+      bank_account_name: "bank_account_name" in payload ? payload.bank_account_name : stored.bank_account_name,
+    });
+    if (!after.explicitSalary) {
+      return {
+        ok: false,
+        category: "salary_evidence_would_be_removed",
+        error: "This bank row says it is a salary payment (the owner's answer or payroll wording); the change would remove that evidence.",
+        next_action: "Keep the salary wording or answer in the description or reference. A salary payment is linked to the payroll calculation in " +
+          "e-arveldaja (Personal → Väljamaksete arvestus); if the row is not salary, correct it in the e-arveldaja UI.",
+      };
+    }
   }
 
   // A CAMT row's dedup identity is its signed marker, whose signature covers
@@ -861,7 +924,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         // B5: a salary payment to the payroll liability is refused before the client write
         // (TransactionsApi.confirm checks it again at registration).
         if (dist?.some(d => d.related_table === "accounts")) {
-          const salary = await salaryBankConfirmCheck(api, await api.readonly.getAccounts(), tx, dist);
+          const salary = await salaryBankConfirmCheck(api, await api.readonly.getAccounts({ fresh: true }), tx, dist);
           if (salary.refusal) return toolError(salary.refusal);
         }
         if (dist?.some(d => d.related_table === "sale_invoices" || d.related_table === "purchase_invoices")) {
@@ -1127,7 +1190,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           const fresh = await api.transactions.get(id).catch(() => undefined);
           if (fresh?.id === id && !fresh.is_deleted && fresh.status === "PROJECT") return toolError({
             category: "transaction_not_confirmed",
-            error: `Transaction ${id} is not confirmed (status PROJECT), so there is nothing to invalidate. Nothing was changed. To remove it, use delete_transaction directly.`,
+            error: `Transaction ${id} is not confirmed (status PROJECT), so there is nothing to invalidate. Nothing was changed. ` +
+              (salaryPaymentEvidence(fresh).explicitSalary
+                ? "It says it is a salary payment, so keep it: the owner links it to the payroll calculation in e-arveldaja (Personal → Väljamaksete " +
+                  "arvestus); a duplicate CAMT row is removed only with cleanup_camt_possible_duplicate, any other correction is made in the e-arveldaja UI."
+                : "To remove it, use delete_transaction directly (a row that may be a salary payment is kept by that tool)."),
           });
           return toolError({
             category: "transaction_journal_unverified",

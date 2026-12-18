@@ -364,6 +364,28 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             // whitespace-only raw values. Still JSON.stringify to escape any hostile
             // characters in CAMT-imported references before LLM surfaces them.
             const safeRef = JSON.stringify((match.document_number ?? "").slice(0, 100));
+            // A row with payroll guidance is never deleted with delete_transaction (B5): keep the duplicate evidence and
+            // name the permitted exits (astra r2).
+            const payroll = payrollRoutes.get(tx.id!);
+            if (payroll) {
+              suggestions.push({
+                transaction_id: tx.id!,
+                date: tx.date,
+                amount: tx.amount,
+                currency: tx.cl_currencies_id,
+                description: tx.description,
+                bank_account_name: tx.bank_account_name,
+                suggested_action: "manual_review",
+                code: "payroll_payment_link_in_e_arveldaja",
+                reason: `Bank reference ${safeRef} is already booked as journal #${match.journal_id} near ${tx.date} in ${bankTitle}, ` +
+                  "but this row may be a salary payment, so delete_transaction keeps it. Check it with the owner: a duplicate CAMT row is removed only with " +
+                  "cleanup_camt_possible_duplicate; any other correction is made in the e-arveldaja UI. " + payroll.next_action,
+                duplicate_journal_id: match.journal_id,
+                duplicate_journal_ids: dupJournalIds,
+                payroll_guidance: payroll,
+              });
+              continue;
+            }
             suggestions.push({
               transaction_id: tx.id!,
               date: tx.date,

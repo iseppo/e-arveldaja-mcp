@@ -116,6 +116,7 @@ export type ExactMatchSkipCode =
   | "fx_difference_review"
   | "currency_unproven"
   | "reference_clipped"
+  | "salary_payment"
   | "transaction_not_pending";
 
 /** `skipped` rows of the exact-match pass, by the code that starts their reason. */
@@ -137,6 +138,9 @@ export const EXACT_MATCH_SKIP_SPECS = {
   // Astra high B3: ref_number is the prefix of a longer reference (owner decision 2026-12-17: individual confirmation).
   reference_clipped: exactMatch("reference_clipped",
     confirmByHand("The bank reference was cut to 20 characters: check the original statement or transfer for the full reference, then confirm the transaction against the right invoice individually.")),
+  // Astra r2 (M3): explicit salary evidence; linked to the payroll calculation in the e-arveldaja UI (no API route).
+  salary_payment: exactMatch("salary_payment",
+    confirmByHand("The row says it is a salary payment: the owner links it to the payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus); only a payment the owner says is not salary is confirmed against its invoice individually.")),
   // executor.ts limitProjectionToTransactions: a requested transaction_ids entry that is not pending.
   transaction_not_pending: exactMatch("transaction_not_pending", {
     kind: "not_a_hold",

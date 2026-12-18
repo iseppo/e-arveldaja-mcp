@@ -687,7 +687,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     }
 
     const refusal = body.some(row => row.related_table === "accounts")
-      ? accountBindingRefusal(error, tx ?? options?.expectedTransaction, equityLock.payrollLiability) : undefined;
+      ? accountBindingRefusal(error, tx ?? options?.expectedTransaction, equityLock.payrollLiability, body) : undefined;
     const rejection = refusal && error instanceof HttpError ? new AccountNotBankBindableError(error, refusal) : error;
     if (clientWrite && baseline) {
       cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));

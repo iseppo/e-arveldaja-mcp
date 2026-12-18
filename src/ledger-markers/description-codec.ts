@@ -571,6 +571,55 @@ export function reviewedWisePayrollPurpose(text: string | null | undefined): "sa
   return first === WISE_PURPOSE_SALARY_WORD ? "salary" : first === WISE_PURPOSE_ADVANCE_OR_OTHER_TAG ? "advance_or_other" : undefined;
 }
 
+/**
+ * Parse view (astra r2). The owner-written head of a reviewed main Wise leg: `[wise_reviewed]`, its fx token and
+ * the payroll answer token when present (as `reviewedWisePayrollPurpose` reads it), joined by single spaces, and
+ * the narrative after it. Undefined without the reviewed marker. Parsing is unchanged; this only names the slot.
+ */
+export function reviewedWiseHead(text: string | null | undefined): { head: string; rest: string } | undefined {
+  const parts = parseDescription(text ?? "");
+  if (!parts.wise || !parts.reviewed) return undefined;
+  const head = [parts.reviewed.raw, ...(parts.reviewedFx ? [parts.reviewedFx.raw] : [])];
+  let rest = parts.narrative;
+  if (reviewedWisePayrollPurpose(text) !== undefined) {
+    const answer = /^\S+/.exec(rest)![0];
+    head.push(answer);
+    rest = rest.slice(answer.length).trimStart();
+  }
+  return { head: head.join(" "), rest };
+}
+
+/** Owner-answer tokens only the reviewed draft path writes: `[wise_reviewed]` and `[wise_purpose=…]`, any case. */
+export function mentionsOwnerAnswerToken(text: string | null | undefined): boolean {
+  return /\[wise_reviewed\]|\[wise_purpose=/i.test(text ?? "");
+}
+
+/**
+ * External text (a Wise name, category or reference) placed into a draft (astra r2): every `[wise_purpose=…]`
+ * token is removed, like `withoutReviewedMarker`, and a leading word that is exactly the owner's salary answer
+ * `palk` is written `Palk` (still payroll wording, never the answer), so only the owner's answer can occupy the
+ * answer slot right after `[wise_reviewed]`.
+ */
+export function withoutOwnerAnswerTokens(text: string): string {
+  const token = /\[wise_purpose=[^\]\s]*\]?/i;
+  let cleaned = text;
+  if (token.test(cleaned)) {
+    while (token.test(cleaned)) cleaned = cleaned.replace(/\[wise_purpose=[^\]\s]*\]?/gi, " ");
+    cleaned = cleaned.replace(/\s+/g, " ").trim();
+  }
+  return cleaned;
+}
+
+/**
+ * External text that may land right after `[wise_reviewed]` (a payee name, a category): owner-answer tokens removed
+ * and a leading `palk` word capitalised, so it can never read as the owner's salary answer (astra r2). Not used for
+ * payment references: there `palk` is the payer's own payroll wording and stays byte-identical.
+ */
+export function outsideOwnerAnswerSlot(text: string): string {
+  const cleaned = withoutOwnerAnswerTokens(text);
+  return cleaned.startsWith(`${WISE_PURPOSE_SALARY_WORD} `) || cleaned === WISE_PURPOSE_SALARY_WORD ? `P${cleaned.slice(1)}` : cleaned;
+}
+
 /** SHIM: the other side of a Wise conversion, `[<amount> <CCY> @ <rate>]` on the tag's line. */
 export function wiseOppositeSide(text: string | null | undefined): { amount: string; currency: string } | undefined {
   const match = /^WISE:\S+[^\n]*?\[(\d+(?:\.\d+)?) ([A-Z]{3}) @ [^\]\n]{1,40}\]/.exec(text ?? "");
@@ -591,6 +640,11 @@ export function wiseSnapshotMarker(text: string | null | undefined): { sourceId:
 /** SHIM: `[e-arveldaja-mcp:camt` or `[source_direction=` anywhere, any case (bank-transaction-create.ts refNumberCarriesImporterMarker). */
 export function mentionsImporterMarker(text: string | null | undefined): boolean {
   return /\[e-arveldaja-mcp:camt|\[source_direction=/i.test(text ?? "");
+}
+
+/** Every `[source_direction=…` / `[e-arveldaja-mcp:camt…` opening (with its token) replaced by a space, any case (one pass). */
+export function withoutImporterMarkerOpenings(text: string): string {
+  return text.replace(/\[(?:source_direction=|e-arveldaja-mcp:camt)[^\]\s]*\]?/gi, " ");
 }
 
 /** SHIM: starts with `WISE:FEE:` (case-sensitive, wise/projection.ts storedWiseKeys). */

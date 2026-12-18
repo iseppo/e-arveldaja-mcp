@@ -3,7 +3,10 @@ import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { isWiseJournalLabel, startsWithWiseTag, unsuffixedMainWiseId, wiseJournalLabel } from "../ledger-markers/description-codec.js";
 import { payrollPaymentGuidance } from "./payroll-remainder-route.js";
-import { isPayrollLiabilityAccount, type PayrollLiabilityResolution } from "./salary-payment.js";
+import {
+  isPayrollLiabilityAccount, salaryPaymentEvidence, STANDARD_PAYROLL_LIABILITY_ACCOUNT, type PayrollLiabilityResolution,
+} from "./salary-payment.js";
+import type { TransactionDistribution } from "../types/api.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, normalizeOptionalReference } from "../camt/duplicate-identity.js";
 
 /**
@@ -55,6 +58,26 @@ export interface RecipeSource {
   readonly trusted_direction?: "incoming" | "outgoing" | "unknown";
 }
 
+/**
+ * A non-Wise bank row's bank reference: the native `bank_ref_number`, else the importer's verified CAMT marker
+ * `br=` (the row stores no native one). A poisoned marker gives none. Shared by the journal recipe and the
+ * salary guard's `BANK:<reference>` journal lookup (astra r2), so both name the same row.
+ */
+export function bankRowReference(tx: RecipeSource): string | undefined {
+  const metadata = extractCamtDescriptionMetadata(tx.description);
+  if (metadata.poisoned) return undefined;
+  const native = normalizeOptionalReference(tx.bank_ref_number ?? undefined);
+  if (native) return native;
+  if (typeof tx.date !== "string") return undefined;
+  // The live API reads every row back as type "C"; a snapshot carries no type.
+  const markerRow = {
+    bank_ref_number: tx.bank_ref_number ?? null, date: tx.date, type: tx.type ?? "C", amount: tx.amount ?? 0,
+    cl_currencies_id: tx.cl_currencies_id ?? "EUR", ref_number: tx.ref_number ?? null, bank_account_no: tx.bank_account_no ?? null,
+    bank_account_name: tx.bank_account_name ?? null, description: tx.description ?? undefined,
+  } as Parameters<typeof isTrustedCamtDescriptionMetadata>[0];
+  return isTrustedCamtDescriptionMetadata(markerRow, metadata) ? normalizeOptionalReference(metadata.bank_ref_number) : undefined;
+}
+
 function bankRowJournalRecipe(tx: RecipeSource, accountNumber: string): BankRowJournalRecipe | undefined {
   // A row without date or bank dimension cannot be rebuilt.
   if (typeof tx.id !== "number" || typeof tx.date !== "string" || typeof tx.accounts_dimensions_id !== "number") return undefined;
@@ -74,16 +97,7 @@ function bankRowJournalRecipe(tx: RecipeSource, accountNumber: string): BankRowJ
     return wiseId === undefined ? undefined
       : { ...base, bank_reference: wiseId, document_number: wiseJournalLabel(wiseId), account_number: accountNumber };
   }
-  const metadata = extractCamtDescriptionMetadata(tx.description);
-  // The live API reads every row back as type "C"; a snapshot carries no type.
-  const markerRow = {
-    bank_ref_number: tx.bank_ref_number ?? null, date: tx.date, type: tx.type ?? "C", amount: tx.amount ?? 0,
-    cl_currencies_id: tx.cl_currencies_id ?? "EUR", ref_number: tx.ref_number ?? null, bank_account_no: tx.bank_account_no ?? null,
-    bank_account_name: tx.bank_account_name ?? null, description: tx.description ?? undefined,
-  } as Parameters<typeof isTrustedCamtDescriptionMetadata>[0];
-  const markerReference = !metadata.poisoned && isTrustedCamtDescriptionMetadata(markerRow, metadata)
-    ? normalizeOptionalReference(metadata.bank_ref_number) : undefined;
-  const bankReference = (metadata.poisoned ? undefined : normalizeOptionalReference(tx.bank_ref_number ?? undefined)) ?? markerReference ?? null;
+  const bankReference = bankRowReference(tx) ?? null;
   return {
     ...base,
     bank_reference: bankReference,
@@ -115,10 +129,14 @@ function recipeNextAction(recipe: BankRowJournalRecipe, lead: string): string {
 /**
  * Only the register endpoint's specific refusal is interpreted; no chart flags are guessed.
  * With the refused row, the refusal carries the journal recipe and leads with it. `payrollLiability` is the
- * chart's payroll liability as resolved before the write (no chart: the standard 2610).
+ * chart's payroll liability as resolved before the write (no chart: the standard 2610). `distributions` is the
+ * attempted register body (astra r2): the recipe is offered only for one `accounts` row to the reported account
+ * covering the whole row; a split or a mismatched account gets no single-account recipe. A row with explicit
+ * salary evidence gets the payroll guidance whatever account was refused.
  */
 export function accountBindingRefusal(
   error: unknown, transaction?: RecipeSource, payrollLiability?: PayrollLiabilityResolution,
+  distributions?: readonly TransactionDistribution[],
 ): AccountBindingRefusal | undefined {
   if (error instanceof AccountNotBankBindableError) {
     return {
@@ -132,21 +150,44 @@ export function accountBindingRefusal(
     unwrapUntrustedOcr(error.upstream_detail).trim(),
   );
   if (!match) return undefined;
+  const account = match[1]!;
   // The payroll liability is never a journal-recipe account: a salary payment booked straight to it leaves the payroll
   // calculation unpaid and the income tax on 2521 (live 2026-12-17). The owner links it to the calculation instead.
-  const payroll = isPayrollLiabilityAccount(payrollLiability, match[1]!);
-  const recipe = transaction && !payroll ? bankRowJournalRecipe(transaction, match[1]!) : undefined;
+  // A row that says it is salary gets the same route whatever account was refused (astra r2).
+  const payroll = isPayrollLiabilityAccount(payrollLiability, account);
+  const salary = transaction !== undefined && salaryPaymentEvidence(transaction).explicitSalary;
+  const liability = payroll ? account
+    : payrollLiability?.kind === "resolved" ? String(payrollLiability.account) : String(STANDARD_PAYROLL_LIABILITY_ACCOUNT);
+  const single = distributions === undefined || singleAllocationOf(distributions, account, transaction);
+  // Known not to be one full allocation to the refused account: a split, another account, or another amount.
+  const split = distributions !== undefined && !single && (distributions.length !== 1 || typeof transaction?.amount === "number"
+    || distributions[0]!.related_table !== "accounts" || String(distributions[0]!.related_id) !== account);
+  const recipe = transaction && !payroll && !salary && single ? bankRowJournalRecipe(transaction, account) : undefined;
   return {
     code: "account_not_bank_bindable",
-    account_number: match[1]!,
-    next_action: payroll
-      ? payrollPaymentGuidance(match[1]!).next_action
+    account_number: account,
+    next_action: payroll || salary
+      ? payrollPaymentGuidance(liability).next_action
       : recipe
-        ? recipeNextAction(recipe, `Account ${match[1]} cannot be used on a bank row in e-arveldaja. Book this row as a journal instead: `)
-        : `Account ${match[1]} cannot be used on a bank row in e-arveldaja — enable it in the chart settings, choose an allowed account, or book a separate journal.`,
+        ? recipeNextAction(recipe, `Account ${account} cannot be used on a bank row in e-arveldaja. Book this row as a journal instead: `)
+        : split
+          ? `Account ${account} cannot be used on a bank row in e-arveldaja — enable it in the chart settings or choose an allowed account, then confirm ` +
+            "again. The refused distribution is a split, names another account or does not cover the whole row, so no single-account journal " +
+            "replaces it: do not delete the bank row on the strength of this refusal."
+          : `Account ${account} cannot be used on a bank row in e-arveldaja — enable it in the chart settings, choose an allowed account, or book a separate journal.`,
     upstream_detail: error.upstream_detail,
     ...(recipe ? { journal_recipe: recipe } : {}),
   };
+}
+
+/** One `accounts` row to the refused account whose amount covers the whole row (to the cent). */
+function singleAllocationOf(distributions: readonly TransactionDistribution[], account: string, transaction: RecipeSource | undefined): boolean {
+  if (distributions.length !== 1) return false;
+  const only = distributions[0]!;
+  if (only.related_table !== "accounts" || String(only.related_id) !== account) return false;
+  const rowAmount = transaction?.amount;
+  return typeof rowAmount === "number" && typeof only.amount === "number"
+    && Math.round(Math.abs(only.amount) * 100) === Math.round(Math.abs(rowAmount) * 100);
 }
 
 export class AccountNotBankBindableError extends HttpError implements AccountBindingRefusal {
