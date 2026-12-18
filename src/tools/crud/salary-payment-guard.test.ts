@@ -10,6 +10,7 @@ import { HttpError, type HttpClient } from "../../http-client.js";
 import { wrapUntrustedOcr } from "../../mcp-json.js";
 import { buildCamtDescriptionWithMetadata } from "../../camt/duplicate-identity.js";
 import { bankReferenceClipped } from "../../bank-transaction-create.js";
+import { salaryPaymentEvidence } from "../../banking/salary-payment.js";
 import type { ApiContext } from "./shared.js";
 import type { Account, Journal, Posting, Transaction } from "../../types/api.js";
 
@@ -503,5 +504,46 @@ describe("astra r2 (B3): a narrative edit keeps the clipped reference's weave", 
     const replaced = await h.call("update_transaction", { id: 9002, data: { description: "Machinery lease", ref_number: "XYZ-10" } });
     expect(replaced.isError).not.toBe(true);
     expect(h.writes).toEqual(["PATCH /transactions/9002"]);
+  });
+});
+
+// Astra final B6: preserving the reviewed Wise head uses description space; a newly supplied over-cap reference that
+// then no longer fits used to be stored as its bare 20-character prefix (a "complete" reference to the invoice matcher,
+// and payroll wording at its end gone). The edit is refused instead.
+describe("astra final (B6): a new over-cap reference must survive in full", () => {
+  const head = (name: string) => `WISE:TRANSFER-123 [wise_reviewed] ${name} [source_direction=OUT]`;
+  const LONG = "Northern European Agricultural Machinery Leasing Company AS";
+
+  it.each([
+    ["an invoice reference", LONG, "Payment under the annual business equipment maintenance contract", "12345678901234567894 Arve nr XYZ-10"],
+    ["salary wording", "Eve Näidis", "Payment under the current employment contract for February 2026", "February 2026 personal payment - salary"],
+  ])("refuses %s that does not fit next to the reviewed head, with no PATCH", async (_label, name, description, ref_number) => {
+    const h = harness({ rows: [bankRow(9001, head(name), { amount: 300, clients_id: 8, bank_account_name: name })] });
+    const result = await h.call("update_transaction", { id: 9001, data: { description, ref_number } });
+    expect(payload(result)).toMatchObject({ category: "reference_weave_would_be_lost" });
+    expect(payload(result).next_action).toContain("Shorten the narrative");
+    expect(h.writes).toEqual([]);
+  });
+
+  it("stores the same reference in full once the narrative leaves room, so the evidence survives", async () => {
+    const h = harness({ rows: [bankRow(9001, head("Eve Näidis"), { amount: 300, clients_id: 8, bank_account_name: "Eve Näidis" })] });
+    const ref_number = "February 2026 personal payment - salary";
+    const result = await h.call("update_transaction", { id: 9001, data: { description: "February contract", ref_number } });
+    expect(result.isError).not.toBe(true);
+    const stored = h.rows.get(9001)!;
+    expect(stored.description).toContain(ref_number);
+    expect(stored.ref_number).toBe(ref_number.slice(0, 20));
+    expect(salaryPaymentEvidence(stored).explicitSalary).toBe(true);
+  });
+
+  it("a reference within the cap, or one the description already carries in full, is unaffected", async () => {
+    const h = harness({ rows: [
+      bankRow(9001, head(LONG), { amount: 300, clients_id: 8, bank_account_name: LONG }),
+      bankRow(9002, head("Eve Näidis"), { amount: 300, clients_id: 8, bank_account_name: "Eve Näidis" }),
+    ] });
+    expect((await h.call("update_transaction", { id: 9001, data: { description: "Payment under the annual business equipment maintenance contract", ref_number: "XYZ-10" } })).isError).not.toBe(true);
+    const long = "12345678901234567894 Arve nr XYZ-10";
+    expect((await h.call("update_transaction", { id: 9002, data: { description: `Machinery ${long}`, ref_number: long } })).isError).not.toBe(true);
+    expect(h.writes).toEqual(["PATCH /transactions/9001", "PATCH /transactions/9002"]);
   });
 });

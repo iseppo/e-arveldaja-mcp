@@ -2483,6 +2483,91 @@ describe("classification operations — ledger context (F6)", () => {
         expect(api.transactions.confirm).not.toHaveBeenCalled();
       });
 
+      // Astra final B3: a saved auto-booking rule matching the person used to suppress explicit salary evidence in
+      // analysis, preview and apply, so a forced purchase group booked AUTO-TX-61 on 5230 and linked the row.
+      describe("B3: a saved rule never outranks explicit salary evidence", () => {
+        async function withRule<T>(body: () => Promise<T>): Promise<T> {
+          const dir = mkdtempSync(join(tmpdir(), "earv-b3-rules-"));
+          const rulesFile = join(dir, "accounting-rules.md");
+          writeFileSync(rulesFile, "# Accounting Rules\n\n## Auto Booking\n| match | purchase_account_id |\n| --- | --- |\n| Mari Maasikas | 5230 |\n", "utf-8");
+          const previous = process.env.EARVELDAJA_RULES_FILE;
+          process.env.EARVELDAJA_RULES_FILE = rulesFile;
+          resetAccountingRulesCache();
+          try {
+            return await body();
+          } finally {
+            if (previous === undefined) delete process.env.EARVELDAJA_RULES_FILE;
+            else process.env.EARVELDAJA_RULES_FILE = previous;
+            resetAccountingRulesCache();
+            rmSync(dir, { recursive: true, force: true });
+          }
+        }
+        const setup = (text: string) => {
+          const history = kassaHistory([[2610, null], [2610, null]]);
+          return historyOperations({
+            rows: [salaryRow(text), ...history.transactions], journals: history.journals, allowWrites: true,
+            clientRows: [{ ...HISTORY_CLIENTS[0]!, is_supplier: true, cl_code_country: "EE" }], purchaseArticles: PURCHASE_ARTICLES,
+            accounts: [...ACCOUNTS, payroll(2610, true)],
+          });
+        };
+        const forcedPurchase = (group: ClassifiedTransactionGroupResult) => ({
+          groups: [{
+            ...group, category: "bank_fees" as const, apply_mode: "purchase_invoice" as const,
+            suggested_booking: { purchase_article_id: 501, purchase_account_id: 5230, reason: "Fee" },
+          }],
+        });
+
+        it.each(["Palk", "Mari"])("description %j: analysis, preview and execute", async text => {
+          await withRule(async () => {
+            const { api, operations } = setup(text);
+            const group = (await analyze(operations)).groups[0]!;
+            const salary = text === "Palk";
+            if (salary) {
+              expect(group).toMatchObject({ apply_mode: "review_only", payroll_guidance: { basis: "payroll_text" } });
+            } else {
+              expect(group.suggested_booking).toMatchObject({ source: "local_rules", purchase_account_id: 5230 });
+              expect(group).not.toHaveProperty("payroll_guidance");
+            }
+            const classificationsJson = forcedPurchase(group);
+            const dry = await operations.applyClassifications({ classificationsJson });
+            if (!dry.ok) throw new Error(dry.error.code);
+            if (salary) {
+              expect(dry.value.results[0]).toMatchObject({
+                status: "skipped", review_reasons: [expect.objectContaining({ code: "payroll_payment_link_in_e_arveldaja", transaction_id: 61 })],
+              });
+            } else {
+              expect(dry.value.results[0]!.status).toBe("dry_run_preview");
+            }
+            const executed = await operations.applyClassifications({ classificationsJson, execute: true, planHandle: dry.value.planHandle });
+            if (!executed.ok) throw new Error(executed.error.code);
+            if (salary) {
+              expect(executed.value.results[0]!.status).toBe("skipped");
+              expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+              expect(api.clients.create).not.toHaveBeenCalled();
+              expect(api.transactions.confirm).not.toHaveBeenCalled();
+            } else {
+              // Ordinary rule behaviour for a non-salary row is unchanged.
+              expect(executed.value.results[0]!.status).toBe("applied");
+              expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+            }
+          });
+        });
+
+        it("account_distribution mode names the payroll review, not the rule skip", async () => {
+          await withRule(async () => {
+            const { api, operations } = setup("Palk");
+            const group = (await analyze(operations)).groups[0]!;
+            const classificationsJson = { groups: [{ ...group, apply_mode: "account_distribution" as const }] };
+            const dry = await operations.applyClassifications({ classificationsJson });
+            if (!dry.ok) throw new Error(dry.error.code);
+            expect(dry.value.results[0]).toMatchObject({
+              status: "skipped", review_reasons: [expect.objectContaining({ code: "payroll_payment_link_in_e_arveldaja", transaction_id: 61 })],
+            });
+            expect(api.transactions.confirm).not.toHaveBeenCalled();
+          });
+        });
+      });
+
       it("near-neighbour: the same person's incoming history in the same counterparty group is not hidden", async () => {
         const salaryHistory = kassaHistory([[2610, null], [2610, null]]);
         const loan = historyRows("Mari Maasikas", "D", [1410, 901], ["2026-05-02", "2026-06-02"], 970);

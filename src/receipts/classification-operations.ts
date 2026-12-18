@@ -1039,15 +1039,15 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         notes.push(`Transaction ${id} is already booked or needs ledger review (${ledgerBlock.code}); skipped — ${ledgerBlock.next_action}.`);
         continue;
       }
-      if (input.ruleDecided.has(id)) {
-        notes.push(`Transaction ${id} skipped — a saved booking rule or the statutory category treatment decides this counterparty, not its booking history; re-classify.`);
-        continue;
-      }
       const payroll = input.payrollReviews.get(id);
       if (payroll) {
         // B4: never confirmed to the payroll liability from history, never replaced by a journal or deleted.
         notes.push(payrollSkipNote(id, payroll));
         reviewReasons.push({ ...payrollReview(payroll), transaction_id: id });
+        continue;
+      }
+      if (input.ruleDecided.has(id)) {
+        notes.push(`Transaction ${id} skipped — a saved booking rule or the statutory category treatment decides this counterparty, not its booking history; re-classify.`);
         continue;
       }
       const distribution = historyDistributions.get(id);
@@ -1290,7 +1290,8 @@ class ClassificationOperationsImpl implements ClassificationOperations {
       // Precedence: statutory category > saved rule > transaction history >
       // supplier-invoice history > keyword. History is review-only, never a rule.
       const fixedBySource = suggestion.source === "category_default" || suggestion.source === "local_rules";
-      const payrollGuidance = !fixedBySource ? payroll : undefined;
+      // Explicit salary evidence outranks a saved rule (astra final B3); history guidance and a statutory category stay as before.
+      const payrollGuidance = !fixedBySource || (suggestion.source === "local_rules" && payroll?.basis === "payroll_text") ? payroll : undefined;
       const unresolvedHistory = history ? undefined : unresolvedGroupHistory(group.transactions.map(historyResultOf));
       const bindingRefusal = history
         ? group.transactions.map(transaction => historyAccountBindingRefusal(history.account_id, transaction, accounts)).find(reason => reason !== undefined)
@@ -1466,6 +1467,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     // a purchase through the other mode). Purchase rows' decisions are bound in the plan as `payroll_check`.
     const payrollReviews = new Map<number, ClassificationPayrollGuidance>();
     const ruleDecided = new Set<number>();
+    const savedRuleDecided = new Set<number>();
     let historyCheck: Record<string, PlanData> | "unavailable" | null = null;
     let payrollCheck: Record<string, PlanData> | "unavailable" | null = null;
     const purchaseRows = rowsOf(groups.filter(group => group.apply_mode === "purchase_invoice" && shouldProcessExpenseAsPurchaseInvoice(group.category)));
@@ -1495,6 +1497,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           });
           const ownerCounterparties = buildOwnerCounterpartySet(clients);
           const purchaseRuleDecided = new Set<number>();
+          const purchaseSavedRule = new Set<number>();
           for (const freshGroup of groupTransactionsByCounterparty(purchaseRows)) {
             const classification = categorizeTransactionGroup({ ...freshGroup, owner_counterparties: ownerCounterparties });
             const { suggestion } = await resolveClassificationSuggestion(
@@ -1502,11 +1505,14 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             );
             if (suggestion.source === "category_default" || suggestion.source === "local_rules") {
               for (const transaction of freshGroup.transactions) purchaseRuleDecided.add(transaction.id!);
+              if (suggestion.source === "local_rules") for (const transaction of freshGroup.transactions) purchaseSavedRule.add(transaction.id!);
             }
           }
           const routes = payrollRemainderRoutes({ transactions: purchaseRows, journals: ledger.journals, accounts });
           for (const transaction of purchaseRows) {
-            const payroll = purchaseRuleDecided.has(transaction.id!) ? undefined
+            // A saved rule outranks history, never explicit salary evidence (astra final B3).
+            const payroll = purchaseRuleDecided.has(transaction.id!)
+              ? purchaseSavedRule.has(transaction.id!) ? historyPayrollGuidance(undefined, transaction, accounts, routes) : undefined
               : historyPayrollGuidance(historyLookup(history, transaction)?.suggestion?.account_id, transaction, accounts, routes);
             if (payroll) payrollReviews.set(transaction.id!, payroll);
             payrollCheck[String(transaction.id)] = payroll ? { payroll_review: payroll.basis, account_number: payroll.account_number } : null;
@@ -1535,6 +1541,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
               );
               if (suggestion.source === "category_default" || suggestion.source === "local_rules") {
                 for (const transaction of freshGroup.transactions) ruleDecided.add(transaction.id!);
+                if (suggestion.source === "local_rules") for (const transaction of freshGroup.transactions) savedRuleDecided.add(transaction.id!);
               }
             }
             const payrollRoutes = payrollRemainderRoutes({ transactions: distributionRows, journals: ledger.journals, accounts });
@@ -1543,7 +1550,8 @@ class ClassificationOperationsImpl implements ClassificationOperations {
                 ? undefined
                 : historyDistributionFor(history, transaction, clients);
               // Explicit salary evidence holds the row even without a derived history distribution (astra r2).
-              const payroll = ruleDecided.has(transaction.id!) ? undefined
+              const payroll = ruleDecided.has(transaction.id!)
+                ? savedRuleDecided.has(transaction.id!) ? historyPayrollGuidance(undefined, transaction, accounts, payrollRoutes) : undefined
                 : historyPayrollGuidance(derived?.account_id, transaction, accounts, payrollRoutes);
               const distribution = payroll ? undefined : derived;
               if (payroll) payrollReviews.set(transaction.id!, payroll);

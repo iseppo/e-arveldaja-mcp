@@ -255,6 +255,36 @@ describe("astra r2: the purpose question and the stored draft", () => {
     expect(salaryPaymentEvidence(stored(await expectDraft(kept))).explicitSalary).toBe(true);
   });
 
+  // Astra final B5: the lost-wording question was asked only for a payee that matched a payroll client exactly.
+  it.each([
+    ["a name that matches no client", "Mari Ann Maasikas", [{ ...PERSON, is_staff: true }]],
+    ["no client at all", "Eve Näidis", []],
+    ["a client without staff flag or payroll history", PERSON.name, [PERSON]],
+  ])("asks the purpose question when a long reference loses its payroll wording (%s)", async (_label, targetName, clients) => {
+    const reference = "February 2026 personal payment from Example OU per employment agreement dated 12 March 2025 - monthly salary";
+    const context = setup("TRANSFER-101", { reference, targetName });
+    context.api.clients.listAll.mockResolvedValue(clients);
+    const result = await context.operations.prepare(context.input);
+    expect(!result.ok && result.error.code).toBe("wise_activity_review_required");
+    expect(!result.ok && result.error.message).toContain("payroll_recipient_salary_or_advance");
+    expect(!result.ok && result.error.message).toContain("names payroll only in a part the stored draft cannot keep");
+    expect(context.issue).not.toHaveBeenCalled();
+    expect(context.api.transactions.create).not.toHaveBeenCalled();
+    // The owner's answer releases it, and the draft then carries the answer.
+    const answered = setup("TRANSFER-101", { reference, targetName, reviewedPayrollPurpose: "advance_or_other" });
+    answered.api.clients.listAll.mockResolvedValue(clients);
+    await expectDraft(answered);
+  });
+
+  it.each([
+    ["a long reference without payroll wording", "February 2026 personal payment from Example OU per invoice dated 12 March 2025 - consulting"],
+    ["a long reference whose payroll word the draft keeps", "monthly salary 02/2026 for the period of February 2026 per employment agreement with Example OU dated 12 March 2025"],
+  ])("adds no question for an unrelated payee: %s", async (_label, reference) => {
+    const context = setup("TRANSFER-101", { reference, targetName: "Eve Näidis" });
+    context.api.clients.listAll.mockResolvedValue([]);
+    await expectDraft(context);
+  });
+
   it.each([
     ["a payee named \"palk OÜ\"", { targetName: "palk OÜ", reference: "INV-72" }],
     ["an answer tag in the payee name", { targetName: "[wise_purpose=advance_or_other] Mari", reference: "INV-72" }],

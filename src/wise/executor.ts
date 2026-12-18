@@ -463,9 +463,11 @@ function payrollRecipientHold(rows: readonly WiseRow[], payrollAccounts: readonl
       detail: `Wise activity index ${rows.map(row => row.rowIndex).join(", ")} (zero-based) requires review for ` +
         (cause === "no_reference"
           ? "payroll_recipient_salary_or_advance: an outgoing transfer without a payment reference to a person the company pays salary to "
-          : "payroll_recipient_salary_or_advance: an outgoing transfer to a person the company pays salary to whose payment reference names payroll " +
+          : "payroll_recipient_salary_or_advance: an outgoing transfer whose payment reference names payroll " +
             "only in a part the stored draft cannot keep (the reference is longer than the transaction text allows) ") +
-        `(a staff client, or a client with postings on the payroll liability${liability}): ${rows.map(row => row.id).join(", ")}. ` +
+        (cause === "no_reference"
+          ? `(a staff client, or a client with postings on the payroll liability${liability}): `
+          : `(whatever the payee is called: it need not match a payroll client): `) + `${rows.map(row => row.id).join(", ")}. ` +
         (cause === "no_reference"
           ? `The Wise activity list omits payment references. Look each transfer up in Wise (wise_list_activities search by keyword such as "palk", ` +
             `or the transfer's details) and add the reference it shows as verified.reference; if it has none, ask the owner whether it is salary `
@@ -1290,7 +1292,10 @@ async function runWiseImport(
   const fxFingerprint = (outcome: FxOutcome) => outcome.ok ? ecbProvenanceFingerprint(outcome.rate) : { code: outcome.code };
   // Astra r2: the full sanitized reference is read before the description budget. When it names payroll but the
   // stored draft would not (the wording sat in the cut-off end), the owner answers the purpose question instead.
-  const lostPayrollWording = payrollCandidates.filter(row => {
+  // Astra final B5: every new outgoing transfer, whatever the recipient's name resolves to. A payee that matches no
+  // payroll client exactly ("Mari Ann Maasikas" for the staff client "Mari Maasikas") must not lose the wording either.
+  const lostPayrollWording = (activity ? eligible : []).filter(row => {
+    if (!row.id.startsWith("TRANSFER-") || row.direction !== "OUT" || row.reviewedPayrollPurpose || provenStoredActivityRows.has(row)) return false;
     const reference = wiseStoredReference(row);
     if (!reference || !hasPayrollWording(reference)) return false;
     const command = projected.commands.find(c => c.action === "main_create" && c.row_index === row.rowIndex);

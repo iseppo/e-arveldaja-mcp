@@ -222,6 +222,18 @@ export function buildTransactionMetadataUpdate(
       const base = "description" in payload ? (payload.description ?? "") : storedDescription;
       const woven = weaveFullRefIntoDescription(base, canonical.full, TRANSACTION_DESCRIPTION_MAX_LENGTH);
       if (woven !== base) payload.description = woven;
+      // Astra final B6: a newly supplied reference that no longer fits next to the preserved head must not be stored
+      // as its bare prefix (it would read as a complete reference, and payroll wording in its end would be lost).
+      else if (!woven.includes(canonical.full)) {
+        return {
+          ok: false,
+          category: "reference_weave_would_be_lost",
+          error: "The new payment reference is longer than 20 characters and does not fit into the description next to the text that is kept " +
+            "(the reviewed Wise head and importer markers), so only its first 20 characters would be stored and the rest, " +
+            "including any payroll wording, would be lost.",
+          next_action: "Shorten the narrative so the full reference fits (it is added to the description automatically), or send a shorter reference.",
+        };
+      }
     }
   }
 
