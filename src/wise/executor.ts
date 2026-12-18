@@ -44,9 +44,9 @@ import { journalBankDirection } from "../bank-transaction-journal-direction.js";
 import { findRegistrationJournal } from "../banking/receipt-ledger-check.js";
 import { reviewedFxOf, wiseActivityConflictKey } from "./activity-identity.js";
 import type { ReviewedActivity } from "./activity.js";
-import { createBankTransaction } from "../bank-transaction-create.js";
+import { createBankTransaction, effectiveBankTransactionFields } from "../bank-transaction-create.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
-import { payrollLiabilityAccount } from "../banking/salary-payment.js";
+import { hasPayrollWording, payrollLiabilityCandidates, resolvePayrollLiability, salaryPaymentEvidence } from "../banking/salary-payment.js";
 import { isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
 import { BookingGuard, companyLedgerLockScope } from "../booking-guard.js";
 import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
@@ -438,28 +438,39 @@ function activityHold(index: number, reason: string) {
 
 /** A person the company pays salary to: a staff client, or a client on a live
  * journal posting to the payroll liability account (a payroll journal, or an
- * earlier bank row confirmed to it, whose registration carries the payee). */
+ * earlier bank row confirmed to it, whose registration carries the payee). With
+ * several accounts named "Võlad töövõtjatele" every candidate counts (astra r2). */
 function isPayrollRecipient(
-  clientId: number | undefined, clients: readonly Client[], journals: readonly Journal[], payrollAccount: number | undefined,
+  clientId: number | undefined, clients: readonly Client[], journals: readonly Journal[], payrollAccounts: readonly number[],
 ): boolean {
   if (clientId === undefined) return false;
   if (clients.some(client => client.id === clientId && client.is_staff === true)) return true;
-  return payrollAccount !== undefined && journals.some(journal => !journal.is_deleted && journal.clients_id === clientId &&
-    (journal.postings ?? []).some(posting => !posting.is_deleted && posting.accounts_id === payrollAccount));
+  return payrollAccounts.length > 0 && journals.some(journal => !journal.is_deleted && journal.clients_id === clientId &&
+    (journal.postings ?? []).some(posting => !posting.is_deleted && payrollAccounts.includes(posting.accounts_id)));
 }
 
-/** A reference-less outgoing transfer to a payroll recipient: salary or advance is the owner's call. */
-function payrollRecipientHold(rows: readonly WiseRow[], payrollAccount: number | undefined) {
+/**
+ * An outgoing transfer to a payroll recipient whose purpose the draft could not show: no payment reference, or one
+ * whose payroll wording the stored row would lose (astra r2: the end of a long reference). Salary or advance is the
+ * owner's call.
+ */
+function payrollRecipientHold(rows: readonly WiseRow[], payrollAccounts: readonly number[], cause: "no_reference" | "reference_cut" = "no_reference") {
+  const liability = payrollAccounts.length === 0 ? "" : " " + payrollAccounts.join("/");
   return {
     ok: false,
     failure: {
       kind: "wise_activity_review_required",
       detail: `Wise activity index ${rows.map(row => row.rowIndex).join(", ")} (zero-based) requires review for ` +
-        `payroll_recipient_salary_or_advance: an outgoing transfer without a payment reference to a person the company pays salary to ` +
-        `(a staff client, or a client with postings on the payroll liability${payrollAccount === undefined ? "" : " " + payrollAccount}): ${rows.map(row => row.id).join(", ")}. ` +
-        `The Wise activity list omits payment references. Look each transfer up in Wise (wise_list_activities search by keyword such as "palk", ` +
-        `or the transfer's details) and add the reference it shows as verified.reference; if it has none, ask the owner whether it is salary ` +
-        `(payroll liability${payrollAccount === undefined ? "" : " " + payrollAccount}) or an advance or other payment, and set verified.payroll_recipient_purpose to ` +
+        (cause === "no_reference"
+          ? "payroll_recipient_salary_or_advance: an outgoing transfer without a payment reference to a person the company pays salary to "
+          : "payroll_recipient_salary_or_advance: an outgoing transfer to a person the company pays salary to whose payment reference names payroll " +
+            "only in a part the stored draft cannot keep (the reference is longer than the transaction text allows) ") +
+        `(a staff client, or a client with postings on the payroll liability${liability}): ${rows.map(row => row.id).join(", ")}. ` +
+        (cause === "no_reference"
+          ? `The Wise activity list omits payment references. Look each transfer up in Wise (wise_list_activities search by keyword such as "palk", ` +
+            `or the transfer's details) and add the reference it shows as verified.reference; if it has none, ask the owner whether it is salary `
+          : "Ask the owner whether it is salary ") +
+        `(payroll liability${liability}) or an advance or other payment, and set verified.payroll_recipient_purpose to ` +
         `"salary" or "advance_or_other". A salary payment is then linked to the payroll calculation in e-arveldaja by the owner (never booked straight to the payroll liability). ` +
         `No drafts were created. Run a fresh preview.`,
     },
@@ -1178,13 +1189,16 @@ async function runWiseImport(
     }
   }
 
+  let payrollCandidates: WiseRow[] = [];
+  let payrollAccounts: readonly number[] = [];
   if (activity && activityClients) {
-    const payrollAccount = payrollLiabilityAccount(await api.readonly.getAccounts());
+    payrollAccounts = payrollLiabilityCandidates(resolvePayrollLiability(await api.readonly.getAccounts()));
+    payrollCandidates = eligible.filter(row => row.id.startsWith("TRANSFER-") && row.direction === "OUT" &&
+      !row.reviewedPayrollPurpose && !provenStoredActivityRows.has(row) &&
+      isPayrollRecipient(clientResolutions.get(row)?.clients_id, activityClients, journalSnapshot, payrollAccounts));
     // The reference as the draft stores it (Astra high N2): one that is only the reviewed marker is no reference.
-    const payrollRows = eligible.filter(row => row.id.startsWith("TRANSFER-") && row.direction === "OUT" &&
-      !wiseStoredReference(row) && !row.reviewedPayrollPurpose && !provenStoredActivityRows.has(row) &&
-      isPayrollRecipient(clientResolutions.get(row)?.clients_id, activityClients, journalSnapshot, payrollAccount));
-    if (payrollRows.length) return payrollRecipientHold(payrollRows, payrollAccount);
+    const payrollRows = payrollCandidates.filter(row => !wiseStoredReference(row));
+    if (payrollRows.length) return payrollRecipientHold(payrollRows, payrollAccounts);
   }
 
   const paymentRows = eligible.filter(r => sourceDirectionForWiseDirection(r.direction) === "OUT" && bookedAmountForWiseRow(r) > 0);
@@ -1274,6 +1288,19 @@ async function runWiseImport(
     projected = projectWiseCommands({ ...finalProjectionInput, fxOutcomes });
   }
   const fxFingerprint = (outcome: FxOutcome) => outcome.ok ? ecbProvenanceFingerprint(outcome.rate) : { code: outcome.code };
+  // Astra r2: the full sanitized reference is read before the description budget. When it names payroll but the
+  // stored draft would not (the wording sat in the cut-off end), the owner answers the purpose question instead.
+  const lostPayrollWording = payrollCandidates.filter(row => {
+    const reference = wiseStoredReference(row);
+    if (!reference || !hasPayrollWording(reference)) return false;
+    const command = projected.commands.find(c => c.action === "main_create" && c.row_index === row.rowIndex);
+    if (command === undefined || command.action !== "main_create") return false;
+    const stored = effectiveBankTransactionFields(command.create_payload);
+    return !salaryPaymentEvidence({
+      description: stored.description, ref_number: stored.ref_number, bank_account_name: command.create_payload.bank_account_name,
+    }).explicitSalary;
+  });
+  if (lostPayrollWording.length) return payrollRecipientHold(lostPayrollWording, payrollAccounts, "reference_cut");
   const commands = projected.commands;
   const created = projected.created;
   const skipped = projected.skipped;

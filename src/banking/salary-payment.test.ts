@@ -42,8 +42,9 @@ describe("salary payment evidence", () => {
   const wise = (narrative: string) => `WISE:TRANSFER-101 [wise_reviewed] ${narrative} [source_direction=OUT]`;
 
   it("reads the owner's Wise answer only from its reserved place", () => {
+    // The answer word is the owner's answer, not narrative wording (astra r2: the narrative starts after the head).
     expect(salaryPaymentEvidence({ description: wise("palk Mari Maasikas") })).toEqual({
-      ownerAnswer: "salary", payrollTextFields: ["description"], explicitSalary: true,
+      ownerAnswer: "salary", payrollTextFields: [], explicitSalary: true,
     });
     expect(salaryPaymentEvidence({ description: wise("[wise_purpose=advance_or_other] Mari Maasikas") })).toEqual({
       ownerAnswer: "advance_or_other", payrollTextFields: [], explicitSalary: false,
@@ -78,5 +79,18 @@ describe("salary payment evidence", () => {
     expect(salaryPaymentEvidence({ description: "Palkmann GmbH" }).explicitSalary).toBe(false);
     // Marker text is not narrative.
     expect(salaryPaymentEvidence({ description: "WISE:TRANSFER-101 Mari [source_direction=OUT]" }).explicitSalary).toBe(false);
+  });
+});
+
+describe("astra r2: the importer's payee copy is not salary wording", () => {
+  it("drops the copied payee name (as read, or kept out of the answer slot) and keeps a reference woven after it", () => {
+    const tagged = (narrative: string) => `WISE:TRANSFER-124 ${narrative} [source_direction=OUT]`;
+    expect(salaryPaymentEvidence({ description: tagged("Palk OÜ"), bank_account_name: "Palk OÜ" }).explicitSalary).toBe(false);
+    expect(salaryPaymentEvidence({ description: tagged("[wise_reviewed] Palk OÜ"), bank_account_name: "palk OÜ" }).explicitSalary).toBe(false);
+    expect(salaryPaymentEvidence({ description: tagged("Palk O"), bank_account_name: "Palk OÜ" }).explicitSalary).toBe(false);
+    expect(salaryPaymentEvidence({ description: tagged("Palk OÜ palk 03/2026"), bank_account_name: "Palk OÜ" }).payrollTextFields).toEqual(["description"]);
+    // Without the payee copy (a CAMT row, or another name) the wording still counts.
+    expect(salaryPaymentEvidence({ description: tagged("Palk OÜ"), bank_account_name: "Mari" }).explicitSalary).toBe(true);
+    expect(salaryPaymentEvidence({ description: "Palk OÜ", bank_account_name: "Palk OÜ" }).explicitSalary).toBe(true);
   });
 });

@@ -1,7 +1,8 @@
 import type { Account, AccountDimension, BankAccount, Journal, Posting, Transaction, TransactionDistribution } from "../types/api.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import { isWiseJournalLabel, unsuffixedMainWiseId, wiseJournalLabel } from "../ledger-markers/description-codec.js";
-import { PAYROLL_REMAINDER_ROUTE_CODE, payrollPaymentGuidance, payrollRemainderRoutes } from "./payroll-remainder-route.js";
+import { PAYROLL_REMAINDER_ROUTE_CODE, payrollAmountOnlyGuidance, payrollPaymentGuidance, payrollRemainderRoutes, type PayrollRemainderRoute } from "./payroll-remainder-route.js";
+import { bankRowReference } from "./account-binding-refusal.js";
 import {
   isPayrollLiabilityAccount, resolvePayrollLiability, salaryPaymentEvidence, STANDARD_PAYROLL_LIABILITY_ACCOUNT,
   type PayrollLiabilityResolution,
@@ -21,7 +22,8 @@ import {
 /** The reads the guard needs (a structural slice of the connection's API context). */
 export interface SalaryGuardApi {
   readonly: {
-    getAccounts(): Promise<Account[]>;
+    /** `fresh`: bypass the 10-minute reference cache; every write decision reads the chart fresh (astra r2). */
+    getAccounts(options?: { fresh?: boolean }): Promise<Account[]>;
     getBankAccounts(): Promise<BankAccount[]>;
     getAccountDimensions(): Promise<AccountDimension[]>;
   };
@@ -52,10 +54,14 @@ export interface SalaryCheckRow {
   readonly unverified_description?: string | null;
   readonly ref_number?: string | null;
   readonly bank_ref_number?: string | null;
+  /** Read only to drop the Wise importer's copy of the payee from the narrative; never evidence itself. */
+  readonly bank_account_name?: string | null;
 }
 
 export interface SalaryRowEvidence {
   readonly basis: readonly SalaryEvidenceBasis[];
+  /** With `payroll_guidance`: the route's basis; an amount basis is a coincidence, so the refusal advice is conditional. */
+  readonly guidanceBasis?: PayrollRemainderRoute["basis"];
   /** Set when the payroll-guidance part could not be checked (a read failed). */
   readonly unavailable?: string;
 }
@@ -96,6 +102,7 @@ export async function bankRowSalaryEvidence(
 ): Promise<SalaryRowEvidence> {
   const text = salaryPaymentEvidence({
     description: row.unverified_description ?? row.description, ref_number: row.ref_number, bank_ref_number: row.bank_ref_number,
+    bank_account_name: row.bank_account_name,
   });
   if (text.ownerAnswer === "advance_or_other") return { basis: [] };
   if (text.explicitSalary) return { basis: [text.ownerAnswer === "salary" ? "wise_owner_answer_salary" : "payroll_text"] };
@@ -111,22 +118,45 @@ export async function bankRowSalaryEvidence(
     id: row.id, status: row.status ?? "PROJECT", is_deleted: row.is_deleted ?? false, date: row.date, amount: row.amount,
     ...(typeof row.base_amount === "number" ? { base_amount: row.base_amount } : {}),
     cl_currencies_id: row.cl_currencies_id ?? "EUR", clients_id: row.clients_id ?? null,
-    description: row.description ?? null, accounts_dimensions_id: 0, type: "C",
+    description: row.description ?? null, bank_account_name: row.bank_account_name ?? null, accounts_dimensions_id: 0, type: "C",
   } satisfies Transaction;
-  return payrollRemainderRoutes({ transactions: [transaction], journals, accounts }).has(row.id)
-    ? { basis: ["payroll_guidance"] } : { basis: [] };
+  const route = payrollRemainderRoutes({ transactions: [transaction], journals, accounts }).get(row.id);
+  return route ? { basis: ["payroll_guidance"], guidanceBasis: route.basis } : { basis: [] };
 }
 
 function refusal(input: {
   account: string; basis: readonly SalaryEvidenceBasis[]; lead: string; transactionId?: number; journalId?: number;
-  evidenceTransactionIds?: readonly number[];
+  evidenceTransactionIds?: readonly number[]; guidanceBasis?: PayrollRemainderRoute["basis"];
 }): Record<string, unknown> {
+  // An amount basis is a coincidence only (astra r2): the refusal stands (owner decision 2026-12-18), its advice is conditional.
+  const amountOnly = input.guidanceBasis !== undefined && input.guidanceBasis !== "payroll_text";
+  if (amountOnly) {
+    const guidance = payrollAmountOnlyGuidance(input.account);
+    return {
+      error: `${input.lead} Nothing was written.`,
+      category: PAYROLL_REMAINDER_ROUTE_CODE,
+      account_number: input.account,
+      salary_evidence: input.basis,
+      payroll_guidance_basis: input.guidanceBasis,
+      ...(input.transactionId !== undefined ? { transaction_id: input.transactionId } : {}),
+      ...(input.journalId !== undefined ? { journal_id: input.journalId } : {}),
+      ...(input.evidenceTransactionIds?.length ? { evidence_transaction_ids: input.evidenceTransactionIds } : {}),
+      mutation_occurred: false,
+      automatic_retry_forbidden: true,
+      owner_sentence_et: guidance.owner_sentence_et,
+      next_action: `Only the amount matches the open payroll liability ${input.account}; nothing in the row says it is a salary payment. ` +
+        "Check the payee and the payroll calculation with the owner first. If it is salary, keep the draft and ask the owner to link it to the " +
+        "payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus). If it is not salary, continue matching the payment as usual " +
+        "(e.g. confirm it against the supplier's invoice); a draft that is wrong is corrected in the e-arveldaja UI. Do not retry this write.",
+    };
+  }
   const guidance = payrollPaymentGuidance(input.account);
   return {
     error: `${input.lead} Nothing was written.`,
     category: PAYROLL_REMAINDER_ROUTE_CODE,
     account_number: input.account,
     salary_evidence: input.basis,
+    ...(input.guidanceBasis ? { payroll_guidance_basis: input.guidanceBasis } : {}),
     ...(input.transactionId !== undefined ? { transaction_id: input.transactionId } : {}),
     ...(input.journalId !== undefined ? { journal_id: input.journalId } : {}),
     ...(input.evidenceTransactionIds?.length ? { evidence_transaction_ids: input.evidenceTransactionIds } : {}),
@@ -169,7 +199,10 @@ export async function salaryBankConfirmCheck(
       warnings: [],
       refusal: refusal({
         account, basis: evidence.basis, ...(typeof row.id === "number" ? { transactionId: row.id } : {}),
-        lead: `Bank row ${row.id ?? "?"} is a salary payment and was not registered to the payroll liability ${account}.`,
+        ...(evidence.guidanceBasis ? { guidanceBasis: evidence.guidanceBasis } : {}),
+        lead: amountBasis(evidence)
+          ? `Bank row ${row.id ?? "?"} was not registered to the payroll liability ${account}: its amount equals the open payroll liability, so it may be a salary payment.`
+          : `Bank row ${row.id ?? "?"} is a salary payment and was not registered to the payroll liability ${account}.`,
       }),
     };
   }
@@ -184,7 +217,7 @@ export async function salaryBankConfirmCheck(
 export async function salaryDeleteCheck(api: SalaryGuardApi, row: SalaryCheckRow): Promise<SalaryCheckResult> {
   let accounts: Account[] | undefined;
   try {
-    const chart = await api.readonly.getAccounts();
+    const chart = await api.readonly.getAccounts({ fresh: true });
     accounts = Array.isArray(chart) ? chart : undefined;
   } catch {
     accounts = undefined;
@@ -196,7 +229,10 @@ export async function salaryDeleteCheck(api: SalaryGuardApi, row: SalaryCheckRow
     warnings: [],
     refusal: refusal({
       account, basis: evidence.basis, ...(typeof row.id === "number" ? { transactionId: row.id } : {}),
-      lead: `Bank row ${row.id ?? "?"} is a salary payment and was not deleted: it stays for linking to the payroll calculation.`,
+      ...(evidence.guidanceBasis ? { guidanceBasis: evidence.guidanceBasis } : {}),
+      lead: amountBasis(evidence)
+        ? `Bank row ${row.id ?? "?"} was not deleted: its amount equals the open payroll liability ${account}, so it may be a salary payment.`
+        : `Bank row ${row.id ?? "?"} is a salary payment and was not deleted: it stays for linking to the payroll calculation.`,
     }),
   };
 }
@@ -214,7 +250,15 @@ function cents(value: number): number {
   return Math.round(value * 100);
 }
 
-/** Live bank rows a `BANK:<bank reference>` or Wise journal-label document number names. */
+/** Payroll guidance whose only basis is the amount. */
+function amountBasis(evidence: SalaryRowEvidence): boolean {
+  return evidence.guidanceBasis !== undefined && evidence.guidanceBasis !== "payroll_text";
+}
+
+/**
+ * Live bank rows a `BANK:<bank reference>` or Wise journal-label document number names. The bank reference is the
+ * native one, else the verified CAMT marker's `br=` (astra r2: the recipe documents that label for such a row).
+ */
 function bankRowsNamedBy(label: string, transactions: readonly Transaction[]): Transaction[] {
   const wiseLabel = isWiseJournalLabel(label);
   return transactions.filter(tx => {
@@ -223,7 +267,7 @@ function bankRowsNamedBy(label: string, transactions: readonly Transaction[]): T
       const wiseId = unsuffixedMainWiseId(tx.description);
       return wiseId !== undefined && wiseJournalLabel(wiseId) === label;
     }
-    const reference = tx.bank_ref_number?.trim();
+    const reference = bankRowReference(tx);
     return !!reference && `BANK:${reference}` === label;
   });
 }
@@ -273,7 +317,13 @@ export async function salaryJournalCheck(
       if (evidence.basis.length > 0) {
         return {
           warnings: [],
-          refusal: refusal({ account, basis: evidence.basis, lead, evidenceTransactionIds: [row.id!], ...(journal.id !== undefined ? { journalId: journal.id } : {}) }),
+          refusal: refusal({
+            account, basis: evidence.basis, evidenceTransactionIds: [row.id!], ...(journal.id !== undefined ? { journalId: journal.id } : {}),
+            ...(evidence.guidanceBasis ? { guidanceBasis: evidence.guidanceBasis } : {}),
+            lead: amountBasis(evidence)
+              ? `${subject} debits the payroll liability ${account} and credits a bank account, and the bank row it names has the amount of the open payroll liability, so it may be a salary payment.`
+              : lead,
+          }),
         };
       }
     }

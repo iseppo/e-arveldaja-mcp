@@ -1117,3 +1117,31 @@ describe("computeExactMatchProjection payment text naming another invoice", () =
     }
   });
 });
+
+// Astra r2 (M3): explicit salary evidence never settles an invoice automatically; an amount-only coincidence still does.
+describe("computeExactMatchProjection: explicit salary evidence", () => {
+  const purchase = (overrides: Partial<PurchaseInvoice> = {}): PurchaseInvoice => ({
+    id: 501, number: "XYZ-9", clients_id: 8, gross_price: 300, base_gross_price: 300, bank_ref_number: "12345678901234567894",
+    payment_status: "NOT_PAID", status: "CONFIRMED", client_name: "Mari Test", cl_currencies_id: "EUR", ...overrides,
+  } as PurchaseInvoice);
+  const salaryRow = (description: string) => tx({
+    id: 5, type: "C", amount: 300, base_amount: 300, clients_id: 8, ref_number: "12345678901234567894", description,
+  });
+
+  it("skips the owner's salary answer before any invoice key is consumed, even at the reference score", () => {
+    const projection = computeExactMatchProjection(
+      [salaryRow("WISE:TRANSFER-123 [wise_reviewed] palk Mari Test [source_direction=OUT]")], [], [purchase()], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE,
+    );
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([expect.objectContaining({ transaction_id: 5, reason: expect.stringMatching(/^salary_payment: /) })]);
+    // At the lowest permitted threshold too.
+    expect(computeExactMatchProjection([salaryRow("Palk märts [source_direction=OUT]")], [], [purchase()], 50).confirms).toEqual([]);
+  });
+
+  it("still confirms the same payment when nothing says it is salary", () => {
+    const projection = computeExactMatchProjection(
+      [salaryRow("WISE:TRANSFER-123 Mari Test [source_direction=OUT]")], [], [purchase()], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE,
+    );
+    expect(projection.confirms.map(confirm => [confirm.transactionId, confirm.invoiceId])).toEqual([[5, 501]]);
+  });
+});

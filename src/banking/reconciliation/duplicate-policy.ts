@@ -20,6 +20,7 @@ import { companyIdentityKey, normalizeCompanyName } from "../../company-name.js"
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint, storedBankAccountNo } from "../../camt/duplicate-identity.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
 import { bankReferenceClipped } from "../../bank-transaction-create.js";
+import { salaryPaymentEvidence } from "../salary-payment.js";
 import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
@@ -57,6 +58,8 @@ export const INVOICE_CLIENT_MISSING_NEXT_ACTION =
 
 /** Exact-match skip code: the row's bank reference is only the prefix of a longer one (Astra high B3). */
 export const REFERENCE_CLIPPED = "reference_clipped";
+/** Astra r2 (M3): explicit salary evidence keeps a row out of every automatic invoice match. */
+export const SALARY_PAYMENT = "salary_payment";
 
 /**
  * Why a unique exact match must NOT be auto-confirmed, or `undefined` when the
@@ -394,6 +397,18 @@ export function computeExactMatchProjection(
   const readingPool = namedInvoicePoolEntries(referenceSales, referencePurchases);
 
   for (const tx of unconfirmed) {
+    // A row with explicit salary evidence (the owner's Wise "salary" answer, payroll wording in its text or
+    // reference) is linked to the payroll calculation, never settled against an invoice automatically: skipped
+    // before any invoice key is consumed. An amount-only coincidence with open payroll stays eligible.
+    if (bankTransactionDirection(tx) !== "incoming" && salaryPaymentEvidence(tx).explicitSalary) {
+      skipped.push({
+        transaction_id: tx.id,
+        reason: `${SALARY_PAYMENT}: this row carries salary evidence (the owner's answer or payroll wording), so it is not matched to an invoice automatically. ` +
+          "Keep the draft and ask the owner to link it to the payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus); " +
+          "only after the owner says it is not salary, confirm the right invoice individually.",
+      });
+      continue;
+    }
     const eligibility = getInvoiceMatchEligibility(tx);
     const payment = splitPaymentOf(tx);
     // Labelled numbers, plus a period- or amount-shaped one that is a live invoice's number.

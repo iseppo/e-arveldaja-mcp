@@ -3,7 +3,7 @@ import type { CreateBankTransactionPayload, CreateBankTransactionRequest } from 
 import { bankTransactionDirection, type BankTransactionDirection } from "./bank-transaction-direction.js";
 import { canonicalRefNumber } from "./ref-number.js";
 import { normalizeCamtDescriptionLineBreaks } from "./camt/marker-identity.js";
-import { mentionsCamtMarker, mentionsImporterMarker, trailingImporterMarker } from "./ledger-markers/description-codec.js";
+import { mentionsCamtMarker, mentionsImporterMarker, trailingImporterMarker, withoutImporterMarkerOpenings } from "./ledger-markers/description-codec.js";
 
 // The e-arveldaja backend caps a stored transaction `description`. Weaving an
 // over-cap reference into a near-max description must never push the result past
@@ -21,6 +21,20 @@ export const TRANSACTION_DESCRIPTION_MAX_LENGTH = 150;
 export function refNumberCarriesImporterMarker(ref: string | null | undefined): boolean {
   const decoded = normalizeCamtDescriptionLineBreaks(ref ?? "");
   return /[\r\n]/.test(decoded) || mentionsImporterMarker(decoded);
+}
+
+/**
+ * External reference text with everything `refNumberCarriesImporterMarker` refuses taken out (astra r2, B3): line
+ * breaks (also entity-encoded) become spaces and every `[source_direction=…` / `[e-arveldaja-mcp:camt…` opening is
+ * removed until none is left. The Wise importer stores this form, so an over-cap reference can always be woven and
+ * its stored prefix is recognised as cut, instead of being dropped and leaving no trace of the clipping.
+ */
+export function withoutImporterMarkerText(ref: string): string {
+  let cleaned = ref;
+  while (refNumberCarriesImporterMarker(cleaned)) {
+    cleaned = withoutImporterMarkerOpenings(normalizeCamtDescriptionLineBreaks(cleaned).replace(/[\r\n]+/g, " "));
+  }
+  return cleaned === ref ? ref : cleaned.replace(/\s+/g, " ").trim();
 }
 
 /**
@@ -112,8 +126,17 @@ export function effectiveBankTransactionFields(
  * clipped.
  */
 export function bankReferenceClipped(tx: { ref_number?: string | null; description?: string | null }): boolean {
+  return clippedReferenceText(tx) !== undefined;
+}
+
+/**
+ * The woven text that continues a clipped `ref_number` (see {@link bankReferenceClipped}): from the stored prefix
+ * up to the trailing importer marker, or undefined when the row is not clipped. update_transaction re-weaves it
+ * into a new description so a narrative edit never turns the prefix into a complete reference (astra r2, B3).
+ */
+export function clippedReferenceText(tx: { ref_number?: string | null; description?: string | null }): string | undefined {
   const ref = (tx.ref_number ?? "").trim();
-  if (ref === "") return false;
+  if (ref === "") return undefined;
   const description = tx.description ?? "";
   const marker = trailingImporterMarker(description);
   const head = (marker ? description.slice(0, marker.index) : description).trimEnd();
@@ -122,9 +145,9 @@ export function bankReferenceClipped(tx: { ref_number?: string | null; descripti
     // The text from here is a longer reference whose cut is this ref_number (a
     // cut that ended on a space is stored trimmed).
     const continued = canonicalRefNumber(head.slice(at));
-    if (continued.truncated && continued.value?.trimEnd() === ref) return true;
+    if (continued.truncated && continued.value?.trimEnd() === ref) return head.slice(at);
   }
-  return false;
+  return undefined;
 }
 
 export interface BankTransactionCreateApi {

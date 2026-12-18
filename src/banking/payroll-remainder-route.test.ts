@@ -31,6 +31,9 @@ const row = (overrides: Partial<Transaction> = {}): Transaction => withSignedCam
   bank_account_name: "Näidis Töötaja", description: "Palk", ...overrides,
 } as Transaction, "DBIT", "LHVT0000000001");
 
+/** The same row without payroll wording: only the amount can route it. */
+const plain = (overrides: Partial<Transaction> = {}) => row({ description: "Ülekanne", ...overrides });
+
 describe("payroll payment guidance", () => {
   it("tells the owner to link a salary remainder equal to the open 2610 balance to the payroll calculation, never to book it", () => {
     const routes = payrollRemainderRoutes({ transactions: [row()], journals: payroll, accounts });
@@ -132,33 +135,47 @@ describe("payroll payment guidance", () => {
     expect(route).toMatchObject({ account_number: "2625", basis: "payroll_text" });
     expect(route.owner_sentence_et).toContain("kontole 2625");
     expect(route.next_action).toContain("Do not book it straight to 2625");
-    // The unrelated 2610 carries nothing.
-    expect(payrollRemainderRoutes({ transactions: [row()], journals: payroll, accounts: renumbered }).size).toBe(0);
+    // The unrelated 2610 opens no balance: the salary row still names 2625 (astra r2: explicit evidence routes
+    // without an open accrual), an amount-only row gets nothing.
+    expect(payrollRemainderRoutes({ transactions: [row()], journals: payroll, accounts: renumbered }).get(14000010))
+      .toMatchObject({ account_number: "2625", basis: "payroll_text" });
+    expect(payrollRemainderRoutes({ transactions: [plain()], journals: payroll, accounts: renumbered }).size).toBe(0);
   });
 
-  it("offers nothing without an open balance covering the row", () => {
+  it("offers no amount-only hint without an open balance covering the row; explicit salary evidence still routes", () => {
     const settled = [...payroll, journal(504, "2026-12-01", [[2610, "D", 0.01], [1020, "C", 0.01]])];
-    expect(payrollRemainderRoutes({ transactions: [row()], journals: settled, accounts }).size).toBe(0);
+    expect(payrollRemainderRoutes({ transactions: [plain()], journals: settled, accounts }).size).toBe(0);
     // A balance declared after the row's date does not count.
-    expect(payrollRemainderRoutes({ transactions: [row({ date: "2026-11-29" })], journals: payroll, accounts }).size).toBe(0);
+    expect(payrollRemainderRoutes({ transactions: [plain({ date: "2026-11-29" })], journals: payroll, accounts }).size).toBe(0);
     // Larger than what is open.
-    expect(payrollRemainderRoutes({ transactions: [row({ amount: 5 })], journals: payroll, accounts }).size).toBe(0);
+    expect(payrollRemainderRoutes({ transactions: [plain({ amount: 5 })], journals: payroll, accounts }).size).toBe(0);
     // Draft and deleted journals do not open a balance.
     const drafts = payroll.map(j => ({ ...j, registered: j.id === 502 }));
-    expect(payrollRemainderRoutes({ transactions: [row()], journals: drafts, accounts }).size).toBe(0);
+    expect(payrollRemainderRoutes({ transactions: [plain()], journals: drafts, accounts }).size).toBe(0);
+    // Astra r2: the salary row keeps the definite route in each case.
+    for (const [transaction, journals] of [[row(), settled], [row({ date: "2026-11-29" }), payroll], [row({ amount: 5 }), payroll], [row(), drafts]] as const) {
+      expect(payrollRemainderRoutes({ transactions: [transaction], journals, accounts }).get(14000010))
+        .toMatchObject({ account_number: "2610", basis: "payroll_text" });
+    }
   });
 
   it("offers nothing for incoming, confirmed or unvalued rows, or without a payroll account", () => {
     expect(payrollRemainderRoutes({ transactions: [withSignedCamtMarker(row(), "CRDT", "LHVT0000000001")], journals: payroll, accounts }).size).toBe(0);
     expect(payrollRemainderRoutes({ transactions: [row({ status: "CONFIRMED" })], journals: payroll, accounts }).size).toBe(0);
     expect(payrollRemainderRoutes({ transactions: [row({ cl_currencies_id: "USD", base_amount: undefined })], journals: payroll, accounts }).size).toBe(0);
-    expect(payrollRemainderRoutes({ transactions: [row()], journals: payroll, accounts: accounts.filter(a => a.id !== 2610) }).size).toBe(0);
+    expect(payrollRemainderRoutes({ transactions: [plain()], journals: payroll, accounts: accounts.filter(a => a.id !== 2610) }).size).toBe(0);
+    // Explicit salary evidence routes even without a resolvable liability (named as the standard 2610).
+    expect(payrollRemainderRoutes({ transactions: [row()], journals: payroll, accounts: accounts.filter(a => a.id !== 2610) }).get(14000010))
+      .toMatchObject({ account_number: "2610", basis: "payroll_text" });
   });
 
   it("offers nothing when a payroll posting has no verified EUR amount", () => {
     const foreign = [...payroll, journal(505, "2026-11-30", [[2610, "C", 10]], { cl_currencies_id: "USD" })];
     foreign[2]!.postings[0]!.base_amount = undefined;
     foreign[2]!.postings[0]!.cl_currencies_id = "USD";
-    expect(payrollRemainderRoutes({ transactions: [row()], journals: foreign, accounts }).size).toBe(0);
+    expect(payrollRemainderRoutes({ transactions: [plain()], journals: foreign, accounts }).size).toBe(0);
+    const explicit = payrollRemainderRoutes({ transactions: [row()], journals: foreign, accounts }).get(14000010)!;
+    expect(explicit).toMatchObject({ basis: "payroll_text" });
+    expect(explicit).not.toHaveProperty("open_balance_eur");
   });
 });
