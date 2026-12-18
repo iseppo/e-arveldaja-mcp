@@ -183,8 +183,11 @@ const EXECUTION_REPORT = ["execution.execution_report"];
 /**
  * src/camt/operations.ts (dry run) builds rows with camtResultRow(descriptor, "would_create") and
  * camtPossibleDuplicateRow(descriptor), without the created API id that src/camt/executor.ts passes.
+ * src/camt/presenter.ts renderCamtImportPayload sets summary.failed_count / indeterminate_count /
+ * not_attempted_count only on an executed run with unwritten rows.
  */
-const CAMT_EXECUTE_ONLY = [...EXECUTION_REPORT, "sample[].api_id", "execution.results[].api_id", "execution.needs_review[].new_transaction_api_id"];
+const CAMT_INCOMPLETE_COUNTS = ["failed_count", "indeterminate_count", "not_attempted_count"].map(key => `summary.${key}`);
+const CAMT_EXECUTE_ONLY = [...EXECUTION_REPORT, ...CAMT_INCOMPLETE_COUNTS, "sample[].api_id", "execution.results[].api_id", "execution.needs_review[].new_transaction_api_id"];
 /**
  * renderCamtImportPayload and renderWiseImportFull call buildWorkflowEnvelope with summary, needs_review and dry_run_steps only:
  * done and needs_decision stay empty, so no action comes from a question (question), and no CAMT review item

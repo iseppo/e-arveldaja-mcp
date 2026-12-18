@@ -125,10 +125,17 @@ export function applyCrossSourceMatches(
   ledgerTransactions: readonly Transaction[],
   selectedDimensionId: number,
   crossSource: boolean,
-): { parsed: CamtParseResult; proofs: Map<ParsedCamtEntry, CamtCrossSourceProof>; ambiguous: Map<ParsedCamtEntry, CamtCrossSourceAmbiguity> } {
+): {
+  parsed: CamtParseResult;
+  proofs: Map<ParsedCamtEntry, CamtCrossSourceProof>;
+  ambiguous: Map<ParsedCamtEntry, CamtCrossSourceAmbiguity>;
+  /** Entries left to the balance gate next to a plausible replay (findCrossSourceMatches `residual`). */
+  residual: Set<ParsedCamtEntry>;
+} {
   const proofs = new Map<ParsedCamtEntry, CamtCrossSourceProof>();
   const ambiguous = new Map<ParsedCamtEntry, CamtCrossSourceAmbiguity>();
-  if (!crossSource) return { parsed, proofs, ambiguous };
+  const residual = new Set<ParsedCamtEntry>();
+  if (!crossSource) return { parsed, proofs, ambiguous, residual };
   const consumed = new Set(parsed.entries.flatMap(entry => entry.duplicate ? entry.duplicate_transaction_ids : []));
   const result = findCrossSourceMatches({
     entries: parsed.entries, ledger: ledgerTransactions, dimension: selectedDimensionId, consumed,
@@ -141,9 +148,10 @@ export function applyCrossSourceMatches(
     const updated = proof ? { ...entry, duplicate: true, duplicate_transaction_ids: [proof.transaction_id] } : entry;
     if (proof) proofs.set(updated, proof);
     if (ambiguousRows) ambiguous.set(updated, ambiguousRows);
+    if (result.residual.has(entry)) residual.add(updated);
     return updated;
   });
-  return { parsed: { ...parsed, entries, summary: summarizeEntries(entries) }, proofs, ambiguous };
+  return { parsed: { ...parsed, entries, summary: summarizeEntries(entries) }, proofs, ambiguous, residual };
 }
 
 /** §3.3: the days of `entries` on which nothing may be created. */
@@ -772,6 +780,11 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
           ? `Possible duplicate of transaction ${list}. Possible duplicate credits and debits can cancel in the closing balance. Compare both sides before importing.`
           : ambiguity.kind === "split_entry"
           ? `This statement entry is split into ${entry.leg_count} legs, which never match rows of the other statement source. Not created or counted as booked; compare it with the bank statement.`
+          : ambiguity.released_twin === true
+            ? `Another statement row of this date, amount and text was matched to its stored row by bank reference, but the books also hold a row of ${heldRowDates(entry, ambiguity.ids, ledgerById)} ` +
+              `with this amount and direction (transaction ${list}) that no statement row was matched to. It may be this movement imported from the other statement source, ` +
+              "and a missing or misdated row can hide that from the closing balance, so this row was not created. " +
+              "Compare the named transaction and the opening balance with the bank statement: keep the named row if it is this payment, correct a mismatch, then preview again."
           : ambiguity.kind === "split_legs"
             ? `The books hold split legs of a CAMT entry on ${entry.date} (transaction ${list}); this movement may be their total, which never matches a leg. Not created or counted as booked; compare the day with the bank statement.`
             : `No unique verified match for this statement row${list ? ` (transaction ${list})` : ""}.` +

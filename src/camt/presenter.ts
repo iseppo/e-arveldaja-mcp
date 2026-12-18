@@ -11,7 +11,7 @@ import {
   type OperationResultStore,
   type PublicOperationResultDetail,
 } from "../operation-result-store.js";
-import { CAMT_PLAN_DOMAIN } from "../tools/camt-plan.js";
+import { CAMT_PLAN_DOMAIN, camtPlanCommandId } from "../tools/camt-plan.js";
 import type { PlanExecutionReport } from "../plan-execution.js";
 import {
   buildPossibleDuplicateRecommendationNote,
@@ -159,6 +159,15 @@ export type CamtImportSummary = {
   inter_account_transfer_count?: number;
   description_truncated_count: number;
   counterparty_iban_omitted_count: number;
+  /**
+   * Execute with incomplete commands only (N3): error_count split by what
+   * happened. failed = not created (stopped by a check or rejected);
+   * indeterminate = the create was sent and its outcome is unknown (the row
+   * may exist); not_attempted = nothing was sent.
+   */
+  failed_count?: number;
+  indeterminate_count?: number;
+  not_attempted_count?: number;
 };
 
 /** A row whose stored description is shorter than the statement text (no statement text). */
@@ -444,6 +453,37 @@ export type CamtUnwrittenRow = {
   reason: string;
 };
 
+/** An executed run's incomplete commands, by what happened to each (N3). */
+export function camtIncompleteCounts(unwritten: readonly Pick<CamtUnwrittenRow, "status">[]): { failed: number; indeterminate: number; not_attempted: number } {
+  return {
+    failed: unwritten.filter(row => row.status === "failed").length,
+    indeterminate: unwritten.filter(row => row.status === "indeterminate").length,
+    not_attempted: unwritten.filter(row => row.status === "not_attempted").length,
+  };
+}
+
+const CAMT_INCOMPLETE_STATUS_LABEL: Readonly<Record<CamtUnwrittenRow["status"], string>> = {
+  failed: "not created",
+  indeterminate: "outcome unknown",
+  not_attempted: "not attempted",
+};
+
+/** "N command(s) incomplete: …" — never calls an unknown outcome unwritten (N3). */
+function camtIncompleteClause(unwritten: readonly Pick<CamtUnwrittenRow, "status">[]): string {
+  const counts = camtIncompleteCounts(unwritten);
+  const parts = [
+    ...(counts.indeterminate > 0 ? [`${counts.indeterminate} with an unknown outcome (the row may exist: do not create it by hand)`] : []),
+    ...(counts.failed > 0 ? [`${counts.failed} not created (stopped by a check or rejected)`] : []),
+    ...(counts.not_attempted > 0 ? [`${counts.not_attempted} not attempted (nothing sent)`] : []),
+  ];
+  return `${unwritten.length} command(s) incomplete: ${parts.join(", ")}`;
+}
+
+/** The first incomplete row worth explaining: an unknown outcome first, then a failure. */
+function camtLeadIncompleteRow<T extends Pick<CamtUnwrittenRow, "status">>(unwritten: readonly T[]): T | undefined {
+  return unwritten.find(row => row.status === "indeterminate") ?? unwritten.find(row => row.status === "failed");
+}
+
 /** A needs_review item for a row an executed run did not write. */
 export type CamtNotWrittenReviewItem = Omit<CamtUnwrittenRow, "command_id" | "code"> & {
   code: "camt_row_not_written";
@@ -464,7 +504,20 @@ interface CamtImportRenderInput {
   unwritten?: CamtUnwrittenRow[];
   planHandle?: string;
   statementBalanceCheck?: StatementBalanceCheckResult;
+  /** The statement came inline (base64:/json: file_path): the suggested arguments cannot carry it (N4). */
+  inlineSource?: true;
 }
+
+/**
+ * N4: an inline statement is never echoed, so the suggested arguments are not
+ * complete. Said on the approval card, the recommended action and the guided
+ * next step (never the statement itself).
+ */
+const CAMT_INLINE_EXECUTE_NOTE = " The statement was passed inline, so it is not repeated in these arguments: " +
+  "on the first execute call, pass the same unchanged inline file_path you sent to this dry run together with them " +
+  "(a call without it fails with source_invalid and uses up the plan). Never echo the statement in a reply.";
+const CAMT_INLINE_DRY_RUN_NOTE = " The statement was passed inline, so it is not repeated in these arguments: " +
+  "pass the same unchanged inline file_path with this dry run. Never echo the statement in a reply.";
 
 /** Data the operation layer produces for the presenter to render. */
 export type CamtImportRenderData = Omit<CamtImportRenderInput, "mode">;
@@ -474,7 +527,7 @@ export type CamtImportExecution = CamtImportRenderData;
 export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImportFullPayload {
   const { projection, mode } = input;
   const dryRun = mode === "DRY_RUN";
-  const summary = {
+  const summary: CamtImportSummary = {
     total_statement_entries: projection.totalStatementEntries,
     eligible_entries: projection.eligibleEntries,
     filtered_out: projection.filteredOut,
@@ -491,6 +544,10 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     // whose marker left the (proven external) counterparty IBAN out.
     description_truncated_count: input.results.filter(row => row.description_truncated !== undefined).length,
     counterparty_iban_omitted_count: input.results.filter(row => row.counterparty_iban_omitted === true).length,
+    ...(!dryRun && (input.unwritten?.length ?? 0) > 0 ? (() => {
+      const counts = camtIncompleteCounts(input.unwritten!);
+      return { failed_count: counts.failed, indeterminate_count: counts.indeterminate, not_attempted_count: counts.not_attempted };
+    })() : {}),
   };
 
   const sanitizedStatementMetadata = {
@@ -601,7 +658,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
   const heldClause = heldNewRowClause(projection.skipped, dryRun);
   const stop = input.executionReport?.stop_reason;
   const stopClause = unwritten.length === 0 ? "" :
-    ` ${unwritten.length} row(s) not written (${stop?.code ?? "stopped"}): ${unwritten.find(row => row.status !== "not_attempted")?.reason ?? ""}` +
+    ` ${camtIncompleteClause(unwritten)} (${stop?.code ?? "stopped"}): ${camtLeadIncompleteRow(unwritten)?.reason ?? ""}` +
     " The reviewed plan is used up; run a fresh dry run (listed in needs_review).";
   const workflowSummary = dryRun
     ? `CAMT dry run would create ${summary.created_count} bank transaction(s)${heldClause}, skip ${summary.skipped_count}${journalReviewClause(summary.journal_review_count)}, flag ${summary.possible_duplicate_count} possible duplicate(s), and report ${summary.error_count} error(s).${provisionalDayClause(projection.statementMetadata, true)}`
@@ -614,13 +671,18 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
       recommended_step: {
         tool: "import_camt053",
         suggested_args: { ...input.workflowArgs, execute: false },
-        reason: `The run stopped before ${unwritten.length} row(s) were written (${stop?.code ?? "stopped"}). Run a fresh dry run of the same statement; the used plan cannot be retried.`,
+        reason: `The run stopped with ${camtIncompleteClause(unwritten)} (${stop?.code ?? "stopped"}).` +
+          (camtIncompleteCounts(unwritten).indeterminate > 0
+            ? " Check the ledger for the row(s) with an unknown outcome first: their days stay held for the rest of this server session."
+            : "") +
+          " Run a fresh dry run of the same statement; the used plan cannot be retried." +
+          (input.inlineSource === true ? CAMT_INLINE_DRY_RUN_NOTE : ""),
       },
     } : {}),
     dry_run_steps: dryRun
       ? [{
           tool: "import_camt053",
-          summary: workflowSummary,
+          summary: workflowSummary + (input.inlineSource === true && input.planHandle !== undefined ? CAMT_INLINE_EXECUTE_NOTE : ""),
           suggested_args: input.workflowArgs,
           preview: summary,
         }]
@@ -823,14 +885,32 @@ export function renderCamtImportSlim(input: CamtImportRenderInput): CamtImportSl
  * counterparty instead.
  */
 function buildCamtResultDetailItems(data: CamtImportRenderData): PublicOperationResultDetail[] {
-  return data.results.map((row, index) => createPublicOperationResultDetail({
-    i: index,
-    status: row.status,
-    date: row.date,
-    amount: row.amount,
-    currency: row.currency,
-    ...(typeof row.api_id === "number" ? { id: row.api_id } : {}),
-  }));
+  const partitions = data.executionReport?.command_partitions;
+  if (partitions === undefined) {
+    return data.results.map((row, index) => createPublicOperationResultDetail({
+      i: index,
+      status: row.status,
+      date: row.date,
+      amount: row.amount,
+      currency: row.currency,
+      ...(typeof row.api_id === "number" ? { id: row.api_id } : {}),
+    }));
+  }
+  // N3: one item per command of the plan, in plan order: created, failed,
+  // indeterminate or not attempted (results hold the created ones in order).
+  const completed = new Set(partitions.completed.map(item => item.command_id));
+  const unwritten = new Map((data.unwritten ?? []).map(row => [row.command_id, row]));
+  let createdIndex = 0;
+  return data.projection.descriptors.flatMap((descriptor, index) => {
+    const commandId = camtPlanCommandId(index);
+    const common = { item_id: commandId, i: index, date: descriptor.entry.date, amount: descriptor.entry.amount, currency: descriptor.entry.currency };
+    if (completed.has(commandId)) {
+      const row = data.results[createdIndex++];
+      return [createPublicOperationResultDetail({ ...common, status: "created", ...(typeof row?.api_id === "number" ? { id: row.api_id } : {}) })];
+    }
+    const missing = unwritten.get(commandId);
+    return missing === undefined ? [] : [createPublicOperationResultDetail({ ...common, status: missing.status, code: missing.code })];
+  });
 }
 
 /**
@@ -859,6 +939,11 @@ export function issueCamtResultHandle(
   } catch {
     return undefined;
   }
+}
+
+/** The number of result-detail items an execute stores (one per command, N3). */
+function detailItemCount(data: CamtImportRenderData): number {
+  return data.executionReport?.command_partitions === undefined ? data.results.length : data.results.length + (data.unwritten?.length ?? 0);
 }
 
 interface CamtCompactInput {
@@ -898,6 +983,10 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     auto_matched: nativeMatches.length,
     held_for_review: heldRows.length + allocationReviews.length,
     errors: data.errorCount,
+    ...(!dryRun && (data.unwritten?.length ?? 0) > 0 ? (() => {
+      const incomplete = camtIncompleteCounts(data.unwritten!);
+      return { failed: incomplete.failed, indeterminate: incomplete.indeterminate, not_attempted: incomplete.not_attempted };
+    })() : {}),
     ...(acknowledgedReviewCount(data.projection) > 0 ? { acknowledged_reviews: acknowledgedReviewCount(data.projection) } : {}),
     ...(acknowledgedTransferLegs.length > 0 ? { acknowledged_transfer_legs: acknowledgedTransferLegs.length } : {}),
     ...(interAccountTransferCount(data.projection) > 0 ? { inter_account_transfers: interAccountTransferCount(data.projection) } : {}),
@@ -999,6 +1088,13 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
       : "";
     warnings.push({ code, message: `${rows.length} ${camtHoldWarningText(code)}${detail}${listed}` });
   }
+  if (data.inlineSource === true && ((dryRun && data.planHandle !== undefined) || (!dryRun && (data.unwritten?.length ?? 0) > 0))) {
+    // First, so a warning budget never drops it.
+    warnings.unshift({ code: "camt_inline_source", message: dryRun
+      ? "The statement was passed inline and is not repeated here: on the first execute call pass the same unchanged inline file_path you sent to this preview, with the plan_handle " +
+        "(a call without it fails with source_invalid and uses up the plan). Never echo the statement in a reply."
+      : "The statement was passed inline: pass the same unchanged inline file_path with the fresh preview. Never echo the statement in a reply." });
+  }
   if (truncatedCount > 0) {
     warnings.push({
       code: "camt_description_truncated",
@@ -1019,8 +1115,9 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     blockers.push({
       item_id: typeof stop?.command_id === "string" ? stop.command_id : "camt-import",
       code: typeof stop?.category === "string" ? stop.category : "import_incomplete",
-      message: `${data.errorCount} CAMT row(s) were not created.` +
-        `${(() => { const first = data.unwritten?.find(row => row.status !== "not_attempted"); return first ? ` ${first.date} ${first.amount.toFixed(2)}: ${first.reason}` : ""; })()}` +
+      message: `${data.unwritten !== undefined && data.unwritten.length > 0 ? camtIncompleteClause(data.unwritten) : `${data.errorCount} CAMT command(s) incomplete`}.` +
+        (data.unwritten ?? []).slice(0, 3).map(row => ` ${row.date} ${row.amount.toFixed(2)} ${CAMT_INCOMPLETE_STATUS_LABEL[row.status]}: ${row.reason}`).join("") +
+        ((data.unwritten?.length ?? 0) > 3 ? ` +${data.unwritten!.length - 3} more in the result detail.` : "") +
         " Re-preview before retrying; a prior plan is not approval.",
       severity: "blocker",
     });
@@ -1074,8 +1171,8 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
 
   const details = !dryRun && input.operationHandle !== undefined
     ? {
-        available: data.results.length > samples.length,
-        total_items: data.results.length,
+        available: detailItemCount(data) > samples.length,
+        total_items: detailItemCount(data),
         returned_items: samples.length,
         tool: "get_operation_result_page",
         args: { operation_handle: input.operationHandle },

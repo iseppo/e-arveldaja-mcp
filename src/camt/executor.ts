@@ -1119,8 +1119,9 @@ const CAMT_STOP_REASONS: Readonly<Record<string, string>> = {
   journal_snapshot_unavailable: "The journals could not be read before this write.",
   camt_bank_account_unresolved: "The bank account of the dimension could not be resolved before this write.",
   preparation_failed: "The check before this write failed.",
-  mutation_outcome_unknown: "The create ended without a confirmed outcome: the row may exist. Do not create it by hand; its day stays held until the row is listed.",
-  mutation_result_invalid: "The create answer could not be read: the row may exist. Do not create it by hand; its day stays held until the row is listed.",
+  mutation_outcome_unknown: "The create was sent but ended without a confirmed outcome: the row may exist. Do not create it by hand. No created id came back, so the days within the settlement window stay held for the rest of this server session, even once a matching row is listed; check the ledger and settle it before a new session and a fresh dry run.",
+  mutation_result_invalid: "The create was sent but its answer could not be read: the row may exist. Do not create it by hand. No usable created id came back, so the days within the settlement window stay held for the rest of this server session, even once a matching row is listed; check the ledger and settle it before a new session and a fresh dry run.",
+  mutation_rejected: "The API rejected the create: nothing was written for this row. Correct the cause and run a fresh dry run.",
   mutation_result_limit_exceeded: "The create answer named more objects than expected; check the books before anything else.",
 };
 
@@ -1142,7 +1143,7 @@ function camtUnwrittenRows(
     const state = byId.get(commandId);
     if (state === undefined) return [];
     const reason = state.status === "not_attempted"
-      ? `Not attempted: the run stopped at an earlier row (${state.code}).`
+      ? `Not attempted: the run stopped at an earlier row (${state.code}); nothing was sent for this row.`
       : stopReasons.get(index) ?? CAMT_STOP_REASONS[state.code] ?? `Not written (${state.code}).`;
     return [{
       command_id: commandId,
@@ -1269,6 +1270,8 @@ async function executeLockedCamtImport(
     /** §3.6: entries whose day or cross-source decision differs on the fresh ledger. */
     readonly changedSincePreview: ReadonlySet<ParsedCamtEntry>;
     readonly crossSourceMode: boolean;
+    /** Entries whose create relies on the closing balance to rule out a replay (Astra high B2). */
+    readonly residualOverlap: ReadonlySet<ParsedCamtEntry>;
   }
   /** The measured reason of a stop, by command index (the balance gate's text). */
   const stopReasons = new Map<number, string>();
@@ -1286,13 +1289,24 @@ async function executeLockedCamtImport(
     recheckWindow !== undefined && day !== undefined && day >= recheckWindow.start_date && day <= recheckWindow.end_date;
   /** The latest journal read of the re-check (whole read merged with the window), for the balance gate. */
   let latestJournals: readonly Journal[] | undefined;
-  const loadFreshRunState = async (): Promise<FreshRunState | { readonly error_code: string }> => {
+  /**
+   * `whole` (Astra high B2): read the whole ledger and journal lists again,
+   * not only the window, and make them the run's whole read. Used before a
+   * create that relies on the closing balance to rule out a replay: a row
+   * outside the window (a late older posting) changes the opening balance the
+   * gate compares. A record the whole read no longer lists keeps its earlier copy.
+   */
+  const loadFreshRunState = async (options: { readonly whole?: boolean } = {}): Promise<FreshRunState | { readonly error_code: string }> => {
+    const whole = options.whole === true;
     api.transactions.invalidateListCache();
     // O-S4: within the statement window a fresh read; outside it the run's
     // whole read (no row of it can match or hold a statement row).
     const listed = (recheckWindow !== undefined && wholeReads.ledger !== undefined
-      ? mergeRecheckWindow(wholeReads.ledger, await api.transactions.listAll(recheckWindow), row => inRecheckWindow(row.date))
+      ? whole
+        ? mergeRecheckWindow(wholeReads.ledger, await api.transactions.listAll(), () => true)
+        : mergeRecheckWindow(wholeReads.ledger, await api.transactions.listAll(recheckWindow), row => inRecheckWindow(row.date))
       : await api.transactions.listAll()).filter(isNonVoidTransaction);
+    if (whole && wholeReads.ledger !== undefined) wholeReads.ledger = listed;
     latestListed = listed;
     const listedIds = new Set(listed.map(row => row.id));
     // A create without a usable id (-1) is listed when a row of its payload
@@ -1335,10 +1349,13 @@ async function executeLockedCamtImport(
       snapshot = await loadCamtJournalSnapshot(
         api, accountsDimensionsId, projection.descriptors.some(descriptor => descriptor.counterparty_iban_omitted === true),
         recheckWindow !== undefined && wholeJournals !== undefined
-          ? async () => mergeRecheckWindow(wholeJournals, await api.journals.listAllWithPostings(recheckWindow), journal => inRecheckWindow(journal.effective_date))
+          ? whole
+            ? async () => mergeRecheckWindow(wholeJournals, await api.journals.listAllWithPostings(), () => true)
+            : async () => mergeRecheckWindow(wholeJournals, await api.journals.listAllWithPostings(recheckWindow), journal => inRecheckWindow(journal.effective_date))
           : undefined,
       );
       latestJournals = snapshot.journals;
+      if (whole && wholeJournals !== undefined) wholeReads.journals = snapshot.journals;
     } catch (error) {
       if (error instanceof CamtJournalSnapshotError) return { error_code: error.code };
       throw error;
@@ -1374,7 +1391,9 @@ async function executeLockedCamtImport(
       pendingDays: pendingCamtWriteDays(camtPendingKey(api, loaded.statement_metadata.iban), accountsDimensionsId, listed, { excludeRun: runToken }),
     });
     const changedSincePreview = new Set<ParsedCamtEntry>();
+    const residualOverlap = new Set<ParsedCamtEntry>();
     crossSource.parsed.entries.forEach((freshEntry, index) => {
+      if (crossSource.residual.has(freshEntry)) residualOverlap.add(entries[index]!);
       // dayHoldFor: the provisional day does not hold a row listed in
       // provisional_row_ids; a possible-duplicate change of such a row is
       // caught by the possible_duplicate_changed check below.
@@ -1382,16 +1401,24 @@ async function executeLockedCamtImport(
         changedSincePreview.add(entries[index]!);
       }
     });
-    return { lookup, external, possible, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts, changedSincePreview, crossSourceMode };
+    return { lookup, external, possible, lossyKeys, partial, coverageContext, bankAccounts: snapshot.bankAccounts, changedSincePreview, crossSourceMode, residualOverlap };
   };
   const executionReport = await executeCamtCommands({
     count: projection.descriptors.length,
     prepareIndex: async index => {
       if (!rowLock.held()) await rowLock.acquire();
-      const fresh = await loadFreshRunState();
-      if ("error_code" in fresh) return { outcome: "drift", error_code: fresh.error_code };
-      const { lookup, lossyKeys, partial, coverageContext, bankAccounts, changedSincePreview, crossSourceMode } = fresh;
       const descriptor = projection.descriptors[index]!;
+      let fresh = await loadFreshRunState();
+      if ("error_code" in fresh) return { outcome: "drift", error_code: fresh.error_code };
+      // Astra high B2: a create the balance gate must clear of a plausible
+      // replay is checked against the whole ledger read again (once), also
+      // when the candidate first appeared in the window read.
+      if (fresh.crossSourceMode && fresh.residualOverlap.has(descriptor.entry) && recheckWindow !== undefined &&
+          !isProvisionalOptInCreate(descriptor, loaded)) {
+        fresh = await loadFreshRunState({ whole: true });
+        if ("error_code" in fresh) return { outcome: "drift", error_code: fresh.error_code };
+      }
+      const { lookup, lossyKeys, partial, coverageContext, bankAccounts, changedSincePreview, crossSourceMode } = fresh;
       // The projection's holds, on the fresh ledger: a lossy key now shared
       // by competing entries, and a stored row with a poisoned marker.
       if (lossyKeys.has(descriptor.batchDuplicateKey)) {
@@ -1469,17 +1496,22 @@ async function executeLockedCamtImport(
       try {
         response = await createBankTransaction(api, descriptor.payload, direction);
       } catch (error) {
+        // A definitive rejection (HTTP 4xx other than 408) wrote nothing: a
+        // failed command, not an unknown outcome (N3).
+        if (classifyMutationFailure(error) === "definitive") {
+          const status = error instanceof HttpError ? error.status : undefined;
+          stopReasons.set(index, `The API rejected the create${status !== undefined ? ` (HTTP ${status})` : ""}: nothing was written for this row. Correct the cause and run a fresh dry run.`);
+          return { outcome: "failed", error_code: "mutation_rejected", mutation_occurred: false };
+        }
         // §3.10: the row may still land; hold its day in this process until a
         // fresh read shows it. Recorded before the row lock is released.
-        if (classifyMutationFailure(error) === "indeterminate") {
-          recordPendingCamtWrite({
-            key: camtPendingKey(api, loaded.statement_metadata.iban),
-            dimension: accountsDimensionsId,
-            date: descriptor.entry.date,
-            amount: descriptor.entry.amount,
-            description: descriptor.payload.description,
-          });
-        }
+        recordPendingCamtWrite({
+          key: camtPendingKey(api, loaded.statement_metadata.iban),
+          dimension: accountsDimensionsId,
+          date: descriptor.entry.date,
+          amount: descriptor.entry.amount,
+          description: descriptor.payload.description,
+        });
         throw error;
       }
       let createdId: ReturnType<typeof decodeApiResponseCritical>["created_object_id"];
@@ -1563,7 +1595,7 @@ async function executeLockedCamtImport(
           ...optIn.held,
           ...(optIn.created ?? []).filter(reference => !writtenOptIn.includes(reference)).map(reference => ({
             bank_reference: reference,
-            reason: `${reference} was listed in provisional_row_ids and approved but was not written; see the execution report.`,
+            reason: `${reference} was listed in provisional_row_ids and approved but this run did not create it (not created, outcome unknown or not attempted); see the execution report.`,
           })),
         ],
       },

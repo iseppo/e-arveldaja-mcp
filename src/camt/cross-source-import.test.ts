@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { registerCamtImportTools, type CamtPlanErrorPayload, type CamtProcessedImportPayload, type ProcessCamt053Payload } from "../tools/camt-import.js";
+import { registerCamtImportTools, type CamtPlanErrorPayload, type CamtProcessedImportPayload, type CamtProcessedSlimImportPayload, type ProcessCamt053Payload } from "../tools/camt-import.js";
+import type { CamtImportCompactPayload } from "./presenter.js";
 import {
   createAccountingWorkflowApi,
   createMockToolServer,
@@ -85,7 +86,8 @@ function setup(ownIban = LHV_FIXTURE_IBAN) {
   api.transactions.create.mockImplementation(async (payload: Record<string, unknown>) =>
     ({ code: 200, created_object_id: land(payload), messages: [] }));
   const server = createMockToolServer();
-  registerCamtImportTools(server, api, createTestRuntimeSafetyContext());
+  const runtime = createTestRuntimeSafetyContext();
+  registerCamtImportTools(server, api, runtime);
   const handler = getRegisteredToolHandler(server, "process_camt053");
   const call = async (args: Record<string, unknown>) => {
     const response = await handler(args);
@@ -134,7 +136,7 @@ function setup(ownIban = LHV_FIXTURE_IBAN) {
     record(movements);
     return lhvRows(movements.map(movementAsLhvRow), period);
   };
-  return { api, ledger, land, call, dryRun, execute, importOnce, record, camtFor, camtOf, lhvRows, lhvOf };
+  return { api, runtime, ledger, land, call, dryRun, execute, importOnce, record, camtFor, camtOf, lhvRows, lhvOf };
 }
 
 const tallinnDay = (movement: CrossSourceMovement) => movementAsCamtEntry(movement).date;
@@ -269,6 +271,70 @@ describe("two identical payments on one day (owner run 2026-12-17, O-S1)", () =>
     const again = await env.importOnce(statement, DAY_10);
     expect(again.created).toBe(0);
     expect(again.skipped.filter(isReview).map(row => row.amount)).toEqual([100]);
+  });
+
+  describe("a released twin next to a residual row of its movement (Astra high B1)", () => {
+    // 10 March: LHVT501 and LHVT502, €100 each. 501 is stored (#9001); 502
+    // came in from a CAMT file dated 11 March (#9002). The books lack the bank's
+    // €100 receipt of 9 March, so the closing balance reconciles with a second 502.
+    const A: CrossSourceMovement = { ...M2, id: 501, text: "Subscription" };
+    const B: CrossSourceMovement = { ...A, id: 502, dtime: "2026-03-10T21:59:30Z" };
+    const missingOpening: CrossSourceMovement = { ...A, id: 500, dtime: "2026-03-09T08:30:00Z" };
+    const lhvRef = (row: CamtSkippedRow) => row.bank_reference?.match(/LHVT\d+/)?.[0];
+    const prepare = async (options: { camtAmount?: number; withCamtRow?: boolean; withMissingOpening?: boolean } = {}) => {
+      const env = setup();
+      expect((await env.importOnce(env.lhvOf(DAY_10, A, B), DAY_10)).created).toBe(2);
+      env.ledger.splice(1, 1);
+      resetPendingCamtWritesForTests();
+      if (options.withCamtRow !== false) {
+        const camt = setup();
+        expect((await camt.importOnce(camt.camtOf({ ...B, dtime: "2026-03-11T00:00:05Z", amount: options.camtAmount ?? B.amount }))).created).toBe(1);
+        env.land(camt.ledger[0]!);
+        resetPendingCamtWritesForTests();
+      }
+      if (options.withMissingOpening !== false) env.record([missingOpening]);
+      return env;
+    };
+
+    it("the twin is held naming the CAMT row of 11 March; nothing is created", async () => {
+      const env = await prepare();
+      const again = await env.importOnce(env.lhvOf(PERIOD_10_11, A, B), PERIOD_10_11);
+      expect(again.created).toBe(0);
+      expect(env.ledger.map(row => row.id)).toEqual([9001, 9002]);
+      expect(again.skipped.map(row => [lhvRef(row), row.skip_code, row.duplicate_transaction_ids])).toEqual([
+        ["LHVT501", undefined, [9001]],
+        ["LHVT502", "cross_source_ambiguous", [9002]],
+      ]);
+      expect(again.skipped[1]!.reason).toMatch(/2026-03-11/);
+      expect(again.skipped[1]!.reason).toMatch(/9002/);
+    });
+
+    it("the same decisions with the statement or the ledger in reverse order", async () => {
+      const env = await prepare();
+      env.ledger.reverse();
+      const again = await env.importOnce(env.lhvOf(PERIOD_10_11, B, A), PERIOD_10_11);
+      expect(again.created).toBe(0);
+      const byReference = new Map(again.skipped.map(row => [lhvRef(row), [row.skip_code, row.duplicate_transaction_ids]]));
+      expect(byReference.get("LHVT501")).toEqual([undefined, [9001]]);
+      expect(byReference.get("LHVT502")).toEqual(["cross_source_ambiguous", [9002]]);
+    });
+
+    it("near-neighbour: without the CAMT row and with a correct opening the twin is created once", async () => {
+      const env = await prepare({ withCamtRow: false, withMissingOpening: false });
+      const again = await env.importOnce(env.lhvOf(PERIOD_10_11, A, B), PERIOD_10_11);
+      expect(again.created).toBe(1);
+      expect(env.ledger.map(row => row.amount)).toEqual([100, 100]);
+    });
+
+    it("near-neighbour: a CAMT row one cent off is no twin veto; the strict balance gate still stops the create", async () => {
+      const env = await prepare({ camtAmount: 100.01 });
+      const again = await env.importOnce(env.lhvOf(PERIOD_10_11, A, B), PERIOD_10_11);
+      expect(again.created).toBe(0);
+      expect(again.skipped.map(row => [lhvRef(row), row.skip_code])).toEqual([
+        ["LHVT501", undefined],
+        ["LHVT502", "cross_source_balance_gate"],
+      ]);
+    });
   });
 });
 
@@ -1187,7 +1253,7 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(String(errors[0]!.reason)).toMatch(/The balance does not reconcile/);
     const review = (result.workflow.needs_review as Array<Record<string, unknown>>).filter(item => item.code === "camt_row_not_written");
     expect(review.map(item => [item.amount, item.code])).toEqual([[100, "camt_row_not_written"]]);
-    expect(result.workflow.summary).toMatch(/1 row\(s\) not written .*cross_source_balance_gate/);
+    expect(result.workflow.summary).toMatch(/1 command\(s\) incomplete: 1 not created .*cross_source_balance_gate/);
     // Never "done": the next step is a fresh dry run with the same statement arguments.
     expect(result.workflow.recommended_next_action).toMatchObject({
       kind: "tool_call", tool: "process_camt053",
@@ -1228,6 +1294,170 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(two.whole).toEqual({ transactions: 3, journals: 3 });
     expect(two.ranged).toEqual({ transactions: 2, journals: 2 });
     expect(five.ranged).toEqual({ transactions: 5, journals: 5 });
+  });
+
+  describe("a write that needs the balance to rule out a replay re-reads the whole ledger first (Astra high B2)", () => {
+    // 10–11 March opens at €100 (the bank's 30 January receipt), pays €24.50
+    // and receives €100, closing at €175.50. The receipt is already booked from
+    // a CAMT file dated 11 March (#9001). The January receipt is missing from
+    // the books at the preview, so the closing balance reconciles with a second
+    // receipt; it becomes visible after the first create, outside the ±35-day window.
+    const prior: CrossSourceMovement = { ...M2, id: 342, dtime: "2026-01-30T12:00:00Z", text: "January subscription" };
+    const B: CrossSourceMovement = { ...M2, dtime: "2026-03-10T21:59:30Z" };
+    const ranged = (call: unknown[]) => typeof (call[0] as { start_date?: unknown } | undefined)?.start_date === "string";
+    const prepare = async () => {
+      const env = setup();
+      const other = setup();
+      await other.importOnce(other.camtOf({ ...B, dtime: "2026-03-11T00:00:05Z" }));
+      resetPendingCamtWritesForTests();
+      env.land(other.ledger[0]!);
+      env.record([prior]);
+      const statement = env.lhvOf(PERIOD_10_11, M1, B);
+      const dry = await env.dryRun(statement, PERIOD_10_11);
+      expect(dry.payload.result.created_count).toBe(2);
+      return { env, statement, planHandle: dry.payload.result.plan_handle! };
+    };
+    const lateJanuaryRow = (amount = 100) => ({
+      accounts_dimensions_id: DIMENSION, date: "2026-01-30", amount, cl_currencies_id: "EUR",
+      description: "January subscription\n[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]",
+    });
+
+    it("a delayed PROJECT row from January stops the second create at the balance gate; the books then match the close", async () => {
+      const { env, statement, planHandle } = await prepare();
+      const create = env.api.transactions.create.getMockImplementation() as (payload: Record<string, unknown>) => Promise<unknown>;
+      env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+        const answer = await create(payload);
+        env.land(lateJanuaryRow());
+        return answer;
+      });
+      env.api.transactions.listAll.mockClear();
+      const result = (await env.execute(statement, PERIOD_10_11, planHandle)).payload.result;
+      expect(result.created_count).toBe(1);
+      expect(env.ledger.map(row => [row.id, row.date, row.amount])).toEqual([[9001, "2026-03-11", 100], [9002, "2026-03-10", 24.5], [9003, "2026-01-30", 100]]);
+      const errors = result.execution.errors as unknown as Array<Record<string, unknown>>;
+      expect(errors.map(row => [row.amount, row.status, row.code])).toEqual([[100, "failed", "cross_source_balance_gate"]]);
+      expect(result.statement_balance_check).toMatchObject({ difference: 0, within_tolerance: true });
+      // The first (clean) write re-read only the window; the second also read the whole ledger.
+      const tx = env.api.transactions.listAll.mock.calls as unknown[][];
+      expect(tx.filter(ranged)).toHaveLength(2);
+      expect(tx.filter(call => !ranged(call))).toHaveLength(4);
+    });
+
+    it("a delayed journal from January is seen the same way", async () => {
+      const { env, statement, planHandle } = await prepare();
+      let landed = false;
+      env.api.journals.listAllWithPostings.mockImplementation(async () => landed ? [{
+        id: 7101, operation_type: "ENTRY", registered: true, is_deleted: false, effective_date: "2026-01-30", title: "January receipt", clients_id: null,
+        postings: [
+          { accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "D", amount: 100, base_amount: 100, is_deleted: false },
+          { accounts_id: 3000, accounts_dimensions_id: null, type: "C", amount: 100, base_amount: 100, is_deleted: false },
+        ],
+      }] : []);
+      const create = env.api.transactions.create.getMockImplementation() as (payload: Record<string, unknown>) => Promise<unknown>;
+      env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+        const answer = await create(payload);
+        landed = true;
+        return answer;
+      });
+      const result = (await env.execute(statement, PERIOD_10_11, planHandle)).payload.result;
+      expect(result.created_count).toBe(1);
+      expect((result.execution.errors as unknown as Array<Record<string, unknown>>).map(row => [row.amount, row.code]))
+        .toEqual([[100, "cross_source_balance_gate"]]);
+    });
+
+    it("a January row one cent off is a measured difference: the strict gate stops the create", async () => {
+      const { env, statement, planHandle } = await prepare();
+      const create = env.api.transactions.create.getMockImplementation() as (payload: Record<string, unknown>) => Promise<unknown>;
+      env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+        const answer = await create(payload);
+        env.land(lateJanuaryRow(100.01));
+        return answer;
+      });
+      const result = (await env.execute(statement, PERIOD_10_11, planHandle)).payload.result;
+      expect(result.created_count).toBe(1);
+      expect((result.execution.errors as unknown as Array<Record<string, unknown>>).map(row => row.code)).toEqual(["cross_source_balance_gate"]);
+    });
+
+    it("near-neighbour: without a residual row of either movement both rows are created and no whole re-read is made", async () => {
+      const clean = setup();
+      const lhv = clean.lhvOf(PERIOD_10_11, M1, B);
+      const cleanDry = await clean.dryRun(lhv, PERIOD_10_11);
+      clean.api.transactions.listAll.mockClear();
+      const executed = await clean.execute(lhv, PERIOD_10_11, cleanDry.payload.result.plan_handle!);
+      expect(executed.payload.result.created_count).toBe(2);
+      // No residual row of either movement: every write re-read only the window.
+      const tx = clean.api.transactions.listAll.mock.calls as unknown[][];
+      expect(tx.filter(ranged)).toHaveLength(2);
+      expect(tx.filter(call => !ranged(call))).toHaveLength(3);
+    });
+  });
+
+  describe("what happened to each command is stated apart (Astra high N3)", () => {
+    it("a create whose answer is lost is an unknown outcome and its sibling not attempted, never 'not written'; the no-id hold stays after the row is listed", async () => {
+      const env = setup();
+      const statement = env.lhvOf(DAY_10, M1, M2);
+      env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+        env.land(payload);
+        throw new Error("socket hang up");
+      });
+      const first = await env.importOnce(statement, DAY_10);
+      expect(first.created).toBe(0);
+      const result = parseToolPayload<Envelope>(first.executeText!).result;
+      expect(result.summary).toMatchObject({ error_count: 2, failed_count: 0, indeterminate_count: 1, not_attempted_count: 1 });
+      expect(result.workflow.summary).toMatch(/2 command\(s\) incomplete: 1 with an unknown outcome \(the row may exist: do not create it by hand\), 1 not attempted/);
+      expect(result.workflow.summary).not.toMatch(/not written/);
+      const errors = result.execution.errors as unknown as Array<Record<string, unknown>>;
+      expect(errors.map(row => [row.amount, row.status, row.code])).toEqual([[24.5, "indeterminate", "mutation_outcome_unknown"], [100, "not_attempted", "mutation_outcome_unknown"]]);
+      expect(String(errors[0]!.reason)).toMatch(/rest of this server session/);
+      expect(String(errors[0]!.reason)).not.toMatch(/until the row is listed/);
+      expect(String(errors[1]!.reason)).toMatch(/nothing was sent/);
+      expect(result.workflow.recommended_next_action.why).toMatch(/unknown outcome first/);
+      // The row landed and is listed (#9001): 24.50 is matched by its bank
+      // reference, but no created id came back, so 100.00 stays held.
+      const again = await env.importOnce(statement, DAY_10);
+      expect(again.created).toBe(0);
+      expect(again.skipped.map(row => [row.skip_code, row.duplicate_transaction_ids])).toEqual([[undefined, [9001]], ["write_outcome_pending", []]]);
+      expect(again.skipped[1]!.reason).toMatch(/rest of this server session/);
+      expect(env.ledger).toHaveLength(1);
+    });
+
+    const guidedRun = async (failFirst: boolean) => {
+      const env = setup();
+      const statement = env.lhvOf(PERIOD_10_11, M1, M2, M3);
+      const dry = await env.dryRun(statement, PERIOD_10_11);
+      expect(dry.payload.result.created_count).toBe(3);
+      const create = env.api.transactions.create.getMockImplementation() as (payload: Record<string, unknown>) => Promise<unknown>;
+      if (!failFirst) env.api.transactions.create.mockImplementationOnce(create);
+      env.api.transactions.create.mockImplementationOnce(async () => { throw new HttpError("rejected", 409, "POST", "/transactions"); });
+      const executed = await runWithToolProfile("guided", () => env.execute(statement, PERIOD_10_11, dry.payload.result.plan_handle!));
+      const summary = parseToolPayload<ProcessCamt053Payload<CamtImportCompactPayload>>(executed.text).result.summary;
+      const handle = summary.details?.args.operation_handle;
+      if (typeof handle !== "string") throw new Error("the guided execute returned no operation_handle");
+      const items = env.runtime.operationResultStore.inspect(handle).items as Array<Record<string, unknown>>;
+      return { env, statement, summary, items };
+    };
+
+    it("guided: created, rejected (HTTP 409) and not attempted are counted apart and every command is in the result detail", async () => {
+      const { env, statement, summary, items } = await guidedRun(false);
+      expect(summary.counts).toMatchObject({ created: 1, errors: 2, failed: 1, indeterminate: 0, not_attempted: 1 });
+      const blocker = summary.blockers![0]!;
+      expect(blocker.message).toMatch(/^2 command\(s\) incomplete: 1 not created \(stopped by a check or rejected\), 1 not attempted/);
+      expect(blocker.message).toMatch(/100\.00 not created/);
+      expect(blocker.message).toMatch(/5\.00 not attempted/);
+      expect(summary.details).toMatchObject({ total_items: 3 });
+      expect(items.map(item => [item.item_id, item.status, item.amount])).toEqual([
+        ["camt-create-0", "created", 24.5], ["camt-create-1", "failed", 100], ["camt-create-2", "not_attempted", 5],
+      ]);
+      // Correct the rejection and preview again: the two remaining rows are offered.
+      expect((await env.dryRun(statement, PERIOD_10_11)).payload.result.created_count).toBe(2);
+    });
+
+    it("guided: with no success at all every command is still in the result detail", async () => {
+      const { summary, items } = await guidedRun(true);
+      expect(summary.counts).toMatchObject({ created: 0, errors: 3, failed: 1, not_attempted: 2 });
+      expect(items.map(item => [item.item_id, item.status])).toEqual([["camt-create-0", "failed"], ["camt-create-1", "not_attempted"], ["camt-create-2", "not_attempted"]]);
+      expect(summary.details).toMatchObject({ total_items: 3, available: true });
+    });
   });
 
   it("a create that times out holds its day and window for the rest of the process", async () => {
@@ -1411,6 +1641,76 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
     expect(executed.payload.result.created_count).toBe(1);
     expect(executed.payload.result.execution.execution_report!.stop_reason).toMatchObject({ category: "plan_drift", code: "changed_since_preview" });
     expect(env.ledger).toHaveLength(2);
+  });
+});
+
+describe("an inline statement's approval asks for it again (Astra high N4)", () => {
+  type SlimEnvelope = ProcessCamt053Payload<CamtProcessedSlimImportPayload & CamtPlanErrorPayload>;
+  const slimCall = async (env: ReturnType<typeof setup>, args: Record<string, unknown>) => {
+    const text = (await env.call(args)).text;
+    return { text, result: parseToolPayload<SlimEnvelope>(text).result };
+  };
+  const preview = (statement: string) => ({ mode: "dry_run", file_path: statement, accounts_dimensions_id: DIMENSION, statement_period: DAY_10 });
+
+  it.each([
+    ["base64:json:", (statement: string) => statement],
+    ["json:", (statement: string) => `json:${Buffer.from(statement.slice("base64:json:".length), "base64").toString("utf8")}`],
+  ])("%s: the card and the recommended action ask for the unchanged inline file_path; omitting it still fails and spends the plan; a compliant fresh call creates the rows once", async (_label, encode) => {
+    const env = setup();
+    const statement = encode(env.lhvOf(DAY_10, M1, M2));
+    const dry = await slimCall(env, preview(statement));
+    const next = dry.result.workflow.recommended_next_action;
+    expect(next.args).not.toHaveProperty("file_path");
+    expect(next.why).toMatch(/same unchanged inline file_path/);
+    expect(dry.result.workflow.approval_previews[0]!.summary).toMatch(/same unchanged inline file_path/);
+    expect(dry.result.workflow.approval_previews[0]).toMatchObject({ execute_args_ref: "recommended_next_action.args" });
+    expect(dry.text.includes(statement)).toBe(false);
+    expect(dry.text.includes(statement.slice(-40))).toBe(false);
+    // The arguments alone (the original omission) still fail and use up the plan.
+    const omitted = await slimCall(env, next.args!);
+    expect(omitted.result.reason).toBe("source_invalid");
+    const retried = await slimCall(env, { ...next.args!, file_path: statement });
+    expect(retried.result.category).toBe("plan_handle_consumed");
+    expect(env.ledger).toHaveLength(0);
+    // A fresh preview, then its arguments with the statement reattached on the first call.
+    const fresh = await slimCall(env, preview(statement));
+    const done = await slimCall(env, { ...fresh.result.workflow.recommended_next_action.args!, file_path: statement });
+    expect(done.result.created_count).toBe(2);
+    expect(env.ledger).toHaveLength(2);
+  });
+
+  it("near-neighbour: a statement file path is echoed in the arguments and gets no reattach note", async () => {
+    const env = setup();
+    const path = join(folder, "statement.json");
+    writeFileSync(path, Buffer.from(env.lhvOf(DAY_10, M1, M2).slice("base64:json:".length), "base64"));
+    const dry = await slimCall(env, preview(path));
+    const next = dry.result.workflow.recommended_next_action;
+    expect(next.args).toMatchObject({ file_path: path });
+    expect(next.why).not.toMatch(/inline/);
+    expect((await slimCall(env, next.args!)).result.created_count).toBe(2);
+  });
+
+  it("guided: the compact preview says to reattach the inline statement", async () => {
+    const env = setup();
+    const statement = env.lhvOf(DAY_10, M1, M2);
+    const text = (await runWithToolProfile("guided", () => env.call(preview(statement)))).text;
+    const summary = parseToolPayload<ProcessCamt053Payload<CamtImportCompactPayload>>(text).result.summary;
+    expect(summary.warnings?.[0]).toMatchObject({ code: "camt_inline_source" });
+    expect(summary.warnings?.[0]!.message).toMatch(/same unchanged inline file_path/);
+    expect(text.includes(statement)).toBe(false);
+  });
+
+  it("a stopped run's fresh-preview advice asks to reattach the inline statement", async () => {
+    const env = setup();
+    const statement = env.lhvOf(DAY_10, M1, M2);
+    const dry = await slimCall(env, preview(statement));
+    env.api.transactions.create.mockImplementationOnce(async () => { throw new HttpError("rejected", 409, "POST", "/transactions"); });
+    const executed = await slimCall(env, { ...dry.result.workflow.recommended_next_action.args!, file_path: statement });
+    const next = executed.result.workflow.recommended_next_action;
+    expect(next).toMatchObject({ tool: "process_camt053", args: { mode: "dry_run" } });
+    expect(next.args).not.toHaveProperty("file_path");
+    expect(next.why).toMatch(/same unchanged inline file_path with this dry run/);
+    expect(executed.text.includes(statement)).toBe(false);
   });
 });
 
@@ -1959,7 +2259,7 @@ describe("statement_period.provisional_row_ids: an outgoing payment of today, cr
     expect(env.ledger).toHaveLength(0);
     const summary = executed.payload.result.workflow.summary;
     expect(summary).not.toContain("created although today is not over");
-    expect(summary).toContain("LHVT501 was listed in provisional_row_ids and approved but was not written");
+    expect(summary).toContain("LHVT501 was listed in provisional_row_ids and approved but this run did not create it");
   });
 
   it("a stored LHV row taking a listed row's bank reference with another amount during the run stops it (Neon #2)", async () => {

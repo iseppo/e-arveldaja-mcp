@@ -43,6 +43,14 @@ function balanceGateNote(skipped: readonly CamtSkippedRow[], difference: number 
     (difference !== undefined ? `; with them the difference would be ${signed(roundMoney(difference + net))}.` : ".");
 }
 
+/**
+ * The statement came inline (a `base64:` / `json:` file_path, no file_ref):
+ * it is never echoed, so the suggested arguments lack it (N4).
+ */
+function isInlineSource(source: FileInputSource): boolean {
+  return source.file_ref === undefined && source.file_path !== undefined && echoableSourcePath(source) === undefined;
+}
+
 /** The import arguments a dry run of `input` is called with (no plan handle, no execute flag). */
 function importWorkflowArgs(input: CamtImportInput): Record<string, unknown> {
   const filePath = echoableSourcePath(input.source);
@@ -204,6 +212,7 @@ class CamtOperationsImpl implements CamtOperations {
       createdCount: projection.descriptors.length,
       errorCount: 0,
       workflowArgs,
+      ...(isInlineSource(source) ? { inlineSource: true as const } : {}),
       ...(planHandle !== undefined ? { planHandle } : {}),
       ...(statementBalanceCheck ? { statementBalanceCheck } : {}),
     });
@@ -224,7 +233,7 @@ class CamtOperationsImpl implements CamtOperations {
     // A run that left rows unwritten points at a fresh dry run of the same input.
     return result.ok
       ? ok((result.execution.unwritten?.length ?? 0) > 0
-        ? { ...result.execution, workflowArgs: { ...importWorkflowArgs(input), execute: false } }
+        ? { ...result.execution, workflowArgs: { ...importWorkflowArgs(input), execute: false }, ...(isInlineSource(input.source) ? { inlineSource: true as const } : {}) }
         : result.execution)
       // A failed company identity lookup or a busy lock refuses before any
       // mutation and keeps the reviewed plan, so the same call is safe to retry.

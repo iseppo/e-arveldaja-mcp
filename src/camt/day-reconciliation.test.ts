@@ -123,3 +123,42 @@ describe("findCrossSourceMatches: a twin already matched by its bank reference (
     expect(run([second], [unmatched], []).ambiguous.has(second)).toBe(true);
   });
 });
+
+describe("findCrossSourceMatches: a twin released by its sibling's bank-reference match (Astra high B1, B2)", () => {
+  const twin = (fields: Partial<ParsedCamtEntry>) => lhvEntry({ date: "2026-11-01", amount: 100, direction: "DBIT", counterparty_name: "Mari Maasikas", description: "rent", ...fields });
+  const stored = { ...camtRow({ id: 1, date: "2026-11-01", amount: 100, direction: "DBIT", text: "rent", bank_account_name: "Mari Maasikas" }),
+    description: "rent\n[e-arveldaja-mcp:camt src=lhv]" } as Transaction;
+  const run = (entries: ParsedCamtEntry[], ledger: Transaction[]) =>
+    findCrossSourceMatches({ entries, ledger, dimension: DIMENSION, consumed: new Set([1]), closingDate: "2026-11-30", openingDate: "2026-11-01" });
+
+  it("a residual row inside the period holds the released twin as a visible key review naming it", () => {
+    const a = twin({ bank_reference: "LHVT1", duplicate: true, duplicate_transaction_ids: [1] });
+    const b = twin({ bank_reference: "LHVT2" });
+    const later = camtRow({ id: 13, date: "2026-11-02", amount: 100, direction: "DBIT", text: "RENT", bank_account_name: "Mari Maasikas" });
+    const result = run([a, b], [stored, later]);
+    expect(result.ambiguous.get(b)).toEqual({ ids: [13], kind: "key", released_twin: true });
+    expect(result.residual.has(b)).toBe(false);
+    // Without the residual row the twin is left to the balance gate, as O-S1 intended.
+    const clean = run([a, b], [stored]);
+    expect(clean.ambiguous.has(b)).toBe(false);
+    expect(clean.residual.has(b)).toBe(false);
+  });
+
+  it("an existing possible-duplicate review keeps its kind and gains the residual row", () => {
+    const a = twin({ bank_reference: "LHVT1", duplicate: true, duplicate_transaction_ids: [1] });
+    const b = twin({ bank_reference: "LHVT2" });
+    const sameDay = camtRow({ id: 12, date: "2026-11-01", amount: 100, direction: "DBIT", text: "RENT NOV", bank_account_name: "Mari Maasikas" });
+    const later = camtRow({ id: 13, date: "2026-11-03", amount: 100, direction: "DBIT", text: "RENT", bank_account_name: "Mari Maasikas" });
+    expect(run([a, b], [stored, sameDay, later]).ambiguous.get(b)).toEqual({ ids: [12, 13], kind: "possible_duplicate" });
+  });
+
+  it("B2: an entry that is not a twin and has a residual row inside the period is left to the gate, flagged residual", () => {
+    const lone = twin({ bank_reference: "LHVT3" });
+    const later = camtRow({ id: 13, date: "2026-11-02", amount: 100, direction: "DBIT", text: "RENT", bank_account_name: "Mari Maasikas" });
+    const result = findCrossSourceMatches({ entries: [lone], ledger: [later], dimension: DIMENSION, consumed: new Set(), closingDate: "2026-11-30", openingDate: "2026-11-01" });
+    expect(result.ambiguous.has(lone)).toBe(false);
+    expect(result.residual.has(lone)).toBe(true);
+    const other = camtRow({ id: 14, date: "2026-11-02", amount: 100.01, direction: "DBIT", text: "RENT", bank_account_name: "Mari Maasikas" });
+    expect(findCrossSourceMatches({ entries: [lone], ledger: [other], dimension: DIMENSION, consumed: new Set(), closingDate: "2026-11-30" }).residual.size).toBe(0);
+  });
+});

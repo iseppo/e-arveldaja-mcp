@@ -23,6 +23,9 @@ const CamtImportSummarySchema = z.strictObject({
   inter_account_transfer_count: z.number().optional(),
   description_truncated_count: z.number(),
   counterparty_iban_omitted_count: z.number(),
+  failed_count: z.number().optional(),
+  indeterminate_count: z.number().optional(),
+  not_attempted_count: z.number().optional(),
 });
 
 const JsonRecordSchema = z.record(z.string(), z.unknown());

@@ -66,6 +66,12 @@ export interface CamtCrossSourceAmbiguity {
    * other source (or unmarked), and no other entry's review names that row.
    */
   readonly identity_agreed?: true;
+  /**
+   * key only (Astra high B1): a twin of this entry was matched by bank
+   * reference, and the books hold an unaccounted row of this movement (the
+   * ids) within the settlement window that may be this entry.
+   */
+  readonly released_twin?: true;
 }
 
 export interface CamtCrossSourceResult {
@@ -73,6 +79,12 @@ export interface CamtCrossSourceResult {
   readonly matches: ReadonlyMap<ParsedCamtEntry, CamtCrossSourceProof>;
   /** Entries a ledger row could be but not uniquely (or split entries): review, never created or skipped. */
   readonly ambiguous: ReadonlyMap<ParsedCamtEntry, CamtCrossSourceAmbiguity>;
+  /**
+   * Entries neither matched nor held whose creation relies on the closing
+   * balance to rule out a replay: an unaccounted row of their amount (or split
+   * legs that may add up to it) lies within the settlement window (Astra high B2).
+   */
+  readonly residual: ReadonlySet<ParsedCamtEntry>;
 }
 
 export interface CamtDayHold {
@@ -248,8 +260,13 @@ export function findCrossSourceMatches(input: {
   // An entry P1 already matched by its bank reference (its row is consumed)
   // is accounted for: it does not compete for the rows left of its key.
   const entryKeyCounts = new Map<string, number>();
+  /** Keys of entries P1 matched: an unmatched entry of such a key is a released twin (B1). */
+  const consumedEntryKeys = new Set<string>();
   for (const entry of input.entries) {
-    if (entry.duplicate && entry.duplicate_transaction_ids.every(id => input.consumed.has(id))) continue;
+    if (entry.duplicate && entry.duplicate_transaction_ids.every(id => input.consumed.has(id))) {
+      consumedEntryKeys.add(entryKey(entry));
+      continue;
+    }
     const key = entryKey(entry);
     entryKeyCounts.set(key, (entryKeyCounts.get(key) ?? 0) + 1);
   }
@@ -312,6 +329,8 @@ export function findCrossSourceMatches(input: {
   // a later-dated posting is outside the balance, and duplicate debits and
   // credits can cancel. Amount alone never proves a match.
   const close = input.closingDate;
+  /** Entries with a plausible same-amount or split overlap the balance must discharge (B2). */
+  const overlapEntries = new Set<ParsedCamtEntry>();
   if (close) {
     const accounted = new Set([...input.consumed, ...Array.from(matches.values(), proof => proof.transaction_id)]);
     const byDay = new Map<number, Array<Transaction & { id: number }>>();
@@ -349,6 +368,7 @@ export function findCrossSourceMatches(input: {
         ambiguous.set(entry, { ids: ids(possible), kind: "after_close" });
       } else if (possible.length) {
         overlaps.set(entry, ids(possible));
+        overlapEntries.add(entry);
       }
     }
     if (new Set(Array.from(overlaps.keys(), entry => entry.direction)).size > 1) {
@@ -466,6 +486,27 @@ export function findCrossSourceMatches(input: {
     }
     for (let index = quiet.length - 1; index >= 0; index--) if (entries.includes(quiet[index]![0])) quiet.splice(index, 1);
   }
+  // Astra high B1: O-S1 keeps a twin P1 matched (and its row) out of the
+  // exact match, which releases the other twin. A released twin that still
+  // has an unaccounted row of its movement in reach (a claimant above, inside
+  // the period too) is held visibly: a missing or misdated payment can offset
+  // the replay in the closing balance, so the close cannot prove it is new.
+  // An existing hold keeps its kind; the quiet same-day skip never applies.
+  const released = (entry: ParsedCamtEntry) => {
+    const key = entryKey(entry);
+    return consumedEntryKeys.has(key) || (rowsByKey.get(key) ?? []).some(row => input.consumed.has(row.id));
+  };
+  for (const entry of input.entries) {
+    if (entry.duplicate || entry.hold !== undefined || matches.has(entry) || !released(entry)) continue;
+    const residual = [...claimants].filter(([, claiming]) => claiming.includes(entry)).map(([id]) => id);
+    if (residual.length === 0) continue;
+    const prior = ambiguous.get(entry);
+    if (prior !== undefined && prior.kind !== "possible_duplicate" && prior.kind !== "opposite_replays") continue;
+    const held = [...new Set([...prior?.ids ?? [], ...residual])].sort((left, right) => left - right);
+    // An existing possible-duplicate or opposite-replay review keeps its kind (and loses any quiet skip).
+    ambiguous.set(entry, prior === undefined ? { ids: held, kind: "key", released_twin: true } : { ids: held, kind: prior.kind });
+    for (let index = quiet.length - 1; index >= 0; index--) if (quiet[index]![0] === entry) quiet.splice(index, 1);
+  }
   // A row of today listed in provisional_row_ids has no balance gate behind
   // it: any booked row no match accounted for, of its amount and currency, a
   // compatible direction and within the settlement window on either side, may
@@ -493,7 +534,10 @@ export function findCrossSourceMatches(input: {
     const named = [...ambiguous].some(([other, ambiguity]) => other !== entry && ambiguity.ids.includes(row.id!));
     if (!named) ambiguous.set(entry, { ...ambiguous.get(entry)!, identity_agreed: true });
   }
-  return { matches, ambiguous };
+  const claimingEntries = new Set([...claimants.values()].flat());
+  const residual = new Set(input.entries.filter(entry => !entry.duplicate && entry.hold === undefined && !matches.has(entry) &&
+    !ambiguous.has(entry) && (claimingEntries.has(entry) || overlapEntries.has(entry))));
+  return { matches, ambiguous, residual };
 }
 
 /**
@@ -537,7 +581,9 @@ export function dayHoldFor(
 export function dayHoldReason(code: CamtDayHoldCode, day: string): string {
   switch (code) {
     case WRITE_OUTCOME_PENDING:
-      return `An earlier write on or within ${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} days of ${day} in this session ended without a confirmed outcome, or its row is not listed by the API; the day is held until that row is seen in the ledger, or is read back deleted or VOID (a server restart also clears it). Not created.`;
+      return `An earlier write on or within ${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} days of ${day} in this session ended without a confirmed outcome, or its created row is not listed by the API yet. ` +
+        "A write whose created id is known holds the day until that row is listed, or is read back deleted, VOID or gone; a write without a created id holds it for the rest of this server session (a listed look-alike cannot prove it is that write). " +
+        "Do not create the row by hand: check the ledger and settle it before a new session and a fresh dry run. Not created.";
     case PROVISIONAL_DAY:
       return `${day} is today: the bank may still add rows, so only rows matched by their bank reference are recognised. Not created; import this day again tomorrow.`;
     case CAMT_BOOKING_DATE_MISMATCH:

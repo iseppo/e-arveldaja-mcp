@@ -68,7 +68,8 @@ export type CamtReviewFlagCode =
   | "camt_partial_legacy_import"
   | "camt_allocation_unverified"
   | "camt_transfer_leg_acknowledgement_unused"
-  | "camt_row_not_written";
+  | "camt_row_not_written"
+  | "camt_inline_source";
 
 /** Refusals of an owner acknowledgement: the row stays held under its review code. */
 export type CamtAcknowledgementRefusalCode = CamtTransferLegAckRefusal | CamtAckRefusalCode;
@@ -136,7 +137,7 @@ export const CAMT_SKIP_SPECS = {
   }),
   write_outcome_pending: camt("write_outcome_pending", "blocks_write", {
     kind: "clears_when",
-    evidence: "The earlier write's outcome is known: its created id is listed, or a live read shows it deleted, VOID or gone (a server restart also clears it).",
+    evidence: "A write with a known created id: that row is listed, or a live read shows it deleted, VOID or gone. A write without a created id stays pending for the rest of the server session: check the ledger and settle it, then a new session (restart) and a fresh dry run.",
   }),
   // Row holds.
   camt_client_code_ambiguous: camt("camt_client_code_ambiguous", "review", {
@@ -213,7 +214,10 @@ export const CAMT_REVIEW_FLAG_SPECS = {
   }),
   camt_row_not_written: camt("camt_row_not_written", "review", {
     kind: "clears_when",
-    evidence: "A fresh dry run of the same statement decides the row again (the executed plan is used up); a row whose create outcome is unknown stays held until it is listed.",
+    evidence: "A fresh dry run of the same statement decides the row again (the executed plan is used up). A row not created or not attempted is offered again; a row whose create outcome is unknown holds its days (write_outcome_pending) for the rest of the server session when no created id came back.",
+  }),
+  camt_inline_source: camt("camt_inline_source", "advisory", {
+    kind: "fix_input", what: "Pass the same unchanged inline file_path on the first execute call (or with the fresh dry run); the suggested arguments never carry an inline statement.",
   }),
 } as const satisfies HoldRegistry<CamtReviewFlagCode>;
 
