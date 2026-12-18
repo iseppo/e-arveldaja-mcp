@@ -501,6 +501,7 @@ export function findCrossSourceMatches(input: {
   // entry by its settlement second, else its bank reference) whose sum is the
   // twin's amount. Legs of different entries never add up to a twin.
   const splitGroups = new Map<string, Array<Transaction & { id: number }>>();
+  const dateOnlyLegs = new Map<string, Array<Transaction & { id: number }>>();
   for (const row of input.ledger) {
     if (!isLiveRow(row, input.dimension) || accounted.has(row.id)) continue;
     const { leg, time, source_direction, bank_ref_number, bank_ref_hash, poisoned } = extractCamtDescriptionMetadata(row.description);
@@ -508,8 +509,51 @@ export function findCrossSourceMatches(input: {
     if (leg === undefined || source_direction === undefined || poisoned || entryIdentity === undefined) continue;
     const key = [row.date, source_direction, row.cl_currencies_id ?? "EUR", leg.split("/")[1], entryIdentity].join("\0");
     splitGroups.set(key, [...splitGroups.get(key) ?? [], row]);
+    // Astra final B2: a date-only split (no `t=`) can carry a distinct detail
+    // reference on every leg, so no group above is complete. Its legs of one
+    // day, direction, currency and leg count are pooled; the pool is read
+    // by `completeSplitsOf` below.
+    if (time === undefined) {
+      const poolKey = [row.date, source_direction, row.cl_currencies_id ?? "EUR", leg.split("/")[1]].join("\0");
+      dateOnlyLegs.set(poolKey, [...dateOnlyLegs.get(poolKey) ?? [], row]);
+    }
   }
-  const completeSplitsOf = (entry: ParsedCamtEntry): number[] => [...splitGroups.values()].flatMap(rows => {
+  /**
+   * The rows of every complete signed index set (each `l=i/n` index once, one
+   * row per index) of a date-only pool that adds up to the amount. Several
+   * such sets are all named (review only); past a cap of combinations every
+   * leg of the pool is named (fail closed).
+   */
+  const dateOnlySplitsOf = (entry: ParsedCamtEntry): number[] => [...dateOnlyLegs.values()].flatMap(rows => {
+    const [first] = rows;
+    const count = Number(extractCamtDescriptionMetadata(first?.description).leg?.split("/")[1]);
+    if (first === undefined || !Number.isInteger(count) || count < 2) return [];
+    if (extractCamtDescriptionMetadata(first.description).source_direction !== entry.direction) return [];
+    if ((first.cl_currencies_id ?? "EUR") !== entry.currency || !withinSettlementWindow(first.date, entry.date)) return [];
+    if (entry.source !== "lhv" && rowSource(first) !== "lhv") return [];
+    const byIndex: Array<Array<Transaction & { id: number }>> = Array.from({ length: count }, () => []);
+    for (const row of rows) {
+      const index = Number(extractCamtDescriptionMetadata(row.description).leg?.split("/")[0]);
+      if (Number.isInteger(index) && index >= 0 && index < count) byIndex[index]!.push(row);
+    }
+    if (byIndex.some(candidates => candidates.length === 0)) return [];
+    const wanted = Math.round(entry.amount * 100);
+    const named = new Set<number>();
+    let visited = 0;
+    const walk = (index: number, chosen: Array<Transaction & { id: number }>, cents: number): void => {
+      if (index === count) {
+        if (cents === wanted) for (const row of chosen) named.add(row.id);
+        return;
+      }
+      for (const row of byIndex[index]!) {
+        if (++visited > 5000) return;
+        walk(index + 1, [...chosen, row], cents + Math.round(row.amount * 100));
+      }
+    };
+    walk(0, [], 0);
+    return visited > 5000 ? rows.map(row => row.id) : [...named];
+  });
+  const completeSplitsOf = (entry: ParsedCamtEntry): number[] => [...new Set([...dateOnlySplitsOf(entry), ...[...splitGroups.values()].flatMap(rows => {
     const [first] = rows;
     const count = Number(extractCamtDescriptionMetadata(first?.description).leg?.split("/")[1]);
     const indices = new Set(rows.map(row => extractCamtDescriptionMetadata(row.description).leg?.split("/")[0]));
@@ -519,7 +563,7 @@ export function findCrossSourceMatches(input: {
     if (entry.source !== "lhv" && rowSource(first) !== "lhv") return [];
     const total = rows.reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
     return total === Math.round(entry.amount * 100) ? rows.map(row => row.id) : [];
-  });
+  })])];
   for (const entry of input.entries) {
     if (entry.duplicate || entry.hold !== undefined || matches.has(entry) || !released(entry)) continue;
     const residual = [
